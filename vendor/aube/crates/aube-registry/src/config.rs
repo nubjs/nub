@@ -22,6 +22,7 @@ pub use url::{normalize_registry_url_pub, registry_uri_key_pub};
 
 pub(crate) use token::run_token_helper;
 pub(crate) use url::lookup_by_uri_prefix;
+pub use url::npmrc_token_key_scope;
 
 #[cfg(test)]
 use env::npm_config_env_entries_from;

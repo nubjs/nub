@@ -21,105 +21,45 @@
 //!   (`error` hides warnings; `info`/`debug` surface more). `debug` also
 //!   forces text so logs don't collide with the progress display.
 
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::OnceLock;
 
 use super::log;
+use super::publish_family::Parsed;
 
-// ───────────────────────── process-global defaults ──────────────────────────
-//
-// nub accepts the output flags in TWO positions: after the verb (`nub install
-// --silent`, parsed by the per-verb `OutputFlags` below) and BEFORE it (`nub
-// --silent install`, `nub --reporter=silent add foo`). The pre-verb position is
-// parsed by the hand-rolled scan in `cli::dispatch`, never by the parser — the
-// PM verbs are dispatched through their own usage `Cli` (install/ci) or a
-// separately-derived one (the registry verbs), neither of which sees the
-// top-level globals. So the pre-verb values are recorded here as process
-// defaults and merged UNDER the per-verb flags (per-verb always wins). This
-// mirrors the existing `cli::SILENT` atomic that already carries `--silent` to
-// `nub run`'s preamble — same seam, extended to the PM reporter/loglevel.
-//
-// `0` is "unset" for each enum; the encodings are private to this module.
-// Pre-verb `--silent`/`-s` folds into `PROC_REPORTER = Silent` (it's the
-// documented `--reporter=silent` alias) so all three pre-verb spellings merge
-// through the SAME `.or` path and a per-verb `--reporter` can override any of
-// them uniformly — there is no separate silent cell.
-static PROC_REPORTER: AtomicU8 = AtomicU8::new(0);
-static PROC_LOGLEVEL: AtomicU8 = AtomicU8::new(0);
+/// The output options written ahead of the command (`nub --loglevel=error add
+/// foo`), which one behind it overrides. `--silent` is kept as the reporter it is
+/// an alias of, so that `--reporter` overrides it too.
+static AHEAD: OnceLock<OutputFlags> = OnceLock::new();
 
-fn reporter_to_u8(r: Reporter) -> u8 {
-    match r {
-        Reporter::Default => 1,
-        Reporter::AppendOnly => 2,
-        Reporter::Silent => 3,
-    }
+fn ahead() -> OutputFlags {
+    AHEAD.get().copied().unwrap_or_default()
 }
-fn u8_to_reporter(v: u8) -> Option<Reporter> {
-    match v {
-        1 => Some(Reporter::Default),
-        2 => Some(Reporter::AppendOnly),
-        3 => Some(Reporter::Silent),
-        _ => None,
-    }
-}
-fn loglevel_to_u8(l: LogLevel) -> u8 {
-    match l {
-        LogLevel::Silent => 1,
-        LogLevel::Error => 2,
-        LogLevel::Warn => 3,
-        LogLevel::Info => 4,
-        LogLevel::Debug => 5,
-    }
-}
-fn u8_to_loglevel(v: u8) -> Option<LogLevel> {
-    match v {
-        1 => Some(LogLevel::Silent),
-        2 => Some(LogLevel::Error),
-        3 => Some(LogLevel::Warn),
-        4 => Some(LogLevel::Info),
-        5 => Some(LogLevel::Debug),
-        _ => None,
+
+// Parses them as a command with these options does, so that both places accept the
+// same values.
+super::publish_family::verb_cli! {
+    AheadCli, "nub", {
+        #[usage(flatten)]
+        output: OutputFlags,
     }
 }
 
-/// Record `nub --silent <verb>` as a process default — the `--reporter=silent`
-/// alias, so it merges through the same `.or` path as a pre-verb `--reporter`.
-/// Called by `cli::dispatch` when the global `--silent`/`-s` precedes a verb.
-pub fn set_global_silent() {
-    PROC_REPORTER.store(reporter_to_u8(Reporter::Silent), Ordering::Relaxed);
-}
-
-/// Parse + record a pre-verb `--reporter <value>` as a process default. Returns
-/// the invalid value (for a clean usage error) when the spelling isn't one of
-/// `default`/`append-only`/`silent`. Reuses the derived `ValueEnum` words so the
-/// accepted set can't drift from the per-verb flag — case-sensitive, matching
-/// the per-verb surface (the enum declares no `ignore_case`).
-pub fn set_global_reporter_str(value: &str) -> Result<(), String> {
-    use usage_rs::spec::ValueEnum as _;
-    let r = Reporter::from_choice(value).ok_or_else(|| value.to_string())?;
-    PROC_REPORTER.store(reporter_to_u8(r), Ordering::Relaxed);
+/// Records the output options of `words`, which stand ahead of the command. `Err` is
+/// the exit code of a usage error, already printed.
+pub fn set_ahead(silent: bool, words: &[String]) -> Result<(), i32> {
+    let mut output = match AheadCli::parse_argv("nub", words) {
+        Parsed::Ok(cli) => cli.output,
+        Parsed::Exit(code) => return Err(code),
+    };
+    if silent {
+        output.reporter.get_or_insert(Reporter::Silent);
+    }
+    let _ = AHEAD.set(output);
     Ok(())
 }
 
-/// Parse + record a pre-verb `--loglevel <value>` as a process default. Returns
-/// the invalid value when the spelling isn't one of
-/// `silent`/`error`/`warn`/`info`/`debug`. Case-sensitive, matching per-verb.
-pub fn set_global_loglevel_str(value: &str) -> Result<(), String> {
-    use usage_rs::spec::ValueEnum as _;
-    let l = LogLevel::from_choice(value).ok_or_else(|| value.to_string())?;
-    PROC_LOGLEVEL.store(loglevel_to_u8(l), Ordering::Relaxed);
-    Ok(())
-}
-
-fn proc_reporter() -> Option<Reporter> {
-    u8_to_reporter(PROC_REPORTER.load(Ordering::Relaxed))
-}
-fn proc_loglevel() -> Option<LogLevel> {
-    u8_to_loglevel(PROC_LOGLEVEL.load(Ordering::Relaxed))
-}
-
-/// `--reporter` values nub accepts, mirroring pnpm's. `ndjson` is deliberately
-/// absent: a machine-readable event stream is a separate feature from quieting
-/// and is not yet wired through the embedder — see the issue thread.
+/// pnpm's reporters: the one list for every command with a `--reporter`, `run`
+/// included.
 // Variant names kebab-case into the accepted words, which is what makes
 // `AppendOnly` spell `append-only` without a rename attribute.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, usage_rs::ValueEnum)]
@@ -130,6 +70,8 @@ pub enum Reporter {
     AppendOnly,
     /// Suppress all non-error output.
     Silent,
+    /// One JSON object per line. `run` alone writes it.
+    Ndjson,
 }
 
 /// `--loglevel` values nub accepts, mirroring pnpm's documented set (`debug`,
@@ -150,8 +92,16 @@ pub enum LogLevel {
 // rustdoc comment here would clobber the flattened command's about-text.)
 #[derive(Debug, Default, Clone, Copy, usage_rs::Args)]
 pub struct OutputFlags {
-    /// Output format: `default`, `append-only`, or `silent`.
-    #[usage(long, value_name = "NAME", value_enum)]
+    /// Output format: `default`, `append-only`, or `silent`. `nub run` has `ndjson`
+    /// too.
+    // Refused rather than ignored: whatever asks for JSON would be given text.
+    #[usage(
+        long,
+        value_name = "NAME",
+        value_enum,
+        validate = "value != 'ndjson'",
+        validate_error = "`nub run` is the only command that writes its log as JSON"
+    )]
     pub reporter: Option<Reporter>,
 
     /// Suppress all output except errors (alias for `--reporter=silent`).
@@ -165,15 +115,14 @@ pub struct OutputFlags {
 }
 
 impl OutputFlags {
-    /// The reporter in effect: the per-verb flag, else the pre-verb process
-    /// default (`nub --reporter=… <verb>`). Per-verb always wins.
+    /// The reporter in effect: the command's, else the one ahead of it.
     fn eff_reporter(&self) -> Option<Reporter> {
-        self.reporter.or_else(proc_reporter)
+        self.reporter.or(ahead().reporter)
     }
 
-    /// The loglevel in effect: per-verb flag, else the process default.
+    /// The log level in effect: the command's, else the one ahead of it.
     fn eff_loglevel(&self) -> Option<LogLevel> {
-        self.loglevel.or_else(proc_loglevel)
+        self.loglevel.or(ahead().loglevel)
     }
 
     /// True when any spelling resolves to full silence (`pnpm --silent`),

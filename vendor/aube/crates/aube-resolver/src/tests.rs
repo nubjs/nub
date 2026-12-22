@@ -77,6 +77,7 @@ fn build_age_gate_resolves_dist_tag_range() {
         real_name: None,
         ancestors: Arc::from([]),
         range_from_override: false,
+        override_decided: false,
     };
     let d = build_age_gate(&task, &packument, 60);
     // `latest` → 3.0.0; the exact-version range only matches 3.0.0.
@@ -107,6 +108,7 @@ fn builders_store_the_registry_name_for_an_aliased_task() {
         real_name: Some("real-pkg".into()),
         ancestors: Arc::from([]),
         range_from_override: false,
+        override_decided: false,
     };
 
     let mut dated = make_packument("real-pkg", &["1.0.0"], "1.0.0");
@@ -149,6 +151,7 @@ fn build_no_match_falls_back_to_prereleases() {
         real_name: None,
         ancestors: Arc::from([]),
         range_from_override: false,
+        override_decided: false,
     };
     let d = build_no_match(&task, &packument);
     assert!(d.only_prereleases);
@@ -443,6 +446,7 @@ fn age_gate_lists_only_versions_the_registry_dated() {
         real_name: None,
         ancestors: Arc::from([]),
         range_from_override: false,
+        override_decided: false,
     };
     assert_eq!(build_age_gate(&task, &packument, 1440).gated, ["4.17.20"]);
     assert_eq!(
@@ -585,6 +589,7 @@ fn exotic_subdeps_from_local_parents_are_allowed() {
         real_name: None,
         ancestors: Arc::from([]),
         range_from_override: false,
+        override_decided: false,
     };
     let mut resolved = BTreeMap::new();
     resolved.insert(
@@ -615,6 +620,7 @@ fn exotic_subdeps_from_unknown_parents_stay_blocked() {
         real_name: None,
         ancestors: Arc::from([]),
         range_from_override: false,
+        override_decided: false,
     };
 
     assert!(should_block_exotic_subdep(&task, &BTreeMap::new(), true));
@@ -634,6 +640,7 @@ fn exotic_subdeps_from_registry_parents_stay_blocked() {
         real_name: None,
         ancestors: Arc::from([]),
         range_from_override: false,
+        override_decided: false,
     };
     let mut resolved = BTreeMap::new();
     resolved.insert(
@@ -664,24 +671,17 @@ fn strip_alias_prefix_extracts_version_tail() {
 }
 
 #[test]
-fn pick_override_spec_respects_aliased_version_tail() {
-    use override_rule::compile;
-    // Override `immer@>=7.0.0 <9.0.6`, real dep is
-    // `npm:@descript/immer@6.0.9-patched.1`. The version tail is
-    // outside the selector's range, so the override must NOT fire
-    // (pnpm parity). Regression for #174.
+fn a_range_keyed_override_leaves_an_aliased_dependency_alone() {
+    use override_rule::{OverrideSelection, compile};
+    // The alias names a fork, whose versions the range says nothing about.
+    // Regression for #174.
     let mut raw = OverrideMap::new();
     raw.insert("immer@>=7.0.0 <9.0.6".to_string(), "11.1.4".to_string());
     let rules = compile(&raw);
-    assert_eq!(
-        pick_override_spec(&rules, "immer", "npm:@descript/immer@6.0.9-patched.1", &[]),
-        None,
-    );
-    // A matching version tail still fires.
-    assert_eq!(
-        pick_override_spec(&rules, "immer", "npm:@descript/immer@8.0.0", &[]),
-        Some("11.1.4".to_string()),
-    );
+    let pick = |spec| OverrideSelection::CURRENT.pick(&rules, "immer", spec, spec, &[]);
+    assert_eq!(pick("npm:@descript/immer@6.0.9-patched.1"), None);
+    assert_eq!(pick("npm:@descript/immer@8.0.0"), None);
+    assert_eq!(pick("^8.0.0"), Some("11.1.4"));
 }
 
 #[test]
@@ -4918,7 +4918,7 @@ fn hoist_auto_installed_peers_hoists_unmet_peers_to_importer() {
         packages,
         ..Default::default()
     };
-    let (hoisted, _) = hoist_auto_installed_peers(graph);
+    let (hoisted, _) = hoist_auto_installed_peers(graph, &PeerContextOptions::default());
     let root = hoisted.importers.get(".").unwrap();
 
     // Sorted by name → [consumer, react].
@@ -4965,7 +4965,7 @@ fn hoist_auto_installed_peers_preserves_requirer_dep_type() {
             packages,
             ..Default::default()
         };
-        let (hoisted, _) = hoist_auto_installed_peers(graph);
+        let (hoisted, _) = hoist_auto_installed_peers(graph, &PeerContextOptions::default());
         let root = hoisted.importers.get(".").unwrap();
         let react = root.iter().find(|dep| dep.name == "react").unwrap();
         assert_eq!(react.dep_type, dep_type);
@@ -5024,7 +5024,7 @@ fn hoist_auto_installed_peers_promotes_shared_peer_dep_type() {
             packages,
             ..Default::default()
         };
-        let (hoisted, _) = hoist_auto_installed_peers(graph);
+        let (hoisted, _) = hoist_auto_installed_peers(graph, &PeerContextOptions::default());
         let root = hoisted.importers.get(".").unwrap();
         let react = root.iter().find(|dep| dep.name == "react").unwrap();
         assert_eq!(react.dep_type, expected);
@@ -5066,7 +5066,7 @@ fn hoist_auto_installed_peers_does_not_hoist_transitive_peers_to_importer() {
         packages,
         ..Default::default()
     };
-    let (hoisted, _) = hoist_auto_installed_peers(graph);
+    let (hoisted, _) = hoist_auto_installed_peers(graph, &PeerContextOptions::default());
     let root = hoisted.importers.get(".").unwrap();
 
     assert_eq!(root.len(), 1);
@@ -5109,7 +5109,7 @@ fn hoist_auto_installed_peers_does_not_hoist_auto_peer_peers_to_importer() {
         packages,
         ..Default::default()
     };
-    let (hoisted, _) = hoist_auto_installed_peers(graph);
+    let (hoisted, _) = hoist_auto_installed_peers(graph, &PeerContextOptions::default());
     let root = hoisted.importers.get(".").unwrap();
 
     assert_eq!(root.len(), 2);
@@ -5174,7 +5174,7 @@ fn hoist_auto_installed_peers_skips_optional_peers() {
         packages,
         ..Default::default()
     };
-    let (hoisted, _) = hoist_auto_installed_peers(graph);
+    let (hoisted, _) = hoist_auto_installed_peers(graph, &PeerContextOptions::default());
     let root = hoisted.importers.get(".").unwrap();
 
     // The required peer `webpack` hoists; the optional peer
@@ -5227,7 +5227,7 @@ fn hoist_auto_installed_peers_leaves_already_satisfied_peers_alone() {
         packages,
         ..Default::default()
     };
-    let (hoisted, _) = hoist_auto_installed_peers(graph);
+    let (hoisted, _) = hoist_auto_installed_peers(graph, &PeerContextOptions::default());
     let root = hoisted.importers.get(".").unwrap();
 
     // Still just the two original entries — no extra react snuck in.
@@ -5274,7 +5274,8 @@ fn remove_auto_installed_peers_restores_manifest_shaped_importers() {
         packages,
         ..Default::default()
     };
-    let (mut hoisted, auto_installed) = hoist_auto_installed_peers(graph);
+    let (mut hoisted, auto_installed) =
+        hoist_auto_installed_peers(graph, &PeerContextOptions::default());
 
     // The hoist reports exactly what it added: react into ".".
     assert_eq!(auto_installed.len(), 1, "expected one importer touched");
@@ -6392,11 +6393,13 @@ async fn an_override_counts_on_a_reused_edge_that_already_holds_its_value() {
     let client = Arc::new(aube_registry::client::RegistryClient::new(
         "http://127.0.0.1:0",
     ));
+    let overrides = OverrideMap::from([("child".to_string(), spec.clone())]);
     let mut resolver = Resolver::new(client)
         .with_project_root(project.path().to_path_buf())
-        .with_overrides(OverrideMap::from([("child".to_string(), spec.clone())]));
+        .with_overrides(overrides.clone());
 
     let existing = LockfileGraph {
+        overrides,
         packages: BTreeMap::from([(
             "parent@1.0.0".to_string(),
             LockedPackage {
@@ -6518,6 +6521,198 @@ async fn a_removed_override_sends_a_reused_parent_back_to_its_declared_range() {
         );
         assert!(graph.packages["child@1.0.0"].local_source.is_none());
     }
+}
+
+// pnpm applies an override once, to the range a package declares. A lockfile edge
+// holds the value that wrote, so matching it again would move `child` from 1.0.0 to
+// 2.0.0 on a later install. An edge whose overrides changed since the lockfile was
+// written is decided afresh, from the range behind it.
+#[tokio::test]
+async fn overrides_meet_the_range_a_reused_package_declares() {
+    type Overrides<'a> = &'a [(&'a str, &'a str)];
+    const CHAIN: Overrides = &[("child@^3", "1.0.0"), ("child@^1", "2.0.0")];
+    // `parent@1.0.0` declares `child: ^3.0.0`.
+    type Row<'a> = (
+        &'a str,
+        Overrides<'a>,
+        Option<&'a str>,
+        Overrides<'a>,
+        Option<&'a str>,
+    );
+    let rows: &[Row] = &[
+        ("no lockfile", &[], None, CHAIN, Some("1.0.0")),
+        ("unchanged", CHAIN, Some("1.0.0"), CHAIN, Some("1.0.0")),
+        (
+            "unchanged beside an unrelated addition",
+            CHAIN,
+            Some("1.0.0"),
+            &[CHAIN[0], CHAIN[1], ("other", "1.0.0")],
+            Some("1.0.0"),
+        ),
+        (
+            "added, for the declared range and not the locked version",
+            &[],
+            Some("3.1.0"),
+            &[("child@3.0.0", "2.0.0")],
+            Some("2.0.0"),
+        ),
+        (
+            "removed",
+            &[("child", "1.0.0")],
+            Some("1.0.0"),
+            &[],
+            Some("3.1.0"),
+        ),
+        ("removal added", &[], Some("3.1.0"), &[("child", "-")], None),
+        (
+            "removal removed",
+            &[("child", "-")],
+            None,
+            &[],
+            Some("3.1.0"),
+        ),
+        (
+            "removed for another parent",
+            &[("other>child", "-"), ("other>absent", "-")],
+            Some("3.0.0"),
+            &[],
+            Some("3.0.0"),
+        ),
+    ];
+    // A pnpm lockfile does not say what a package declares; bun's does. Time-based
+    // resolution parks a dependency until every direct one is picked.
+    for (declarations_kept, mode) in [
+        (false, crate::ResolutionMode::Highest),
+        (true, crate::ResolutionMode::Highest),
+        (false, crate::ResolutionMode::TimeBased),
+    ] {
+        for (case, recorded, locked, current, want) in rows {
+            let map = |overrides: Overrides| -> OverrideMap {
+                let owned = |(k, v): &(&str, &str)| (k.to_string(), v.to_string());
+                overrides.iter().map(owned).collect()
+            };
+            let client = Arc::new(aube_registry::client::RegistryClient::new(
+                "http://127.0.0.1:0",
+            ));
+            let mut resolver = Resolver::new(client)
+                .with_overrides(map(current))
+                .with_resolution_mode(mode);
+            let declared = BTreeMap::from([("child".to_string(), "^3.0.0".to_string())]);
+            let mut parent = make_packument("parent", &["1.0.0"], "1.0.0");
+            parent.versions.get_mut("1.0.0").unwrap().dependencies = declared.clone();
+            let child = make_packument("child", &["1.0.0", "2.0.0", "3.0.0", "3.1.0"], "3.1.0");
+            // An edge that stands needs no word from its parent's packument.
+            let stands = case.starts_with("unchanged") || *case == "removed for another parent";
+            for mut packument in [(!stands).then_some(parent), Some(child)]
+                .into_iter()
+                .flatten()
+            {
+                packument.time = packument
+                    .versions
+                    .keys()
+                    .map(|v| (v.clone(), "2020-01-01T00:00:00.000Z".to_string()))
+                    .collect();
+                resolver.cache.insert(packument.name.clone(), packument);
+            }
+            let package = |name: &str, version: &str| LockedPackage {
+                name: name.to_string(),
+                version: version.to_string(),
+                dep_path: format!("{name}@{version}"),
+                ..Default::default()
+            };
+            let existing = (*case != "no lockfile").then(|| {
+                let mut parent = package("parent", "1.0.0");
+                if declarations_kept {
+                    parent.declared_dependencies = declared;
+                    parent.declared_dependencies_known = true;
+                }
+                let child = locked.map(|version| package("child", version));
+                parent.dependencies = child
+                    .iter()
+                    .map(|child| (child.name.clone(), child.version.clone()))
+                    .collect();
+                LockfileGraph {
+                    packages: std::iter::once(parent)
+                        .chain(child)
+                        .map(|pkg| (pkg.dep_path.clone(), pkg))
+                        .collect(),
+                    overrides: map(recorded),
+                    ..Default::default()
+                }
+            });
+            let mut manifest = PackageJson::default();
+            manifest
+                .dependencies
+                .insert("parent".to_string(), "^1.0.0".to_string());
+
+            let graph = resolver
+                .resolve(&manifest, existing.as_ref())
+                .await
+                .unwrap_or_else(|err| panic!("{case}, kept={declarations_kept}: {err:?}"));
+            assert_eq!(
+                graph.packages["parent@1.0.0"]
+                    .dependencies
+                    .get("child")
+                    .map(String::as_str),
+                *want,
+                "{case}, declarations kept: {declarations_kept}"
+            );
+        }
+    }
+}
+
+// An update takes the packages it moves out of the lockfile. Where an override
+// gives one a range, the update moves it within that range, not to what another
+// override makes of its old version.
+#[tokio::test]
+async fn an_update_moves_an_overridden_package_within_its_override() {
+    let overrides = OverrideMap::from([
+        ("child@^3".to_string(), "^1.0.0".to_string()),
+        ("child@^1".to_string(), "2.0.0".to_string()),
+    ]);
+    let client = Arc::new(aube_registry::client::RegistryClient::new(
+        "http://127.0.0.1:0",
+    ));
+    let mut resolver = Resolver::new(client).with_overrides(overrides.clone());
+    let mut parent = make_packument("parent", &["1.0.0"], "1.0.0");
+    parent
+        .versions
+        .get_mut("1.0.0")
+        .unwrap()
+        .dependencies
+        .insert("child".to_string(), "^3.0.0".to_string());
+    resolver.cache.insert("parent".to_string(), parent);
+    resolver.cache.insert(
+        "child".to_string(),
+        make_packument("child", &["1.0.0", "1.1.0", "2.0.0", "3.0.0"], "3.0.0"),
+    );
+    let without_child = LockfileGraph {
+        packages: BTreeMap::from([(
+            "parent@1.0.0".to_string(),
+            LockedPackage {
+                name: "parent".to_string(),
+                version: "1.0.0".to_string(),
+                dep_path: "parent@1.0.0".to_string(),
+                dependencies: [("child".to_string(), "1.0.0".to_string())].into(),
+                ..Default::default()
+            },
+        )]),
+        overrides,
+        ..Default::default()
+    };
+    let mut manifest = PackageJson::default();
+    manifest
+        .dependencies
+        .insert("parent".to_string(), "^1.0.0".to_string());
+
+    let graph = resolver
+        .resolve(&manifest, Some(&without_child))
+        .await
+        .unwrap();
+    assert_eq!(
+        graph.packages["parent@1.0.0"].dependencies["child"],
+        "1.1.0"
+    );
 }
 
 // A package can declare a source itself, which `blockExoticSubdeps: false` lets
@@ -7279,6 +7474,29 @@ async fn fresh_resolve_preserves_npm_alias_as_folder_name() {
     assert_eq!(root[0].dep_path, "odd-alias@3.0.1");
 }
 
+// `"is-odd": "npm:is-odd@…"` names the package its key already does.
+#[tokio::test]
+async fn an_alias_to_its_own_name_is_a_plain_dependency() {
+    let client = Arc::new(aube_registry::client::RegistryClient::new(
+        "http://127.0.0.1:0",
+    ));
+    let mut resolver = Resolver::new(client);
+    let is_odd = make_packument("is-odd", &["3.0.1"], "3.0.1");
+    resolver.cache.insert("is-odd".to_string(), is_odd);
+    let mut manifest = PackageJson::default();
+    let spec = "npm:is-odd@^3.0.0";
+    manifest
+        .dependencies
+        .insert("is-odd".to_string(), spec.to_string());
+
+    let graph = resolver.resolve(&manifest, None).await.unwrap();
+
+    assert_eq!(graph.packages["is-odd@3.0.1"].alias_of, None);
+    let direct = &graph.importers["."][0];
+    assert_eq!(direct.dep_path, "is-odd@3.0.1");
+    assert_eq!(direct.specifier.as_deref(), Some(spec));
+}
+
 // Catalog expansion happens before npm alias parsing. A versionless
 // scoped alias such as `npm:@popperjs/core` must treat the leading `@`
 // as the scope sigil and default its range to `latest`; otherwise the
@@ -7406,7 +7624,7 @@ async fn skipped_optional_override_keeps_raw_manifest_specifier() {
     );
 }
 
-// Aliased dep + selector override targeting the user-facing (alias) name
+// Aliased dep + bare override targeting the user-facing (alias) name
 // with a bare-range replacement: the override fires by name and replaces the
 // range with `^3.14.2`. Without clearing `task.real_name` in the override
 // path, the resolver kept fetching `@zkochan/js-yaml`'s packument and bailed
@@ -7420,7 +7638,7 @@ async fn override_with_bare_range_undoes_prior_alias() {
         "http://127.0.0.1:0",
     ));
     let mut overrides = OverrideMap::new();
-    overrides.insert("js-yaml@<3.14.2".to_string(), "^3.14.2".to_string());
+    overrides.insert("js-yaml".to_string(), "^3.14.2".to_string());
 
     let mut resolver = Resolver::new(client).with_overrides(overrides);
     resolver.cache.insert("js-yaml".to_string(), real_js_yaml);
@@ -7455,22 +7673,25 @@ async fn override_with_bare_range_undoes_prior_alias() {
     assert_eq!(
         graph.importers["."][0].specifier.as_deref(),
         Some("^3.14.2"),
-        "version-keyed overrides rewrite direct importer specifiers"
+        "overrides rewrite direct importer specifiers"
     );
 }
 
-// pnpm overrides a manifest before it resolves catalogs, so a `catalog:`
-// dependency meets each selector as the text `catalog:`. A range-keyed
+// Through 11.28.11, pnpm overrides a manifest before it resolves catalogs, so a
+// `catalog:` dependency meets each selector as the text `catalog:`. A range-keyed
 // selector never fires on it, whatever range the catalog holds, and the
 // importer keeps `specifier: 'catalog:'` (nubjs/nub#771: writing the
 // override value instead failed `pnpm install --frozen-lockfile`). pnpm's own
 // workspace has exactly this shape: catalog `js-yaml: npm:@zkochan/js-yaml@0.0.11`
 // beside the override `js-yaml@<3.14.2: ^3.14.2`, and its lockfile keeps the
-// aliased 0.0.11 under `catalog:`. A selector naming `catalog:` itself, or a
-// bare name, does fire.
+// aliased 0.0.11 under `catalog:`. pnpm since then reads the catalog's own range,
+// and an alias is no range, so that shape resolves the same. A bare name does fire.
 #[tokio::test]
-async fn overrides_match_a_catalog_dependency_by_its_catalog_reference() {
-    async fn resolve_with(override_key: &str) -> LockfileGraph {
+async fn a_range_override_leaves_an_aliased_catalog_dependency_alone() {
+    async fn resolve_with(
+        override_key: &str,
+        selection: override_rule::OverrideSelection,
+    ) -> LockfileGraph {
         let client = Arc::new(aube_registry::client::RegistryClient::new(
             "http://127.0.0.1:0",
         ));
@@ -7483,7 +7704,8 @@ async fn overrides_match_a_catalog_dependency_by_its_catalog_reference() {
         overrides.insert(override_key.to_string(), "^3.14.2".to_string());
         let mut resolver = Resolver::new(client)
             .with_catalogs(catalogs)
-            .with_overrides(overrides);
+            .with_overrides(overrides)
+            .with_override_selection(selection);
         resolver.cache.insert(
             "js-yaml".to_string(),
             make_packument("js-yaml", &["3.14.2"], "3.14.2"),
@@ -7499,33 +7721,36 @@ async fn overrides_match_a_catalog_dependency_by_its_catalog_reference() {
         resolver.resolve(&manifest, None).await.unwrap()
     }
 
-    let graph = resolve_with("js-yaml@<3.14.2").await;
-    let direct = &graph.importers["."][0];
-    assert_eq!(direct.specifier.as_deref(), Some("catalog:"));
-    assert_eq!(direct.dep_path, "js-yaml@0.0.11");
-    assert_eq!(
-        graph.packages[&direct.dep_path].alias_of.as_deref(),
-        Some("@zkochan/js-yaml")
-    );
-
-    for key in ["js-yaml@catalog:", "js-yaml"] {
-        let graph = resolve_with(key).await;
+    use override_rule::OverrideSelection;
+    let others = [OverrideSelection::NPM, OverrideSelection::BUN];
+    for selection in OverrideSelection::ALL.into_iter().chain(others) {
+        let graph = resolve_with("js-yaml@<3.14.2", selection).await;
         let direct = &graph.importers["."][0];
-        assert_eq!(direct.specifier.as_deref(), Some("^3.14.2"), "{key}");
-        assert_eq!(direct.dep_path, "js-yaml@3.14.2", "{key}");
+        assert_eq!(direct.specifier.as_deref(), Some("catalog:"));
+        assert_eq!(direct.dep_path, "js-yaml@0.0.11");
+        assert_eq!(
+            graph.packages[&direct.dep_path].alias_of.as_deref(),
+            Some("@zkochan/js-yaml")
+        );
+        assert!(graph.catalogs["default"].contains_key("js-yaml"));
+
+        let graph = resolve_with("js-yaml", selection).await;
+        let direct = &graph.importers["."][0];
+        assert_eq!(direct.specifier.as_deref(), Some("^3.14.2"));
+        assert_eq!(direct.dep_path, "js-yaml@3.14.2");
+        assert!(
+            graph.catalogs.is_empty(),
+            "an override leaves no `catalog:` dependency for the lockfile to record"
+        );
     }
 }
 
 // The frozen-lockfile check must reach the same verdict as resolution on a
-// `catalog:` dependency. With a bare override and a range-keyed one, only the
-// bare one applies to the catalog reference, so the importer records 2.0.0;
-// a check that read `catalog:` as satisfying `>=3` expected 3.0.1 and rejected
-// the lockfile the resolver had just written.
+// `catalog:` dependency. Of a bare override and a range-keyed one, pnpm through
+// 11.28.11 applies only the bare one to the catalog reference, and pnpm since
+// then the range-keyed one to the range behind it.
 #[tokio::test]
 async fn frozen_check_accepts_what_resolution_wrote_for_a_catalog_dependency() {
-    let client = Arc::new(aube_registry::client::RegistryClient::new(
-        "http://127.0.0.1:0",
-    ));
     let mut catalogs: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     catalogs
         .entry("default".to_string())
@@ -7535,31 +7760,37 @@ async fn frozen_check_accepts_what_resolution_wrote_for_a_catalog_dependency() {
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
-    let mut resolver = Resolver::new(client)
-        .with_catalogs(catalogs.clone())
-        .with_overrides(overrides.clone());
-    resolver.cache.insert(
-        "is-odd".to_string(),
-        make_packument("is-odd", &["2.0.0", "3.0.1"], "3.0.1"),
-    );
-    let mut manifest = PackageJson::default();
-    manifest
-        .dependencies
-        .insert("is-odd".to_string(), "catalog:".to_string());
+    for (release, recorded) in [((11, 28, 11), "2.0.0"), ((11, 28, 12), "3.0.1")] {
+        let client = Arc::new(aube_registry::client::RegistryClient::new(
+            "http://127.0.0.1:0",
+        ));
+        let mut resolver = Resolver::new(client)
+            .with_catalogs(catalogs.clone())
+            .with_overrides(overrides.clone())
+            .with_override_selection(override_rule::OverrideSelection::of_pnpm(release)[0]);
+        resolver.cache.insert(
+            "is-odd".to_string(),
+            make_packument("is-odd", &["2.0.0", "3.0.1"], "3.0.1"),
+        );
+        let mut manifest = PackageJson::default();
+        manifest
+            .dependencies
+            .insert("is-odd".to_string(), "catalog:".to_string());
 
-    let graph = resolver.resolve(&manifest, None).await.unwrap();
-    let direct = &graph.importers["."][0];
-    assert_eq!(direct.specifier.as_deref(), Some("2.0.0"));
-    assert_eq!(direct.dep_path, "is-odd@2.0.0");
-    assert_eq!(
-        graph.check_drift(&manifest, &overrides, &[], &catalogs),
-        aube_lockfile::DriftStatus::Fresh
-    );
+        let graph = resolver.resolve(&manifest, None).await.unwrap();
+        let direct = &graph.importers["."][0];
+        assert_eq!(direct.specifier.as_deref(), Some(recorded));
+        assert_eq!(direct.dep_path, format!("is-odd@{recorded}"));
+        assert_eq!(
+            graph.check_drift(&manifest, &overrides, &[], &catalogs),
+            aube_lockfile::DriftStatus::Fresh
+        );
+    }
 }
 
 // Whatever override resolution applies to a direct dependency, the lockfile it
-// writes reads fresh. The last two sets reach `7.7.0` and `6.3.2` only through
-// resolution's second pass over the value its first pick wrote.
+// writes reads fresh. In the last two sets the value the first pick wrote is one
+// the other override matches, which does not get a say.
 #[tokio::test]
 async fn frozen_check_accepts_what_resolution_wrote_for_a_range_override() {
     for (overrides, recorded) in [
@@ -7569,13 +7800,15 @@ async fn frozen_check_accepts_what_resolution_wrote_for_a_range_override() {
                 ("semver@>=7.0.0 <7.7.0", "7.6.0"),
                 ("semver@>=7.5.0 <8", "7.7.0"),
             ],
-            "7.7.0",
+            "7.6.0",
         ),
         (
             &[("semver@>=7.5.0 <8", "6.3.1"), ("semver", "7.7.0")],
-            "7.7.0",
+            "6.3.1",
         ),
-        (&[("semver@^7", "6.3.1"), ("semver@^6", "6.3.2")], "6.3.2"),
+        (&[("semver@^7", "6.3.1"), ("semver@^6", "6.3.2")], "6.3.1"),
+        // A project is the parent of its own dependencies.
+        (&[("semver", "7.7.0"), ("app>semver", "7.6.0")], "7.6.0"),
     ] {
         let overrides: OverrideMap = overrides
             .iter()
@@ -7593,7 +7826,10 @@ async fn frozen_check_accepts_what_resolution_wrote_for_a_range_override() {
                 "7.7.0",
             ),
         );
-        let mut manifest = PackageJson::default();
+        let mut manifest = PackageJson {
+            name: Some("app".to_string()),
+            ..Default::default()
+        };
         manifest
             .dependencies
             .insert("semver".to_string(), "^7.0.0".to_string());
@@ -7606,6 +7842,50 @@ async fn frozen_check_accepts_what_resolution_wrote_for_a_range_override() {
             aube_lockfile::DriftStatus::Fresh,
             "{overrides:?}"
         );
+    }
+}
+
+// pnpm and Bun let `parent>child` name any project, npm only a workspace member.
+#[tokio::test]
+async fn npm_scopes_no_override_to_the_root_project() {
+    use override_rule::OverrideSelection;
+    for (selection, root) in [
+        (OverrideSelection::CURRENT, "7.5.0"),
+        (OverrideSelection::BUN, "7.5.0"),
+        (OverrideSelection::NPM, "7.7.0"),
+    ] {
+        let overrides = [("app>semver", "7.5.0"), ("member>semver", "7.6.0")]
+            .map(|(k, v)| (k.to_string(), v.to_string()));
+        let client = Arc::new(aube_registry::client::RegistryClient::new(
+            "http://127.0.0.1:0",
+        ));
+        let mut resolver = Resolver::new(client)
+            .with_overrides(overrides.into())
+            .with_override_selection(selection);
+        resolver.cache.insert(
+            "semver".to_string(),
+            make_packument("semver", &["7.5.0", "7.6.0", "7.7.0"], "7.7.0"),
+        );
+        let project = |name: &str| PackageJson {
+            name: Some(name.to_string()),
+            dependencies: [("semver".to_string(), "^7.0.0".to_string())].into(),
+            ..Default::default()
+        };
+        let manifests = [
+            (".".to_string(), project("app")),
+            ("packages/member".to_string(), project("member")),
+        ];
+        let graph = resolver
+            .resolve_workspace(&manifests, None, &std::collections::HashMap::new())
+            .await
+            .unwrap();
+        for (importer, version) in [(".", root), ("packages/member", "7.6.0")] {
+            assert_eq!(
+                graph.importers[importer][0].dep_path,
+                format!("semver@{version}"),
+                "{importer} under {selection:?}"
+            );
+        }
     }
 }
 
@@ -9147,9 +9427,9 @@ fn only_pnpm_11_hoists_a_peer_named_only_in_peer_dependencies_meta() {
         mk_locked("tools", "1.0.0", &[("typescript", "5.9.3")], &[]),
         mk_locked("typescript", "5.9.3", &[], &[]),
     ];
-    let keys = |hoist_meta_only_peers: bool| {
+    let keys = |hoisting: PeerHoisting| {
         let options = PeerContextOptions {
-            hoist_meta_only_peers,
+            hoisting,
             ..PeerContextOptions::default()
         };
         let graph = root_graph(
@@ -9160,12 +9440,12 @@ fn only_pnpm_11_hoists_a_peer_named_only_in_peer_dependencies_meta() {
         let out = apply_peer_contexts(graph, &options).expect("should converge");
         out.packages.into_keys().collect::<BTreeSet<_>>()
     };
-    let pnpm11 = keys(true);
+    let pnpm11 = keys(PeerHoisting::Pnpm11);
     assert!(
         pnpm11.contains("debug@4.4.3(supports-color@7.2.0)"),
         "{pnpm11:#?}"
     );
-    let pnpm10 = keys(false);
+    let pnpm10 = keys(PeerHoisting::Pnpm10);
     assert!(pnpm10.contains("debug@4.4.3"), "{pnpm10:#?}");
     assert!(
         pnpm10.contains("lint@1.0.0(typescript@5.9.3)"),
@@ -9198,9 +9478,9 @@ fn pnpm_10_supplies_no_meta_only_peer_from_another_parent() {
         ),
         mk_locked("supports-color", "8.1.1", &[], &[]),
     ];
-    let keys = |hoist_meta_only_peers: bool| {
+    let keys = |hoisting: PeerHoisting| {
         let options = PeerContextOptions {
-            hoist_meta_only_peers,
+            hoisting,
             ..PeerContextOptions::default()
         };
         let graph = root_graph(packages.clone(), &[("debug", "4.4.3"), ("mocha", "10.2.0")]);
@@ -9208,13 +9488,13 @@ fn pnpm_10_supplies_no_meta_only_peer_from_another_parent() {
         let out = apply_peer_contexts(graph, &options).expect("should converge");
         out.packages.into_keys().collect::<BTreeSet<_>>()
     };
-    let pnpm10 = keys(false);
+    let pnpm10 = keys(PeerHoisting::Pnpm10);
     assert!(pnpm10.contains("debug@4.4.3"), "{pnpm10:#?}");
     assert!(
         pnpm10.contains("debug@4.3.4(supports-color@8.1.1)"),
         "{pnpm10:#?}"
     );
-    let pnpm11 = keys(true);
+    let pnpm11 = keys(PeerHoisting::Pnpm11);
     assert!(
         pnpm11.contains("debug@4.4.3(supports-color@8.1.1)"),
         "{pnpm11:#?}"
@@ -9262,7 +9542,7 @@ async fn a_meta_only_peer_read_back_from_a_lockfile_stays_unsupplied_for_pnpm_10
         let client = Arc::new(aube_registry::client::RegistryClient::new(
             "http://127.0.0.1:0",
         ));
-        let mut resolver = Resolver::new(client).with_hoist_meta_only_peers(false);
+        let mut resolver = Resolver::new(client).with_peer_hoisting(PeerHoisting::Pnpm10);
         for packument in &packuments {
             resolver
                 .cache
@@ -9390,7 +9670,7 @@ async fn reuse_reads_meta_only_peers_from_the_manifest_a_fresh_resolve_sees() {
         |deps: &[&str], debug: aube_registry::Packument, existing: Option<LockfileGraph>| {
             let client = Arc::new(aube_registry::client::RegistryClient::new(&registry));
             let mut resolver = Resolver::new(client)
-                .with_hoist_meta_only_peers(false)
+                .with_peer_hoisting(PeerHoisting::Pnpm10)
                 .with_read_package_hook(Box::new(DropDebugPeer));
             for packument in others.iter().cloned().chain([debug]) {
                 resolver.cache.insert(packument.name.clone(), packument);
@@ -9499,7 +9779,7 @@ async fn reuse_reads_a_cached_packument_without_the_registry_under_prefer_offlin
         let client =
             Arc::new(aube_registry::client::RegistryClient::new(&registry).with_network_mode(mode));
         let mut resolver = Resolver::new(client)
-            .with_hoist_meta_only_peers(false)
+            .with_peer_hoisting(PeerHoisting::Pnpm10)
             .with_packument_cache(cache.path().join("abbreviated"))
             .with_packument_full_cache(cache.path().join("full"));
         let mut manifest = PackageJson::default();

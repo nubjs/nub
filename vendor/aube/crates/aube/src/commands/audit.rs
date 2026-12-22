@@ -15,6 +15,7 @@
 //! Read-only unless `--fix` is passed.
 
 use super::DepFilter;
+use super::specifier;
 use aube_registry::Packument;
 use aube_registry::client::RegistryClient;
 use aube_registry::config::normalize_registry_url_pub;
@@ -786,16 +787,18 @@ fn widen_vulnerable_direct_pins(
     graph: &aube_lockfile::LockfileGraph,
     vulnerable_ranges: &BTreeMap<String, Vec<String>>,
 ) {
-    let direct_versions = direct_versions_by_name(graph);
+    let direct_versions = direct_versions(graph);
     for (key, spec) in mutable_manifest_dep_entries(manifest) {
-        let real_name = real_name_for_spec(&key, spec);
-        let Some(version) = direct_versions.get(&real_name) else {
+        let real_name = specifier::real_name(&key, spec).to_string();
+        let Some(version) = direct_versions.get(&key) else {
             continue;
         };
         let Some(ranges) = vulnerable_ranges.get(&real_name) else {
             continue;
         };
-        if !version_is_vulnerable(version, ranges) || !looks_like_exact_version(spec_range(spec)) {
+        if !version_is_vulnerable(version, ranges)
+            || !looks_like_exact_version(specifier::range_of(spec))
+        {
             continue;
         }
         *spec = rewrite_specifier(spec, &real_name, version, Some(">="));
@@ -808,21 +811,21 @@ fn update_direct_manifest_specs(
     new_graph: &aube_lockfile::LockfileGraph,
     updated_names: &BTreeSet<String>,
 ) -> bool {
-    let before = direct_versions_by_name(old_graph);
-    let after = direct_versions_by_name(new_graph);
+    let before = direct_versions(old_graph);
+    let after = direct_versions(new_graph);
     let mut wrote_any = false;
     for (key, spec) in mutable_manifest_dep_entries(manifest) {
-        let real_name = real_name_for_spec(&key, spec);
+        let real_name = specifier::real_name(&key, spec).to_string();
         if !updated_names.contains(&real_name) {
             continue;
         }
-        let (Some(old), Some(new)) = (before.get(&real_name), after.get(&real_name)) else {
+        let (Some(old), Some(new)) = (before.get(&key), after.get(&key)) else {
             continue;
         };
         if old == new {
             continue;
         }
-        if spec_satisfies_version(spec, new) {
+        if specifier::admits(specifier::range_of(spec), new) {
             continue;
         }
         let next = rewrite_specifier(spec, &real_name, new, None);
@@ -857,22 +860,19 @@ fn manifest_spec_for_dep(
         aube_lockfile::DepType::Dev => &manifest.dev_dependencies,
         aube_lockfile::DepType::Optional => &manifest.optional_dependencies,
     };
-    section.get(&dep.name).cloned().or_else(|| {
-        section
-            .iter()
-            .find(|(key, spec)| real_name_for_spec(key, spec) == dep.name)
-            .map(|(_, spec)| spec.clone())
-    })
+    section.get(&dep.name).cloned()
 }
 
-fn direct_versions_by_name(graph: &aube_lockfile::LockfileGraph) -> BTreeMap<String, String> {
+/// The version of each direct dependency, by its key in `package.json`: an alias
+/// and the package it names can both be one, at two versions.
+fn direct_versions(graph: &aube_lockfile::LockfileGraph) -> BTreeMap<String, String> {
     graph
         .root_deps()
         .iter()
         .filter_map(|dep| {
             graph
                 .get_package(&dep.dep_path)
-                .map(|pkg| (pkg.registry_name().to_string(), pkg.version.clone()))
+                .map(|pkg| (dep.name.clone(), pkg.version.clone()))
         })
         .collect()
 }
@@ -888,84 +888,17 @@ fn mutable_manifest_dep_entries(
         .map(|(key, spec)| (key.clone(), spec))
 }
 
-fn real_name_for_spec(manifest_key: &str, spec: &str) -> String {
-    if let Some(rest) = spec.strip_prefix("npm:") {
-        if let Some(at_idx) = rest.rfind('@') {
-            return rest[..at_idx].to_string();
-        }
-        return rest.to_string();
-    }
-    manifest_key.to_string()
-}
-
 fn rewrite_specifier(
     original: &str,
     real_name: &str,
     resolved_version: &str,
     force_prefix: Option<&str>,
 ) -> String {
-    let (range, is_alias) = if let Some(rest) = original.strip_prefix("npm:") {
-        (rest.rsplit_once('@').map(|(_, r)| r).unwrap_or(""), true)
-    } else {
-        (original, false)
-    };
-    let prefix = force_prefix.unwrap_or_else(|| rewrite_prefix(range));
-    let versioned = format!("{prefix}{resolved_version}");
-    if is_alias {
-        format!("npm:{real_name}@{versioned}")
-    } else {
-        versioned
-    }
-}
-
-fn rewrite_prefix(spec: &str) -> &'static str {
-    if is_compound_range(spec) {
-        ">="
-    } else {
-        range_prefix(spec)
-    }
-}
-
-fn is_compound_range(spec: &str) -> bool {
-    spec.contains("||") || spec.split_whitespace().nth(1).is_some()
-}
-
-fn spec_range(spec: &str) -> &str {
-    if let Some(rest) = spec.strip_prefix("npm:") {
-        rest.rsplit_once('@').map(|(_, range)| range).unwrap_or("")
-    } else {
-        spec
-    }
-}
-
-fn spec_satisfies_version(spec: &str, version: &str) -> bool {
-    let Ok(version) = node_semver::Version::parse(version) else {
-        return false;
-    };
-    aube_semver::parse_range(spec_range(spec))
-        .ok()
-        .is_some_and(|range| range.satisfies_node(&version))
-}
-
-fn range_prefix(spec: &str) -> &'static str {
-    let trimmed = spec.trim_start();
-    if trimmed.starts_with('^') {
-        "^"
-    } else if trimmed.starts_with('~') {
-        "~"
-    } else if trimmed.starts_with(">=") {
-        ">="
-    } else if trimmed.starts_with("<=") {
-        "<="
-    } else if trimmed.starts_with('>') {
-        ">"
-    } else if trimmed.starts_with('<') {
-        "<"
-    } else if trimmed.starts_with('=') {
-        "="
-    } else {
-        ""
-    }
+    // A range that names no one version (`<7`, `^1 || ^2`) becomes a floor.
+    let prefix = force_prefix
+        .or_else(|| specifier::operator(specifier::range_of(original)))
+        .unwrap_or(">=");
+    specifier::with_range(original, real_name, &format!("{prefix}{resolved_version}"))
 }
 
 fn looks_like_exact_version(spec: &str) -> bool {
@@ -1356,25 +1289,75 @@ mod tests {
 
     #[test]
     fn audit_update_keeps_manifest_range_when_new_version_satisfies_it() {
-        assert!(spec_satisfies_version(">=0.1.0", "7.0.0"));
-        assert!(spec_satisfies_version("npm:is-number@>=0.1.0", "7.0.0"));
-        assert!(!spec_satisfies_version("3.0.0", "7.0.0"));
+        let admits = |spec, version| specifier::admits(specifier::range_of(spec), version);
+        assert!(admits(">=0.1.0", "7.0.0"));
+        assert!(admits("npm:is-number@>=0.1.0", "7.0.0"));
+        assert!(!admits("3.0.0", "7.0.0"));
     }
 
     #[test]
-    fn audit_update_rewrites_compound_ranges_to_safe_floor() {
-        assert_eq!(
-            rewrite_specifier("^1.0.0 || ^2.0.0", "is-number", "7.0.0", None),
-            ">=7.0.0"
-        );
-        assert_eq!(
-            rewrite_specifier(">=1.0.0 <7.0.0", "is-number", "7.0.0", None),
-            ">=7.0.0"
-        );
-        assert_eq!(
-            rewrite_specifier("npm:is-number@^1.0.0 || ^2.0.0", "is-number", "7.0.0", None),
-            "npm:is-number@>=7.0.0"
-        );
+    fn audit_update_rewrites_bounds_and_compound_ranges_to_a_safe_floor() {
+        for (declared, saved) in [
+            ("<7.0.0", ">=7.0.1"),
+            ("<=6.0.0", ">=7.0.1"),
+            ("^1.0.0 || ^2.0.0", ">=7.0.1"),
+            (">=1.0.0 <7.0.0", ">=7.0.1"),
+            ("npm:is-number@^1.0.0 || ^2.0.0", "npm:is-number@>=7.0.1"),
+            ("^6.0.0", "^7.0.1"),
+            ("6.0.0", "7.0.1"),
+        ] {
+            assert_eq!(
+                rewrite_specifier(declared, "is-number", "7.0.1", None),
+                saved
+            );
+        }
+    }
+
+    #[test]
+    fn audit_update_tells_an_alias_from_the_package_it_names() {
+        let graph = |entries: [(&str, &str); 2]| {
+            let mut graph = aube_lockfile::LockfileGraph::default();
+            for (name, version) in entries {
+                let dep_path = format!("{name}@{version}");
+                let package = aube_lockfile::LockedPackage {
+                    name: name.to_string(),
+                    version: version.to_string(),
+                    dep_path: dep_path.clone(),
+                    alias_of: (name != "semver").then(|| "semver".to_string()),
+                    ..Default::default()
+                };
+                graph.packages.insert(dep_path.clone(), package);
+                let deps = graph.importers.entry(".".to_string()).or_default();
+                deps.push(aube_lockfile::DirectDep {
+                    name: name.to_string(),
+                    dep_path,
+                    dep_type: aube_lockfile::DepType::Production,
+                    specifier: None,
+                });
+            }
+            graph
+        };
+        let manifest = |semver: &str| aube_manifest::PackageJson {
+            dependencies: BTreeMap::from([
+                ("semver".to_string(), semver.to_string()),
+                ("semver6".to_string(), "npm:semver@6.3.1".to_string()),
+            ]),
+            ..Default::default()
+        };
+        let before = graph([("semver", "7.5.0"), ("semver6", "6.3.1")]);
+        let vulnerable = [("semver".to_string(), vec![">=7.0.0 <7.5.2".to_string()])];
+
+        let mut widened = manifest("7.5.0");
+        widen_vulnerable_direct_pins(&mut widened, &before, &BTreeMap::from(vulnerable));
+        assert_eq!(widened.dependencies, manifest(">=7.5.0").dependencies);
+
+        let after = graph([("semver", "7.5.2"), ("semver6", "6.3.1")]);
+        let mut saved = manifest("7.5.0");
+        let updated = BTreeSet::from(["semver".to_string()]);
+        assert!(update_direct_manifest_specs(
+            &mut saved, &before, &after, &updated
+        ));
+        assert_eq!(saved.dependencies, manifest("7.5.2").dependencies);
     }
 
     #[test]

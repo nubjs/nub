@@ -68,7 +68,8 @@ fn store_version_dir(pm_store: &Path, version: &str) -> Result<PathBuf> {
 ///      the registry is unreachable, a RANGE pin falls back to the best cached
 ///      satisfying version (announced on stderr; a dist-tag has no offline
 ///      answer and surfaces the fetch error),
-///   4. cache-check the resolved version (silent hit),
+///   4. cache-check the resolved version (silent hit), waiting first for any
+///      process already installing it (`install_lock`),
 ///   5. download into a sibling temp dir (cleaned up by the [`WorkGuard`]),
 ///   6. verify integrity BEFORE extraction (executables landing on disk): the
 ///      pin's embedded hash when present (the registry-independent trust
@@ -234,6 +235,19 @@ pub fn provision_pm_announced(
             bin,
             version: dist.version,
         }); // cache hit — silent
+    }
+
+    let _turn = crate::install_lock::install_turn(
+        &pm_store,
+        &dist.version,
+        || bin.is_file(),
+        || crate::install_lock::say_waiting(&format!("{pm} {}", dist.version)),
+    );
+    if bin.is_file() {
+        return Ok(ProvisionedPm {
+            bin,
+            version: dist.version,
+        }); // installed by the process we waited for
     }
 
     // A pnpm 11+ pin nub writes carries no hash (pnpm 11 warns on one); its
@@ -1309,6 +1323,38 @@ mod tests {
             .expect("2.4.3 provisions from the yarn package");
         assert_eq!(std::fs::read(&prov.bin).unwrap(), yarn_243_js);
         assert!(prov.bin.starts_with(store.join("pm/yarn-berry/2.4.3")));
+        let _ = std::fs::remove_dir_all(&store);
+    }
+
+    #[test]
+    fn a_first_call_waits_for_the_process_already_installing_that_version() {
+        if ambient_registry_override() {
+            return; // env registry outranks the test .npmrc — see helper
+        }
+        let store = std::env::temp_dir().join(format!("nub-pm-turn-{}", crate::rand_suffix()));
+        let pm_store = store.join("pm").join("pnpm");
+        let turn = crate::install_lock::install_turn(&pm_store, "9.9.9", || false, || {});
+        assert!(turn.is_some());
+        // This registry's 9.9.9 tarball is not installable, so a call that
+        // downloads instead of waiting fails.
+        let mock = mock_registry_serving_pnpm_9_9_9();
+        std::fs::write(store.join(".npmrc"), format!("registry={mock}\n")).unwrap();
+        let pin = PmPin {
+            pm: Pm::Pnpm,
+            version: Some("9.9.9".to_string()),
+        };
+
+        std::thread::scope(|scope| {
+            let call = scope.spawn(|| provision_pm(&pin, &store, &store, None));
+            std::thread::sleep(Duration::from_millis(500));
+            let ready = store.join("ready");
+            std::fs::create_dir_all(ready.join("package/bin")).unwrap();
+            std::fs::write(ready.join("package/bin/pnpm.cjs"), "// pnpm\n").unwrap();
+            std::fs::rename(&ready, pm_store.join("9.9.9")).unwrap();
+            drop(turn);
+            let prov = call.join().unwrap().expect("the waited-for install");
+            assert_eq!(prov.bin, pm_store.join("9.9.9/package/bin/pnpm.cjs"));
+        });
         let _ = std::fs::remove_dir_all(&store);
     }
 

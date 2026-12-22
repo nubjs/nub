@@ -362,8 +362,8 @@ export function ExtensionsTable() {
           }}
           className="min-w-0 flex-1 rounded-md border border-fd-border bg-transparent px-2.5 py-1 text-sm placeholder:text-fd-muted-foreground focus:outline-none focus:ring-1 focus:ring-fd-ring"
         />
-        {/* `N of 791` whenever anything is filtered out, by either control, so
-            the number under a paragraph that states 791 always explains itself
+        {/* `N of 784` whenever anything is filtered out, by either control, so
+            the number under a paragraph that states 784 always explains itself
             rather than looking like a different dataset. */}
         <span className="whitespace-nowrap text-fd-muted-foreground">
           {matches.length === ROWS.length
@@ -378,7 +378,7 @@ export function ExtensionsTable() {
       <label
         // The count rides in the tooltip rather than the label. Spelled out it
         // was the longest string in the header and wrapped to two lines on a
-        // phone, and the readout beside the filter already says 696 of 791.
+        // phone, and the readout beside the filter already says 689 of 784.
         title={`${NUMBER.format(OUTGROWN_ROWS)} packages are covered only by rules their current release has moved past`}
         className="mb-3 flex w-fit cursor-pointer items-center gap-2 text-sm text-fd-muted-foreground"
       >

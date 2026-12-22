@@ -1084,13 +1084,14 @@ async fn similar_name_gate(names: &[String], prompt: &LowDownloadPrompt) -> miet
 /// 10,000** (measured): `ws` for `ms`, `qs` for `ms`, `micromatch` for
 /// `picomatch`, `safer-buffer` for `safe-buffer` — all legitimate, and this gate
 /// hard-fails a non-interactive install. Clearing corpus members outright takes
-/// that to **0 of the top 10,000** while `lodahs`, `raect`, `axois`, `expresss`
-/// are all still caught, because a squat that nobody installs cannot rank.
+/// that to **0 of the top 10,000** while `raect`, `axois` and `expresss` are all
+/// still caught, because a squat that nobody installs cannot rank.
 ///
 /// What it gives up is a squat popular enough to be in the corpus itself
-/// (`expres`, #58196). That one has real download volume, which is the OSV
-/// advisory check's and the downloads floor's territory rather than a
-/// spelling heuristic's.
+/// (`expres`, and `lodahs` since the December 2026 ranking). Those have real
+/// download volume, which is the OSV advisory check's and the downloads floor's
+/// territory rather than a spelling heuristic's: OSV lists every version of
+/// `lodahs` as malicious, so an advisory hit still refuses it.
 fn find_similar_package_name(name: &str, corpus: &str) -> Option<PackageNameSuggestion> {
     let mut best: Option<PackageNameSuggestion> = None;
     for (index, candidate) in corpus.lines().enumerate() {
@@ -1828,9 +1829,22 @@ mod tests {
 
     #[test]
     fn bundled_corpus_detects_common_package_typo() {
-        let suggestion =
-            find_similar_package_name("lodahs", aube_resolver::popular_package_names())
-                .expect("lodash should be present in the popularity corpus");
+        // The corpus is live download data, and a squat that ranks into it is a
+        // package by design (`lodahs` did, at #95918). Take a misspelling the
+        // corpus doesn't hold, so this checks the embedded data rather than
+        // which squats are popular this week.
+        let corpus = aube_resolver::popular_package_names();
+        let held = |name: &str| corpus.lines().any(|n| n == name);
+        assert!(
+            held("lodash"),
+            "lodash should be present in the popularity corpus"
+        );
+        let typo = ["lodahs", "oldash", "lodasj", "lodashh"]
+            .into_iter()
+            .find(|typo| !held(typo))
+            .expect("one misspelling of lodash should be absent from the corpus");
+        let suggestion = find_similar_package_name(typo, corpus)
+            .unwrap_or_else(|| panic!("{typo} should be caught as a misspelling of lodash"));
         assert_eq!(suggestion.name, "lodash");
         assert_eq!(suggestion.distance, 1);
     }

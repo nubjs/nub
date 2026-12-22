@@ -13,7 +13,7 @@ use super::settings::{
     resolve_verify_store_integrity,
 };
 use crate::commands::{
-    LifecycleScripts, packument_cache_dir, resolve_virtual_store_dir,
+    LifecycleScripts, pack, packument_cache_dir, resolve_virtual_store_dir,
     resolve_virtual_store_dir_max_length,
 };
 use crate::progress::InstallProgress;
@@ -37,10 +37,11 @@ pub(crate) fn fetch_failure(e: &aube_registry::Error, message: String) -> miette
     }
 }
 
-/// Import a `file:` directory or an unbuilt git checkout as pnpm installs both: the files
-/// `pack` would publish (`files`, `.npmignore` / `.gitignore`, the always-included names),
-/// or every file when `all` (`deployAllFiles`, or a portal) is set. A built git checkout
-/// already goes through `pack::build_archive`, so all three paths install the same selection.
+/// Import a `file:` directory or an unbuilt git checkout as pnpm installs both: the files npm
+/// would pack (`files`, `.npmignore` / `.gitignore`, the always-included names), or every file
+/// when `all` (`deployAllFiles`, a portal or `exec:`) is set. Both come with what the package
+/// bundles. A built git checkout already goes through `pack::build_archive`, so all three paths
+/// install the same selection.
 async fn import_package_directory(
     store: &std::sync::Arc<aube_store::Store>,
     dir: &std::path::Path,
@@ -48,18 +49,15 @@ async fn import_package_directory(
 ) -> Result<aube_store::PackageIndex, String> {
     let (store, dir) = (store.clone(), dir.to_path_buf());
     tokio::task::spawn_blocking(move || {
-        if all {
-            return store.import_directory(&dir).map_err(|e| e.to_string());
+        let manifest = pack::manifest_or_default(&dir).map_err(|e| e.to_string())?;
+        if !all {
+            let packed = pack::collect_package_files(&dir, &manifest).map_err(|e| e.to_string())?;
+            return store.import_files(&packed).map_err(|e| e.to_string());
         }
-        let manifest_path = dir.join("package.json");
-        let manifest = if manifest_path.is_file() {
-            aube_manifest::PackageJson::from_path(&manifest_path).map_err(|e| e.to_string())?
-        } else {
-            aube_manifest::PackageJson::default()
-        };
-        let packed = crate::commands::pack::collect_package_files(&dir, &manifest)
-            .map_err(|e| e.to_string())?;
-        store.import_files(&packed).map_err(|e| e.to_string())
+        let mut index = store.import_directory(&dir).map_err(|e| e.to_string())?;
+        let bundled = pack::bundled_files(&dir, &manifest).map_err(|e| e.to_string())?;
+        index.extend(store.import_files(&bundled).map_err(|e| e.to_string())?);
+        Ok(index)
     })
     .await
     .map_err(|e| format!("import task panicked: {e}"))?
@@ -163,12 +161,14 @@ pub(super) async fn import_local_source(
                     local.specifier()
                 ));
             }
-            let index = store.import_directory(&build_dir).map_err(|e| {
-                miette!(
-                    "failed to import generated {}: {e}{chain}",
-                    local.specifier()
-                )
-            })?;
+            let index = import_package_directory(store, &build_dir, true)
+                .await
+                .map_err(|e| {
+                    miette!(
+                        "failed to import generated {}: {e}{chain}",
+                        local.specifier()
+                    )
+                })?;
             Ok(Some(index))
         }
         LocalSource::Tarball(rel) => {
@@ -196,7 +196,8 @@ pub(super) async fn import_local_source(
             //      `git clone` over HTTPS (rewritten from the stored
             //      lockfile URL when the host is hosted, so an
             //      `git+ssh://git@github.com/…` lockfile still works
-            //      on a host with no SSH key).
+            //      on a host with no SSH key), then over SSH (so a
+            //      private repo works on a host with only a key).
             //   3. Non-hosted hosts → unchanged: clone whatever URL
             //      the lockfile recorded, preserving SSH-only setups.
             //
@@ -208,10 +209,7 @@ pub(super) async fn import_local_source(
             let resolved = g.resolved.clone();
             let spec = local.specifier();
             let hosted = aube_lockfile::parse_hosted_git(&url);
-            let runtime_url = hosted
-                .as_ref()
-                .map(|h| h.https_url())
-                .unwrap_or_else(|| url.clone());
+            let remotes = aube_lockfile::git_remote_urls(&url);
             let codeload_url = hosted.as_ref().and_then(|h| h.tarball_url(&resolved));
 
             // Cache hit fast path: skip the HTTPS round-trip when the
@@ -275,11 +273,10 @@ pub(super) async fn import_local_source(
             let clone_dir = if let Some(dir) = clone_dir {
                 dir
             } else {
-                let shallow = aube_store::git_host_in_list(&runtime_url, git_shallow_hosts);
-                let url_for_clone = runtime_url.clone();
+                let shallow = aube_store::git_host_in_list(&remotes[0], git_shallow_hosts);
                 let resolved_for_clone = resolved.clone();
                 let (dir, _head_sha) = tokio::task::spawn_blocking(move || {
-                    aube_store::git_shallow_clone(&url_for_clone, &resolved_for_clone, shallow)
+                    aube_store::git_shallow_clone(&remotes, &resolved_for_clone, shallow)
                 })
                 .await
                 .map_err(|e| miette!("git clone task panicked: {e}{chain}"))?

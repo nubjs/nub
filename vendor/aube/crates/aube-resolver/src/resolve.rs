@@ -12,6 +12,7 @@ use crate::{
 use aube_lockfile::{DirectDep, LocalSource, LockedPackage, LockfileGraph};
 use aube_manifest::PackageJson;
 use aube_registry::VersionMetadata;
+use aube_util::overrides::{OverrideMap, OverrideSelection};
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
@@ -134,6 +135,62 @@ impl Resolver {
             && !workspace_hit
     }
 
+    /// What an override's `parent>child` takes the project at `path` to be. To
+    /// npm only a workspace member is one, not the root project.
+    fn importer_ident(&self, path: &str, manifest: &PackageJson) -> Option<(String, String)> {
+        if path == "." && self.override_selection == OverrideSelection::NPM {
+            return None;
+        }
+        let version = manifest.version.clone().unwrap_or_default();
+        Some((manifest.name.clone()?, version))
+    }
+
+    /// Whether an override decides `name`, for which the project at `path` asks
+    /// for `spec`.
+    pub fn override_decides(
+        &self,
+        path: &str,
+        manifest: &PackageJson,
+        name: &str,
+        spec: &str,
+    ) -> bool {
+        let catalog = self.resolve_catalog_spec(name, spec).ok().flatten();
+        let range = catalog.as_ref().map_or(spec, |(_, range)| range);
+        let importer = self.importer_ident(path, manifest);
+        self.override_selection
+            .pick(&self.override_rules, name, spec, range, importer.as_slice())
+            .is_some()
+    }
+
+    /// The overrides a lockfile records: pnpm stores catalog-expanded values in
+    /// its header, not the raw `catalog:` references. Every valid selector is
+    /// resolved, so even an override that matched nothing in this graph is
+    /// serialized in the same canonical form. Invalid or missing catalog
+    /// references stay raw; a matching task reports the catalog diagnostic
+    /// during resolve.
+    fn recorded_overrides(&self) -> OverrideMap {
+        let mut recorded = self.overrides.clone();
+        for rule in &self.override_rules {
+            let Some(catalog_name) = rule
+                .replacement
+                .strip_prefix("catalog:")
+                .map(|name| if name.is_empty() { "default" } else { name })
+            else {
+                continue;
+            };
+            let Some(real_range) = self
+                .catalogs
+                .get(catalog_name)
+                .and_then(|catalog| catalog.get(&rule.target.name))
+                .filter(|range| !aube_util::pkg::is_catalog_spec(range))
+            else {
+                continue;
+            };
+            recorded.insert(rule.raw_key.clone(), real_range.clone());
+        }
+        recorded
+    }
+
     /// Build the final `LockfileGraph` from accumulated resolver state.
     ///
     /// Runs the catalog-pick materialization, temporarily hoists
@@ -154,32 +211,6 @@ impl Resolver {
     ) -> Result<LockfileGraph, Error> {
         let resolved_catalogs =
             catalog::materialize_catalog_picks(catalog_picks, resolved_versions);
-        // pnpm stores catalog-expanded override values in its lockfile header,
-        // not the raw `catalog:` references from pnpm-workspace.yaml. Resolve
-        // every valid selector against the configured catalogs here so even an
-        // override that did not happen to match this graph is serialized in the
-        // same canonical form. Invalid/missing catalog references stay raw; a
-        // matching task reports the existing catalog diagnostic during resolve.
-        let mut lockfile_overrides = self.overrides.clone();
-        for rule in &self.override_rules {
-            let Some(catalog_name) = rule
-                .replacement
-                .strip_prefix("catalog:")
-                .map(|name| if name.is_empty() { "default" } else { name })
-            else {
-                continue;
-            };
-            let Some(real_range) = self
-                .catalogs
-                .get(catalog_name)
-                .and_then(|catalog| catalog.get(&rule.target.name))
-                .filter(|range| !aube_util::pkg::is_catalog_spec(range))
-            else {
-                continue;
-            };
-            lockfile_overrides.insert(rule.raw_key.clone(), real_range.clone());
-        }
-
         let canonical = LockfileGraph {
             importers,
             packages: resolved,
@@ -193,7 +224,7 @@ impl Resolver {
             },
             // Stamp the pnpm-canonical override values into the output graph so
             // the writer and the next install's drift check see the same shape.
-            overrides: lockfile_overrides,
+            overrides: self.recorded_overrides(),
             ignored_optional_dependencies: self.ignored_optional_dependencies.clone(),
             times: resolved_times,
             skipped_optional_dependencies,
@@ -218,6 +249,14 @@ impl Resolver {
             pnpmfile_checksum: None,
         };
 
+        let peer_options = PeerContextOptions {
+            dedupe_peer_dependents: self.dedupe_peer_dependents,
+            dedupe_peers: self.dedupe_peers,
+            resolve_from_workspace_root: self.resolve_peers_from_workspace_root,
+            peers_suffix_max_length: self.peers_suffix_max_length,
+            hoisting: self.peer_hoisting,
+        };
+
         // Second pass: temporarily hoist every auto-installed peer to its
         // importer's direct deps so the peer-context pass below resolves
         // direct deps' peers from the importer scope — the same view
@@ -229,20 +268,13 @@ impl Resolver {
         // off — matches pnpm, which leaves the importer's `dependencies`
         // untouched in that mode.
         let (hoisted, mut auto_installed_peers) = if self.auto_install_peers {
-            hoist_auto_installed_peers(canonical)
+            hoist_auto_installed_peers(canonical, &peer_options)
         } else {
             (canonical, crate::AutoInstalledPeers::new())
         };
 
         // Third pass: compute peer-context suffixes for every reachable
         // package. See `apply_peer_contexts` for the details.
-        let peer_options = PeerContextOptions {
-            dedupe_peer_dependents: self.dedupe_peer_dependents,
-            dedupe_peers: self.dedupe_peers,
-            resolve_from_workspace_root: self.resolve_peers_from_workspace_root,
-            peers_suffix_max_length: self.peers_suffix_max_length,
-            hoist_meta_only_peers: self.hoist_meta_only_peers,
-        };
         let _diag_peer =
             aube_util::diag::Span::new(aube_util::diag::Category::Resolver, "peer_context_apply");
         let database_peers = crate::peer_context::database_peer_targets(

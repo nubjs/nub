@@ -12,6 +12,20 @@ use std::process::Command;
 pub(crate) fn git_command() -> Command {
     let mut command = Command::new("git");
     command.env("GIT_TERMINAL_PROMPT", "0");
+    // Unit tests run git with no user, system or inherited command-scoped
+    // config, so a global hook, signing rule, `insteadOf` or
+    // `protocol.*.allow` cannot decide a fixture. The global config, HOME
+    // and XDG_CONFIG_HOME all point at `/dev/null`, which git (Git for
+    // Windows included) reads as an empty file and cannot hold files under,
+    // so there is nothing to clean up and nothing to plant.
+    #[cfg(test)]
+    command
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("HOME", "/dev/null")
+        .env("XDG_CONFIG_HOME", "/dev/null")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_CONFIG_COUNT");
     command
 }
 
@@ -76,29 +90,11 @@ pub(crate) fn validate_git_positional(value: &str, kind: &str) -> Result<(), Err
     Ok(())
 }
 
-/// Resolve a git ref (branch name, tag, or partial commit) to a full
-/// 40-char commit SHA by shelling out to `git ls-remote`. `committish`
-/// of `None` means resolve `HEAD`. An input that already looks like a
-/// full 40-char hex SHA is returned as-is without touching the network.
-///
-/// Matches the pnpm flow: try exact ref, then `refs/tags/<ref>`,
-/// `refs/heads/<ref>`, falling back to the HEAD of the repo when the
-/// caller passes `None`.
-pub fn git_resolve_ref(url: &str, committish: Option<&str>) -> Result<String, Error> {
+/// Every ref `url` advertises, as `git ls-remote` prints them: one
+/// `<sha>\t<ref>` line each, annotated tags followed by their peeled
+/// `<tag>^{}` line.
+pub fn git_ls_remote(url: &str) -> Result<String, Error> {
     validate_git_positional(url, "git url")?;
-    // Already a full commit SHA? No network round-trip needed.
-    if let Some(c) = committish
-        && c.len() == 40
-        && c.chars().all(|ch| ch.is_ascii_hexdigit())
-    {
-        return Ok(c.to_ascii_lowercase());
-    }
-    // Always list all refs in one shot — filtering server-side with
-    // `git ls-remote <url> HEAD` only works when the remote's HEAD
-    // symbolic ref resolves, and some hosts (and our bare-repo test
-    // fixtures) leave HEAD dangling. Listing everything also lets us
-    // fall back to `main` / `master` without a second network call.
-    //
     // `--` terminates git's own option parsing so an attacker-supplied
     // url that slips a leading `-` past `validate_git_positional` (we
     // don't expect this, but defense in depth) can't land as an option.
@@ -114,12 +110,71 @@ pub fn git_resolve_ref(url: &str, committish: Option<&str>) -> Result<String, Er
             redact_url(stderr.trim())
         )));
     }
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Runs `op` against each of `remotes`, the URLs one repository answers
+/// at, in order, and returns the first success. A git failure moves on to
+/// the next remote and every one is reported if all fail; anything else
+/// stops at once.
+fn first_remote<'a, T>(
+    remotes: &'a [String],
+    mut op: impl FnMut(&'a str) -> Result<T, Error>,
+) -> Result<T, Error> {
+    let mut failures = Vec::new();
+    for remote in remotes {
+        match op(remote) {
+            Ok(value) => return Ok(value),
+            Err(Error::Git(message)) => failures.push(message),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(Error::Git(if failures.is_empty() {
+        "no git remote to fetch from".to_string()
+    } else {
+        failures.join("; then ")
+    }))
+}
+
+/// [`git_ls_remote`] on the first of `remotes` that answers, with the URL
+/// that did.
+pub fn git_ls_first_remote(remotes: &[String]) -> Result<(&str, String), Error> {
+    first_remote(remotes, |url| Ok((url, git_ls_remote(url)?)))
+}
+
+/// Resolve a git ref (branch name, tag, or partial commit) to a full
+/// 40-char commit SHA by shelling out to `git ls-remote`. `committish`
+/// of `None` means resolve `HEAD`. An input that already looks like a
+/// full 40-char hex SHA is returned as-is without touching the network.
+///
+/// Matches the pnpm flow: try exact ref, then `refs/tags/<ref>`,
+/// `refs/heads/<ref>`, falling back to the HEAD of the repo when the
+/// caller passes `None`.
+///
+/// `remotes` are the URLs the repository answers at, tried in order. Only
+/// a remote that cannot be listed at all moves on to the next; one that
+/// lists no matching ref is the answer, so a mistyped tag does not go on
+/// to dial SSH.
+pub fn git_resolve_ref(remotes: &[String], committish: Option<&str>) -> Result<String, Error> {
+    for url in remotes {
+        validate_git_positional(url, "git url")?;
+    }
+    // Already a full commit SHA? No network round-trip needed.
+    if let Some(c) = committish
+        && c.len() == 40
+        && c.chars().all(|ch| ch.is_ascii_hexdigit())
+    {
+        return Ok(c.to_ascii_lowercase());
+    }
+    // Always list all refs in one shot — filtering server-side with
+    // `git ls-remote <url> HEAD` only works when the remote's HEAD
+    // symbolic ref resolves, and some hosts (and our bare-repo test
+    // fixtures) leave HEAD dangling. Listing everything also lets us
+    // fall back to `main` / `master` without a second network call.
+    let (url, stdout) = git_ls_first_remote(remotes)?;
     let mut head: Option<String> = None;
     let mut main_branch: Option<String> = None;
     let mut master_branch: Option<String> = None;
-    let mut tag_match: Option<String> = None;
-    let mut head_match: Option<String> = None;
     let mut first: Option<String> = None;
     for line in stdout.lines() {
         let mut parts = line.split('\t');
@@ -137,16 +192,9 @@ pub fn git_resolve_ref(url: &str, committish: Option<&str>) -> Result<String, Er
             "refs/heads/master" => master_branch = Some(sha.to_string()),
             _ => {}
         }
-        if let Some(want) = committish {
-            if name == format!("refs/tags/{want}") || name == format!("refs/tags/{want}^{{}}") {
-                tag_match = Some(sha.to_string());
-            } else if name == format!("refs/heads/{want}") {
-                head_match = Some(sha.to_string());
-            }
-        }
     }
     if let Some(want) = committish {
-        if let Some(sha) = tag_match.or(head_match) {
+        if let Some(sha) = find_ref(&stdout, want) {
             return Ok(sha);
         }
         // ls-remote only advertises branches and tags, so an
@@ -181,6 +229,26 @@ pub fn git_resolve_ref(url: &str, committish: Option<&str>) -> Result<String, Er
                 ))
             })
     }
+}
+
+/// The commit `want` names in `git ls-remote` output, looked up in
+/// pnpm's order: the ref exactly as advertised (`HEAD`,
+/// `refs/heads/main`), then under `refs/` (`pull/1/head`), then a tag,
+/// then a branch.
+pub(crate) fn find_ref(refs: &str, want: &str) -> Option<String> {
+    let advertised = |name: &str| {
+        refs.lines().find_map(|line| {
+            let (sha, advertised) = line.split_once('\t')?;
+            (advertised.trim() == name).then(|| sha.trim().to_string())
+        })
+    };
+    // An annotated tag is advertised as the tag object, then as `<ref>^{}`
+    // the commit it points at, which is what a checkout lands on.
+    let lookup = |name: &str| advertised(&format!("{name}^{{}}")).or_else(|| advertised(name));
+    lookup(want)
+        .or_else(|| lookup(&format!("refs/{want}")))
+        .or_else(|| lookup(&format!("refs/tags/{want}")))
+        .or_else(|| lookup(&format!("refs/heads/{want}")))
 }
 
 /// Shallow-clone `url` at `commit` into a fresh temp directory and
@@ -274,12 +342,38 @@ pub fn git_url_host(url: &str) -> Option<&str> {
 /// `commit` as either a full SHA or an abbreviated hex prefix; the
 /// returned SHA is always the canonical full-length form so the
 /// resolver can pin the lockfile to it.
+///
+/// `remotes` are the URLs the repository answers at: the fetch tries each
+/// in order, and the first keys the cache, so the checkout is shared
+/// whichever remote served it.
 pub fn git_shallow_clone(
-    url: &str,
+    remotes: &[String],
     commit: &str,
     shallow: bool,
 ) -> Result<(PathBuf, String), Error> {
-    validate_git_positional(url, "git url")?;
+    let git_root = crate::dirs::cache_dir()
+        .map(|d| d.join("git"))
+        .unwrap_or_else(std::env::temp_dir);
+    git_shallow_clone_at(&git_root, remotes, commit, shallow)
+}
+
+/// Inner form of [`git_shallow_clone`] that takes the cache root
+/// explicitly, as [`extract_codeload_tarball_at`] does, so a test can
+/// clone into a temp dir without mutating `XDG_CACHE_HOME` under
+/// cargo's parallel test threads.
+pub(crate) fn git_shallow_clone_at(
+    git_root: &Path,
+    remotes: &[String],
+    commit: &str,
+    shallow: bool,
+) -> Result<(PathBuf, String), Error> {
+    for url in remotes {
+        validate_git_positional(url, "git url")?;
+    }
+    let url = remotes
+        .first()
+        .map(String::as_str)
+        .ok_or_else(|| Error::Git("no git remote to fetch from".to_string()))?;
     validate_git_positional(commit, "git commit")?;
     // A clone is third-party code arriving; a local repository (a test's bare
     // fixture) is not, so only a remote URL meets the host guard.
@@ -308,15 +402,11 @@ pub fn git_shallow_clone(
     // the remove_dir_all below walks right through it and nukes the
     // victim's keys. 0700 on the cache root blocks the same race on a
     // shared user dir.
-    let git_root = crate::dirs::cache_dir()
-        .map(|d| d.join("git"))
-        .unwrap_or_else(std::env::temp_dir);
-    std::fs::create_dir_all(&git_root).map_err(|e| Error::Io(git_root.clone(), e))?;
+    std::fs::create_dir_all(git_root).map_err(|e| Error::Io(git_root.to_path_buf(), e))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if let Err(e) = std::fs::set_permissions(&git_root, std::fs::Permissions::from_mode(0o700))
-        {
+        if let Err(e) = std::fs::set_permissions(git_root, std::fs::Permissions::from_mode(0o700)) {
             warn!(
                 "failed to chmod 0700 {}: {e}. Git scratch dir may be world-accessible, check filesystem permissions",
                 git_root.display()
@@ -364,7 +454,7 @@ pub fn git_shallow_clone(
         && out.status.success()
     {
         let head = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if git_commit_matches(&head, commit) {
+        if names_commit(&target, commit, &head) {
             return Ok((target, head));
         }
     }
@@ -385,8 +475,8 @@ pub fn git_shallow_clone(
     // that race unwinnable.
     let scratch = tempfile::Builder::new()
         .prefix(&format!("{}{key}-{commit_short}.", git_entry_prefix()))
-        .tempdir_in(&git_root)
-        .map_err(|e| Error::Io(git_root.clone(), e))?
+        .tempdir_in(git_root)
+        .map_err(|e| Error::Io(git_root.to_path_buf(), e))?
         .keep();
 
     let run_in = |dir: &Path, args: &[&str]| -> Result<(), Error> {
@@ -409,25 +499,44 @@ pub fn git_shallow_clone(
     let do_clone = || -> Result<String, Error> {
         run_in(&scratch, &["init", "-q"])?;
         run_in(&scratch, &["remote", "add", "--", "origin", url])?;
-        // Shallow fetch by raw SHA only works when the remote allows
-        // uploads of any reachable object (GitHub/GitLab/Bitbucket
-        // do; many self-hosted servers don't). Fall back to a full
-        // fetch on any failure. When `shallow` is false — caller
-        // said the host isn't on the shallow list — skip the depth=1
-        // attempt entirely to avoid a guaranteed-wasted round trip.
-        let shallow_ok = shallow
-            && run_in(
-                &scratch,
-                &["fetch", "--depth", "1", "-q", "--", "origin", commit],
-            )
-            .is_ok();
-        if !shallow_ok {
-            run_in(&scratch, &["fetch", "-q", "--", "origin"])?;
-        }
-        // `git checkout -- <commit>` treats <commit> as a pathspec, so
-        // we cannot use the argv separator here. `validate_git_positional`
-        // at function entry already rejected a leading `-` on `commit`.
-        run_in(&scratch, &["checkout", "-q", commit])?;
+        first_remote(remotes, |remote| {
+            run_in(&scratch, &["remote", "set-url", "--", "origin", remote])?;
+            // Shallow fetch by raw SHA only works when the remote allows
+            // uploads of any reachable object (GitHub/GitLab/Bitbucket
+            // do; many self-hosted servers don't). Fall back to a full
+            // fetch on any failure. When `shallow` is false — caller
+            // said the host isn't on the shallow list — skip the depth=1
+            // attempt entirely to avoid a guaranteed-wasted round trip.
+            let shallow_ok = shallow
+                && run_in(
+                    &scratch,
+                    &["fetch", "--depth", "1", "-q", "--", "origin", commit],
+                )
+                .is_ok();
+            if !shallow_ok {
+                run_in(&scratch, &["fetch", "-q", "--", "origin"])?;
+                // A tag on a commit no branch reaches, where release tags
+                // often sit, arrives only with `--tags`, which also brings
+                // every other tag's history, so it is fetched only when the
+                // branches lacked `commit`. Forced, because an earlier remote
+                // may have left its own tag of the same name.
+                let wanted = format!("{commit}^{{commit}}");
+                if run_in(&scratch, &["cat-file", "-e", &wanted]).is_err() {
+                    run_in(
+                        &scratch,
+                        &["fetch", "-q", "--tags", "--force", "--", "origin"],
+                    )?;
+                }
+            }
+            // Checked out per remote: a full fetch can succeed from a
+            // remote that lacks `commit` (a mirror an `insteadOf` rule
+            // points at), and the next remote may have it.
+            //
+            // `git checkout -- <commit>` treats <commit> as a pathspec, so
+            // we cannot use the argv separator here. `validate_git_positional`
+            // at function entry already rejected a leading `-` on `commit`.
+            run_in(&scratch, &["checkout", "-q", commit])
+        })?;
         // Confirm the checkout landed exactly on the expected commit
         // before the scratch clone is renamed into place. Git's own
         // SHA-1 object addressing protects against a server returning
@@ -448,7 +557,7 @@ pub fn git_shallow_clone(
             )));
         }
         let actual = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !git_commit_matches(&actual, commit) {
+        if !names_commit(&scratch, commit, &actual) {
             return Err(Error::Git(format!(
                 "git clone HEAD {actual} does not match requested commit {commit}"
             )));
@@ -483,7 +592,7 @@ pub fn git_shallow_clone(
                 && out.status.success()
             {
                 let head = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if git_commit_matches(&head, commit) {
+                if names_commit(&target, commit, &head) {
                     let _ = std::fs::remove_dir_all(&scratch);
                     return Ok((
                         canonicalize_clone_dir(&target, commit, &head, &cache_key),
@@ -521,7 +630,9 @@ fn canonicalize_clone_dir(
     head_sha: &str,
     cache_key: &dyn Fn(&str) -> (String, String),
 ) -> PathBuf {
-    if commit.eq_ignore_ascii_case(head_sha) {
+    // Only an abbreviation re-keys. A full id that differs from HEAD names an
+    // annotated tag, and keeps its own key so the next lookup by it hits.
+    if commit.len() >= head_sha.len() || !git_commit_matches(head_sha, commit) {
         return target.to_path_buf();
     }
     let parent = match target.parent() {
@@ -921,6 +1032,26 @@ pub(crate) fn extract_codeload_tarball_at(
             Ok((target, head_sha))
         }
     }
+}
+
+/// Whether `head`, checked out at `dir`, is the commit `requested` names: the
+/// commit itself, an abbreviation of it, or, for a full object id, an
+/// annotated tag object pointing at it. Yarn Berry pins a git dependency on an
+/// annotated tag by the tag object's id, and checking that id out lands on the
+/// tagged commit. Anything but a full id, which is as long as `head`, is held
+/// to a prefix match: `rev-parse` reads other hex strings as ref names first.
+pub(crate) fn names_commit(dir: &Path, requested: &str, head: &str) -> bool {
+    git_commit_matches(head, requested)
+        || (requested.len() == head.len()
+            && requested.bytes().all(|b| b.is_ascii_hexdigit())
+            && git_command()
+                .args(["rev-parse", "--verify", "--quiet"])
+                .arg(format!("{requested}^{{commit}}"))
+                .current_dir(dir)
+                .output()
+                .is_ok_and(|out| {
+                    out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == head
+                }))
 }
 
 pub(crate) fn git_commit_matches(actual: &str, requested: &str) -> bool {

@@ -8,6 +8,7 @@
 pub mod compile;
 pub mod config_cache;
 pub mod incumbent;
+pub mod install_lock;
 pub mod node;
 pub mod pm;
 pub mod pnp;
@@ -16,6 +17,7 @@ pub mod resource_limits;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod test_support;
+pub mod unpacked;
 pub mod version_management;
 #[cfg(windows)]
 #[doc(hidden)]

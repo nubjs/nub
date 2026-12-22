@@ -179,7 +179,7 @@ macro_rules! verb_cli {
             name_spec = $spec,
             unknown_flags = "error"
         )]
-        struct $name { $($body)* }
+        pub(super) struct $name { $($body)* }
 
         impl $name {
             /// Parse this verb's argv under the display name `bin`.
@@ -381,6 +381,9 @@ verb_cli! {
     DistTagCli, "nub dist-tag", {
         #[usage(subcommand)]
         command: aube::commands::dist_tag::DistTagCommand,
+        /// One-time password from a 2FA authenticator (for add/rm).
+        #[usage(long, value_name = "CODE", global)]
+        otp: Option<String>,
         #[usage(flatten)]
         network: aube::cli_args::NetworkArgs,
     }
@@ -390,6 +393,7 @@ impl DistTagCli {
     fn into_engine(self) -> aube::commands::dist_tag::DistTagArgs {
         aube::commands::dist_tag::DistTagArgs {
             command: self.command,
+            otp: self.otp,
             network: self.network,
         }
     }
@@ -574,6 +578,24 @@ mod tests {
 
         let ok = PackCli::parse_argv("nub pack", &["--dry-run".to_string()]);
         assert!(matches!(ok, Parsed::Ok(w) if w.args.dry_run));
+    }
+
+    #[test]
+    fn a_groups_options_mean_the_same_on_either_side_of_the_subcommand() {
+        let options = ["--registry", "http://localhost/", "--otp", "123"];
+        for argv in [
+            [&["rm", "pkg", "old"][..], &options].concat(),
+            [&options, &["rm", "pkg", "old"][..]].concat(),
+        ] {
+            let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+            let Parsed::Ok(cli) = DistTagCli::parse_argv("nub dist-tag", &argv) else {
+                panic!("{argv:?} must parse");
+            };
+            let args = cli.into_engine();
+            assert_eq!(args.otp.as_deref(), Some("123"), "{argv:?}");
+            let registry = args.network.registry.as_deref();
+            assert_eq!(registry, Some("http://localhost/"), "{argv:?}");
+        }
     }
 
     /// The command name a wrapper renders is the spelling the user typed, not

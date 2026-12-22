@@ -7,7 +7,7 @@ date: 2026-09-09T12:00:00Z
 
 import { Accordion, Accordions } from 'fumadocs-ui/components/accordion';
 
-We've used Nub's built-in phantom detector to scan the 10,000 most downloaded packages on `npm` for undeclared dependencies. The resulting database covers 791 packages, including 649 missing from `@yarnpkg/extensions`, which undergirds the global virtual stores of pnpm v12 and Aube.
+We've used Nub's built-in phantom detector to scan the 10,000 most downloaded packages on `npm` for undeclared dependencies. The resulting database covers 784 packages, including 642 missing from `@yarnpkg/extensions`, which undergirds the global virtual stores of pnpm v12 and Aube.
 
 The results are published as [`@nubjs/extensions`](https://www.npmjs.com/package/@nubjs/extensions).
 
@@ -49,27 +49,27 @@ More recently, this package has come to underpin the [Aube](https://github.com/a
 
 ### The problem
 
-Here's the problem: it's woefully incomplete and minimally maintained. There have been just a handful of updates in the last three years. In our scan of the top 10,000 packages, we found **649 additional packages** with undeclared imports beyond the **142 already covered by Yarn's database**, bringing the total to **791 packages**.
+Here's the problem: it's woefully incomplete and minimally maintained. There have been just a handful of updates in the last three years. In our scan of the top 10,000 packages, we found **642 additional packages** with undeclared imports beyond the **142 already covered by Yarn's database**, bringing the total to **784 packages**.
 
 | Database | Packages |
 | --- | ---: |
 | `@yarnpkg/extensions@2.0.7` | 142 |
-| `@nubjs/extensions@1.0.4` | 791 |
+| `@nubjs/extensions@1.0.5` | 784 |
 
 Not every undeclared import breaks an install, so the scan classes each package by the worst edge it carries:
 
 | What the scan found | Packages | Breaks under a strict layout? |
 | --- | ---: | --- |
 | Declaration-file reference only | 341 | Yes, at type-check time. The package's `.d.ts` files import something it never declares, so `tsc` reports `TS2307` inside them; with `skipLibCheck` the import silently becomes `any` instead. No unguarded runtime import. |
-| Guarded load only | 114 | No error. The `try`/`catch` around the import turns the optional feature off. |
-| Undeclared framework peer | 101 | Yes. The app already has `react`, `typescript` or `expo-modules-core`, but a strict linker cannot connect the two until the peer is declared. |
+| Guarded load only | 112 | No error. The `try`/`catch` around the import turns the optional feature off. |
+| Undeclared framework peer | 96 | Yes. The app already has `react`, `typescript` or `expo-modules-core`, but a strict linker cannot connect the two until the peer is declared. |
 | Forgotten dependency | 104 | Yes, when that code path runs. The import is unguarded on the package's main entry graph; 25 have a reproduced failure under Yarn Plug'n'Play. |
 
 Every entry ships as an optional peer, which installs nothing on its own; the 25 reproduced cases ship as `dependencies`.
 
 Every package in the database is below, ranked by weekly downloads. A row lists the imports that package does not declare; hover one to see how it goes undeclared and what the rule adds.
 
-Some rules are scoped to a version range, because the package fixed the phantom in a later release — `redux-thunk@<=2.3.0` needs the rule, and `redux-thunk` 2.4.0 onward declares the peer itself. Those rules stay in the database, since a lockfile pinning an older version still needs them, but the table hides them by default: 95 of the 791 packages are covered only by rules their current release has moved past. Tick the box to see them, and a shown rule names the version it was fixed in.
+Some rules are scoped to a version range, because the package fixed the phantom in a later release — `redux-thunk@<=2.3.0` needs the rule, and `redux-thunk` 2.4.0 onward declares the peer itself. Those rules stay in the database, since a lockfile pinning an older version still needs them, but the table hides them by default: 95 of the 784 packages are covered only by rules their current release has moved past. Tick the box to see them, and a shown rule names the version it was fixed in.
 
 <ExtensionsTable />
 

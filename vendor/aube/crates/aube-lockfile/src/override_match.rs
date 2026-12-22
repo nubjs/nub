@@ -18,7 +18,7 @@ pub(crate) fn apply_by_lower_bound<'a>(
         rule.parents.is_empty()
             && rule.target.name == name
             && if catalog_reference {
-                aube_util::pkg::override_version_applies_to_catalog_reference(req, spec)
+                rule.target.claims_range(spec)
             } else {
                 req.is_none_or(|req| lower_bound_could_satisfy(spec, req))
             }

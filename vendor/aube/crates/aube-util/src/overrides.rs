@@ -78,7 +78,7 @@ impl Segment {
     /// pnpm's `isIntersectingRange`: whether the selector claims a dependency
     /// declared as `declared`. What npm cannot parse as a range, such as a tag,
     /// an alias or a `catalog:` reference, meets only the same text.
-    fn claims_range(&self, declared: &str) -> bool {
+    pub fn claims_range(&self, declared: &str) -> bool {
         self.version_req.as_deref().is_none_or(|req| {
             req == declared
                 || aube_semver::Range::parse(declared)
@@ -86,9 +86,27 @@ impl Segment {
                     .is_some_and(|(declared, req)| declared.intersects(&req))
         })
     }
+
+    /// npm's `getEdgeRule`: an alias is read by its own range, and a tag or a
+    /// path, which holds none to compare, is claimed. A selector's `npm:` is
+    /// Yarn's spelling of a plain range.
+    fn claims_range_as_npm(&self, declared: &str) -> bool {
+        let range = |spec| aube_semver::Range::parse(crate::pkg::strip_alias_prefix(spec));
+        self.version_req.as_deref().is_none_or(|req| {
+            range(declared)
+                .zip(range(req))
+                .is_none_or(|(declared, req)| declared.intersects(&req))
+        })
+    }
 }
 
 impl OverrideRule {
+    /// Whether the selector names `name` under `ancestors`, whatever range the
+    /// dependency declares.
+    pub fn claims(&self, name: &str, ancestors: &[AncestorFrame<'_>]) -> bool {
+        self.target.name == name && match_parent_chain(&self.parents, ancestors)
+    }
+
     fn named_parents(&self) -> impl Iterator<Item = &Segment> {
         self.parents.iter().filter(|p| !p.is_wildcard())
     }
@@ -273,41 +291,6 @@ pub struct AncestorFrame<'a> {
     pub version: &'a str,
 }
 
-/// Test a rule against a target task plus its ancestor chain. The
-/// target's version constraint (if any) is matched against
-/// `task_range` by [`crate::pkg::override_version_applies`], the
-/// check the frozen-lockfile drift test runs too.
-pub fn matches(
-    rule: &OverrideRule,
-    task_name: &str,
-    task_range: &str,
-    ancestors: &[AncestorFrame<'_>],
-) -> bool {
-    if rule.target.name != task_name {
-        return false;
-    }
-    if !crate::pkg::override_version_applies(rule.target.version_req.as_deref(), task_range) {
-        return false;
-    }
-    match_parent_chain(&rule.parents, ancestors)
-}
-
-/// [`matches`] for a dependency declared as a `catalog:` reference; see
-/// [`crate::pkg::override_version_applies_to_catalog_reference`].
-pub fn matches_catalog_reference(
-    rule: &OverrideRule,
-    task_name: &str,
-    catalog_spec: &str,
-    ancestors: &[AncestorFrame<'_>],
-) -> bool {
-    rule.target.name == task_name
-        && crate::pkg::override_version_applies_to_catalog_reference(
-            rule.target.version_req.as_deref(),
-            catalog_spec,
-        )
-        && match_parent_chain(&rule.parents, ancestors)
-}
-
 fn match_parent_chain(parents: &[Segment], ancestors: &[AncestorFrame<'_>]) -> bool {
     if parents.is_empty() {
         return true;
@@ -362,59 +345,7 @@ fn version_in_req(version: &str, req: &str) -> bool {
     r.satisfies_node(&v)
 }
 
-/// Find the best-matching override rule for a task and return its
-/// replacement spec (cloned). "Best" means most specific: we score
-/// each matching rule by `non_wildcard_parents * 2 +
-/// (target_version_req ? 1 : 0)` and take the max, so `a>b>c` beats
-/// `b>c` beats `c`, and a version-qualified `c@<2` beats a bare `c`.
-/// Wildcard `**` parent segments don't inflate the score — `**/foo`
-/// is semantically equivalent to a bare `foo` and shouldn't
-/// out-rank a more specific `foo@<2`. Among equally specific rules the
-/// greatest key wins.
-pub fn pick_override_spec(
-    rules: &[OverrideRule],
-    task_name: &str,
-    task_range: &str,
-    ancestors: &[(String, String)],
-) -> Option<String> {
-    pick_best(rules, ancestors, |r, frames| {
-        matches(r, task_name, task_range, frames)
-    })
-}
-
-/// [`pick_override_spec`] for a dependency declared as `catalog_spec`
-/// (`catalog:` / `catalog:<name>`), matched the way pnpm matches it: against
-/// the reference text, before the catalog is consulted. See
-/// [`matches_catalog_reference`].
-pub fn pick_catalog_override_spec(
-    rules: &[OverrideRule],
-    task_name: &str,
-    catalog_spec: &str,
-    ancestors: &[(String, String)],
-) -> Option<String> {
-    pick_best(rules, ancestors, |r, frames| {
-        matches_catalog_reference(r, task_name, catalog_spec, frames)
-    })
-}
-
-fn pick_best(
-    rules: &[OverrideRule],
-    ancestors: &[(String, String)],
-    is_match: impl Fn(&OverrideRule, &[AncestorFrame<'_>]) -> bool,
-) -> Option<String> {
-    let frames = ancestor_frames(ancestors);
-    rules
-        .iter()
-        .filter(|r| is_match(r, &frames))
-        .max_by_key(|r| {
-            let specificity =
-                r.named_parents().count() * 2 + usize::from(r.target.version_req.is_some());
-            (specificity, r.raw_key.as_str())
-        })
-        .map(|r| r.replacement.clone())
-}
-
-fn ancestor_frames(ancestors: &[(String, String)]) -> Vec<AncestorFrame<'_>> {
+pub fn ancestor_frames(ancestors: &[(String, String)]) -> Vec<AncestorFrame<'_>> {
     ancestors
         .iter()
         .map(|(n, v)| AncestorFrame {
@@ -424,10 +355,12 @@ fn ancestor_frames(ancestors: &[(String, String)]) -> Vec<AncestorFrame<'_>> {
         .collect()
 }
 
-/// Which override pnpm applies when several match one dependency. Under every
-/// order a rule that names parents outranks one that does not.
+/// Which override applies when several match one dependency. Under every order
+/// a rule that names parents outranks one that does not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelectionOrder {
+    /// The first declared, as npm and Yarn pick.
+    Declared,
     /// The first declared that no other match is strictly narrower than.
     Narrowest,
     /// The first declared, with those that name a target range ahead of the
@@ -440,47 +373,55 @@ pub enum SelectionOrder {
     LastDeclared { node_26: bool },
 }
 
-/// How a pnpm release selects a dependency's override.
+/// How a dependency's override is selected: as the project's package manager
+/// does, and as the current pnpm does for a project with none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OverrideSelection {
     pub order: SelectionOrder,
     /// Match a `catalog:` dependency by the catalog's range, rather than by
     /// the reference text, which only a bare selector or that same text claims.
     pub catalog_ranges: bool,
+    /// Match ranges as npm does, where a selector claims what it cannot be
+    /// compared with, and pnpm only the same text.
+    pub npm_ranges: bool,
 }
 
 impl OverrideSelection {
+    /// The current pnpm's.
+    pub const CURRENT: Self = Self::ALL[0];
+
+    /// npm's, and Yarn's save that it compares ranges by their text.
+    pub const NPM: Self = Self {
+        order: SelectionOrder::Declared,
+        catalog_ranges: false,
+        npm_ranges: true,
+    };
+
+    /// Bun's, save that it takes ranges in the order of their text, and an
+    /// alias only from a selector that names one.
+    pub const BUN: Self = Self {
+        order: SelectionOrder::FirstDeclared,
+        ..Self::NPM
+    };
+
     /// Every selection a pnpm still in use makes, the current one first.
     pub const ALL: [Self; 7] = [
-        Self {
-            order: SelectionOrder::Narrowest,
-            catalog_ranges: true,
-        },
-        Self {
-            order: SelectionOrder::FirstDeclared,
-            catalog_ranges: true,
-        },
-        Self {
-            order: SelectionOrder::FirstDeclared,
-            catalog_ranges: false,
-        },
-        Self {
-            order: SelectionOrder::LastDeclared { node_26: false },
-            catalog_ranges: false,
-        },
-        Self {
-            order: SelectionOrder::LastDeclared { node_26: true },
-            catalog_ranges: false,
-        },
-        Self {
-            order: SelectionOrder::LastDeclared { node_26: false },
-            catalog_ranges: true,
-        },
-        Self {
-            order: SelectionOrder::LastDeclared { node_26: true },
-            catalog_ranges: true,
-        },
+        Self::pnpm(SelectionOrder::Narrowest, true),
+        Self::pnpm(SelectionOrder::FirstDeclared, true),
+        Self::pnpm(SelectionOrder::FirstDeclared, false),
+        Self::pnpm(SelectionOrder::LastDeclared { node_26: false }, false),
+        Self::pnpm(SelectionOrder::LastDeclared { node_26: true }, false),
+        Self::pnpm(SelectionOrder::LastDeclared { node_26: false }, true),
+        Self::pnpm(SelectionOrder::LastDeclared { node_26: true }, true),
     ];
+
+    const fn pnpm(order: SelectionOrder, catalog_ranges: bool) -> Self {
+        Self {
+            order,
+            catalog_ranges,
+            npm_ranges: false,
+        }
+    }
 
     /// The selections the pnpm release `(major, minor, patch)` makes, by the
     /// Node that runs it.
@@ -495,10 +436,10 @@ impl OverrideSelection {
         }
     }
 
-    /// The replacement for a dependency `name` declared as `spec`, whose
-    /// `catalog:` reference, if it is one, names `range`. A direct dependency's
-    /// one ancestor is its importer.
-    fn pick<'a>(
+    /// The replacement for a dependency `name` declared as `spec`. `range` is
+    /// `spec`, or for a `catalog:` reference the catalog's range. A direct
+    /// dependency's one ancestor is its importer.
+    pub fn pick<'a>(
         self,
         rules: &'a [OverrideRule],
         name: &str,
@@ -508,9 +449,12 @@ impl OverrideSelection {
     ) -> Option<&'a str> {
         let declared = if self.catalog_ranges { range } else { spec };
         let matching = most_named_parents(rules, ancestors, |r, frames| {
-            r.target.name == name
-                && r.target.claims_range(declared)
-                && match_parent_chain(&r.parents, frames)
+            r.claims(name, frames)
+                && if self.npm_ranges && !crate::pkg::is_catalog_spec(declared) {
+                    r.target.claims_range_as_npm(declared)
+                } else {
+                    r.target.claims_range(declared)
+                }
         });
         self.order.pick(&matching).map(|r| r.replacement.as_str())
     }
@@ -520,6 +464,7 @@ impl SelectionOrder {
     fn pick<'a>(self, matching: &[&'a OverrideRule]) -> Option<&'a OverrideRule> {
         let mut candidates = matching.iter().copied();
         match self {
+            Self::Declared => candidates.next(),
             Self::Narrowest => candidates.find(|rule| {
                 !matching
                     .iter()
@@ -578,40 +523,6 @@ fn most_named_parents<'a>(
         .collect()
 }
 
-/// The specifiers a lockfile may record for a root importer's direct
-/// dependency declared as `spec`, which an override rewrote. `range` is
-/// what resolution starts from: `spec`, or for a `catalog:` reference the
-/// catalog's range. `by_pnpm` is every way the project's pnpm may have
-/// selected the override, for the importer `importer` names with its version.
-pub fn root_override_specs(
-    rules: &[OverrideRule],
-    name: &str,
-    spec: &str,
-    range: &str,
-    importer: &[(String, String)],
-    by_pnpm: &[OverrideSelection],
-) -> Vec<String> {
-    let first = if crate::pkg::is_catalog_spec(spec) {
-        pick_catalog_override_spec(rules, name, spec, &[])
-    } else {
-        pick_override_spec(rules, name, spec, &[])
-    };
-    // When its first pick changes the range, resolution matches the overrides
-    // once more against the new value and records what that gives.
-    let resolved = match first {
-        Some(first) if first != "-" && first != range => {
-            pick_override_spec(rules, name, &first, &[]).or(Some(first))
-        }
-        first => first,
-    };
-    by_pnpm
-        .iter()
-        .filter_map(|selection| selection.pick(rules, name, spec, range, importer))
-        .map(str::to_string)
-        .chain(resolved)
-        .collect()
-}
-
 /// Whether the specifier `recorded` for a dependency of the importer at
 /// `importer_path` is the override value `value`. An override takes a relative
 /// `file:` or `link:` path from the project root, and pnpm records it from the
@@ -645,6 +556,15 @@ mod tests {
         let mut m = OverrideMap::new();
         m.insert(key.to_string(), value.to_string());
         compile(&m).into_iter().next().unwrap()
+    }
+
+    fn matches(
+        rule: &OverrideRule,
+        name: &str,
+        declared: &str,
+        ancestors: &[AncestorFrame<'_>],
+    ) -> bool {
+        rule.claims(name, ancestors) && rule.target.claims_range(declared)
     }
 
     fn anc(name: &str, version: &str) -> AncestorFrame<'static> {
@@ -925,6 +845,43 @@ mod tests {
     }
 
     #[test]
+    fn npm_and_bun_select_their_own_way() {
+        const BARE: (&str, &str) = ("semver", "bare");
+        const WIDE: (&str, &str) = ("semver@^7", "wide");
+        const NARROW: (&str, &str) = ("semver@>=7.5.0 <8", "narrow");
+        const YARN_6: (&str, &str) = ("semver@npm:^6.0.0", "six");
+        const YARN_7: (&str, &str) = ("semver@npm:^7.0.0", "seven");
+        for (spec, overrides, npm, bun) in [
+            ("^7.5.3", [BARE, NARROW], Some("bare"), Some("narrow")),
+            ("^7.5.3", [NARROW, BARE], Some("narrow"), Some("narrow")),
+            ("^7.5.3", [WIDE, NARROW], Some("wide"), Some("wide")),
+            ("^7.5.3", [YARN_6, YARN_7], Some("seven"), Some("seven")),
+            (
+                "npm:other@^7.5.3",
+                [YARN_6, WIDE],
+                Some("wide"),
+                Some("wide"),
+            ),
+            ("latest", [NARROW, WIDE], Some("narrow"), Some("narrow")),
+            ("catalog:", [NARROW, WIDE], None, None),
+        ] {
+            let rules = compile(&overrides.map(|(k, v)| (k.into(), v.into())).into());
+            let range = if spec == "catalog:" { "^7" } else { spec };
+            let pick = |by: OverrideSelection| by.pick(&rules, "semver", spec, range, &[]);
+            assert_eq!(
+                pick(OverrideSelection::NPM),
+                npm,
+                "npm, {spec}, {overrides:?}"
+            );
+            assert_eq!(
+                pick(OverrideSelection::BUN),
+                bun,
+                "bun, {spec}, {overrides:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_recorded_local_path_starts_from_its_importer() {
         let records = |recorded, value, importer| records_override(recorded, value, importer);
         assert!(records("file:bare", "file:./bare", "."));
@@ -975,34 +932,33 @@ mod tests {
     }
 
     #[test]
-    fn target_version_req_filters_by_range() {
-        let r = rule("foo@<2", "1.9.0");
-        // Range whose lower bound is 1.x matches <2.
-        assert!(matches(&r, "foo", "^1.0.0", &[]));
-        // Range whose lower bound is 3.x does not.
-        assert!(!matches(&r, "foo", "^3.0.0", &[]));
-    }
-
-    #[test]
-    fn target_version_req_matches_when_range_overlaps_above_lower_bound() {
-        // A range-selector override whose lower bound is *above* the
-        // declared range's lower bound, but whose range still overlaps
-        // it, must apply — matching pnpm's `semver.intersects`. Declared
-        // `^7.0.0` (>=7.0.0 <8.0.0) overlaps selector `>=7.5.0` (a real
-        // version like 7.8.4 satisfies both), so a security/compat
-        // downgrade keyed on the range fires instead of silently
-        // dropping. Regression for the lower-bound-probe limitation.
-        let r = rule("semver@>=7.5.0", "7.3.8");
-        assert!(matches(&r, "semver", "^7.0.0", &[]));
-    }
-
-    #[test]
-    fn target_version_req_does_not_match_disjoint_range() {
-        // Guardrail: a selector that genuinely cannot share any version
-        // with the declared range must still be skipped. `^6.0.0`
-        // (>=6.0.0 <7.0.0) does not intersect `>=8`.
-        let r = rule("is-number@>=8", "7.0.0");
-        assert!(!matches(&r, "is-number", "^6.0.0", &[]));
+    fn a_target_range_claims_the_ranges_it_intersects() {
+        let claims = |req: &str, declared| {
+            rule(&format!("foo@{req}"), "1")
+                .target
+                .claims_range(declared)
+        };
+        assert!(claims(">=7.5.0", "^7.0.0"), "7.8.x satisfies both");
+        assert!(claims("<2", "^1.0.0"));
+        assert!(claims(">=1.2.0", "1.2.3"));
+        assert!(!claims(">=8", "^6.0.0"));
+        assert!(!claims(">=7.5.0", "<7"));
+        assert!(!claims(">=2.0.0", "1.2.3"));
+        assert!(
+            !claims("^1.2.0-beta.1", "1.2.0-rc.1"),
+            "npm tests each bound alone, and `<2.0.0-0` admits no 1.2.0 prerelease"
+        );
+        assert!(
+            claims("1.2.0-rc.1", "*"),
+            "npm reads the declared range first"
+        );
+        assert!(!claims("*", "1.2.0-rc.1"));
+        assert!(!claims("<3.0.5", ">3.0.5"));
+        assert!(claims(">=3.0.5", ">3.0.5"));
+        assert!(!claims("^1", "latest"));
+        assert!(!claims(">=6", "npm:@scope/pkg@^6.1.0"));
+        assert!(!claims("^1", "workspace:^1.0.0"));
+        assert!(claims("latest", "latest"));
     }
 
     #[test]

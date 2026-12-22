@@ -279,7 +279,7 @@ fn evaluates(options: &[String]) -> bool {
 /// otherwise, and `-p` before a flag is a bare boolean). `--print` is that boolean, so
 /// a `=value` of its own fills nothing and the code still follows. Node names a `--`
 /// option without its `=value` and reads `_` in the name as `-`.
-fn option_width(args: &[String], at: usize) -> usize {
+pub fn option_width(args: &[String], at: usize) -> usize {
     let arg = &args[at];
     let name = option_name(arg);
     let takes_value = VALUE_OPTIONS.contains(&name.as_str())
