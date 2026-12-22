@@ -71,29 +71,51 @@ function foreignAsyncLoaderPresent(includeRequire = false) {
   return optionValues(startupArgs(), names).some((t) => t && !isOwnLoaderToken(t));
 }
 
-// A tsconfig that cannot be read in full stops the run, as it does under the `nub`
-// CLI (`ensure_tsconfig_parses`): carrying on would transpile and resolve under
-// options its author never wrote. The same two configs the CLI checks: the working
-// directory's, and the file entry's (`node --import <pkg> app/main.ts` from the
-// root). A config path a parent `nub` already settled (`__NUB_TSCONFIG_REPORTED`,
-// the lifecycle path that lets a script generate its `extends` target) is not this
-// process's call. Main thread only: a worker inherits the preload after the main
-// thread already passed.
+// A tsconfig that cannot be read in full stops the run it governs, as it does under
+// the `nub` CLI (`TsconfigGate`, whose rule this is): carrying on would transpile and
+// resolve under options its author never wrote. That is the file entry's config, or
+// the working directory's for a test runner given no file. A run that starts no project
+// file has none, so `npm ci` under `NODE_OPTIONS=--import=<pkg>` is not stopped over an
+// `extends` target it is about to install; a project file loaded under that config
+// later still gets it named on stderr. A config path a parent `nub` already settled
+// (`__NUB_TSCONFIG_REPORTED`, the lifecycle path that lets a script generate its
+// `extends` target) is not this process's call. Main thread only: a worker inherits
+// the preload after the main thread already passed.
 function refuseUnreadableTsconfig(core) {
   if (!require("node:worker_threads").isMainThread) return;
-  const dirs = [process.cwd()];
-  const entry = entryPath();
-  if (entry && !core.isDependency(pathToFileURL(entry).href)) dirs.push(dirname(entry));
-  const unreadable = dirs.some((dir) => {
-    const { path, diagnostics, reportedByParent } = core.getTsconfigForDir(dir);
-    return path && diagnostics && diagnostics.length > 0 && !reportedByParent;
-  });
-  if (!unreadable) return;
+  const dir = governedDir(core);
+  if (dir === null) return;
+  const { path, diagnostics, reportedByParent } = core.getTsconfigForDir(dir);
+  if (!path || !diagnostics || diagnostics.length === 0 || reportedByParent) return;
   process.stderr.write(
     "Error: the project's tsconfig.json could not be read in full (see above).\n" +
       "Fix the config, or run without the @nubjs/runner preload.\n",
   );
   process.exit(1);
+}
+
+// The scripts a package manager runs while it installs, before the config can be
+// expected to read. `INSTALL_STAGES` in crates/nub-cli/src/cli.rs is the same list.
+const INSTALL_STAGES = new Set([
+  "pnpm:devPreinstall",
+  "preinstall",
+  "install",
+  "postinstall",
+  "prepublish",
+  "preprepare",
+  "prepare",
+  "postprepare",
+]);
+
+// The directory whose tsconfig this run depends on, or null.
+function governedDir(core) {
+  if (INSTALL_STAGES.has(process.env.npm_lifecycle_event)) return null;
+  const entry = entryPath();
+  if (entry === null) return optionEnabled(startupArgs(), "--test", false) ? process.cwd() : null;
+  if (core.isDependency(pathToFileURL(entry).href)) return null;
+  // `node .` runs the directory's own `main` or index.
+  const isDirectory = require("node:fs").statSync(entry, { throwIfNoEntry: false })?.isDirectory();
+  return isDirectory ? entry : dirname(entry);
 }
 
 // The file entry as the transform will see it: Node has already resolved

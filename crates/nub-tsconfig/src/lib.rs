@@ -694,39 +694,31 @@ fn project_references(config: &Value, config_path: &str) -> Vec<String> {
 /// Problems found parsing the tsconfig governing `dir`, already rendered for a
 /// user. Empty on a clean parse or when there is no tsconfig.
 ///
-/// [`report_diagnostics`] has already written these to stderr by the time a caller
-/// can ask; this is the same list without the capture, which is what lets a test
-/// assert the wording. A tsconfig named in `nub.jsonc` never needs it — the config
-/// layer refuses an unreadable or unparseable one before the runtime gets here
-/// (`project_config.rs`, the `tsconfig` value check).
-pub fn diagnostics(dir: &str, explicit: Option<&str>) -> Vec<String> {
-    load_for_dir(dir, explicit).diagnostics.clone()
+/// `report` says who tells the user. A tsconfig named in `nub.jsonc` never needs it:
+/// the config layer refuses an unreadable or unparseable one before the runtime gets
+/// here (`project_config.rs`, the `tsconfig` value check).
+pub fn diagnostics(dir: &str, explicit: Option<&str>, report: Report) -> Vec<String> {
+    load_for_dir_with(dir, explicit, report).diagnostics.clone()
 }
 
-/// [`diagnostics`] without the stderr report — for a caller that tolerates an
-/// unreadable config and does not want it announced. The PM verbs are the case:
-/// `nub install` is what puts a tsconfig's `extends` target into `node_modules`
-/// in the first place, so on a fresh clone the config legitimately cannot be read
-/// until the install has run, and the user would read a warning about their own
-/// devDependency on every CI run. The result is memoized like every other load,
-/// so a later loud call in the same process for the same directory stays quiet
-/// too, and the path lands in [`reported_config_paths`] so a lifecycle child
-/// handed [`REPORTED_ENV`] stays quiet as well.
-pub fn probe_diagnostics(dir: &str, explicit: Option<&str>) -> Vec<String> {
-    load_for_dir_with(dir, explicit, Report::No)
-        .diagnostics
-        .clone()
-}
-
-/// Whether a load writes its diagnostics to stderr ([`report_diagnostics`]).
-#[derive(Clone, Copy, PartialEq)]
-enum Report {
-    Yes,
-    No,
+/// Who tells the user that a config cannot be read ([`report_diagnostics`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Report {
+    /// This read does, on stderr, once per config per process.
+    Now,
+    /// Nobody, in this process or a child handed [`REPORTED_ENV`]. For the PM verbs:
+    /// `nub install` is what puts a tsconfig's `extends` target into `node_modules`,
+    /// so on a fresh clone the config legitimately cannot be read until the install
+    /// has run, and the user would read a warning about their own devDependency on
+    /// every CI run.
+    Never,
+    /// Whoever next reads it. For a run that may never apply the config: the addon in
+    /// the child names it if it does.
+    Later,
 }
 
 /// Config paths this process has already settled the warning for — written it,
-/// or deliberately withheld it on a [`probe_diagnostics`] load. The CLI hands
+/// or deliberately withheld it on a [`Report::Never`] load. The CLI hands
 /// these to the child through [`REPORTED_ENV`] so the addon does not repeat them:
 /// a lifecycle script's TypeScript child would otherwise announce the very
 /// `extends` target the script is about to generate.
@@ -752,14 +744,15 @@ fn reported() -> &'static Mutex<Vec<String>> {
 }
 
 /// Settle the diagnostics for a config path once per process: write them to
-/// stderr under `Report::Yes`, withhold them under `Report::No`, and remember the
-/// path either way so neither this process nor a child says them again.
+/// stderr under [`Report::Now`], withhold them under [`Report::Never`], and remember
+/// the path either way so neither this process nor a child says them again.
+/// [`Report::Later`] settles nothing.
 ///
 /// Deduped on the config path, because `build_loaded` runs once per importer
 /// DIRECTORY and a project resolves the same tsconfig from many of them. Each
 /// message already names the file it belongs to, so nothing is prefixed here.
 fn report_diagnostics(config_path: &str, diags: &[String], report: Report) {
-    if diags.is_empty() {
+    if diags.is_empty() || report == Report::Later {
         return;
     }
     if reported_by_parent(config_path) {
@@ -772,7 +765,7 @@ fn report_diagnostics(config_path: &str, diags: &[String], report: Report) {
     }
     seen.push(path);
     drop(seen);
-    if report == Report::Yes {
+    if report == Report::Now {
         for diag in diags {
             eprintln!("Nub: {diag}");
         }
@@ -832,7 +825,7 @@ fn report_key(path: &str) -> String {
 /// Shared internal entry — returns the cached `Loaded` (with its matcher) so the
 /// resolver can reuse the same state without re-reading the FS.
 fn load_for_dir(dir: &str, explicit: Option<&str>) -> Arc<Loaded> {
-    load_for_dir_with(dir, explicit, Report::Yes)
+    load_for_dir_with(dir, explicit, Report::Now)
 }
 
 fn load_for_dir_with(dir: &str, explicit: Option<&str>, report: Report) -> Arc<Loaded> {
@@ -843,6 +836,10 @@ fn load_for_dir_with(dir: &str, explicit: Option<&str>, report: Report) -> Arc<L
         return hit.clone();
     }
     let loaded = Arc::new(build_loaded(dir, explicit, report));
+    // Memoized, an unreported failure would keep a later reader from reporting it.
+    if report == Report::Later && !loaded.diagnostics.is_empty() {
+        return loaded;
+    }
     let mut entries = cache().lock().unwrap_or_else(|e| e.into_inner());
     if entries.len() >= CACHE_MAX_ENTRIES {
         entries.clear();
@@ -2443,7 +2440,7 @@ mod tests {
     }
 
     fn diags(dir: &tempfile::TempDir) -> Vec<String> {
-        super::diagnostics(&dir.path().to_string_lossy(), None)
+        super::diagnostics(&dir.path().to_string_lossy(), None, super::Report::Now)
     }
 
     /// #731: one `extends` target that will not resolve used to discard the whole
