@@ -234,6 +234,7 @@ dependencies = [
  "aube-linker",
  "aube-lockfile",
  "aube-manifest",
+ "aube-npmrc",
  "aube-registry",
  "aube-resolver",
  "aube-runtime",
@@ -381,7 +382,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.20",
  "yaml_serde",
- "yamlpatch",
  "yamlpath",
 ]
 
@@ -401,11 +401,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "aube-npmrc"
+version = "2.2.9"
+
+[[package]]
 name = "aube-registry"
 version = "2.2.9"
 dependencies = [
  "aube-codes",
  "aube-manifest",
+ "aube-npmrc",
  "aube-settings",
  "aube-store",
  "aube-util",
@@ -563,10 +568,14 @@ name = "aube-util"
 version = "2.2.9"
 dependencies = [
  "aube-codes",
+ "aube-semver",
  "blake3",
  "bytes",
  "foldhash",
+ "indexmap 2.14.0",
  "libc",
+ "node-semver",
+ "nub-host-guard",
  "reflink-copy",
  "reqwest",
  "rustc-hash",
@@ -2806,6 +2815,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "nub-host-guard"
+version = "0.1.0"
+
+[[package]]
 name = "num-bigint"
 version = "0.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4419,17 +4432,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "subfeature"
-version = "1.29.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8789ac6b95c93b04102b7d30c297d7cb71b140139daaa4dc190cf5d1de0213b8"
-dependencies = [
- "memchr",
- "regex",
- "serde",
-]
-
-[[package]]
 name = "subtle"
 version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5849,21 +5851,6 @@ dependencies = [
  "libyaml-rs",
  "ryu",
  "serde",
-]
-
-[[package]]
-name = "yamlpatch"
-version = "1.26.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "919764173d845c2b685a44ca9a028534ef1127bcf713edc6b69787430f18b030"
-dependencies = [
- "indexmap 2.14.0",
- "line-index",
- "serde_json",
- "subfeature",
- "thiserror 2.0.20",
- "yaml_serde",
- "yamlpath",
 ]
 
 [[package]]

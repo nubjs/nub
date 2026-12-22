@@ -9,6 +9,11 @@ set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
+# shellcheck source=../lib/host-guard.sh
+. "$SCRIPT_DIR/../lib/host-guard.sh" || exit 2
+# Checked on the host: the image build and the matrix inside it install registry
+# packages. The markers are forwarded so the in-container check agrees.
+require_disposable_host "the PnP docker matrix installs registry packages in its image and runs the matrix"
 VERSIONS=("$@")
 [ ${#VERSIONS[@]} -gt 0 ] || VERSIONS=(18.19 20 22 24)
 
@@ -18,7 +23,7 @@ fails=0
 for v in "${VERSIONS[@]}"; do
   echo "── Node $v ─────────────────────────────────────────────"
   if docker build -q -f "$SCRIPT_DIR/Dockerfile.pnp" --build-arg "NODE_VERSION=$v" -t "nub-pnp:$v" "$REPO_DIR" >/dev/null; then
-    docker run --rm "nub-pnp:$v" || fails=$((fails+1))
+    docker run --rm -e GITHUB_ACTIONS -e __NUB_DISPOSABLE_HOST "nub-pnp:$v" || fails=$((fails+1))
   else
     echo "Node $v: image build FAILED" >&2; fails=$((fails+1))
   fi

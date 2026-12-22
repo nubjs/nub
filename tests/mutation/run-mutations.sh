@@ -43,6 +43,9 @@
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../lib/host-guard.sh
+. "$HERE/../lib/host-guard.sh" || exit 2
+require_disposable_host "the lockfile mutation differential installs real registry packages with nub and the reference package managers"
 NUB="${1:-}"
 if [ -z "$NUB" ]; then
   for candidate in \
@@ -79,13 +82,8 @@ if [ -z "${SANDBOX_ROOT:-}" ]; then
   SANDBOX_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/nub-mutation.XXXXXX")"
   CREATED_SANDBOX=1
 fi
-mkdir -p "$SANDBOX_ROOT/home" "$SANDBOX_ROOT/runs" "$SANDBOX_ROOT/logs"
-export HOME="$SANDBOX_ROOT/home"
-export XDG_DATA_HOME="$HOME/.local/share"
-export XDG_CACHE_HOME="$HOME/.cache"
-export XDG_CONFIG_HOME="$HOME/.config"
-export XDG_STATE_HOME="$HOME/.local/state"
-mkdir -p "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME"
+mkdir -p "$SANDBOX_ROOT/runs" "$SANDBOX_ROOT/logs"
+sandbox_user_env "$SANDBOX_ROOT"
 unset npm_config_default_lockfile_format NPM_CONFIG_DEFAULT_LOCKFILE_FORMAT 2>/dev/null || true
 
 echo "=== nub lockfile-mutation differential ==="

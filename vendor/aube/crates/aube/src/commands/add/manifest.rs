@@ -11,7 +11,8 @@ use std::path::Path;
 #[derive(Clone)]
 pub(super) struct AddManifestOptions {
     pub(super) save_dev: bool,
-    pub(super) save_exact: bool,
+    /// `None` follows the `save-exact` setting.
+    pub(super) save_exact: Option<bool>,
     pub(super) save_optional: bool,
     pub(super) save_peer: bool,
     /// `None` follows the `saveTypes` setting.
@@ -37,10 +38,10 @@ impl AddManifestOptions {
     pub(super) fn from_args(args: &AddArgs) -> Self {
         Self {
             save_dev: args.save_dev,
-            save_exact: args.save_exact,
+            save_exact: flag_pair(args.save_exact, args.no_save_exact),
             save_optional: args.save_optional,
             save_peer: args.save_peer,
-            save_types: types_flag(args.save_types, args.no_save_types),
+            save_types: flag_pair(args.save_types, args.no_save_types),
             network_mode: aube_registry::NetworkMode::Online,
             save_catalog: args.save_catalog_name.clone().or_else(|| {
                 if args.save_catalog {
@@ -49,7 +50,7 @@ impl AddManifestOptions {
                     None
                 }
             }),
-            workspace_protocol_override: workspace_protocol_override_from_flags(
+            workspace_protocol_override: flag_pair(
                 args.save_workspace_protocol,
                 args.no_save_workspace_protocol,
             ),
@@ -79,20 +80,14 @@ fn package_not_found_error_for_registry_with_corpus(
     crate::commands::add_supply_chain::package_not_found_error_with_corpus(name, corpus)
 }
 
-/// Map the paired `--save-workspace-protocol` / `--no-save-workspace-protocol`
-/// flags to a tri-state. `clap`'s `overrides_with` ensures only the
-/// last-typed flag survives, so at most one of the two is `true` at a
-/// time and we don't need to disambiguate. Takes the two flag bools
-/// directly so the call site in `run()` (which destructures `AddArgs`
-/// into locals) and `from_args` can share the logic without going
-/// back through the struct.
-pub(super) fn workspace_protocol_override_from_flags(save: bool, no_save: bool) -> Option<bool> {
-    if save {
-        Some(true)
-    } else if no_save {
-        Some(false)
-    } else {
-        None
+/// A switch and its declared negative as one answer: `None` when neither was
+/// given, so the setting behind them decides. Each overrides the other, so the
+/// parser keeps only the last one typed.
+pub(super) fn flag_pair(on: bool, off: bool) -> Option<bool> {
+    match (on, off) {
+        (true, _) => Some(true),
+        (_, true) => Some(false),
+        _ => None,
     }
 }
 
@@ -136,15 +131,6 @@ fn place_dep_in_manifest(
         manifest.optional_dependencies.insert(dep_name, specifier);
     } else {
         manifest.dependencies.insert(dep_name, specifier);
-    }
-}
-
-/// `--save-types` / `--no-save-types`, or `None` to follow the setting.
-pub(super) fn types_flag(save_types: bool, no_save_types: bool) -> Option<bool> {
-    match (save_types, no_save_types) {
-        (true, _) => Some(true),
-        (_, true) => Some(false),
-        _ => None,
     }
 }
 
@@ -238,7 +224,10 @@ pub(super) async fn update_manifest_for_add(
         // both pin to the exact version (empty prefix). npm and pnpm both
         // honor the `save-exact` config knob, so reading it here is the
         // npm/pnpm-compatible behavior, not nub-specific.
-        let prefix = if opts.save_exact || aube_settings::resolved::save_exact(ctx) {
+        let save_exact = opts
+            .save_exact
+            .unwrap_or_else(|| aube_settings::resolved::save_exact(ctx));
+        let prefix = if save_exact {
             String::new()
         } else {
             let raw = aube_settings::resolved::save_prefix(ctx);
@@ -714,7 +703,7 @@ pub(super) async fn update_manifest_for_add(
             && node_semver::Version::parse(&spec.range).is_ok();
         let pin_to_resolved = spec.range == default_tag
             || packument.dist_tags.contains_key(&spec.range)
-            || opts.save_exact
+            || opts.save_exact == Some(true)
             || bare_exact_npm_save_prefix;
         // Dist-tags and `--save-exact` both resolve to a concrete version
         // with the configured prefix (empty when `--save-exact`). Non-dist-tag
@@ -1325,7 +1314,7 @@ mod tests {
         AddManifestOptions {
             save_dev,
             setting_overrides: Vec::new(),
-            save_exact: false,
+            save_exact: None,
             save_optional,
             save_peer,
             save_types: Some(false),
@@ -1470,7 +1459,7 @@ mod tests {
             &["cached-only".to_string()],
             AddManifestOptions {
                 save_dev: false,
-                save_exact: false,
+                save_exact: None,
                 save_optional: false,
                 save_peer: false,
                 save_types: Some(false),
@@ -1522,7 +1511,7 @@ mod tests {
                     &[spec.to_string()],
                     AddManifestOptions {
                         save_dev: false,
-                        save_exact: false,
+                        save_exact: None,
                         save_optional: false,
                         save_peer: false,
                         save_types: Some(false),
@@ -1917,7 +1906,7 @@ mod tests {
             &["full-cached-only".to_string()],
             AddManifestOptions {
                 save_dev: false,
-                save_exact: false,
+                save_exact: None,
                 save_optional: false,
                 save_peer: false,
                 save_types: Some(false),

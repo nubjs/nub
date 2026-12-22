@@ -48,6 +48,7 @@ WORKDIR /work
 COPY --from=builder /out/nub /opt/nub/bin/nub
 COPY --from=builder /out/runtime /opt/nub/runtime
 COPY tests/pnp /opt/nub/tests/pnp
+COPY tests/lib /opt/nub/tests/lib
 RUN corepack enable
 # Sweep just the in-container Node (its bin dir), not nvm.
 CMD ["/opt/nub/tests/pnp/run-pnp-matrix.sh", "/opt/nub/bin/nub", "/usr/local/bin"]

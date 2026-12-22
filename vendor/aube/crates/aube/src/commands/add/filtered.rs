@@ -79,9 +79,12 @@ pub(super) async fn run(
         );
         super::apply_dangerously_allow_all_builds(
             &mut install_opts,
-            args.dangerously_allow_all_builds,
+            super::manifest::flag_pair(
+                args.dangerously_allow_all_builds,
+                args.no_dangerously_allow_all_builds,
+            ),
         );
-        install_opts.ignore_scripts = args.ignore_scripts;
+        install_opts.set_ignore_scripts(args.ignore_scripts);
         install_opts.workspace_filter = filter.clone();
         install_opts.run_dev_preinstall = true;
         install_opts.script_command = "add";

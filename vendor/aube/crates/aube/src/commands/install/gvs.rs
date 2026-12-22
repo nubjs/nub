@@ -768,7 +768,7 @@ impl PendingModeReset {
         cwd: &Path,
         aube_dir: &Path,
         modules_dir_name: &str,
-        planned_gvs: bool,
+        shared_store: bool,
         settings_ctx: &aube_settings::ResolveCtx<'_>,
     ) -> Option<Self> {
         let global_virtual_store =
@@ -779,12 +779,12 @@ impl PendingModeReset {
             modules_dir_name,
             &global_virtual_store,
         )?;
-        (existing != planned_gvs).then(|| Self {
+        (existing != shared_store).then(|| Self {
             cwd: cwd.to_path_buf(),
             aube_dir: aube_dir.to_path_buf(),
             modules_dir_name: modules_dir_name.to_string(),
             existing,
-            planned: planned_gvs,
+            planned: shared_store,
         })
     }
 
@@ -815,6 +815,10 @@ impl PendingModeReset {
                 .filter_map(|path| std::fs::canonicalize(path).ok())
                 .collect(),
         };
+        // First, or a reset cut short leaves state that describes what is gone.
+        state::remove_state(&self.cwd).map_err(|e| {
+            miette!("global virtual store transition: failed to remove install state: {e}")
+        })?;
         remove_dir_all_except(&modules_dir_path, &keep).map_err(|e| {
             miette!(
                 "global virtual store transition: failed to remove {}: {e}",
@@ -829,9 +833,7 @@ impl PendingModeReset {
                 )
             })?;
         }
-        state::remove_state(&self.cwd).map_err(|e| {
-            miette!("global virtual store transition: failed to remove install state: {e}")
-        })
+        Ok(())
     }
 }
 

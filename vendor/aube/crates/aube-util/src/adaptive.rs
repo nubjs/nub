@@ -334,6 +334,11 @@ impl AdaptiveLimit {
         loop {
             let waiter = self.cold.available.notified();
             tokio::pin!(waiter);
+            // Register before reading the state. `Notify` stores at most one
+            // permit, so two releases landing between the read and the first
+            // poll would otherwise wake one waiter and leave the other asleep
+            // beside a free slot.
+            waiter.as_mut().enable();
             let s = self.hot.state.load(Ordering::Acquire);
             let (inflight, limit) = unpack(s);
             if inflight < limit {
@@ -495,15 +500,10 @@ impl AdaptiveLimit {
             ) {
                 Ok(_) => {
                     /*
-                     * Wake one waiter per new permit. Tokio
-                     * `Notify` stores `notify_one` calls as permits
-                     * when no waiter is registered, so even
-                     * acquirers that are mid `notified()` future
-                     * setup pick up the signal instead of dropping
-                     * it. `notify_waiters` would lose signals to
-                     * acquirers that had not polled yet, and was
-                     * the cause of slow start under utilizing the
-                     * new capacity in earlier versions.
+                     * Wake one waiter per new permit. `acquire`
+                     * registers its waiter before it reads the
+                     * limit, so an acquirer is either registered
+                     * here or sees the new limit.
                      */
                     let added = next_limit - limit;
                     for _ in 0..added {

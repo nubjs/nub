@@ -196,7 +196,7 @@ fn bun_env_get<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
 /// `std::env`-reading wrapper over [`bun_env_entries_from`], used on the
 /// non-injected load paths (`load_*_split`, the scoped readers).
 pub(super) fn bun_env_entries_from_std() -> Vec<(String, String)> {
-    let env: Vec<(String, String)> = std::env::vars().collect();
+    let env = aube_util::env::utf8_vars();
     bun_env_entries_from(&env)
 }
 

@@ -4,8 +4,10 @@ Wall-clock comparison of `nub install` vs `pnpm install`, `bun install`, and `np
 
 ## Quick run
 
+On the disposable builder or CI only, never a developer machine: every script installs real packages with four package managers, so it exits 2 anywhere else (`tests/lib/host-guard.sh`). HOME and the XDG dirs point at a sandbox in the run's scratch dir.
+
 ```bash
-cd /path/to/nub
+# In a script for: nub scripts/remote-build.ts --job adhoc --script <file> --detach
 cargo build --release -p nub-cli
 bash tests/bench/install/run-warm-gvs.sh
 ```

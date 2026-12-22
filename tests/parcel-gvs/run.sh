@@ -15,6 +15,9 @@
 #   default versions: 2.9.3 2.10.3 2.11.0 2.12.0 2.13.3 2.16.4
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=../lib/host-guard.sh
+. "$HERE/../lib/host-guard.sh" || exit 2
+require_disposable_host "the Parcel GVS harness installs Parcel from the registry, with its native postinstalls, and builds with it"
 NUB="${1:?usage: run.sh <nub-binary> [version ...]}"
 shift || true
 VERSIONS=("$@")
@@ -25,15 +28,16 @@ printf "%-10s %-8s %-6s %-8s %s\n" VERSION INSTALL CORES BUILD RESULT
 for V in "${VERSIONS[@]}"; do
   DEST=$(mktemp -d "/tmp/nub-parcel-gvs-$V-XXXXXX")
   ISO=$(mktemp -d "/tmp/nub-parcel-gvs-iso-$V-XXXXXX")
+  # A fresh HOME and XDG tree per version: the isolated global store.
+  sandbox_user_env "$ISO"
   "$HERE/make-fixture.sh" "$DEST" "$V" >/dev/null
   ( cd "$DEST"
-    XDG_CACHE_HOME="$ISO/cache" XDG_DATA_HOME="$ISO/data" \
-      NPM_CONFIG_ENABLE_GLOBAL_VIRTUAL_STORE=true "$NUB" install >install.log 2>&1
+    NPM_CONFIG_ENABLE_GLOBAL_VIRTUAL_STORE=true "$NUB" install >install.log 2>&1
   ); IEXIT=$?
-  VS="$ISO/cache/nub/pm/virtual-store"
+  VS="$XDG_CACHE_HOME/nub/pm/virtual-store"
   CORES=$(ls -1 "$VS" 2>/dev/null | grep -cE '^@parcel\+core@' || true)
   ( cd "$DEST"
-    XDG_CACHE_HOME="$ISO/cache" XDG_DATA_HOME="$ISO/data" "$NUB" run build >build.log 2>&1
+    "$NUB" run build >build.log 2>&1
   ); BEXIT=$?
   RESULT=PASS
   if [ "$IEXIT" -ne 0 ] || [ "$BEXIT" -ne 0 ] || [ "$CORES" != 1 ]; then RESULT=FAIL; fail=1; fi

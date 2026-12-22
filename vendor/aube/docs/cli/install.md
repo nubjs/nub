@@ -8,7 +8,7 @@
 Install all dependencies
 
 ## Flags
-- **`-D --dev`** — Install only devDependencies.
+- **`-D --dev`** — Install only devDependencies. `--prod` wins over it, as in pnpm.
 - **`-P --prod`** — Skip devDependencies; install only production deps.
 
   **Aliases:** `--production`
@@ -55,7 +55,7 @@ Install all dependencies
   One of `auto` (default: detect the fastest strategy), `hardlink`, `copy`, `clone` (reflink; falls back to copy), or `clone-or-copy` (reflink with a copy fallback). Overrides `package-import-method` / `packageImportMethod` from `.npmrc` / `aube-workspace.yaml` when set.
 - **`--pnpmfile <PATH>`** — Override the local pnpmfile location.
 
-  Mirrors pnpm's `--pnpmfile <path>`. Relative paths resolve against the project root; absolute paths are used as-is. Wins over `pnpmfilePath` from `pnpm-workspace.yaml`. A typo (target missing) is a hard miss with a warning rather than a silent fallback to the default.
+  Mirrors pnpm's `--pnpmfile <path>`. Relative paths resolve against the project root; absolute paths are used as-is. Wins over the `pnpmfile` setting. A missing file fails the command.
 - **`--prefer-offline`** — Prefer cached metadata over revalidation; only hit the network on a miss.
 - **`--public-hoist-pattern <GLOB>`** — Selectively hoist matching transitive deps to the root node_modules.
 

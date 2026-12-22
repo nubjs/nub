@@ -1,3 +1,4 @@
+use aube_util::overrides::OverrideMap;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
@@ -18,7 +19,7 @@ pub(super) struct RawBunLockfile {
     /// bun 1.1+ top-level `overrides:` block (mirrors the key under
     /// the same name in package.json). Map of selector → version.
     #[serde(default)]
-    pub(super) overrides: BTreeMap<String, String>,
+    pub(super) overrides: OverrideMap,
     /// bun 1.1+ top-level `patchedDependencies:` block. Map of
     /// `pkg@version` selector → relative patch file path.
     #[serde(default, rename = "patchedDependencies")]

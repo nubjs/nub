@@ -2008,6 +2008,69 @@
         "main.cjs"
       ],
       "stdout": "require import\nrequire require"
+    },
+    {
+      "name": "an ES module imports two .cts files, one requiring the other, and a third reading require.cache",
+      "files": {
+        "package.json": "{}",
+        "c.cts": "const { y } = require(\"./d.cts\");\nexports.x = (y as number) + 1;\n",
+        "d.cts": "const y: number = 41;\nmodule.exports = { y };\n",
+        "rc.cts": "module.exports = typeof require.cache;\n",
+        "main.mts": "import c from \"./c.cts\";\nimport d from \"./d.cts\";\nimport rc from \"./rc.cts\";\nconsole.log(c.x, d.y, rc);\n"
+      },
+      "args": [
+        "main.mts"
+      ],
+      "stdout": "42 41 object",
+      "nodes": [
+        "24.8.0"
+      ]
+    },
+    {
+      "name": "an ES module imports a name two compiled export * sources share and gets the first one's",
+      "files": {
+        "package.json": "{}",
+        "a.cts": "export const x: string = \"a\";\nexport const onlyA = 1;\n",
+        "b.cts": "export const x: string = \"b\";\nexport const onlyB = 2;\n",
+        "barrel.cts": "export * from \"./a.cts\";\nexport * from \"./b.cts\";\nexport const own: number = 1;\n",
+        "main.mjs": "import { x, onlyA, onlyB, own } from \"./barrel.cts\";\nconsole.log(x, onlyA, onlyB, own);\n"
+      },
+      "args": [
+        "main.mjs"
+      ],
+      "stdout": "a 1 2 1"
+    },
+    {
+      "name": "an ES module imports the names a .cts file re-exports in its own CommonJS, from a file with no extension too",
+      "files": {
+        "package.json": "{}",
+        "a.cts": "exports.x = 1;\n",
+        "assign.cts": "export const e: number = 2;\nmodule.exports = require(\"./bare\");\n",
+        "bare": "exports.x = 1;\n",
+        "babel.cts": "export const own: number = 3;\nconst _y = require(\"./y.cjs\");\nObject.keys(_y).forEach(function (key) {\n  if (key === \"default\" || key === \"__esModule\") return;\n  if (key in exports && exports[key] === _y[key]) return;\n  Object.defineProperty(exports, key, { enumerable: true, get: function () { return _y[key]; } });\n});\n",
+        "y.cjs": "exports.z = 4;\n",
+        "barrel.cts": "module.exports = require(\"./a.cts\");\n",
+        "main.mjs": "import { x } from \"./assign.cts\";\nimport { own, z } from \"./babel.cts\";\nimport { x as bx } from \"./barrel.cts\";\nconsole.log(x, own, z, bx);\n"
+      },
+      "args": [
+        "main.mjs"
+      ],
+      "stdout": "1 3 4 1"
+    },
+    {
+      "name": "an ES module imports a name two plain CommonJS export * sources share and gets the first one's, whatever the emit calls its helper",
+      "files": {
+        "package.json": "{}",
+        "p.cjs": "exports.x = \"p\";\n",
+        "q.cjs": "exports.x = \"q\";\nexports.only = 1;\n",
+        "barrel.cts": "export * from \"./p.cjs\";\nexport * from \"./q.cjs\";\n",
+        "renamed.cts": "const __exportStar = 0;\nexport * from \"./q.cjs\";\n",
+        "main.mjs": "import { x, only } from \"./barrel.cts\";\nimport { only as renamed } from \"./renamed.cts\";\nconsole.log(x, only, renamed);\n"
+      },
+      "args": [
+        "main.mjs"
+      ],
+      "stdout": "p 1 1"
     }
 ]
 }

@@ -301,11 +301,11 @@ impl OsvBloomClient {
         // `WARN_AUBE_OSV_BLOOM_REFRESH_FAILED`. A missing or
         // mismatched on-disk pair is *not* an error here; the
         // network refresh is the authoritative recovery path.
-        let _ = self.try_load_from_disk();
-        let state = self.load_state();
-        if !is_stale(&state, max_age) && self.is_loaded() {
+        if self.load_if_fresh(max_age) {
             return Ok(());
         }
+        let _ = self.try_load_from_disk();
+        let state = self.load_state();
 
         let manifest = fetch_manifest(client, manifest_url).await?;
         if manifest.format_version != FORMAT_VERSION {
@@ -355,6 +355,19 @@ impl OsvBloomClient {
         client: &reqwest::Client,
     ) -> Result<(), BloomError> {
         self.refresh_if_stale(client, DEFAULT_MAX_AGE).await
+    }
+
+    /// Load the cached filter for probes, and say whether its last refresh is
+    /// younger than `max_age`, with no network: an offline install probes a
+    /// fresh filter, and nothing older.
+    pub fn load_if_fresh(&self, max_age: Duration) -> bool {
+        // The refresh time first: a refresh writes the filter before it, so a
+        // filter read after a fresh time is that refresh's or a newer one.
+        if is_stale(&self.load_state(), max_age) {
+            return false;
+        }
+        let _ = self.try_load_from_disk();
+        self.is_loaded()
     }
 
     pub fn is_loaded(&self) -> bool {
@@ -1009,6 +1022,37 @@ mod tests {
             .probe_lockfile(&[("evil".to_string(), "1.4.0".to_string())])
             .expect("probe against cached bloom");
         assert_eq!(hits, vec![("evil".to_string(), "1.4.0".to_string())]);
+    }
+
+    /// An offline install probes a cached filter only while its last refresh
+    /// is inside the window.
+    #[test]
+    fn load_if_fresh_loads_only_a_filter_refreshed_within_the_window() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let filter_bytes = synth_filter(&[("evil", "1")]);
+        let root = tmp.path().join(SUBDIR);
+        std::fs::create_dir_all(&root).expect("mkdir");
+        std::fs::write(root.join(FILTER_FILENAME), &filter_bytes).expect("write filter");
+        let manifest = synth_manifest(&filter_bytes, "digest");
+        std::fs::write(root.join(MANIFEST_FILENAME), manifest).expect("write manifest");
+        let refreshed = |secs_ago: u64| {
+            let now = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap();
+            let state = LocalState {
+                fetched_at: Some(format_rfc3339(now.as_secs() - secs_ago)),
+                set_digest_sha256: None,
+            };
+            let state = serde_json::to_vec(&state).expect("state json");
+            std::fs::write(root.join(STATE_FILENAME), state).expect("write state");
+            OsvBloomClient::open(tmp.path())
+        };
+        let fresh = refreshed(60);
+        assert!(fresh.load_if_fresh(DEFAULT_MAX_AGE));
+        let hits = fresh.probe_lockfile(&[("evil".to_string(), "1.4.0".to_string())]);
+        assert_eq!(hits.expect("probe"), vec![("evil".into(), "1.4.0".into())]);
+        let stale = DEFAULT_MAX_AGE.as_secs() + 60;
+        assert!(!refreshed(stale).load_if_fresh(DEFAULT_MAX_AGE));
     }
 
     /// Desynced disk: filter.bin's bytes hash to something other than

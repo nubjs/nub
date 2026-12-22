@@ -1,0 +1,46 @@
+{
+  "cases": [
+    { "platform": "linux", "env": { "XDG_CACHE_HOME": "/srv/cache" }, "home": "/home/alice", "root": "/srv/cache/nub" },
+    { "platform": "linux", "env": { "XDG_CACHE_HOME": "" }, "home": "/home/alice", "root": "/home/alice/.cache/nub" },
+    { "platform": "linux", "env": {}, "home": "/home/alice", "root": "/home/alice/.cache/nub" },
+    { "platform": "linux", "env": {}, "home": null, "root": null },
+    { "platform": "win32", "env": { "XDG_CACHE_HOME": "D:\\cache" }, "home": "C:\\Users\\alice", "root": "D:\\cache\\nub" },
+    {
+      "platform": "win32",
+      "env": { "LOCALAPPDATA": "C:\\Users\\alice\\AppData\\Local", "SystemRoot": "C:\\Windows" },
+      "home": "C:\\Users\\alice",
+      "root": "C:\\Users\\alice\\.cache\\nub"
+    },
+    {
+      "platform": "win32",
+      "env": { "LOCALAPPDATA": "C:\\Windows\\system32\\config\\systemprofile\\AppData\\Local", "SystemRoot": "C:\\Windows" },
+      "home": "C:\\Windows\\system32\\config\\systemprofile",
+      "root": "C:\\Windows\\system32\\config\\systemprofile\\AppData\\Local\\nub"
+    },
+    {
+      "platform": "win32",
+      "env": { "LOCALAPPDATA": "C:\\Windows\\system32\\config\\systemprofile\\AppData\\Local", "SystemRoot": "C:\\Windows" },
+      "home": "C:\\WINDOWS",
+      "root": "C:\\Windows\\system32\\config\\systemprofile\\AppData\\Local\\nub"
+    },
+    {
+      "platform": "win32",
+      "env": { "LOCALAPPDATA": "C:\\Users\\alice\\AppData\\Local" },
+      "home": null,
+      "root": "C:\\Users\\alice\\AppData\\Local\\nub"
+    },
+    { "platform": "win32", "env": { "SystemRoot": "C:\\Windows" }, "home": "C:\\Windows", "root": null },
+    {
+      "platform": "win32",
+      "env": { "LOCALAPPDATA": "C:\\Users\\me\\AppData\\Local", "SystemRoot": "C:\\Windows" },
+      "home": "C:\\Windows.old\\me",
+      "root": "C:\\Windows.old\\me\\.cache\\nub"
+    },
+    {
+      "platform": "win32",
+      "env": { "LOCALAPPDATA": "D:\\svc\\AppData\\Local", "windir": "D:\\WIN" },
+      "home": "d:\\win\\profiles\\svc",
+      "root": "D:\\svc\\AppData\\Local\\nub"
+    }
+  ]
+}

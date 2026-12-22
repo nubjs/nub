@@ -12,6 +12,7 @@ import os from "node:os";
 import path from "node:path";
 import { after, before, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { sandboxUserEnv } from "../lib/host-guard.mjs";
 
 const repo = process.env.NUB_INSTALLER_DIR ?? path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const windows = process.platform === "win32";
@@ -137,9 +138,8 @@ async function install({ exe, script }, scenario, version = "9.9.9") {
   const child = spawn(exe, [...args, version], {
     detached: !windows,
     env: {
-      ...env,
-      HOME: home,
-      USERPROFILE: home,
+      // The shim refresh reads XDG_DATA_HOME and LOCALAPPDATA, not just HOME.
+      ...sandboxUserEnv(home, env),
       TMPDIR: temp,
       TEMP: temp,
       TMP: temp,

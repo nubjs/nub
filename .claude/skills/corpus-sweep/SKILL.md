@@ -9,9 +9,18 @@ A sweep installs thousands of third-party package-versions and records a verdict
 verdicts feed something real — for the build jail, the capability catalog that decides what actual
 user installs are permitted. So a wrong verdict is not a flaky test, it is a shipped defect.
 
+**⛔ A sweep, a shard, and every standalone reproduction of one run only on disposable
+infrastructure** — CI, or a builder adhoc script (`nub scripts/remote-build.ts --job adhoc
+--script <file> --detach`). Never on a developer machine, nor in a container or VM on it: every
+cell installs third-party packages and runs their lifecycle scripts, and the reference arms run
+them unconfined. Every arm gets a fresh HOME and every XDG dir under a temp root
+(`sandbox_user_env` in `tests/lib/host-guard.sh`; XDG alone is not isolation), and the harness
+entry point calls `require_disposable_host` first. Debug nub builds refuse these fetches on a
+developer machine anyway.
+
 **The single most important thing in this skill: nearly every wrong conclusion comes from a
 STANDALONE REPRODUCTION THAT SILENTLY TESTED NOTHING.** The harness says a package fails. You run it
-by hand, it passes, and you conclude the harness is wrong. It is almost always the reverse.
+by hand (in a builder script), it passes, and you conclude the harness is wrong. It is almost always the reverse.
 
 ## ⛔ Before you believe any standalone reproduction
 
@@ -21,7 +30,7 @@ Run this checklist. Each line is a measured failure that produced a confident wr
 | --- | --- |
 | **Did the script actually RUN?** | `nub install` exits **0** while the trust policy skips the build entirely — `WARN ignored build scripts for N package(s)`. You must run `nub approve-builds --all` after the install. An exit code proves nothing about whether a lifecycle script executed. |
 | **Did you look for the artifact with `find -L`?** | Under the isolated linker every `node_modules` entry is a SYMLINK into the global store. Plain `find` does not follow symlinks and reports **zero** addons where `ls` shows them present. |
-| **What is on PATH?** | Restricting `PATH` to `/usr/bin` silently hands node-gyp Xcode's Python 3.9 instead of the host's 3.14 — so the Python-dependent failure you are chasing cannot reproduce. Print the resolved `python3`, `node`, and `node-gyp` versions in the probe output, not just the exit code. |
+| **What is on PATH?** | Restricting `PATH` to `/usr/bin` silently hands node-gyp a different system Python (measured on macOS: Xcode's 3.9 instead of 3.14) — so the Python-dependent failure you are chasing cannot reproduce. Print the resolved `python3`, `node`, and `node-gyp` versions in the probe output, not just the exit code. |
 | **Is each arm getting a FRESH home AND a fresh store?** | Sequential arms against a shared store make the second one warm. That confounds every A/B, and it is how four consecutive wrong answers about one package were reached. |
 | **Are you varying exactly ONE thing?** | A separate tool (`classify-broken.sh`) differing from the harness in fixture, env scrubbing, pinned Node/Python AND jail state is not a control for concurrency. |
 
@@ -76,10 +85,11 @@ rejects because a detached job cannot report completion.
 
 ## The host will fight you
 
-- **Spotlight and Time Machine index the churn.** Each cell installs a full dependency tree into a
-  fresh `$HOME`, so a sweep generates millions of file events. Measured: `fseventsd` 60%,
-  `backupd` 30%, `mds` + `spotlightknowledged` 47% — about 1.7 cores of pure overhead. Fix with
-  `touch <cache>/.metadata_never_index` and `tmutil addexclusion <cache>`, both idempotent.
+- **OS indexers can eat the box.** Each cell installs a full dependency tree into a fresh `$HOME`, so
+  a sweep generates millions of file events. When sweeps ran on a Mac, `fseventsd`, `backupd`, `mds`
+  and `spotlightknowledged` together took about 1.7 cores of pure overhead — one more reason sweeps
+  no longer run there. On a macOS CI runner, `touch <cache>/.metadata_never_index` and
+  `tmutil addexclusion <cache>` (both idempotent) remove it.
 - **High load with slow progress is not always your processes.** Check `ps -Ao pid,%cpu,comm -r`
   before assuming contention; the answer may be an OS daemon.
 - **Fixture roots leak on SIGKILL.** A harness that cleans up on normal exit does not clean up when

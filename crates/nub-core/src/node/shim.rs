@@ -74,7 +74,9 @@ pub const NODE_SHIM_LEAF_PUBLIC: &str = NODE_SHIM_LEAF;
 /// its profile line has to go with it before the new one is written, or the
 /// profile carries two blocks and the stale entry sits earlier in PATH.
 pub fn remove_node_path_block() -> Result<Vec<PathBuf>> {
-    let home = dirs_next::home_dir().context("cannot locate the home directory")?;
+    let Some(home) = shim::profile_home() else {
+        return Ok(Vec::new());
+    };
     let xdg = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
@@ -169,7 +171,7 @@ pub fn install_node_shim(nub_binary: &Path) -> Result<InstalledShim> {
 
 /// Add the node-shim PATH block to the current shell's profiles.
 pub fn add_node_path_block() -> Result<ProfileOutcome> {
-    shim::add_path_block_current_shell(&NODE_SHIM_BLOCK)
+    shim::add_path_block_current_shell(&NODE_SHIM_BLOCK, &node_shim_dir()?)
 }
 
 /// The node shim's PATH line, printed in place of the profile edit under
@@ -210,7 +212,12 @@ pub fn remove_node_shim() -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     let xdg = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
-    let changed = remove_path_block_from_profiles(&home, xdg.as_deref(), &NODE_SHIM_BLOCK)?;
+    let changed = match shim::profile_home() {
+        Some(profile_home) => {
+            remove_path_block_from_profiles(&profile_home, xdg.as_deref(), &NODE_SHIM_BLOCK)?
+        }
+        None => Vec::new(),
+    };
     Ok((removed, changed))
 }
 

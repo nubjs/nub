@@ -15,6 +15,11 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
+# `npm exec` and `bun x` fetch and run a registry package of the same name
+# whenever the local .bin is not found.
+source "$REPO_ROOT/tests/lib/host-guard.sh"
+require_disposable_host "tests/bench/bin-runner/run-pure.sh runs npm exec and bun x"
+sandbox_user_env "$(mktemp -d "${TMPDIR:-/tmp}/nub-bin-runner-env.XXXXXX")"
 NUB="${NUB:-$REPO_ROOT/target/release/nub}"
 # Resolve NUB to an absolute path: every dispatch runs in a subshell that cd's
 # into the fixture dir, so a relative NUB= must still resolve there.

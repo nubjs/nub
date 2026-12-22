@@ -31,6 +31,10 @@ on:
       # lockfile conformance harness the aube-conformance job runs.
       - "tests/aube-bats/**"
       - "tests/aube-conformance/**"
+      # The shared host guard both harnesses source, and the pinned Verdaccio
+      # vendor/aube/test/registry/start.bash runs.
+      - "tests/lib/**"
+      - "tests/registry/package*.json"
   pull_request:
     # PR CI is opt-in — request a run with `gh pr edit <n> --add-label ci`. Rationale: ci.yml.
     types: [labeled]
@@ -40,6 +44,8 @@ on:
       - ".github/workflows/aube-parity.yml"
       - "tests/aube-bats/**"
       - "tests/aube-conformance/**"
+      - "tests/lib/**"
+      - "tests/registry/package*.json"
   schedule:
     # Nightly at 06:30 UTC. The Windows conformance leg is gated off
     # pull_request; the nightly schedule keeps that coverage running on a
@@ -190,6 +196,11 @@ jobs:
           node-version: "24"
       - name: Build nub
         run: cargo build -p nub-cli
+      # vendor/aube/test/registry/start.bash runs this repo-local, pinned
+      # Verdaccio and never installs one globally.
+      - name: Install the pinned Verdaccio
+        working-directory: tests/registry
+        run: npm ci
       - name: Run aube bats suites against nub
         run: tests/aube-bats/run.sh target/debug/nub
 

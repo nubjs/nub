@@ -36,4 +36,5 @@ WORKDIR /work
 COPY --from=builder /out/nub /opt/nub/bin/nub
 COPY --from=builder /out/runtime /opt/nub/runtime
 COPY tests/docker-smoke/smoke.sh /opt/nub/tests/docker-smoke/smoke.sh
+COPY tests/lib /opt/nub/tests/lib
 CMD ["/opt/nub/tests/docker-smoke/smoke.sh", "/opt/nub/bin/nub"]

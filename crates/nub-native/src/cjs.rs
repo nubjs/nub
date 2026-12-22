@@ -51,7 +51,7 @@
 //!
 //! The pass also appends the module's export shape as a `//# nubCjsExports=` comment,
 //! which the loader reads to answer an ES module importer (transform-core
-//! `cjsFacadeSource`).
+//! `commonJsFacade`).
 
 use oxc::{
     allocator::{Allocator, ArenaVec, TakeIn},
@@ -289,9 +289,9 @@ struct CjsTransform<'a> {
     /// Declarators of an exported binding whose write the copy after their statement
     /// already covers; any other `var` declarator of it is a write that needs one.
     covered_declarators: FxHashSet<Span>,
-    /// The export shape for the loader (`//# nubCjsExports=`): every name the module
-    /// exports, its own `exports.x` writes and `Object.defineProperty(exports, …)`
-    /// calls included, and the sources of its `export *`.
+    /// The export shape for the loader (`//# nubCjsExports=`): every name the module's
+    /// `export`s declare, and the sources of its `export *`. Names the file writes to
+    /// `exports` itself are the loader's to find, with Node's own scanner.
     export_names: Vec<String>,
     star_sources: Vec<String>,
     /// Every name the file already uses, plus the ones this pass generated.
@@ -564,125 +564,6 @@ fn reference_symbol(ident: &IdentifierReference<'_>, ctx: &Ctx<'_>) -> Option<Sy
         .reference_id
         .get()
         .and_then(|id| ctx.scoping().get_reference(id).symbol_id())
-}
-
-/// The name an `exports.x = …` or `module.exports.x = …` the file writes itself
-/// gives the module: Node's CommonJS export detection finds it in `tsc`'s output,
-/// so an ES module's import of it does here too.
-fn assigned_export<'a>(target: &AssignmentTarget<'a>, ctx: &Ctx<'a>) -> Option<&'a str> {
-    let member = target.as_member_expression()?;
-    is_exports(member.object(), ctx)
-        .then(|| member.static_property_name())
-        .flatten()
-}
-
-/// The name an `Object.defineProperty(exports, "x", …)` the file writes itself gives
-/// the module, when Node's CommonJS export detection reads its descriptor.
-fn defined_export<'a>(call: &CallExpression<'a>, ctx: &Ctx<'a>) -> Option<&'a str> {
-    let Expression::StaticMemberExpression(callee) = &call.callee else {
-        return None;
-    };
-    if callee.property.name != "defineProperty" || !is_global(&callee.object, "Object", ctx) {
-        return None;
-    }
-    let [
-        target,
-        Argument::StringLiteral(name),
-        Argument::ObjectExpression(descriptor),
-    ] = &call.arguments[..]
-    else {
-        return None;
-    };
-    (detected_descriptor(descriptor) && is_exports(target.as_expression()?, ctx))
-        .then(|| name.value.as_str())
-}
-
-/// The descriptors Node's export detection reads (cjs-module-lexer), keys written
-/// as bare names: after an optional `enumerable: true`, a `value: …` whatever
-/// follows it, or a getter that ends the descriptor and only returns an identifier
-/// or a named property of one. Any other getter may run code, so Node leaves its
-/// name out and never calls it.
-fn detected_descriptor(descriptor: &ObjectExpression<'_>) -> bool {
-    let property = |i: usize| match descriptor.properties.get(i) {
-        Some(ObjectPropertyKind::ObjectProperty(property))
-            if !property.computed
-                && !property.shorthand
-                && matches!(property.kind, PropertyKind::Init) =>
-        {
-            Some(&**property)
-        }
-        _ => None,
-    };
-    let named = |i: usize, name: &str| {
-        property(i)
-            .filter(|p| matches!(&p.key, PropertyKey::StaticIdentifier(key) if key.name == name))
-    };
-    let enumerable = named(0, "enumerable")
-        .is_some_and(|p| !p.method && matches!(&p.value, Expression::BooleanLiteral(b) if b.value));
-    let at = usize::from(enumerable);
-    named(at, "value").is_some_and(|value| !value.method)
-        || (descriptor.properties.len() == at + 1
-            && named(at, "get").is_some_and(|get| plain_getter(&get.value)))
-}
-
-/// `function () { return x; }`, or `return x.y` / `return x["y"]`, `this` for `x` too: no parameters, no
-/// directive, not async or a generator.
-fn plain_getter(value: &Expression<'_>) -> bool {
-    let Expression::FunctionExpression(function) = value else {
-        return false;
-    };
-    if function.r#async
-        || function.generator
-        || !function.params.items.is_empty()
-        || function.params.rest.is_some()
-    {
-        return false;
-    }
-    let Some(body) = &function.body else {
-        return false;
-    };
-    let [Statement::ReturnStatement(ret)] = &body.statements[..] else {
-        return false;
-    };
-    if !body.directives.is_empty() {
-        return false;
-    }
-    // The lexer reads `this` as one more identifier.
-    let receiver = |expr: &Expression<'_>| {
-        matches!(
-            expr,
-            Expression::Identifier(_) | Expression::ThisExpression(_)
-        )
-    };
-    match &ret.argument {
-        Some(argument) if receiver(argument) => true,
-        Some(Expression::StaticMemberExpression(member)) => {
-            !member.optional && receiver(&member.object)
-        }
-        Some(Expression::ComputedMemberExpression(member)) => {
-            !member.optional
-                && receiver(&member.object)
-                && matches!(member.expression, Expression::StringLiteral(_))
-        }
-        _ => false,
-    }
-}
-
-/// `exports` or `module.exports`, the wrapper's own rather than a binding the file
-/// declares.
-fn is_exports(expr: &Expression<'_>, ctx: &Ctx<'_>) -> bool {
-    is_global(expr, "exports", ctx)
-        || expr.as_member_expression().is_some_and(|member| {
-            member.static_property_name() == Some("exports")
-                && is_global(member.object(), "module", ctx)
-        })
-}
-
-fn is_global(expr: &Expression<'_>, name: &str, ctx: &Ctx<'_>) -> bool {
-    let Expression::Identifier(id) = expr else {
-        return false;
-    };
-    id.name == name && reference_symbol(id, ctx).is_none()
 }
 
 fn binding_symbol(ident: &BindingIdentifier<'_>) -> Option<SymbolId> {
@@ -1151,11 +1032,6 @@ impl<'a> Traverse<'a, ()> for CjsTransform<'a> {
     }
 
     fn exit_expression(&mut self, expr: &mut Expression<'a>, ctx: &mut Ctx<'a>) {
-        if let Expression::CallExpression(call) = expr
-            && let Some(name) = defined_export(call, ctx)
-        {
-            self.note_export(name);
-        }
         match expr {
             Expression::ImportExpression(import)
                 if !self.keep_dynamic_import
@@ -1207,11 +1083,6 @@ impl<'a> Traverse<'a, ()> for CjsTransform<'a> {
                 *expr = Expression::new_void_0(span, ctx);
             }
             Expression::AssignmentExpression(assign) => {
-                if assign.operator == AssignmentOperator::Assign
-                    && let Some(name) = assigned_export(&assign.left, ctx)
-                {
-                    self.note_export(name);
-                }
                 let simple = matches!(assign.left, AssignmentTarget::AssignmentTargetIdentifier(_));
                 // `x = () => {}` names the function `x`; once `x` is `exports.x` the
                 // assignment no longer would, so the value is named explicitly.

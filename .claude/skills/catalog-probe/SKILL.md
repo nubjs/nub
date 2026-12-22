@@ -11,6 +11,10 @@ unjailed control. Its output is the build-jail catalog.
 
 Everything here is a failure that has already happened. None of it is hypothetical.
 
+## Where it runs: never on a developer machine
+
+Every probe installs registry packages and executes their lifecycle scripts, the unjailed control arm and the npm oracle arm without any confinement, and some packages download browsers or native binaries. So the probe runs only on disposable infrastructure with no developer credentials: corpus CI (`corpus-queue-runner.yml` in the corpus repo, and its `corpus-remeasure` debug dispatch) or a builder adhoc script (`nub scripts/remote-build.ts --job adhoc --script <file> --detach`, which exports `__NUB_DISPOSABLE_HOST=1`). **Never run `run-batch.sh`, `search.mjs` or a single cell on the dev Mac**, nor in a container or VM on it, whatever the package. Each cell gets a fresh HOME and every XDG dir under a temp root (`sandbox_user_env` in `tests/lib/host-guard.sh`), and a harness entry point calls `require_disposable_host` first. The commands below are what that script runs.
+
 ## Before you run anything
 
 **1. Build with the override feature, or nothing works.**

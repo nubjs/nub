@@ -668,13 +668,29 @@ runs:
     #    the project pins, provisioned on demand, and falls through to the runner's
     #    own tool when nothing is pinned. Added to PATH last so the shim dir fronts
     #    the Node bin dir the previous step exported — otherwise Node's bundled npm
-    #    would shadow the shim.
+    #    would shadow the shim. --no-modify-path because GITHUB_PATH below is what
+    #    puts the dir on PATH; a shell-profile edit would outlive the job on a
+    #    self-hosted runner.
     - name: Link package-manager shims
       if: inputs.shim != 'false'
       shell: bash
       run: |
         set -euo pipefail
-        out="$(nub pm shim)"
+        err="$RUNNER_TEMP/nub-pm-shim.stderr"
+        if ! out="$(nub pm shim --no-modify-path 2>"$err")"; then
+          cat "$err" >&2
+          grep -q 'unexpected argument' "$err" || exit 1
+          # A nub-version older than the flag also records the shim dir in the
+          # shell profile under HOME, so it runs with HOME in a scratch dir. Pinning
+          # XDG_DATA_HOME to where it already resolved keeps the shims in place.
+          echo "::warning::nub-version $(nub --version 2>/dev/null || true) predates 'nub pm shim --no-modify-path'; its shell-profile edit goes to a scratch HOME."
+          scratch_home="$RUNNER_TEMP/nub-pm-shim-home"
+          mkdir -p "$scratch_home"
+          data_home="${XDG_DATA_HOME:-}"
+          if [ -z "$data_home" ] && [ "$RUNNER_OS" != Windows ]; then data_home="$HOME/.local/share"; fi
+          out="$(env HOME="$scratch_home" ZDOTDIR="$scratch_home" ${data_home:+"XDG_DATA_HOME=$data_home"} nub pm shim 2>"$err")" || { cat "$err" >&2; exit 1; }
+        fi
+        cat "$err" >&2
         printf '%s\n' "$out"
         dir="$(printf '%s\n' "$out" | sed -n 's/^[0-9][0-9]* entries in \(.*\) (.*$/\1/p' | head -n1)"
         if [ -z "$dir" ]; then

@@ -23,11 +23,9 @@ name: Verb dispatch (one-binary platform package)
 # branch-scoped while this was an exploratory probe; a branch filter left on main would
 # name a deleted branch and silently never fire.
 #
-# The push:main leg exists for the Rust cache. GitHub scopes a cache to the ref that
-# wrote it, so a pull-request-only workflow can only ever write caches that one PR can
-# read — four ~500 MB copies per PR, charged against the repository-wide 10 GB budget
-# and evicting the shared trunk caches every other workflow restores from. Trunk writes
-# them once; every PR reads them.
+# Writes no Rust cache of its own: the dispatch job restores ci.yml's Test leg cache,
+# and the release job runs cold (see each job). Its own four caches held about 2 GB of
+# the repository's 10 GB cache limit and evicted the Test legs' caches.
 on:
   pull_request:
     # Not part of plain `ci`: request a run with `gh pr edit <n> --add-label ci-full`. Rationale: ci.yml.
@@ -36,6 +34,7 @@ on:
       - crates/nub-cli/**
       - npm/nub/**
       - tests/verb-dispatch/**
+      - tests/lib/**
       - .github/workflows/verb-dispatch.yml
   # Keep this list in step with the pull_request one above. GitHub Actions does not
   # support YAML anchors, so the two are duplicated rather than shared.
@@ -45,6 +44,7 @@ on:
       - crates/nub-cli/**
       - npm/nub/**
       - tests/verb-dispatch/**
+      - tests/lib/**
       - .github/workflows/verb-dispatch.yml
   workflow_dispatch:
 
@@ -54,6 +54,10 @@ concurrency:
 
 permissions:
   contents: read
+
+# Part of the Rust cache key: matches ci.yml, whose Test leg cache the dispatch job restores.
+env:
+  CARGO_TERM_COLOR: always
 
 jobs:
   dispatch:
@@ -71,24 +75,29 @@ jobs:
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444  # v5
         with:
           node-version: 22
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30  # stable # zizmor: ignore[impostor-commit,ref-version-mismatch] dtolnay force-pushes its version tags, so pinned SHAs go unreachable; commit verified genuine upstream
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
         with:
-          key: verb-dispatch-${{ matrix.os }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # Restores ci.yml's Test leg cache and writes none (see daily-driver.yml).
+          shared-key: ci-test-${{ runner.os }}
+          save-if: false
+          workspaces: |
+            .
+            crates/nub-native
 
-      # `fast` (not `release`): the probe asserts DISPATCH, which is independent of
+      # Debug (not `release`): the probe asserts DISPATCH, which is independent of
       # optimization level, and release's thin-LTO would roughly triple the job for
-      # nothing. Feature set is the default — `embed-runtime` changes the binary's size,
-      # not which verb it selects.
+      # nothing. The dev profile is the one the Test leg cache holds. Feature set is the
+      # default — `embed-runtime` changes the binary's size, not which verb it selects.
       - name: Build nub
-        run: cargo build -p nub-cli --profile fast
+        run: cargo build -p nub-cli
 
       - name: Verb dispatch probe
         shell: bash
         run: |
-          BIN="target/fast/nub"
-          [ "${{ matrix.os }}" = "windows-latest" ] && BIN="target/fast/nub.exe"
-          test -f "$BIN" || { echo "::error::no binary at $BIN"; ls -R target/fast | head -40; exit 1; }
+          BIN="target/debug/nub"
+          [ "${{ matrix.os }}" = "windows-latest" ] && BIN="target/debug/nub.exe"
+          test -f "$BIN" || { echo "::error::no binary at $BIN"; ls -R target/debug | head -40; exit 1; }
           node tests/verb-dispatch/probe.mjs "$BIN"
 
       # Size is the whole point of the change: assert the packaged bin/ actually halved
@@ -97,14 +106,14 @@ jobs:
       - name: Packaged size
         shell: bash
         run: |
-          BIN="target/fast/nub"; EXT=""
-          [ "${{ matrix.os }}" = "windows-latest" ] && { BIN="target/fast/nub.exe"; EXT=".exe"; }
+          BIN="target/debug/nub"; EXT=""
+          [ "${{ matrix.os }}" = "windows-latest" ] && { BIN="target/debug/nub.exe"; EXT=".exe"; }
           mkdir -p pkgprobe/bin && cp "$BIN" "pkgprobe/bin/nub$EXT"
           one=$(wc -c < "pkgprobe/bin/nub$EXT")
           echo "one binary : $one bytes"
           echo "two (today): $((one * 2)) bytes"
           echo "cnpm cap   : 83886080 bytes"
-          echo "NOTE: a fast-profile binary is larger than the shipped release build;"
+          echo "NOTE: a debug binary is larger than the shipped release build;"
           echo "      this reports the RATIO, not the published size."
 
   # A REAL MSVC release binary for the Windows VM timing run. Provisioning the VS C++
@@ -128,10 +137,9 @@ jobs:
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444  # v5
         with:
           node-version: 22
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
-        with:
-          key: verb-dispatch-release-${{ matrix.os }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # No Rust cache: no other job builds this release binary, and its caches held about
+      # 0.9 GB of the repo's 10 GB cache limit, evicting the Test legs' caches. Building
+      # cold measured 4 minutes longer on Linux and 7 on Windows, on a job nothing waits on.
 
       # RELEASE, not `fast`: the question is about the shipped binary. A fast build
       # carries debuginfo at roughly 3x the size, which moves image-load time and would

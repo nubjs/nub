@@ -4,11 +4,11 @@ use super::bin_linking::{
 };
 use super::dep_selection::DepSelection;
 use super::lifecycle::{
-    JailBuildPolicy, run_dep_lifecycle_scripts, run_importer_lifecycle, run_link_lifecycle_scripts,
-    trash_failed_optional_links, unreviewed_dep_builds,
+    BuildCandidates, JailBuildPolicy, run_dep_lifecycle_scripts, run_importer_lifecycle,
+    run_link_lifecycle_scripts, trash_failed_optional_links, unreviewed_dep_builds,
 };
 use super::side_effects_cache::{
-    SideEffectsCacheConfig, SideEffectsCacheLocation, side_effects_cache_root,
+    SideEffectsCacheConfig, SideEffectsCacheLocation, forget_unbuilt, side_effects_cache_root,
 };
 use super::summary::{print_direct_dependency_summary, should_print_human_install_summary};
 use super::sweep::sweep_orphaned_aube_entries;
@@ -20,6 +20,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) struct FinalizePhaseInput<'a> {
     pub(super) cwd: &'a std::path::Path,
+    pub(super) tree_change: state::TreeChange,
+    /// This run is inside one of the scripts of another install of the project.
+    pub(super) nested: bool,
     pub(super) settings_ctx: &'a aube_settings::ResolveCtx<'a>,
     pub(super) store: &'a aube_store::Store,
     pub(super) graph: &'a aube_lockfile::LockfileGraph,
@@ -27,6 +30,8 @@ pub(super) struct FinalizePhaseInput<'a> {
     pub(super) ws_dirs: &'a BTreeMap<String, std::path::PathBuf>,
     pub(super) has_workspace: bool,
     pub(super) manifests: &'a [(String, aube_manifest::PackageJson)],
+    /// What the install read from each `package.json`, by importer path.
+    pub(super) manifest_reads: &'a BTreeMap<String, state::ManifestRead>,
     pub(super) manifest: &'a aube_manifest::PackageJson,
     pub(super) lifecycle_manifests: &'a [(String, aube_manifest::PackageJson)],
     /// The importers that run their own lifecycle hooks
@@ -45,7 +50,11 @@ pub(super) struct FinalizePhaseInput<'a> {
     pub(super) stats: &'a aube_linker::LinkStats,
     pub(super) managed_bin_links: &'a ManagedBinLinks,
     pub(super) node_linker: aube_linker::NodeLinker,
-    pub(super) planned_gvs: bool,
+    /// Whether the linker put the packages in the shared store: what it did,
+    /// not what was requested. `.modules.yaml` records it, and the next
+    /// install's mode-change check reads it back, so recording the request
+    /// made every install after the first wipe a hoisted project's tree.
+    pub(super) shared_store: bool,
     pub(super) virtual_store_only: bool,
     pub(super) current_leaf_hashes: Option<BTreeMap<String, String>>,
     pub(super) current_subtree_hashes: Option<BTreeMap<String, String>>,
@@ -61,7 +70,7 @@ pub(super) struct FinalizePhaseInput<'a> {
     pub(super) side_effects_cache_setting: bool,
     pub(super) side_effects_cache_readonly_setting: bool,
     pub(super) strict_dep_builds_setting: bool,
-    pub(super) ignore_scripts: bool,
+    pub(super) scripts: crate::commands::LifecycleScripts,
     pub(super) skip_root_lifecycle: bool,
     /// The lockfile read was npm's, so a `file:` directory link carries
     /// npm's link build pass ([`run_link_lifecycle_scripts`]).
@@ -71,6 +80,8 @@ pub(super) struct FinalizePhaseInput<'a> {
     pub(super) workspace_selection: Option<std::collections::BTreeSet<String>>,
     /// See [`crate::state::InstallState::local_drift_accepted`].
     pub(super) local_drift_accepted: bool,
+    /// See [`crate::state::InstallState::advisory_vetting_owed`].
+    pub(super) advisory_vetting_owed: bool,
     pub(super) dep_selection: DepSelection,
     pub(super) cli_flags: &'a [(String, String)],
     pub(super) cached_count: usize,
@@ -133,11 +144,11 @@ fn lifecycle_delta_filter(
         return None;
     }
     // The filter's premise is "content hash unchanged ⇒ this package still has
-    // whatever its build left behind". That premise is upheld on the linker
-    // side: the hoisted pass reuses a placement whenever the driver can prove
-    // it unchanged (see `reusable_hoisted_placements`), and reports whatever it
-    // wiped and refilled instead, which is `refilled` here and is rebuilt. The
-    // two halves have to stay in step; loosening either one silently deletes
+    // whatever its build left behind". For a package directory that is put in
+    // place whole, the build's marker goes with the directory, and the runner
+    // looks for it (`BuildCandidates::Changed`). The hoisted pass refills a
+    // directory under a marker that stays, so it reports what it refilled,
+    // which is `refilled` here and is rebuilt. Loosening that silently deletes
     // build output (nubjs/nub#610).
     let prior_policy_hash = state::read_state_dep_build_policy_hash(cwd)?;
     if prior_policy_hash != dep_build_policy_hash {
@@ -237,6 +248,8 @@ fn select_previously_unreviewed_now_allowed(
 pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette::Result<()> {
     let FinalizePhaseInput {
         cwd,
+        tree_change,
+        nested,
         settings_ctx,
         store,
         graph,
@@ -244,6 +257,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         ws_dirs,
         has_workspace,
         manifests,
+        manifest_reads,
         manifest,
         lifecycle_manifests,
         project_hook_importers,
@@ -257,7 +271,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         stats,
         managed_bin_links,
         node_linker,
-        planned_gvs,
+        shared_store,
         virtual_store_only,
         current_leaf_hashes,
         current_subtree_hashes,
@@ -270,11 +284,12 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         side_effects_cache_setting,
         side_effects_cache_readonly_setting,
         strict_dep_builds_setting,
-        ignore_scripts,
+        scripts,
         skip_root_lifecycle,
         npm_link_lifecycle,
         workspace_selection,
         local_drift_accepted,
+        advisory_vetting_owed,
         dep_selection,
         cli_flags,
         cached_count,
@@ -310,7 +325,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
             node_linker,
             has_workspace,
             virtual_store_only,
-            ignore_scripts,
+            ignore_scripts: scripts.ignored(),
             has_any_allow_rule: build_policy.has_any_allow_rule(),
             floor_may_allow_any: default_trust_floor.may_allow_any(),
             preserved: Some(&preserved),
@@ -338,7 +353,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
     }
 
     if !virtual_store_only {
-        let virtual_store_dir = if planned_gvs && node_linker == aube_linker::NodeLinker::Isolated {
+        let virtual_store_dir = if shared_store {
             store.virtual_store_dir()
         } else {
             aube_dir.to_path_buf()
@@ -346,7 +361,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         gvs::write_modules_metadata(cwd, graph_for_link, modules_dir_name, &virtual_store_dir)
             .into_diagnostic()
             .wrap_err_with(|| format!("failed to write {modules_dir_name}/.modules.yaml"))?;
-        if planned_gvs && node_linker == aube_linker::NodeLinker::Isolated {
+        if shared_store {
             gvs::patch_legacy_vite_copies(
                 aube_dir,
                 graph_for_link,
@@ -359,13 +374,21 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         }
     }
 
+    for dep_path in &stats.hoisted_refilled {
+        if let Some(pkg) = graph_for_link.packages.get(dep_path)
+            && let Some(package_dir) = placements_ref.and_then(|p| p.package_dir(dep_path))
+        {
+            forget_unbuilt(package_dir, &pkg.name)?;
+        }
+    }
+
     let dep_build_policy_hash = dep_build_policy_hash(
         build_policy,
         default_trust_floor,
         node_version,
         &aube_scripts::resolved_shell_id(),
     );
-    let lifecycle_delta_filter = if ignore_scripts {
+    let lifecycle_delta_filter = if scripts.ignored() {
         None
     } else {
         lifecycle_delta_filter(
@@ -408,7 +431,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
     // itself has no allow rules, so it keeps the phase alive too.
     let mut builds_not_attempted: Vec<String> = Vec::new();
     if super::default_trust::dep_build_scripts_may_run(
-        ignore_scripts,
+        scripts.ignored(),
         build_policy.has_any_allow_rule(),
         default_trust_floor.may_allow_any(),
     ) && !virtual_store_only
@@ -426,8 +449,9 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
                     SideEffectsCacheConfig::RestoreAndSave(location)
                 }
             })
-            .unwrap_or(SideEffectsCacheConfig::Disabled);
+            .unwrap_or(SideEffectsCacheConfig::Disabled { node_version });
         let lifecycle_outcome = run_dep_lifecycle_scripts(
+            scripts,
             cwd,
             modules_dir_name,
             aube_dir,
@@ -435,12 +459,15 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
             build_policy,
             default_trust_floor,
             virtual_store_dir_max_length,
-            cfg!(windows) && planned_gvs && node_linker == aube_linker::NodeLinker::Isolated,
+            cfg!(windows) && shared_store,
             child_concurrency,
             placements_ref,
             side_effects_cache,
             jail_policy,
-            lifecycle_delta_filter.as_ref(),
+            lifecycle_delta_filter
+                .as_ref()
+                .map_or(BuildCandidates::All, BuildCandidates::Changed),
+            Some(tree_change.began()),
             None,
         )
         .await?;
@@ -469,13 +496,19 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
     }
 
     // 7a. npm's link build pass, between the dependency builds and the
-    //     root's own hooks, where npm runs it. Same gates as 7b, minus the
-    //     root-lifecycle skip: a link target is not the root.
-    if npm_link_lifecycle && !ignore_scripts && !virtual_store_only {
+    //     root's own hooks, where npm runs it. A link target is not the root,
+    //     so the root-lifecycle skip does not apply, and a run inside one of
+    //     the project's scripts is decided per directory, in the pass.
+    if npm_link_lifecycle && !scripts.ignored() && !virtual_store_only {
         let phase_start = std::time::Instant::now();
-        let outcome =
-            run_link_lifecycle_scripts(cwd, modules_dir_name, graph_for_link, lifecycle_manifests)
-                .await?;
+        let outcome = run_link_lifecycle_scripts(
+            scripts,
+            cwd,
+            modules_dir_name,
+            graph_for_link,
+            lifecycle_manifests,
+        )
+        .await?;
         phase_timings.record("link_lifecycle", phase_start.elapsed());
         if !outcome.failed_optional.is_empty() {
             // A failed optional link leaves the tree, its bins with it, and
@@ -512,7 +545,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
     //     `node_modules/.bin`, which doesn't exist in that mode.
     //     A hook that's not defined in package.json is a silent no-op.
     //     A hook that exits non-zero fails the install (fail-fast, matching pnpm).
-    if !ignore_scripts && !virtual_store_only && !skip_root_lifecycle {
+    if scripts.project_hooks() && !virtual_store_only && !skip_root_lifecycle {
         let phase_start = std::time::Instant::now();
         let include_dev = !dep_selection.prod_only();
         let mut projects: Vec<_> = project_hook_importers.iter().collect();
@@ -529,6 +562,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
                     continue;
                 }
                 run_importer_lifecycle(
+                    scripts,
                     cwd,
                     &project_dir,
                     importer_path,
@@ -563,7 +597,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
     // The same walk also separates out the builds this run deferred for
     // a reason it invented rather than one the config decided — see
     // `UnreviewedScan::deferred`.
-    let scan = if !ignore_scripts && !virtual_store_only {
+    let scan = if !scripts.ignored() && !virtual_store_only {
         unreviewed_dep_builds(
             aube_dir,
             graph_for_link,
@@ -588,7 +622,10 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
     deferred_dep_builds.sort();
     deferred_dep_builds.dedup();
 
-    if !virtual_store_only && workspace_selection.is_none() {
+    // A script that ran another install in this project left that one's tree, and
+    // that one's state with it.
+    let describes_tree = tree_change.is_latest();
+    if describes_tree && !virtual_store_only && workspace_selection.is_none() {
         state::write_linked_graph(cwd, graph_for_link)
             .into_diagnostic()
             .wrap_err("failed to record the linked graph")?;
@@ -601,7 +638,8 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
     // per-package hashes: they would describe the whole graph to the
     // next install's delta passes, which would then skip linking and
     // building what this one never touched.
-    if !virtual_store_only && !dep_selection.is_filtered() {
+    let records_tree = describes_tree && !virtual_store_only && !dep_selection.is_filtered();
+    if records_tree {
         let phase_start = std::time::Instant::now();
         let scoped = workspace_selection.is_some();
         // Fingerprint every package in the final graph so the next
@@ -627,14 +665,18 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
             let graph_lthash = hex::encode(delta::lthash_of(&package_content_hashes).digest());
             (package_content_hashes, package_subtree_hashes, graph_lthash)
         };
-        let mut package_json_hashes =
-            state::collect_package_json_hashes_from_manifests(cwd, manifests);
-        // An npm `file:` directory's manifest feeds the lockfile as a member's
-        // does, so an edit to it must miss the warm path too.
-        package_json_hashes.extend(state::collect_package_json_hashes(
+        // What the install resolved from, not what the files hold now: an edit
+        // made while it ran was not installed. An npm `file:` directory's
+        // manifest feeds the lockfile as a member's does, so an edit to it
+        // must miss the warm path too.
+        let package_jsons = state::package_json_reads(
             cwd,
-            graph.file_link_importers(),
-        ));
+            manifests
+                .iter()
+                .map(|(rel, _)| rel.as_str())
+                .chain(graph.file_link_importers()),
+            manifest_reads,
+        );
         // One parse for every prior-install field this block consumes.
         // The per-field accessors each re-parse the full O(graph) state
         // file; on a large monorepo that was four parses of the same
@@ -759,12 +801,12 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
             cwd,
             state::WriteStateInput {
                 section_filtered: dep_selection.prod_or_dev_axis(),
-                package_json_hashes,
+                package_jsons,
                 cli_flags,
                 package_content_hashes,
                 graph_lthash,
                 package_subtree_hashes,
-                dep_build_policy_hash: if ignore_scripts {
+                dep_build_policy_hash: if scripts.ignored() {
                     String::new()
                 } else {
                     dep_build_policy_hash
@@ -779,10 +821,11 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
                     aube_dir,
                     virtual_store_dir_max_length,
                     placements: placements_ref,
-                    use_global_virtual_store: planned_gvs,
+                    use_global_virtual_store: shared_store,
                 },
                 unreviewed_builds: unreviewed_builds_for_state,
                 deferred_dep_builds,
+                advisory_vetting_owed,
                 workspace_selection,
                 local_drift_accepted,
             },
@@ -792,12 +835,9 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         phase_timings.record("state", phase_start.elapsed());
     }
 
-    // The tree now matches the state just written, so the next hoisted
-    // install may reuse placements. Deliberately after the state write: if
-    // that failed we bailed above and the sentinel stays, which costs a
-    // wipe-and-refill next time rather than trusting a tree we cannot
-    // describe.
-    state::clear_link_in_progress(cwd);
+    // After the state write: if that failed we bailed above, and the tree
+    // stays marked rather than trusted as one we cannot describe.
+    tree_change.finish(nested, records_tree);
 
     // 8a. Sweep orphaned `.aube/<dep_path>` entries older than
     //     `modulesCacheMaxAge`. The "in use" set is built from the
@@ -876,11 +916,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
     // The embedder's report slot. Placed here so a host's own end-of-install
     // block lands above the success line rather than after it. Inert with no
     // hook registered, which is every standalone aube run.
-    super::emit_pre_summary(
-        cwd,
-        planned_gvs && node_linker == aube_linker::NodeLinker::Isolated,
-        install_is_noop,
-    );
+    super::emit_pre_summary(cwd, shared_store, install_is_noop);
     if let Some(p) = prog_ref {
         p.print_install_summary(
             stats.packages_linked,
@@ -1038,7 +1074,7 @@ mod tests {
             &dir,
             state::WriteStateInput {
                 section_filtered: false,
-                package_json_hashes: BTreeMap::new(),
+                package_jsons: BTreeMap::new(),
                 cli_flags: &[],
                 package_content_hashes: recorded.clone(),
                 graph_lthash: String::new(),
@@ -1056,6 +1092,7 @@ mod tests {
                 },
                 unreviewed_builds: Vec::new(),
                 deferred_dep_builds: Vec::new(),
+                advisory_vetting_owed: false,
                 workspace_selection: None,
                 local_drift_accepted: false,
             },

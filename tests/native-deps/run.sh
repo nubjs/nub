@@ -29,6 +29,9 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../lib/host-guard.sh
+. "$HERE/../lib/host-guard.sh"
+require_disposable_host "the native-deps harness installs registry packages whose postinstall scripts download binaries and compile addons"
 
 NUB_ARG="${1:?usage: run.sh <path-to-nub>}"
 NUB="$(cd "$(dirname "$NUB_ARG")" && pwd)/$(basename "$NUB_ARG")"
@@ -57,17 +60,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# NOTE: unlike the brand-sweep and conformance harnesses, this one does NOT
-# sandbox HOME or XDG_CACHE_HOME. The reason: the default-trust floor requires
-# the OSV advisory gate to have run (`osv_gate_active = true`). The OSV gate
-# depends on nub's packument cache, which lives in $XDG_CACHE_HOME/nub/pm/ —
-# a completely cold sandbox defeats the gate, causing the floor to fall back to
-# deny (`ERR_NUB_IGNORED_BUILDS`) instead of the expected allow+
-# disclose path. On CI (ubuntu-latest),
-# the runner has network access and the XDG cache starts cold — but the
-# resolver warms it during the resolve phase before the scripts phase, so the
-# OSV gate runs and the floor fires correctly. Sandboxing the project dirs
-# (node_modules, lockfile) is enough isolation for this test's purpose.
+# HOME and every XDG dir live in the sandbox. The default-trust floor needs the
+# OSV advisory gate to have run (`osv_gate_active = true`), which reads nub's
+# packument cache under $XDG_CACHE_HOME/nub/pm/. The cache starts cold here, as
+# it does on a fresh CI runner: the resolver warms it during the resolve phase,
+# before the scripts phase, so the gate runs and the floor fires.
+sandbox_user_env "$SANDBOX_ROOT"
 
 # ── Fixture: esbuild + better-sqlite3 (both on the floor allowlist) ──────────
 echo "── floor-allowed native builds ──────────────────────────────────────────"

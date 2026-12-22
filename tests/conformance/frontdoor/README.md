@@ -61,7 +61,7 @@ Assertion verbs (run by `run.sh`):
 ```sh
 # build the dev nub first (see the dev-loop skill), then:
 tests/conformance/frontdoor/run.sh /path/to/nub                 # hermetic doc-mode core (every-PR leg)
-REF=1 tests/conformance/frontdoor/run.sh /path/to/nub           # also real-PM diffs (opt-in leg; needs PMs)
+REF=1 tests/conformance/frontdoor/run.sh /path/to/nub           # also real-PM diffs (opt-in leg; needs PMs; CI or the disposable builder only)
 tests/conformance/frontdoor/run.sh /path/to/nub run-flag        # one surface
 KEEP=1 tests/conformance/frontdoor/run.sh /path/to/nub          # keep sandbox for forensics
 ```

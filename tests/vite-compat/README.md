@@ -56,8 +56,11 @@ the run PROVES both paths fire on real frameworks — not just on raw `vite`.
 
 ## How to run
 
+On CI or the disposable builder only, never a developer machine: the scaffolders and `npx vite` run third-party code, so both scripts exit 2 anywhere else (`tests/lib/host-guard.sh`). `driver.sh` points HOME and the XDG dirs at a temp sandbox.
+
 ```sh
-export NUB=~/.cache/nub/worktrees/vite-build-target/fast/nub   # or target/fast/nub
+# In a script for: nub scripts/remote-build.ts --job adhoc --script <file> --detach
+export NUB="$NUB_BIN"
 # one framework, already scaffolded into <dir>, dev binds :5180
 tests/vite-compat/driver.sh <dir> "npx vite dev --port 5180 --host 127.0.0.1" "npx vite build" 5180
 ```

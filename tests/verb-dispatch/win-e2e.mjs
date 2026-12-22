@@ -20,6 +20,10 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { requireDisposableHost, sandboxUserEnv } from "../lib/host-guard.mjs";
+
+// npm resolves the packed package's optionalDependencies against the registry.
+requireDisposableHost("tests/verb-dispatch/win-e2e.mjs runs a real npm global install");
 
 const [nativeSrc, launcherSrc, oldLaunchJs] = process.argv.slice(2).map((p) => path.resolve(p));
 const isWin = process.platform === "win32";
@@ -83,8 +87,11 @@ const npmCliPath = fs.existsSync(npmCli)
 // the global node_modules, and every dispatch fails with "package is not installed".
 // A tarball is copied, which is what a registry install does, and packing also honours
 // the `files` field so we ship what a publish would.
+// npm's cache and config go to a scratch HOME; the global install goes to `prefix`.
+const npmEnv = sandboxUserEnv(path.join(root, "user-env"));
 const pack = spawnSync(process.execPath, [npmCliPath, "pack", rootDir, "--pack-destination", root], {
   encoding: "utf8",
+  env: npmEnv,
 });
 const tgz = (pack.stdout ?? "").trim().split(/\r?\n/).filter((l) => l.endsWith(".tgz")).pop();
 if (pack.status !== 0 || !tgz) {
@@ -93,7 +100,7 @@ if (pack.status !== 0 || !tgz) {
 }
 const install = spawnSync(process.execPath, [
   npmCliPath, "install", "-g", path.join(root, tgz ?? ""), "--prefix", prefix, "--no-audit", "--no-fund",
-], { encoding: "utf8" });
+], { encoding: "utf8", env: npmEnv });
 if (install.status !== 0) {
   console.log(install.stdout, install.stderr);
   no(`npm install -g failed (exit ${install.status})`);

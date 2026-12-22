@@ -44,6 +44,17 @@ import path from "node:path";
 import os from "node:os";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { requireDisposableHost, sandboxUserEnv } from "../lib/host-guard.mjs";
+
+// Node's own test files, and the other runtimes under comparison, are third-party code.
+requireDisposableHost("runs Node's own test suite across runtimes");
+// Every runtime, test and version probe runs with a scratch HOME and user dirs,
+// the same for all, plus the disposable-host verdict the gate above accepted.
+const USER_DIRS = Object.fromEntries(
+  Object.entries(sandboxUserEnv(fs.mkdtempSync(path.join(os.tmpdir(), "nub-cross-runtime-env-")))).filter(([k]) =>
+    /^(HOME|USERPROFILE|ZDOTDIR|XDG_\w+|APPDATA|LOCALAPPDATA|npm_config_userconfig|__NUB_HOST_GUARD|__NUB_SANDBOX_ROOT|__NUB_DISPOSABLE_HOST|GITHUB_ACTIONS)$/.test(k),
+  ),
+);
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, "../..");
@@ -119,7 +130,7 @@ function scrub(s) {
   if (nubRoot === undefined) nubRoot = (/^(.*)\/target\/[^/]+\/nub$/.exec(path.resolve(BINS.nub)) || [])[1] || null;
   let out = s.split(SUITE).join("<corpus>").split(REPO).join("<repo>");
   if (nubRoot) out = out.split(nubRoot).join("<nub>");
-  return out.split(HOME).join("~");
+  return out.split(USER_DIRS.HOME).join("~").split(HOME).join("~");
 }
 // Bun's tracker universe: parallel/ + sequential/ (+ the addon dirs we cannot run).
 const BUN_LENS_DIRS = new Set(["parallel", "sequential"]);
@@ -477,7 +488,7 @@ function runOne(runtime, relPath, source, serialId) {
     try {
       child = spawn(bin, args, {
         cwd: SUITE,
-        env: { PATH: process.env.PATH, HOME: process.env.HOME, ...env },
+        env: { PATH: process.env.PATH, ...USER_DIRS, ...env },
         stdio: [stdinFd ?? "ignore", "pipe", "pipe"],
         // Own process group so a timed-out test's servers/workers (grandchildren)
         // die WITH the leader. Without this, killing only child.pid leaves them
@@ -939,7 +950,11 @@ async function main() {
 
 import { execSync } from "node:child_process";
 function capture(cmd, cwd) {
-  try { return execSync(cmd, { encoding: "utf8", cwd, stdio: ["ignore", "pipe", "ignore"] }).trim(); } catch { return "?"; }
+  try {
+    return execSync(cmd, { encoding: "utf8", cwd, stdio: ["ignore", "pipe", "ignore"], env: { ...process.env, ...USER_DIRS } }).trim();
+  } catch {
+    return "?";
+  }
 }
 
 main().catch((e) => { console.error(e); process.exit(1); });

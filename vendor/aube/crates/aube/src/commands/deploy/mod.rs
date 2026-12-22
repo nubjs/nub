@@ -351,14 +351,13 @@ pub async fn run(
             register_in_store: true,
             mode,
             dep_selection: dep_selection_for_args(&args),
-            ignore_pnpmfile: false,
+            ignore_pnpmfile: None,
             pnpmfile: None,
             global_pnpmfile: None,
             // A fresh install into the deploy target, not a stage
             // chained after one — it runs the hook itself.
             pre_resolution_hook_already_ran: false,
             root_preinstall_already_ran: false,
-            ignore_scripts: false,
             dry_run: false,
             lockfile_only: false,
             merge_git_branch_lockfiles: false,

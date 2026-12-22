@@ -31,12 +31,14 @@ SSR/preview server), which is where a GVS break that dev masks tends to surface.
 
 ## Running
 
+On CI or the disposable builder only, never a developer machine: the scaffolders and installs run third-party code, so the scripts exit 2 anywhere else (`tests/lib/host-guard.sh`). `matrix.sh` points HOME and the XDG dirs at a sandbox under its output dir.
+
 ```sh
-# build the dev binary first (see AGENTS.md dev-loop): cargo build -p nub-cli --profile fast
-tests/framework-matrix/matrix.sh -b target/fast/nub                    # all frameworks
-tests/framework-matrix/matrix.sh -b target/fast/nub vite-react astro   # a subset
-tests/framework-matrix/matrix.sh -b target/fast/nub --force-gvs        # force GVS on (non-excluded)
-tests/framework-matrix/matrix.sh -b target/fast/nub --isolate-store    # fresh per-framework store (genuine cold)
+# In a script for: nub scripts/remote-build.ts --job adhoc --script <file> --detach
+tests/framework-matrix/matrix.sh -b "$NUB_BIN"                    # all frameworks
+tests/framework-matrix/matrix.sh -b "$NUB_BIN" vite-react astro   # a subset
+tests/framework-matrix/matrix.sh -b "$NUB_BIN" --force-gvs        # force GVS on (non-excluded)
+tests/framework-matrix/matrix.sh -b "$NUB_BIN" --isolate-store    # fresh per-framework store (genuine cold)
 ```
 
 `frameworks.sh list` prints the known names. Each scaffolder is pinned via a

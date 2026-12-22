@@ -162,6 +162,105 @@ pub(super) fn discover_workspace_members(project_dir: &Path, patterns: &[String]
     members.into_iter().collect()
 }
 
+/// The package standing for a workspace that a published package depends on.
+/// It carries no version of its own: the tree links to the folder.
+pub(super) fn workspace_link_package(name: &str, dir: &Path) -> crate::LockedPackage {
+    let source = crate::LocalSource::Link(dir.to_path_buf());
+    crate::LockedPackage {
+        name: name.to_string(),
+        version: "0.0.0".to_string(),
+        dep_path: source.dep_path(name),
+        local_source: Some(source),
+        ..Default::default()
+    }
+}
+
+/// A project's own required peers that none of its sections declares, linked
+/// to what the install already holds: a workspace in range, the root's own
+/// copy, or else the newest version in range among the packages `reached`.
+/// Yarn installs none of them, but it links every workspace and hoists most
+/// packages to the root, where the project finds them; an isolated layout has
+/// to link them, as the npm reader and a fresh resolve with
+/// `auto-install-peers` do. A peer nothing installed satisfies stays out, as
+/// Yarn leaves it unmet, and the project still reaches whatever copy the root
+/// has. A leftover entry nothing requests is not installed, so it is no
+/// candidate.
+pub(super) fn importer_peers(
+    pj: &aube_manifest::PackageJson,
+    root: &[crate::DirectDep],
+    packages: &std::collections::BTreeMap<String, crate::LockedPackage>,
+    reached: &std::collections::BTreeSet<String>,
+    workspace_link: impl Fn(&str, &str) -> Option<String>,
+    record_specifier: bool,
+) -> Vec<crate::DirectDep> {
+    let in_range = |pkg: &crate::LockedPackage, range: &str| {
+        pkg.alias_of.is_none()
+            && pkg.local_source.is_none()
+            && version_satisfies(&pkg.version, range)
+    };
+    pj.peer_dependencies
+        .iter()
+        .filter(|(name, _)| {
+            !pj.peer_dependency_is_optional(name)
+                && !pj.dependencies.contains_key(*name)
+                && !pj.dev_dependencies.contains_key(*name)
+                && !pj.optional_dependencies.contains_key(*name)
+        })
+        .filter_map(|(name, range)| {
+            let dep_path = workspace_link(name, range)
+                .or_else(|| {
+                    root.iter()
+                        .find(|d| d.name == *name)
+                        .filter(|d| {
+                            packages
+                                .get(&d.dep_path)
+                                .is_some_and(|p| in_range(p, range))
+                        })
+                        .map(|d| d.dep_path.clone())
+                })
+                .or_else(|| {
+                    reached
+                        .iter()
+                        .filter_map(|key| packages.get(key))
+                        .filter(|p| p.name == *name && in_range(p, range))
+                        .filter_map(|p| Some((node_semver::Version::parse(&p.version).ok()?, p)))
+                        .max_by(|a, b| a.0.cmp(&b.0))
+                        .map(|(_, p)| p.dep_path.clone())
+                })?;
+            Some(crate::DirectDep {
+                name: name.clone(),
+                dep_path,
+                dep_type: crate::DepType::Production,
+                specifier: record_specifier.then(|| range.clone()),
+            })
+        })
+        .collect()
+}
+
+/// Every package the importers' declared dependencies reach, through any
+/// section and any edge: what Yarn installs.
+pub(super) fn reached<'a>(
+    declared: impl IntoIterator<Item = &'a crate::DirectDep>,
+    packages: &std::collections::BTreeMap<String, crate::LockedPackage>,
+) -> std::collections::BTreeSet<String> {
+    let mut queue: Vec<String> = declared
+        .into_iter()
+        .filter(|dep| packages.contains_key(&dep.dep_path))
+        .map(|dep| dep.dep_path.clone())
+        .collect();
+    let mut seen: std::collections::BTreeSet<String> = queue.iter().cloned().collect();
+    while let Some(key) = queue.pop() {
+        for (name, tail) in &packages[&key].dependencies {
+            if let Some(child) = crate::resolve_dep_edge(name, tail, |k| packages.contains_key(k))
+                && seen.insert(child.clone())
+            {
+                queue.push(child);
+            }
+        }
+    }
+    seen
+}
+
 /// Does `version` satisfy the semver `range`? An empty/whitespace range
 /// means "any" (npm/yarn/pnpm treat it as `*`; `node_semver` rejects it).
 /// Mirrors the resolver's `version_satisfies` for the workspace-link

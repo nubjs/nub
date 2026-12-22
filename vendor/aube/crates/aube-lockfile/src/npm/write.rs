@@ -1045,7 +1045,7 @@ pub fn write(
         serde_json::to_string_pretty(&doc).map_err(|e| Error::parse(path, e.to_string()))?;
     // npm writes a trailing newline; match it so diffs stay clean.
     body.push('\n');
-    crate::atomic_write_lockfile(path, body.as_bytes())?;
+    crate::atomic_write_lockfile(path, body.as_bytes(), crate::LockfileKind::Npm)?;
     Ok(())
 }
 

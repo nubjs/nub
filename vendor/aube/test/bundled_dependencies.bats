@@ -37,6 +37,11 @@ teardown() {
   "version": "1.0.0",
   "dependencies": {
     "aube-bundled-host": "1.0.0"
+  },
+  "pnpm": {
+    "allowBuilds": {
+      "aube-bundled-host": true
+    }
   }
 }
 JSON
@@ -54,9 +59,11 @@ JSON
 	run bash -c "ls node_modules/.aube | grep '^aube-bundled-child' || true"
 	assert_output ""
 
-	# The bundled child's bin is hoisted into the project .bin dir by the
-	# linker's post-bin-linking pass.
-	assert_file_exists node_modules/.bin/aube-bundled-cli
+	# The bundled child's bin is for the parent's own scripts, so once those
+	# are allowed it is linked inside the parent, never in the project.
+	assert_file_exists \
+		node_modules/.aube/aube-bundled-host@1.0.0/node_modules/aube-bundled-host/node_modules/.bin/aube-bundled-cli
+	assert_file_not_exists node_modules/.bin/aube-bundled-cli
 
 	# And `require('aube-bundled-host')` transitively loads the bundled
 	# child via Node's directory walk.
@@ -65,46 +72,7 @@ JSON
 	assert_output --partial "hello from bundled child"
 }
 
-@test "aube install hoists bundled bins into workspace package .bin dirs" {
-	# Two workspace packages; only `packages/app` depends on the
-	# bundled-host package. Its own `node_modules/.bin` must contain
-	# the bundled child's `aube-bundled-cli` even though the root
-	# importer doesn't declare the dep.
-	mkdir -p packages/app packages/other
-	cat >package.json <<'JSON'
-{
-  "name": "bundled-deps-ws-root",
-  "version": "1.0.0",
-  "private": true
-}
-JSON
-	cat >pnpm-workspace.yaml <<'YAML'
-packages:
-  - packages/*
-YAML
-	cat >packages/app/package.json <<'JSON'
-{
-  "name": "@ws/app",
-  "version": "1.0.0",
-  "dependencies": {
-    "aube-bundled-host": "1.0.0"
-  }
-}
-JSON
-	cat >packages/other/package.json <<'JSON'
-{
-  "name": "@ws/other",
-  "version": "1.0.0"
-}
-JSON
-	run aube install
-	assert_success
-
-	assert_file_exists packages/app/node_modules/.bin/aube-bundled-cli
-	assert_file_not_exists packages/other/node_modules/.bin/aube-bundled-cli
-}
-
-@test "aube install records bundledDependencies on the lockfile snapshot" {
+@test "aube install records bundledDependencies on the lockfile package entry" {
 	cat >package.json <<'JSON'
 {
   "name": "bundled-deps-test",

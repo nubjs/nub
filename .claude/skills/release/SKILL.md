@@ -316,10 +316,9 @@ Then confirm the Homebrew channel actually moved — the tap lives in another re
 gh api repos/nubjs/homebrew-tap/contents/Formula/nub.rb --jq '.content' | base64 -d | grep -E 'version|bin\.install'
 # expect version "<ver>" and the bin.install lines matching the current archive layout
 
-brew update && brew install nubjs/tap/nub && nub --version && nubx --help | head -1
-# or, without touching your own machine:
-docker run --rm homebrew/brew brew install nubjs/tap/nub
 ```
+
+The release run's `bump-homebrew-tap` job already installs and tests the formula on a runner before it pushes, so its green step is the install evidence. Never `brew install` the tap on the dev Mac to check it — that changes the real PATH and global installs. For a fresh install check after the push, run `docker run --rm homebrew/brew brew install nubjs/tap/nub` inside a builder adhoc script or a CI job, not in Docker on the dev Mac.
 
 A complete release has the 10 npm packages published (`@nubjs/nub`, `@nubjs/nub-<platform>` ×8, `@nubjs/types`), the GitHub Release present and marked **Latest**, all 33 assets attached, and the tap formula bumped to `<ver>` and installable.
 

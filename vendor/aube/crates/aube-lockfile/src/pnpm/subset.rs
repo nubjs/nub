@@ -300,15 +300,15 @@ impl<'a> Parser<'a> {
     ///     `None`, not `Some({})`, so an empty result here is ambiguous
     ///     and we let serde decide. (pnpm never writes an empty block
     ///     map; it writes `{}` inline or omits the key.)
-    fn parse_string_map(
+    fn parse_string_map<M: Default + Extend<(String, String)>>(
         &mut self,
         inline: Option<&[u8]>,
         min_indent: usize,
-    ) -> Option<BTreeMap<String, String>> {
+    ) -> Option<M> {
         if inline.is_some() {
             return None;
         }
-        let mut map = BTreeMap::new();
+        let mut entries = Vec::new();
         while let Some(line) = self.peek_line() {
             if line.indent < min_indent {
                 break;
@@ -320,11 +320,13 @@ impl<'a> Parser<'a> {
             let (k, v) = split_key(line.body)?;
             let v = v?; // must be inline
             self.consume_line(&line);
-            map.insert(scalar_key_string(k)?, scalar_string(v)?);
+            entries.push((scalar_key_string(k)?, scalar_string(v)?));
         }
-        if map.is_empty() {
+        if entries.is_empty() {
             return None;
         }
+        let mut map = M::default();
+        map.extend(entries);
         Some(map)
     }
 

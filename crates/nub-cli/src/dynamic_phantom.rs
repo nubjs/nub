@@ -254,14 +254,11 @@ fn write_sidecar_atomic(sidecar: &Path, fingerprint: &str, result: &ScanResult) 
     // Atomic publish: write a per-call-unique temp then rename, so a concurrent
     // installer's linker never observes a half-written sidecar. (The reader
     // treats a torn read as a miss and retries the scan, but rename closes the
-    // window.) The temp name carries the pid AND a process-wide sequence: two
-    // rayon tasks scanning the SAME content fingerprint — an
-    // npm-alias and its real package can share one CAS index — must not write the
-    // same temp path. Concurrent renames of the same content to the same target
-    // are last-writer-wins and byte-identical.
-    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = subdir.join(format!("{fingerprint}.{}.{seq}.tmp", std::process::id()));
+    // window.) The temp name is unique per call: two rayon tasks scanning the
+    // SAME content fingerprint — an npm-alias and its real package can share one
+    // CAS index — must not write the same temp path. Concurrent renames of the
+    // same content to the same target are last-writer-wins and byte-identical.
+    let tmp = subdir.join(format!("{fingerprint}.{}.tmp", nub_core::rand_suffix()));
     if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, sidecar).is_err() {
         let _ = std::fs::remove_file(&tmp);
     }

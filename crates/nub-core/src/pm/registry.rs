@@ -218,23 +218,16 @@ fn home_npmrc() -> Option<PathBuf> {
 
 /// Read a single `key=value` setting from ONE `.npmrc` file — no project→user
 /// fallback, no `${VAR}` expansion (the caller applies trust-aware expansion).
-/// Surrounding quotes are stripped and a blank value is treated as absent, matching
+/// The last assignment wins and a blank value is treated as absent, matching
 /// [`crate::workspace::scripts::npmrc_value`]. Kept local so registry resolution can
 /// read the PROJECT and USER files independently and expand each per its trust.
 fn read_npmrc_key(path: &std::path::Path, key: &str) -> Option<String> {
     let content = std::fs::read_to_string(path).ok()?;
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if let Some((k, value)) = trimmed.split_once('=')
-            && k.trim() == key
-        {
-            let value = value.trim().trim_matches('"').trim_matches('\'');
-            if !value.is_empty() {
-                return Some(value.to_string());
-            }
-        }
-    }
-    None
+    aube_npmrc::entries(&content)
+        .into_iter()
+        .rfind(|(k, _)| k == key)
+        .map(|(_, value)| value)
+        .filter(|value| !value.is_empty())
 }
 
 /// PURE base selection for the ecosystem-standard stack (the COREPACK override is
@@ -297,30 +290,16 @@ fn interpolate_env(value: &str) -> String {
     interpolate_with(value, |name| std::env::var(name).ok())
 }
 
-/// Expand `${VAR}` references in an `.npmrc` / env value, the way npm does, using
-/// `lookup` to resolve each name (PURE — the env source is injected so the
-/// expansion rules are unit-tested without mutating the process environment). An
-/// undefined variable expands to the empty string (npm's behavior); `$VAR`
-/// without braces is left verbatim (npm only interpolates the braced form). The
-/// common shapes are `${NPM_TOKEN}` in a token line and `${HOME}` in a path.
-fn interpolate_with(value: &str, mut lookup: impl FnMut(&str) -> Option<String>) -> String {
-    let mut out = String::with_capacity(value.len());
-    let bytes = value.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-            if let Some(close) = value[i + 2..].find('}') {
-                let name = &value[i + 2..i + 2 + close];
-                out.push_str(&lookup(name).unwrap_or_default());
-                i = i + 2 + close + 1;
-                continue;
-            }
-        }
-        let ch = value[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
+/// Expand `${VAR}` references in an `.npmrc` / env value through `lookup` (PURE,
+/// so the rules are unit-tested without mutating the process environment).
+///
+/// An unset variable reads as empty, pnpm 11's reading, rather than npm's
+/// literal `${VAR}`: this resolves the registry and credential that fetch a
+/// package manager itself, before any project's major is known, and a
+/// `${NPM_TOKEN}` line on a machine without the variable then fetches
+/// anonymously instead of sending the placeholder as a token.
+fn interpolate_with(value: &str, lookup: impl FnMut(&str) -> Option<String>) -> String {
+    aube_npmrc::expand(value, aube_npmrc::Env::Pnpm11, lookup)
 }
 
 /// Collect every line of the relevant `.npmrc` files (project, then `~/.npmrc`)
@@ -337,15 +316,16 @@ fn interpolate_with(value: &str, mut lookup: impl FnMut(&str) -> Option<String>)
 fn env_auth_text(env: &[(String, String)], env_registry: Option<&str>) -> String {
     let mut text = String::new();
     for (key, value) in env {
-        let line = if key.starts_with("//") {
-            format!("{key}={value}")
+        let key = if key.starts_with("//") {
+            key.clone()
         } else if matches!(key.as_str(), "_authToken" | "_auth")
             && let Some(registry) = env_registry
         {
-            format!("{}/:{key}={value}", nerf_dart(registry))
+            format!("{}/:{key}", nerf_dart(registry))
         } else {
             continue;
         };
+        let line = format!("{}={}", aube_npmrc::encode(&key), aube_npmrc::encode(value));
         text.push_str(&line);
         text.push('\n');
     }
@@ -414,21 +394,27 @@ fn parse_npmrc_auth(
     }
     let mut by_prefix: rustc_hash::FxHashMap<String, Fields> = rustc_hash::FxHashMap::default();
 
-    // Flatten the layers to one `(line, trusted)` stream, low precedence first, so
+    // Flatten the layers to one `(entry, trusted)` stream, low precedence first, so
     // a later layer's field overwrites an earlier one for the same prefix (npm's
-    // last-writer-wins) while each line keeps its source's trust.
-    let lines = sources
-        .iter()
-        .flat_map(|(npmrc, trusted)| npmrc.lines().map(move |line| (line, *trusted)));
-    for (line, trusted) in lines {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-            continue;
-        }
-        let Some((key, raw_val)) = line.split_once('=') else {
-            continue;
+    // last-writer-wins) while each entry keeps its source's trust.
+    let entries = sources.iter().flat_map(|(npmrc, trusted)| {
+        aube_npmrc::entries(npmrc)
+            .into_iter()
+            .map(move |entry| (entry, *trusted))
+    });
+    for ((key, raw), trusted) in entries {
+        // Trust-aware expansion, of the key as of the value (as the engine
+        // does): only a trusted source interpolates `${VAR}`; an untrusted
+        // (repo-controlled) line stays literal so a committed secret
+        // placeholder can never resolve to the caller's environment.
+        let (key, val) = if trusted {
+            (
+                interpolate_with(&key, &mut lookup),
+                interpolate_with(&raw, &mut lookup),
+            )
+        } else {
+            (key, raw)
         };
-        let key = key.trim();
         // Only `//…:field` lines carry auth. The prefix is everything before the
         // final `:` that introduces the field name.
         if !key.starts_with("//") {
@@ -438,15 +424,6 @@ fn parse_npmrc_auth(
             continue;
         };
         let prefix = nerf_dart_key(prefix, default_port(registry_base));
-        let raw = raw_val.trim().trim_matches('"').trim_matches('\'');
-        // Trust-aware expansion: only a trusted source interpolates `${VAR}`; an
-        // untrusted (repo-controlled) value stays literal so a committed secret
-        // placeholder can never resolve to the caller's environment.
-        let val = if trusted {
-            interpolate_with(raw, &mut lookup)
-        } else {
-            raw.to_string()
-        };
         let entry = by_prefix.entry(prefix).or_default();
         match field {
             "_authToken" => entry.auth_token = Some(val),
@@ -1935,8 +1912,8 @@ mod tests {
 
     /// The USER `~/.npmrc` is operator-controlled, so its `registry` value IS
     /// env-expanded (the normal behavior). Deterministic without touching process
-    /// env: an UNDEFINED var expands to empty (npm's rule), so the `${...}` is
-    /// consumed — proving interpolation ran — rather than left literal.
+    /// env: an UNDEFINED var expands to empty ([`interpolate_with`]), so the
+    /// `${...}` is consumed — proving interpolation ran — rather than left literal.
     #[test]
     fn user_registry_is_env_expanded() {
         let base = resolve_base(
@@ -1978,6 +1955,29 @@ mod tests {
             auth,
             Some(Auth::Bearer("${NPM_TOKEN}".to_string())),
             "an untrusted auth line must stay literal, never expand the secret"
+        );
+    }
+
+    /// Auth lines read as npm's ini parser reads them: an inline comment ends a
+    /// token, quotes come off, and a trusted line expands `${VAR}` in its key.
+    #[test]
+    fn auth_lines_decode_as_npm_reads_them() {
+        let user = "//a.example/:_authToken=tok # rotated\n\
+                    //b.example/:_authToken=\"q#t\"\n\
+                    ${HOST}:_authToken=keyed\n";
+        let lookup = |name: &str| (name == "HOST").then(|| "//c.example/".to_string());
+        let token = |base: &str| parse_npmrc_auth(&[(user, true)], base, lookup);
+        assert_eq!(
+            token("https://a.example/"),
+            Some(Auth::Bearer("tok".into()))
+        );
+        assert_eq!(
+            token("https://b.example/"),
+            Some(Auth::Bearer("q#t".into()))
+        );
+        assert_eq!(
+            token("https://c.example/"),
+            Some(Auth::Bearer("keyed".into()))
         );
     }
 
@@ -2066,14 +2066,15 @@ mod tests {
         let yarn = env_auth_text(
             &[
                 ("registry".into(), reg.into()),
-                ("//127.0.0.1:4873/:_authToken".into(), "yarn-tok".into()),
+                ("//127.0.0.1:4873/:_authToken".into(), "yarn#tok;1".into()),
             ],
             Some(reg),
         );
         let user = "//127.0.0.1:4873/:_authToken=file-tok\n";
         assert_eq!(
             parse_npmrc_auth(&[(user, true), (&yarn, true)], reg, none),
-            Some(Auth::Bearer("yarn-tok".to_string()))
+            Some(Auth::Bearer("yarn#tok;1".to_string())),
+            "an env token reads whole, `#` and `;` included"
         );
         assert_eq!(
             parse_npmrc_auth(&[(&yarn, true)], "https://registry.npmjs.org/", none),
