@@ -179,8 +179,10 @@ void test("jobScript(test) runs every `cargo test` of CI's test job", () => {
 
   const here = new Set(cargoTests(jobScript("test", "fast")));
   // A line that only names some tests of a target the job runs whole adds nothing to it.
-  const runs = (cmd: string) =>
-    [...here].some((whole) => cmd.startsWith(whole) && /^(\s+(--|--exact|[\w:]+))*$/.test(cmd.slice(whole.length)));
+  const wholeTargets = [...here].filter((cmd) => /^cargo test( --?\w[\w-]*( [\w,-]+)?)*$/.test(cmd));
+  const namesTestsOf = (whole: string, cmd: string) =>
+    cmd.startsWith(whole) && /^(\s+(--|--exact|[\w:]+))*$/.test(cmd.slice(whole.length));
+  const runs = (cmd: string) => here.has(cmd) || wholeTargets.some((whole) => namesTestsOf(whole, cmd));
   const missing = [...inCi].filter((cmd) => !runs(cmd) && !elsewhere.has(cmd));
   assert.deepEqual(missing, [], "CI's test job runs these and --job test does not");
   const stale = [...elsewhere.keys()].filter((cmd) => !inCi.has(cmd));
