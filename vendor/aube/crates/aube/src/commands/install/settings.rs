@@ -491,9 +491,11 @@ pub(super) fn resolve_dedupe_peers(ctx: &aube_settings::ResolveCtx<'_>) -> bool 
 
 /// Resolve `resolvePeersFromWorkspaceRoot` from `.npmrc` / workspace
 /// yaml. When true (pnpm's default), unresolved peers fall back to
-/// the root importer's direct deps before the graph-wide scan.
+/// the root importer's direct deps before the graph-wide scan. A project
+/// with a lockfile of its own resolves alone, without the root to look in.
 pub(super) fn resolve_peers_from_workspace_root(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
-    aube_settings::resolved::resolve_peers_from_workspace_root(ctx)
+    aube_settings::resolved::shared_workspace_lockfile(ctx)
+        && aube_settings::resolved::resolve_peers_from_workspace_root(ctx)
 }
 
 /// Resolve `registrySupportsTimeField` from `.npmrc` / workspace
@@ -1358,6 +1360,9 @@ pub(crate) fn configure_resolver(
         .with_dedupe_peer_dependents(dedupe_peer_dependents)
         .with_dedupe_peers(dedupe_peers)
         .with_resolve_peers_from_workspace_root(resolve_peers_from_workspace_root_opt)
+        .with_lockfile_per_project(!aube_settings::resolved::shared_workspace_lockfile(
+            settings_ctx,
+        ))
         .with_registry_supports_time_field(registry_supports_time_field)
         .with_force_metadata_primer(force_metadata_primer)
         .with_supported_architectures(supported_architectures)
