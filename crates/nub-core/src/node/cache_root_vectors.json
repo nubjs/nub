@@ -2,9 +2,18 @@
   "cases": [
     { "platform": "linux", "env": { "XDG_CACHE_HOME": "/srv/cache" }, "home": "/home/alice", "root": "/srv/cache/nub" },
     { "platform": "linux", "env": { "XDG_CACHE_HOME": "" }, "home": "/home/alice", "root": "/home/alice/.cache/nub" },
+    { "platform": "linux", "env": { "XDG_CACHE_HOME": ".cache" }, "home": "/home/alice", "cwd": "/srv/app", "root": "/srv/app/.cache/nub" },
+    { "platform": "linux", "env": { "XDG_CACHE_HOME": ".cache" }, "home": "/home/alice", "cwd": null, "root": null },
     { "platform": "linux", "env": {}, "home": "/home/alice", "root": "/home/alice/.cache/nub" },
     { "platform": "linux", "env": {}, "home": null, "root": null },
     { "platform": "win32", "env": { "XDG_CACHE_HOME": "D:\\cache" }, "home": "C:\\Users\\alice", "root": "D:\\cache\\nub" },
+    {
+      "platform": "win32",
+      "env": { "XDG_CACHE_HOME": ".cache" },
+      "home": "C:\\Users\\alice",
+      "cwd": "D:\\app",
+      "root": "D:\\app\\.cache\\nub"
+    },
     {
       "platform": "win32",
       "env": { "LOCALAPPDATA": "C:\\Users\\alice\\AppData\\Local", "SystemRoot": "C:\\Windows" },
