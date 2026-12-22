@@ -132,10 +132,18 @@ impl Eq for FileHandle {}
 /// real failure, and the retry count is small so a persistent shortage still
 /// fails fast rather than hanging.
 pub fn spawn_with_eagain_retry(cmd: &mut Command) -> std::io::Result<std::process::Child> {
-    use std::io::ErrorKind;
-    const MAX_RETRIES: u32 = 5;
+    #[cfg(unix)]
+    super::unix_child::exit_if_ending();
     #[cfg(windows)]
     super::windows_child::stop_if_interrupted();
+    spawn_retrying(cmd)
+}
+
+/// [`spawn_with_eagain_retry`] for a helper of a child already running, which has to
+/// start even as nub is being told to end.
+fn spawn_retrying(cmd: &mut Command) -> std::io::Result<std::process::Child> {
+    use std::io::ErrorKind;
+    const MAX_RETRIES: u32 = 5;
     let mut attempt = 0u32;
     loop {
         match cmd.spawn() {
@@ -157,165 +165,6 @@ pub fn spawn_with_eagain_retry(cmd: &mut Command) -> std::io::Result<std::proces
     }
 }
 
-/// Terminating-signal forwarding to the current child, registered once per
-/// process. Nub catches SIGINT (Ctrl-C), SIGTERM (docker stop / systemd / CI
-/// cancel) and SIGHUP (terminal hangup) and re-sends the SAME signal to the Node
-/// child, so the child runs its own handler and exits with the matching code —
-/// instead of being reparented to PID 1 and running forever, which is what
-/// happened when only SIGINT was handled. A single background thread signals
-/// every target in a global set that each spawn adds to and removes from on exit,
-/// so sequential / concurrent spawns forward to the right children, and a stray
-/// signal after the last child exits (empty set) is a no-op rather than a kill of
-/// a reused pid.
-///
-/// The diagnostic signals SIGUSR1, SIGUSR2 and SIGQUIT are forwarded too, for a
-/// different reason than the terminating ones. Node assigns them meaning at the
-/// child: SIGUSR1 activates the inspector / debugger, SIGUSR2 is the conventional
-/// `--report-signal` trigger (and what tools like nodemon send), and SIGQUIT
-/// reaches V8. Their DEFAULT disposition would terminate (SIGUSR1/USR2) or
-/// terminate-and-core (SIGQUIT) the resident Rust PARENT — killing nub before the
-/// child ever sees them. Registering a `signal-hook` handler for each overrides
-/// that default disposition (the parent no longer dies), and the forwarder relays
-/// the same signo to the child. Crucially, nub does NOT exit on these: unlike the
-/// terminating set, nub keeps running and waits for the child after relaying, so
-/// e.g. `kill -USR2 <nub>` writes a diagnostic report in the child and both
-/// processes stay alive — exactly as if `node` had received the signal directly.
-#[cfg(unix)]
-mod ctrl_c {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Mutex, MutexGuard, Once};
-
-    // The forward TARGETS, each an argument to `kill(2)`: a POSITIVE pid signals one
-    // process (a bare leaf); a NEGATIVE value signals the whole PROCESS GROUP
-    // `-value` (the script path's `sh -c` child, made a group leader via `setpgid`,
-    // so the signal reaches `sh` AND the `node` it forks — a non-interactive `sh -c`
-    // does NOT relay signals to a forked child, so single-pid delivery left the
-    // workload orphaned under dash). Empty = no child tracked.
-    //
-    // A SET, not one slot: a workspace run executes N members CONCURRENTLY on worker
-    // threads, and its concurrency defaults to `min(4, cpus)` — so several children
-    // are live at once even without `--parallel`. With a single slot each spawn
-    // overwrote the last, so one Ctrl-C reached exactly one child (which one was a
-    // race), every sibling was orphaned, and nub then blocked forever waiting on
-    // them (#685).
-    static TARGETS: Mutex<Vec<i32>> = Mutex::new(Vec::new());
-    static REGISTERED: Once = Once::new();
-
-    /// Lock [`TARGETS`], recovering from poisoning. A poisoned lock only means some
-    /// thread panicked while holding it; the payload is a plain `Vec<i32>` with no
-    /// invariant a panic can break, and bailing out here would leave a live child
-    /// unsignalled — the exact failure this module exists to prevent.
-    fn targets() -> MutexGuard<'static, Vec<i32>> {
-        TARGETS.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    // When the controlling terminal's FOREGROUND process group has been handed to
-    // the child (the interactive TTY path — see `foreground_child` in spawn.rs),
-    // the kernel delivers a terminal Ctrl-C straight to the child. nub is no longer
-    // in the foreground group, so it does NOT receive the TTY SIGINT — but a
-    // `kill -INT <nub>` (non-TTY: a parent process, some CI cancels) still reaches
-    // nub directly, and re-forwarding THAT to the foreground child would deliver
-    // SIGINT twice (issue #26). So while the child owns the terminal we SUPPRESS
-    // nub's SIGINT *forward* only: the TTY path is already exactly-once via the
-    // kernel, and a direct `kill -INT <nub>` is intentionally swallowed (the child
-    // is the foreground job; a shell running a foreground job behaves the same —
-    // its own SIGINT isn't relayed to the job). SIGTERM/SIGHUP and the diagnostic
-    // signals are unaffected and always forward. Reset on child exit.
-    static SUPPRESS_SIGINT_FORWARD: AtomicBool = AtomicBool::new(false);
-
-    /// Suppress (or re-enable) forwarding of SIGINT specifically — used while the
-    /// child owns the terminal foreground, where the TTY already delivers Ctrl-C to
-    /// the child directly and a forward would double it (issue #26). All other
-    /// forwarded signals are unaffected.
-    pub(super) fn set_suppress_sigint_forward(suppress: bool) {
-        SUPPRESS_SIGINT_FORWARD.store(suppress, Ordering::SeqCst);
-    }
-
-    #[cfg(test)]
-    pub(super) fn sigint_forward_suppressed() -> bool {
-        SUPPRESS_SIGINT_FORWARD.load(Ordering::SeqCst)
-    }
-
-    /// Add a `kill(2)` target (see [`TARGETS`]), registering the signal handler on
-    /// the first call. Every live target is signalled, so concurrent children each
-    /// add their own on spawn and remove it again on exit.
-    pub(super) fn track(target: i32) {
-        targets().push(target);
-        REGISTERED.call_once(|| {
-            use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2};
-            use signal_hook::iterator::Signals;
-            // signal-hook delivers the signo on a normal thread (via a self-pipe),
-            // so `kill` here is not in an async-signal context. Forward the EXACT
-            // signal Nub received to the child — TERM→TERM, HUP→HUP, INT→INT, and
-            // the diagnostic USR1/USR2/QUIT→same — so the child runs its own handler
-            // (terminating set exits 128+signo, byte-for-byte with plain Node; the
-            // diagnostic set does whatever Node does with it). Merely listing a signal
-            // in `Signals::new` installs a signal-hook handler for it, which overrides
-            // the kernel's default disposition: that is what stops USR1/USR2 (default:
-            // terminate) and QUIT (default: terminate+core) from killing the resident
-            // parent before they can be relayed. If registration fails we simply don't
-            // forward (the pre-existing no-handler behavior), never crash.
-            if let Ok(mut signals) =
-                Signals::new([SIGINT, SIGTERM, SIGHUP, SIGUSR1, SIGUSR2, SIGQUIT])
-            {
-                // `Builder::spawn` (returns `io::Result`) over `thread::spawn`
-                // (which PANICS on OS thread-create failure): under thread/PID
-                // exhaustion an EAGAIN here would otherwise crash the parent — and
-                // under `panic = "abort"` abort it. On failure we simply don't
-                // install the forwarder, identical to the `Signals::new` error path
-                // (the pre-existing no-handler behavior), never crash.
-                let _ = std::thread::Builder::new()
-                    .name("nub-signal-forward".into())
-                    .spawn(move || {
-                        for signo in signals.forever() {
-                            // While the child owns the terminal foreground, the kernel
-                            // already delivered a TTY Ctrl-C to it directly — so a
-                            // SIGINT forward here would double it (issue #26). Suppress
-                            // SIGINT only; every other signal still forwards.
-                            if signo == SIGINT && SUPPRESS_SIGINT_FORWARD.load(Ordering::SeqCst) {
-                                continue;
-                            }
-                            // Snapshot, then signal outside the lock: a worker thread
-                            // may be adding or removing a target concurrently, and
-                            // nothing here needs the whole fan-out to be atomic.
-                            let live: Vec<i32> = targets().clone();
-                            for target in live {
-                                // SAFETY: kill(2) with a stored-live target + the received
-                                // signal. A positive target signals one process; a negative
-                                // one signals process group `-target`. Benign if the
-                                // child/group already exited (ESRCH); removed on exit.
-                                unsafe {
-                                    libc::kill(target, signo);
-                                }
-                            }
-                        }
-                    });
-            }
-        });
-    }
-
-    /// Drop ONE target once its child exits, leaving every sibling still tracked.
-    /// Removes a single occurrence, so two entries that happen to share a value
-    /// (a recycled pid) can't disarm each other early.
-    pub(super) fn untrack(target: i32) {
-        let mut live = targets();
-        if let Some(pos) = live.iter().rposition(|&t| t == target) {
-            live.remove(pos);
-        }
-    }
-
-    /// Drop every target. Test-only — each production path removes its own.
-    #[cfg(test)]
-    pub(super) fn reset() {
-        targets().clear();
-    }
-
-    #[cfg(test)]
-    pub(super) fn tracked() -> Vec<i32> {
-        targets().clone()
-    }
-}
-
 /// Track a child's process GROUP as the signal-forward target — for the `nub run`
 /// script path, whose child is `sh -c <script>`. The script child is made a group
 /// leader by [`group_on_spawn`], so signaling group `-pid` reaches `sh` AND the
@@ -328,7 +177,7 @@ mod ctrl_c {
 /// child. There this keeps nub alive through the event until the child is done.
 pub fn track_child_group(pid: u32) {
     #[cfg(unix)]
-    ctrl_c::track(-(pid as i32));
+    super::unix_child::track(pid);
     #[cfg(windows)]
     {
         let _ = pid;
@@ -346,7 +195,7 @@ pub fn track_child_group(pid: u32) {
 /// (#685).
 pub fn untrack_child(pid: u32) {
     #[cfg(unix)]
-    ctrl_c::untrack(-(pid as i32));
+    super::unix_child::untrack(pid);
     #[cfg(windows)]
     {
         let _ = pid;
@@ -429,96 +278,6 @@ fn wait_guarded(
 pub type ChildGuard = GroupReaper;
 #[cfg(windows)]
 pub type ChildGuard = super::windows_child::JobGuard;
-
-/// Hand the controlling terminal's FOREGROUND process group to a just-spawned
-/// child so an interactive full-screen TUI (Nx, turbo, `vitest --ui`, …) can read
-/// the terminal and receive Ctrl-C directly — restoring nub's own group as
-/// foreground when the returned guard drops (child exit).
-///
-/// Why this exists: #26 (f41f9a3) put the script/file child in its OWN process
-/// group via [`group_on_spawn`] to make a terminal Ctrl-C deliver SIGINT exactly
-/// once. But an own-group child is a BACKGROUND group w.r.t. the controlling TTY,
-/// and a program that reads the terminal in raw mode then gets SIGTTIN and STOPS —
-/// the unkillable "hang" of issue #27. The fix is the missing half of how a shell
-/// runs a foreground job: `tcsetpgrp` the child's group to the terminal's
-/// foreground. Now the TUI can read the terminal, and the kernel delivers Ctrl-C
-/// straight to it — so we also suppress nub's now-redundant SIGINT forward (see
-/// [`ctrl_c::set_suppress_sigint_forward`]) to keep #26's exactly-once.
-///
-/// Only meaningful when stdin is a real TTY and stdio is inherited, which is how
-/// every caller spawns; the TTY half is checked here. Returns `None` (no-op) off a TTY, off Unix,
-/// or if the handoff syscalls fail, in which case behavior is exactly the prior
-/// own-group-without-tcsetpgrp path (correct for non-interactive children).
-#[cfg(unix)]
-#[must_use]
-fn foreground_child(child_pid: u32) -> Option<ForegroundGuard> {
-    // SAFETY: pure FFI reads; STDIN_FILENO is always valid in this process.
-    let stdin_is_tty = unsafe { libc::isatty(libc::STDIN_FILENO) } == 1;
-    if !stdin_is_tty {
-        return None;
-    }
-    // nub's own (current) foreground group, to restore on the child's exit. If we
-    // can't read it, don't attempt the handoff — we'd have nothing to restore to.
-    // SAFETY: tcgetpgrp on a TTY fd; returns -1 on error, which we treat as opt-out.
-    let nub_pgrp = unsafe { libc::tcgetpgrp(libc::STDIN_FILENO) };
-    if nub_pgrp < 0 {
-        return None;
-    }
-
-    // `tcsetpgrp` from a process whose group is NOT the terminal's foreground
-    // raises SIGTTOU (whose default disposition would STOP us). nub IS currently
-    // the foreground group here, so it wouldn't fire — but ignore SIGTTOU around
-    // the calls defensively (and because the restore on drop runs after we've
-    // backgrounded ourselves, where it genuinely would). Save/restore the prior
-    // disposition so we don't perturb anything else.
-    // SAFETY: signal(2)/tcsetpgrp(3) FFI with valid args; child_pid is the live
-    // group leader (it ran setpgid(0,0) at exec, so its pgid == its pid).
-    unsafe {
-        let prev = libc::signal(libc::SIGTTOU, libc::SIG_IGN);
-        let rc = libc::tcsetpgrp(libc::STDIN_FILENO, child_pid as libc::pid_t);
-        libc::signal(libc::SIGTTOU, prev);
-        if rc != 0 {
-            return None;
-        }
-    }
-
-    // The child now owns the terminal: the kernel delivers TTY Ctrl-C to it
-    // directly, so suppress nub's redundant SIGINT forward (#26 exactly-once).
-    ctrl_c::set_suppress_sigint_forward(true);
-
-    // A fast child can already be SIGTTIN-stopped before tcsetpgrp runs.
-    // Foreground ownership does not resume it; continue the whole job after
-    // the handoff so shell descendants can read the terminal too.
-    // SAFETY: child_pid identifies the child's own process group.
-    unsafe {
-        libc::kill(-(child_pid as libc::pid_t), libc::SIGCONT);
-    }
-
-    Some(ForegroundGuard { nub_pgrp })
-}
-
-/// Restores nub's own process group as the terminal foreground on drop, and
-/// re-enables SIGINT forwarding. Pair with [`foreground_child`]; must outlive the
-/// child's `wait()`.
-#[cfg(unix)]
-pub struct ForegroundGuard {
-    nub_pgrp: libc::pid_t,
-}
-
-#[cfg(unix)]
-impl Drop for ForegroundGuard {
-    fn drop(&mut self) {
-        // We are a BACKGROUND group at this point (the child held the foreground),
-        // so `tcsetpgrp` here WOULD raise SIGTTOU — ignore it across the call.
-        // SAFETY: FFI with a saved-valid pgrp and the controlling-TTY fd.
-        unsafe {
-            let prev = libc::signal(libc::SIGTTOU, libc::SIG_IGN);
-            libc::tcsetpgrp(libc::STDIN_FILENO, self.nub_pgrp);
-            libc::signal(libc::SIGTTOU, prev);
-        }
-        ctrl_c::set_suppress_sigint_forward(false);
-    }
-}
 
 /// Put the spawned child in its own process group (`setpgid(0, 0)` at exec) so
 /// [`track_child_group`] can signal the whole subtree. On Linux, additionally
@@ -701,7 +460,7 @@ fn spawn_group_reaper(child_pid: u32) -> Option<GroupReaper> {
             Ok(())
         });
     }
-    match spawn_with_eagain_retry(&mut cmd) {
+    match spawn_retrying(&mut cmd) {
         Ok(watcher) => {
             // SAFETY: Nub's copy of the read end; the watcher holds its own.
             unsafe { libc::close(read_fd) };
@@ -801,13 +560,9 @@ pub fn status_forwarding_signals(cmd: &mut Command, reach: Reach) -> std::io::Re
     let mut child = spawn_with_eagain_retry(cmd)?;
     let pid = child.id();
     track_child_group(pid);
-    let guard = guard_child(&child, reach);
-    // Interactive path (stdin is a TTY + inherited stdio): hand the terminal
-    // foreground to the child so a full-screen TUI can read it / receive Ctrl-C
-    // (issue #27); the guard restores nub's foreground group on drop. No-op off a
-    // TTY — the `kill -INT` forward then stays the sole, correct SIGINT path.
     #[cfg(unix)]
-    let _fg = foreground_child(child.id());
+    super::unix_child::offer_terminal(pid);
+    let guard = guard_child(&child, reach);
     let status = wait_guarded(&mut child, guard.as_ref());
     untrack_child(pid);
     status
@@ -1701,50 +1456,13 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
         .stdout(std::process::Stdio::inherit())
         .stderr(std::process::Stdio::inherit());
 
-    // Put the Node child in its OWN process group (setpgid at exec) so an
-    // interactive Ctrl-C is delivered EXACTLY ONCE. Without this the child shares
-    // nub's process group on the controlling TTY, so a terminal Ctrl-C makes the
-    // kernel deliver SIGINT to the WHOLE foreground group — the child receives it
-    // directly — AND nub's forwarder (below) re-sends it, so the child's
-    // `process.on('SIGINT')` fired TWICE per Ctrl-C (issue #26; plain `node` fires
-    // once). With the child in its own group, the TTY signals only nub's group;
-    // nub then forwards once via the group target below — a single delivery that
-    // matches plain Node, while a non-TTY `kill -INT <nub>` still reaches the child
-    // through that same forward (the TTY is not the only path, so own-group is
-    // required for both cases to be correct). Forwarding to the group `-pid` (not a
-    // bare pid) also reaches anything the Node child itself spawns (dev-server
-    // subprocesses). No-op off Unix; Windows has no process-group SIGINT semantics
-    // and keeps its existing behavior.
-    group_on_spawn(&mut cmd);
-
-    let mut child = spawn_with_eagain_retry(&mut cmd)
-        .with_context(|| format!("failed to spawn {}", config.node.path))?;
-
-    // Forward terminating/diagnostic signals to the child's process GROUP.
-    // Registered once; the live targets are held in a global set (see `ctrl_c`).
-    // The child is its own group leader (see `group_on_spawn` above), so the
-    // negative target signals the child and its descendants exactly once.
-    let child_pid = child.id();
-    track_child_group(child_pid);
-
     // A loader or prefix command in front of Node does not take Node with it.
     let reach = match Reach::of(&cmd) {
         Reach::Child if config.prefix.is_some() || config.env_owner.is_some() => Reach::Tree,
         reach => reach,
     };
-    let guard = guard_child(&child, reach);
-
-    // Interactive path: hand the terminal foreground to the child (issue #27) so a
-    // `nub <file>` that draws a full-screen TUI can read the terminal and receive
-    // Ctrl-C directly. Gated on stdin being a TTY inside `foreground_child`; the
-    // guard restores nub's foreground group + re-enables SIGINT forward on drop.
-    #[cfg(unix)]
-    let _fg = foreground_child(child.id());
-
-    let status = wait_guarded(&mut child, guard.as_ref()).context("waiting for Node child")?;
-
-    // Stop forwarding to this (now-exited) group before returning.
-    untrack_child(child_pid);
+    let status = status_forwarding_signals(&mut cmd, reach)
+        .with_context(|| format!("failed to run {}", config.node.path))?;
 
     Ok(SpawnResult { status })
 }
@@ -4551,6 +4269,8 @@ pub fn default_compile_cache_dir() -> Option<OsString> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use super::super::unix_child;
     use super::*;
     use crate::node::version::NodeVersion;
 
@@ -5065,12 +4785,8 @@ mod tests {
         assert_eq!(force_async_tier_env(&fixed, ["tsx", "x.ts"]), None);
     }
 
-    // `ctrl_c::CURRENT_CHILD` is a process-global AtomicU32. The two tests that
-    // exercise it (`ctrl_c_forwards_*` and `diagnostic_signal_*`) therefore race
-    // when cargo runs them on parallel threads — one test's `track(<real pid>)`
-    // flips the global out from under the other's `current()` assertion (an
-    // intermittent CI failure). Serialize them behind this guard. Poison-tolerant
-    // so a panic in one doesn't cascade into a spurious failure in the other.
+    // The tracked children are process-wide, so tests that track one take turns.
+    #[cfg(unix)]
     static CTRL_C_TEST_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[cfg(unix)]
@@ -5100,23 +4816,23 @@ mod tests {
         // `nub run -r` Ctrl-C signalled one member and orphaned its concurrent
         // siblings. Only a set satisfies both — every live child is a target, and
         // each removes exactly its own on exit.
-        ctrl_c::reset();
-        ctrl_c::track(111);
-        ctrl_c::track(222);
+        unix_child::reset();
+        unix_child::track(111);
+        unix_child::track(222);
         assert_eq!(
-            ctrl_c::tracked(),
+            unix_child::tracked(),
             vec![111, 222],
             "both concurrent children stay reachable — a later spawn adds, never evicts"
         );
-        ctrl_c::untrack(111);
+        unix_child::untrack(111);
         assert_eq!(
-            ctrl_c::tracked(),
+            unix_child::tracked(),
             vec![222],
             "one child exiting must leave its still-running sibling tracked"
         );
-        ctrl_c::untrack(222);
+        unix_child::untrack(222);
         assert!(
-            ctrl_c::tracked().is_empty(),
+            unix_child::tracked().is_empty(),
             "a stray signal after the last child exits must find no target"
         );
     }
@@ -5129,7 +4845,7 @@ mod tests {
         // must return the child's real status AND leave the global untracked, so a
         // stray signal after the script exits can't kill a reused pid.
         let _serial = CTRL_C_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
-        ctrl_c::reset();
+        unix_child::reset();
         let status =
             status_forwarding_signals(Command::new("sh").arg("-c").arg("exit 7"), Reach::Tree)
                 .expect("spawn sh");
@@ -5139,29 +4855,8 @@ mod tests {
             "the child's code passes through"
         );
         assert!(
-            ctrl_c::tracked().is_empty(),
+            unix_child::tracked().is_empty(),
             "the tracked group is removed once the child exits"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn group_targeting_stores_a_negative_pid() {
-        // track_child_group must store `-pid` so the forwarder's kill(2) hits the
-        // process GROUP (sh + the node it forks), not just sh — the orphan the
-        // single-pid path left under a dash that forks its `sh -c` child.
-        let _serial = CTRL_C_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
-        ctrl_c::reset();
-        track_child_group(4321);
-        assert_eq!(
-            ctrl_c::tracked(),
-            vec![-4321],
-            "group target is the negated pid"
-        );
-        untrack_child(4321);
-        assert!(
-            ctrl_c::tracked().is_empty(),
-            "untrack_child takes the same pid and removes that group"
         );
     }
 
@@ -5184,7 +4879,7 @@ mod tests {
         // interactive TTY Ctrl-C is not reproducible in CI without a pty; this pins
         // the own-group + single-forward invariant that makes it correct.)
         let _serial = CTRL_C_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
-        ctrl_c::reset();
+        unix_child::reset();
 
         let marker = env::temp_dir().join(format!(
             "nub-sigint-count-{}-{}.marker",
@@ -5265,19 +4960,17 @@ mod tests {
 
         // A child that, on SIGUSR2, writes the marker and exits 0; otherwise sleeps.
         // It blocks (`wait`) on a background sleep so the trap can fire promptly.
-        let mut child = Command::new("sh")
-            .arg("-c")
-            .arg(format!(
-                "trap 'echo got >{m}; exit 0' USR2; sleep 5 & wait",
-                m = marker.display()
-            ))
-            .spawn()
-            .expect("spawn signal-trap child");
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c").arg(format!(
+            "trap 'echo got >{m}; exit 0' USR2; sleep 5 & wait",
+            m = marker.display()
+        ));
+        group_on_spawn(&mut cmd);
+        let mut child = cmd.spawn().expect("spawn signal-trap child");
 
         // Register nub's forwarder for this child (installs the SIGUSR2 handler that
         // overrides the parent's terminate-on-USR2 default and relays to the child).
-        let tracked_pid = child.id() as i32;
-        ctrl_c::track(tracked_pid);
+        track_child_group(child.id());
 
         // Give the child's `trap` a moment to install before we deliver the signal.
         std::thread::sleep(std::time::Duration::from_millis(150));
@@ -5292,7 +4985,7 @@ mod tests {
         // The relay is async (signal-hook self-pipe → forwarder thread → kill child),
         // so poll for the marker / child exit rather than racing it.
         let status = loop_wait(&mut child, std::time::Duration::from_secs(5));
-        ctrl_c::untrack(tracked_pid);
+        untrack_child(child.id());
 
         let marker_written = marker.exists();
         let _ = fs::remove_file(&marker);
@@ -5345,7 +5038,7 @@ mod tests {
             let _ = fs::remove_file(m);
         }
 
-        ctrl_c::reset();
+        unix_child::reset();
         let mut children = Vec::new();
         for m in &markers {
             let mut cmd = Command::new("sh");
@@ -5405,501 +5098,16 @@ mod tests {
         // to CLEAR the slot, so the first member of a `-r` run to finish disarmed
         // forwarding for everyone still running. A later Ctrl-C then reached nothing
         // at all. Removing only its own entry is what keeps the survivors reachable.
-        ctrl_c::reset();
+        unix_child::reset();
         track_child_group(4321);
         track_child_group(8765);
         untrack_child(4321);
         assert_eq!(
-            ctrl_c::tracked(),
-            vec![-8765],
+            unix_child::tracked(),
+            vec![8765],
             "the finished child must remove only ITS OWN group and leave the sibling"
         );
-        ctrl_c::reset();
-    }
-
-    // ---- issue #27: terminal-foreground hand-off to an interactive child ----
-
-    /// The PTY-scenario worker, run as its OWN fresh process (NOT a fork of the
-    /// multithreaded test harness — that hazards a malloc-lock deadlock). The test
-    /// re-execs the test binary with `NUB_PTY_SCENARIO=0|1` set; that re-exec lands
-    /// in `interactive_tui_*`, which calls this immediately and exits with the
-    /// verdict as its process exit code. Here we play the "nub" role on a brand-new
-    /// PTY of our own: `setsid()` for a new session with no controlling terminal,
-    /// open the PTY slave so it becomes this session's controlling terminal, then
-    /// `dup2` the slave onto stdin so `STDIN_FILENO` is that terminal.
-    ///
-    /// Then spawn a `sh` grandchild in its OWN process group (exactly what
-    /// `group_on_spawn` does) that BLOCKS reading the terminal — the TUI's raw-mode
-    /// read. An own-group child is a BACKGROUND group, so that read raises SIGTTIN
-    /// and the child STOPS (the unkillable #27 hang). When `apply_fix` is set we call
-    /// [`foreground_child`] first, handing the terminal to the grandchild's group so
-    /// the read succeeds. Returns the verdict exit code: 0 = child read OK (fix
-    /// works), 1 = child SIGTTIN-stopped / hung (no fix), 2 = setup error.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn pty_scenario_worker(apply_fix: bool) -> i32 {
-        use std::os::unix::io::RawFd;
-
-        // Becoming a session leader with the PTY as controlling terminal means a
-        // hangup on that terminal would SIGHUP us; ignore it so the worker always
-        // runs to its verdict. Do NOT touch SIGTTIN/SIGTTOU here: SIG_IGN is
-        // inherited across exec, and the grandchild MUST keep the default SIGTTIN
-        // disposition for the background-read STOP to reproduce (`foreground_child`
-        // already brackets its own tcsetpgrp with a local SIGTTOU ignore).
-        // SAFETY: signal(2) with a constant disposition.
-        unsafe {
-            libc::signal(libc::SIGHUP, libc::SIG_IGN);
-        }
-
-        // SAFETY: openpty(3) gives a connected master/slave fd pair.
-        let mut master: RawFd = -1;
-        let mut slave: RawFd = -1;
-        let rc = unsafe {
-            libc::openpty(
-                &mut master,
-                &mut slave,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        };
-        if rc != 0 {
-            return 2;
-        }
-
-        // New session → no controlling terminal, then claim the slave as ours.
-        // SAFETY: setsid()/ioctl(TIOCSCTTY)/dup2 on the fresh session leader (us).
-        unsafe {
-            if libc::setsid() < 0 {
-                return 2;
-            }
-            libc::ioctl(slave, libc::TIOCSCTTY as _, 0);
-            libc::dup2(slave, libc::STDIN_FILENO);
-            if slave > 2 {
-                libc::close(slave);
-            }
-        }
-
-        // Spawn the "TUI" grandchild in its OWN process group (like group_on_spawn):
-        // it BLOCKS reading the controlling terminal (stdin). As a background group
-        // that read raises SIGTTIN → STOP, unless we hand it the foreground first.
-        // stdout/stderr go to /dev/null so the worker's own captured output stays
-        // clean; stdin is inherited (our pty slave) — that's the terminal under test.
-        let mut cmd = Command::new("sh");
-        cmd.arg("-c").arg("read x");
-        cmd.stdin(std::process::Stdio::inherit())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        group_on_spawn(&mut cmd);
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(_) => return 2,
-        };
-        let child_pid = child.id();
-
-        // Force the child-first ordering: tcsetpgrp alone cannot resume a child
-        // that already stopped on SIGTTIN before the parent ran the handoff.
-        let stop_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let stopped = loop {
-            let mut status: libc::c_int = 0;
-            // SAFETY: observe our live child without blocking past the deadline.
-            let r = unsafe {
-                libc::waitpid(
-                    child_pid as libc::pid_t,
-                    &mut status,
-                    libc::WNOHANG | libc::WUNTRACED,
-                )
-            };
-            if r == child_pid as libc::pid_t {
-                break libc::WIFSTOPPED(status) && libc::WSTOPSIG(status) == libc::SIGTTIN;
-            }
-            if r < 0 || std::time::Instant::now() >= stop_deadline {
-                break false;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        };
-        if !stopped {
-            let _ = child.kill();
-            let _ = child.wait();
-            // SAFETY: close the live PTY master after reaping the child.
-            unsafe { libc::close(master) };
-            return 2;
-        }
-
-        // Apply the fix under test (or not).
-        let _fg = if apply_fix {
-            foreground_child(child_pid)
-        } else {
-            None
-        };
-
-        // The "keystroke": a newline to the PTY master. With the fix the child is
-        // foreground and reads it → exits 0; without it the child is stopped.
-        // SAFETY: write to the live master fd.
-        unsafe {
-            let nl = b"\n";
-            libc::write(master, nl.as_ptr() as *const libc::c_void, 1);
-        }
-
-        // Observe the child with WUNTRACED so a SIGTTIN STOP is reported, polling ~2s.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        let verdict = loop {
-            if !apply_fix {
-                break 1; // the observed SIGTTIN stop is the negative control
-            }
-            let mut status: libc::c_int = 0;
-            // SAFETY: waitpid on our child, non-blocking + report-stops.
-            let r = unsafe {
-                libc::waitpid(
-                    child_pid as libc::pid_t,
-                    &mut status,
-                    libc::WNOHANG | libc::WUNTRACED,
-                )
-            };
-            if r == child_pid as libc::pid_t {
-                if libc::WIFSTOPPED(status) {
-                    break 1; // stopped (SIGTTIN) → the hang
-                }
-                if libc::WIFEXITED(status) {
-                    break if libc::WEXITSTATUS(status) == 0 { 0 } else { 2 };
-                }
-            }
-            if std::time::Instant::now() >= deadline {
-                break 1; // never exited → stuck
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        };
-
-        // Clean up the (possibly stopped) grandchild so we never leak it.
-        // SAFETY: SIGKILL + reap; benign if already gone.
-        unsafe {
-            libc::kill(child_pid as libc::pid_t, libc::SIGKILL);
-            libc::close(master);
-        }
-        let _ = child.wait();
-        verdict
-    }
-
-    /// PTY worker proving issue #26's single-SIGINT guarantee STILL HOLDS once the
-    /// #27 foreground hand-off is active — the case `sigint_reaches_an_own_group_child_exactly_once`
-    /// cannot reach (that one forwards a `kill` directly, never exercising the real
-    /// TTY-Ctrl-C routing + the handoff's SIGINT-forward suppression together).
-    ///
-    /// Reproduces nub's FULL interactive topology on a real controlling terminal:
-    /// own-group child (`group_on_spawn`) running a SIGINT trap that COUNTS
-    /// deliveries; nub's signal forwarder registered (`track_child_group` — the path
-    /// that double-delivered in #26); AND `foreground_child` applied (tcsetpgrp +
-    /// SIGINT-forward suppress). Then a literal `^C` (0x03) is written to the PTY
-    /// master: the line discipline (ISIG on by default) turns it into a SIGINT for
-    /// the terminal's FOREGROUND group — which the handoff made the child's group.
-    ///
-    /// The child must see SIGINT EXACTLY ONCE: the kernel delivers it to the
-    /// foreground child directly, nub is now a background group (so the TTY does not
-    /// signal nub), and even if nub's forwarder did fire, the suppress drops the
-    /// redundant forward. A double here would mean the handoff regressed #26.
-    /// Returns: 0 = exactly-once (correct), 3 = zero deliveries (lost SIGINT),
-    /// 4 = two-or-more (the #26 double under the handoff), 2 = setup error.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn pty_sigint_count_worker() -> i32 {
-        use std::os::unix::io::RawFd;
-
-        // SAFETY: ignore SIGHUP so a terminal hangup never kills the worker mid-verdict.
-        unsafe {
-            libc::signal(libc::SIGHUP, libc::SIG_IGN);
-        }
-
-        // SAFETY: openpty(3) gives a connected master/slave fd pair.
-        let mut master: RawFd = -1;
-        let mut slave: RawFd = -1;
-        let rc = unsafe {
-            libc::openpty(
-                &mut master,
-                &mut slave,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        };
-        if rc != 0 {
-            return 2;
-        }
-
-        // New session, claim the slave as our controlling terminal, put it on stdin.
-        // SAFETY: setsid()/ioctl(TIOCSCTTY)/dup2 on the fresh session leader (us).
-        unsafe {
-            if libc::setsid() < 0 {
-                return 2;
-            }
-            libc::ioctl(slave, libc::TIOCSCTTY as _, 0);
-            libc::dup2(slave, libc::STDIN_FILENO);
-            if slave > 2 {
-                libc::close(slave);
-            }
-        }
-
-        // The child counts EVERY SIGINT delivery into a marker file. Crucially the
-        // trap does NOT exit on the first one — it keeps reading — so a SECOND
-        // (doubled) delivery is still counted instead of being masked by an
-        // exit-on-first. A small grace sleep after the first hit absorbs any second
-        // delivery, then the child exits 130 (the SIGINT exit code). Own group via
-        // `group_on_spawn`, exactly like the real path.
-        let marker = std::env::temp_dir().join(format!(
-            "nub-pty-sigint-count-{}.marker",
-            std::process::id()
-        ));
-        // Readiness handshake: the child writes `ready` AFTER installing the INT trap
-        // and BEFORE its `read`. The driver waits for it (below) before sending the
-        // ETX, so the SIGINT can never land before the trap is in place — closing the
-        // verdict-3 race where a fixed grace sleep was too short on a loaded runner and
-        // the default disposition killed the child before it could record the delivery.
-        let ready = std::env::temp_dir().join(format!(
-            "nub-pty-sigint-ready-{}.marker",
-            std::process::id()
-        ));
-        let _ = fs::remove_file(&marker);
-        let _ = fs::remove_file(&ready);
-        let mut cmd = Command::new("sh");
-        cmd.arg("-c").arg(format!(
-            "trap 'echo x >>{m}' INT; echo r >{r}; read ignored; sleep 0.3; exit 130",
-            m = marker.display(),
-            r = ready.display()
-        ));
-        cmd.stdin(std::process::Stdio::inherit())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        group_on_spawn(&mut cmd);
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(_) => return 2,
-        };
-        let child_pid = child.id();
-
-        // The full nub topology: register the forwarder (the #26 double-delivery
-        // path) AND hand the terminal foreground to the child (tcsetpgrp + suppress).
-        ctrl_c::reset();
-        track_child_group(child_pid);
-        let _fg = foreground_child(child_pid);
-
-        // Wait for the child to signal its INT trap is installed (it writes `ready`
-        // AFTER `trap ... INT`). Bounded poll — no fixed-duration timing assumption, so
-        // a loaded runner can't deliver the ETX before the trap is in place (the original
-        // flake: a too-short fixed grace let the SIGINT land pre-trap and the default
-        // disposition killed the child, recording nothing). Once the trap is installed
-        // the SIGINT is caught whether or not the child has yet reached its `read` (ISIG
-        // raises it for the foreground group regardless).
-        let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !ready.exists() {
-            if std::time::Instant::now() >= ready_deadline {
-                // SAFETY: reap the child we spawned so the bail-out never leaks it.
-                unsafe {
-                    libc::kill(child_pid as libc::pid_t, libc::SIGKILL);
-                    libc::close(master);
-                }
-                let _ = child.wait();
-                let _ = fs::remove_file(&marker);
-                let _ = fs::remove_file(&ready);
-                return 2; // setup error: child never signalled trap-installed
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-
-        // The "Ctrl-C": ETX on the master. With ISIG (default) the line discipline raises
-        // SIGINT for the terminal's foreground group = the child's group.
-        // SAFETY: write to the live master fd.
-        unsafe {
-            let etx = b"\x03";
-            libc::write(master, etx.as_ptr() as *const libc::c_void, 1);
-        }
-
-        // Gate the verdict on the child's ACTUAL recorded receipt (the line its INT trap
-        // appends to `marker`), polled with a generous deadline that tolerates scheduling
-        // latency on a loaded runner — NOT a fixed-duration window (the verdict-3 flake
-        // fix). The child does not exit on its own: after the trap fires its `read`
-        // restarts (a trapped signal does not make `read` return on dash/sh) and it
-        // blocks until the SIGKILL below, so we cannot wait on its exit. A delivered SIGINT
-        // is recorded in milliseconds; the full window only elapses when the synthetic ETX
-        // failed to raise a signal at all (see the verdict-3 note below).
-        let marker_lines = |p: &Path| {
-            fs::read_to_string(p)
-                .map(|s| s.lines().count())
-                .unwrap_or(0)
-        };
-        let recv_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        while marker_lines(&marker) == 0 && std::time::Instant::now() < recv_deadline {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-
-        // Once the first receipt lands, a short bounded settle surfaces a #26 DOUBLE: the
-        // kernel's TTY delivery and nub's redundant forward fire off the SAME ETX,
-        // microseconds apart, so 500ms is ample to catch a second receipt before we read
-        // the authoritative count. No per-run cost when there is no double to see.
-        if marker_lines(&marker) >= 1 {
-            std::thread::sleep(std::time::Duration::from_millis(500));
-        }
-
-        // Clean up before reading the verdict so we never leak the child.
-        // SAFETY: SIGKILL + reap; benign if already gone.
-        unsafe {
-            libc::kill(child_pid as libc::pid_t, libc::SIGKILL);
-            libc::close(master);
-        }
-        let _ = child.wait();
-        drop(_fg);
-
-        let deliveries = marker_lines(&marker);
-        let _ = fs::remove_file(&marker);
-        let _ = fs::remove_file(&ready);
-
-        match deliveries {
-            1 => 0, // exactly once — #26 preserved under the handoff
-            // Empty marker: the synthetic ETX did not raise a SIGINT at all. In THIS
-            // topology that can ONLY be a pty-stimulus miss, never a nub fault: the
-            // kernel delivers a terminal Ctrl-C to the foreground child independently of
-            // nub (nub's suppression gates only its own *forward*, it cannot eat the TTY
-            // delivery), and the diagnostics confirm the child stays the live foreground
-            // group across the whole window. The miss is persistent for a given pty
-            // instance (resending the ETX does not help), so the DRIVER re-runs a FRESH
-            // worker on this verdict — see the retry loop there.
-            0 => 3,
-            _ => 4, // double (or more) — the #26 regression
-        }
-    }
-
-    /// Re-exec the test binary to run [`pty_scenario_worker`] as a fresh process and
-    /// return its verdict exit code (0 read-OK / 1 hung / 2 error / other = crash).
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn run_pty_scenario(apply_fix: bool) -> i32 {
-        let exe = std::env::current_exe().expect("current_exe");
-        let status = Command::new(exe)
-            .args([
-                "--exact",
-                "node::spawn::tests::interactive_tui_child_can_read_terminal_only_with_foreground_handoff",
-            ])
-            .env("NUB_PTY_SCENARIO", if apply_fix { "1" } else { "0" })
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .expect("re-exec test binary for PTY scenario");
-        status.code().unwrap_or(-1)
-    }
-
-    /// Issue #27 PTY repro. Normally (no `NUB_PTY_SCENARIO`) this is the DRIVER: it
-    /// re-execs itself twice — once without the fix (the child must SIGTTIN-hang) and
-    /// once with it (the child must read the terminal and exit). When the re-exec
-    /// sets `NUB_PTY_SCENARIO`, this same `#[test]` instead BECOMES the worker and
-    /// exits with the scenario verdict as its process code (so the worker runs as a
-    /// fresh, non-forked process — avoiding fork-in-a-multithreaded-harness).
-    ///
-    /// The worker re-exec uses `--exact <this test>` so only this test runs in the
-    /// child process; the driver runs in the normal suite.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[test]
-    fn interactive_tui_child_can_read_terminal_only_with_foreground_handoff() {
-        // Worker mode: we were re-exec'd to BE the scenario. Run it and exit with the
-        // verdict code so the driver can read it (no normal test-harness teardown).
-        if let Ok(v) = std::env::var("NUB_PTY_SCENARIO") {
-            let code = pty_scenario_worker(v == "1");
-            std::process::exit(code);
-        }
-
-        // Driver mode: spawn the worker twice as fresh processes.
-        let _serial = CTRL_C_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
-
-        let without = run_pty_scenario(false);
-        assert_eq!(
-            without, 1,
-            "without the foreground hand-off the own-group TUI child must SIGTTIN-stop \
-             (the #27 hang); worker verdict code {without} (0=read-ok 1=hung 2=setup-err)"
-        );
-
-        let with = run_pty_scenario(true);
-        assert_eq!(
-            with, 0,
-            "with the tcsetpgrp foreground hand-off the TUI child must read the \
-             terminal and exit cleanly (no #27 hang); worker verdict code {with} \
-             (0=read-ok 1=hung 2=setup-err)"
-        );
-    }
-
-    /// Issue #26 single-SIGINT, proven UNDER the #27 foreground hand-off (the gap the
-    /// other #26 test can't cover — it forwards a `kill` directly rather than going
-    /// through the real TTY-Ctrl-C routing + the handoff's forward-suppression).
-    /// Same driver/worker re-exec shape as the #27 pty test: on `NUB_PTY_SIGINT_COUNT`
-    /// this becomes the worker and exits with the verdict; otherwise it drives.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    #[test]
-    fn ctrl_c_under_foreground_handoff_delivers_sigint_to_child_exactly_once() {
-        // Worker mode: run the scenario and exit with its verdict as the process code.
-        if std::env::var("NUB_PTY_SIGINT_COUNT").is_ok() {
-            std::process::exit(pty_sigint_count_worker());
-        }
-
-        // Driver mode: re-exec ourselves as a fresh (non-forked) worker process.
-        let _serial = CTRL_C_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
-        let exe = std::env::current_exe().expect("current_exe");
-        let run_worker = || -> i32 {
-            Command::new(&exe)
-                .args([
-                    "--exact",
-                    "node::spawn::tests::ctrl_c_under_foreground_handoff_delivers_sigint_to_child_exactly_once",
-                ])
-                .env("NUB_PTY_SIGINT_COUNT", "1")
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .expect("re-exec test binary for PTY sigint-count scenario")
-                .code()
-                .unwrap_or(-1)
-        };
-
-        // Verdict 3 = the synthetic ETX did not raise a SIGINT for that pty instance at
-        // all (a pty-stimulus miss, NOT a nub fault — see `pty_sigint_count_worker`). The
-        // miss is persistent for a given pty, so re-run a FRESH worker (fresh openpty) to
-        // get a conclusive verdict. We retry ONLY on 3; a real #26 regression surfaces as
-        // 4 (double) and must fail immediately, never be retried away.
-        let mut code = run_worker();
-        let mut tries = 1;
-        while code == 3 && tries < 8 {
-            code = run_worker();
-            tries += 1;
-        }
-
-        assert_eq!(
-            code, 0,
-            "under the #27 foreground hand-off a terminal Ctrl-C must deliver SIGINT to \
-             the child EXACTLY ONCE (issue #26); final worker verdict {code} after {tries} \
-             attempt(s) (0=exactly-once 3=stimulus-miss 4=double 2=setup-err)"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn foreground_child_is_noop_off_a_tty() {
-        // The non-TTY / CI / piped path must be unchanged: with stdin NOT a TTY,
-        // `foreground_child` returns None (no tcsetpgrp attempted) and does NOT
-        // suppress SIGINT forwarding — so a `kill -INT <nub>` still relays to the
-        // child exactly as before (issue #26's non-TTY contract).
-        let _serial = CTRL_C_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
-        ctrl_c::set_suppress_sigint_forward(false);
-
-        // The cargo test harness runs with stdin redirected (not a TTY), so a direct
-        // call here exercises the off-TTY branch. If a developer somehow runs the
-        // suite attached to a TTY, skip rather than perturb their terminal.
-        // SAFETY: isatty on STDIN_FILENO.
-        if unsafe { libc::isatty(libc::STDIN_FILENO) } == 1 {
-            return;
-        }
-        let guard = foreground_child(std::process::id());
-        assert!(
-            guard.is_none(),
-            "foreground_child must be a no-op when stdin is not a TTY"
-        );
-        assert!(
-            !ctrl_c::sigint_forward_suppressed(),
-            "off a TTY, SIGINT forwarding must NOT be suppressed (non-TTY kill -INT \
-             must still reach the child — issue #26)"
-        );
+        unix_child::reset();
     }
 
     /// Wait up to `timeout` for `child` to exit, polling so an async relay has time

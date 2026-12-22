@@ -317,10 +317,9 @@ pub struct Embedder {
     /// Embedder-fixed pluggability (same shape as the other profile hooks); read
     /// through [`effective_cpu_cap`](crate::effective_cpu_cap).
     pub cpu_budget: Option<fn() -> Option<usize>>,
-    /// On Windows, runs the program behind `dlx`, `exec` and `node` to completion in
-    /// place of a plain spawn-and-wait, which leaves the program running when the
-    /// tool is killed. For an embedder that already ties its own children to itself.
-    /// Unix never calls it: `process_guard` in the `aube` crate covers it there.
+    /// Runs the program behind `dlx`, `exec` and `node` to completion, in place of
+    /// `process_guard` in the `aube` crate. For an embedder that already ties the
+    /// programs it runs to itself and to the terminal.
     pub run_child:
         Option<fn(&mut std::process::Command) -> std::io::Result<std::process::ExitStatus>>,
     /// When `true`, the install progress UI uses the in-place single-line

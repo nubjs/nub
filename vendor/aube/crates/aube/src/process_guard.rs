@@ -21,8 +21,10 @@
 //!     teardown has to live in a process that outlives aube. That
 //!     `kqueue`/`NOTE_EXIT` watcher is a tracked follow-up; see the spawn
 //!     site below.
-//!   - Windows has nothing of its own here. An embedder supplies it through
-//!     `Embedder::run_child`.
+//!   - Windows has nothing of its own here.
+//!
+//! An embedder with its own way to run a child, covering these cases and the
+//! terminal's job control, supplies it through `Embedder::run_child`.
 
 use std::process::ExitStatus;
 
@@ -32,6 +34,12 @@ use std::process::ExitStatus;
 pub(crate) async fn spawn_and_wait(
     mut cmd: tokio::process::Command,
 ) -> std::io::Result<ExitStatus> {
+    if let Some(run) = aube_util::embedder().run_child {
+        let mut cmd = cmd.into_std();
+        return tokio::task::spawn_blocking(move || run(&mut cmd))
+            .await
+            .map_err(std::io::Error::other)?;
+    }
     set_parent_death_signal(&mut cmd);
 
     #[cfg(unix)]
@@ -76,12 +84,6 @@ pub(crate) async fn spawn_and_wait(
     }
     #[cfg(not(unix))]
     {
-        if let Some(run) = aube_util::embedder().run_child {
-            let mut cmd = cmd.into_std();
-            return tokio::task::spawn_blocking(move || run(&mut cmd))
-                .await
-                .map_err(std::io::Error::other)?;
-        }
         let mut child = cmd.spawn()?;
         child.wait().await
     }

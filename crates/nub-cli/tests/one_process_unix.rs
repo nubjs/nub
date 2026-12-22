@@ -1,0 +1,430 @@
+//! On Unix nub waits for the program it runs, in a process group the user's shell
+//! has never heard of, and the two have to behave as one process: Ctrl+Z, `fg`,
+//! `bg` and Ctrl+C act on the program, whoever reads the terminal gets it, and
+//! stopping nub stops the program. Plain `node` is the first row of each table, so
+//! an expectation it does not meet itself fails there.
+//!
+//! The Windows half is `one_process_windows.rs`.
+
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Grows `<name>.ticks` while it runs and notes each Ctrl+C in `<name>.ints`, then
+/// takes a moment to shut down, so a second Ctrl+C would be noted too.
+const SERVER: &str = r#"const fs = require("fs");
+const file = `${__dirname}/${process.argv[2]}`;
+process.on("SIGINT", () => {
+  fs.appendFileSync(`${file}.ints`, "x");
+  setTimeout(() => process.exit(7), 300);
+});
+fs.writeFileSync(`${file}.pid`, String(process.pid));
+setInterval(() => fs.appendFileSync(`${file}.ticks`, "x"), 20);
+"#;
+
+/// Takes one key in raw mode, as a full-screen program does. Setting the mode and
+/// reading are the two things the kernel stops a background program for.
+const PROMPT: &str = r#"process.stdin.setRawMode(true);
+process.stdout.write("ready>");
+process.stdin.once("data", (key) => {
+  process.stdin.setRawMode(false);
+  console.log(`key:${key}`);
+  process.exit(0);
+});
+"#;
+
+/// Reads its input on one side and a line from the terminal on the other, as `less`
+/// does while more is still coming.
+const PAGER: &str = "#!/bin/sh\ncat >/dev/null &\nread line </dev/tty\necho \"pager:$line\"\n";
+
+/// Two servers sharing the terminal, as `make -j` and `run-p` start theirs.
+const PARALLEL: &str = r#"for (const name of ["left", "right"])
+  require("child_process").spawn(process.argv[2], ["server.js", name], { stdio: "inherit" });
+process.on("SIGINT", () => {});
+"#;
+
+fn project(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("nub-one-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    // Resolved, because Node reports the real path of `/tmp` on macOS.
+    std::fs::create_dir_all(dir.join("node_modules/.bin")).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    let write = |file: &str, text: &str| {
+        let path = dir.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(
+        "package.json",
+        r#"{"name":"app","version":"1.0.0","workspaces":["packages/*"],"scripts":{
+            "server":"node server.js","prompt":"node prompt.js"}}"#,
+    );
+    for (package, after) in [("left", ""), ("right", r#","dependencies":{"left":"*"}"#)] {
+        write(
+            &format!("packages/{package}/package.json"),
+            &format!(
+                r#"{{"name":"{package}","version":"1.0.0","scripts":{{"go":"node ../../server.js {package}"}}{after}}}"#
+            ),
+        );
+    }
+    write("server.js", SERVER);
+    write("prompt.js", PROMPT);
+    write("parallel.js", PARALLEL);
+    let executable = |file: &str, text: &str| {
+        nub_core::test_support::write_executable(&dir.join(file), text);
+    };
+    executable("pager", PAGER);
+    // The two kinds of entry an install leaves in `.bin`.
+    for program in ["server", "prompt"] {
+        let script = dir.join(format!("{program}.js"));
+        let (script, bin) = (script.display(), format!("node_modules/.bin/{program}"));
+        executable(&bin, &format!("#!/bin/sh\nexec node \"{script}\" \"$@\"\n"));
+        executable(
+            &format!("{bin}-js"),
+            &format!("#!/usr/bin/env node\nrequire(\"{script}\")\n"),
+        );
+    }
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_nub"), dir.join("nub")).unwrap();
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_nub"), dir.join("nubx")).unwrap();
+    dir
+}
+
+/// Every way nub starts a program, as typed to run `program` in a [`project`].
+fn launches(program: &str) -> [(&'static str, String); 8] {
+    [
+        ("node", format!("node {program}.js")),
+        ("nub <file>", format!("./nub {program}.js")),
+        ("nub run", format!("./nub run {program}")),
+        ("nub exec", format!("./nub exec {program}")),
+        ("nub exec, a Node bin", format!("./nub exec {program}-js")),
+        ("nubx", format!("./nubx {program}")),
+        ("nub dlx", format!("./nub dlx {program}")),
+        ("nub watch", format!("./nub watch {program}.js")),
+    ]
+}
+
+/// Run every row at once, each with a name of its own for its server.
+fn each_launch(program: &str, test: impl Fn(&str, &str, &str) + Sync) {
+    std::thread::scope(|scope| {
+        for (row, (how, command)) in launches(program).into_iter().enumerate() {
+            let test = &test;
+            scope.spawn(move || test(how, &command, &format!("server{row}")));
+        }
+    });
+}
+
+fn command(program: &str, dir: &Path) -> Command {
+    let mut command = Command::new(program);
+    command.current_dir(dir).env("HOME", dir.join("home"));
+    for (name, at) in [
+        ("XDG_DATA_HOME", "data"),
+        ("XDG_CACHE_HOME", "cache"),
+        ("XDG_CONFIG_HOME", "config"),
+        ("XDG_STATE_HOME", "state"),
+    ] {
+        command.env(name, dir.join("home").join(at));
+    }
+    command.env_remove("NODE_OPTIONS").env_remove("NODE_COMPAT");
+    command
+}
+
+fn within(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + limit;
+    while !done() {
+        if Instant::now() > deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
+}
+
+const PATIENCE: Duration = Duration::from_secs(20);
+
+/// A server under test, known by the files it leaves.
+struct Server(PathBuf);
+
+impl Server {
+    fn new(dir: &Path, name: &str) -> Self {
+        Self(dir.join(name))
+    }
+
+    fn len(&self, extension: &str) -> u64 {
+        std::fs::metadata(self.0.with_extension(extension)).map_or(0, |m| m.len())
+    }
+
+    fn runs(&self) -> bool {
+        let before = self.len("ticks");
+        within(PATIENCE, || self.len("ticks") > before)
+    }
+
+    /// Whether it does nothing for a while, ten times its tick.
+    fn is_still(&self) -> bool {
+        let before = self.len("ticks");
+        std::thread::sleep(Duration::from_millis(200));
+        self.len("ticks") == before
+    }
+
+    fn stops(&self) -> bool {
+        within(PATIENCE, || self.is_still())
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let pid = std::fs::read_to_string(self.0.with_extension("pid")).unwrap_or_default();
+        if let Ok(pid) = pid.parse::<i32>() {
+            // SAFETY: the test's own program, killed so a failure leaks nothing.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+    }
+}
+
+/// An interactive bash on a terminal of its own.
+struct Terminal {
+    shell: Child,
+    keyboard: File,
+    screen: Arc<Mutex<String>>,
+    asked: u32,
+}
+
+impl Terminal {
+    fn open(dir: &Path) -> Self {
+        let (mut ours, mut theirs) = (-1, -1);
+        let null = std::ptr::null_mut();
+        // SAFETY: two out-pointers, and nulls for the defaults.
+        let rc = unsafe { libc::openpty(&mut ours, &mut theirs, null, null.cast(), null.cast()) };
+        assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: fresh fds nothing else owns.
+        let (ours, theirs) = unsafe { (File::from_raw_fd(ours), OwnedFd::from_raw_fd(theirs)) };
+        // SAFETY: plain call on a live fd. A program must not inherit the far end.
+        unsafe { libc::fcntl(ours.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+
+        let stdio = || Stdio::from(theirs.try_clone().unwrap());
+        let mut shell = command("bash", dir);
+        shell
+            .args(["--norc", "--noprofile", "-i"])
+            .env("PS1", "$ ")
+            .env("BASH_SILENCE_DEPRECATION_WARNING", "1")
+            .stdin(stdio())
+            .stdout(stdio())
+            .stderr(stdio());
+        // SAFETY: both calls are async-signal-safe.
+        unsafe {
+            shell.pre_exec(|| {
+                libc::setsid();
+                libc::ioctl(0, libc::TIOCSCTTY as _, 0);
+                Ok(())
+            })
+        };
+        let shell = shell.spawn().unwrap();
+
+        let screen = Arc::new(Mutex::new(String::new()));
+        let mut output = ours.try_clone().unwrap();
+        let shown = screen.clone();
+        std::thread::spawn(move || {
+            let mut chunk = [0; 4096];
+            while let Ok(n @ 1..) = output.read(&mut chunk) {
+                let text = String::from_utf8_lossy(&chunk[..n]);
+                shown.lock().unwrap().push_str(&text);
+            }
+        });
+        Self {
+            shell,
+            keyboard: ours,
+            screen,
+            asked: 0,
+        }
+    }
+
+    fn press(&mut self, keys: &str) {
+        self.keyboard.write_all(keys.as_bytes()).unwrap();
+    }
+
+    fn shows(&self, text: &str) -> bool {
+        within(PATIENCE, || self.screen.lock().unwrap().contains(text))
+    }
+
+    fn screen(&self) -> String {
+        self.screen.lock().unwrap().clone()
+    }
+
+    /// Whether the shell has its prompt back. The answer differs from what was typed,
+    /// which the terminal shows too.
+    fn has_prompt(&mut self) -> bool {
+        self.asked += 1;
+        self.press(&format!("echo prompt-$(({} + 1000))\n", self.asked));
+        self.shows(&format!("prompt-{}", self.asked + 1000))
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        let _ = self.shell.kill();
+        let _ = self.shell.wait();
+    }
+}
+
+#[test]
+fn ctrl_z_pauses_the_program_and_gives_the_shell_back() {
+    let dir = project("stop");
+    each_launch("server", |how, command, name| {
+        let server = Server::new(&dir, name);
+        let mut terminal = Terminal::open(&dir);
+        terminal.press(&format!("{command} {name}\n"));
+        assert!(server.runs(), "{how} never started: {}", terminal.screen());
+
+        terminal.press("\x1a");
+        assert!(
+            terminal.has_prompt(),
+            "{how}: Ctrl+Z left the terminal frozen: {}",
+            terminal.screen()
+        );
+        assert!(server.is_still(), "{how}: Ctrl+Z did not pause the program");
+
+        terminal.press("bg\n");
+        assert!(server.runs(), "{how}: bg did not resume the program");
+        assert!(terminal.has_prompt(), "{how}: bg took the terminal");
+
+        terminal.press("fg\n");
+        assert!(server.runs(), "{how}: fg stopped the program");
+        terminal.press("\x1a");
+        assert!(terminal.has_prompt(), "{how}: Ctrl+Z only worked once");
+        terminal.press("fg\n");
+        assert!(server.runs(), "{how}: fg did not resume the program");
+
+        terminal.press("\x03");
+        assert!(terminal.has_prompt(), "{how}: Ctrl+C did not end it");
+        assert!(server.stops(), "{how}: the program outlived Ctrl+C");
+        assert_eq!(server.len("ints"), 1, "{how}: SIGINTs for one Ctrl+C");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_terminal_goes_to_whichever_program_reads_it() {
+    let dir = project("read");
+    each_launch("prompt", |how, command, _| {
+        for command in [command.to_string(), format!("{command} | cat")] {
+            let mut terminal = Terminal::open(&dir);
+            terminal.press(&format!("{command}\n"));
+            assert!(terminal.shows("ready>"), "{how}: {}", terminal.screen());
+            terminal.press("k");
+            assert!(
+                terminal.shows("key:k"),
+                "`{command}` never got the key: {}",
+                terminal.screen()
+            );
+            // `node --watch` stays for the next change.
+            assert!(how == "nub watch" || terminal.has_prompt(), "{command}");
+        }
+    });
+    each_launch("server", |how, command, name| {
+        let server = Server::new(&dir, name);
+        let mut terminal = Terminal::open(&dir);
+        terminal.press(&format!("{command} {name} | ./pager\n"));
+        assert!(server.runs(), "{how} never started: {}", terminal.screen());
+        terminal.press("q\n");
+        assert!(
+            terminal.shows("pager:q"),
+            "{how} kept the terminal from the pager: {}",
+            terminal.screen()
+        );
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ctrl_c_reaches_everything_running_together() {
+    let dir = project("together");
+    for (how, command) in [
+        ("node twice", "node parallel.js node"),
+        ("nub twice", "node parallel.js ./nub"),
+        ("nub run -r", "./nub run -r --parallel go"),
+    ] {
+        let servers = ["left", "right"].map(|name| Server::new(&dir, name));
+        let mut terminal = Terminal::open(&dir);
+        terminal.press(&format!("{command}\n"));
+        for server in &servers {
+            assert!(server.runs(), "{how} never started: {}", terminal.screen());
+        }
+        terminal.press("\x03");
+        for server in &servers {
+            let name = server.0.display();
+            assert!(server.stops(), "{how}: {name} outlived Ctrl+C");
+            assert_eq!(server.len("ints"), 1, "{how}: SIGINTs for {name}");
+            let _ = std::fs::remove_file(server.0.with_extension("ints"));
+        }
+        assert!(terminal.has_prompt(), "{how}: {}", terminal.screen());
+    }
+
+    // A shell script stops at the command Ctrl+C interrupted.
+    std::fs::write(dir.join("steps.sh"), "./nub server.js step\ntouch next\n").unwrap();
+    let server = Server::new(&dir, "step");
+    let mut terminal = Terminal::open(&dir);
+    terminal.press("sh steps.sh\n");
+    assert!(server.runs(), "{}", terminal.screen());
+    terminal.press("\x03");
+    assert!(terminal.has_prompt(), "{}", terminal.screen());
+    assert!(
+        !dir.join("next").exists(),
+        "the script ran its next command"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Without a terminal: a process manager signals nub alone, and a test runner's
+/// teardown kills it outright, which nub cannot pass on.
+#[test]
+fn stopping_nub_stops_the_program() {
+    let dir = project("kill");
+    for (signal, name) in [(libc::SIGTERM, "SIGTERM"), (libc::SIGKILL, "SIGKILL")] {
+        each_launch("server", |how, line, row| {
+            let server = Server::new(&dir, &format!("{row}-{name}"));
+            let mut nub = command("sh", &dir)
+                .args(["-c", &format!("exec {line} {row}-{name}")])
+                .stdin(Stdio::null())
+                .spawn()
+                .unwrap();
+            assert!(server.runs(), "{how} never started");
+            // SAFETY: a child this test has not reaped.
+            unsafe { libc::kill(nub.id() as i32, signal) };
+            nub.wait().unwrap();
+            assert!(server.stops(), "{how}: still running after {name}");
+        });
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The first package exits cleanly on SIGTERM, which reads as a success.
+#[test]
+fn a_stopped_recursive_run_starts_nothing_else() {
+    let dir = project("recursive");
+    let server = dir.join("server.js");
+    let handled = format!("{SERVER}process.on('SIGTERM', () => process.exit(0));\n");
+    std::fs::write(&server, handled).unwrap();
+    let (first, second) = (Server::new(&dir, "left"), Server::new(&dir, "right"));
+    let mut nub = command("./nub", &dir)
+        .args(["run", "-r", "--workspace-concurrency", "1", "go"])
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    assert!(first.runs());
+    // SAFETY: a child this test has not reaped.
+    unsafe { libc::kill(nub.id() as i32, libc::SIGTERM) };
+    let status = nub.wait().unwrap();
+    assert_eq!(second.len("pid"), 0, "nub went on to the next package");
+    assert_eq!(
+        status.code().or(status.signal().map(|s| 128 + s)),
+        Some(128 + libc::SIGTERM),
+        "a stopped run must say so"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
