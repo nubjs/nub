@@ -86,6 +86,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use aube_lockfile::LockfileKind;
+use aube_util::PeerHoisting;
 use aube_util::overrides::OverrideSelection;
 
 /// Serializes tests that touch the process-global engine state — the
@@ -143,16 +144,14 @@ pub enum Family {
 }
 
 /// One registered engine verb: its canonical spelling, accepted aliases
-/// (mirroring aube's own aliases), owning family, and — as documentation —
-/// the aube args type the wired implementation parses.
+/// (mirroring aube's own aliases), owning family, and the options it takes.
 pub struct VerbSpec {
     pub canonical: &'static str,
     pub aliases: &'static [&'static str],
     pub family: Family,
-    /// The `aube::commands::…` args type this verb's implementation parses.
-    /// Documentation only: nothing reads it.
-    #[allow(dead_code)]
-    pub aube_args: &'static str,
+    /// The table the verb's words are parsed against. `None` for a verb nub
+    /// registers only to refuse.
+    pub table: Option<fn() -> &'static usage_rs::Command<'static>>,
 }
 
 /// The registered aube verb surface, per the module doc's
@@ -165,111 +164,111 @@ pub const ENGINE_VERBS: &[VerbSpec] = &[
         canonical: "add",
         aliases: &["a"],
         family: Family::Install,
-        aube_args: "commands::add::AddArgs",
+        table: Some(install_family::AddCli::command),
     },
     VerbSpec {
         canonical: "remove",
         aliases: &["rm", "uninstall", "un", "uni"],
         family: Family::Install,
-        aube_args: "commands::remove::RemoveArgs",
+        table: Some(install_family::RemoveCli::command),
     },
     // aube also aliases `upgrade` here; that spelling is nub's self-update.
     VerbSpec {
         canonical: "update",
         aliases: &["up"],
         family: Family::Install,
-        aube_args: "commands::update::UpdateArgs",
+        table: Some(install_family::UpdateCli::command),
     },
     VerbSpec {
         canonical: "import",
         aliases: &[],
         family: Family::Install,
-        aube_args: "commands::import::ImportArgs",
+        table: Some(install_family::ImportCli::command),
     },
     VerbSpec {
         canonical: "dedupe",
         aliases: &[],
         family: Family::Install,
-        aube_args: "commands::dedupe::DedupeArgs",
+        table: Some(install_family::DedupeCli::command),
     },
     VerbSpec {
         canonical: "prune",
         aliases: &[],
         family: Family::Install,
-        aube_args: "commands::prune::PruneArgs",
+        table: Some(install_family::PruneCli::command),
     },
     VerbSpec {
         canonical: "rebuild",
         aliases: &["rb"],
         family: Family::Install,
-        aube_args: "commands::rebuild::RebuildArgs",
+        table: Some(install_family::RebuildCli::command),
     },
     VerbSpec {
         canonical: "fetch",
         aliases: &[],
         family: Family::Install,
-        aube_args: "commands::fetch::FetchArgs",
+        table: Some(install_family::FetchCli::command),
     },
     VerbSpec {
         canonical: "link",
         aliases: &["ln"],
         family: Family::Install,
-        aube_args: "commands::link::LinkArgs",
+        table: Some(install_family::LinkCli::command),
     },
     VerbSpec {
         canonical: "unlink",
         aliases: &["dislink"],
         family: Family::Install,
-        aube_args: "commands::unlink::UnlinkArgs",
+        table: Some(install_family::UnlinkCli::command),
     },
     VerbSpec {
         canonical: "approve-builds",
         aliases: &[],
         family: Family::Install,
-        aube_args: "commands::approve_builds::ApproveBuildsArgs",
+        table: Some(install_family::ApproveBuildsCli::command),
     },
     VerbSpec {
         canonical: "ignored-builds",
         aliases: &[],
         family: Family::Install,
-        aube_args: "commands::ignored_builds::IgnoredBuildsArgs",
+        table: Some(install_family::IgnoredBuildsCli::command),
     },
     VerbSpec {
         canonical: "patch",
         aliases: &[],
         family: Family::Install,
-        aube_args: "commands::patch::PatchArgs",
+        table: Some(install_family::PatchCli::command),
     },
     VerbSpec {
         canonical: "patch-commit",
         aliases: &[],
         family: Family::Install,
-        aube_args: "commands::patch_commit::PatchCommitArgs",
+        table: Some(install_family::PatchCommitCli::command),
     },
     VerbSpec {
         canonical: "patch-remove",
         aliases: &[],
         family: Family::Install,
-        aube_args: "commands::patch_remove::PatchRemoveArgs",
+        table: Some(install_family::PatchRemoveCli::command),
     },
     VerbSpec {
         canonical: "clean",
         aliases: &[],
         family: Family::Install,
-        aube_args: "commands::clean::CleanArgs",
+        table: None,
     },
     // `purge` is aube's alias-shaped variant of clean (commands::clean::run_purge).
     VerbSpec {
         canonical: "purge",
         aliases: &[],
         family: Family::Install,
-        aube_args: "commands::clean::CleanArgs",
+        table: None,
     },
     VerbSpec {
         canonical: "deploy",
         aliases: &[],
         family: Family::Install,
-        aube_args: "commands::deploy::DeployArgs",
+        table: None,
     },
     // `x` is the short fetch-and-run spelling (the `x` in `nubx`/`bunx`; `bun x`
     // == `bunx` == dlx). It aliases dlx — NOT exec — so `nub x <tool>` fetches a
@@ -278,13 +277,13 @@ pub const ENGINE_VERBS: &[VerbSpec] = &[
         canonical: "dlx",
         aliases: &["x"],
         family: Family::Install,
-        aube_args: "commands::dlx::DlxArgs",
+        table: Some(install_family::DlxCli::command),
     },
     VerbSpec {
         canonical: "create",
         aliases: &[],
         family: Family::Install,
-        aube_args: "commands::create::CreateArgs",
+        table: Some(install_family::CreateCli::command),
     },
     // `init` is deliberately NOT registered: the spelling belongs to nub's
     // own project scaffold (src/init.rs, a native subcommand), not the engine's
@@ -297,161 +296,161 @@ pub const ENGINE_VERBS: &[VerbSpec] = &[
         canonical: "recursive",
         aliases: &["multi", "m"],
         family: Family::Install,
-        aube_args: "commands::recursive::RecursiveArgs",
+        table: None,
     },
     // ── info family: read-only queries ──────────────────────────────────
     VerbSpec {
         canonical: "list",
         aliases: &["ls"],
         family: Family::Info,
-        aube_args: "commands::list::ListArgs",
+        table: Some(info_family::ListCli::command),
     },
     // `la`/`ll` are aube's hidden list-long variants (ListArgs + long=true).
     VerbSpec {
         canonical: "la",
         aliases: &[],
         family: Family::Info,
-        aube_args: "commands::list::ListArgs",
+        table: Some(info_family::ListCli::command),
     },
     VerbSpec {
         canonical: "ll",
         aliases: &[],
         family: Family::Info,
-        aube_args: "commands::list::ListArgs",
+        table: Some(info_family::ListCli::command),
     },
     VerbSpec {
         canonical: "why",
         aliases: &["w"],
         family: Family::Info,
-        aube_args: "commands::why::WhyArgs",
+        table: Some(info_family::WhyCli::command),
     },
     VerbSpec {
         canonical: "outdated",
         aliases: &[],
         family: Family::Info,
-        aube_args: "commands::outdated::OutdatedArgs",
+        table: Some(info_family::OutdatedCli::command),
     },
     VerbSpec {
         canonical: "audit",
         aliases: &[],
         family: Family::Info,
-        aube_args: "commands::audit::AuditArgs",
+        table: Some(info_family::AuditCli::command),
     },
     VerbSpec {
         canonical: "licenses",
         aliases: &[],
         family: Family::Info,
-        aube_args: "commands::licenses::LicensesArgs",
+        table: Some(info_family::LicensesCli::command),
     },
     VerbSpec {
         canonical: "deprecations",
         aliases: &[],
         family: Family::Info,
-        aube_args: "commands::deprecations::DeprecationsArgs",
+        table: Some(info_family::DeprecationsCli::command),
     },
     VerbSpec {
         canonical: "peers",
         aliases: &[],
         family: Family::Info,
-        aube_args: "commands::peers::PeersArgs",
+        table: Some(info_family::PeersCli::command),
     },
     VerbSpec {
         canonical: "query",
         aliases: &[],
         family: Family::Info,
-        aube_args: "commands::query::QueryArgs",
+        table: Some(info_family::QueryCli::command),
     },
     VerbSpec {
         canonical: "check",
         aliases: &[],
         family: Family::Info,
-        aube_args: "commands::check::CheckArgs",
+        table: Some(info_family::CheckCli::command),
     },
     VerbSpec {
         canonical: "bin",
         aliases: &[],
         family: Family::Info,
-        aube_args: "commands::bin::BinArgs",
+        table: Some(info_family::BinCli::command),
     },
     VerbSpec {
         canonical: "root",
         aliases: &[],
         family: Family::Info,
-        aube_args: "commands::root::RootArgs",
+        table: Some(info_family::RootCli::command),
     },
     VerbSpec {
         canonical: "sbom",
         aliases: &[],
         family: Family::Info,
-        aube_args: "commands::sbom::SbomArgs",
+        table: None,
     },
     VerbSpec {
         canonical: "view",
         aliases: &["info", "show", "v"],
         family: Family::Info,
-        aube_args: "commands::view::ViewArgs",
+        table: Some(info_family::ViewCli::command),
     },
     // Native registry full-text search (formerly an npm-only fallback).
     VerbSpec {
         canonical: "search",
         aliases: &[],
         family: Family::Info,
-        aube_args: "commands::search::SearchArgs",
+        table: Some(publish_family::SearchCli::command),
     },
     // ── publish family: registry writes, packaging, auth ────────────────
     VerbSpec {
         canonical: "publish",
         aliases: &[],
         family: Family::Publish,
-        aube_args: "commands::publish::PublishArgs",
+        table: Some(publish_family::PublishCli::command),
     },
     VerbSpec {
         canonical: "pack",
         aliases: &[],
         family: Family::Publish,
-        aube_args: "commands::pack::PackArgs",
+        table: Some(publish_family::PackCli::command),
     },
     VerbSpec {
         canonical: "version",
         aliases: &[],
         family: Family::Publish,
-        aube_args: "commands::version::VersionArgs",
+        table: Some(publish_family::VersionCli::command),
     },
     VerbSpec {
         canonical: "deprecate",
         aliases: &[],
         family: Family::Publish,
-        aube_args: "commands::deprecate::DeprecateArgs",
+        table: Some(publish_family::DeprecateCli::command),
     },
     VerbSpec {
         canonical: "undeprecate",
         aliases: &[],
         family: Family::Publish,
-        aube_args: "commands::undeprecate::UndeprecateArgs",
+        table: Some(publish_family::UndeprecateCli::command),
     },
     VerbSpec {
         canonical: "dist-tag",
         aliases: &["dist-tags"],
         family: Family::Publish,
-        aube_args: "commands::dist_tag::DistTagArgs",
+        table: Some(publish_family::DistTagCli::command),
     },
     VerbSpec {
         canonical: "unpublish",
         aliases: &[],
         family: Family::Publish,
-        aube_args: "commands::unpublish::UnpublishArgs",
+        table: Some(publish_family::UnpublishCli::command),
     },
     VerbSpec {
         canonical: "login",
         aliases: &["adduser"],
         family: Family::Publish,
-        aube_args: "commands::login::LoginArgs",
+        table: Some(publish_family::LoginCli::command),
     },
     VerbSpec {
         canonical: "logout",
         aliases: &[],
         family: Family::Publish,
-        aube_args: "commands::logout::LogoutArgs",
+        table: Some(publish_family::LogoutCli::command),
     },
     // Native account/registry verbs (formerly npm-only fallbacks upstream).
     // `stage` is intentionally absent: it is not a real npm/pnpm command, so
@@ -460,82 +459,82 @@ pub const ENGINE_VERBS: &[VerbSpec] = &[
         canonical: "whoami",
         aliases: &[],
         family: Family::Publish,
-        aube_args: "commands::whoami::WhoamiArgs",
+        table: Some(publish_family::WhoamiCli::command),
     },
     VerbSpec {
         canonical: "owner",
         aliases: &["owners"],
         family: Family::Publish,
-        aube_args: "commands::owner::OwnerArgs",
+        table: Some(publish_family::OwnerCli::command),
     },
     VerbSpec {
         canonical: "token",
         aliases: &[],
         family: Family::Publish,
-        aube_args: "commands::token::TokenArgs",
+        table: Some(publish_family::TokenCli::command),
     },
     // ── store/config family: store + cache forensics, settings ──────────
     VerbSpec {
         canonical: "store",
         aliases: &[],
         family: Family::StoreConfig,
-        aube_args: "commands::store::StoreArgs",
+        table: Some(store_config_family::StoreCli::command),
     },
     VerbSpec {
         canonical: "cache",
         aliases: &[],
         family: Family::StoreConfig,
-        aube_args: "commands::cache::CacheArgs",
+        table: Some(store_config_family::CacheCli::command),
     },
     VerbSpec {
         canonical: "cat-file",
         aliases: &[],
         family: Family::StoreConfig,
-        aube_args: "commands::cat_file::CatFileArgs",
+        table: Some(store_config_family::CatFileCli::command),
     },
     VerbSpec {
         canonical: "cat-index",
         aliases: &[],
         family: Family::StoreConfig,
-        aube_args: "commands::cat_index::CatIndexArgs",
+        table: Some(store_config_family::CatIndexCli::command),
     },
     VerbSpec {
         canonical: "find-hash",
         aliases: &[],
         family: Family::StoreConfig,
-        aube_args: "commands::find_hash::FindHashArgs",
+        table: Some(store_config_family::FindHashCli::command),
     },
     VerbSpec {
         canonical: "config",
         aliases: &["c"],
         family: Family::StoreConfig,
-        aube_args: "commands::config::ConfigArgs",
+        table: Some(store_config_family::ConfigCli::command),
     },
     // hidden config get/set shorthands upstream.
     VerbSpec {
         canonical: "get",
         aliases: &[],
         family: Family::StoreConfig,
-        aube_args: "commands::config::GetArgs",
+        table: Some(|| store_config_family::config_shorthand("get")),
     },
     VerbSpec {
         canonical: "set",
         aliases: &[],
         family: Family::StoreConfig,
-        aube_args: "commands::config::SetArgs",
+        table: Some(|| store_config_family::config_shorthand("set")),
     },
     // Native package.json editors (formerly npm-only fallbacks).
     VerbSpec {
         canonical: "pkg",
         aliases: &[],
         family: Family::StoreConfig,
-        aube_args: "commands::pkg::PkgArgs",
+        table: Some(store_config_family::PkgCli::command),
     },
     VerbSpec {
         canonical: "set-script",
         aliases: &["ss"],
         family: Family::StoreConfig,
-        aube_args: "commands::set_script::SetScriptArgs",
+        table: Some(store_config_family::SetScriptCli::command),
     },
 ];
 
@@ -2528,13 +2527,17 @@ fn apply_engine_config_policy() -> ConfigSurface {
         ConfigSurface::PnpmOrFresh => pnpm_v11_incumbent,
         ConfigSurface::NubIdentity(_) | ConfigSurface::NonPnpmCompat { .. } => true,
     };
-    // pnpm 11 began hoisting an optional peer that a package names only in
-    // `peerDependenciesMeta` (debug's `supports-color`); pnpm 9 and 10 take
-    // missing peers from `peerDependencies` alone. Only a declared pnpm 9/10
-    // pin selects the older rule, so an unpinned project keeps the current one.
     let pnpm_10_or_older =
         read_branded_pnpm_config && declared_pnpm_major().is_some_and(|major| major <= 10);
-    let hoist_meta_only_peers = !pnpm_10_or_older;
+    // Only a declared pnpm 9/10 pin selects the older pnpm rules, so an unpinned
+    // project keeps the current ones.
+    let peer_hoisting = match &surface {
+        ConfigSurface::NonPnpmCompat { role: "npm", .. } => PeerHoisting::Npm,
+        ConfigSurface::NonPnpmCompat { role: "bun", .. } => PeerHoisting::Bun,
+        ConfigSurface::NonPnpmCompat { .. } => PeerHoisting::Placed,
+        _ if pnpm_10_or_older => PeerHoisting::Pnpm10,
+        ConfigSurface::PnpmOrFresh | ConfigSurface::NubIdentity(_) => PeerHoisting::Pnpm11,
+    };
     let pnpm_version = read_branded_pnpm_config
         .then(|| nub_core::pm::resolve::declared_pm_version(cwd.as_deref()?, "pnpm"))
         .flatten();
@@ -2587,7 +2590,7 @@ fn apply_engine_config_policy() -> ConfigSurface {
         c.read_branded_pnpm_config = read_branded_pnpm_config;
         c.npmrc_settings_allowlist = npmrc_settings_allowlist;
         c.npmrc_lossy_env = npmrc_lossy_env;
-        c.hoist_meta_only_peers = hoist_meta_only_peers;
+        c.peer_hoisting = peer_hoisting;
         c.ignored_pnpmfile_keeps_checksum = !pnpm_10_or_older;
         c.global_pnpmfile_duplicate_hashed = !pnpm_10_or_older;
         // pnpm 11.28.7 began failing `--frozen-lockfile` when a `file:`

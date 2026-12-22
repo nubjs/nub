@@ -1423,7 +1423,8 @@ jobs:
             sleep 0.2
           done
           curl --silent --fail http://localhost:4874/is-positive >/dev/null
-      - run: cargo test
+      # --no-fail-fast: a failing test binary must not hide the ones after it.
+      - run: cargo test --no-fail-fast
         if: matrix.part != 'compile'
       - name: Verdaccio integration tests
         if: matrix.part != 'compile' && runner.os == 'Linux' && matrix.node == '24'
@@ -1449,8 +1450,9 @@ jobs:
         # while nothing had actually executed.
         run: "cargo test -p nub-cli --features compile --bin nub compile::"
       # The compiled process topology is OS-sensitive: in particular, Node SEA's
-      # cluster argv shape differs on Windows. Build the actual launcher and run
-      # the topology test on every current-Node OS leg.
+      # cluster argv shape differs on Windows. So is what keeps a running program's
+      # unpacked files from another program's cleanup. Build the actual launcher and run
+      # both tests on every current-Node OS leg.
       #
       # Linux additionally runs the WHOLE integration target rather than a list of
       # named tests. Naming them left ~220 compile tests carried by two: a silent
@@ -1473,7 +1475,8 @@ jobs:
           if [[ "$RUNNER_OS" == "Windows" ]]; then launcher="$launcher.exe"; fi
           test -f "$launcher"
           export __NUB_LAUNCHER_TEMPLATE="$launcher"
-          cargo test -p nub-cli --features compile --test integration compile_artifact_process_bootstrap_topology -- --exact
+          cargo test -p nub-cli --features compile --test integration -- --exact \
+            compile_artifact_process_bootstrap_topology a_compiled_program_keeps_its_files_while_it_runs
           compiler="$GITHUB_WORKSPACE/target/debug/nub"
           if [[ "$RUNNER_OS" == "Windows" ]]; then compiler="$compiler.exe"; fi
           node tests/compile-code-cache/probe.mjs \

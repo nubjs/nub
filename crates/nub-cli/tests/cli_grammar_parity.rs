@@ -316,10 +316,20 @@ fn leading_global_flags_before_info_verb_reach_engine() {
         (&["-r", "ls"], "pnpm -r ls (alias)"),
         (&["--filter", "a", "list"], "pnpm --filter <x> list"),
         (&["-F", "a", "why", "a"], "pnpm -F <x> why <pkg>"),
+        (
+            &["--silent", "--filter", "a", "--color=never", "list"],
+            "pnpm --silent --filter <x> --color=never list",
+        ),
         (&["-r", "why", "a"], "pnpm -r why <pkg>"),
         (&["-r", "outdated"], "pnpm -r outdated"),
         (&["-r", "licenses"], "pnpm -r licenses"),
         (&["-r", "audit"], "pnpm -r audit"),
+        (&["--json", "list"], "pnpm --json list"),
+        (&["--depth", "1", "list"], "pnpm --depth 1 list"),
+        (
+            &["--frozen-lockfile", "install"],
+            "pnpm --frozen-lockfile install",
+        ),
     ];
 
     let mut failures = Vec::new();
@@ -340,6 +350,40 @@ fn leading_global_flags_before_info_verb_reach_engine() {
         rows.len(),
         failures.join("\n")
     );
+}
+
+/// An option the command doesn't have is refused by Nub, by name, wherever it is
+/// written. Node, which reads the options ahead of a file, never sees it.
+#[test]
+fn an_option_the_command_lacks_is_refused_by_name() {
+    for command in [
+        &["install"][..],
+        &["run", "hi"],
+        &["dlx", "tool"],
+        &["create", "app"],
+        &["config", "get", "registry"],
+        &["watch", "app.ts"],
+        &["help", "install"],
+        &["node", "ls"],
+        &["pm", "which"],
+        &["agent", "docs"],
+        &["global", "config", "list"],
+    ] {
+        let out = Command::new(nub_binary())
+            .arg("--bogus")
+            .args(command)
+            .current_dir(std::env::temp_dir())
+            .env("HOME", std::env::temp_dir())
+            .output()
+            .expect("spawn nub");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("unexpected argument '--bogus' found"),
+            "nub --bogus {}: {stderr}",
+            command.join(" ")
+        );
+        assert_eq!(out.status.code(), Some(2), "nub --bogus {command:?}");
+    }
 }
 
 // `nub ci` — pnpm `ci` (clean-install). pnpm 11 implements `ci` as `clean` +

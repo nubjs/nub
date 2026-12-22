@@ -172,6 +172,22 @@ A launcher that embeds a Node stores it under `compile-node/<version>-<hash>`, k
 
 A single-executable artifact extracts nothing, and still writes Node's compile cache — exactly as `node app.js` does.
 
+## When unpacked files are removed
+
+Content-keyed directories pile up: every rebuild unpacks under a new key. An unpacked directory is removed once no program has started from it for 30 days and no running program holds it.
+
+[[crates/nub-core/src/unpacked.rs#clean_compiled]] applies the rule each time a launcher artifact starts and each time `nub compile` runs. The extracted runtime of each Nub version follows the same rule, applied when another version starts.
+
+The last start is the directory's own modification time, renewed at most once a day. The hold is a shared lock on the directory itself, which the system drops when the process ends, however it ends. Neither is enough alone: the date would remove the files of a server that has been up for over 30 days, and the lock would remove those of a program that isn't running right now.
+
+- **At a start** the launcher takes the lock first and checks the files after, so a removal that was already under way is noticed and the files are unpacked again. On Unix the lock's file descriptor stays open in the Node the launcher turns into. Node marks inherited descriptors close-on-exec, so the program's own children don't get it.
+- **What is held** is the extracted app and the extracted Node. `child_process.fork()` starts that Node directly, long after the launcher has gone. The hold ends with the program itself. What outlives it on Linux or macOS, like a daemon that a script started or a detached child, holds nothing and has only the date.
+- **A removal** needs the exclusive lock, renames the directory in one step, and deletes it under its new name. A directory whose lock can't be taken for any reason, including a file system without locks, stays. The same failure at a start is ignored.
+- **On Windows** a directory can't be locked. The start keeps a handle open instead, and a removal opens the directory exclusively and renames it through that handle. It also skips a directory with a running executable or loaded library in it: Windows allows the rename and then stops deleting part-way.
+- **Node's compile cache** has its own date and no lock, because Node starts without it too. A single-executable artifact has only this directory and doesn't renew its date.
+
+A lock is visible on one machine only. When several machines, or a virtual machine and its host, share a cache directory, the date alone protects a program from the others.
+
 ## Build-time and runtime resolution
 
 Build time settles TypeScript and JSX transformation, definitions, platform and architecture branches, tree-shaking, chunk layout, asset names, and static worker roots.

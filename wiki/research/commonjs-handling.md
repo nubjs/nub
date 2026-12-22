@@ -49,6 +49,8 @@ It does not override an explicit `"type"` and it does not touch `.cjs` / `.mjs` 
 - Top-level `await`
 - Lexical redeclarations of CJS wrapper bindings (`require`, `module`, `exports`, `__dirname`, `__filename`)
 
+Nub asks the same question of a `.ts`, `.tsx` or `.jsx` file whose package does not say, with the same list, after dropping the imports and exports that only name types (`crates/nub-phantom-core/src/module_syntax.rs`). An `import type` beside a top-level `await` is an ES module, as it is on Node.
+
 Stability marker is **1.2 (Release Candidate)** as of Node 24+. Maintainers explicitly removed the parallel `--experimental-default-type` flag in [PR #56092][pr-56092] (Nov 2024 Dublin collaborator summit), with the reasoning: *"Node.js will not be flipping the default module system anytime soon, if ever, now that the use case of 'run ESM syntax without needing to opt in' has been satisfied by syntax detection."* **Detect-module is the official answer; an ESM-by-default mode is not coming.**
 
 ### The ESM-by-default proposal — open, but stalled
@@ -280,3 +282,4 @@ Every revision to this document, with the date and what changed.
 - 2026-12-14 — The compile applies again beside another loader's `--import` on 22.15 to 24.11 and 25.0 to 25.1, through the classic `require()` path, not the loader-worker rules the 2026-12-02 reversal removed.
 - 2026-12-15 — Beside another loader, an import of a compiled file without `import` or `export` is handed over with Nub's compile rather than no source, and a user's `registerHooks` hook sees and edits compiled files as on later Nodes.
 - 2026-12-19 — From Node 24.12 and 25.2, a user's `module.register()` hooks see an import of a project file before Nub's own hooks, which run beneath them in the hook thread. Where Nub has a `require()` side, an import of a CommonJS `.ts` or `.cts` file goes to Node's CommonJS loader, which gives its `require()` a `require.cache` and one copy of each file, below 22.15 too unless a user's `module.register()` hook or `--loader` is present. ES module importers get the names cjs-module-lexer finds in the compiled file, so CommonJS a file writes itself beside `import` and `export` is seen, and a name two `export *` sources share is the first one's.
+- 2026-12-22 — Nub's own syntax detection for a file whose package does not say now covers the whole list Node uses: a top-level `await` beside a type-only import, and a top-level `const`, `let` or `class` named after a CommonJS wrapper binding.

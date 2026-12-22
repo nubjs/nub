@@ -12,7 +12,8 @@
 //! `every_switch_takes_pnpms_value_grammar` enforces. A switch declared only as
 //! `--no-x` takes `--x[=BOOL]` the same way, with absence as its true. As in
 //! nopt the last spelling of a switch decides, so each one drops the earlier
-//! spellings of the same switch and of its negative.
+//! spellings of the same switch and of its negative. The switch of a group and that
+//! of its subcommand are the same one, as in `config --json get key --json=false`.
 //!
 //! Each word is classified in the scope the parser itself would use for it: the
 //! words kept so far are replayed through the real parser, so a value, a
@@ -99,7 +100,7 @@ pub(crate) fn normalize(
         let family = [Some(flag), partner(&scope.flags, flag)];
         out.retain(|w| {
             !w.flag
-                .is_some_and(|f| family.iter().flatten().any(|&g| std::ptr::eq(f, g)))
+                .is_some_and(|f| family.iter().flatten().any(|&g| same_option(f, g)))
         });
         if let Some(text) = render(&scope.flags, flag, &typed, on) {
             keep(
@@ -219,6 +220,32 @@ fn spelling<'w>(flags: &[Switch], word: &'w str) -> Option<Spelled<'w>> {
     })
 }
 
+/// How many words the option `word` spans: two when the next one is its value.
+/// `None` when `flags` has no such option.
+pub(crate) fn option_width(flags: &[Switch], word: &str) -> Option<usize> {
+    let width = |flag: Switch, attached: bool| {
+        1 + usize::from(flag.takes_value && !flag.require_equals && !attached)
+    };
+    if let Some(body) = word.strip_prefix("--") {
+        let name = body.split('=').next()?;
+        return match flags.iter().find(|f| f.longs.contains(&name)) {
+            Some(flag) => Some(width(flag, body.contains('='))),
+            None => spelling(flags, word).map(|_| 1),
+        };
+    }
+    // Short options share a word up to the first that takes a value, which the
+    // rest of the word is.
+    let letters = word.strip_prefix('-')?.as_bytes();
+    for (i, letter) in letters.iter().enumerate() {
+        let flag = flags.iter().find(|f| f.shorts.contains(letter))?;
+        let rest = &letters[i + 1..];
+        if flag.takes_value || rest.is_empty() || rest[0] == b'=' {
+            return Some(width(flag, !rest.is_empty()));
+        }
+    }
+    None
+}
+
 /// `-xyz` spelled `-x -y -z`, when every letter is a switch in scope.
 fn switch_cluster(flags: &[Switch], word: &str) -> Option<Vec<String>> {
     let letters = word.strip_prefix('-')?.as_bytes();
@@ -274,6 +301,12 @@ pub(crate) fn negative(flags: &[Switch], flag: Switch) -> Option<String> {
         };
         named(&opposite).then(|| format!("--{opposite}"))
     })
+}
+
+/// Whether two flags are one option: the same flag, or a group's and that of its
+/// subcommand.
+fn same_option(a: Switch, b: Switch) -> bool {
+    std::ptr::eq(a, b) || a.longs.iter().any(|long| b.longs.contains(long))
 }
 
 /// The other switch of a `--x`/`--no-x` (or enable/disable) pair.
@@ -411,6 +444,34 @@ mod tests {
                         .any(|k| k.trim_start_matches('-') == long)
             })
             .map(|s| s.name)
+    }
+
+    /// pnpm reads an option of a command group on either side of the
+    /// subcommand. The parser does only when the option is `global`, or when
+    /// the subcommands that take it declare it too, as those of `config` do.
+    #[test]
+    fn a_command_groups_options_parse_after_its_subcommand() {
+        let mut groups = 0;
+        for (root, path) in commands() {
+            // The top-level tree is dispatched by hand, not as a group.
+            if root.subcommands.is_empty() || !path.is_empty() {
+                continue;
+            }
+            groups += 1;
+            for flag in root.flags {
+                let redeclared = root
+                    .subcommands
+                    .iter()
+                    .any(|sub| sub.flags.iter().any(|f| f.longs == flag.longs));
+                assert!(
+                    flag.global || redeclared,
+                    "nub {} <subcommand> --{} is refused",
+                    root.name,
+                    flag.longs[0]
+                );
+            }
+        }
+        assert!(groups >= 4, "saw {groups} command groups");
     }
 
     #[test]
