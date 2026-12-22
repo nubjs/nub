@@ -794,15 +794,15 @@ pub(crate) fn engine_session_global_install(dir: Option<&Path>) -> Result<Engine
 /// [`engine_session_global_install`] for the TRANSIENT families (`nubx`/`dlx`,
 /// plain `exec` dlx-fallback, `create`), which fetch into a scratch project.
 /// Detached the same way, with one difference: the scratch install keeps the
-/// CWD project's registry config, as `npx`, `pnpm dlx` and `bunx` do (the
-/// engine copies it into the scratch project for the same reason).
+/// CWD project's registry config and its policy on what may be fetched, as
+/// `pnpm dlx` does (the engine copies both into the scratch project).
 pub(crate) fn engine_session_scratch(dir: Option<&Path>) -> Result<EngineSession> {
     engine_session_inner(
         dir,
         ConfigScopeNoise::Silent,
         IdentityStrictness::Lenient,
         VirtualStoreLocality::Default,
-        InstallConfig::User,
+        InstallConfig::Scratch,
         SessionTarget::Scratch,
     )
 }
@@ -896,14 +896,16 @@ enum VirtualStoreLocality {
 }
 
 /// Which nub-native `install` block this command consumes. `Project` is the
-/// CWD project's file over the user's own. `User` is the user's alone: a global
-/// or scratch install must not inherit the project's layout or resolution
-/// preferences, and the user's personal defaults are not the project's.
+/// CWD project's file over the user's own. `User` is the user's alone, for a
+/// global install. `Scratch` splits the block: the layout is the user's, since
+/// the scratch project's tree is not the project's, while release age is the
+/// project's policy on what may be fetched and applies to a fetched tool too.
 /// `None` is for commands that install nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InstallConfig {
     Project,
     User,
+    Scratch,
     None,
 }
 
@@ -1019,7 +1021,7 @@ fn engine_session_inner(
     // Set-unless-user-set: ranks below CLI flags, env vars, and every
     // config file in the engine's settings precedence. A detached session's
     // target is a directory nub made, so it gets a fresh Nub directory's.
-    let setting_defaults = if detached {
+    let mut setting_defaults = if detached {
         setting_defaults_for(None, true, store_locality)
     } else {
         nub_setting_defaults(detected.as_ref(), truly_fresh, &cwd, store_locality)
@@ -1029,13 +1031,30 @@ fn engine_session_inner(
     // The `nub.jsonc` layout fields apply under every identity. Resolution
     // fields remain Nub-identity-only in `scoped_install_settings`. Quiet
     // project-graph readers apply the same split without warning.
-    let install =
-        crate::project_config::effective_config().and_then(|config| match install_config {
-            InstallConfig::Project => Some(&config.values.install),
-            InstallConfig::User => config.global.as_ref().map(|user| &user.values.install),
-            InstallConfig::None => None,
-        });
-    let native_install = lower_native_install_settings_for_mode(install, &setting_defaults)?;
+    let config = crate::project_config::effective_config();
+    let project = config.map(|config| &config.values.install);
+    let user = config
+        .and_then(|config| config.global.as_ref())
+        .map(|user| &user.values.install);
+    let nub_manages_caller = install_config == InstallConfig::Scratch && nub_manages(&cwd);
+    let release_age = if nub_manages_caller { project } else { user };
+    let scratch = crate::project_config::InstallConfig {
+        linker: user.and_then(|user| user.linker.clone()),
+        public_hoist: user.and_then(|user| user.public_hoist.clone()),
+        ..release_age.cloned().unwrap_or_default()
+    };
+    let install = match install_config {
+        InstallConfig::Project => project,
+        InstallConfig::User => user,
+        InstallConfig::Scratch => Some(&scratch),
+        InstallConfig::None => None,
+    };
+    let mut native_install = lower_native_install_settings_for_mode(install, &setting_defaults)?;
+    // In another package manager's project the release age is that project's own
+    // to set, in its own files, so the user's `nub.jsonc` is only the default.
+    if install_config == InstallConfig::Scratch && !nub_manages_caller {
+        setting_defaults.append(&mut native_install.resolution);
+    }
     if !native_mode
         && noise == ConfigScopeNoise::Warn
         && let Some(install) = install
@@ -1178,6 +1197,14 @@ fn native_pm_mode(detected: Option<&DetectedLockfile>, truly_fresh: bool, cwd: &
     // already said so — a lone `packageManager: nub` declaration does not make
     // an otherwise-unresolved tree nub-identity.
     detected.is_some() && active_role(detected, cwd) == Some(config_scope::Role::Nub)
+}
+
+/// [`native_pm_mode`] for the project at or above `cwd`, for a caller with no
+/// session of its own for that project.
+fn nub_manages(cwd: &Path) -> bool {
+    let detected = resolve_identity_walk_up(cwd, IdentityStrictness::Lenient).unwrap_or(None);
+    let truly_fresh = is_truly_fresh_project(cwd, detected.as_ref());
+    native_pm_mode(detected.as_ref(), truly_fresh, cwd)
 }
 
 /// The engine settings this project's own `nub.jsonc` supplies, plus whether

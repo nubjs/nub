@@ -515,45 +515,145 @@ fn dlx_leaves_the_projects_installed_packages_alone() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// `nub.jsonc` in the user's config directory holds their defaults for every
-/// install nub makes. The project's own is for that project.
+/// Days since 2022, between `dep`'s two releases, so a release age this long
+/// picks 1.0.0.
+fn days_since_2022() -> u64 {
+    let today = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    today.as_secs() / 86_400 - 18_993
+}
+
+/// A project's release age is its policy on what may be fetched, wherever its
+/// package manager keeps it, so it covers a tool fetched from inside the project
+/// and outranks the user's own. A global install is not the project's.
 #[test]
-fn a_detached_install_reads_the_users_nub_jsonc_and_not_the_projects() {
+fn only_a_scratch_install_takes_the_projects_release_age() {
+    let registry = Registry::start();
+    let root = tmpdir();
+    let days = days_since_2022();
+    let minutes = days * 1_440;
+    let seconds = days * 86_400;
+    for (package_manager, file, config) in [
+        (
+            "pnpm@10.12.0",
+            ".npmrc",
+            format!("minimum-release-age={minutes}\n"),
+        ),
+        (
+            "",
+            "nub.jsonc",
+            format!(r#"{{ "install": {{ "minimumReleaseAge": "{days}d" }} }}"#),
+        ),
+        (
+            "pnpm@10.12.0",
+            "pnpm-workspace.yaml",
+            format!("minimumReleaseAge: {minutes}\n"),
+        ),
+        (
+            "pnpm@11.0.0",
+            "pnpm-workspace.yaml",
+            format!("minimumReleaseAge: {minutes}\n"),
+        ),
+        (
+            "bun@1.3.0",
+            "bunfig.toml",
+            format!("[install]\nminimumReleaseAge = {seconds}\n"),
+        ),
+        (
+            "yarn@4.10.3",
+            ".yarnrc.yml",
+            format!("npmMinimalAgeGate: {minutes}\n"),
+        ),
+    ] {
+        let case = format!("{file} {package_manager}");
+        let app = root.join("app");
+        let subdir = app.join("src");
+        std::fs::create_dir_all(&subdir).unwrap();
+        let mut manifest = serde_json::json!({ "name": "app", "version": "1.0.0" });
+        if !package_manager.is_empty() {
+            manifest["packageManager"] = package_manager.into();
+        }
+        std::fs::write(app.join("package.json"), manifest.to_string()).unwrap();
+        std::fs::write(app.join(file), config).unwrap();
+        let home = user_home(&root.join("user"), &registry);
+        let user_config = home.join("config/nub");
+        std::fs::create_dir_all(&user_config).unwrap();
+        std::fs::write(
+            user_config.join("nub.jsonc"),
+            r#"{ "install": { "minimumReleaseAge": "1d" } }"#,
+        )
+        .unwrap();
+
+        for dir in [&app, &subdir] {
+            let dlx = nub(dir, &home, &["dlx", "tool"]);
+            assert_ok(&dlx, &case);
+            assert_eq!(last_line(&dlx), "1.0.0", "{case}: dlx in {dir:?}");
+        }
+        assert_ok(&nub(&app, &home, &["add", "-g", "tool"]), &case);
+        let locks = lockfiles_under(&home);
+        assert!(locks.contains("dep@1.1.0"), "{case}: add -g: {locks}");
+
+        std::fs::remove_dir_all(&app).unwrap();
+        std::fs::remove_dir_all(root.join("user")).unwrap();
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// `nub.jsonc` in the user's config directory holds their defaults for every
+/// install nub makes, whichever package manager the project uses.
+#[test]
+fn a_detached_install_reads_the_users_nub_jsonc() {
     let registry = Registry::start();
     let root = tmpdir();
     let app = root.join("app");
     std::fs::create_dir_all(&app).unwrap();
-    std::fs::write(
-        app.join("package.json"),
-        r#"{"name":"app","version":"1.0.0"}"#,
-    )
-    .unwrap();
-    // A cooling window back to 2022, between `dep`'s two releases.
-    let today = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-    let window = format!(
-        r#"{{ "install": {{ "minimumReleaseAge": "{}d" }} }}"#,
-        today.as_secs() / 86_400 - 18_993
-    );
+    let days = days_since_2022();
 
-    for (config_dir, resolved) in [("app", "1.1.0"), ("user/home/config/nub", "1.0.0")] {
+    for manifest in [
+        r#"{"name":"app","version":"1.0.0"}"#,
+        r#"{"name":"app","version":"1.0.0","packageManager":"pnpm@11.0.0"}"#,
+    ] {
+        std::fs::write(app.join("package.json"), manifest).unwrap();
         let home = user_home(&root.join("user"), &registry);
-        let file = root.join(config_dir).join("nub.jsonc");
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        std::fs::write(&file, &window).unwrap();
+        let user_config = home.join("config/nub");
+        std::fs::create_dir_all(&user_config).unwrap();
+        std::fs::write(
+            user_config.join("nub.jsonc"),
+            format!(r#"{{ "install": {{ "minimumReleaseAge": "{days}d" }} }}"#),
+        )
+        .unwrap();
 
         let dlx = nub(&app, &home, &["dlx", "tool"]);
         assert_ok(&dlx, "dlx tool");
-        assert_eq!(last_line(&dlx), resolved, "dlx with {config_dir}/nub.jsonc");
+        assert_eq!(last_line(&dlx), "1.0.0", "dlx in {manifest}");
         assert_ok(&nub(&app, &home, &["add", "-g", "tool"]), "add -g tool");
         let locks = lockfiles_under(&home);
-        assert!(
-            locks.contains(&format!("dep@{resolved}")),
-            "add -g with {config_dir}/nub.jsonc: {locks}"
-        );
+        assert!(locks.contains("dep@1.0.0"), "add -g in {manifest}: {locks}");
 
-        std::fs::remove_file(&file).unwrap();
         std::fs::remove_dir_all(root.join("user")).unwrap();
     }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// `pnpm dlx tool@catalog:` runs the version the workspace pins.
+#[test]
+fn dlx_reads_the_catalog_of_a_pnpm_workspace() {
+    let registry = Registry::start();
+    let root = tmpdir();
+    let home = user_home(&root, &registry);
+    let app = root.join("app");
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(
+        app.join("package.json"),
+        r#"{"name":"app","packageManager":"pnpm@11.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(app.join("pnpm-workspace.yaml"), "catalog:\n  tool: 1.0.0\n").unwrap();
+
+    let dlx = nub(&app, &home, &["dlx", "tool@catalog:"]);
+    assert_ok(&dlx, "dlx tool@catalog:");
+    assert_eq!(last_line(&dlx), "1.1.0");
 
     let _ = std::fs::remove_dir_all(&root);
 }

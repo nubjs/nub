@@ -208,18 +208,14 @@ pub async fn run_in(
         .into_diagnostic()
         .wrap_err("failed to write dlx package.json")?;
 
-    // Carry the user's *project-scope* `.npmrc` into the scratch project, so
-    // the transient install reads the same project config npm's `npx` does:
-    // the project registry, scoped registries + auth, and supply-chain knobs
-    // like `minimumReleaseAge` all apply to a dlx'd tool, not only the
-    // user-scope `~/.npmrc` + built-in defaults. Without this the scratch dir
-    // (under TMPDIR) has no project config and a per-project override would
-    // silently not apply to `aube dlx` / `aubx`. User- and global-scope npmrc
-    // are read by `install::run` regardless of cwd (they are not walked up
-    // from the project dir), so only the project scope needs forwarding —
-    // mirroring how the runtime resolution above is taken from the user's
-    // project rather than the scratch dir.
-    write_project_npmrc_into_scratch(&initial_cwd, &project_dir)?;
+    // The scratch dir (under TMPDIR) has no project config of its own, so the
+    // caller's is copied in, read from the root the project's own install reads
+    // it from. User- and global-scope config needs no copy: `install::run`
+    // reads it regardless of cwd.
+    write_project_config_into_scratch(
+        &crate::dirs::find_project_root(&initial_cwd).unwrap_or_else(|| initial_cwd.clone()),
+        &project_dir,
+    )?;
 
     // install::run pulls its project dir from std::env::current_dir(), which
     // is process-global state. The CwdGuard below captures the current dir,
@@ -463,7 +459,8 @@ fn dlx_install_options(allow_build: &[String]) -> InstallOptions {
 /// The project settings a scratch install takes, besides the registries and
 /// credentials [`is_registry_npmrc_key`] knows: how to reach a registry, and
 /// what may be installed from one. pnpm 11 draws the same line
-/// (`inheritDlxConfig` in its config reader).
+/// (`inheritDlxConfig` in its config reader). The list holds whichever file
+/// the project keeps the setting in.
 ///
 /// Every other setting describes the project's own install (its files, layout,
 /// resolution, hooks), so a new setting stays out until it is added here. One
@@ -514,51 +511,62 @@ const INHERITED_SETTINGS: [&str; 37] = [
     "verifyStoreIntegrity",
 ];
 
+fn inherited_settings() -> impl Iterator<Item = &'static aube_settings::SettingMeta> {
+    INHERITED_SETTINGS
+        .into_iter()
+        .filter_map(aube_settings::find)
+}
+
+/// Copy what a scratch install inherits from the project at `root` into
+/// `scratch_dir`. Each file is copied under its own name rather than merged
+/// into one, so the scratch install reads a setting exactly as the project's
+/// own install does: pnpm 11 takes release age from its workspace file and
+/// ignores the same key in `.npmrc`.
+///
+/// A missing file writes nothing, and the install runs with the user's config
+/// and the built-in defaults.
+fn write_project_config_into_scratch(
+    root: &std::path::Path,
+    scratch_dir: &std::path::Path,
+) -> miette::Result<()> {
+    write_project_npmrc_into_scratch(root, scratch_dir)?;
+    write_project_workspace_yaml_into_scratch(root, scratch_dir)
+}
+
 /// The value the scratch project gets for one of the project's `.npmrc`
 /// entries, or `None` for an entry it does not inherit. A relative certificate
-/// path is resolved against `user_cwd`, where the project's own install would
-/// look for it.
-fn inherited_value(key: &str, value: String, user_cwd: &std::path::Path) -> Option<String> {
+/// path is resolved against the project's `root`, where the project's own
+/// install would look for it.
+fn inherited_value(key: &str, value: String, root: &std::path::Path) -> Option<String> {
     let base = aube_settings::npmrc_base_key(key);
     let inherited = aube_registry::config::is_registry_npmrc_key(base)
-        || INHERITED_SETTINGS
-            .into_iter()
-            .filter_map(aube_settings::find)
-            .any(|setting| setting.npmrc_keys.contains(&base));
+        || inherited_settings().any(|setting| setting.npmrc_keys.contains(&base));
     let field = base.rsplit(':').next().unwrap_or(base);
     inherited.then(|| match field {
-        "cafile" | "caFile" => user_cwd.join(&value).to_string_lossy().into_owned(),
+        "cafile" | "caFile" => root.join(&value).to_string_lossy().into_owned(),
         _ => value,
     })
 }
 
-/// Forward the user's project-scope `.npmrc` into the dlx scratch project so
-/// the transient install reads the same per-project config `npx` would: the
-/// project registry, scoped registries + auth, and supply-chain settings like
-/// `minimumReleaseAge` ([`INHERITED_SETTINGS`]). Only the *project* scope is
-/// forwarded — user/global npmrc are read by `install::run` independent of
-/// cwd, so re-emitting them would double-apply.
+/// The `.npmrc` half of [`write_project_config_into_scratch`], which carries
+/// Bun's and Yarn's spellings too: the loader has already translated them.
 ///
-/// Entries come back already normalized to `key=value` pairs from the same
-/// loader `install::run` consumes, so re-parsing the synthesized file yields
+/// Entries come back normalized to `key=value` pairs from the same loader
+/// `install::run` consumes, so re-parsing the synthesized file yields
 /// identical values: each key and value goes through [`aube_npmrc::encode`],
 /// so a `#`, `;`, quote or line break in it can neither cut the value nor
 /// inject another line.
-///
-/// Best-effort: a missing project `.npmrc` writes nothing, and the install
-/// still runs with user-scope config + built-in defaults (the prior behavior).
 fn write_project_npmrc_into_scratch(
-    user_cwd: &std::path::Path,
+    root: &std::path::Path,
     scratch_dir: &std::path::Path,
 ) -> miette::Result<()> {
-    let entries: Vec<(String, String)> =
-        aube_registry::config::load_project_npmrc_entries(user_cwd)
-            .into_iter()
-            .filter_map(|(key, value)| {
-                let value = inherited_value(&key, value, user_cwd)?;
-                Some((key, value))
-            })
-            .collect();
+    let entries: Vec<(String, String)> = aube_registry::config::load_project_npmrc_entries(root)
+        .into_iter()
+        .filter_map(|(key, value)| {
+            let value = inherited_value(&key, value, root)?;
+            Some((key, value))
+        })
+        .collect();
     if entries.is_empty() {
         return Ok(());
     }
@@ -580,6 +588,43 @@ fn write_project_npmrc_into_scratch(
     aube_util::fs_atomic::atomic_write(&scratch_dir.join(".npmrc"), body.as_bytes())
         .into_diagnostic()
         .wrap_err("failed to write dlx scratch .npmrc")?;
+    Ok(())
+}
+
+/// The workspace-file half of [`write_project_config_into_scratch`]. The
+/// catalogs come along so `dlx tool@catalog:` finds its version, as in pnpm.
+///
+/// A file the project's own install could not read fails here too: running on
+/// without it would drop the project's release-age policy unannounced.
+fn write_project_workspace_yaml_into_scratch(
+    root: &std::path::Path,
+    scratch_dir: &std::path::Path,
+) -> miette::Result<()> {
+    let Some(path) = crate::dirs::find_workspace_yaml_root(root)
+        .and_then(|dir| aube_manifest::workspace::workspace_yaml_existing(&dir))
+    else {
+        return Ok(());
+    };
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return Ok(());
+    };
+    let mut config = aube_manifest::workspace::load_raw(dir)
+        .into_diagnostic()
+        .wrap_err("failed to load workspace config")?;
+    config.retain(|key, _| {
+        matches!(key.as_str(), "catalog" | "catalogs")
+            || inherited_settings()
+                .any(|setting| setting.workspace_yaml_keys.contains(&key.as_str()))
+    });
+    if config.is_empty() {
+        return Ok(());
+    }
+    let body = yaml_serde::to_string(&config)
+        .into_diagnostic()
+        .wrap_err("failed to write dlx scratch workspace config")?;
+    aube_util::fs_atomic::atomic_write(&scratch_dir.join(name), body.as_bytes())
+        .into_diagnostic()
+        .wrap_err("failed to write dlx scratch workspace config")?;
     Ok(())
 }
 
@@ -967,6 +1012,46 @@ mod tests {
                 ("trustPolicy".to_string(), "no-downgrade".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn write_project_workspace_yaml_takes_trust_settings_and_catalogs() {
+        let user = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let inherited = "minimumReleaseAge: 4321\n\
+             minimumReleaseAgeExclude: ['@acme/*']\n\
+             trustPolicy: no-downgrade\n\
+             catalog:\n  tool: 1.0.0\n\
+             catalogs:\n  next:\n    tool: 2.0.0\n";
+        std::fs::write(
+            user.path().join("pnpm-workspace.yaml"),
+            format!(
+                "packages: ['packages/*']\n\
+                 nodeLinker: hoisted\n\
+                 pnpmfile: hooks.cjs\n\
+                 overrides:\n  dep: 1.0.0\n\
+                 {inherited}"
+            ),
+        )
+        .unwrap();
+
+        write_project_config_into_scratch(user.path(), scratch.path()).unwrap();
+
+        let written = aube_manifest::workspace::load_raw(scratch.path()).unwrap();
+        assert_eq!(written, yaml_serde::from_str(inherited).unwrap());
+    }
+
+    /// Running on without the file would drop the project's release age.
+    #[test]
+    fn write_project_workspace_yaml_reports_a_file_it_cannot_parse() {
+        let user = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        std::fs::write(
+            user.path().join("pnpm-workspace.yaml"),
+            "minimumReleaseAge: [\n",
+        )
+        .unwrap();
+        assert!(write_project_config_into_scratch(user.path(), scratch.path()).is_err());
     }
 
     #[test]
