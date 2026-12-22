@@ -2185,7 +2185,8 @@ button.dk-pages-item {
   white-space: nowrap;
 }
 
-/* Expandable sidebar items (`expandable: true`, folder buttons, or linked-parent toggles): right-aligned disclosure chevron. */
+/* Expandable sidebar items (`expandable: true`, folder buttons, or linked-parent toggles): right-aligned disclosure chevron.
+   Resting opacity 0.8 keeps the folded control >= 3:1 (WCAG 1.4.11) on Darjeeling's default neutral light palette (3.04:1) and dark (4.29:1). */
 .dk-pages-item[data-dk-expandable]::after,
 .dk-pages-toggle::after {
   content: '';
@@ -2193,7 +2194,7 @@ button.dk-pages-item {
   height: 0.875rem;
   flex: none;
   background-color: currentColor;
-  opacity: 0.55;
+  opacity: 0.8;
   -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 4l4 4-4 4'/%3E%3C/svg%3E")
     center / contain no-repeat;
   mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='black' stroke-width='1.75' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 4l4 4-4 4'/%3E%3C/svg%3E")
