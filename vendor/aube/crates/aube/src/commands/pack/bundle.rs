@@ -48,20 +48,31 @@ pub(super) fn bundled_packages(
     }
     let project = canonical_root(project_dir)?;
     let roots = package_roots(project_dir);
+    let injected = manifest.dependencies_meta_injected();
     let mut packages = Vec::new();
     let mut missing = Vec::new();
     let mut slots: BTreeMap<Vec<String>, PathBuf> = BTreeMap::new();
-    let mut queue: VecDeque<(String, Vec<String>, PathBuf)> = names
+    let mut queue: VecDeque<(String, Vec<String>, PathBuf, bool)> = names
         .into_iter()
-        .map(|name| (name.to_string(), Vec::new(), project.clone()))
+        .map(|name| {
+            let is_injected = injected.contains(name);
+            (name.to_string(), Vec::new(), project.clone(), is_injected)
+        })
         .collect();
-    while let Some((name, parent, from)) = queue.pop_front() {
-        let Some((dir, is_installed)) = find_package(&name, &from, &roots) else {
+    while let Some((name, parent, from, is_injected)) = queue.pop_front() {
+        let Some((found, is_installed)) = find_package(&name, &from, &roots) else {
             if parent.is_empty() && !manifest.optional_dependencies.contains_key(&name) {
                 missing.push(name);
             }
             continue;
         };
+        // An injected workspace member is a copy of its source. Only what it
+        // depends on is found from the copy.
+        let source = (is_injected && is_installed)
+            .then(|| injected_member(&name, &found, project_dir))
+            .flatten();
+        let is_installed = is_installed && source.is_none();
+        let dir = source.unwrap_or_else(|| found.clone());
         if dir == project {
             continue;
         }
@@ -92,12 +103,16 @@ pub(super) fn bundled_packages(
             None => PackageJson::from_path(&path).map_err(miette::Report::new)?,
         };
         if slot.len() < MAX_DEPTH {
+            let injected = bundled.dependencies_meta_injected();
             queue.extend(
                 bundled
                     .dependencies
                     .keys()
                     .chain(bundled.optional_dependencies.keys())
-                    .map(|name| (name.clone(), slot.clone(), dir.clone())),
+                    .map(|name| {
+                        let is_injected = injected.contains(name);
+                        (name.clone(), slot.clone(), found.clone(), is_injected)
+                    }),
             );
         }
         // npm packs all of an installed package that `files` covers, and doesn't
@@ -197,6 +212,26 @@ fn find_package(name: &str, from: &Path, roots: &[PathBuf]) -> Option<(PathBuf, 
         .ok()?;
     let is_installed = below_root(&dir)?.iter().any(|name| name == "node_modules");
     Some((dir, is_installed))
+}
+
+/// The source of the workspace member `name`, when `dir` is the copy that an
+/// install makes of it for a package that lists it as injected. Those copies are
+/// in the project's own virtual store.
+fn injected_member(name: &str, dir: &Path, project_dir: &Path) -> Option<PathBuf> {
+    let workspace = crate::dirs::find_workspace_root(project_dir)?;
+    let store = with_settings_ctx(&workspace, |ctx| resolve_virtual_store_dir(ctx, &workspace));
+    if !dir.starts_with(store.canonicalize().ok()?) {
+        return None;
+    }
+    let members = aube_workspace::find_workspace_packages(&workspace).ok()?;
+    std::iter::once(workspace)
+        .chain(members)
+        .find(|member| {
+            PackageJson::from_path(&member.join("package.json"))
+                .is_ok_and(|manifest| manifest.name.as_deref() == Some(name))
+        })?
+        .canonicalize()
+        .ok()
 }
 
 /// Where a bundled package may be packed from: the project's workspace, and

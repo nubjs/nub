@@ -178,6 +178,54 @@ fn packing_without_the_bundled_dependencies_installed_warns() {
     }
 }
 
+/// An install copies an injected workspace member into the virtual store, by the
+/// manifest it is developed with. The tarball gets the same member either way.
+#[test]
+fn an_injected_workspace_member_is_bundled_like_a_linked_one() {
+    let packed = |injected: bool| {
+        let (ctx, app) = workspace("pack-injected");
+        let app_manifest = format!(
+            r#"{{"name":"app","version":"1.0.0","dependencies":{{"ui":"workspace:*"}},"bundleDependencies":["ui"],"dependenciesMeta":{{"ui":{{"injected":{injected}}}}}}}"#
+        );
+        for (path, contents) in [
+            ("app/package.json", app_manifest.as_str()),
+            (
+                "ui/package.json",
+                r#"{"name":"ui","version":"1.2.0","main":"src/index.js","files":["*.md"],"dependencies":{"leaf":"workspace:^"},"publishConfig":{"main":"dist/index.js"}}"#,
+            ),
+            ("ui/src/index.js", ""),
+            ("ui/dist/index.js", ""),
+            ("leaf/package.json", r#"{"name":"leaf","version":"3.1.0"}"#),
+        ] {
+            let path = ctx.project.join("packages").join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, contents).unwrap();
+        }
+        let (stdout, stderr, code) = ctx.run(&["install"]);
+        assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+        let installed = app.join("node_modules/ui").canonicalize().unwrap();
+        let source = ctx.project.join("packages/ui").canonicalize().unwrap();
+        assert_eq!(installed != source, injected, "{}", installed.display());
+
+        let (stdout, stderr, code) = ctx.run_in(&app, &["pack", "--json"]);
+        assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+        let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        let files = json[0]["files"].as_array().expect("the packed files");
+        files
+            .iter()
+            .map(|file| file["path"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    let expected = [
+        "node_modules/leaf/package.json",
+        "node_modules/ui/dist/index.js",
+        "node_modules/ui/package.json",
+        "package.json",
+    ];
+    assert_eq!(packed(false), expected);
+    assert_eq!(packed(true), expected);
+}
+
 /// `nub publish --dry-run` runs the full pre-publish chain (archive build
 /// included) without any network and exits 0; nothing is uploaded, no
 /// tarball is left behind.
