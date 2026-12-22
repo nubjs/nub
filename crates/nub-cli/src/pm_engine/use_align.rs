@@ -12,7 +12,8 @@
 //! another manager's lockfile under a Berry pin, or a graph using the
 //! `workspace:` protocol yarn v1 cannot express, is refused before any write —
 //! a pin-only half-switch would leave the declaration and the artifacts
-//! disagreeing.
+//! disagreeing. So is a switch to npm, yarn v1 or bun of a graph with a
+//! directory inside a git repository, which none of them can install.
 
 use std::path::{Path, PathBuf};
 
@@ -223,21 +224,37 @@ fn workspace_protocol_consumer(graph: &aube_lockfile::LockfileGraph) -> Option<S
         .map(|dep| format!("{}@{}", dep.name, dep.specifier.as_deref().unwrap_or("")))
 }
 
+/// The first package in `graph` that is a directory inside a git repository,
+/// as `name@<repo>#<commit>&path:/dir`. Only pnpm and Nub install one from a
+/// lockfile: npm and yarn v1 install the repository's root in its place, and
+/// bun finds no such commit.
+fn git_directory_package(graph: &aube_lockfile::LockfileGraph) -> Option<String> {
+    graph
+        .packages
+        .values()
+        .find_map(|pkg| match &pkg.local_source {
+            Some(source @ aube_lockfile::LocalSource::Git(git)) if git.subpath.is_some() => {
+                Some(format!("{}@{}", pkg.name, source.specifier()))
+            }
+            _ => None,
+        })
+}
+
 /// Pure pre-write refusal: reject a `use <target>` whose planned action
 /// would convert a source lockfile into a target format that cannot
 /// faithfully represent it. Called BEFORE the manifest is touched (the
 /// spec's "refuse before writing" contract — a half-switch that pins yarn
 /// in package.json but writes no lockfile is exactly what we avoid).
 ///
-/// Today the only such case is `use yarn` over a graph that uses the
-/// `workspace:` protocol: yarn v1 has no `workspace:` support and
-/// hard-rejects a lockfile that needs it ("Couldn't find any versions for
-/// <pkg> that matches workspace:*"). Parsing the source here is one cheap
-/// read-and-parse that only runs for a converting `use yarn`; every other
-/// plan is a no-op. Berry, npm, pnpm, and bun all round-trip the protocol,
-/// so the refusal is classic-yarn-specific.
+/// Two cases need it. `use yarn` over a graph that uses the `workspace:`
+/// protocol: yarn v1 has no `workspace:` support and hard-rejects a lockfile
+/// that needs it ("Couldn't find any versions for <pkg> that matches
+/// workspace:*"), where Berry, npm, pnpm, and bun all round-trip the protocol.
+/// And npm, yarn or bun over a graph with a [`git_directory_package`].
+/// Parsing the source here is one cheap read-and-parse that only runs for a
+/// converting `use`; every other plan is a no-op.
 pub(crate) fn refuse_unconvertible(root: &Path, target: &str, plan: &AlignPlan) -> Result<()> {
-    if target != "yarn" {
+    if matches!(target, "pnpm" | "nub") {
         return Ok(());
     }
     let AlignPlan::Convert {
@@ -246,14 +263,23 @@ pub(crate) fn refuse_unconvertible(root: &Path, target: &str, plan: &AlignPlan) 
     else {
         return Ok(());
     };
-    // Only pnpm/bun lockfiles carry `workspace:` specifiers, but every source
-    // kind is parsed: it is cheap, and the importer scan is the authoritative
-    // check.
     let manifest = aube_manifest::PackageJson::from_path(&root.join("package.json"))
         .map_err(|e| anyhow::anyhow!("{e}"))
-        .context("reading package.json for the yarn conversion preflight")?;
+        .context("reading package.json for the lockfile conversion preflight")?;
     let graph = parse_source_graph(from, *from_kind, &manifest)?;
-    if let Some(pkg) = workspace_protocol_consumer(&graph) {
+    if let Some(pkg) = git_directory_package(&graph) {
+        bail!(
+            "{target} can't install a directory inside a git repository from its \
+             lockfile, and this project depends on one (`{pkg}`). Depend on a \
+             published version of it before `nub pm use {target}`, or pick another \
+             manager: nub pm use pnpm | nub."
+        );
+    }
+    // Only pnpm/bun lockfiles carry `workspace:` specifiers, but every source
+    // kind is checked: it is cheap, and the importer scan is authoritative.
+    if target == "yarn"
+        && let Some(pkg) = workspace_protocol_consumer(&graph)
+    {
         bail!(
             "yarn v1 does not support the `workspace:` protocol, but this project \
              uses it (e.g. `{pkg}`). Converting to a yarn.lock would produce a \
@@ -719,6 +745,46 @@ mod tests {
         // A non-yarn target converts the same graph fine (pnpm round-trips
         // the protocol): no refusal.
         assert!(refuse_unconvertible(&dir, "pnpm", &plan).is_ok());
+    }
+
+    #[test]
+    fn use_refuses_a_git_directory_the_target_cannot_install() {
+        let url = "git+https://git.example.com/mono.git#4ff48cec099f0514c3e9bbca18706c9c21122bfb";
+        let dir = root(
+            "git-directory",
+            &[
+                (
+                    "package.json",
+                    r#"{"name":"app","version":"1.0.0","private":true}"#,
+                ),
+                (
+                    "pnpm-lock.yaml",
+                    &format!(
+                        "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      \
+                         host:\n        specifier: ^1.0.0\n        version: 1.0.0\n\npackages:\n\n  \
+                         host@1.0.0:\n    resolution: {{integrity: sha512-host}}\n\n  \
+                         ui@{url}&path:/packages/ui:\n    resolution: {{commit: \
+                         4ff48cec099f0514c3e9bbca18706c9c21122bfb, path: /packages/ui, repo: \
+                         https://git.example.com/mono.git, type: git}}\n    version: 1.0.0\n\n\
+                         snapshots:\n\n  host@1.0.0:\n    dependencies:\n      ui: \
+                         {url}&path:/packages/ui\n\n  ui@{url}&path:/packages/ui: {{}}\n"
+                    ),
+                ),
+            ],
+        );
+        let plan = plan_alignment(&dir, "npm", false).unwrap();
+        for target in ["npm", "yarn", "bun"] {
+            let err = refuse_unconvertible(&dir, target, &plan)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.starts_with(target) && err.contains("&path:/packages/ui`"),
+                "{target}: {err}"
+            );
+        }
+        for target in ["pnpm", "nub"] {
+            assert!(refuse_unconvertible(&dir, target, &plan).is_ok());
+        }
     }
 
     #[test]

@@ -1,19 +1,20 @@
 use super::dep_path::{
-    PATCH_HASH_MARKER, dep_path_tail, parse_dep_path, peerless_alias_target,
+    PATCH_HASH_MARKER, dep_path_tail, outer_paren_segments, parse_dep_path, peerless_alias_target,
     registry_name_from_qualified_version, rewrite_peer_suffix, rewrite_snapshot_alias_deps,
-    strip_patch_hash_suffix, version_to_dep_path,
+    split_peer_suffix, strip_patch_hash_suffix, version_to_dep_path,
 };
 use super::raw::{
     RawBinSpec, RawDepSpec, RawPackageInfo, RawPnpmLockfile, RawRuntimeVariant,
     local_source_from_resolution, parse_raw_lockfile,
 };
-use crate::source::{parse_git_fragment, subpath_fragment};
+use crate::source::{parse_git_fragment, parse_hosted_git_archive, subpath_fragment};
 use crate::{
     CatalogEntry, DepType, DirectDep, Error, LocalSource, LockedPackage, LockfileGraph,
     ParseOptions, PeerDepMeta, RuntimePin, RuntimeTarget, RuntimeVariant, git_commits_match,
-    parse_git_spec, parse_hosted_git_tarball,
+    parse_git_spec,
 };
 use aube_util::path::normalize_lexical;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -137,20 +138,7 @@ fn strip_patch_hash_markers(raw: &mut RawPnpmLockfile) {
 /// pnpm before pnpm/pnpm#12344 could leave `path:` out of the `resolution:`
 /// beside it.
 fn read_git_directories(raw: &mut RawPnpmLockfile) {
-    respell_dep_paths(raw, |spelling| {
-        let (archive, fragment) = spelling.split_once('#')?;
-        let (name, archive) = archive.split_at(archive.find("https://")?);
-        let (fragment, peers) = fragment.split_at(fragment.find('(').unwrap_or(fragment.len()));
-        let (hosted, commit) = parse_hosted_git_tarball(archive)?;
-        // pnpm writes the directory as it is, so it is encoded to be parsed.
-        let subpath = fragment.strip_prefix("path:")?.trim_start_matches('/');
-        let subpath = parse_git_fragment(&subpath_fragment(subpath)).1?;
-        Some(format!(
-            "{name}{}#{commit}&{}{peers}",
-            hosted.https_url(),
-            subpath_fragment(&subpath)
-        ))
-    });
+    respell_dep_paths(raw, respell_git_directory);
     for (key, package) in &mut raw.packages {
         if let Some(resolution) = &mut package.resolution
             && key.contains('#')
@@ -164,6 +152,49 @@ fn read_git_directories(raw: &mut RawPnpmLockfile) {
             resolution.path = Some(subpath);
         }
     }
+}
+
+/// The graph's spelling of a dep path that names a directory inside a git
+/// repository, itself or among its peers.
+fn respell_git_directory(spelling: &str) -> Option<String> {
+    let (head, peers) = split_peer_suffix(spelling);
+    let respelled = || {
+        let (repository, fragment) = head.split_once('#')?;
+        let (repository, commit, subpath) = match fragment.strip_prefix("path:") {
+            // The commit can be an abbreviated one, which pnpm 10 kept as it
+            // was declared.
+            Some(subpath) => {
+                let (name, archive) = repository.split_at(repository.find("https://")?);
+                let (hosted, commit) = parse_hosted_git_archive(archive)?;
+                let repository = format!("{name}{}", hosted.https_url());
+                (Cow::Owned(repository), commit, subpath)
+            }
+            None => {
+                let (commit, subpath) = fragment.split_once("&path:")?;
+                (Cow::Borrowed(repository), commit, subpath)
+            }
+        };
+        // pnpm writes the directory as it is, so it is encoded to be parsed.
+        let subpath = subpath_fragment(subpath.trim_start_matches('/'));
+        let subpath = parse_git_fragment(&subpath).1?;
+        Some(format!(
+            "{repository}#{commit}&{}",
+            subpath_fragment(&subpath)
+        ))
+    };
+    let respelled = respelled();
+    if respelled.is_none() && !peers.contains('#') {
+        return None;
+    }
+    let mut out = respelled.unwrap_or_else(|| head.to_string());
+    for peer in outer_paren_segments(peers) {
+        let peer = &peer[1..peer.len() - 1];
+        let respelled = respell_git_directory(peer);
+        out.push('(');
+        out.push_str(respelled.as_deref().unwrap_or(peer));
+        out.push(')');
+    }
+    Some(out)
 }
 
 /// Rewrite every key and dep-path value the graph is built out of for which

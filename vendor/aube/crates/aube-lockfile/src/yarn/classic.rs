@@ -118,16 +118,24 @@ pub(super) fn parse_classic_str(
         // Each name in the key gets a package of its own, as the npm and berry
         // readers give an alias one, so a spec always resolves to a package of
         // its own name. An alias keeps its name (it keys node_modules/<alias>/)
-        // and carries the registry name in `alias_of`.
-        let mut by_name: Vec<(String, Vec<&String>)> = Vec::new();
+        // and carries the registry name in `alias_of`. So does each directory of
+        // a git repository, which Yarn merges with the repository's root.
+        let mut packages_of_block: Vec<(String, Option<LocalSource>, Vec<&String>)> = Vec::new();
         for spec in &block.specs {
             let spec_name = parse_spec_name(spec).unwrap_or_else(|| name.clone());
-            match by_name.iter_mut().find(|(n, _)| *n == spec_name) {
-                Some((_, specs)) => specs.push(spec),
-                None => by_name.push((spec_name, vec![spec])),
+            let source = match classic_local_source(spec, &spec_name, resolved) {
+                ClassicSource::Local(source) => Some(source),
+                _ => local_source.clone(),
+            };
+            match packages_of_block
+                .iter_mut()
+                .find(|(n, s, _)| *n == spec_name && *s == source)
+            {
+                Some((.., specs)) => specs.push(spec),
+                None => packages_of_block.push((spec_name, source, vec![spec])),
             }
         }
-        for (name, specs) in by_name {
+        for (name, local_source, specs) in packages_of_block {
             let alias_of = specs
                 .iter()
                 .find_map(|s| parse_npm_alias_real_name(s))
@@ -1101,12 +1109,12 @@ pub fn write_classic(
                     ),
                 )
             })?;
-            if matches!(crate::parse_git_spec(range), Some((_, _, Some(_)))) {
+            if let Some(subpath) = &git.subpath {
                 return Err(Error::parse(
                     path,
                     format!(
-                        "dependency `{}` is a directory inside a git repository \
-                         (`{range}`), which yarn v1 can't install: it would install \
+                        "dependency `{}` is the directory `{subpath}` of a git \
+                         repository, which yarn v1 can't install: it would install \
                          the repository's root instead. Depend on a published \
                          version of it before migrating to yarn.",
                         pkg.name

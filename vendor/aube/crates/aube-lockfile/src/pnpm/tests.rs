@@ -1638,15 +1638,133 @@ snapshots:
     }
 }
 
+/// A directory's name can hold the parentheses that hold a key's peers, and a
+/// peer can be a directory itself.
+#[test]
+fn a_git_directory_is_told_from_the_peers_after_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let lockfile_path = dir.path().join("pnpm-lock.yaml");
+    std::fs::write(
+        &lockfile_path,
+        r#"lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    dependencies:
+      cli:
+        specifier: git+ssh://git@git.example.com/org/tools.git#path:/(dev)/cli
+        version: CLI
+      host:
+        specifier: ^1.0.0
+        version: 1.0.0(cli@CLI)(kit@KIT(react@18.2.0))
+      kit:
+        specifier: github:org/mono#78e559b&path:/apps/(web)/kit
+        version: KIT(react@18.2.0)
+      react:
+        specifier: ^18.0.0
+        version: 18.2.0
+
+packages:
+
+  cli@CLI:
+    resolution: {commit: 78e559baa908942097330f7967dfbf623ebc2529, path: /(dev)/cli, repo: ssh://git@git.example.com/org/tools.git, type: git}
+    version: 5.0.0
+
+  host@1.0.0:
+    resolution: {integrity: sha512-host}
+    peerDependencies:
+      cli: '*'
+      kit: '*'
+
+  kit@KIT:
+    resolution: {path: /apps/(web)/kit, tarball: https://codeload.github.com/org/mono/tar.gz/78e559b}
+    version: 2.0.0
+    peerDependencies:
+      react: '*'
+
+  react@18.2.0:
+    resolution: {integrity: sha512-react}
+
+snapshots:
+
+  cli@CLI: {}
+
+  host@1.0.0(cli@CLI)(kit@KIT(react@18.2.0)):
+    dependencies:
+      cli: CLI
+      kit: KIT(react@18.2.0)
+
+  kit@KIT(react@18.2.0):
+    dependencies:
+      react: 18.2.0
+
+  react@18.2.0: {}
+"#
+        .replace(
+            "CLI",
+            "git+ssh://git@git.example.com/org/tools.git#78e559baa908942097330f7967dfbf623ebc2529&path:/(dev)/cli",
+        )
+        .replace(
+            "KIT",
+            "https://codeload.github.com/org/mono/tar.gz/78e559b#path:/apps/(web)/kit",
+        ),
+    )
+    .unwrap();
+    let written_path = dir.path().join("written.yaml");
+    let graph = parse(&lockfile_path).unwrap();
+    write(&written_path, &graph, &PackageJson::default()).unwrap();
+
+    for path in [&lockfile_path, &written_path] {
+        let graph = parse(path).unwrap();
+        let direct = |name: &str| {
+            let dep = graph.importers["."]
+                .iter()
+                .find(|d| d.name == name)
+                .unwrap();
+            graph
+                .packages
+                .get(&dep.dep_path)
+                .unwrap_or_else(|| panic!("{} is not a package: {path:?}", dep.dep_path))
+        };
+        let git = |name: &str| match &direct(name).local_source {
+            Some(LocalSource::Git(git)) => (git.resolved.clone(), git.subpath.clone().unwrap()),
+            other => panic!("{name} must be a git directory: {other:?}"),
+        };
+        assert_eq!(
+            git("cli"),
+            (
+                "78e559baa908942097330f7967dfbf623ebc2529".to_string(),
+                "(dev)/cli".to_string()
+            )
+        );
+        assert_eq!(
+            git("kit"),
+            ("78e559b".to_string(), "apps/(web)/kit".to_string())
+        );
+        assert_eq!(direct("kit").dependencies["react"], "18.2.0", "{path:?}");
+        let is_key = |key: &str| graph.packages.contains_key(key);
+        for peer in ["cli", "kit"] {
+            assert_eq!(
+                crate::resolve_dep_edge(peer, &direct("host").dependencies[peer], is_key),
+                Some(direct(peer).dep_path.clone()),
+                "{path:?}"
+            );
+        }
+    }
+}
+
 proptest::proptest! {
     /// pnpm writes the directory into the key as it is, so no character in it
-    /// is read as an escape or as the start of another field.
+    /// is read as an escape or as the start of another field. Only a group in
+    /// parentheses at its end is taken for a peer, by pnpm as well.
     #[test]
     fn an_archive_directory_is_read_as_pnpm_writes_it(
-        segments in proptest::collection::vec("[a-zA-Z0-9 _.&%#=+:@-]{1,6}", 1..4)
+        segments in proptest::collection::vec("[a-zA-Z0-9 _.&%#=+:@()-]{1,6}", 1..4)
     ) {
         proptest::prop_assume!(segments.iter().all(|s| s != "." && s != ".."));
         let subpath = segments.join("/");
+        proptest::prop_assume!(!subpath.ends_with(')'));
         let archive = "https://codeload.github.com/org/mono/tar.gz/78e559baa908942097330f7967dfbf623ebc2529";
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(

@@ -3524,7 +3524,7 @@ fn write_classic_pins_a_git_url_to_its_commit_and_refuses_a_directory() {
         "github:org/mono#v1&path:/packages/ui",
     ] {
         let message = write(declared).unwrap_err().to_string();
-        assert!(message.contains(declared), "{message}");
+        assert!(message.contains("`packages/ui`"), "{message}");
     }
 }
 
@@ -3891,6 +3891,10 @@ fn classic_git_deps_read_back_as_resolvable_git_sources() {
 \"archived@github:org/mono#main&path:/packages/ui\":
   version \"1.0.0\"
   resolved \"https://codeload.github.com/org/mono/tar.gz/1c6264b795492e8fdecbc82cb8802fcfbfc08d26\"
+
+\"merged@github:org/mono#main\", \"merged@github:org/mono#main&path:/packages/merged\":
+  version \"1.0.0\"
+  resolved \"https://codeload.github.com/org/mono/tar.gz/1c6264b795492e8fdecbc82cb8802fcfbfc08d26\"
 ";
     std::fs::write(tmp.path(), content).unwrap();
     let manifest = make_manifest(
@@ -3942,6 +3946,19 @@ fn classic_git_deps_read_back_as_resolvable_git_sources() {
         assert_eq!(git.resolved, "1c6264b795492e8fdecbc82cb8802fcfbfc08d26");
         assert_eq!(git.subpath.as_deref(), Some("packages/ui"), "{name}");
     }
+
+    // Yarn merges them into one entry with the root of the repository.
+    let merged: Vec<Option<&str>> = graph
+        .packages
+        .values()
+        .filter(|pkg| pkg.name == "merged")
+        .map(|pkg| match &pkg.local_source {
+            Some(LocalSource::Git(git)) => git.subpath.as_deref(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(merged.len(), 2, "{merged:?}");
+    assert!(merged.contains(&None) && merged.contains(&Some("packages/merged")));
 
     // Both direct deps resolve (their manifest range matches the block spec key).
     for dep in ["ms", "is-number"] {

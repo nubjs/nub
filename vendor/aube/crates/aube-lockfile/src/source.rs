@@ -825,12 +825,18 @@ pub fn parse_hosted_git(url: &str) -> Option<HostedGit> {
 /// Returns `None` for any non-codeload URL (a genuine remote tarball stays a
 /// remote tarball) or a SHA that isn't 40 hex chars.
 pub fn parse_hosted_git_tarball(url: &str) -> Option<(HostedGit, String)> {
+    parse_hosted_git_archive(url)
+        .filter(|(_, sha)| sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(|(hosted, sha)| (hosted, sha.to_ascii_lowercase()))
+}
+
+/// [`parse_hosted_git_tarball`] for an archive of any ref, returned as written.
+pub(crate) fn parse_hosted_git_archive(url: &str) -> Option<(HostedGit, &str)> {
     let rest = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))?;
     let before_query = rest.split_once('?').map_or(rest, |(b, _)| b);
     let (host, path) = before_query.split_once('/')?;
-    let is_sha = |s: &str| s.len() == 40 && s.chars().all(|c| c.is_ascii_hexdigit());
     let (host, owner, repo, sha) = match host.to_ascii_lowercase().as_str() {
         // `codeload.github.com/<owner>/<repo>/tar.gz/<sha>`
         "codeload.github.com" => {
@@ -874,7 +880,7 @@ pub fn parse_hosted_git_tarball(url: &str) -> Option<(HostedGit, String)> {
         }
         _ => return None,
     };
-    if owner.is_empty() || repo.is_empty() || !is_sha(sha) {
+    if owner.is_empty() || repo.is_empty() || sha.is_empty() {
         return None;
     }
     Some((
@@ -883,7 +889,7 @@ pub fn parse_hosted_git_tarball(url: &str) -> Option<(HostedGit, String)> {
             owner: owner.to_string(),
             repo: repo.to_string(),
         },
-        sha.to_ascii_lowercase(),
+        sha,
     ))
 }
 
@@ -959,10 +965,11 @@ pub(crate) fn with_declared_subpath(source: LocalSource, spec: &str) -> LocalSou
 /// A git subpath as the fragment field `parse_git_fragment` reads back
 /// unchanged. pnpm's `path:` form is decoded before the fragment is split at
 /// `&`, so it cannot carry an `&`; a name holding `%`, `&` or `#` is written
-/// as the query field `path=`, encoded. Any other name keeps pnpm's
-/// spelling, so lockfiles written before this do not change.
+/// as the query field `path=`, encoded. So is one holding a parenthesis, which
+/// starts the peer suffix in a dep path. Any other name keeps pnpm's spelling,
+/// so lockfiles written before this do not change.
 pub(crate) fn subpath_fragment(sub: &str) -> String {
-    if !sub.contains(['%', '&', '#']) {
+    if !sub.contains(['%', '&', '#', '(', ')']) {
         return format!("path:/{sub}");
     }
     let mut field = String::from("path=");
@@ -971,6 +978,8 @@ pub(crate) fn subpath_fragment(sub: &str) -> String {
             '%' => field.push_str("%25"),
             '&' => field.push_str("%26"),
             '#' => field.push_str("%23"),
+            '(' => field.push_str("%28"),
+            ')' => field.push_str("%29"),
             _ => field.push(c),
         }
     }

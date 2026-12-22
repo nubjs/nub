@@ -76,13 +76,14 @@ For pnpm 11 and later, both fields hold the same exact version with no hash, bec
 Switching managers converts the lockfile, not your config. The `.npmrc`, any `pnpm.*` fields, `pnpm-workspace.yaml` settings, and other manager-specific config stay as they are.
 </Callout>
 
-Five cases stop the command before anything is written:
+Six cases stop the command before anything is written:
 
 - **Multiple foreign-format lockfiles** — remove the stale ones first.
 - **A binary `bun.lockb` source** — regenerate it as text first with `bun install --save-text-lockfile`.
 - **Pinning Yarn 1 over a Berry `yarn.lock`** — classic would downgrade the format.
 - **Pinning Berry over another manager's lockfile** — Nub doesn't convert to Berry's format; delete the old lockfile and Yarn writes `yarn.lock` on its first install.
 - **Pinning Yarn 1 on a graph using the `workspace:` protocol** — classic Yarn can't express it.
+- **Switching to npm, Yarn 1, or Bun on a graph with a git-subdirectory dependency** — from a lockfile, npm and Yarn 1 install the repository's root instead of the directory (such as `github:org/mono#main&path:/packages/ui`), and Bun fails. Only pnpm and Nub install a git directory from a lockfile.
 
 Running `use bun` writes the pin and lockfile but doesn't provision Bun.
 

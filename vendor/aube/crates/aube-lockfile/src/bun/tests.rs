@@ -2322,8 +2322,8 @@ fn bun_authored_git_entries_round_trip_with_their_integrity() {
 }
 
 // bun's ident names a repository but no directory inside it. The specifier
-// that declared the dependency does, wherever the lockfile keeps it, and two
-// directories of one repository are two packages.
+// that declared the dependency does, wherever the lockfile keeps it, unless an
+// override replaced it. Two directories of one repository are two packages.
 #[test]
 fn a_git_directory_is_read_from_the_specifier_that_declares_it() {
     let tmp = tempfile::NamedTempFile::new().unwrap();
@@ -2336,13 +2336,19 @@ fn a_git_directory_is_read_from_the_specifier_that_declares_it() {
       "dependencies": {
         "cataloged": "catalog:",
         "host": "^1.0.0",
+        "moved": "github:org/mono#main&path:/packages/old",
         "overridden": "^9.0.0",
         "root": "github:org/mono#main",
         "ui": "github:org/mono#main&path:/packages/ui",
       },
+      "peerDependencies": {
+        "peer": "github:org/mono#main&path:/packages/peer",
+      },
     },
   },
   "overrides": {
+    "elsewhere>root": "github:org/mono#main&path:/packages/elsewhere",
+    "moved": "github:org/mono#main&path:/packages/moved",
     "overridden": "github:org/mono#main&path:/packages/overridden",
   },
   "catalog": {
@@ -2351,7 +2357,9 @@ fn a_git_directory_is_read_from_the_specifier_that_declares_it() {
   "packages": {
     "cataloged": ["cataloged@github:org/mono#1c6264b", {}, "org-mono-1c6264b"],
     "host": ["host@1.0.0", "", { "dependencies": { "ui": "github:org/mono#main&path=packages/ui%26examples" } }, "SRI"],
+    "moved": ["moved@github:org/mono#1c6264b", {}, "org-mono-1c6264b"],
     "overridden": ["overridden@github:org/mono#1c6264b", {}, "org-mono-1c6264b"],
+    "peer": ["peer@github:org/mono#1c6264b", {}, "org-mono-1c6264b"],
     "root": ["root@github:org/mono#1c6264b", {}, "org-mono-1c6264b"],
     "ui": ["ui@github:org/mono#1c6264b", {}, "org-mono-1c6264b"],
     "host/ui": ["ui@github:org/mono#1c6264b", {}, "org-mono-1c6264b"],
@@ -2379,7 +2387,9 @@ fn a_git_directory_is_read_from_the_specifier_that_declares_it() {
         direct,
         BTreeMap::from([
             ("cataloged", Some("packages/cataloged".to_string())),
+            ("moved", Some("packages/moved".to_string())),
             ("overridden", Some("packages/overridden".to_string())),
+            ("peer", Some("packages/peer".to_string())),
             ("root", None),
             ("ui", Some("packages/ui".to_string())),
         ])

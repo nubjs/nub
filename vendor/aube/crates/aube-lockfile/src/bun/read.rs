@@ -9,34 +9,34 @@ use crate::{
     DepType, DirectDep, Error, LocalSource, LockedPackage, LockfileGraph, PeerDepMeta,
     parse_git_spec, version_protocol,
 };
+use aube_util::overrides::OverrideSelection;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// The specifiers that name a directory inside a git repository, by the key of
-/// the entry each resolves to. A `catalog:` specifier is followed to what it
-/// stands for, and an override of the package counts as its dependents' own.
-fn git_directory_specs<'a>(
-    raw: &'a RawBunLockfile,
-    entries: &'a BTreeMap<String, BunEntry>,
-) -> BTreeMap<String, &'a str> {
-    let names_directory =
-        |spec: &&str| spec.contains('#') && matches!(parse_git_spec(spec), Some((_, _, Some(_))));
-    let overrides: BTreeMap<String, &str> = raw
-        .overrides
-        .iter()
-        .map(|(key, value)| (key, value.as_str()))
-        .filter(|(_, value)| names_directory(value))
-        .filter_map(|(key, value)| Some((aube_util::overrides::target_name(key)?, value)))
-        .collect();
-    let declared = |name: &str, spec: &'a str| {
+/// the entry each resolves to. An override of a dependency stands in for its
+/// specifier, and a `catalog:` specifier is followed to what it stands for.
+fn git_directory_specs(
+    raw: &RawBunLockfile,
+    entries: &BTreeMap<String, BunEntry>,
+) -> BTreeMap<String, String> {
+    let overrides = aube_util::overrides::compile(&raw.overrides);
+    let effective = |name: &str, spec: &str, parent: (&str, &str)| {
+        let parent = [(parent.0.to_string(), parent.1.to_string())];
+        let spec = OverrideSelection::BUN
+            .pick(&overrides, name, spec, spec, &parent)
+            // `$name` is the root's own specifier for it.
+            .filter(|replacement| !replacement.starts_with('$'))
+            .unwrap_or(spec);
         let cataloged = match spec.strip_prefix("catalog:") {
             Some("" | "default") => raw.catalog.get(name),
             Some(catalog) => raw.catalogs.get(catalog).and_then(|c| c.get(name)),
             None => None,
         };
-        Some(cataloged.map_or(spec, String::as_str))
-            .filter(names_directory)
-            .or_else(|| overrides.get(name).copied())
+        let spec = cataloged.map_or(spec, String::as_str);
+        let names_directory =
+            spec.contains('#') && matches!(parse_git_spec(spec), Some((_, _, Some(_))));
+        names_directory.then(|| spec.to_string())
     };
 
     let is_entry = |key: &str| entries.contains_key(key);
@@ -45,13 +45,24 @@ fn git_directory_specs<'a>(
         let ws_name = (!ws_path.is_empty())
             .then(|| ws.extra.get("name").and_then(serde_json::Value::as_str))
             .flatten();
+        let ws_version = ws.extra.get("version").and_then(serde_json::Value::as_str);
+        let parent = (ws_name.unwrap_or_default(), ws_version.unwrap_or_default());
+        let peers = ws
+            .extra
+            .get("peerDependencies")
+            .and_then(serde_json::Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter_map(|(name, spec)| Some((name, spec.as_str()?)));
         for (name, spec) in ws
             .dependencies
             .iter()
             .chain(&ws.dev_dependencies)
             .chain(&ws.optional_dependencies)
+            .map(|(name, spec)| (name, spec.as_str()))
+            .chain(peers)
         {
-            if let Some(spec) = declared(name, spec)
+            if let Some(spec) = effective(name, spec, parent)
                 && let Some(key) = resolve_workspace_dep(ws_path, ws_name, name, is_entry)
             {
                 specs.entry(key).or_insert(spec);
@@ -59,13 +70,14 @@ fn git_directory_specs<'a>(
         }
     }
     for (key, entry) in entries {
+        let parent = split_ident(&entry.ident).unwrap_or_default();
         for (name, spec) in entry
             .meta
             .dependencies
             .iter()
             .chain(&entry.meta.optional_dependencies)
         {
-            if let Some(spec) = declared(name, spec)
+            if let Some(spec) = effective(name, spec, (parent.0.as_str(), parent.1.as_str()))
                 && let Some(key) = resolve_nested_bun(key, name, is_entry)
             {
                 specs.entry(key).or_insert(spec);
