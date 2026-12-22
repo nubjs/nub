@@ -37,10 +37,10 @@ pub(crate) fn fetch_failure(e: &aube_registry::Error, message: String) -> miette
     }
 }
 
-/// Import a `file:` directory or an unbuilt git checkout as pnpm installs both: the files
-/// `pack` would publish (`files`, `.npmignore` / `.gitignore`, the always-included names),
-/// or every file when `all` (`deployAllFiles`, or a portal) is set. A built git checkout
-/// already goes through `pack::build_archive`, so all three paths install the same selection.
+/// Import a `file:` directory or an unbuilt git checkout as pnpm installs both: the files npm
+/// would pack (`files`, `.npmignore` / `.gitignore`, the always-included names), or every file
+/// when `all` (`deployAllFiles`, or a portal) is set. A built git checkout already goes through
+/// `pack::build_archive`, so all three paths install the same selection.
 async fn import_package_directory(
     store: &std::sync::Arc<aube_store::Store>,
     dir: &std::path::Path,
