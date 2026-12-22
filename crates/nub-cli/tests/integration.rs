@@ -2052,6 +2052,38 @@ fn a_compiled_closure_loads_the_installs_its_packages_resolve() {
             ],
             Ok("a ab c"),
         ),
+        // `shared` has no `exports`, so `host` can name a file its `main` never loads.
+        // That one reads the package's own directory, where a chunk would not be.
+        (
+            "a deep import that reads its own package",
+            [
+                pkg(
+                    "node_modules/host",
+                    "1.0.0",
+                    &["shared"],
+                    "module.exports = () => require(\"shared/extras/reader\")();\n",
+                ),
+                pkg("node_modules/shared", "1.0.0", &[], "module.exports = 0;\n"),
+                vec![
+                    (
+                        "node_modules/shared/extras/reader.js".to_string(),
+                        "const { join } = require(\"node:path\");\n\
+                         module.exports = () =>\n\
+                         \x20 require(\"node:fs\").readFileSync(join(__dirname, \"table.dat\"), \"utf8\");\n"
+                            .to_string(),
+                    ),
+                    (
+                        "node_modules/shared/extras/table.dat".to_string(),
+                        "from the table".to_string(),
+                    ),
+                ],
+            ]
+            .concat(),
+            vec![],
+            "import host from \"host\";\nconsole.log(host());\n",
+            &["--unbundled", "host"],
+            Ok("from the table"),
+        ),
         // Same versions, different peers, under an isolated install: a bundled caller's
         // transport lands on the directory an unbundled `foo` already holds. Every name
         // and version matches down to the peer, so only following them can tell.
