@@ -1113,6 +1113,7 @@ pub fn exit_code_from_status(status: std::process::ExitStatus) -> i32 {
 pub fn aube_user_agent() -> String {
     let product = aube_util::engine_context()
         .lifecycle_user_agent_product
+        .clone()
         .unwrap_or_else(|| aube_util::embedder().user_agent.to_owned());
     format!("{product} {} {}", node_platform(), node_arch())
 }

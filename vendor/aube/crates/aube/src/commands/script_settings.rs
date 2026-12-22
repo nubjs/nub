@@ -148,7 +148,7 @@ pub(crate) fn configure_script_settings(
         aube_scripts::ScriptSettings {
             node_options,
             script_shell,
-            default_shell: overlay.default_script_shell,
+            default_shell: overlay.default_script_shell.clone(),
             unsafe_perm,
             shell_emulator,
             node_bin_dir: runtime.as_ref().and_then(|r| r.bin_dir.clone()),
@@ -163,8 +163,8 @@ pub(crate) fn configure_script_settings(
                 .and_then(|r| r.node_execpath.clone().or_else(|| r.node_program.clone()))
                 .or_else(aube_runtime::node_on_path),
             extra_env: crate::runtime::embedder_extra_env(),
-            env_overlay: overlay.env_overlay,
-            path_prepends: overlay.path_prepends,
+            env_overlay: overlay.env_overlay.clone(),
+            path_prepends: overlay.path_prepends.clone(),
             command: command.map(str::to_string),
             // `npm_config_node_gyp` parity: hand every lifecycle script a
             // runnable node-gyp stand-in. The shim is written once into

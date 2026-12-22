@@ -173,7 +173,7 @@ impl FileSources {
             managed_aube_config: config::load_managed_aube_config_entries(),
             user_npmrc: npmrc.user,
             project_npmrc: npmrc.project,
-            project_config_settings: aube_util::engine_context().project_config_settings,
+            project_config_settings: aube_util::engine_context().project_config_settings.clone(),
             user_aube_config: config::load_user_aube_config_entries(),
             project_aube_config: config::load_project_aube_config_entries(cwd),
             global_config_yaml: load_global_config_yaml(),

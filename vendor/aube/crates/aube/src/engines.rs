@@ -110,8 +110,8 @@ pub fn build_node_version() -> Option<String> {
     {
         return Some(v.clone());
     }
-    if let Some(v) = aube_util::engine_context().runtime_node_version {
-        return Some(v);
+    if let Some(v) = &aube_util::engine_context().runtime_node_version {
+        return Some(v.clone());
     }
     resolve_node_version(None)
 }
@@ -853,7 +853,7 @@ mod tests {
         // PATH probe — and the GVS engine fingerprint keyed off it then names a
         // different node than the one lifecycle scripts build against. The
         // `.npmrc` `node-version` knob still outranks it (pnpm semantics).
-        let prev = aube_util::engine_context().runtime_node_version;
+        let prev = aube_util::engine_context().runtime_node_version.clone();
         aube_util::update_engine_context(|c| c.runtime_node_version = Some("18.19.0".into()));
         assert_eq!(
             effective_node_version(None).as_deref(),
@@ -875,7 +875,7 @@ mod tests {
         // the `.npmrc` `node-version` knob, which is validation-only and never
         // switches the runtime. `effective_node_version` still honors the
         // override for the `engines.node` check.
-        let prev = aube_util::engine_context().runtime_node_version;
+        let prev = aube_util::engine_context().runtime_node_version.clone();
         aube_util::update_engine_context(|c| c.runtime_node_version = Some("22.15.0".into()));
         assert_eq!(
             build_node_version().as_deref(),

@@ -443,8 +443,8 @@ fn npmrc_cache_key(project_dir: &Path) -> NpmrcCacheKey {
         npmrc_lossy_env: ctx.npmrc_lossy_env,
         workspace_npmrc: ctx.workspace_npmrc,
         read_yarn_config: ctx.read_yarn_config,
-        synthetic_user_npmrc_entries: ctx.synthetic_user_npmrc_entries,
-        synthetic_project_npmrc_entries: ctx.synthetic_project_npmrc_entries,
+        synthetic_user_npmrc_entries: ctx.synthetic_user_npmrc_entries.clone(),
+        synthetic_project_npmrc_entries: ctx.synthetic_project_npmrc_entries.clone(),
         yarn_env_entries,
         bun_env_entries,
     }

@@ -655,7 +655,9 @@ pub(crate) fn effective_supported_architectures(
     extend_field(&mut cpu, "cpu");
     extend_field(&mut libc, "libc");
 
-    let cli = aube_util::engine_context().cli_supported_architectures;
+    let cli = aube_util::engine_context()
+        .cli_supported_architectures
+        .clone();
     if let Some(v) = cli.os {
         os = v;
     }

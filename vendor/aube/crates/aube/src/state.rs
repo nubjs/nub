@@ -2934,7 +2934,7 @@ fn hash_settings(project_dir: &Path, cli_flags: &[(String, String)]) -> String {
     // process that never parsed the flags (`ensure_installed`, `verify_deps`)
     // hashes exactly as it did before this existed.
     hasher.update(b"archsel=");
-    let selection = aube_util::engine_context().cli_supported_architectures;
+    let selection = &aube_util::engine_context().cli_supported_architectures;
     for (axis, values) in [
         ("os", &selection.os),
         ("cpu", &selection.cpu),
