@@ -140,6 +140,9 @@ jobs:
               # npm/nub/platform.js, node27-polyfills.test.mts reads @nubjs/types
               - 'npm/nub/**'
               - 'npm/nub-types/**'
+              # the hook wiring that codex-hooks.test.mts and host-guard-hook.test.mts run
+              - '.claude/settings.json'
+              - '.codex/hooks.json'
               # skip.test.mjs, the cross-runtime harness's skip classifier
               - 'tests/cross-runtime/**'
               # host-guard-harnesses.test.mts scans every harness under tests/ and
