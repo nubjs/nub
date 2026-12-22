@@ -768,6 +768,34 @@ fn disk_materialize_keeps_store_copy_so_store_resident_dependents_dont_orphan() 
     );
 }
 
+/// One run seldom hits the race, so the workspace is linked many times over.
+#[test]
+fn a_name_in_several_sections_of_a_member_gets_one_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, indices) = setup_store_with_files(dir.path());
+    let linker = Linker::new(&store, LinkStrategy::Copy);
+    let mut graph = make_graph();
+    let row = graph.root_deps()[0].clone();
+    let rows = [DepType::Production, DepType::Dev, DepType::Optional].map(|dep_type| DirectDep {
+        dep_type,
+        ..row.clone()
+    });
+    graph
+        .importers
+        .insert("packages/a".to_string(), rows.to_vec());
+
+    for run in 0..100 {
+        let root_dir = dir.path().join(run.to_string());
+        std::fs::create_dir_all(root_dir.join("packages/a")).unwrap();
+        let stats = linker
+            .link_workspace(&root_dir, &graph, &indices, &BTreeMap::new())
+            .unwrap_or_else(|e| panic!("run {run}: {e}"));
+
+        assert_eq!(stats.top_level_linked, 2, "run {run}: the root's and a's");
+        assert!(root_dir.join("packages/a/node_modules/foo").exists());
+    }
+}
+
 /// Graph where the root declares `foo` and `bar` as siblings and `foo` declares
 /// NOTHING — so `bar` is a pure phantom target of `foo` (foo imports it without
 /// declaring it). Reuses the foo@1.0.0 / bar@2.0.0 store indices from

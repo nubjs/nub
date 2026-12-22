@@ -21,6 +21,14 @@ For each `(fixture, mutation, pm)`:
                               ignoring ordering/formatting.
 ```
 
+A fixture whose spec has `keep:` lines gets one more check between steps 2 and 3. Each of those nub commands has nothing to change, so it must leave the lockfile the real PM just wrote byte for byte as it was:
+
+```
+     kept/  ->  nub <update|dedupe|install …>  ->  cmp against the PM's own lockfile
+```
+
+The `recorded-<pm>` fixtures use it. Their lockfile holds everything that PM records beside the packages (a runtime pin, a trusted list, catalogs, overrides, patches, …), which nub cannot learn again from the registry: a command that resolved afresh and wrote the file without it would lose it. They run with their own PM only.
+
 We always compare **nub-`<pm>` vs real-`<pm>`** — never cross-PM. Package managers legitimately resolve and de-dup differently from one another, so each nub-format lockfile is judged only against ITS OWN reference PM.
 
 `nub <verb>` auto-detects the lockfile format already on disk (pnpm-lock.yaml / package-lock.json / bun.lock) and mutates that same format in place — so the harness never has to tell nub which format to write.
@@ -81,12 +89,12 @@ Pinned PMs (keep in sync with the conformance harness + the CI workflow): **npm 
 
 `expected-failures.txt` (`<fixture> <pm> <reason>`) gates the write-path divergences the differential has caught. Same discipline as conformance: the list must SHRINK, and a listed scenario that starts passing fails the run (XPASS-STALE) so the green flip is recorded by deleting the entry in the same commit as the fix.
 
-Current reds (1 root cause, 2 legs): **npm save-prefix.** `nub add <pkg>@<bare-version>` writes the literal resolved version to `package.json` (`"ms": "2.1.3"`) where `npm install` applies its `^` save-prefix (`"ms": "^2.1.3"`). nub mirrors pnpm's literal-preserve convention regardless of the active PM (pnpm/bun legs pass — real pnpm/bun also write bare for an explicit version). An EXPLICIT range is preserved correctly on all PMs; only the bare-version → save-prefix-default path on npm diverges. This is a per-PM convention call (recommend-only).
+There are none today.
 
 ## Adding a case
 
 1. `mkdir fixtures/<id>` with a `package.json` (the pre-mutation starting state; mark it `"private": true`).
-2. Add a `mutation` file with one line: `add: <args>` | `remove: <args>` | `update: <args>` (the args passed to both `nub <verb>` and the equivalent real-PM mutation). `#`-comment lines are ignored.
+2. Add a `mutation` file with one line: `add: <args>` | `remove: <args>` | `update: <args>` (the args passed to both `nub <verb>` and the equivalent real-PM mutation). `#`-comment lines are ignored. Any number of `keep: <nub command>` lines may follow, for commands that must not touch the lockfile.
 3. Add `<id>` to `ALL_FIXTURES` in `run-mutations.sh`.
 4. Run it. If nub diverges from a real PM, gate it in `expected-failures.txt` with a precise reason (and open a fix thread) rather than letting it fail silently.
 

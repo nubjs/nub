@@ -113,6 +113,21 @@ pub fn project_root() -> miette::Result<PathBuf> {
     })
 }
 
+/// Return the nearest project root, or the workspace root when no project is
+/// nearer: with a workspace yaml it needs no `package.json`.
+pub fn project_or_workspace_root() -> miette::Result<PathBuf> {
+    let initial_cwd = cwd()?;
+    let workspace = find_workspace_root(&initial_cwd);
+    find_project_root(&initial_cwd)
+        .filter(|project| {
+            workspace
+                .as_ref()
+                .is_none_or(|root| project.starts_with(root))
+        })
+        .or(workspace)
+        .ok_or_else(|| no_root_error(&initial_cwd))
+}
+
 /// Return the nearest project root, falling back to the cached cwd when
 /// no ancestor contains `package.json`.
 ///

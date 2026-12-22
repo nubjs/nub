@@ -1205,74 +1205,11 @@ jobs:
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444  # v5
         with:
           node-version: ${{ matrix.node }}
-      # Side-install the off-matrix tier representatives for the version_tiers
-      # integration test: compat 22.13, unsupported 18.18, detect-module in-band
-      # 20.11 (flag still required there), 26.5 (carries the node:ffi/vfs/
-      # stream-iter enabler modules), and 22.23 (the async tier with Node's permissive
-      # load validator, for foreign_register_cjs). 22.15 (fast-tier floor), 22.16
-      # (sync loader methods still missing), 24.4 (fast tier with no native
-      # import-text flag) and 26.2 (sync loader methods fixed) are here because
-      # version_tiers asks for each by exact version and skips, silently and
-      # green, when it is absent: without them four tests asserted little or
-      # nothing on CI. 24.2 (Node's own `.ts` require handlers) and 24.8 (its ES
-      # module loader files every module it runs in the CommonJS cache) run the
-      # ts_commonjs_regressions cases that name them. actions/setup-node only manages one
-      # PATH-active Node per job; these go into private dirs and are exposed to
-      # the test via TEST_NODE_BIN_<MAJOR>_<MINOR>_<PATCH> — the env-var prefix
-      # deliberately avoids `NUB_*` (brand-boundary rule applies even to test-only
-      # knobs). Linux-only because the tarball URL paths differ per OS and the
-      # version_tiers contract is runtime-specific, not OS-specific.
-      - name: Install side Node binaries for version_tiers
+      # The Node versions that tests ask for by exact version. actions/setup-node
+      # manages one Node per job, the one on PATH; these go beside it.
+      - name: Install side Node binaries
         if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          set -euo pipefail
-          install_node() {
-            local ver="$1"
-            local dest="$RUNNER_TEMP/node-v${ver}-linux-x64"
-            if [ ! -x "$dest/bin/node" ]; then
-              curl -fsSL "https://nodejs.org/dist/v${ver}/node-v${ver}-linux-x64.tar.xz" \
-                | tar -xJ -C "$RUNNER_TEMP"
-            fi
-            echo "$dest/bin"
-          }
-          dir_22_13=$(install_node 22.13.0)
-          dir_18_18=$(install_node 18.18.0)
-          dir_20_11=$(install_node 20.11.0)
-          dir_26_5=$(install_node 26.5.0)
-          dir_22_23=$(install_node 22.23.3)
-          dir_22_15=$(install_node 22.15.0)
-          dir_22_16=$(install_node 22.16.0)
-          dir_24_4=$(install_node 24.4.0)
-          dir_26_2=$(install_node 26.2.0)
-          dir_24_2=$(install_node 24.2.0)
-          dir_24_8=$(install_node 24.8.0)
-          "$dir_22_13/node" --version
-          "$dir_18_18/node" --version
-          "$dir_20_11/node" --version
-          "$dir_26_5/node" --version
-          "$dir_22_23/node" --version
-          "$dir_22_15/node" --version
-          "$dir_22_16/node" --version
-          "$dir_24_4/node" --version
-          "$dir_26_2/node" --version
-          "$dir_24_2/node" --version
-          "$dir_24_8/node" --version
-          {
-            echo "TEST_NODE_BIN_22_13_0=$dir_22_13"
-            echo "TEST_NODE_BIN_18_18_0=$dir_18_18"
-            echo "TEST_NODE_BIN_20_11_0=$dir_20_11"
-            echo "TEST_NODE_BIN_26_5_0=$dir_26_5"
-            echo "TEST_NODE_BIN_22_23_3=$dir_22_23"
-            echo "TEST_NODE_BIN_22_15_0=$dir_22_15"
-            echo "TEST_NODE_BIN_22_16_0=$dir_22_16"
-            echo "TEST_NODE_BIN_24_4_0=$dir_24_4"
-            echo "TEST_NODE_BIN_26_2_0=$dir_26_2"
-            echo "TEST_NODE_BIN_24_2_0=$dir_24_2"
-            echo "TEST_NODE_BIN_24_8_0=$dir_24_8"
-            # version_tiers fails, rather than skips, on a version missing from this list.
-            echo "TEST_NODE_BIN_REQUIRED=1"
-          } >> "$GITHUB_ENV"
+        run: tests/lib/side-nodes.sh "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: pinned package managers + socket firewall
         shell: bash
         env:
@@ -1370,8 +1307,7 @@ jobs:
         if: runner.os == 'Linux'
         run: echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
       # Start the offline Verdaccio test registry (pre-seeded storage committed
-      # under tests/registry/storage/) so converted integration tests run against
-      # it instead of self-skipping. Keep the variable scoped to its test step.
+      # under tests/registry/storage/) for the suites that install from it.
       - name: Start offline Verdaccio test registry
         if: matrix.part != 'compile' && runner.os == 'Linux' && matrix.node == '24'
         shell: bash
@@ -1387,16 +1323,13 @@ jobs:
             sleep 0.2
           done
           curl --silent --fail http://localhost:4874/is-positive >/dev/null
+      # Without a registry the suites that install from one fail, because a skipped
+      # test reports a pass. `none` says this leg has none, and skips them.
       # --no-fail-fast: a failing test binary must not hide the ones after it.
       - run: cargo test --no-fail-fast
         if: matrix.part != 'compile'
-      - name: Verdaccio integration tests
-        if: matrix.part != 'compile' && runner.os == 'Linux' && matrix.node == '24'
-        shell: bash
-        run: |
-          NUB_TEST_REGISTRY=http://localhost:4874 NO_PROXY=localhost,127.0.0.1 \
-            cargo test -p nub-cli --test package_extensions --test install_engine \
-                       --test info_engine --test pm_verbs
+        env:
+          NUB_TEST_REGISTRY: ${{ runner.os == 'Linux' && matrix.node == '24' && 'http://localhost:4874' || 'none' }}
       - name: Constrained-memory GC acceptance
         if: matrix.part != 'compile' && matrix.os == 'ubuntu-latest' && matrix.node == '24'
         run: python3 tests/gc-tuning/verify.py --nub target/debug/nub

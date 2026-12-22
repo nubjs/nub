@@ -9,9 +9,9 @@
 //! satisfies it, as Yarn's dedupe does; elsewhere a range prefers a version some
 //! project manifest names, as pnpm's does.
 
-use super::install;
+use super::{install, member_manifests};
 use miette::{Context, IntoDiagnostic, miette};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, usage_rs::Args)]
 pub struct DedupeArgs {
@@ -56,7 +56,8 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
     manifests.extend(members);
 
     let workspace_catalogs = super::load_workspace_catalogs(&cwd)?;
-    let mut resolver = super::build_resolver(&cwd, &manifest, workspace_catalogs, None)?;
+    let kind = super::lockfile_kind_for_write(&cwd)?;
+    let mut resolver = super::build_resolver(&cwd, &manifest, workspace_catalogs, None, kind)?;
     if let Some((locked, kind)) = &existing {
         resolver = resolver
             .with_preferred_versions(locked)
@@ -121,33 +122,6 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
     .await?;
 
     Ok(())
-}
-
-type MemberManifests = (
-    Vec<(String, aube_manifest::PackageJson)>,
-    HashMap<String, String>,
-);
-
-/// Each workspace member's manifest under its importer key, the `/`-separated
-/// form the lockfile records on every platform, and each member's version.
-fn member_manifests(
-    cwd: &std::path::Path,
-    workspace_packages: &[std::path::PathBuf],
-) -> miette::Result<MemberManifests> {
-    let mut manifests = Vec::new();
-    let mut versions = HashMap::new();
-    for pkg_dir in workspace_packages {
-        let pkg_manifest = aube_manifest::PackageJson::from_path(&pkg_dir.join("package.json"))
-            .map_err(miette::Report::new)
-            .wrap_err_with(|| format!("failed to read {}/package.json", pkg_dir.display()))?;
-        if let Some(name) = &pkg_manifest.name {
-            let version = pkg_manifest.version.as_deref().unwrap_or("0.0.0");
-            versions.insert(name.clone(), version.to_string());
-        }
-        let importer = super::workspace_importer_path(cwd, pkg_dir)?;
-        manifests.push((importer, pkg_manifest));
-    }
-    Ok((manifests, versions))
 }
 
 /// Diff two lockfile graphs by dep_path. Returns `(removed, added)` — packages
