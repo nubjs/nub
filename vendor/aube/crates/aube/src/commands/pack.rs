@@ -450,8 +450,15 @@ pub(crate) fn collect_package_files(
 
 fn collect_files(project_dir: &Path, manifest: &PackageJson) -> miette::Result<Vec<PackedFile>> {
     let mut keep = match manifest.extra.get("files").and_then(|f| f.as_array()) {
-        Some(entries) => files_field_selection(project_dir, entries)?,
-        None => Walk::run(project_dir, None)?,
+        Some(entries) => {
+            let bundled = manifest
+                .bundled_dependencies
+                .as_ref()
+                .map(|bundled| bundled.names(&manifest.dependencies))
+                .unwrap_or_default();
+            files_field_selection(project_dir, entries, &bundled)?
+        }
+        None => Walk::run(project_dir, None, &[])?,
     };
 
     // Always-on entries: npm/pnpm include these regardless of `files`
@@ -530,9 +537,11 @@ fn contained_rel(project_dir: &Path, root: &Path, rel: &Path) -> Option<String> 
 }
 
 /// The files the `files` field selects, by the rules npm and pnpm share.
+/// `bundled` names the dependencies it can select from `node_modules`.
 fn files_field_selection(
     project_dir: &Path,
     entries: &[serde_json::Value],
+    bundled: &[&str],
 ) -> miette::Result<BTreeSet<String>> {
     let mut patterns = Vec::new();
     let mut named_files = Vec::new();
@@ -547,7 +556,7 @@ fn files_field_selection(
         }
     }
 
-    let candidates = Walk::run(project_dir, Some(&patterns))?;
+    let candidates = Walk::run(project_dir, Some(&patterns), bundled)?;
     let mut keep: BTreeSet<String> = BTreeSet::new();
     // The last entry that matches a file decides, except that npm gives an
     // entry naming one file priority over directories and globs.
@@ -560,13 +569,13 @@ fn files_field_selection(
             let Some(below) = entry.names_below(rel) else {
                 continue;
             };
-            let left_out = if entry.path.is_empty() {
-                rel.split('/').any(is_npm_ignored)
-            } else {
-                // Below the project dir, npm's own list holds for a file that
-                // a glob matches too. Naming the file is what packs it.
-                rel.split('/').skip(1).any(is_junk) || below.split('/').any(is_env_or_key)
-            };
+            // Below the project dir, npm's own list holds for a file that a
+            // glob matches too. Naming the file is what packs it. An entry for
+            // the project dir itself stands for the names a package without a
+            // `files` field would pack from it.
+            let left_out = rel.split('/').skip(1).any(is_junk)
+                || below.split('/').any(is_env_or_key)
+                || entry.path.is_empty() && rel.split('/').next().is_some_and(is_npm_ignored);
             if !left_out {
                 keep.insert(rel.clone());
             }
@@ -575,7 +584,7 @@ fn files_field_selection(
     for entry in named_files {
         if entry.exclude {
             keep.retain(|rel| entry.names_below(rel).is_none());
-        } else if !is_never_packed(&entry.path) {
+        } else if !is_never_packed(&entry.path, bundled) {
             keep.insert(entry.path);
         }
     }
@@ -704,6 +713,7 @@ struct Walk<'a> {
     /// The entries of the `files` field, which say where to look and replace
     /// both the project dir's own ignore file and [`is_npm_ignored`].
     entries: Option<&'a [FilesEntry]>,
+    bundled: &'a [&'a str],
     /// The ignore files of the directories being read, outermost first.
     ignores: Vec<Gitignore>,
     out: BTreeSet<String>,
@@ -713,10 +723,12 @@ impl<'a> Walk<'a> {
     fn run(
         project_dir: &Path,
         entries: Option<&'a [FilesEntry]>,
+        bundled: &'a [&'a str],
     ) -> miette::Result<BTreeSet<String>> {
         let mut walk = Self {
             root: canonical_root(project_dir)?,
             entries,
+            bundled,
             ignores: Vec::new(),
             out: BTreeSet::new(),
         };
@@ -740,7 +752,9 @@ impl<'a> Walk<'a> {
             } else {
                 format!("{rel_dir}/{name}")
             };
-            if is_never_packed(&rel) || (self.entries.is_none() && is_npm_ignored(&name)) {
+            if is_never_packed(&rel, self.bundled)
+                || (self.entries.is_none() && is_npm_ignored(&name))
+            {
                 continue;
             }
             let path = entry.path();
@@ -748,7 +762,8 @@ impl<'a> Walk<'a> {
                 .file_type()
                 .into_diagnostic()
                 .wrap_err_with(|| format!("failed to stat {}", path.display()))?;
-            // A symlinked file is packed as the file it points to, unless
+            // A symlinked file is packed only when an entry matches the link
+            // itself. It then stands for the file it points to, unless
             // `contained_rel` finds that outside the package. A directory out
             // there isn't read at all: it can be the whole disk.
             let is_symlink = file_type.is_symlink();
@@ -763,7 +778,10 @@ impl<'a> Walk<'a> {
                 self.ignores.extend(ignore_file(&path));
                 self.read(&path, &rel)?;
                 self.ignores.truncate(outer);
-            } else if path.is_file() && !self.is_ignored(&path, false) {
+            } else if path.is_file()
+                && (!is_symlink || self.matches(&rel))
+                && !self.is_ignored(&path, false)
+            {
                 self.out.insert(rel);
             }
         }
@@ -777,6 +795,13 @@ impl<'a> Walk<'a> {
                 .iter()
                 .any(|entry| !entry.exclude && entry.reaches(rel, is_symlink)),
         }
+    }
+
+    fn matches(&self, rel: &str) -> bool {
+        self.entries
+            .into_iter()
+            .flatten()
+            .any(|entry| !entry.exclude && entry.names_below(rel) == Some(""))
     }
 
     fn is_inside(&self, path: &Path) -> bool {
@@ -813,9 +838,15 @@ fn ignore_file(dir: &Path) -> Option<Gitignore> {
 }
 
 /// What npm leaves out even when `files` names it.
-fn is_never_packed(rel: &str) -> bool {
+fn is_never_packed(rel: &str, bundled: &[&str]) -> bool {
     let first = rel.split('/').next().unwrap_or(rel);
-    first == "node_modules"
+    let leads_to_bundled = || {
+        bundled.iter().any(|name| {
+            let dir = Path::new("node_modules").join(name);
+            dir.starts_with(rel) || Path::new(rel).starts_with(dir)
+        })
+    };
+    first == "node_modules" && !leads_to_bundled()
         || is_lockfile(first)
         || rel.split('/').any(|name| matches!(name, ".git" | ".npmrc"))
 }
@@ -1164,6 +1195,10 @@ mod tests {
             (&["/lib/*.js"], &[a, a_test]),
             (&["lib/a{,.test}.js"], &[a, a_test]),
             (&["lib/.*"], &["lib/.env"]),
+            (
+                &["**"],
+                &["index.js", a, a_test, dep, c, c_test, "src/lib/deep.js"],
+            ),
             (&["**/{c,deep}.js"], &[c, "src/lib/deep.js"]),
             // A leftover is packed only by its name.
             (&["lib/sub/c.*"], &[c, c_test]),
@@ -1224,6 +1259,7 @@ mod tests {
         for files in [
             &["*"][..],
             &["**/*"],
+            &["**"],
             &["/"],
             &[
                 "index.js",
@@ -1236,10 +1272,47 @@ mod tests {
                 "template/.npmrc",
             ],
         ] {
-            let mut expected = vec!["index.js", "template/yarn.lock"];
-            // `/` is the package itself, so its default ignores apply.
-            expected.truncate(if files == ["/"] { 1 } else { 2 });
-            assert_eq!(packed(dir.path(), files), expected, "files: {files:?}");
+            assert_eq!(
+                packed(dir.path(), files),
+                ["index.js", "template/yarn.lock"],
+                "files: {files:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn files_field_can_select_a_bundled_dependency() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tree(
+            dir.path(),
+            &[
+                "index.js",
+                "node_modules/.package-lock.json",
+                "node_modules/@s/dep/index.js",
+                "node_modules/@s/other/index.js",
+                "node_modules/dep/index.js",
+                "node_modules/dep-2/index.js",
+            ],
+        );
+        let (scoped, dep) = ("node_modules/@s/dep/index.js", "node_modules/dep/index.js");
+        for (files, expected) in [
+            (&["node_modules"][..], &[scoped, dep][..]),
+            (&["*"], &["index.js", scoped, dep]),
+            (&["node_modules/dep", "node_modules/dep-2"], &[dep]),
+            (&["node_modules/@s/*/index.js"], &[scoped]),
+            (&["index.js"], &["index.js"]),
+        ] {
+            let manifest = serde_json::from_value(serde_json::json!({
+                "files": files,
+                "bundleDependencies": ["dep", "@s/dep"],
+            }))
+            .unwrap();
+            let packed: Vec<_> = collect_files(dir.path(), &manifest)
+                .unwrap()
+                .into_iter()
+                .map(|file| file.rel)
+                .collect();
+            assert_eq!(packed, expected, "files: {files:?}");
         }
     }
 
@@ -1277,6 +1350,24 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_symlinked_file_is_packed_only_by_an_entry_that_matches_it() {
+        let dir = tempfile::tempdir().unwrap();
+        write_tree(dir.path(), &[".env", ".npmrc", "lib/a.js", "lib/b.js"]);
+        for (link, target) in [("env", "../.env"), ("npmrc", "../.npmrc"), ("c.js", "b.js")] {
+            std::os::unix::fs::symlink(target, dir.path().join("lib").join(link)).unwrap();
+        }
+        let own = ["lib/a.js", "lib/b.js"];
+        let with_link = ["lib/a.js", "lib/b.js", "lib/c.js"];
+
+        assert!(collected(dir.path()).iter().eq(&own));
+        assert_eq!(packed(dir.path(), &["lib"]), own);
+        assert_eq!(packed(dir.path(), &["lib/**"]), own);
+        assert_eq!(packed(dir.path(), &["lib/*.js"]), with_link);
+        assert_eq!(packed(dir.path(), &["lib", "lib/c.js"]), with_link);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_symlinked_directory_outside_the_package_is_not_read() {
         let tmp = tempfile::tempdir().unwrap();
         let pkg = tmp.path().join("pkg");
@@ -1286,7 +1377,7 @@ mod tests {
         }
         let entries = ["out", "up", "in"].map(|entry| FilesEntry::parse(entry).unwrap().unwrap());
 
-        let read = Walk::run(&pkg, Some(&entries)).unwrap();
+        let read = Walk::run(&pkg, Some(&entries), &[]).unwrap();
 
         assert_eq!(read, BTreeSet::from(["in/a.js".to_string()]));
     }
@@ -1357,7 +1448,7 @@ mod tests {
     }
 
     fn collected(root: &Path) -> BTreeSet<String> {
-        Walk::run(root, None).unwrap()
+        Walk::run(root, None, &[]).unwrap()
     }
 
     #[test]
