@@ -5470,7 +5470,7 @@ fn git_resolution_integrity_roundtrips() {
 }
 
 #[test]
-fn writer_emits_git_hosted_for_hosted_git_resolution() {
+fn a_cloned_repository_is_not_marked_as_an_archive() {
     let dir = tempfile::tempdir().unwrap();
     let lockfile_path = dir.path().join("pnpm-lock.yaml");
     let dep_path =
@@ -5511,7 +5511,7 @@ fn writer_emits_git_hosted_for_hosted_git_resolution() {
 
     write(&lockfile_path, &graph, &manifest).unwrap();
     let yaml = std::fs::read_to_string(&lockfile_path).unwrap();
-    assert!(yaml.contains("gitHosted: true"), "{yaml}");
+    assert!(!yaml.contains("gitHosted"), "{yaml}");
     assert!(yaml.contains("integrity: sha512-hosted"), "{yaml}");
 }
 

@@ -641,9 +641,9 @@ fn is_version_tag(tag: &str) -> bool {
 /// the `(host, owner, repo)` tuple at fetch time, and fall back to its
 /// SSH URL when HTTPS cannot reach the repo, as a private one on a host
 /// with only an SSH key ([`aube_lockfile::git_remote_urls`]). Returns the
-/// original URL unchanged in `LocalSource::Git.url` so a subsequent
-/// `aube install` produces the same lockfile bytes (cross-tool
-/// compat with pnpm / npm / yarn).
+/// original URL in `LocalSource::Git.url`, unless only SSH reached the
+/// repo, so a subsequent `aube install` produces the same lockfile bytes
+/// (cross-tool compat with pnpm / npm / yarn).
 pub(crate) async fn resolve_git_source(
     name: &str,
     git: &aube_lockfile::GitSource,
@@ -847,7 +847,6 @@ pub(crate) async fn resolve_git_source(
     // Fallback: shallow git clone over the rewritten HTTPS URL, then SSH
     // (or the original URL for non-hosted hosts). Same `spawn_blocking`
     // dance the original implementation used.
-    let original_url_for_lockfile = original_url.clone();
     let resolved_sha_for_clone = resolved_sha.clone();
     let subpath_for_clone = subpath.clone();
     let name_for_clone = name.to_string();
@@ -865,9 +864,15 @@ pub(crate) async fn resolve_git_source(
             "clone",
             subpath_for_clone.as_deref(),
         )?;
+        // pnpm and Bun clone the recorded URL alone. Where only SSH reaches the
+        // repository, that is the URL to record, as pnpm does.
+        let ssh_url = hosted.map(|hosted| hosted.ssh_url());
+        let url = aube_store::git_clone_remote(&clone_dir)
+            .filter(|served| ssh_url.as_ref() == Some(served))
+            .unwrap_or(original_url);
         Ok((
             LocalSource::Git(aube_lockfile::GitSource {
-                url: original_url_for_lockfile,
+                url,
                 committish,
                 resolved,
                 integrity: None,

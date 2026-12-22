@@ -595,7 +595,9 @@ pub(super) fn build(
             }),
             Some(LocalSource::Git(g)) => Some(WritableResolution {
                 integrity: g.integrity.clone().or_else(|| pkg.integrity.clone()),
-                git_hosted: crate::parse_hosted_git(&g.url).is_some(),
+                // Only an archive's marker: pnpm 12 can't read a lockfile that
+                // has it on a clone.
+                git_hosted: false,
                 directory: None,
                 tarball: None,
                 commit: Some(g.resolved.clone()),
