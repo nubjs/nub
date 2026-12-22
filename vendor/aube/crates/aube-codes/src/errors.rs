@@ -93,6 +93,7 @@ pub const ERR_AUBE_SCRIPT_NON_ZERO_EXIT: &str = "ERR_AUBE_SCRIPT_NON_ZERO_EXIT";
 #[rustfmt::skip] pub const ERR_AUBE_BUILD_POLICY_WILDCARD_WITH_VERSION: &str = "ERR_AUBE_BUILD_POLICY_WILDCARD_WITH_VERSION";
 pub const ERR_AUBE_IGNORED_BUILDS: &str = "ERR_AUBE_IGNORED_BUILDS";
 #[rustfmt::skip] pub const ERR_AUBE_GIT_DEP_PREPARE_NOT_ALLOWED: &str = "ERR_AUBE_GIT_DEP_PREPARE_NOT_ALLOWED";
+pub const ERR_AUBE_REBUILD_NEEDS_INSTALL: &str = "ERR_AUBE_REBUILD_NEEDS_INSTALL";
 
 // ── workspace / filter ──────────────────────────────────────────────
 pub const ERR_AUBE_WORKSPACE_PARSE: &str = "ERR_AUBE_WORKSPACE_PARSE";
@@ -530,6 +531,12 @@ pub const ALL: &[CodeMeta] = &[
         name: ERR_AUBE_GIT_DEP_PREPARE_NOT_ALLOWED,
         category: category::SCRIPTS,
         description: "A git dependency has to be built before it is installed (a `prepare` script, or a `prepack`-style script with its `main` missing), and the build allowlist neither allows nor denies it. Allow it by its exact source key or its repository key; a bare package name does not approve a git checkout.",
+        exit_code: None,
+    },
+    CodeMeta {
+        name: ERR_AUBE_REBUILD_NEEDS_INSTALL,
+        category: category::SCRIPTS,
+        description: "`aube rebuild` was asked to build a package that still shares its directory in the global virtual store with projects that don't build it, and the last install left out the workspace project it is installed for. Nothing was built. Run `aube install`, which gives the package a directory of its own and runs the approved scripts.",
         exit_code: None,
     },
     // Linker

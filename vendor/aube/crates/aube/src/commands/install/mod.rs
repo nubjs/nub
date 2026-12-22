@@ -113,7 +113,7 @@ pub(crate) use settings::{
     ResolverConfigInputs, configure_resolver, finalize_lockfile_graph, resolve_dependency_policy,
 };
 pub(crate) use side_effects_cache::{
-    SideEffectsCacheConfig, SideEffectsCacheLocation, side_effects_cache_root,
+    SideEffectsCacheConfig, SideEffectsCacheLocation, build_ended, side_effects_cache_root,
 };
 
 use settings::{
@@ -235,19 +235,18 @@ pub(crate) fn report_unreviewed_rebuilds(
     policy: &aube_scripts::BuildPolicy,
     virtual_store_dir_max_length: usize,
     placements: Option<&aube_linker::HoistedPlacements>,
-    selected_dep_paths: Option<&std::collections::BTreeSet<String>>,
-    selected_names: Option<&std::collections::HashSet<String>>,
+    default_trust: &DefaultTrustFloor,
+    selected: &BTreeSet<String>,
     strict: bool,
 ) -> miette::Result<()> {
     let scan = lifecycle::unreviewed_dep_builds(
         aube_dir,
         graph,
         policy,
-        &DefaultTrustFloor::disabled(),
+        default_trust,
         virtual_store_dir_max_length,
         placements,
-        selected_dep_paths,
-        selected_names,
+        Some(selected),
     )?;
     unreviewed_builds::report(&scan.unreviewed, strict, cwd)
 }
@@ -424,8 +423,8 @@ pub(crate) fn build_may_key_engine(
 pub(crate) struct BuildKeys {
     engine: String,
     packages: BTreeSet<String>,
-    /// Whether git dependencies were linked as their `prepare` left them.
-    pub(crate) git_prepared: bool,
+    /// Whether the scripts that make a dependency's files ran.
+    pub(crate) source_scripts: bool,
 }
 
 impl BuildKeys {
@@ -434,7 +433,7 @@ impl BuildKeys {
         policy: &aube_scripts::BuildPolicy,
         default_trust_enabled: bool,
         node_version: Option<&str>,
-        git_prepared: bool,
+        source_scripts: bool,
     ) -> Self {
         Self {
             engine: aube_lockfile::graph_hash::engine_name(node_version).0,
@@ -444,7 +443,7 @@ impl BuildKeys {
                 .filter(|(_, pkg)| build_may_key_engine(policy, pkg, default_trust_enabled))
                 .map(|(dep_path, _)| dep_path.clone())
                 .collect(),
-            git_prepared,
+            source_scripts,
         }
     }
 
@@ -888,12 +887,12 @@ async fn run_inner(
     // started it. Starting them again here, as npm, pnpm, Yarn and Bun do, never
     // ends for a `postinstall` that installs, unless the script itself stops it.
     let scripts = super::LifecycleScripts::resolve(&settings_ctx).inside_project_script(nested);
-    let git_scripts = match opts.git_prepare {
+    let source_scripts = match opts.source_scripts {
         Some(true) => super::LifecycleScripts::REQUESTED,
         Some(false) => super::LifecycleScripts::OFF,
         None => scripts,
     };
-    if !scripts.ignored() || !git_scripts.ignored() {
+    if !scripts.ignored() || !source_scripts.ignored() {
         super::configure_script_settings(&cwd, &settings_ctx, Some(opts.script_command));
     }
 
@@ -1748,7 +1747,7 @@ async fn run_inner(
                     /*already_linked_shortcut=*/ None,
                     /*force_index_dep_paths=*/ &Default::default(),
                     virtual_store_dir_max_length,
-                    git_scripts,
+                    source_scripts,
                     network_concurrency_setting,
                     verify_store_integrity_setting,
                     strict_store_integrity_setting,
@@ -1986,7 +1985,7 @@ async fn run_inner(
                 .then_some(&lock_virtual_store_plan),
                 &lock_project_local_dep_paths,
                 virtual_store_dir_max_length,
-                git_scripts,
+                source_scripts,
                 network_concurrency_setting,
                 verify_store_integrity_setting,
                 strict_store_integrity_setting,
@@ -2380,7 +2379,7 @@ async fn run_inner(
                             &fetch_project_root,
                             local,
                             Some(&fetch_local_client),
-                            git_scripts,
+                            source_scripts,
                             fetch_git_prepare_depth,
                             fetch_inherited_build_policy.clone(),
                             &fetch_git_shallow_hosts,
@@ -3296,7 +3295,7 @@ async fn run_inner(
                         .then_some(&materialize_virtual_store_plan),
                         &project_local_dep_paths,
                         virtual_store_dir_max_length,
-                        git_scripts,
+                        source_scripts,
                         network_concurrency_setting,
                         verify_store_integrity_setting,
                         strict_store_integrity_setting,
@@ -3591,7 +3590,7 @@ async fn run_inner(
         side_effects_cache_readonly_setting,
         strict_dep_builds_setting,
         scripts,
-        git_prepared: !git_scripts.ignored(),
+        source_scripts: !source_scripts.ignored(),
         skip_root_lifecycle: opts.skip_root_lifecycle,
         npm_link_lifecycle: settings::links_file_directories(
             lockfile_enabled.then_some(write_kind),

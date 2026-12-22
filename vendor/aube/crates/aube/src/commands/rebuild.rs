@@ -1,6 +1,6 @@
 use super::run::load_manifest;
 use miette::{Context, IntoDiagnostic, miette};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 /// `aube rebuild [<pkg>...]` — without args, re-run install / postinstall
 /// work for dependency packages allowed by the active `allowBuilds` /
@@ -119,6 +119,20 @@ async fn rebuild_project(packages: &[String], importers: Option<&[String]>) -> m
             let installed = graph.filter_deps(|dep| selection.keeps(dep));
             importers_dep_closure(&installed, importers)
         });
+        // What to build, by dep path. A name is the in-tree one (the alias when
+        // one is configured), as in pnpm's `rebuild <name>`, and is no
+        // approval: the policy still decides.
+        let mut targets: BTreeSet<String> = graph
+            .packages
+            .iter()
+            .filter(|(dep_path, pkg)| {
+                selected
+                    .as_ref()
+                    .is_none_or(|names| names.contains(&pkg.name))
+                    && closure.as_ref().is_none_or(|only| only.contains(*dep_path))
+            })
+            .map(|(dep_path, _)| dep_path.clone())
+            .collect();
 
         let policy_manifests =
             super::install::build_policy_manifests(&cwd, &manifest, &settings_ctx)?;
@@ -159,7 +173,33 @@ async fn rebuild_project(packages: &[String], importers: Option<&[String]>) -> m
             aube_settings::resolved::NodeLinker::Isolated => None,
         };
 
-        if policy.has_any_allow_rule() {
+        let max_length = super::resolve_virtual_store_dir_max_length(&settings_ctx);
+        let dir_of = |dep_path: &str, pkg: &aube_lockfile::LockedPackage| {
+            let placements = hoisted_placements.as_ref();
+            super::install::materialized_pkg_dir(
+                &aube_dir, dep_path, &pkg.name, max_length, placements,
+            )
+        };
+        // The packages this project builds, by whether they are built.
+        let default_trust = aube_settings::resolved::default_trust(&settings_ctx);
+        let builds = |built: bool| -> miette::Result<BTreeSet<String>> {
+            let mut found = BTreeSet::new();
+            for (dep_path, pkg) in &graph.packages {
+                let dir = dir_of(dep_path, pkg);
+                if super::install::build_may_key_engine(&policy, pkg, default_trust)
+                    && dir.exists()
+                    && super::install::build_ended(&dir, &pkg.name)? == built
+                {
+                    found.insert(dep_path.clone());
+                }
+            }
+            Ok(found)
+        };
+        let built_before = builds(true)?;
+        let default_trust_floor =
+            super::install::DefaultTrustFloor::rebuilding(built_before.clone());
+
+        if policy.has_any_allow_rule() || !built_before.is_empty() {
             let child_concurrency =
                 aube_settings::resolved::child_concurrency(&settings_ctx) as usize;
             let (jail_policy, jail_policy_warnings) =
@@ -194,39 +234,33 @@ async fn rebuild_project(packages: &[String], importers: Option<&[String]>) -> m
                 .unwrap_or(false);
             let canonicalize_package_dir = cfg!(windows) && shared_store;
             if shared_store {
-                let max_length = super::resolve_virtual_store_dir_max_length(&settings_ctx);
-                // What is about to build on the path of a project that does not.
-                let misplaced = || -> Vec<&aube_lockfile::LockedPackage> {
+                // A target that would build on the path of a project that does not.
+                let misplaced = |targets: &BTreeSet<String>| {
                     let keys = crate::state::read_build_keys(&cwd).unwrap_or_default();
-                    graph
-                        .packages
-                        .iter()
-                        .filter(|(dep_path, pkg)| {
-                            selected
-                                .as_ref()
-                                .is_none_or(|names| names.contains(&pkg.name))
-                                && closure.as_ref().is_none_or(|only| only.contains(*dep_path))
-                                && super::install::package_build_is_allowed(&policy, pkg)
-                                && !keys.covers(dep_path, node_version.as_deref())
-                                && super::install::materialized_pkg_dir(
-                                    &aube_dir, dep_path, &pkg.name, max_length, None,
-                                )
-                                .exists()
-                        })
-                        .map(|(_, pkg)| pkg)
-                        .collect()
+                    targets.iter().find_map(|dep_path| {
+                        let pkg = &graph.packages[dep_path];
+                        (super::install::package_build_is_allowed(&policy, pkg)
+                            && !keys.covers(dep_path, node_version.as_deref())
+                            && dir_of(dep_path, pkg).exists())
+                        .then_some(pkg)
+                    })
                 };
-                if !misplaced().is_empty() {
+                if misplaced(&targets).is_some() {
                     let scripts = super::LifecycleScripts::resolve(&settings_ctx);
                     relink_to_build(&cwd, &manifest, &modules_dir_name, scripts).await?;
-                    if let Some(pkg) = misplaced().first() {
+                    if let Some(pkg) = misplaced(&targets) {
                         return Err(miette!(
+                            code = aube_codes::errors::ERR_AUBE_REBUILD_NEEDS_INSTALL,
                             "cannot build {}: the last install left out the project it is installed for; \
                              run `{}`, which also runs the approved scripts",
                             pkg.spec_key(),
                             aube_util::cmd("install")
                         ));
                     }
+                    // The path of a package names what it depends on, so one
+                    // that was built can have moved along with a target, and
+                    // left its build behind.
+                    targets.extend(&builds(false)? & &built_before);
                 }
             }
             let prefer_symlinked_executables =
@@ -243,9 +277,7 @@ async fn rebuild_project(packages: &[String], importers: Option<&[String]>) -> m
             super::install::link_dep_bins(super::install::LinkDepBinsInput {
                 aube_dir: &aube_dir,
                 graph: &graph,
-                virtual_store_dir_max_length: super::resolve_virtual_store_dir_max_length(
-                    &settings_ctx,
-                ),
+                virtual_store_dir_max_length: max_length,
                 placements: hoisted_placements.as_ref(),
                 shim_opts,
                 cache: &mut pkg_json_cache,
@@ -259,10 +291,8 @@ async fn rebuild_project(packages: &[String], importers: Option<&[String]>) -> m
                 &aube_dir,
                 &graph,
                 &policy,
-                // No defaultTrust floor on rebuild: no advisory gate
-                // runs here.
-                &super::install::DefaultTrustFloor::disabled(),
-                super::resolve_virtual_store_dir_max_length(&settings_ctx),
+                &default_trust_floor,
+                max_length,
                 canonicalize_package_dir,
                 child_concurrency,
                 hoisted_placements.as_ref(),
@@ -289,12 +319,8 @@ async fn rebuild_project(packages: &[String], importers: Option<&[String]>) -> m
                         node_version: node_version.as_deref(),
                     }),
                 &jail_policy,
-                closure.as_ref().map_or(
-                    super::install::BuildCandidates::All,
-                    super::install::BuildCandidates::Only,
-                ),
+                super::install::BuildCandidates::Only(&targets),
                 None,
-                selected.as_ref(),
             )
             .await?;
             let preserved = super::install::remove_managed_bin_links(&managed_bin_links)?;
@@ -303,9 +329,7 @@ async fn rebuild_project(packages: &[String], importers: Option<&[String]>) -> m
             super::install::link_dep_bins(super::install::LinkDepBinsInput {
                 aube_dir: &aube_dir,
                 graph: &graph,
-                virtual_store_dir_max_length: super::resolve_virtual_store_dir_max_length(
-                    &settings_ctx,
-                ),
+                virtual_store_dir_max_length: max_length,
                 placements: hoisted_placements.as_ref(),
                 shim_opts,
                 cache: &mut refreshed_pkg_json_cache,
@@ -323,10 +347,10 @@ async fn rebuild_project(packages: &[String], importers: Option<&[String]>) -> m
             &aube_dir,
             &graph,
             &policy,
-            super::resolve_virtual_store_dir_max_length(&settings_ctx),
+            max_length,
             hoisted_placements.as_ref(),
-            closure.as_ref(),
-            selected.as_ref(),
+            &default_trust_floor,
+            &targets,
             aube_settings::resolved::strict_dep_builds(&settings_ctx)
                 || aube_settings::resolved::paranoid(&settings_ctx),
         );
@@ -349,17 +373,17 @@ async fn relink_to_build(
     let mut opts = super::install::InstallOptions::with_mode(super::install::FrozenMode::Frozen);
     opts.project_dir = Some(cwd.to_path_buf());
     opts.dep_selection = crate::state::read_dep_selection(cwd);
-    // `rebuild` runs the scripts itself, for the packages it was asked for. A
-    // git dependency's `prepare` is no part of that: it makes the files the
-    // last install linked, so it runs if it ran then.
+    // `rebuild` runs the scripts itself, for the packages it was asked for. The
+    // ones that make a dependency's files are no part of that: they run if they
+    // did for the files the last install linked.
     opts.set_ignore_scripts(Some(true));
-    opts.git_prepare = Some(
-        crate::state::read_build_keys(cwd).map_or(!scripts.ignored(), |keys| keys.git_prepared),
+    opts.source_scripts = Some(
+        crate::state::read_build_keys(cwd).map_or(!scripts.ignored(), |keys| keys.source_scripts),
     );
     opts.control = super::install::InstallControl::silent();
     // What a `--filter` install left out stays out, unless an earlier install
-    // linked it. That one may have linked dependency groups the last one left
-    // out, so a selection without them is not applied to it.
+    // linked all of it. A project with some of its dependencies missing was
+    // linked under `--prod` or the like, which nothing records per project.
     if let Some(mut linked) = crate::state::known_linked_importers(cwd) {
         let importers = super::install::parse_installed_graph(cwd, manifest, true)
             .map(|graph| graph.importers)
@@ -367,8 +391,10 @@ async fn relink_to_build(
         if opts.dep_selection == super::install::DepSelection::All {
             let still_linked = importers.iter().filter(|(importer, deps)| {
                 let modules_dir = cwd.join(importer).join(modules_dir_name);
-                deps.iter()
-                    .any(|dep| modules_dir.join(&dep.name).symlink_metadata().is_ok())
+                !deps.is_empty()
+                    && deps
+                        .iter()
+                        .all(|dep| modules_dir.join(&dep.name).symlink_metadata().is_ok())
             });
             linked.extend(still_linked.map(|(importer, _)| importer.clone()));
         }
@@ -444,7 +470,7 @@ fn root_lockfile_importers(
 fn importers_dep_closure(
     graph: &aube_lockfile::LockfileGraph,
     importers: &[String],
-) -> std::collections::BTreeSet<String> {
+) -> BTreeSet<String> {
     let direct = importers
         .iter()
         .filter_map(|importer| graph.importers.get(importer))

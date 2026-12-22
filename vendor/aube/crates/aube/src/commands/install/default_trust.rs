@@ -60,7 +60,7 @@
 //! there.
 
 use aube_scripts::AllowDecision;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// Which of this install's resolved picks were already in the prior
 /// lockfile at the same version.
@@ -199,9 +199,21 @@ pub(crate) struct DefaultTrustFloor {
     /// times lexicographically `<=` this string satisfy the window.
     /// `None` when the window is disabled — which disables the floor.
     age_cutoff: Option<String>,
+    /// Dep paths trusted whatever the gates above say: see
+    /// [`DefaultTrustFloor::rebuilding`].
+    built_before: BTreeSet<String>,
 }
 
 impl DefaultTrustFloor {
+    /// For `rebuild`, which has no advisory gate of its own: trusts only what
+    /// an install built in this project under its own floor.
+    pub(crate) fn rebuilding(built_before: BTreeSet<String>) -> Self {
+        Self {
+            built_before,
+            ..Self::disabled()
+        }
+    }
+
     pub(crate) fn disabled() -> Self {
         Self {
             enabled: false,
@@ -209,6 +221,7 @@ impl DefaultTrustFloor {
             lockfile_vetted: false,
             inherited: InheritedPicks::FromPriorLockfile(HashSet::new()),
             age_cutoff: None,
+            built_before: BTreeSet::new(),
         }
     }
 
@@ -220,6 +233,7 @@ impl DefaultTrustFloor {
             lockfile_vetted: false,
             inherited: InheritedPicks::FromPriorLockfile(HashSet::new()),
             age_cutoff: Some(age_cutoff.to_string()),
+            built_before: BTreeSet::new(),
         }
     }
 
@@ -250,6 +264,7 @@ impl DefaultTrustFloor {
             lockfile_vetted,
             inherited,
             age_cutoff,
+            built_before: BTreeSet::new(),
         }
     }
 
@@ -316,7 +331,8 @@ impl DefaultTrustFloor {
         pkg: &aube_lockfile::LockedPackage,
         times: &BTreeMap<String, String>,
     ) -> bool {
-        self.has_advisory_vetting() && self.trusts_ignoring_vetting(pkg, times)
+        self.built_before.contains(&pkg.dep_path)
+            || self.has_advisory_vetting() && self.trusts_ignoring_vetting(pkg, times)
     }
 
     /// This install lacked advisory vetting, and that alone is why the
@@ -536,6 +552,7 @@ mod tests {
                 ..Default::default()
             }
             .cutoff(),
+            built_before: BTreeSet::new(),
         }
     }
 
@@ -695,6 +712,19 @@ mod tests {
             !floor.trusts(&hosted, &times),
             "registry-keyed hosted git must never floor"
         );
+    }
+
+    #[test]
+    fn a_rebuild_trusts_only_what_was_built_before() {
+        let pkg = |name: &str| aube_lockfile::LockedPackage {
+            name: name.into(),
+            version: "1.0.0".into(),
+            dep_path: format!("{name}@1.0.0"),
+            ..Default::default()
+        };
+        let floor = DefaultTrustFloor::rebuilding(["esbuild@1.0.0".to_string()].into());
+        assert!(floor.trusts(&pkg("esbuild"), &BTreeMap::new()));
+        assert!(!floor.trusts(&pkg("sharp"), &BTreeMap::new()));
     }
 
     #[test]

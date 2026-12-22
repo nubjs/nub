@@ -71,7 +71,7 @@ pub(super) struct FinalizePhaseInput<'a> {
     pub(super) side_effects_cache_readonly_setting: bool,
     pub(super) strict_dep_builds_setting: bool,
     pub(super) scripts: crate::commands::LifecycleScripts,
-    pub(super) git_prepared: bool,
+    pub(super) source_scripts: bool,
     pub(super) skip_root_lifecycle: bool,
     /// The lockfile read was npm's, so a `file:` directory link carries
     /// npm's link build pass ([`run_link_lifecycle_scripts`]).
@@ -286,7 +286,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         side_effects_cache_readonly_setting,
         strict_dep_builds_setting,
         scripts,
-        git_prepared,
+        source_scripts,
         skip_root_lifecycle,
         npm_link_lifecycle,
         workspace_selection,
@@ -420,7 +420,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
             build_policy,
             default_trust,
             node_version,
-            git_prepared,
+            source_scripts,
         );
         if let Some(earlier) = state::read_build_keys(cwd) {
             build_keys = build_keys.keeping(earlier, graph_for_link);
@@ -484,7 +484,6 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
                 .as_ref()
                 .map_or(BuildCandidates::All, BuildCandidates::Changed),
             Some(tree_change.began()),
-            None,
         )
         .await?;
         // An allowed build the phase could not attempt leaves the tree
@@ -621,7 +620,6 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
             default_trust_floor,
             virtual_store_dir_max_length,
             placements_ref,
-            None,
             None,
         )?
     } else {

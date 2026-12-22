@@ -1519,6 +1519,7 @@ fn an_approved_build_of_a_member_the_last_install_left_out_stays_in_its_project(
     let sbx = Sandbox::new();
     let url = git_repo_with_postinstall(&sbx);
     let dependencies = format!(r#""dependencies": {{ "scripted": "{url}" }}"#);
+    let api = format!(r#"{dependencies}, "devDependencies": {{ "extra": "file:../extra" }}"#);
     let denies = sbx.home.join("denies");
     let manifest = format!(
         r#"{{ "name": "denies", "version": "0.0.0", {dependencies},
@@ -1534,14 +1535,24 @@ fn an_approved_build_of_a_member_the_last_install_left_out_stays_in_its_project(
         fs::read_to_string(dir.join("node_modules/scripted/ran.txt")).unwrap_or_default()
     };
 
-    for (name, last_install, builds) in [
-        ("whole", &["--filter", "web", "install"][..], true),
-        ("prod", &["--filter", "web", "install", "--prod"], false),
+    let not_frozen = "--prefer-frozen-lockfile";
+    let web_only = ["--filter", "web", "install", not_frozen];
+    let web_prod = ["--filter", "web", "install", not_frozen, "--prod"];
+    for (name, first_install, last_install, builds) in [
+        ("whole", &["install"][..], &web_only[..], true),
+        ("web --prod", &["install"], &web_prod, false),
+        ("api --prod", &["install", "--prod"], &web_only, false),
     ] {
         let root = sbx.home.join(name);
         shared_store_project(&root, r#"{ "name": "root", "version": "0.0.0" }"#);
         fs::write(root.join("pnpm-workspace.yaml"), "packages: [web, api]\n").unwrap();
-        for (member, fields) in [("web", ""), ("api", dependencies.as_str())] {
+        fs::create_dir_all(root.join("extra")).unwrap();
+        fs::write(
+            root.join("extra/package.json"),
+            r#"{ "name": "extra", "version": "1.0.0" }"#,
+        )
+        .unwrap();
+        for (member, fields) in [("web", ""), ("api", api.as_str())] {
             fs::create_dir_all(root.join(member)).unwrap();
             let comma = if fields.is_empty() { "" } else { "," };
             let manifest =
@@ -1549,14 +1560,10 @@ fn an_approved_build_of_a_member_the_last_install_left_out_stays_in_its_project(
             fs::write(root.join(member).join("package.json"), manifest).unwrap();
         }
         let run = |args: &[&str]| sbx.cmd().current_dir(&root).args(args).assert();
-        run(&["install"]).code(1);
+        run(first_install).code(1);
+        let dev_dependency = root.join("api/node_modules/extra");
+        let has_dev_dependency = dev_dependency.exists();
         // A new dependency, or the filtered install finds nothing to link.
-        fs::create_dir_all(root.join("extra")).unwrap();
-        fs::write(
-            root.join("extra/package.json"),
-            r#"{ "name": "extra", "version": "1.0.0" }"#,
-        )
-        .unwrap();
         fs::write(
             root.join("web/package.json"),
             r#"{ "name": "web", "version": "0.0.0", "dependencies": { "extra": "file:../extra" } }"#,
@@ -1575,8 +1582,9 @@ fn an_approved_build_of_a_member_the_last_install_left_out_stays_in_its_project(
         } else {
             rebuild
                 .failure()
-                .stderr(predicates::str::contains("cannot build scripted"));
+                .stderr(predicates::str::contains("ERR_AUBE_REBUILD_NEEDS_INSTALL"));
         }
+        assert_eq!(dev_dependency.exists(), has_dev_dependency, "{name}");
         assert_eq!(
             ran(&root.join("api")),
             if builds { "1" } else { "" },
@@ -1590,31 +1598,81 @@ fn an_approved_build_of_a_member_the_last_install_left_out_stays_in_its_project(
     }
 }
 
-/// Approving one package's build leaves a git dependency as its `prepare`
-/// left it, not as it was checked out.
+/// The link step before an approved build runs with scripts off, except the
+/// ones that make a dependency's files: a git dependency's `prepare`, and the
+/// generator of a Yarn `exec:` one.
 #[test]
-fn approving_a_build_keeps_a_git_dependency_prepared() {
+fn approving_a_build_keeps_the_files_that_scripts_made() {
     let _guard = e2e_lock();
     let sbx = Sandbox::new();
     let url = git_repo_with_prepare(&sbx);
     write_marker_dep(&sbx, "scripted", "ran.txt");
+    sbx.write_file(
+        "make.js",
+        r#"require("fs").writeFileSync(execEnv.buildDir + "/package.json", '{"name":"made","version":"1.0.0"}');"#,
+    );
     let manifest = format!(
         r#"{{ "name": "consumer", "version": "0.0.0",
-             "dependencies": {{ "prep-demo": "{url}", "scripted": "file:./scripted" }},
+             "dependencies": {{ "prep-demo": "{url}", "made": "exec:./make.js", "scripted": "file:./scripted" }},
              "pnpm": {{ "allowBuilds": {{ "prep-demo@{url}": true }} }} }}"#
     );
     shared_store_project(&sbx.project, &manifest);
     let modules = sbx.project.join("node_modules");
-    let prepared = || fs::read_to_string(modules.join("prep-demo/dist/index.js")).is_ok();
+    let made =
+        || ["prep-demo/dist/index.js", "made/package.json"].map(|file| modules.join(file).exists());
 
     sbx.cmd().arg("install").assert().code(1);
-    assert!(prepared());
+    assert_eq!(made(), [true, true]);
     sbx.cmd()
         .args(["approve-builds", "--all"])
         .assert()
         .success();
     assert!(modules.join("scripted/ran.txt").exists());
-    assert!(prepared(), "the relink replaced dist/ with the checkout");
+    assert_eq!(made(), [true, true], "after the link step");
+}
+
+/// A package's path in the shared store names what it depends on, so approving
+/// a build moves the packages above it too. One that was built is built again
+/// where it went.
+#[test]
+fn approving_a_build_keeps_what_the_packages_above_it_built() {
+    let _guard = e2e_lock();
+    let sbx = Sandbox::new();
+    let url = git_repo_with_postinstall(&sbx);
+    let head = std::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(sbx.home.join("prep-repo"))
+        .output()
+        .unwrap();
+    let scripted = format!("{url}#{}", String::from_utf8_lossy(&head.stdout).trim());
+    // The repository's next commit is the package that depends on the first.
+    let above = format!(
+        r#"{{ "name": "above", "version": "1.0.0", "dependencies": {{ "scripted": "{scripted}" }},
+             "scripts": {{ "postinstall": "node -e \"require('fs').writeFileSync('built.txt', '1')\"" }} }}"#
+    );
+    git_repo(&sbx, &[("package.json", &above)]);
+    let manifest = format!(
+        r#"{{ "name": "consumer", "version": "0.0.0", "dependencies": {{ "above": "{url}" }},
+             "pnpm": {{ "allowBuilds": {{ "above@{url}": true }} }} }}"#
+    );
+    shared_store_project(&sbx.project, &manifest);
+    sbx.write_file(
+        ".npmrc",
+        "enableGlobalVirtualStore=true\nhoist=false\nblockExoticSubdeps=false\n",
+    );
+    let built = || {
+        let above = fs::canonicalize(sbx.project.join("node_modules/above")).unwrap();
+        ["above/built.txt", "scripted/ran.txt"]
+            .map(|file| above.parent().unwrap().join(file).exists())
+    };
+
+    sbx.cmd().arg("install").assert().code(1);
+    assert_eq!(built(), [true, false]);
+    sbx.cmd()
+        .args(["approve-builds", "--all"])
+        .assert()
+        .success();
+    assert_eq!(built(), [true, true]);
 }
 
 /// `deployAllFiles` decides which files of a `file:` directory install, so
