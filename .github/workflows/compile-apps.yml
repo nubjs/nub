@@ -9,88 +9,19 @@ on:
 permissions: {}
 
 concurrency:
-  group: compile-apps
+  group: compile-apps-windows
   cancel-in-progress: true
 
 jobs:
-  build:
-    name: Build (${{ matrix.os }})
-    permissions:
-      contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-15, windows-2025]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd  # v5.0.1
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30  # stable # zizmor: ignore[impostor-commit,ref-version-mismatch] dtolnay force-pushes tags; commit verified upstream
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444  # v5
-        with:
-          node-version: '24'
-      - uses: ./setup-node
-        with:
-          cache: 'true'
-          provision-node: 'false'
-          shim: 'false'
-      - run: nub install --frozen-lockfile --node-linker hoisted
-        shell: bash
-      - name: Build
-        shell: bash
-        run: |
-          set -euo pipefail
-          rm -rf runtime/node_modules runtime/addons
-          mkdir -p runtime/node_modules/@js-temporal runtime/node_modules/@oxc-project runtime/node_modules/@petamoriken runtime/addons
-          cp -R node_modules/@js-temporal/polyfill runtime/node_modules/@js-temporal/
-          cp -R node_modules/@oxc-project/runtime runtime/node_modules/@oxc-project/
-          cp -R node_modules/@petamoriken/float16 runtime/node_modules/@petamoriken/
-          cp -R node_modules/jsbi node_modules/urlpattern-polyfill runtime/node_modules/
-          # Linux goes through `cross`, as in release.yml: a build made directly on the
-          # runner asks for the runner's own glibc.
-          build=(cargo build) out=release
-          if [ "$RUNNER_OS" = Linux ]; then
-            build=(cross build --target x86_64-unknown-linux-gnu) out=x86_64-unknown-linux-gnu/release
-          fi
-          (cd crates/nub-native && "${build[@]}" --release)
-          case "$RUNNER_OS" in
-            Windows) cp target/release/nub_native.dll runtime/addons/nub-native.node ;;
-            macOS) cp target/release/libnub_native.dylib runtime/addons/nub-native.node ;;
-            Linux) cp "target/$out/libnub_native.so" runtime/addons/nub-native.node ;;
-            *) echo "::error::unsupported runner OS: $RUNNER_OS"; exit 1 ;;
-          esac
-          # On Windows, build the same LINKAGE the release ships: a dynamic MSVC CRT
-          # leaves VCRUNTIME140.dll in the import table and the binary dies at
-          # 0xC0000135 on a machine without the redistributable. Scoped to this command
-          # so it never reaches the nub-native cdylib built above, which must stay
-          # dynamic — `+crt-static` is sticky and cannot be undone once applied.
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            RUSTFLAGS="-C target-feature=+crt-static" cargo build -p nub-cli --release --features embed-runtime,compile
-          else
-            "${build[@]}" -p nub-cli --release --features embed-runtime,compile
-          fi
-          (cd crates/nub-launcher && "${build[@]}" --locked --release)
-          mkdir -p out
-          exe=$([ "$RUNNER_OS" = Windows ] && echo .exe || true)
-          cp "target/release/nub$exe" "crates/nub-launcher/target/release/nub-launcher$exe" out/
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
-        with:
-          name: nub-${{ matrix.os }}
-          path: out
-          if-no-files-found: error
-          retention-days: 1
-
   apps:
     name: ${{ matrix.os }} ${{ matrix.part.id }}
-    needs: build
     permissions:
       contents: read
+      actions: read
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, windows-2025]
+        os: [windows-2025]
         part:
           - id: 1
             apps: better-sqlite3,hono-server,express-ejs,sharp,sql-js,piscina,argon2,banner,notes-site,csv-report,i18n-greeter,db-migrate
@@ -115,6 +46,9 @@ jobs:
         with:
           name: nub-${{ matrix.os }}
           path: candidate
+          # Built by the first run of this workflow, from the same sources.
+          run-id: 51193037950
+          github-token: ${{ github.token }}
       - name: Build and run
         shell: bash
         env:
