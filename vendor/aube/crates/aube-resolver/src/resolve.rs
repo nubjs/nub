@@ -12,7 +12,7 @@ use crate::{
 use aube_lockfile::{DirectDep, LocalSource, LockedPackage, LockfileGraph};
 use aube_manifest::PackageJson;
 use aube_registry::VersionMetadata;
-use aube_util::overrides::{Above, Blocks, OverrideMap, OverrideSelection};
+use aube_util::overrides::{Above, Blocks, OverrideMap};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
@@ -129,16 +129,6 @@ impl Resolver {
             && !workspace_hit
     }
 
-    /// What an override's `parent>child` takes the project at `path` to be. To
-    /// npm only a workspace member is one, not the root project.
-    fn importer_ident(&self, path: &str, manifest: &PackageJson) -> Option<(String, String)> {
-        if path == "." && self.override_selection == OverrideSelection::NPM {
-            return None;
-        }
-        let version = manifest.version.clone().unwrap_or_default();
-        Some((manifest.name.clone()?, version))
-    }
-
     /// Whether an override decides `name`, for which the project at `path` asks
     /// for `spec`.
     pub fn override_decides(
@@ -150,7 +140,7 @@ impl Resolver {
     ) -> bool {
         let catalog = self.resolve_catalog_spec(name, spec).ok().flatten();
         let range = catalog.as_ref().map_or(spec, |(_, range)| range);
-        let importer = self.importer_ident(path, manifest);
+        let importer = aube_lockfile::project_ident(path, manifest, self.override_selection);
         let mut blocks = self.project_blocks(&[(path.to_string(), manifest.clone())]);
         let above = Above {
             parents: importer.as_slice(),

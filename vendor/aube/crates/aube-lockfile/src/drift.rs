@@ -868,17 +868,13 @@ impl LockfileGraph {
             .collect();
 
         let override_rules = aube_util::overrides::compile(effective_overrides);
-        // pnpm applies `parent>child` to a project named `parent` as well.
-        let importer = manifest
-            .name
-            .clone()
-            .map(|name| (name, manifest.version.clone().unwrap_or_default()));
+        let selections = aube_util::engine_context().override_selections;
+        let importer = crate::project_ident(importer_path, manifest, selections[0]);
         let outside = Blocks::default();
         let above = Above {
             parents: importer.as_slice(),
             blocks: workspace.blocks.get(importer_path).unwrap_or(&outside),
         };
-        let selections = aube_util::engine_context().override_selections;
 
         // Optionals the previous resolve recorded as intentionally
         // skipped on this importer's platform — keyed by name, value

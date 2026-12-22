@@ -27,7 +27,7 @@ pub use io::{
 };
 pub(crate) use io::{atomic_write_lockfile, current_git_branch};
 pub use merge::{MergeReport, merge_branch_lockfiles};
-pub use override_blocks::{Projects, project_blocks, without_peers};
+pub use override_blocks::{Projects, project_blocks, project_ident, without_peers};
 pub use source::{
     GitSource, HostedGit, HostedGitHost, LocalSource, RemoteTarballSource, git_commits_match,
     git_remote_urls, parse_git_spec, parse_hosted_git, parse_hosted_git_tarball, resolve_dep_edge,

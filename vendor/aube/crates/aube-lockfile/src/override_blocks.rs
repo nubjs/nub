@@ -92,6 +92,20 @@ impl<'a> Projects<'a> {
     }
 }
 
+/// What an override's `parent>child` takes the project at `path` to be. To npm only
+/// a workspace member is one, not the root project.
+pub fn project_ident(
+    path: &str,
+    manifest: &PackageJson,
+    selection: OverrideSelection,
+) -> Option<(String, String)> {
+    if path == "." && selection == OverrideSelection::NPM {
+        return None;
+    }
+    let version = manifest.version.clone().unwrap_or_default();
+    Some((manifest.name.clone()?, version))
+}
+
 /// The nested overrides in force in each of `projects`, by importer path. Every
 /// member is a dependency of the workspace, and may be one of other members,
 /// whose own then reach it. A directory that is no member carries them on to the
@@ -136,6 +150,7 @@ pub fn project_blocks(
     while let Some(project) = changed.pop() {
         let above = blocks.get(project).cloned().unwrap_or_default();
         let manifest = projects[project];
+        let parent = project_ident(project, manifest, selection);
         for (name, declared) in workspace.declared_by(project, manifest, precedence) {
             let dir = directory(root, project, declared);
             let target = match (dir, parse_workspace_spec(declared)) {
@@ -149,7 +164,7 @@ pub fn project_blocks(
                 continue;
             };
             let above = Above {
-                parents: &[],
+                parents: parent.as_slice(),
                 blocks: &above,
             };
             // `workspace:*` and a path say nothing to match a key's range by.
@@ -332,6 +347,8 @@ mod tests {
         }
         // An override that sends a dependency elsewhere takes the link away.
         let replaced = [("outer>**>leaf", "2"), ("outer>**>inner", "3")];
+        assert_eq!(holds_in(&replaced), ["outer", "middle"]);
+        let replaced = [("outer>**>leaf", "2"), ("middle>inner", "3")];
         assert_eq!(holds_in(&replaced), ["outer", "middle"]);
         let replaced = [("aliased>**>leaf", "2"), ("aliased>**>inner@1.1.0", "3")];
         assert_eq!(holds_in(&replaced), ["aliased"]);

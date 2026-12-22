@@ -441,7 +441,9 @@ impl<'a> ResolveDriver<'a> {
         let importer_idents = manifests
             .iter()
             .filter_map(|(path, manifest)| {
-                Some((path.clone(), resolver.importer_ident(path, manifest)?))
+                let selection = resolver.override_selection;
+                let ident = aube_lockfile::project_ident(path, manifest, selection)?;
+                Some((path.clone(), ident))
             })
             .collect();
         let importer_blocks = resolver.project_blocks(manifests);
