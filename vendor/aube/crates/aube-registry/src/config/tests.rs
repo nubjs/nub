@@ -2175,6 +2175,7 @@ fn a_project_npmrc_cannot_name_a_client_certificate_in_the_home_directory() {
     .unwrap();
     let home = load::home_dir().unwrap();
     let in_home = |name: &str| home.join(name).display().to_string();
+    let in_project = |name: &str| dir.path().join(name).display().to_string();
     let values = |entries: Vec<(String, String)>| {
         entries
             .into_iter()
@@ -2186,8 +2187,8 @@ fn a_project_npmrc_cannot_name_a_client_certificate_in_the_home_directory() {
         values(parse_npmrc_untrusted(&rc).unwrap()),
         [
             in_home("ca.pem"),
-            "~/client.pem".to_string(),
-            "~/client.key".to_string()
+            in_project("~/client.pem"),
+            in_project("~/client.key"),
         ]
     );
     assert_eq!(
@@ -2197,7 +2198,8 @@ fn a_project_npmrc_cannot_name_a_client_certificate_in_the_home_directory() {
 }
 
 /// A registry whose certificate is replaced by a file that can't be read has no
-/// identity. The one it replaced must not come back.
+/// identity. The one it replaced must not come back, and a token set on a shorter
+/// prefix of the URL still applies.
 #[test]
 fn an_unreadable_client_cert_file_overrides_the_earlier_one() {
     let dir = tempfile::tempdir().unwrap();
@@ -2206,7 +2208,10 @@ fn an_unreadable_client_cert_file_overrides_the_earlier_one() {
         "//registry.example.com/:cert=OLDCERT\n\
          //registry.example.com/:key=OLDKEY\n\
          //registry.example.com/:certfile=absent.pem\n\
-         //registry.example.com/:keyfile=absent.key\n",
+         //registry.example.com/:keyfile=absent.key\n\
+         //registry.example.com/:_authToken=host-token\n\
+         //registry.example.com/npm/:certfile=absent.pem\n\
+         //registry.example.com/npm/:keyfile=absent.key\n",
     )
     .unwrap();
     let config = NpmConfig::load_isolated(dir.path());
@@ -2215,6 +2220,10 @@ fn an_unreadable_client_cert_file_overrides_the_earlier_one() {
         .unwrap()
         .tls;
     assert_eq!((&tls.cert, &tls.key), (&None, &None));
+    assert_eq!(
+        config.auth_token_for("https://registry.example.com/npm/"),
+        Some("host-token")
+    );
 }
 
 #[test]

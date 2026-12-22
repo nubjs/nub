@@ -368,6 +368,7 @@ fn client_identity(cert: &str, key: &str) -> reqwest::Result<reqwest::Identity> 
     pem.extend_from_slice(key.as_bytes());
     let identity = reqwest::Identity::from_pem(&pem)?;
     reqwest::Client::builder()
+        .use_rustls_tls()
         .identity(identity.clone())
         .build()?;
     Ok(identity)

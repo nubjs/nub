@@ -47,12 +47,16 @@ pub(super) fn read_pem(path: &str) -> Option<String> {
 }
 
 /// Resolve a path written in a config file against that file's directory `dir`.
-/// A rooted path is returned as written, and a leading `~/` expands to `home`
-/// when the caller gives one.
+/// A rooted path is returned as written. A leading `~/` expands to `home`, and
+/// is an ordinary relative path when the caller gives none.
 pub(super) fn resolve_config_path(dir: &Path, value: String, home: Option<&Path>) -> String {
-    match expand_userconfig_path(&value, home) {
-        Some(path) if path.has_root() => path.to_string_lossy().into_owned(),
-        Some(path) => dir.join(path).to_string_lossy().into_owned(),
-        None => value,
+    if value.trim().is_empty() {
+        return value;
+    }
+    let path = expand_userconfig_path(&value, home).unwrap_or_else(|| value.trim().into());
+    if path.has_root() {
+        path.to_string_lossy().into_owned()
+    } else {
+        dir.join(path).to_string_lossy().into_owned()
     }
 }
