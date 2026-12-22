@@ -999,7 +999,7 @@ RUN ./app --version || true   # the exit code is irrelevant; the
                               # extraction is the point
 ```
 
-Extracted app files live under `compile-app/<hash>`, separately from Node. Identical payloads reuse the same directory; changed payloads get a new one. The launcher performs best-effort cleanup of other app and Node extractions older than 30 days. Delete the app cache to reclaim space immediately; affected executables extract again on their next run:
+Extracted app files live under `compile-app/<hash>`, separately from Node. Identical payloads reuse the same directory; changed payloads get a new one. An extraction is removed once no executable has started from it for 30 days and none is running from it. The next start extracts it again. Delete the app cache to reclaim space immediately; affected executables extract again on their next run:
 
 ```console
 $ rm -rf "${XDG_CACHE_HOME:-$HOME/.cache}/nub/compile-app"
