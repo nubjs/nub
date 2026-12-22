@@ -66,6 +66,8 @@ The 23.x exclusion is not a special case, it is the tier definition applied corr
 
 Using `--require` on the fast tier is a correctness mechanism, not an optimization. An `--import` preload forces eager ESM loader initialization, which routes even a CommonJS entry point through the async module job and breaks `executionAsyncId`, sync exception origin, `require.main.id` and `module.parent`. Coverage and composition behavior of the hooks API is measured in [[research/registerhooks-coverage-matrix]].
 
+A process loads one Nub preload. `NODE_OPTIONS` is inherited, so a `node` that resolves to the other tier, through a nested pin for example, finds the outer launch's preload already there. [[crates/nub-core/src/node/spawn.rs#without_ancestor_preloads]] removes it before the launch adds its own. A nested `nub` command removes it before anything else, so each of its launches starts from the user's value. Two preloads can't share a process: the fast tier's lazy `Worker` getter, read while the compat tier's eager polyfill is still loading, ends the process with `ERR_REQUIRE_CYCLE_MODULE`.
+
 The standalone runner also accepts `--import @nubjs/runner`. Its own preload is excluded from foreign-loader detection, while additional loader flags and runtime hook registrations retain the composition guards. Earlier foreign `--require` preloads conservatively disable the CommonJS cache repair because they may register hooks before detection starts. When it is the only loader, imported CommonJS dependencies retain their `require.cache`, `require.extensions` and `require.resolve.paths` APIs.
 
 ## TypeScript and resolution
@@ -85,6 +87,8 @@ Background: [[research/tsgo-vs-oxc-for-transpile]], [[research/wasm-vs-napi-for-
 Real toolchains shell out. If augmentation stopped at the first process, TypeScript would work in an entry point and fail in everything it launched.
 
 So Nub writes a private `node` into a temporary directory named with [[crates/nub-core/src/node/spawn.rs#PATH_SHIM_PREFIX]] and puts it first on `PATH` for the subtree it started. A child that spawns `node` lands back in Nub and gets the same treatment. The directory is per-invocation, owner-only, reclaimed on exit, and swept by a background reaper for runs that were killed. The argv contract that shim honors is in [[research/node-flag-hijack-compat]]; the general technique is surveyed in [[research/node-impersonation]].
+
+A preload the user put in `NODE_OPTIONS`, a monitoring agent for example, rides along the same way. Nub folds it into a file of its own, because a consumer that re-parses the variable keeps one `--require` and one `--import` ([[research/preload-ecosystem]]). `NODE_OPTIONS` stays the only carrier: the token that was Nub's preload names a launch file, [[crates/nub-core/src/node/spawn.rs#launch_file_stem]], which loads the preload and then the user's, and which records the options it replaced so the next launch can fold them again. A task runner that passes on `NODE_OPTIONS` and drops the variables it does not know, as Turborepo's strict mode does, therefore keeps both. A child that clears or replaces `NODE_OPTIONS` loses both, as it would under plain Node. The files live in Nub's cache, so a read-only checkout works and `npm ci` cannot delete one a running process still needs.
 
 The persistent shim installed by `nub node shim` is the opposite: it runs the resolved Node unaugmented. Version management is its job. A globally augmenting `node` would load environment files and inject globals into every Node process on the machine.
 

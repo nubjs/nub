@@ -22,10 +22,6 @@ pub(crate) struct Discovered {
     /// Resolved `./register` files, in declaration order. See
     /// [`Discovered::registration_order`].
     pub registers: Vec<Register>,
-    /// The directory holding the `node_modules` a mapper package was found in — where
-    /// the chainer goes when nothing else asked for one, so a run started outside the
-    /// project never creates `node_modules/` in the CWD.
-    pub chain_root: Option<PathBuf>,
     /// Every mapped extension and what became of its package, for the runtime's error.
     pub extensions: Vec<MappedExtension>,
 }
@@ -148,7 +144,6 @@ impl Discovered {
         for register in other.registers {
             self.add(register.path, &register.extensions).options = register.options;
         }
-        self.chain_root = self.chain_root.take().or(other.chain_root);
         for entry in other.extensions {
             if !self.extensions.contains(&entry) {
                 self.extensions.push(entry);
@@ -172,7 +167,7 @@ pub(crate) fn discover(anchor: &str, explicit: Option<&str>) -> Discovered {
         let reason = match package_dir(declared_dir, &mapper.package) {
             None if nub_core::pnp::detect(declared_dir).is_some() => "pnp",
             None => "missing",
-            Some((dir, root)) => match register_of(&resolver, &dir) {
+            Some(dir) => match register_of(&resolver, &dir) {
                 None => "no-register",
                 Some(register) => {
                     // A config's own entry comes before its references', and wins even
@@ -182,7 +177,6 @@ pub(crate) fn discover(anchor: &str, explicit: Option<&str>) -> Discovered {
                     if first {
                         known.options = mapper.options.as_ref().map(encode_options);
                     }
-                    out.chain_root = out.chain_root.take().or(root);
                     "registered"
                 }
             },
@@ -200,19 +194,16 @@ pub(crate) fn discover(anchor: &str, explicit: Option<&str>) -> Discovered {
 
 /// TypeScript's `ResolvePackageDirectory` for a mapper `package`: a directory path
 /// relative to the declaring config, or a name found by walking `node_modules` up from
-/// it. Returns the package directory and, for a name, the directory whose
-/// `node_modules` it sat in.
-fn package_dir(from: &Path, package: &str) -> Option<(PathBuf, Option<PathBuf>)> {
+/// it.
+fn package_dir(from: &Path, package: &str) -> Option<PathBuf> {
     let as_path = Path::new(package);
     if package.starts_with('.') || as_path.is_absolute() {
         let dir = from.join(as_path);
-        return dir.join("package.json").is_file().then_some((dir, None));
+        return dir.join("package.json").is_file().then_some(dir);
     }
     from.ancestors().find_map(|ancestor| {
         let dir = ancestor.join("node_modules").join(package);
-        dir.join("package.json")
-            .is_file()
-            .then(|| (dir, Some(ancestor.to_path_buf())))
+        dir.join("package.json").is_file().then_some(dir)
     })
 }
 

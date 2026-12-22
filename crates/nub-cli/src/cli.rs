@@ -4092,7 +4092,9 @@ fn is_node_option_token(value: &str) -> bool {
     value.starts_with('-') && !value.contains('\0') && !value.chars().any(char::is_whitespace)
 }
 
-/// Synthesize the preload chainer and decide how it reaches Node.
+/// Synthesize the preload chainers and decide how they reach Node: the options to add to
+/// this launch's `NODE_OPTIONS`, a launch file among them when nub's own preload carries
+/// one of the chainers.
 ///
 /// nub used to emit one `NODE_OPTIONS` token per `nub.jsonc` `preload` entry. That
 /// breaks under any consumer that re-parses `NODE_OPTIONS`: Next.js parses it into a
@@ -4102,18 +4104,9 @@ fn is_node_option_token(value: &str) -> bool {
 /// Measured end-to-end on a real `next build`; filed as vercel/next.js#96582.
 ///
 /// The fix is to emit at most ONE token per flag name by writing a single module that
-/// loads the user's entries in declared order. Two properties make it work:
-///
-/// - **It lives INSIDE the project** (`<preload_root>/node_modules/.nub/`), so a BARE
-///   entry such as `dotenv/config` resolves through that project's `node_modules`
-///   walk-up exactly as Node resolves the same specifier on a `--require` token. The
-///   identical file outside the project dies with ERR_MODULE_NOT_FOUND (measured,
-///   with a passing in-project control). nub does NOT resolve these itself — its own
-///   resolver is additive-only and returns null for every bare specifier, because
-///   `node_modules` and `exports` are deliberately Node's (the compat boundary).
-/// - **It loads AFTER nub's hooks are installed**, so the entries get the full
-///   augmentation: measured, a `.ts` preload transpiles and its tsconfig `paths`
-///   alias resolves, identically to the old per-entry token.
+/// loads the user's entries in declared order, AFTER nub's hooks are installed, so they
+/// get the full augmentation: measured, a `.ts` preload transpiles and its tsconfig
+/// `paths` alias resolves, identically to the old per-entry token.
 ///
 /// Channel, mirroring the tier rules the per-entry router used to encode:
 /// - Fast tier, every entry a `.cjs`: a `.cjs` chainer loaded by nub's own preload,
@@ -4123,95 +4116,87 @@ fn is_node_option_token(value: &str) -> bool {
 ///   because nub's `--require` preload cannot await one. Top-level await keeps
 ///   working, which `require()` could not offer (ERR_REQUIRE_ASYNC_MODULE).
 /// - Compat tier: a `.mjs` chainer loaded by nub's own `--import` preload.
+///
+/// Whatever is folded out of an inherited `NODE_OPTIONS` stays reachable from the new one
+/// alone ([`nub_core::node::spawn::launch_file_stem`]): each file a token names records
+/// what it took, and the next launch puts that back before it folds again. A child that
+/// clears or replaces `NODE_OPTIONS` therefore drops those entries, as under plain Node.
 fn prepare_preload_chain(
-    runtime: &mut crate::project_config::RuntimeConfig,
+    runtime: &crate::project_config::RuntimeConfig,
     node: &nub_core::node::discovery::ResolvedNode,
     fold: FoldInherited,
-) -> Result<Option<nub_core::node::spawn::PreloadInjection>> {
-    // Written below whenever this launch has a chainer to carry. One left over from the
-    // snapshot would run preloads a child took out of its `NODE_OPTIONS`.
-    runtime.preload_chain = None;
+) -> Result<Vec<String>> {
     let mappers: Vec<String> = runtime
         .content_mappers
         .iter()
         .flat_map(crate::content_mappers::Discovered::registration_order)
         .collect();
+    let has_mappers = !mappers.is_empty();
+    let inherited = match fold {
+        FoldInherited::Yes => std::env::var("NODE_OPTIONS").unwrap_or_default(),
+        FoldInherited::No => String::new(),
+    };
+    if runtime.preload.is_empty() && !has_mappers && inherited.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Without its own preload nub adds nothing to a launch, a chainer included.
+    let Some(own_preload) = nub_core::node::spawn::current_nub_binary()
+        .ok()
+        .and_then(|binary| nub_core::node::spawn::find_public_preload(&binary))
+    else {
+        return Ok(Vec::new());
+    };
+
     // Preload entries reaching nub through an INHERITED NODE_OPTIONS are folded into
     // the same chainers as the config's, so the child ends up with at most one
     // `--require` and one `--import` no matter how many arrive. Without this an
     // ambient `--require` (what every APM injector sets) adds a second token, and a
     // consumer that keys NODE_OPTIONS by flag name drops one of them — which, since
     // nub appends the inherited value last, was nub's own preload.
-    let inherited = match fold {
-        FoldInherited::Yes => std::env::var("NODE_OPTIONS").unwrap_or_default(),
-        FoldInherited::No => String::new(),
-    };
-    let (_, inherited_requires, inherited_imports) =
-        nub_core::node::spawn::split_inherited_preloads(&inherited);
-    // What a folded entry leaves behind is only a chainer, and a descendant `node`
-    // writes its own, so the entries travel in the snapshot. Otherwise that rewrite,
-    // and the carried chain it resets, drop an ambient preload from the whole subtree.
+    let inherited = nub_core::node::spawn::without_ancestor_preloads(&inherited, &own_preload);
+    let (_, requires, imports) = nub_core::node::spawn::split_inherited_preloads(&inherited);
     // Resolved now because a descendant's CWD may differ from the one Node would use.
-    //
-    // They hold only while this launch continues its parent's invocation. A child whose
-    // `NODE_OPTIONS` lost Nub's token cleared or replaced the value, and as under plain
-    // Node what it left is all that runs. The watch path keeps ambient entries on the
-    // inherited value, so it has nothing to carry either.
-    if (!runtime.folded_requires.is_empty() || !runtime.folded_imports.is_empty())
-        && (fold == FoldInherited::No || !continues_parent_invocation(node))
-    {
-        runtime.folded_requires.clear();
-        runtime.folded_imports.clear();
-    }
-    for (folded, entries, esm) in [
-        (&mut runtime.folded_requires, inherited_requires, false),
-        (&mut runtime.folded_imports, inherited_imports, true),
-    ] {
+    let resolve = |entries: &[String], esm: bool| -> Vec<String> {
         let resolver = bare_preload_resolver(esm);
+        let mut resolved: Vec<String> = Vec::with_capacity(entries.len());
         for entry in entries {
-            let entry = resolve_bare_preload(&resolver, &entry);
-            if !folded.contains(&entry) {
-                folded.push(entry);
+            let entry = resolve_bare_preload(&resolver, entry);
+            if !resolved.contains(&entry) {
+                resolved.push(entry);
             }
         }
-    }
-    let inherited_requires = runtime.folded_requires.clone();
-    let inherited_imports = runtime.folded_imports.clone();
-    let own_entries = !runtime.preload.is_empty()
-        || !inherited_requires.is_empty()
-        || !inherited_imports.is_empty();
-    let has_mappers = !mappers.is_empty();
-    if !own_entries && !has_mappers {
-        return Ok(None);
-    }
-    let root = if own_entries {
-        runtime.preload_root.clone()
-    } else {
-        runtime
-            .content_mappers
-            .as_ref()
-            .and_then(|found| found.chain_root.clone())
-            .or_else(|| runtime.preload_root.clone())
+        resolved
     };
-    let Some(root) = root else {
-        return Ok(None);
-    };
+    let inherited_requires = resolve(&requires, false);
+    // As URLs, because a later launch can put them back on a `NODE_OPTIONS`.
+    let inherited_imports: Vec<String> = resolve(&imports, true)
+        .iter()
+        .map(|entry| import_specifier(entry))
+        .collect();
+    if runtime.preload.is_empty()
+        && !has_mappers
+        && inherited_requires.is_empty()
+        && inherited_imports.is_empty()
+    {
+        return Ok(Vec::new());
+    }
 
     // Which channel the CONFIG entries ride. Unchanged from the per-entry router it
     // replaced: a `.cjs`-only list keeps `--require`'s synchronous entry semantics,
     // anything else needs the async channel (and the compat tier is always async).
     // A folded inherited `--import` puts the runtime on the async loader-worker tier on
-    // the broken-compose band (`foldedImportPresent` in preload-common.cjs reads this
-    // same list from the snapshot) — and Node RE-RUNS every `--require` preload inside
-    // that worker's realm. So whenever a loader worker is coming, everything rides the
-    // ESM chain, which loader workers skip. Same rule the compat tier already needs,
-    // for the same reason.
+    // the broken-compose band (`foldedImportPresent` in preload-common.cjs reads it off
+    // the chainer's name) — and Node RE-RUNS every `--require` preload inside that
+    // worker's realm. So whenever a loader worker is coming, everything rides the ESM
+    // chain, which loader workers skip. Same rule the compat tier already needs, for the
+    // same reason.
+    let fast = node.version.supports_augmentation();
     let async_tier_coming = !inherited_imports.is_empty()
         && nub_core::node::spawn::force_async_tier_env(&node.version, ["--import"]).is_some();
     // Mapper registers are `--import` entries, and an explicit entry must register
     // AFTER them to take precedence, so their presence puts the config on the ESM
     // chain too.
-    let config_is_esm = !node.version.supports_augmentation()
+    let config_is_esm = !fast
         || async_tier_coming
         || has_mappers
         || runtime.preload.iter().any(|spec| {
@@ -4219,6 +4204,7 @@ fn prepare_preload_chain(
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("cjs"))
         });
+    let config = resolve(&runtime.preload, config_is_esm);
 
     // Config entries first, then inherited — which reproduces the ordering nub had
     // before the fold in every measured combination, because Node's phase rule
@@ -4228,23 +4214,18 @@ fn prepare_preload_chain(
     // tsconfig mapper registers first, so the user's own `preload` entries register
     // later and answer first (`registerHooks` is last-registered-first). A register
     // the user also lists in `preload` loads once, where they listed it.
-    let mut mapper_entries = 0;
-    if has_mappers {
-        let resolver = bare_preload_resolver(true);
-        let explicit: Vec<_> = runtime
-            .preload
-            .iter()
-            .filter_map(|spec| std::fs::canonicalize(resolve_bare_preload(&resolver, spec)).ok())
-            .collect();
-        esm.extend(mappers.into_iter().filter(|register| {
-            std::fs::canonicalize(register).map_or(true, |real| !explicit.contains(&real))
-        }));
-        mapper_entries = esm.len();
-    }
+    let explicit: Vec<_> = config
+        .iter()
+        .filter_map(|spec| std::fs::canonicalize(spec).ok())
+        .collect();
+    esm.extend(mappers.into_iter().filter(|register| {
+        std::fs::canonicalize(register).map_or(true, |real| !explicit.contains(&real))
+    }));
+    let mapper_entries = esm.len();
     if config_is_esm {
-        esm.extend(runtime.preload.iter().cloned());
+        esm.extend(config);
     } else {
-        cjs.extend(runtime.preload.iter().cloned());
+        cjs.extend(config);
     }
     // Inherited `--require` values ride the CJS chain only on the fast tier, where
     // nub's own preload carries it and no loader worker exists. On the compat tier
@@ -4253,11 +4234,22 @@ fn prepare_preload_chain(
     // would run the entry twice. The original per-entry router made the same trade
     // for config `.cjs` entries: moving them to the async channel costs ordering
     // (they land in the import phase) and buys running exactly once.
-    if node.version.supports_augmentation() && !async_tier_coming {
+    let as_options = |flag: &str, entries: &[String]| -> Vec<String> {
+        entries
+            .iter()
+            .map(|entry| format!("{flag}={entry}"))
+            .collect()
+    };
+    let mut cjs_took = Vec::new();
+    let mut esm_took = Vec::new();
+    if fast && !async_tier_coming {
+        cjs_took = as_options("--require", &inherited_requires);
         cjs.extend(inherited_requires);
     } else {
+        esm_took = as_options("--require", &inherited_requires);
         esm.extend(inherited_requires);
     }
+    esm_took.extend(as_options("--import", &inherited_imports));
     esm.extend(inherited_imports);
 
     let mapper_options = runtime
@@ -4265,64 +4257,92 @@ fn prepare_preload_chain(
         .as_ref()
         .filter(|_| has_mappers)
         .map(crate::content_mappers::Discovered::options_by_file);
-    let dir = root.join("node_modules").join(".nub");
-    let write_to = |dir: &Path| -> Result<(Option<PathBuf>, Option<PathBuf>)> {
-        if !cjs.is_empty() || !esm.is_empty() {
-            std::fs::create_dir_all(dir).with_context(|| {
-                format!("could not create the preload chainer dir {}", dir.display())
-            })?;
+    let own = nub_core::node::spawn::preload_injection(&own_preload, &node.version);
+    let write_to = |dir: &Path| -> Result<Vec<String>> {
+        std::fs::create_dir_all(dir).with_context(|| {
+            format!("could not create the preload chainer dir {}", dir.display())
+        })?;
+        let write_esm = |took: Option<&[String]>| {
+            write_preload_chain(
+                dir,
+                true,
+                &esm,
+                mapper_entries,
+                mapper_options.as_ref(),
+                took,
+            )
+        };
+        let mut options = Vec::new();
+        // nub's own preload carries the chainer that matches its channel, through the
+        // launch file that takes the place of its token. The fast tier's other chainer
+        // gets the single `--import`; on the compat tier everything is on the ESM chain
+        // (see the routing above), so there is no other.
+        if fast {
+            if let Some(chain) = write_preload_chain(dir, false, &cjs, 0, None, None)? {
+                options.push(write_launch_file(dir, &own, &chain, &cjs_took)?);
+            }
+            if let Some(chain) = write_esm(Some(&esm_took))? {
+                let url = nub_core::node::spawn::file_url_for_path(&chain.to_string_lossy());
+                options.push(format!("--import={url}"));
+            }
+        } else if let Some(chain) = write_esm(None)? {
+            debug_assert!(cjs.is_empty());
+            options.push(write_launch_file(dir, &own, &chain, &esm_took)?);
         }
-        Ok((
-            write_preload_chain(dir, false, &cjs, 0, None)?,
-            write_preload_chain(dir, true, &esm, mapper_entries, mapper_options.as_ref())?,
-        ))
-    };
-    // A mapper-only chain holds nothing but absolute paths, so it works from anywhere.
-    // A read-only deployment that nobody told to preload anything must keep running,
-    // so it falls back to Nub's cache, which that run already needs writable.
-    let (cjs_path, esm_path) = match write_to(&dir) {
-        Err(error) if !own_entries => match nub_core::node::discovery::cache_dir() {
-            Some(cache) => write_to(&cache.join("preload-chains").join(".nub"))?,
-            None => return Err(error),
-        },
-        written => written?,
+        Ok(options)
     };
 
-    // nub's own preload carries whichever chainer matches its channel, so that one
-    // costs no token at all; the other gets the single token of its name.
-    let (carried, tokened) = if node.version.supports_augmentation() {
-        (cjs_path, esm_path.map(|p| ("--import", p)))
-    } else {
-        // Compat tier: everything is on the ESM chain (see the routing above), which
-        // nub's own `--import` preload carries — so no extra token at all.
-        debug_assert!(cjs_path.is_none());
-        (esm_path, None)
-    };
-    runtime.preload_chain = carried;
-    Ok(
-        tokened.map(|(flag, path)| nub_core::node::spawn::PreloadInjection {
-            flag,
-            value: if flag == "--import" {
-                nub_core::node::spawn::file_url_for_path(&path.to_string_lossy())
-            } else {
-                path.to_string_lossy().into_owned()
-            },
-            sidecar: None,
-        }),
-    )
+    // An entry nub could not resolve is left to Node, which resolves it from the file that
+    // loads it, so that chainer belongs in the project: under Yarn PnP the package is in no
+    // `node_modules` for nub to find.
+    let from_anywhere = cjs.iter().chain(&esm).all(|entry| {
+        Path::new(entry).is_absolute()
+            || ["file:", "data:", "node:"]
+                .iter()
+                .any(|scheme| entry.starts_with(scheme))
+    });
+    let cache = nub_core::node::spawn::preload_chain_dir().filter(|_| from_anywhere);
+    let project = runtime
+        .preload_root
+        .as_deref()
+        .map(|root| root.join("node_modules").join(".nub"));
+    let mut failure = None;
+    for dir in [cache, project].into_iter().flatten() {
+        match write_to(&dir) {
+            Ok(options) => return Ok(options),
+            Err(error) => failure = failure.or(Some(error)),
+        }
+    }
+    match failure {
+        Some(error) if has_mappers => Err(error),
+        // Nowhere to write, as in a container with a read-only root. That stops neither
+        // Node nor nub, so each entry gets the flag it would have had without the fold.
+        _ => {
+            let imports: Vec<String> = esm.iter().map(|entry| import_specifier(entry)).collect();
+            Ok([
+                as_options("--require", &cjs),
+                as_options("--import", &imports),
+            ]
+            .concat())
+        }
+    }
 }
 
-fn continues_parent_invocation(node: &nub_core::node::discovery::ResolvedNode) -> bool {
-    nub_core::node::spawn::current_nub_binary()
-        .is_ok_and(|binary| nub_core::node::spawn::is_reentrant_launch(&binary, &node.version))
+/// `entry` as `import()` and `--import` take it. Windows rejects a raw `C:\...` there
+/// (ERR_UNSUPPORTED_ESM_URL_SCHEME) where POSIX would have tolerated it.
+fn import_specifier(entry: &str) -> String {
+    if Path::new(entry).is_absolute() {
+        nub_core::node::spawn::file_url_for(entry)
+    } else {
+        entry.to_string()
+    }
 }
 
 /// Write one chainer, or `Ok(None)` when it would be empty.
 ///
-/// Entries are emitted as literal statements in order. A bare specifier stays bare so
-/// Node resolves it; an absolute path on the ESM side becomes a `file://` URL, because
-/// Windows rejects a raw `C:\...` as an ESM specifier (ERR_UNSUPPORTED_ESM_URL_SCHEME)
-/// where POSIX would have tolerated it.
+/// Entries are emitted as literal statements in order. One left bare is Node's to resolve
+/// (see `prepare_preload_chain`); an absolute path goes through [`import_specifier`] on
+/// the ESM side.
 ///
 /// The file is named for a hash of its body. Runs in one project can carry different
 /// entries at once (two inherited `--import`s, two workspace members sharing a hoisted
@@ -4345,12 +4365,16 @@ fn continues_parent_invocation(node: &nub_core::node::discovery::ResolvedNode) -
 /// A register with tsconfig `options` sees them in its variable only while its module
 /// evaluates. Left in the inherited environment, one value could not serve two
 /// registers, and it would reach the application and every process it starts.
+///
+/// `folded` is `Some` for the chainer with a `NODE_OPTIONS` token of its own: the options
+/// it took out of the inherited value, which it records for the next launch.
 fn write_preload_chain(
     dir: &Path,
     esm: bool,
     entries: &[String],
     mapper_entries: usize,
     mapper_options: Option<&std::collections::HashMap<PathBuf, String>>,
+    folded: Option<&[String]>,
 ) -> Result<Option<PathBuf>> {
     if entries.is_empty() {
         return Ok(None);
@@ -4363,15 +4387,18 @@ fn write_preload_chain(
     if mapper_entries > 0 {
         body.push_str("import nodeModule from \"node:module\";\n");
     }
-    let resolver = bare_preload_resolver(esm);
+    if let Some(folded) = folded {
+        body.push_str(&nub_core::node::spawn::folded_record(folded));
+    }
     for (index, spec) in entries.iter().enumerate() {
-        let spec = resolve_bare_preload(&resolver, spec);
-        let options =
-            mapper_options.and_then(|options| options.get(&std::fs::canonicalize(&spec).ok()?));
-        let spec = if esm && Path::new(&spec).is_absolute() {
-            nub_core::node::spawn::file_url_for(&spec)
+        let options = mapper_options.and_then(|options| {
+            let path = nub_core::node::spawn::preload_value_path(spec);
+            options.get(&std::fs::canonicalize(path).ok()?)
+        });
+        let spec = if esm {
+            import_specifier(spec)
         } else {
-            spec
+            spec.clone()
         };
         // JSON string escaping is exactly JS string escaping for our purposes, and it
         // is what makes a Windows path or a quote in a specifier safe to embed.
@@ -4405,14 +4432,87 @@ fn write_preload_chain(
             body.push_str(&format!("require({literal});\n"));
         }
     }
-    let extension = if esm { "mjs" } else { "cjs" };
+    // The runtime reads a folded `--import` off the name (`foldedImportPresent`).
+    let has_folded_import =
+        folded.is_some_and(|folded| folded.iter().any(|option| option.starts_with("--import=")));
+    let stem = if has_folded_import {
+        "preload-chain.imports-"
+    } else {
+        "preload-chain."
+    };
+    install_preload_file(dir, stem, if esm { "mjs" } else { "cjs" }, &body).map(Some)
+}
+
+/// Write the file that takes the place of nub's own preload token when that preload has a
+/// chainer to load ([`nub_core::node::spawn::launch_file_stem`]), and return its option.
+///
+/// The runtime takes the chainer's path off `globalThis` and loads it once its hooks are
+/// in (`userPreloadChain` in preload-common.cjs). The path is still there when the runtime
+/// was already loaded, or stood down: `preload.cjs` does nothing inside Electron, where
+/// the entries that came from `NODE_OPTIONS` run as they would without nub.
+fn write_launch_file(
+    dir: &Path,
+    own: &nub_core::node::spawn::PreloadInjection,
+    chain: &Path,
+    folded: &[String],
+) -> Result<String> {
+    let esm = own.flag == "--import";
+    let chain = chain.to_string_lossy();
+    let runtime = serde_json::to_string(&own.value)?;
+    let (load, load_folded, extension) = if esm {
+        let chain = nub_core::node::spawn::file_url_for_path(&chain);
+        (
+            format!("await import({runtime});"),
+            format!("await import({});", serde_json::to_string(&chain)?),
+            "mjs",
+        )
+    } else {
+        (
+            format!("require({runtime});"),
+            r#"for (const option of folded) require(option.slice("--require=".length));"#
+                .to_string(),
+            "cjs",
+        )
+    };
+    let body = format!(
+        "// Generated by nub: its own preload, which then loads the ones from `nub.jsonc` and\n\
+         // NODE_OPTIONS. `folded` is what NODE_OPTIONS held. Do not edit.\n\
+         {}\
+         globalThis.__nubPreloadChain = {};\n\
+         {load}\n\
+         if (globalThis.__nubPreloadChain) {{\n\
+         \x20 delete globalThis.__nubPreloadChain;\n\
+         \x20 {load_folded}\n\
+         }}\n",
+        nub_core::node::spawn::folded_record(folded),
+        serde_json::to_string(&chain)?,
+    );
+    let stem = format!("{}.", nub_core::node::spawn::launch_file_stem(own));
+    let path = install_preload_file(dir, &stem, extension, &body)?;
+    let path = path.to_string_lossy();
+    Ok(if esm {
+        format!(
+            "--import={}",
+            nub_core::node::spawn::file_url_for_path(&path)
+        )
+    } else {
+        format!("--require={path}")
+    })
+}
+
+/// Write a generated preload file, named `stem` and a hash of its body.
+fn install_preload_file(dir: &Path, stem: &str, extension: &str, body: &str) -> Result<PathBuf> {
     let name = {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         body.hash(&mut hasher);
-        format!("preload-chain.{:016x}.{extension}", hasher.finish())
+        format!("{stem}{:016x}.{extension}", hasher.finish())
     };
     let path = dir.join(&name);
+    // Each launch below this one asks for the same file, and may not be able to write it.
+    if std::fs::read(&path).is_ok_and(|existing| existing == body.as_bytes()) {
+        return Ok(path);
+    }
     // Write via a sibling temp file so a concurrent nub writing the same chainer can
     // never observe a half-written one.
     let tmp = dir.join(format!("{name}.{}.tmp", nub_core::rand_suffix()));
@@ -4420,7 +4520,7 @@ fn write_preload_chain(
         .with_context(|| format!("could not write the preload chainer {}", tmp.display()))?;
     std::fs::rename(&tmp, &path)
         .with_context(|| format!("could not install the preload chainer {}", path.display()))?;
-    Ok(Some(path))
+    Ok(path)
 }
 
 /// A resolver for BARE `nub.jsonc` `preload` entries, with the condition set the
@@ -4776,12 +4876,10 @@ pub(crate) fn runtime_node_options_with(
         }
     }
     // ONE synthesized chainer instead of a token per entry — see prepare_preload_chain
-    // for why (vercel/next.js#96582) and where the chainer has to live.
-    if let Some(injection) = prepare_preload_chain(runtime, node, fold)? {
-        // Unquoted: everything that writes this list to NODE_OPTIONS quotes each option,
-        // and quoting twice hands Node a specifier that starts with `"`.
-        options.push(format!("{}={}", injection.flag, injection.value));
-    }
+    // for why (vercel/next.js#96582) and where the chainer has to live. Unquoted:
+    // everything that writes this list to NODE_OPTIONS quotes each option, and quoting
+    // twice hands Node a specifier that starts with `"`.
+    options.extend(prepare_preload_chain(runtime, node, fold)?);
 
     if let Some(tsconfig) = runtime.tsconfig.as_deref()
         && !Path::new(tsconfig).is_file()
@@ -7768,11 +7866,9 @@ fn run_watch(file: &str, args: &[String]) -> Result<i32> {
     // below place the token accordingly, matching the non-watch spawn order.
     // Every token the injection carries (the compat tier's threadpool sidecar rides
     // ahead of the preload), joined as one part; the parts are space-joined below.
-    let nub_preload_token = preload_path.as_deref().map(|preload| {
-        nub_core::node::spawn::preload_injection(preload, &node.version)
-            .node_options_tokens()
-            .join(" ")
-    });
+    let own_injection = preload_path
+        .as_deref()
+        .map(|preload| nub_core::node::spawn::preload_injection(preload, &node.version));
 
     let mut node_args = vec!["--watch".to_string(), "--watch-preserve-output".to_string()];
 
@@ -7940,7 +8036,7 @@ fn run_watch(file: &str, args: &[String]) -> Result<i32> {
         );
     }
     let mut launcher_owned_env_keys = vec![crate::project_config::RUNTIME_CONFIG_ENV.to_string()];
-    if nub_preload_token.is_some() {
+    if own_injection.is_some() {
         // Watch assembles NODE_OPTIONS directly instead of using AugmentationEnv,
         // so it must stamp the same fresh-invocation restoration metadata itself.
         nub_core::node::spawn::apply_augmentation_restore_markers(|key, value| {
@@ -8101,7 +8197,7 @@ fn run_watch(file: &str, args: &[String]) -> Result<i32> {
     // the watcher exists. An ambient value Node refuses goes last instead, as
     // written, so none of the quotes after it can pair with its open one and Node
     // reports the fault itself.
-    let nub_augmented = nub_preload_token.is_some();
+    let nub_augmented = own_injection.is_some();
     let ambient = sanitized_node_options.filter(|value| !value.is_empty());
     let refused = ambient
         .as_deref()
@@ -8114,12 +8210,11 @@ fn run_watch(file: &str, args: &[String]) -> Result<i32> {
     let node_options_parts: Vec<String> = cleanup_token
         .into_iter()
         .chain(ambient_first)
-        .chain(nub_preload_token)
-        .chain(
-            runtime_node_options
-                .iter()
-                .map(|option| nub_core::node::spawn::node_option_token(option)),
-        )
+        .chain(own_injection.as_ref().and_then(|own| own.sidecar_token()))
+        .chain(nub_core::node::spawn::own_token_first(
+            own_injection.as_ref(),
+            &runtime_node_options,
+        ))
         .chain(ambient_last)
         .collect();
     // With nothing left after a lift the variable is still set, to keep the inherited
@@ -12838,7 +12933,7 @@ mod tests {
     fn preload_chainers_with_different_entries_never_share_a_file() {
         let dir = tempfile::tempdir().expect("tempdir");
         let write = |entry: &str| {
-            write_preload_chain(dir.path(), true, &[entry.to_string()], 0, None)
+            write_preload_chain(dir.path(), true, &[entry.to_string()], 0, None, None)
                 .unwrap()
                 .unwrap()
         };
