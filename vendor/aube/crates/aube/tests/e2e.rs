@@ -1360,6 +1360,80 @@ fn git_dep_prepare_is_refused_unless_the_allowlist_names_its_source() {
     );
 }
 
+/// Yarn Berry pins a git dependency on an annotated tag by the tag object's
+/// id, not the commit it tags. Checking that id out lands on the commit,
+/// and the clone accepts it as the commit it was asked for. The tag sits on
+/// a commit no branch reaches, as a release tag often does, so a fetch of
+/// the branches alone would not bring it.
+#[test]
+fn git_dep_pinned_to_an_annotated_tag_object_installs() {
+    let _guard = e2e_lock();
+    let sbx = Sandbox::new();
+    let url = git_repo(
+        &sbx,
+        &[(
+            "package.json",
+            r#"{ "name": "tagged", "version": "1.0.0" }"#,
+        )],
+    );
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(sbx.home.join("prep-repo"))
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    git(&["checkout", "-q", "--detach"]);
+    git(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.com",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "release",
+    ]);
+    git(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.com",
+        "-c",
+        "tag.gpgsign=false",
+        "tag",
+        "-a",
+        "v1.0.0",
+        "-m",
+        "v1.0.0",
+    ]);
+    let tagged = git(&["rev-parse", "HEAD"]);
+    git(&["checkout", "-q", "-"]);
+    let tag = git(&["rev-parse", "v1.0.0"]);
+    assert_ne!(tag, tagged, "an annotated tag is its own object");
+    assert_eq!(
+        git(&["branch", "--contains", &tagged]),
+        "",
+        "no branch reaches the tagged commit"
+    );
+    sbx.write_manifest(&format!(
+        r#"{{ "name": "consumer", "version": "0.0.0", "dependencies": {{ "tagged": "{url}#{tag}" }} }}"#
+    ));
+
+    sbx.cmd().arg("install").assert().success();
+    assert!(
+        sbx.project
+            .join("node_modules/tagged/package.json")
+            .is_file(),
+        "the tagged commit was installed"
+    );
+}
+
 /// A git dependency with no `prepare` but a `prepack` and its `main`
 /// missing is built too, and its publishing scripts run with their
 /// `pre`/`post` hooks, as `npm run prepack` runs them for pnpm: here
