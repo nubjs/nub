@@ -33,6 +33,7 @@ use sha2::{Digest, Sha256};
 use unicode_casefold::UnicodeCaseFold;
 use unicode_normalization::UnicodeNormalization;
 
+mod absent;
 mod assets;
 pub mod bundle;
 mod closure;
