@@ -3,7 +3,7 @@ use crate::{
     DepType, DirectDep, EXTRA_PRESERVE_TARBALL_URL, Error, LocalSource, LockedPackage,
     LockfileGraph, RemoteTarballSource,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// Parse a yarn classic (v1) lockfile's pre-read contents.
@@ -1037,6 +1037,7 @@ pub fn write_classic(
     // recovery above. A git source whose range we CAN'T recover is refused
     // outright (below) rather than written in the unmatchable expanded form.
     let mut declared_git_range: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut declared: BTreeSet<(&str, &str)> = BTreeSet::new();
     for (name, range) in manifest
         .dependencies
         .iter()
@@ -1045,11 +1046,13 @@ pub fn write_classic(
     {
         note_local_range(name, range, &mut declared_local_range);
         note_git_range(name, range, &mut declared_git_range);
+        declared.insert((name, range));
     }
     for pkg in canonical.values() {
         for (name, range) in &pkg.declared_dependencies {
             note_local_range(name, range, &mut declared_local_range);
             note_git_range(name, range, &mut declared_git_range);
+            declared.insert((name, range));
         }
     }
 
@@ -1085,9 +1088,14 @@ pub fn write_classic(
         // by the tarball URL with `version "0.0.0"` (the local-source
         // fallback below) makes `yarn install --frozen-lockfile` reject the
         // file. Normalize the stand-in tarball back to a git source so the
-        // git branch renders yarn's accepted form.
+        // git branch renders yarn's accepted form. An archive that was declared
+        // by its own URL is a tarball to yarn as well.
         let hosted_git = match &pkg.local_source {
-            Some(LocalSource::RemoteTarball(rt)) => rt.as_hosted_git_source(),
+            Some(LocalSource::RemoteTarball(rt))
+                if !declared.contains(&(pkg.name.as_str(), rt.url.as_str())) =>
+            {
+                rt.as_hosted_git_source()
+            }
             _ => None,
         };
         let git_source = match &pkg.local_source {

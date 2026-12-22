@@ -3632,6 +3632,50 @@ fn test_write_classic_git_hosted_tarball_echoes_declared_git_url_resolved() {
     );
 }
 
+#[test]
+fn an_archive_declared_by_its_own_url_is_a_tarball_in_yarn_classic() {
+    let sha = "98e8ff1da1a89f93d1397a24d7413ed15421c139";
+    let urls = [
+        format!("https://codeload.github.com/u/github/tar.gz/{sha}"),
+        format!("https://gitlab.com/u/gitlab/-/archive/{sha}/gitlab-{sha}.tar.gz"),
+        format!("https://gitlab.com/api/v4/projects/u%2Fapi/repository/archive.tar.gz?sha={sha}"),
+    ];
+    let declared: Vec<(&str, &str)> = ["github", "gitlab", "api"]
+        .into_iter()
+        .zip(urls.iter().map(String::as_str))
+        .collect();
+    let packages = declared.iter().map(|(name, url)| {
+        let source = LocalSource::RemoteTarball(crate::RemoteTarballSource {
+            url: url.to_string(),
+            integrity: String::new(),
+            git_hosted: true,
+        });
+        let package = LockedPackage {
+            name: name.to_string(),
+            version: "7.0.0".to_string(),
+            dep_path: source.dep_path(name),
+            local_source: Some(source),
+            ..Default::default()
+        };
+        (package.dep_path.clone(), package)
+    });
+    let graph = LockfileGraph {
+        importers: BTreeMap::from([(".".to_string(), vec![])]),
+        packages: packages.collect(),
+        ..Default::default()
+    };
+
+    let out = tempfile::NamedTempFile::new().unwrap();
+    write_classic(out.path(), &graph, &make_manifest(&declared, &[])).unwrap();
+    let written = std::fs::read_to_string(out.path()).unwrap();
+    for (name, url) in declared {
+        assert!(
+            written.contains(&format!("\"{name}@{url}\":\n")),
+            "{written}"
+        );
+    }
+}
+
 // End-to-end of the actual `nub pm use yarn` conversion path: parse a real
 // pnpm v9 lockfile (where a git dep is recorded as a codeload tarball with
 // the declared git spec on the importer `specifier`) and write it as a yarn
