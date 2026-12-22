@@ -9,14 +9,20 @@
 //!    hashed dep-graph subtree. Two projects whose resolution produces
 //!    the same `(foo, [same children, same versions, same identities])`
 //!    end up with the same hash, so they share a virtual-store entry.
-//! 2. For packages that **transitively depend on anything allowed to
-//!    run build scripts**, the hash also folds in an engine string
-//!    (os/arch/node-version). Building a native module against node 20
-//!    produces a different hash than building it against node 22, so
-//!    the two artifacts live at different paths and never collide.
+//! 2. A package **allowed to run build scripts** also folds in an engine
+//!    string (os/arch/node-version), and its dependents take it up through
+//!    the recursion. Building a native module against node 20 produces a
+//!    different hash than building it against node 22, so the two artifacts
+//!    live at different paths and never collide.
 //! 3. Everything else (pure-JS packages whose subtree contains nothing
-//!    that builds) has a hash of `engine=null` — stable across
-//!    architectures, so pure-JS trees are still shared globally.
+//!    that builds) folds in no engine — stable across architectures, so
+//!    pure-JS trees are still shared globally.
+//!
+//! pnpm folds the engine once, for any package whose subtree builds. Here
+//! each building package folds its own, so the hash also says *which* ones
+//! build: with one dependency's build allowed everywhere, a package that
+//! builds in one project and is denied in another would otherwise have the
+//! same path in both, and the denying project would find the built files.
 //!
 //! Unlike pnpm, we use BLAKE3 over a canonical JSON serialization —
 //! aube's virtual store is internal to aube (the CAS under
@@ -69,6 +75,12 @@ pub fn engine_name_default(node_version: &str) -> EngineName {
         .next()
         .unwrap_or("");
     EngineName(format!("{}-node{major}", platform_name()))
+}
+
+/// [`engine_name_default`], or the platform alone when no Node version could
+/// be resolved: a package that builds still gets a path of its own.
+pub fn engine_name(node_version: Option<&str>) -> EngineName {
+    node_version.map_or_else(|| EngineName(platform_name()), engine_name_default)
 }
 
 /// The `<os>-<arch>` prefix of [`engine_name_default`] on its own, for
@@ -158,11 +170,10 @@ pub type PatchHashFn<'a> = &'a dyn Fn(&str, &str) -> Option<String>;
 /// carry an integrity, so they need no extra disambiguation).
 pub type ContentHashFn<'a> = &'a dyn Fn(&str) -> Option<String>;
 
-/// Compute final hashes for every package in `graph`. When
-/// `engine` is `Some`, packages whose transitive subtree contains a
-/// build-allowed package fold the engine name into their hash; when
-/// `None` or when no package in the subtree is allowed to build, the
-/// hash is engine-agnostic.
+/// Compute final hashes for every package in `graph`. When `engine` is
+/// `Some`, a build-allowed package folds it into its hash, and so into every
+/// dependent's; when `None`, or for a package whose subtree has none allowed
+/// to build, the hash is engine-agnostic.
 pub fn compute_graph_hashes(
     graph: &LockfileGraph,
     allow_build: AllowBuildFn<'_>,
@@ -195,60 +206,61 @@ pub fn compute_graph_hashes_full(
     patch_hash: PatchHashFn<'_>,
     content_hash: ContentHashFn<'_>,
 ) -> GraphHashes {
-    // Pass 1: identify every dep_path whose `(name, version)` is
-    // allowed to run its scripts. This is the "builds" set.
-    let mut builds: FxHashSet<String> = FxHashSet::default();
-    for (dep_path, pkg) in &graph.packages {
-        if allow_build(pkg) {
-            builds.insert(dep_path.clone());
+    let mut deps_hash: FxHashMap<String, String> = FxHashMap::default();
+    for cycle in dependency_cycles(graph) {
+        let own: BTreeMap<&str, String> = cycle
+            .iter()
+            .map(|dep_path| {
+                let pkg = &graph.packages[dep_path];
+                let id = full_pkg_id(pkg, patch_hash, content_hash(dep_path).as_deref());
+                let mut deps: BTreeMap<&str, String> = BTreeMap::new();
+                for (alias, child_tail) in &pkg.dependencies {
+                    // `None` = the child edge points outside the graph (a
+                    // dangling ref after manual edits, or a pruned optional);
+                    // skip rather than panic.
+                    let Some(child) =
+                        resolve_dep_edge(alias, child_tail, |k| graph.packages.contains_key(k))
+                    else {
+                        continue;
+                    };
+                    // Only a member of this cycle has no hash yet.
+                    let hash = deps_hash.get(&child).cloned().unwrap_or(child);
+                    deps.insert(alias, hash);
+                }
+                let hash = hash_canonical(&DepsHashInput {
+                    id: &id,
+                    deps: &deps,
+                    engine: engine
+                        .filter(|_| allow_build(pkg))
+                        .map(|engine| engine.0.as_str()),
+                });
+                (dep_path.as_str(), hash)
+            })
+            .collect();
+        if let [dep_path] = cycle.as_slice() {
+            deps_hash.insert(dep_path.clone(), own[dep_path.as_str()].clone());
+            continue;
+        }
+        // Every member reaches every other, so each one's hash covers them all.
+        let members = hash_canonical(&own);
+        for dep_path in &cycle {
+            let hash = hash_canonical(&CycleHashInput {
+                own: &own[dep_path.as_str()],
+                members: &members,
+            });
+            deps_hash.insert(dep_path.clone(), hash);
         }
     }
 
-    // Pass 2: per-package dep-graph hash (recursive, memoized).
-    let mut deps_hash_cache: FxHashMap<String, String> = FxHashMap::default();
-    for dep_path in graph.packages.keys() {
-        let _ = calc_deps_hash(
-            graph,
-            dep_path,
-            &mut deps_hash_cache,
-            &mut FxHashSet::default(),
-            patch_hash,
-            content_hash,
-        );
+    GraphHashes {
+        node_hash: deps_hash
+            .into_iter()
+            .map(|(dep_path, deps)| {
+                let hash = hash_canonical(&NodeHashInput { engine: None, deps });
+                (dep_path, hash)
+            })
+            .collect(),
     }
-
-    // Pass 3: per-package "does the subtree transitively need engine
-    // tainting?" cache.
-    let mut requires_build_cache: FxHashMap<String, bool> = FxHashMap::default();
-    for dep_path in graph.packages.keys() {
-        transitively_requires_build(
-            graph,
-            &builds,
-            dep_path,
-            &mut requires_build_cache,
-            &mut FxHashSet::default(),
-        );
-    }
-
-    // Pass 4: final `node_hash(engine?, deps)` per package.
-    let mut node_hash: BTreeMap<String, String> = BTreeMap::new();
-    for dep_path in graph.packages.keys() {
-        let include_engine =
-            engine.is_some() && *requires_build_cache.get(dep_path).unwrap_or(&false);
-        let engine_str = if include_engine {
-            Some(engine.unwrap().0.as_str())
-        } else {
-            None
-        };
-        let deps_hash = deps_hash_cache.get(dep_path).cloned().unwrap_or_default();
-        let hex = hash_canonical(&NodeHashInput {
-            engine: engine_str,
-            deps: &deps_hash,
-        });
-        node_hash.insert(dep_path.clone(), hex);
-    }
-
-    GraphHashes { node_hash }
 }
 
 /// A single 32-byte digest identifying the WHOLE resolved graph —
@@ -339,102 +351,85 @@ pub fn graph_identity_hash_with_patches(
     *blake3::hash(&json).as_bytes()
 }
 
-/// Compute the recursive dep-graph hash for one package. Uses the
-/// node's `full_pkg_id` (its integrity when present, else a stringified
-/// fallback) plus a sorted map of `child_alias -> child_deps_hash`.
-///
-/// Cycle-safe: packages already on the current DFS stack return an
-/// empty string, matching pnpm's behavior (the hash loses a small bit
-/// of information for cyclic peer-dep contexts, but it stays stable
-/// and deterministic).
-fn calc_deps_hash(
-    graph: &LockfileGraph,
-    dep_path: &str,
-    cache: &mut FxHashMap<String, String>,
-    parents: &mut FxHashSet<String>,
-    patch_hash: PatchHashFn<'_>,
-    content_hash: ContentHashFn<'_>,
-) -> String {
-    if let Some(cached) = cache.get(dep_path) {
-        return cached.clone();
+/// The dependency cycles in `graph.packages` (its strongly connected
+/// components), each as its `dep_path` keys, dependencies before dependents.
+/// A package in no cycle is a component of its own. Tarjan's algorithm,
+/// iterative because deep peer-suffix chains blew the stack on a recursive
+/// port during early aube-resolver work.
+pub fn dependency_cycles(graph: &LockfileGraph) -> Vec<Vec<String>> {
+    // Dense indices keep bookkeeping off BTreeMap's String keys.
+    let nodes: Vec<&String> = graph.packages.keys().collect();
+    let index_of: BTreeMap<&String, usize> =
+        nodes.iter().enumerate().map(|(i, n)| (*n, i)).collect();
+    let n = nodes.len();
+    let mut index = vec![usize::MAX; n];
+    let mut lowlink = vec![0usize; n];
+    let mut on_stack = vec![false; n];
+    let mut stack: Vec<usize> = Vec::new();
+    let mut out: Vec<Vec<String>> = Vec::new();
+    let mut next_index = 0usize;
+    // Per-node child iterator. Lets us resume after recursing.
+    let mut child_iters: Vec<Vec<usize>> = (0..n)
+        .map(|i| {
+            let pkg = graph.packages.get(nodes[i]).unwrap();
+            pkg.dependencies
+                .iter()
+                .filter_map(|(child_name, child_tail)| {
+                    let child_dep_path = resolve_dep_edge(child_name, child_tail, |k| {
+                        graph.packages.contains_key(k)
+                    })?;
+                    index_of.get(&child_dep_path).copied()
+                })
+                .collect()
+        })
+        .collect();
+    // Reversed once so `pop()` walks children in original order.
+    for iter in child_iters.iter_mut() {
+        iter.reverse();
     }
-    if !parents.insert(dep_path.to_string()) {
-        // Cycle: contribute an empty hash to break the recursion.
-        // (Pnpm's version of this fans out from `fullPkgId` → `deps:{}`
-        // when a node is already a parent; empty string here does the
-        // same job via the canonical serializer.)
-        return String::new();
-    }
-
-    let hash = match graph.packages.get(dep_path) {
-        Some(pkg) => {
-            let id = full_pkg_id(pkg, patch_hash, content_hash(dep_path).as_deref());
-            let mut deps: BTreeMap<String, String> = BTreeMap::new();
-            for (alias, child_tail) in &pkg.dependencies {
-                // `None` = the child edge points outside the graph (a dangling
-                // ref after manual edits, or a pruned optional); skip rather
-                // than panic.
-                let Some(child_dep_path) =
-                    resolve_dep_edge(alias, child_tail, |k| graph.packages.contains_key(k))
-                else {
-                    continue;
-                };
-                let child_hash = calc_deps_hash(
-                    graph,
-                    &child_dep_path,
-                    cache,
-                    parents,
-                    patch_hash,
-                    content_hash,
-                );
-                deps.insert(alias.clone(), child_hash);
-            }
-            hash_canonical(&DepsHashInput {
-                id: &id,
-                deps: &deps,
-            })
+    for start in 0..n {
+        if index[start] != usize::MAX {
+            continue;
         }
-        None => String::new(),
-    };
-
-    parents.remove(dep_path);
-    cache.insert(dep_path.to_string(), hash.clone());
-    hash
-}
-
-/// Returns `true` if `dep_path` is allowed to build, or if any of its
-/// transitive children are. Mirrors pnpm's `transitivelyRequiresBuild`.
-fn transitively_requires_build(
-    graph: &LockfileGraph,
-    builds: &FxHashSet<String>,
-    dep_path: &str,
-    cache: &mut FxHashMap<String, bool>,
-    parents: &mut FxHashSet<String>,
-) -> bool {
-    if let Some(&cached) = cache.get(dep_path) {
-        return cached;
-    }
-    if builds.contains(dep_path) {
-        cache.insert(dep_path.to_string(), true);
-        return true;
-    }
-    if !parents.insert(dep_path.to_string()) {
-        return false;
-    }
-    let result = match graph.packages.get(dep_path) {
-        Some(pkg) => pkg.dependencies.iter().any(|(alias, tail)| {
-            match resolve_dep_edge(alias, tail, |k| graph.packages.contains_key(k)) {
-                Some(child_dep_path) => {
-                    transitively_requires_build(graph, builds, &child_dep_path, cache, parents)
+        let mut call_stack: Vec<usize> = vec![start];
+        index[start] = next_index;
+        lowlink[start] = next_index;
+        next_index += 1;
+        stack.push(start);
+        on_stack[start] = true;
+        while let Some(&v) = call_stack.last() {
+            if let Some(w) = child_iters[v].pop() {
+                if index[w] == usize::MAX {
+                    index[w] = next_index;
+                    lowlink[w] = next_index;
+                    next_index += 1;
+                    stack.push(w);
+                    on_stack[w] = true;
+                    call_stack.push(w);
+                } else if on_stack[w] {
+                    lowlink[v] = lowlink[v].min(index[w]);
                 }
-                None => false,
+            } else {
+                if lowlink[v] == index[v] {
+                    let mut component = Vec::new();
+                    loop {
+                        let w = stack.pop().unwrap();
+                        on_stack[w] = false;
+                        component.push(nodes[w].clone());
+                        if w == v {
+                            break;
+                        }
+                    }
+                    out.push(component);
+                }
+                call_stack.pop();
+                if let Some(&parent) = call_stack.last() {
+                    lowlink[parent] = lowlink[parent].min(lowlink[v]);
+                }
             }
-        }),
-        None => false,
-    };
-    parents.remove(dep_path);
-    cache.insert(dep_path.to_string(), result);
-    result
+        }
+    }
+    out
 }
 
 /// The set of dep_paths whose final graph hash folds in a content
@@ -548,16 +543,26 @@ fn hash_canonical<T: Serialize>(value: &T) -> String {
     blake3::hash(&json).to_hex().to_string()
 }
 
+/// `engine` is always `None`: a package that builds folds its own through
+/// [`DepsHashInput`]. The slot keeps the paths of packages that don't.
 #[derive(Serialize)]
-struct NodeHashInput<'a> {
-    engine: Option<&'a str>,
-    deps: &'a str,
+struct NodeHashInput {
+    engine: Option<()>,
+    deps: String,
 }
 
 #[derive(Serialize)]
 struct DepsHashInput<'a> {
     id: &'a str,
-    deps: &'a BTreeMap<String, String>,
+    deps: &'a BTreeMap<&'a str, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    engine: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct CycleHashInput<'a> {
+    own: &'a str,
+    members: &'a str,
 }
 
 #[cfg(test)]
@@ -752,6 +757,57 @@ mod tests {
     }
 
     #[test]
+    fn the_hash_says_which_packages_build() {
+        // `app` -> `native`, whose build both projects allow. Only one of
+        // them also builds `app`, and the other must not find its files.
+        let mut g = empty_graph();
+        let mut app = mk_pkg("app", "1.0.0", Some("sha512-A"));
+        app.dependencies.insert("native".into(), "1.0.0".into());
+        g.packages.insert("app@1.0.0".into(), app);
+        g.packages.insert(
+            "native@1.0.0".into(),
+            mk_pkg("native", "1.0.0", Some("sha512-N")),
+        );
+        let engine = EngineName("linux-x64-node20".into());
+        let hashes = |builds: &[&str]| {
+            let allow = |pkg: &LockedPackage| builds.contains(&pkg.registry_name());
+            compute_graph_hashes(&g, &allow, Some(&engine)).node_hash
+        };
+        let (both, dep) = (hashes(&["app", "native"]), hashes(&["native"]));
+        assert_ne!(both["app@1.0.0"], dep["app@1.0.0"]);
+        assert_eq!(both["native@1.0.0"], dep["native@1.0.0"]);
+    }
+
+    #[test]
+    fn every_member_of_a_cycle_hashes_what_the_others_are() {
+        // Each member links the other at its hashed path, so a member whose
+        // hash missed a change in the other would link two projects' trees
+        // to one of their paths.
+        let mut g = empty_graph();
+        for (name, dep) in [("a", "b"), ("b", "a")] {
+            let mut pkg = mk_pkg(name, "1.0.0", Some("sha512-X"));
+            pkg.dependencies.insert(dep.into(), "1.0.0".into());
+            g.packages.insert(format!("{name}@1.0.0"), pkg);
+        }
+        let engine = EngineName("linux-x64-node20".into());
+        let plain = compute_graph_hashes(&g, &|_| false, Some(&engine)).node_hash;
+        assert_ne!(plain["a@1.0.0"], plain["b@1.0.0"]);
+        for changed in ["a", "b"] {
+            let builds = |pkg: &LockedPackage| pkg.name == changed;
+            let built = compute_graph_hashes(&g, &builds, Some(&engine)).node_hash;
+            let patch = |name: &str, _: &str| (name == changed).then(|| "patch".to_string());
+            let patched = compute_graph_hashes_with_patches(&g, &|_| false, None, &patch).node_hash;
+            for member in ["a@1.0.0", "b@1.0.0"] {
+                assert_ne!(plain[member], built[member], "{changed} builds: {member}");
+                assert_ne!(
+                    plain[member], patched[member],
+                    "{changed} patched: {member}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn content_hash_disambiguates_same_coordinate() {
         // A git dep with no integrity: two installs share the same
         // `(name, version, source)` coordinate but materialize
@@ -889,8 +945,7 @@ mod tests {
         // An allowlisted (building) git child recorded by URL must make
         // the parent engine-sensitive too; otherwise a parent installed
         // under a different engine reuses a GVS path built for the wrong
-        // ABI. Requires the same canonical child lookup in
-        // `transitively_requires_build`.
+        // ABI.
         let url = format!("https://github.com/request/request.git#{URL_SHA}");
         let child_key = shared_local_dep_path("request", &url).expect("git url is shareable");
 
@@ -912,21 +967,6 @@ mod tests {
             h_a.node_hash["parent@1.0.0"], h_b.node_hash["parent@1.0.0"],
             "URL-shaped building git child must make the parent engine-sensitive"
         );
-    }
-
-    #[test]
-    fn cycles_do_not_panic() {
-        let mut g = empty_graph();
-        let mut a = mk_pkg("a", "1.0.0", Some("sha512-A"));
-        a.dependencies.insert("b".into(), "1.0.0".into());
-        let mut b = mk_pkg("b", "1.0.0", Some("sha512-B"));
-        b.dependencies.insert("a".into(), "1.0.0".into());
-        g.packages.insert("a@1.0.0".into(), a);
-        g.packages.insert("b@1.0.0".into(), b);
-
-        let h = compute_graph_hashes(&g, &|_| false, None);
-        assert!(h.node_hash.contains_key("a@1.0.0"));
-        assert!(h.node_hash.contains_key("b@1.0.0"));
     }
 
     fn shareable_source() -> LocalSource {

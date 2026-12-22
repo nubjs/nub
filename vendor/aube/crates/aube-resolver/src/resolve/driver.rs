@@ -710,7 +710,10 @@ impl<'a> ResolveDriver<'a> {
                 // overridden version) but NOT to a peer edge, so reusing the
                 // raw range here matches pnpm — verified empirically.
                 if let Some(peer_task) = self.deferred_auto_peers.pop() {
-                    if !self.try_peer_reuse(&peer_task) && !self.try_workspace_link(&peer_task) {
+                    if !self.source_provides_peer(&peer_task)
+                        && !self.try_peer_reuse(&peer_task)
+                        && !self.try_workspace_link(&peer_task)
+                    {
                         self.queue.push_back(peer_task);
                     }
                     continue;
@@ -2341,6 +2344,7 @@ impl<'a> ResolveDriver<'a> {
             os,
             cpu,
             libc,
+            bin,
         } = manifest;
         // Same platform rule as a registry package: an optional that
         // cannot run here is dropped (a portable lockfile's accept-all
@@ -2474,6 +2478,7 @@ impl<'a> ResolveDriver<'a> {
                     os: os.clone(),
                     cpu: cpu.clone(),
                     libc: libc.clone(),
+                    bin,
                     bundled_dependencies,
                     declared_dependencies: declared,
                     declared_dependencies_known: true,
@@ -3828,6 +3833,54 @@ impl<'a> ResolveDriver<'a> {
                 vulnerable,
             )
         }
+    }
+
+    /// Whether the package with the parked peer is only ever installed below one
+    /// that takes that name from git, a tarball or a directory. As in pnpm the peer
+    /// is then no missing one, and `apply_peer_contexts` binds it.
+    /// `resolved_versions` holds registry versions only, so nothing else here sees
+    /// such a provider.
+    fn source_provides_peer(&self, task: &ResolveTask) -> bool {
+        let from_a_source = |pkg: &LockedPackage| {
+            let edge = pkg.dependencies.get(&task.name);
+            edge.and_then(|tail| self.resolved.get(&format!("{}@{tail}", task.name)))
+                .is_some_and(|provider| provider.local_source.is_some())
+        };
+        let prefix = format!("{}@", task.name);
+        let copies = self.resolved.range(prefix.clone()..);
+        if !copies
+            .take_while(|(key, _)| key.starts_with(&prefix))
+            .any(|(_, pkg)| pkg.local_source.is_some())
+        {
+            return false;
+        }
+        let mut dependents: FxHashMap<String, Vec<&str>> = FxHashMap::default();
+        for (key, pkg) in &self.resolved {
+            for (name, tail) in &pkg.dependencies {
+                let target = dependents.entry(format!("{name}@{tail}")).or_default();
+                target.push(key);
+            }
+        }
+        let is_missing_for_a_project = |key: &str| {
+            self.importers.iter().any(|(importer, deps)| {
+                let declared = self.importer_declared_dep_names.get(importer);
+                deps.iter().any(|dep| dep.dep_path == key)
+                    && !declared.is_some_and(|names| names.contains(&task.name))
+            })
+        };
+        let mut seen: FxHashSet<&str> = FxHashSet::default();
+        let mut climb: Vec<&str> = task.parent.as_deref().into_iter().collect();
+        while let Some(key) = climb.pop() {
+            if is_missing_for_a_project(key) {
+                return false;
+            }
+            for dependent in dependents.get(key).into_iter().flatten().copied() {
+                if !from_a_source(&self.resolved[dependent]) && seen.insert(dependent) {
+                    climb.push(dependent);
+                }
+            }
+        }
+        true
     }
 
     /// Bind a parked auto-installed peer to the HIGHEST already-resolved

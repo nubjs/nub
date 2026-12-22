@@ -164,7 +164,7 @@ Nub reads the nearest `tsconfig.json` for [module resolution](/docs/runtime/reso
 
 JSX and decorator options can also be set in [nub.jsonc](/docs/config#jsx) directly.
 
-A tsconfig Nub cannot read in full stops the run.
+Commands that do not run a project file, such as `nub install` and `nubx`, still go ahead when `tsconfig.json` extends an uninstalled package. Running a file stops when its nearest tsconfig cannot be read in full:
 
 ```console
 $ nub main.ts

@@ -2637,6 +2637,20 @@ fn a_default_trusted_build_the_yarn_1_fill_resolves_runs() {
         assert!(out.status.success(), "{specs:?}: {stderr}");
         let builds = std::fs::read_to_string(&log).unwrap_or_default();
         assert_eq!(builds, "esbuild ", "{specs:?}: {stderr}");
+
+        // A rebuild runs what the install built, though it vets nothing itself. It
+        // knows only what the lockfile holds.
+        if specs.contains(&"esbuild@1.0.0") {
+            let out = project
+                .command(&["rebuild"])
+                .env("BUILDS", &log)
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{stderr}");
+            let builds = std::fs::read_to_string(&log).unwrap();
+            assert_eq!(builds, "esbuild esbuild ", "{stderr}");
+        }
     }
 }
 

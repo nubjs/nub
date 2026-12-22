@@ -709,8 +709,7 @@ pub(crate) async fn run_dep_lifecycle_scripts(
     graph: &aube_lockfile::LockfileGraph,
     policy: &aube_scripts::BuildPolicy,
     // The `defaultTrust` floor, consulted only when `policy` leaves a
-    // package `Unspecified`. Pass `DefaultTrustFloor::disabled()` on
-    // paths that must never floor (rebuild).
+    // package `Unspecified`.
     floor: &super::default_trust::DefaultTrustFloor,
     virtual_store_dir_max_length: usize,
     canonicalize_package_dir: bool,
@@ -722,11 +721,6 @@ pub(crate) async fn run_dep_lifecycle_scripts(
     candidates: BuildCandidates<'_>,
     // When this install began to link, if it did.
     linked_at: Option<std::time::SystemTime>,
-    // `Some` enables selective mode (`rebuild <name>`): only deps whose
-    // in-tree `name` (the alias when one is configured) is in the set are
-    // eligible. The policy still gates them, as in pnpm 12. `None` is the
-    // default install path: every dep is eligible.
-    selected_names: Option<&std::collections::HashSet<String>>,
 ) -> miette::Result<DepLifecycleOutcome> {
     if scripts.ignored() {
         return Ok(DepLifecycleOutcome::default());
@@ -778,16 +772,6 @@ pub(crate) async fn run_dep_lifecycle_scripts(
         // alongside the job so the floor is never silent about what
         // it let through.
         let mut via_floor = false;
-        // Selective mode (`rebuild <name>`) narrows the candidates by
-        // `pkg.name` (the in-tree alias when one is configured), matching
-        // pnpm's `pnpm rebuild <name>`. Naming a package is not an
-        // approval: pnpm 12's rebuild "never builds a disallowed package",
-        // so the policy below still gates it.
-        if let Some(selected) = selected_names
-            && !selected.contains(&pkg.name)
-        {
-            continue;
-        }
         // Use registry_name(), not pkg.name. pkg.name is the in-tree
         // alias (`h3-safe`). Real package is `h3`. Allowlist entry for
         // `h3` would miss if we checked against the alias. Attacker
@@ -1990,17 +1974,13 @@ pub(super) fn unreviewed_dep_builds(
     floor: &super::default_trust::DefaultTrustFloor,
     virtual_store_dir_max_length: usize,
     placements: Option<&aube_linker::HoistedPlacements>,
-    // A filtered rebuild's selected projects' dependencies, by dep path.
-    selected_dep_paths: Option<&std::collections::BTreeSet<String>>,
-    // `rebuild <name>`'s selection, by in-tree name; `None` scans every package.
-    selected_names: Option<&std::collections::HashSet<String>>,
+    // What a rebuild covers, by dep path; `None` scans every package.
+    selected: Option<&std::collections::BTreeSet<String>>,
 ) -> miette::Result<UnreviewedScan> {
     let mut unreviewed = Vec::new();
     let mut deferred = Vec::new();
     for (dep_path, pkg) in &graph.packages {
-        if selected_dep_paths.is_some_and(|paths| !paths.contains(dep_path))
-            || selected_names.is_some_and(|names| !names.contains(&pkg.name))
-        {
+        if selected.is_some_and(|paths| !paths.contains(dep_path)) {
             continue;
         }
         // A package the `defaultTrust` floor vouches for is not

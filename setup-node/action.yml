@@ -8,9 +8,9 @@ branding:
 
 inputs:
   nub-version:
-    description: "Version of nub to install — any semver range npm understands (0.0.47, ^0.1.0, latest). Default: latest."
+    description: "Nub version for the whole job: any version, range, or tag npm understands, such as 0.11.6, ^0.11, or latest. Overrides the project's pin. Default: the project's pin, an exact version in package.json's packageManager field such as nub@0.11.6, else latest. Ranges there don't count, and devEngines.packageManager isn't read."
     required: false
-    default: "latest"
+    default: ""
   node-version:
     description: "Provision this Node version and front its bin dir on PATH for the rest of the job, as actions/setup-node does. Any range npm understands, or an nvm alias (lts/*, lts/<codename>, node). Default: the project's own pin (package.json#devEngines.runtime, .node-version, .nvmrc, .tool-versions, package.json#engines.node); the runner's Node stays when it satisfies the pin or the project has none. nub itself still runs the project's pin at its own invocation; the action warns if the two differ."
     required: false
@@ -32,7 +32,7 @@ inputs:
     description: "Prefix injected into the cache key (nub-<os>-<arch>-<prefix>-<hash>), letting you scope or bust caches independently of the lockfile. Default: none."
     required: false
   working-directory:
-    description: "Directory to resolve the project's Node pin and lockfile from. Default: the checkout root. Use for monorepos where package.json/.node-version live in a subdirectory."
+    description: "Directory to resolve the project's Node pin, Nub pin, and lockfile from. Default: the checkout root. Use for monorepos where package.json/.node-version live in a subdirectory."
     required: false
   registry-url:
     description: "Registry to set up for auth. Writes a temporary user-level .npmrc (via NPM_CONFIG_USERCONFIG; the neutral file nub's PM reads) and wires auth to env.NODE_AUTH_TOKEN."
@@ -101,9 +101,39 @@ runs:
       shell: bash
       env:
         NUB_VERSION: ${{ inputs.nub-version }}
+        WORKDIR: ${{ inputs.working-directory }}
       run: |
         set -euo pipefail
-        spec="${NUB_VERSION#v}"
+        spec="$NUB_VERSION"
+        # One nub runs the whole job: the workflow's version, else the one the project
+        # pins, else the latest.
+        if [ -n "$spec" ]; then
+          # Without this, `nub install` hands over to the pinned version.
+          echo "NUB_SELF_SHIM=0" >> "$GITHUB_ENV"
+        else
+          # The pin `nub install` follows, or two versions would run: an exact version
+          # in `packageManager`, not a range and not devEngines, read from the workspace
+          # root above the working directory, else from the nearest package.json. sed,
+          # because a container that gets its Node from nub has none yet.
+          pin='s/.*"packageManager"[[:space:]]*:[[:space:]]*"nub@([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)["+].*/\1/p'
+          dir="$(cd "${WORKDIR:-.}" 2>/dev/null && pwd || pwd)"
+          manifest=""
+          while :; do
+            if [ -f "$dir/package.json" ]; then
+              manifest="${manifest:-$dir/package.json}"
+              if grep -Eq '"workspaces"[[:space:]]*:[[:space:]]*[[{]' "$dir/package.json" || { [ -f "$dir/pnpm-workspace.yaml" ] && [ -f "$dir/pnpm-lock.yaml" ]; }; then
+                manifest="$dir/package.json"
+                break
+              fi
+            fi
+            if [ "$dir" = "$PWD" ] || [ "$dir" = / ]; then break; fi
+            dir="$(dirname "$dir")"
+          done
+          [ -z "$manifest" ] || spec="$(sed -nE "$pin" "$manifest")"
+          [ -z "$spec" ] || echo "${manifest} pins nub ${spec}"
+          spec="${spec:-latest}"
+        fi
+        spec="${spec#v}"
         if [ "$spec" = latest ]; then
           # The installer resolves this itself (releases/latest).
           resolved="$spec"

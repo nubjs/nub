@@ -163,7 +163,7 @@ The action provisions this version and puts it on `PATH`, so bare `node` in late
 
 ### `node-version-file`
 
-Accepts `.node-version`, `.nvmrc`, and `package.json`, where it reads `devEngines.runtime` and then `engines.node`:
+Accepts `.node-version`, `.nvmrc`, `.tool-versions`, and `package.json`, where it reads `devEngines.runtime` and then `engines.node`:
 
 ```yaml
 - uses: nubjs/setup-nub@v0
@@ -173,13 +173,15 @@ Accepts `.node-version`, `.nvmrc`, and `package.json`, where it reads `devEngine
 
 ### `cache`
 
-Caching is on when the project has a lockfile or a `package.json` that declares `packageManager` or `devEngines`, as with setup-node. The cache key comes from the Node pin and the lockfile, detected in this order:
+Caching is on when the project has a lockfile or a `package.json` that declares `packageManager` or `devEngines`, as with setup-node. The cache key comes from the Node pin and every lockfile the project has:
 
-1. `pnpm-lock.yaml`
-2. `package-lock.json`
-3. `bun.lock`
-4. `bun.lockb`
-5. `yarn.lock`
+- `nub.lock`
+- `pnpm-lock.yaml`
+- `npm-shrinkwrap.json`
+- `package-lock.json`
+- `bun.lock`
+- `bun.lockb`
+- `yarn.lock`
 
 ```yaml
 - uses: nubjs/setup-nub@v0
@@ -283,7 +285,6 @@ In a project that pins a package manager through `packageManager` or `devEngines
 ## Differences from setup-node
 
 - The `cache` input is a boolean. A package-manager name (`npm`, `pnpm`, `yarn`, `bun`) is accepted and treated as on, since Nub keeps one store for every package manager.
-- The registry `.npmrc` is written fresh to `$RUNNER_TEMP` and pointed at through `NPM_CONFIG_USERCONFIG`, rather than merged into the user `.npmrc`.
 - The `check-latest`, `architecture`, `mirror`, and `mirror-token` inputs are accepted and ignored.
 - The `version` input is a deprecated alias for `nub-version` and emits a warning.
 

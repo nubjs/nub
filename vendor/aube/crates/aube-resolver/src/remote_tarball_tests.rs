@@ -102,6 +102,49 @@ async fn fixture() -> Fixture {
             0,
         ),
     );
+    // Two packages named `mid`. Both have `needs-a`, but only one its `peer-a`,
+    // and a `peer-u` that is not on the registry.
+    routes.insert(
+        "/peer-u.tgz".to_string(),
+        tgz(
+            serde_json::json!({ "name": "peer-u", "version": "1.0.0" }),
+            0,
+        ),
+    );
+    let peer = r#""peerDependencies": { "peer-a": "^1.0.0" }"#;
+    for (file, name, fields) in [
+        ("needs-a", "needs-a", peer.to_string()),
+        ("also-needs-a", "also-needs-a", peer.to_string()),
+        ("needs-u", "needs-u", peer.replace("peer-a", "peer-u")),
+        (
+            "mid-with-a",
+            "mid",
+            format!(
+                r#""dependencies": {{ "peer-a": "{base}/peer-a.tgz", "needs-a": "{base}/needs-a.tgz", "peer-u": "{base}/peer-u.tgz", "needs-u": "{base}/needs-u.tgz" }}"#
+            ),
+        ),
+        (
+            "mid-without-a",
+            "mid",
+            format!(
+                r#""dependencies": {{ "needs-a": "{base}/needs-a.tgz", "also-needs-a": "{base}/also-needs-a.tgz" }}"#
+            ),
+        ),
+        (
+            "left",
+            "left",
+            format!(r#""dependencies": {{ "mid": "{base}/mid-with-a.tgz" }}"#),
+        ),
+        (
+            "right",
+            "right",
+            format!(r#""dependencies": {{ "mid": "{base}/mid-without-a.tgz" }}"#),
+        ),
+    ] {
+        let manifest = format!(r#"{{ "name": "{name}", "version": "1.0.0", {fields} }}"#);
+        let manifest = serde_json::from_str(&manifest).unwrap();
+        routes.insert(format!("/{file}.tgz"), tgz(manifest, 0));
+    }
     routes.insert(
         "/peer-a".to_string(),
         serde_json::to_vec(&make_packument("peer-a", &["1.0.0"], "1.0.0")).unwrap(),
@@ -175,6 +218,10 @@ fn client(fx: &Fixture) -> Arc<aube_registry::client::RegistryClient> {
 }
 
 async fn resolve(fx: &Fixture, accept_all: bool) -> LockfileGraph {
+    resolve_all(fx, accept_all, &["parent"]).await
+}
+
+async fn resolve_all(fx: &Fixture, accept_all: bool, names: &[&str]) -> LockfileGraph {
     let mut resolver = Resolver::new(client(fx))
         .with_supported_architectures(SupportedArchitectures {
             accept_all,
@@ -185,9 +232,11 @@ async fn resolve(fx: &Fixture, accept_all: bool) -> LockfileGraph {
             ..Default::default()
         });
     let mut manifest = PackageJson::default();
-    manifest
-        .dependencies
-        .insert("parent".to_string(), format!("{}/parent.tgz", fx.base));
+    for name in names {
+        manifest
+            .dependencies
+            .insert(name.to_string(), format!("{}/{name}.tgz", fx.base));
+    }
     resolver.resolve(&manifest, None).await.unwrap()
 }
 
@@ -273,6 +322,67 @@ async fn portable_lockfile_records_other_platform_url_optionals_with_integrity()
         "an optional whose download fails is skipped, not fatal"
     );
     assert!(package(&graph, "native-any").unwrap().integrity.is_some());
+    fx.server.abort();
+}
+
+/// The copy of a peer that a package's own parent takes from a URL is the one it
+/// gets below that parent, and only there: another parent of the same name and
+/// version leaves it the registry's.
+#[tokio::test]
+async fn a_peer_the_parent_takes_from_a_url_is_provided() {
+    let fx = fixture().await;
+    let graph = resolve_all(&fx, false, &["left", "right"]).await;
+
+    let below = |project: &str, name: &str, peer: &str| {
+        let mid = &package(&graph, project).unwrap().dependencies["mid"];
+        let mid = &graph.packages[&graph.edge_target("mid", mid).unwrap()];
+        let needs = graph.edge_target(name, &mid.dependencies[name]).unwrap();
+        let tail = &graph.packages[&needs].dependencies[peer];
+        let provider = &graph.packages[&graph.edge_target(peer, tail).unwrap()];
+        provider.local_source.is_some()
+    };
+    assert!(below("left", "needs-a", "peer-a"));
+    assert!(below("left", "needs-u", "peer-u"));
+    assert!(!below("right", "needs-a", "peer-a"));
+    assert!(!below("right", "also-needs-a", "peer-a"));
+
+    assert_eq!(crate::detect_unmet_peers(&graph), []);
+    let mut graph = graph;
+    for pkg in graph.packages.values_mut() {
+        if pkg.name == "peer-u" {
+            pkg.version = "2.0.0".to_string();
+        }
+    }
+    let unmet = crate::detect_unmet_peers(&graph);
+    let found: Vec<_> = unmet.iter().map(|peer| peer.found.as_deref()).collect();
+    assert_eq!(found, [Some("2.0.0")]);
+    fx.server.abort();
+}
+
+/// A member's missing peer takes the copy the workspace root has from a URL, though
+/// another member brings the same version from the registry.
+#[tokio::test]
+async fn a_members_peer_takes_the_url_copy_of_the_root() {
+    let fx = fixture().await;
+    let url = |name: &str| format!("{}/{name}.tgz", fx.base);
+    let manifests = [
+        (".", "peer-a", url("peer-a")),
+        ("app", "needs-a", url("needs-a")),
+        ("other", "peer-a", "1.0.0".to_string()),
+    ]
+    .map(|(path, name, spec)| {
+        let mut manifest = PackageJson::default();
+        manifest.dependencies.insert(name.to_string(), spec);
+        (path.to_string(), manifest)
+    });
+    let graph = Resolver::new(client(&fx))
+        .resolve_workspace(&manifests, None, &Default::default())
+        .await
+        .unwrap();
+
+    let needs = package(&graph, "needs-a").unwrap();
+    let provider = graph.edge_target("peer-a", &needs.dependencies["peer-a"]);
+    assert_eq!(provider.unwrap(), graph.importers["."][0].dep_path);
     fx.server.abort();
 }
 
