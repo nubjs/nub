@@ -552,6 +552,7 @@ fn links_outdated(
     project_dir: &Path,
     kind: Option<aube_lockfile::LockfileKind>,
     layout: &InstallLayoutState,
+    member_lockfiles: &BTreeMap<String, String>,
 ) -> bool {
     let revision = layout.links_revision;
     // 1: every format that leaves out peer contexts goes through one peer
@@ -562,7 +563,7 @@ fn links_outdated(
     }
     // 3: a git dependency in a directory of its repository was read from some
     // lockfiles as the repository's root.
-    if revision < 3 && locks_git_subpath(project_dir) {
+    if revision < 3 && locks_git_subpath(project_dir, member_lockfiles) {
         return true;
     }
     // 2: a package in the shared store is linked to the optional peers it
@@ -570,20 +571,15 @@ fn links_outdated(
     revision < 2 && installed_in_shared_store(project_dir)
 }
 
-/// Whether the project's lockfile, or a member's when there is none, names a
+/// Whether the project's lockfile, or one a member has of its own, names a
 /// package inside a git repository.
-fn locks_git_subpath(project_dir: &Path) -> bool {
-    let names_one = |dir: &Path| {
-        aube_lockfile::lockfile_to_read(dir).map(|(path, _)| {
+fn locks_git_subpath(project_dir: &Path, member_lockfiles: &BTreeMap<String, String>) -> bool {
+    std::iter::once(project_dir.to_path_buf())
+        .chain(member_lockfiles.keys().map(|dir| project_dir.join(dir)))
+        .filter_map(|dir| aube_lockfile::lockfile_to_read(&dir))
+        .any(|(path, _)| {
             std::fs::read_to_string(path).is_ok_and(|text| aube_lockfile::names_git_subpath(&text))
         })
-    };
-    names_one(project_dir).unwrap_or_else(|| {
-        aube_workspace::find_workspace_packages(project_dir)
-            .unwrap_or_default()
-            .iter()
-            .any(|member| names_one(member) == Some(true))
-    })
 }
 
 /// Whether the installed packages live in the shared store, read from the
@@ -601,6 +597,7 @@ fn installed_in_shared_store(project_dir: &Path) -> bool {
 fn outdated_links_lockfile(
     project_dir: &Path,
     layout: Option<&InstallLayoutState>,
+    member_lockfiles: &BTreeMap<String, String>,
 ) -> Option<String> {
     let layout = layout?;
     // No format requires a revision past the current one.
@@ -612,6 +609,7 @@ fn outdated_links_lockfile(
         project_dir,
         lockfile.as_ref().map(|(_, kind)| *kind),
         layout,
+        member_lockfiles,
     )
     .then(|| {
         lockfile.map_or_else(
@@ -660,8 +658,14 @@ pub fn known_linked_importers(project_dir: &Path) -> Option<BTreeSet<String>> {
 /// from the same lockfile, so nothing can match its packages to the graph.
 pub fn installed_links_outdated(project_dir: &Path) -> bool {
     let (_, state_path) = resolve_paths(project_dir);
-    read_or_migrate_fresh_state(&state_path)
-        .is_some_and(|state| outdated_links_lockfile(project_dir, state.layout.as_ref()).is_some())
+    read_or_migrate_fresh_state(&state_path).is_some_and(|state| {
+        outdated_links_lockfile(
+            project_dir,
+            state.layout.as_ref(),
+            &state.member_lockfile_hashes,
+        )
+        .is_some()
+    })
 }
 
 fn check_needs_install_inner(
@@ -731,7 +735,11 @@ fn check_needs_install_compute(
     // "no lockfile found" — see `active_lockfile` for the full resolution
     // order.
     let _diag_lock = aube_util::diag::Span::new(aube_util::diag::Category::Frozen, "lockfile_hash");
-    if let Some(linked_from) = outdated_links_lockfile(project_dir, state.layout.as_ref()) {
+    if let Some(linked_from) = outdated_links_lockfile(
+        project_dir,
+        state.layout.as_ref(),
+        &state.member_lockfile_hashes,
+    ) {
         return Some(format!(
             "node_modules was linked from {linked_from} by an older version"
         ));
@@ -3305,8 +3313,10 @@ mod tests {
         let mut layout: InstallLayoutState =
             serde_json::from_str(r#"{"linker":"isolated","direct_entries":{},"packages":{}}"#)
                 .expect("a state from before the field");
-        let outdated =
-            |kind, layout: &InstallLayoutState| links_outdated(&project_dir, kind, layout);
+        let member_lockfiles = BTreeMap::from([("packages/a".to_string(), String::new())]);
+        let outdated = |kind, layout: &InstallLayoutState| {
+            links_outdated(&project_dir, kind, layout, &member_lockfiles)
+        };
         for kind in [
             LockfileKind::Yarn,
             LockfileKind::YarnBerry,
@@ -3319,27 +3329,22 @@ mod tests {
         assert!(!outdated(None, &layout));
 
         // Revision 3 changed only what is read for a git dependency in a
-        // directory, which the lockfile says, or a member's without one.
-        let member = project_dir.join("packages/a");
-        std::fs::create_dir_all(&member).expect("member dir should write");
-        for (path, text) in [
-            ("package.json", r#"{"workspaces":["packages/*"]}"#),
-            ("packages/a/package.json", r#"{"name":"a"}"#),
-        ] {
-            std::fs::write(project_dir.join(path), text).expect("manifest should write");
-        }
+        // directory, which the project's lockfile or a member's own says.
         layout.links_revision = 2;
-        for dir in [&member, &project_dir] {
-            let lockfile = dir.join("pnpm-lock.yaml");
-            for (specifier, relinks) in [
-                ("github:org/mono#main", false),
-                ("github:org/mono#main&path:/packages/ui", true),
-            ] {
-                std::fs::write(&lockfile, format!("ui:\n  specifier: {specifier}\n"))
-                    .expect("lockfile should write");
-                assert_eq!(outdated(None, &layout), relinks, "{dir:?}: {specifier}");
-            }
-            std::fs::remove_file(&lockfile).expect("lockfile should remove");
+        let own_lockfiles = ["packages/a/pnpm-lock.yaml", "pnpm-lock.yaml"];
+        std::fs::create_dir_all(project_dir.join("packages/a")).expect("member should write");
+        let lock = |path, specifier| {
+            std::fs::write(project_dir.join(path), format!("specifier: {specifier}\n"))
+                .expect("lockfile should write");
+        };
+        for path in own_lockfiles {
+            lock(path, "github:org/mono#main");
+        }
+        assert!(!outdated(None, &layout));
+        for path in own_lockfiles {
+            lock(path, "github:org/mono#main&path:/packages/ui");
+            assert!(outdated(None, &layout), "{path}");
+            std::fs::remove_file(project_dir.join(path)).expect("lockfile should remove");
         }
 
         // Revision 2 changed only trees in the shared store, which the
@@ -3359,7 +3364,7 @@ mod tests {
         assert!(outdated(Some(LockfileKind::Yarn), &layout));
         assert!(outdated(None, &layout));
         assert_eq!(
-            outdated_links_lockfile(&project_dir, Some(&layout)).as_deref(),
+            outdated_links_lockfile(&project_dir, Some(&layout), &member_lockfiles).as_deref(),
             Some("the members' lockfiles")
         );
 
