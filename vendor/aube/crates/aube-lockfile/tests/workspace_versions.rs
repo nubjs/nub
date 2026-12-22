@@ -55,10 +55,6 @@ fn a_lockfile_keeps_each_projects_own_version() {
     }
 
     for kind in LockfileKind::ALL {
-        // The yarn writers list the root's ranges alone.
-        if matches!(kind, LockfileKind::Yarn | LockfileKind::YarnBerry) {
-            continue;
-        }
         let dir = tempfile::tempdir().unwrap();
         for (project, range, version) in PROJECTS {
             let mut manifest = serde_json::json!({

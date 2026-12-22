@@ -881,54 +881,39 @@ fn note_local_range<'a>(name: &'a str, range: &'a str, map: &mut BTreeMap<&'a st
 /// recover the ORIGINAL git descriptor a yarn v1 block header must carry
 /// (see [`write_classic`]). `parse_git_spec` returns `None` for plain
 /// semver / `file:` / `link:` / tarball ranges, so this only fires on a
-/// genuine git range — never shadowing the local-source path above.
+/// genuine git range — never shadowing the local-source path above. It also
+/// does for a hosted repository's page (`https://github.com/user/repo#ref`),
+/// which every package manager clones.
 fn note_git_range<'a>(name: &'a str, range: &'a str, map: &mut BTreeMap<&'a str, &'a str>) {
-    if crate::parse_git_spec(range).is_some() {
+    let url = range.split_once('#').map_or(range, |(url, _)| url);
+    if crate::parse_git_spec(range).is_some() || crate::parse_hosted_git(url).is_some() {
         map.entry(name).or_insert(range);
     }
 }
 
-/// The `resolved "<url>"` value yarn v1 writes for a git dependency.
+/// The `resolved "<url>"` value yarn v1 writes for a git dependency: which one goes by
+/// how `declared`, the block's range, asks for it.
 ///
-/// yarn's `resolved` form depends on how the dependency was DECLARED, not
-/// just where it resolves. Empirically (yarn 1.22), a hosted *shorthand*
-/// (`github:owner/repo#ref`, `owner/repo#ref`) resolves to the flat codeload
-/// tarball (`https://codeload.github.com/<owner>/<repo>/tar.gz/<sha>`), while
-/// a *URL* git spec (`git+https://…#<sha>`, `git+ssh://…`, `git://…`) is
-/// echoed back VERBATIM as the `resolved` URL, fragment and all. Emitting a
-/// codeload tarball for a `git+https` declaration makes yarn's GitFetcher
-/// fail `Invariant Violation: Commit hash required` on a frozen install,
-/// because it expects the commit on the URL fragment.
-///
-/// `declared` is the original descriptor recovered from the manifest (the
-/// block-header range). `None` only when there is no resolved commit to pin
-/// (the source never got an ls-remote pass) — the caller omits `resolved`.
+/// A hosted shorthand (`owner/repo#ref`, `github:owner/repo#ref`) gets the host's
+/// archive of the commit, which yarn fetches as a tarball. A URL is repeated with the
+/// commit for its fragment, and yarn's GitFetcher fails with `Commit hash required`
+/// without one. `None` when the source has no commit to pin.
 fn yarn_git_resolved(git: &crate::GitSource, declared: &str) -> Option<String> {
-    if git.resolved.is_empty() {
+    let commit = &git.resolved;
+    if commit.is_empty() {
         return None;
     }
-    // A URL-form git declaration is echoed verbatim. `parse_git_spec`
-    // returns a URL only for genuine URL specs (it expands bare/`github:`
-    // shorthands into a hosted URL but reports them here via the shorthand
-    // check below), so gate on the literal declared prefix instead.
-    let is_url_form = declared.starts_with("git+")
-        || declared.starts_with("git://")
-        || declared.starts_with("git@")
-        || declared.starts_with("ssh://")
-        || ((declared.starts_with("https://") || declared.starts_with("http://"))
-            && declared.contains(".git"));
-    if is_url_form {
-        // The declaration already carries the committish fragment yarn
-        // needs (`…#<sha>`); echo it unchanged.
-        return Some(declared.to_string());
+    if declared.contains("://") || declared.starts_with("git@") {
+        let url = declared.split_once('#').map_or(declared, |(url, _)| url);
+        return Some(format!("{url}#{commit}"));
     }
-    if let Some(hosted) = crate::parse_hosted_git(&git.url)
-        && let Some(tarball) = hosted.tarball_url(&git.resolved)
-    {
-        return Some(tarball);
-    }
-    let base = git.url.strip_prefix("git+").unwrap_or(&git.url);
-    Some(format!("{base}#{}", git.resolved))
+    let archive = crate::parse_hosted_git(&git.url).and_then(|host| host.tarball_url(commit));
+    // bun records seven digits of the commit, which only git can look up, and yarn
+    // reads the address as git's by its `git+`.
+    archive.or_else(|| {
+        let url = git.url.strip_prefix("git+").unwrap_or(&git.url);
+        Some(format!("git+{url}#{commit}"))
+    })
 }
 
 /// `text` as yarn v1 writes a key or a value: quoted unless it starts with a letter
@@ -1055,7 +1040,7 @@ pub fn write_classic(
         let mut patterns = patterns.remove(canonical_key).unwrap_or_default();
         // yarn links a project itself, and lists only one asked for by its path.
         if let Some(link @ LocalSource::Link(_)) = &pkg.local_source
-            && patterns.is_empty()
+            && !declared_local_range.contains_key(pkg.name.as_str())
             && graph
                 .importers
                 .contains_key(&aube_util::path::normalize_dep_path(&link.path_posix()))
@@ -1137,7 +1122,13 @@ pub fn write_classic(
         let field = |out: &mut String, name: &str, value: &str| {
             out.push_str(&format!("  {name} {}\n", classic_token(value)));
         };
-        field(&mut out, "version", &pkg.version);
+        // bun's lockfile has no version for a git or URL package. yarn takes the
+        // archive's own, but refuses the file over one that is none.
+        let version = match node_semver::Version::parse(&pkg.version) {
+            Ok(_) => pkg.version.as_str(),
+            Err(_) => "0.0.0",
+        };
+        field(&mut out, "version", version);
 
         // A `file:`/`link:`/`portal:` source has only its version.
         let archive = match &pkg.local_source {

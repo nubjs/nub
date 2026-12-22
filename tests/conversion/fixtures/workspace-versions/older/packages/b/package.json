@@ -1,0 +1,9 @@
+{
+  "name": "@versions/b",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "ms": "2.1.1",
+    "semver": "5.7.0"
+  }
+}

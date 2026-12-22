@@ -108,7 +108,12 @@ stage_fixture() {
   local fixture="$1" proj="$2"
   rm -rf "$proj"
   mkdir -p "$proj"
-  cp -R "$HERE/fixtures/$fixture/." "$proj/"
+  copy_fixture "$fixture" "$proj"
+}
+
+copy_fixture() {
+  cp -R "$HERE/fixtures/$1/." "$2/"
+  rm -rf "$2/older"
 }
 
 # assert_node_modules <proj> <log>
@@ -129,7 +134,9 @@ assert_node_modules() {
       failed=1
     fi
   done <<< "$deps"
-  node "$HERE/../lib/declared-versions.mjs" "$proj" >>"$log" 2>&1 || failed=1
+  node "$HERE/../lib/declared-versions.mjs" "$proj" >"$log.installed" 2>&1 || failed=1
+  diff "$log.locked" "$log.installed" >>"$log" 2>&1 \
+    || { echo "FAILED: installed other versions (>) than the source lockfile has (<)" >>"$log"; failed=1; }
   return $failed
 }
 
@@ -149,12 +156,9 @@ RESULTS=()
 FAILS=0
 XPASSES=0
 
-# leg <fixture> <source_pm> <target_pm> <proj> <log>
-# Runs one conversion leg: source PM installs → nub converts → target PM frozen-installs.
-leg() {
-  local fixture="$1" src_pm="$2" tgt_pm="$3" proj="$4" log="$5"
-
-  # ── Step 1: source PM writes its lockfile ─────────────────────────────────
+# source_install <source_pm> <proj> <log> — the source PM installs and writes its lockfile.
+source_install() {
+  local src_pm="$1" proj="$2" log="$3"
   case "$src_pm" in
     npm)
       # Run npm in-place (cd), NOT via `npm install --prefix "$proj"`: for a
@@ -191,6 +195,23 @@ leg() {
         || { echo "FAILED: no yarn.lock written" >>"$log"; return 1; }
       ;;
   esac
+}
+
+# leg <fixture> <source_pm> <target_pm> <proj> <log>
+# Runs one conversion leg: source PM installs → nub converts → target PM frozen-installs.
+leg() {
+  local fixture="$1" src_pm="$2" tgt_pm="$3" proj="$4" log="$5"
+
+  # ── Step 1: source PM writes its lockfile ─────────────────────────────────
+  # A fixture's `older/` holds manifests that pin older releases. The lockfile keeps
+  # those under the real ranges, so a target that picks versions afresh shows.
+  if [ -d "$HERE/fixtures/$fixture/older" ]; then
+    cp -R "$HERE/fixtures/$fixture/older/." "$proj/"
+    source_install "$src_pm" "$proj" "$log" || return 1
+    copy_fixture "$fixture" "$proj"
+  fi
+  source_install "$src_pm" "$proj" "$log" || return 1
+  node "$HERE/../lib/declared-versions.mjs" "$proj" >"$log.locked" 2>&1 || true
 
   # ── Step 2: nub pm use <target> converts the lockfile ─────────────────────
   local nub_pm_arg

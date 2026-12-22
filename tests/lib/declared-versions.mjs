@@ -1,5 +1,6 @@
-// Checks that every project of a workspace loads the major it declares: for each
-// dependency on a caret range, the copy Node finds from the project's own directory.
+// Prints the version every project of a workspace loads of each dependency, the copy
+// Node finds from the project's own directory, and fails where a caret range declares
+// another major.
 //
 // Usage: node declared-versions.mjs <workspace root>
 import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
@@ -18,11 +19,12 @@ function installed(from, name) {
 
 let wrong = 0;
 for (const project of [root, ...members]) {
-  for (const [name, range] of Object.entries(manifest(project).dependencies ?? {})) {
-    const major = /^\^([1-9]\d*)\./.exec(range)?.[1];
-    if (major === undefined) continue;
+  const { dependencies, devDependencies } = manifest(project);
+  for (const [name, range] of Object.entries({ ...dependencies, ...devDependencies })) {
     const version = installed(project, name);
-    if (version.split(".")[0] === major) continue;
+    console.log(`${manifest(project).name}: ${name} ${version}`);
+    const major = /^\^([1-9]\d*)\./.exec(range)?.[1];
+    if (major === undefined || version.split(".")[0] === major) continue;
     console.log(`FAILED: ${manifest(project).name} declares ${name}@${range} and loads ${version}`);
     wrong++;
   }

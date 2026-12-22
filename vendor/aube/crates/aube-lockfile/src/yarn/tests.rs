@@ -3457,6 +3457,176 @@ fn test_write_classic_git_dep_uses_declared_descriptor_and_codeload_resolved() {
     );
 }
 
+/// Whatever a git dependency asks for, its entry has the commit it was locked to, at
+/// the address yarn fetches such a declaration from.
+#[test]
+fn test_write_classic_pins_a_git_dependency_to_its_commit() {
+    let commit = "4ff48cec099f0514c3e9bbca18706c9c21122bfb";
+    let archive = format!("https://codeload.github.com/vercel/ms/tar.gz/{commit}");
+    for (declared, locked, resolved) in [
+        ("vercel/ms#main", commit, archive),
+        (
+            "vercel/ms#main",
+            "4ff48ce",
+            "git+https://github.com/vercel/ms.git#4ff48ce".to_string(),
+        ),
+        (
+            "https://github.com/vercel/ms#main",
+            commit,
+            format!("https://github.com/vercel/ms#{commit}"),
+        ),
+        (
+            "git+https://github.com/vercel/ms.git",
+            commit,
+            format!("git+https://github.com/vercel/ms.git#{commit}"),
+        ),
+    ] {
+        let source = LocalSource::Git(crate::GitSource {
+            url: "https://github.com/vercel/ms.git".to_string(),
+            committish: Some("main".to_string()),
+            resolved: locked.to_string(),
+            integrity: None,
+            subpath: None,
+        });
+        let ms = LockedPackage {
+            name: "ms".to_string(),
+            version: "2.1.3".to_string(),
+            dep_path: source.dep_path("ms"),
+            local_source: Some(source),
+            ..Default::default()
+        };
+        let graph = LockfileGraph {
+            packages: BTreeMap::from([(ms.dep_path.clone(), ms)]),
+            ..Default::default()
+        };
+        let out = tempfile::NamedTempFile::new().unwrap();
+        write_classic(out.path(), &graph, &make_manifest(&[("ms", declared)], &[])).unwrap();
+        let written = std::fs::read_to_string(out.path()).unwrap();
+        assert!(
+            written.contains(&format!("  resolved \"{resolved}\"\n")),
+            "{declared} at {locked}:\n{written}"
+        );
+    }
+}
+
+/// yarn answers one pattern with one version, links a project itself unless it is asked
+/// for by its path, and refuses a version that is none.
+#[test]
+fn test_write_classic_lists_what_yarn_looks_up() {
+    let locked = |name: &str, version: &str| LockedPackage {
+        name: name.to_string(),
+        version: version.to_string(),
+        dep_path: format!("{name}@{version}"),
+        ..Default::default()
+    };
+    let project = |name: &str| LockedPackage {
+        local_source: Some(LocalSource::Link(format!("packages/{name}").into())),
+        ..locked(name, "1.0.0")
+    };
+    let url = "https://example.com/archive.tgz";
+    let archive = LocalSource::RemoteTarball(crate::RemoteTarballSource {
+        url: url.to_string(),
+        integrity: String::new(),
+        git_hosted: false,
+    });
+    let packages = [
+        locked("dup", "1.2.0"),
+        locked("dup", "1.1.0"),
+        LockedPackage {
+            alias_of: Some("real".to_string()),
+            ..locked("alias", "1.0.0")
+        },
+        LockedPackage {
+            dependencies: BTreeMap::from([("alias".to_string(), "1.0.0".to_string())]),
+            ..locked("parent", "1.0.0")
+        },
+        LockedPackage {
+            local_source: Some(archive),
+            ..locked("archive", url)
+        },
+        project("by-path"),
+        project("by-range"),
+    ];
+    let direct = |name: &str, version: &str, range: &str| crate::DirectDep {
+        name: name.to_string(),
+        dep_path: format!("{name}@{version}"),
+        dep_type: DepType::Production,
+        specifier: Some(range.to_string()),
+    };
+    let root = [
+        ("dup", "1.2.0", "^1.0.0"),
+        ("parent", "1.0.0", "^1.0.0"),
+        ("archive", url, url),
+        ("by-path", "1.0.0", "file:packages/by-path"),
+    ];
+    let member = [("dup", "1.1.0", "^1.0.0"), ("by-range", "1.0.0", "^1.0.0")];
+    let importer = |deps: &[(&str, &str, &str)]| {
+        let deps = deps
+            .iter()
+            .map(|(name, version, range)| direct(name, version, range));
+        deps.collect::<Vec<_>>()
+    };
+    let graph = LockfileGraph {
+        importers: BTreeMap::from([
+            (".".to_string(), importer(&root)),
+            ("packages/by-path".to_string(), importer(&member)),
+            ("packages/by-range".to_string(), vec![]),
+        ]),
+        packages: packages.map(|pkg| (pkg.dep_path.clone(), pkg)).into(),
+        ..Default::default()
+    };
+    let manifest = make_manifest(&root.map(|(name, _, range)| (name, range)), &[]);
+
+    let out = tempfile::NamedTempFile::new().unwrap();
+    write_classic(out.path(), &graph, &manifest).unwrap();
+    let written = std::fs::read_to_string(out.path()).unwrap();
+    let (_, entries) = written.split_once("\n\n\n").unwrap();
+    let expected = r#""alias@npm:real@1.0.0":
+  version "1.0.0"
+
+"archive@https://example.com/archive.tgz":
+  version "0.0.0"
+  resolved "https://example.com/archive.tgz"
+
+"by-path@file:packages/by-path":
+  version "1.0.0"
+
+dup@1.1.0:
+  version "1.1.0"
+
+dup@^1.0.0:
+  version "1.2.0"
+
+parent@^1.0.0:
+  version "1.0.0"
+  dependencies:
+    alias "npm:real@1.0.0"
+"#;
+    assert_eq!(entries, expected);
+}
+
+/// A converted lockfile is what yarn 1.22 writes for the same versions: a plain
+/// `yarn install` leaves this one as it is.
+#[test]
+fn test_write_classic_byte_identical_to_yarn() {
+    let manifest = make_manifest(
+        &[
+            ("@types/ms", "^2.1.0"),
+            ("jsonfile", "^6.1.0"),
+            ("loose-envify", "^1.4.0"),
+            ("sv", "npm:semver@^7.6.3"),
+        ],
+        &[],
+    );
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/yarn-classic.package-lock.json");
+    let graph = crate::npm::parse(&source, &manifest).unwrap();
+    let out = tempfile::NamedTempFile::new().unwrap();
+    write_classic(out.path(), &graph, &manifest).unwrap();
+    let yarns = include_str!("../../tests/fixtures/yarn-classic.lock").replace("\r\n", "\n");
+    assert_eq!(std::fs::read_to_string(out.path()).unwrap(), yarns);
+}
+
 // When a git dep's original descriptor can't be recovered from the
 // manifest (e.g. a transitive git dep absent from every package.json), the
 // writer must REFUSE rather than emit the unmatchable expanded-URL header
