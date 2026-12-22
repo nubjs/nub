@@ -1802,7 +1802,7 @@ fn a_rebuild_of_a_package_that_builds_by_default_follows_the_last_install() {
     let bin = sbx.home.join("other-node");
     fs::create_dir_all(&bin).unwrap();
     let node = format!(
-        "#!/bin/sh\ncase \"$1\" in -v|--version) echo v99.0.0;; *) exec '{}' \"$@\";; esac\n",
+        "#!/bin/sh\ncase \"$1\" in -v|--version) echo $FAKE_NODE;; *) exec '{}' \"$@\";; esac\n",
         real_node().display()
     );
     fs::write(bin.join("node"), node).unwrap();
@@ -1810,19 +1810,24 @@ fn a_rebuild_of_a_package_that_builds_by_default_follows_the_last_install() {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path)));
     let path = path.unwrap();
-    for times in 1..=2 {
-        sbx.cmd()
-            .current_dir(&builds)
-            .env("PATH", &path)
-            .arg("rebuild")
-            .assert()
-            .success();
-        assert_eq!(ran(&builds), "v99.0.0\n".repeat(times));
-        assert_eq!(
-            ran(&skips),
-            first,
-            "the other Node's build is in its directory"
-        );
+    // With the settings of the install, then without the gate it ran.
+    for (node, age) in [("v99.0.0", "1440"), ("v98.0.0", "0")] {
+        for times in 1..=2 {
+            sbx.cmd()
+                .current_dir(&builds)
+                .env("PATH", &path)
+                .env("FAKE_NODE", node)
+                .env("npm_config_minimum_release_age", age)
+                .arg("rebuild")
+                .assert()
+                .success();
+            assert_eq!(ran(&builds), format!("{node}\n").repeat(times));
+            assert_eq!(
+                ran(&skips),
+                first,
+                "the other Node's build is in its directory"
+            );
+        }
     }
 }
 
