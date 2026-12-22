@@ -8,6 +8,7 @@
 pub mod compile;
 pub mod config_cache;
 pub mod incumbent;
+pub mod install_lock;
 pub mod node;
 pub mod pm;
 pub mod pnp;
