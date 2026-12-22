@@ -10,7 +10,7 @@
 set -eu
 
 # shellcheck source=../lib/host-guard.sh
-. "$(cd "$(dirname "$0")/../lib" && pwd)/host-guard.sh"
+. "$(dirname "$0")/../lib/host-guard.sh"
 require_disposable_host "the smoke downloads a Node and installs system packages"
 
 NUB="${1:?usage: no-node.sh <path-to-nub>}"
@@ -65,7 +65,9 @@ else
     fail "could not install the CA certificates, before Nub ran: $log"
   runs "a file" "TS-OK v" "$NUB" hello.ts
   runs "a script" RUN-42 "$NUB" run go
-  # The first line that links libatomic and is still released.
+  # The first line that links libatomic and is still released. Installing it works,
+  # because the library can come in a later step, as in a Dockerfile.
+  runs "node install" "Install it: apt-get" "$NUB" node install 26
   echo 26 > .node-version
   runs_once_installed "a file on a pinned Node" "TS-OK v26." "$NUB" hello.ts
   runs "a script on a pinned Node" RUN-42 "$NUB" run go

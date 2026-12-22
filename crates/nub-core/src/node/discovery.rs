@@ -108,7 +108,7 @@ pub enum DiscoveryError {
 
     /// The system's loader refused to start this Node, for want of a library in most
     /// cases. `node` is how to refer to it: its version and pin, or its path.
-    #[error("{}", format_cannot_start(.node, .failure))]
+    #[error("ERR_NUB_NODE_CANNOT_START: {}", format_cannot_start(.node, .failure))]
     CannotStart {
         node: String,
         failure: startup::StartFailure,
@@ -188,7 +188,7 @@ pub enum DiscoveryError {
 }
 
 fn format_cannot_start(node: &str, failure: &startup::StartFailure) -> String {
-    let mut text = format!("ERR_NUB_NODE_CANNOT_START: {node} {}", failure.reason());
+    let mut text = format!("{node} {}", failure.reason());
     if let Some(remedy) = failure.remedy() {
         text.push_str(&format!("\n\x20\x20{remedy}"));
     }
@@ -608,31 +608,25 @@ fn provision_unpinned_node() -> Result<ResolvedNode, DiscoveryError> {
 
 /// Refuse a Node from nub's store that can't start here, with what to do about it.
 fn started(node: ResolvedNode) -> Result<ResolvedNode, DiscoveryError> {
-    check_starts(
-        &node.version,
-        node.path.as_std_path(),
-        node.pin_source.as_deref(),
-    )?;
-    Ok(node)
-}
-
-/// [`started`] for the version `bin` in nub's store, pinned by `pin_source` if anything
-/// pins it.
-pub(crate) fn check_starts(
-    version: &NodeVersion,
-    bin: &Path,
-    pin_source: Option<&str>,
-) -> Result<(), DiscoveryError> {
+    let bin = node.path.as_std_path();
+    let version = &node.version;
     match startup::start_failure(bin, version, store_dir_of(bin)) {
-        None => Ok(()),
+        None => Ok(node),
         Some(failure) => Err(DiscoveryError::CannotStart {
-            node: match pin_source {
+            node: match &node.pin_source {
                 Some(source) => format!("Node {version} (pinned via {source})"),
                 None => format!("Node {version}"),
             },
             failure,
         }),
     }
+}
+
+/// What [`started`] says about the `version` at `bin` in nub's store, for a command that
+/// doesn't run it.
+pub(crate) fn why_it_cannot_start(version: &NodeVersion, bin: &Path) -> Option<String> {
+    let failure = startup::start_failure(bin, version, store_dir_of(bin))?;
+    Some(format_cannot_start(&format!("Node {version}"), &failure))
 }
 
 /// The highest SUPPORTED version in nub's store, ignoring any pin (`*` satisfies
@@ -3983,8 +3977,9 @@ mod tests {
         // `nub node install` errors with no pin (#294), so it is never offered
         // without a version.
         let msg = DiscoveryError::NoNodeOnPath.to_string();
+        let install = format!("nub node install {}", startup::unpinned_spec());
         assert!(
-            msg.contains("nub node install latest") && msg.contains("nub node pin <version>"),
+            msg.contains(&install) && msg.contains("nub node pin <version>"),
             "{msg}"
         );
         assert!(

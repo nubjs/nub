@@ -101,7 +101,7 @@ pub fn install_one(spec: &str, store: &Path, cwd: &Path) -> Result<InstallOutcom
     if let Ok(exact) = spec.trim().parse::<NodeVersion>()
         && version_dir_has_node(&store.join(exact.to_string()))
     {
-        return in_store(InstallOutcome::AlreadyCached(exact), store);
+        return Ok(InstallOutcome::AlreadyCached(exact));
     }
 
     let host = HostTarget::detect()
@@ -111,16 +111,15 @@ pub fn install_one(spec: &str, store: &Path, cwd: &Path) -> Result<InstallOutcom
     install_concrete(concrete, &host, store, cwd, None)
 }
 
-/// An install is done once the version starts here. When it can't, the download stays,
-/// so that installing what it needs is all that is left to do.
-fn in_store(outcome: InstallOutcome, store: &Path) -> Result<InstallOutcome> {
-    if let InstallOutcome::AlreadyCached(version) | InstallOutcome::Installed(version) = &outcome
-        && let Some(host) = HostTarget::detect()
-    {
-        let bin = node_binary_path(&store.join(version.to_string()), &host);
-        discovery::check_starts(version, &bin, None)?;
-    }
-    Ok(outcome)
+/// Why the version in `store` can't start here yet, if it can't. The install is done all
+/// the same: what is missing can come in a later step, as in a Dockerfile.
+pub fn start_warning(outcome: &InstallOutcome, store: &Path) -> Option<String> {
+    let (InstallOutcome::AlreadyCached(version) | InstallOutcome::Installed(version)) = outcome
+    else {
+        return None;
+    };
+    let bin = node_binary_path(&store.join(version.to_string()), &HostTarget::detect()?);
+    discovery::why_it_cannot_start(version, &bin)
 }
 
 /// The install body once a CONCRETE version is known: cache no-op → PATH skip →
@@ -135,7 +134,7 @@ fn install_concrete(
 ) -> Result<InstallOutcome> {
     // Already in nub's cache → no-op.
     if version_dir_has_node(&store.join(concrete.to_string())) {
-        return in_store(InstallOutcome::AlreadyCached(concrete), store);
+        return Ok(InstallOutcome::AlreadyCached(concrete));
     }
 
     // Already available on PATH (system / nvm) at the exact version → skip + report.
@@ -159,7 +158,7 @@ fn install_concrete(
 
     provision_node(&concrete, host, store_root_of(store), resolved_from)
         .with_context(|| format!("installing Node {concrete}"))?;
-    in_store(InstallOutcome::Installed(concrete), store)
+    Ok(InstallOutcome::Installed(concrete))
 }
 
 /// `provision_node` takes the cache *root* (it appends `node/` itself), whereas
