@@ -575,7 +575,8 @@ runs:
         # removed, and only nub's cache can answer. The project's pin keeps
         # taking a satisfying runner Node, as documented. On Windows the `nub` that
         # npm installs is a script that needs a node; the .exe beside it does not.
-        nub_bin="$(command -v nub.exe || command -v nub)"
+        nub_bin="$(command -v nub)"
+        [ ! -f "$nub_bin.exe" ] || nub_bin="$nub_bin.exe"
         nub_pin() { "$nub_bin" "$@"; }
         if [ -n "$want" ]; then
           nodeless_path=""
