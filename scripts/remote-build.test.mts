@@ -160,10 +160,6 @@ void test("jobScript(test) matches CI: whole workspace, real addon staged over t
 // whole suites went missing here while a comment asked for lockstep.
 void test("jobScript(test) runs every `cargo test` of CI's test job", () => {
   const elsewhere = new Map([
-    [
-      "cargo test -p nub-cli --features compile --test integration compile_artifact_process_bootstrap_topology -- --exact",
-      "one test of the integration target, which the job runs whole",
-    ],
     ["cargo test --locked", "macOS and Windows only; the clippy job runs it on Linux, as CI's does"],
     ["cargo test --locked -p libsui --lib", "macOS and Windows only"],
   ]);
@@ -172,7 +168,8 @@ void test("jobScript(test) runs every `cargo test` of CI's test job", () => {
       .replace(/\\\n\s*/g, " ")
       .split("\n")
       .filter((l) => !l.trim().startsWith("#"))
-      .flatMap((l) => l.match(/cargo test\b[^"')&|]*/)?.[0].trim() ?? []);
+      .flatMap((l) => l.match(/cargo test\b[^"')&|;]*/g) ?? [])
+      .map((cmd) => cmd.trim());
 
   const ci = readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8");
   const [, testJob] = ci.match(/\n  test:\n([\s\S]*?)\n  [\w-]+:\n/) ?? [];
@@ -181,7 +178,10 @@ void test("jobScript(test) runs every `cargo test` of CI's test job", () => {
   assert.ok(inCi.has("cargo test --no-fail-fast"), `parse broke: found only ${[...inCi].join(", ") || "nothing"}`);
 
   const here = new Set(cargoTests(jobScript("test", "fast")));
-  const missing = [...inCi].filter((cmd) => !here.has(cmd) && !elsewhere.has(cmd));
+  // A line that only names some tests of a target the job runs whole adds nothing to it.
+  const runs = (cmd: string) =>
+    [...here].some((whole) => cmd.startsWith(whole) && /^(\s+(--|--exact|[\w:]+))*$/.test(cmd.slice(whole.length)));
+  const missing = [...inCi].filter((cmd) => !runs(cmd) && !elsewhere.has(cmd));
   assert.deepEqual(missing, [], "CI's test job runs these and --job test does not");
   const stale = [...elsewhere.keys()].filter((cmd) => !inCi.has(cmd));
   assert.deepEqual(stale, [], "CI's test job no longer runs these; drop them from the exceptions");
