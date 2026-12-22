@@ -11,7 +11,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { appendFileSync, chmodSync, copyFileSync, cpSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, copyFileSync, cpSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { parseArgs, jobScript as rawJobScript, instanceCreateArgs, filterSourceFiles, rsyncPushArgs, placementCandidates, isStray, remoteJobCommand, sshArgs, sshCommand, vmKeyPath, bootReason, finishedJobExitCode, readProject, planSync, parsePoll, pollCommand, claimVm, execHeld } from "./remote-build.ts";
@@ -154,6 +154,56 @@ void test("jobScript(test) matches CI: whole workspace, real addon staged over t
   // clippy job's second leg is a subshell, `(cd crates/nub-native && cargo clippy …)`, and
   // a `\ncargo clippy` pattern would let exactly that shape through.
   assert.doesNotMatch(s, /cargo clippy/);
+});
+
+// A line CI runs and this job doesn't is a green that says nothing about those tests: twice,
+// whole suites went missing here while a comment asked for lockstep.
+void test("jobScript(test) runs every `cargo test` of CI's test job", () => {
+  const elsewhere = new Map([
+    ["cargo test --locked", "macOS and Windows only; the clippy job runs it on Linux, as CI's does"],
+    ["cargo test --locked -p libsui --lib", "macOS and Windows only"],
+  ]);
+  const cargoTests = (script: string) =>
+    script
+      .replace(/\\\n\s*/g, " ")
+      .split("\n")
+      .filter((l) => !l.trim().startsWith("#"))
+      .flatMap((l) => l.match(/cargo test\b[^"')&|;]*/g) ?? [])
+      .map((cmd) => cmd.trim());
+
+  const ci = readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8");
+  const [, testJob] = ci.match(/\n  test:\n([\s\S]*?)\n  [\w-]+:\n/) ?? [];
+  assert.ok(testJob, "could not locate the test job in ci.yml");
+  const inCi = new Set(cargoTests(testJob));
+  assert.ok(inCi.has("cargo test --no-fail-fast"), `parse broke: found only ${[...inCi].join(", ") || "nothing"}`);
+
+  const here = new Set(cargoTests(jobScript("test", "fast")));
+  // A line that only names some tests of a target the job runs whole adds nothing to it.
+  const wholeTargets = [...here].filter((cmd) => /^cargo test( --?\w[\w-]*( [\w,-]+)?)*$/.test(cmd));
+  const namesTestsOf = (whole: string, cmd: string) =>
+    cmd.startsWith(whole) && /^(\s+(--|--exact|[\w:]+))*$/.test(cmd.slice(whole.length));
+  const runs = (cmd: string) => here.has(cmd) || wholeTargets.some((whole) => namesTestsOf(whole, cmd));
+  const missing = [...inCi].filter((cmd) => !runs(cmd) && !elsewhere.has(cmd));
+  assert.deepEqual(missing, [], "CI's test job runs these and --job test does not");
+  const stale = [...elsewhere.keys()].filter((cmd) => !inCi.has(cmd));
+  assert.deepEqual(stale, [], "CI's test job no longer runs these; drop them from the exceptions");
+
+  const nodes = "tests/lib/side-nodes.sh";
+  assert.ok(testJob.includes(nodes), `CI's test job no longer runs ${nodes}`);
+  assert.ok(jobScript("test", "fast").includes(nodes), `--job test does not run ${nodes}`);
+});
+
+// Most tests skip a Node version that isn't there, and a skipped test reports a pass.
+void test("side-nodes.sh installs every Node version that a test names", () => {
+  const read = (path: string) => readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
+  const installed = read("tests/lib/side-nodes.sh").match(/^ {2}\d+\.\d+\.\d+/gm)?.map((v) => v.trim());
+  const suites = "crates/nub-cli/tests";
+  const named = readdirSync(new URL(`../${suites}`, import.meta.url))
+    .filter((file) => file.endsWith(".rs"))
+    .flatMap((file) => [...read(`${suites}/${file}`).matchAll(/TEST_NODE_BIN_(\d+)_(\d+)_(\d+)/g)])
+    .map((match) => match.slice(1).join("."));
+  assert.ok(named.length > 0, "found no version that a test names");
+  assert.deepEqual([...new Set(named)].filter((v) => !installed?.includes(v)), []);
 });
 
 // The adhoc job is the one whose payload RUNS the binary, so it inherits the test job's

@@ -9,7 +9,30 @@ use super::url::{
     is_public_npmjs_url, lookup_by_uri_prefix, normalize_registry_url, npmrc_uri_key_parts,
     package_scope, registry_uri_key,
 };
-use super::util::{non_empty, pem_value, proxy_url};
+use super::util::{non_empty, pem_value, proxy_url, read_pem};
+
+/// Whether an `.npmrc` key names a registry or how to authenticate to one:
+/// the keys [`NpmConfig::apply_tagged`] reads that are not engine settings.
+pub fn is_registry_npmrc_key(key: &str) -> bool {
+    key.starts_with('@')
+        || key.starts_with("//")
+        || matches!(
+            key,
+            "registry"
+                | "_auth"
+                | "_authToken"
+                | "_password"
+                | "username"
+                | "email"
+                | "always-auth"
+                | "always_auth"
+                | "ca"
+                | "cafile"
+                | "caFile"
+                | "cert"
+                | "key"
+        )
+}
 
 impl NpmConfig {
     /// Register default scope→registry mappings that aube ships with
@@ -555,28 +578,37 @@ impl NpmConfig {
                             );
                             entry.tls.cafile = Some(PathBuf::from(value));
                         }
-                        "cert" => {
-                            let entry = auth_entry_for_uri(
-                                &mut self.auth_by_uri,
-                                &mut self.scoped_auth_by_uri,
-                                &uri_key,
-                                scope,
-                            );
-                            entry.tls.cert = Some(pem_value(value));
-                            if scope.is_none() {
-                                explicit_uri_fields.insert((uri_key, "cert"));
+                        // npm reads only the file spelling, pnpm reads both.
+                        "cert" | "certfile" | "key" | "keyfile" => {
+                            let pem = if suffix.ends_with("file") {
+                                read_pem(&value)
+                            } else {
+                                Some(pem_value(value))
+                            };
+                            // A file that can't be read still overrides: falling
+                            // back would send an identity the config replaced. It
+                            // only clears, since a new empty entry would hide a
+                            // token set on a shorter prefix of this URL.
+                            let entry = match (&pem, scope) {
+                                (Some(_), _) => Some(auth_entry_for_uri(
+                                    &mut self.auth_by_uri,
+                                    &mut self.scoped_auth_by_uri,
+                                    &uri_key,
+                                    scope,
+                                )),
+                                (None, None) => self.auth_by_uri.get_mut(&uri_key),
+                                (None, Some(scope)) => self
+                                    .scoped_auth_by_uri
+                                    .get_mut(&uri_key)
+                                    .and_then(|scopes| scopes.get_mut(&scope.to_lowercase())),
+                            };
+                            let is_cert = suffix.starts_with("cert");
+                            if let Some(AuthConfig { tls, .. }) = entry {
+                                *(if is_cert { &mut tls.cert } else { &mut tls.key }) = pem;
                             }
-                        }
-                        "key" => {
-                            let entry = auth_entry_for_uri(
-                                &mut self.auth_by_uri,
-                                &mut self.scoped_auth_by_uri,
-                                &uri_key,
-                                scope,
-                            );
-                            entry.tls.key = Some(pem_value(value));
                             if scope.is_none() {
-                                explicit_uri_fields.insert((uri_key, "key"));
+                                let field = if is_cert { "cert" } else { "key" };
+                                explicit_uri_fields.insert((uri_key, field));
                             }
                         }
                         "always-auth" | "always_auth" => {
@@ -763,7 +795,14 @@ fn auth_entry_contains_env_ref(key: &str, value: &str) -> bool {
     auth_suffix(key).is_some_and(|suffix| {
         matches!(
             suffix,
-            "_authToken" | "_auth" | "username" | "_password" | "cert" | "key"
+            "_authToken"
+                | "_auth"
+                | "username"
+                | "_password"
+                | "cert"
+                | "key"
+                | "certfile"
+                | "keyfile"
         ) && (contains_env_ref(key) || contains_env_ref(value))
     })
 }

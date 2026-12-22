@@ -231,6 +231,8 @@ The binary carries its own Node, but Node and native addons link a few system li
 | Fedora, RHEL, Amazon Linux | `libatomic` |
 | Alpine | `libgcc`, `libstdc++` |
 
+Nub's own files ask for less than Node does. On both architectures they link only glibc's own libraries and `libgcc_s`, and start on glibc 2.18, where Node's builds need 2.28. The release builds them in a container with an old glibc, because a build on a newer system asks for that system's symbol versions. `scripts/elf-needs.mts` reads both facts out of every glibc file: in the release before anything is published, and for x64 in `compile-native.yml` on a pull request.
+
 When Node itself cannot start for this reason, Nub names the missing library and the package that provides it rather than passing the loader's message through. An addon that fails the same way is reported by Node, which names the library but not the package to install — the failure happens inside a process Nub has already handed control to.
 
 ## Verification

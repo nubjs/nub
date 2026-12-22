@@ -82,6 +82,51 @@ impl DevEngines {
     }
 }
 
+/// `engines`: a version range for each engine. pnpm also reads a `runtime`
+/// here, as in `devEngines`, for a project that needs it in production too.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Engines {
+    #[serde(flatten)]
+    ranges: BTreeMap<String, String>,
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "one_or_many_serialize"
+    )]
+    pub runtime: Vec<DevEngineDependency>,
+}
+
+impl Engines {
+    pub fn is_empty(&self) -> bool {
+        self.ranges.is_empty() && self.runtime.is_empty()
+    }
+}
+
+impl std::ops::Deref for Engines {
+    type Target = BTreeMap<String, String>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.ranges
+    }
+}
+
+impl std::ops::DerefMut for Engines {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.ranges
+    }
+}
+
+/// As tolerant as [`crate::engines_tolerant`], which reads the ranges.
+impl<'de> Deserialize<'de> for Engines {
+    fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(de)?;
+        let runtime = value.get("runtime").cloned().unwrap_or_default();
+        Ok(Self {
+            runtime: one_or_many_tolerant(runtime).map_err(serde::de::Error::custom)?,
+            ranges: crate::engines_tolerant(value).map_err(serde::de::Error::custom)?,
+        })
+    }
+}
+
 /// A single `devEngines.<slot>` dependency entry.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DevEngineDependency {
@@ -229,6 +274,16 @@ mod tests {
     fn missing_on_fail_is_none() {
         let d = parse(r#"{"runtime": {"name": "node", "version": "^22"}}"#).unwrap();
         assert_eq!(d.node_runtime().unwrap().on_fail, None);
+    }
+
+    #[test]
+    fn engines_keep_their_runtime_beside_the_ranges() {
+        let json = r#"{"node":">=22","runtime":{"name":"node","version":"24.4.1"}}"#;
+        let engines: Engines = serde_json::from_str(json).unwrap();
+        assert_eq!(engines.get("node").unwrap(), ">=22");
+        assert_eq!(engines.len(), 1);
+        assert_eq!(engines.runtime[0].version.as_deref(), Some("24.4.1"));
+        assert_eq!(serde_json::to_string(&engines).unwrap(), json);
     }
 
     #[test]

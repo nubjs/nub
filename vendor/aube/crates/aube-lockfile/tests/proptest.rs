@@ -1,5 +1,6 @@
 use aube_lockfile::{
-    DepType, DirectDep, LocalSource, LockedPackage, LockfileGraph, LockfileKind, LockfileSettings,
+    DepType, DirectDep, GitSource, LocalSource, LockedPackage, LockfileGraph, LockfileKind,
+    LockfileSettings, parse_git_spec, shared_local_dep_path,
 };
 use proptest::prelude::*;
 use std::collections::BTreeMap;
@@ -308,6 +309,93 @@ proptest! {
             .find(|pkg| pkg.name == "registry-pkg")
             .expect("registry package");
         prop_assert!(registry.local_source.is_none());
+    }
+
+    #[test]
+    fn github_repo_spellings_parse_to_one_git_source(
+        owner in "[a-z0-9][a-z0-9-]{0,12}",
+        repo in "[a-z0-9][a-z0-9._-]{0,12}",
+        git_ref in proptest::option::of("[a-z][a-z0-9.-]{0,8}"),
+        sha in "[0-9a-f]{40}",
+    ) {
+        prop_assume!(!repo.ends_with(".git"));
+        let fragment = git_ref.as_deref().map(|r| format!("#{r}")).unwrap_or_default();
+        let clone_url = format!("https://github.com/{owner}/{repo}.git");
+        let mut canonical = vec![
+            format!("{owner}/{repo}{fragment}"),
+            format!("{owner}/{repo}.git{fragment}"),
+            format!("github:{owner}/{repo}{fragment}"),
+            format!("github:{owner}/{repo}.git{fragment}"),
+            format!("https://github.com/{owner}/{repo}{fragment}"),
+            format!("https://github.com/{owner}/{repo}.git{fragment}"),
+            format!("http://www.github.com/{owner}/{repo}/{fragment}"),
+        ];
+        if let Some(r) = &git_ref {
+            canonical.push(format!("https://github.com/{owner}/{repo}/tree/{r}#readme"));
+        }
+        // Spellings `git+` keeps verbatim, whose stored URL is not the canonical one.
+        let verbatim = [
+            format!("git+https://github.com/{owner}/{repo}{fragment}"),
+            format!("git+ssh://git@github.com/{owner}/{repo}.git{fragment}"),
+        ];
+        for spec in canonical.iter().chain(&verbatim) {
+            let Some((url, committish, subpath)) = parse_git_spec(spec) else {
+                return Err(TestCaseError::fail(format!("{spec} did not parse as git")));
+            };
+            prop_assert_eq!(committish.as_deref(), git_ref.as_deref(), "{}", spec);
+            if canonical.contains(spec) {
+                prop_assert_eq!(url.as_str(), clone_url.as_str(), "{}", spec);
+            }
+            // Pinned, the source's lockfile spelling must name its own package key.
+            let source = LocalSource::Git(GitSource {
+                url,
+                committish: None,
+                resolved: sha.clone(),
+                integrity: None,
+                subpath,
+            });
+            prop_assert_eq!(
+                shared_local_dep_path("dep", &source.specifier()),
+                Some(source.dep_path("dep")),
+                "{}",
+                spec
+            );
+        }
+        // A lockfile stores the URL its writer cloned from, verbatim (pnpm
+        // writes a repo it reached over SSH in SCP form). Each stored spelling's
+        // edge must reach its package, and the spellings of one transport are
+        // one package.
+        let key_of = |url: &str| {
+            let source = LocalSource::Git(GitSource {
+                url: url.to_string(),
+                committish: None,
+                resolved: sha.clone(),
+                integrity: None,
+                subpath: None,
+            });
+            (source.dep_path("dep"), shared_local_dep_path("dep", &source.specifier()))
+        };
+        for group in [
+            vec![
+                clone_url.clone(),
+                format!("https://github.com/{owner}/{repo}"),
+                format!("http://github.com/{owner}/{repo}"),
+                format!("git+https://github.com/{owner}/{repo}.git"),
+                format!("git+https://github.com/{owner}/{repo}"),
+            ],
+            vec![
+                format!("git@github.com:{owner}/{repo}.git"),
+                format!("git+ssh://git@github.com/{owner}/{repo}.git"),
+                format!("ssh://git@github.com/{owner}/{repo}.git"),
+            ],
+        ] {
+            let (first, _) = key_of(&group[0]);
+            for stored in &group {
+                let (key, edge) = key_of(stored);
+                prop_assert_eq!(edge.as_ref(), Some(&key), "{}", stored);
+                prop_assert_eq!(&key, &first, "{}", stored);
+            }
+        }
     }
 
     #[test]

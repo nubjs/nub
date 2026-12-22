@@ -10,6 +10,8 @@ A peer binds to the nearest provider above the package: an ancestor, the importe
 
 Which provider a package sees depends on how it was reached, so one package can bind differently on different paths. Each distinct result is a separate entry in the lockfile, written `name@version(peer@version)`. `resolvePeersFromParents.ts` does the binding, and an out-of-range provider still binds, with a warning.
 
+A name that is also in the package's own `optionalDependencies` is no peer, unless the project ignores that dependency. The package keeps its own version whatever sits above it, and the lockfile lists no peer of that name.
+
 ## Hoisting a missing peer
 
 A peer no parent provides is hoisted to the importer from the versions the graph already holds, and required peers and peers some package bound from a parent go before optional ones.
@@ -86,7 +88,7 @@ Nub reuses one copy of a package for every importer, so keeping its peers would 
 
 Keeping what every copy agrees on matters because the two tools do not always bind alike from nothing. pnpm 10 binds a missing required peer to the highest version in the graph, even one out of range, where Nub installs one in range. Binding everything again would then move peers and add packages on an unrelated edit.
 
-A pnpm lockfile writes a resolved peer among the dependencies, so an edge can also be a dependency the package declares under the same name. The package's manifest is read for an edge that would go with nothing in range to replace it, and under pnpm 11 for any optional peer about to be replaced, because a declared dependency stays there and pnpm 10 binds the peer over it. It is also read to tell a peer named only in `peerDependenciesMeta`, and for a package Nub's compatibility database names a peer of. Releases before 0.11 recorded those as the package's own optional peers, and one the manifest does not declare is dropped.
+A pnpm lockfile writes a resolved peer among the dependencies, so an edge can also be a dependency the package declares under the same name. The package's manifest is read for an edge that would go with nothing in range to replace it, and for an optional peer about to be replaced. The package's own optional dependency stays. Another dependency stays under pnpm 11 while the lockfile records it as one: an optional peer that took its place is recorded as an optional dependency and bound again, which pnpm 10 does either way. What stays is held to the range the manifest gives it, since the recorded copy can be one another package provided. That takes the manifest of one version, from the bundled metadata or one small request, and not the package's history. Where it cannot be read, the section the lockfile records decides. The manifest is also read to tell a peer named only in `peerDependenciesMeta`, and for a package Nub's compatibility database names a peer of. Releases before 0.11 recorded those as the package's own optional peers, and one the manifest does not declare is dropped.
 
 ## Projects npm, Bun and Yarn manage
 
@@ -131,3 +133,4 @@ Revision history.
 
 - 2026-11-05 — Initial publication.
 - 2026-12-22 — Added what a resolve from an existing lockfile does with the peers it records, the rules by package manager, and what npm, Bun and Yarn load.
+- 2026-12-22 — Added what happens to a name that is a package's own dependency and its peer.

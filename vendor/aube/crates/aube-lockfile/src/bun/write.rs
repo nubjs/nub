@@ -1,5 +1,5 @@
 use super::projects::{self, Projects};
-use crate::{Error, LocalSource, LockedPackage, LockfileGraph};
+use crate::{DepType, Error, LocalSource, LockedPackage, LockfileGraph};
 use aube_util::path::{normalize_dep_path, normalize_lexical};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -89,11 +89,17 @@ pub fn write(
                 pairs.push(("bin".to_string(), bin.clone()));
             }
         }
-        if !pj.dependencies.is_empty() {
-            pairs.push(("dependencies".to_string(), json!(pj.dependencies)));
-        }
-        if !pj.dev_dependencies.is_empty() {
-            pairs.push(("devDependencies".to_string(), json!(pj.dev_dependencies)));
+        for (section, field, declared) in [
+            (DepType::Production, "dependencies", &pj.dependencies),
+            (DepType::Dev, "devDependencies", &pj.dev_dependencies),
+        ] {
+            let kept: BTreeMap<_, _> = declared
+                .iter()
+                .filter(|(name, _)| !(is_root && crate::replaced_by_optional(pj, name, section)))
+                .collect();
+            if !kept.is_empty() {
+                pairs.push((field.to_string(), json!(kept)));
+            }
         }
         if !pj.optional_dependencies.is_empty() {
             pairs.push((
@@ -439,6 +445,17 @@ pub fn write(
                 elems.push(Value::String(integrity));
             }
             Value::Array(elems)
+        } else if let Some(LocalSource::RemoteTarball(tarball)) = pkg.local_source.as_ref() {
+            // The same tuple with the URL: a registry-shaped entry sends bun
+            // and Nub to the registry for this name and version.
+            let mut elems = vec![
+                Value::String(format!("{ident_name}@{}", tarball.url)),
+                Value::Object(meta),
+            ];
+            if let Some(integrity) = pkg.integrity.clone().filter(|s| !s.is_empty()) {
+                elems.push(Value::String(integrity));
+            }
+            Value::Array(elems)
         } else {
             let ident = format!("{}@{}", ident_name, pkg.version);
             let integrity = pkg.integrity.clone().unwrap_or_default();
@@ -568,9 +585,9 @@ pub fn write(
         .map(|(segs, entry)| (segs.join("/"), entry))
         .collect();
 
-    // Echo back the parsed `configVersion` (default 1 for older v1.1
-    // lockfiles that predate the field) so a bun-bumped value round-
-    // trips instead of silently downgrading on re-emit.
+    // Echo back the parsed `configVersion` so a bun-bumped value round-
+    // trips instead of silently downgrading on re-emit. A lockfile written
+    // for the first time gets Bun's current one.
     let config_version = graph.bun_config_version.unwrap_or(1);
 
     // Collect top-level blocks bun understands natively. Overrides /
@@ -782,6 +799,14 @@ fn format_bun_lockfile(
                     }
                 }
                 out.push_str("  },\n");
+            }
+            // Bun writes this list a name per line.
+            serde_json::Value::Array(names) if k == "trustedDependencies" && !names.is_empty() => {
+                out.push_str(&format!("  {key_str}: [\n"));
+                for name in names {
+                    out.push_str(&format!("    {},\n", inline_json(name, 0)));
+                }
+                out.push_str("  ],\n");
             }
             serde_json::Value::Object(map) if !map.is_empty() => {
                 out.push_str(&format!("  {key_str}: {{\n"));

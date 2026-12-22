@@ -23,6 +23,11 @@
 #      copy and compare the SEMANTIC content, never the bytes (`add` ordering
 #      legitimately differs run-to-run). extract-graph.mjs + compare-graphs.mjs.
 #
+# A fixture whose spec has `keep:` lines goes through run_kept first: each of
+# those nub commands has nothing to change, so the lockfile the real PM wrote
+# must come out byte for byte as it was. That catches a command which rewrites
+# the file without something only the PM recorded there.
+#
 # We compare nub-<pm> vs real-<pm> ALWAYS — never cross-PM (PMs legitimately
 # resolve/dedup differently from each other; each nub-format must match ITS OWN
 # reference PM).
@@ -63,7 +68,7 @@ EXTRACT="$HERE/extract-graph.mjs"
 COMPARE="$HERE/compare-graphs.mjs"
 [ -f "$EXTRACT" ] && [ -f "$COMPARE" ] || { echo "error: extract/compare scripts missing in $HERE" >&2; exit 2; }
 
-ALL_FIXTURES=(m1-add-noconflict m3-add-dedup m5-remove-prune)
+ALL_FIXTURES=(m1-add-noconflict m3-add-dedup m5-remove-prune recorded-pnpm recorded-bun recorded-npm)
 FIXTURES=("$@")
 [ ${#FIXTURES[@]} -gt 0 ] || FIXTURES=("${ALL_FIXTURES[@]}")
 
@@ -105,12 +110,9 @@ wipe_node_modules() { find "$1" -name node_modules -type d -prune -exec rm -rf {
 stage_fixture() {
   local fixture="$1" proj="$2"
   rm -rf "$proj"; mkdir -p "$proj"
-  # Copy only package.json (and any extra manifest files) — NOT the `mutation`
-  # spec file, which is harness metadata, not project content.
-  cp "$HERE/fixtures/$fixture/package.json" "$proj/package.json"
-  for extra in pnpm-workspace.yaml .npmrc; do
-    [ -f "$HERE/fixtures/$fixture/$extra" ] && cp "$HERE/fixtures/$fixture/$extra" "$proj/$extra"
-  done
+  cp -R "$HERE/fixtures/$fixture/." "$proj/"
+  # The spec is harness metadata, not project content.
+  rm "$proj/mutation"
 }
 
 # Read a `<verb>: <args>` line from the fixture's mutation spec.
@@ -208,6 +210,24 @@ semantic_equal() {
   return 1
 }
 
+# Every `keep:` command of the fixture against its own copy of $3, the project as
+# the real PM installed it.
+run_kept() {
+  local fixture="$1" pm="$2" installed="$3" log="$4"
+  local lf proj args failed=0; lf="$(lockfile_of "$pm")"; proj="$(dirname "$installed")/kept"
+  while IFS= read -r args <&3; do
+    rm -rf "$proj"; cp -RP "$installed" "$proj"
+    # shellcheck disable=SC2086
+    ( cd "$proj" && step "$log" "nub $args (nothing to change)" "$NUB" $args ) \
+      || { echo "FAILED: nub $args errored" >>"$log"; failed=1; continue; }
+    cmp -s "$installed/$lf" "$proj/$lf" && continue
+    echo "FAILED: nub $args changed the $lf $pm wrote" >>"$log"
+    diff -u "$installed/$lf" "$proj/$lf" >>"$log" 2>&1
+    failed=1
+  done 3< <(sed -n 's/^keep: *//p' "$HERE/fixtures/$fixture/mutation")
+  return $failed
+}
+
 # One (fixture, pm) leg — run the whole mutation loop.
 run_leg() {
   local fixture="$1" pm="$2" log="$3"
@@ -225,6 +245,7 @@ run_leg() {
 
   real_install "$pm" "$nub_proj" "$log" || { echo "FAILED: baseline install ($pm) in nub copy" >>"$log"; return 1; }
   real_install "$pm" "$ref_proj" "$log" || { echo "FAILED: baseline install ($pm) in ref copy" >>"$log"; return 1; }
+  run_kept "$fixture" "$pm" "$nub_proj" "$log" || return 1
 
   nub_mutate "$nub_proj" "$log" "$verb" "$args" \
     || { echo "FAILED: nub $verb $args errored" >>"$log"; return 1; }
@@ -238,9 +259,10 @@ run_leg() {
 }
 
 skip_reason() {
-  # Hook for future PM-specific mutation cases (none yet). Mirrors conformance.
   local fixture="$1" pm="$2"
-  :
+  case "$fixture" in
+    recorded-*) [ "$fixture" = "recorded-$pm" ] || echo "$fixture holds what only ${fixture#recorded-} records" ;;
+  esac
 }
 
 expected_reason() {

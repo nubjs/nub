@@ -23,17 +23,19 @@ pub struct UnlinkArgs {
 /// After unlinking, run `aube install` to re-install dependencies from the registry.
 pub async fn run(args: UnlinkArgs) -> miette::Result<()> {
     let package = args.package.as_deref();
+    // The global form edits the registry alone; it reads a project only to
+    // name the entry when none is given.
+    if args.global {
+        return unlink_global(package);
+    }
     let cwd = crate::dirs::project_root()?;
     let _lock = crate::commands::take_project_lock(&cwd)?;
     let nm = super::project_modules_dir(&cwd);
 
-    if args.global {
-        return unlink_global(&cwd, package);
-    }
-
     match package {
         Some(name) => {
             // Remove a specific linked entry from node_modules/<name>
+            super::validate_link_name(name)?;
             let link_path = nm.join(name);
 
             let meta = link_path
@@ -138,12 +140,13 @@ pub async fn run(args: UnlinkArgs) -> miette::Result<()> {
 /// `aube unlink --global [<name>]`: remove an entry from the global
 /// link registry. With no name, use the current package.json's
 /// `name` field. Leaves project-level `node_modules` untouched.
-fn unlink_global(cwd: &std::path::Path, explicit_name: Option<&str>) -> miette::Result<()> {
+fn unlink_global(explicit_name: Option<&str>) -> miette::Result<()> {
     let global_links = aube_store::dirs::global_links_dir()
         .ok_or_else(|| miette!("could not determine global links directory"))?;
     let name = if let Some(n) = explicit_name {
         n.to_string()
     } else {
+        let cwd = crate::dirs::project_root()?;
         let manifest = aube_manifest::PackageJson::from_path(&cwd.join("package.json"))
             .map_err(miette::Report::new)
             .wrap_err("failed to read package.json")?;
@@ -152,15 +155,14 @@ fn unlink_global(cwd: &std::path::Path, explicit_name: Option<&str>) -> miette::
             .clone()
             .ok_or_else(|| miette!("package.json has no \"name\" field"))?
     };
+    super::validate_link_name(&name)?;
     let link_path = global_links.join(&name);
     if link_path.symlink_metadata().is_err() {
         return Err(miette!("{name} is not registered as a global link"));
     }
     aube_util::host_guard::check_persistent_write(&link_path, "global link registry")
         .map_err(|refusal| miette!("{refusal}"))?;
-    std::fs::remove_file(&link_path)
-        .into_diagnostic()
-        .wrap_err_with(|| format!("failed to remove {}", link_path.display()))?;
+    super::remove_dir_link(&link_path)?;
     eprintln!("Unlinked global {name}");
     Ok(())
 }
@@ -256,8 +258,6 @@ fn remove_if_external_symlink(
         }
     }
 
-    std::fs::remove_file(path)
-        .into_diagnostic()
-        .wrap_err_with(|| format!("failed to remove {}", path.display()))?;
+    super::remove_dir_link(path)?;
     Ok(true)
 }
