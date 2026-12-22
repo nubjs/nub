@@ -478,7 +478,7 @@ async fn run_filtered(
     // unlinks anything and every `postuninstall` after, each batch in
     // dependency order.
     let hook_projects: Vec<(std::path::PathBuf, aube_manifest::PackageJson)> =
-        install::order_lifecycle_manifests(hook_order)
+        install::order_lifecycle_manifests(hook_order, &super::discover_catalogs(&root)?)
             .into_iter()
             .filter_map(|(importer, manifest)| {
                 plan.iter()

@@ -146,6 +146,16 @@ The workspace's inter-package dependency graph is built from `package.json` mani
 
 **For `--filter-prod`:** same algorithm but `ignoreDevDeps: true` omits `devDependencies` when building edges. The `followProdDepsOnly` flag on the selector uses this prod-only graph for traversal.
 
+### Nub's project graph
+
+Nub builds one graph (`aube_workspace::graph::ProjectGraph`) for `--filter`'s `...` walks, `nub run -r`, recursive publishes and the order members' install scripts run in. It resolves each spec as step 3 does, reading a `catalog:` entry first.
+
+- A plain range on a sibling is an edge whenever the sibling's version meets it. pnpm needs `linkWorkspacePackages` for that and otherwise installs the registry's copy; Nub's installer links the sibling, as npm, Yarn 1 and Bun do, and the graph follows the link.
+- An unselected project still orders the selected ones around it, as in pnpm 11.28 and later: with `a → b → c` and only `a` and `c` selected, `c` runs first.
+- Projects in a dependency cycle share one batch, what the cycle needs runs before it, and what needs the cycle runs after. pnpm 11.28 and later refuse a cycle unless `ignoreWorkspaceCycles` is set.
+
+`tests/reference-answers/graph.json` records what pnpm 10, 11 and 12 select and in which order, and the engine's tests compare Nub with it.
+
 ---
 
 ## 6. Graph traversal algorithm (`_filterGraph` in `index.ts`)
@@ -333,3 +343,4 @@ Revision history, naming the pnpm source revision each pass was read against.
 - 2026-05-26 — Initial write-up. Source: pnpm/pnpm `main` branch, read directly via GitHub API.
 - 2026-08-28 — Converted the implementation checklist to plain bullets; the grammar is implemented in `crates/nub-core/src/workspace/filter.rs`.
 - 2026-11-03 — Glob dir matching is pnpm's default and legacy prefix matching an opt-in; the root's inclusion is per command; selectors apply in polarity runs. Read against pnpm 12's `workspace-projects-filter` crate, now vendored as `aube_workspace::selector`, which replaced `crates/nub-core/src/workspace/filter.rs`'s selector.
+- 2026-12-21 — Added Nub's project graph: which specs are edges, unselected projects and cycles.

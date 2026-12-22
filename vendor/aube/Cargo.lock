@@ -520,7 +520,7 @@ name = "aube-semver"
 version = "2.2.9"
 dependencies = [
  "node-semver",
- "regex",
+ "serde_json",
 ]
 
 [[package]]
@@ -594,9 +594,11 @@ version = "2.2.9"
 dependencies = [
  "aube-codes",
  "aube-manifest",
- "glob",
+ "aube-semver",
+ "aube-util",
  "miette",
  "pathdiff",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.20",
  "tracing",

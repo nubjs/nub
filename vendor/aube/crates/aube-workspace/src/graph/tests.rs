@@ -1,0 +1,217 @@
+use super::*;
+
+/// One graph over `(dir, manifest)` projects under `/ws`, printed as
+/// `project -> dependency` by directory.
+fn edges(projects: &[(&str, &str)], catalogs: &Catalogs, sections: Sections) -> Vec<String> {
+    let parsed: Vec<(PathBuf, PackageJson)> = projects
+        .iter()
+        .map(|(dir, manifest)| {
+            (
+                Path::new("/ws").join(dir),
+                serde_json::from_str(manifest).unwrap(),
+            )
+        })
+        .collect();
+    let borrowed: Vec<_> = parsed.iter().map(|(d, m)| (d.as_path(), m)).collect();
+    let graph = ProjectGraph::new(&borrowed, catalogs, sections);
+    (0..projects.len())
+        .flat_map(|idx| {
+            graph
+                .dependencies(idx)
+                .iter()
+                .map(move |&dep| format!("{} -> {}", projects[idx].0, projects[dep].0))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn one(spec: &str) -> bool {
+    let app = format!(r#"{{"name":"app","dependencies":{{"ui":"{spec}"}}}}"#);
+    let projects = [
+        ("app", app.as_str()),
+        ("ui", r#"{"name":"ui","version":"1.2.3"}"#),
+        ("other", r#"{"name":"other","version":"2.0.0"}"#),
+    ];
+    !edges(&projects, &Catalogs::default(), Sections::All).is_empty()
+}
+
+#[test]
+fn a_spec_is_an_edge_when_it_resolves_to_the_sibling() {
+    for spec in [
+        "workspace:*",
+        "workspace:^",
+        "workspace:~",
+        "workspace:^1.0.0",
+        "workspace:ui@*",
+        "workspace:../ui",
+        "link:../ui",
+        "file:../ui",
+        "../ui",
+        "npm:ui@^1.0.0",
+        // Nub links these four; pnpm takes the registry's copy unless
+        // `linkWorkspacePackages` is on, and has no edge.
+        "*",
+        "",
+        "^1.0.0",
+        "1.2.3",
+    ] {
+        assert!(one(spec), "{spec:?} names the sibling");
+    }
+    for spec in [
+        "workspace:^2.0.0",
+        "^2.0.0",
+        "npm:ui@^2.0.0",
+        "npm:left-pad@^1.0.0",
+        "link:../elsewhere",
+        "latest",
+        "git+https://example.com/acme/ui.git",
+        "acme/ui",
+        "https://example.com/ui.tgz",
+        // No catalog is configured.
+        "catalog:",
+    ] {
+        assert!(!one(spec), "{spec:?} does not name the sibling");
+    }
+}
+
+#[test]
+fn an_edge_goes_to_what_the_spec_names_rather_than_to_its_key() {
+    let projects = [
+        (
+            "app",
+            r#"{"name":"app","dependencies":{"ui":"workspace:other@*","kit":"workspace:../ui"}}"#,
+        ),
+        ("ui", r#"{"name":"ui","version":"1.0.0"}"#),
+        ("other", r#"{"name":"other"}"#),
+    ];
+    assert_eq!(
+        edges(&projects, &Catalogs::default(), Sections::All),
+        ["app -> ui", "app -> other"]
+    );
+}
+
+#[test]
+fn every_section_counts_and_production_leaves_out_dev() {
+    let projects = [
+        (
+            "app",
+            r#"{"name":"app",
+                "dependencies":{"a":"*"},
+                "devDependencies":{"b":"*","e":"workspace:*"},
+                "optionalDependencies":{"c":"*"},
+                "peerDependencies":{"d":"*","e":"^9"}}"#,
+        ),
+        ("a", r#"{"name":"a"}"#),
+        ("b", r#"{"name":"b"}"#),
+        ("c", r#"{"name":"c"}"#),
+        ("d", r#"{"name":"d"}"#),
+        ("e", r#"{"name":"e","version":"1.0.0"}"#),
+        (
+            "self",
+            r#"{"name":"self","devDependencies":{"self":"link:."}}"#,
+        ),
+    ];
+    let none = Catalogs::default();
+    assert_eq!(
+        edges(&projects, &none, Sections::All),
+        ["app -> a", "app -> b", "app -> c", "app -> d", "app -> e"]
+    );
+    assert_eq!(
+        edges(&projects, &none, Sections::Production),
+        ["app -> a", "app -> c", "app -> d"]
+    );
+}
+
+#[test]
+fn a_catalog_entry_stands_in_for_the_spec() {
+    let projects = [
+        (
+            "app",
+            r#"{"name":"app","dependencies":{"ui":"catalog:","kit":"catalog:next"}}"#,
+        ),
+        ("ui", r#"{"name":"ui","version":"1.0.0"}"#),
+        ("kit", r#"{"name":"kit","version":"1.0.0"}"#),
+    ];
+    let catalog = |name: &str, spec: &str| (name.to_string(), spec.to_string());
+    let catalogs = Catalogs::from([
+        ("default".into(), BTreeMap::from([catalog("ui", "^1.0.0")])),
+        ("next".into(), BTreeMap::from([catalog("kit", "^2.0.0")])),
+    ]);
+    assert_eq!(edges(&projects, &catalogs, Sections::All), ["app -> ui"]);
+}
+
+#[test]
+fn the_highest_matching_version_wins_among_projects_of_one_name() {
+    let projects = [
+        (
+            "app",
+            r#"{"name":"app","dependencies":{"ui":"workspace:^1.0.0"}}"#,
+        ),
+        ("ui-2", r#"{"name":"ui","version":"2.0.0"}"#),
+        ("ui-1.1", r#"{"name":"ui","version":"1.1.0"}"#),
+        ("ui-1.9", r#"{"name":"ui","version":"1.9.0"}"#),
+    ];
+    assert_eq!(
+        edges(&projects, &Catalogs::default(), Sections::All),
+        ["app -> ui-1.9"]
+    );
+}
+
+fn deps(edges: &[(usize, &[usize])]) -> BTreeMap<usize, BTreeSet<usize>> {
+    edges
+        .iter()
+        .map(|(idx, deps)| (*idx, deps.iter().copied().collect()))
+        .collect()
+}
+
+#[test]
+fn a_wave_needs_only_the_waves_before_it() {
+    // A diamond: 3 needs 1 and 2, which need 0; 4 stands alone.
+    let diamond = deps(&[(0, &[]), (1, &[0]), (2, &[0]), (3, &[1, 2]), (4, &[])]);
+    assert_eq!(waves(&diamond), [vec![0, 4], vec![1, 2], vec![3]]);
+    // 0 and 1 are a cycle over 2, and 3 needs the cycle.
+    let cycle = deps(&[(0, &[1]), (1, &[0, 2]), (2, &[]), (3, &[0])]);
+    assert_eq!(waves(&cycle), [vec![2], vec![0, 1], vec![3]]);
+    assert!(waves(&deps(&[])).is_empty());
+}
+
+#[test]
+fn a_chain_of_any_length_is_ordered() {
+    let n = 50_000;
+    let chain: BTreeMap<usize, BTreeSet<usize>> = (0..n)
+        .map(|idx| (idx, (idx + 1 < n).then_some(idx + 1).into_iter().collect()))
+        .collect();
+    let waves = waves(&chain);
+    assert_eq!((waves.len(), &waves[0]), (n, &vec![n - 1]));
+}
+
+#[test]
+fn order_reaches_through_projects_outside_the_selection() {
+    let app = PackageJson {
+        name: Some("app".into()),
+        dependencies: BTreeMap::from([("mid".into(), "*".into())]),
+        ..PackageJson::default()
+    };
+    let mid = PackageJson {
+        name: Some("mid".into()),
+        dependencies: BTreeMap::from([("base".into(), "*".into())]),
+        ..PackageJson::default()
+    };
+    let base = PackageJson {
+        name: Some("base".into()),
+        ..PackageJson::default()
+    };
+    let graph = ProjectGraph::new(
+        &[
+            (Path::new("/ws/app"), &app),
+            (Path::new("/ws/mid"), &mid),
+            (Path::new("/ws/base"), &base),
+        ],
+        &Catalogs::default(),
+        Sections::All,
+    );
+    assert_eq!(
+        graph.selected_dependencies(0, &BTreeSet::from([0, 2])),
+        BTreeSet::from([2])
+    );
+}

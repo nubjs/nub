@@ -146,7 +146,7 @@ fn detect_project_walk(cwd: &Path) -> Option<(Project, Vec<PathBuf>)> {
         // signal (detection, not config-consumption). Without either, a stray
         // `pnpm-workspace.yaml` must not make this dir the workspace root.
         let pnpm_ws = dir.join("pnpm-workspace.yaml");
-        if pnpm_ws.is_file() && crate::workspace::filter::pnpm_is_incumbent(&dir) {
+        if pnpm_ws.is_file() && pnpm_is_incumbent(&dir) {
             workspace_root = Some(dir.clone());
             if project_root.is_none() {
                 let pkg_path = dir.join("package.json");
@@ -171,6 +171,20 @@ fn detect_project_walk(cwd: &Path) -> Option<(Project, Vec<PathBuf>)> {
         manifest,
     })?;
     Some((project, walked))
+}
+
+/// Whether pnpm is the project's incumbent PM at `workspace_root` — the gate that
+/// guards every read of a pnpm-NAMED path. Two signals prove it: a committed
+/// `pnpm-lock.yaml` (it only exists if pnpm has run here), or the root manifest
+/// declaring pnpm in `packageManager` / `devEngines.packageManager`, which covers
+/// a fresh pnpm workspace before its first install (read through the CLI's own
+/// declaration reader, [`crate::incumbent`]). Both are detection, not
+/// config-consumption, so the brand hard gate permits them. A lone
+/// `pnpm-workspace.yaml` with neither stays unread. Checked at the workspace root
+/// only — the lockfile and the pin live beside `pnpm-workspace.yaml`.
+fn pnpm_is_incumbent(workspace_root: &Path) -> bool {
+    workspace_root.join("pnpm-lock.yaml").is_file()
+        || crate::incumbent::declared_pm_name(workspace_root).as_deref() == Some("pnpm")
 }
 
 /// A file's freshness stamp `(mtime, size)`, or `None` when it can't be stat'd

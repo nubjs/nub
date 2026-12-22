@@ -1,8 +1,8 @@
 # Workspace `--filter` / `-r` differential suite (vs real pnpm)
 
-This directory is a rigorous differential test of nub's workspace selection — `--filter`'s full grammar and `-r`/`--recursive` — against **real pnpm** as the ground-truth oracle. It exists because a `--filter` ellipsis-direction bug nearly shipped (leading-vs-trailing `...` was inverted) while in-crate coverage was thin: a selection or direction bug in `crates/nub-core/src/workspace/filter.rs` could silently change which packages a command touches. This suite makes that class of bug impossible to ship unseen — every selector form is run against both engines on the same workspace and the selected package sets are asserted equal.
+This directory is a rigorous differential test of nub's workspace selection — `--filter`'s full grammar and `-r`/`--recursive` — against **real pnpm** as the ground-truth oracle. It exists because a `--filter` ellipsis-direction bug nearly shipped (leading-vs-trailing `...` was inverted) while in-crate coverage was thin: a selection or direction bug in the engine's selector (`vendor/aube/crates/aube-workspace/src/selector.rs`) could silently change which packages a command touches. This suite makes that class of bug impossible to ship unseen — every selector form is run against both engines on the same workspace and the selected package sets are asserted equal.
 
-It complements the single in-crate regression (`ellipsis_direction_matches_pnpm` in `filter.rs`) with a broad external matrix across several workspace topologies. The in-crate tests check nub against nub's own model; this checks nub against pnpm's actual behavior.
+It complements the in-crate tests with a broad external matrix across several workspace topologies. Those compare the selector with pnpm answers recorded under `tests/reference-answers/`; this runs the installed pnpm.
 
 ## The loop
 
@@ -48,7 +48,7 @@ Exit code is **0** when every selector matches pnpm (known divergences are XFAIL
 
 ### Tier model
 
-Workspace selection is pure manifest analysis in `nub-core` — it does **not** branch on the Node fast-tier vs compat-tier split that PnP/transpile behavior does, and it does not depend on the Node version. So unlike `tests/pnp/`, this suite does **not** need a Node-version sweep: one run on any supported Node is representative. (The membership oracle does spawn Node to print the sentinel, but the *selection* under test is computed before any script runs.) The only environmental requirement is a real `pnpm` on `PATH`. CI should run this on one leg with pnpm installed.
+Workspace selection is pure manifest analysis in the engine — it does **not** branch on the Node fast-tier vs compat-tier split that PnP/transpile behavior does, and it does not depend on the Node version. So unlike `tests/pnp/`, this suite does **not** need a Node-version sweep: one run on any supported Node is representative. (The membership oracle does spawn Node to print the sentinel, but the *selection* under test is computed before any script runs.) The only environmental requirement is a real `pnpm` on `PATH`. CI should run this on one leg with pnpm installed.
 
 ## Known divergences
 
@@ -58,7 +58,7 @@ None. Triaged divergences are listed in `KNOWN_DIVERGENCES` in `run-filter-matri
 
 **pnpm:** `--filter ./dir` and `--filter {dir}` select a package **only when `dir` itself is that package's directory** (holds its `package.json`). They do **not** select packages nested *under* `dir` — that needs a glob (`./dir/*`, `{dir/*}`). This is pnpm's default glob dir-filtering (`useGlobDirFiltering` / `matchProjectsByGlob`): a literal selector glob-matches the workspace-relative dir, and a literal has no `**`, so it never reaches a nested child.
 
-**The fix:** `matches_pattern` (`crates/nub-core/src/workspace/filter.rs`, the `strip_prefix("./")` branch) previously treated a bare dir as a recursive parent (`rel_dir == p || rel_dir.starts_with("p/")`). It now matches only the exact package dir (`rel_dir == p`); recursion is opt-in via an explicit `*`/`**` glob, handled by the glob branch above it. The matrix re-asserts parity:
+**The fix:** the directory selector previously treated a bare dir as a recursive parent (`rel_dir == p || rel_dir.starts_with("p/")`). It now matches only the exact package dir (`rel_dir == p`); recursion is opt-in via an explicit `*`/`**` glob, handled by the glob branch above it. The matrix re-asserts parity:
 
 | selector | pnpm = nub |
 | --- | --- |
@@ -68,4 +68,4 @@ None. Triaged divergences are listed in `KNOWN_DIVERGENCES` in `run-filter-matri
 | `--filter ./packages/group` (dir IS a package, also a parent) | `{group}` |
 | `--filter ./packages/group/*` (glob) | `{groupchild}` |
 
-The sharper "dir is both a package and a parent" case is covered by the `dir-is-package-and-parent` topology, and the in-crate tests `dir_selector_matches_workspace_relative_path` + `bare_dir_selector_matches_package_not_its_nested_child` pin the rule.
+The sharper "dir is both a package and a parent" case is covered by the `dir-is-package-and-parent` topology, and the engine's own `no_wildcard_matches_exact_path_only` pins the rule.

@@ -338,7 +338,7 @@ pub fn pnpm_pin_ignored(cwd: &Path) -> bool {
 /// and as provisioning resolves the range against the registry.
 fn pnpm_range_allows(range: &str, version: &str) -> bool {
     match (
-        super::registry::PmRange::parse(range),
+        crate::tool_range::ToolRange::parse(range),
         semver::Version::parse(version),
     ) {
         (Some(range), Ok(version)) => range.matches(&version),
@@ -501,7 +501,7 @@ fn disagreement_warning(
     let parsed = semver::Version::parse(pm_bare).ok()?;
     let accepts = |(_, version): &(&str, Option<&str>)| {
         version.is_none_or(|range| {
-            crate::pm::registry::PmRange::parse(range).is_none_or(|req| req.matches(&parsed))
+            crate::tool_range::ToolRange::parse(range).is_none_or(|req| req.matches(&parsed))
         })
     };
     if same_pm.iter().any(accepts) {
@@ -1297,9 +1297,8 @@ pub fn yarn_range_major(version: &str) -> Option<u32> {
 /// "you already committed one" (the message must not instruct the user to do
 /// what they already did).
 ///
-/// This is a hand line-scan for one flat top-level `yarnPath:` key, mirroring
-/// `workspace::filter::read_pnpm_workspace`'s idiom — nub-core takes no YAML
-/// dependency. LIMITATION: only a single, top-level, unindented `yarnPath:`
+/// This is a hand line-scan for one flat top-level `yarnPath:` key, because
+/// nub-core takes no YAML dependency. LIMITATION: only a single, top-level, unindented `yarnPath:`
 /// entry is recognized; a nested or multi-document form is not (no real-world
 /// `.yarnrc.yml` nests `yarnPath`).
 pub fn committed_yarn_path(cwd: &Path) -> Option<PathBuf> {

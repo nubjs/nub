@@ -186,6 +186,19 @@ Key decisions:
 - **Multiple ranges (peer deps).** Out of scope — only the root `package.json` is read. Workspace package.jsons' `engines.node` are ignored; peer-dep range conjunction is npm's job.
 - **The `engines-strict` field in `.npmrc`.** Ignored. It is an npm-install concept and Nub's runtime path doesn't enforce it. Nub may warn on `engines-strict=true` + violation, but does not refuse to run.
 
+### How a range is read
+
+Every range naming a Node or package manager version is read by one type, `nub_core::tool_range::ToolRange`, over the port of npm's `semver` that installs use.
+
+So `>= 20 < 23`, `20 - 22`, `~> 20.11` and `>=20 ||` all mean what npm says they mean.
+
+- Comparators joined by commas (`>=22, <25`) are Cargo's grammar and npm rejects them. Nub accepts them, reads each as Cargo does, and writes npm's spelling back to `package.json`.
+- Picking a version follows npm's prerelease rule: a prerelease is picked only when the range names one of the same version. Checking the Node already active against `engines.node` admits any prerelease in the range, as npm and pnpm do, so `>=20` accepts a `27.0.0-nightly` build.
+- `devEngines.runtime` keeps the plain rule in both cases, as npm does.
+- Installs check a dependency's `engines.node` by the same rule, and an unreadable range is a mismatch.
+
+`tests/reference-answers/semver.json` records npm's answers for the ranges and versions the tests compare.
+
 ### Alias resolution
 
 For `.nvmrc` containing `lts/*` or `node`:
@@ -278,3 +291,4 @@ Every revision to this document, with the date and what changed.
 - 2026-11-03 — A PATH `node` that is a version manager's shim is no longer cached by `(path, mtime)`: its version is read on every launch, and the flag caches key on the version too.
 - 2026-11-04 — Recorded how discovery bounds a `node` that leads back to Nub: probes run at the recursion bound and skip such a candidate, every Nub process counts itself into a 64-level bound, and launching a known real Node clears the count.
 - 2026-11-11 — `.nvmrc` and `.node-version` are read with `#` comments and blank lines dropped, as the conventions matrix describes for nvm. A file left with more than one line is not a pin.
+- 2026-12-21 — Ranges are read by npm's grammar everywhere, through one type; recorded the comma form and where a prerelease counts.

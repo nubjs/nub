@@ -3,6 +3,8 @@
 use std::fmt;
 use std::str::FromStr;
 
+use crate::tool_range::ToolRange;
+
 /// A parsed Node.js version. Wraps `semver::Version` for correct ordering,
 /// display, and parsing (handles `v` prefix, prerelease, build metadata).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -123,17 +125,16 @@ impl NodeVersion {
     pub fn satisfies(&self, pin: &VersionPin) -> bool {
         match pin {
             // Prerelease included: `27.0.0-alpha.0.0.0` is neither `27.0.0` nor
-            // another alpha, and a partial pin never takes a prerelease (nvm's default).
-            VersionPin::Exact(v) => self == v,
+            // another alpha, and a partial pin never takes a prerelease (nvm's
+            // default). Build metadata never tells two versions apart.
+            VersionPin::Exact(v) => self.0.cmp_precedence(&v.0).is_eq(),
             VersionPin::MajorMinor(major, minor) => {
                 self.0.pre.is_empty()
                     && self.0.major == *major as u64
                     && self.0.minor == *minor as u64
             }
             VersionPin::Major(major) => self.0.pre.is_empty() && self.0.major == *major as u64,
-            // node-semver `||` semantics: the version satisfies the range when it
-            // matches ANY alternative.
-            VersionPin::Range(alternatives) => alternatives.iter().any(|req| req.matches(&self.0)),
+            VersionPin::Range(range) => range.matches(&self.0),
             // An alias (`latest`/`lts`/`lts/<codename>`/`rc/<major>`) can't be
             // satisfied by inspecting a concrete version — it must first resolve
             // to a concrete version against the dist index. Callers that handle
@@ -196,86 +197,26 @@ pub enum VersionPin {
     /// `^18 || >=20`) from `package.json#devEngines.runtime` /
     /// `package.json#engines.node` — the `engines.node` grammar. Never produced
     /// by `FromStr` (pin files keep the nvm grammar); constructed via
-    /// [`VersionPin::parse_allowing_ranges`]. node-semver `||` alternatives are
-    /// modeled as a non-empty list of `VersionReq`s with OR semantics (a version
-    /// satisfies the pin when it matches ANY of them). Resolves to the newest
-    /// published version satisfying it
-    /// (`version_management::node_index::resolve_range`).
-    Range(Vec<semver::VersionReq>),
+    /// [`VersionPin::parse_allowing_ranges`]. Resolves to the newest published
+    /// version satisfying it (`version_management::node_index::resolve_range`).
+    Range(ToolRange),
 }
 
 impl VersionPin {
     /// Parse a `devEngines.runtime.version` / `engines.node` value: everything
     /// `FromStr` accepts (exact / major / major.minor / alias) plus semver
-    /// ranges per the field's spec ("follows the `engines.node` format").
-    /// Handled grammar beyond `FromStr`: space-separated AND-comparators
-    /// (`>=20 <23`), operator-space form (`>= 20`), hyphen ranges (`20 - 22`),
-    /// and `||` alternatives (`^18 || >=20`) — each alternative bridged to the
-    /// comma form Cargo's `semver` crate wants. Every alternative must parse, or
-    /// the whole spec errors (the caller warns and falls through to the next pin
-    /// source — never silently half-honors a range).
+    /// ranges per the field's spec ("follows the `engines.node` format"), read
+    /// as npm reads them ([`ToolRange`]). A spec npm rejects errors, and the
+    /// caller warns and falls through to the next pin source. So does a blank one,
+    /// npm's `*`: it asks for nothing, so it is no pin.
     pub(crate) fn parse_allowing_ranges(s: &str) -> Result<Self, VersionParseError> {
-        if let Ok(pin) = s.parse::<VersionPin>() {
-            return Ok(pin);
-        }
-        let raw = s.trim();
-        let alternatives: Result<Vec<semver::VersionReq>, _> = raw
-            .split("||")
-            .map(|alt| semver::VersionReq::parse(&normalize_node_range(alt.trim())))
-            .collect();
-        match alternatives {
-            Ok(alts) if !alts.is_empty() => Ok(Self::Range(alts)),
-            _ => Err(VersionParseError(raw.to_string())),
-        }
+        s.parse::<VersionPin>().or_else(|_| {
+            ToolRange::parse(s)
+                .filter(|_| !s.trim().is_empty())
+                .map(Self::Range)
+                .ok_or_else(|| VersionParseError(s.trim().to_string()))
+        })
     }
-}
-
-/// Bridge one node-semver alternative (no `||` — the caller splits those) to the
-/// grammar Cargo's `semver` crate parses:
-///   - hyphen ranges: `20.0.0 - 22.1.0` → `>=20.0.0, <=22.1.0`;
-///   - space-separated AND-comparators: `>=20 <23` → `>=20, <23`;
-///   - operator-space form (legal node-semver): `>= 20` → `>=20`;
-///   - bare versions: `20.11` → `=20.11`. The `semver` crate reads an
-///     operator-less version as a caret requirement, node-semver as an X-range,
-///     so `20.11.0 || 22` would otherwise admit 20.18.0;
-///   - a `v` before a version, which node-semver allows in every comparator:
-///     `>=v20.0.0` → `>=20.0.0`.
-///
-/// Other operator-prefixed comparators and already-comma'd specs pass through
-/// untouched. A dangling trailing operator is kept verbatim so the parse fails
-/// (better an honest error than a silently dropped comparator).
-fn normalize_node_range(spec: &str) -> String {
-    if spec.contains(',') {
-        return spec.to_string();
-    }
-    let bare = |version: &'_ str| version.strip_prefix('v').unwrap_or(version).to_string();
-    if let Some((lo, hi)) = spec.split_once(" - ") {
-        return format!(">={}, <={}", bare(lo.trim()), bare(hi.trim()));
-    }
-    let mut comparators: Vec<String> = Vec::new();
-    let mut pending_op: Option<&str> = None;
-    for token in spec.split_whitespace() {
-        if matches!(token, ">" | "<" | ">=" | "<=" | "=" | "^" | "~") {
-            pending_op = Some(token);
-            continue;
-        }
-        let version_at = token
-            .find(|c: char| !matches!(c, '>' | '<' | '=' | '^' | '~'))
-            .unwrap_or(token.len());
-        let (op, version) = token.split_at(version_at);
-        let version = bare(version);
-        if let Some(pending) = pending_op.take() {
-            comparators.push(format!("{pending}{op}{version}"));
-        } else if op.is_empty() && version.starts_with(|c: char| c.is_ascii_digit()) {
-            comparators.push(format!("={version}"));
-        } else {
-            comparators.push(format!("{op}{version}"));
-        }
-    }
-    if let Some(op) = pending_op {
-        comparators.push(op.to_string());
-    }
-    comparators.join(", ")
 }
 
 impl FromStr for VersionPin {
@@ -450,6 +391,34 @@ mod tests {
         assert!(!NodeVersion::new(22, 0, 0).satisfies(&wild));
         // Garbage errors — the caller falls through to the next pin source.
         assert!(VersionPin::parse_allowing_ranges("not-a-version").is_err());
+    }
+
+    /// Against npm's own answers, recorded by tests/reference-answers/record.mjs.
+    #[test]
+    fn a_range_pin_picks_the_versions_npm_does() {
+        let recorded: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../tests/reference-answers/semver.json"
+        ))
+        .unwrap();
+        let versions: Vec<NodeVersion> = recorded["versions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|version| version.as_str().unwrap().parse().unwrap())
+            .collect();
+        for row in recorded["pins"].as_array().unwrap() {
+            let spec = row[0].as_str().unwrap();
+            let picked: Option<String> = VersionPin::parse_allowing_ranges(spec).ok().map(|pin| {
+                let verdict =
+                    |version: &NodeVersion| ['n', 'Y'][usize::from(version.satisfies(&pin))];
+                versions.iter().map(verdict).collect()
+            });
+            assert_eq!(
+                picked.as_deref(),
+                row[1].as_str(),
+                "{spec:?} at {versions:?}"
+            );
+        }
     }
 
     #[test]

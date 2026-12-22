@@ -318,7 +318,7 @@ pub fn discover_node(cwd: &Path) -> Result<ResolvedNode, DiscoveryError> {
             let path_node = shell_path_node(Some(pin_source.clone()));
             if let Ok(node) = &path_node {
                 let node = node.clone();
-                if node.version.satisfies(&parsed_pin) {
+                if active_node_satisfies(&node.version, &pin_str, &parsed_pin, &pin_source) {
                     return Ok(node);
                 }
                 // PATH node doesn't satisfy — try nub's own download store, then nvm.
@@ -353,6 +353,18 @@ pub fn discover_node(cwd: &Path) -> Result<ResolvedNode, DiscoveryError> {
             }
         }
     }
+}
+
+/// Whether a Node that is already active meets the winning pin. `engines` states
+/// what the project runs on rather than which release to fetch, so npm and pnpm
+/// let a prerelease through there: on `27.0.0-nightly`, `>=20` is met. Every other
+/// source, `devEngines.runtime` included, is read as npm reads it, where a
+/// prerelease has to be named.
+fn active_node_satisfies(version: &NodeVersion, raw: &str, pin: &VersionPin, source: &str) -> bool {
+    version.satisfies(pin)
+        || (source == ENGINES_NODE_SOURCE
+            && !version.0.pre.is_empty()
+            && crate::tool_range::engines_admit(raw, &version.0))
 }
 
 /// A NON-SPAWNING, NON-NETWORKING, NON-PROVISIONING variant of [`discover_node`]
@@ -397,7 +409,7 @@ pub fn discover_node_cached(cwd: &Path) -> Option<ResolvedNode> {
             let parsed_pin = concretize_alias(parsed_pin, &pin_str);
             // PATH node, version from cache only — and only if it satisfies the pin.
             if let Some(node) = shell_path_node_cached(Some(pin_source.clone())) {
-                if node.version.satisfies(&parsed_pin) {
+                if active_node_satisfies(&node.version, &pin_str, &parsed_pin, &pin_source) {
                     return Some(node);
                 }
             }
@@ -494,8 +506,8 @@ pub fn discover_or_provision_node(cwd: &Path) -> Result<ResolvedNode, DiscoveryE
                 // A devEngines.runtime / engines.node semver range resolves to
                 // the newest published version satisfying it
                 // (node-version-management.md §Resolution order).
-                VersionPin::Range(alternatives) => {
-                    crate::version_management::node_index::resolve_range(alternatives, &index)
+                VersionPin::Range(range) => {
+                    crate::version_management::node_index::resolve_range(range, &index)
                 }
                 _ => crate::version_management::node_index::resolve_spec(&raw, &index),
             }
@@ -571,22 +583,19 @@ fn provision_unpinned_node() -> Result<ResolvedNode, DiscoveryError> {
     })
 }
 
-/// The highest SUPPORTED version in nub's store, ignoring any pin (`*` satisfies
-/// every version). Backs the unpinned store-first path. Sub-floor cached versions
+/// The highest SUPPORTED release in nub's store, ignoring any pin. Backs the
+/// unpinned store-first path. Sub-floor cached versions
 /// (e.g. a leftover `nub node pin 16` the user later unpinned) are filtered out so
 /// an unpinned run falls through to downloading `latest` instead of dead-ending on
 /// `Unsupported`. The filter runs before selection: the 19.x / 20.0–20.5 gap sorts
 /// above a usable 18.19, so the highest cached version is not always a supported one.
 /// Parameterized over `store` for testability; `highest_store_node` is the wrapper.
 fn highest_store_node_in(store: &Path) -> Option<ResolvedNode> {
-    nub_store_node_where(
-        store,
-        &VersionPin::Range(vec![semver::VersionReq::STAR]),
-        NodeVersion::is_supported,
-    )
-    .map(|node| ResolvedNode {
-        cache_fallback: true,
-        ..node
+    nub_store_node_where(store, |v| v.0.pre.is_empty() && v.is_supported()).map(|node| {
+        ResolvedNode {
+            cache_fallback: true,
+            ..node
+        }
     })
 }
 
@@ -1129,7 +1138,7 @@ pub fn engines_disagreement_warning(cwd: &Path, node: &ResolvedNode) -> Option<S
         // the chain could honor must not be silently un-comparable here.
         && let Ok(pin) = VersionPin::parse_allowing_ranges(&range)
         && !matches!(pin, VersionPin::Alias(_))
-        && !node.version.satisfies(&pin)
+        && !active_node_satisfies(&node.version, &range, &pin, &engines_source)
     {
         warnings.push(format!(
             "Warning: Node {} is pinned via {pin_source}, but {engines_source} requires \
@@ -2508,17 +2517,13 @@ fn concretize_alias_in(pin: VersionPin, raw: &str, cache_root: &Path, mirror: &s
 /// satisfying the pin. Parameterized over `store` so it's testable without
 /// mutating the process env (XDG_CACHE_HOME); `nub_store_node` is the wrapper.
 fn nub_store_node_in(store: &Path, pin: &VersionPin) -> Option<ResolvedNode> {
-    nub_store_node_where(store, pin, |_| true)
+    nub_store_node_where(store, |v| v.satisfies(pin))
 }
 
-/// [`nub_store_node_in`], keeping only versions `keep` accepts BEFORE the highest
-/// is chosen — a filter applied after selection would discard a usable lower
-/// version whenever the highest one is rejected.
-fn nub_store_node_where(
-    store: &Path,
-    pin: &VersionPin,
-    keep: impl Fn(&NodeVersion) -> bool,
-) -> Option<ResolvedNode> {
+/// The highest stored version `keep` accepts. The filter runs BEFORE the highest
+/// is chosen — applied after, it would discard a usable lower version whenever the
+/// highest one is rejected.
+fn nub_store_node_where(store: &Path, keep: impl Fn(&NodeVersion) -> bool) -> Option<ResolvedNode> {
     let mut candidates: Vec<(NodeVersion, Utf8PathBuf)> = fs::read_dir(store)
         .ok()?
         .filter_map(|entry| {
@@ -2527,7 +2532,7 @@ fn nub_store_node_where(
             let bin = store_node_binary(&entry.path())?;
             Some((version, bin))
         })
-        .filter(|(v, _)| v.satisfies(pin) && keep(v))
+        .filter(|(v, _)| keep(v))
         .collect();
 
     // Highest matching version wins (mirrors scan_nvm).

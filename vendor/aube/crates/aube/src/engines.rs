@@ -164,19 +164,19 @@ fn probe_node_version(program: &std::path::Path) -> Option<String> {
     probed
 }
 
-/// Test whether `version` satisfies `range`. A version or range we can't
-/// parse is treated as "no opinion" (returns `true`) — matches pnpm's
-/// leniency and avoids failing installs over malformed `engines.<key>`
-/// fields or unusual binaries that report non-standard version strings
-/// (e.g. nightly builds, custom forks).
+/// Whether `version` meets an `engines.<key>` range, as npm and pnpm check it:
+/// prereleases count (`>=20` admits `27.0.0-nightly`), an empty range asks for
+/// nothing, and a range npm rejects is met by no version.
+///
+/// A `version` npm can't read passes. pnpm stops the install there instead, but
+/// it is the running binary's own report (a custom Node build), which says
+/// nothing about the package.
 fn version_satisfies(version: &str, range: &str) -> bool {
-    let Ok(v) = node_semver::Version::parse(version) else {
+    let Some(version) = aube_semver::Version::parse(version) else {
         return true;
     };
-    let Ok(r) = aube_semver::parse_range(range) else {
-        return true;
-    };
-    r.satisfies_node(&v)
+    range.is_empty()
+        || aube_semver::Range::parse_for_engines(range).is_some_and(|r| r.satisfies(&version))
 }
 
 /// Check a single field in an `engines` map. Returns the declared range
@@ -531,9 +531,16 @@ mod tests {
     }
 
     #[test]
-    fn unparseable_range_is_permissive() {
-        // Some real packages ship nonsense here; we don't want to block on it.
-        assert!(version_satisfies("18.0.0", "this-is-not-a-range"));
+    fn engines_ranges_are_checked_as_npm_and_pnpm_check_them() {
+        // A prerelease counts, unlike when a version is being picked.
+        assert!(version_satisfies("27.0.0-nightly20261221abcdef", ">=20"));
+        assert!(version_satisfies("22.0.0-rc.1", "22"));
+        assert!(!version_satisfies("22.0.0-rc.1", ">=22.0.0"));
+        // No version meets a range npm rejects; an empty one asks for nothing.
+        assert!(!version_satisfies("18.0.0", "this-is-not-a-range"));
+        assert!(version_satisfies("18.0.0", ""));
+        // A custom Node build's own version isn't the package's fault.
+        assert!(version_satisfies("my-node", ">=20"));
     }
 
     #[test]

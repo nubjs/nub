@@ -99,6 +99,30 @@ pub fn parse_workspace_spec(spec: &str) -> Option<WorkspaceSpec<'_>> {
     Some(WorkspaceSpec::Range(tail))
 }
 
+/// Whether an importer's dependency on a workspace member's name gets the
+/// member, rather than the registry's package. `workspace` says the range
+/// followed the `workspace:` protocol, and `satisfies` whether the member's
+/// version meets a range, `None` for text that is no range.
+///
+/// The resolver links by this and the project graph orders by it, so what runs
+/// first is what was linked.
+pub fn range_binds_member(
+    range: &str,
+    workspace: bool,
+    satisfies: impl FnOnce(&str) -> Option<bool>,
+) -> bool {
+    match range {
+        // Even at a placeholder version such as `0.0.0-0`.
+        "" | "*" => true,
+        // pnpm's "track the local copy" sigils.
+        "^" | "~" if workspace => true,
+        // `workspace:` never means the registry, so a tail that is no range is
+        // the member's directory, as Bun and Yarn 1 write it
+        // (`workspace:packages/x`).
+        _ => satisfies(range).unwrap_or(workspace),
+    }
+}
+
 /// The member a `workspace:` spec names, when it names one that the
 /// dependency key does not. `None` for the plain and path forms, whose
 /// member comes from the key or the directory instead.
@@ -207,6 +231,30 @@ mod tests {
         assert_eq!(workspace_alias_target("workspace:pkg2@*"), Some("pkg2"));
         assert_eq!(workspace_alias_target("workspace:*"), None);
         assert_eq!(workspace_alias_target("workspace:../pkg2"), None);
+    }
+
+    #[test]
+    fn a_range_binds_a_member_by_the_sigils_then_by_version() {
+        let binds = |range: &str, workspace: bool| {
+            range_binds_member(range, workspace, |range| match range {
+                "^1.0.0" => Some(true),
+                "^2.0.0" => Some(false),
+                _ => None,
+            })
+        };
+        for sigil in ["", "*", "^", "~"] {
+            assert!(
+                binds(sigil, true),
+                "workspace:{sigil} must track the local member"
+            );
+        }
+        assert!(binds("*", false) && binds("", false) && !binds("^", false));
+        for workspace in [true, false] {
+            assert!(binds("^1.0.0", workspace));
+            assert!(!binds("^2.0.0", workspace));
+        }
+        assert!(binds("packages/plugin", true));
+        assert!(!binds("latest", false));
     }
 
     #[test]

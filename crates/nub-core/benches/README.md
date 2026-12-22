@@ -7,7 +7,7 @@ Criterion micro-benchmarks for nub's measured hot paths. Run them before and aft
 ```sh
 cargo bench -p nub-core                      # all nub-core benches
 cargo bench -p nub-core --bench cache_hash   # one bench target
-cargo bench -p nub-core -- topological       # filter by name
+cargo bench -p nub-core -- integrity_hash    # filter by name
 ```
 
 Criterion records each run under `target/criterion/`; a second run reports the delta vs the stored baseline. HTML reports land in `target/criterion/report/` (install `gnuplot` for line plots, otherwise plotters is used).
@@ -31,13 +31,6 @@ The warm-hit read in `crates/nub-native/src/cache.rs`: reading a ~100 KB entry, 
 
 - `cache/get/{old_3copy,new_1copy}/100kb` — read, verify and extract end to end.
 - `cache/extract/{old_2copy,new_0copy}/100kb` — the extraction alone.
-
-### `workspace_filter`
-
-The workspace topo-sort in `crates/nub-core/src/workspace/filter.rs`, run on every `nub run -r` / filtered invocation. The fixture is a synthetic 200-package DAG where each package depends on its three lower-indexed neighbors — a deep, wide layered-monorepo shape that forces many topo waves.
-
-- `workspace/build_dep_graph/200` — parse manifests into the index→deps adjacency.
-- `workspace/topological_chunks/200` — Kahn's-algorithm level chunking.
 
 ## Not benched
 

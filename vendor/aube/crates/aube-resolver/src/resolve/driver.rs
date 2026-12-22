@@ -33,7 +33,7 @@ use crate::semver_util::{
     AgeGateCause, PickResult, Regime, classify_regime, pick_version, range_resolves_via_dist_tag,
     sparse_pick_needs_refetch, version_satisfies,
 };
-use crate::workspace_spec::workspace_range_binds;
+use crate::workspace_spec::range_binds_member;
 use crate::{
     Error, ExoticSubdepDetails, FxHashMap, FxHashSet, ResolutionMode, ResolveTask, ResolvedPackage,
     Resolver, WorkspacePkgNotFoundDetails, WorkspaceVersionMismatchDetails, error,
@@ -2903,7 +2903,7 @@ impl<'a> ResolveDriver<'a> {
         let Some(ws_version) = self.workspace_packages.get(target) else {
             return Err(self.workspace_pkg_not_found(task, target));
         };
-        if !workspace_range_binds(ws_version, range) {
+        if !range_binds_member(ws_version, range, true) {
             return Err(Error::WorkspaceVersionMismatch(Box::new(
                 WorkspaceVersionMismatchDetails {
                     dep_name: task.name.clone(),
@@ -2966,20 +2966,23 @@ impl<'a> ResolveDriver<'a> {
     /// npm / bun default). Returns true when the task was wired to the
     /// local workspace copy.
     fn try_workspace_link(&mut self, task: &ResolveTask) -> bool {
+        // `"ui": "npm:other@1"` asks for `other`, whichever member its key names.
+        if task
+            .real_name
+            .as_ref()
+            .is_some_and(|real| *real != task.name)
+        {
+            return false;
+        }
         let Some(ws_version) = self.workspace_packages.get(&task.name) else {
             return false;
         };
         let matches = match task.range.strip_prefix("workspace:") {
-            // The range part carries pnpm's sigils, an ordinary semver
-            // range, or a bun/yarn member DIRECTORY. `workspace_range_binds`
-            // owns all three so the plain form here and the alias form in
-            // `rewrite_workspace_alias` cannot drift.
-            //
             // An aliased tail (`workspace:pkg2@*`) never reaches this arm:
             // `rewrite_workspace_alias` runs first and has already turned
             // it into a `link:`, which is what lets the alias target
             // outrank a dependency key that happens to name a member too.
-            Some(rest) => workspace_range_binds(ws_version, rest),
+            Some(rest) => range_binds_member(ws_version, rest, true),
             // `link:`/`portal:` whose name is a workspace member is a
             // workspace link, not an untrusted exotic dep. pnpm records
             // a peer satisfied by a workspace member this way (e.g.
@@ -2990,12 +2993,7 @@ impl<'a> ResolveDriver<'a> {
             // NON-member out of this branch — those still flow to
             // `handle_local_source_task` and the exotic-subdep guard.
             None if task.range.starts_with("link:") || task.range.starts_with("portal:") => true,
-            // Bare semver paths. Special-case `*`/`""` so a workspace
-            // with a placeholder version like `0.0.0-0` (common in
-            // changesets-managed repos) still links instead of falling
-            // through to the registry.
-            None if task.range.is_empty() || task.range == "*" => true,
-            None => version_satisfies(ws_version, &task.range),
+            None => range_binds_member(ws_version, &task.range, false),
         };
         if !matches {
             return false;

@@ -327,6 +327,16 @@ pub(crate) fn select_projects(
     filter: &aube_workspace::selector::EffectiveFilter,
     command: &str,
 ) -> miette::Result<Vec<aube_workspace::selector::SelectedPackage>> {
+    select_workspace(workspace_root, workspace_pkgs, filter, command).map(|s| s.into_projects())
+}
+
+/// [`select_projects`] with the graph that orders what it selected.
+pub fn select_workspace(
+    workspace_root: &Path,
+    workspace_pkgs: &[PathBuf],
+    filter: &aube_workspace::selector::EffectiveFilter,
+    command: &str,
+) -> miette::Result<aube_workspace::selector::Selection> {
     let cwd = crate::dirs::cwd()?;
     let prefix = crate::dirs::find_project_root(&cwd)
         .filter(|project| project.starts_with(workspace_root))
@@ -343,6 +353,7 @@ pub(crate) fn select_projects(
         aube_workspace::SelectOptions {
             prefix: &prefix,
             root,
+            catalogs: &super::discover_catalogs(workspace_root)?,
         },
     )
     .map_err(|e| miette!("invalid --filter selector: {e}"))
