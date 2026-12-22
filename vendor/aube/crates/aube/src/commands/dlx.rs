@@ -593,6 +593,8 @@ fn write_project_npmrc_into_scratch(
 
 /// The workspace-file half of [`write_project_config_into_scratch`]. The
 /// catalogs come along so `dlx tool@catalog:` finds its version, as in pnpm.
+/// An install takes settings from the file at its root and catalogs from the
+/// nearest one, which differ in a `workspaces` project inside a pnpm workspace.
 ///
 /// A file the project's own install could not read fails here too: running on
 /// without it would drop the project's release-age policy unannounced.
@@ -600,19 +602,22 @@ fn write_project_workspace_yaml_into_scratch(
     root: &std::path::Path,
     scratch_dir: &std::path::Path,
 ) -> miette::Result<()> {
-    let Some(path) = aube_manifest::workspace::workspace_yaml_existing(root) else {
+    let Some(path) = crate::dirs::find_workspace_yaml_root(root)
+        .and_then(|dir| aube_manifest::workspace::workspace_yaml_existing(&dir))
+    else {
         return Ok(());
     };
-    let Some(name) = path.file_name() else {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
         return Ok(());
     };
-    let mut config = aube_manifest::workspace::load_raw(root)
+    let mut config = aube_manifest::workspace::load_raw(dir)
         .into_diagnostic()
         .wrap_err("failed to load workspace config")?;
     config.retain(|key, _| {
         matches!(key.as_str(), "catalog" | "catalogs")
-            || inherited_settings()
-                .any(|setting| setting.workspace_yaml_keys.contains(&key.as_str()))
+            || dir == root
+                && inherited_settings()
+                    .any(|setting| setting.workspace_yaml_keys.contains(&key.as_str()))
     });
     if config.is_empty() {
         return Ok(());
