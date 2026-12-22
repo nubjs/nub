@@ -276,6 +276,11 @@ pub struct EngineContext {
     /// package manager names it here.
     pub peer_hoisting: PeerHoisting,
 
+    /// Whether a range takes a `latest` it admits although that release is
+    /// deprecated and it admits another that isn't, as in pnpm before 11.28.0 and
+    /// Bun before 1.4.4. npm and later releases of both pass such a `latest` over.
+    pub takes_deprecated_latest: bool,
+
     /// Whether the lockfile takes the SSH address of a hosted Git repository
     /// that only SSH reached, as pnpm 9 to 11 do. pnpm 12 records the HTTPS one
     /// for every machine, for a dependency declared by its SSH address too, and
@@ -634,6 +639,7 @@ impl Default for EngineContext {
             npmrc_settings_allowlist: false,
             npmrc_lossy_env: false,
             peer_hoisting: PeerHoisting::Pnpm11,
+            takes_deprecated_latest: false,
             records_ssh_git_remote: true,
             ignored_pnpmfile_keeps_checksum: true,
             global_pnpmfile_duplicate_hashed: true,

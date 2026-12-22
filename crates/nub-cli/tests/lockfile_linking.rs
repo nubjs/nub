@@ -39,6 +39,8 @@ struct Package {
     runs: bool,
     /// The range of its versions that the registry has an advisory for.
     vulnerable: &'static str,
+    /// Has the `deprecated` message in the registry.
+    deprecated: bool,
 }
 
 fn split(spec: &str) -> (&str, &str) {
@@ -127,6 +129,9 @@ impl Registry {
             let path = format!("{name}/-/{name}-{version}.tgz");
             manifest["hasInstallScript"] = (pkg.builds || !pkg.postinstall.is_empty()).into();
             manifest["dist"] = json!({ "tarball": format!("{url}{path}"), "integrity": integrity });
+            if pkg.deprecated {
+                manifest["deprecated"] = "Gone".into();
+            }
             integrities.insert(pkg.spec, integrity);
             responses.insert(
                 format!("/{name}/{version}"),
@@ -5811,4 +5816,40 @@ fn a_pnpm_lockfile_names_local_packages_and_peers_as_pnpm_does() {
     std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
     project.nub(&["install", "--frozen-lockfile"]);
     assert_eq!(project.load("db"), "db");
+}
+
+/// A range that admits a deprecated `latest` and an older version takes the older
+/// one, but not in a project of a pnpm or Bun that takes `latest` regardless.
+#[test]
+fn a_deprecated_latest_is_taken_where_the_package_manager_takes_it() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "lib@1.0.0",
+            source: "module.exports = 'older'",
+            ..Default::default()
+        },
+        Package {
+            spec: "lib@1.1.0",
+            source: "module.exports = 'latest'",
+            deprecated: true,
+            ..Default::default()
+        },
+    ]);
+    for (manager, taken) in [
+        ("pnpm@10.34.9", "latest"),
+        ("pnpm@11.27.1", "latest"),
+        ("pnpm@11.28.0", "older"),
+        ("bun@1.4.3", "latest"),
+        ("bun@1.4.4", "older"),
+        ("npm@11.0.0", "older"),
+    ] {
+        let project = registry.project();
+        let manifest = json!({
+            "name": "app", "version": "1.0.0", "private": true,
+            "packageManager": manager, "dependencies": { "lib": "^1.0.0" },
+        });
+        project.write("package.json", &manifest.to_string());
+        project.nub(&["install"]);
+        assert_eq!(project.load("lib"), taken, "{manager}");
+    }
 }

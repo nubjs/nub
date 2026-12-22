@@ -374,14 +374,15 @@ pub(crate) fn pick_version<'a>(
     // not the publisher's preferred build).
     //
     // A deprecated `latest` is the pick only where the range admits nothing
-    // but deprecated versions.
+    // but deprecated versions, or the project's package manager takes it anyway.
     let latest = packument.dist_tags.get("latest").filter(|latest| {
         !pick_lowest
             && node_semver::Version::parse(latest)
                 .is_ok_and(|v| range.satisfies_node(&v) && passes_cutoff(latest, Some(&v)))
     });
     let latest = latest.and_then(|latest| packument.versions.get(latest));
-    if let Some(meta) = latest.filter(|meta| meta.deprecated.is_none()) {
+    let takes_deprecated = aube_util::engine_context().takes_deprecated_latest;
+    if let Some(meta) = latest.filter(|meta| takes_deprecated || meta.deprecated.is_none()) {
         return PickResult::Found(meta);
     }
 
