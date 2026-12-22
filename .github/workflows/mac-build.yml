@@ -91,16 +91,14 @@ jobs:
       # Having node is not enough: build.rs regenerates the primer by shelling out
       # to generate-primer.mjs WITHOUT --popular-names-out, so nothing else on this
       # runner ever writes the corpus and the build dies in write_popular_names_blob
-      # with "popular package names are required". `--top 1` is the cheapest way to
-      # reach the script's popular-names branch; the primer output is discarded
-      # outside data/ so build.rs still regenerates the real one itself.
+      # with "popular package names are required". `--popular-names-only` writes the
+      # corpus alone, so build.rs still regenerates the primer itself.
       - name: Generate typosquat popularity corpus
         run: |
           set -euo pipefail
           cd vendor/aube
           node scripts/generate-primer.mjs \
-            --top 1 \
-            --out "$RUNNER_TEMP/primer-discard.json" \
+            --popular-names-only \
             --popular-names-out crates/aube-resolver/data/popular-top100000-v1.json
 
       # Belt and braces against the silent-primer path above.

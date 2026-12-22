@@ -882,8 +882,7 @@ jobs:
           set -euo pipefail
           cd vendor/aube
           node scripts/generate-primer.mjs \
-            --top 1 \
-            --out "$RUNNER_TEMP/primer-discard.json" \
+            --popular-names-only \
             --popular-names-out crates/aube-resolver/data/popular-top100000-v1.json
       - name: Build + stage release nub-native addon
         shell: bash

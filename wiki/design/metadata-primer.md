@@ -8,7 +8,9 @@ Every Nub binary carries registry metadata for popular packages, so a first inst
 
 A seed is one package: some of its versions with their dependencies, publish time and checksum, and the dist-tags that point at them. The resolver takes it for the registry's document as long as the registry could not answer differently.
 
-A seed that leaves versions out says so (`sparse`). It still holds the highest version of every `major.minor` line, so a pick that a missing version could outrank is recognized and fetched from the registry. The seed is never saved to the metadata cache, where it would pass for the whole document: `--prefer-offline` would trust it, and the next resolve would refresh it over the network instead of asking the primer again.
+By default it holds the newest 100 versions of each of the 2,000 most downloaded packages, without those that are over three years old and not the highest of their `major.minor` line. A release can pass a list of packages and versions instead (`--selection`), and the primer then holds exactly those and the targets of their dist-tags.
+
+A seed that leaves versions out says so (`sparse`). The resolver then needs to know the highest version of every line, to recognize a pick that a missing version could outrank and fetch the package from the registry. The seed either holds that version or, with a list, names it without its metadata (`dropped_tops`). The seed is never saved to the metadata cache, where it would pass for the whole document: `--prefer-offline` would trust it, and the next resolve would refresh it over the network instead of asking the primer again.
 
 ## When its answer stands
 

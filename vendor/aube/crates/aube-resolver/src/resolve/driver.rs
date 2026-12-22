@@ -807,9 +807,8 @@ impl<'a> ResolveDriver<'a> {
                     self.failed_fetches
                         .remove(&FetchKey::Full(exact_name.clone()));
                 }
-                if let FetchSource::Primer { sparse } = source {
-                    self.fetcher
-                        .note_primer_seeded(name.clone(), super::fetch::PrimerSeed { sparse });
+                if let FetchSource::Primer(seed) = source {
+                    self.fetcher.note_primer_seeded(name.clone(), seed);
                 }
                 self.record_fetch_result(name, packument, trust_history);
                 self.packument_fetch_count += 1;
@@ -894,7 +893,7 @@ impl<'a> ResolveDriver<'a> {
         newest_pickable: Option<&str>,
         pick_lowest: bool,
         locked_version: Option<&str>,
-        sparse_seed: bool,
+        sparse_seed: Option<&[String]>,
     ) -> bool {
         let range_is_dist_tag = range_resolves_via_dist_tag(packument, range_str);
         // A dist-tag (`latest`, `next`, a custom tag) is a MUTABLE pointer
@@ -903,15 +902,16 @@ impl<'a> ResolveDriver<'a> {
         if range_is_dist_tag {
             return true;
         }
-        // An age-pruned seed has holes. One matters when the range could
-        // match a version the prune dropped above the pick.
-        if sparse_seed
+        // A sparse seed has holes. One matters when the range could match a
+        // version the generator dropped above the pick.
+        if let Some(dropped_tops) = sparse_seed
             && sparse_pick_needs_refetch(
                 packument,
                 picked_version,
                 range_str,
                 pick_lowest,
                 locked_version,
+                dropped_tops,
             )
         {
             return true;
@@ -1260,7 +1260,7 @@ impl<'a> ResolveDriver<'a> {
                             newest_pickable,
                             pick_lowest,
                             locked_version,
-                            self.fetcher.primer_seed_is_sparse(&registry_name),
+                            self.fetcher.sparse_primer_seed(&registry_name),
                         ) =>
                 {
                     // Consume the seed flag (one refetch per package,

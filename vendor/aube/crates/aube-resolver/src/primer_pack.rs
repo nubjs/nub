@@ -74,7 +74,11 @@ macro_rules! metadata_columns {
 }
 
 pub(super) fn pack(seed: &Seed) -> Packed {
-    let Seed { sparse, packument } = seed;
+    let Seed {
+        sparse,
+        dropped_tops,
+        packument,
+    } = seed;
     let PrimerPackument {
         name: _,
         modified,
@@ -88,6 +92,8 @@ pub(super) fn pack(seed: &Seed) -> Packed {
     put_number(&mut body, u64::from(*sparse));
     put_text(&mut body, modified.as_deref().unwrap_or_default());
     put_versions(&mut body, &own);
+    let dropped_tops: Vec<&str> = dropped_tops.iter().map(String::as_str).collect();
+    put_versions(&mut body, &dropped_tops);
     put_number(&mut body, dist_tags.len() as u64);
     for (tag, version) in dist_tags {
         put_text(&mut body, tag);
@@ -141,6 +147,7 @@ pub(super) fn unpack(name: &str, body: &[u8], fixed: &[u8]) -> Option<Seed> {
     let sparse = input.number()? != 0;
     let modified = Some(input.text()?).filter(|m| !m.is_empty());
     let own = input.versions()?;
+    let dropped_tops = input.versions()?;
     let mut dist_tags = BTreeMap::new();
     for _ in 0..input.number()? {
         let tag = input.text()?;
@@ -198,6 +205,7 @@ pub(super) fn unpack(name: &str, body: &[u8], fixed: &[u8]) -> Option<Seed> {
     }
     Some(Seed {
         sparse,
+        dropped_tops,
         packument: PrimerPackument {
             name: name.to_owned(),
             modified: modified.map(str::to_owned),
@@ -705,7 +713,7 @@ mod tests {
     /// leave it out, so that a column has gaps.
     fn full() -> serde_json::Value {
         let digest = format!("sha512-{}==", "Ab0/".repeat(21) + "AQ");
-        serde_json::json!({ "sp": true, "p": {
+        serde_json::json!({ "sp": true, "dr": ["1.1.4", "1.2.0-beta.3", "10.0.1"], "p": {
             "n": "@acme/pkg", "m": "2024-01-01T00:00:00.000Z",
             "d": { "latest": "2.0.0", "next": "3.0.0-rc.1", "old": "0.9.10" },
             "v": [
@@ -748,6 +756,7 @@ mod tests {
         for (at, value) in [
             ("/p/v/1/v", "1.0"),
             ("/p/v/1/v", "01.0.0"),
+            ("/dr/0", "1.1.x"),
             ("/p/v/1/t", "2010-12-31"),
             ("/p/v/1/t", "2000-01-01T00:00:00.000Z"),
             ("/p/v/3/t", "2010-01-01T00:00:00.000Z"),
