@@ -1,0 +1,8 @@
+{
+  "name": "tier-switch",
+  "private": true,
+  "scripts": {
+    "relay": "node relay.cjs",
+    "report": "node report.ts"
+  }
+}

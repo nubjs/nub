@@ -1391,6 +1391,10 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
             // (prepare_preload_chain), so forward only what is left — otherwise they
             // ride as a second token of a name nub already emits.
             let (existing, _, _) = split_inherited_preloads(&existing);
+            let existing = match preload.as_deref() {
+                Some(own) => drop_ancestor_preloads(&existing, own),
+                None => existing,
+            };
             let stripped = flags::strip_unsupported_node_options(&existing, &config.node.version);
             if !stripped.is_empty() {
                 node_opts_parts.push(stripped);
@@ -2361,6 +2365,7 @@ pub fn compute_augmentation_env(
         // flags::strip_unsupported_node_options.
         // Same fold as the main spawn path — see split_inherited_preloads.
         let (existing, _, _) = split_inherited_preloads(&existing);
+        let existing = drop_ancestor_preloads(&existing, &preload);
         let stripped = flags::strip_unsupported_node_options(&existing, &node_version);
         if !stripped.is_empty() {
             node_opts_parts.push(stripped);
@@ -3364,15 +3369,15 @@ fn is_reentrant_in(node_options: Option<&str>, preload: Option<&str>) -> bool {
     }
 }
 
-/// Whether a launch of `version` from this process would count as re-entrant in
-/// [`spawn_node`]. A binary that cannot find its preload passes `NODE_OPTIONS` through
-/// untouched, which also continues the parent's invocation.
-pub fn is_reentrant_launch(nub_binary: &Path, version: &NodeVersion) -> bool {
-    let Some(preload) = find_preload(nub_binary) else {
+/// Whether `NODE_OPTIONS` still carries a Nub preload, so a launch from this process
+/// continues its parent's invocation. Unlike re-entrancy, the other tier's preload and
+/// another Nub version's count too. A binary that cannot find its own preload passes
+/// `NODE_OPTIONS` through untouched, which also continues it.
+pub fn continues_parent_launch(nub_binary: &Path) -> bool {
+    let Some(own) = find_preload(nub_binary) else {
         return true;
     };
-    let key = preload_injection(&preload, version).node_options_token();
-    is_reentrant_in(env::var("NODE_OPTIONS").ok().as_deref(), Some(&key))
+    env::var("NODE_OPTIONS").is_ok_and(|value| drop_ancestor_preloads(&value, &own) != value)
 }
 
 /// Strip Windows' verbatim / extended-length path prefixes (`\\?\` and
@@ -3663,9 +3668,10 @@ fn is_nub_preload_entry(value: &str) -> bool {
 /// carry a prerelease suffix with its own dashes — so the hex suffix is what carries
 /// the discrimination.
 fn is_nub_runtime_dir(dir: &str) -> bool {
-    if dir == "runtime" {
-        return true;
-    }
+    dir == "runtime" || is_runtime_cache_dir(dir)
+}
+
+fn is_runtime_cache_dir(dir: &str) -> bool {
     let Some(rest) = dir.strip_prefix("runtime-") else {
         return false;
     };
@@ -3677,6 +3683,70 @@ fn is_nub_runtime_dir(dir: &str) -> bool {
         && hash8
             .bytes()
             .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+/// An inherited `NODE_OPTIONS` without the preload (and threadpool sidecar) an ancestor
+/// Nub put there, for a launch that is about to add its own.
+///
+/// [`is_reentrant_in`] looks for the one token this launch would add, so an ancestor on
+/// the other tier, or of another Nub version, is not re-entrant and its preload is still
+/// in the value. (A nested `nub` sheds it first, in
+/// [`restore_fresh_invocation_environment`], unless a task runner filtered its markers
+/// out.) One process must not load both: `preload.cjs` leaves a lazy `Worker` getter that
+/// `preload.mjs`'s polyfill trips over while it is itself loading
+/// (ERR_REQUIRE_CYCLE_MODULE, exit 1).
+///
+/// A match is removed, so this is stricter than [`is_nub_preload_entry`]: a plain
+/// `runtime` directory counts only when it is `own_preload`'s, because a user can keep a
+/// `runtime/preload.cjs` of their own.
+fn drop_ancestor_preloads(value: &str, own_preload: &str) -> String {
+    let parent = |path: &str| path.rsplit_once('/').map(|(dir, _)| dir.to_string());
+    let own_dirs = [
+        parent(&own_preload.replace('\\', "/")),
+        parent(&path_to_file_url(own_preload, cfg!(windows))),
+    ];
+    let is_ancestors = |value: &str| {
+        let value = value.replace('\\', "/");
+        let Some((dir, file)) = value.rsplit_once('/') else {
+            return false;
+        };
+        matches!(
+            file,
+            "preload.mjs" | "preload.cjs" | THREADPOOL_SNAPSHOT_SIDECAR
+        ) && (is_runtime_cache_dir(dir.rsplit('/').next().unwrap_or_default())
+            || own_dirs.iter().flatten().any(|own| own == dir))
+    };
+    let Ok(tokens) = parse_node_options(value) else {
+        return value.to_string();
+    };
+    let mut kept: Vec<String> = Vec::with_capacity(tokens.len());
+    let mut dropped = false;
+    let mut tokens = tokens.into_iter().peekable();
+    while let Some(token) = tokens.next() {
+        let (flag, inline) = match token.split_once('=') {
+            Some((flag, value)) => (flag, Some(value)),
+            None => (token.as_str(), None),
+        };
+        if matches!(flag, "--require" | "-r" | "--import") {
+            if inline.is_some_and(is_ancestors) {
+                dropped = true;
+                continue;
+            }
+            if inline.is_none() && tokens.peek().is_some_and(|value| is_ancestors(value)) {
+                tokens.next();
+                dropped = true;
+                continue;
+            }
+        }
+        kept.push(token);
+    }
+    if !dropped {
+        return value.to_string();
+    }
+    kept.iter()
+        .map(|token| node_option_token(token))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Preload entries carried by an INHERITED `NODE_OPTIONS`, split out so nub can fold
@@ -4577,6 +4647,44 @@ mod tests {
                 chain("97573208cbce4ee3")
             ))
         );
+    }
+
+    /// A launch about to add its own preload drops the one an ancestor left: either
+    /// tier's from this Nub, or any from another version, and nothing of the user's.
+    #[test]
+    fn an_ancestors_preload_is_dropped_and_the_users_kept() {
+        let own = "/src/nub/runtime/preload.mjs";
+        let shipped = "/c/nub/runtime-0.9.7-0123abcd";
+        for (inherited, kept) in [
+            (
+                "--require=/src/nub/runtime/preload.cjs --title=x",
+                "--title=x",
+            ),
+            (
+                "--require=/src/nub/runtime/threadpool-snapshot.cjs --import=file:///src/nub/runtime/preload.mjs",
+                "",
+            ),
+            (
+                &format!("--require={shipped}/preload.cjs --conditions=nub"),
+                "--conditions=nub",
+            ),
+            (
+                &format!("--import file://{shipped}/preload.mjs --title=x"),
+                "--title=x",
+            ),
+            // Not Nub's: another `runtime` directory, and a chainer, whose entries are
+            // the user's.
+            (
+                "--require=/app/runtime/preload.cjs",
+                "--require=/app/runtime/preload.cjs",
+            ),
+            (
+                "--import=file:///app/node_modules/.nub/preload-chain.ab12.mjs",
+                "--import=file:///app/node_modules/.nub/preload-chain.ab12.mjs",
+            ),
+        ] {
+            assert_eq!(drop_ancestor_preloads(inherited, own), kept, "{inherited}");
+        }
     }
 
     #[test]
