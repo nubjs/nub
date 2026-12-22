@@ -709,8 +709,7 @@ pub(crate) async fn run_dep_lifecycle_scripts(
     graph: &aube_lockfile::LockfileGraph,
     policy: &aube_scripts::BuildPolicy,
     // The `defaultTrust` floor, consulted only when `policy` leaves a
-    // package `Unspecified`. Pass `DefaultTrustFloor::disabled()` on
-    // paths that must never floor (rebuild).
+    // package `Unspecified`.
     floor: &super::default_trust::DefaultTrustFloor,
     virtual_store_dir_max_length: usize,
     canonicalize_package_dir: bool,

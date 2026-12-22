@@ -180,13 +180,22 @@ async fn rebuild_project(packages: &[String], importers: Option<&[String]>) -> m
                 &aube_dir, dep_path, &pkg.name, max_length, placements,
             )
         };
+        let default_trust_floor = if aube_settings::resolved::default_trust(&settings_ctx) {
+            let last_install = crate::state::read_build_keys(&cwd).unwrap_or_default();
+            super::install::DefaultTrustFloor::rebuilding(last_install.trusted)
+        } else {
+            super::install::DefaultTrustFloor::disabled()
+        };
+        let is_allowed = |pkg: &aube_lockfile::LockedPackage| {
+            super::install::decide_with_floor(&policy, &default_trust_floor, pkg, &graph.times)
+                == aube_scripts::AllowDecision::Allow
+        };
         // The packages this project builds, by whether they are built.
-        let default_trust = aube_settings::resolved::default_trust(&settings_ctx);
         let builds = |built: bool| -> miette::Result<BTreeSet<String>> {
             let mut found = BTreeSet::new();
             for (dep_path, pkg) in &graph.packages {
                 let dir = dir_of(dep_path, pkg);
-                if super::install::build_may_key_engine(&policy, pkg, default_trust)
+                if is_allowed(pkg)
                     && dir.exists()
                     && super::install::build_ended(&dir, &pkg.name)? == built
                 {
@@ -196,10 +205,8 @@ async fn rebuild_project(packages: &[String], importers: Option<&[String]>) -> m
             Ok(found)
         };
         let built_before = builds(true)?;
-        let default_trust_floor =
-            super::install::DefaultTrustFloor::rebuilding(built_before.clone());
 
-        if policy.has_any_allow_rule() || !built_before.is_empty() {
+        if policy.has_any_allow_rule() || default_trust_floor.may_allow_any() {
             let child_concurrency =
                 aube_settings::resolved::child_concurrency(&settings_ctx) as usize;
             let (jail_policy, jail_policy_warnings) =
@@ -239,7 +246,7 @@ async fn rebuild_project(packages: &[String], importers: Option<&[String]>) -> m
                     let keys = crate::state::read_build_keys(&cwd).unwrap_or_default();
                     targets.iter().find_map(|dep_path| {
                         let pkg = &graph.packages[dep_path];
-                        (super::install::package_build_is_allowed(&policy, pkg)
+                        (is_allowed(pkg)
                             && !keys.covers(dep_path, node_version.as_deref())
                             && dir_of(dep_path, pkg).exists())
                         .then_some(pkg)

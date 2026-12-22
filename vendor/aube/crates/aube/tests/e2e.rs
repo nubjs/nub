@@ -1675,6 +1675,78 @@ fn approving_a_build_keeps_what_the_packages_above_it_built() {
     assert_eq!(built(), [true, true]);
 }
 
+/// `rebuild` runs the scripts of a package that builds by default as this
+/// project's last install did, and never for a project that skipped them, though
+/// the two share the directory. On another Node it builds in a directory of its
+/// own first.
+#[cfg(unix)]
+#[test]
+fn a_rebuild_of_a_package_that_builds_by_default_follows_the_last_install() {
+    use std::os::unix::fs::PermissionsExt;
+    let _guard = e2e_lock();
+    let sbx = Sandbox::new();
+    let tarball = codeload_tarball(
+        "package",
+        &[(
+            "package.json",
+            r#"{ "name": "esbuild", "version": "1.0.0", "scripts": { "postinstall": "node -v >> ran.txt" } }"#,
+        )],
+    );
+    let (registry, _) = serve_flaky_registry("esbuild", tarball, Default::default());
+    let project = |name: &str, settings: &str| {
+        let dir = sbx.home.join(name);
+        shared_store_project(
+            &dir,
+            r#"{ "name": "app", "version": "0.0.0", "dependencies": { "esbuild": "1.0.0" } }"#,
+        );
+        let npmrc = fs::read_to_string(dir.join(".npmrc")).unwrap();
+        let npmrc = format!("{npmrc}registry={registry}\ndefaultTrust=true\n{settings}");
+        fs::write(dir.join(".npmrc"), npmrc).unwrap();
+        dir
+    };
+    let ran = |dir: &std::path::Path| {
+        fs::read_to_string(dir.join("node_modules/esbuild/ran.txt")).unwrap_or_default()
+    };
+    let run = |dir: &std::path::Path, args: &[&str]| sbx.cmd().current_dir(dir).args(args).assert();
+
+    let builds = project("builds", "minimumReleaseAge=1440\n");
+    run(&builds, &["install"]).success();
+    let first = ran(&builds);
+    assert_eq!(first.lines().count(), 1);
+    // Without the age gate nothing builds by default.
+    let skips = project("skips", "minimumReleaseAge=0\n");
+    run(&skips, &["install"]).code(1);
+    assert_eq!(ran(&skips), first, "the two share the directory");
+    run(&skips, &["rebuild"]).code(1);
+    assert_eq!(ran(&skips), first);
+
+    let bin = sbx.home.join("other-node");
+    fs::create_dir_all(&bin).unwrap();
+    let node = format!(
+        "#!/bin/sh\ncase \"$1\" in -v|--version) echo v99.0.0;; *) exec '{}' \"$@\";; esac\n",
+        real_node().display()
+    );
+    fs::write(bin.join("node"), node).unwrap();
+    fs::set_permissions(bin.join("node"), fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path)));
+    let path = path.unwrap();
+    for times in 1..=2 {
+        sbx.cmd()
+            .current_dir(&builds)
+            .env("PATH", &path)
+            .arg("rebuild")
+            .assert()
+            .success();
+        assert_eq!(ran(&builds), "v99.0.0\n".repeat(times));
+        assert_eq!(
+            ran(&skips),
+            first,
+            "the other Node's build is in its directory"
+        );
+    }
+}
+
 /// `deployAllFiles` decides which files of a `file:` directory install, so
 /// turning it on or off leaves a warm project out of date. `.npmrc` bytes are
 /// part of the freshness hash already; the environment is not, so this sets it
@@ -1970,12 +2042,13 @@ fn member_licenses_read_a_linked_sibling_under_per_project_lockfiles() {
     }
 }
 
-/// Serve a one-package registry on loopback: the packument for `flaky` on any
+/// Serve a registry of one package, `name`, on loopback: its packument on any
 /// path but its tarball's. While `cut` is set, the next tarball response
 /// promises the whole body and closes the connection halfway through it, as a
 /// dropped download does. Returns the registry URL and the path of every
 /// tarball request.
 fn serve_flaky_registry(
+    name: &str,
     tarball: Vec<u8>,
     cut: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> (String, std::sync::Arc<Mutex<Vec<String>>>) {
@@ -1991,16 +2064,16 @@ fn serve_flaky_registry(
     // Old enough for the default `minimumReleaseAge`.
     let published = "2020-01-01T00:00:00.000Z";
     let packument = serde_json::json!({
-        "name": "flaky",
+        "name": name,
         "dist-tags": { "latest": "1.0.0" },
         "modified": published,
         "time": { "created": published, "modified": published, "1.0.0": published },
         "versions": {
             "1.0.0": {
-                "name": "flaky",
+                "name": name,
                 "version": "1.0.0",
                 "dist": {
-                    "tarball": format!("{url}flaky/-/flaky-1.0.0.tgz"),
+                    "tarball": format!("{url}{name}/-/{name}-1.0.0.tgz"),
                     "integrity": integrity,
                 },
             },
@@ -2066,7 +2139,7 @@ fn a_tarball_download_cut_off_mid_body_is_retried() {
         ],
     );
     let cut = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (registry, requests) = serve_flaky_registry(tarball, cut.clone());
+    let (registry, requests) = serve_flaky_registry("flaky", tarball, cut.clone());
     sbx.write_manifest(
         r#"{ "name": "consumer", "version": "0.0.0", "dependencies": { "flaky": "1.0.0" } }"#,
     );

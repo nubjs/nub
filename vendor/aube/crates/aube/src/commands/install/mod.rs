@@ -53,7 +53,7 @@ pub use control::{
     InstallOutputMode, InstallPhase, InstallProgressSnapshot, InstallPrompt, InstallPromptFuture,
     InstallPromptHandler, InstallReporter,
 };
-pub(crate) use default_trust::DefaultTrustFloor;
+pub(crate) use default_trust::{DefaultTrustFloor, decide_with_floor};
 pub use dep_selection::DepSelection;
 pub(super) use fetch::fetch_packages;
 use fetch::{fetch_packages_with_root, import_local_source, version_from_dep_path};
@@ -423,6 +423,10 @@ pub(crate) fn build_may_key_engine(
 pub(crate) struct BuildKeys {
     engine: String,
     packages: BTreeSet<String>,
+    /// The ones on the default-trust list that passed every gate of the install,
+    /// for `rebuild`, which runs none.
+    #[serde(default)]
+    pub(crate) trusted: BTreeSet<String>,
     /// Whether the scripts that make a dependency's files ran.
     pub(crate) source_scripts: bool,
 }
@@ -432,17 +436,21 @@ impl BuildKeys {
         linked: &aube_lockfile::LockfileGraph,
         policy: &aube_scripts::BuildPolicy,
         default_trust_enabled: bool,
+        floor: &DefaultTrustFloor,
         node_version: Option<&str>,
         source_scripts: bool,
     ) -> Self {
+        let keys_where = |applies: &dyn Fn(&aube_lockfile::LockedPackage) -> bool| {
+            let packages = linked.packages.iter();
+            packages
+                .filter(|(_, pkg)| applies(pkg))
+                .map(|(dep_path, _)| dep_path.clone())
+                .collect()
+        };
         Self {
             engine: aube_lockfile::graph_hash::engine_name(node_version).0,
-            packages: linked
-                .packages
-                .iter()
-                .filter(|(_, pkg)| build_may_key_engine(policy, pkg, default_trust_enabled))
-                .map(|(dep_path, _)| dep_path.clone())
-                .collect(),
+            packages: keys_where(&|pkg| build_may_key_engine(policy, pkg, default_trust_enabled)),
+            trusted: keys_where(&|pkg| floor.trusts(pkg, &linked.times)),
             source_scripts,
         }
     }
@@ -450,11 +458,13 @@ impl BuildKeys {
     /// Carry over the packages outside `linked`, which a `--filter` install
     /// leaves where `earlier` linked them.
     pub(crate) fn keeping(mut self, earlier: Self, linked: &aube_lockfile::LockfileGraph) -> Self {
+        let is_kept = |dep_path: &String| !linked.packages.contains_key(dep_path);
         if earlier.engine == self.engine {
-            let kept = earlier.packages.into_iter();
             self.packages
-                .extend(kept.filter(|dep_path| !linked.packages.contains_key(dep_path)));
+                .extend(earlier.packages.into_iter().filter(is_kept));
         }
+        self.trusted
+            .extend(earlier.trusted.into_iter().filter(is_kept));
         self
     }
 
@@ -758,8 +768,11 @@ async fn run_inner(
     // install to pnpm, which runs them even when nothing changed.
     let update_runs_project_hooks =
         opts.script_command == "update" && !opts.skip_root_lifecycle && !nested;
+    // `rebuild` links a tree whose state is current: another Node builds a
+    // package on another path.
+    let links_to_build = opts.source_scripts.is_some();
     let decline_fast_path =
-        opts.dry_run || pre_resolution_hook_declared || update_runs_project_hooks;
+        opts.dry_run || pre_resolution_hook_declared || update_runs_project_hooks || links_to_build;
     let fast_path_total = if decline_fast_path {
         None
     } else {
@@ -3821,7 +3834,8 @@ mod engine_fold_agreement_tests {
                 .map(|name| (name.to_string(), aube_manifest::AllowBuildRaw::Bool(true)))
                 .collect();
             let policy = aube_scripts::BuildPolicy::from_config(&rules, &[], &[], false).0;
-            BuildKeys::new(linked, &policy, false, Some(node), true)
+            let floor = DefaultTrustFloor::rebuilding(["a@1.0.0".to_string()].into());
+            BuildKeys::new(linked, &policy, false, &floor, Some(node), true)
         };
         let (all, only_b) = (graph(&["a", "b", "c"]), graph(&["b"]));
 
@@ -3837,6 +3851,7 @@ mod engine_fold_agreement_tests {
         assert!(!filtered.covers("c@1.0.0", Some("22.15.0")), "not relinked");
         let switched = keys(&only_b, &["b"], "24.0.0").keeping(filtered, &only_b);
         assert!(!switched.covers("a@1.0.0", Some("24.0.0")));
+        assert_eq!(switched.trusted, ["a@1.0.0".to_string()].into());
     }
 
     fn locked(name: &str) -> aube_lockfile::LockedPackage {

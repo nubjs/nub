@@ -419,6 +419,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
             graph_for_link,
             build_policy,
             default_trust,
+            default_trust_floor,
             node_version,
             source_scripts,
         );
