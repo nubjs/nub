@@ -1510,6 +1510,7 @@ standard `NO_PROXY` / `no_proxy` environment variables.
 sources.cli = []
 sources.env = ["npm_config_noproxy", "NPM_CONFIG_NOPROXY", "npm_config_no_proxy", "NPM_CONFIG_NO_PROXY", "AUBE_NO_PROXY", "no_proxy", "NO_PROXY"]
 sources.npmrc = ["noproxy", "noProxy", "no-proxy"]
+sources.workspaceYaml = ["noProxy", "noproxy"]
 examples = []
 # Consumed inside `aube_registry::config::NpmConfig::apply` via a
 # string-keyed match on the raw `.npmrc` entries for the registry

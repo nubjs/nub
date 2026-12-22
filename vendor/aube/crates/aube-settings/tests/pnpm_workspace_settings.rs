@@ -29,8 +29,6 @@ const NOT_READ: &[(&str, &[&str])] = &[
             "_auth",
             "httpProxy",
             "httpsProxy",
-            "noProxy",
-            "noproxy",
             "npmrcAuthFile",
             "proxy",
             "strictSsl",

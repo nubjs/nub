@@ -1475,6 +1475,7 @@ Comma-separated list of domains that bypass the proxy.
 - Default: `null`
 - Environment: `npm_config_noproxy`, `NPM_CONFIG_NOPROXY`, `npm_config_no_proxy`, `NPM_CONFIG_NO_PROXY`, `AUBE_NO_PROXY`, `no_proxy`, `NO_PROXY`
 - .npmrc keys: `noproxy`, `noProxy`, `no-proxy`
+- Workspace YAML keys: `noProxy`, `noproxy`
 
 Passed through to the HTTP client's no-proxy parser verbatim, so
 wildcard and port-qualified hosts behave the same as curl / node.
