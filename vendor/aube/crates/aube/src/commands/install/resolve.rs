@@ -235,7 +235,7 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
                             k,
                             &local_project,
                             &aube_resolver::LocalArchives::read(g, cwd),
-                            false
+                            None
                         ),
                         DriftStatus::Fresh
                     )
@@ -605,16 +605,16 @@ pub(super) struct LocalDriftProject<'a> {
 /// sections under its path, so each directory inside the project is compared
 /// as an importer of its own. A rebuilt tarball is caught for these and for
 /// `bun.lock`, whose checksum bun itself enforces; bun keeps the recorded entry
-/// when only a manifest changes. `npm ci` installs a rebuilt tarball without a
-/// word, so under `package-lock.json` only a plain install updates its
-/// checksum. nub does not write classic `yarn.lock`. `archives` is the one
-/// reading of the `file:` tarballs every verdict on this graph shares.
+/// when only a manifest changes. nub does not write classic `yarn.lock`.
+/// `archives` is the one reading of the `file:` tarballs every verdict on this
+/// graph shares. `frozen` is the part of the graph a `--frozen-lockfile`
+/// install links, or `None` for one that may rewrite the lockfile.
 fn local_package_drift(
     graph: &LockfileGraph,
     kind: LockfileKind,
     project: &LocalDriftProject<'_>,
     archives: &aube_resolver::LocalArchives,
-    frozen: bool,
+    frozen: Option<&LockfileGraph>,
 ) -> DriftStatus {
     let LocalDriftProject {
         cwd,
@@ -633,12 +633,10 @@ fn local_package_drift(
     {
         return DriftStatus::Fresh;
     }
-    if !(npm && frozen)
-        && let Some(reason) = archives.drift(frozen)
-    {
+    if let Some(reason) = archives.drift(frozen) {
         return DriftStatus::Stale { reason };
     }
-    if kind == LockfileKind::Bun || frozen && frozen_accepts_local_drift(kind) {
+    if kind == LockfileKind::Bun || frozen.is_some() && frozen_accepts_local_drift(kind) {
         return DriftStatus::Fresh;
     }
     if npm
@@ -678,12 +676,11 @@ fn local_package_drift(
 
 /// A `--frozen-lockfile` install's verdict on its local packages: an error when
 /// the lockfile is behind them, and otherwise whether a plain install would
-/// still update it (the incumbent accepts the drift, or an archive has no
-/// checksum yet), so the next install does not warm-skip. Both read the
-/// archives once, and only the archives the install links: `npm ci
-/// --omit=dev` and pnpm's and bun's frozen production installs never read one
-/// outside the selection. A plain install's lockfile comparison still reads
-/// them all.
+/// still update it (the incumbent accepts the drift, or an archive the install
+/// does not link changed, or one has no checksum yet), so the next install does
+/// not warm-skip. The error is only about the archives the install links: `npm
+/// ci --omit=dev` and pnpm's and bun's frozen production installs pass one
+/// outside the selection.
 fn frozen_local_drift(
     graph: &LockfileGraph,
     kind: LockfileKind,
@@ -699,10 +696,10 @@ fn frozen_local_drift(
     } else {
         None
     };
-    let archives =
-        aube_resolver::LocalArchives::read(selected.as_ref().unwrap_or(graph), project.cwd);
+    let linked = selected.as_ref().unwrap_or(graph);
+    let archives = aube_resolver::LocalArchives::read(graph, project.cwd);
     if let DriftStatus::Stale { reason } =
-        local_package_drift(graph, kind, project, &archives, true)
+        local_package_drift(graph, kind, project, &archives, Some(linked))
     {
         return Err(miette!(
             code = aube_codes::errors::ERR_AUBE_OUTDATED_LOCKFILE,
@@ -711,7 +708,7 @@ fn frozen_local_drift(
         ));
     }
     Ok(matches!(
-        local_package_drift(graph, kind, project, &archives, false),
+        local_package_drift(graph, kind, project, &archives, None),
         DriftStatus::Stale { .. }
     ))
 }
@@ -952,7 +949,7 @@ fn select_lockfile(
                                             *kind,
                                             &local_project,
                                             &aube_resolver::LocalArchives::read(graph, cwd),
-                                            false,
+                                            None,
                                         ),
                                         Some(drift) => DriftStatus::Stale {
                                             reason: drift.reason,
