@@ -5841,6 +5841,54 @@ fn a_pnpm_lockfile_keeps_the_line_for_injected_projects_until_a_copy_is_lost() {
     assert_eq!(lockfile(), fresh);
 }
 
+/// pnpm 12's `lockfile.includeResolutionSettings`: its frozen install refuses a
+/// lockfile without the four values, or with others than the project sets.
+#[test]
+fn a_pnpm_lockfile_records_the_resolution_settings_the_project_asks_for() {
+    let registry = Registry::start(&[Package {
+        spec: "lib@1.0.0",
+        ..Default::default()
+    }]);
+    let project = registry.project();
+    let root = json!({
+        "name": "root", "version": "1.0.0", "private": true, "packageManager": "pnpm@12.30.1",
+        "dependencies": ranges(&["lib@1.0.0"]),
+    });
+    project.write("package.json", &root.to_string());
+    let lockfile = || std::fs::read_to_string(project.dir.join("pnpm-lock.yaml")).unwrap();
+    let install = |settings: &str| {
+        let settings = format!("packages: [\".\"]\n{settings}");
+        project.write("pnpm-workspace.yaml", &settings);
+        project.nub_shared_store(&["install"]);
+        lockfile()
+    };
+    let header = |lines: &str| format!("settings:\n{lines}\nimporters:\n");
+    let asked = "lockfile:\n  includeResolutionSettings: true\n";
+    let unasked = "  autoInstallPeers: true\n  excludeLinksFromLockfile: false\n";
+
+    let plain = install("autoDedupe: true\n");
+    assert!(plain.contains(&header(unasked)), "{plain}");
+
+    let recorded = install(asked);
+    let defaults = "  autoDedupe: false\n  autoInstallPeers: true\n  dedupeInjectedDeps: true\n  \
+                    dedupePeerDependents: true\n  excludeLinksFromLockfile: false\n  \
+                    linkWorkspacePackages: false\n";
+    assert!(recorded.contains(&header(defaults)), "{recorded}");
+    assert_eq!(recorded.replace(defaults, unasked), plain);
+
+    let changed = install(&format!(
+        "{asked}autoDedupe: true\ndedupeInjectedDeps: false\nlinkWorkspacePackages: deep\n"
+    ));
+    let changed_lines = defaults
+        .replace("autoDedupe: false", "autoDedupe: true")
+        .replace("InjectedDeps: true", "InjectedDeps: false")
+        .replace("Packages: false", "Packages: deep");
+    assert!(changed.contains(&header(&changed_lines)), "{changed}");
+
+    // As pnpm, which compares nothing without the setting.
+    assert_eq!(install(""), changed);
+}
+
 /// pnpm keys a local package by the name in its own `package.json`, and lists the
 /// peers below each package whether or not something above provides them. A
 /// lockfile that did neither came back rewritten from the next `pnpm install`.

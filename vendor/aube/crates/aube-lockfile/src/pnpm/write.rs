@@ -987,9 +987,15 @@ pub(super) fn build(
         )
     };
 
+    let resolution = graph.settings.resolution;
     let lockfile = WritablePnpmLockfile {
         lockfile_version: "9.0".to_string(),
         settings: WritableSettings {
+            auto_dedupe: resolution.map(|s| s.auto_dedupe),
+            dedupe_injected_deps: resolution.map(|s| s.dedupe_injected_deps),
+            dedupe_peer_dependents: resolution.map(|s| s.dedupe_peer_dependents),
+            link_workspace_packages: resolution
+                .map(|s| super::raw::link_workspace_packages(s.plain_ranges)),
             auto_install_peers: graph.settings.auto_install_peers,
             exclude_links_from_lockfile: graph.settings.exclude_links_from_lockfile,
             inject_workspace_packages: graph.settings.inject_workspace_packages,
@@ -1222,13 +1228,21 @@ pub(super) struct WritablePnpmLockfile {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct WritableSettings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    auto_dedupe: Option<bool>,
     auto_install_peers: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dedupe_injected_deps: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dedupe_peer_dependents: Option<bool>,
     /// Written only when true, as pnpm writes it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     dedupe_peers: bool,
     exclude_links_from_lockfile: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     inject_workspace_packages: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    link_workspace_packages: Option<serde_json::Value>,
     /// Written only when it isn't pnpm's default.
     #[serde(skip_serializing_if = "Option::is_none")]
     peers_suffix_max_length: Option<u64>,

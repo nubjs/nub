@@ -553,8 +553,21 @@ pub(crate) fn recorded_settings(
         dedupe_peers: resolve_dedupe_peers(ctx),
         peers_suffix_max_length: aube_settings::resolved::peers_suffix_max_length(ctx),
         inject_workspace_packages: aube_settings::resolved::inject_workspace_packages(ctx),
+        resolution: recorded_resolution(ctx),
         ..Default::default()
     }
+}
+
+fn recorded_resolution(
+    ctx: &aube_settings::ResolveCtx<'_>,
+) -> Option<aube_lockfile::ResolutionSettings> {
+    use aube_settings::resolved;
+    resolved::lockfile_include_resolution_settings(ctx).then(|| aube_lockfile::ResolutionSettings {
+        auto_dedupe: resolved::auto_dedupe(ctx),
+        dedupe_injected_deps: resolved::dedupe_injected_deps(ctx),
+        dedupe_peer_dependents: resolve_dedupe_peer_dependents(ctx),
+        plain_ranges: crate::commands::plain_ranges(ctx),
+    })
 }
 
 /// Resolve `resolvePeersFromWorkspaceRoot` from `.npmrc` / workspace

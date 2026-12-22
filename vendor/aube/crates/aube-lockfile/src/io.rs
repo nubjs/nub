@@ -673,6 +673,7 @@ fn records_same_config(kind: LockfileKind, a: &LockfileGraph, b: &LockfileGraph)
                 dedupe_peers,
                 peers_suffix_max_length,
                 inject_workspace_packages,
+                resolution,
                 lockfile_include_tarball_url,
             } = settings;
             // pnpm records the URLs without the setting, so they are what counts.
@@ -683,6 +684,7 @@ fn records_same_config(kind: LockfileKind, a: &LockfileGraph, b: &LockfileGraph)
                 && *dedupe_peers == b.settings.dedupe_peers
                 && *peers_suffix_max_length == b.settings.peers_suffix_max_length
                 && *inject_workspace_packages == b.settings.inject_workspace_packages
+                && *resolution == b.settings.resolution
                 && !(*lockfile_include_tarball_url && b.packages.values().any(lacks_url))
                 && *overrides == b.overrides
                 // Standalone aube never stamps this one.
@@ -1405,6 +1407,14 @@ mod tests {
             own.insert("node".into(), pin);
         };
         let peers: Change = |graph| graph.settings.auto_install_peers = false;
+        let resolution: Change = |graph| {
+            graph.settings.resolution = Some(crate::ResolutionSettings {
+                auto_dedupe: false,
+                dedupe_injected_deps: true,
+                dedupe_peer_dependents: true,
+                plain_ranges: aube_util::pkg::PlainRanges::Registry,
+            });
+        };
         let hook: Change = |graph| graph.pnpmfile_checksum = Some("sha256-a".into());
         let patch: Change = |graph| {
             let hashes = &mut graph.patched_dependency_hashes;
@@ -1414,7 +1424,16 @@ mod tests {
             let paths = &mut graph.patched_dependencies;
             paths.insert("foo@1.0.0".into(), "patches/foo.patch".into());
         };
-        let pnpm = [override_one, catalog, ignore, pin, peers, hook, patch];
+        let pnpm = [
+            override_one,
+            catalog,
+            ignore,
+            pin,
+            peers,
+            resolution,
+            hook,
+            patch,
+        ];
         let mut without = LockfileGraph::default();
         without.importers.insert(".".into(), Vec::new());
         let manifest = asks_for_node(Some("^24"));
