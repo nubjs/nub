@@ -329,30 +329,39 @@ async fn run_inner(
         vec![cwd_importer.as_str(), "."]
     };
 
-    // Snapshot of every direct dep as (manifest key, specifier), a name in
-    // several sections once, from the one it is installed from. Owned strings so
-    // we can hold this across mutations of `manifest`.
-    let section_precedence = super::resolve_lockfile_kind_for_write(&cwd)?
-        .map(aube_lockfile::SectionPrecedence::of)
-        .unwrap_or_default();
-    let declared = |manifest: &aube_manifest::PackageJson| -> BTreeMap<String, String> {
-        aube_lockfile::declared_dependencies(manifest, &BTreeSet::new(), section_precedence, |_| {
-            false
-        })
-        .map(|(name, range, _)| (name.clone(), range.clone()))
-        .collect()
+    // A name in several sections counts once, as the declaration the resolver
+    // installs it from: that one is read and rewritten.
+    let precedence = aube_lockfile::SectionPrecedence::of(super::lockfile_kind_for_write(&cwd)?);
+    let (ws_config, _) = aube_manifest::workspace::load_both(&cwd).unwrap_or_default();
+    let ignored_optional =
+        aube_manifest::effective_ignored_optional_dependencies(&manifest, &ws_config);
+    let declared = |manifest: &aube_manifest::PackageJson| {
+        aube_lockfile::declared_dependencies(manifest, &ignored_optional, precedence, |_| false)
+            .map(|(name, range, section)| (name.clone(), (range.clone(), section)))
+            .collect::<BTreeMap<_, _>>()
     };
-    let mut included = manifest.clone();
-    if args.dev {
-        included.dependencies.clear();
-    }
-    if args.prod {
-        included.dev_dependencies.clear();
-    }
-    if args.no_optional || args.dev {
-        included.optional_dependencies.clear();
-    }
-    let all_specifiers = declared(&included);
+    let declarations = declared(&manifest);
+    // `--prod`, `--dev` and `--no-optional` say which names to update, by any
+    // section that lists them, as in pnpm.
+    let included = |name: &String| {
+        [
+            (!args.dev, &manifest.dependencies),
+            (!args.prod, &manifest.dev_dependencies),
+            (
+                !args.dev && !args.no_optional,
+                &manifest.optional_dependencies,
+            ),
+        ]
+        .iter()
+        .any(|(included, section)| *included && section.contains_key(name))
+    };
+    // Snapshot of every direct dep as (manifest key, specifier). Owned strings so
+    // we can hold this across mutations of `manifest`.
+    let all_specifiers: BTreeMap<String, String> = declarations
+        .iter()
+        .filter(|(name, _)| included(name))
+        .map(|(name, (range, _))| (name.clone(), range.clone()))
+        .collect();
     // Set of every direct manifest key, ignoring `--prod`/`--dev`/
     // `--no-optional` filters. Used below to distinguish "flag-excluded
     // direct dep" from "truly indirect dep" — without this, a devDep
@@ -396,6 +405,9 @@ async fn run_inner(
             // mismatch is visible — otherwise the dep would slip into
             // the indirect path below and silently re-resolve.
             if all_direct_keys.contains(name.as_str()) {
+                if ignored_optional.contains(name) {
+                    continue;
+                }
                 return Err(miette!("package '{name}' is not a dependency"));
             }
             // Indirect dep: must exist in this project's own part of the
@@ -836,9 +848,7 @@ async fn run_inner(
             } else {
                 target.to_string()
             };
-            if let Some(section) = declaring_section(&mut m, key, section_precedence) {
-                section.insert(key.clone(), new_spec);
-            }
+            section_mut(&mut m, declarations[key].1).insert(key.clone(), new_spec);
         }
         m
     } else {
@@ -1033,7 +1043,7 @@ async fn run_inner(
     let overridden: BTreeSet<&String> = manifest_keys_to_update
         .iter()
         .filter(|key| {
-            handed.get(*key).is_some_and(|spec| {
+            handed.get(*key).is_some_and(|(spec, _)| {
                 let (importer, manifest) = &resolver_manifests[0];
                 resolver.override_decides(importer, manifest, key, spec)
             })
@@ -1247,7 +1257,7 @@ async fn run_inner(
                 .filter(|dep| {
                     dep.name == *key
                         && !overridden.contains(key)
-                        && dep.specifier.as_ref() == handed.get(key)
+                        && dep.specifier.as_ref() == handed.get(key).map(|(spec, _)| spec)
                 })
             {
                 dep.specifier = Some(new_spec.clone());
@@ -1255,10 +1265,7 @@ async fn run_inner(
             if new_spec == original {
                 continue;
             }
-            let Some(section) = declaring_section(&mut manifest, key, section_precedence) else {
-                continue;
-            };
-            section.insert(key.clone(), new_spec);
+            section_mut(&mut manifest, declarations[key].1).insert(key.clone(), new_spec);
             wrote_any = true;
         }
         if wrote_any {
@@ -1913,21 +1920,15 @@ async fn pick_update_rich(
     }
 }
 
-/// The section of `manifest` that `key` is installed from when several declare it.
-fn declaring_section<'m>(
-    manifest: &'m mut aube_manifest::PackageJson,
-    key: &str,
-    precedence: aube_lockfile::SectionPrecedence,
-) -> Option<&'m mut BTreeMap<String, String>> {
-    let none = BTreeSet::new();
-    let (.., section) =
-        aube_lockfile::declared_dependencies(manifest, &none, precedence, |_| false)
-            .find(|(name, ..)| *name == key)?;
-    Some(match section {
+fn section_mut(
+    manifest: &mut aube_manifest::PackageJson,
+    section: aube_lockfile::DepType,
+) -> &mut BTreeMap<String, String> {
+    match section {
         aube_lockfile::DepType::Production => &mut manifest.dependencies,
         aube_lockfile::DepType::Dev => &mut manifest.dev_dependencies,
         aube_lockfile::DepType::Optional => &mut manifest.optional_dependencies,
-    })
+    }
 }
 
 fn dep_bucket(manifest: &aube_manifest::PackageJson, key: &str) -> &'static str {
@@ -1941,16 +1942,7 @@ fn dep_bucket(manifest: &aube_manifest::PackageJson, key: &str) -> &'static str 
 }
 
 fn real_name_from_spec(manifest_key: &str, specifier: Option<&String>) -> String {
-    if let Some(specifier) = specifier
-        && let Some(rest) = specifier.strip_prefix("npm:")
-    {
-        // "npm:real-pkg@^2.0.0" -> "real-pkg"
-        if let Some(at_idx) = rest.rfind('@') {
-            return rest[..at_idx].to_string();
-        }
-        return rest.to_string();
-    }
-    manifest_key.to_string()
+    specifier::real_name(manifest_key, specifier.map_or("", String::as_str)).to_string()
 }
 
 fn catalog_name_from_spec(specifier: &str) -> Option<&str> {
@@ -2377,8 +2369,7 @@ async fn merge_filtered_update_lockfile(
     // `package.json`-declared package manager's on a fresh package
     // dir, else the fresh-project fallback (`defaultLockfileFormat`;
     // aube-lock.yaml unless overridden).
-    let pkg_kind = super::resolve_lockfile_kind_for_write(pkg_dir)?
-        .unwrap_or_else(|| super::default_lockfile_kind_for_cwd(pkg_dir));
+    let pkg_kind = super::lockfile_kind_for_write(pkg_dir)?;
     let pkg_lockfile = pkg_dir.join(pkg_kind.filename());
     if !pkg_lockfile.exists() {
         return Ok(());
@@ -2853,7 +2844,9 @@ fn rewrite_specifier(
     let operator = match specifier::operator(range) {
         _ if exact => "",
         Some(operator) => operator,
-        None if specifier::admits(range, version) => return original.to_string(),
+        None if !range.is_empty() && specifier::admits(range, version) => {
+            return original.to_string();
+        }
         None if names_version => "",
         None => "^",
     };
@@ -3472,6 +3465,7 @@ mod tests {
                 "npm:real@^1.2.0",
             ),
             ("npm:real@<2", "2.1.0", "npm:real@^2.1.0", "npm:real@2.1.0"),
+            ("npm:real", "2.1.0", "npm:real@^2.1.0", "npm:real@2.1.0"),
         ] {
             let save = |exact, named| rewrite_specifier(declared, "real", resolved, exact, named);
             assert_eq!(save(false, None), latest, "{declared} --latest");

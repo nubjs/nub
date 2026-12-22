@@ -1,12 +1,20 @@
 //! The range a command saves in `package.json` for a version it picked, as pnpm
 //! 12 saves it.
 
+/// The package and the range `npm:<name>[@<range>]` stands for.
+fn alias(spec: &str) -> Option<(&str, &str)> {
+    let (name, range) = aube_util::pkg::split_name_spec(spec.strip_prefix("npm:")?);
+    Some((name, range.unwrap_or_default()))
+}
+
+/// The package a dependency declared as `key: spec` installs.
+pub(crate) fn real_name<'a>(key: &'a str, spec: &'a str) -> &'a str {
+    alias(spec).map_or(key, |(name, _)| name)
+}
+
 /// The range `spec` declares, past any `npm:<name>@`.
 pub(crate) fn range_of(spec: &str) -> &str {
-    match spec.strip_prefix("npm:") {
-        Some(alias) => alias.rsplit_once('@').map_or("", |(_, range)| range),
-        None => spec,
-    }
+    alias(spec).map_or(spec, |(_, range)| range)
 }
 
 /// `spec` declaring `range` instead, behind the `npm:` alias it had.
@@ -27,8 +35,8 @@ pub(crate) fn admits(range: &str, version: &str) -> bool {
 
 /// The operator that reaches as far from one version as `range` does, by how
 /// pnpm reads it: nothing for a version or `7.0.x`, `~` for `7.0`, `^` for `7`,
-/// `*` or a tag. `None` for a bound (`<8`) or a compound range. Put before a new
-/// version, `<` would exclude the very one it is saved for.
+/// `*` or a tag. `None` for no range, a bound (`<8`) or a compound one. Put before
+/// a new version, `<` would exclude the very one it is saved for.
 pub(crate) fn operator(range: &str) -> Option<&'static str> {
     let range = range.trim();
     let version = range.trim_start_matches(['^', '~', '=', '<', '>']);
@@ -49,7 +57,7 @@ pub(crate) fn operator(range: &str) -> Option<&'static str> {
                 _ => "",
             })
         }
-        "" => Some("^"),
+        "" if !version.is_empty() => Some("^"),
         _ => None,
     }
 }
@@ -57,6 +65,23 @@ pub(crate) fn operator(range: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_alias_names_a_package_and_its_range() {
+        for (spec, name, range) in [
+            ("^7.0.0", "key", "^7.0.0"),
+            ("npm:semver@^7.0.0", "semver", "^7.0.0"),
+            ("npm:semver", "semver", ""),
+            ("npm:@types/semver@^7.0.0", "@types/semver", "^7.0.0"),
+            ("npm:@types/semver", "@types/semver", ""),
+        ] {
+            assert_eq!(
+                (real_name("key", spec), range_of(spec)),
+                (name, range),
+                "{spec}"
+            );
+        }
+    }
 
     #[test]
     fn an_operator_is_kept_only_where_it_admits_the_version_it_precedes() {
@@ -73,6 +98,7 @@ mod tests {
             ("7", Some("^")),
             ("*", Some("^")),
             ("latest", Some("^")),
+            ("", None),
             (">7.0.0", None),
             (">= 7.0.0", None),
             ("<8.0.0", None),

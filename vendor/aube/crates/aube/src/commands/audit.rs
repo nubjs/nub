@@ -789,7 +789,7 @@ fn widen_vulnerable_direct_pins(
 ) {
     let direct_versions = direct_versions_by_name(graph);
     for (key, spec) in mutable_manifest_dep_entries(manifest) {
-        let real_name = real_name_for_spec(&key, spec);
+        let real_name = specifier::real_name(&key, spec).to_string();
         let Some(version) = direct_versions.get(&real_name) else {
             continue;
         };
@@ -815,7 +815,7 @@ fn update_direct_manifest_specs(
     let after = direct_versions_by_name(new_graph);
     let mut wrote_any = false;
     for (key, spec) in mutable_manifest_dep_entries(manifest) {
-        let real_name = real_name_for_spec(&key, spec);
+        let real_name = specifier::real_name(&key, spec).to_string();
         if !updated_names.contains(&real_name) {
             continue;
         }
@@ -863,7 +863,7 @@ fn manifest_spec_for_dep(
     section.get(&dep.name).cloned().or_else(|| {
         section
             .iter()
-            .find(|(key, spec)| real_name_for_spec(key, spec) == dep.name)
+            .find(|(key, spec)| specifier::real_name(key, spec) == dep.name)
             .map(|(_, spec)| spec.clone())
     })
 }
@@ -889,16 +889,6 @@ fn mutable_manifest_dep_entries(
         .chain(manifest.dev_dependencies.iter_mut())
         .chain(manifest.optional_dependencies.iter_mut())
         .map(|(key, spec)| (key.clone(), spec))
-}
-
-fn real_name_for_spec(manifest_key: &str, spec: &str) -> String {
-    if let Some(rest) = spec.strip_prefix("npm:") {
-        if let Some(at_idx) = rest.rfind('@') {
-            return rest[..at_idx].to_string();
-        }
-        return rest.to_string();
-    }
-    manifest_key.to_string()
 }
 
 fn rewrite_specifier(
