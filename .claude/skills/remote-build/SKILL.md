@@ -29,7 +29,7 @@ metadata:
 nub scripts/remote-build.ts --job clippy --detach        # start it, print the VM name, exit
 nub scripts/remote-build.ts --attach <vm-name>           # stream + collect; deletes the VM
 nub scripts/remote-build.ts --job clippy                 # foreground; only if you can wait
-nub scripts/remote-build.ts --job test                   # the whole-workspace test suite
+nub scripts/remote-build.ts --job test                   # every `cargo test` of CI's Linux test job
 nub scripts/remote-build.ts --job adhoc --script f.sh    # build nub, then run YOUR script
 nub scripts/remote-build.ts --fanout 10 --job clippy     # 10 builders at once
 nub scripts/remote-build.ts --reap                       # delete stray builder VMs

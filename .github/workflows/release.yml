@@ -533,6 +533,13 @@ jobs:
           (cd crates/nub-native && cargo build --release)
           mkdir -p runtime/addons
           cp target/release/libnub_native.so runtime/addons/nub-native.node
+      # The suites that install packages need the offline test registry, and fail
+      # without it.
+      - name: Start offline Verdaccio test registry
+        run: |
+          (cd tests/registry && npm ci)
+          source tests/registry/start.bash
+          echo "NUB_TEST_REGISTRY=$NUB_TEST_REGISTRY" >> "$GITHUB_ENV"
       - run: cargo test
 
   conformance:

@@ -181,7 +181,8 @@ pub use settings_context::{
 pub(crate) use workspace_helpers::{
     NoMatchReport, collect_dep_closure, dep_closure_from, find_workspace_root,
     finish_filtered_workspace, hoisted_workspace_members, load_graph, member_manifests,
-    no_projects_matched, prepare_resolved_graph_for_lockfile_write, retarget_cwd, root_hoist_rules,
-    select_projects, select_workspace_packages, workspace_importer_path, write_and_log_lockfile,
+    no_projects_matched, prepare_resolved_graph_for_lockfile_write, record_tarball_urls,
+    retarget_cwd, root_hoist_rules, select_projects, select_workspace_packages,
+    workspace_importer_path, write_and_log_lockfile,
 };
 pub use workspace_helpers::{empty_selection_noop, lockfile_project_dir};

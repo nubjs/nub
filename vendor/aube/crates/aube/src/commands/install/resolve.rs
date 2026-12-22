@@ -339,20 +339,7 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
     // re-walking `.npmrc` and rebuilding the rustls client just to
     // construct registry URLs.
     if lockfile_include_tarball_url {
-        let lo_client = client.as_ref();
-        graph.settings.lockfile_include_tarball_url = true;
-        for pkg in graph.packages.values_mut() {
-            if pkg.local_source.is_some() {
-                continue;
-            }
-            // Preserve any URL the parser already captured from an
-            // aliased `resolved:` field — deriving from
-            // `(registry_name, version)` would also work for
-            // aliases but skips a redundant allocation.
-            if pkg.tarball_url.is_none() {
-                pkg.tarball_url = Some(lo_client.tarball_url(pkg.registry_name(), &pkg.version));
-            }
-        }
+        crate::commands::record_tarball_urls(&client, &mut graph);
     }
     let lo_write_kind = write_kind;
     if matches!(lo_write_kind, LockfileKind::Pnpm) {
@@ -1221,7 +1208,8 @@ pub async fn backfill_imported_graph(
         let manifest = aube_manifest::PackageJson::from_path(&project_dir.join("package.json"))
             .into_diagnostic()?;
         fill_yarn_classic_holes(graph, &manifest, || {
-            crate::commands::build_resolver(project_dir, &manifest, Default::default(), None)
+            let kind = crate::commands::lockfile_kind_for_write(project_dir)?;
+            crate::commands::build_resolver(project_dir, &manifest, Default::default(), None, kind)
         })
         .await?;
     }

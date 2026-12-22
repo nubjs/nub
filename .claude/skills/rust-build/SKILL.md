@@ -28,7 +28,7 @@ scripts/rust-build.sh test  -p nub-cli --test integration
 NUB_ALLOW_INCOMPLETE_RUNTIME=1 scripts/rust-build.sh clippy --all-targets --all-features -- -D warnings
 ```
 
-Where these run is AGENTS.md's call, not this wrapper's: a test file that installs packages (`install_engine`, `pm_verbs` and the other Verdaccio-backed suites, listed in `dev-loop`) runs only inside a `remote-build` job, never on the dev Mac. That third line needs a staged `runtime/` first, and opts out of the vendored-deps half because a lint ships nothing. The "`--all-features` needs a staged addon AND the vendored runtime deps" section below has the placeholder recipe and the two failure modes.
+Where these run is AGENTS.md's call, not this wrapper's: tests run only inside a `remote-build` job or CI, and the command hook refuses the second line on the dev Mac. That third line needs a staged `runtime/` first, and opts out of the vendored-deps half because a lint ships nothing. The "`--all-features` needs a staged addon AND the vendored runtime deps" section below has the placeholder recipe and the two failure modes.
 
 It prints which target dir it chose and why, then execs `cargo` with `CARGO_TARGET_DIR` set. Two default-on contention controls ride along:
 

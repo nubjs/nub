@@ -617,6 +617,19 @@ pub(crate) fn git_shallow_clone_at(
     }
 }
 
+/// The remote that served a checkout [`git_shallow_clone`] returned, which
+/// leaves `origin` on the one that had the commit.
+pub fn git_clone_remote(clone_dir: &Path) -> Option<String> {
+    let out = git_command()
+        .args(["config", "--local", "--get", "remote.origin.url"])
+        .current_dir(clone_dir)
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
 /// Re-key an abbreviated-SHA cache directory to its canonical
 /// full-SHA path so a follow-up `git_shallow_clone` call (e.g. the
 /// installer reading the lockfile-pinned full SHA) reuses the
