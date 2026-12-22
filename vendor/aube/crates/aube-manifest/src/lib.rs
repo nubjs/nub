@@ -305,11 +305,33 @@ impl From<PackageJsonRaw> for PackageJson {
 /// either an array of dep names or a boolean (`true` meaning "bundle
 /// everything in `dependencies`"). We preserve both so the resolver
 /// can compute the exact name set.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum BundledDependencies {
     List(Vec<String>),
     All(bool),
+}
+
+/// Any other shape is read as npm reads it, so that it can't fail the whole
+/// manifest: an object names its keys, and the rest name nothing.
+impl<'de> Deserialize<'de> for BundledDependencies {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde_json::Value;
+        Ok(match Value::deserialize(deserializer)? {
+            Value::Bool(all) => Self::All(all),
+            Value::Array(names) => Self::List(
+                names
+                    .into_iter()
+                    .filter_map(|name| match name {
+                        Value::String(name) => Some(name),
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+            Value::Object(names) => Self::List(names.into_iter().map(|(name, _)| name).collect()),
+            Value::Null | Value::Number(_) | Value::String(_) => Self::List(Vec::new()),
+        })
+    }
 }
 
 impl BundledDependencies {
