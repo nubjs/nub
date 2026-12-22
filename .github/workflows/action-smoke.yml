@@ -115,7 +115,7 @@ jobs:
         timeout-minutes: 8
         with:
           nub-version: 0.11.4
-          provision-node: false
+          node-version: "20"
           cache: false
           shim: false
       - name: three attempts, then nub from npm
@@ -127,6 +127,7 @@ jobs:
           [ "$attempts" = 3 ] || { echo "::error::expected 3 attempts at the archive, saw ${attempts}"; exit 1; }
           echo "nub is $(command -v nub)"
           [ "$(nub --version 2>/dev/null)" = v0.11.4 ] || { echo "::error::nub is not the version asked for"; exit 1; }
+          [[ "$(node --version)" == v20.* ]] || { echo "::error::node is $(node --version), expected v20"; exit 1; }
 
   # Differential PATH parity: after setup-node with an explicit node-version, bare
   # node/npm/npx/corepack in a LATER step must resolve to that version — the
