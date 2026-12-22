@@ -43,10 +43,10 @@ Nub mirrors pnpm most closely: the CLI, the isolated `node_modules` layout, and 
     { feature: <><code>pnpm.patchedDependencies</code></>, status: 'yes' },
     { feature: <><code>pnpm.supportedArchitectures</code></>, status: 'yes', note: 'Also settable per-invocation with --os / --cpu / --libc.' },
     { feature: <><code>resolutions</code></>, status: 'yes' },
-    { feature: <><code>onlyBuiltDependencies</code> / <code>neverBuiltDependencies</code></>, status: 'yes' },
+    { feature: <><code>onlyBuiltDependencies</code> / <code>ignoredBuiltDependencies</code> / <code>neverBuiltDependencies</code></>, status: 'yes' },
     { feature: <><code>packageManager</code> / <code>engines</code></>, status: 'yes' },
     // ── Workspaces ────────────────────────────────────────────────────
-    { feature: <><code>workspaces</code> / <code>pnpm-workspace.yaml</code></>, status: 'yes', note: 'Workspace and resolution settings; layout keys are not read.' },
+    { feature: <><code>workspaces</code> / <code>pnpm-workspace.yaml</code></>, status: 'yes', note: 'Workspace and pnpm settings; layout, proxy, and TLS keys are not read.' },
     { feature: <><code>catalog:</code> / <code>catalogs:</code></>, status: 'yes' },
     { feature: <><code>workspace:</code> protocol</>, status: 'yes' },
     { feature: <><code>namedRegistries</code></>, status: 'yes', note: 'Alias-to-registry map; built-in gh: alias for GitHub Packages.' },
@@ -99,7 +99,7 @@ Run `pnpm install` once under pnpm 9 or later to upgrade the lockfile, then `nub
 
 ## `pnpm-workspace.yaml`
 
-Nub reads the `packages:` globs, the `catalog:` and `catalogs:` maps, `namedRegistries`, and pnpm 11's resolution settings. Layout keys are [not read](#install-behavior).
+Nub reads `packages:`, `catalog:`, `catalogs:`, `namedRegistries`, and pnpm's workspace settings (including save, registry, network, script, and build settings). Layout keys are [not read](#install-behavior), and a committed file cannot set proxies or disable TLS checks.
 
 ```yaml title="pnpm-workspace.yaml"
 packages:
@@ -129,7 +129,7 @@ Nub reads pnpm's settings from the `pnpm` object:
 - `pnpm.overrides` — version pins, written to the lockfile
 - `pnpm.packageExtensions` — dependency metadata repairs
 - `pnpm.patchedDependencies` — patch files, managed by `nub patch`
-- `pnpm.onlyBuiltDependencies`, `pnpm.allowBuilds`, `pnpm.neverBuiltDependencies` — [build-script policy](#install-behavior)
+- `pnpm.onlyBuiltDependencies`, `pnpm.allowBuilds`, `pnpm.ignoredBuiltDependencies`, `pnpm.neverBuiltDependencies` — [build-script policy](#install-behavior)
 - `pnpm.supportedArchitectures` — which platforms' optional dependencies install
 
 ```json title="package.json"
@@ -171,7 +171,9 @@ Nub does not read `nodeLinker` or the hoisting keys from `pnpm-workspace.yaml` o
 Read the [full docs](https://pnpm.io/settings/node-modules#nodelinker) on pnpm.io.
 </Callout>
 
-Dependency build scripts are skipped by default, and an install that skips one fails with [`ERR_NUB_IGNORED_BUILDS`](/docs/install#unapproved-build-scripts), as pnpm 11 and later do (`strictDepBuilds`). A package builds when it is listed in `pnpm.onlyBuiltDependencies` or `pnpm.allowBuilds`, or when the [default-trust floor](/docs/install#default-trust-floor) admits it. Running `nub approve-builds` adds the entry and builds the package in the same invocation. A package in `pnpm.neverBuiltDependencies` never builds, whatever allows it.
+Dependency build scripts are skipped by default, and an install that skips one fails with [`ERR_NUB_IGNORED_BUILDS`](/docs/install#unapproved-build-scripts), as pnpm 11 and later do (`strictDepBuilds`). A package builds when it is listed in `pnpm.onlyBuiltDependencies` or `pnpm.allowBuilds`, or when the [default-trust floor](/docs/install#default-trust-floor) admits it. Running `nub approve-builds` adds the entry and builds the package in the same invocation.
+
+A package in `pnpm.neverBuiltDependencies` never builds, whatever allows it. A package in `pnpm.ignoredBuiltDependencies` is skipped by the default-trust floor, though an explicit approval still outranks it.
 
 ## Gaps
 

@@ -465,7 +465,7 @@ Read the [full docs](https://pnpm.io/package_json#engines) on pnpm.io.
 
 ## Settings
 
-Registries, auth, peer-dependency behavior, and save behavior come from `.npmrc` and `npm_config_*` environment variables, in every project. The setting names are pnpm's:
+Registries, auth, peer-dependency behavior, and save behavior come from `.npmrc` and `npm_config_*` environment variables in every project. In a pnpm project, all of those except auth can also live in `pnpm-workspace.yaml`, which wins over `.npmrc` (under v11 and v12, Nub reads only registry and auth keys from it, as pnpm does). The setting names are pnpm's:
 
 | Key | Reference |
 |---|---|
@@ -808,7 +808,7 @@ Under each incumbent, Nub reads that tool's branded config and no other's. It re
       href: '/docs/install/pnpm',
       items: [
         { code: 'pnpm-lock.yaml', ok: true, note: 'v6/v5.4 declined — re-lock under pnpm 9+.' },
-        { code: 'pnpm-workspace.yaml', ok: true, note: 'Workspace and resolution settings; layout keys are not read.' },
+        { code: 'pnpm-workspace.yaml', ok: true, note: 'Workspace and pnpm settings; layout, proxy, and TLS keys are not read.' },
         { code: '.pnpmfile.cjs', ok: true },
         { code: '.npmrc', ok: true },
         { code: 'package.json#pnpm', ok: true },
