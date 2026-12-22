@@ -355,6 +355,11 @@ snapshots:
         header.starts_with("b@1.0.0 ") && stdout.contains("num 1.0.0"),
         "only `b` has the package: {stdout}"
     );
+
+    // Listing the projects takes no lockfile.
+    std::fs::remove_file(dir.join("pnpm-lock.yaml")).unwrap();
+    assert_eq!(names("", &[]), ["root", "a", "b"]);
+    assert_eq!(names("packages/a", &[]), ["a"]);
 }
 
 /// Without a lockfile there is nothing to report, which is no failure.
