@@ -1716,7 +1716,11 @@ fn inherited_node_options_preloads_fold_into_the_chainer() {
 /// cache it cannot write stops a run that plain Node would start.
 #[test]
 fn preloads_run_where_nub_cannot_write() {
-    for (project_writable, cache_writable) in [(false, true), (false, false)] {
+    for state in [
+        "a writable cache",
+        "a cache below a file",
+        "a cache it may not enter",
+    ] {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("project");
         let cache = temp.path().join("cache");
@@ -1724,8 +1728,17 @@ fn preloads_run_where_nub_cannot_write() {
         // A file where the directory would go: no user can create one below it, root
         // included, on any platform.
         std::fs::write(root.join("node_modules"), "").unwrap();
-        if !cache_writable {
-            std::fs::write(&cache, "").unwrap();
+        match state {
+            "a cache below a file" => std::fs::write(&cache, "").unwrap(),
+            #[cfg(unix)]
+            "a cache it may not enter" => {
+                use std::os::unix::fs::DirBuilderExt;
+                std::fs::DirBuilder::new()
+                    .mode(0o600)
+                    .create(&cache)
+                    .unwrap();
+            }
+            _ => {}
         }
         std::fs::write(root.join("package.json"), r#"{"name":"readonly"}"#).unwrap();
         std::fs::write(root.join("nub.jsonc"), r#"{ "preload": ["./config.cjs"] }"#).unwrap();
@@ -1755,7 +1768,7 @@ fn preloads_run_where_nub_cannot_write() {
         assert_eq!(
             String::from_utf8_lossy(&output.stdout).trim_end(),
             "config,ambient",
-            "writable: project={project_writable} cache={cache_writable}: stderr={}",
+            "{state}: stderr={}",
             String::from_utf8_lossy(&output.stderr)
         );
     }
