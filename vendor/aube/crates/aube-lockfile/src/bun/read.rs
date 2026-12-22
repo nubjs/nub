@@ -14,7 +14,11 @@ use std::path::Path;
 
 /// Parse a bun.lock file into a LockfileGraph.
 pub fn parse(path: &Path) -> Result<LockfileGraph, Error> {
-    let raw_content = crate::read_lockfile(path)?;
+    parse_str(path, crate::read_lockfile(path)?)
+}
+
+/// Parse `raw_content`, which `path` names in errors.
+pub(crate) fn parse_str(path: &Path, raw_content: String) -> Result<LockfileGraph, Error> {
     let cleaned = strip_jsonc(&raw_content);
     // `strip_jsonc` preserves byte offsets, so a serde_json error on
     // `cleaned` points at the same byte in `raw_content`. Feed the

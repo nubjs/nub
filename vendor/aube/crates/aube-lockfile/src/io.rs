@@ -391,8 +391,10 @@ fn write_lockfile_with(
     } else {
         legacy_present.first()
     };
-    let existing =
-        replaced.and_then(|file| parse_one(file, kind, manifest, ParseOptions::default()).ok());
+    let existing = replaced.and_then(|file| {
+        let content = read_lockfile(file).ok()?;
+        parse_one(file, content, kind, manifest, ParseOptions::default()).ok()
+    });
     // Every command that writes a lockfile passes here, and most of them built
     // the graph from a fresh resolve, which knows nothing of what only the file
     // records. Without this a runtime pin that nobody touched looks removed, and
@@ -558,7 +560,8 @@ pub fn sync_trusted_dependencies(
 ) -> Result<(), Error> {
     let kind = LockfileKind::Bun;
     let path = project_dir.join(kind.filename());
-    let graph = parse_one(&path, kind, manifest, ParseOptions::default())?;
+    let content = read_lockfile(&path)?;
+    let graph = parse_one(&path, content, kind, manifest, ParseOptions::default())?;
     if !records_trusted_dependencies(&graph, project_dir, manifest) {
         write_lockfile_as(project_dir, &graph, manifest, kind)?;
     }
@@ -737,32 +740,6 @@ pub fn detect_existing_lockfile_kind(project_dir: &Path) -> Option<LockfileKind>
     None
 }
 
-/// Return true when the active lockfile contains Git conflict markers.
-///
-/// Used by install's prefer-frozen path to distinguish a merge/rebase
-/// artifact from an arbitrary parse error: conflict markers can be
-/// repaired by regenerating from the already-resolved `package.json`,
-/// while other parse failures should stay loud.
-pub fn active_lockfile_has_conflict_markers(project_dir: &Path) -> bool {
-    for (path, _) in lockfile_candidates(project_dir, /*include_aube=*/ true) {
-        if !path.exists() {
-            continue;
-        }
-        return read_lockfile(&path)
-            .map(|content| has_conflict_markers(&content))
-            .unwrap_or(false);
-    }
-    false
-}
-
-fn has_conflict_markers(content: &str) -> bool {
-    content.lines().any(|line| {
-        line.starts_with("<<<<<<< ")
-            || line.trim_end_matches('\r') == "======="
-            || line.starts_with(">>>>>>> ")
-    })
-}
-
 /// Resolve the canonical lockfile filename for `project_dir` (aube's own).
 ///
 /// Returns `aube-lock.<branch>.yaml` when `gitBranchLockfile: true` is
@@ -905,7 +882,7 @@ pub fn parse_lockfile_with_kind_and_options(
     reject_bun_binary(project_dir)?;
     let (path, kind) =
         lockfile_to_read(project_dir).ok_or_else(|| Error::NotFound(project_dir.to_path_buf()))?;
-    let graph = parse_one(&path, kind, manifest, options)?;
+    let graph = parse_one(&path, read_lockfile(&path)?, kind, manifest, options)?;
     Ok((graph, kind))
 }
 
@@ -936,7 +913,8 @@ pub fn parse_for_import(
             continue;
         }
         let kind = refine_yarn_kind(&path, kind);
-        let graph = parse_one(&path, kind, manifest, ParseOptions::default())?;
+        let content = read_lockfile(&path)?;
+        let graph = parse_one(&path, content, kind, manifest, ParseOptions::default())?;
         return Ok((graph, kind));
     }
     Err(Error::NotFound(project_dir.to_path_buf()))
@@ -1044,8 +1022,10 @@ pub(crate) fn lockfile_candidates(
     out
 }
 
-fn parse_one(
+/// Parse `content` as a lockfile of `kind`; `path` names it in errors.
+pub(crate) fn parse_one(
     path: &Path,
+    content: String,
     kind: LockfileKind,
     manifest: &aube_manifest::PackageJson,
     options: ParseOptions,
@@ -1069,15 +1049,15 @@ fn parse_one(
         // now — same parser, same writer — so we piggyback on the pnpm
         // module. Keeping the variant distinct lets detection/import
         // treat the two differently even though the bytes are the same.
-        LockfileKind::Aube | LockfileKind::Pnpm => pnpm::parse_with_options(path, options),
-        // yarn.rs::parse peeks the file for `__metadata:` and
+        LockfileKind::Aube | LockfileKind::Pnpm => pnpm::parse_str(path, content, options),
+        // `yarn::parse_str` peeks the text for `__metadata:` and
         // dispatches between classic (v1) and berry (v2+) internally,
         // so we can hand both kinds to the same entry point. The
         // caller keeps the kind label it resolved from
         // `refine_yarn_kind` for downstream write-back.
-        LockfileKind::Yarn | LockfileKind::YarnBerry => yarn::parse(path, manifest),
-        LockfileKind::Npm | LockfileKind::NpmShrinkwrap => npm::parse(path, manifest),
-        LockfileKind::Bun => bun::parse(path),
+        LockfileKind::Yarn | LockfileKind::YarnBerry => yarn::parse_str(path, &content, manifest),
+        LockfileKind::Npm | LockfileKind::NpmShrinkwrap => npm::parse_str(path, &content, manifest),
+        LockfileKind::Bun => bun::parse_str(path, content),
     }?;
     validate_resolution_shapes(path, &graph)?;
     Ok(graph)
@@ -1501,7 +1481,15 @@ mod tests {
 
     fn parsed(path: &Path, kind: LockfileKind) -> LockfileGraph {
         let manifest = aube_manifest::PackageJson::default();
-        super::parse_one(path, kind, &manifest, super::ParseOptions::default()).unwrap()
+        let content = super::read_lockfile(path).unwrap();
+        super::parse_one(
+            path,
+            content,
+            kind,
+            &manifest,
+            super::ParseOptions::default(),
+        )
+        .unwrap()
     }
 
     /// A manifest that asks for Node `range`, or for none.
@@ -1858,11 +1846,12 @@ pub enum Error {
     /// `/name@version`, with no `importers:` or `snapshots:`. Those
     /// parse into an *empty* graph rather than failing, so without
     /// this guard an install would link nothing and still exit 0.
+    /// A format newer than v9 is refused too, rather than half read.
     #[error("lockfile {path} declares lockfileVersion {version}, which aube does not support")]
     #[diagnostic(
         code(ERR_AUBE_UNSUPPORTED_PNPM_LOCKFILE_VERSION),
         help(
-            "aube reads pnpm lockfile version 9 (pnpm v9 and newer). regenerate it with `npx pnpm@latest install`, or delete the lockfile and run `aube install` to resolve from package.json"
+            "aube reads pnpm lockfile version 9, which pnpm v9 and newer write unless `lockfile.format` in pnpm-workspace.yaml says otherwise. regenerate it with `npx pnpm@latest install`, or delete the lockfile and run `aube install` to resolve from package.json"
         )
     )]
     UnsupportedPnpmLockfileVersion {
@@ -1966,15 +1955,15 @@ pub fn read_lockfile(path: &std::path::Path) -> Result<String, Error> {
 /// failure so the fancy handler can point at the offending byte.
 pub fn parse_json<T: serde::de::DeserializeOwned>(
     path: &std::path::Path,
-    content: String,
+    content: &str,
 ) -> Result<T, Error> {
     // sonic-rs takes an immutable &[u8], so the original `content`
     // bytes stay intact for the serde_json fallback's diagnostic.
     match sonic_rs::from_slice(content.as_bytes()) {
         Ok(v) => Ok(v),
-        Err(_) => match serde_json::from_str(&content) {
+        Err(_) => match serde_json::from_str(content) {
             Ok(v) => Ok(v),
-            Err(e) => Err(Error::parse_json_err(path, content, &e)),
+            Err(e) => Err(Error::parse_json_err(path, content.to_string(), &e)),
         },
     }
 }
@@ -2032,8 +2021,7 @@ mod parse_diag_tests {
     fn parse_json_attaches_span_for_bad_input() {
         let path = Path::new("package-lock.json");
         let content = r#"{"name":"x","#.to_string();
-        let Err(Error::ParseDiag(pe)) = parse_json::<serde_json::Value>(path, content.clone())
-        else {
+        let Err(Error::ParseDiag(pe)) = parse_json::<serde_json::Value>(path, &content) else {
             panic!("parse_json must produce ParseDiag on malformed input");
         };
         let offset: usize = pe.span.offset();

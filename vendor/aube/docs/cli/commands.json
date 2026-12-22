@@ -7279,7 +7279,7 @@
             "name": "force",
             "usage": "--force",
             "help": "Force reinstall, ignoring lockfile/state freshness.",
-            "help_long": "Force reinstall, ignoring lockfile/state freshness.\n\nBypasses the `node_modules/.aube-state` freshness check and re-resolves the lockfile even when nothing has drifted. Mirrors pnpm's `install --force`.",
+            "help_long": "Force reinstall, ignoring lockfile/state freshness.\n\nBypasses the `node_modules/.aube-state` freshness check and resolves again even when nothing has drifted, keeping the versions the lockfile has. Mirrors pnpm's `install --force`.",
             "help_first_line": "Force reinstall, ignoring lockfile/state freshness.",
             "short": [],
             "long": [

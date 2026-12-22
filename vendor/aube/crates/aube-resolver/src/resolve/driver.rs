@@ -3283,6 +3283,15 @@ impl<'a> ResolveDriver<'a> {
             return Ok(true);
         }
         let version = locked_pkg.version.clone();
+        if self.resolver.missing_integrity_read
+            && locked_pkg.integrity.is_none()
+            && locked_pkg.yarn_checksum.is_none()
+            && locked_pkg.local_source.is_none()
+            && !locked_pkg.in_bundle
+        {
+            task.range = version;
+            return Ok(false);
+        }
         let dep_path = dep_path_for(&task.name, &version);
         self.reach(task, &dep_path);
         let mut child_ancestors = task.ancestors.to_vec();

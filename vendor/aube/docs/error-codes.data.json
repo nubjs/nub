@@ -965,7 +965,13 @@
     {
       "name": "WARN_AUBE_LOCKFILE_CONFLICT_MARKERS",
       "category": "Lockfile",
-      "description": "The active lockfile contains Git conflict markers; aube is regenerating it from package.json.",
+      "description": "The active lockfile contains Git conflict markers. aube merges its two sides and keeps the versions they lock, or regenerates it from package.json when a side doesn't parse.",
+      "exit_code": null
+    },
+    {
+      "name": "WARN_AUBE_LOCKFILE_IGNORED",
+      "category": "Lockfile",
+      "description": "The active lockfile can't be read, and `--no-frozen-lockfile`, `--force` or `preferFrozenLockfile: false` asked for a new one, so aube resolved without it.",
       "exit_code": null
     },
     {

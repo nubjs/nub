@@ -23,7 +23,7 @@ installs, offline installs, linker experiments, and CI flows.
 | --- | --- | --- |
 | Prefer frozen | `aube install --prefer-frozen-lockfile` | Local default: reuse a fresh lockfile, re-resolve on drift. |
 | Frozen | `aube install --frozen-lockfile` | CI should fail if `package.json` and lockfile disagree. |
-| No frozen | `aube install --no-frozen-lockfile` | You want a full re-resolve. |
+| No frozen | `aube install --no-frozen-lockfile` | You want to resolve again and keep the locked versions, or replace a lockfile that can't be read. |
 | Fix lockfile | `aube install --fix-lockfile` | You want to repair only entries that drifted. |
 | Lockfile only | `aube install --lockfile-only` | You want to update the lockfile without linking `node_modules`. |
 

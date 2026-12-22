@@ -1869,8 +1869,8 @@ pub fn read_state_dep_build_policy_hash(project_dir: &Path) -> Option<String> {
 /// NOT applied to the versions already in the lockfile, and that same install
 /// records the new hash, so the raise is never retried. Picks sitting between
 /// the old and the new cutoff are kept, and leave the window by aging out
-/// rather than by any check. `--force` re-resolves under the current gate and
-/// is how to apply a raise retroactively. An empty hash cannot establish what
+/// rather than by any check. `update` picks every version again under the
+/// current gate, which applies a raise retroactively. An empty hash cannot establish what
 /// gate, if any, the existing picks once cleared — a lockfile written by
 /// another package manager never saw this gate at all — so no safety argument
 /// is available from the picks themselves.
@@ -1881,7 +1881,7 @@ pub fn read_state_dep_build_policy_hash(project_dir: &Path) -> Option<String> {
 /// major — and revalidation discards the lockfile and re-picks every range at
 /// newest. That is the reported defect this narrowing exists to remove, and it
 /// would survive one full install per project. A deferred gate re-check is
-/// recoverable with one flag; a whole-graph version bump landed in someone's
+/// recoverable with one `update`; a whole-graph version bump landed in someone's
 /// lockfile is not.
 ///
 /// The two arms differ in reachability, not in answer: `read_state` returning
