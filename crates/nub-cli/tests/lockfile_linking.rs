@@ -3702,6 +3702,12 @@ fn commands_write_each_projects_own_lockfile() {
     let table = String::from_utf8_lossy(&outdated.stdout);
     assert!(table.contains("dep      1.0.0    1.0.0   1.1.0"), "{table}");
 
+    // Without a lockfile of its own the root hides no other project's.
+    std::fs::remove_file(project.dir.join("nub.lock")).unwrap();
+    let why = project.nub(&["why", "dep"]);
+    assert!(why.contains("1.1.0"), "{why}");
+    project.write("nub.lock", &before[0]);
+
     // Only `a` has a duplicate, and `b` keeps the version that `a` drops.
     let report = project.nub_fails(&["dedupe", "--check"]);
     let named = ["packages/a:", "packages/b:", ".:"].map(|it| report.lines().any(|l| l == it));
