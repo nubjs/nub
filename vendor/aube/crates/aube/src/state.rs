@@ -2278,6 +2278,46 @@ fn no_integrity_binding_file(dir: &Path, url: &str) -> PathBuf {
     ))
 }
 
+/// The URL a no-integrity package's binding is kept under: its tarball on the
+/// configured registry. `None` for a package the lockfile pins to another host,
+/// since the registry can hold other bytes for the same version.
+pub fn no_integrity_url(
+    client: &aube_registry::client::RegistryClient,
+    registry_name: &str,
+    version: &str,
+    tarball_url: Option<&str>,
+) -> Option<String> {
+    (!client.is_pinned_elsewhere(registry_name, tarball_url))
+        .then(|| client.tarball_url(registry_name, version))
+}
+
+/// The URL each registry package without a checksum is fetched from, by dep path.
+/// It takes the checksum's part in the name of the package's folder in the global
+/// virtual store: two registries can hold other bytes for one version, and the
+/// name has to be known before the download.
+pub fn no_integrity_sources(
+    project_dir: &Path,
+    graph: &aube_lockfile::LockfileGraph,
+) -> BTreeMap<String, String> {
+    let mut packages = graph
+        .packages
+        .iter()
+        .filter(|(_, pkg)| pkg.integrity.is_none() && pkg.local_source.is_none())
+        .peekable();
+    if packages.peek().is_none() {
+        return BTreeMap::new();
+    }
+    let client = crate::commands::make_client(project_dir);
+    packages
+        .filter_map(|(dep_path, pkg)| {
+            let pinned = pkg.tarball_url.as_deref();
+            let url = no_integrity_url(&client, pkg.registry_name(), &pkg.version, pinned)
+                .or_else(|| pinned.map(str::to_string))?;
+            Some((dep_path.clone(), url))
+        })
+        .collect()
+}
+
 /// Read the global no-integrity binding for one resolved tarball `url`: the
 /// sha512 some install computed for it, or `None` if nothing is bound. Used
 /// directly by the streaming-resolve path (which resolves packages one at a
@@ -2320,9 +2360,10 @@ where
     pkgs.into_iter()
         .filter(|pkg| pkg.integrity.is_none() && pkg.local_source.is_none())
         .filter_map(|pkg| {
-            let url = client.tarball_url(pkg.registry_name(), &pkg.version);
+            let name = pkg.registry_name();
+            let url = no_integrity_url(&client, name, &pkg.version, pkg.tarball_url.as_deref())?;
             read_no_integrity_binding_in(&dirs, &url)
-                .map(|sri| (format!("{}@{}", pkg.registry_name(), pkg.version), sri))
+                .map(|sri| (format!("{name}@{}", pkg.version), sri))
         })
         .collect()
 }

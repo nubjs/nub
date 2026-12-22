@@ -165,9 +165,10 @@ pub type PatchHashFn<'a> = &'a dyn Fn(&str, &str) -> Option<String>;
 /// lockfile, but different trees. Keying the global virtual store by
 /// coordinate alone would let the first project's built tree leak into
 /// the second's scripts-free install; folding the content fingerprint
-/// in keeps them at separate paths. Returns `None` for packages whose
-/// content the caller doesn't fingerprint (registry packages already
-/// carry an integrity, so they need no extra disambiguation).
+/// in keeps them at separate paths. A registry package without an
+/// integrity goes by the URL it is fetched from, since two registries can
+/// hold other bytes for one version. Returns `None` for packages the
+/// caller doesn't fingerprint: an integrity names the content already.
 pub type ContentHashFn<'a> = &'a dyn Fn(&str) -> Option<String>;
 
 /// Compute final hashes for every package in `graph`. When `engine` is
@@ -432,7 +433,7 @@ pub fn dependency_cycles(graph: &LockfileGraph) -> Vec<Vec<String>> {
 /// This exists to keep the GVS-prewarm materializer honest. Prewarm
 /// runs *concurrently with fetch*, so it can't fingerprint source trees
 /// that haven't been imported yet — it hashes with [`ContentHashFn`]
-/// returning `None` for everything. The link phase runs after fetch and
+/// returning `None` for them. The link phase runs after fetch and
 /// folds the real fingerprints in via [`compute_graph_hashes_full`]. For
 /// any package in this set the two passes compute *different* hashes, so
 /// a node the prewarm materializes lands at a content-less path the link
