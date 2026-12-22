@@ -202,6 +202,11 @@ thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
+# Some entries above have no consumer in this workspace and are kept for the pin or its reason, and
+# from 1.100 cargo prints seven lines about each on every command.
+[workspace.lints.cargo]
+unused_workspace_dependencies = "allow"
+
 # Workspace restriction lints, promoted to warn and inherited by every nub crate
 # (each opts in with `[lints] workspace = true`). CI runs clippy under
 # `-D warnings`, so each is a hard gate. Scope is deliberately MINIMAL: only the
