@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 /// npm's, the root links every member under its name: a declaration of that
 /// name is the link, whatever its specifier, and a member the root does not
 /// declare gets the unspecified production row the npm reader records for it.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn seed_direct_deps(
     manifests: &[(String, PackageJson)],
     ignored_optional_dependencies: &BTreeSet<String>,
