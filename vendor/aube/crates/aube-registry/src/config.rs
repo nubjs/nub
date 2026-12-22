@@ -14,14 +14,15 @@ mod tests;
 
 pub use fetch::FetchPolicy;
 pub use load::{
-    SplitNpmrcEntries, load_npmrc_entries, load_npmrc_entries_split, load_project_npmrc_entries,
-    load_user_npmrc_entries,
+    SplitNpmrcEntries, env_config_entries, load_npmrc_entries, load_npmrc_entries_split,
+    load_project_npmrc_entries, load_user_npmrc_entries, user_npmrc_path,
 };
 pub use types::{AuthConfig, NpmConfig, TlsConfig};
 pub use url::{normalize_registry_url_pub, registry_uri_key_pub};
 
 pub(crate) use token::run_token_helper;
 pub(crate) use url::lookup_by_uri_prefix;
+pub use url::npmrc_token_key_scope;
 
 #[cfg(test)]
 use env::npm_config_env_entries_from;
@@ -32,7 +33,7 @@ use load::{
     test_local_app_data, test_pnpm_global_auth_ini_path, userconfig_override_from_env,
 };
 #[cfg(test)]
-use npmrc::{parse_npmrc, parse_npmrc_untrusted, substitute_env};
+use npmrc::{parse_npmrc, parse_npmrc_untrusted, substitute_env, substitute_env_as};
 #[cfg(test)]
 use token::sanitize_token_helper;
 #[cfg(test)]

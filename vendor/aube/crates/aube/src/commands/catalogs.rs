@@ -109,13 +109,13 @@ pub(crate) fn range_compatible(
     if user_range == catalog_range {
         return true;
     }
-    let Ok(catalog_parsed) = node_semver::Range::parse(catalog_range) else {
+    let Ok(catalog_parsed) = aube_semver::parse_range(catalog_range) else {
         return false;
     };
     let Ok(version) = node_semver::Version::parse(resolved_version) else {
         return false;
     };
-    version.satisfies(&catalog_parsed)
+    catalog_parsed.satisfies_node(&version)
 }
 
 /// Remove catalog entries from the workspace yaml that the freshly
@@ -798,10 +798,9 @@ catalog:
             written.contains("# is-odd: keep, used by tooling"),
             "surviving annotation lost:\n{written}"
         );
-        // Entry's key:value line is gone. yamlpatch may leave the
-        // orphaned `# is-even: legacy ...` annotation behind on its own
-        // line; we accept that — preserving stray user text is a
-        // feature, not a bug, and the alternative (heuristically
+        // Entry's key:value line is gone. The `# is-even: legacy ...`
+        // annotation stays on its own line — preserving stray user text
+        // is a feature, not a bug, and the alternative (heuristically
         // hunting for "owner" comments) would risk eating real ones.
         assert!(
             !written.contains("is-even: ^1.0.0"),

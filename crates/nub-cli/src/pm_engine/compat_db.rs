@@ -13,12 +13,18 @@
 //! It is a strict superset — a gate in that project fails the build if any Yarn
 //! rule is weakened — so the two layers agree wherever they overlap.
 //!
-//! **This diverges from pnpm deliberately.** For 25 packages the extra rules
+//! **This diverges from pnpm deliberately.** For 22 packages the extra rules
 //! carry a hard `dependencies` edge, so `nub install` materializes a package
-//! `pnpm install` does not; the remaining ~629 are optional peers, which install
+//! `pnpm install` does not; the remaining ~600 are optional peers, which install
 //! nothing on their own and instead repair resolution under a strict layout
 //! (Yarn PnP with no fallback, pnpm with hoisting off). `ignoreCompatibilityDb`
 //! declines the whole thing, both layers together.
+//!
+//! Those optional peers are the one place the divergence stops short: nub wires
+//! each as an optional edge to the highest version on the package's paths, after
+//! the peer pass, so no entry here changes how many copies of a package pnpm would
+//! install. Other tools reading the published `@nubjs/extensions` take them as
+//! ordinary peers. The engine's `database_peer_targets` has the reasoning.
 //!
 //! # Why a snapshot rather than a fetch
 //!

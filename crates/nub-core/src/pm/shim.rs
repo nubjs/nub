@@ -190,8 +190,30 @@ pub fn route_installs_enabled(shim_dir: &Path) -> bool {
 
 /// Write or remove the [`ROUTE_INSTALLS_MARKER`]. Idempotent either way.
 pub fn set_route_installs(shim_dir: &Path, on: bool) -> Result<()> {
-    let marker = shim_dir.join(ROUTE_INSTALLS_MARKER);
-    if on {
+    set_marker(shim_dir, ROUTE_INSTALLS_MARKER, on)
+}
+
+/// Marker for `--no-modify-path`: the shim install leaves shell config files
+/// alone. Same reasoning as [`ROUTE_INSTALLS_MARKER`]: it lives in the shim dir,
+/// so a re-run after `nub upgrade` keeps the choice without the flag, and an
+/// unshim forgets it. Shared by the PM shims and the `node` shim, each in its
+/// own dir.
+pub const NO_MODIFY_PATH_MARKER: &str = ".no-modify-path";
+
+/// Whether the shim install in `shim_dir` edits shell config files.
+pub fn modify_path_enabled(shim_dir: &Path) -> bool {
+    !shim_dir.join(NO_MODIFY_PATH_MARKER).is_file()
+}
+
+/// Record `--modify-path` (`on`) or `--no-modify-path` for `shim_dir`.
+pub fn set_modify_path(shim_dir: &Path, on: bool) -> Result<()> {
+    set_marker(shim_dir, NO_MODIFY_PATH_MARKER, !on)
+}
+
+fn set_marker(shim_dir: &Path, name: &str, present: bool) -> Result<()> {
+    nub_host_guard::check_persistent_write(shim_dir, "shim directory")?;
+    let marker = shim_dir.join(name);
+    if present {
         std::fs::create_dir_all(shim_dir)
             .with_context(|| format!("creating shim dir {}", shim_dir.display()))?;
         std::fs::write(&marker, "").with_context(|| format!("writing {}", marker.display()))?;
@@ -216,8 +238,7 @@ pub enum NpmInstallVerb {
 pub struct NpmEngineInstall {
     pub verb: NpmInstallVerb,
     /// `--ignore-scripts[=bool]` as given on the command line; `None` when
-    /// absent, so the caller can fall back to npm's config
-    /// ([`npm_ignore_scripts_configured`]) — the command line outranks it.
+    /// absent, so the engine falls back to the configured `ignore-scripts`.
     pub ignore_scripts: Option<bool>,
     /// Dev dependencies effectively omitted: `--omit=dev`, `--production`,
     /// `--only=prod`, or `NODE_ENV=production`, unless `--include=dev` or
@@ -229,13 +250,14 @@ pub struct NpmEngineInstall {
     pub no_optional: bool,
 }
 
-/// npm's boolean spellings: a bare flag is `true`, `=true`/`=1` and
-/// `=false`/`=0` are explicit; anything else is not a boolean npm accepts
-/// here, and the caller falls through.
+/// npm's boolean spellings: a bare flag is `true`, and `=true` and `=false` are
+/// explicit. npm reads any other value as the flag plus a package to install
+/// (`--ignore-scripts=1` installs `1`, measured on npm 11.19), so the caller
+/// hands that command line to npm itself.
 fn npm_bool(value: Option<&str>) -> Option<bool> {
     match value {
-        None | Some("true") | Some("1") => Some(true),
-        Some("false") | Some("0") => Some(false),
+        None | Some("true") => Some(true),
+        Some("false") => Some(false),
         _ => None,
     }
 }
@@ -345,21 +367,6 @@ pub fn npm_install_route(args: &[String], node_env_production: bool) -> Option<N
     })
 }
 
-/// npm's effective `ignore-scripts` outside the command line: the
-/// environment (`npm_config_ignore_scripts`, any letter case, as npm reads
-/// it) outranks the project `.npmrc`, which outranks the user's. A routed
-/// install honors it because npm would have, and the routed path otherwise
-/// runs every build script.
-pub fn npm_ignore_scripts_configured(project_root: &Path) -> bool {
-    if let Some((_, v)) =
-        std::env::vars().find(|(k, _)| k.eq_ignore_ascii_case("npm_config_ignore_scripts"))
-    {
-        return matches!(v.trim(), "true" | "1");
-    }
-    crate::workspace::scripts::npmrc_value(project_root, "ignore-scripts")
-        .is_some_and(|v| matches!(v.as_str(), "true" | "1"))
-}
-
 /// Whether this shim invocation was spawned by an already-running package
 /// manager (a nested call), versus typed by the user at a shell (a top-level
 /// call). Decides whether a NAME-MISMATCH is a hard refusal (top-level — the
@@ -451,9 +458,9 @@ pub enum PinState {
 pub enum ShimDecision {
     /// Name match: provision the pinned PM (cache-first) and exec `bin_entry`
     /// from its bin map under the PROJECT's Node. Same-PM version drift never
-    /// refuses — running the pinned version IS the shim's job. `pm` is the
-    /// pinned value, so `YarnBerry` tells the caller to exec the committed
-    /// `yarnPath` release instead of provisioning.
+    /// refuses — running the pinned version IS the shim's job. A committed
+    /// `yarnPath` release (the resolved target, not `pm`) is exec'd instead of
+    /// provisioning.
     RunPinned { pm: Pm, bin_entry: &'static str },
     /// Strict by default: a non-transparent invocation of the WRONG PM in a
     /// pinned project exits nonzero, naming the pinned PM + its provenance and
@@ -839,8 +846,8 @@ const LOCK_STALE: std::time::Duration = std::time::Duration::from_secs(30);
 /// A best-effort advisory lock on the shim dir, held for the duration of an
 /// install/remove. Created `O_EXCL` so exactly one creator wins the race; a
 /// lockfile older than [`LOCK_STALE`] is stolen (the previous holder died). The
-/// guard removes the file on drop. Lives at `<dir>.lock` in the parent
-/// (`~/.nub`, created first) so it also covers the shim dir's own
+/// guard removes the file on drop. Lives at `<dir>.lock` in the shim dir's
+/// parent (created first) so it also covers the shim dir's own
 /// `create_dir_all` / `remove_dir_all`.
 ///
 /// What it closes: `nub pm shim`'s remove-then-link is NOT atomic per entry
@@ -865,8 +872,8 @@ impl ShimLock {
     /// without a held lock; `Some(guard)` = held, released on drop.
     fn acquire(dir: &Path) -> Option<Self> {
         let parent = dir.parent()?;
-        // The parent (`~/.nub`) must exist to hold the lockfile; this also
-        // pre-creates it for the install path's own create_dir_all.
+        // The parent must exist to hold the lockfile; this also pre-creates it
+        // for the install path's own create_dir_all.
         std::fs::create_dir_all(parent).ok()?;
         let path = parent.join(format!(
             "{}.lock",
@@ -967,6 +974,8 @@ pub(crate) fn install_named_shims(
     names: &[&'static str],
     nub_binary: &Path,
 ) -> Result<Vec<InstalledShim>> {
+    // Before the lock: acquiring it already creates the parent directory.
+    nub_host_guard::check_persistent_write(dir, "shim directory")?;
     // Serialize concurrent writers (a re-link racing a `pnpm -r` shim storm) on
     // a best-effort advisory lock — see [`ShimLock`]. Held until this returns.
     let _lock = ShimLock::acquire(dir);
@@ -1058,6 +1067,7 @@ pub(crate) fn remove_shims_from(dir: &Path) -> Result<bool> {
     if !dir.exists() {
         return Ok(false);
     }
+    nub_host_guard::check_persistent_write(dir, "shim directory")?;
     // Same writer-serializing lock as [`install_shims_into`]: an `unshim`
     // racing a re-link must not remove the dir mid-link. Held until return.
     let _lock = ShimLock::acquire(dir);
@@ -1193,7 +1203,7 @@ const BLOCK_MARKER: &str = "# nub shims";
 /// Fields are [`Cow`] because not every family's directory is known at compile
 /// time: the global-bin block's path is RESOLVED AT RUNTIME (it follows
 /// `XDG_BIN_HOME` and friends), so its lines cannot be `&'static str` the way
-/// the two fixed `~/.nub/…` families' can.
+/// the two fixed families' can.
 pub(crate) struct ShimBlock {
     /// The marker comment written on its own line above the PATH line.
     pub(crate) marker: Cow<'static, str>,
@@ -1241,6 +1251,11 @@ pub fn global_bin_block(dir: &Path, home: &Path) -> ShimBlockSpec {
         Ok(rel) => format!("$HOME/{}", rel.display()),
         Err(_) => dir.display().to_string(),
     };
+    global_bin_block_shown(shown)
+}
+
+/// The global-bin block for a directory already spelled as it is to appear.
+fn global_bin_block_shown(shown: String) -> ShimBlockSpec {
     ShimBlockSpec {
         inner: ShimBlock {
             marker: Cow::Borrowed(GLOBAL_BIN_MARKER),
@@ -1267,18 +1282,28 @@ pub struct ShimBlockSpec {
 /// a different directory beneath it, and does nothing when it already matches.
 /// A profile is never given a second copy of this block.
 pub fn add_global_bin_path_block(dir: &Path) -> Result<ProfileOutcome> {
-    let home = dirs_next::home_dir().context("cannot locate the home directory")?;
-    let shell = std::env::var("SHELL").unwrap_or_default();
-    let shell = Path::new(&shell)
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "bash".to_string());
-    let xdg = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
+    let Some(home) = profile_home() else {
+        let spec = global_bin_block_shown(dir.display().to_string());
+        return Ok(ProfileOutcome::Manual {
+            line: path_line_for_current_shell(&spec.inner),
+        });
+    };
     let spec = global_bin_block(dir, &home);
-    add_path_block_for(&shell, &home, xdg.as_deref(), &spec.inner)
+    add_path_block_current_shell(&spec.inner, dir)
+}
+
+/// The home whose shell profiles are edited: `$HOME` (`%USERPROFILE%` on
+/// Windows), and nothing else. A process without it (a test runner that
+/// scrubbed its environment, a service) is not standing in anyone's shell, so it
+/// edits no profile. `dirs_next::home_dir` would fall back to the account
+/// database instead, and that is how a test suite run with a scrubbed
+/// environment once appended PATH lines to the real `~/.bashrc` of whoever ran
+/// it.
+pub(crate) fn profile_home() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty());
+    #[cfg(windows)]
+    let home = home.or_else(|| std::env::var_os("USERPROFILE").filter(|h| !h.is_empty()));
+    home.map(PathBuf::from)
 }
 
 /// Outcome of [`add_path_block`], for the CLI's "what changed" report.
@@ -1297,6 +1322,85 @@ pub enum ProfileOutcome {
     /// No known profile exists / is writable for this shell — the CLI prints
     /// `line` as "add this to your shell config yourself" and exits 0.
     Manual { line: String },
+    /// The directory is in the temp directory and a profile is not, so nothing
+    /// was edited: a persistent PATH entry would outlive the directory, and on a
+    /// shared `/tmp` anyone could later create it and shadow real commands.
+    /// `line` puts it on PATH for the current session.
+    Ephemeral { line: String },
+}
+
+/// `$SHELL`'s basename, or `bash` when it is unset or empty (install.sh parity:
+/// the CI/container default, not a Manual bailout).
+fn current_shell() -> String {
+    let shell = std::env::var("SHELL").unwrap_or_default();
+    Path::new(&shell)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "bash".to_string())
+}
+
+/// `block`'s PATH line in the current shell's dialect, for the CLI to print
+/// when it was told not to write one.
+pub(crate) fn path_line_for_current_shell(block: &ShimBlock) -> String {
+    if current_shell() == "fish" {
+        block.fish_line.to_string()
+    } else {
+        block.posix_line.to_string()
+    }
+}
+
+/// The PM shims' PATH line, printed in place of the profile edit under
+/// `nub pm shim --no-modify-path`.
+pub fn path_line() -> String {
+    path_line_for_current_shell(&PM_SHIM_BLOCK)
+}
+
+/// Wire `block`, which puts `dir` on PATH, into the profiles of the shell in
+/// `$SHELL`.
+pub(crate) fn add_path_block_current_shell(
+    block: &ShimBlock,
+    dir: &Path,
+) -> Result<ProfileOutcome> {
+    let shell = current_shell();
+    let Some(home) = profile_home() else {
+        return Ok(ProfileOutcome::Manual {
+            line: path_line_for_current_shell(block),
+        });
+    };
+    let xdg = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    add_path_block_for_dir(&shell, &home, xdg.as_deref(), block, dir)
+}
+
+/// [`add_path_block_for`] for a block that puts `dir` on PATH, except that a
+/// directory in the temp directory is never recorded in a profile outside it
+/// ([`ProfileOutcome::Ephemeral`]). A run whose data directories were pointed at
+/// a scratch directory while HOME was left alone otherwise leaves the real
+/// profiles naming a directory that is about to be deleted.
+pub(crate) fn add_path_block_for_dir(
+    shell: &str,
+    home: &Path,
+    xdg_config: Option<&Path>,
+    block: &ShimBlock,
+    dir: &Path,
+) -> Result<ProfileOutcome> {
+    if nub_host_guard::is_inside_temp(dir) {
+        let targets = shell_profiles(shell, home, xdg_config, block);
+        if targets
+            .iter()
+            .any(|target| !nub_host_guard::is_inside_temp(&target.path))
+        {
+            let line = if shell == "fish" {
+                block.fish_line.to_string()
+            } else {
+                block.posix_line.to_string()
+            };
+            return Ok(ProfileOutcome::Ephemeral { line });
+        }
+    }
+    add_path_block_for(shell, home, xdg_config, block)
 }
 
 /// Append the marked PATH block to ALL of the current shell's profile files —
@@ -1318,19 +1422,7 @@ pub enum ProfileOutcome {
 ///     fish invocation — no interactive/login split), created if missing.
 ///   - anything else → Manual.
 pub fn add_path_block() -> Result<ProfileOutcome> {
-    let home = dirs_next::home_dir().context("cannot locate the home directory")?;
-    let shell = std::env::var("SHELL").unwrap_or_default();
-    let shell = Path::new(&shell)
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .filter(|s| !s.is_empty())
-        // install.sh parity: an unset/empty $SHELL is treated as bash (the
-        // CI/container default), not a Manual bailout.
-        .unwrap_or_else(|| "bash".to_string());
-    let xdg = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    add_path_block_for(&shell, &home, xdg.as_deref(), &PM_SHIM_BLOCK)
+    add_path_block_current_shell(&PM_SHIM_BLOCK, &shim_dir()?)
 }
 
 /// [`add_path_block`] with the environment made explicit (the testable body).
@@ -1372,7 +1464,8 @@ pub(crate) fn add_path_block_for(
             // A single target that can't be written (e.g. an unwritable, already
             // existing login file) doesn't sink the whole operation — another
             // target may still have landed. A target-level Manual is absorbed.
-            ProfileOutcome::Manual { .. } => {}
+            // (append_block never answers Ephemeral; that is decided per directory.)
+            ProfileOutcome::Manual { .. } | ProfileOutcome::Ephemeral { .. } => {}
         }
     }
     Ok(match (first_added, first_rewritten, first_present) {
@@ -1472,11 +1565,12 @@ fn appendable(path: &Path) -> bool {
 /// regular file and orphan the dotfiles copy. Permissions are copied over so a
 /// 600 profile stays 600.
 fn replace_profile_atomically(path: &Path, contents: &str, tag: &str) -> Result<()> {
+    nub_host_guard::check_persistent_write(path, "shell profile")?;
     let target = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let tmp = target.with_file_name(format!(
         "{}.nub-{tag}-{}",
         target.file_name().unwrap_or_default().to_string_lossy(),
-        std::process::id()
+        crate::rand_suffix()
     ));
     std::fs::write(&tmp, contents).with_context(|| format!("writing {}", tmp.display()))?;
     if let Ok(meta) = std::fs::metadata(&target) {
@@ -1494,6 +1588,7 @@ fn replace_profile_atomically(path: &Path, contents: &str, tag: &str) -> Result<
 /// (trimmed line equality), so a hand-added identical line also counts as
 /// present — and is then deliberately NOT ours to remove.
 fn append_block(target: &ProfileTarget, marker: &str) -> Result<ProfileOutcome> {
+    nub_host_guard::check_persistent_write(&target.path, "shell profile")?;
     let existing = match std::fs::read_to_string(&target.path) {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1584,7 +1679,10 @@ fn rewrite_marked_line(existing: &str, marker: &str, line: &str) -> Option<Strin
 /// strip); write failures propagate. Must keep working when the official nub is
 /// gone — it touches only profile files, never `current_exe`'s install dir.
 pub fn remove_path_block() -> Result<Vec<PathBuf>> {
-    let home = dirs_next::home_dir().context("cannot locate the home directory")?;
+    // No HOME, no profile of ours to strip; see [`profile_home`].
+    let Some(home) = profile_home() else {
+        return Ok(Vec::new());
+    };
     let xdg = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
@@ -1665,8 +1763,8 @@ fn strip_block(content: &str, block: &ShimBlock) -> Option<String> {
     };
 
     // The block end: past the marker's newline, then past our PATH line's
-    // newline — but only consume that next line when it really names
-    // `.nub/shims` (defensive: a malformed half-block without the line stops at
+    // newline — but only consume that next line when it carries the block's
+    // `dir_marker` (defensive: a malformed half-block without the line stops at
     // the marker rather than eating an unrelated following line).
     let after_marker = marker_line_start + marker.len();
     let mut block_end = after_marker;
@@ -2065,6 +2163,7 @@ mod tests {
             vec!["ci", "--include=peer"],
             vec!["ci", "--production=maybe"],
             vec!["ci", "--ignore-scripts=yes"],
+            vec!["install", "--ignore-scripts=1"],
             vec!["ci", "--only=dev"],
             vec!["ci", "--loglevel"],
             vec!["install", "-g", "npm"],
@@ -2099,9 +2198,7 @@ mod tests {
 
     #[cfg(unix)]
     fn write_exec(path: &Path, content: &str) {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::write(path, content).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::write_executable(path, content);
     }
 
     #[test]
@@ -3384,6 +3481,45 @@ mod tests {
     /// must leave one block, and wiring a different directory must REPLACE the
     /// line rather than add a second — a profile that accumulates PATH entries
     /// is invisible to the user, because a shell only ever reports the winner.
+    /// The 2026-12-19 shape: a global install with `XDG_DATA_HOME` pointed at a
+    /// scratch directory and HOME left alone put the scratch bin dir on PATH in
+    /// the real zsh profiles. A temp directory is never recorded in a profile
+    /// outside temp; the line comes back for the session instead. The home here
+    /// is root-anchored and absent, so a regression fails on the host guard (or
+    /// on permissions) rather than writing anywhere.
+    #[test]
+    fn a_temp_bin_dir_is_never_recorded_in_a_profile_outside_temp() {
+        let dir = tmpdir("ephemeral-bin").join("bin");
+        let home = Path::new("/nub-host-guard-probe/home");
+        let block = global_bin_block(&dir, home);
+        let outcome = add_path_block_for_dir("zsh", home, None, &block.inner, &dir).unwrap();
+        match outcome {
+            ProfileOutcome::Ephemeral { line } => assert!(
+                line.contains(&dir.display().to_string()),
+                "the session line must name the directory: {line}"
+            ),
+            other => panic!("expected Ephemeral, got {other:?}"),
+        }
+        assert!(
+            !home.exists(),
+            "nothing may be created under the profile home"
+        );
+    }
+
+    /// A fully sandboxed run (HOME in temp too) still gets its profile wired, so
+    /// tests exercise the real write path.
+    #[test]
+    fn a_temp_bin_dir_is_recorded_when_the_profile_is_in_temp_too() {
+        let home = tmpdir("ephemeral-home");
+        let dir = home.join(".local/bin");
+        let block = global_bin_block(&dir, &home);
+        let outcome = add_path_block_for_dir("zsh", &home, None, &block.inner, &dir).unwrap();
+        assert!(
+            matches!(&outcome, ProfileOutcome::Added(p) if p == &home.join(".zshrc")),
+            "got {outcome:?}"
+        );
+    }
+
     #[test]
     fn global_bin_block_is_written_once_and_rewritten_in_place() {
         let home = tmpdir("global-bin-idem");

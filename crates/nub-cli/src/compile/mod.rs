@@ -213,11 +213,7 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
     let shape = if opts.smol { Shape::Smol } else { Shape::Embed };
     let cache_root = discovery::cache_dir()
         .context("no writable cache dir for compile-time Node provisioning")?;
-    let pin_cwd = entry_abs
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
-    let (pin, raw, source) = determine_target(opts.target.as_deref(), &pin_cwd)?;
+    let (pin, raw, source) = determine_target(opts.target.as_deref(), entry_dir)?;
     let (os, arch, musl) = dist_platform(&target);
     // Smol gates on the FLOOR, the oldest runtime it will accept, so a polyfill is
     // dropped only when every Node the artifact can run on already has the global.
@@ -264,7 +260,7 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
     // error paths included, so nothing can leave a spinner frozen above a report.
     let live = LiveLine::start();
     live.phase("bundling", &opts.entry);
-    let bundled = bundle::bundle_for_compile(&entry_abs, &opts.bundle, &cwd)?;
+    let mut bundled = bundle::bundle_for_compile(&entry_abs, &opts.bundle, &cwd)?;
     // Written as soon as the bundle exists, not at the end: everything after this
     // point can fail on the network or on the target's launcher, and a report of
     // what the bundler produced is exactly what someone diagnosing a size problem
@@ -276,9 +272,19 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
     // needs it, but `--allow-dynamic-import` only earns it if a computed
     // `import()` actually survived — the flag is cheap to pass defensively and a
     // build that never uses it should ship no wrapper.
+    // In final payload coordinates, the ones the hook sees a module's parent URL in. An
+    // identity only drops out here: the entry prefix is what can make a path differ.
+    let mut shipped_sources: Vec<(String, String)> = bundled
+        .shipped_sources
+        .iter()
+        .map(|(at, source)| (layout.bundle_path(at), source.clone()))
+        .filter(|(at, source)| at != source)
+        .collect();
+    shipped_sources.sort_by_key(|(at, _)| std::cmp::Reverse(at.len()));
     let shim_plan = external::ShimPlan {
         external: &opts.bundle.external,
         external_imports: &bundled.external_imports,
+        shipped_sources: &shipped_sources,
         dynamic: bundled.dynamic_import_sites > 0,
     };
     // Every static worker enters through a tiny generated module. When a resolver
@@ -299,6 +305,36 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
         .iter()
         .map(|(name, _)| layout.bundle_path(name))
         .collect();
+    // The module every OTHER worker preloads: the same wrapper, entering the
+    // preamble bundled on its own. It sits at the payload root beside the
+    // bootstrap, which names it without knowing the layout prefix, and goes in as
+    // a root support file so the collision gates cover it.
+    let worker_scope = if bundled.uses_worker {
+        let chunk = bundle::bundle_worker_scope(&opts.bundle)?;
+        let root = bundle::WorkerRoot {
+            entry: bundle::WORKER_SCOPE_NAME.to_string(),
+            chunk: layout.bundle_path(bundle::WORKER_SCOPE_CHUNK),
+        };
+        let mut wrapper = external::worker_wrappers(&[root], shim_plan.needed(), "")?;
+        let (name, bytes) = wrapper.pop().expect("one root makes one wrapper");
+        bundled.files.push(bundle::BundledFile {
+            name: bundle::WORKER_SCOPE_CHUNK.to_string(),
+            bytes: chunk,
+        });
+        for file in &mut bundled.root_support_files {
+            if file.name == nub_core::compile::COMPILE_BOOTSTRAP_NAME {
+                file.bytes =
+                    bundle::configure_bootstrap_worker_scope(&file.bytes, &worker_entries)?;
+            }
+        }
+        bundled.root_support_files.push(bundle::BundledFile {
+            name: name.clone(),
+            bytes,
+        });
+        Some(name)
+    } else {
+        None
+    };
     let mut entry_name = layout.bundle_path(&bundled.entry);
     let mut app_files = assemble_app(&bundled, &layout, &worker_wrappers, &target)?;
     if shim_plan.needed() {
@@ -331,7 +367,7 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
     let no_extract_inputs = inline::Inputs {
         sealed_module_graph,
         worker_roots: bundled.worker_roots.len(),
-        worker_wrappers: worker_wrappers.len(),
+        worker_wrappers: worker_wrappers.len() + usize::from(worker_scope.is_some()),
         // The mode, not whether one was asked for. The single-executable container
         // carries an inline or a detached map; the no-extract launcher carries
         // neither, because it rewrites its chunks after the map is made. Only
@@ -445,7 +481,6 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
         // 26.0.0 — so resolve the newest satisfying one here, where the dist
         // index is already reachable, and leave acceptance on the floor alone.
         // A resolution failure is not fatal: the launcher still has the floor.
-        let (os, arch, musl) = dist_platform(&target);
         let newest =
             version_management::resolve_pin_for_platform(&pin, os, arch, musl, &cache_root)
                 .ok()
@@ -468,13 +503,12 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
         };
         (floor, newest, EmbeddedNode::default(), summary)
     } else {
-        // Embed bakes ONE exact version — a range/major/alias collapses to the
-        // newest satisfying release at compile time. (`build_node_blob` →
+        // Embed bakes ONE exact version: the gate, where a range/major/alias
+        // already collapsed to the newest satisfying release, so the Node embedded
+        // is the one the bundle was stripped against. (`build_node_blob` →
         // provisioning prints the `Using Node.js … (resolved from …)` line, the
         // same surface nub run uses.)
-        let (os, arch, musl) = dist_platform(&target);
-        let exact =
-            version_management::resolve_pin_for_platform(&pin, os, arch, musl, &cache_root)?;
+        let exact = gate_version;
         external::check_node_support(&exact, &source, &shim_plan)?;
         let node = build_node_blob(
             &exact,
@@ -656,6 +690,7 @@ pub fn run(mut opts: CompileOptions) -> Result<i32> {
             app_files: &app_files,
             entry: &manifest.entry,
             workers: &worker_entries,
+            worker_scope: worker_scope.as_deref(),
             app_sha: &manifest.app_sha256,
             node_license: &node.license,
             node_version: &node_version,
@@ -969,8 +1004,8 @@ fn stderr_cols() -> usize {
 /// That holds only while the labels stay close in length: the ragged margin is
 /// exactly as wide as the spread between the shortest and longest, so a label far
 /// longer than the rest turns the margin into something that reads as broken
-/// indentation. Keep them short and near-uniform — the current spread is two
-/// columns, `output` to `platform`.
+/// indentation. Keep them short and near-uniform — the current spread is five
+/// columns, `app` to `platform`.
 /// Wraps at the terminal's width, with every continuation line hung at the value
 /// column. Without that a long row — the `--smol` runtime row is 112 columns on a
 /// real build — wraps wherever the terminal happens to break it, and the
@@ -1619,11 +1654,6 @@ impl Drop for LiveLine {
     }
 }
 
-/// What the build produced, gathered where it is known rather than recomputed.
-///
-/// Every field is already in hand at the point the artifact is finished. Deriving
-/// one again at report time — re-reading the blob, re-stat'ing a payload — is how
-/// a report starts describing something other than the file that was written.
 /// How a finished artifact hands its app to Node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AppDelivery {
@@ -1639,6 +1669,11 @@ enum AppDelivery {
     Sea,
 }
 
+/// What the build produced, gathered where it is known rather than recomputed.
+///
+/// Every field is already in hand at the point the artifact is finished. Deriving
+/// one again at report time — re-reading the blob, re-stat'ing a payload — is how
+/// a report starts describing something other than the file that was written.
 struct BuildFacts {
     /// The finished file, from `metadata` on what was published.
     size: u64,
@@ -1888,8 +1923,10 @@ fn load_version_info(
     if let Some(name) = out_path.file_name().and_then(|n| n.to_str()) {
         strings.insert("OriginalFilename".to_string(), name.to_string());
     }
+    let mut explicit = std::collections::HashSet::new();
     for assignment in metadata {
         let (key, value) = version_info::parse_assignment(assignment)?;
+        explicit.insert(key);
         if value.is_empty() {
             strings.remove(key);
         } else {
@@ -1900,14 +1937,36 @@ fn load_version_info(
     // The numeric block is derived from the strings so the two can never
     // disagree; a prerelease tag survives in the string and is truncated only in
     // the four-u16 block, which has nowhere to put it.
-    let file_version =
-        version_info::parse_version(strings.get("FileVersion").map(String::as_str).unwrap_or(""))?;
-    let product_version = version_info::parse_version(
-        strings
-            .get("ProductVersion")
-            .map(String::as_str)
-            .unwrap_or(""),
-    )?;
+    let numeric_version = |key: &str| -> Result<[u16; 4]> {
+        let text = strings.get(key).map(String::as_str).unwrap_or("");
+        let parsed = version_info::parse_version(text);
+        if explicit.contains(key) {
+            return parsed;
+        }
+        // Not set with --metadata, so it is package.json's `version`, and the
+        // user did not necessarily know that field reaches this one. Both
+        // version fields default to it, so the message names each one still
+        // to override rather than failing once per field.
+        let defaulted: Vec<&str> = ["FileVersion", "ProductVersion"]
+            .into_iter()
+            .filter(|field| !explicit.contains(field))
+            .collect();
+        let overrides: Vec<String> = defaulted
+            .iter()
+            .map(|field| format!("--metadata {field}=<major.minor.patch>"))
+            .collect();
+        parsed.map_err(|err| {
+            anyhow!(
+                "{err}.\n\
+                 \x20\x20It comes from \"version\" in package.json, the default for {}.\n\
+                 \x20\x20Override it with {}, or drop a field with --metadata <field>=",
+                defaulted.join(" and "),
+                overrides.join(" ")
+            )
+        })
+    };
+    let file_version = numeric_version("FileVersion")?;
+    let product_version = numeric_version("ProductVersion")?;
     let info = version_info::VersionInfo {
         file_version,
         product_version,
@@ -1915,7 +1974,10 @@ fn load_version_info(
     };
     // OriginalFilename alone is not worth a resource: it would put an otherwise
     // blank Details tab on every Windows build that never asked for one.
-    if info.strings.len() <= 1 && info.file_version == [0; 4] && info.product_version == [0; 4] {
+    if info.strings.keys().all(|key| key == "OriginalFilename")
+        && info.file_version == [0; 4]
+        && info.product_version == [0; 4]
+    {
         return Ok(None);
     }
     Ok(Some(info.encode()?))
@@ -2085,56 +2147,19 @@ fn determine_target(target: Option<&str>, cwd: &Path) -> Result<(VersionPin, Str
     }
 }
 
-/// Split one `NODE_OPTIONS`-style string into the arguments Node would see.
-///
-/// Node's own parser is the specification here, and it is not `split_whitespace`:
-/// a quoted run is ONE argument so a path with a space survives, and a backslash
-/// escapes the next character. Anything else is a spelling that works when the
-/// author tests it in a shell and breaks once it is baked, which is the whole
-/// failure this flag exists to prevent.
+/// Split one `NODE_OPTIONS`-style string into the arguments Node would see, refusing
+/// what Node refuses. Node's own parser is the specification here, and it is not
+/// `split_whitespace`: a quoted run is ONE argument, so a path with a space survives.
 fn split_node_options(raw: &str) -> Result<Vec<String>> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut started = false;
-    let mut quote: Option<char> = None;
-    let mut chars = raw.chars();
-
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => match chars.next() {
-                Some(next) => {
-                    cur.push(next);
-                    started = true;
-                }
-                None => {
-                    bail!("--node-options {raw:?} ends in a lone backslash, which escapes nothing.")
-                }
-            },
-            c if Some(c) == quote => quote = None,
-            '"' | '\'' if quote.is_none() => {
-                quote = Some(c);
-                // An empty quoted run is still an argument.
-                started = true;
-            }
-            c if c.is_whitespace() && quote.is_none() => {
-                if started {
-                    out.push(std::mem::take(&mut cur));
-                    started = false;
-                }
-            }
-            c => {
-                cur.push(c);
-                started = true;
-            }
+    use nub_core::node::spawn::{NodeOptionsErrorKind, parse_node_options};
+    parse_node_options(raw).map_err(|err| match err.kind {
+        NodeOptionsErrorKind::UnterminatedString => {
+            anyhow!("--node-options {raw:?} has an unclosed quote.")
         }
-    }
-    if quote.is_some() {
-        bail!("--node-options {raw:?} has an unclosed quote.");
-    }
-    if started {
-        out.push(cur);
-    }
-    Ok(out)
+        NodeOptionsErrorKind::InvalidEscape => anyhow!(
+            "--node-options {raw:?} ends a quoted run with a lone backslash, which escapes nothing."
+        ),
+    })
 }
 
 /// Validate `--node-options` and hand back the arguments to bake into the
@@ -2655,17 +2680,6 @@ struct StagedDetachedMap {
 
 // ---- Node blob (default/embed shape) ------------------------------------------
 
-/// Provision the official Node for `target`, strip it per the target's policy,
-/// and zstd-19 compress. Returns the compressed Node blob, the hash of the
-/// DECOMPRESSED (runnable) bytes, and the compressed aggregate root `LICENSE`
-/// from that exact official distribution.
-/// The embedded Node, compressed, alongside every field the manifest carries about
-/// it. A struct rather than a tuple because these five travel together and three of
-/// them are derived from the same decompressed bytes — `sha256` keys the extraction
-/// directory, `blake3` is retained as manifest format headroom, and `size` is what
-/// the launcher checks on a warm start.
-///
-/// `Default` is the `smol` shape: no embedded Node, so no blob, no digests, no size.
 /// How the target's Node travels inside the artifact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NodeDelivery {
@@ -2677,6 +2691,13 @@ enum NodeDelivery {
     Verbatim,
 }
 
+/// The embedded Node, as it goes into the artifact, alongside every field the
+/// manifest carries about it. A struct rather than a tuple because these travel
+/// together and three of them are derived from the same decompressed bytes —
+/// `sha256` keys the extraction directory, `blake3` is retained as manifest format
+/// headroom, and `size` is what the launcher checks on a warm start.
+///
+/// `Default` is the `smol` shape: no embedded Node, so no blob, no digests, no size.
 #[derive(Default)]
 struct EmbeddedNode {
     /// The provisioned executable, used only by native-target build helpers.
@@ -2698,6 +2719,10 @@ struct EmbeddedNode {
     icu: String,
 }
 
+/// Provision the official Node for `target`, strip it per the target's policy,
+/// and package it per `delivery`, together with the aggregate root `LICENSE` from
+/// that exact official distribution. The digests are always of the DECOMPRESSED
+/// (runnable) bytes.
 fn build_node_blob(
     version: &NodeVersion,
     target: &TargetPlatform,
@@ -2767,8 +2792,8 @@ fn build_node_blob(
             // truncated blob behind for the next one to read as complete.
             if let Some(dir) = cached.parent() {
                 let _ = std::fs::create_dir_all(dir);
-                let tmp = cached.with_extension(format!("zst.{}.tmp", std::process::id()));
-                if std::fs::write(&tmp, &blob).is_ok() && std::fs::rename(&tmp, &cached).is_err() {
+                let tmp = cached.with_extension(format!("zst.{}.tmp", nub_core::rand_suffix()));
+                if std::fs::write(&tmp, &blob).is_err() || std::fs::rename(&tmp, &cached).is_err() {
                     let _ = std::fs::remove_file(&tmp);
                 }
             }
@@ -2901,13 +2926,18 @@ fn prepare_node_bytes(
         None => original.clone(),
     };
 
-    let tmp = std::env::temp_dir().join(format!("nub-compile-node-{}", std::process::id()));
-    let _ = fs::remove_file(&tmp);
+    // A private directory under an unpredictable name, removed with everything in
+    // it when this returns. The staged file is executed below, so it must not sit
+    // at a path another account could create first in a shared temp directory.
+    let stage = tempfile::Builder::new()
+        .prefix("nub-compile-node-")
+        .tempdir()
+        .context("creating a staging directory for Node")?;
+    let tmp = stage.path().join("node");
     fs::write(&tmp, &staged).with_context(|| format!("staging Node at {}", tmp.display()))?;
     // fs::write lands 0644; the post-strip `--version` verification must be able to
     // EXEC the staged binary, so restore the executable bit before strip/verify.
     set_executable(&tmp)?;
-    let _guard = FileGuard(tmp.clone());
 
     // Capture the entitlements BEFORE stripping, because the stripper may destroy
     // them and `--preserve-metadata` would then have nothing to read. Measured:
@@ -2928,7 +2958,6 @@ fn prepare_node_bytes(
             ],
         )
         && fs::metadata(&entitlements).is_ok_and(|m| m.len() > 0);
-    let _ent_guard = FileGuard(entitlements.clone());
 
     let mut ok = match &strip {
         Some(strip) => {
@@ -2942,10 +2971,11 @@ fn prepare_node_bytes(
     };
     if ok && needs_resign {
         // `-i node` is load-bearing, not cosmetic. Without it `codesign` derives the
-        // CodeDirectory identifier from the file's BASENAME, and this file is staged
-        // as `nub-compile-node-<pid>` — so the same Node signed by two compiles gets
-        // two identifiers, two signatures, and two `node_sha256` values. That keys a
-        // different `compile-node/<version>-<hash>` extraction dir every time, so a
+        // CodeDirectory identifier from the file's BASENAME, which is whatever this
+        // function staged the file as. When that carried the process id, the same
+        // Node signed by two compiles got two identifiers, two signatures, and two
+        // `node_sha256` values. That keys a different
+        // `compile-node/<version>-<hash>` extraction dir every time, so a
         // compile-and-run loop leaves a fresh ~107 MB tree behind on each pass and
         // nothing collects them. It also makes a byte-identical rebuild impossible.
         // `node` is what the official distribution signs with.
@@ -3242,13 +3272,6 @@ fn verify_windows_dressing(
     version_info: Option<&[u8]>,
     hide_console: bool,
 ) -> Result<()> {
-    // The version resource is re-read here for the same reason the payload is,
-    // and it needs it more. A cross-compiled Windows binary cannot be executed
-    // on this host, so this parse is the only evidence the resource is REACHABLE
-    // rather than merely written — and an unreachable one fails silently, with
-    // Explorer showing nothing and no error anywhere. The concrete way to lose it
-    // is the resource directory's ascending-id rule (see `set_version_info` in
-    // vendor/libsui), which takes the icon down with it.
     // Same argument as the version resource below, and the same failure shape: a
     // Windows artifact built on macOS is never executed here, so reading the
     // subsystem back is the only thing standing between a silently un-hidden
@@ -3267,6 +3290,13 @@ fn verify_windows_dressing(
         }
     }
 
+    // The version resource is re-read here for the same reason the payload is,
+    // and it needs it more. A cross-compiled Windows binary cannot be executed
+    // on this host, so this parse is the only evidence the resource is REACHABLE
+    // rather than merely written — and an unreachable one fails silently, with
+    // Explorer showing nothing and no error anywhere. The concrete way to lose it
+    // is the resource directory's ascending-id rule (see `set_version_info` in
+    // vendor/libsui), which takes the icon down with it.
     if let Some(encoded) = version_info {
         let found = inject::find_version_resource(bytes)
             .context("scanning the produced executable for its version resource")?
@@ -3596,40 +3626,19 @@ fn atomic_replace(staged: &Path, destination: &Path) -> std::io::Result<()> {
     let destination = windows_verbatim_path(destination)?;
     let flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
 
-    // Windows releases an executable's image section ASYNCHRONOUSLY, so the move
-    // can lose a race with a process that has already exited. The build's own
-    // self-probe RUNS the staged artifact immediately before this call, and
-    // `Command::output` returning means the child was reaped — not that the
-    // section is gone. Measured on the win32-arm64 CI leg: `a-env-strict` failed
-    // with `The process cannot access the file because it is being used by another
-    // process. (os error 32)`, intermittently, while every other fixture in the
-    // same run published fine.
+    // A single attempt. The image-section lock the self-probe leaves behind
+    // (`os error 32`, intermittently, on the win32-arm64 CI leg; anti-malware
+    // scanning a freshly written binary produces the same code) is retried by the
+    // caller under one budget — see `publish_rename_is_transient`. A second loop
+    // here would multiply that budget rather than add to it.
     //
-    // A bounded retry is the fix rather than a workaround: there is no handle to
-    // wait on, because the holder is the kernel finishing with a process that no
-    // longer exists. Anti-malware scanning a freshly written binary produces the
-    // same code, and the same answer. ~1.3s total, which is invisible next to a
-    // build and far short of hanging a broken publish.
-    //
-    // The retry is deliberately NOT extended to other errors. A denied or missing
-    // path fails on the first attempt, where the message still describes what went
-    // wrong.
-    const SHARING_VIOLATION: i32 = 32;
-    let mut delay = std::time::Duration::from_millis(10);
-    for attempt in 0..8 {
-        // SAFETY: both buffers are live, NUL-terminated UTF-16 paths. No destination
-        // is removed first, so an API failure leaves the previous artifact intact.
-        if unsafe { MoveFileExW(staged.as_ptr(), destination.as_ptr(), flags) } != 0 {
-            return Ok(());
-        }
-        let error = std::io::Error::last_os_error();
-        if error.raw_os_error() != Some(SHARING_VIOLATION) || attempt == 7 {
-            return Err(error);
-        }
-        std::thread::sleep(delay);
-        delay *= 2;
+    // SAFETY: both buffers are live, NUL-terminated UTF-16 paths. No destination
+    // is removed first, so an API failure leaves the previous artifact intact.
+    if unsafe { MoveFileExW(staged.as_ptr(), destination.as_ptr(), flags) } == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
     }
-    unreachable!("the loop returns on its last attempt")
 }
 
 #[cfg(windows)]
@@ -3873,11 +3882,6 @@ fn run_ok(program: impl AsRef<std::ffi::OsStr>, args: &[&std::ffi::OsStr]) -> bo
         .unwrap_or(false)
 }
 
-/// Content hash of the app payload — name, length, bytes, and executable bit of
-/// each file, in order.
-///
-/// This is the extraction cache key, so the mode belongs in it: two artifacts
-/// whose files differ only in executability must not share one extracted tree.
 /// Brotli at the maximum quality, for an inline payload's chunks.
 ///
 /// Quality 11 with a 24-bit window, matching what the zstd-19 it replaces is
@@ -3890,6 +3894,11 @@ fn brotli_encode(bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Content hash of the app payload — name, length, bytes, and executable bit of
+/// each file, in order.
+///
+/// This is the extraction cache key, so the mode belongs in it: two artifacts
+/// whose files differ only in executability must not share one extracted tree.
 fn sha256_of_app(files: &[AppFile<Vec<u8>>]) -> String {
     let mut h = Sha256::new();
     for file in files {
@@ -4153,6 +4162,97 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// A version Windows cannot store fails the build either way, but only the
+    /// defaulted one needs to say where it came from: the user typed the explicit
+    /// one, and may never have connected package.json's `version` to this field.
+    #[test]
+    fn an_unstorable_manifest_version_names_package_json_and_the_override() {
+        let dir = fresh_dir("versioninfo-wide");
+        fs::write(
+            dir.join("package.json"),
+            r#"{"name":"acme-tool","version":"1.70000.0"}"#,
+        )
+        .unwrap();
+        let win = TargetPlatform {
+            os: TargetOs::Win32,
+            arch: TargetArch::X64,
+            musl: false,
+        };
+        let out = dir.join("acme.exe");
+
+        let err = load_version_info(&[], &dir, &out, &win)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with(r#"version component 70000 in "1.70000.0" does not fit in 16 bits."#)
+                && err.contains(
+                    r#""version" in package.json, the default for FileVersion and ProductVersion."#
+                )
+                && err.contains(
+                    "--metadata FileVersion=<major.minor.patch> \
+                     --metadata ProductVersion=<major.minor.patch>"
+                ),
+            "got: {err}"
+        );
+
+        // FileVersion overridden, so ProductVersion is the defaulted field left.
+        let err = load_version_info(&["FileVersion=1.0.0".to_string()], &dir, &out, &win)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("the default for ProductVersion.")
+                && !err.contains("--metadata FileVersion"),
+            "got: {err}"
+        );
+
+        let err = load_version_info(
+            &[
+                "FileVersion=1.70000.0".to_string(),
+                "ProductVersion=1.0.0".to_string(),
+            ],
+            &dir,
+            &out,
+            &win,
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            err,
+            r#"version component 70000 in "1.70000.0" does not fit in 16 bits"#
+        );
+    }
+
+    /// Only a resource holding NOTHING but the derived `OriginalFilename` is
+    /// skipped. A field the publisher set explicitly is written even when they
+    /// also dropped `OriginalFilename`, which leaves it the table's only entry.
+    #[test]
+    fn an_explicit_metadata_field_earns_a_resource_without_original_filename() {
+        let bare = fresh_dir("versioninfo-explicit");
+        fs::write(bare.join("package.json"), "{}").unwrap();
+        let win = TargetPlatform {
+            os: TargetOs::Win32,
+            arch: TargetArch::X64,
+            musl: false,
+        };
+        let bytes = load_version_info(
+            &[
+                "OriginalFilename=".to_string(),
+                "CompanyName=Acme Inc.".to_string(),
+            ],
+            &bare,
+            &bare.join("acme.exe"),
+            &win,
+        )
+        .unwrap()
+        .expect("an explicitly set field must not be dropped");
+        let parsed = version_info::parse(&bytes).unwrap();
+        assert_eq!(
+            parsed.strings.get("CompanyName").map(String::as_str),
+            Some("Acme Inc.")
+        );
+        assert!(!parsed.strings.contains_key("OriginalFilename"));
     }
 
     /// The parent guard above passes when `--out` names a directory whose parent
@@ -4666,9 +4766,9 @@ mod tests {
             vec!["--import=/a b/x.mjs", "--no-warnings"]
         );
         assert_eq!(
-            split_node_options(r"--title=one\ two").unwrap(),
-            vec!["--title=one two"],
-            "a backslash escapes the space rather than ending the argument"
+            split_node_options(r#"--title="say \"hi\"""#).unwrap(),
+            vec![r#"--title=say "hi""#],
+            "inside quotes a backslash escapes the next character"
         );
     }
 
@@ -5782,7 +5882,9 @@ mod tests {
             dynamic_import_sites: 0,
             native_addons: Vec::new(),
             external_imports: Vec::new(),
+            shipped_sources: Vec::new(),
             worker_roots: Vec::new(),
+            uses_worker: false,
             metafile: None,
         };
         let layout = assets::Layout {
@@ -5859,7 +5961,9 @@ mod tests {
             dynamic_import_sites: 0,
             native_addons: Vec::new(),
             external_imports: Vec::new(),
+            shipped_sources: Vec::new(),
             worker_roots: Vec::new(),
+            uses_worker: false,
             metafile: None,
         };
         let layout = assets::Layout {
@@ -5913,7 +6017,9 @@ mod tests {
             dynamic_import_sites: 0,
             native_addons: Vec::new(),
             external_imports: Vec::new(),
+            shipped_sources: Vec::new(),
             worker_roots: Vec::new(),
+            uses_worker: false,
             metafile: None,
         };
         let files = assemble_app(
@@ -5984,7 +6090,9 @@ mod tests {
             dynamic_import_sites: 0,
             native_addons: Vec::new(),
             external_imports: Vec::new(),
+            shipped_sources: Vec::new(),
             worker_roots: Vec::new(),
+            uses_worker: false,
             metafile: None,
         };
 
@@ -6027,10 +6135,12 @@ mod tests {
             dynamic_import_sites: 0,
             native_addons: Vec::new(),
             external_imports: Vec::new(),
+            shipped_sources: Vec::new(),
             worker_roots: vec![bundle::WorkerRoot {
                 entry: "worker-a.mjs".into(),
                 chunk: "worker-a-code.mjs".into(),
             }],
+            uses_worker: false,
             metafile: None,
         };
         let wrappers = external::worker_wrappers(&bundled.worker_roots, true, "").unwrap();
@@ -6077,7 +6187,9 @@ mod tests {
                 dynamic_import_sites: 0,
                 native_addons: Vec::new(),
                 external_imports: Vec::new(),
+                shipped_sources: Vec::new(),
                 worker_roots: Vec::new(),
+                uses_worker: false,
                 metafile: None,
             },
             assets::Layout {

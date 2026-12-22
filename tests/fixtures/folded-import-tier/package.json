@@ -1,0 +1,9 @@
+{
+  "name": "folded-import-tier-fixture",
+  "private": true,
+  "type": "commonjs",
+  "scripts": {
+    "entry": "node p.ts",
+    "spawn": "node spawn.cjs"
+  }
+}

@@ -24,17 +24,24 @@
 
 use std::{ops::ControlFlow, path::Path, path::PathBuf};
 
+use crate::cjs::{self, CjsOptions};
+
 use napi::Either;
 use napi_derive::napi;
 use rustc_hash::FxHashMap;
 
 use oxc::{
     CompilerInterface,
+    allocator::Allocator,
+    ast::ast::Program,
     codegen::CodegenReturn,
     diagnostics::{Diagnostics, OxcDiagnostic},
+    parser::{Parser, ParserReturn},
+    semantic::Scoping,
+    span::SourceType,
     transformer::{
         EnvOptions, HelperLoaderMode, HelperLoaderOptions, JsxRuntime, ProposalOptions,
-        RewriteExtensionsMode,
+        RewriteExtensionsMode, Transformer, TransformerReturn,
     },
     transformer_plugins::{InjectGlobalVariablesConfig, InjectImport, ReplaceGlobalDefinesConfig},
 };
@@ -62,9 +69,8 @@ pub struct TransformResult {
     pub errors: Vec<OxcError>,
 }
 
-/// Options for transforming a JS/TS file. Mirror of oxc's `TransformOptions`,
-/// minus `cwd` is kept (nub may set it), but the isolated-declaration path is
-/// dropped from `TypeScriptOptions`.
+/// Options for transforming a JS/TS file. Mirror of oxc's `TransformOptions`, with
+/// the isolated-declaration path dropped from `TypeScriptOptions`.
 #[napi(object)]
 #[derive(Default)]
 pub struct TransformOptions {
@@ -117,6 +123,32 @@ pub struct TransformOptions {
 
     /// Third-party plugins to use.
     pub plugins: Option<PluginsOptions>,
+
+    /// Nub's own addition, absent from `oxc-transform`: compile `import`/`export` to
+    /// CommonJS the way `tsc` does under `"module": "commonjs"` (see `cjs.rs`).
+    pub cjs: Option<CjsTransformOptions>,
+}
+
+#[napi(object)]
+#[derive(Default, Clone)]
+pub struct CjsTransformOptions {
+    /// Resolved in JS: the tsconfig value, else the project's TypeScript default.
+    pub es_module_interop: bool,
+    /// tsconfig `verbatimModuleSyntax`: keep every import, `import {} from "x"` too.
+    pub verbatim_module_syntax: Option<bool>,
+    /// Leave `import()` an `import()`, as `tsc` does in a `.cts` file under
+    /// `node16`/`nodenext`.
+    pub keep_dynamic_import: Option<bool>,
+    /// Packages Nub answers with a runtime global, and the expression a `require()`
+    /// of each becomes (transform-core `CLOBBER_MAP`).
+    pub clobber: Option<Vec<CjsClobber>>,
+}
+
+#[napi(object)]
+#[derive(Default, Clone)]
+pub struct CjsClobber {
+    pub specifier: String,
+    pub expression: String,
 }
 
 impl TryFrom<TransformOptions> for oxc::transformer::TransformOptions {
@@ -412,6 +444,8 @@ impl From<ReactRefreshOptions> for oxc::transformer::ReactRefreshOptions {
 #[derive(Default)]
 pub struct Helpers {
     pub mode: Option<HelperMode>,
+    /// The package the helpers are imported from, `@oxc-project/runtime` by default.
+    pub module_name: Option<String>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -426,9 +460,10 @@ pub enum HelperMode {
 
 impl From<Helpers> for HelperLoaderOptions {
     fn from(value: Helpers) -> Self {
+        let defaults = HelperLoaderOptions::default();
         Self {
             mode: value.mode.map(HelperLoaderMode::from).unwrap_or_default(),
-            ..HelperLoaderOptions::default()
+            module_name: value.module_name.map_or(defaults.module_name, Into::into),
         }
     }
 }
@@ -458,11 +493,40 @@ struct Compiler {
 
     helpers_used: FxHashMap<String, String>,
     errors: Vec<OxcDiagnostic>,
+
+    cjs: Option<CjsOptions>,
+    /// The CommonJS pass's `//# nubCjsExports=` comment, appended to the output.
+    cjs_manifest: std::cell::RefCell<String>,
 }
 
 impl Compiler {
     fn new(options: Option<TransformOptions>) -> Result<Self, Vec<OxcDiagnostic>> {
         let mut options = options;
+
+        let cjs = options
+            .as_mut()
+            .and_then(|options| options.cjs.take())
+            .map(|o| CjsOptions {
+                es_module_interop: o.es_module_interop,
+                verbatim_module_syntax: o.verbatim_module_syntax.unwrap_or(false),
+                keep_dynamic_import: o.keep_dynamic_import.unwrap_or(false),
+                clobber: o
+                    .clobber
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|c| (c.specifier, c.expression))
+                    .collect(),
+            });
+        // `verbatimModuleSyntax` keeps an import whose bindings are all unused; only
+        // a type-only one goes.
+        if let Some(options) = options.as_mut()
+            && cjs.as_ref().is_some_and(|o| o.verbatim_module_syntax)
+        {
+            options
+                .typescript
+                .get_or_insert_with(TypeScriptOptions::default)
+                .only_remove_type_imports = Some(true);
+        }
 
         let sourcemap = options
             .as_ref()
@@ -519,6 +583,8 @@ impl Compiler {
             inject,
             helpers_used: FxHashMap::default(),
             errors: vec![],
+            cjs,
+            cjs_manifest: std::cell::RefCell::default(),
         })
     }
 }
@@ -544,9 +610,65 @@ impl CompilerInterface for Compiler {
         self.inject.clone()
     }
 
+    /// Under the CommonJS emit the file arrives as `commonjs`, which keeps a file with
+    /// no `import`/`export` sloppy and allows a top-level `return`, as Node's CommonJS
+    /// does. One that has module syntax is reparsed as a module, which `tsc` makes
+    /// strict.
+    fn parse<'a>(
+        &self,
+        allocator: &'a Allocator,
+        source_text: &'a str,
+        source_type: SourceType,
+    ) -> ParserReturn<'a> {
+        let ret = Parser::new(allocator, source_text, source_type)
+            .with_options(self.parse_options())
+            .parse();
+        if self.cjs.is_some() && !source_type.is_module() && ret.module_record.has_module_syntax {
+            return Parser::new(allocator, source_text, source_type.with_module(true))
+                .with_options(self.parse_options())
+                .parse();
+        }
+        ret
+    }
+
+    fn transform<'a>(
+        &self,
+        options: &oxc::transformer::TransformOptions,
+        allocator: &'a Allocator,
+        program: &mut Program<'a>,
+        source_path: &Path,
+        scoping: Scoping,
+    ) -> TransformerReturn {
+        let shape = self.cjs.as_ref().map(|_| cjs::module_shape(program));
+        let mut ret =
+            Transformer::new(allocator, source_path, options).build_with_scoping(scoping, program);
+        if let (Some(options), Some(shape)) = (self.cjs.clone(), shape)
+            && !ret.diagnostics.has_errors()
+        {
+            let (scoping, errors, manifest) = cjs::to_commonjs(allocator, program, shape, options);
+            ret.scoping = scoping;
+            ret.diagnostics.extend(errors);
+            *self.cjs_manifest.borrow_mut() = manifest;
+        }
+        ret
+    }
+
     fn after_codegen(&mut self, ret: CodegenReturn) {
         self.printed = ret.code;
-        self.printed_sourcemap = ret.map.map(SourceMap::from);
+        let manifest = self.cjs_manifest.take();
+        if !manifest.is_empty() {
+            if !self.printed.ends_with('\n') {
+                self.printed.push('\n');
+            }
+            self.printed.push_str(&manifest);
+            self.printed.push('\n');
+        }
+        let map = if self.cjs.is_some() {
+            ret.map.map(|map| cjs::drop_names(map, &self.printed))
+        } else {
+            ret.map
+        };
+        self.printed_sourcemap = map.map(SourceMap::from);
     }
 
     #[expect(deprecated)]
@@ -566,11 +688,11 @@ impl CompilerInterface for Compiler {
 
 /// Transpile a JavaScript or TypeScript file into a target ECMAScript version.
 ///
-/// Byte-compatible mirror of `oxc-transform@0.140.0`'s `transformSync`. The JS
-/// preload consumes `code`, `map`, and `errors`; `helpers_used` is carried for
-/// parity but unused.
+/// Byte-compatible mirror of `oxc-transform@0.140.0`'s `transformSync`.
+/// [`transform_cached`](crate::transform_cached) consumes `code`, `map`, and
+/// `errors`; `helpers_used` is carried for parity but unused.
 #[allow(clippy::needless_pass_by_value, clippy::allow_attributes)]
-#[napi]
+#[napi(catch_unwind)]
 pub fn transform(
     filename: String,
     source_text: String,

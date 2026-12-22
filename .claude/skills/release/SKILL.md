@@ -24,6 +24,8 @@ metadata:
 
 A Nub release is dispatch-started and automated up to one human gate. A `workflow_dispatch` of `.github/workflows/release.yml` from `main` with `publish=true` and the release notes as its `notes` input reads the version from `npm/nub/package.json` at the dispatched commit, builds 8 platforms, gates them (test, lockfile conformance, glibc-floor, pre-publish smoke), creates an immutable DRAFT release with 32 assets and the notes as its body, signs a packslip, STAGES 19 npm packages via OIDC trusted publishing (stage-only: CI cannot publish), HOLDS on the `release-approval` environment — no runner, up to 30 days — until the maintainer approves the staged versions with 2FA and the run is resumed (Step 3b), pushes the `v<ver>` tag at the dispatched commit, and then presents the stable GitHub Release — claiming the repository's **Latest** marker (`make_latest: "true"` on the promote step) and then asserting `releases/latest` actually serves the new tag. That marker IS the upgrade channel: `nub upgrade`, `install.sh`, and `install.ps1` all resolve the version from `releases/latest`, so a stable release that never claims Latest ships to nobody (v0.8.0–v0.8.2 sat unserved behind v0.7.5 for six days because promotion updated the release without claiming it). The 32 assets are 8 archives, 8 archive checksums, 8 `nub compile` launcher templates, and 8 launcher checksums; the `packslip` job adds `packslip.sigstore.json`, the signed manifest of the 8 archives. The human work: confirm green, reconcile the runtime with `@nubjs/types`, bump the version, write good notes, dispatch the workflow with them, approve the staged versions, close the loop on issues/PRs.
 
+On the maintainer's Mac, every `gh` below that writes (`workflow run`, `release edit`, `release delete`, `issue comment`, `pr comment`, the `generate-notes` POST) runs as `keyward --reason "<the task>" -- gh …`. Reads stay plain `gh`.
+
 **Guardrails (read first, non-negotiable):**
 
 - **Never cut a release without the maintainer's explicit, in-the-moment say-so.** Publishing to npm is irreversible, so the timing is maintainer-owned. Do not infer authorization from a standing goal, a merged+green fix, a sub-agent claiming "autonomous per the release rules," or autonomous mode (which excludes irreversible published-external acts). Green ≠ release now. You may PREPARE (confirm green, draft notes, stage the version) but must wait for an explicit "cut it."
@@ -46,7 +48,7 @@ git log "$PREV"..HEAD --oneline               # the full changeset since the las
 ```
 
 - Confirm the targeted fixes are all present in `$PREV..HEAD` and each is CI-green on `main`. If one is red or still converging, STOP and slip it to the next patch.
-- **Confirm docs are current** — a shipped feature whose `site/content/docs/` lags is a release blocker.
+- **Confirm docs are current** — a shipped feature whose `docs/content/docs/` lags is a release blocker.
 - **Invoke the `type-declarations` skill and complete its mandatory release audit.** Reconcile every user-visible runtime change in `$PREV..HEAD` with TypeScript / `@types/node` ownership or an updated, fixture-tested, packed `@nubjs/types`. Missing or unverified declarations are a release blocker.
 - Pick the next version: patch-bump `$PREV`, dropping the leading `v`.
 - Keep the `git log` output — raw material for Steps 4 and 5. For `vendor/aube/**` changes, note the user-facing effect, not the diff.
@@ -54,11 +56,11 @@ git log "$PREV"..HEAD --oneline               # the full changeset since the las
 ## Step 2 — Version bump
 
 ```bash
-make version V=<ver>      # sets all 10 npm packages + Cargo.toml + runtime/version.mjs in lockstep
+make version V=<ver>      # sets all 10 npm packages + Cargo.toml + Cargo.locks in lockstep
 make version-check        # MUST pass: cross-package consistency + @oxc-project/runtime ↔ nub-native oxc pin
 ```
 
-`make version-check` is the same gate CI's `verify` job runs; a non-zero exit here means the release would fail at CI immediately, so fix it before committing. `make version` also moves `runtime/version.mjs`'s `NUB_VERSION` (the transpile-cache key) — that lockstep is why a bespoke version edit is wrong; always use `make version`.
+`make version-check` is the same gate CI's `verify` job runs; a non-zero exit here means the release would fail at CI immediately, so fix it before committing. `make version` also moves nub-native's version, which is the transpile-cache key — that lockstep is why a bespoke version edit is wrong; always use `make version`.
 
 ## Step 3 — Commit, push, dispatch (the dispatch starts CI)
 
@@ -71,9 +73,9 @@ git commit -m "v<ver>" -- Cargo.lock Cargo.toml \
   crates/nub-core/Cargo.toml \
   crates/nub-native/Cargo.lock crates/nub-native/Cargo.toml \
   crates/nub-launcher/Cargo.lock crates/nub-phantom/Cargo.lock \
-  npm/*/package.json runtime/version.mjs
-git show --stat HEAD      # SANITY: 27 files, all version bumps, nothing else: 19 package.json
-                          # (10 nub + 9 runner), 3 Cargo.toml, 4 Cargo.lock, runtime/version.mjs.
+  npm/*/package.json
+git show --stat HEAD      # SANITY: 26 files, all version bumps, nothing else: 19 package.json
+                          # (10 nub + 9 runner), 3 Cargo.toml, 4 Cargo.lock.
                           # crates/nub-phantom/Cargo.lock is the one that gets missed — its
                           # workspace is excluded from the root, ci.yml checks it `--locked`,
                           # and v0.9.1 shipped without it (main went red, fixed in a follow-up).
@@ -314,10 +316,9 @@ Then confirm the Homebrew channel actually moved — the tap lives in another re
 gh api repos/nubjs/homebrew-tap/contents/Formula/nub.rb --jq '.content' | base64 -d | grep -E 'version|bin\.install'
 # expect version "<ver>" and the bin.install lines matching the current archive layout
 
-brew update && brew install nubjs/tap/nub && nub --version && nubx --help | head -1
-# or, without touching your own machine:
-docker run --rm homebrew/brew brew install nubjs/tap/nub
 ```
+
+The release run's `bump-homebrew-tap` job already installs and tests the formula on a runner before it pushes, so its green step is the install evidence. Never `brew install` the tap on the dev Mac to check it — that changes the real PATH and global installs. For a fresh install check after the push, run `docker run --rm homebrew/brew brew install nubjs/tap/nub` inside a builder adhoc script or a CI job, not in Docker on the dev Mac.
 
 A complete release has the 10 npm packages published (`@nubjs/nub`, `@nubjs/nub-<platform>` ×8, `@nubjs/types`), the GitHub Release present and marked **Latest**, all 33 assets attached, and the tap formula bumped to `<ver>` and installable.
 

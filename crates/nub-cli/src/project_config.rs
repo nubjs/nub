@@ -4,7 +4,7 @@
 //! durable-settings home and is read best-effort (a malformed file degrades to
 //! the default); the PROJECT file is authored by the user for one project and is
 //! read FAIL-LOUD (an unknown key or malformed value is an error, per the bunfig
-//! silent-no-op lesson — [`.fray/nub-config-spec.md`]).
+//! silent-no-op lesson).
 //!
 //! Dialect: JSONC (JSON + comments + trailing commas), the tsconfig dialect,
 //! parsed through [`crate::jsonc`] — the same depth-guarded reader the global
@@ -296,19 +296,20 @@ pub(crate) const ENV_FILE_VARLOCK: &str = "varlock";
 /// reserved for adopting a pnpm field verbatim, and the gate is also not "before
 /// run" — it fires on `nub <file>`, `nub exec`, and `nubx` too.
 ///
-/// pnpm's `install` and `prompt` are absent: nub implements neither, and until
-/// 2026-07-29 they parsed here and silently behaved as `warn`, which made the
-/// field mean something other than what it said. Every nub-owned surface now
-/// rejects them. The pnpm-mirroring surfaces still ACCEPT the strings — pnpm's
-/// `verifyDepsBeforeRun` in `.npmrc` / `pnpm-workspace.yaml`, read only under a
-/// pnpm incumbent — but they resolve straight to `Policy::Warn` in
-/// [`crate::verify_deps`] without passing through this enum, so mirroring the
-/// incumbent costs no variant here.
+/// pnpm's `prompt` is absent: nub has no interactive confirm at this gate, and
+/// until 2026-07-29 it parsed here and silently behaved as `warn`, which made
+/// the field mean something other than what it said. The pnpm-mirroring
+/// surfaces still ACCEPT it — pnpm's `verifyDepsBeforeRun` in `.npmrc` /
+/// `pnpm-workspace.yaml`, read only under a pnpm incumbent — but resolve it
+/// straight to a policy in [`crate::verify_deps`] without passing through this
+/// enum. `install` is opt-in only; the default stays `warn`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum VerifyDeps {
     Enabled(bool),
     Warn,
     Error,
+    /// Run `nub install` when the tree looks stale, then run.
+    Install,
 }
 
 /// The decorator transform selected by Nub's native config surface.
@@ -499,6 +500,18 @@ pub(crate) struct RuntimeConfig {
     /// (never by config resolution). `Some` only when the chainer rides nub's
     /// preload rather than its own `NODE_OPTIONS` token — see prepare_preload_chain.
     pub preload_chain: Option<PathBuf>,
+    /// The directory whose tsconfig `contentMappers` this run loads, when it is not
+    /// the CWD (a run with an entry file). Never crosses to a child.
+    #[serde(skip)]
+    pub content_mapper_anchor: Option<PathBuf>,
+    /// The registers discovered from tsconfig `contentMappers`, set by the spawn path.
+    /// `None` until something discovered them; `Some` in a descendant `node`, which
+    /// adds to its parent's list rather than starting over.
+    pub content_mappers: Option<crate::content_mappers::Discovered>,
+    /// `--require` / `--import` entries folded out of an inherited `NODE_OPTIONS`,
+    /// resolved. See `prepare_preload_chain`.
+    pub folded_requires: Vec<String>,
+    pub folded_imports: Vec<String>,
     pub node_options: Vec<String>,
     pub v8_flags: Vec<String>,
     pub env_file: RuntimeEnvFile,
@@ -511,6 +524,12 @@ pub(crate) struct RuntimeConfig {
     pub jsx_import_source: Option<String>,
     pub experimental_decorators: Option<bool>,
     pub emit_decorator_metadata: Option<bool>,
+    /// Nub's cache root as this process resolves it (`discovery::cache_dir`), written
+    /// at every spawn and never read back: the runtime keeps its transpile cache there
+    /// and sweeps the V8 compile cache the launcher fills, and on Windows the launcher
+    /// can find it through the known-folder API, which the runtime cannot call.
+    #[serde(skip_deserializing)]
+    pub cache_root: Option<PathBuf>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -610,9 +629,16 @@ fn parse_global_config(text: &str) -> Result<ProjectConfig> {
     // both of those tests; the asymmetry is the feature.
     obj.retain(|key, _| ROOT_KEYS.contains(&key.as_str()));
     let mut config = validate_root(&obj, ConfigScope::Global)?;
-    if config.dlx.consent.is_none() {
-        config.dlx.consent = legacy_consent;
-    }
+    // Both spellings can sit in one file, and a `never` in either is the
+    // kill-switch. The consent prompt's **Never** and `nub config set
+    // exec.implicitDlx never` write the legacy key beside whatever `dlx` block
+    // the author already has, so a `dlx.consent: "prompt"` outranking it would
+    // ask again right after the user chose never to be asked.
+    config.dlx.consent = match (config.dlx.consent, legacy_consent) {
+        (_, Some(ImplicitDlx::Never)) => Some(ImplicitDlx::Never),
+        (None, legacy) => legacy,
+        (typed, _) => typed,
+    };
     Ok(config)
 }
 
@@ -948,7 +974,8 @@ impl EffectiveConfig {
                 .map_err(|error| invalid(format!("cannot read `{path}`: {error}")))?;
             let parsed = crate::jsonc::parse_to_value(&text)
                 .map_err(|error| invalid(format!("cannot parse `{path}`: {error}")))?;
-            if !matches!(parsed, Some(Value::Object(_))) {
+            // No value at all (an empty or comment-only file) is `{}` to `tsc`.
+            if !matches!(parsed, None | Some(Value::Object(_))) {
                 return Err(invalid(format!("`{path}` must contain a JSON object")));
             }
         }
@@ -958,6 +985,10 @@ impl EffectiveConfig {
             preload,
             preload_root,
             preload_chain: None,
+            content_mapper_anchor: None,
+            content_mappers: None,
+            folded_requires: Vec::new(),
+            folded_imports: Vec::new(),
             node_options: values.node_options.clone().unwrap_or_default(),
             v8_flags: values.v8_flags.clone().unwrap_or_default(),
             env_file,
@@ -975,6 +1006,7 @@ impl EffectiveConfig {
                 .decorators
                 .map(|mode| matches!(mode, DecoratorMode::Legacy)),
             emit_decorator_metadata: values.emit_decorator_metadata,
+            cache_root: None,
         })
     }
 }
@@ -1300,9 +1332,7 @@ enum ConfigScope {
 /// describes the field surface of `nub.jsonc` as a format — both files use that
 /// name and `$schema` points at the same document — so it carries `dlx` too,
 /// and `published_schema_exposes_every_parser_key` requires it to. Scope is
-/// enforced by the parser at read time, not by omission from the schema; an
-/// earlier revision of this comment claimed the opposite and contradicted the
-/// test directly below it.
+/// enforced by the parser at read time, not by omission from the schema.
 pub(crate) const GLOBAL_ONLY_KEYS: &[&str] = &["dlx"];
 
 /// Validate a whole document object exactly as the file readers do.
@@ -1462,23 +1492,25 @@ fn validate_env_file_setting(v: &Value, path: &str) -> Result<EnvFileSetting> {
 fn validate_verify_deps(v: &Value, path: &str) -> Result<VerifyDeps> {
     let unknown = |value: &str, note: &str| ConfigError::Value {
         path: path.into(),
-        message: format!("{note}`{value}` (expected \"warn\", \"error\", or a boolean)"),
+        message: format!(
+            "{note}`{value}` (expected \"warn\", \"error\", \"install\", or a boolean)"
+        ),
     };
     match v {
         Value::Bool(b) => Ok(VerifyDeps::Enabled(*b)),
         Value::String(s) => match s.as_str() {
             "warn" => Ok(VerifyDeps::Warn),
             "error" => Ok(VerifyDeps::Error),
-            // pnpm's two remaining values are refused rather than resolved to
-            // `warn`: nub has neither an auto-install nor an interactive confirm
-            // at this gate, so accepting them would promise a behavior nothing
-            // implements. See [`VerifyDeps`].
-            "install" | "prompt" => Err(unknown(s, "nub does not implement ")),
+            "install" => Ok(VerifyDeps::Install),
+            // Refused rather than resolved to `warn`: nub has no interactive
+            // confirm at this gate, so accepting it would promise a behavior
+            // nothing implements. See [`VerifyDeps`].
+            "prompt" => Err(unknown(s, "nub does not implement ")),
             other => Err(unknown(other, "unknown value ")),
         },
         _ => Err(ConfigError::Type {
             path: path.into(),
-            expected: "a boolean, \"warn\", or \"error\"",
+            expected: "a boolean, \"warn\", \"error\", or \"install\"",
         }),
     }
 }
@@ -2130,6 +2162,7 @@ mod tests {
             (r#"{ "verifyDeps": false }"#, VerifyDeps::Enabled(false)),
             (r#"{ "verifyDeps": "warn" }"#, VerifyDeps::Warn),
             (r#"{ "verifyDeps": "error" }"#, VerifyDeps::Error),
+            (r#"{ "verifyDeps": "install" }"#, VerifyDeps::Install),
         ] {
             assert_eq!(parse(text).verify_deps, Some(expected), "{text}");
         }
@@ -2139,31 +2172,29 @@ mod tests {
         ));
     }
 
-    /// pnpm's `install`/`prompt` parsed and silently behaved as `warn` until
-    /// 2026-07-29. Rejecting them is the whole point, so the message has to name
-    /// the field and say what it will take instead.
+    /// pnpm's `prompt` parsed and silently behaved as `warn` until 2026-07-29.
+    /// Rejecting it is the whole point, so the message has to name the field
+    /// and say what it will take instead.
     #[test]
-    fn verify_deps_rejects_the_values_nub_never_implemented() {
-        for value in ["install", "prompt"] {
-            let err = parse_project_config(&format!(r#"{{ "verifyDeps": "{value}" }}"#))
-                .expect_err(&format!("`{value}` must fail loud"));
-            match err.kind() {
-                ConfigError::Value { path, message } => {
-                    assert_eq!(path, "verifyDeps");
-                    assert!(
-                        message.contains(value)
-                            && message.contains("\"warn\"")
-                            && message.contains("\"error\""),
-                        "{value}: {message}"
-                    );
-                }
-                other => panic!("{value}: expected Value error, got {other:?}"),
+    fn verify_deps_rejects_prompt_which_nub_never_implemented() {
+        let err = parse_project_config(r#"{ "verifyDeps": "prompt" }"#)
+            .expect_err("`prompt` must fail loud");
+        match err.kind() {
+            ConfigError::Value { path, message } => {
+                assert_eq!(path, "verifyDeps");
+                assert!(
+                    message.contains("prompt")
+                        && message.contains("\"warn\"")
+                        && message.contains("\"install\""),
+                    "{message}"
+                );
             }
-            assert!(
-                err.to_string().contains("verifyDeps"),
-                "the rendered error must name the field: {err}"
-            );
+            other => panic!("expected Value error, got {other:?}"),
         }
+        assert!(
+            err.to_string().contains("verifyDeps"),
+            "the rendered error must name the field: {err}"
+        );
     }
 
     #[test]
@@ -2354,8 +2385,39 @@ mod tests {
         );
     }
 
+    /// Answering **Never** writes `exec.implicitDlx` beside an existing `dlx`
+    /// block, so the two spellings meet in one file and must not let a `prompt`
+    /// in either one undo the user's `never`.
+    #[test]
+    fn a_never_in_either_consent_spelling_is_the_kill_switch() {
+        for body in [
+            r#"{ "dlx": { "consent": "prompt" }, "exec": { "implicitDlx": "never" } }"#,
+            r#"{ "dlx": { "consent": "never" }, "exec": { "implicitDlx": "prompt" } }"#,
+        ] {
+            assert_eq!(
+                parse_global(body).dlx.consent,
+                Some(ImplicitDlx::Never),
+                "{body}"
+            );
+        }
+        assert_eq!(
+            parse_global(
+                r#"{ "dlx": { "consent": "prompt" }, "exec": { "implicitDlx": "prompt" } }"#
+            )
+            .dlx
+            .consent,
+            Some(ImplicitDlx::Prompt),
+        );
+    }
+
     #[test]
     fn global_only_key_error_names_the_source_and_destination_files() {
+        // The message resolves the destination from `XDG_CONFIG_HOME` when it is
+        // rendered, and the assertion resolves it again: both must see the same
+        // value, so no other test may repoint the variable in between.
+        let _env = crate::config::test_env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let project_path = dir.path().join(FILE_NAME);
         std::fs::write(&project_path, r#"{ "dlx": { "consent": "prompt" } }"#).unwrap();
@@ -2476,8 +2538,8 @@ mod tests {
         }
         assert_eq!(
             enum_values(&schema, "/properties/verifyDeps/oneOf/1/enum"),
-            expected(&["warn", "error"]),
-            "verifyDeps: nub rejects the values it never implemented, so the schema must not offer them"
+            expected(&["warn", "error", "install"]),
+            "verifyDeps: the schema offers exactly the strings the parser accepts"
         );
         assert_eq!(
             enum_values(&schema, "/$defs/envFileSetting/oneOf/1/enum"),

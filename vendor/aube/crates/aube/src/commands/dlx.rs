@@ -445,9 +445,7 @@ fn dlx_install_options(allow_build: &[String]) -> InstallOptions {
         // `allowedBuildDependencies=["*"]` in ~/.npmrc (common for
         // convenience) gets every dlx'd package running arbitrary
         // postinstall code. That is how supply chain attacks land.
-        opts.ignore_scripts = true;
-        opts.cli_flags
-            .push(("ignore-scripts".to_string(), "true".to_string()));
+        opts.set_ignore_scripts(Some(true));
     } else {
         // The isolated dlx allowlist should skip unapproved transitive
         // builds, not fail the one-off command because the user's project
@@ -470,10 +468,9 @@ fn dlx_install_options(allow_build: &[String]) -> InstallOptions {
 ///
 /// Entries come back already normalized to `key=value` pairs from the same
 /// loader `install::run` consumes, so re-parsing the synthesized file yields
-/// identical values. Values are written verbatim (npm/aube parse the whole
-/// remainder after the first `=` as the value); a stray newline in a value —
-/// which `.npmrc` cannot represent and the loader could never have produced —
-/// is dropped defensively so a single entry can't inject extra lines.
+/// identical values: each key and value goes through [`aube_npmrc::encode`],
+/// so a `#`, `;`, quote or line break in it can neither cut the value nor
+/// inject another line.
 ///
 /// Best-effort: a missing project `.npmrc` writes nothing, and the install
 /// still runs with user-scope config + built-in defaults (the prior behavior).
@@ -487,11 +484,18 @@ fn write_project_npmrc_into_scratch(
     }
     let mut body = String::new();
     for (key, value) in entries {
-        let value = value.replace(['\n', '\r'], "");
-        body.push_str(&key);
-        body.push('=');
-        body.push_str(&value);
-        body.push('\n');
+        // A list folded from `key[]=` lines goes back out one line per item.
+        let items = if key.ends_with("[]") {
+            serde_json::from_str::<Vec<String>>(&value).unwrap_or_else(|_| vec![value])
+        } else {
+            vec![value]
+        };
+        for value in items {
+            body.push_str(&aube_npmrc::encode(&key));
+            body.push('=');
+            body.push_str(&aube_npmrc::encode(&value));
+            body.push('\n');
+        }
     }
     aube_util::fs_atomic::atomic_write(&scratch_dir.join(".npmrc"), body.as_bytes())
         .into_diagnostic()
@@ -750,7 +754,6 @@ mod tests {
     #[test]
     fn dlx_install_skips_scripts_by_default() {
         let opts = dlx_install_options(&[]);
-        assert!(opts.ignore_scripts);
         assert!(
             opts.cli_flags
                 .iter()
@@ -762,7 +765,6 @@ mod tests {
     fn dlx_install_allows_scripts_when_builds_are_approved() {
         let allow_build = vec!["esbuild".to_string()];
         let opts = dlx_install_options(&allow_build);
-        assert!(!opts.ignore_scripts);
         assert!(opts.build_policy_override.is_some());
         assert!(
             opts.cli_flags
@@ -806,6 +808,32 @@ mod tests {
             written.contains("registry=https://registry.example.test/"),
             "project registry must be forwarded, got: {written:?}"
         );
+    }
+
+    #[test]
+    fn write_project_npmrc_keeps_each_list_item() {
+        let user = tempfile::tempdir().unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        std::fs::write(
+            user.path().join(".npmrc"),
+            "public-hoist-pattern[]=\" child \"\npublic-hoist-pattern[]=a,b\ntag=\"a#b;c\"\n",
+        )
+        .unwrap();
+
+        write_project_npmrc_into_scratch(user.path(), scratch.path()).unwrap();
+        assert_eq!(
+            aube_registry::config::load_project_npmrc_entries(scratch.path()),
+            aube_registry::config::load_project_npmrc_entries(user.path()),
+        );
+
+        let read = |dir: &std::path::Path| {
+            let entries = aube_registry::config::load_project_npmrc_entries(dir);
+            let (key, raw) =
+                aube_settings::values::npmrc_list_entry("publicHoistPattern", &entries).unwrap();
+            aube_settings::values::npmrc_list_entry_items(key, raw, true)
+        };
+        assert_eq!(read(user.path()), [" child ", "a,b"]);
+        assert_eq!(read(scratch.path()), read(user.path()));
     }
 
     #[test]

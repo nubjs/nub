@@ -2,7 +2,7 @@ pub(crate) mod build_flags;
 mod filtered;
 mod global;
 mod manifest;
-mod no_save;
+mod rollback;
 mod spec;
 mod supply_chain;
 
@@ -11,9 +11,7 @@ use build_flags::{
     apply_allow_build_flags, apply_deny_build_flags, parse_allow_build_value,
     parse_deny_build_value, reject_conflicting_build_flags,
 };
-use manifest::{
-    AddManifestOptions, update_manifest_for_add, workspace_protocol_override_from_flags,
-};
+use manifest::{AddManifestOptions, flag_pair, update_manifest_for_add};
 use miette::{Context, IntoDiagnostic, miette};
 
 /// Options for embedders that need npm-style `install(dir, { add })`
@@ -29,7 +27,8 @@ pub struct AddToProjectOptions {
     /// Save packages to `peerDependencies`. Combine with [`Self::save_dev`]
     /// to install the peer locally for development as well.
     pub save_peer: bool,
-    /// Skip root and dependency lifecycle scripts regardless of project policy.
+    /// Skip root and dependency lifecycle scripts regardless of project
+    /// policy. `false` leaves it to the project's `ignoreScripts` setting.
     pub ignore_scripts: bool,
     /// Ignore install freshness state and re-resolve/relink the project.
     pub force: bool,
@@ -105,10 +104,9 @@ pub(super) fn apply_add_lifecycle(
 ///
 /// This is the in-process counterpart to [`run`] for embedders. It holds the
 /// project lock across both manifest mutation and installation, and never
-/// consults or changes the process-global logical cwd. Cancellation rolls the
-/// manifest and lockfile back to their pre-call bytes. Other install failures
-/// preserve the manifest change, matching CLI `add`, so the host can retry the
-/// install without repeating the add operation.
+/// consults or changes the process-global logical cwd. Any failure, cancellation
+/// included, rolls the manifest and lockfile back to their pre-call bytes,
+/// matching CLI `add`.
 pub async fn add_to_project(
     project_dir: &std::path::Path,
     packages: &[String],
@@ -139,19 +137,9 @@ pub(crate) async fn add_to_project_with_overrides(
     options.control.check_cancelled()?;
     let mut setting_overrides = Vec::new();
     overrides.append_to(&mut setting_overrides);
-    let manifest_path = project_dir.join("package.json");
-    let original_manifest = std::fs::read(&manifest_path)
-        .into_diagnostic()
-        .wrap_err("failed to snapshot package.json before embedded add")?;
-    let lockfile_path = no_save::lockfile_path_for_project(lock.project_dir())?;
-    let original_lockfile = no_save::snapshot_lockfile(&lockfile_path)?;
-    // The rollback set must match what `--no-save` snapshots (`no_save::Snapshot`
-    // and the filtered add's root snapshot): the current-name lockfile *plus*
-    // every pre-rename legacy basename. A write during the add MIGRATES the
-    // legacy name (writes the current name, deletes the legacy file), so
-    // restoring only `lockfile_path` would leave the host's checked-in legacy
-    // lockfile deleted. Empty — hence inert — for standalone aube.
-    let original_legacy = no_save::snapshot_legacy_lockfiles(&lockfile_path)?;
+    let mut snapshot = rollback::Snapshot::default();
+    snapshot.capture_project(project_dir)?;
+    snapshot.capture_install_root(lock.project_dir())?;
     let mutation_control = options.control.clone();
     let mutation_result = install::control::scope(options.control.clone(), async {
         tokio::select! {
@@ -162,7 +150,7 @@ pub(crate) async fn add_to_project_with_overrides(
                     supply_chain::run_cli_name_gates(
                         lock.project_dir(),
                         packages,
-                        false,
+                        Default::default(),
                         crate::commands::add_supply_chain::LowDownloadPrompt::Host(
                             options.control.clone(),
                         ),
@@ -175,9 +163,10 @@ pub(crate) async fn add_to_project_with_overrides(
                     packages,
                     AddManifestOptions {
                         save_dev: options.save_dev,
-                        save_exact: options.save_exact,
+                        save_exact: options.save_exact.then_some(true),
                         save_optional: options.save_optional,
                         save_peer: options.save_peer,
+                        save_types: Some(false),
                         network_mode: if options.offline {
                             aube_registry::NetworkMode::Offline
                         } else {
@@ -199,7 +188,7 @@ pub(crate) async fn add_to_project_with_overrides(
         Ok(()) => {
             let mut install_options = install::InstallOptions::with_mode(install::FrozenMode::Fix);
             install_options.project_dir = Some(project_dir.to_path_buf());
-            install_options.ignore_scripts = options.ignore_scripts;
+            install_options.set_ignore_scripts(options.ignore_scripts.then_some(true));
             install_options.run_dev_preinstall = true;
             install_options.script_command = "add";
             apply_add_lifecycle(&mut install_options, &[project_dir.to_path_buf()])?;
@@ -208,7 +197,7 @@ pub(crate) async fn add_to_project_with_overrides(
             install_options.osv_transitive_check = options.osv_transitive_check && !options.offline;
             apply_dangerously_allow_all_builds(
                 &mut install_options,
-                options.dangerously_allow_all_builds,
+                options.dangerously_allow_all_builds.then_some(true),
             );
             install_options.control = options.control;
             install_options.embedder_runtime = options.runtime;
@@ -223,39 +212,14 @@ pub(crate) async fn add_to_project_with_overrides(
         let cancelled = error
             .code()
             .is_some_and(|code| code.to_string() == aube_codes::errors::ERR_AUBE_INSTALL_CANCELLED);
-        if cancelled {
-            let manifest_restore =
-                aube_util::fs_atomic::atomic_write(&manifest_path, &original_manifest);
-            let lockfile_restore = no_save::restore_lockfile(&lockfile_path, &original_lockfile);
-            // Every path is attempted before any error is surfaced, so one
-            // unwritable file cannot strand the rest half-restored.
-            let mut legacy_restore: Result<(), miette::Report> = Ok(());
-            for (path, bytes) in &original_legacy {
-                if let Err(error) = no_save::restore_lockfile(path, bytes)
-                    && legacy_restore.is_ok()
-                {
-                    legacy_restore = Err(error);
-                }
-            }
-            if let Err(restore_error) = manifest_restore {
-                return Err(miette!(
-                    code = aube_codes::errors::ERR_AUBE_INSTALL_CANCELLED,
-                    "install cancelled and package.json rollback failed: {restore_error}"
-                ));
-            }
-            if let Err(restore_error) = lockfile_restore {
-                return Err(miette!(
-                    code = aube_codes::errors::ERR_AUBE_INSTALL_CANCELLED,
-                    "install cancelled and lockfile rollback failed: {restore_error}"
-                ));
-            }
-            if let Err(restore_error) = legacy_restore {
-                return Err(miette!(
-                    code = aube_codes::errors::ERR_AUBE_INSTALL_CANCELLED,
-                    "install cancelled and lockfile rollback failed: {restore_error}"
-                ));
-            }
+        let restored = snapshot.restore();
+        if cancelled && let Some(restore_error) = restored.errors.first() {
+            return Err(miette!(
+                code = aube_codes::errors::ERR_AUBE_INSTALL_CANCELLED,
+                "install cancelled and project rollback failed: {restore_error:#}"
+            ));
         }
+        rollback::warn_restore_failures(&restored.errors);
         return Err(error);
     }
     Ok(())
@@ -269,7 +233,7 @@ pub struct AddArgs {
     #[usage(short = 'D', long)]
     pub save_dev: bool,
     /// Pin the exact resolved version (no `^` prefix).
-    #[usage(short = 'E', long)]
+    #[usage(short = 'E', long, overrides = "--no-save-exact")]
     pub save_exact: bool,
     /// Install the package globally.
     ///
@@ -301,23 +265,39 @@ pub struct AddArgs {
         validate_error = "The --allow-build flag is missing a package name. Please specify the package name(s) that are allowed to run installation scripts."
     )]
     pub allow_build: Vec<String>,
-    /// Bypass the similar-name, new-name, and `lowDownloadThreshold`
-    /// confirm prompts / refusals for this invocation.
+    /// Bypass the `lowDownloadThreshold`, similar-name, and new-name confirm
+    /// prompts / refusals for this invocation.
     ///
     /// `aube add` looks up each candidate's weekly download count and
     /// prompts (interactive) or fails (CI) when the count is below
-    /// `lowDownloadThreshold`, resembles a top-100,000 npm package,
-    /// or is newer than `minimumPackageAge`. The flag is intended
-    /// for cases where you've already verified the package out-of-band.
-    /// It does not affect the OSV malicious-package check, which remains
-    /// a hard block.
+    /// `lowDownloadThreshold`. This flag also clears the two checks that
+    /// have flags of their own, `--allow-similar-name` and
+    /// `--allow-new-name`. It is intended for cases where you've already
+    /// verified the package out-of-band. It does not affect the OSV
+    /// malicious-package check, which remains a hard block.
     #[usage(long)]
     pub allow_low_downloads: bool,
+    /// Bypass the new-name confirm prompt / refusal for this invocation.
+    ///
+    /// `aube add` prompts (interactive) or fails (CI) when a name was first
+    /// published within `minimumPackageAge`. The similar-name and
+    /// `lowDownloadThreshold` checks still run. List the package in
+    /// `allowedUnpopularPackages` to keep it allowed.
+    #[usage(long)]
+    pub allow_new_name: bool,
+    /// Bypass the similar-name confirm prompt / refusal for this invocation.
+    ///
+    /// `aube add` prompts (interactive) or fails (CI) when a name closely
+    /// resembles a top-100,000 npm package. The new-name and
+    /// `lowDownloadThreshold` checks still run. List the package in
+    /// `allowedUnpopularPackages` to keep it allowed.
+    #[usage(long)]
+    pub allow_similar_name: bool,
     /// Allow every dependency's lifecycle scripts to run.
     ///
     /// Bypasses the `allowBuilds` allowlist for this invocation. Do not
     /// use in CI. Mirrors pnpm's `--dangerously-allow-all-builds`.
-    #[usage(long)]
+    #[usage(long, overrides = "--no-dangerously-allow-all-builds")]
     pub dangerously_allow_all_builds: bool,
     /// Mark a dependency's lifecycle scripts as reviewed and denied.
     ///
@@ -346,14 +326,20 @@ pub struct AddArgs {
     /// documents alongside `install`. `add` chains an install, and it is
     /// that install which runs the hooks, so these three exist to steer
     /// it rather than to do anything here.
-    #[usage(long, value_name = "PATH", conflicts = "--ignore-pnpmfile")]
+    #[usage(long, value_name = "PATH")]
     pub global_pnpmfile: Option<std::path::PathBuf>,
-    /// Skip running `.pnpmfile.mjs` / `.pnpmfile.cjs` hooks for this add.
-    #[usage(long)]
-    pub ignore_pnpmfile: bool,
+    /// Run no pnpmfile for this add, overriding `ignorePnpmfile`.
+    #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
+    pub ignore_pnpmfile: Option<bool>,
     /// Skip root and approved dependency lifecycle scripts.
-    #[usage(long, hide)]
-    pub ignore_scripts: bool,
+    #[usage(
+        long,
+        hide,
+        value_name = "BOOL",
+        require_equals,
+        default_missing = "true"
+    )]
+    pub ignore_scripts: Option<bool>,
     /// Resolve and write the lockfile (and `package.json`), but skip
     /// linking `node_modules`.
     ///
@@ -361,11 +347,15 @@ pub struct AddArgs {
     /// updated to match; only the on-disk `node_modules` link pass is
     /// skipped. Mirrors `pnpm add --lockfile-only` — handy for tooling
     /// (Dependabot and friends) that only needs the lockfile refreshed.
-    // Declared here (between `--ignore-scripts` and `--no-save`) to keep
+    // Declared here (between `--ignore-scripts` and the `--no-*` flags) to keep
     // the default-heading long-only flags alphabetically ordered, which
     // `cli_ordering_tests::test_cli_ordering` enforces.
     #[usage(long, conflicts = "--no-save")]
     pub lockfile_only: bool,
+    /// pnpm's `--dangerously-allow-all-builds=false`: keep the allowlist
+    /// whatever `dangerouslyAllowAllBuilds` is set to.
+    #[usage(long, hide, overrides = "--dangerously-allow-all-builds")]
+    pub no_dangerously_allow_all_builds: bool,
     /// Install without persisting the dependency to `package.json`.
     ///
     /// Snapshots `package.json` and the lockfile, links the named
@@ -379,6 +369,13 @@ pub struct AddArgs {
     /// manifest.
     #[usage(long, conflicts = "--global")]
     pub no_save: bool,
+    /// pnpm's `--save-exact=false`: apply the save prefix whatever
+    /// `save-exact` is set to.
+    #[usage(long, hide, overrides = "--save-exact")]
+    pub no_save_exact: bool,
+    /// Inverse of `--save-types`, for a project with `saveTypes` turned on.
+    #[usage(long, overrides = "--save-types")]
+    pub no_save_types: bool,
     /// Inverse of `--save-workspace-protocol`.
     ///
     /// Forces the manifest specifier into a registry-style spec
@@ -394,7 +391,7 @@ pub struct AddArgs {
     /// Mirrors pnpm's `--pnpmfile <path>`; relative paths resolve
     /// against the project root. Like the two flags above it, this
     /// steers the install `add` chains rather than acting here.
-    #[usage(long, value_name = "PATH", conflicts = "--ignore-pnpmfile")]
+    #[usage(long, value_name = "PATH")]
     pub pnpmfile: Option<std::path::PathBuf>,
     /// Save the new dependency into the workspace's default catalog.
     ///
@@ -431,6 +428,17 @@ pub struct AddArgs {
     /// does.
     #[usage(long, conflicts = "--save-optional")]
     pub save_peer: bool,
+    /// Also save the matching `@types/*` package to `devDependencies`.
+    ///
+    /// For each registry package that ships no TypeScript types, looks
+    /// up its DefinitelyTyped package (`@scope/pkg` becomes
+    /// `@types/scope__pkg`) and saves its newest release on the same
+    /// major version. Nothing is added for a package that declares
+    /// `types`, `typings` or a `types` condition on its root export, for
+    /// an `@types/*` package, when the project already lists the `@types`
+    /// package, or when the registry has no matching release.
+    #[usage(long, conflicts = "--global", overrides = "--no-save-types")]
+    pub save_types: bool,
     /// Force the manifest specifier into `workspace:` form for this
     /// invocation, overriding `saveWorkspaceProtocol` from the
     /// workspace yaml / `.npmrc` / env.
@@ -485,7 +493,10 @@ pub async fn run(
         save_dev,
         save_optional,
         save_exact,
+        no_save_exact,
         save_peer,
+        save_types,
+        no_save_types,
         save_workspace_protocol,
         no_save_workspace_protocol,
         workspace,
@@ -499,13 +510,21 @@ pub async fn run(
         save_catalog,
         save_catalog_name,
         allow_build,
+        allow_similar_name,
+        allow_new_name,
         allow_low_downloads,
         dangerously_allow_all_builds,
+        no_dangerously_allow_all_builds,
         deny_build,
         lockfile,
         network,
         virtual_store,
     } = args;
+    let save_exact = flag_pair(save_exact, no_save_exact);
+    let dangerously_allow_all_builds = flag_pair(
+        dangerously_allow_all_builds,
+        no_dangerously_allow_all_builds,
+    );
     for value in &allow_build {
         parse_allow_build_value(value).map_err(|error| miette!("{error}"))?;
     }
@@ -556,12 +575,15 @@ pub async fn run(
             packages,
             global::GlobalAddOptions {
                 allow_build,
+                allow_similar_name,
+                allow_new_name,
                 allow_low_downloads,
                 dangerously_allow_all_builds,
                 deny_build,
                 pnpmfile: pnpmfile.map(absolutise),
                 global_pnpmfile: global_pnpmfile.map(absolutise),
                 ignore_pnpmfile,
+                ignore_scripts,
             },
             lockfile,
             network,
@@ -640,161 +662,140 @@ pub async fn run(
     }
 
     let lock = super::take_install_project_lock(&cwd)?;
-    let manifest_path = cwd.join("package.json");
 
-    // 1. Read existing package.json. Snapshot the raw bytes when
-    // `--no-save` is in effect so we can restore both the manifest
-    // *and* the lockfile after the resolver/install pipeline (both
-    // re-read from disk) has done its work — the user gets the new
-    // package linked into `node_modules` while their committed
-    // project state stays exactly as they wrote it.
-    //
-    // The lockfile path matches whatever
-    // the install pipeline will write to: detect the existing lockfile
-    // kind on disk (pnpm, npm, yarn, bun, …) so a
-    // project using `pnpm-lock.yaml` doesn't end up with both a
-    // restored aube-lock.yaml *and* a leftover modified pnpm-lock.yaml.
-    // When no lockfile exists yet the resolver uses the configured
-    // creation default, so we target that path and the restore step
-    // deletes it (since `lockfile_bytes` is `None`).
-    let lockfile_path = no_save::lockfile_path_for_project(&cwd)?;
-    let no_save_snapshot = if no_save {
-        Some(no_save::snapshot_manifest_and_lockfile(
-            &manifest_path,
-            &lockfile_path,
-        )?)
-    } else {
-        None
-    };
-    // `--allow-build=<pkg>` / `--deny-build=<pkg>` pre-review dep
-    // lifecycle scripts as part of the add. The install pipeline
-    // re-reads the map from disk, so writing before manifest mutation
-    // keeps failure-mode reasoning local.
-    if !allow_build.is_empty() {
-        apply_allow_build_flags(&cwd, &allow_build)?;
-    }
-    if !deny_build.is_empty() {
-        apply_deny_build_flags(&cwd, &deny_build)?;
-    }
+    // Snapshot before anything is written. A failed add leaves the project as
+    // it found it, and `--no-save` restores after a successful one too, so the
+    // new package is linked into `node_modules` while the committed project
+    // state stays as the user wrote it. A member's add writes its own manifest
+    // and the workspace root's lockfile, so both directories are captured.
+    let mut snapshot = rollback::Snapshot::default();
+    snapshot.capture_project(&cwd)?;
+    snapshot.capture_install_root(lock.project_dir())?;
 
-    // OSV / downloads gates fire pre-manifest-mutation — they're
-    // human-intent signals that key off the typed package names,
-    // so a refusal here leaves `package.json` untouched. The
-    // Bun-style `securityScanner` is intentionally NOT called
-    // here: it runs post-resolve from `install::run` against the
-    // full resolved graph (matching Bun's contract), with
-    // concrete versions + transitives the OSV/downloads probes
-    // wouldn't see at this stage.
-    supply_chain::run_cli_name_gates(
-        &cwd,
-        packages,
-        allow_low_downloads,
-        crate::commands::add_supply_chain::LowDownloadPrompt::Terminal,
-        &[],
-    )
-    .await?;
-
-    update_manifest_for_add(
-        &cwd,
-        packages,
-        AddManifestOptions {
-            save_dev,
-            save_exact,
-            save_optional,
-            save_peer,
-            network_mode: aube_registry::NetworkMode::Online,
-            save_catalog: save_catalog_target,
-            workspace_protocol_override: workspace_protocol_override_from_flags(
-                save_workspace_protocol,
-                no_save_workspace_protocol,
-            ),
-            setting_overrides: Vec::new(),
-        },
-        !no_save,
-    )
-    .await?;
-
-    // 4. Run install. It re-reads the mutated package.json, runs the
-    // resolver (reusing locked entries for unchanged specs), writes the
-    // lockfile, and links node_modules in one pipeline. `Fix` mode is
-    // the right semantic here: package.json just gained a new spec,
-    // so the lockfile is by definition stale on that one entry — Prefer
-    // would risk taking the from-lockfile fast path and missing the
-    // new dep. Wrapping in a `Result` so the restore step below runs
-    // even on failure — a network error mid-resolve would otherwise
-    // leave the mutated `package.json` on disk, breaking `--no-save`.
-    // `with_mode()` already skips root lifecycle hooks (chained-call
-    // contract) so `aube add` doesn't re-run the root postinstall /
-    // prepare on every invocation.
-    // `osv_transitive_check = true` routes the resolved transitive
-    // set through OSV's `MAL-*` batch query post-resolve, so a
-    // malicious dep-of-dep fails the install with the same
-    // `ERR_AUBE_MALICIOUS_PACKAGE` as the CLI-name gate above.
-    let mut install_opts =
-        install::InstallOptions::with_mode(super::chained_frozen_mode(install::FrozenMode::Fix));
-    apply_dangerously_allow_all_builds(&mut install_opts, dangerously_allow_all_builds);
-    install_opts.ignore_scripts = ignore_scripts;
-    install_opts.run_dev_preinstall = true;
-    install_opts.script_command = "add";
-    apply_add_lifecycle(&mut install_opts, std::slice::from_ref(&cwd))?;
-    install_opts.osv_transitive_check = true;
-    // `--lockfile-only`: the resolver still runs and the lockfile +
-    // manifest are written, but the linker never touches `node_modules`.
-    install_opts.lockfile_only = lockfile_only;
-    // The chained install is what actually runs the hooks, so `add`'s
-    // pnpmfile flags only mean anything once they land here.
-    install_opts.pnpmfile = pnpmfile;
-    install_opts.global_pnpmfile = global_pnpmfile;
-    install_opts.ignore_pnpmfile = ignore_pnpmfile;
-    let pipeline_result: miette::Result<()> =
-        install::run_with_project_lock(install_opts, &lock).await;
-
-    // 5. Under `--no-save`, restore the snapshotted `package.json` and
-    // lockfile so neither shows up in `git status`. The user's
-    // `node_modules` keeps the freshly linked package — matching
-    // pnpm's `--no-save` semantics. We do this regardless of whether
-    // the install succeeded so failures still leave the project
-    // pristine. If the lockfile didn't exist before, delete the one
-    // we just wrote.
-    //
-    // Both restores are attempted independently — if the manifest
-    // write fails, we still try the lockfile restore so the project
-    // doesn't get stuck in a half-mutated state. Any errors from this
-    // step (and the captured `pipeline_result`) are folded together
-    // before returning, so the caller sees the *first* relevant
-    // failure rather than silently dropping later ones.
-    let restore_errors = if let Some(snapshot) = no_save_snapshot {
-        let errors =
-            no_save::restore_manifest_and_lockfile(snapshot, &manifest_path, &lockfile_path);
-        if errors.is_empty() {
-            eprintln!("Restored package.json and lockfile (--no-save)");
+    let pipeline_result: miette::Result<()> = async {
+        // `--allow-build=<pkg>` / `--deny-build=<pkg>` pre-review dep
+        // lifecycle scripts as part of the add. The install pipeline
+        // re-reads the map from disk, so writing before manifest mutation
+        // keeps failure-mode reasoning local.
+        if !allow_build.is_empty() {
+            apply_allow_build_flags(&cwd, &allow_build)?;
         }
-        errors
-    } else {
-        Vec::new()
-    };
+        if !deny_build.is_empty() {
+            apply_deny_build_flags(&cwd, &deny_build)?;
+        }
+
+        // OSV / downloads gates fire pre-manifest-mutation — they're
+        // human-intent signals that key off the typed package names,
+        // so a refusal here leaves `package.json` untouched. The
+        // Bun-style `securityScanner` is intentionally NOT called
+        // here: it runs post-resolve from `install::run` against the
+        // full resolved graph (matching Bun's contract), with
+        // concrete versions + transitives the OSV/downloads probes
+        // wouldn't see at this stage.
+        supply_chain::run_cli_name_gates(
+            &cwd,
+            packages,
+            crate::commands::add_supply_chain::ReputationOverrides {
+                similar_name: allow_similar_name,
+                new_name: allow_new_name,
+                low_downloads: allow_low_downloads,
+            },
+            crate::commands::add_supply_chain::LowDownloadPrompt::Terminal,
+            &[],
+        )
+        .await?;
+
+        update_manifest_for_add(
+            &cwd,
+            packages,
+            AddManifestOptions {
+                save_dev,
+                save_exact,
+                save_optional,
+                save_peer,
+                save_types: flag_pair(save_types, no_save_types),
+                network_mode: aube_registry::NetworkMode::Online,
+                save_catalog: save_catalog_target,
+                workspace_protocol_override: flag_pair(
+                    save_workspace_protocol,
+                    no_save_workspace_protocol,
+                ),
+                setting_overrides: Vec::new(),
+            },
+            !no_save,
+        )
+        .await?;
+
+        // 4. Run install. It re-reads the mutated package.json, runs the
+        // resolver (reusing locked entries for unchanged specs), writes the
+        // lockfile, and links node_modules in one pipeline. `Fix` mode is
+        // the right semantic here: package.json just gained a new spec,
+        // so the lockfile is by definition stale on that one entry — Prefer
+        // would risk taking the from-lockfile fast path and missing the
+        // new dep. Wrapping in a `Result` so the restore step below runs
+        // even on failure — a network error mid-resolve would otherwise
+        // leave the mutated `package.json` on disk, breaking `--no-save`.
+        // `with_mode()` already skips root lifecycle hooks (chained-call
+        // contract) so `aube add` doesn't re-run the root postinstall /
+        // prepare on every invocation.
+        // `osv_transitive_check = true` routes the resolved transitive
+        // set through OSV's `MAL-*` batch query post-resolve, so a
+        // malicious dep-of-dep fails the install with the same
+        // `ERR_AUBE_MALICIOUS_PACKAGE` as the CLI-name gate above.
+        let mut install_opts = install::InstallOptions::with_mode(super::chained_frozen_mode(
+            install::FrozenMode::Fix,
+        ));
+        apply_dangerously_allow_all_builds(&mut install_opts, dangerously_allow_all_builds);
+        install_opts.set_ignore_scripts(ignore_scripts);
+        install_opts.run_dev_preinstall = true;
+        install_opts.script_command = "add";
+        apply_add_lifecycle(&mut install_opts, std::slice::from_ref(&cwd))?;
+        install_opts.osv_transitive_check = true;
+        // `--lockfile-only`: the resolver still runs and the lockfile +
+        // manifest are written, but the linker never touches `node_modules`.
+        install_opts.lockfile_only = lockfile_only;
+        // The chained install is what actually runs the hooks, so `add`'s
+        // pnpmfile flags only mean anything once they land here.
+        install_opts.pnpmfile = pnpmfile;
+        install_opts.global_pnpmfile = global_pnpmfile;
+        install_opts.ignore_pnpmfile = ignore_pnpmfile;
+        install::run_with_project_lock(install_opts, &lock).await
+    }
+    .await;
 
     // Order matters: surface the pipeline error first when present —
     // it's the root cause and the restore errors are downstream
     // fallout. With no pipeline error, surface the first restore
     // failure (subsequent ones are usually variants of the same
     // filesystem problem).
-    pipeline_result?;
-    if let Some(first) = restore_errors.into_iter().next() {
-        return Err(first);
+    if no_save || pipeline_result.is_err() {
+        let restored = snapshot.restore();
+        if pipeline_result.is_err() {
+            rollback::warn_restore_failures(&restored.errors);
+            if restored.changed && restored.errors.is_empty() {
+                eprintln!("Install failed; restored package.json and lockfile");
+            }
+        } else if restored.errors.is_empty() {
+            eprintln!("Restored package.json and lockfile (--no-save)");
+        }
+        pipeline_result?;
+        if let Some(first) = restored.errors.into_iter().next() {
+            return Err(first);
+        }
+        return Ok(());
     }
-    Ok(())
+    pipeline_result
 }
 
+/// `None` leaves `dangerouslyAllowAllBuilds` to its setting.
 pub(super) fn apply_dangerously_allow_all_builds(
     install_opts: &mut install::InstallOptions,
-    enabled: bool,
+    flag: Option<bool>,
 ) {
-    if enabled {
-        install_opts.dangerously_allow_all_builds = true;
-        install_opts.cli_flags.push((
-            "dangerously-allow-all-builds".to_string(),
-            "true".to_string(),
-        ));
-    }
+    let Some(enabled) = flag else { return };
+    install_opts.dangerously_allow_all_builds = enabled;
+    install_opts.cli_flags.push((
+        "dangerously-allow-all-builds".to_string(),
+        enabled.to_string(),
+    ));
 }

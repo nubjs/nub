@@ -1,6 +1,6 @@
 // Nub transform core — the single source of truth shared by both hook tiers.
 //
-// runtime/preload.mjs (fast path, Node 22.15+, sync `module.registerHooks`) and
+// runtime/preload.cjs (fast path, Node 22.15+, sync `module.registerHooks`) and
 // the compat-tier loader worker (Node 18.19–22.14, async `module.register` →
 // runtime/preload-async-hooks.mjs) both import every resolution + transpile
 // primitive from here. The tier files own only the parts that genuinely differ:
@@ -113,7 +113,13 @@ function __getBuiltin(id) {
 // `let` (not `const`) because on the floor they are filled on first hook use rather
 // than at module eval — see the lazy-vs-eager note above.
 let createRequire, __require, module, readFileSync, writeFileSync, mkdirSync, statSync, realpathSync;
-let fileURLToPath, pathToFileURL, join, dirname;
+let fileURLToPath, pathToFileURL, join, dirname, isAbsolute, pathRelative, pathResolve, pathSep;
+// Node's option grammar (runtime/node-options.cjs), shared with the CommonJS preloads.
+// Required with the builtins, before any user hook exists, and never imported: this
+// module's static graph stays empty (see above). The symlink flags are read then too.
+let nodeOptions, preserveSymlinksAll, preserveSymlinksMain;
+// Set when the runtime V8 flags wait on the grammar: see `armRuntimeV8Flags`.
+let armRuntimeV8FlagsWithBuiltins = false;
 // Nub's N-API addon — the in-process TS/JSX transpiler (`transform`,
 // `transformCached`, `detectModuleInfo`), the tsconfig reader + additive
 // TS-resolver (`loadTsconfig`, `resolveTs`), AND the data-format parsers
@@ -127,10 +133,16 @@ let fileURLToPath, pathToFileURL, join, dirname;
 // package, no static-import graph to route. nub now loads ZERO npm packages
 // internally, so the user ESM loader chain can never observe a nub dependency.
 let nubNative = null;
+// Why the addon didn't load, for the error a compile raises without it.
+let nubNativeError = null;
+function noteAddonError(err) {
+  if (nubNativeError === null || nubNativeError.code === "MODULE_NOT_FOUND") nubNativeError = err;
+}
 
 // Idempotent. Acquires the node: builtins + the native addon. Runs eagerly at module
 // eval on the fast tier (getBuiltinModule present); on the floor it is invoked at the
-// top of every exported entry point, where the threaded createRequire is ready.
+// top of each exported entry point that needs them, where the threaded createRequire
+// is ready.
 let __builtinsReady = false;
 function __ensureBuiltins() {
   if (__builtinsReady) return;
@@ -140,9 +152,14 @@ function __ensureBuiltins() {
   module = __getBuiltin("node:module");
   ({ readFileSync, writeFileSync, mkdirSync, statSync, realpathSync } = __getBuiltin("node:fs"));
   ({ fileURLToPath, pathToFileURL } = __getBuiltin("node:url"));
-  ({ join, dirname } = __getBuiltin("node:path"));
+  ({ join, dirname, isAbsolute, relative: pathRelative, resolve: pathResolve, sep: pathSep } = __getBuiltin("node:path"));
+  nodeOptions = __require("./node-options.cjs");
+  const startupArgs = nodeOptions.startupArgs();
+  preserveSymlinksAll = nodeOptions.optionEnabled(startupArgs, "--preserve-symlinks",
+    process.env.NODE_PRESERVE_SYMLINKS === "1");
+  preserveSymlinksMain = nodeOptions.optionEnabled(startupArgs, "--preserve-symlinks-main", false);
   for (const rel of ["./addons/nub-native.node", "../runtime/addons/nub-native.node"]) {
-    try { nubNative = __require(fileURLToPath(new URL(rel, import.meta.url))); break; } catch {}
+    try { nubNative = __require(fileURLToPath(new URL(rel, import.meta.url))); break; } catch (err) { noteAddonError(err); }
   }
   // Standalone-loader distribution (`node --import <pkg>`): the addon rides a
   // per-platform npm package rather than a sibling addons/ dir; the loader entry
@@ -152,7 +169,11 @@ function __ensureBuiltins() {
   // probing it first would load the outer loader's (possibly differently-
   // versioned) addon over the CLI's own bundled one.
   if (!nubNative && process.env.__NUB_ADDON_PATH) {
-    try { nubNative = __require(process.env.__NUB_ADDON_PATH); } catch {}
+    try { nubNative = __require(process.env.__NUB_ADDON_PATH); } catch (err) { noteAddonError(err); }
+  }
+  if (armRuntimeV8FlagsWithBuiltins) {
+    armRuntimeV8FlagsWithBuiltins = false;
+    armRuntimeV8Flags();
   }
 }
 // Fast tier: getBuiltinModule is present, so acquire everything now (preserves the
@@ -166,6 +187,8 @@ if (typeof process.getBuiltinModule === "function") __ensureBuiltins();
 let runtimeConfig = {};
 try { runtimeConfig = JSON.parse(process.env.__NUB_RUNTIME_CONFIG || "{}"); } catch {}
 const RUNTIME_LOADER = runtimeConfig.loader || {};
+// tsconfig `contentMappers` extensions and what became of each package's register.
+const MAPPED_EXTENSIONS = runtimeConfig.contentMappers?.extensions || [];
 const RUNTIME_TSCONFIG = runtimeConfig.tsconfig || undefined;
 // Transform-only TypeScript options may live directly in `nub.jsonc`. They
 // override the selected/nearest tsconfig because the project runtime config is
@@ -187,9 +210,8 @@ for (const key of [
 
 // NOTE: the transpile-cache version component is no longer read here. nub's
 // version is baked into the native addon at compile time (`env!("CARGO_PKG_VERSION")`
-// in nub-native's cache.rs), which `make version` keeps in lockstep with
-// runtime/version.mjs and Cargo.toml — so the cache key's version component lives
-// natively now, and this file no longer needs to read version.mjs.
+// in nub-native's cache.rs), which `make version` keeps in lockstep with every
+// other version surface — so the cache key's version component lives natively.
 
 // ── Constants ───────────────────────────────────────────────────────
 // TS/JSX exts ALWAYS transform (type-stripping is required), so they live in
@@ -237,7 +259,30 @@ for (const [ext, loader] of Object.entries(RUNTIME_LOADER)) {
     PROJECT_DATA_EXTS[ext] = loader === "text" ? "txt" : loader;
   }
 }
-export const TS_PARENT_EXTS = new Set([".ts", ".tsx", ".mts", ".cts"]);
+
+// Node's "Unknown file extension" says nothing about why a file the type checker
+// accepted will not load. `tsc` is satisfied by a mapper alone and never emits for
+// these files, so the gap only shows at runtime: name it. Longest suffix wins, as
+// TypeScript routes. Both `message` and `stack` change because an uncaught error
+// prints the stack, which captured the message when it was created.
+export function explainMappedExtension(err, url) {
+  if (err?.code !== "ERR_UNKNOWN_FILE_EXTENSION" || typeof url !== "string") return;
+  let entry;
+  for (const candidate of MAPPED_EXTENSIONS) {
+    if (url.endsWith(candidate.extension) && !(entry?.extension.length >= candidate.extension.length)) {
+      entry = candidate;
+    }
+  }
+  if (!entry) return;
+  const why = {
+    registered: `whose "./register" did not load it on Node ${process.version}`,
+    missing: `which is not installed`,
+    pnp: `which Nub does not discover under Yarn Plug'n'Play; add "${entry.package}/register" to \`preload\` in nub.jsonc`,
+  }[entry.reason] ?? `which has no "./register" export to load it at runtime`;
+  const message = `${err.message}\n"${entry.extension}" is mapped in ${entry.tsconfig} by "${entry.package}", ${why}.`;
+  if (typeof err.stack === "string") err.stack = err.stack.replace(err.message, () => message);
+  err.message = message;
+}
 
 // Which data-loader map governs `url`. A project's `loader` config must not reach code
 // the project didn't write — `{".json": "text"}` would otherwise turn every dependency's
@@ -254,22 +299,55 @@ export function dataExtsFor(url) {
 // Packages resolved from Nub's distribution, not the user's.
 export const VENDORED_PACKAGES = new Set(["@oxc-project/runtime"]);
 
-// Built-in modules provided by Nub (resolved to files in this distribution).
-// connect() sockets deferred per design decision — "sockets" specifier not clobbered.
-export const BUILTIN_MODULES = new Map();
+// The name CommonJS output `require()`s Nub's transpile helpers by, in place of
+// `@oxc-project/runtime`, so the resolvers can tell the emit's request from a
+// project's own `require()` of that package, which keeps its installed copy as on
+// plain Node. Nothing publishes it; only resolveSpec and resolveCjsPath answer it.
+export const HELPERS_SPECIFIER = "@nubjs/oxc-runtime";
 
-// Package clobbering: specifiers that resolve to a synthetic module re-exporting
-// the native global instead of the userland package.
-export const CLOBBER_MAP = new Map([
-  // Reading globalThis.Temporal triggers the lazy getter the tier file installs,
-  // which loads the polyfill by resolved path — that load is what installs
-  // Date.prototype.toTemporalInstant, so Temporal MUST be read first.
-  // @js-temporal/polyfill exports { Temporal, Intl, toTemporalInstant }; mirror
-  // all three so `import { Temporal, Intl, toTemporalInstant } from ...` binds.
-  ["@js-temporal/polyfill", () => `const T = globalThis.Temporal; export default T; export const Temporal = T; export const Intl = globalThis.Intl; export const toTemporalInstant = Date.prototype.toTemporalInstant;`],
-  ["urlpattern-polyfill", () => `export const URLPattern = globalThis.URLPattern;`],
-  ["abort-controller", () => `export const AbortController = globalThis.AbortController; export const AbortSignal = globalThis.AbortSignal; export default globalThis.AbortController;`],
-]);
+// Package clobbering: specifiers that resolve to the native global instead of the
+// userland package. Each package's exports, in the order they are read: reading
+// globalThis.Temporal triggers the lazy getter the tier file installs, which loads
+// the polyfill by resolved path — that load is what installs
+// Date.prototype.toTemporalInstant, so Temporal MUST be read first.
+// @js-temporal/polyfill exports { Temporal, Intl, toTemporalInstant }; mirror all
+// three so `import { Temporal, Intl, toTemporalInstant } from ...` binds.
+//
+// One table serves both module systems, so a static import compiled to CommonJS
+// (`require()` replaced by `clobberCommonJs`) and an `import` of the same package
+// get the same object.
+const CLOBBERS = [
+  ["@js-temporal/polyfill", [
+    ["Temporal", "globalThis.Temporal"],
+    ["default", "globalThis.Temporal"],
+    ["Intl", "globalThis.Intl"],
+    ["toTemporalInstant", "Date.prototype.toTemporalInstant"],
+  ]],
+  ["urlpattern-polyfill", [["URLPattern", "globalThis.URLPattern"]]],
+  ["abort-controller", [
+    ["AbortController", "globalThis.AbortController"],
+    ["AbortSignal", "globalThis.AbortSignal"],
+    ["default", "globalThis.AbortController"],
+  ]],
+];
+
+// The ES module source each clobbered package resolves to.
+export const CLOBBER_MAP = new Map(CLOBBERS.map(([pkg, exports]) => [pkg, () =>
+  exports.map(([name, value], i) => `const c${i} = ${value}; export { c${i} as ${JSON.stringify(name)} };`).join(" ")]));
+
+// The same packages for the CommonJS emit: what a `require()` of each becomes, an
+// object shaped like the namespace above that `__importDefault` and `__importStar`
+// pass through untouched. Read from CLOBBER_MAP's keys, so the standalone runner's
+// `CLOBBER_MAP.clear()` turns these off too.
+function clobberCommonJs() {
+  const out = [];
+  for (const [pkg, exports] of CLOBBERS) {
+    if (!CLOBBER_MAP.has(pkg)) continue;
+    const props = exports.map(([name, value]) => `${JSON.stringify(name)}: ${value}`);
+    out.push({ specifier: pkg, expression: `{ __esModule: true, ${props.join(", ")} }` });
+  }
+  return out;
+}
 
 // ── Watch-mode hooks (injected by the main-thread tier) ─────────────
 // `nub watch` needs config files (tsconfig.json, package.json) and `.env*` —
@@ -295,7 +373,7 @@ export function setWatchHooks({ reportDep, reportEnvDir } = {}) {
 const tsconfigCache = new Map();
 export function getTsconfigForDir(dir) {
   if (tsconfigCache.has(dir)) return tsconfigCache.get(dir);
-  // { path: string|null, compilerOptions: object|null, tsconfigHash: string }
+  // { path, compilerOptions, tsconfigHash, customConditions, diagnostics }
   const result = nubNative
     ? nubNative.loadTsconfig(dir, RUNTIME_TSCONFIG)
     : { path: null, compilerOptions: null, tsconfigHash: "" };
@@ -361,7 +439,10 @@ export function extname(url) {
   // once, and — unlike a "does this look like a scheme" test — cannot mistake a
   // Windows drive letter for one.
   if (!isFileUrl(url)) return "";
-  const path = url.includes("?") ? url.slice(0, url.indexOf("?")) : url;
+  // A literal `?` or `#` in a file URL starts the query or fragment: the path
+  // spells them `%3F` and `%23`.
+  const cut = url.search(/[?#]/);
+  const path = cut < 0 ? url : url.slice(0, cut);
   const dot = path.lastIndexOf(".");
   return dot === -1 ? "" : path.slice(dot);
 }
@@ -384,12 +465,20 @@ export function isNodeModules(url) {
 // stays the pure substring test it always was.
 export function isDependency(url) {
   if (!isNodeModules(url)) return false;
-  if (!PRESERVE_SYMLINKS) return true;
+  if (!preserveSymlinks(false)) return true;
   try {
     return isNodeModules(pathToFileURL(realpathSync(fileURLToPath(url))).href);
   } catch {
     return true; // unreadable: trust the literal path
   }
+}
+
+// Whether Nub's hooks compile the file at `url`: TypeScript, JSX, and an extension a
+// project `loader` maps to them, outside node_modules. The `import()` classifiers
+// below decide by it what `require()` and `import` will load; the hooks keep their
+// own copy of the same test on their hot path.
+export function nubCompiles(url) {
+  return TRANSPILE_EXTS.has(extname(url)) && !isDependency(url);
 }
 
 export function fileExists(filePath) {
@@ -413,6 +502,22 @@ function safeRequireResolve(specifier) {
 // distinct helpers (#795).
 const vendoredResolutions = new Map();
 
+function vendoredUrl(specifier) {
+  let url = vendoredResolutions.get(specifier);
+  if (url === undefined) {
+    const resolved = safeRequireResolve(specifier);
+    url = resolved ? pathToFileURL(resolved).href : null;
+    vendoredResolutions.set(specifier, url);
+  }
+  return url;
+}
+
+// The vendored file a HELPERS_SPECIFIER request names, as a file: URL, or null.
+function emittedHelperUrl(specifier) {
+  if (!specifier.startsWith(`${HELPERS_SPECIFIER}/`)) return null;
+  return vendoredUrl(`@oxc-project/runtime${specifier.slice(HELPERS_SPECIFIER.length)}`);
+}
+
 export function barePkg(specifier) {
   return specifier.startsWith("@")
     ? specifier.split("/").slice(0, 2).join("/")
@@ -434,18 +539,29 @@ export function barePkg(specifier) {
 // Node's `--preserve-symlinks` decides whether a resolved module is keyed by its
 // real path or the path it was reached through, and the native resolver has to hand
 // back whichever one Node itself would — otherwise a symlinked workspace package
-// reached two ways instantiates twice. The flag arrives by argv OR `NODE_OPTIONS`,
-// and only one of those shows up in `execArgv`, so both are checked. The word
-// boundary matters: `--preserve-symlinks-main` is a DIFFERENT flag that governs only
-// the entry point.
-const PRESERVE_SYMLINKS =
-  process.execArgv.includes("--preserve-symlinks") ||
-  /(^|\s)--preserve-symlinks(\s|$)/.test(process.env.NODE_OPTIONS || "");
+// reached two ways instantiates twice. Node reads it as `NODE_PRESERVE_SYMLINKS=1`
+// for the default, then `NODE_OPTIONS`, then argv, the last `--preserve-symlinks` or
+// `--no-preserve-symlinks` winning; only argv shows up in `execArgv`.
+// `--preserve-symlinks-main` is a different flag that governs only the entry point.
+function preserveSymlinks(main) {
+  __ensureBuiltins();
+  return main ? preserveSymlinksMain : preserveSymlinksAll;
+}
 
-function resolveTs(specifier, parentPath) {
+const LOADER_ONLY_OPTIONS = new Set(["--loader", "--experimental-loader"]);
+
+// Whether the process started with a `--loader` or `--experimental-loader`, on the
+// command line or in `NODE_OPTIONS`.
+export function loaderFlagPresent() {
+  __ensureBuiltins();
+  return nodeOptions.optionValues(nodeOptions.startupArgs(), LOADER_ONLY_OPTIONS).length > 0;
+}
+
+function resolveTs(specifier, parentPath, lookupPaths) {
   if (!nubNative) return null;
   try {
-    return nubNative.resolveTs(specifier, parentPath || "", RUNTIME_TSCONFIG, PRESERVE_SYMLINKS);
+    return nubNative.resolveTs(specifier, parentPath || "", RUNTIME_TSCONFIG, preserveSymlinks(false),
+      lookupPaths ?? undefined);
   } catch {
     return null;
   }
@@ -485,18 +601,41 @@ function isNubInternalParent(parentURL) {
 // resolve hooks are synchronous, so a single flag cannot interleave.
 let resolvingInternal = false;
 
+// A relative or absolute path with a `?` or `#`, which an import reads as the start of
+// a URL query or hash and `require()` as part of the file name.
+export const PATH_WITH_SUFFIX = /^\.{0,2}\/[^?#]*[?#]/;
+
+// The file an import of such a path names, percent-decoded, and the query and hash
+// that follow it, as Node's file URL resolution splits them: an empty `?` or `#`
+// drops out, so `./x.mjs?` is the module `./x.mjs` is. Null for any other
+// specifier; `file` is null where Node refuses the URL (an encoded `/`).
+export function suffixedImportPath(specifier, parentURL) {
+  if (!PATH_WITH_SUFFIX.test(specifier)) return null;
+  __ensureBuiltins();
+  const parent = String(parentURL || "");
+  try {
+    const url = new URL(specifier, parent.startsWith("file:") ? parent : pathToFileURL(join(process.cwd(), "/")).href);
+    return { file: fileURLToPath(url), suffix: url.search + url.hash };
+  } catch {
+    return { file: null, suffix: "" };
+  }
+}
+
 // Resolve a specifier the way both hook tiers do. Returns `{ url, shortCircuit }`
-// to short-circuit Node's resolver, or `null` to fall through to `nextResolve`.
+// to short-circuit Node's resolver, `null` to fall through to `nextResolve`, or
+// `{ redirect }` for Node to answer from installed packages (see `resolveRedirect`).
 // `parentURL` is the importer (a file: URL string), or "" for the entry.
 // `fromRequire` is true when the fast tier's hook is resolving a `require()`.
-export function resolveSpec(specifier, parentURL, fromRequire = false) {
-  // nub's own internal graph (importer inside nub's runtime dir OR a nub
-  // dependency package): resolve natively and SHORT-CIRCUIT so nextResolve (the
-  // user's loader chain) never observes nub's internals. This MUST run before the
-  // node:/data:/builtin early-returns below, because those `return null` =
-  // DELEGATE to the user loader — and a nub-internal `import "node:module"` (e.g.
-  // from a nub-dependency ESM entry) delegated to a strict user loader is exactly
-  // the R11 leak. See isNubInternalParent.
+// `skipAdditive` leaves step 3 to the caller: a `require()` gets it from the
+// `_resolveFilename` patch, which sees the parent module and any `require.resolve`
+// options where a module hook sees only the parent's URL.
+export function resolveSpec(specifier, parentURL, fromRequire = false, skipAdditive = false) {
+  // nub's own internal graph (importer inside nub's runtime dir): resolve natively
+  // and SHORT-CIRCUIT so nextResolve (the user's loader chain) never observes nub's
+  // internals. This MUST run before the node:/data:/builtin early-returns below,
+  // because those `return null` = DELEGATE to the user loader — and a nub-internal
+  // `import "node:module"` delegated to a strict user loader is exactly the R11
+  // leak. See isNubInternalParent.
   if (isNubInternalParent(parentURL)) {
     if (specifier.startsWith("node:") || module.isBuiltin(specifier)) {
       const url = specifier.startsWith("node:") ? specifier : `node:${specifier}`;
@@ -523,8 +662,8 @@ export function resolveSpec(specifier, parentURL, fromRequire = false) {
       const resolved = parentReq.resolve(specifier);
       return { url: pathToFileURL(resolved).href, shortCircuit: true };
     } catch {
-      // Couldn't resolve from the parent (e.g. a non-file: parent): still short-
-      // circuit by handing the specifier back as-is, so the user chain is bypassed.
+      // Couldn't resolve from the parent (e.g. a non-file: parent): fall through to
+      // the next resolver, which reports the failure as Node would.
       return null;
     } finally {
       resolvingInternal = false;
@@ -535,24 +674,18 @@ export function resolveSpec(specifier, parentURL, fromRequire = false) {
   if (specifier.startsWith("node:") || specifier.startsWith("data:")) return null;
   if (module.isBuiltin(specifier)) return null;
 
-  // 1. Built-in modules provided by Nub.
-  if (BUILTIN_MODULES.has(specifier)) {
-    return { url: BUILTIN_MODULES.get(specifier), shortCircuit: true };
-  }
-
-  // 2. Vendored packages (e.g. @oxc-project/runtime).
+  // 1. Vendored packages: the helpers CommonJS output requires, and the
+  // `@oxc-project/runtime` imports of ES module output. A `require()` of the package
+  // by name is a project's own and resolves as on plain Node.
+  const helperUrl = emittedHelperUrl(specifier);
+  if (helperUrl) return { url: helperUrl, shortCircuit: true };
   const bare = barePkg(specifier);
-  if (VENDORED_PACKAGES.has(bare)) {
-    let url = vendoredResolutions.get(specifier);
-    if (url === undefined) {
-      const resolved = safeRequireResolve(specifier);
-      url = resolved ? pathToFileURL(resolved).href : null;
-      vendoredResolutions.set(specifier, url);
-    }
+  if (VENDORED_PACKAGES.has(bare) && !fromRequire) {
+    const url = vendoredUrl(specifier);
     if (url) return { url, shortCircuit: true };
   }
 
-  // 3. Package clobbering, for `import` only. A `require()` loads the installed
+  // 2. Package clobbering, for `import` only. A `require()` loads the installed
   // package as it would on plain Node: CommonJS reads a data: URL as a file path
   // and fails with ENOENT, and a CommonJS caller expects the package's own export
   // shape (`require("abort-controller")` is the constructor, not a namespace).
@@ -562,36 +695,498 @@ export function resolveSpec(specifier, parentURL, fromRequire = false) {
 
   const parent = String(parentURL || "");
 
-  // 4. The ADDITIVE TS resolution (tsconfig `paths`, extension probing, `.js`→`.ts`
+  // 3. The ADDITIVE TS resolution (tsconfig `paths`, extension probing, `.js`→`.ts`
   // swap, directory index/`main`) — native. `resolveTs` is handed the parent's
   // absolute FS path (or "" for a non-file: parent / the entry, where it falls back
   // to cwd, matching the old `process.cwd()` parentDir). A non-null result is an
   // additive hit nub owns; null falls through to Node's resolver (the compat
   // boundary — node_modules, `exports`, bare/scoped specifiers stay Node's).
   const parentPath = parent.startsWith("file:") ? fileURLToPath(parent) : "";
-  const resolved = resolveTs(specifier, parentPath);
-  if (resolved) return { url: pathToFileURL(resolved).href, shortCircuit: true };
+  if (skipAdditive) return null;
+  // An import reads a path's `?` or `#` as the start of a URL query or hash, where a
+  // `require()` reads the whole string as a path. A file the URL names is Node's to
+  // resolve, decoded and keyed by its real path unless symlinks are preserved. Nub
+  // probes only where Node would find nothing (`./y?t=1` naming `y.ts`), from the
+  // decoded path, and keys its answer the same way. An absolute path stays absolute,
+  // since the native resolver joins a relative one onto the importer's real directory
+  // under `--preserve-symlinks`, and a decoded `?` or `#` (`%3F`) gets no probing,
+  // since the native resolver would read it as a query.
+  let path = specifier;
+  const parts = fromRequire ? null : suffixedImportPath(specifier, parent);
+  if (parts) {
+    const { file } = parts;
+    if (file === null || probe(file)?.isFile() || /[?#]/.test(file)) return null;
+    if (specifier.startsWith("/")) {
+      path = file;
+    } else {
+      path = pathRelative(parentPath ? dirname(parentPath) : process.cwd(), file).split(pathSep).join("/");
+      if (path !== ".." && !path.startsWith("../")) path = `./${path}`;
+      if (file.endsWith(pathSep)) path += "/";
+    }
+  }
+  const resolved = resolveTs(path, parentPath);
+  if (typeof resolved === "string") {
+    if (!parts) return { url: pathToFileURL(resolved).href, shortCircuit: true };
+    return { url: pathToFileURL(cjsRealPath(resolved, parentURL === undefined)).href + parts.suffix, shortCircuit: true };
+  }
+  // `paths` targets inside installed packages that declare `exports`, for Node to
+  // answer (`resolveRedirect`).
+  if (resolved) {
+    const packages = resolved.packages.map((p) => ({
+      specifier: p.specifier,
+      parentURL: pathToFileURL(p.packageJson).href,
+      fileURL: p.file ? pathToFileURL(p.file).href : null,
+    }));
+    const otherwiseURL = resolved.otherwise ? pathToFileURL(resolved.otherwise).href : null;
+    return { redirect: { packages, otherwiseURL } };
+  }
 
   return null;
 }
 
+// The `compilerOptions.customConditions` of the tsconfig governing an importer, the
+// same config its `paths` come from. The CLI also passes the entry's set as
+// `--conditions`, which covers the whole process; this covers an importer whose
+// tsconfig is a different one, and the standalone loader, which has no CLI to read
+// a tsconfig first. A dependency's imports get none, as with `paths`, and nor do
+// nub's own runtime modules.
+function tsconfigConditionsFor(parentURL) {
+  const parent = String(parentURL || "");
+  if (!parent.startsWith("file:") || isDependency(parent) || isNubInternalParent(parent)) {
+    return null;
+  }
+  const conditions = getTsconfigForDir(dirname(fileURLToPath(parent))).customConditions;
+  return conditions && conditions.length > 0 ? conditions : null;
+}
+
+// Add the importer's tsconfig conditions to a condition list Node already built.
+// Returns the list unchanged (same object) when there is nothing to add.
+function withTsconfigConditions(conditions, parentURL) {
+  if (!Array.isArray(conditions)) return conditions;
+  const extra = tsconfigConditionsFor(parentURL);
+  if (!extra) return conditions;
+  let merged = conditions;
+  for (const condition of extra) {
+    if (!condition || /\s/.test(condition) || merged.includes(condition)) continue;
+    if (merged === conditions) merged = [...conditions];
+    merged.push(condition);
+  }
+  return merged;
+}
+
+// The context a resolve hook hands `nextResolve` when nub did not answer: the
+// importer's tsconfig conditions added.
+export function nextResolveContext(context) {
+  const conditions = withTsconfigConditions(context.conditions, context.parentURL);
+  return conditions === context.conditions ? context : { ...context, conditions };
+}
+
+// An import from a file compiled to CommonJS (an `import()` with attributes) of a
+// package or a `#` import resolves with the `require` export condition in place of
+// `import`, the one the file's static imports take as `require()` calls, so both
+// reach one copy of a dual package. Null when nothing changes. Memoized per
+// importer, since deciding reads the file.
+const commonJsImporters = new Map();
+export function compiledToCommonJs(url) {
+  __ensureBuiltins();
+  let compiled = commonJsImporters.get(url);
+  if (compiled === undefined) {
+    try { compiled = emitsCommonJs(url); } catch { compiled = false; }
+    commonJsImporters.set(url, compiled);
+  }
+  return compiled;
+}
+
+function requireSideContext(specifier, context) {
+  const { conditions, parentURL } = context;
+  if (/^[./]|^[a-z][a-z\d+.-]*:/i.test(specifier) || module.isBuiltin(specifier)) return null;
+  if (!Array.isArray(conditions) || !conditions.includes("import")) return null;
+  if (typeof parentURL !== "string" || !parentURL.startsWith("file:")) return null;
+  if (!compiledToCommonJs(parentURL)) return null;
+  return { ...context, conditions: conditions.map((c) => (c === "import" ? "require" : c)) };
+}
+
+// The file a package's `exports` maps `request` to under the `import` condition,
+// for a `require()` from a file compiled to CommonJS that Node refused with
+// ERR_PACKAGE_PATH_NOT_EXPORTED: an `import` of a package whose `exports` answers
+// only `import`. Written as an ES module the file resolved it, so its `require()`
+// loads that file, as an ES module where Node can. Null otherwise.
+export function importOnlyExport(request, parentPath) {
+  if (!parentPath || !compiledToCommonJs(pathToFileURL(parentPath).href)) return null;
+  const file = importSideFile(request, parentPath);
+  try { return file !== null && statSync(file).isFile() ? cjsRealPath(file) : null; } catch { return null; }
+}
+
+// The file an ES module `import` of the bare `request` from `parentPath` reaches
+// through the package's `exports`, under the conditions an ES module import
+// resolves with: Node's, the process's `--conditions`, and the importer's tsconfig
+// `customConditions`. Null for a package without `exports` or with nothing for
+// `import` there. Covers the shapes `exports` takes in practice: a string, an
+// array, nested conditions, exact subpaths and one-`*` patterns.
+function importSideFile(request, parentPath) {
+  if (!parentPath || /^[./#]/.test(request) || /^[a-z][a-z\d+.-]*:/i.test(request) || module.isBuiltin(request)) return null;
+  const parentURL = pathToFileURL(parentPath).href;
+  const name = barePkg(request);
+  const subpath = `.${request.slice(name.length)}`;
+  const conditions = ["node", "import", ...(process.features?.require_module ? ["module-sync"] : []),
+    ...userConditions(), ...(tsconfigConditionsFor(parentURL) ?? [])];
+  // A package's own name resolves through its own `exports` before `node_modules`.
+  const scope = packageScopeDir(dirname(parentPath));
+  const self = scope && readPackageJson(scope);
+  const dirs = self && self.name === name && self.exports != null
+    ? [scope]
+    : module._nodeModulePaths(dirname(parentPath)).map((dir) => join(dir, name));
+  for (const pkgDir of dirs) {
+    const pkg = pkgDir === scope ? self : readPackageJson(pkgDir);
+    if (!pkg) continue;
+    const target = exportsTarget(pkg.exports, subpath, conditions);
+    return target ? join(pkgDir, target) : null;
+  }
+  return null;
+}
+
+// The CommonJS emit's `import()` (preload-common `importTarget`) decides before
+// loading anything whether the file `require()` resolved to is an ES module, by the
+// rules that `require()` loads it by: Node's for JavaScript (`nodeFileFormat`), and
+// Nub's for TypeScript, where a file compiled to CommonJS is CommonJS and one with
+// top-level `await` or `import.meta` is an ES module. A builtin, JSON, an addon and a data file are
+// what `require()` loads. `usesModuleOnlySyntax` is the file's own top-level
+// `await`, `import.meta` or import phase, which `require()` of it refuses or CommonJS
+// can't hold; the rest of its graph is Node's to judge.
+export const IMPORT_TARGET = "nub.importTarget";
+export function usesModuleOnlySyntax(file) {
+  __ensureBuiltins();
+  try {
+    return detectModuleInfo(file, readFileSync(file, "utf8"), langFor(extname(pathToFileURL(file).href))).blocksCommonjs === true;
+  } catch {
+    return false;
+  }
+}
+// Whether Node's ES module loader runs `file`, under Nub's hooks, as CommonJS source,
+// so that its namespace's `default` is `module.exports`: JavaScript Node gives the
+// `commonjs` format, and TypeScript compiled to CommonJS with no `import` or
+// `export`. A compiled file with them gets the facade, an ES module, and so does a
+// data file.
+export function importLoadsCommonJs(file) {
+  __ensureBuiltins();
+  const url = pathToFileURL(file).href;
+  const ext = extname(url);
+  if (ext in dataExtsFor(url)) return false;
+  if (!nubCompiles(url)) return nodeFileFormat(url) === "commonjs";
+  try {
+    const source = readFileSync(file, "utf8");
+    const pkgType = ext === ".mts" || ext === ".cts" ? undefined : getPackageType(dirname(file));
+    const { format, info } = moduleFormatWithInfo(ext, pkgType, file, source);
+    return format === "commonjs" && !(info ?? detectModuleInfo(file, source, langFor(ext))).hasValueEsmSyntax;
+  } catch {
+    return false;
+  }
+}
+// A data document an import parses (YAML, TOML, JSON5, JSONC), not one read as text.
+export function parsesAsData(file) {
+  __ensureBuiltins();
+  const url = pathToFileURL(file).href;
+  const loader = dataExtsFor(url)[extname(url)];
+  return loader !== undefined && loader !== "txt";
+}
+
+// A path's stats, or undefined where Node's own probe fails: missing, or under a
+// file (ENOTDIR).
+function probe(path) {
+  try { return statSync(path, { throwIfNoEntry: false }); } catch { return undefined; }
+}
+
+export function requireLoadsEsModule(file) {
+  __ensureBuiltins();
+  if (!isAbsolute(file)) return false;
+  const url = pathToFileURL(file).href;
+  const ext = extname(url);
+  if (nubCompiles(url)) return requireTargetIsEsm(file, ext);
+  const format = nodeFileFormat(url);
+  return format === "module" || format === "wasm";
+}
+
+function readPackageJson(dir) {
+  try { return JSON.parse(readFileSync(join(dir, "package.json"), "utf8")); } catch { return null; }
+}
+
+// The directory of the package.json Node's package scope lookup finds for `dir`.
+function packageScopeDir(dir) {
+  for (let current = dir; ; ) {
+    if (current.slice(Math.max(current.lastIndexOf("/"), current.lastIndexOf("\\")) + 1) === "node_modules") return null;
+    if (fileExists(join(current, "package.json"))) return current;
+    const parent = dirname(current);
+    if (parent === current) return null;
+    current = parent;
+  }
+}
+
+const CONDITIONS_OPTIONS = new Set(["--conditions", "-C"]);
+let userConditionList;
+function userConditions() {
+  if (userConditionList) return userConditionList;
+  __ensureBuiltins();
+  userConditionList = nodeOptions.optionValues(nodeOptions.startupArgs(), CONDITIONS_OPTIONS);
+  return userConditionList;
+}
+
+function exportsTarget(exports, subpath, conditions) {
+  if (exports == null) return null;
+  const map = typeof exports === "string" || Array.isArray(exports) ||
+    !Object.keys(exports).some((key) => key.startsWith("."))
+    ? { ".": exports }
+    : exports;
+  if (Object.hasOwn(map, subpath) && !subpath.includes("*")) return conditionalTarget(map[subpath], null, conditions);
+  let best = null;
+  for (const key of Object.keys(map)) {
+    const star = key.indexOf("*");
+    if (star < 0 || key.indexOf("*", star + 1) >= 0) continue;
+    const prefix = key.slice(0, star);
+    const suffix = key.slice(star + 1);
+    if (subpath.length >= key.length && subpath.startsWith(prefix) && subpath.endsWith(suffix) &&
+        (best === null || prefix.length > best.prefix.length)) {
+      best = { key, prefix, match: subpath.slice(prefix.length, subpath.length - suffix.length) };
+    }
+  }
+  return best ? conditionalTarget(map[best.key], best.match, conditions) : null;
+}
+
+function conditionalTarget(target, match, conditions) {
+  if (typeof target === "string") {
+    if (!target.startsWith("./")) return null;
+    return match === null ? target : target.replaceAll("*", match);
+  }
+  if (Array.isArray(target)) {
+    for (const item of target) {
+      const hit = conditionalTarget(item, match, conditions);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  if (target !== null && typeof target === "object") {
+    for (const key of Object.keys(target)) {
+      if (key !== "default" && !conditions.includes(key)) continue;
+      const hit = conditionalTarget(target[key], match, conditions);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
+// Before 22.19 and 24.5, Node's default resolver behind a `registerHooks` resolve
+// hook ignores the `conditions` the hook passes on (nodejs/node#59011), so there
+// the `require` side is resolved as the importer's own `require()` resolves it.
+const [nodeMajor, nodeMinor] = process.versions.node.split(".").map(Number);
+const SYNC_HOOK_CONDITIONS = nodeMajor > 24 || (nodeMajor === 24 && nodeMinor >= 5) ||
+  (nodeMajor === 22 && nodeMinor >= 19);
+
+// `nextResolve` under `requireSideContext`, then, where the package refuses the
+// `require` side (an `import`-only export), under the importer's own conditions.
+// Node copies each context `nextResolve` is given onto the one the chain shares, so
+// the retry passes a copy taken before the first try.
+export function nextResolveRequireSide(specifier, context, nextResolve) {
+  __ensureBuiltins();
+  const side = requireSideContext(specifier, context);
+  if (!side) return nextResolve(specifier, context);
+  const own = { ...context };
+  try {
+    if (SYNC_HOOK_CONDITIONS) return nextResolve(specifier, side);
+    return { url: pathToFileURL(createRequire(context.parentURL).resolve(specifier)).href, shortCircuit: true };
+  } catch {
+    return nextResolve(specifier, own);
+  }
+}
+
+// Node declining a `paths` target in a package: not exported, or nothing at the
+// mapped path. Anything else is a real error in that package and surfaces.
+export function isPackageRefusal(err) {
+  const code = err && err.code;
+  return code === "ERR_PACKAGE_PATH_NOT_EXPORTED" || code === "ERR_MODULE_NOT_FOUND" ||
+    code === "MODULE_NOT_FOUND";
+}
+
+// A self-reference Node would answer with one of its own modules: it checks bare
+// builtins before packages, so a package whose manifest names itself `events`
+// resolves to `node:events`. Such a target loads the file it names instead. A
+// prefix-only builtin (`node:test`) is not one: a bare `test` is a package to Node.
+export function namesABuiltin(specifier) {
+  return module.isBuiltin(specifier);
+}
+
+// Resolve a `resolveSpec` redirect through an `import` hook's `nextResolve`. Each
+// package is asked for its own self-reference from its own `package.json`, so
+// `exports` and the import conditions apply to the exact copy `paths` named. A
+// refusal falls to the file the target names, then to the next target. Null: none
+// answered, and the caller resolves the original specifier.
+export function resolveRedirect(redirect, context, next) {
+  for (const p of redirect.packages) {
+    if (namesABuiltin(p.specifier)) {
+      if (p.fileURL) return { url: p.fileURL, shortCircuit: true };
+      continue;
+    }
+    try {
+      return next(p.specifier, { ...context, parentURL: p.parentURL });
+    } catch (err) {
+      if (!isPackageRefusal(err)) throw err;
+      if (p.fileURL) return { url: p.fileURL, shortCircuit: true };
+    }
+  }
+  return redirect.otherwiseURL ? { url: redirect.otherwiseURL, shortCircuit: true } : null;
+}
+
+// `resolveRedirect` for an async `nextResolve` (the `module.register` tier).
+export async function resolveRedirectAsync(redirect, context, next) {
+  for (const p of redirect.packages) {
+    if (namesABuiltin(p.specifier)) {
+      if (p.fileURL) return { url: p.fileURL, shortCircuit: true };
+      continue;
+    }
+    try {
+      return await next(p.specifier, { ...context, parentURL: p.parentURL });
+    } catch (err) {
+      if (!isPackageRefusal(err)) throw err;
+      if (p.fileURL) return { url: p.fileURL, shortCircuit: true };
+    }
+  }
+  return redirect.otherwiseURL ? { url: redirect.otherwiseURL, shortCircuit: true } : null;
+}
+
 // CommonJS `require()` resolution for the compat-tier Module._resolveFilename
 // patch. Returns an absolute file path for a require specifier nub should
-// redirect (tsconfig `paths`, extensionless `.ts`, `.js`→`.ts` swap), or null to
-// defer to Node's resolver. Mirrors resolveSpec steps 4–5 but returns a path (not
-// a URL) and never handles clobber/vendored/builtin — those are import-only, and
-// a clobber's data: URL can't be a require target. `parentPath` is the requiring
+// redirect (tsconfig `paths`, extensionless `.ts`, `.js`→`.ts` swap, Nub's
+// transpile helpers), or null to defer to Node's resolver. Mirrors resolveSpec
+// steps 1 and 3 but returns a path (not a URL) and never handles clobber/builtin
+// — those are import-only, and a clobber's data: URL can't be a require target. `parentPath` is the requiring
 // file's absolute path (from the CJS parent Module), or null for the entry.
-export function resolveCjsPath(request, parentPath) {
+// A `{ packages, otherwise }` object is the native `paths` redirect: the caller asks
+// Node for each package's self-reference from inside it (see `resolveRedirect`).
+export function resolveCjsPath(request, parentPath, lookupPaths) {
   if (request.startsWith("node:") || request.startsWith("data:") ||
       module.isBuiltin(request)) {
     return null;
   }
+  // Nub's transpile helpers, which CommonJS output requires by HELPERS_SPECIFIER:
+  // from Nub's distribution, since the standalone runner puts nothing on NODE_PATH.
+  const helperUrl = emittedHelperUrl(request);
+  if (helperUrl) return fileURLToPath(helperUrl);
   // The SAME native additive resolver as resolveSpec, returning an absolute path
-  // (not a URL). Vendored/clobber/builtin are import-only and never reach here. A
-  // null result (node_modules / `exports` / a plain bare package) falls through to
+  // (not a URL). Clobber/builtin are import-only and never reach here. A null
+  // result (node_modules / `exports` / a plain bare package) falls through to
   // Node's CJS resolver — the compat boundary.
-  return resolveTs(request, parentPath || "");
+  return resolveTs(request, parentPath || "", lookupPaths);
+}
+
+// A file Nub found for a `require()`, keyed as Node keys it: joined as spelled,
+// then realpathed unless symlinks are preserved (`--preserve-symlinks-main` for
+// the entry). Node joins a request lexically, so `..` steps out of a link as
+// spelled, and only the file it lands on is realpathed.
+export function cjsRealPath(file, isMain = false) {
+  if (preserveSymlinks(isMain)) return file;
+  try {
+    return realpathSync(file);
+  } catch {
+    return file;
+  }
+}
+
+// A bare specifier with a subpath (`pkg/sub`, `@scope/pkg/sub`): the one shape whose
+// native answer depends on which `node_modules` directories are searched.
+export function isBareSubpath(specifier) {
+  const c = specifier[0];
+  // A `:` is a URL scheme or a Windows drive.
+  if (c === "." || c === "/" || c === "\\" || c === "#" || specifier.includes(":")) {
+    return false;
+  }
+  const slash = specifier.indexOf("/");
+  if (slash < 0) return false;
+  return c !== "@" || specifier.indexOf("/", slash + 1) > slash + 1;
+}
+
+// The first line of the not-found error Node's CommonJS resolver raises for a
+// package target (`main`, `exports`, `imports`) and for the entry. The `main` form
+// carries the suffix. Greedy, because the path may itself contain a quote.
+const CJS_NOT_FOUND = /^Cannot find module '(.*)'(\. Please verify that the package\.json has a valid "main" entry)?$/;
+const URL_SCHEME = /^[a-zA-Z][a-zA-Z\d+.-]*:/;
+
+// When Node cannot find a module a package named — its `main`, an `exports` or
+// `imports` target, a subpath into it — or the entry file, and that path lies in the
+// owning package's tsconfig `outDir`, answer with the matching source under
+// `rootDir`, as tsc does. This is the unbuilt workspace package: `main` points at
+// `dist/index.js` and nothing has been built. Returns an absolute path, or null to
+// keep Node's error. It runs only after Node has failed, so a built file always wins
+// and a successful resolve pays nothing; the mapping itself is native
+// (`resolveOutDirSource`).
+//
+// The missing path comes from Node's own error, so Node stays the one evaluating
+// `exports`/`imports` and conditions: ESM's `ERR_MODULE_NOT_FOUND` carries it as
+// `url`, and CommonJS names it in the message, with `path` set to the package. Two
+// shapes carry neither, and native re-derives the path from the package's manifest:
+// ESM's failed legacy `main` (`Cannot find package …`, raised on Node 18 as an
+// internal assertion), and a CommonJS subpath into an `exports`-less package.
+//
+// A relative or absolute specifier is a path the author wrote and gets no mapping,
+// as in tsc. The entry is the exception: `node dist/index.js` is the `start`
+// script a workspace package runs from its build.
+//
+// `lookupPaths` (CommonJS only) returns the `node_modules` directories Node searched,
+// which a `require.resolve` `paths` option points away from the importer.
+export function outDirSource(err, specifier, parentPath, isEntry, lookupPaths) {
+  const found = outDirTarget(err, specifier, parentPath, isEntry, lookupPaths);
+  return found && found.path;
+}
+
+// The ESM form: a URL carrying the target's query and fragment exactly as Node wrote
+// them, an empty `?` or `#` included. The caller hands it back to Node's resolver,
+// which then keys the module as it would the built file.
+export function outDirSourceURL(err, specifier, parentPath, isEntry) {
+  const found = outDirTarget(err, specifier, parentPath, isEntry, null);
+  return found && pathToFileURL(found.path).href + found.suffix;
+}
+
+function outDirTarget(err, specifier, parentPath, isEntry, lookupPaths) {
+  if (!nubNative || typeof nubNative.resolveOutDirSource !== "function") return null;
+  if (typeof specifier !== "string" || !err) return null;
+  if (specifier.startsWith("./") || specifier.startsWith("../") || specifier === "." || specifier === "..") {
+    return null;
+  }
+  const isPath = specifier.startsWith("file:") || isAbsolute(specifier);
+  if (isPath && !isEntry) return null;
+  // Any other scheme makes the specifier a URL, which Node never looks up as a
+  // package: a not-found for one that names a build output is a hook's own answer.
+  if (!isPath && URL_SCHEME.test(specifier)) return null;
+  const code = err.code;
+  let missing = null;
+  let suffix = "";
+  let paths = null;
+  let probe = !!isEntry;
+  if (code === "ERR_MODULE_NOT_FOUND" && typeof err.url === "string") {
+    if (!err.url.startsWith("file:")) return null;
+    const cut = err.url.search(/[?#]/);
+    if (cut >= 0) suffix = err.url.slice(cut);
+    try { missing = fileURLToPath(cut < 0 ? err.url : err.url.slice(0, cut)); } catch { return null; }
+  } else if (code === "MODULE_NOT_FOUND" && (typeof err.path === "string" || isEntry)) {
+    const m = CJS_NOT_FOUND.exec(String(err.message).split("\n", 1)[0]);
+    if (!m || !isAbsolute(m[1])) return null;
+    missing = m[1];
+    if (m[2]) probe = true;
+  } else if (code === "MODULE_NOT_FOUND") {
+    // A subpath into an `exports`-less package (`pkg/dist/x`), named by specifier only.
+    if (isPath || specifier.startsWith("#") || typeof lookupPaths !== "function") return null;
+    try { paths = lookupPaths(); } catch { return null; }
+    probe = true;
+  } else if (code === "ERR_MODULE_NOT_FOUND" ||
+             (code === "ERR_INTERNAL_ASSERTION" && String(err.message).includes("ERR_MODULE_NOT_FOUND"))) {
+    if (isPath || specifier.startsWith("#")) return null;
+  } else {
+    return null;
+  }
+  try {
+    const path = nubNative.resolveOutDirSource(missing, specifier, parentPath || "", probe,
+      RUNTIME_TSCONFIG, paths);
+    return path ? { path, suffix } : null;
+  } catch {
+    return null;
+  }
 }
 
 // Would `require()`-ing this resolved TS file need Node's require(esm)? An
@@ -654,6 +1249,65 @@ function detectModuleInfo(filePath, source, lang) {
   }
 }
 
+// The format Node's default load gives a `file:` URL, by the rules of its
+// `get_format.js`: `.cjs`, `.mjs` and `.json` by extension, and a `.js` or
+// extensionless file by its package's `type` or, with none, by its syntax. An
+// extensionless WebAssembly binary is `wasm`. Null for any other extension, which
+// Node gives a format only behind a flag or refuses.
+export function nodeFileFormat(url) {
+  if (!isFileUrl(url)) return null;
+  const filePath = fileURLToPath(url);
+  const base = filePath.slice(Math.max(filePath.lastIndexOf("/"), filePath.lastIndexOf("\\")) + 1);
+  const dot = base.lastIndexOf(".");
+  const ext = dot > 0 ? base.slice(dot) : "";
+  if (ext === ".cjs") return "commonjs";
+  if (ext === ".mjs") return "module";
+  if (ext === ".json") return "json";
+  if (ext !== ".js" && ext !== "") return null;
+  const type = nodePackageType(dirname(filePath));
+  if (ext === ".js" && (type === "commonjs" || type === "module")) return type;
+  if (ext === "" && type === "commonjs") return "commonjs";
+  let source;
+  try { source = readFileSync(filePath); } catch { return null; }
+  if (ext === "" && source.length >= 4 && source[0] === 0 && source[1] === 0x61 &&
+      source[2] === 0x73 && source[3] === 0x6d) {
+    return "wasm";
+  }
+  if (ext === "" && type === "module") return "module";
+  return moduleFormatFor(".js", undefined, filePath, source.toString("utf8"));
+}
+
+// The `type` of the package.json Node's package scope lookup finds for `dir`: the
+// nearest one, never past a `node_modules` directory, so a file in `node_modules`
+// with no package.json of its own has no type.
+function nodePackageType(dir) {
+  for (let current = dir; ; ) {
+    const name = current.slice(Math.max(current.lastIndexOf("/"), current.lastIndexOf("\\")) + 1);
+    if (name === "node_modules") return undefined;
+    const pkgPath = join(current, "package.json");
+    if (fileExists(pkgPath)) {
+      try {
+        return JSON.parse(readFileSync(pkgPath, "utf8").replace(/^\uFEFF/, "")).type;
+      } catch {
+        return undefined;
+      }
+    }
+    const parent = dirname(current);
+    if (parent === current) return undefined;
+    current = parent;
+  }
+}
+
+// `tsc` keeps a `.cts` file's `import()` under node16 through nodenext and preserve;
+// under every other `module`, or none, it makes it a `require()`.
+function keepsDynamicImport(module) {
+  return /^(node\d+|nodenext|preserve)$/i.test(String(module));
+}
+
+function tsconfigModule(filePath) {
+  return getTsconfigForDir(dirname(filePath))?.compilerOptions?.module;
+}
+
 // Map a transpiled file's extension + nearest package.json "type" to the module
 // format Node's loader should use. `.mts`/`.cts` are explicit; an explicit
 // `type` is authoritative; otherwise (ambiguous) we detect from source syntax —
@@ -673,13 +1327,289 @@ export function moduleFormatFor(ext, pkgType, filePath, source) {
 // (`hasDecorators`) — instead of `moduleFormatFor` + `hasDecoratorSyntax` each
 // parsing the same source. On a short-circuit (`info` null) no parse happened, so
 // the decorator guard runs its own single parse: still ≤1 detect per file.
-function moduleFormatWithInfo(ext, pkgType, filePath, source) {
+function moduleFormatWithInfo(ext, pkgType, filePath, source, emitOn = commonJsEmit) {
   if (ext === ".mts" || ext === ".mjs") return { format: "module", info: null };
-  if (ext === ".cts" || ext === ".cjs") return { format: "commonjs", info: null };
+  if (ext === ".cts") {
+    // `tsc` compiles a `.cts` file's `import`/`export` to the CommonJS its extension
+    // demands, and so does Nub. Any other `.cts` file runs as Node runs it, unless its
+    // tsconfig names a `module` under which `tsc` makes `import()` a `require()`, as a
+    // `.ts` file under `"module": "commonjs"` takes the emit with or without one. What
+    // CommonJS can't express still fails as written.
+    const info = detectModuleInfo(filePath, source, langFor(ext));
+    const module = info.hasValueEsmSyntax ? undefined : tsconfigModule(filePath);
+    const lowersImport = module !== undefined && !keepsDynamicImport(module);
+    return { format: "commonjs", info, emit: (info.hasValueEsmSyntax || lowersImport) && !info.blocksCommonjs };
+  }
+  if (ext === ".cjs") return { format: "commonjs", info: null };
   if (pkgType === "module") return { format: "module", info: null };
+  if (tsconfigEmitsCommonJs(ext, pkgType, filePath, emitOn)) {
+    // What CommonJS cannot express (top-level `await`, `import.meta`, import
+    // phases) runs as an ES module, as it did before the CommonJS emit existed,
+    // rather than failing to compile.
+    const info = detectModuleInfo(filePath, source, langFor(ext));
+    return { format: info.blocksCommonjs ? "module" : "commonjs", info, emit: !info.blocksCommonjs };
+  }
   if (pkgType === "commonjs") return { format: "commonjs", info: null };
   const info = detectModuleInfo(filePath, source, langFor(ext));
   return { format: info.hasValueEsmSyntax ? "module" : "commonjs", info };
+}
+
+// ── CommonJS emit (`"module": "commonjs"`) ──────────────────────────
+// A `.ts`/`.tsx` file whose tsconfig says `"module": "commonjs"`, outside a
+// `"type": "module"` package, runs as the CommonJS `tsc` would emit for it: its
+// `import`/`export` compile to `require`/`exports` (nub-native `cjs.rs`), so
+// `__dirname`, `require` and `module` work, as they do under ts-node. This
+// overrides both Node's syntax detection (no `"type"`) and an explicit
+// `"type": "commonjs"`, where Node would refuse the `import` outright. `.mts` and
+// `.cts` keep their extension's format, and `node16`/`nodenext` keep Node's rules.
+// A `.cts` file's own `import`/`export` compile the same way on every tier.
+function tsconfigEmitsCommonJs(ext, pkgType, filePath, emitOn = commonJsEmit) {
+  if (!emitOn || (ext !== ".ts" && ext !== ".tsx") || pkgType === "module") return false;
+  const module_ = getTsconfigForDir(dirname(filePath)).compilerOptions?.module;
+  return typeof module_ === "string" && module_.toLowerCase() === "commonjs";
+}
+
+// Off until the main thread's `require()` side turns it on (preload-common
+// `installCjsRequireHooks`): the emit's `require()` calls load what its imports
+// loaded only where that `require()` runs Nub's `registerHooks` hooks and loads ES
+// modules. Everywhere else (below Node 22.15, a loader worker, `@nubjs/runner/esm`,
+// `require(esm)` turned off), these files run as ES modules, as before the emit.
+let commonJsEmit = false;
+export function setCommonJsEmit(on) {
+  commonJsEmit = on;
+}
+
+// Set on the context of a load the main thread's hooks ask Node's hook thread for,
+// as `{ commonJsEmit }`: Nub's hooks there compile the file for the main thread, so
+// with its emit setting rather than their own thread's, which is off. A symbol would
+// not survive the trip between threads.
+export const MAIN_THREAD_LOAD = "__nubMainThreadLoad";
+
+// The same question for a load hook holding only a URL: is this file's output the
+// CommonJS emit? Decided by the same `moduleFormatWithInfo` call loadTranspile makes.
+export function emitsCommonJs(url) {
+  const ext = extname(url);
+  if (ext !== ".ts" && ext !== ".tsx") return false;
+  const filePath = fileURLToPath(url);
+  const pkgType = getPackageType(dirname(filePath));
+  if (!tsconfigEmitsCommonJs(ext, pkgType, filePath)) return false;
+  let source;
+  try { source = readFileSync(filePath, "utf8"); } catch { return false; }
+  return moduleFormatWithInfo(ext, pkgType, filePath, source).emit === true;
+}
+
+// ── ES module importers of the CommonJS emit ────────────────────────
+// A file compiled to CommonJS is always run by Node's CommonJS loader, as `tsc`'s
+// output is under plain Node: a `require()` loads it there directly, and an
+// `import` of it (from an ES module, the entry run through the ES module loader,
+// a dependency) gets this facade instead of the CommonJS source. Handing the ES
+// module loader CommonJS source made it run the file in its wrapper for imported
+// CommonJS, whose `require()` is not Node's: import-in-the-middle (Sentry,
+// OpenTelemetry) wrapped every module that `require()` reached and then failed to
+// link them, a symlinked file loaded twice, and an ES module importer saw
+// `{ default: { __esModule, default } }` where it saw the default before.
+//
+// The facade loads the file through the main thread's `Module._load` (preload-common
+// `installCommonJsLoader`, as the entry when it is the program's main), then exports
+// what Node's import of `tsc`'s output finds in it: the names cjs-module-lexer, Node's
+// own scanner, finds in the compiled code and in the CommonJS each re-export of it
+// reaches (`scannedNames`), with the emit's `//# nubCjsExports=` comment for the names
+// its ES module source declares and the sources of its `export *`, which the scanner
+// misses where the emit renames `__exportStar` around a binding of the file's own.
+// Each is read from `module.exports`, where `__exportStar` kept the first source's
+// value of a name two sources share. The bindings are a snapshot taken when the file
+// finishes running, as Node's own import of CommonJS takes them. `export =` replaces
+// `module.exports`, which is then the default.
+//
+// An ES module or builtin star source is `export * from` instead, ahead of the load:
+// the file's `require()` of an ES module, inside that graph, would be a cycle Node
+// refuses, and the scanner finds no names in one.
+export const COMMONJS_LOADER = "nub.loadCommonJs";
+export const MANIFEST_PREFIX = "//# nubCjsExports=";
+function readManifest(code) {
+  const at = code.lastIndexOf(MANIFEST_PREFIX);
+  if (at < 0) return null;
+  const end = code.indexOf("\n", at);
+  try {
+    return JSON.parse(code.slice(at + MANIFEST_PREFIX.length, end < 0 ? code.length : end));
+  } catch {
+    return null;
+  }
+}
+
+// `manifest` is null for a file written in CommonJS, which has no ES module source.
+function commonJsFacade(url, code, manifest) {
+  __ensureBuiltins();
+  const filePath = fileURLToPath(url);
+  const stars = manifest === null || manifest.assign ? [] : manifest.stars;
+  const ahead = stars
+    .map((source) => starTarget(source, filePath))
+    .filter((target) => target !== null && (!isFileUrl(target) || runsAsEsModule(target)));
+  const lines = ahead.map((target) => `export * from ${JSON.stringify(target)};`);
+  lines.push(`const m = ${facadeLoad(filePath)};`);
+  // A `.cts` file is CommonJS by its extension, and a file written in CommonJS or an
+  // `export =` file by its syntax, so the importer gets what Node gives the importer of
+  // `tsc`'s output: `module.exports` as the default and, from Node 23, as the
+  // `"module.exports"` export. A `.ts` file's own `export default` stays its default.
+  const whole = manifest === null || manifest.assign || extname(url) === ".cts";
+  const marker = whole && nodeMajor >= 23;
+  if (whole) lines.push("export default m;");
+  if (marker) lines.push('export { m as "module.exports" };');
+  const names = [...new Set([...(manifest?.names ?? []), ...scannedNames(code, filePath, new Set([url]), stars)])].filter(
+    (name) => typeof name === "string" &&
+      !(whole && name === "default") && !(marker && name === "module.exports") && (whole || name !== "__esModule"),
+  );
+  // Read as Node reads them: once, own properties only, and a getter that throws
+  // leaves its name undefined rather than failing the import.
+  if (names.length > 0) lines.push("const read = (k) => { try { return Object.hasOwn(m, k) ? m[k] : undefined; } catch {} };");
+  names.forEach((name, i) => {
+    lines.push(`const e${i} = read(${JSON.stringify(name)});`);
+    lines.push(`export { e${i} as ${JSON.stringify(name)} };`);
+  });
+  return lines.join("\n");
+}
+
+// The names Node's import of CommonJS finds in `code`: what cjs-module-lexer finds,
+// and the names of the CommonJS each re-export it finds reaches (`module.exports =
+// require(…)`, `__exportStar`, a spread `require()`), followed as Node follows them. A
+// file Nub compiles is scanned as compiled, where Node's import of `tsc`'s output scans
+// the `.js` file `tsc` wrote. `stars` adds re-exports the compiler knows of.
+let cjsLexer = null;
+function scannedNames(code, filePath, seen, stars = []) {
+  cjsLexer ??= __require("./cjs-lexer.cjs");
+  let scanned = { exports: [], reexports: [] };
+  try {
+    scanned = cjsLexer.parse(code);
+  } catch {}
+  const names = [...scanned.exports];
+  for (const specifier of [...scanned.reexports, ...stars]) {
+    const target = starTarget(specifier, filePath);
+    if (target === null || seen.has(target)) continue;
+    seen.add(target);
+    const source = commonJsSource(target);
+    if (source !== null) names.push(...scannedNames(source, fileURLToPath(target), seen));
+  }
+  return names;
+}
+
+// What a re-exported file runs as CommonJS, or null where Node scans nothing: JSON,
+// an addon, a builtin or an ES module. Node scans any other file a `require()`
+// reaches, one with no extension or an unfamiliar one included, both of which its
+// `findLongestRegisteredExtension` reads as `.js`.
+function commonJsSource(url) {
+  if (!isFileUrl(url)) return null;
+  const ext = extname(url);
+  if (ext === ".json" || ext === ".node" || ext === ".mjs") return null;
+  try {
+    if (TRANSPILE_EXTS.has(ext)) {
+      if (isDependency(url)) return null;
+      const result = loadTranspile(url, ext);
+      return result.format === "commonjs" && typeof result.source === "string" ? result.source : null;
+    }
+    const filePath = fileURLToPath(url);
+    if (ext === ".js" && getPackageType(dirname(filePath)) === "module") return null;
+    return readFileSync(filePath, "utf8");
+  } catch {}
+  return null;
+}
+
+function facadeLoad(filePath) {
+  return `globalThis[Symbol.for(${JSON.stringify(COMMONJS_LOADER)})](${JSON.stringify(filePath)})`;
+}
+
+// Whether a load result is the facade made for this URL.
+export function isFacade(url, result) {
+  if (!isFileUrl(url) || result?.format !== "module" || typeof result.source !== "string") return false;
+  return result.source.includes(facadeLoad(fileURLToPath(url)));
+}
+
+// Set where every compiled CommonJS import takes the facade (`setCommonJsFacade`).
+let facadeEveryCommonJs = false;
+// On by the loader worker of Node 18.19–22.14, beside the main thread's classic
+// `require()`: anything else hands CommonJS source to the ES module loader, which runs
+// it in its wrapper for imported CommonJS. There `require()` sends each load back
+// through the worker, `require.cache` is missing, and a file another import already
+// loaded can come back empty, as a CommonJS `require()` never does. Where Node has
+// `commonjs-sync` (22.15 and later), a file written in CommonJS takes that instead, and
+// Node scans it itself.
+export function setCommonJsFacade(on) {
+  facadeEveryCommonJs = on;
+}
+
+// The load result an `import` of a transpiled file gets: the facade in place of the
+// CommonJS emit, anything else as it stands. The facade needs the main thread's
+// loader, which only a process with the emit turned on has (or the loader worker that
+// `setCommonJsFacade` turns it on in); elsewhere a `.cts` file's emit goes to the ES
+// module loader as CommonJS, as it did before.
+export function forImport(url, result) {
+  if (!result || result.format !== "commonjs" || typeof result.source !== "string") return result;
+  if (!commonJsEmit && !facadeEveryCommonJs) return result;
+  const manifest = readManifest(result.source);
+  if (manifest === null && !facadeEveryCommonJs) return result;
+  return { format: "module", source: commonJsFacade(url, result.source, manifest), responseURL: url, shortCircuit: true };
+}
+
+// Whether a star source's URL loads as an ES module rather than through Node's
+// CommonJS loader.
+function runsAsEsModule(url) {
+  if (!isFileUrl(url)) return false;
+  try {
+    const ext = extname(url);
+    const filePath = fileURLToPath(url);
+    const pkgType = ext === ".mts" || ext === ".cts" ? undefined : getPackageType(dirname(filePath));
+    return moduleFormatFor(ext, pkgType, filePath, readFileSync(filePath, "utf8")) === "module";
+  } catch {
+    return false;
+  }
+}
+
+// Where the emit's `require()` of an `export *` source lands, as a URL the facade
+// can re-export from; null where it lands nowhere a module can (a missing file,
+// which the emit's own `require()` reports when the file runs).
+function starTarget(source, filePath) {
+  if (source.startsWith("node:") || module.isBuiltin(source)) {
+    return source.startsWith("node:") ? source : `node:${source}`;
+  }
+  try {
+    const resolved = resolveCjsPath(source, filePath, undefined);
+    if (typeof resolved === "string") return pathToFileURL(cjsRealPath(resolved)).href;
+    return pathToFileURL(createRequire(filePath).resolve(source)).href;
+  } catch (err) {
+    // The loader thread's `require` has no `_resolveFilename` patch to fall back
+    // to a package's `import` target, as the emit's `require()` does.
+    const esm = err && err.code === "ERR_PACKAGE_PATH_NOT_EXPORTED" ? importOnlyExport(source, filePath) : null;
+    return esm ? pathToFileURL(esm).href : null;
+  }
+}
+
+// `esModuleInterop` as `tsc` applies it to this project. An explicit value wins.
+// Absent, its default depends on the compiler: TypeScript 6 turned it on, and 5
+// and earlier left it off, so the project's own `typescript` decides, read from
+// the nearest `node_modules` above its tsconfig. With none found, on, which is
+// also how Node's own `import` of CommonJS behaves.
+const interopDefaultCache = new Map();
+function esModuleInteropFor(tsconfig) {
+  const explicit = tsconfig.compilerOptions?.esModuleInterop;
+  if (typeof explicit === "boolean") return explicit;
+  const key = tsconfig.path || "";
+  if (interopDefaultCache.has(key)) return interopDefaultCache.get(key);
+  let interop = true;
+  let dir = tsconfig.path ? dirname(tsconfig.path) : null;
+  while (dir) {
+    const manifest = join(dir, "node_modules", "typescript", "package.json");
+    if (fileExists(manifest)) {
+      try {
+        const major = Number.parseInt(JSON.parse(readFileSync(manifest, "utf8")).version, 10);
+        if (major < 6) interop = false;
+      } catch {}
+      break;
+    }
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  interopDefaultCache.set(key, interop);
+  return interop;
 }
 
 // The Stage-3-decorator rejection diagnostic. oxc does not lower TC39 Stage 3
@@ -730,16 +1660,15 @@ const CACHE_DISABLED =
   process.permission?.has !== undefined || process.env.NODE_COMPILE_CACHE === "0";
 // Resolved lazily (memoized) rather than at module eval, because on the floor the
 // node:path builtins it needs aren't bound until __ensureBuiltins() runs on first
-// hook use. `null` = disabled / no writable dir; `undefined` cacheDirResolved means
+// hook use. `null` = disabled / no writable dir; a false `cacheDirResolved` means
 // "not yet computed".
 let cacheDir = null;
 let cacheDirResolved = false;
 // nub's cache ROOT (`<cache>/nub`), computed WITHOUT creating anything, so the
 // sweep-due probe and the compile-cache check can name a directory without a
-// mkdir side effect on every startup.
+// mkdir side effect on every startup. The launcher's rule, in cache-root.cjs.
 function cacheRoot() {
-  const base = process.env.XDG_CACHE_HOME || (process.env.HOME ? join(process.env.HOME, ".cache") : null);
-  return base ? join(base, "nub") : null;
+  return __require("./cache-root.cjs").nubCacheRoot();
 }
 function getCacheDir() {
   if (cacheDirResolved) return cacheDir;
@@ -798,16 +1727,22 @@ export function maybeSweepCache() {
     return;
   }
   // nub's OWN default V8 compile-cache dir gets the same daily treatment. The
-  // Rust spawn layer creates it and points NODE_COMPILE_CACHE at it for every
-  // augmented run (spawn.rs `default_compile_cache_dir`), it gains an entry per
-  // distinct module path plus a whole subdirectory per Node build, and nothing
-  // ever removed any of it — 6.9 GB across ~594k files after ~12 days on a
-  // working machine. Swept ONLY when NODE_COMPILE_CACHE is exactly nub's own
-  // dir: a dir the USER chose is theirs, and nub must not evict from it.
+  // Rust spawn layer creates it and hands it to every augmented run in the
+  // NODE_COMPILE_CACHE ownership marker (spawn.rs `default_compile_cache_dir`), it
+  // gains an entry per distinct module path plus a whole subdirectory per Node
+  // build, and nothing ever removed any of it — 6.9 GB across ~594k files after
+  // ~12 days on a working machine. Swept ONLY when the dir this process caches in,
+  // NODE_COMPILE_CACHE or else the marker's, is exactly nub's own: a dir the USER
+  // chose is theirs, and nub must not evict from it.
   const root = cacheRoot();
   const ownCompileCache = root ? join(root, "v8-compile-cache") : null;
-  const compileDir =
-    ownCompileCache && process.env.NODE_COMPILE_CACHE === ownCompileCache ? ownCompileCache : null;
+  const inUse = process.env.NODE_COMPILE_CACHE || process.env.__NUB_AUGMENTED_NODE_COMPILE_CACHE;
+  // Compared resolved, and without case on Windows: the launcher's `PathBuf::join`
+  // keeps a separator the user wrote (`C:/cache\nub`) where `join` normalizes it.
+  const same = (a, b) => process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+  const compileDir = ownCompileCache && inUse && same(pathResolve(inUse), pathResolve(ownCompileCache))
+    ? ownCompileCache
+    : null;
   import("./cache-evict.mjs")
     .then((m) => {
       // Below Node 22.3 the module cannot reach `process.getBuiltinModule`; hand it
@@ -935,23 +1870,31 @@ export function noteRuntimeV8FlagSource(result) {
   return result;
 }
 
-{
+// A user polarity counts under any spelling V8 reads (`v8Flag`). That takes the
+// option grammar, which loads with the builtins:
+// already, on the fast tier, and from floor-builtin's setter on the floor, which
+// still runs before Node compiles an eval string.
+function armRuntimeV8Flags() {
   const raw = process.env.__NUB_RUNTIME_V8_FLAGS;
-  if (raw) {
-    const [stampedVersion, ...flags] = raw.split(" ").filter(Boolean);
-    const execArgv = Array.isArray(process.execArgv) ? process.execArgv : [];
-    const armed = stampedVersion === process.versions.node
-      ? flags.filter((flag) =>
-          Object.hasOwn(RUNTIME_V8_FLAG_DETECTORS, flag) &&
-          !execArgv.includes(flag) && !execArgv.includes(`--no-${flag.slice(2)}`))
-      : [];
-    if (armed.length > 0) {
-      pendingRuntimeV8Flags = armed;
-      const evalSource = evalSourceFromExecArgv(execArgv);
-      if (evalSource !== null) noteRuntimeV8FlagSource({ format: "module", source: evalSource });
-    }
+  if (!raw) return;
+  const [stampedVersion, ...flags] = raw.split(" ").filter(Boolean);
+  if (stampedVersion !== process.versions.node) return;
+  const execArgv = Array.isArray(process.execArgv) ? process.execArgv : [];
+  const given = [];
+  for (let i = 0; i < execArgv.length; i++) {
+    const flag = nodeOptions.v8Flag(execArgv[i]);
+    if (flag !== null) given.push(flag.name);
+  }
+  const armed = flags.filter((flag) =>
+    Object.hasOwn(RUNTIME_V8_FLAG_DETECTORS, flag) && !given.includes(nodeOptions.v8Flag(flag).name));
+  if (armed.length > 0) {
+    pendingRuntimeV8Flags = armed;
+    const evalSource = evalSourceFromExecArgv(execArgv);
+    if (evalSource !== null) noteRuntimeV8FlagSource({ format: "module", source: evalSource });
   }
 }
+if (__builtinsReady) armRuntimeV8Flags();
+else armRuntimeV8FlagsWithBuiltins = true;
 
 // ── Transpile ───────────────────────────────────────────────────────
 // Transpile a TS/JSX file to JS, returning `{ format, source, shortCircuit }` in
@@ -959,7 +1902,24 @@ export function noteRuntimeV8FlagSource(result) {
 // from extension alone), so a CommonJS-syntax `.ts` is reported `commonjs` — the
 // fix that makes `require()` of a TS file work on the compat tier, where Node's
 // CJS translator loads it via this hook and keys on the returned format.
-export function loadTranspile(url, ext, source) {
+// Nub compiles TypeScript with its native addon. Without it, say why the file can't
+// run, rather than failing on a method of `null`; JavaScript still runs.
+function compilerMissingError(filePath) {
+  const reason = nubNativeError?.code === "ERR_DLOPEN_DISABLED"
+    ? "Node has addons turned off: drop --no-addons, or add --allow-addons beside --permission."
+    : nubNativeError !== null && nubNativeError.code !== "MODULE_NOT_FOUND"
+      ? `It failed to load: ${nubNativeError.message}`
+      : "It is missing from this installation.";
+  const err = new Error(
+    `Cannot compile this file — Nub's TypeScript compiler isn't loaded.\n` +
+    `  ${filePath}\n` +
+    `The compiler is a native addon. ${reason}`,
+  );
+  err.code = "ERR_NUB_COMPILER_UNAVAILABLE";
+  return err;
+}
+
+export function loadTranspile(url, ext, source, emitOn = commonJsEmit) {
   __ensureBuiltins();
   const filePath = fileURLToPath(url);
   source ??= readFileSync(filePath, "utf8");
@@ -975,9 +1935,17 @@ export function loadTranspile(url, ext, source) {
   // ONE detectModuleInfo parse for both the format decision and the decorator
   // guard below: `moduleInfo` is the parsed ModuleInfo when the format needed a
   // parse (ambiguous ext, no explicit `type`), else null (a no-parse short-circuit).
-  const { format, info: moduleInfo } = moduleFormatWithInfo(ext, pkgType, filePath, source);
+  const { format, info: moduleInfo, emit } = moduleFormatWithInfo(ext, pkgType, filePath, source, emitOn);
 
   const lang = langFor(ext);
+  const cjs = emit
+    ? {
+        esModuleInterop: esModuleInteropFor(getTsconfigForDir(dir)),
+        verbatimModuleSyntax: co?.verbatimModuleSyntax === true,
+        clobber: isDependency(url) ? [] : clobberCommonJs(),
+        ...(ext === ".cts" && keepsDynamicImport(co?.module) ? { keepDynamicImport: true } : {}),
+      }
+    : undefined;
 
   const opts = {
     lang,
@@ -986,8 +1954,8 @@ export function loadTranspile(url, ext, source) {
     // Lower syntax newer than the 22.15 floor. Critically this downlevels
     // `using`/`await using` (Explicit Resource Management) — unparseable on Node
     // 22's V8 — into the vendored `@oxc-project/runtime/helpers/usingCtx` shape,
-    // which resolves via VENDORED_PACKAGES. Without a target, oxc leaves `using`
-    // verbatim and Node 22 throws a SyntaxError. es2022 is the highest target
+    // which resolves from Nub's distribution (resolveSpec step 1). Without a
+    // target, oxc leaves `using` verbatim and Node 22 throws a SyntaxError. es2022 is the highest target
     // that still lowers `using` while leaving everything Node 22 already supports
     // (top-level await, class fields, private methods) untouched.
     target: "es2022",
@@ -997,6 +1965,10 @@ export function loadTranspile(url, ext, source) {
     decorator: co?.experimentalDecorators === true
       ? { legacy: true, emitDecoratorMetadata: co?.emitDecoratorMetadata === true }
       : undefined,
+    cjs,
+    // CommonJS output `require()`s its helpers by a name of Nub's own (see
+    // HELPERS_SPECIFIER); ES module output imports `@oxc-project/runtime`.
+    helpers: format === "commonjs" ? { moduleName: HELPERS_SPECIFIER } : undefined,
   };
   if (lang === "tsx" || lang === "jsx") {
     opts.jsx = {
@@ -1030,15 +2002,19 @@ export function loadTranspile(url, ext, source) {
   const formatByte = format === "commonjs" ? "c" : "m";
   // The RAW configured loader, not `lang`: a non-TS/JSX loader (`text`, `json5`)
   // changes the output without changing `lang`, so the key must see it.
+  // `cjs` too: its interop default comes from the installed TypeScript, which the
+  // tsconfig hash cannot see.
   const runtimeHash = JSON.stringify({
     loader: RUNTIME_LOADER[ext] || null,
     tsconfig: RUNTIME_TSCONFIG || null,
     compilerOptions: RUNTIME_COMPILER_OPTIONS,
+    cjs: cjs || null,
   });
   // process.version decides how the appended `//# sourceURL` is percent-encoded:
   // it is spelled to match THIS host's pathToFileURL, whose escape set widened
   // mid-release-line, so the same file has two valid spellings across hosts.
   // Native derives the band from it and folds that band into the cache key.
+  if (!nubNative) throw compilerMissingError(filePath);
   const result = nubNative.transformCached(
     filePath, source, opts, ext, `${tsconfigHash || ""}\0${runtimeHash}`, pkgType || "", formatByte, getCacheDir() ?? undefined, process.version,
   );
@@ -1211,6 +2187,13 @@ export function loadData(url, ext) {
   return { format: "module", source: code, responseURL: url, shortCircuit: true };
 }
 
+/// The same document for `require()` where it cannot load an ES module: CommonJS in
+/// the shape require(esm) gives `loadData`'s module, so a file destructures the same
+/// either way.
+export function dataCommonJs(url, ext) {
+  return `module.exports = { __esModule: true, default: ${dataExpression(url, ext)} };\n`;
+}
+
 // Import Text: `import s from "./any.file" with { type: "text" }` → the raw file
 // contents as a default-export string, on ANY extension. This is nub's own
 // implementation of the import-attribute text feature Node standardized upstream
@@ -1222,7 +2205,10 @@ export function loadData(url, ext) {
 // Node). shortCircuit so this fully owns the module and Node's own
 // unknown-'text'-attribute validation never runs.
 const __textDecoder = new TextDecoder();
+export function readTextImport(filePath) {
+  return __textDecoder.decode(readFileSync(filePath));
+}
 export function loadTextImport(url) {
-  const text = __textDecoder.decode(readFileSync(fileURLToPath(url)));
+  const text = readTextImport(fileURLToPath(url));
   return { format: "module", source: `export default ${JSON.stringify(text)};\n`, responseURL: url, shortCircuit: true };
 }

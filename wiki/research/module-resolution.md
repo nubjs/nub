@@ -20,7 +20,7 @@ This doc nails down:
 2. How candidate probing should work, with dynamic ordering keyed on the parent file's extension.
 3. **Where the remaining cost sits**: resolution itself is cache-bound; Node startup and the prelude dominate the cold path.
 
-tsconfig path-aliases are a sibling concern with its own surface and have moved to [[research/tsconfig-paths]]. The extensions-swap-style "let unbuilt packages import each other's TS sources" trick from tsx is *out of scope* — Bun doesn't fully do it either; see [Non-goals](#non-goals).
+tsconfig path-aliases are a sibling concern with its own surface and have moved to [[research/tsconfig-paths]]. The extensions-swap-style "let unbuilt packages import each other's TS sources" trick from tsx is *out of scope* — Bun doesn't fully do it either; see [Non-goals](#non-goals). Unbuilt workspace packages are covered the way tsc covers them instead, by mapping `outDir` back to `rootDir` ([[research/exports-map-ts-swap]]).
 
 ## Current state of Node TS support (mid-2026)
 
@@ -53,6 +53,17 @@ Current thinking: **extensionless is a TS-file concession, not a JS-ESM relaxati
 This is the smallest departure from Node semantics that still makes TS work, and it gives a clean answer to "what does `--node` disable?" — candidate probing is gated entirely on file extension, so in `--node` mode we skip the hook and Node's stricter resolver wins.
 
 The gate is on the **parent URL's extension**, not the specifier. `./util` from `app.ts` is probed; `./util` from `app.js` (ESM) is not.
+
+### Where a CommonJS caller chose the lookup
+
+`require.resolve(request, { paths })` and an edited `module.paths` tell Node which directories to search. From Node 22.15, Node answers first there, and Nub adds only after Node finds nothing. The runner's `/esm` entry is the exception.
+
+- **The directories are data, separate from the importer.** [[crates/nub-native/src/resolve.rs#resolve_ts]] receives them as a list and joins the request onto each. The importer stays the real file, which decides the probe order and the tsconfig.
+- **A tsconfig alias belongs to the importer**, so it applies whatever directories were chosen.
+- **Finding nothing differs from an ended lookup.** A package whose `exports`, `imports` or `main` target is missing ends Node's lookup, and its error carries no `requireStack`. Nub's probe runs only after a lookup that found nothing.
+- **Older Nodes keep Nub's probe ahead of Node's, from the importer.** Below 22.15 Nub registers `.ts` and its siblings in `Module._extensions`, whose enumerable keys are the extensions Node searches with. Node's answer there is not plain Node's, and no parameter carries another list. Taking the keys out for one lookup changes the order and the memo that later lookups read, so the rule needs `module.registerHooks` (`nodeFirst` in `preload-common.cjs`).
+- **The hook leaves a `require()` to the resolver patch only where that patch is installed.** The runner's `/esm` entry hooks modules without patching `Module._resolveFilename`, so its hook answers. A `paths` option never reaches a hook, so there Nub's probe runs from the importer and ahead of Node, even where the caller chose the directories.
+- **An unchosen lookup keeps Nub's probe ahead of Node**, starting from where the importer really lives, as `import` does.
 
 ## Candidate probing: dynamic ordering by parent
 
@@ -134,6 +145,8 @@ What *is* the constraint is per-import fs latency. With dynamic ordering, averag
   1. **Bun doesn't fully do it either.** Bun's resolver applies a `.js → .ts` rewrite for relative-path file probes (`src/resolver/resolver.rs:5686–5739`) but **not** for exact exports-map hits — that branch returns `ModuleNotFound` without retry, and there's an explicit `DISABLE_AUTO_JS_TO_TS_IN_NODE_MODULES` flag for some cases. So the "unbuilt-package-import" behavior is a tsx-specific affordance, not a general TS-runtime expectation. Matching Bun here is the predictable choice.
   2. **It's invasive.** It requires intercepting Node's resolver errors and reinterpreting them, which makes the package author's `exports` declaration not authoritative. Packages would behave differently under Nub than under Node-with-a-compiled-package, which violates the reversibility filter.
   3. **Real-world dependence is unclear.** No high-profile packages are known to require this. The intended workflow for ship-TS-source packages is to author `"exports": ".": "./src/index.ts"` honestly.
+
+  What does ship is tsc's own mapping of a missing target inside the owning package's `outDir` to its source under `rootDir`, outside `node_modules` only. [[research/exports-map-ts-swap]] has the scope.
 - **Extensionless imports inside `node_modules`.** We don't probe for extensions in third-party dependencies; their published shape is whatever they shipped.
 - **Caching resolution results across processes (v1).** Per-process cache lands first; persistent on-disk cache is a follow-on once cold-cache measurements justify it.
 - **swc's own resolver.** swc ships `swc_ecma_loader`; not tracked against Node's resolver and has its own quirks. Don't reuse it.
@@ -239,3 +252,4 @@ Every revision to this document, with the date and what changed.
 
 - 2026-07-30 — Initial publication.
 - 2026-08-28 — Trimmed to the measured findings and current behavior.
+- 2026-11-29 — Added the rule for a CommonJS lookup the caller chose.

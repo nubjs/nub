@@ -21,11 +21,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 fn nub_binary() -> PathBuf {
-    let mut path = std::env::current_exe().unwrap();
-    path.pop(); // deps/
-    path.pop(); // debug/
-    path.push("nub");
-    path
+    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
 }
 
 fn fixtures_dir() -> PathBuf {
@@ -38,7 +34,8 @@ fn fixtures_dir() -> PathBuf {
 /// (set by CI to point at the `actions/setup-node`-installed binary) and
 /// then falls back to the standard nvm layout under `$NVM_DIR` /
 /// `$HOME/.nvm`. Returns `None` when the version isn't installed — the
-/// caller skips the test in that case.
+/// caller skips the test in that case, except under `TEST_NODE_BIN_REQUIRED`,
+/// where a missing version panics.
 ///
 /// The env var deliberately does NOT use the `NUB_*` prefix (brand-boundary
 /// rule applies even to test-only knobs). It is set by CI, read by this
@@ -65,6 +62,14 @@ fn find_node_bin_dir(want: (u32, u32, u32)) -> Option<PathBuf> {
     if verify_node_version(&candidate, want) {
         Some(candidate)
     } else {
+        // CI's side-install step sets this once it has installed every version this
+        // file asks for. A version it lacks then fails there instead of skipping
+        // green, which is how four tests went unexercised on CI.
+        assert!(
+            std::env::var_os("TEST_NODE_BIN_REQUIRED").is_none(),
+            "Node {maj}.{min}.{pat} is not installed but TEST_NODE_BIN_REQUIRED is set: \
+             add it to the side-install step in .github/workflows/ci.yml"
+        );
         None
     }
 }
@@ -189,6 +194,18 @@ fn run_nub_args_until<T>(
     deadline: Duration,
     ready: impl FnOnce(&str) -> T,
 ) -> Option<(Option<T>, String)> {
+    run_nub_args_until_with_env(want, fixture, args, &[], needle, deadline, ready)
+}
+
+fn run_nub_args_until_with_env<T>(
+    want: (u32, u32, u32),
+    fixture: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+    needle: &str,
+    deadline: Duration,
+    ready: impl FnOnce(&str) -> T,
+) -> Option<(Option<T>, String)> {
     let bin_dir = find_node_bin_dir(want)?;
     let fixture_path = fixtures_dir().join(fixture);
     let existing = std::env::var_os("PATH").unwrap_or_default();
@@ -202,6 +219,7 @@ fn run_nub_args_until<T>(
         .current_dir(&fixture_path)
         .env("PATH", new_path)
         .env("PORT", "0")
+        .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -361,6 +379,19 @@ fn import_text_works_on_compat_tier() {
     );
 }
 
+/// What `data-loaders-require/main.cjs` prints when every document parses.
+const DATA_REQUIRE_LINES: [&str; 6] = [
+    r#"yaml:{"host":"example.test","port":8080}"#,
+    r#"toml:{"title":"from toml"}"#,
+    r#"jsonc:{"ok":true}"#,
+    r#"txt:"plain text body\n""#,
+    // A null-parsing document reads as `undefined`, matching what `loadData`
+    // emits for the ESM path — reporting `null` here would give one file two
+    // answers depending on how it was loaded.
+    "empty-yaml:undefined",
+    "null-json5:undefined",
+];
+
 /// Data-format `require()` on the COMPAT tier — the CJS twin of the `import`
 /// coverage next door, and the case that had none.
 ///
@@ -388,22 +419,37 @@ fn data_formats_load_through_require_on_the_compat_tier() {
         code, 0,
         "compat-tier data require() must succeed: stderr={stderr}"
     );
-    for expected in [
-        r#"yaml:{"host":"example.test","port":8080}"#,
-        r#"toml:{"title":"from toml"}"#,
-        r#"jsonc:{"ok":true}"#,
-        r#"txt:"plain text body\n""#,
-        // A null-parsing document reads as `undefined`, matching what `loadData`
-        // emits for the ESM path — reporting `null` here would give one file two
-        // answers depending on how it was loaded.
-        "empty-yaml:undefined",
-        "null-json5:undefined",
-    ] {
+    for expected in DATA_REQUIRE_LINES {
         assert!(
             stdout.contains(expected),
             "compat tier require() must parse the document, not compile it as JS \
              (missing {expected:?}): stdout={stdout:?}"
         );
+    }
+}
+
+/// Data-format `require()` on the fast tier with require(esm) turned off. The load
+/// hook's data module is an ES module, which `require()` can't load there, so the
+/// hook answers `require()` with the document as CommonJS instead.
+#[test]
+fn data_formats_load_through_require_with_require_esm_off() {
+    for want in [(22, 15, 0), (26, 5, 0)] {
+        let Some((stdout, stderr, code)) = run_nub_args_against_node(
+            want,
+            "data-loaders-require",
+            &["--no-experimental-require-module", "main.cjs"],
+            Duration::from_secs(60),
+        ) else {
+            eprintln!("skipping: Node {want:?} not installed");
+            continue;
+        };
+        assert_eq!(code, Some(0), "Node {want:?}: stderr={stderr}");
+        for expected in DATA_REQUIRE_LINES {
+            assert!(
+                stdout.contains(expected),
+                "Node {want:?}: missing {expected:?}: stdout={stdout:?}"
+            );
+        }
     }
 }
 
@@ -528,6 +574,68 @@ fn data_handlers_do_not_join_extensionless_resolution() {
              tier (missing {expected:?}): stdout={stdout:?}"
         );
     }
+}
+
+/// A tsconfig mapper's register written for `registerHooks` cannot run on this tier,
+/// and nobody asked for it on this run, so it must not stop a file that imports nothing
+/// mapped. Importing its extension then fails naming the cause. Both shapes real
+/// registers use are listed: a call on the default export throws when it runs, a named
+/// import is a link error. The fixture is built here because `node_modules` is ignored.
+#[test]
+fn a_register_needing_registerhooks_is_skipped_on_the_compat_tier() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for (name, source) in [
+        (
+            "called",
+            "import m from 'node:module'; m.registerHooks({});\n",
+        ),
+        (
+            "linked",
+            "import { registerHooks } from 'node:module'; registerHooks({});\n",
+        ),
+    ] {
+        let package = root.join("node_modules").join(name);
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(
+            package.join("package.json"),
+            format!(r#"{{ "name": "{name}", "exports": {{ "./register": "./register.mjs" }} }}"#),
+        )
+        .unwrap();
+        std::fs::write(package.join("register.mjs"), source).unwrap();
+    }
+    std::fs::write(
+        root.join("tsconfig.json"),
+        r#"{ "contentMappers": [
+            { "package": "called", "extensions": [".one"] },
+            { "package": "linked", "extensions": [".two"] }
+        ] }"#,
+    )
+    .unwrap();
+    std::fs::write(root.join("plain.mjs"), "console.log('plain ran');\n").unwrap();
+    std::fs::write(root.join("a.two"), "x\n").unwrap();
+    std::fs::write(root.join("mapped.mjs"), "await import('./a.two');\n").unwrap();
+
+    let fixture = root.to_str().unwrap();
+    let deadline = Duration::from_secs(120);
+    let Some((stdout, stderr, code)) =
+        run_nub_args_against_node((22, 13, 0), fixture, &["plain.mjs"], deadline)
+    else {
+        eprintln!(
+            "skipping: Node 22.13.0 not installed (set TEST_NODE_BIN_22_13_0 or nvm install)"
+        );
+        return;
+    };
+    assert_eq!(code, Some(0), "stderr={stderr}");
+    assert!(stdout.contains("plain ran"), "stdout={stdout:?}");
+
+    let (_, stderr, code) =
+        run_nub_args_against_node((22, 13, 0), fixture, &["mapped.mjs"], deadline).unwrap();
+    assert_ne!(code, Some(0), "stderr={stderr}");
+    assert!(
+        stderr.contains(r#"by "linked", whose "./register" did not load it on Node v22.13.0"#),
+        "the error must name the mapper: stderr={stderr}"
+    );
 }
 
 /// Import Text on the FAST tier where the flag does NOT exist (Node 24.4.0): sync
@@ -784,6 +892,16 @@ fn run_nub_script(
     fixture: &str,
     script: &str,
 ) -> Option<(String, String, i32)> {
+    run_nub_with_env(want, fixture, &["run", script], &[])
+}
+
+/// `nub <args>` in a fixture dir with PATH pinned to the requested Node and `env` added.
+fn run_nub_with_env(
+    want: (u32, u32, u32),
+    fixture: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> Option<(String, String, i32)> {
     let bin_dir = find_node_bin_dir(want)?;
     let fixture_path = fixtures_dir().join(fixture);
     let existing = std::env::var_os("PATH").unwrap_or_default();
@@ -792,12 +910,12 @@ fn run_nub_script(
     let new_path = std::env::join_paths(paths).expect("join PATH");
 
     let output = Command::new(nub_binary())
-        .arg("run")
-        .arg(script)
+        .args(args)
         .current_dir(&fixture_path)
         .env("PATH", new_path)
+        .envs(env.iter().copied())
         .output()
-        .expect("failed to spawn nub run");
+        .expect("failed to spawn nub");
     Some((
         String::from_utf8_lossy(&output.stdout).to_string(),
         String::from_utf8_lossy(&output.stderr).to_string(),
@@ -806,7 +924,7 @@ fn run_nub_script(
 }
 
 /// The resolveSync hook-composition fix (nodejs/node#59666). On the broken band
-/// (22.15.0–24.11.0) nub's sync `module.registerHooks` fast tier crashes with
+/// (22.15.0–24.11.1 and 25.0–25.1) nub's sync `module.registerHooks` fast tier crashes with
 /// ERR_METHOD_NOT_IMPLEMENTED when it composes with a foreign async loader
 /// (tsx/ts-node), because the async loader's `resolveSync` is a throwing stub
 /// there. nub avoids it by registering its own hooks via the async tier for that
@@ -848,6 +966,44 @@ fn force_async_tier_signal_gated_on_broken_band_and_foreign_loader() {
         );
     } else {
         eprintln!("skipping: Node 26.2.0 not installed (fixed-band representative)");
+    }
+}
+
+/// A user's `--import` on the broken band puts Nub's hooks in a loader worker beside the
+/// user's, whether `nub <file>` or a script inherits it (Nub folds it into its preload
+/// chainer, out of `NODE_OPTIONS`) or a parent started with no loader adds it for a
+/// `node` it spawns. The user's load hook then sees the entry, and CommonJS TypeScript
+/// runs as on the sync tier: the `"module": "commonjs"` compile, an extensionless
+/// `require()` of a CommonJS `.ts`, `__dirname`.
+#[test]
+fn a_user_import_on_the_broken_band_reaches_its_hook_and_keeps_commonjs() {
+    let inherited = [("NODE_OPTIONS", "--import ./hook.mjs")];
+    // The `spawn` script's parent inherits nothing; it adds the import for its child.
+    let runs = [
+        (&["p.ts"][..], true),
+        (&["run", "entry"][..], true),
+        (&["run", "spawn"][..], false),
+    ];
+    for (want, hooked) in [((22, 16, 0), true), ((26, 2, 0), false)] {
+        for (args, inherits) in runs {
+            let env: &[(&str, &str)] = if inherits { &inherited } else { &[] };
+            let Some((out, err, code)) = run_nub_with_env(want, "folded-import-tier", args, env)
+            else {
+                eprintln!("skipping: Node {want:?} not installed");
+                break;
+            };
+            assert_eq!(code, 0, "{want:?} {args:?}: stderr={err}");
+            assert!(
+                out.contains("ran lib lib! string"),
+                "{want:?} {args:?}: the CommonJS program must run as on the sync tier: {out:?}"
+            );
+            if hooked {
+                assert!(
+                    err.contains("HOOK p.ts"),
+                    "{want:?} {args:?}: the user's load hook must see the entry: {err:?}"
+                );
+            }
+        }
     }
 }
 
@@ -1376,6 +1532,54 @@ fn a_valued_test_flag_runs_the_file_once_instead_of_recursing() {
     }
 }
 
+/// Watch mode runs the program in a child, so a watch flag that reaches the child makes
+/// it a supervisor too, and so on without end, with the program never running. Two
+/// routes get past Node's own filter: the `--watch_path` spelling (both releases here
+/// recurse on it) and `NODE_OPTIONS`, which every child inherits (26.5 recurses, 20.11
+/// refuses the flag). Every path nub starts Node on hands it a flag the filter removes.
+/// A regression reaches the deadline without the line, which kills the process group.
+#[test]
+fn watch_flags_node_would_pass_to_its_child_still_run_the_program() {
+    type Case<'a> = (&'a [&'a str], &'a [(&'a str, &'a str)]);
+    const COMPAT: (&str, &str) = ("NODE_COMPAT", "1");
+    let watch = ("NODE_OPTIONS", "--watch");
+    let watch_path = ("NODE_OPTIONS", "--watch_path=.");
+    let cases: [Case<'_>; 8] = [
+        (&["--watch_path=.", "watched.mjs"], &[]),
+        (&["--watch_path=.", "watched.mjs"], &[COMPAT]),
+        (&["--watch", "--watch_path=.", "watched.mjs"], &[]),
+        (&["--watch", "--watch_path=.", "watched.mjs"], &[COMPAT]),
+        (&["watched.mjs"], &[watch]),
+        (&["watched.mjs"], &[watch, COMPAT]),
+        (&["watch", "watched.mjs"], &[watch_path]),
+        (&["watch", "watched.mjs"], &[watch_path, COMPAT]),
+    ];
+    for want in [(20, 11, 0), (26, 5, 0)] {
+        let (maj, min, pat) = want;
+        for (args, env) in cases {
+            let Some((seen, stdout)) = run_nub_args_until_with_env(
+                want,
+                "non-program-modes",
+                args,
+                env,
+                "BODY-RAN",
+                Duration::from_secs(30),
+                |_| (),
+            ) else {
+                eprintln!(
+                    "skipping: Node {maj}.{min}.{pat} not installed \
+                     (set TEST_NODE_BIN_{maj}_{min}_{pat} or nvm install)"
+                );
+                break;
+            };
+            assert!(
+                seen.is_some(),
+                "Node {maj}.{min}.{pat}: `nub {args:?}` with {env:?} never ran the program: stdout={stdout:?}"
+            );
+        }
+    }
+}
+
 /// The same hook in front of a handler whose module holds the loop: the pass cannot
 /// wait for idleness, so it has to recognize the entry's load under the rewritten
 /// URL — matched without its query — and then import THAT URL, which is the job
@@ -1407,6 +1611,81 @@ fn a_rewritten_entry_that_holds_the_loop_is_still_served_once() {
             stdout, "holds:?v=1\n",
             "Node {maj}.{min}.{pat}: the entry must evaluate exactly once, under the rewritten URL"
         );
+    }
+}
+
+/// A CommonJS entry sees no message port among the process's resources, as under
+/// plain Node, at its top level or a turn later. The check for a fetch handler
+/// `import()`ed such an entry on the load hook's word, and Node keeps the loader
+/// worker's port referenced while a request to it is out, in plain view of the entry.
+/// The check now reads a CommonJS entry off the module Node runs, with nothing in
+/// flight.
+#[test]
+fn a_commonjs_entry_sees_no_message_port_on_the_compat_tier() {
+    for want in [(22, 13, 0), (20, 11, 0)] {
+        let (maj, min, pat) = want;
+        let Some((stdout, stderr, code)) =
+            run_nub_against_node(want, "entry-resources", "main.cjs")
+        else {
+            eprintln!(
+                "skipping: Node {maj}.{min}.{pat} not installed \
+                 (set TEST_NODE_BIN_{maj}_{min}_{pat} or nvm install)"
+            );
+            continue;
+        };
+        assert_eq!(code, 0, "Node {maj}.{min}.{pat}: stderr={stderr}");
+        assert_eq!(
+            stdout, "top=0 immediate=0\n",
+            "Node {maj}.{min}.{pat}: the entry must see the resources plain Node shows it"
+        );
+    }
+}
+
+/// A user's accessor on the entry's `require.cache` key sees Node file the entry and
+/// stays in place, as under plain Node with an `--import` in play (which files a
+/// CommonJS entry twice before 20.19). Nub's own watch on that key, on the
+/// loader-worker tiers, reads through it and puts it back, and leaves alone a key it
+/// cannot redefine.
+#[test]
+fn a_user_accessor_on_the_entrys_cache_key_sees_node_file_it() {
+    for want in [(22, 13, 0), (20, 11, 0)] {
+        let (maj, min, pat) = want;
+        let Some(bin_dir) = find_node_bin_dir(want) else {
+            eprintln!(
+                "skipping: Node {maj}.{min}.{pat} not installed \
+                 (set TEST_NODE_BIN_{maj}_{min}_{pat} or nvm install)"
+            );
+            continue;
+        };
+        for preload in ["./pre.cjs", "./sealed.cjs"] {
+            let args = ["--require", preload, "main.cjs"];
+            let node = bin_dir.join(if cfg!(windows) { "node.exe" } else { "node" });
+            let plain = Command::new(node)
+                .args(["--import", "data:text/javascript,"])
+                .args(args)
+                .current_dir(fixtures_dir().join("entry-cache-accessor"))
+                .output()
+                .expect("failed to spawn node");
+            let plain = String::from_utf8_lossy(&plain.stdout);
+            let what = format!("Node {maj}.{min}.{pat}, {preload}");
+            let (stdout, stderr, code) = run_nub_args_against_node(
+                want,
+                "entry-cache-accessor",
+                &args,
+                Duration::from_secs(60),
+            )
+            .expect("Node was found above");
+            assert_eq!(code, Some(0), "{what}: stderr={stderr}");
+            assert!(!stderr.contains("nub:"), "{what}: stderr={stderr}");
+            assert!(
+                plain.contains("accessor=true"),
+                "{what}: plain Node printed {plain:?}"
+            );
+            assert_eq!(
+                stdout, plain,
+                "{what}: the accessor must see what it sees under plain Node"
+            );
+        }
     }
 }
 

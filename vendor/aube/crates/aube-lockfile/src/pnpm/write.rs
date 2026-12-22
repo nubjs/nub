@@ -2,9 +2,10 @@ use super::dep_path::{
     dep_path_tail, parse_dep_path, peerless_dep_path, rewrite_peer_suffix, strip_patch_hash_suffix,
     version_to_dep_path,
 };
-use super::format::reformat_for_pnpm_parity;
+use super::format::to_pnpm_yaml;
 use crate::{DepType, Error, LocalSource, LockfileGraph, link_from_importer};
 use aube_manifest::PackageJson;
+use aube_util::overrides::OverrideMap;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -66,8 +67,7 @@ mod tests {
 /// Write a LockfileGraph as pnpm-lock.yaml v9 format.
 pub fn write(path: &Path, graph: &LockfileGraph, manifest: &PackageJson) -> Result<(), Error> {
     let Built { lockfile, .. } = build(path, graph, manifest)?;
-    let yaml = yaml_serde::to_string(&lockfile).map_err(|e| Error::parse(path, e.to_string()))?;
-    let mut yaml = reformat_for_pnpm_parity(&yaml);
+    let mut yaml = to_pnpm_yaml(&lockfile).map_err(|e| Error::parse(path, e.to_string()))?;
     // The env document (pnpm 11+'s package-manager pin) belongs to the
     // package-manager sync, not to this writer: carry the one on disk
     // across, as pnpm's `save_value_to_path` does.
@@ -79,7 +79,7 @@ pub fn write(path: &Path, graph: &LockfileGraph, manifest: &PackageJson) -> Resu
     // truncated pnpm-lock.yaml on disk, next install failed to
     // parse and the user thought their lockfile was gone. See
     // atomic_write_lockfile for full rationale.
-    crate::atomic_write_lockfile(path, yaml.as_bytes())?;
+    crate::atomic_write_lockfile(path, yaml.as_bytes(), crate::LockfileKind::Pnpm)?;
     Ok(())
 }
 
@@ -127,12 +127,14 @@ pub(super) fn build(
     // as the bun writer). Key: `name@version` → importer path.
     let project_dir = path.parent().unwrap_or_else(|| Path::new("."));
     let mut workspace_member_dirs: BTreeMap<String, String> = BTreeMap::new();
+    let mut member_manifests: BTreeMap<&str, PackageJson> = BTreeMap::new();
     for importer_path in graph.importers.keys() {
         if importer_path == "." {
             continue;
         }
         let pj_path = project_dir.join(importer_path).join("package.json");
         let pj = PackageJson::from_path(&pj_path).unwrap_or_default();
+        member_manifests.insert(importer_path.as_str(), pj.clone());
         // A versionless member resolves to a dep_path of `name@0.0.0`
         // (the resolver defaults a missing `version` to "0.0.0" in
         // install::workspace) — mirror that default here so the
@@ -230,6 +232,22 @@ pub(super) fn build(
             _ => None,
         }
     };
+    // A package's key carries its peers, and pnpm spells them after the specifier:
+    // `file:vendor/a(react@18.2.0)`. `link:` has none.
+    let local_spelling = |local: &LocalSource, key: &str| match local {
+        LocalSource::Directory(_)
+        | LocalSource::Tarball(_)
+        | LocalSource::Git(_)
+        | LocalSource::RemoteTarball(_) => {
+            let peers = key.find('(').map_or("", |i| &key[i..]);
+            format!(
+                "{}{}",
+                local.pnpm_specifier(),
+                rewrite_peer_suffix(peers, &peer_suffix_to_spec)
+            )
+        }
+        _ => local.pnpm_specifier(),
+    };
     let mut importers = BTreeMap::new();
     let exclude_links = graph.settings.exclude_links_from_lockfile;
     for (importer_path, deps) in &graph.importers {
@@ -295,25 +313,26 @@ pub(super) fn build(
                 continue;
             }
             // Specifier sources, in priority order:
-            //   1. The specifier recorded on the DirectDep. For workspace
-            //      importers this is the only manifest-local specifier the
-            //      writer has, because `manifest` is the root package.json.
-            //      Hoisted auto-installed peers also use this path.
-            //   2. The root manifest entry for old hand-built graphs that
-            //      omitted DirectDep.specifier.
+            //   1. The specifier recorded on the DirectDep. Hoisted
+            //      auto-installed peers also use this path.
+            //   2. The importer's own manifest, for a graph read from a
+            //      lockfile that records no specifiers (yarn 2+, bun).
             //   3. Fall back to `*` as a last resort.
-            let root_manifest_specifier = (importer_path == ".")
-                .then(|| match dep.dep_type {
-                    DepType::Production => manifest.dependencies.get(&dep.name),
-                    DepType::Dev => manifest.dev_dependencies.get(&dep.name),
-                    DepType::Optional => manifest.optional_dependencies.get(&dep.name),
+            let importer_manifest = match importer_path.as_str() {
+                "." => Some(manifest),
+                member => member_manifests.get(member),
+            };
+            let manifest_specifier = importer_manifest
+                .and_then(|pj| match dep.dep_type {
+                    DepType::Production => pj.dependencies.get(&dep.name),
+                    DepType::Dev => pj.dev_dependencies.get(&dep.name),
+                    DepType::Optional => pj.optional_dependencies.get(&dep.name),
                 })
-                .flatten()
                 .map(|s| s.as_str());
             let specifier = dep
                 .specifier
                 .as_deref()
-                .or(root_manifest_specifier)
+                .or(manifest_specifier)
                 .unwrap_or("*");
 
             // Local deps render with the canonical `file:<path>` /
@@ -336,7 +355,7 @@ pub(super) fn build(
                             link_from_importer(importer_path, &local.path_posix())
                         )
                     }
-                    _ => local.specifier(),
+                    _ => local_spelling(local, &dep.dep_path),
                 }
             } else if let Some(member_dir) = workspace_link_dir {
                 format!("link:{}", link_from_importer(importer_path, member_dir))
@@ -465,7 +484,7 @@ pub(super) fn build(
             .is_some_and(|url| parse_dep_path(&pkg.dep_path).is_some_and(|(_, v)| v == *url));
         let canonical = match pkg.local_source.as_ref() {
             Some(LocalSource::Link(_)) | Some(LocalSource::Exec(_)) => continue,
-            Some(local) => format!("{}@{}", pkg.name, local.specifier()),
+            Some(local) => format!("{}@{}", pkg.name, local.pnpm_specifier()),
             None => {
                 if native_pnpm_aliases && let Some(real_name) = pkg.alias_of.as_deref() {
                     version_to_dep_path(real_name, &pkg.version)
@@ -513,7 +532,7 @@ pub(super) fn build(
         } else {
             Some(peer_meta)
         };
-        // Always render the path through `path_posix()` so the
+        // Always render the path through `LocalSource::pnpm_path` so the
         // lockfile uses forward slashes regardless of the host OS —
         // a lockfile written on Windows must resolve identically on
         // Unix and vice versa. `Path::display()` honors the host
@@ -543,7 +562,7 @@ pub(super) fn build(
             Some(local @ LocalSource::Directory(_)) => Some(WritableResolution {
                 integrity: None,
                 git_hosted: false,
-                directory: Some(local.path_posix()),
+                directory: Some(local.pnpm_path()),
                 tarball: None,
                 commit: None,
                 repo: None,
@@ -552,10 +571,10 @@ pub(super) fn build(
                 variants: None,
             }),
             Some(local @ LocalSource::Tarball(_)) => Some(WritableResolution {
-                integrity: None,
+                integrity: pkg.integrity.clone(),
                 git_hosted: false,
                 directory: None,
-                tarball: Some(format!("file:{}", local.path_posix())),
+                tarball: Some(format!("file:{}", local.pnpm_path())),
                 commit: None,
                 repo: None,
                 type_: None,
@@ -566,7 +585,7 @@ pub(super) fn build(
             Some(local @ LocalSource::Portal(_)) => Some(WritableResolution {
                 integrity: None,
                 git_hosted: false,
-                directory: Some(local.path_posix()),
+                directory: Some(local.pnpm_path()),
                 tarball: None,
                 commit: None,
                 repo: None,
@@ -669,7 +688,10 @@ pub(super) fn build(
         // so emit it for `RemoteTarball` too — otherwise a fresh resolve
         // drops the field and drifts from a re-read lockfile (and pnpm).
         let write_version = (url_keyed
-            || matches!(pkg.local_source, Some(LocalSource::RemoteTarball(_))))
+            || matches!(
+                pkg.local_source,
+                Some(LocalSource::RemoteTarball(_) | LocalSource::Tarball(_))
+            ))
         .then(|| pkg.version.clone());
         packages.insert(
             canonical,
@@ -703,6 +725,7 @@ pub(super) fn build(
                 has_bin: !pkg.bin.is_empty(),
                 peer_dependencies: peer_deps,
                 peer_dependencies_meta: peer_meta,
+                bundled_dependencies: pkg.bundled_dependencies.clone(),
                 alias_of: (!native_pnpm_aliases)
                     .then(|| pkg.alias_of.clone())
                     .flatten(),
@@ -775,6 +798,7 @@ pub(super) fn build(
                 has_bin: pin.has_bin,
                 peer_dependencies: None,
                 peer_dependencies_meta: None,
+                bundled_dependencies: Vec::new(),
                 alias_of: None,
             },
         );
@@ -796,9 +820,10 @@ pub(super) fn build(
                     .or_else(|| graph.packages.get(&peerless_dep_path(&name, &value)));
                 let rewritten = if let Some(target) = target
                     && let Some(ref local) = target.local_source
-                    && !matches!(local, LocalSource::Link(_))
                 {
-                    local.specifier()
+                    // A `link:` path is relative to the lockfile directory on every
+                    // parent, where pnpm links it from. It has no `packages:` entry.
+                    local_spelling(local, &value)
                 } else if native_pnpm_aliases
                     && let Some(target) = target
                     && let Some(real_name) = target.alias_of.as_deref()
@@ -825,7 +850,7 @@ pub(super) fn build(
         // parser lines them up with the packages entry above.
         let mut key = match pkg.local_source.as_ref() {
             Some(LocalSource::Link(_)) | Some(LocalSource::Exec(_)) => continue,
-            Some(local) => format!("{}@{}", pkg.name, local.specifier()),
+            Some(local) => format!("{}@{}", pkg.name, local_spelling(local, dep_path)),
             None => {
                 if native_pnpm_aliases && let Some(real_name) = pkg.alias_of.as_deref() {
                     format!("{real_name}@{}", dep_path_tail(dep_path, &pkg.name))
@@ -862,11 +887,6 @@ pub(super) fn build(
                     Some(pkg.transitive_peer_dependencies.clone())
                 },
                 optional: if pkg.optional { Some(true) } else { None },
-                bundled_dependencies: if pkg.bundled_dependencies.is_empty() {
-                    None
-                } else {
-                    Some(pkg.bundled_dependencies.clone())
-                },
             },
         );
     }
@@ -881,7 +901,6 @@ pub(super) fn build(
                 optional_dependencies: None,
                 transitive_peer_dependencies: None,
                 optional: None,
-                bundled_dependencies: None,
             },
         );
     }
@@ -1099,7 +1118,7 @@ pub(super) struct WritablePnpmLockfile {
     // serialize through yaml_serde and want byte-for-byte parity with
     // pnpm output (the field is skipped when empty).
     #[serde(skip_serializing_if = "Option::is_none")]
-    overrides: Option<BTreeMap<String, String>>,
+    overrides: Option<OverrideMap>,
     /// pnpm v9's top-level `packageExtensionsChecksum:` — emitted right
     /// after `overrides:` and before `pnpmfileChecksum:` when the
     /// effective config declares any `packageExtensions`. Already
@@ -1128,6 +1147,8 @@ pub(super) struct WritablePnpmLockfile {
     #[serde(skip_serializing_if = "Option::is_none")]
     time: Option<BTreeMap<String, String>>,
     importers: BTreeMap<String, WritableImporter>,
+    /// pnpm leaves `packages:` and `snapshots:` out when they are empty.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     packages: BTreeMap<String, WritablePackageInfo>,
     /// pnpm v9 emits a top-level `ignoredOptionalDependencies:` array
     /// after `packages:` and before `snapshots:` when the root
@@ -1136,6 +1157,7 @@ pub(super) struct WritablePnpmLockfile {
     /// identical to pnpm's output.
     #[serde(skip_serializing_if = "Option::is_none")]
     ignored_optional_dependencies: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     snapshots: BTreeMap<String, WritableSnapshot>,
 }
 
@@ -1288,15 +1310,12 @@ struct WritablePackageInfo {
     /// after `resolution:` when the package declared any engines —
     /// minus entries whose value is exactly `*`, which pnpm drops (so a
     /// manifest's `engines: {node: '*'}` yields no `engines:` line).
-    /// Emitted as a block map here — `reformat_for_pnpm_parity` flips it
-    /// to flow form to match pnpm byte-for-byte.
     #[serde(skip_serializing_if = "Option::is_none")]
     engines: Option<BTreeMap<String, String>>,
     // pnpm v9 emits `cpu`, then `os`, then `libc` after `engines` and
     // before `hasBin` (see pnpm's `sortLockfileKeys` ORDERED_KEYS:
     // cpu=6, os=7, libc=8). Keep this order to stay byte-identical with
-    // pnpm-written lockfiles for native packages. `reformat_for_pnpm_parity`
-    // flips each of these block sequences to flow form (`cpu: [arm64]`).
+    // pnpm-written lockfiles for native packages.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     cpu: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1318,6 +1337,10 @@ struct WritablePackageInfo {
     peer_dependencies: Option<BTreeMap<String, String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     peer_dependencies_meta: Option<BTreeMap<String, WritablePeerDepMeta>>,
+    /// Last, because pnpm's key order names `bundleDependencies` and so sorts
+    /// this spelling after every key it knows.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    bundled_dependencies: Vec<String>,
     /// Real registry name for npm-alias deps. Aube-specific extension
     /// (pnpm encodes aliases in the snapshot key itself — e.g.
     /// `odd-alias@npm:is-odd@3.0.1` — but aube keys by `alias@version`
@@ -1334,10 +1357,7 @@ struct WritableSnapshot {
     // Order mirrors pnpm's `LockfilePackageSnapshot` emit order
     // (dependencies → optionalDependencies → transitivePeerDependencies
     // → optional) so a parse-then-write round-trip stays diff-clean
-    // against pnpm's own output. `bundledDependencies` is not in pnpm's
-    // snapshot schema (lives on `LockfilePackageInfo`, pre-existing
-    // aube quirk) — placed last so it does not split the pnpm-
-    // canonical block.
+    // against pnpm's own output.
     #[serde(skip_serializing_if = "Option::is_none")]
     dependencies: Option<BTreeMap<String, String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1346,6 +1366,4 @@ struct WritableSnapshot {
     transitive_peer_dependencies: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     optional: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    bundled_dependencies: Option<Vec<String>>,
 }

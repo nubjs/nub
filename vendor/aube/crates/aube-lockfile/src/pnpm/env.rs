@@ -15,7 +15,7 @@
 //! `snapshots:` share the main document's per-entry shape, so rendering
 //! goes through the same projection and formatter.
 
-use super::format::reformat_for_pnpm_parity;
+use super::format::to_pnpm_yaml;
 use crate::{Error, LockfileGraph};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -131,6 +131,22 @@ impl EnvLockfile {
         self.root()?.package_manager_dependencies.as_ref()
     }
 
+    /// The `resolution.integrity` recorded for package-manager dependency
+    /// `name` at `version` — the digest the pinned pnpm's tarball must match.
+    /// `None` when the document records another version, or no integrity.
+    pub fn package_manager_integrity(&self, name: &str, version: &str) -> Option<&str> {
+        let dep = self.package_manager_dependencies()?.get(name)?;
+        if dep.version != version {
+            return None;
+        }
+        self.doc
+            .packages
+            .get(&format!("{name}@{version}"))?
+            .get("resolution")?
+            .get("integrity")?
+            .as_str()
+    }
+
     /// Whether this document pins the package manager at `version`: each
     /// of `names` is recorded, every recorded entry is at `version` with
     /// its `packages:` and `snapshots:` records present, and — when
@@ -212,8 +228,7 @@ pub fn render_package_manager_env(
         packages,
         snapshots,
     };
-    let yaml = yaml_serde::to_string(&doc).map_err(|e| Error::parse(path, e.to_string()))?;
-    Ok(reformat_for_pnpm_parity(&yaml))
+    to_pnpm_yaml(&doc).map_err(|e| Error::parse(path, e.to_string()))
 }
 
 fn without_peers(key: &str) -> &str {

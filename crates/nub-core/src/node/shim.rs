@@ -2,8 +2,8 @@
 //!
 //! A fresh machine with no Node can use nub as its default node runner. This
 //! module installs a `node` (Unix) / `node.exe` (Windows) hardlink to nub in a
-//! DEDICATED dir (`~/.nub/node-shim`, or `$XDG_DATA_HOME/nub/node-shim` on a
-//! fresh unix install — see `pm::shim::resolve_shim_dir`) and wires it onto PATH — so a
+//! DEDICATED dir ([`node_shim_dir`], `<data dir>/nub/node-shim` — see
+//! `pm::shim::resolve_shim_dir`) and wires it onto PATH — so a
 //! bare-shell `node foo.js` resolves through nub (version resolution + the
 //! no-pin/no-node auto-provision of #294), NOT to a missing binary.
 //!
@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 use crate::pm::shim::{
-    self, InstalledShim, ProfileOutcome, ShimBlock, ShimReachability, add_path_block_for,
+    self, InstalledShim, ProfileOutcome, ShimBlock, ShimReachability,
     remove_path_block_from_profiles,
 };
 
@@ -62,7 +62,7 @@ const NODE_SHIM_DIR_MARKER: &str = "nub/node-shim";
 /// The name the shim intercepts.
 const NODE: &str = "node";
 
-/// The `~/.nub/<leaf>` basename for this shim family.
+/// The `<data dir>/nub/<leaf>` basename for this shim family.
 const NODE_SHIM_LEAF: &str = "node-shim";
 
 /// [`NODE_SHIM_LEAF`] for callers outside this crate (the CLI's migration path).
@@ -74,7 +74,9 @@ pub const NODE_SHIM_LEAF_PUBLIC: &str = NODE_SHIM_LEAF;
 /// its profile line has to go with it before the new one is written, or the
 /// profile carries two blocks and the stale entry sits earlier in PATH.
 pub fn remove_node_path_block() -> Result<Vec<PathBuf>> {
-    let home = dirs_next::home_dir().context("cannot locate the home directory")?;
+    let Some(home) = shim::profile_home() else {
+        return Ok(Vec::new());
+    };
     let xdg = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
@@ -82,7 +84,7 @@ pub fn remove_node_path_block() -> Result<Vec<PathBuf>> {
 }
 
 /// `$XDG_DATA_HOME/nub/node-shim`, else `%LOCALAPPDATA%\nub\node-shim` on Windows,
-/// else `~/.local/share/node-shim`'s parent — see
+/// else `~/.local/share/nub/node-shim` — see
 /// [`crate::pm::shim::resolve_shim_dir`] for the one rule both families share.
 ///
 /// Data, never cache: a shim the user opted into must not vanish when a cache is
@@ -155,12 +157,10 @@ pub(crate) fn is_node_shim_dir_shape(dir: &Path) -> bool {
             .is_some_and(|n| n == "nub" || n == ".nub")
 }
 
-/// `nub node shim`: hardlink the running nub as `node` in [`node_shim_dir`],
-/// write the marked PATH block into the shell profiles, and return the entry +
-/// profile outcome for the CLI to report. Idempotent — re-running re-links,
-/// which is how the shim is refreshed after `nub upgrade` (same story as the PM
-/// shims). PATH wiring is skipped on Windows (profile editing isn't automated
-/// there yet — the CLI prints the dir to add).
+/// `nub node shim`: hardlink the running nub as `node` in [`node_shim_dir`] and
+/// return the entry for the CLI to report; [`add_node_path_block`] wires PATH
+/// separately. Idempotent — re-running re-links, which is how the shim is
+/// refreshed after `nub upgrade` (same story as the PM shims).
 pub fn install_node_shim(nub_binary: &Path) -> Result<InstalledShim> {
     let dir = node_shim_dir()?;
     let mut report = shim::install_named_shims(&dir, &[NODE], nub_binary)?;
@@ -171,17 +171,13 @@ pub fn install_node_shim(nub_binary: &Path) -> Result<InstalledShim> {
 
 /// Add the node-shim PATH block to the current shell's profiles.
 pub fn add_node_path_block() -> Result<ProfileOutcome> {
-    let home = dirs_next::home_dir().context("cannot locate the home directory")?;
-    let shell = std::env::var("SHELL").unwrap_or_default();
-    let shell = Path::new(&shell)
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "bash".to_string());
-    let xdg = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    add_path_block_for(&shell, &home, xdg.as_deref(), &NODE_SHIM_BLOCK)
+    shim::add_path_block_current_shell(&NODE_SHIM_BLOCK, &node_shim_dir()?)
+}
+
+/// The node shim's PATH line, printed in place of the profile edit under
+/// `nub node shim --no-modify-path`.
+pub fn node_path_line() -> String {
+    shim::path_line_for_current_shell(&NODE_SHIM_BLOCK)
 }
 
 /// `nub node unshim`: delete the node shim dir and strip the node-shim PATH
@@ -216,7 +212,12 @@ pub fn remove_node_shim() -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     let xdg = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
-    let changed = remove_path_block_from_profiles(&home, xdg.as_deref(), &NODE_SHIM_BLOCK)?;
+    let changed = match shim::profile_home() {
+        Some(profile_home) => {
+            remove_path_block_from_profiles(&profile_home, xdg.as_deref(), &NODE_SHIM_BLOCK)?
+        }
+        None => Vec::new(),
+    };
     Ok((removed, changed))
 }
 

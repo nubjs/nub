@@ -1,6 +1,6 @@
 // Pure data logic for nub's download statistics, shared by scripts/download-stats.mjs
 // (the CLI) and scripts/lib/download-chart.mjs (the renderer). Everything here is
-// side-effect free and unit-tested in scripts/download-stats.test.mjs, so the
+// side-effect free and unit-tested in scripts/download-stats.test.mts, so the
 // aggregation rules that decide what a number MEANS live in one place:
 //
 //   - Weeks are UTC Monday-anchored and carry a `complete` flag. npm's counts lag
@@ -11,8 +11,6 @@
 //     overstates the channel by ~50%, so assets are classified before they are added.
 
 const DAY_MS = 86_400_000;
-
-export const isDay = (s) => /^\d{4}-\d{2}-\d{2}$/.test(s);
 
 export function addDays(day, n) {
   return new Date(Date.parse(`${day}T00:00:00Z`) + n * DAY_MS).toISOString().slice(0, 10);

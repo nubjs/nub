@@ -22,15 +22,12 @@ pub mod node_index;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 
 use crate::node::version::NodeVersion;
-
-static LICENSE_REPAIR_NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// Local cache commit marker binding the embedded Node executable and aggregate
 /// `LICENSE` to a checksum-verified distribution. It is provenance, not an oracle
@@ -111,18 +108,23 @@ impl HostTarget {
             NodeOs::Linux => "linux",
             NodeOs::Windows => "win",
         };
-        let arch = match self.arch {
+        let arch = self.arch_token();
+        if self.musl {
+            format!("{os}-{arch}-musl")
+        } else {
+            format!("{os}-{arch}")
+        }
+    }
+
+    /// The arch token shared by dist filenames and index `files` keys.
+    fn arch_token(&self) -> &'static str {
+        match self.arch {
             NodeArch::X64 => "x64",
             NodeArch::Arm64 => "arm64",
             NodeArch::Armv7l => "armv7l",
             NodeArch::Ppc64le => "ppc64le",
             NodeArch::S390x => "s390x",
             NodeArch::X86 => "x86",
-        };
-        if self.musl {
-            format!("{os}-{arch}-musl")
-        } else {
-            format!("{os}-{arch}")
         }
     }
 
@@ -141,14 +143,7 @@ impl HostTarget {
     /// `darwin`), marks Darwin tarballs and Windows zip files explicitly, and
     /// carries musl in the Linux key.
     fn index_artifact_key(&self) -> String {
-        let arch = match self.arch {
-            NodeArch::X64 => "x64",
-            NodeArch::Arm64 => "arm64",
-            NodeArch::Armv7l => "armv7l",
-            NodeArch::Ppc64le => "ppc64le",
-            NodeArch::S390x => "s390x",
-            NodeArch::X86 => "x86",
-        };
+        let arch = self.arch_token();
         match self.os {
             NodeOs::Darwin => format!("osx-{arch}-tar"),
             NodeOs::Linux if self.musl => format!("linux-{arch}-musl"),
@@ -317,7 +312,8 @@ impl Drop for FileGuard {
 /// never leaves a half-extracted dir masquerading as a cached version. The
 /// Windows `.zip` needs random access, so it keeps download-then-extract
 /// (still with the overlapped checksum fetch). An already-installed version
-/// short-circuits with no network + no output.
+/// short-circuits with no network + no output. Processes that miss the same
+/// version together share one download (`install_lock`).
 pub(crate) fn provision_node(
     version: &NodeVersion,
     host: &HostTarget,
@@ -559,12 +555,7 @@ fn ensure_node_license_from(
     }
 
     let art = node_artifact(version, target, mirror_base);
-    let nonce = LICENSE_REPAIR_NONCE.fetch_add(1, Ordering::Relaxed);
-    let work = node_store.join(format!(
-        ".tmp-license-{version}-{}-{nonce}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&work);
+    let work = node_store.join(format!(".tmp-license-{version}-{}", crate::rand_suffix()));
     std::fs::create_dir_all(&work).with_context(|| format!("create {}", work.display()))?;
     let _guard = WorkGuard(work.clone());
 
@@ -572,21 +563,27 @@ fn ensure_node_license_from(
         let url = art.shasums_url.clone();
         std::thread::spawn(move || download::fetch_text(&url))
     };
-    let (sha, extracted) = if art.tarball_filename.ends_with(".tar.xz") {
-        download::download_and_extract_tar_xz(&art.tarball_url, &work, |_, _| {})
-            .with_context(|| format!("downloading Node {version} to repair its LICENSE"))?
+    // Same shape as `provision_node_from`: only the `.tar.xz` stream extracts
+    // before the checksum is known; a `.zip` is verified before it is opened.
+    let (sha, streamed_top) = if art.tarball_filename.ends_with(".tar.xz") {
+        let (sha, top) = download::download_and_extract_tar_xz(&art.tarball_url, &work, |_, _| {})
+            .with_context(|| format!("downloading Node {version} to repair its LICENSE"))?;
+        (sha, Some(top))
     } else {
         let archive = work.join(&art.tarball_filename);
         let sha = download::download_to_file(&art.tarball_url, &archive, |_, _| {})
             .with_context(|| format!("downloading Node {version} to repair its LICENSE"))?;
-        let extracted = extract::extract_archive(&archive, &work)?;
-        (sha, extracted)
+        (sha, None)
     };
     let shasums = shasums_thread
         .join()
         .map_err(|_| anyhow::anyhow!("checksum fetch thread panicked"))?
         .with_context(|| format!("fetching checksums for Node {version}"))?;
     download::verify_checksum(&sha, &shasums, &art.tarball_filename)?;
+    let extracted = match streamed_top {
+        Some(top) => top,
+        None => extract::extract_archive(&work.join(&art.tarball_filename), &work)?,
+    };
 
     let license = node_license(&extracted)?;
     let node = node_binary(&extracted, target)?;
@@ -622,8 +619,7 @@ fn atomic_replace_file(
         return Ok(());
     }
 
-    let nonce = LICENSE_REPAIR_NONCE.fetch_add(1, Ordering::Relaxed);
-    let tmp = version_dir.join(format!(".tmp-{name}-{}-{nonce}", std::process::id()));
+    let tmp = version_dir.join(format!(".tmp-{name}-{}", crate::rand_suffix()));
     let _tmp_guard = FileGuard(tmp.clone());
     {
         let mut file = std::fs::OpenOptions::new()
@@ -679,11 +675,8 @@ fn atomic_replace_file(
                 if std::fs::read(&dest).ok().as_deref() == Some(bytes) {
                     return Ok(());
                 }
-                let displaced = version_dir.join(format!(
-                    ".tmp-stale-{name}-{}-{}",
-                    std::process::id(),
-                    LICENSE_REPAIR_NONCE.fetch_add(1, Ordering::Relaxed)
-                ));
+                let displaced =
+                    version_dir.join(format!(".tmp-stale-{name}-{}", crate::rand_suffix()));
                 let _displaced_guard = FileGuard(displaced.clone());
                 match std::fs::rename(&dest, &displaced) {
                     Ok(()) => {}
@@ -767,6 +760,29 @@ pub fn resolve_pin_for_platform(
     let index = node_index::load_index(cache_root, &mirror)
         .context("loading the Node release index to resolve the compile target")?;
     resolve_pin_in_index_for_artifact(pin, &index, &target.index_artifact_key())
+        .map_err(|_| no_release_for_platform(pin, &target, &mirror))
+}
+
+/// The explicit-platform resolution failure, naming the pin, the platform and
+/// the mirror searched. musl is the case it exists for: unofficial-builds
+/// publishes a release hours to days after nodejs.org, so an exact pin that
+/// resolves for every glibc, macOS and Windows target can still miss here.
+fn no_release_for_platform(pin: &VersionPin, target: &HostTarget, mirror: &str) -> anyhow::Error {
+    let spec = match pin {
+        VersionPin::Exact(v) => v.to_string(),
+        VersionPin::MajorMinor(major, minor) => format!("{major}.{minor}"),
+        VersionPin::Major(major) => major.to_string(),
+        VersionPin::Alias(alias) => alias.clone(),
+        VersionPin::Range(alts) => alts
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(" || "),
+    };
+    anyhow::anyhow!(
+        "no Node release matching {spec} is published for {} at {mirror}",
+        target.platform_token()
+    )
 }
 
 // ---- pin-based resolution for `nub compile` (reuses nub run's grammar) ---------
@@ -871,6 +887,7 @@ pub fn resolve_pin_floor_for_platform(
     let index = node_index::load_index(cache_root, &mirror)
         .context("loading the Node release index to resolve the compile target")?;
     resolve_pin_floor_in_index(pin, &index, &target.index_artifact_key())
+        .map_err(|_| no_release_for_platform(pin, &target, &mirror))
 }
 
 /// Whether `gate` — the version [`resolve_pin_floor_for_platform`] actually
@@ -1101,6 +1118,15 @@ pub fn provision_node_from(
     if version_dir_has_node(&final_dir) {
         return Ok(final_dir); // cache hit — silent
     }
+    let _turn = crate::install_lock::install_turn(
+        &node_store,
+        &version.to_string(),
+        || version_dir_has_node(&final_dir),
+        || crate::install_lock::say_waiting(&format!("Node.js {version}")),
+    );
+    if version_dir_has_node(&final_dir) {
+        return Ok(final_dir); // installed by the process we waited for
+    }
 
     let art = node_artifact(version, host, mirror_base);
     // Overlapped with the tarball download below; joined at the verify gate. On
@@ -1113,32 +1139,18 @@ pub fn provision_node_from(
 
     // Sibling temp dir on the same filesystem → the final placement is an atomic
     // rename. The guard cleans it up on every exit path.
-    let work = node_store.join(format!(".tmp-{version}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&work);
+    crate::sweep_stale_work_dirs(&node_store);
+    let work = node_store.join(format!(".tmp-{version}-{}", crate::rand_suffix()));
     std::fs::create_dir_all(&work).with_context(|| format!("create {}", work.display()))?;
     let _guard = WorkGuard(work.clone());
 
     let started = Instant::now();
-    let tty = std::io::IsTerminal::is_terminal(&std::io::stderr());
     match resolved_from {
         Some(p) => eprintln!("Using Node.js {version} (resolved from {p})"),
         None => eprintln!("Using Node.js {version}"),
     }
-    let mut announced = false;
-    let mut on_progress = |_done: u64, total: Option<u64>| {
-        if !announced {
-            announced = true;
-            let size = match total {
-                Some(t) => format!(" ({} MB)", t / 1_000_000),
-                None => String::new(),
-            };
-            if tty {
-                eprint!("Installing from nodejs.org...{size}");
-            } else {
-                eprintln!("Installing from nodejs.org...{size}");
-            }
-        }
-    };
+    let mut line = download::InstallLine::new("Installing from nodejs.org...");
+    let mut on_progress = |_done: u64, total: Option<u64>| line.progress(total);
 
     // `.tar.xz` streams straight into the extractor; `.zip` (Windows) downloads
     // to disk first (central directory needs random access).
@@ -1188,13 +1200,10 @@ pub fn provision_node_from(
         }
     }
 
-    // \r + clear-to-EOL rewrites the Installing line on a TTY (it was printed
-    // without a newline there); non-TTY just gets a third line.
-    let rewrite = if tty { "\r\x1b[K" } else { "" };
-    eprintln!(
-        "{rewrite}Installed in {:.1}s",
+    line.finish(format_args!(
+        "Installed in {:.1}s",
         started.elapsed().as_secs_f64()
-    );
+    ));
     Ok(final_dir)
 }
 
@@ -1417,6 +1426,16 @@ mod tests {
         tarball_name: String,
         tarball: Vec<u8>,
     ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        serve_dist_after(std::time::Duration::ZERO, shasums, tarball_name, tarball)
+    }
+
+    /// [`serve_dist`] with every tarball held back for `delay`.
+    fn serve_dist_after(
+        delay: std::time::Duration,
+        shasums: String,
+        tarball_name: String,
+        tarball: Vec<u8>,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
         use std::io::{Read as _, Write as _};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -1439,6 +1458,7 @@ mod tests {
                         ("200 OK", shasums.into_bytes())
                     } else if path.ends_with(&tarball_name) {
                         hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        std::thread::sleep(delay);
                         ("200 OK", tarball)
                     } else {
                         ("404 Not Found", Vec::new())
@@ -1523,6 +1543,73 @@ mod tests {
         let _ = std::fs::remove_dir_all(&store);
     }
 
+    /// A task runner's first fan-out on a cold cache. The slow tarball keeps the
+    /// first download going while the other calls arrive.
+    #[test]
+    fn concurrent_first_calls_share_one_download() {
+        let h = host(NodeOs::Linux, NodeArch::X64, false);
+        let version = ver("99.99.89");
+        let name = "node-v99.99.89-linux-x64";
+        let (tarball, sha) = node_fixture_tar_xz(name);
+        let (base, hits) = serve_dist_after(
+            std::time::Duration::from_millis(500),
+            format!("{sha}  {name}.tar.xz\n"),
+            format!("{name}.tar.xz"),
+            tarball,
+        );
+        let store = std::env::temp_dir().join(format!("nub-prov-turn-{}", crate::rand_suffix()));
+
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let dir = provision_node_from(&version, &h, &store, None, &base).unwrap();
+                    assert!(dir.join("bin/node").is_file());
+                });
+            }
+        });
+
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(&store);
+    }
+
+    /// A container on the same cache volume can have this process's pid. Its
+    /// download must survive ours, and an abandoned one must not stay forever.
+    #[cfg(unix)]
+    #[test]
+    fn provisioning_leaves_a_running_download_alone_and_drops_an_abandoned_one() {
+        let h = host(NodeOs::Linux, NodeArch::X64, false);
+        let version = ver("99.99.90");
+        let name = "node-v99.99.90-linux-x64";
+        let (tarball, sha) = node_fixture_tar_xz(name);
+        let (base, _) = serve_dist(
+            format!("{sha}  {name}.tar.xz\n"),
+            format!("{name}.tar.xz"),
+            tarball,
+        );
+        let store = std::env::temp_dir().join(format!("nub-prov-shared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&store);
+        let running = store
+            .join("node")
+            .join(format!(".tmp-{version}-{}", std::process::id()));
+        let abandoned = store.join("node").join(format!(".tmp-{version}-1"));
+        for dir in [&running, &abandoned] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("node.tar.xz"), b"partial").unwrap();
+        }
+        let two_days_ago =
+            std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 24 * 60 * 60);
+        std::fs::File::open(&abandoned)
+            .unwrap()
+            .set_modified(two_days_ago)
+            .unwrap();
+
+        provision_node_from(&version, &h, &store, None, &base).expect("provision");
+
+        assert!(running.join("node.tar.xz").exists());
+        assert!(!abandoned.exists());
+        let _ = std::fs::remove_dir_all(&store);
+    }
+
     #[test]
     fn missing_cached_license_is_repaired_from_the_same_verified_dist() {
         let h = host(NodeOs::Linux, NodeArch::X64, false);
@@ -1565,7 +1652,7 @@ mod tests {
         let store = std::env::temp_dir().join(format!(
             "nub-node-attestation-repair-{}-{}",
             std::process::id(),
-            LICENSE_REPAIR_NONCE.fetch_add(1, Ordering::Relaxed)
+            crate::rand_suffix()
         ));
         let _ = std::fs::remove_dir_all(&store);
         let dir = provision_node_from(&version, &h, &store, None, &base).unwrap();
@@ -1587,7 +1674,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "nub-license-attestation-{}-{}",
             std::process::id(),
-            LICENSE_REPAIR_NONCE.fetch_add(1, Ordering::Relaxed)
+            crate::rand_suffix()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("bin")).unwrap();
@@ -1648,7 +1735,7 @@ mod tests {
 
     #[test]
     fn concurrent_exact_license_repairs_leave_one_attested_notice() {
-        let nonce = LICENSE_REPAIR_NONCE.fetch_add(1, Ordering::Relaxed);
+        let nonce = crate::rand_suffix();
         let version = ver("99.99.93");
         let h = host(NodeOs::Linux, NodeArch::X64, false);
         let artifact = node_artifact(&version, &h, "https://example.test");
@@ -1713,7 +1800,7 @@ mod tests {
 
     #[test]
     fn license_repair_replaces_an_unattested_complete_winner() {
-        let nonce = LICENSE_REPAIR_NONCE.fetch_add(1, Ordering::Relaxed);
+        let nonce = crate::rand_suffix();
         let version = ver("99.99.92");
         let h = host(NodeOs::Linux, NodeArch::X64, false);
         let artifact = node_artifact(&version, &h, "https://example.test");
@@ -1779,6 +1866,38 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp-"))
             .collect();
         assert!(leftovers.is_empty(), "work dir leaked: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&store);
+    }
+
+    /// A Windows `.zip` repair download is checksum-verified before the archive
+    /// is opened at all: unverified bytes never reach the zip extractor.
+    #[test]
+    fn license_repair_verifies_a_zip_before_extracting_it() {
+        let h = host(NodeOs::Windows, NodeArch::X64, false);
+        let version = ver("99.99.91");
+        let name = "node-v99.99.91-win-x64.zip";
+        let wrong = "0".repeat(64);
+        let (base, hits) = serve_dist(
+            format!("{wrong}  {name}\n"),
+            name.to_string(),
+            b"not a zip archive".to_vec(),
+        );
+        let store = std::env::temp_dir().join(format!(
+            "nub-license-zip-verify-{}-{}",
+            std::process::id(),
+            crate::rand_suffix()
+        ));
+        let _ = std::fs::remove_dir_all(&store);
+        let dir = store.join("node").join(version.to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let err =
+            ensure_node_license_from(&version, &h, &dir, &store.join("node"), &base).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("checksum mismatch"),
+            "the checksum gate must reject the archive before the zip reader sees it: {err:#}"
+        );
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
         let _ = std::fs::remove_dir_all(&store);
     }
 

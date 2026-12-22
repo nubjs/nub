@@ -17,7 +17,7 @@
 //!
 //! The install runs in-process against a freshly-written
 //! `package.json` that pins node-gyp, via
-//! [`super::run_with_project_lock`] with `ignore_scripts` set. It
+//! [`super::run_with_project_lock`] with scripts ignored. It
 //! deliberately does *not* shell out to the aube binary: an embedder
 //! links this crate into its own executable, so
 //! `std::env::current_exe` would name the host program and the
@@ -149,7 +149,7 @@ pub(crate) async fn ensure_cached(project_dir: &Path) -> miette::Result<PathBuf>
     // Equivalent of the `install --ignore-scripts --silent` this used to shell
     // out for. node-gyp's own dependency tree needs no build scripts, and
     // running them here would recurse straight back into this bootstrap.
-    opts.ignore_scripts = true;
+    opts.set_ignore_scripts(Some(true));
     opts.control = super::InstallControl::silent();
     super::run_with_project_lock(opts, &lock)
         .await

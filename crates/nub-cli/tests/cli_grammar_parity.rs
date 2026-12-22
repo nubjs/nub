@@ -39,11 +39,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn nub_binary() -> PathBuf {
-    let mut path = std::env::current_exe().unwrap();
-    path.pop(); // deps/
-    path.pop(); // debug/
-    path.push(format!("nub{}", std::env::consts::EXE_SUFFIX));
-    path
+    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
 }
 
 /// Spawn `nub <args> --help` in an isolated, network-free-ish env and return
@@ -126,6 +122,11 @@ fn install_family_grammar_accepts_documented_forms() {
                 &["install", "--no-frozen-lockfile"],
                 "pnpm --no-frozen-lockfile",
             ),
+            (&["install", "--fix-lockfile"], "pnpm --fix-lockfile"),
+            (
+                &["install", "--fix-lockfile", "--frozen-lockfile"],
+                "pnpm accepts --fix-lockfile beside a frozen flag",
+            ),
             (
                 &["install", "--prefer-frozen-lockfile"],
                 "pnpm --prefer-frozen-lockfile",
@@ -202,6 +203,11 @@ fn install_family_grammar_accepts_documented_forms() {
                 "pnpm --save-optional",
             ),
             (&["install", "express", "--save-peer"], "pnpm --save-peer"),
+            (&["install", "express", "--save-types"], "pnpm --save-types"),
+            (
+                &["install", "express", "--no-save-types"],
+                "pnpm --no-save-types",
+            ),
             (
                 &["install", "express", "-p"],
                 "pnpm -p / --save-prod (add default)",
@@ -386,6 +392,8 @@ fn engine_add_grammar_accepts_documented_forms() {
             (&["add", "foo", "-O"], "pnpm -O / --save-optional"),
             (&["add", "foo", "--save-optional"], "pnpm --save-optional"),
             (&["add", "foo", "--save-peer"], "pnpm --save-peer"),
+            (&["add", "foo", "--save-types"], "pnpm --save-types"),
+            (&["add", "foo", "--no-save-types"], "pnpm --no-save-types"),
             (&["add", "foo", "--no-save"], "pnpm --no-save"),
             (&["add", "foo", "-g"], "pnpm -g / --global"),
             (&["add", "foo", "--global"], "pnpm --global"),

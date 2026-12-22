@@ -80,6 +80,14 @@ pub struct TsCompilerOptions {
     pub jsx_fragment_factory: Option<String>,
     pub experimental_decorators: Option<bool>,
     pub emit_decorator_metadata: Option<bool>,
+    /// `module`, lower-cased by the normalization pass. `commonjs` makes Nub compile
+    /// a `.ts`/`.tsx` file's `import`/`export` to CommonJS, as `tsc` emits it.
+    pub module: Option<String>,
+    /// `esModuleInterop` as written; absent stays `None`, because its default moved
+    /// between TypeScript 5 and 6 and the runtime resolves it per project.
+    pub es_module_interop: Option<bool>,
+    /// `verbatimModuleSyntax`: the CommonJS emit keeps every import as written.
+    pub verbatim_module_syntax: Option<bool>,
 }
 
 /// Result of [`load_tsconfig`]. `path`/`compiler_options` are `None` when no
@@ -93,6 +101,13 @@ pub struct TsconfigResult {
     /// `JSON.stringify`-equivalent of the FULL merged compilerOptions — the exact
     /// string the cache key folds in (`tsconfigHash`). Empty when no tsconfig.
     pub tsconfig_hash: String,
+    /// Merged `compilerOptions.customConditions`, verbatim ([`custom_conditions`]).
+    pub custom_conditions: Vec<String>,
+    /// Problems found reading the config ([`diagnostics`]). Empty on a clean parse.
+    pub diagnostics: Vec<String>,
+    /// The config is one a parent process already settled the warning for
+    /// ([`reported_by_parent`]).
+    pub reported_by_parent: bool,
 }
 
 /// The cached, fully-resolved tsconfig for one importer directory.
@@ -103,10 +118,32 @@ struct Loaded {
     matcher: Option<PathsMatcher>,
     /// Merged `compilerOptions.customConditions`, verbatim. Empty when unset.
     custom_conditions: Vec<String>,
+    /// The effective top-level `contentMappers`, see [`content_mappers`].
+    content_mappers: Vec<ContentMapper>,
+    /// This config's own project `references`, resolved to config file paths.
+    references: Vec<String>,
+    /// `outDir`, `rootDir` and the program, see [`emit_dirs`].
+    emit: Option<EmitConfig>,
     /// Problems found while parsing this config, already rendered for a user.
     /// Empty on a clean parse. A config that reaches here with entries still
     /// carries whatever options DID resolve — see [`build_loaded`].
     diagnostics: Vec<String>,
+}
+
+/// One effective tsconfig `contentMappers` entry (TypeScript 7.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContentMapper {
+    /// The `package` value as written: a package name, or a directory path.
+    pub package: String,
+    /// The entry's extensions that TypeScript would register: leading `.`, no path
+    /// separator. Invalid ones are dropped here as `tsc` drops them.
+    pub extensions: Vec<String>,
+    /// The config file whose `contentMappers` array this entry came from. TypeScript
+    /// resolves `package` from THIS file, not from the leaf config that inherited the
+    /// array (microsoft/TypeScript#65105).
+    pub declared_in: String,
+    /// The entry's `options` object, which TypeScript hands the mapper in `openProject`.
+    pub options: Option<Value>,
 }
 
 /// A compiled `paths` matcher (get-tsconfig's `createPathsMatcher` closure state).
@@ -156,6 +193,9 @@ pub fn load_tsconfig(dir: &str, explicit: Option<&str>) -> TsconfigResult {
         path: loaded.path.clone(),
         compiler_options: loaded.compiler_options.clone(),
         tsconfig_hash: loaded.tsconfig_hash.clone(),
+        custom_conditions: loaded.custom_conditions.clone(),
+        diagnostics: loaded.diagnostics.clone(),
+        reported_by_parent: loaded.path.as_deref().is_some_and(reported_by_parent),
     }
 }
 
@@ -176,6 +216,479 @@ pub fn load_tsconfig(dir: &str, explicit: Option<&str>) -> TsconfigResult {
 /// coerced — a malformed value should narrow resolution, never invent a condition.
 pub fn custom_conditions(dir: &str, explicit: Option<&str>) -> Vec<String> {
     load_for_dir(dir, explicit).custom_conditions.clone()
+}
+
+/// Where one tsconfig emits JavaScript, the source directory that output mirrors, and
+/// which files are the program's inputs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EmitDirs {
+    /// The merged `outDir`, absolute.
+    pub out_dir: String,
+    /// The merged `rootDir`, absolute. Without one it is what TypeScript 5 infers, the
+    /// common directory of the program's input files ([`program_root`]), or the
+    /// config's own directory under `composite` or with no inputs.
+    pub root_dir: String,
+    /// The config's own directory, when `root_dir` was inferred elsewhere and a 6 or 7
+    /// build could root there: the other root `tsc` may have used (see [`root_dirs`]).
+    ///
+    /// [`root_dirs`]: Self::root_dirs
+    config_root: Option<String>,
+    program: Program,
+}
+
+impl EmitDirs {
+    /// The roots an output may map back from. A `rootDir` the config names, or its
+    /// directory under `composite`, is the only one. Without either, `tsc` 6 and 7 root
+    /// at the config's directory (reporting TS5011 when the inputs sit lower, but
+    /// emitting all the same), and 5 at the common directory of every file in the
+    /// program, imported ones included: an import from beside the config
+    /// (`import "../shared.js"` from `src`) widens it to the config's directory, and
+    /// `src/index.ts` emits `dist/src/index.js`. Following imports is out of reach
+    /// here, so the roots are the inferred one, which sees only `files` and `include`,
+    /// and the config's directory, unless a source file outside it fails the 6 or 7
+    /// build. A layout 5 widens to some other directory maps through neither, and
+    /// Node's miss stands.
+    pub fn root_dirs(&self) -> impl Iterator<Item = &Path> {
+        std::iter::once(Path::new(&self.root_dir)).chain(self.config_root.as_deref().map(Path::new))
+    }
+
+    /// Is `file` one of the program's inputs? Only those map back from an output, as in
+    /// `tsc`, so a stray `index.ts` beside a config that includes `src` never answers.
+    pub fn compiles(&self, file: &str) -> bool {
+        self.program.contains(file)
+    }
+}
+
+/// [`EmitDirs`] as read from the config, before any `rootDir` is inferred.
+#[derive(Clone, Debug)]
+struct EmitConfig {
+    out_dir: String,
+    root_dir: Option<String>,
+    composite: bool,
+    dir: String,
+    program: Program,
+}
+
+/// The emit directories of the config file at `config_path` (not the one governing a
+/// directory), with `extends` followed. `None` when it sets no `outDir` or will not
+/// parse. An inherited `outDir` or `rootDir` resolves against the config that
+/// declares it, as in `tsc`.
+pub fn emit_dirs(config_path: &str) -> Option<EmitDirs> {
+    let loaded = load_for_dir(&parent_dir(config_path), Some(config_path));
+    let emit = loaded.emit.as_ref()?;
+    let (root_dir, config_root) = match &emit.root_dir {
+        Some(root) => (root.clone(), None),
+        None if emit.composite => (emit.dir.clone(), None),
+        None => match program_root(config_path, &emit.program) {
+            Some(root) => {
+                // A source outside the config's directory fails a 6 or 7 build
+                // (TS6059), leaving 5's root the one that emits. JSON doesn't count.
+                let builds = root
+                    .sources
+                    .as_deref()
+                    .is_none_or(|sources| Path::new(sources).starts_with(&emit.dir));
+                let config_root = (root.all != emit.dir && builds).then(|| emit.dir.clone());
+                (root.all, config_root)
+            }
+            None => (emit.dir.clone(), None),
+        },
+    };
+    Some(EmitDirs {
+        out_dir: emit.out_dir.clone(),
+        root_dir,
+        config_root,
+        program: emit.program.clone(),
+    })
+}
+
+fn read_emit_config(
+    config: &Value,
+    co: &Map<String, Value>,
+    config_path: &str,
+) -> Option<EmitConfig> {
+    let dir = normalize_lexical(Path::new(&parent_dir(config_path)));
+    // Both are relative to `dir` by now: `parse_tsconfig` and the `extends` merge
+    // rewrite them that way, `${configDir}` included.
+    let out_dir = co.get("outDir").and_then(Value::as_str)?;
+    Some(EmitConfig {
+        out_dir: path_resolve(&dir, out_dir),
+        root_dir: co
+            .get("rootDir")
+            .and_then(Value::as_str)
+            .map(|r| path_resolve(&dir, r)),
+        composite: co.get("composite").and_then(Value::as_bool) == Some(true),
+        program: Program::read(config, co, &dir),
+        dir,
+    })
+}
+
+/// The input files of one config's program, as `tsc` collects them
+/// (`getFileNamesFromConfigSpecs`): each `files` entry, and each file `include`
+/// matches that `exclude` does not, with a TypeScript extension, or a JavaScript one
+/// under `allowJs`. Without `files` or `include`, `include` is `**/*`; without
+/// `exclude`, it is the `outDir` and `declarationDir`. A wildcard never matches a name
+/// starting with `.`, or a `node_modules`, `bower_components` or `jspm_packages`
+/// directory. Patterns are kept as absolute path segments.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Program {
+    files: Vec<String>,
+    include: Vec<Vec<String>>,
+    exclude: Vec<Vec<String>>,
+    allow_js: bool,
+}
+
+const IMPLICITLY_EXCLUDED: [&str; 3] = ["node_modules", "bower_components", "jspm_packages"];
+
+impl Program {
+    fn read(config: &Value, co: &Map<String, Value>, dir: &str) -> Program {
+        let specs = |field: &str| -> Option<Vec<String>> {
+            config.get(field).and_then(Value::as_array).map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+        };
+        let files = specs("files");
+        let include = specs("include").unwrap_or_else(|| {
+            if files.is_some() {
+                Vec::new()
+            } else {
+                vec!["**/*".to_string()]
+            }
+        });
+        let exclude = specs("exclude").unwrap_or_else(|| {
+            ["outDir", "declarationDir"]
+                .iter()
+                .filter_map(|key| co.get(*key).and_then(Value::as_str))
+                .map(str::to_string)
+                .collect()
+        });
+        Program {
+            files: files
+                .unwrap_or_default()
+                .iter()
+                .map(|f| path_resolve(dir, f))
+                .collect(),
+            include: include
+                .iter()
+                .map(|spec| {
+                    let mut segs = segments(&path_resolve(dir, spec));
+                    // A last segment with no wildcard and no extension names a directory.
+                    if segs
+                        .last()
+                        .is_some_and(|last| !last.contains(['.', '*', '?']))
+                    {
+                        segs.push("**".to_string());
+                        segs.push("*".to_string());
+                    }
+                    segs
+                })
+                .collect(),
+            exclude: exclude
+                .iter()
+                .map(|spec| segments(&path_resolve(dir, spec)))
+                .collect(),
+            allow_js: co.get("allowJs").and_then(Value::as_bool) == Some(true),
+        }
+    }
+
+    fn contains(&self, file: &str) -> bool {
+        let file = normalize_lexical(Path::new(file));
+        if self.files.contains(&file) {
+            return true;
+        }
+        let segs = segments(&file);
+        let path: Vec<&str> = segs.iter().map(String::as_str).collect();
+        self.has_input_extension(&file)
+            && self.include.iter().any(|p| glob_match(&path, p, false))
+            && !self.excludes(&path)
+    }
+
+    fn excludes(&self, path: &[&str]) -> bool {
+        self.exclude.iter().any(|p| glob_match(path, p, true))
+    }
+
+    fn has_input_extension(&self, file: &str) -> bool {
+        let ts = [".ts", ".tsx", ".mts", ".cts"];
+        let js = [".js", ".jsx", ".mjs", ".cjs"];
+        ts.iter().any(|ext| file.ends_with(ext))
+            || (self.allow_js && js.iter().any(|ext| file.ends_with(ext)))
+    }
+}
+
+/// `path` split on `/` (and `\` on Windows), the root kept as a leading empty segment.
+fn segments(path: &str) -> Vec<String> {
+    slash(path).split('/').map(str::to_string).collect()
+}
+
+/// `tsc`'s wildcard match of `path` against a pattern. An `exclude` pattern matches
+/// the path or any directory above it, and its wildcards match any name; an `include`
+/// pattern matches the whole path, and its wildcards spare the names above.
+fn glob_match(path: &[&str], pattern: &[String], exclude: bool) -> bool {
+    let Some((first, rest)) = pattern.split_first() else {
+        return exclude || path.is_empty();
+    };
+    if first == "**" {
+        if glob_match(path, rest, exclude) {
+            return true;
+        }
+        return match path.split_first() {
+            Some((name, tail)) if exclude || wildcard_may_match(name) => {
+                glob_match(tail, pattern, exclude)
+            }
+            _ => false,
+        };
+    }
+    match path.split_first() {
+        Some((name, tail)) => {
+            segment_match(name, first, exclude) && glob_match(tail, rest, exclude)
+        }
+        None => false,
+    }
+}
+
+fn wildcard_may_match(name: &str) -> bool {
+    !name.starts_with('.') && !IMPLICITLY_EXCLUDED.contains(&name)
+}
+
+fn segment_match(name: &str, pattern: &str, exclude: bool) -> bool {
+    if !pattern.contains(['*', '?']) {
+        return name == pattern;
+    }
+    if !exclude && !wildcard_may_match(name) {
+        // Only a leading wildcard is held back from a leading dot, but no wildcard
+        // reaches an implicitly excluded directory.
+        if IMPLICITLY_EXCLUDED.contains(&name) || pattern.starts_with(['*', '?']) {
+            return false;
+        }
+    }
+    fn go(name: &[char], pattern: &[char]) -> bool {
+        match pattern.split_first() {
+            None => name.is_empty(),
+            Some(('*', rest)) => (0..=name.len()).any(|i| go(&name[i..], rest)),
+            Some(('?', rest)) => !name.is_empty() && go(&name[1..], rest),
+            Some((c, rest)) => name.first() == Some(c) && go(&name[1..], rest),
+        }
+    }
+    let name: Vec<char> = name.chars().collect();
+    let pattern: Vec<char> = pattern.chars().collect();
+    go(&name, &pattern)
+}
+
+/// TypeScript 5's `rootDir` when none is set ([`ProgramRoot`]). `None` with no inputs,
+/// or when the walk passes [`PROGRAM_WALK_LIMIT`] entries, both of which leave the
+/// config's own directory. Memoized per config, since it walks the `include` roots;
+/// only a failed resolution ever asks.
+fn program_root(config_path: &str, program: &Program) -> Option<ProgramRoot> {
+    static ROOTS: OnceLock<Mutex<HashMap<String, Option<ProgramRoot>>>> = OnceLock::new();
+    let roots = ROOTS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(root) = roots
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(config_path)
+    {
+        return root.clone();
+    }
+    let root = walk_program_root(program);
+    let mut roots = roots.lock().unwrap_or_else(|e| e.into_inner());
+    if roots.len() >= CACHE_MAX_ENTRIES {
+        roots.clear();
+    }
+    roots.insert(config_path.to_string(), root.clone());
+    root
+}
+
+const PROGRAM_WALK_LIMIT: usize = 50_000;
+
+/// The common directories of a program's input files that emit, declaration files
+/// aside.
+#[derive(Clone, Debug)]
+struct ProgramRoot {
+    /// Of all of them: TypeScript 5's `rootDir`.
+    all: String,
+    /// Of all but JSON files, which a 6 or 7 build lets sit outside its root.
+    sources: Option<String>,
+}
+
+fn walk_program_root(program: &Program) -> Option<ProgramRoot> {
+    fn narrow(common: &mut Option<Vec<String>>, dir: &[String]) {
+        *common = Some(match common.take() {
+            None => dir.to_vec(),
+            Some(prev) => prev
+                .into_iter()
+                .zip(dir)
+                .take_while(|(a, b)| a == *b)
+                .map(|(a, _)| a)
+                .collect(),
+        });
+    }
+    let mut all: Option<Vec<String>> = None;
+    let mut sources: Option<Vec<String>> = None;
+    let mut note = |file: &str| {
+        if is_declaration(file) {
+            return;
+        }
+        let mut dir = segments(file);
+        dir.pop();
+        narrow(&mut all, &dir);
+        if !file.ends_with(".json") {
+            narrow(&mut sources, &dir);
+        }
+    };
+    for file in &program.files {
+        if Path::new(file).is_file() {
+            note(file);
+        }
+    }
+    let mut budget = PROGRAM_WALK_LIMIT;
+    let mut seen = std::collections::HashSet::new();
+    for pattern in &program.include {
+        let base: Vec<&str> = pattern
+            .iter()
+            .take_while(|seg| !seg.contains(['*', '?']))
+            .map(String::as_str)
+            .collect();
+        let base = base.join("/");
+        if !walk_inputs(Path::new(&base), program, &mut seen, &mut budget, &mut note) {
+            return None;
+        }
+    }
+    let join = |common: Vec<String>| normalize_lexical(Path::new(&common.join("/")));
+    Some(ProgramRoot {
+        all: join(all?),
+        sources: sources.map(join),
+    })
+}
+
+/// Every input file at or under `path`. False once the walk runs out of budget.
+fn walk_inputs(
+    path: &Path,
+    program: &Program,
+    seen: &mut std::collections::HashSet<PathBuf>,
+    budget: &mut usize,
+    note: &mut impl FnMut(&str),
+) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return true;
+    };
+    if meta.is_file() {
+        let file = path.to_string_lossy();
+        if program.contains(&file) {
+            note(&file);
+        }
+        return true;
+    }
+    // A directory reached twice, through a link or two overlapping patterns.
+    if !seen.insert(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())) {
+        return true;
+    }
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return true;
+    };
+    for entry in entries.flatten() {
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        let child = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if child.is_dir() {
+            let segs = segments(&child.to_string_lossy());
+            let segs: Vec<&str> = segs.iter().map(String::as_str).collect();
+            if !wildcard_may_match(&name) || program.excludes(&segs) {
+                continue;
+            }
+        }
+        if !walk_inputs(&child, program, seen, budget, note) {
+            return false;
+        }
+    }
+    true
+}
+
+/// `.d.ts`, `.d.mts`, `.d.cts`, and the `.d.<ext>.ts` of an arbitrary-extension
+/// declaration.
+fn is_declaration(file: &str) -> bool {
+    let name = file.rsplit(['/', '\\']).next().unwrap_or(file);
+    [".d.ts", ".d.mts", ".d.cts"]
+        .iter()
+        .any(|ext| name.ends_with(ext))
+        || name
+            .strip_suffix(".ts")
+            .and_then(|stem| stem.rsplit_once(".d."))
+            .is_some_and(|(_, ext)| !ext.is_empty() && !ext.contains('.'))
+}
+
+/// The effective `contentMappers` of the tsconfig governing `dir`, in declaration
+/// order. Empty when there is no tsconfig, none is declared, or the config's own body
+/// will not parse.
+///
+/// Inheritance is `tsc`'s (`tsoptions/tsconfigparsing.go`, the `contentMappers` arm of
+/// `applyExtendedConfig`): the array is one value, not merged per entry. A config that
+/// declares the key replaces whatever it extends, an empty array included; otherwise
+/// the LAST `extends` entry that has one wins, and each entry keeps the file that
+/// declared it ([`ContentMapper::declared_in`]). Malformed entries are skipped, which
+/// is where `tsc` reports an error and drops them too.
+///
+/// A config with project `references` also contributes every referenced project's
+/// mappers, recursively, after its own. That is the solution-style layout
+/// (`create-vite`'s templates: a root `tsconfig.json` of `"files": []` plus
+/// `references` to `tsconfig.app.json` and `tsconfig.node.json`), where the
+/// project that owns the source files is a referenced one and the config a
+/// directory walk finds lists nothing. The caller loads a union, which is safe
+/// because each register decides per file from that file's own tsconfig. A
+/// referenced config that will not read contributes nothing and says nothing: it
+/// governs no transform here, so it gets no warning either.
+pub fn content_mappers(dir: &str, explicit: Option<&str>) -> Vec<ContentMapper> {
+    let loaded = load_for_dir(dir, explicit);
+    let mut mappers = loaded.content_mappers.clone();
+    let mut seen: Vec<String> = loaded.path.iter().cloned().collect();
+    let mut pending: Vec<String> = loaded.references.iter().rev().cloned().collect();
+    while let Some(reference) = pending.pop() {
+        let key = slash(&reference);
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        let Ok(parsed) = parse_tsconfig(&reference, &mut Vec::new()) else {
+            continue;
+        };
+        for mapper in parse_content_mappers(&parsed) {
+            if !mappers.contains(&mapper) {
+                mappers.push(mapper);
+            }
+        }
+        pending.extend(project_references(&parsed, &reference).into_iter().rev());
+    }
+    mappers
+}
+
+/// A config's own `references[].path`, as `tsc`'s `resolveConfigFileProjectName`
+/// reads them: relative to the config's directory, naming a `.json` file or a
+/// directory holding `tsconfig.json`. `extends` never carries `references`.
+fn project_references(config: &Value, config_path: &str) -> Vec<String> {
+    let dir = parent_dir(config_path);
+    config
+        .get("references")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|reference| reference.get("path")?.as_str())
+        .map(|path| {
+            let path = path_resolve(&dir, path);
+            if path.ends_with(".json") {
+                path
+            } else {
+                Path::new(&path)
+                    .join("tsconfig.json")
+                    .to_string_lossy()
+                    .into_owned()
+            }
+        })
+        .collect()
 }
 
 /// Problems found parsing the tsconfig governing `dir`, already rendered for a
@@ -249,10 +762,10 @@ fn report_diagnostics(config_path: &str, diags: &[String], report: Report) {
     if diags.is_empty() {
         return;
     }
-    let path = slash(config_path);
-    if std::env::var(REPORTED_ENV).is_ok_and(|v| v.split('\n').any(|already| already == path)) {
+    if reported_by_parent(config_path) {
         return;
     }
+    let path = report_key(config_path);
     let mut seen = reported().lock().unwrap_or_else(|e| e.into_inner());
     if seen.iter().any(|p| p == &path) {
         return;
@@ -263,6 +776,56 @@ fn report_diagnostics(config_path: &str, diags: &[String], report: Report) {
         for diag in diags {
             eprintln!("Nub: {diag}");
         }
+    }
+}
+
+/// Whether a parent process already settled the warning for `config_path`: it is
+/// listed in [`REPORTED_ENV`] under any spelling of the same file.
+pub fn reported_by_parent(config_path: &str) -> bool {
+    std::env::var(REPORTED_ENV).is_ok_and(|listed| lists(&listed, config_path))
+}
+
+/// Whether a newline-separated [`REPORTED_ENV`] value names `config_path`. Both
+/// sides go through [`report_key`]: the CLI and the addon reach one file under
+/// different spellings (the CLI canonicalizes an entry's directory; Node keeps a
+/// Windows working directory's 8.3 short form), and a plain string match then
+/// warns twice.
+fn lists(listed: &str, config_path: &str) -> bool {
+    let key = report_key(config_path);
+    listed
+        .split('\n')
+        .filter(|entry| !entry.is_empty())
+        .any(|entry| report_key(entry) == key)
+}
+
+/// One spelling per config file: its DIRECTORY canonicalized (symlinks resolved,
+/// and on Windows the long form of an 8.3 short name), without the `\\?\` prefix,
+/// and compared case-insensitively on Windows. The file name is joined unchanged:
+/// a `tsconfig.json` symlink resolves `extends` from its own directory, so two
+/// such links sharing a target are different configs. A directory that does not
+/// resolve keeps its own spelling.
+fn report_key(path: &str) -> String {
+    let path = Path::new(path);
+    let resolved = match (path.parent(), path.file_name()) {
+        (Some(dir), Some(name)) => std::fs::canonicalize(dir).map_or_else(
+            |_| path.to_path_buf(),
+            |dir| {
+                let dir = dir.to_string_lossy();
+                let dir = if let Some(unc) = dir.strip_prefix(r"\\?\UNC\") {
+                    format!(r"\\{unc}")
+                } else {
+                    dir.strip_prefix(r"\\?\").unwrap_or(&dir).to_string()
+                };
+                Path::new(&dir).join(name)
+            },
+        ),
+        _ => path.to_path_buf(),
+    };
+    let key = slash(&resolved.to_string_lossy());
+    if cfg!(windows) {
+        key.to_lowercase()
+    } else {
+        key
     }
 }
 
@@ -299,6 +862,9 @@ fn build_loaded(dir: &str, explicit: Option<&str>, report: Report) -> Loaded {
             tsconfig_hash: String::new(),
             matcher: None,
             custom_conditions: Vec::new(),
+            content_mappers: Vec::new(),
+            references: Vec::new(),
+            emit: None,
             diagnostics: Vec::new(),
         };
     };
@@ -319,6 +885,9 @@ fn build_loaded(dir: &str, explicit: Option<&str>, report: Report) -> Loaded {
                 tsconfig_hash: String::new(),
                 matcher: None,
                 custom_conditions: Vec::new(),
+                content_mappers: Vec::new(),
+                references: Vec::new(),
+                emit: None,
                 diagnostics,
             };
         }
@@ -349,12 +918,21 @@ fn build_loaded(dir: &str, explicit: Option<&str>, report: Report) -> Loaded {
         })
         .unwrap_or_default();
 
+    let content_mappers = parse_content_mappers(&parsed);
+    let references = project_references(&parsed, &config_path);
+    let emit = co
+        .as_ref()
+        .and_then(|map| read_emit_config(&parsed, map, &config_path));
+
     Loaded {
         path: Some(slash(&config_path)),
         compiler_options,
         tsconfig_hash,
         matcher,
         custom_conditions,
+        content_mappers,
+        references,
+        emit,
         diagnostics,
     }
 }
@@ -573,6 +1151,17 @@ fn inner_parse(
     }
     let dir = parent_dir(config_path);
 
+    // `extends` merges top-level keys by shallow spread, so a marker set beside the
+    // array by every file that declares it always travels with that array.
+    if let Some(obj) = config.as_object_mut() {
+        if obj.contains_key("contentMappers") {
+            obj.insert(
+                CONTENT_MAPPERS_FROM.to_string(),
+                Value::String(normalize_lexical(Path::new(config_path))),
+            );
+        }
+    }
+
     // Implicit baseUrl marker: paths set but baseUrl unset → remember the config
     // dir so the matcher resolves substitutions against it. We stash it under a
     // private key the matcher reads (get-tsconfig uses a Symbol; a non-tsc key
@@ -648,6 +1237,44 @@ fn inner_parse(
 /// a JS Symbol; we use a key string that can never collide with a real
 /// compilerOption and is filtered out of the hash).
 const IMPLICIT_BASE_URL: &str = "\u{0}implicitBaseUrl";
+
+/// Private top-level key naming the file that declared the effective
+/// `contentMappers` array (see [`inner_parse`]).
+const CONTENT_MAPPERS_FROM: &str = "\u{0}contentMappersFrom";
+
+fn parse_content_mappers(config: &Value) -> Vec<ContentMapper> {
+    let (Some(Value::Array(entries)), Some(Value::String(declared_in))) = (
+        config.get("contentMappers"),
+        config.get(CONTENT_MAPPERS_FROM),
+    ) else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let package = entry.get("package")?.as_str().filter(|p| !p.is_empty())?;
+            // `parseStringArrayStrict`: one non-string member invalidates the entry.
+            let extensions = entry
+                .get("extensions")?
+                .as_array()?
+                .iter()
+                .map(Value::as_str)
+                .collect::<Option<Vec<&str>>>()?;
+            Some(ContentMapper {
+                package: package.to_string(),
+                extensions: extensions
+                    .into_iter()
+                    .filter(|ext| {
+                        ext.len() > 1 && ext.starts_with('.') && !ext.contains(['/', '\\'])
+                    })
+                    .map(str::to_string)
+                    .collect(),
+                declared_in: slash(declared_in),
+                options: entry.get("options").filter(|v| v.is_object()).cloned(),
+            })
+        })
+        .collect()
+}
 
 /// get-tsconfig's extends merge: top-level shallow spread parent-then-child, with
 /// `compilerOptions` (and `watchOptions`) merged NESTED rather than replaced;
@@ -1042,14 +1669,20 @@ fn read_jsonc(path: &str) -> Result<Value, String> {
     // `extends` chain — is re-opened here, so the same one marker has to be
     // stripped again or a valid configuration silently falls back to no matcher.
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    nub_json_guard::check_nesting_depth(text, MAX_NESTING_DEPTH)
+    nub_json_guard::check_nesting_depth(text, MAX_NESTING_DEPTH, nub_json_guard::Dialect::Jsonc)
         .map_err(|e| format!("Failed to parse tsconfig at: {path}: {e}"))?;
-    // The `Option` is the deserialization target, not a wrapper the parser adds.
-    // It collapses an empty document and a literal `null` into `None`; a tsconfig
-    // that is either is unusable, so both fall through to the same error.
-    jsonc_parser::parse_to_serde_value::<Option<Value>>(text, &jsonc_parse_options())
-        .map_err(|e| format!("Failed to parse tsconfig at: {path}: {e}"))?
-        .ok_or_else(|| format!("Failed to parse tsconfig at: {path}"))
+    let parsed = jsonc_parser::parse_to_serde_value::<Option<Value>>(text, &jsonc_parse_options())
+        .map_err(|e| format!("Failed to parse tsconfig at: {path}: {e}"))?;
+    if let Some(value) = parsed {
+        return Ok(value);
+    }
+    // `None` is either a literal `null`, which `tsc` refuses (TS5092), or a document
+    // with no value at all (empty, whitespace, or only comments), which `tsc` reads
+    // as `{}`. The AST tells the two apart.
+    match jsonc_parser::parse_to_value(text, &jsonc_parse_options()) {
+        Ok(None) => Ok(Value::Object(serde_json::Map::new())),
+        _ => Err(format!("Failed to parse tsconfig at: {path}")),
+    }
 }
 
 // ── compilerOptions normalization (get-tsconfig's `normalizeCompilerOptions`) ──
@@ -1245,6 +1878,12 @@ fn extract_compiler_options(map: &Map<String, Value>) -> TsCompilerOptions {
             .map(str::to_string),
         experimental_decorators: map.get("experimentalDecorators").and_then(Value::as_bool),
         emit_decorator_metadata: map.get("emitDecoratorMetadata").and_then(Value::as_bool),
+        module: map
+            .get("module")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        es_module_interop: map.get("esModuleInterop").and_then(Value::as_bool),
+        verbatim_module_syntax: map.get("verbatimModuleSyntax").and_then(Value::as_bool),
     }
 }
 
@@ -1374,12 +2013,15 @@ impl PathsMatcher {
                 Pattern::Wildcard { .. } => wildcards.push(entry),
             }
         }
-        // Longest matching prefix wins (ties favor the earlier entry).
+        // Longest matching prefix wins (ties favor the earlier entry). The length
+        // test is TypeScript's: a prefix and suffix that overlap inside the
+        // specifier (`ab*b` against `ab`) do not match.
         let mut best: Option<&(Pattern, Vec<String>)> = None;
         let mut best_len: isize = -1;
         for entry in &wildcards {
             if let Pattern::Wildcard { prefix, suffix } = &entry.0 {
-                if specifier.starts_with(prefix.as_str())
+                if specifier.len() >= prefix.len() + suffix.len()
+                    && specifier.starts_with(prefix.as_str())
                     && specifier.ends_with(suffix.as_str())
                     && prefix.len() as isize > best_len
                 {
@@ -1437,6 +2079,248 @@ mod tests {
 
     fn read(dir: &tempfile::TempDir) -> Vec<String> {
         custom_conditions(&dir.path().to_string_lossy(), None)
+    }
+
+    /// A config the parent listed under one spelling is recognised under another:
+    /// here a symlinked directory, the Unix stand-in for a Windows 8.3 short name.
+    /// Two `tsconfig.json` file symlinks in different directories stay distinct even
+    /// when they share a target, since each resolves `extends` from its own directory.
+    #[cfg(unix)]
+    #[test]
+    fn a_reported_config_matches_under_another_spelling() {
+        use std::os::unix::fs::symlink;
+        let dir = project(&[
+            ("real/tsconfig.json", "{}"),
+            ("real/other.json", "{}"),
+            ("shared.json", "{}"),
+        ]);
+        let at = |sub: &str| dir.path().join(sub);
+        symlink(at("real"), at("link")).unwrap();
+        for sub in ["a", "b"] {
+            std::fs::create_dir(at(sub)).unwrap();
+            symlink(at("shared.json"), at(&format!("{sub}/tsconfig.json"))).unwrap();
+        }
+        let spell = |sub: &str| at(sub).to_string_lossy().into_owned();
+        let (real, link) = (spell("real/tsconfig.json"), spell("link/tsconfig.json"));
+        assert!(
+            super::lists(&link, &real),
+            "listed via the link, read via the real path"
+        );
+        assert!(super::lists(&format!("{real}\n"), &link), "and the reverse");
+        assert!(
+            !super::lists(&spell("link/other.json"), &real),
+            "a different file is not listed"
+        );
+        assert!(
+            !super::lists(&spell("a/tsconfig.json"), &spell("b/tsconfig.json")),
+            "file symlinks in different directories are different configs"
+        );
+    }
+
+    /// `outDir` and `rootDir` resolve against the config that declares them, as in
+    /// `tsc`: an inherited `outDir` names the BASE's directory, and a `${configDir}`
+    /// one names the consuming package's. With no `rootDir` and no input files, the
+    /// source root is the config's own directory.
+    #[test]
+    fn emit_dirs_resolve_against_the_declaring_config() {
+        let dir = project(&[
+            ("tsconfig.json", r#"{"compilerOptions":{"outDir":"build"}}"#),
+            (
+                "base.json",
+                r#"{"compilerOptions":{"outDir":"${configDir}/dist","rootDir":"${configDir}/src"}}"#,
+            ),
+            (
+                "inherits/tsconfig.json",
+                r#"{"extends":"../tsconfig.json","compilerOptions":{"rootDir":"src"}}"#,
+            ),
+            (
+                "interpolated/tsconfig.json",
+                r#"{"extends":"../base.json"}"#,
+            ),
+            (
+                "plain/tsconfig.json",
+                r#"{"compilerOptions":{"outDir":"./out"}}"#,
+            ),
+            (
+                "none/tsconfig.json",
+                r#"{"compilerOptions":{"strict":true}}"#,
+            ),
+        ]);
+        let root = dir.path().to_string_lossy().into_owned();
+        let at = |rel: &str| super::path_resolve(&root, rel);
+        let dirs = |rel: &str| super::emit_dirs(&at(&format!("{rel}/tsconfig.json")));
+
+        let inherits = dirs("inherits").expect("an inherited outDir");
+        assert_eq!(
+            inherits.out_dir,
+            at("build"),
+            "inherited outDir is the base's"
+        );
+        assert_eq!(inherits.root_dir, at("inherits/src"));
+
+        let interpolated = dirs("interpolated").expect("a ${configDir} outDir");
+        assert_eq!(interpolated.out_dir, at("interpolated/dist"));
+        assert_eq!(interpolated.root_dir, at("interpolated/src"));
+
+        let plain = dirs("plain").expect("an outDir without rootDir");
+        assert_eq!(plain.out_dir, at("plain/out"));
+        assert_eq!(
+            plain.root_dir,
+            at("plain"),
+            "no inputs, so rootDir is the config's dir"
+        );
+
+        assert_eq!(dirs("none"), None, "no outDir, nothing to map");
+    }
+
+    /// Without `rootDir`, the source root is TypeScript 5's: the common directory of
+    /// the program's input files, which `files`, `include` and `exclude` decide. Only
+    /// those files map back from an output.
+    #[test]
+    fn root_dir_is_inferred_from_the_program() {
+        const SRC: &[(&str, &str)] = &[("src/index.ts", ""), ("src/deep/a.ts", "")];
+        let infer = |config: &str, extra: &[(&str, &str)]| {
+            let mut files = vec![("tsconfig.json", config)];
+            files.extend_from_slice(SRC);
+            files.extend_from_slice(extra);
+            let dir = project(&files);
+            let root = dir.path().to_string_lossy().into_owned();
+            let dirs = super::emit_dirs(&super::path_resolve(&root, "tsconfig.json")).unwrap();
+            let relative = super::relative(&root, &dirs.root_dir);
+            let compiles: Vec<&str> = files
+                .iter()
+                .map(|(name, _)| *name)
+                .filter(|name| dirs.compiles(&super::path_resolve(&root, name)))
+                .collect();
+            (relative, compiles.join(" "))
+        };
+        let out = r#"{"compilerOptions":{"outDir":"dist"}"#;
+        let with = |rest: &str| format!("{out}{rest}}}");
+
+        assert_eq!(
+            infer(&with(r#","include":["src"]"#), &[("index.ts", "")]),
+            ("src".into(), "src/index.ts src/deep/a.ts".into()),
+            "a stray file outside `include` is not an input"
+        );
+        assert_eq!(
+            infer(
+                &with(""),
+                &[
+                    ("types/env.d.ts", ""),
+                    ("node_modules/x/y.ts", ""),
+                    (".cache/z.ts", "")
+                ]
+            ),
+            (
+                "src".into(),
+                "src/index.ts src/deep/a.ts types/env.d.ts".into()
+            ),
+            "declarations, dependencies and dot directories leave the root alone"
+        );
+        assert_eq!(
+            infer(&with(""), &[("test/a.test.ts", "")]),
+            (
+                "".into(),
+                "src/index.ts src/deep/a.ts test/a.test.ts".into()
+            ),
+            "inputs in two directories share their parent"
+        );
+        assert_eq!(
+            infer(&with(r#","exclude":["test"]"#), &[("test/a.test.ts", "")]),
+            ("src".into(), "src/index.ts src/deep/a.ts".into()),
+            "an excluded directory holds no inputs"
+        );
+        assert_eq!(
+            infer(
+                &with(r#","include":["src/**/*.ts"],"files":["main.ts"]"#),
+                &[("main.ts", "")]
+            ),
+            ("".into(), "src/index.ts src/deep/a.ts main.ts".into()),
+            "`files` entries are inputs beside `include`"
+        );
+        assert_eq!(
+            infer(
+                r#"{"compilerOptions":{"outDir":"dist","composite":true},"include":["src"]}"#,
+                &[]
+            ),
+            ("".into(), "src/index.ts src/deep/a.ts".into()),
+            "`composite` keeps the config's directory"
+        );
+        assert_eq!(
+            infer(
+                &with(r#","include":["src","lib"]"#),
+                &[("lib/README.md", "")]
+            ),
+            ("src".into(), "src/index.ts src/deep/a.ts".into()),
+            "the common directory of the inputs, not of the patterns"
+        );
+
+        let roots = |config: &str| {
+            let dir = project(&[
+                ("tsconfig.json", config),
+                ("src/lib/index.ts", ""),
+                ("index.ts", ""),
+            ]);
+            let root = dir.path().to_string_lossy().into_owned();
+            let dirs = super::emit_dirs(&super::path_resolve(&root, "tsconfig.json")).unwrap();
+            let roots: Vec<String> = dirs
+                .root_dirs()
+                .map(|r| super::relative(&root, &r.to_string_lossy()))
+                .collect();
+            roots
+        };
+        assert_eq!(
+            roots(&with(r#","include":["src/lib"]"#)),
+            ["src/lib", ""],
+            "an inferred root, then the config's directory"
+        );
+        assert_eq!(
+            roots(r#"{"compilerOptions":{"outDir":"dist","rootDir":"src"}}"#),
+            ["src"],
+            "a named `rootDir` is the only root"
+        );
+        assert_eq!(
+            roots(&with(r#","include":["src","index.ts"]"#)),
+            [""],
+            "a root inferred at the config's directory is the only one"
+        );
+
+        let config = with(r#","include":["src","../shared"]"#);
+        let dir = project(&[
+            ("pkg/tsconfig.json", config.as_str()),
+            ("pkg/src/index.ts", ""),
+            ("shared/index.ts", ""),
+        ]);
+        let root = dir.path().to_string_lossy().into_owned();
+        let dirs = super::emit_dirs(&super::path_resolve(&root, "pkg/tsconfig.json")).unwrap();
+        let above: Vec<String> = dirs
+            .root_dirs()
+            .map(|r| super::relative(&root, &r.to_string_lossy()))
+            .collect();
+        assert_eq!(
+            above,
+            [""],
+            "a root inferred above the config's directory is the only one: 6 and 7 fail that build"
+        );
+
+        let config =
+            r#"{"compilerOptions":{"outDir":"dist"},"files":["index.ts","../shared/input.json"]}"#;
+        let dir = project(&[
+            ("pkg/tsconfig.json", config),
+            ("pkg/index.ts", ""),
+            ("shared/input.json", "{}"),
+        ]);
+        let root = dir.path().to_string_lossy().into_owned();
+        let dirs = super::emit_dirs(&super::path_resolve(&root, "pkg/tsconfig.json")).unwrap();
+        let json: Vec<String> = dirs
+            .root_dirs()
+            .map(|r| super::relative(&root, &r.to_string_lossy()))
+            .collect();
+        assert_eq!(
+            json,
+            ["", "pkg"],
+            "JSON above the config's directory leaves 6 and 7 rooted there"
+        );
     }
 
     /// The memo is keyed by DIRECTORY, so it is unbounded by construction — and it
@@ -1539,6 +2423,22 @@ mod tests {
                 Some(&explicit.to_string_lossy())
             ),
             vec!["explicit"]
+        );
+    }
+
+    /// A `paths` pattern whose prefix and suffix would overlap inside the specifier
+    /// (`ab*b` against `ab`) is not a match, as in TypeScript, so the next-longest
+    /// pattern answers instead.
+    #[test]
+    fn a_paths_pattern_whose_prefix_and_suffix_overlap_does_not_match() {
+        let dir = project(&[(
+            "tsconfig.json",
+            r#"{ "compilerOptions": { "paths": { "ab*b": ["./nope/*"], "a*": ["./lib/*"] } } }"#,
+        )]);
+        let matched = super::match_paths(&dir.path().to_string_lossy(), "ab", None);
+        assert!(
+            matched.len() == 1 && matched[0].ends_with("/lib/b"),
+            "expected only the `a*` substitution; got {matched:?}",
         );
     }
 
@@ -1679,6 +2579,149 @@ mod tests {
         ]);
         assert_eq!(read(&dir), vec!["ok"]);
         assert!(diags(&dir).is_empty());
+    }
+
+    fn mappers(dir: &tempfile::TempDir) -> Vec<(String, Vec<String>, String)> {
+        let root = super::slash(&dir.path().to_string_lossy());
+        super::content_mappers(&dir.path().to_string_lossy(), None)
+            .into_iter()
+            .map(|m| {
+                let from = m
+                    .declared_in
+                    .strip_prefix(&root)
+                    .unwrap_or(&m.declared_in)
+                    .to_string();
+                (m.package, m.extensions, from)
+            })
+            .collect()
+    }
+
+    /// `tsc` inherits the array through any depth of `extends`, a package-name one
+    /// included, and resolves each `package` from the file that declared it — so
+    /// that file is what this has to report, not the leaf.
+    #[test]
+    fn content_mappers_inherit_through_extends_and_name_the_declaring_config() {
+        let dir = project(&[
+            (
+                "node_modules/@acme/tsconfig/package.json",
+                r#"{ "name": "@acme/tsconfig", "exports": { "./base.json": "./base.json" } }"#,
+            ),
+            (
+                "node_modules/@acme/tsconfig/base.json",
+                r#"{
+                    // comments and trailing commas are tsconfig syntax
+                    "contentMappers": [{ "package": "motherload", "extensions": [".toml", ".yaml",] },],
+                }"#,
+            ),
+            (
+                "config/middle.json",
+                r#"{ "extends": "@acme/tsconfig/base.json" }"#,
+            ),
+            ("tsconfig.json", r#"{ "extends": "./config/middle.json" }"#),
+        ]);
+        assert_eq!(
+            mappers(&dir),
+            vec![(
+                "motherload".to_string(),
+                vec![".toml".to_string(), ".yaml".to_string()],
+                "/node_modules/@acme/tsconfig/base.json".to_string(),
+            )],
+        );
+    }
+
+    /// The array is one value: a declaring child replaces it wholesale (an empty
+    /// array switches every mapper off), and across an `extends` array the last
+    /// base that declares one wins.
+    #[test]
+    fn a_declared_content_mappers_array_replaces_the_inherited_one() {
+        let a = r#"{ "contentMappers": [{ "package": "a", "extensions": [".a"] }] }"#;
+        let b = r#"{ "contentMappers": [{ "package": "b", "extensions": [".b"] }] }"#;
+        let none = r#"{ "compilerOptions": {} }"#;
+        let last_wins = project(&[
+            ("a.json", a),
+            ("b.json", b),
+            ("none.json", none),
+            (
+                "tsconfig.json",
+                r#"{ "extends": ["./a.json", "./b.json", "./none.json"] }"#,
+            ),
+        ]);
+        assert_eq!(
+            mappers(&last_wins),
+            vec![(
+                "b".to_string(),
+                vec![".b".to_string()],
+                "/b.json".to_string()
+            )],
+        );
+        let leaf_empty = project(&[
+            ("a.json", a),
+            (
+                "tsconfig.json",
+                r#"{ "extends": "./a.json", "contentMappers": [] }"#,
+            ),
+        ]);
+        assert!(mappers(&leaf_empty).is_empty());
+    }
+
+    /// Where `tsc` reports an entry as malformed it does not register it either.
+    #[test]
+    fn malformed_content_mapper_entries_and_extensions_are_dropped() {
+        let dir = project(&[(
+            "tsconfig.json",
+            r#"{ "contentMappers": [
+                { "extensions": [".x"] },
+                { "package": "mixed", "extensions": [".ok", 3] },
+                { "package": "kept", "extensions": ["noDot", ".a/b", ".", ".good"] }
+            ] }"#,
+        )]);
+        assert_eq!(
+            mappers(&dir),
+            vec![(
+                "kept".to_string(),
+                vec![".good".to_string()],
+                "/tsconfig.json".to_string()
+            )],
+        );
+    }
+
+    /// `create-vite`'s solution layout: the root lists no mappers, the referenced
+    /// app project does (through its own `extends`), and a reference cycle ends.
+    #[test]
+    fn content_mappers_are_collected_from_referenced_projects() {
+        let dir = project(&[
+            (
+                "tsconfig.json",
+                r#"{ "files": [], "references": [{ "path": "./tsconfig.app.json" }, { "path": "./tools" }] }"#,
+            ),
+            (
+                "tsconfig.app.json",
+                r#"{ "extends": "./base.json", "include": ["src"] }"#,
+            ),
+            (
+                "base.json",
+                r#"{ "contentMappers": [{ "package": "app-mapper", "extensions": [".app"] }] }"#,
+            ),
+            (
+                "tools/tsconfig.json",
+                r#"{ "references": [{ "path": "../tsconfig.json" }], "contentMappers": [{ "package": "tool-mapper", "extensions": [".tool"] }] }"#,
+            ),
+        ]);
+        assert_eq!(
+            mappers(&dir),
+            vec![
+                (
+                    "app-mapper".to_string(),
+                    vec![".app".to_string()],
+                    "/base.json".to_string()
+                ),
+                (
+                    "tool-mapper".to_string(),
+                    vec![".tool".to_string()],
+                    "/tools/tsconfig.json".to_string()
+                ),
+            ],
+        );
     }
 
     /// The read failure used to surface as a bare "Cannot resolve tsconfig at path:

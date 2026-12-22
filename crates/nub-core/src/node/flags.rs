@@ -10,6 +10,9 @@
 //! own startup hygiene, not user-facing *features*, so they stay local.
 
 use super::feature_matrix::{self, Mitigation};
+use super::spawn::{
+    node_options_token, option_name, parse_node_options, split_node_options, v8_flag,
+};
 use super::version::NodeVersion;
 
 /// Flags Nub injects on EVERY supported Node version where they are safe.
@@ -231,10 +234,16 @@ fn probed_v8_flags(
         .collect()
 }
 
-/// Whether `user_argv` already carries `flag` as `--x` or as its `--no-x` negation.
+/// Whether `user_argv` already carries the V8 flag `flag` in either polarity, under any
+/// spelling V8 reads (see [`v8_flag`]).
 fn user_supplied_either_polarity(user_argv: &[String], flag: &str) -> bool {
-    let negated = format!("--no-{}", flag.trim_start_matches("--"));
-    user_argv.iter().any(|arg| arg == flag || *arg == negated)
+    let Some((name, _)) = v8_flag(flag) else {
+        return false;
+    };
+    user_argv
+        .iter()
+        .filter_map(|arg| v8_flag(arg))
+        .any(|(given, _)| given == name)
 }
 
 /// Whether the caller that injects experimental Web Storage must also tell its
@@ -357,78 +366,26 @@ pub fn runtime_v8_flags_env_value(node_version: &NodeVersion, flags: &[&str]) ->
     value
 }
 
+/// The user's Node options in the order Node reads them: NODE_OPTIONS, then argv.
+fn user_flags(user_argv: &[String], node_options: Option<&str>) -> Vec<String> {
+    let mut flags = node_options.map(split_node_options).unwrap_or_default();
+    flags.extend(user_argv.iter().cloned());
+    flags
+}
+
 fn user_supplied_webstorage_flag(user_argv: &[String], node_options: Option<&str>) -> bool {
-    let is_webstorage_flag = |token: &str| {
+    user_flags(user_argv, node_options).iter().any(|flag| {
         matches!(
-            token,
+            option_name(flag).as_str(),
             "--experimental-webstorage" | "--no-experimental-webstorage"
         )
-    };
-    user_argv.iter().any(|arg| is_webstorage_flag(arg))
-        || node_options.is_some_and(|options| {
-            node_options_tokens(options)
-                .iter()
-                .any(|token| is_webstorage_flag(token))
-        })
+    })
 }
 
 fn user_supplied_localstorage_file(user_argv: &[String], node_options: Option<&str>) -> bool {
-    let is_localstorage_file =
-        |token: &str| token == "--localstorage-file" || token.starts_with("--localstorage-file=");
-    user_argv.iter().any(|arg| is_localstorage_file(arg))
-        || node_options.is_some_and(|options| {
-            node_options_tokens(options)
-                .iter()
-                .any(|token| is_localstorage_file(token))
-        })
-}
-
-/// Split the small NODE_OPTIONS subset these webstorage gates inspect. Node accepts
-/// quoted options, so `split_whitespace` misses a quoted `--no-…` token and splits
-/// quoted storage paths. Keep this deliberately narrow: quotes and backslash
-/// escapes are unwrapped only for recognition; the original NODE_OPTIONS string is
-/// still forwarded to Node unchanged.
-fn node_options_tokens(options: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut token = String::new();
-    let mut quote = None;
-    let mut escaped = false;
-
-    for ch in options.chars() {
-        if escaped {
-            token.push(ch);
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' && quote != Some('\'') {
-            escaped = true;
-            continue;
-        }
-        if let Some(delimiter) = quote {
-            if ch == delimiter {
-                quote = None;
-            } else {
-                token.push(ch);
-            }
-            continue;
-        }
-        match ch {
-            '\'' | '"' => quote = Some(ch),
-            ch if ch.is_whitespace() => {
-                if !token.is_empty() {
-                    tokens.push(std::mem::take(&mut token));
-                }
-            }
-            _ => token.push(ch),
-        }
-    }
-    if escaped {
-        token.push('\\');
-    }
-    if !token.is_empty() {
-        tokens.push(token);
-    }
-    tokens
+    user_flags(user_argv, node_options)
+        .iter()
+        .any(|flag| option_name(flag) == "--localstorage-file")
 }
 
 /// `--test-coverage-exclude=<glob>` landed in Node 22.5.0. Below it the flag does
@@ -480,8 +437,9 @@ pub(crate) fn test_coverage_default_exclusion_applied(node_version: &NodeVersion
 ///
 /// ## Verified conflict semantics (probed on real Node 18.19 / 22.15 / 25.8 / 26.2)
 ///
-/// nub injects its positive flags into BOTH the child argv (in `spawn.rs`, AHEAD
-/// of the user's argv) and the inherited NODE_OPTIONS. Node's resolution is
+/// nub injects its positive flags into the child argv (in `spawn.rs`, AHEAD of the
+/// user's argv); only [`node_options_safe_inject_flags`] also rides the inherited
+/// NODE_OPTIONS. Node's resolution is
 /// **argv last-wins, and argv beats NODE_OPTIONS**. That asymmetry is exactly why
 /// a plain "is it a crash?" check is not enough — a user's *disable* can be
 /// silently OVERRIDDEN even when nothing crashes. The Stage-2/3 subtraction below
@@ -540,10 +498,7 @@ pub fn compute_inject_flags(
     // `Unflag(flag)`, the flag is injected. Tuned per band so the flag is present
     // exactly where it both EXISTS (else "bad option" / "not allowed in
     // NODE_OPTIONS" startup abort) and is still REQUIRED (not yet default-on). See
-    // `feature_matrix::FEATURES` for the bands + changelog evidence. (webstorage's
-    // flag is injected separately in spawn.rs, since it pairs with a
-    // runtime-computed `--localstorage-file` path — but its bands live in the same
-    // matrix, read via `webstorage_flag_needed` / `webstorage_supported`.)
+    // `feature_matrix::FEATURES` for the bands + changelog evidence.
     for flag in feature_matrix::unflag_flags_for(&node_version) {
         // Skip the webstorage flag here: argv-bearing callers own its injection
         // through `should_inject_experimental_webstorage`, gated on the same
@@ -650,44 +605,43 @@ fn flag_existence_floor(flag: &str) -> Option<NodeVersion> {
 /// NODE_OPTIONS, its value token survives and Node may complain about the stray value
 /// — but the gated flag itself (the exit-9 trigger) is still removed.
 pub fn strip_unsupported_node_options(node_options: &str, node_version: &NodeVersion) -> String {
-    node_options
-        .split_whitespace()
-        .filter(|token| {
-            // The flag name is the token up to the first `=` (value form) or the
-            // whole token (valueless form). Match the EXACT name against the floor
-            // table; never a prefix, so an unrelated longer token isn't mangled.
-            let name = token.split('=').next().unwrap_or(token);
-            match flag_existence_floor(name) {
-                // Gated flag below the child's floor → snip it.
-                Some(floor) => *node_version >= floor,
-                // Not a gated flag nub knows about → always preserve.
-                None => true,
-            }
-        })
+    // A value Node refuses goes on as written, so the child reports it.
+    let Ok(tokens) = parse_node_options(node_options) else {
+        return node_options.to_string();
+    };
+    let supported = |token: &String| {
+        // The flag name is the token up to the first `=` (value form) or the
+        // whole token (valueless form). Match the EXACT name against the floor
+        // table; never a prefix, so an unrelated longer token isn't mangled.
+        let name = token.split('=').next().unwrap_or(token);
+        match flag_existence_floor(name) {
+            // Gated flag below the child's floor → snip it.
+            Some(floor) => *node_version >= floor,
+            // Not a gated flag nub knows about → always preserve.
+            None => true,
+        }
+    };
+    // With nothing to snip the value goes on as written: rebuilding it can only risk
+    // what its quotes hold.
+    if !tokens.is_empty() && tokens.iter().all(supported) {
+        return node_options.to_string();
+    }
+    tokens
+        .iter()
+        .filter(|token| supported(token))
+        .map(|token| node_options_token(token))
         .collect::<Vec<_>>()
         .join(" ")
 }
 
 /// Collect all `--no-experimental-*` and other negation flags from
-/// the user's argv and NODE_OPTIONS.
+/// the user's argv and NODE_OPTIONS, by the name Node reads them under.
 fn collect_negations(user_argv: &[String], node_options: Option<&str>) -> Vec<String> {
-    let mut negations = Vec::new();
-
-    for arg in user_argv {
-        if arg.starts_with("--no-experimental-") || arg.starts_with("--no-enable-") {
-            negations.push(arg.clone());
-        }
-    }
-
-    if let Some(opts) = node_options {
-        for token in opts.split_whitespace() {
-            if token.starts_with("--no-experimental-") || token.starts_with("--no-enable-") {
-                negations.push(token.to_string());
-            }
-        }
-    }
-
-    negations
+    user_flags(user_argv, node_options)
+        .iter()
+        .map(|flag| option_name(flag))
+        .filter(|name| name.starts_with("--no-experimental-") || name.starts_with("--no-enable-"))
+        .collect()
 }
 
 /// Returns true if `negation` negates `flag`.
@@ -880,12 +834,20 @@ mod tests {
 
     #[test]
     fn accepted_env_flags_none_preserves_version_band() {
-        // `None` (probe unavailable) is a pure pass-through: identical to the
-        // pre-guard version-band behavior, so a failed probe never regresses.
+        // `None` (probe unavailable) is a pure pass-through: the version band's
+        // flags all survive, so a failed probe never regresses. It must not read as
+        // a binary that accepts nothing, which drops every flag.
+        let accepts_nothing = std::collections::BTreeSet::new();
         for ver in [v(22, 15, 0), v(26, 5, 0), v(27, 0, 0)] {
-            assert_eq!(
-                compute_inject_flags(ver.clone(), &[], None, false, None),
-                compute_inject_flags(ver.clone(), &[], None, false, None),
+            let unprobed = compute_inject_flags(ver.clone(), &[], None, false, None);
+            for flag in feature_matrix::unflag_flags_for(&ver) {
+                if flag != "--experimental-webstorage" {
+                    assert!(unprobed.contains(&flag), "{flag} on {ver:?}");
+                }
+            }
+            assert!(
+                compute_inject_flags(ver.clone(), &[], None, false, Some(&accepts_nothing))
+                    .is_empty()
             );
         }
     }
@@ -974,7 +936,13 @@ mod tests {
             runtime_v8_flags_env_value(&ver, &armed),
             "26.5.0 --js-defer-import-eval"
         );
-        for supplied in [flag, "--no-js-defer-import-eval"] {
+        for supplied in [
+            flag,
+            "--no-js-defer-import-eval",
+            "--no-js_defer_import_eval",
+            "--nojs-defer-import-eval",
+            "-no-js-defer-import-eval",
+        ] {
             assert!(
                 runtime_inject_flags(None, &ver, &[supplied.to_string()]).is_empty(),
                 "a user-supplied {supplied} must keep the preload from re-arming the flag"
@@ -1021,6 +989,20 @@ mod tests {
         );
         assert!(!flags.contains(&"--experimental-sqlite"));
         assert!(flags.contains(&"--experimental-vm-modules"));
+    }
+
+    #[test]
+    fn a_quoted_negation_in_node_options_still_opts_out() {
+        // Node unquotes a NODE_OPTIONS token, so this disables vm modules for plain
+        // node; an injected positive on argv would override it.
+        let flags = compute_inject_flags(
+            v(22, 15, 0),
+            &[],
+            Some(r#"--max-old-space-size=4096 "--no-experimental-vm-modules""#),
+            false,
+            None,
+        );
+        assert!(!flags.contains(&"--experimental-vm-modules"));
     }
 
     #[test]
@@ -1122,10 +1104,10 @@ mod tests {
 
     #[test]
     fn webstorage_supported_floor_is_22_4() {
-        // Below 22.4 the webstorage flags don't exist ("bad option") — so the
-        // --localstorage-file injection (and webstorage entirely) is skipped. At/above
-        // 22.4 it's supported on EVERY version, including the native 25/26 (the file is
-        // still required there for the global to materialize).
+        // Below 22.4 the webstorage flags don't exist ("bad option") — so webstorage
+        // is skipped entirely. At/above 22.4 it's supported on EVERY version,
+        // including the native 25/26 (a user-supplied file is still required there
+        // for localStorage to materialize).
         assert!(!webstorage_supported(&v(18, 19, 0)));
         assert!(!webstorage_supported(&v(20, 11, 0)));
         assert!(!webstorage_supported(&v(22, 3, 0)));
@@ -1190,20 +1172,20 @@ mod tests {
     fn webstorage_node_options_recognizes_quoted_flags_and_storage_files() {
         let version = v(22, 15, 0);
         for options in [
-            "'--experimental-webstorage'",
             "\"--experimental-webstorage\"",
-            "'--no-experimental-webstorage'",
             "\"--no-experimental-webstorage\"",
+            "--no_experimental_webstorage",
         ] {
             assert!(
                 !should_inject_experimental_webstorage(&version, &[], Some(options)),
-                "a quoted user flag must suppress injection: {options}"
+                "a user flag in any spelling Node reads must suppress injection: {options}"
             );
         }
 
         for options in [
-            "--localstorage-file='/tmp/nub storage'",
             "--localstorage-file=\"/tmp/nub storage\"",
+            "\"--localstorage-file=/tmp/nub storage\"",
+            "--localstorage_file=/tmp/store",
         ] {
             assert!(
                 should_inject_experimental_webstorage(&version, &[], Some(options)),
@@ -1325,6 +1307,20 @@ mod tests {
         // --experimental-webstorage match.
         let opts = "--max-old-space-size=4096 --experimental-webstorage-extra=1";
         assert_eq!(strip_unsupported_node_options(opts, &v(18, 19, 0)), opts);
+    }
+
+    #[test]
+    fn a_value_keeps_its_spacing_through_the_strip() {
+        for opts in [r#""--title=a  b""#, "--title=foo\tbar"] {
+            assert_eq!(strip_unsupported_node_options(opts, &v(20, 0, 0)), opts);
+        }
+        assert_eq!(
+            strip_unsupported_node_options(
+                r#"--experimental-webstorage "--title=a  b""#,
+                &v(20, 0, 0)
+            ),
+            r#""--title=a  b""#
+        );
     }
 
     #[test]

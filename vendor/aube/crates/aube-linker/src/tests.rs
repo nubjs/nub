@@ -967,6 +967,116 @@ fn selected_package_materializes_locally_while_dependencies_keep_using_gvs() {
     assert_eq!(second.packages_cached, 2);
 }
 
+/// `foo@1.0.0`, keyed the same whatever its edge to `bar` is, and both `bar`s.
+fn graph_with_foo_edge(bar: Option<&str>) -> LockfileGraph {
+    let package = |name: &str, version: &str, dependencies| {
+        (
+            format!("{name}@{version}"),
+            LockedPackage {
+                name: name.to_string(),
+                version: version.to_string(),
+                dependencies,
+                dep_path: format!("{name}@{version}"),
+                ..Default::default()
+            },
+        )
+    };
+    let foo_deps = bar
+        .map(|version| ("bar".to_string(), version.to_string()))
+        .into_iter()
+        .collect();
+    let direct = |name: &str, dep_path: &str| DirectDep {
+        name: name.to_string(),
+        dep_path: dep_path.to_string(),
+        dep_type: DepType::Production,
+        specifier: None,
+    };
+    let mut roots = vec![direct("foo", "foo@1.0.0")];
+    roots.extend(bar.map(|version| direct("bar", &format!("bar@{version}"))));
+    LockfileGraph {
+        importers: BTreeMap::from([(".".to_string(), roots)]),
+        packages: BTreeMap::from([
+            package("foo", "1.0.0", foo_deps),
+            package("bar", "1.0.0", BTreeMap::new()),
+            package("bar", "2.0.0", BTreeMap::new()),
+        ]),
+        ..Default::default()
+    }
+}
+
+/// Moves and then drops `foo`'s edge across installs into one project, and
+/// checks what `foo`'s own `require('bar')` finds each time.
+fn assert_a_reused_entry_follows_its_edges(linker: &Linker, store: &Store, dir: &Path) {
+    let project_dir = dir.join("project");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let foo_index = package_index(store, r#"{"name":"foo"}"#, "module.exports = 'foo';");
+    let indices = BTreeMap::from([
+        ("foo@1.0.0".to_string(), foo_index),
+        (
+            "bar@1.0.0".to_string(),
+            package_index(store, r#"{"name":"bar"}"#, "module.exports = 'bar 1';"),
+        ),
+        (
+            "bar@2.0.0".to_string(),
+            package_index(store, r#"{"name":"bar"}"#, "module.exports = 'bar 2';"),
+        ),
+    ]);
+    let foo_nm = project_dir.join("node_modules/.aube/foo@1.0.0/node_modules");
+    let bar_from_foo = foo_nm.join("bar/index.js");
+
+    for (version, expected) in [("1.0.0", "bar 1"), ("2.0.0", "bar 2")] {
+        linker
+            .link_all(&project_dir, &graph_with_foo_edge(Some(version)), &indices)
+            .unwrap();
+        assert!(
+            std::fs::read_to_string(&bar_from_foo)
+                .unwrap()
+                .contains(expected),
+            "foo's edge at {version} must find {expected}"
+        );
+    }
+
+    linker
+        .link_all(&project_dir, &graph_with_foo_edge(None), &indices)
+        .unwrap();
+    assert!(
+        foo_nm.join("bar").symlink_metadata().is_err(),
+        "a dropped edge must not leave its link behind"
+    );
+    assert!(
+        foo_nm.join("foo/index.js").exists(),
+        "the package's own files stay"
+    );
+}
+
+#[test]
+fn a_per_project_entry_follows_its_edges_across_installs() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path().join("store/files"));
+    let linker = Linker::new_with_gvs(&store, LinkStrategy::Copy, false).with_hoist(false);
+    assert_a_reused_entry_follows_its_edges(&linker, &store, dir.path());
+}
+
+#[test]
+fn an_ejected_entry_follows_its_edges_across_installs() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path().join("store/files"));
+    let linker = Linker::new_with_gvs(&store, LinkStrategy::Copy, true)
+        .with_hoist(false)
+        .with_disk_materialize(&["foo".to_string()]);
+    assert_a_reused_entry_follows_its_edges(&linker, &store, dir.path());
+}
+
+#[test]
+fn a_selected_local_entry_follows_its_edges_across_installs() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path().join("store/files"));
+    let linker = Linker::new_with_gvs(&store, LinkStrategy::Copy, true)
+        .with_hoist(false)
+        .with_project_local_dep_paths(["foo@1.0.0".to_string()]);
+    assert_a_reused_entry_follows_its_edges(&linker, &store, dir.path());
+}
+
 #[test]
 fn workspace_selected_package_materializes_locally_while_dependencies_use_gvs() {
     let dir = tempfile::tempdir().unwrap();
@@ -1248,6 +1358,38 @@ fn test_explicit_reflink_falls_back_to_copy_not_hardlink() {
         !realized_inode_matches_source_on_reflink_failure(LinkStrategy::Reflink),
         "explicit Reflink must fall back to a copy (distinct inode), not a hardlink"
     );
+}
+
+/// The name a file is linked to may already be a hardlink to a store file: a
+/// killed run left it, or two paths in one package differ only in case. Writing
+/// through it would change the store's copy for every project.
+#[test]
+fn linking_over_a_store_hardlink_leaves_the_store_file_alone() {
+    for strategy in [
+        LinkStrategy::Hardlink,
+        LinkStrategy::ReflinkAuto,
+        LinkStrategy::Reflink,
+        LinkStrategy::Copy,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().join("store/files"));
+        let first = store.import_bytes(b"first", false).unwrap();
+        let second = store.import_bytes(b"second", false).unwrap();
+        let dst = dir.path().join("file.js");
+        let linker = Linker::new_with_gvs(&store, strategy, true);
+
+        for leftover in [&first, &second] {
+            let _ = std::fs::remove_file(&dst);
+            std::fs::hard_link(&leftover.store_path, &dst).unwrap();
+            linker
+                .link_file_fresh(&second, "file.js", &dst, None)
+                .unwrap();
+
+            assert_eq!(std::fs::read(&dst).unwrap(), b"second", "{strategy:?}");
+            assert_eq!(std::fs::read(&first.store_path).unwrap(), b"first");
+            assert_eq!(std::fs::read(&second.store_path).unwrap(), b"second");
+        }
+    }
 }
 
 #[test]
@@ -2091,7 +2233,7 @@ fn gvs_shareable_source_dep_without_index_errors_loudly() {
 /// SCOPED git/url source the raw path resolves to a nested dir that
 /// never exists, so a relink re-ran `materialize_into` over the already
 /// populated entry and its transitive-dep sibling symlink collided with
-/// EEXIST. The second `link_all` must be a clean cache hit.
+/// EEXIST. The second `link_all` must relink it cleanly.
 #[test]
 fn gvs_off_relinks_scoped_git_source_without_eexist() {
     use aube_lockfile::{GitSource, LocalSource};
@@ -3257,4 +3399,137 @@ fn public_hoist_surfaces_workspace_members_in_the_root_modules_dir() {
         !off_root.join("node_modules/alpha").exists(),
         "hoist_workspace_packages=false must leave workspace members out of the root"
     );
+}
+
+// Under the global virtual store a disk-materialized or project-local package
+// is a real directory named by dep_path alone, so a changed patch never moved
+// it. The patch-change wipe used to run only without the global store, so
+// `patch-commit` wrote the patched copy into the shared store, recorded the
+// patch as applied, and kept serving the old project-local bytes.
+#[test]
+fn patch_change_rewrites_project_local_entries_under_gvs() {
+    const PATCH: &str = "diff --git a/index.js b/index.js
+--- a/index.js
++++ b/index.js
+@@ -1 +1 @@
+-module.exports = 'foo';
+\\ No newline at end of file
++module.exports = 'patched';
+\\ No newline at end of file
+";
+    for layout in ["disk-materialized", "project-local"] {
+        let dir = tempfile::tempdir().unwrap();
+        let project_dir = dir.path().join("project");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let (store, indices) = setup_store_with_files(dir.path());
+        let graph = make_graph();
+        // The install folds the patch into foo's graph hash, so its
+        // shared-store subdir moves with the patch while `.aube/foo@1.0.0`
+        // keeps its name.
+        let link = |patches: crate::Patches, hash: &str| {
+            let linker = Linker::new_with_gvs(&store, LinkStrategy::Copy, true)
+                .with_hoist(false)
+                .with_graph_hashes(GraphHashes {
+                    node_hash: [("foo@1.0.0".to_string(), hash.to_string())].into(),
+                })
+                .with_patches(patches);
+            let linker = if layout == "disk-materialized" {
+                linker.with_disk_materialize(&["foo".to_string()])
+            } else {
+                linker.with_project_local_dep_paths(["foo@1.0.0".to_string()])
+            };
+            linker.link_all(&project_dir, &graph, &indices).unwrap();
+            std::fs::read_to_string(project_dir.join("node_modules/foo/index.js")).unwrap()
+        };
+        let patched: crate::Patches = [("foo@1.0.0".to_string(), PATCH.to_string())].into();
+
+        assert_eq!(link(Default::default(), "1111"), "module.exports = 'foo';");
+        assert_eq!(
+            link(patched.clone(), "2222"),
+            "module.exports = 'patched';",
+            "{layout}: patch-commit must rewrite the project-local entry"
+        );
+        assert_eq!(
+            link(patched, "2222"),
+            "module.exports = 'patched';",
+            "{layout}: a relink with the patch unchanged keeps it applied"
+        );
+        assert_eq!(
+            link(Default::default(), "1111"),
+            "module.exports = 'foo';",
+            "{layout}: patch-remove must restore the unpatched bytes"
+        );
+    }
+}
+
+// A link that fails after it rewrote an entry never reaches the record of what
+// it applied. The patch going back to what the record says must still rewrite it.
+#[test]
+fn a_patch_reverted_after_a_failed_link_is_reverted_in_the_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let project_dir = dir.path().join("project");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let (store, indices) = setup_store_with_files(dir.path());
+    let graph = make_graph();
+    let patch = "--- a/index.js\n+++ b/index.js\n@@ -1 +1 @@\n-module.exports = 'foo';\n\\ No newline at end of file\n+module.exports = 'patched';\n\\ No newline at end of file\n";
+    let link = |patches: crate::Patches| {
+        Linker::new_with_gvs(&store, LinkStrategy::Copy, false)
+            .with_hoist(false)
+            .with_patches(patches)
+            .link_all(&project_dir, &graph, &indices)
+    };
+    let nm = project_dir.join("node_modules");
+    let foo = || std::fs::read_to_string(nm.join("foo/index.js")).unwrap();
+    link(Default::default()).unwrap();
+
+    let bar = &indices["bar@2.0.0"]["index.js"].store_path;
+    let hidden = dir.path().join("hidden");
+    std::fs::rename(bar, &hidden).unwrap();
+    std::fs::remove_dir_all(nm.join(".aube/bar@2.0.0")).unwrap();
+    link([("foo@1.0.0".to_string(), patch.to_string())].into()).unwrap_err();
+    assert_eq!(foo(), "module.exports = 'patched';");
+
+    std::fs::rename(&hidden, bar).unwrap();
+    link(Default::default()).unwrap();
+    assert_eq!(foo(), "module.exports = 'foo';");
+}
+
+// A sidecar from a linker that skipped the wipe under the global store may
+// record a patch its entry never received, or one it did receive that has
+// since been removed. Either way an old-format record must not be trusted:
+// every entry it names gets rewritten once.
+#[test]
+fn unversioned_applied_patches_record_is_not_trusted() {
+    let dir = tempfile::tempdir().unwrap();
+    let project_dir = dir.path().join("project");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let (store, indices) = setup_store_with_files(dir.path());
+    let graph = make_graph();
+    let patch = "--- a/index.js\n+++ b/index.js\n@@ -1 +1 @@\n-module.exports = 'foo';\n\\ No newline at end of file\n+module.exports = 'patched';\n\\ No newline at end of file\n";
+    let patches: crate::Patches = [("foo@1.0.0".to_string(), patch.to_string())].into();
+    let hash = crate::patches::current_patch_hashes(&patches)["foo@1.0.0"].clone();
+    let nm = project_dir.join("node_modules");
+    let sidecar = nm.join(crate::patches::applied_patches_sidecar_name());
+    let legacy_record = || {
+        std::fs::write(&sidecar, format!("{{\"foo@1.0.0\":\"{hash}\"}}")).unwrap();
+    };
+    let link = |patches: crate::Patches| {
+        Linker::new_with_gvs(&store, LinkStrategy::Copy, true)
+            .with_hoist(false)
+            .with_disk_materialize(&["foo".to_string()])
+            .with_patches(patches)
+            .link_all(&project_dir, &graph, &indices)
+            .unwrap();
+        std::fs::read_to_string(nm.join("foo/index.js")).unwrap()
+    };
+
+    // Unpatched bytes under a record claiming the patch: the state 0.11.3 left.
+    link(Default::default());
+    legacy_record();
+    assert_eq!(link(patches.clone()), "module.exports = 'patched';");
+
+    // Patched bytes under a legacy record, then the patch is removed.
+    legacy_record();
+    assert_eq!(link(Default::default()), "module.exports = 'foo';");
+    assert!(!sidecar.exists(), "no patches left means no record");
 }

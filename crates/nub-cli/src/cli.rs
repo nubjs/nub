@@ -137,11 +137,6 @@ fn npm_config_reporter_is_silent() -> bool {
         .unwrap_or(false)
 }
 
-/// Emit one ndjson event on stdout (`--reporter=ndjson`). The base shape is the
-/// `{ level, name, script, time, msg }` that `@pnpm/cli.default-reporter`
-/// consumes, plus an `event` discriminator (`start`/`log`/`end`/`summary`) and an
-/// optional `exitCode`. `println!` locks stdout per call, so a whole JSON line is
-/// atomic even when concurrent workers emit interleaved.
 fn ndjson_now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -149,6 +144,11 @@ fn ndjson_now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Emit one ndjson event on stdout (`--reporter=ndjson`). The base shape is the
+/// `{ level, name, script, time, msg }` that `@pnpm/cli.default-reporter`
+/// consumes, plus an `event` discriminator (`start`/`log`/`end`/`summary`) and an
+/// optional `exitCode`. `println!` locks stdout per call, so a whole JSON line is
+/// atomic even when concurrent workers emit interleaved.
 fn emit_ndjson(
     event: &str,
     level: &str,
@@ -191,17 +191,6 @@ fn emit_ndjson_summary(passed: usize, failed: usize) {
 /// the latter required `unsafe { env::set_var }` and would be a data race if any
 /// dependency spun up a thread during init (A19). Set once; never mutated after.
 static ENV_FILE_VARS: OnceLock<HashMap<String, String>> = OnceLock::new();
-
-/// Un-stripped merge of the explicit `--env-file` contents — the values Node's
-/// own `--env-file` parser delivers. The watch path forwards the explicit files
-/// to the watched Node (#479) and diffs [`ENV_FILE_VARS`] against this map (see
-/// [`watch_inject_vars`]) so a var Node already delivers is left to Node's
-/// re-read and live-reloads across restarts. The two maps now differ only by the
-/// denied-key strip, since `--env-file` values are no longer expanded; keeping
-/// them separate is what preserves that strip (a denied key must stay out of
-/// [`ENV_FILE_VARS`] but stay IN the forwarded set, so the guard can neutralize
-/// it rather than let a startup consumer act on it).
-static ENV_FILE_VARS_RAW: OnceLock<HashMap<String, String>> = OnceLock::new();
 
 /// Explicit `--env-file` / `--env-file-if-exists` paths in command-line order
 /// (absolutized against the scan-time cwd — the directory `read_env_file`
@@ -318,8 +307,9 @@ fn merge_child_env(
 /// left to Node's `--env-file` and live-reloads on restart. In practice the
 /// difference comes from `${VAR}` expansion, which only the auto-discovered and
 /// `nub.jsonc`-sourced families get: an explicit `--env-file` is delivered
-/// verbatim (Node's own semantics), so it never diverges and is always left to
-/// Node once forwarded. A key absent from
+/// verbatim, so it diverges only where Node's parser misreads the file, which
+/// `forwarded_raw` reflects because the watched Node itself parsed it
+/// ([`node_env_file_values`]). A key absent from
 /// `forwarded_raw` is injected, because injection is then its only delivery
 /// channel: that covers the explicit `--env-file` case (auto-discovery is
 /// suppressed) and every source below Node's 20.6.0 `--env-file` floor, where
@@ -335,6 +325,43 @@ fn watch_inject_vars<'a>(
         .iter()
         .filter(|(k, v)| forwarded_raw.get(*k) != Some(*v))
         .collect()
+}
+
+/// What `node_path` reads from `paths` given as repeated `--env-file` flags, in
+/// order, later files winning. The Node itself parses them with `util.parseEnv`,
+/// the parser behind `--env-file`, because the parser changes across releases
+/// (Node 20 keeps a leading tab that 26 trims) and misreads lines Nub's parser
+/// reads correctly. `None` when that Node cannot say: `util.parseEnv` arrived in
+/// 20.12, and the probe can fail. The caller then injects every value.
+fn node_env_file_values(node_path: &Path, paths: &[&Path]) -> Option<HashMap<String, String>> {
+    const PROBE: &str = "const { parseEnv } = require('node:util');\n\
+        const { readFileSync } = require('node:fs');\n\
+        const values = Object.create(null);\n\
+        for (const path of process.argv.slice(1)) {\n\
+          let text;\n\
+          try { text = readFileSync(path, 'utf8'); } catch { continue; }\n\
+          Object.assign(values, parseEnv(text));\n\
+        }\n\
+        process.stdout.write(JSON.stringify(values));";
+    if paths.is_empty() {
+        return Some(HashMap::new());
+    }
+    let mut probe = std::process::Command::new(node_path);
+    nub_core::node::nesting::mark_probe(&mut probe, node_path);
+    let output = probe
+        .arg("-e")
+        .arg(PROBE)
+        .arg("--")
+        .args(paths)
+        .env_remove("NODE_OPTIONS")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    serde_json::from_slice(&output.stdout).ok()
 }
 
 /// Node's `--env-file` floor (landed 20.6.0). Below it Node aborts on the
@@ -477,7 +504,7 @@ fn windows_long_watch_path(path: &Path) -> Result<PathBuf> {
 /// Rust canonicalization and some Windows APIs emit verbatim paths, but Node's
 /// option parser expects the ordinary drive/UNC spelling. Handle UNC first so
 /// `\\?\UNC\server\share` becomes `\\server\share`, not `UNC\server\share`.
-fn strip_windows_verbatim_prefix(path: &str) -> String {
+pub(crate) fn strip_windows_verbatim_prefix(path: &str) -> String {
     if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
         format!(r"\\{rest}")
     } else {
@@ -782,6 +809,9 @@ pub fn normalize_invocation_environment() -> Result<()> {
 )]
 pub struct Cli {
     /// Print version.
+    // `-v` and `-V`: the derive takes one `short` per spelling, which clippy's
+    // `duplicated_attributes` reads as a repeat.
+    #[allow(clippy::duplicated_attributes)]
     #[usage(short = 'v', short = 'V', long)]
     pub version: bool,
 
@@ -886,8 +916,8 @@ pub enum Command {
         fail_if_no_match: bool,
 
         /// Skip `pre<x>` / `post<x>` lifecycle hooks for every script run.
-        #[usage(long)]
-        ignore_scripts: bool,
+        #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
+        ignore_scripts: Option<bool>,
 
         /// Override the shell used to invoke the script command.
         #[usage(long, value_name = "PATH")]
@@ -1137,10 +1167,6 @@ pub enum Command {
         args: Vec<String>,
     },
 
-    // nub's own project init, not the engine's npm-style manifest write —
-    // deliberately excluded from ENGINE_VERBS; design record in
-    // internal/commands/init.md. (The doc comment below is user-facing `--help`
-    // text: no internal references.)
     /// Compile a file to a standalone executable.
     ///
     /// Bundles the entry (Rolldown, in-process), embeds a Node for the target
@@ -1366,6 +1392,10 @@ pub enum Command {
         sourcemap_exclude_sources: bool,
     },
 
+    // nub's own project init, not the engine's npm-style manifest write —
+    // deliberately excluded from ENGINE_VERBS; design record in
+    // internal/commands/init.md. (The doc comment below is user-facing `--help`
+    // text: no internal references.)
     /// Scaffold a new TypeScript-first project.
     Init {
         /// Non-interactive: skip all prompts and take the defaults.
@@ -1401,17 +1431,8 @@ pub enum Command {
     /// Upgrade Nub to the latest version.
     Upgrade {
         /// Target version (default: latest).
-        #[usage(long, conflicts("--canary", "--stable"))]
-        version: Option<String>,
-
-        /// Upgrade to the latest canary build (rebuilt nightly from main).
-        #[usage(long, conflicts("--stable"))]
-        canary: bool,
-
-        /// Upgrade to the latest stable release — the default on stable
-        /// builds; on a canary build this opts back out of the canary channel.
         #[usage(long)]
-        stable: bool,
+        version: Option<String>,
 
         /// Show what would happen without performing the upgrade.
         #[usage(long)]
@@ -1457,34 +1478,57 @@ pub enum Command {
         no_frozen_lockfile: bool,
 
         /// Use the lockfile when fresh, re-resolve when stale (default outside CI).
-        #[usage(long, conflicts("--frozen-lockfile", "--no-frozen-lockfile"))]
+        #[usage(
+            long,
+            conflicts("--frozen-lockfile", "--no-frozen-lockfile"),
+            overrides = "--no-prefer-frozen-lockfile"
+        )]
         prefer_frozen_lockfile: bool,
+
+        /// pnpm's `--prefer-frozen-lockfile=false`: re-resolve even when fresh.
+        #[usage(
+            long,
+            hide,
+            conflicts = "--frozen-lockfile",
+            overrides = "--prefer-frozen-lockfile"
+        )]
+        no_prefer_frozen_lockfile: bool,
+
+        /// Rewrite the lockfile, keeping its pinned versions and re-resolving
+        /// only what drifted.
+        #[usage(long)]
+        fix_lockfile: bool,
 
         /// Skip devDependencies; install only production deps.
         #[usage(short = 'P', long, visible_alias = "production")]
         prod: bool,
 
-        /// Install only devDependencies.
-        #[usage(short = 'D', long, conflicts("--prod"))]
+        /// Install only devDependencies. `--prod` wins over it, as in pnpm.
+        #[usage(short = 'D', long)]
         dev: bool,
 
+        /// `install -g` is an `add`, routed before the native install. Declared
+        /// so pnpm's `--global false` reads as a project install.
+        #[usage(short = 'g', long, hide)]
+        global: bool,
+
         /// Skip all lifecycle scripts (root and dependency).
-        #[usage(long)]
-        ignore_scripts: bool,
+        #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
+        ignore_scripts: Option<bool>,
 
         /// Run this pnpmfile instead of the project's own one. Relative
         /// paths resolve against the project root. Naming a path this way
         /// is what loads hooks in a project whose incumbent is not pnpm.
-        #[usage(long, value_name = "PATH", conflicts("--ignore-pnpmfile"))]
+        #[usage(long, value_name = "PATH")]
         pnpmfile: Option<PathBuf>,
 
         /// Run this pnpmfile before the project's own one.
-        #[usage(long, value_name = "PATH", conflicts("--ignore-pnpmfile"))]
+        #[usage(long, value_name = "PATH")]
         global_pnpmfile: Option<PathBuf>,
 
-        /// Skip `.pnpmfile.cjs` / `.pnpmfile.mjs` hooks for this install.
-        #[usage(long)]
-        ignore_pnpmfile: bool,
+        /// Run no pnpmfile for this install, overriding `ignorePnpmfile`.
+        #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
+        ignore_pnpmfile: Option<bool>,
 
         /// Skip optionalDependencies.
         #[usage(long)]
@@ -1560,13 +1604,13 @@ pub enum Command {
         #[usage(short = 'P', long, visible_alias = "production")]
         prod: bool,
 
-        /// Install only devDependencies.
-        #[usage(short = 'D', long, conflicts("--prod"))]
+        /// Install only devDependencies. `--prod` wins over it, as in pnpm.
+        #[usage(short = 'D', long)]
         dev: bool,
 
         /// Skip all lifecycle scripts (root and dependency).
-        #[usage(long)]
-        ignore_scripts: bool,
+        #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
+        ignore_scripts: Option<bool>,
 
         /// Skip optionalDependencies.
         #[usage(long)]
@@ -1861,6 +1905,9 @@ struct WorkspaceOpts {
     fail_if_no_match: bool,
     workspace_concurrency: Option<i32>,
     parallel: bool,
+    /// `--sequential`, which like `--parallel` reaches across the workspace when
+    /// there is one.
+    sequential: bool,
     bail: bool,
     reverse: bool,
     sort: bool,
@@ -2105,6 +2152,8 @@ fn normalize_leading_run_flags(args: &[String]) -> Option<Vec<String>> {
         "--no-sort",
         "--sequential",
         "--stream",
+        "--reporter-hide-prefix",
+        "--if-present",
         "--node",
     ];
     const VALUE_FLAGS: &[&str] = &[
@@ -2200,10 +2249,8 @@ fn run_nub() -> Result<i32> {
     let mut rest: Vec<String> = Vec::new();
     let mut subcommand_found = false;
     let mut env_file_vars: std::collections::HashMap<String, String> = Default::default();
-    // Parallel pre-strip merge + the flag paths themselves, retained for the
-    // watch path's --env-file forwarding (#479). See ENV_FILE_VARS_RAW /
-    // ENV_FILE_PATHS.
-    let mut env_file_raw_vars: std::collections::HashMap<String, String> = Default::default();
+    // The flag paths themselves, retained for the watch path's --env-file
+    // forwarding (#479). See ENV_FILE_PATHS.
     let mut env_file_paths: Vec<(PathBuf, bool)> = Vec::new();
     // Tracks whether any `--env-file` flag appeared, independent of whether it
     // yielded vars (an empty file still counts as intent). Drives suppression of
@@ -2257,6 +2304,9 @@ fn run_nub() -> Result<i32> {
                 if i < raw_args.len() {
                     cwd = Some(PathBuf::from(&raw_args[i]));
                 }
+            }
+            s if s.starts_with("--cwd=") => {
+                cwd = Some(PathBuf::from(&s["--cwd=".len()..]));
             }
             // `--color` (bare = always), `--color=<when>`, `--no-color`: consumed
             // here so they never reach Node as unknown flags, and RECORDED so the
@@ -2319,7 +2369,7 @@ fn run_nub() -> Result<i32> {
                 // `--env-file-if-exists` mirrors Node v22: load the file if present,
                 // skip SILENTLY when it is absent — vs `--env-file`, which errors on
                 // a missing file. Everything else is identical: same last-writer
-                // merge, same `${VAR}` expansion, and the flag's presence opts the
+                // merge, and the flag's presence opts the
                 // run out of eager `.env*` auto-discovery either way (even when the
                 // if-exists target turns out to be absent — the user named explicit
                 // file(s), so guessing is off).
@@ -2371,16 +2421,15 @@ fn run_nub() -> Result<i32> {
                         if let Some(abs) = abs_path {
                             env_file_paths.push((abs, if_exists));
                         }
-                        // Route through parse_env (not dotenvy directly) so the
-                        // explicit --env-file flag strips backtick-quoted values
-                        // like Node's parser, matching the .env auto-load path.
+                        // Route through parse_env so the explicit --env-file flag
+                        // strips backtick-quoted values like Node's parser, matching
+                        // the .env auto-load path.
                         for (k, v) in nub_core::workspace::env::parse_env(&content) {
                             // Last-writer-wins across multiple `--env-file` flags,
                             // matching Node: "subsequent files override pre-existing
                             // variables defined in previous files" (doc/api/cli.md).
                             // Shell env still wins over all of them — enforced later
                             // in `overlay_env_file_vars` (skips keys already set).
-                            env_file_raw_vars.insert(k.clone(), v.clone());
                             env_file_vars.insert(k, v);
                         }
                     } else {
@@ -2485,12 +2534,7 @@ fn run_nub() -> Result<i32> {
     // dep threads during init. Shell-wins / `.env`-override precedence is applied
     // at each spawn site via overlay_env_file_vars / apply_env_file_vars.
     let _ = ENV_FILE_VARS.set(env_file_vars);
-    // Raw values + flag paths for the watch path's --env-file forwarding (#479).
-    // The raw map deliberately keeps denied keys: watch_inject_vars iterates the
-    // stripped ENV_FILE_VARS side, so a denied key is never injected, and the
-    // forwarded file's copy is neutralized by the watch env guard's placeholder
-    // pinning (Node's --env-file never overrides an already-set var).
-    let _ = ENV_FILE_VARS_RAW.set(env_file_raw_vars);
+    // Flag paths for the watch path's --env-file forwarding (#479).
     let _ = ENV_FILE_PATHS.set(env_file_paths);
     // Record flag presence so the run/watch paths can suppress eager `.env*`
     // auto-discovery when the user named explicit env file(s).
@@ -2858,10 +2902,6 @@ fn split_subcommand_argv(rest: Vec<String>) -> (Vec<String>, Vec<String>) {
     (rest, Vec::new())
 }
 
-/// Parse a forwarding subcommand (`run`/`exec`/`watch`) by splitting off the
-/// verbatim position-3 suffix first, parsing only the prefix, then
-/// appending the suffix to the parsed `args`. `upgrade`/`help` have no
-/// positional-forwarding semantics and go straight to the parser.
 fn run_global(rest: &[String]) -> Result<i32> {
     const USAGE: &str = "Usage: nub global config <COMMAND> [OPTIONS]\n\n\
 Commands:\n\
@@ -2902,6 +2942,14 @@ Commands:\n\
     crate::pm_engine::dispatch_verb(spec, "global config", &args, &pm)
 }
 
+/// The subcommands whose first positional ends nub's flags: every word after it
+/// belongs to the script, binary or file being run.
+const FORWARDING_SUBCOMMANDS: &[&str] = &["run", "exec", "watch", "nubx"];
+
+/// Parse a forwarding subcommand (`run`/`exec`/`watch`) by splitting off the
+/// verbatim position-3 suffix first, parsing only the prefix, then
+/// appending the suffix to the parsed `args`. `upgrade`/`help` have no
+/// positional-forwarding semantics and go straight to the parser.
 fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
     let subcommand = rest[0].clone();
 
@@ -2931,7 +2979,7 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
     // offline fallbacks for the homepage prompt's fetch of start.md/skill.md).
     // Like `node`/`pm`, it's a non-forwarding manual sub-verb match — its
     // bare-usage and invalid-verb messages read consistently and it never reaches
-    // parser dispatch. Spec: .fray/ai-friendliness.md. Print-only, so it reads no
+    // parser dispatch. Print-only, so it reads no
     // project config and never initializes the snapshot — a malformed `nub.jsonc`
     // in some ancestor must not silence the offline docs.
     if subcommand == "agent" {
@@ -2955,10 +3003,22 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
         return crate::pm_engine::run_node_gyp_bootstrap(&rest[1..]);
     }
 
+    // pnpm's value grammar for every switch (`--prod=false`, `-D false`,
+    // `--no-x`), read against the same tables the parser uses below. Before the
+    // `install` → `add` routing and the forwarding split, both of which scan argv
+    // by hand and would otherwise read a detached `false` as a package or a script.
+    let rest = match crate::switches::normalize(Cli::command(), &rest, FORWARDING_SUBCOMMANDS) {
+        Ok(rest) => rest,
+        Err(message) => {
+            eprintln!("{}", crate::switches::usage_error(&message));
+            return Ok(2);
+        }
+    };
+
     // Compatibility alias: npm and pnpm treat `install <pkg>` / `i <pkg>` (and
     // the global form `install -g <pkg>`) as a package add. Route that shape
-    // through the engine's `add` implementation, translating npm save/spec/
-    // workspace spellings, before the native argumentless-install variant
+    // through the engine's `add` implementation, translating pnpm's save
+    // spellings, before the native argumentless-install variant
     // rejects the positional / `-g` / unknown save flags. Plain `nub install`
     // and `nub install <native-flags>` stay on the native install path.
     if let Some(add_argv) = install_to_add_args(&rest)
@@ -2987,7 +3047,7 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
         return crate::pm_engine::dispatch_verb(spec, &subcommand, &rest[1..], &pm);
     }
 
-    let forwards = matches!(subcommand.as_str(), "run" | "exec" | "watch" | "nubx");
+    let forwards = FORWARDING_SUBCOMMANDS.contains(&subcommand.as_str());
 
     let (prefix, suffix) = if forwards {
         split_subcommand_argv(rest)
@@ -3096,11 +3156,9 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
             // `--include-workspace-root` / `--resume-from` imply a workspace run
             // even without `-r`/`--filter` (they only mean anything across the
             // member set); promote to recursive so run_script routes correctly.
-            let recursive = recursive
-                || parallel
-                || sequential
-                || include_workspace_root
-                || resume_from.is_some();
+            // `--parallel` and `--sequential` are promoted there, once it knows
+            // whether there is a workspace to reach across.
+            let recursive = recursive || include_workspace_root || resume_from.is_some();
             let ws_opts = WorkspaceOpts {
                 recursive,
                 filter,
@@ -3115,6 +3173,7 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
                     workspace_concurrency
                 },
                 parallel,
+                sequential,
                 bail: !no_bail,
                 reverse,
                 // `--sequential` also drops topological ordering (flat set).
@@ -3125,7 +3184,7 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
                 // ORs in `parallel`/concurrency separately.
                 stream,
                 if_present,
-                ignore_scripts,
+                ignore_scripts: ignore_scripts == Some(true),
                 script_shell,
                 aggregate_output,
                 resume_from,
@@ -3177,6 +3236,7 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
                 fail_if_no_match,
                 workspace_concurrency,
                 parallel,
+                sequential: false,
                 bail: false,
                 reverse: false,
                 sort: !parallel,
@@ -3269,6 +3329,7 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
                     fail_if_no_match,
                     workspace_concurrency,
                     parallel,
+                    sequential: false,
                     bail: false,
                     reverse: false,
                     sort: !parallel,
@@ -3422,11 +3483,9 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
         }),
         Some(Command::Upgrade {
             version,
-            canary,
-            stable,
             dry_run,
             yes,
-        }) => run_upgrade(version.as_deref(), canary, stable, dry_run, yes),
+        }) => run_upgrade(version.as_deref(), dry_run, yes),
         Some(Command::Help { command }) => {
             // `nub help <cmd>` routes to that command's help; `nub help` alone →
             // the curated top-level page. Same router as `nub <cmd> -h`.
@@ -3434,12 +3493,22 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
             run_help(sub, false);
             Ok(0)
         }
+        // A `-g` the routing above did not see as a word of its own, inside a
+        // cluster with a value flag (`-gCdir`): the same `add` as a whole `-g`.
+        Some(Command::Install { global: true, .. }) => {
+            let spec = crate::pm_engine::lookup_verb("add").expect("add is an engine verb");
+            let pm = suggest_package_manager(&env::current_dir()?);
+            crate::pm_engine::dispatch_verb(spec, &subcommand, &parser_argv[2..], &pm)
+        }
         Some(Command::Install {
             frozen_lockfile,
             no_frozen_lockfile,
             prefer_frozen_lockfile,
+            no_prefer_frozen_lockfile,
+            fix_lockfile,
             prod,
             dev,
+            global: _,
             ignore_scripts,
             pnpmfile,
             global_pnpmfile,
@@ -3467,6 +3536,8 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
                 frozen_lockfile,
                 no_frozen_lockfile,
                 prefer_frozen_lockfile,
+                no_prefer_frozen_lockfile,
+                fix_lockfile,
                 prod,
                 dev,
                 ignore_scripts,
@@ -3540,10 +3611,10 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
 /// `nubr` — the unified runner: a file, a `package.json` script, or an installed
 /// bin, resolved most-specific-first under one name. It is the command
 /// `@nubjs/runner` ships, and this arm runs the SAME `runtime/nubr.mjs` out of the
-/// embedded runtime on the resolved Node, so the binary alias and the npm package
-/// behave identically by construction; nothing about resolution or the spawn is
-/// reimplemented here. The full CLI keeps its three verbs (`nub <file>`, `nub
-/// run`, `nubx`) — this is the one-bin shape, not a change to them.
+/// embedded runtime on the resolved Node. A standalone `--snapshot-blob` launch
+/// skips the runner process and starts Node with the runner's own preload. The
+/// full CLI keeps its three verbs (`nub <file>`, `nub run`, `nubx`) — this is the
+/// one-bin shape, not a change to them.
 fn run_nubr() -> Result<i32> {
     let args: Vec<String> = env::args().skip(1).collect();
     // `nubr.mjs` reads its version from the package.json beside it, which the
@@ -3561,14 +3632,43 @@ fn run_nubr() -> Result<i32> {
         .context("nubr: the nub runtime could not be located")?;
     let mut cmd = std::process::Command::new(node.path.as_str());
     nub_core::node::discovery::mark_node_launch(&mut cmd, node.path.as_std_path());
-    cmd.arg(runtime.join("nubr.mjs"))
-        .args(&args)
-        .stdin(std::process::Stdio::inherit())
+    let watch_flags = nub_core::node::spawn::lift_inherited_watch_flags(&mut cmd);
+
+    // For a lone `--snapshot-blob`, the runner's `runFile` would only prepend its
+    // `--import` preload, so do that here and save the runner's own Node start.
+    // The preload is not optional: a blob with no deserialize main function runs
+    // a script from stdin (or the REPL) on the restored state, and that script
+    // needs the loader. A self-starting blob never runs preloads. Inherited watch
+    // flags stay on the runner, which keeps them off the child it starts.
+    if is_standalone_snapshot_args(&args) && watch_flags.is_empty() {
+        let register = runtime.join("loader-register.mjs");
+        cmd.arg("--import")
+            .arg(nub_core::node::spawn::file_url_for_path(
+                &register.to_string_lossy(),
+            ))
+            .args(&args);
+    } else {
+        cmd.args(watch_flags)
+            .arg(runtime.join("nubr.mjs"))
+            .args(&args);
+    }
+    cmd.stdin(std::process::Stdio::inherit())
         .stdout(std::process::Stdio::inherit())
         .stderr(std::process::Stdio::inherit());
     let status = nub_core::node::spawn::status_forwarding_signals(&mut cmd)
         .with_context(|| format!("nubr: failed to spawn {}", node.path))?;
     Ok(nub_core::node::spawn::exit_code_from_status(&status))
+}
+
+/// `--snapshot-blob <path>` with nothing else. Node also reads the option as
+/// `--snapshot_blob`. A malformed form still matches, so Node reports it.
+fn is_standalone_snapshot_args(args: &[String]) -> bool {
+    let is_flag = |arg: &str| arg == "--snapshot-blob" || arg == "--snapshot_blob";
+    match args {
+        [flag] => is_flag(flag) || flag.split_once('=').is_some_and(|(name, _)| is_flag(name)),
+        [flag, blob] => is_flag(flag) && !blob.starts_with('-'),
+        _ => false,
+    }
 }
 
 fn run_nubx() -> Result<i32> {
@@ -3826,11 +3926,10 @@ fn verify_deps_env_choice(
     }
 }
 
-/// nub's OWN value space, deliberately a subset of pnpm's: `install` and
-/// `prompt` are absent because they exist only on the pnpm-mirroring surfaces
-/// (`.npmrc`, `pnpm-workspace.yaml`), where accepting what the incumbent accepts
-/// is the point. Neither is implemented, so accepting one here would do
-/// something other than what it says — what `nub.jsonc` rejects them for.
+/// nub's OWN value space, the same one `nub.jsonc` takes: pnpm's `prompt` is
+/// absent because nub has no interactive confirm, so accepting it would do
+/// something other than what it says. It still reaches the policy through the
+/// pnpm-mirroring surfaces (`.npmrc`, `pnpm-workspace.yaml`).
 fn parse_verify_deps_env(raw: &str) -> Option<crate::project_config::VerifyDeps> {
     use crate::project_config::VerifyDeps;
 
@@ -3839,6 +3938,7 @@ fn parse_verify_deps_env(raw: &str) -> Option<crate::project_config::VerifyDeps>
         "true" => Some(VerifyDeps::Enabled(true)),
         "warn" => Some(VerifyDeps::Warn),
         "error" => Some(VerifyDeps::Error),
+        "install" => Some(VerifyDeps::Install),
         _ => None,
     }
 }
@@ -4028,9 +4128,14 @@ fn prepare_preload_chain(
     node: &nub_core::node::discovery::ResolvedNode,
     fold: FoldInherited,
 ) -> Result<Option<nub_core::node::spawn::PreloadInjection>> {
-    let Some(root) = runtime.preload_root.clone() else {
-        return Ok(None);
-    };
+    // Written below whenever this launch has a chainer to carry. One left over from the
+    // snapshot would run preloads a child took out of its `NODE_OPTIONS`.
+    runtime.preload_chain = None;
+    let mappers: Vec<String> = runtime
+        .content_mappers
+        .iter()
+        .flat_map(crate::content_mappers::Discovered::registration_order)
+        .collect();
     // Preload entries reaching nub through an INHERITED NODE_OPTIONS are folded into
     // the same chainers as the config's, so the child ends up with at most one
     // `--require` and one `--import` no matter how many arrive. Without this an
@@ -4043,22 +4148,72 @@ fn prepare_preload_chain(
     };
     let (_, inherited_requires, inherited_imports) =
         nub_core::node::spawn::split_inherited_preloads(&inherited);
-    if runtime.preload.is_empty() && inherited_requires.is_empty() && inherited_imports.is_empty() {
+    // What a folded entry leaves behind is only a chainer, and a descendant `node`
+    // writes its own, so the entries travel in the snapshot. Otherwise that rewrite,
+    // and the carried chain it resets, drop an ambient preload from the whole subtree.
+    // Resolved now because a descendant's CWD may differ from the one Node would use.
+    //
+    // They hold only while this launch continues its parent's invocation. A child whose
+    // `NODE_OPTIONS` lost Nub's token cleared or replaced the value, and as under plain
+    // Node what it left is all that runs. The watch path keeps ambient entries on the
+    // inherited value, so it has nothing to carry either.
+    if (!runtime.folded_requires.is_empty() || !runtime.folded_imports.is_empty())
+        && (fold == FoldInherited::No || !continues_parent_invocation(node))
+    {
+        runtime.folded_requires.clear();
+        runtime.folded_imports.clear();
+    }
+    for (folded, entries, esm) in [
+        (&mut runtime.folded_requires, inherited_requires, false),
+        (&mut runtime.folded_imports, inherited_imports, true),
+    ] {
+        let resolver = bare_preload_resolver(esm);
+        for entry in entries {
+            let entry = resolve_bare_preload(&resolver, &entry);
+            if !folded.contains(&entry) {
+                folded.push(entry);
+            }
+        }
+    }
+    let inherited_requires = runtime.folded_requires.clone();
+    let inherited_imports = runtime.folded_imports.clone();
+    let own_entries = !runtime.preload.is_empty()
+        || !inherited_requires.is_empty()
+        || !inherited_imports.is_empty();
+    let has_mappers = !mappers.is_empty();
+    if !own_entries && !has_mappers {
         return Ok(None);
     }
+    let root = if own_entries {
+        runtime.preload_root.clone()
+    } else {
+        runtime
+            .content_mappers
+            .as_ref()
+            .and_then(|found| found.chain_root.clone())
+            .or_else(|| runtime.preload_root.clone())
+    };
+    let Some(root) = root else {
+        return Ok(None);
+    };
 
     // Which channel the CONFIG entries ride. Unchanged from the per-entry router it
     // replaced: a `.cjs`-only list keeps `--require`'s synchronous entry semantics,
     // anything else needs the async channel (and the compat tier is always async).
-    // Folding an inherited `--import` makes nub force the async loader-worker tier on
-    // the broken-compose band (see the folded-import marker in spawn.rs) — and Node
-    // RE-RUNS every `--require` preload inside that worker's realm. So whenever a
-    // loader worker is coming, everything rides the ESM chain, which loader workers
-    // skip. Same rule the compat tier already needs, for the same reason.
+    // A folded inherited `--import` puts the runtime on the async loader-worker tier on
+    // the broken-compose band (`foldedImportPresent` in preload-common.cjs reads this
+    // same list from the snapshot) — and Node RE-RUNS every `--require` preload inside
+    // that worker's realm. So whenever a loader worker is coming, everything rides the
+    // ESM chain, which loader workers skip. Same rule the compat tier already needs,
+    // for the same reason.
     let async_tier_coming = !inherited_imports.is_empty()
         && nub_core::node::spawn::force_async_tier_env(&node.version, ["--import"]).is_some();
+    // Mapper registers are `--import` entries, and an explicit entry must register
+    // AFTER them to take precedence, so their presence puts the config on the ESM
+    // chain too.
     let config_is_esm = !node.version.supports_augmentation()
         || async_tier_coming
+        || has_mappers
         || runtime.preload.iter().any(|spec| {
             !std::path::Path::new(spec)
                 .extension()
@@ -4070,6 +4225,22 @@ fn prepare_preload_chain(
     // (every `--require` before any `--import`) still separates the two channels.
     let mut cjs: Vec<String> = Vec::new();
     let mut esm: Vec<String> = Vec::new();
+    // tsconfig mapper registers first, so the user's own `preload` entries register
+    // later and answer first (`registerHooks` is last-registered-first). A register
+    // the user also lists in `preload` loads once, where they listed it.
+    let mut mapper_entries = 0;
+    if has_mappers {
+        let resolver = bare_preload_resolver(true);
+        let explicit: Vec<_> = runtime
+            .preload
+            .iter()
+            .filter_map(|spec| std::fs::canonicalize(resolve_bare_preload(&resolver, spec)).ok())
+            .collect();
+        esm.extend(mappers.into_iter().filter(|register| {
+            std::fs::canonicalize(register).map_or(true, |real| !explicit.contains(&real))
+        }));
+        mapper_entries = esm.len();
+    }
     if config_is_esm {
         esm.extend(runtime.preload.iter().cloned());
     } else {
@@ -4089,14 +4260,33 @@ fn prepare_preload_chain(
     }
     esm.extend(inherited_imports);
 
+    let mapper_options = runtime
+        .content_mappers
+        .as_ref()
+        .filter(|_| has_mappers)
+        .map(crate::content_mappers::Discovered::options_by_file);
     let dir = root.join("node_modules").join(".nub");
-    if !cjs.is_empty() || !esm.is_empty() {
-        std::fs::create_dir_all(&dir).with_context(|| {
-            format!("could not create the preload chainer dir {}", dir.display())
-        })?;
-    }
-    let cjs_path = write_preload_chain(&dir, false, &cjs)?;
-    let esm_path = write_preload_chain(&dir, true, &esm)?;
+    let write_to = |dir: &Path| -> Result<(Option<PathBuf>, Option<PathBuf>)> {
+        if !cjs.is_empty() || !esm.is_empty() {
+            std::fs::create_dir_all(dir).with_context(|| {
+                format!("could not create the preload chainer dir {}", dir.display())
+            })?;
+        }
+        Ok((
+            write_preload_chain(dir, false, &cjs, 0, None)?,
+            write_preload_chain(dir, true, &esm, mapper_entries, mapper_options.as_ref())?,
+        ))
+    };
+    // A mapper-only chain holds nothing but absolute paths, so it works from anywhere.
+    // A read-only deployment that nobody told to preload anything must keep running,
+    // so it falls back to Nub's cache, which that run already needs writable.
+    let (cjs_path, esm_path) = match write_to(&dir) {
+        Err(error) if !own_entries => match nub_core::node::discovery::cache_dir() {
+            Some(cache) => write_to(&cache.join("preload-chains").join(".nub"))?,
+            None => return Err(error),
+        },
+        written => written?,
+    };
 
     // nub's own preload carries whichever chainer matches its channel, so that one
     // costs no token at all; the other gets the single token of its name.
@@ -4113,7 +4303,7 @@ fn prepare_preload_chain(
         tokened.map(|(flag, path)| nub_core::node::spawn::PreloadInjection {
             flag,
             value: if flag == "--import" {
-                nub_core::node::spawn::file_url_for(&path.to_string_lossy())
+                nub_core::node::spawn::file_url_for_path(&path.to_string_lossy())
             } else {
                 path.to_string_lossy().into_owned()
             },
@@ -4122,24 +4312,62 @@ fn prepare_preload_chain(
     )
 }
 
+fn continues_parent_invocation(node: &nub_core::node::discovery::ResolvedNode) -> bool {
+    nub_core::node::spawn::current_nub_binary()
+        .is_ok_and(|binary| nub_core::node::spawn::is_reentrant_launch(&binary, &node.version))
+}
+
 /// Write one chainer, or `Ok(None)` when it would be empty.
 ///
 /// Entries are emitted as literal statements in order. A bare specifier stays bare so
 /// Node resolves it; an absolute path on the ESM side becomes a `file://` URL, because
 /// Windows rejects a raw `C:\...` as an ESM specifier (ERR_UNSUPPORTED_ESM_URL_SCHEME)
 /// where POSIX would have tolerated it.
-fn write_preload_chain(dir: &Path, esm: bool, entries: &[String]) -> Result<Option<PathBuf>> {
+///
+/// The file is named for a hash of its body. Runs in one project can carry different
+/// entries at once (two inherited `--import`s, two workspace members sharing a hoisted
+/// `node_modules` with different mappers), and a long-lived process re-reads its
+/// chainer each time it forks, so a shared name would hand one run the other's
+/// preloads. A re-entrant launch whose chainer differs puts its own in place of the
+/// inherited one.
+///
+/// The first `mapper_entries` entries are tsconfig mapper registers, on the ESM side
+/// only. `mapper_options` is `Some` when the run has any, even if the user's `preload`
+/// lists them all.
+///
+/// Only those entries may fail quietly. A `preload` line is something the user asked
+/// to run, so its failure is theirs to see. Nobody asked for a discovered register on
+/// this run: real ones call `registerHooks` unguarded, which Nub's Node floor lacks,
+/// and that must not take down a file importing nothing mapped. A Node that has the
+/// API still fails with the register's own stack, as `node --import` does. The check
+/// reads the default export because a named import is a link error on those Nodes.
+///
+/// A register with tsconfig `options` sees them in its variable only while its module
+/// evaluates. Left in the inherited environment, one value could not serve two
+/// registers, and it would reach the application and every process it starts.
+fn write_preload_chain(
+    dir: &Path,
+    esm: bool,
+    entries: &[String],
+    mapper_entries: usize,
+    mapper_options: Option<&std::collections::HashMap<PathBuf, String>>,
+) -> Result<Option<PathBuf>> {
     if entries.is_empty() {
         return Ok(None);
     }
     let mut body = String::from(
-        "// Generated by nub from `nub.jsonc` `preload` and any inherited NODE_OPTIONS\n\
-         // preload flags. Regenerated every run; do not edit. One module instead of one\n\
-         // token per entry — see vercel/next.js#96582.\n",
+        "// Generated by nub from tsconfig `contentMappers`, `nub.jsonc` `preload` and any\n\
+         // inherited NODE_OPTIONS preload flags. Regenerated every run; do not edit. One\n\
+         // module instead of one token per entry — see vercel/next.js#96582.\n",
     );
+    if mapper_entries > 0 {
+        body.push_str("import nodeModule from \"node:module\";\n");
+    }
     let resolver = bare_preload_resolver(esm);
-    for spec in entries {
+    for (index, spec) in entries.iter().enumerate() {
         let spec = resolve_bare_preload(&resolver, spec);
+        let options =
+            mapper_options.and_then(|options| options.get(&std::fs::canonicalize(&spec).ok()?));
         let spec = if esm && Path::new(&spec).is_absolute() {
             nub_core::node::spawn::file_url_for(&spec)
         } else {
@@ -4153,20 +4381,41 @@ fn write_preload_chain(dir: &Path, esm: bool, entries: &[String]) -> Result<Opti
             // entry before starting the next, but STATIC imports of sibling modules
             // may interleave, so an entry with top-level await would let a later one
             // land first. Sequential dynamic import reproduces the token ordering.
-            body.push_str(&format!("await import({literal});\n"));
+            let load = if index < mapper_entries {
+                format!(
+                    "try {{ await import({literal}); }} catch (error) \
+                     {{ if (typeof nodeModule.registerHooks === \"function\") throw error; }}"
+                )
+            } else {
+                format!("await import({literal});")
+            };
+            if let Some(options) = options {
+                let var = crate::content_mappers::OPTIONS_ENV;
+                let value = serde_json::to_string(options)?;
+                body.push_str(&format!(
+                    "{{ const ambient = process.env.{var}; process.env.{var} = {value}; \
+                     try {{ {load} }} finally {{ if (ambient === undefined) \
+                     delete process.env.{var}; else process.env.{var} = ambient; }} }}\n"
+                ));
+            } else {
+                body.push_str(&load);
+                body.push('\n');
+            }
         } else {
             body.push_str(&format!("require({literal});\n"));
         }
     }
-    let name = if esm {
-        "preload-chain.mjs"
-    } else {
-        "preload-chain.cjs"
+    let extension = if esm { "mjs" } else { "cjs" };
+    let name = {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        body.hash(&mut hasher);
+        format!("preload-chain.{:016x}.{extension}", hasher.finish())
     };
-    let path = dir.join(name);
-    // Write via a sibling temp file so a concurrent nub in the same project can never
-    // observe a half-written chainer.
-    let tmp = dir.join(format!("{name}.{}.tmp", std::process::id()));
+    let path = dir.join(&name);
+    // Write via a sibling temp file so a concurrent nub writing the same chainer can
+    // never observe a half-written one.
+    let tmp = dir.join(format!("{name}.{}.tmp", nub_core::rand_suffix()));
     std::fs::write(&tmp, body)
         .with_context(|| format!("could not write the preload chainer {}", tmp.display()))?;
     std::fs::rename(&tmp, &path)
@@ -4179,8 +4428,7 @@ fn write_preload_chain(dir: &Path, esm: bool, entries: &[String]) -> Result<Opti
 /// `.cjs` one) — the same conditions Node itself would use for that flag. That set
 /// includes [`NUB_CONDITION`], because this resolves a specifier the child Node
 /// would otherwise resolve for itself, with the `nub` condition already on its argv.
-///
-fn bare_preload_resolver(esm: bool) -> oxc_resolver::Resolver {
+pub(crate) fn bare_preload_resolver(esm: bool) -> oxc_resolver::Resolver {
     oxc_resolver::Resolver::new(oxc_resolver::ResolveOptions {
         condition_names: vec![
             "node".to_string(),
@@ -4299,26 +4547,16 @@ fn entry_tsconfig_dir(args: &[String], cwd: &Path, node_options: &[String]) -> O
     if real.components().any(|c| c.as_os_str() == "node_modules") {
         return None;
     }
+    // In the order Node reads them: the child's NODE_OPTIONS (the config's options,
+    // then the inherited value), then argv.
     let inherited = env::var("NODE_OPTIONS").unwrap_or_default();
-    let preserve_main = args[..at]
-        .iter()
-        .chain(node_options)
-        .map(String::as_str)
-        .chain(
-            nub_core::node::spawn::split_node_options(&inherited)
-                .iter()
-                .map(String::as_str),
-        )
-        .any(is_preserve_symlinks_main);
+    let inherited = nub_core::node::spawn::split_node_options(&inherited);
+    let preserve_main = nub_core::node::spawn::option_enabled(
+        node_options.iter().chain(&inherited).chain(&args[..at]),
+        "--preserve-symlinks-main",
+    );
     let entry = if preserve_main { joined } else { real };
     entry.parent().map(Path::to_path_buf)
-}
-
-/// Node treats `_` and `-` as the same character in an option name, so
-/// `--preserve_symlinks_main` is the same flag.
-fn is_preserve_symlinks_main(flag: &str) -> bool {
-    flag.strip_prefix("--")
-        .is_some_and(|name| name.replace('_', "-") == "preserve-symlinks-main")
 }
 
 /// Refuse the run when the tsconfig governing `dir` will not parse.
@@ -4468,8 +4706,7 @@ pub(crate) fn runtime_node_options_with(
     // contradicted by this, since conditions are a SET and it is the order of keys
     // inside `exports` that decides which one wins.
     //
-    // Anchored at the CWD, which is where nub already discovers `nub.jsonc` from and
-    // where Node resolves a bare `--import`/`--require` specifier from — one rule, and
+    // Read from the entry's tsconfig when there is a file entry, else the CWD's, and
     // it reaches a `customConditions` declared in the base config a leaf package
     // `extends`. Skipped entirely in compat mode by the caller, like every other
     // config-derived flag.
@@ -4487,17 +4724,36 @@ pub(crate) fn runtime_node_options_with(
         // other config-derived behavior. The lifecycle path (`BestEffort`) is the one
         // exception, and it takes the same "guess at nothing" line: no conditions at
         // all from a config it cannot read.
-        let conditions = match tsconfig_gate {
-            TsconfigGate::Required => {
-                ensure_tsconfig_parses(&cwd, explicit)?;
-                nub_tsconfig::custom_conditions(&cwd, explicit)
+        match tsconfig_gate {
+            TsconfigGate::Required => ensure_tsconfig_parses(&cwd, explicit)?,
+            // Settled quietly even with a file entry: the addon in the child reads
+            // the config under Node's spelling of the path, which on Windows keeps
+            // the CWD's 8.3 short form (`RUNNER~1`) where the entry directory is
+            // canonical, so the CWD spelling has to be in `REPORTED_ENV` too.
+            TsconfigGate::BestEffort => {
+                nub_tsconfig::probe_diagnostics(&cwd, explicit);
             }
-            TsconfigGate::BestEffort
-                if nub_tsconfig::probe_diagnostics(&cwd, explicit).is_empty() =>
-            {
-                nub_tsconfig::custom_conditions(&cwd, explicit)
+        }
+        // With a file entry, the entry's own tsconfig supplies the conditions, alone:
+        // `nub app/main.ts` from the root resolves the way `cd app && nub main.ts`
+        // does. A `--conditions` flag works on every Node version and reaches a
+        // dependency's imports, which a condition the addon passes from its resolve
+        // hook does not. No refusal for the entry here — the entry gate in the caller
+        // owns that — so a config that will not read just contributes nothing.
+        let source = runtime.content_mapper_anchor.as_deref().map_or_else(
+            || cwd.to_string(),
+            |anchor| anchor.to_string_lossy().into_owned(),
+        );
+        let readable = match tsconfig_gate {
+            TsconfigGate::Required => nub_tsconfig::diagnostics(&source, explicit).is_empty(),
+            TsconfigGate::BestEffort => {
+                nub_tsconfig::probe_diagnostics(&source, explicit).is_empty()
             }
-            TsconfigGate::BestEffort => Vec::new(),
+        };
+        let conditions = if readable {
+            nub_tsconfig::custom_conditions(&source, explicit)
+        } else {
+            Vec::new()
         };
         for condition in conditions {
             // A condition name with whitespace is a user error in THEIR tsconfig that
@@ -4512,6 +4768,8 @@ pub(crate) fn runtime_node_options_with(
         }
     }
 
+    discover_content_mappers(runtime, tsconfig_gate);
+
     for preload in &runtime.preload {
         if preload.is_empty() || preload.contains('\0') {
             bail!("nub.jsonc `preload` entries must be non-empty paths or module specifiers");
@@ -4520,7 +4778,9 @@ pub(crate) fn runtime_node_options_with(
     // ONE synthesized chainer instead of a token per entry — see prepare_preload_chain
     // for why (vercel/next.js#96582) and where the chainer has to live.
     if let Some(injection) = prepare_preload_chain(runtime, node, fold)? {
-        options.push(injection.node_options_token());
+        // Unquoted: everything that writes this list to NODE_OPTIONS quotes each option,
+        // and quoting twice hands Node a specifier that starts with `"`.
+        options.push(format!("{}={}", injection.flag, injection.value));
     }
 
     if let Some(tsconfig) = runtime.tsconfig.as_deref()
@@ -4532,6 +4792,48 @@ pub(crate) fn runtime_node_options_with(
     Ok(options)
 }
 
+/// Fill in the run's tsconfig `contentMappers` registers ([`crate::content_mappers`]).
+///
+/// The anchor is the run's ENTRY directory when it has one: an entry is transformed
+/// against its own directory's tsconfig, which is also the config `tsc` and the
+/// editor check it with, so `nub sub/main.ts` from the parent directory loads `sub`'s
+/// mappers. A `nub run` script anchors at its package, where the script runs, so a
+/// recursive run gives each member its own. Anything else has the CWD, where
+/// `nub.jsonc`, `customConditions` and a bare `preload` are already read from.
+///
+/// A descendant `node` adds to what it inherited instead of replacing it: a root
+/// script running `node apps/web/server.ts` needs `apps/web`'s mappers even though
+/// the root's tsconfig lists none. Its new chainer takes the inherited one's place on
+/// `NODE_OPTIONS` (`spawn.rs`, `reentrant_node_options`). With no entry there is
+/// nothing new to ask about, so a descendant's CWD is not consulted.
+///
+/// A config that will not read in full contributes nothing: under `Required` a gate
+/// refuses that run anyway (`ensure_tsconfig_parses`), and the lifecycle path guesses
+/// at nothing, as with conditions.
+fn discover_content_mappers(
+    runtime: &mut crate::project_config::RuntimeConfig,
+    tsconfig_gate: TsconfigGate,
+) {
+    let inherited = runtime.content_mappers.is_some();
+    let anchor = runtime
+        .content_mapper_anchor
+        .clone()
+        .or_else(|| (!inherited).then(|| std::env::current_dir().ok()).flatten());
+    let found = runtime.content_mappers.get_or_insert_with(Default::default);
+    let Some(anchor) = anchor else {
+        return;
+    };
+    let anchor = anchor.to_string_lossy();
+    let explicit = runtime.tsconfig.as_deref();
+    let readable = match tsconfig_gate {
+        TsconfigGate::Required => nub_tsconfig::diagnostics(&anchor, explicit).is_empty(),
+        TsconfigGate::BestEffort => nub_tsconfig::probe_diagnostics(&anchor, explicit).is_empty(),
+    };
+    if readable {
+        found.merge(crate::content_mappers::discover(&anchor, explicit));
+    }
+}
+
 fn validate_runtime_node_option(
     value: &str,
     accepted: Option<&BTreeSet<String>>,
@@ -4541,8 +4843,18 @@ fn validate_runtime_node_option(
         bail!("nub.jsonc `nodeOptions` entry `{value}` must be one complete Node option token");
     }
     let name = value.split_once('=').map_or(value, |(name, _)| name);
+    // This field reaches every Node below the launched one, including those nub never
+    // starts itself, so nothing can move the flag out of their way as it can for an
+    // inherited variable.
+    if nub_core::node::argv::starts_watch_mode(value) {
+        bail!(
+            "nub.jsonc `nodeOptions` option `{name}` would start watch mode in every Node process below this one\n\
+             \x20\x20Run `nub watch <file>` to watch a file"
+        );
+    }
+    // The set holds Node's own spellings; `has()` on Node's copy reads `_` as `-`.
     if let Some(accepted) = accepted
-        && !accepted.contains(name)
+        && !accepted.contains(&nub_core::node::spawn::option_name(value))
     {
         // `accepted` is `allowedNodeEnvironmentFlags`, which is NARROWER than the
         // flags Node supports — this field ships through NODE_OPTIONS, and Node
@@ -4560,7 +4872,12 @@ fn validate_runtime_node_option(
 pub(crate) fn runtime_config_json(
     runtime: &crate::project_config::RuntimeConfig,
 ) -> Result<String> {
-    serde_json::to_string(runtime).context("could not serialize the resolved runtime config")
+    // JSON carries only UTF-8, and a path that isn't leaves the runtime to its own rule.
+    let runtime = crate::project_config::RuntimeConfig {
+        cache_root: nub_core::node::discovery::cache_dir().filter(|root| root.to_str().is_some()),
+        ..runtime.clone()
+    };
+    serde_json::to_string(&runtime).context("could not serialize the resolved runtime config")
 }
 
 /// [`nub_core::node::spawn::apply_expected_augmentation_marker`] against a child
@@ -4939,6 +5256,7 @@ fn run_file_in_dir(args: &[String], compat_mode: bool, cwd: &Path, exec_ua: bool
     let (runtime_node_options, runtime_v8_flags) = if compat_mode {
         (Vec::new(), Vec::new())
     } else {
+        runtime.content_mapper_anchor = entry_tsconfig_dir(args, cwd, &runtime.node_options);
         let options = runtime_node_options(&mut runtime, &node)?;
         // `runtime_node_options` anchors its own check at the CWD, which is the config
         // `nub.jsonc` and a bare preload specifier resolve against. The ENTRY can sit
@@ -4965,7 +5283,11 @@ fn run_file_in_dir(args: &[String], compat_mode: bool, cwd: &Path, exec_ua: bool
     // `!compat_mode`, so `--node` skips it regardless).
     let pnp_ctx = nub_core::pnp::detect(cwd);
     let config = nub_core::node::spawn::SpawnConfig {
-        runtime_has_preloads: !runtime.preload.is_empty(),
+        runtime_has_preloads: !runtime.preload.is_empty()
+            || runtime
+                .content_mappers
+                .as_ref()
+                .is_some_and(|found| !found.registers.is_empty()),
         // Put the loader in front of Node when one owns this project — unless the
         // loader is what this very spawn runs, in which case it is about to own
         // the environment for everything below it and a wrap would only resolve
@@ -5030,9 +5352,12 @@ fn run_script(
         return Ok(0);
     };
 
-    // Workspace-wide execution: -r, --filter, or --parallel. It gates itself,
-    // once it knows the selection is not empty.
-    if ws.recursive || !ws.filter.is_empty() || !ws.filter_prod.is_empty() || ws.parallel {
+    // Workspace-wide execution: -r, --filter, and, where there is a workspace,
+    // --parallel or --sequential. In a package outside any workspace those two
+    // schedule its own scripts (`nub run --sequential '/^build:/'`), as in pnpm.
+    // It gates itself, once it knows the selection is not empty.
+    let scheduled_across = (ws.parallel || ws.sequential) && project.workspace_root.is_some();
+    if ws.recursive || !ws.filter.is_empty() || !ws.filter_prod.is_empty() || scheduled_across {
         return run_workspace_target(WorkspaceTarget::Script(script, args), compat_mode, ws);
     }
 
@@ -5199,7 +5524,11 @@ fn run_selected_scripts(
                                 exec_ref,
                                 aggregate,
                             )
-                            .unwrap_or(1);
+                            .unwrap_or_else(|e| {
+                                let err_prefix = format_status_prefix(".", name, idx);
+                                eprintln!("{err_prefix}error: {e}");
+                                1
+                            });
                             if code != 0 {
                                 failed_ref.store(code, AtomicOrdering::Relaxed);
                             }
@@ -5358,6 +5687,11 @@ fn run_workspace_target(
         .map(|(idx, _)| idx)
         .collect();
 
+    // How many workspace projects there are, for pnpm's "Scope:" header. The
+    // workspace root counts too; it is in `members` exactly when `root_idx` is
+    // set, and otherwise (no readable root manifest) is added here.
+    let total_projects = members.len() + usize::from(root_idx.is_none());
+
     // Zero-match handling, as pnpm 12: a filter that selects nothing is an
     // exit-0 no-op reporting the scope and `No projects matched the filters
     // in "<dir>"`, since CI runs selectors like `...[origin/main]` that are
@@ -5373,32 +5707,16 @@ fn run_workspace_target(
         }
         // pnpm reports the scope for `run`, and only the notice for `exec`.
         if matches!(target, WorkspaceTarget::Script(..)) {
-            let total = members.len() + usize::from(root_idx.is_none());
-            eprintln!("Scope: 0 of {total} workspace projects");
+            eprintln!("Scope: 0 of {total_projects} workspace projects");
         }
         eprintln!("{notice}");
         return Ok(0);
     }
 
-    // After the zero-match return: a run of nothing leaves a stale tree alone,
-    // as pnpm's does, where the freshness gate could reinstall it.
-    if matches!(target, WorkspaceTarget::Script(..))
-        && let Some(code) = crate::verify_deps::gate(&project.root, compat_mode)
-    {
-        return Ok(code);
-    }
-
     // pnpm's "Scope:" header (reportScope.ts): how many workspace projects this
-    // run touches out of the total. `total` counts the workspace root too — it
-    // is in `members` only when `--include-workspace-root` appended it
-    // (`root_idx`), otherwise add one for it. Suppressed for a single selected
-    // project (pnpm prints nothing then), and reads "all N" when every project
-    // is selected.
-    let total_projects = if root_idx.is_some() {
-        members.len()
-    } else {
-        members.len() + 1
-    };
+    // run touches out of the total. Suppressed for a single selected project
+    // (pnpm prints nothing then), and reads "all N" when every project is
+    // selected.
     let selected = matched_set.len();
     if selected > 1 {
         if selected == total_projects {
@@ -5455,6 +5773,33 @@ fn run_workspace_target(
                 bail!("--resume-from: \"{resume_pkg}\" is not in the selected package set");
             }
         }
+    }
+
+    // After the zero-match return and `--resume-from`: a run of nothing leaves a
+    // stale tree alone, as pnpm's does, where the freshness gate could reinstall
+    // it. The members walked are the ones that will execute — a member without
+    // the script is skipped below, so its tree cannot fail or trigger an
+    // install. Bins gate here too: a member's bin lookup fails before its launch
+    // could.
+    let targets: Vec<nub_core::workspace::detect::Project> = chunks
+        .iter()
+        .flatten()
+        .map(|&idx| &members[idx])
+        .filter(|m| match &target {
+            WorkspaceTarget::Script(script, _) => {
+                nub_core::workspace::scripts::resolve_script(&m.manifest, script).is_some()
+            }
+            WorkspaceTarget::Bin { .. } => true,
+        })
+        .map(|m| nub_core::workspace::detect::Project {
+            root: m.dir.clone(),
+            workspace_root: Some(ws_root.to_path_buf()),
+            manifest: m.manifest.clone(),
+        })
+        .collect();
+    if let Some(code) = crate::verify_deps::gate_with_members(&project.root, &targets, compat_mode)
+    {
+        return Ok(code);
     }
 
     // Resolve concurrency. --parallel defaults to unlimited but
@@ -5954,6 +6299,19 @@ enum StreamMode {
 /// relocates `nub.exe`. Must match `SHELL_SUBDIR` in `npm/nub/bin/launch.js`.
 const NUB_SHELL_SUBDIR: &str = "nub-sh";
 
+/// How the bundled busybox runs a script body: its `sh` applet, which a multi-call
+/// binary needs named ahead of `-c`, and `-X`.
+///
+/// Without `-X`, busybox-w32's `ash` rewrites `\` to `/` in every variable it
+/// imports, and the program it starts inherits the rewritten value. npm, pnpm, yarn
+/// and bun all hand a script's children the environment as Windows set it. The
+/// rewrite gave them `os.homedir()` as `C:/Users/me`, and it broke Nub's own
+/// plumbing, which reads back what it wrote: the preload in `NODE_OPTIONS` no longer
+/// matched the re-entrancy key, so every `node` a script started augmented a second
+/// time. The cost is busybox's convenience for a body that globs through a variable
+/// (`$TEMP/*.log`), which cmd.exe never offered either.
+pub(crate) const BUSYBOX_SH_ARGS: [&str; 3] = ["sh", "-X", "-c"];
+
 /// Resolve the bundled busybox-w32 POSIX-`sh` sidecar that backs every script body
 /// nub runs on Windows — `nub run` here, and dependency lifecycle scripts through the
 /// engine-context default `pm_engine` installs (`apply_lifecycle_script_shell`).
@@ -6092,6 +6450,7 @@ fn build_script_command(
         // npmrc first so nub.jsonc `nodeOptions` wins a conflicting flag under
         // Node's last-wins rule. See npmrc_script_node_options.
         let mut options = npmrc_script_node_options(&project.root);
+        runtime.content_mapper_anchor = Some(project.root.clone());
         options.extend(runtime_node_options(&mut runtime, &node)?);
         options
     };
@@ -6124,7 +6483,7 @@ fn build_script_command(
     // script body runs identically on macOS/Linux/Windows and a future OS sandbox
     // can confine it (an in-process interpreter could do neither). This replaces
     // the former implicit `cmd.exe` default. busybox is a multi-call binary, so
-    // its `sh` applet name precedes `-c`; every other shell here takes plain `-c`.
+    // it runs as [`BUSYBOX_SH_ARGS`]; every other shell here takes plain `-c`.
     // The engine's dependency-lifecycle spawn resolves the same sidecar the same
     // way (`pm_engine::apply_lifecycle_script_shell`), so one POSIX script body
     // behaves identically whether `nub run` or a `postinstall` runs it.
@@ -6133,7 +6492,7 @@ fn build_script_command(
         .or_else(|| nub_core::workspace::scripts::script_shell(&project.root));
     let (shell, shell_args): (String, Vec<&str>) = match custom_shell {
         Some(ref s) => (s.clone(), vec!["-c"]),
-        None if cfg!(windows) => (resolve_bundled_busybox()?, vec!["sh", "-c"]),
+        None if cfg!(windows) => (resolve_bundled_busybox()?, BUSYBOX_SH_ARGS.to_vec()),
         None => ("sh".to_string(), vec!["-c"]),
     };
     // Only the bundled busybox needs the casing prologue below: a `--script-shell`
@@ -6260,11 +6619,17 @@ fn build_script_command(
     // their V8 blobs instead of reparsing. User-set values are untouched —
     // they're already in the inherited env and this only fills the unset case.
     // Remembered either way: the ownership marker below has to record the value
-    // the child will actually see, ambient or nub-supplied.
+    // the child will actually see, ambient or nub-supplied. When augmenting, Nub's
+    // dir rides that marker alone, as spawn_node hands it over: the script's
+    // preloaded node processes enable it after bootstrap unless they collect
+    // coverage, where NODE_COMPILE_CACHE would warm every one at bootstrap.
+    // Without the preload, only the variable reaches Node.
     let expected_compile_cache = match std::env::var_os("NODE_COMPILE_CACHE") {
         ambient @ Some(_) => ambient,
         None => nub_core::node::spawn::default_compile_cache_dir().inspect(|dir| {
-            command.env("NODE_COMPILE_CACHE", dir);
+            if aug.is_none() {
+                command.env("NODE_COMPILE_CACHE", dir);
+            }
         }),
     };
 
@@ -6789,9 +7154,6 @@ impl PipeReaders {
 /// Concurrently drain stdout + stderr on the CURRENT thread (no second thread),
 /// using `poll(2)` to multiplex the two pipes so a full buffer on either can
 /// never block the other — preserving the no-deadlock guarantee without a thread.
-/// Non-Unix has no `poll` here; it falls back to sequential draining, accepting
-/// the rare large-output deadlock window (the abort this replaces was Linux-only,
-/// and Windows never exhibited the thread-exhaustion bug).
 #[cfg(unix)]
 fn drain_both_inline(
     out: std::process::ChildStdout,
@@ -6860,14 +7222,6 @@ fn drain_both_inline(
         }
         let out_lines = out_pipe.finish();
         let err_lines = err_pipe.map(LinePipe::finish).unwrap_or_default();
-        (out_lines, err_lines)
-    }
-    #[cfg(not(unix))]
-    {
-        // No `poll` — drain sequentially. Safe for the small-output common case;
-        // the thread-exhaustion abort this guards was never seen off Linux.
-        let out_lines = out_policy.run(out);
-        let err_lines = err.map(|e| err_policy.run(e)).unwrap_or_default();
         (out_lines, err_lines)
     }
 }
@@ -6971,7 +7325,7 @@ impl LinePipe {
 }
 
 /// Spawn a script with piped stdout/stderr, prefixing each output line
-/// with `<prefix> <script>: `. Returns (exit_code, collected_output).
+/// with `<prefix> <script>: `. Returns the script's exit code.
 ///
 /// `aggregate` selects the output discipline: `false` streams each line live
 /// (interleaved across packages, the TTY default); `true` buffers the whole
@@ -7175,6 +7529,15 @@ fn list_scripts(manifest: &serde_json::Value) -> String {
     }
 }
 
+/// A watch run's file and arguments as Node gets them. Its first argument is taken as
+/// the file, and may be one of Node's own flags (`nub --watch --test=1 a.js`), so they
+/// take the same rewrite as every other launch.
+fn watched_program(file: &str, args: &[String]) -> Vec<String> {
+    let mut program = vec![file.to_string()];
+    program.extend(args.iter().cloned());
+    nub_core::node::argv::child_safe_modes(&program)
+}
+
 fn run_watch(file: &str, args: &[String]) -> Result<i32> {
     use crate::project_config::RuntimeEnvFile;
 
@@ -7252,11 +7615,11 @@ fn run_watch(file: &str, args: &[String]) -> Result<i32> {
     // zero-augmentation contract of `--node`/compat everywhere else. Version
     // provisioning above still applies (compat = no augmentation, not no-pinning).
     if compat_mode {
-        let mut node_args = vec!["--watch".to_string(), "--watch-preserve-output".to_string()];
-        node_args.push(file.to_string());
-        node_args.extend(args.iter().cloned());
         let mut cmd = std::process::Command::new(node.path.as_str());
         nub_core::node::discovery::mark_node_launch(&mut cmd, node.path.as_std_path());
+        let mut node_args = vec!["--watch".to_string(), "--watch-preserve-output".to_string()];
+        node_args.extend(nub_core::node::spawn::lift_inherited_watch_flags(&mut cmd));
+        node_args.extend(watched_program(file, args));
         cmd.args(&node_args)
             .stdin(std::process::Stdio::inherit())
             .stdout(std::process::Stdio::inherit())
@@ -7267,6 +7630,8 @@ fn run_watch(file: &str, args: &[String]) -> Result<i32> {
         let status = nub_core::node::spawn::status_forwarding_signals(&mut cmd)?;
         return Ok(nub_core::node::spawn::exit_code_from_status(&status));
     }
+    runtime.content_mapper_anchor =
+        entry_tsconfig_dir(&[file.to_string()], &cwd, &runtime.node_options);
     let runtime_node_options = runtime_node_options_with(
         &mut runtime,
         &node,
@@ -7290,8 +7655,9 @@ fn run_watch(file: &str, args: &[String]) -> Result<i32> {
     // lived watcher process never restarts, so it never re-reads `.env`. Injecting
     // every var (the old behavior) therefore froze plain vars across restarts even
     // though Node's own `--env-file` would have live-reloaded them. Fix: inject
-    // ONLY the keys whose `${VAR}` expansion actually changed the raw value (Node's
-    // `--env-file` can't reproduce those); every plain/unexpanded var is delivered
+    // ONLY the keys whose `${VAR}` expansion actually changed the raw value, or
+    // whose line Node's parser misreads (Node's `--env-file` can't reproduce
+    // those); every other var is delivered
     // SOLELY through the `--env-file` args, so editing `.env` is picked up on the
     // next restart, matching `node --watch --env-file=.env`. See the inject loop.
     //
@@ -7329,9 +7695,9 @@ fn run_watch(file: &str, args: &[String]) -> Result<i32> {
     // The base `.env` set, unexpanded — the auto cascade, or the config's source
     // list. Loaded whenever a base source is live, INDEPENDENT of forwarding:
     // `auto_env` below needs it as the injection base even when the files never
-    // reach Node. A single read (rather than a loader plus a second raw loader)
-    // avoids re-parsing every file twice and closes the TOCTOU window where a
-    // file changing between two reads could spuriously inject a plain var.
+    // reach Node. Forwarded files are read a second time below for Node's view
+    // of them; a key edited in the instant between the two reads is injected
+    // with its first-read value, frozen until the watcher restarts.
     let base_raw_env = if no_env_file {
         HashMap::new()
     } else {
@@ -7353,24 +7719,45 @@ fn run_watch(file: &str, args: &[String]) -> Result<i32> {
     };
     // Pre-expand the config/automatic base to the same map the direct file
     // runner produces, then overlay CLI values so they are strongest.
-    let mut env_vars = base_raw_env.clone();
+    let mut env_vars = base_raw_env;
     nub_core::workspace::env::expand_env_map(&mut env_vars);
     overlay_env_file_vars(&mut env_vars);
-    // Raw values that the watched Node receives through forwarded files — the set
-    // the inject loop must SKIP, since injecting a var Node already delivers
-    // freezes it at the startup value (#207). Values absent here must be injected,
-    // while values that differ after expansion are injected with their expanded
-    // form. A family that is not forwarded contributes nothing, which makes
-    // injection its only delivery channel and restores the pre-#207
-    // freeze-at-startup behavior: degraded live-reload, never a dead watcher.
-    let mut forwarded_raw_env = if forward_base {
-        base_raw_env
+    // Node is last-writer-wins, so the auto cascade goes highest-priority LAST
+    // to line up with nub's first-writer-wins. A config `env` source list is
+    // already in user order (later files win, like repeated `--env-file`), and
+    // explicit `--env-file` files keep user order too (#479).
+    let mut forwarded_base: Vec<&Path> = if forward_base {
+        env_file_paths.iter().map(PathBuf::as_path).collect()
     } else {
-        HashMap::new()
+        Vec::new()
     };
-    if forward_explicit && let Some(explicit) = ENV_FILE_VARS_RAW.get() {
-        forwarded_raw_env.extend(explicit.clone());
+    if !config_env_sources {
+        forwarded_base.reverse();
     }
+    let forwarded_explicit: &[(PathBuf, bool)] = if forward_explicit {
+        explicit_env_files
+    } else {
+        &[]
+    };
+    // What the watched Node reads from the forwarded files, after precedence,
+    // asked of that Node itself. The inject loop SKIPS a key whose value already
+    // matches here, since injecting a var Node delivers freezes it at the startup
+    // value (#207). Everything else is injected: a value `${VAR}` expansion
+    // changed, a key no forwarded file carries, and a value Node's parser
+    // misreads (an empty value followed by a space, a byte order mark). A family
+    // that is not forwarded contributes nothing, and neither does a Node that
+    // cannot answer, which makes injection the only delivery channel and
+    // restores the pre-#207 freeze-at-startup behavior: degraded live-reload,
+    // never a wrong value or a dead watcher. Denied keys stay in this map;
+    // `watch_inject_vars` iterates the stripped side, and the forwarded copy is
+    // neutralized by the child guard below.
+    let forwarded_paths: Vec<&Path> = forwarded_base
+        .iter()
+        .copied()
+        .chain(forwarded_explicit.iter().map(|(path, _)| path.as_path()))
+        .collect();
+    let forwarded_raw_env =
+        node_env_file_values(node.path.as_std_path(), &forwarded_paths).unwrap_or_default();
 
     let nub_binary = nub_core::node::spawn::current_nub_binary()?;
     let preload_path = nub_core::node::spawn::find_public_preload(&nub_binary);
@@ -7391,6 +7778,13 @@ fn run_watch(file: &str, args: &[String]) -> Result<i32> {
 
     let node_options_os = env::var_os("NODE_OPTIONS");
     let node_options = node_options_os.as_ref().and_then(|value| value.to_str());
+    let lifted = node_options.and_then(nub_core::node::argv::lift_watch_flags);
+    let node_options = lifted
+        .as_ref()
+        .map_or(node_options, |(rest, _)| Some(rest.as_str()));
+    if let Some((_, flags)) = &lifted {
+        node_args.extend(flags.iter().cloned());
+    }
     let accepted =
         nub_core::node::discovery::accepted_env_flags(node.path.as_std_path(), &node.version);
     let inject = nub_core::node::flags::compute_inject_flags(
@@ -7427,32 +7821,17 @@ fn run_watch(file: &str, args: &[String]) -> Result<i32> {
         nub_core::node::flags::strip_unsupported_node_options(existing, &node.version)
     });
 
-    // Reverse so the highest-priority `.env*` file lands last (Node's
-    // last-writer-wins ⇒ nub's first-writer-wins precedence).
-    // A config `env` source list is already in user order (later files win, like
-    // repeated `--env-file`), so only the auto cascade is reversed.
-    if forward_base {
-        let mut ordered: Vec<&Path> = env_file_paths.iter().map(PathBuf::as_path).collect();
-        if !config_env_sources {
-            ordered.reverse();
-        }
-        for path in ordered {
-            // `cmd` inherits `cwd`; the helper chooses the path form required by
-            // the platform watcher without changing cwd or file precedence.
-            node_args.push(watch_env_file_arg(path, &cwd, cfg!(windows), false)?);
-        }
+    // In `forwarded_base` / `forwarded_explicit` order (above). `cmd` inherits
+    // `cwd`; the helper chooses the path form required by the platform watcher
+    // without changing cwd or file precedence.
+    for path in &forwarded_base {
+        node_args.push(watch_env_file_arg(path, &cwd, cfg!(windows), false)?);
     }
-    // Explicit `--env-file` files forward in USER order — no reverse: Node is
-    // last-writer-wins and nub's parse across repeated flags is last-wins too,
-    // so the orders already agree (#479).
-    if forward_explicit {
-        for (path, if_exists) in explicit_env_files {
-            node_args.push(watch_env_file_arg(path, &cwd, cfg!(windows), *if_exists)?);
-        }
+    for (path, if_exists) in forwarded_explicit {
+        node_args.push(watch_env_file_arg(path, &cwd, cfg!(windows), *if_exists)?);
     }
 
-    node_args.push(file.to_string());
-    node_args.extend(args.iter().cloned());
+    node_args.extend(watched_program(file, args));
 
     // Watch assembles its own command instead of going through `spawn_node`, so
     // it must put the loader in front of Node itself. Detection above has already
@@ -7471,25 +7850,22 @@ fn run_watch(file: &str, args: &[String]) -> Result<i32> {
     // direct child, launched by absolute path, and never comes back here.
     //
     // The configured `prefix` goes in front of all of that, the loader included,
-    // exactly as `spawn_node` orders it — and, like the loader, not in compat mode.
-    let prefix = if compat_mode {
-        None
-    } else {
-        crate::prefix::Prefix::resolve(
-            project
-                .as_ref()
-                .map_or(cwd.as_path(), |project| project.root.as_path()),
-            &project
-                .as_ref()
-                .map(|project| {
-                    nub_core::workspace::scripts::bin_dirs(
-                        &project.root,
-                        project.workspace_root.as_deref(),
-                    )
-                })
-                .unwrap_or_default(),
-        )?
-    };
+    // exactly as `spawn_node` orders it. Compat mode never reaches here: it took
+    // the bare `node --watch` branch above.
+    let prefix = crate::prefix::Prefix::resolve(
+        project
+            .as_ref()
+            .map_or(cwd.as_path(), |project| project.root.as_path()),
+        &project
+            .as_ref()
+            .map(|project| {
+                nub_core::workspace::scripts::bin_dirs(
+                    &project.root,
+                    project.workspace_root.as_deref(),
+                )
+            })
+            .unwrap_or_default(),
+    )?;
     let owner_target = env_owner
         .as_ref()
         .and_then(crate::env_owner::EnvOwner::spawn_target);
@@ -7535,17 +7911,13 @@ fn run_watch(file: &str, args: &[String]) -> Result<i32> {
     cmd.env(crate::project_config::RUNTIME_CONFIG_ENV, runtime_json);
     // Default-export `fetch` handler, same signal the direct-spawn path sets. Node's
     // watch supervisor re-execs the child with this environment, so a restart rebinds
-    // the listener — which is the whole point of watching a server. `nub watch` has no
-    // `--node` form to exclude (it refuses compat outright), so the resolved
-    // `nodeCompat` from the project config is the only opt-out to honor.
-    if !compat_mode {
-        cmd.env(
-            nub_core::node::flags::SERVE_ENTRY_ENV,
-            nub_core::node::flags::serve_entry_marker(
-                std::iter::once(file).chain(args.iter().map(String::as_str)),
-            ),
-        );
-    }
+    // the listener — which is the whole point of watching a server.
+    cmd.env(
+        nub_core::node::flags::SERVE_ENTRY_ENV,
+        nub_core::node::flags::serve_entry_marker(
+            std::iter::once(file).chain(args.iter().map(String::as_str)),
+        ),
+    );
     // Tell the preload to hide nub's argv-only V8 flags from `process.execArgv`, the same
     // signal the direct-spawn path sets. Node's watch supervisor re-execs the child with
     // this environment, so it survives every restart.
@@ -7657,7 +8029,8 @@ fn run_watch(file: &str, args: &[String]) -> Result<i32> {
         cmd.current_dir(windows_long_watch_path(&cwd)?);
     }
     // Inject ONLY the .env* vars whose `${VAR}` expansion changed the raw value
-    // (#207) — see [`watch_inject_vars`]. A var Node's `--env-file` already
+    // (#207), or that Node's parser misreads — see [`watch_inject_vars`]. A var
+    // Node's `--env-file` already
     // delivers identically is left to Node so the long-lived watcher re-reads it
     // from the file on every restart (a changed `.env` value is picked up) instead
     // of freezing at startup.
@@ -7725,19 +8098,33 @@ fn run_watch(file: &str, args: &[String]) -> Result<i32> {
     // surface alone — which is how it regressed. The CLI validator rejects
     // whitespace and NUL but NOT a double quote, so an entry like `--title=a"b`
     // would reach Node's tokenizer unbalanced and abort startup (rc=9) before
-    // the watcher exists.
+    // the watcher exists. An ambient value Node refuses goes last instead, as
+    // written, so none of the quotes after it can pair with its open one and Node
+    // reports the fault itself.
     let nub_augmented = nub_preload_token.is_some();
+    let ambient = sanitized_node_options.filter(|value| !value.is_empty());
+    let refused = ambient
+        .as_deref()
+        .is_some_and(|value| nub_core::node::spawn::parse_node_options(value).is_err());
+    let (ambient_first, ambient_last) = if refused {
+        (None, ambient)
+    } else {
+        (ambient, None)
+    };
     let node_options_parts: Vec<String> = cleanup_token
         .into_iter()
-        .chain(sanitized_node_options.filter(|value| !value.is_empty()))
+        .chain(ambient_first)
         .chain(nub_preload_token)
         .chain(
             runtime_node_options
                 .iter()
-                .map(|option| nub_core::node::spawn::node_options_token(option)),
+                .map(|option| nub_core::node::spawn::node_option_token(option)),
         )
+        .chain(ambient_last)
         .collect();
-    if !node_options_parts.is_empty() {
+    // With nothing left after a lift the variable is still set, to keep the inherited
+    // watch flags out of the child.
+    if !node_options_parts.is_empty() || lifted.is_some() {
         let effective_node_options = node_options_parts.join(" ");
         cmd.env("NODE_OPTIONS", &effective_node_options);
         if nub_augmented {
@@ -7794,6 +8181,9 @@ fn run_exec_with_dlx(
     let force_fetch = dlx_flags.is_some_and(|f| !f.package.is_empty());
 
     if !force_fetch {
+        if let Some(code) = crate::verify_deps::gate_if_installing(&cwd, compat_mode) {
+            return Ok(code);
+        }
         if let Some(bin_path) = nub_core::workspace::scripts::find_bin(bin, &cwd) {
             // A local bin is about to run: gate on dependency freshness (#252).
             // Only here — never on the registry-fetch fallback below, where the
@@ -7950,6 +8340,10 @@ fn launch_bin(bin_path: &Path, args: &[String], compat_mode: bool, cwd: &Path) -
     }
 
     let mut cmd = bin_launcher(bin_path, args);
+    // The node branch above runs in `cwd` through `run_file_in_dir`; a workspace
+    // run (`nub exec -r`) passes each member's dir, and a shell-shim `.bin` entry
+    // must start there too.
+    cmd.current_dir(cwd);
     // --env-file first (applies in compat too); aug's NODE_OPTIONS/PATH/NODE_PATH
     // are set after so nub's values win over any same-named env-file keys (A19).
     apply_env_file_vars(&mut cmd);
@@ -8145,9 +8539,6 @@ fn apply_exec_augmentation(cmd: &mut std::process::Command, cwd: &Path) -> Resul
     Ok(())
 }
 
-// dlx removed per the maintainer 2026-05-26 (exec.md). nubx is local-bin-only; on a miss it
-// SUGGESTS the PM dlx command and exits non-zero (127) — it never runs a fetch.
-
 /// Walk up from `cwd` (bounded to 16 levels) looking for a lockfile, returning
 /// the owning PM's name as soon as one is found. Shared by
 /// [`detect_package_manager`] and [`suggest_package_manager`]; the two differ
@@ -8224,19 +8615,6 @@ const RELEASE_DOWNLOAD_BASE_ENV: &str = "NUB_RELEASE_BASE_URL";
 /// testable against a `file://` fixture.
 const RELEASE_LATEST_API_ENV: &str = "NUB_RELEASE_LATEST_URL";
 
-/// The rolling release tag the canary channel publishes under — release.yml's
-/// canary-release job recreates it at each nightly build, so the archive
-/// lives at `<base>/canary/nub-<target>.<ext>` with no `v` prefix (bun's exact
-/// layout). npm carries the same builds under the `canary` dist-tag; Homebrew
-/// and winget carry only stable releases.
-pub(crate) const CANARY_TAG: &str = "canary";
-
-/// Internal, test-only override for the canary release-by-tag endpoint
-/// (default: GitHub's `…/releases/tags/canary`). Serves the JSON whose `name`
-/// is `Canary <X.Y.Z>-canary.<date>.<run>` (release.yml's canary-release job
-/// titles it so). Same contract as [`RELEASE_LATEST_API_ENV`].
-const RELEASE_CANARY_API_ENV: &str = "NUB_RELEASE_CANARY_URL";
-
 /// The releases-download base URL — the test seam's override if set, else the
 /// canonical github.com path. Centralized so the override is read in exactly one
 /// place and the default is the single source of truth. Shared with
@@ -8252,59 +8630,6 @@ pub(crate) fn release_download_base() -> String {
 fn release_latest_api() -> String {
     std::env::var(RELEASE_LATEST_API_ENV)
         .unwrap_or_else(|_| format!("https://api.github.com/repos/{RELEASE_REPO}/releases/latest"))
-}
-
-/// The canary release-by-tag API URL — the test seam's override if set, else
-/// GitHub's `releases/tags/canary` endpoint.
-fn release_canary_api() -> String {
-    std::env::var(RELEASE_CANARY_API_ENV).unwrap_or_else(|_| {
-        format!("https://api.github.com/repos/{RELEASE_REPO}/releases/tags/{CANARY_TAG}")
-    })
-}
-
-/// True when THIS binary is a canary build — the canary pipeline stamps the
-/// compiled version as `<X.Y.Z>-canary.<date>.<run>` (release.yml's
-/// set-version.mjs step), so the marker rides CARGO_PKG_VERSION. bun-mirror: a
-/// canary build's bare `nub upgrade` stays on the canary channel (see
-/// [`choose_release_channel`]).
-pub(crate) fn is_canary_build() -> bool {
-    env!("CARGO_PKG_VERSION").contains("-canary.")
-}
-
-/// Which release channel an upgrade pulls from — orthogonal to
-/// [`UpgradeChannel`] (HOW the binary got installed): stable is the versioned
-/// `v*` tags, canary the rolling [`CANARY_TAG`] prerelease.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReleaseChannel {
-    Stable,
-    Canary,
-}
-
-/// The bun-mirrored channel decision, pure for testability: `--canary` opts
-/// in; a canary build defaults back to canary so bare `nub upgrade` tracks the
-/// channel you're on; `--stable` or an explicit `--version` opts out.
-fn choose_release_channel(
-    flag_canary: bool,
-    flag_stable: bool,
-    explicit_version: bool,
-    running_is_canary: bool,
-) -> ReleaseChannel {
-    if flag_canary || (running_is_canary && !flag_stable && !explicit_version) {
-        ReleaseChannel::Canary
-    } else {
-        ReleaseChannel::Stable
-    }
-}
-
-/// Where to send a user whose install channel cannot serve the canary (npm and
-/// Homebrew only carry stable releases): the standalone installer, whose
-/// `canary` argument installs the rolling build into the self-owned `~/.nub`.
-fn canary_install_hint() -> &'static str {
-    if cfg!(windows) {
-        r#"iex "& { $(irm https://nubjs.com/install.ps1) } canary""#
-    } else {
-        "curl -fsSL https://nubjs.com/install.sh | bash -s canary"
-    }
 }
 
 /// The npm package users `npm install -g`. The bare `nub` name is an unrelated
@@ -8336,6 +8661,12 @@ enum UpgradeChannel {
     /// discussion #3304) and the next real `winget upgrade` would silently
     /// clobber it. So this channel only prints the command to run.
     Winget,
+    /// mise-managed install, through any backend (the registry's `nub` is
+    /// `github:nubjs/nub`; `npm:@nubjs/nub` also works). mise picks the version
+    /// from config, so the upgrade runs through mise and moves that request.
+    /// `tool` is the name mise recorded for the install; `install_root` is the
+    /// version directory the binary runs from.
+    Mise { tool: String, install_root: PathBuf },
     /// The curl/`~/.nub` self-owned install — Nub owns the binary and swaps it
     /// in place. `install_dir` is the `…/.nub` root (parent of `bin/`).
     SelfOwned { install_dir: PathBuf },
@@ -8347,12 +8678,21 @@ enum UpgradeChannel {
 /// see [`UpgradeChannel::Winget`] for why nub never spawns it.
 const WINGET_UPGRADE_DISPLAY: &str = "winget upgrade --id Nubjs.Nub";
 
-/// Classify the install channel from the canonicalized binary path. Pure (no
-/// I/O) so the routing matrix is unit-testable; the actual `current_nub_binary`
-/// canonicalization happens in [`run_upgrade`]. Order matters: a `~/.nub` binary
-/// pulled in as an npm dep would live under `node_modules`, so npm wins first;
-/// the self-owned layout is `…/.nub/bin/nub`, never under `node_modules`.
+/// Classify the install channel from the canonicalized binary path. The only
+/// I/O is reading marker files in the binary's ancestors (mise's install
+/// records, the installer's receipt), so the routing matrix is unit-testable
+/// against a temp tree; the actual `current_nub_binary` canonicalization
+/// happens in [`run_upgrade`]. Order matters: a `~/.nub` binary pulled in as an
+/// npm dep would live under `node_modules`, so npm wins over self-owned; the
+/// self-owned layout is `…/.nub/bin/nub`, never under `node_modules`.
 fn detect_channel(bin_path: &Path) -> UpgradeChannel {
+    // mise BEFORE the node_modules rung: its npm backend installs under
+    // `installs/npm-nubjs-nub/<ver>/node_modules/…`, and handing that to
+    // `npm install -g` would plant a second global copy that shadows the mise
+    // shim instead of moving the version mise selects.
+    if let Some((tool, install_root)) = detect_mise_install(bin_path) {
+        return UpgradeChannel::Mise { tool, install_root };
+    }
     let s = bin_path.to_string_lossy();
     if s.contains("/node_modules/") || s.contains("\\node_modules\\") {
         return UpgradeChannel::Npm;
@@ -8390,18 +8730,112 @@ fn detect_channel(bin_path: &Path) -> UpgradeChannel {
     }
 }
 
+/// Detect a mise-managed nub from mise's own install record above the binary,
+/// returning the tool name mise recorded and the version directory the binary
+/// runs from. This is the detection mise documents for self-updating tools
+/// (mise.jdx.dev/dev-tools/self-updating-tools.html). Matching directory names
+/// instead misses a custom `MISE_DATA_DIR`, backend-named tool dirs
+/// (`github-nubjs-nub`) and the identity layout's hashed dirs. Env vars are no
+/// signal at all: every process mise launches passes them on.
+///
+/// The walk stops at the FIRST record, nub's or not. `npm install -g
+/// @nubjs/nub` under a mise-managed Node lands in
+/// `installs/node/<ver>/lib/node_modules/…`, whose record names `node`: that nub
+/// belongs to npm, and upgrading the record's tool would upgrade Node.
+fn detect_mise_install(bin_path: &Path) -> Option<(String, PathBuf)> {
+    let mut below = bin_path;
+    for dir in bin_path.ancestors().skip(1) {
+        if let Some((tool, backend, install_root)) = mise_install_record(dir, below) {
+            return is_nub_mise_backend(&backend).then_some((tool, install_root));
+        }
+        below = dir;
+    }
+    None
+}
+
+/// The mise install record in `dir`, if it holds one, as `(tool, backend,
+/// install root)`. `below` is the ancestor one level under `dir`, which is the
+/// version directory when `dir` is a tool directory.
+fn mise_install_record(dir: &Path, below: &Path) -> Option<(String, String, PathBuf)> {
+    let table = |name: &str| {
+        std::fs::read_to_string(dir.join(name))
+            .ok()?
+            .parse::<toml::Table>()
+            .ok()
+    };
+    let text = |t: &toml::Table, key: &str| t.get(key)?.as_str().map(str::to_owned);
+    // Identity layout: the receipt sits in the installation dir itself.
+    if let Some(t) = table(".mise-install.toml") {
+        let backend = text(t.get("identity")?.as_table()?, "backend")?;
+        return Some((text(&t, "requested_as")?, backend, dir.to_path_buf()));
+    }
+    // `installs/<tool>/<version>/`: the record sits in the tool dir.
+    if let Some(t) = table(".mise.backend.toml") {
+        return Some((text(&t, "short")?, text(&t, "full")?, below.to_path_buf()));
+    }
+    // Older mise wrote the same record as text: the short name, then the backend.
+    let legacy = std::fs::read_to_string(dir.join(".mise.backend")).ok()?;
+    let mut lines = legacy.lines().map(str::trim).filter(|l| !l.is_empty());
+    Some((
+        lines.next()?.to_owned(),
+        lines.next()?.to_owned(),
+        below.to_path_buf(),
+    ))
+}
+
+/// Whether a mise backend id installs nub itself: `github:nubjs/nub`,
+/// `npm:@nubjs/nub`, or the same repository through another backend.
+fn is_nub_mise_backend(backend: &str) -> bool {
+    backend
+        .split_once(':')
+        .is_some_and(|(_, id)| id.trim_start_matches('@') == "nubjs/nub")
+}
+
+/// The config file whose request selects `tool` in this directory, from `mise
+/// ls --json <tool>` (an array of entries; the requested one carries
+/// `source.path`). `active` is no test for this: mise marks a requested version
+/// that is not installed yet `active: false`. `None` when no config file requests
+/// it, including a `MISE_<TOOL>_VERSION` request, whose source has no path. `mise
+/// upgrade` then has no request to move, prints "All tools are up to date" and
+/// exits 0, so the caller must not run it and report success.
+fn parse_mise_request_source(json: &serde_json::Value) -> Option<PathBuf> {
+    json.as_array()?
+        .iter()
+        .find_map(|e| Some(PathBuf::from(e.get("source")?.get("path")?.as_str()?)))
+}
+
+/// The `mise` arguments that upgrade a mise-managed nub, whose request is in the
+/// config file `source`. For `latest`, `upgrade --bump` moves the request past
+/// its range, which is what `nub upgrade` means, and keeps its precision, so
+/// `latest` stays `latest`. A plain `mise upgrade` stays inside the range, so an
+/// exact pin would never move. Run in the caller's directory, it moves whichever
+/// config selects nub there, a project's `mise.toml` or the global config.
+///
+/// An explicit `--version` is `use --path` instead, which installs that version
+/// and writes it to `source`, older versions included. `upgrade --bump
+/// <tool>@<version>` does that only on recent mise: 2026.1.0 ignores the version,
+/// installs the newest and leaves the config alone.
+fn mise_upgrade_args(tool: &str, version_spec: &str, source: &Path) -> Vec<String> {
+    match version_spec {
+        "latest" => vec!["upgrade".into(), "--bump".into(), tool.to_string()],
+        v => vec![
+            "use".into(),
+            "--path".into(),
+            source.to_string_lossy().into_owned(),
+            format!("{tool}@{}", v.trim_start_matches('v')),
+        ],
+    }
+}
+
 /// The release-artifact platform token for the current build, mirroring
 /// install.sh's `uname -ms` → target mapping (install.ps1's OSArchitecture
 /// switch on Windows). `None` on a platform Nub doesn't publish an archive for
 /// (the self-owned channel then falls back to a clear error rather than
 /// fetching a 404). musl vs glibc on Linux is a runtime distinction install.sh
-/// makes via `ldd`/`/etc/alpine-release`; we encode the glibc default here and
-/// document musl as the known gap (see note below).
+/// makes via `ldd`/`/etc/alpine-release`; here it is the libc this binary was
+/// built for (`target_env`), so the archive matches the running binary's flavor.
 pub(crate) fn platform_target() -> Option<&'static str> {
-    // NOTE: a glibc build and a musl build of the same arch are the same Rust
-    // `target_env` only under `target_env = "musl"`, so this distinguishes them
-    // correctly when Nub itself is built for musl. The detection matches the
-    // archive names release.yml publishes.
+    // The tokens match the archive names release.yml publishes.
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("macos", "aarch64") => Some("darwin-arm64"),
         ("macos", "x86_64") => Some("darwin-x64"),
@@ -8474,133 +8908,154 @@ fn archive_ext(target: &str) -> &'static str {
     }
 }
 
-/// GitHub release archive URL for a release TAG (`v<X.Y.Z>` for stable,
-/// [`CANARY_TAG`] for the rolling canary) + platform target. Mirrors
+/// GitHub release archive URL for a version + platform target. Mirrors
 /// install.sh's `url=` line (install.ps1's on Windows) so the self-owned
 /// channel pulls the same artifact the installer did. The base is
 /// [`release_download_base`] so the test seam can redirect it to a local
 /// fixture; unset → the canonical github.com URL.
-fn archive_url_for_tag(tag: &str, target: &str) -> String {
+fn archive_url(version: &str, target: &str) -> String {
     format!(
-        "{}/{tag}/nub-{target}.{}",
+        "{}/v{version}/nub-{target}.{}",
         release_download_base(),
         archive_ext(target)
     )
 }
 
-/// [`archive_url_for_tag`] for a resolved stable version (`v<version>` tag).
-fn archive_url(version: &str, target: &str) -> String {
-    archive_url_for_tag(&format!("v{version}"), target)
-}
-
 /// SHA-256 checksum sidecar URL for the archive. release.yml publishes a
-/// `<archive>.sha256` next to each archive (stable and canary alike); the
-/// self-owned channel fetches it
+/// `<archive>.sha256` next to each archive; the self-owned channel fetches it
 /// and verifies the download before extracting.
-fn checksum_url_for_tag(tag: &str, target: &str) -> String {
-    format!("{}.sha256", archive_url_for_tag(tag, target))
-}
-
-/// [`checksum_url_for_tag`] for a resolved stable version (`v<version>` tag).
 fn checksum_url(version: &str, target: &str) -> String {
-    checksum_url_for_tag(&format!("v{version}"), target)
+    format!("{}.sha256", archive_url(version, target))
 }
 
-fn run_upgrade(
-    version: Option<&str>,
-    canary: bool,
-    stable: bool,
-    dry_run: bool,
-    _yes: bool,
-) -> Result<i32> {
+fn run_upgrade(version: Option<&str>, dry_run: bool, _yes: bool) -> Result<i32> {
+    /// The config file that selects a mise-managed nub here (see
+    /// [`parse_mise_request_source`]), or the reason there is none to upgrade
+    /// through, phrased for the user.
+    fn mise_request_source(tool: &str) -> std::result::Result<PathBuf, String> {
+        let out = std::process::Command::new("mise")
+            .args(["ls", "--json", tool])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|_| {
+                format!(
+                    "this nub was installed by mise (as `{tool}`), but `mise` is not on PATH.\n\
+                     Run `mise upgrade --bump {tool}` where it is."
+                )
+            })?;
+        if !out.status.success() {
+            return Err(format!(
+                "`mise ls --json {tool}` failed:\n{}",
+                String::from_utf8_lossy(&out.stderr).trim_end()
+            ));
+        }
+        serde_json::from_slice(&out.stdout)
+            .ok()
+            .and_then(|json| parse_mise_request_source(&json))
+            .ok_or_else(|| {
+                format!(
+                    "this nub was installed by mise (as `{tool}`), but no mise config file \
+                     requests it in this directory, so mise has no version to move.\n\
+                     Pin one with `mise use --global {tool}@latest`."
+                )
+            })
+    }
+
+    /// Upgrade a mise-managed install through mise, which owns the install
+    /// directory and picks the version from config. Writing into
+    /// `installs/<tool>/<version>/` would leave the directory naming one
+    /// version and holding another; installing elsewhere would leave a copy
+    /// mise does not manage. mise's own upgrade also honors the user's
+    /// `minimum_release_age` and lockfile settings.
+    ///
+    /// MANUAL-VERIFICATION NOTE: like [`perform_selfowned_upgrade`], this needs a
+    /// live `mise` and a published release, so the unit tests cover the pure
+    /// pieces ([`detect_mise_install`], [`parse_mise_request_source`],
+    /// [`mise_upgrade_args`]) and the glue is verified against a real mise.
+    fn perform_mise_upgrade(tool: &str, version_spec: &str) -> Result<i32> {
+        let source = mise_request_source(tool).map_err(|e| anyhow::anyhow!("nub upgrade: {e}"))?;
+        let args = mise_upgrade_args(tool, version_spec, &source);
+        println!(
+            "running `mise {}` (the request is in {})",
+            args.join(" "),
+            display_path(&source)
+        );
+        let status = std::process::Command::new("mise").args(&args).status()?;
+        let code = nub_core::node::spawn::exit_code_from_status(&status);
+        if code == 0 {
+            if let Some(msg) = shim_relink_reminder() {
+                eprintln!("{msg}");
+            }
+        }
+        Ok(code)
+    }
+
     let nub_binary = nub_core::node::spawn::current_nub_binary()?;
     let bin_str = display_path(&nub_binary);
     let channel = detect_channel(&nub_binary);
-    let release_channel =
-        choose_release_channel(canary, stable, version.is_some(), is_canary_build());
     let target = version.unwrap_or("latest");
 
     if dry_run {
         match &channel {
             UpgradeChannel::Npm => {
-                // npm serves the canary channel as the `canary` dist-tag
-                // (release.yml publishes every canary build under it), so the
-                // npm path is the same command with a different spec.
-                let npm_target = match release_channel {
-                    ReleaseChannel::Canary => CANARY_TAG,
-                    ReleaseChannel::Stable => target,
-                };
-                println!("would upgrade to {npm_target} via npm");
-                println!("  command: {}", npm_upgrade_command(npm_target));
+                println!("would upgrade to {target} via npm");
+                println!("  command: {}", npm_upgrade_command(target));
             }
             UpgradeChannel::Homebrew => {
-                if release_channel == ReleaseChannel::Canary {
-                    println!(
-                        "would upgrade to canary, but canary builds are not published to Homebrew"
-                    );
-                    println!("  install instead: {}", canary_install_hint());
-                } else {
-                    println!("would upgrade to {target} via homebrew");
-                    println!("  command: {HOMEBREW_UPGRADE_DISPLAY}");
-                }
+                println!("would upgrade to {target} via homebrew");
+                println!("  command: {HOMEBREW_UPGRADE_DISPLAY}");
             }
             UpgradeChannel::Winget => {
-                if release_channel == ReleaseChannel::Canary {
-                    println!(
-                        "would upgrade to canary, but canary builds are not published to winget"
-                    );
-                    println!("  install instead: {}", canary_install_hint());
-                } else {
-                    println!("would upgrade to {target} via winget (run it yourself)");
-                    println!("  command: {WINGET_UPGRADE_DISPLAY}");
+                println!("would upgrade to {target} via winget (run it yourself)");
+                println!("  command: {WINGET_UPGRADE_DISPLAY}");
+            }
+            UpgradeChannel::Mise { tool, install_root } => {
+                println!("would upgrade to {target} via mise (tool: {tool})");
+                println!("  install: {}", display_path(install_root));
+                match mise_request_source(tool) {
+                    Ok(source) => {
+                        let args = mise_upgrade_args(tool, target, &source);
+                        println!("  command: mise {}", args.join(" "));
+                        println!("  request: {}", display_path(&source));
+                        // mise's own dry run names the version it would
+                        // install and the file it would rewrite.
+                        let _ = std::process::Command::new("mise")
+                            .args(&args)
+                            .arg("--dry-run")
+                            .stdin(std::process::Stdio::null())
+                            .status();
+                    }
+                    Err(reason) => println!("  ({})", reason.replace('\n', "\n   ")),
                 }
             }
             UpgradeChannel::SelfOwned { install_dir } => {
                 // Show the resolved dir, not a hardcoded ~/.nub — a receipt-marked
                 // NUB_INSTALL_DIR relocates it.
-                let channel_word = match release_channel {
-                    ReleaseChannel::Canary => "canary",
-                    ReleaseChannel::Stable => target,
-                };
                 println!(
-                    "would upgrade to {channel_word} via self-owned ({})",
+                    "would upgrade to {target} via self-owned ({})",
                     display_path(install_dir)
                 );
                 match platform_target() {
                     Some(plat) => {
-                        let tag = match release_channel {
-                            ReleaseChannel::Canary => {
-                                // The rolling tag needs no resolution; surface the
-                                // advertised canary version when the API answers.
-                                if let Some(v) = resolve_canary_version() {
-                                    println!("  canary:   v{v}");
-                                }
-                                CANARY_TAG.to_string()
-                            }
-                            ReleaseChannel::Stable => {
-                                // Resolve `latest` to a concrete tag so the printed URL is
-                                // the real artifact, not a bogus `vlatest`. A dry-run is an
-                                // explicit user action where one GitHub API call is fine;
-                                // if it fails (offline), fall back to the literal spec and
-                                // say so rather than fabricate a version.
-                                let resolved = resolve_version(target);
-                                let ver = match &resolved {
-                                    Ok(v) => v.as_str(),
-                                    Err(_) => target,
-                                };
-                                if resolved.is_err() && target == "latest" {
-                                    println!("  (could not resolve `latest`; showing literal)");
-                                }
-                                if stable_upgrade_is_current(ver, env!("CARGO_PKG_VERSION"), target)
-                                {
-                                    println!("  (already on v{ver}; a real run would do nothing)");
-                                }
-                                format!("v{ver}")
-                            }
+                        // Resolve `latest` to a concrete tag so the printed URL is
+                        // the real artifact, not a bogus `vlatest`. A dry-run is an
+                        // explicit user action where one GitHub API call is fine;
+                        // if it fails (offline), fall back to the literal spec and
+                        // say so rather than fabricate a version.
+                        let resolved = resolve_version(target);
+                        let ver = match &resolved {
+                            Ok(v) => v.as_str(),
+                            Err(_) => target,
                         };
+                        if resolved.is_err() && target == "latest" {
+                            println!("  (could not resolve `latest`; showing literal)");
+                        }
+                        if upgrade_is_current(ver, env!("CARGO_PKG_VERSION"), target) {
+                            println!("  (already on v{ver}; a real run would do nothing)");
+                        }
                         println!("  platform: {plat}");
-                        println!("  archive:  {}", archive_url_for_tag(&tag, plat));
-                        println!("  sha256:   {}", checksum_url_for_tag(&tag, plat));
+                        println!("  archive:  {}", archive_url(ver, plat));
+                        println!("  sha256:   {}", checksum_url(ver, plat));
                         println!("  install:  {}", display_path(install_dir));
                     }
                     None => println!(
@@ -8611,58 +9066,19 @@ fn run_upgrade(
                 }
             }
             UpgradeChannel::Unknown => {
-                // Mirror the real-run Unknown arm: a canary ask gets the
-                // installer hint, not the stable npm command.
-                let channel_word = match release_channel {
-                    ReleaseChannel::Canary => "canary",
-                    ReleaseChannel::Stable => target,
-                };
-                println!("would upgrade to {channel_word}, but the install channel is unknown");
+                println!("would upgrade to {target}, but the install channel is unknown");
                 println!("  binary: {bin_str}");
-                match release_channel {
-                    ReleaseChannel::Canary => {
-                        println!("  manual: {}", canary_install_hint())
-                    }
-                    ReleaseChannel::Stable => {
-                        println!("  manual: {}", npm_upgrade_command(target))
-                    }
-                }
+                println!("  manual: {}", npm_upgrade_command(target));
             }
         }
         return Ok(0);
     }
 
-    // Homebrew and winget only carry stable releases — a canary ask on those
-    // channels has nothing to install, so route the user to the standalone
-    // installer rather than silently handing them a stable build. (npm DOES
-    // carry canary, as the `canary` dist-tag — handled in the npm arm below.)
-    if release_channel == ReleaseChannel::Canary
-        && matches!(channel, UpgradeChannel::Homebrew | UpgradeChannel::Winget)
-    {
-        bail!(
-            "nub upgrade: canary builds are not published to {}.\n\
-             Install the canary via the standalone installer instead:\n  {}",
-            if channel == UpgradeChannel::Homebrew {
-                "Homebrew"
-            } else {
-                "winget"
-            },
-            canary_install_hint()
-        );
-    }
-
     match channel {
         UpgradeChannel::Npm => {
-            // The canary channel rides npm's `canary` dist-tag (release.yml
-            // publishes every canary build under it), so a canary ask is the
-            // same install with a different spec.
-            let npm_target = match release_channel {
-                ReleaseChannel::Canary => CANARY_TAG,
-                ReleaseChannel::Stable => target,
-            };
-            let cmd = npm_upgrade_command(npm_target);
+            let cmd = npm_upgrade_command(target);
             println!("running `{cmd}`");
-            let status = npm_upgrade_command_invocation(npm_target).status()?;
+            let status = npm_upgrade_command_invocation(target).status()?;
             let code = nub_core::node::spawn::exit_code_from_status(&status);
             // npm wrote a NEW inode; existing shim hardlinks still carry the
             // old bytes until `nub pm shim` re-links them.
@@ -8711,16 +9127,9 @@ fn run_upgrade(
                  itself.\nRun: {WINGET_UPGRADE_DISPLAY}"
             );
         }
+        UpgradeChannel::Mise { tool, .. } => perform_mise_upgrade(&tool, target),
         UpgradeChannel::SelfOwned { install_dir } => {
-            if is_canary_build() && release_channel == ReleaseChannel::Stable {
-                // Explicit --stable (or --version) from a canary build: make the
-                // channel switch visible (bun's "Downgrading … to stable" moment).
-                println!(
-                    "leaving the canary channel (v{}) for a stable release",
-                    env!("CARGO_PKG_VERSION")
-                );
-            }
-            perform_selfowned_upgrade(&install_dir, release_channel, target)?;
+            perform_selfowned_upgrade(&install_dir, target)?;
             // nub owns the swapped-in binary's path — re-link the shims to the
             // new inode in place (the post-upgrade re-link story).
             relink_shims_after_selfowned(&install_dir);
@@ -8731,43 +9140,10 @@ fn run_upgrade(
                 "nub upgrade: could not detect install channel.\n\
                  Binary at: {bin_str}\n\
                  Upgrade manually: {}",
-                if release_channel == ReleaseChannel::Canary {
-                    canary_install_hint().to_string()
-                } else {
-                    npm_upgrade_command(target)
-                }
+                npm_upgrade_command(target)
             );
         }
     }
-}
-
-/// Best-effort resolve of the canary release's advertised version: release.yml
-/// titles the rolling release `Canary <X.Y.Z>-canary.<date>.<run>`, so the
-/// release-by-tag API's `name` field carries the version after the word
-/// (tolerating a bare or `v`-prefixed name too). `None` on ANY failure — the
-/// rolling-tag download needs no version resolution, so a flaky API must never
-/// block a canary upgrade; it only costs the version label and the
-/// already-up-to-date short-circuit.
-fn resolve_canary_version() -> Option<String> {
-    let api = release_canary_api();
-    let out = std::process::Command::new("curl")
-        .args(["--fail", "--silent", "--location", &api])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let body: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
-    let name = body.get("name")?.as_str()?.trim();
-    let version = name
-        .strip_prefix("Canary ")
-        .unwrap_or(name)
-        .trim()
-        .trim_start_matches('v');
-    if version.is_empty() {
-        return None;
-    }
-    Some(version.to_string())
 }
 
 /// Resolve a `latest`/explicit version spec to a concrete `X.Y.Z` string via the
@@ -8782,14 +9158,9 @@ fn resolve_version(spec: &str) -> Result<String> {
     // GitHub requires a User-Agent; curl supplies one. Parse the tag_name out of
     // the JSON the same way install.sh does (no full JSON parse needed for one
     // field, but serde_json is already a dep so use it for robustness).
-    let out = std::process::Command::new("curl")
-        .args(["--fail", "--silent", "--location", &api])
-        .output()
-        .context("nub upgrade: failed to invoke curl to resolve latest version")?;
-    if !out.status.success() {
-        bail!("nub upgrade: failed to query latest release from {api}");
-    }
-    let body: serde_json::Value = serde_json::from_slice(&out.stdout)
+    let body = curl_fetch(&api)
+        .with_context(|| format!("nub upgrade: failed to query latest release from {api}"))?;
+    let body: serde_json::Value = serde_json::from_slice(&body)
         .context("nub upgrade: could not parse GitHub releases API response")?;
     let tag = body
         .get("tag_name")
@@ -8798,20 +9169,13 @@ fn resolve_version(spec: &str) -> Result<String> {
     Ok(tag.trim_start_matches('v').to_string())
 }
 
-/// Whether a resolved stable release is the one already running, so the upgrade
-/// can report "already on the latest" instead of re-downloading identical bytes
-/// (#664). Generalizes the arm the canary channel has always had.
-///
-/// Two cases deliberately do NOT short-circuit, because in both the versions
-/// matching does not mean the install is what the user asked for:
-///
-/// - An explicit `--version X` is a re-install request. Matching the running
-///   version is exactly when a user repairs a damaged install, so honor it.
-/// - A canary build carries the version it was cut from, so a canary at
-///   `0.7.4-canary.…` can resolve `latest` to a stable `0.7.4` it is NOT
-///   running. `--stable` off a canary is a channel switch and must download.
-fn stable_upgrade_is_current(resolved: &str, running: &str, version_spec: &str) -> bool {
-    version_spec == "latest" && !running.contains("-canary.") && resolved == running
+/// Whether the resolved release is the one already running, so the upgrade can
+/// report "already on the latest" instead of re-downloading identical bytes
+/// (#664). An explicit `--version X` is a re-install request, and matching the
+/// running version is exactly when a user repairs a damaged install, so it
+/// does not short-circuit.
+fn upgrade_is_current(resolved: &str, running: &str, version_spec: &str) -> bool {
+    version_spec == "latest" && resolved == running
 }
 
 /// Download + SHA-256-verify + atomic-swap a release archive into a self-owned
@@ -8835,11 +9199,8 @@ fn stable_upgrade_is_current(resolved: &str, running: &str, version_spec: &str) 
 /// `detect_channel`, `archive_url`, `checksum_url`, `platform_target`,
 /// `sha256_hex`, and sidecar parsing — are individually exercised; the glue here
 /// is kept deliberately linear and small so its correctness is reviewable by eye.
-fn perform_selfowned_upgrade(
-    install_dir: &Path,
-    release_channel: ReleaseChannel,
-    version_spec: &str,
-) -> Result<()> {
+fn perform_selfowned_upgrade(install_dir: &Path, version_spec: &str) -> Result<()> {
+    aube_util::host_guard::check_persistent_write(install_dir, "nub install directory")?;
     let target = platform_target().ok_or_else(|| {
         anyhow::anyhow!(
             "nub upgrade: no published archive for this platform ({}/{}). \
@@ -8848,42 +9209,22 @@ fn perform_selfowned_upgrade(
             std::env::consts::ARCH
         )
     })?;
-    let (tag, label) = match release_channel {
-        ReleaseChannel::Stable => {
-            let version = resolve_version(version_spec)?;
-            if stable_upgrade_is_current(&version, env!("CARGO_PKG_VERSION"), version_spec) {
-                // The resolve above is the same API call the download path
-                // needed anyway, so the check costs nothing and saves the whole
-                // archive fetch in the no-op case.
-                println!("already on the latest release (v{version})");
-                return Ok(());
-            }
-            (format!("v{version}"), format!("v{version}"))
-        }
-        ReleaseChannel::Canary => match resolve_canary_version() {
-            Some(v) => {
-                if v == env!("CARGO_PKG_VERSION") {
-                    // bun-mirror: a no-op canary upgrade says so instead of
-                    // re-downloading identical bytes.
-                    println!("already on the latest canary build (v{v})");
-                    println!("to return to the latest stable release: nub upgrade --stable");
-                    return Ok(());
-                }
-                (CANARY_TAG.to_string(), format!("canary v{v}"))
-            }
-            // The rolling tag downloads without resolution; a flaky API only
-            // costs the label + the up-to-date short-circuit.
-            None => (CANARY_TAG.to_string(), "canary".to_string()),
-        },
-    };
-    let url = archive_url_for_tag(&tag, target);
-    let sha_url = checksum_url_for_tag(&tag, target);
+    let version = resolve_version(version_spec)?;
+    if upgrade_is_current(&version, env!("CARGO_PKG_VERSION"), version_spec) {
+        // The resolve above is the same API call the download path needed
+        // anyway, so the check costs nothing and saves the whole archive fetch
+        // in the no-op case.
+        println!("already on the latest release (v{version})");
+        return Ok(());
+    }
+    let url = archive_url(&version, target);
+    let sha_url = checksum_url(&version, target);
 
     // Name the version being left as well as the one arriving: an upgrade that
     // prints only its destination gives no way to tell a real move from a
     // re-install (#664).
     println!(
-        "upgrading from v{} to {label} ({target})",
+        "upgrading from v{} to v{version} ({target})",
         env!("CARGO_PKG_VERSION")
     );
 
@@ -8977,7 +9318,7 @@ fn perform_selfowned_upgrade(
         }
     }
 
-    println!("installed {label} to {}", display_path(install_dir));
+    println!("installed v{version} to {}", display_path(install_dir));
     Ok(())
 }
 
@@ -8986,16 +9327,17 @@ fn perform_selfowned_upgrade(
 /// a memory-mapped (running) executable cannot be deleted or overwritten, but
 /// its directory ENTRY can be renamed — and a directory containing a mapped
 /// executable cannot be renamed at all, which rules out [`swap_dir`] here
-/// entirely. So: move the live `nub.exe` aside to `nub.exe.old` (succeeds even
-/// mid-run; rustup and uv ride the same fact), rename the staged binary into
-/// place, then refresh the `nubx.exe` COPY from it (install.ps1 ships nubx as a
-/// copy — symlinks need admin/Developer Mode), then install the `busybox.exe`
-/// sidecar and overwrite the remaining bin/ sidecars so none can go stale
-/// against the new binary.
+/// entirely. So: rename the extracted binary to `nub.exe.ready` in this run's
+/// staging dir, move the live `nub.exe` aside to `nub.exe.old` (succeeds even
+/// mid-run; rustup and uv ride the same fact), rename the ready binary into
+/// place, then refresh the
+/// `nubx.exe` COPY from it (install.ps1 ships nubx as a copy — symlinks need
+/// admin/Developer Mode), then install the `busybox.exe` sidecar and overwrite
+/// the remaining bin/ sidecars so none can go stale against the new binary.
 ///
-/// All-or-nothing (the upgrade.md#atomicity contract, per-file form): if the
-/// first rename fails the install is untouched; if the second fails the old
-/// binary is rolled back into place. The `.old` files cannot be deleted while
+/// All-or-nothing (the upgrade.md#atomicity contract, per-file form): if either
+/// of the first two renames fails the install is untouched; if the last fails
+/// the old binary is rolled back into place. The `.old` files cannot be deleted while
 /// the old binary is still executing (this very process), so they are left
 /// behind and GC'd best-effort at the START of the next upgrade — deliberately
 /// never on the hot run path, which stays free of upgrade bookkeeping. The
@@ -9003,8 +9345,16 @@ fn perform_selfowned_upgrade(
 /// replaces an existing destination only when it isn't locked, and a stale
 /// `.old` still held by a long-lived pre-upgrade process would otherwise block
 /// the dance (the error message says to close old nub processes and retry).
+///
+/// Every rename goes through `rename_with_retry`. Another process reading a
+/// file without delete sharing (an antivirus or indexer scanning the binary the
+/// installer just wrote, or the archive just extracted) fails any rename of it
+/// with a sharing violation until it lets go; a single attempt turned that
+/// moment into a failed upgrade, and failed the Windows CI leg (#1248).
 #[cfg(windows)]
 fn swap_bin_files_windows(install_dir: &Path, staged_bin: &Path) -> Result<()> {
+    use aube_util::fs_atomic::rename_with_retry;
+
     let bin_dir = install_dir.join("bin");
     std::fs::create_dir_all(&bin_dir)
         .with_context(|| format!("could not create {}", display_path(&bin_dir)))?;
@@ -9019,8 +9369,17 @@ fn swap_bin_files_windows(install_dir: &Path, staged_bin: &Path) -> Result<()> {
     }
     let _ = std::fs::remove_file(&busybox_old);
 
+    // Renaming the extracted binary BEFORE the live one moves aside waits out a
+    // scanner still reading it while `nub.exe` is in place, not while it is
+    // missing. The ready name sits beside `staged_bin`, inside this run's private
+    // staging dir, so a concurrent upgrade cannot swap in its own binary and an
+    // interrupted one leaves nothing in bin/.
+    let nub_ready = staged_bin.with_file_name("nub.exe.ready");
+    rename_with_retry(&staged_bin.join("nub.exe"), &nub_ready).context(
+        "nub upgrade: could not prepare the new binary; the install has not been modified.",
+    )?;
     if nub.exists() {
-        std::fs::rename(&nub, &nub_old).with_context(|| {
+        rename_with_retry(&nub, &nub_old).with_context(|| {
             format!(
                 "nub upgrade: could not move the running {} aside. If a stale \
                  nub.exe.old is held open by another running nub process, close \
@@ -9029,9 +9388,9 @@ fn swap_bin_files_windows(install_dir: &Path, staged_bin: &Path) -> Result<()> {
             )
         })?;
     }
-    if let Err(e) = std::fs::rename(staged_bin.join("nub.exe"), &nub) {
+    if let Err(e) = rename_with_retry(&nub_ready, &nub) {
         // Roll the old binary back so the install keeps working.
-        let _ = std::fs::rename(&nub_old, &nub);
+        let _ = rename_with_retry(&nub_old, &nub);
         return Err(e)
             .with_context(|| format!("nub upgrade: could not install {}", display_path(&nub)));
     }
@@ -9046,11 +9405,11 @@ fn swap_bin_files_windows(install_dir: &Path, staged_bin: &Path) -> Result<()> {
     for alias in ["nubx", "nubr"] {
         let exe = bin_dir.join(format!("{alias}.exe"));
         if exe.exists() && std::fs::remove_file(&exe).is_err() {
-            let _ = std::fs::rename(&exe, bin_dir.join(format!("{alias}.exe.old")));
+            let _ = rename_with_retry(&exe, &bin_dir.join(format!("{alias}.exe.old")));
         }
         let staged = staged_bin.join(format!("{alias}.exe"));
         let installed = if staged.is_file() {
-            std::fs::rename(&staged, &exe)
+            rename_with_retry(&staged, &exe)
         } else {
             std::fs::copy(&nub, &exe).map(|_| ())
         };
@@ -9079,9 +9438,9 @@ fn swap_bin_files_windows(install_dir: &Path, staged_bin: &Path) -> Result<()> {
     let staged_busybox = staged_bin.join("busybox.exe");
     if staged_busybox.is_file() {
         if busybox.exists() && std::fs::remove_file(&busybox).is_err() {
-            let _ = std::fs::rename(&busybox, &busybox_old);
+            let _ = rename_with_retry(&busybox, &busybox_old);
         }
-        if let Err(e) = std::fs::rename(&staged_busybox, &busybox) {
+        if let Err(e) = rename_with_retry(&staged_busybox, &busybox) {
             eprintln!(
                 "nub upgrade: warning: could not install the bundled shell at {} ({e}); \
                  `nub` is upgraded and usable, but `nub run` may fail until you re-run \
@@ -9095,8 +9454,8 @@ fn swap_bin_files_windows(install_dir: &Path, staged_bin: &Path) -> Result<()> {
     // template above all — must travel with the binary, or an upgraded install
     // silently keeps the PREVIOUS release's copies. The POSIX path gets that free
     // by swapping the whole directory. Here `nub.exe` was renamed OUT of the
-    // staging dir above, nubx is refreshed from it, and busybox is installed by
-    // the block just above, so all three are skipped and everything remaining is
+    // staging dir above, and the nubx / nubr aliases and busybox are installed by
+    // the blocks just above, so those are skipped and everything remaining is
     // refreshed. Best-effort per the resilience contract: nub is already swapped
     // and authoritative.
     //
@@ -9108,6 +9467,7 @@ fn swap_bin_files_windows(install_dir: &Path, staged_bin: &Path) -> Result<()> {
         for entry in entries.flatten() {
             let name = entry.file_name();
             if name == "nubx.exe"
+                || name == "nubr.exe"
                 || name == "busybox.exe"
                 || !entry.file_type().is_ok_and(|t| t.is_file())
             {
@@ -9116,7 +9476,7 @@ fn swap_bin_files_windows(install_dir: &Path, staged_bin: &Path) -> Result<()> {
             let dest = bin_dir.join(&name);
             let tmp = bin_dir.join(format!("{}.new", name.to_string_lossy()));
             let staged =
-                std::fs::copy(entry.path(), &tmp).and_then(|_| std::fs::rename(&tmp, &dest));
+                std::fs::copy(entry.path(), &tmp).and_then(|_| rename_with_retry(&tmp, &dest));
             if let Err(e) = staged {
                 let _ = std::fs::remove_file(&tmp);
                 eprintln!(
@@ -9235,19 +9595,15 @@ fn extract_release_archive(archive: &Path, target: &str, dest: &Path) -> Result<
 /// free of a bundled HTTP/TLS stack and inherits the user's CA + proxy config).
 /// Shared with `compile::launcher`, which pulls launcher templates from the same
 /// release: one transport for every release asset, so the `file://` test seam
-/// works for both.
+/// works for both. Every curl this binary runs is this one, so none can be
+/// without the limits that stop it waiting on a stalled connection forever.
 pub(crate) fn curl_download(url: &str, dest: &Path) -> Result<()> {
-    let status = std::process::Command::new("curl")
-        .args([
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--location",
-            "--output",
-        ])
+    let mut curl = std::process::Command::new("curl");
+    curl.args(["--fail", "--silent", "--show-error", "--location"])
+        .arg("--output")
         .arg(dest)
-        .arg(url)
-        .status()
+        .arg(url);
+    let status = nub_core::version_management::download::run_curl(&mut curl)
         .context("failed to invoke curl")?;
     if !status.success() {
         bail!("curl exited with failure downloading {url}");
@@ -9255,17 +9611,20 @@ pub(crate) fn curl_download(url: &str, dest: &Path) -> Result<()> {
     Ok(())
 }
 
+/// [`curl_download`] into memory, by way of a file, which a retried transfer
+/// starts over. A pipe would keep the first attempt's half.
+fn curl_fetch(url: &str) -> Result<Vec<u8>> {
+    let dir = tempfile::tempdir().context("creating a temp directory")?;
+    let file = dir.path().join("body");
+    curl_download(url, &file)?;
+    std::fs::read(&file).with_context(|| format!("reading {}", file.display()))
+}
+
 /// Fetch the `.sha256` sidecar and parse out the hex digest. The sidecar is the
 /// `shasum`/`sha256sum` format: `<hex>␠␠<filename>`; we take the first field.
 pub(crate) fn fetch_expected_sha256(sha_url: &str) -> Result<String> {
-    let out = std::process::Command::new("curl")
-        .args(["--fail", "--silent", "--show-error", "--location", sha_url])
-        .output()
-        .context("failed to invoke curl for checksum")?;
-    if !out.status.success() {
-        bail!("curl exited with failure fetching checksum {sha_url}");
-    }
-    let body = String::from_utf8_lossy(&out.stdout);
+    let body = curl_fetch(sha_url)?;
+    let body = String::from_utf8_lossy(&body);
     let hex = body
         .split_whitespace()
         .next()
@@ -9394,8 +9753,15 @@ fn provision_self(version: &str) -> Result<PathBuf> {
     verify_provisioned_version(&staged_bin, version)?;
 
     // Atomic place. A concurrent provisioner may have won the race — keep theirs.
+    // The probe above just ran the staged exe, and Windows can keep its image
+    // locked for a moment after it exits, as can a scanner reading the freshly
+    // extracted file; the retry waits out either. Off Windows one attempt stays.
+    #[cfg(windows)]
+    let place = aube_util::fs_atomic::rename_with_retry;
+    #[cfg(not(windows))]
+    let place = std::fs::rename::<&Path, &Path>;
     if !bin.is_file() {
-        if let Err(e) = std::fs::rename(&staged, &final_dir) {
+        if let Err(e) = place(&staged, &final_dir) {
             if !bin.is_file() {
                 return Err(e).with_context(|| {
                     format!(
@@ -9485,6 +9851,7 @@ fn print_version() {
         if let Some(node) = nub_core::node::discovery::discover_node_cached(&cur) {
             let provenance = match &node.pin_source {
                 Some(src) => format!("resolved from {src}"),
+                None if node.cache_fallback => "newest in nub's cache".to_string(),
                 None => "from PATH".to_string(),
             };
             eprintln!("» node v{} ({provenance})", node.version);
@@ -9888,12 +10255,16 @@ nub {v} — the all-in-one Node.js toolkit
 /// user is most likely here to debug where the pin came from.
 fn discover_node_for_status(cwd: &Path) -> Result<nub_core::node::discovery::ResolvedNode> {
     use nub_core::node::discovery::DiscoveryError;
-    nub_core::node::discovery::discover_node(cwd).map_err(|e| match e {
+    let discovered = nub_core::node::discovery::discover_node(cwd);
+    discovered.map_err(|e| match nub_core::node::discovery::explain_no_node(cwd, e) {
         DiscoveryError::PinnedNotFound { pin, shell_version } => anyhow::anyhow!(
-            "pinned Node version {pin} not found\n\
-             \x20\x20Active shell Node: {shell_version} (does not satisfy the pin)\n\
-             \x20\x20Provision it: nub node install {pin} (or run a file — nub installs the pin on demand)\n\
-             \x20\x20The pin comes from .node-version / .nvmrc / .tool-versions / engines.node / devEngines.runtime."
+            "pinned Node version {pin} not found\n{}\
+             \x20\x20Provision it: {} (or run a file — nub installs the pin on demand)\n\
+             \x20\x20The pin comes from .node-version / .nvmrc / .tool-versions / engines.node / devEngines.runtime.",
+            shell_version
+                .map(|v| format!("  Active shell Node: {v} (does not satisfy the pin)\n"))
+                .unwrap_or_default(),
+            nub_core::node::discovery::pinned_install_command(&pin)
         ),
         other => anyhow::Error::new(other),
     })
@@ -9920,7 +10291,8 @@ fn run_node(args: &[String]) -> Result<i32> {
          \x20 ls                       list versions in nub's cache\n\
          \x20 uninstall <version>      remove a version from nub's cache\n\
          \x20 pin <version>            write the project's Node pin\n\
-         \x20 shim                     make `node` on PATH resolve through nub (re-run after `nub upgrade`)\n\
+         \x20 shim                     make `node` on PATH resolve through nub (re-run after `nub upgrade`);\n\
+         \x20                          --no-modify-path leaves shell config files alone (--modify-path undoes it)\n\
          \x20 unshim                   remove the `node` shim and its PATH block";
 
     // A help request — `help` at argv[0], or `--help`/`-h` at any position,
@@ -9932,15 +10304,24 @@ fn run_node(args: &[String]) -> Result<i32> {
     }
 
     // Bare `nub node`: the idiomatic command-group behavior — print the resolved
-    // Node status block first, then the verb listing. Discovery is best-effort:
-    // if no Node resolves, still print the help rather than erroring out.
+    // Node status block first, then the verb listing. When no Node resolves the
+    // block says why, and the help still follows with exit 0: the bare form is a
+    // status page, not a check.
     if verb.is_none() {
-        if let Ok(node) = discover_node_for_status(&cwd) {
-            println!("node {}", node.version);
-            println!("  path      {}", node.path);
-            println!("  resolved  {}", resolution_source(&cwd, &node));
-            println!();
+        match discover_node_for_status(&cwd) {
+            Ok(node) => {
+                println!("node {}", node.version);
+                println!("  path      {}", node.path);
+                println!("  resolved  {}", resolution_source(&cwd, &node));
+            }
+            Err(error) => {
+                println!("node: none resolved");
+                for line in format!("{error:#}").lines() {
+                    println!("  {}", line.trim_start());
+                }
+            }
         }
+        println!();
         println!("{NODE_HELP}");
         return Ok(0);
     }
@@ -10018,7 +10399,7 @@ fn run_node(args: &[String]) -> Result<i32> {
             println!("pinned Node {} → {}", result.spec, result.path.display());
             Ok(0)
         }
-        "shim" => run_node_shim_install(),
+        "shim" => run_node_shim_install(&args[1..]),
         "unshim" => run_node_unshim(),
         // `nub node <file>` (or any non-verb positional) is an error, NOT a
         // passthrough — the exact wording is locked by the spec
@@ -10189,7 +10570,8 @@ fn run_pm(args: &[String]) -> Result<i32> {
              \x20 cache [clear]      list cached package managers (or clear the cache)\n\
              \x20 shim               link npm/pnpm/yarn shims onto PATH (re-run after `nub upgrade`);\n\
              \x20                    --route-installs runs `npm ci` / `npm install` on nub's engine\n\
-             \x20                    (--no-route-installs turns that back off)\n\
+             \x20                    (--no-route-installs turns that back off);\n\
+             \x20                    --no-modify-path leaves shell config files alone (--modify-path undoes it)\n\
              \x20 unshim             remove the shims and their PATH block"
         );
         return Ok(0);
@@ -10218,6 +10600,9 @@ fn run_pm(args: &[String]) -> Result<i32> {
                 let field = field_pin_provenance(&cwd);
                 eprintln!("» this project uses nub (resolved from {field})");
                 return Ok(0);
+            }
+            if let Some(err) = unusable_pin_error(&cwd) {
+                return Err(err);
             }
             // A project may DECLARE a manager nub doesn't provision (bun — and
             // any name outside nub's provisioning scope). The install path
@@ -10254,24 +10639,17 @@ fn run_pm(args: &[String]) -> Result<i32> {
             for w in &res.warnings {
                 eprintln!("{w}");
             }
+            let source = res.source;
             let (path, provenance) = match res.target {
-                PmTarget::YarnPath(release) => (
-                    release,
-                    format!(
-                        "resolved from {}",
-                        res.source.expect("YarnPath carries a source")
-                    ),
-                ),
+                PmTarget::YarnPath(release) => (release, format!("resolved from {source}")),
                 PmTarget::Provision(pin) => {
                     let store = pm_store_root()?;
-                    let source = res.source.expect("Provision carries a source");
                     let prov =
                         provision_pm_humanized(&pin, &store, &cwd, Some(&source.to_string()))?;
                     let provenance =
                         format!("resolved from {source} ({}@{})", pin.pm, prov.version);
                     (prov.bin, provenance)
                 }
-                PmTarget::BerryNoYarnPath => bail!(berry_no_yarn_path_msg()),
             };
             println!("{}", path.display());
             std::io::stdout().flush().ok();
@@ -10309,15 +10687,18 @@ fn run_pm(args: &[String]) -> Result<i32> {
         // shape; a hand-written range is the user's intent and stays verbatim.
         "update" | "up" => {
             check_manifest_json(&cwd)?;
+            if let Some(err) = unusable_pin_error(&cwd) {
+                return Err(err);
+            }
             // A project may DECLARE a manager nub doesn't provision (bun, or any
             // name outside npm/pnpm/yarn). `resolve_pin_with_source` reads such a
             // pin as unresolvable, so the generic "no pin — declare one" context
             // below would dead-end the user: they already declared it, and
             // `nub pm use <name>` can't provision it either. Name the real
             // identity and its own update path instead. Excludes nub (its own
-            // manager) and Berry (which resolves below — the YarnBerry arm owns
-            // that message). Mirrors the `which` verb's declared-unprovisionable
-            // branch.
+            // manager) and Berry (provisionable; a committed `yarnPath` with no
+            // pin field has nothing to update). Mirrors the `which` verb's
+            // declared-unprovisionable branch.
             if let Some(id) = resolve::project_pm_identity(&cwd)
                 && id.name != "nub"
                 && !id.berry
@@ -10335,33 +10716,83 @@ fn run_pm(args: &[String]) -> Result<i32> {
             for w in &res.warnings {
                 eprintln!("{w}");
             }
+            let from_package_manager = res.source == resolve::PinSource::PackageManager;
             let pin = res.pin;
-            if pin.pm == Pm::YarnBerry {
-                bail!(
-                    "the pinned yarn is Berry (yarn 2+) — nub can't provision or update Berry \
-                     releases. Use `yarn set version <v>` (it manages the committed release), \
-                     or pin classic yarn@1."
-                );
-            }
             let name = pin.pm.to_string();
             let range = dev_engines_range(&cwd, &name);
-            let spec = range.clone().unwrap_or_else(|| "latest".to_string());
-            // The pair semantics: devEngines = intent, packageManager = resolved
-            // record. A nub-shaped range (^x.y.z — what pin/update themselves
-            // write) is re-derived from the new exact; a hand-written one
-            // (">=9 <10", "~9.2") survives untouched. The update just resolved
-            // WITHIN that range, so the new exact satisfies it by construction.
-            let keep_dev_engines = range
-                .as_deref()
-                .is_some_and(|r| !resolve::nub_shaped_range(r));
             let current = pin
                 .version
                 .as_deref()
                 .map(|v| v.split_once('+').map_or(v, |(bare, _)| bare).to_string());
+            // The pnpm 11 pair (devEngines repeating the packageManager pin) is
+            // not a range to float within: it moves with the pin inside its major.
+            // An exact devEngines version anywhere else is the user's constraint.
+            let repeats_pin = from_package_manager
+                && range
+                    .as_deref()
+                    .zip(pin.version.as_deref())
+                    .is_some_and(|(r, p)| resolve::is_pnpm_11_pair(&name, r, p));
+            let spec = match (&current, repeats_pin) {
+                (Some(cur), true) => format!("^{cur}"),
+                _ => range.clone().unwrap_or_else(|| "latest".to_string()),
+            };
+            // The pair semantics: devEngines = intent, packageManager = resolved
+            // record. A pair Nub wrote (^x.y.z, onFail warn, beside packageManager x.y.z) is
+            // re-derived from the new exact; any other range (">=9 <10", or a
+            // bare ^x.y.z as `pnpm init` writes) survives untouched. The update just resolved
+            // WITHIN that range, so the new exact satisfies it by construction.
+            let keep_dev_engines = !resolve::update_rewrites_dev_engines(
+                &name,
+                range.as_deref(),
+                pin.version.as_deref().filter(|_| from_package_manager),
+                resolve::dev_engines_on_fail(&cwd).as_deref(),
+            );
             // A nub-shaped devEngines range moves with the pin (same writer as
             // `use`, onFail:"warn"); a hand-written one is the user's stated
             // constraint update floats WITHIN — never rewritten.
-            let (version, _) = resolve_provision_declare(&name, &spec, &cwd, !keep_dev_engines)?;
+            let (version, write) = resolve_provision_declare(
+                &name,
+                &spec,
+                &cwd,
+                !keep_dev_engines,
+                pin.pm == Pm::YarnBerry,
+                |_| Ok(()),
+            )?;
+            warn_if_yarn_path_shadows_pin(&cwd, &name);
+            if pin.pm == Pm::Pnpm && range_update_uses_lockfile(&cwd, &version, keep_dev_engines) {
+                // A hand-written range pins pnpm 11.1.3+ through the lockfile:
+                // record the new version there, then drop `packageManager`,
+                // whose different version pnpm warns about on every command.
+                let root = resolve::pin_target_dir(&cwd);
+                if record_pnpm_range_pin(&root, &version, &write, from_package_manager)? {
+                    match current.filter(|c| semver::Version::parse(c).is_ok()) {
+                        Some(cur) if cur == version => {
+                            eprintln!(
+                                "{name} is already on the newest version in range ({version})."
+                            )
+                        }
+                        Some(cur) => eprintln!("updated {name} {cur} → {version}"),
+                        None => eprintln!("updated {name} → {version}"),
+                    }
+                    return Ok(0);
+                }
+            } else if pin.pm == Pm::Pnpm {
+                // pnpm 11+ checks the pinned pnpm against the lockfile's env
+                // document on a frozen install, so it moves with the pin.
+                let root = resolve::pin_target_dir(&cwd);
+                if let Err(e) = crate::pm_engine::sync_pnpm_package_manager_pin(&root) {
+                    eprintln!(
+                        "nub: could not record pnpm@{version} in pnpm-lock.yaml: {e:#}\n\
+                         \x20 the next `nub install` records it"
+                    );
+                }
+                if keep_pnpm_pin_digest(&root, &version, &write)? {
+                    eprintln!(
+                        "nub: the +sha512 hash stays on {} until pnpm-lock.yaml records pnpm@{version}",
+                        hashed_pin_fields(&version)
+                    );
+                }
+            }
             match current {
                 Some(cur) if cur == version => eprintln!(
                     "{name} is already on the newest version ({version}); pin hash refreshed."
@@ -10420,33 +10851,16 @@ fn run_pm(args: &[String]) -> Result<i32> {
     }
 }
 
-/// The shared "a bare Berry pin can't be provisioned" error: nub can't synthesize
-/// a Yarn Berry release, so the project must commit one (`.yarn/releases/*.cjs` +
-/// a `yarnPath:` in `.yarnrc.yml`) or pin classic `yarn@1`.
-fn berry_no_yarn_path_msg() -> String {
-    "yarn 2+ (Berry) requires a committed release — nub can't provision it. \
-     Commit a release (\".yarn/releases/yarn-<v>.cjs\" + \"yarnPath:\" in .yarnrc.yml), \
-     or pin classic yarn@1."
-        .to_string()
-}
-
-/// The Berry refusal for `use`/`update`, aware of whether a `yarnPath` release is
-/// ALREADY committed. Without one, the standard message applies (commit a release
-/// or pin classic). With one, that message would instruct the user to do what
-/// they already did — instead, point at `yarn set version`, the tool that
-/// actually manages the committed release nub defers to. The refusal itself
-/// stands in both cases: nub doesn't provision Berry, so it can't compute an
-/// honest `+sha512` for the pin (`package-manager-provisioning` (no such document)
-/// §What pin writes).
-fn berry_pin_refusal(cwd: &Path) -> String {
-    match nub_core::pm::resolve::committed_yarn_path(cwd) {
-        Some(release) => format!(
-            "this project runs yarn Berry from its committed release ({}) — nub doesn't \
-             provision Berry, so it can't pin a Berry version. Use `yarn set version <v>` \
-             (it updates the committed release and the packageManager field).",
+/// A committed Berry release outranks `packageManager` in resolution, and
+/// `use`/`update` never edit settings files (`.yarnrc.yml`), so a pin they just
+/// wrote is shadowed until `yarnPath` goes. Say so rather than leave it silent.
+fn warn_if_yarn_path_shadows_pin(cwd: &Path, name: &str) {
+    if let Some(release) = nub_core::pm::resolve::committed_yarn_path(cwd) {
+        eprintln!(
+            "nub: .yarnrc.yml yarnPath still points at {} — it outranks packageManager; \
+             remove it for the {name} pin to take effect.",
             release.display()
-        ),
-        None => berry_no_yarn_path_msg(),
+        );
     }
 }
 
@@ -10516,18 +10930,25 @@ fn split_pm_arg(arg: &str) -> Result<(&str, Option<&str>)> {
 ///      only the resolved record advances) and true on nub's own ^<exact>
 ///      shape, which moves with the pin.
 ///
-/// yarn >= 2 (Berry) refuses before anything is written — berry isn't the npm
-/// `yarn` tarball, so a pin nub can't provision would be a lie. A cold-cache run
-/// downloads the tarball EXACTLY ONCE: [`fetch_verify_and_hash_tarball`] fetches +
-/// verifies it for the pin hash, and [`provision::provision_pm_from_tarball`]
-/// installs from that same verified file rather than re-downloading (the prior
-/// double download — hash fetch + provision's own fetch — was a real cold-cache
-/// bug, fixed 2026-06-11).
+/// yarn 2+ (Berry) is `berry`: chosen by the caller (the current pin on
+/// `update`, the lockfile on `use`) or by a spec that names a 2+ major. It
+/// resolves from `@yarnpkg/cli-dist`, and its pin hash is over the extracted
+/// `yarn.js`, as Corepack writes it. A cold-cache run downloads the tarball
+/// EXACTLY ONCE: [`fetch_verify_and_hash_tarball`] fetches + verifies it for the
+/// pin hash, and [`provision::provision_pm_from_tarball`] installs from that
+/// same verified file rather than re-downloading (the prior double download —
+/// hash fetch + provision's own fetch — was a real cold-cache bug, fixed
+/// 2026-06-11).
+///
+/// `check_family` sees the manager the spec resolved to before anything is
+/// fetched or written: a dist-tag (`yarn@berry`) only shows it is Berry then.
 fn resolve_provision_declare(
     name: &str,
     spec: &str,
     cwd: &Path,
     maintain_dev_engines: bool,
+    berry: bool,
+    check_family: impl FnOnce(Option<nub_core::pm::Pm>) -> Result<()>,
 ) -> Result<(String, nub_core::pm::resolve::DeclaredPmWrite)> {
     use nub_core::pm::{Pm, provision, registry, resolve};
 
@@ -10541,12 +10962,19 @@ fn resolve_provision_declare(
         );
     }
 
-    // Refuse Berry before the network when the spec itself names a 2+ major
-    // (`yarn@4.2.2`): the registry's `yarn` package is classic-only, so the
-    // resolve would otherwise die with an unhelpful "no version satisfies".
-    if name == "yarn" && leading_major(spec).is_some_and(|m| m >= 2) {
-        bail!(berry_pin_refusal(cwd));
-    }
+    // Berry is a different package from classic yarn, so split before the
+    // network: a spec naming a 2+ major (`yarn@4.2.2`, `yarn@^4`) is Berry.
+    let berry =
+        name == "yarn" && (berry || resolve::yarn_range_major(spec).is_some_and(|m| m >= 2));
+    let pm = match name {
+        "npm" => Some(Pm::Npm),
+        "pnpm" => Some(Pm::Pnpm),
+        "yarn" if berry => Some(Pm::YarnBerry),
+        "yarn" => Some(Pm::Yarn),
+        // bun: declaration + lockfile only — no provisioning, no shim target.
+        "bun" => None,
+        other => unreachable!("split_pm_arg admits only npm/pnpm/yarn/bun, got {other}"),
+    };
 
     // Warm exact re-pin short-circuit: when the user asks for the EXACT version
     // the manifest already pins (with a `+sha512.<hex>` suffix nub itself wrote)
@@ -10559,19 +10987,9 @@ fn resolve_provision_declare(
     // semver (ranges/dist-tags still resolve+fetch — they might point somewhere
     // new), the committed pin must name the SAME pm@version with a hash, and the
     // store must be warm (a cold store still needs bytes to install). bun is
-    // excluded — it has no store, so its `short_circuit_pm` is `None` and the
-    // declaration-only path below handles it. yarn@>=2 already bailed above.
-    let short_circuit_pm = match name {
-        "npm" => Some(Pm::Npm),
-        "pnpm" => Some(Pm::Pnpm),
-        // yarn@>=2 (Berry) already bailed above; only yarn classic reaches here.
-        // A defensive `None` (not `unreachable!`) keeps a future gate change from
-        // turning a Berry exact into a panic — it just declines the short-circuit.
-        "yarn" if leading_major(spec).is_some_and(|m| m >= 2) => None,
-        "yarn" => Some(Pm::Yarn),
-        _ => None,
-    };
-    if let Some(pm) = short_circuit_pm {
+    // excluded — it has no store, so its `pm` is `None` and the declaration-only
+    // path below handles it.
+    if let Some(pm) = pm {
         if semver::Version::parse(spec).is_ok() {
             if let Some((decl_name, decl_version, decl_hex)) =
                 resolve::declared_package_manager_exact_hash(cwd)
@@ -10600,22 +11018,20 @@ fn resolve_provision_declare(
     // no-auth caller of the registry stack, 401ing against private mirrors that
     // every other path (shim provision, update) already authenticated against.
     let cfg = registry::registry_config(cwd);
-    let dist = registry::resolve_version_authed(&cfg, name, spec)
-        .map_err(|e| humanize_transport_error(e, &cfg.base))?;
-
-    let pm = match name {
-        "npm" => Some(Pm::Npm),
-        "pnpm" => Some(Pm::Pnpm),
-        // A tag/range only resolves to a concrete major now — re-apply the
-        // classic/Berry split on the resolved version.
-        "yarn" if leading_major(&dist.version).is_some_and(|m| m >= 2) => {
-            bail!(berry_pin_refusal(cwd))
+    let dist = match pm {
+        Some(pm) => provision::resolve_pm_dist(&cfg, pm, spec),
+        None => registry::resolve_version_authed(&cfg, name, spec),
+    }
+    .map_err(|e| humanize_transport_error(e, &cfg.base))?;
+    // The `yarn` package's `berry` dist-tag names 2.4.3, a Berry release it
+    // published itself (cli-dist never did), so that tarball is used as-is.
+    let pm = match pm {
+        Some(Pm::Yarn) if resolve::yarn_range_major(&dist.version).is_some_and(|m| m >= 2) => {
+            Some(Pm::YarnBerry)
         }
-        "yarn" => Some(Pm::Yarn),
-        // bun: declaration + lockfile only — no provisioning, no shim target.
-        "bun" => None,
-        other => unreachable!("split_pm_arg admits only npm/pnpm/yarn/bun, got {other}"),
+        pm => pm,
     };
+    check_family(pm)?;
 
     // ONE download serves both the pin hash and the store install: fetch + verify
     // the tarball here, compute the sha512 from the verified bytes, then hand that
@@ -10628,7 +11044,7 @@ fn resolve_provision_declare(
     let fetched =
         fetch_verify_and_hash_tarball(name, &dist, registry::auth_for_tarball(&cfg, &dist.tarball))
             .map_err(|e| humanize_transport_error(e, &cfg.base))?;
-    let hex = &fetched.hex;
+    let mut hex = fetched.hex.clone();
 
     if let Some(pm) = pm {
         let store = pm_store_root()?;
@@ -10637,12 +11053,119 @@ fn resolve_provision_declare(
         // check here would compare the file to its own digest. The provisioner
         // extracts from `fetched.path` and prints nothing — the `Fetching…` line
         // above is the whole install announce.
-        provision::provision_pm_from_tarball(pm, &dist, &fetched.path, &store)
+        let prov = provision::provision_pm_from_tarball(pm, &dist, &fetched.path, &store)
             .map_err(|e| humanize_transport_error(e, &cfg.base))?;
+        // Corepack's Berry pin hash is over the single-file `yarn.js` (it fetches
+        // that file, not a tarball), so a Berry pin either tool wrote verifies in
+        // the other.
+        if pm == Pm::YarnBerry {
+            hex = sha512_file_hex(&prov.bin)?;
+        }
     }
 
-    let write = resolve::write_declared_pm(name, &dist.version, hex, cwd, maintain_dev_engines)?;
+    let write = resolve::write_declared_pm(name, &dist.version, &hex, cwd, maintain_dev_engines)?;
     Ok((dist.version, write))
+}
+
+/// An unhashed pnpm 11+ pin's project-pinned digest is the integrity
+/// `pnpm-lock.yaml` records; a cold download checks the tarball against it.
+/// Until the lockfile records this exact tarball (there is no lockfile yet, the
+/// sync failed, or the pinned pnpm never records it), the hash goes back on the
+/// manifest, in the shape that pnpm accepts quietly
+/// ([`nub_core::pm::resolve::hash_package_manager_pin`]), so the first cold
+/// download on a fresh checkout is still checked against the digest verified
+/// here. Returns whether it did.
+fn keep_pnpm_pin_digest(
+    root: &Path,
+    version: &str,
+    write: &nub_core::pm::resolve::DeclaredPmWrite,
+) -> Result<bool> {
+    use base64::Engine as _;
+    if write.pin_hashed {
+        return Ok(false);
+    }
+    let want = hex_to_bytes(&write.sha512_hex).map(|bytes| {
+        format!(
+            "sha512-{}",
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        )
+    });
+    let recorded = crate::pm_engine::pnpm_lockfile_integrity(root, version);
+    if want.is_some() && recorded == want {
+        return Ok(false);
+    }
+    nub_core::pm::resolve::hash_package_manager_pin(root, "pnpm", version, &write.sha512_hex)?;
+    Ok(true)
+}
+
+/// Whether `nub pm update` to pnpm `version` keeps the pin in `pnpm-lock.yaml`
+/// alone: the range is the user's (`keep_dev_engines`), the pnpm records its
+/// own pin, and `onFail` is not `ignore`, under which pnpm records nothing.
+fn range_update_uses_lockfile(cwd: &Path, version: &str, keep_dev_engines: bool) -> bool {
+    use nub_core::pm::resolve;
+    keep_dev_engines && resolve::pnpm_records_own_pin(version) && !resolve::pnpm_pin_ignored(cwd)
+}
+
+/// `nub pm update` under a hand-written `devEngines.packageManager` range,
+/// for pnpm 11.1.3 and later: record `version` and its digest in
+/// `pnpm-lock.yaml`'s `packageManagerDependencies` (creating the env document
+/// alone when there is no lockfile, as pnpm's own first command does), then
+/// drop `packageManager`. The resolver runs the recorded version while the
+/// range allows it. When the lockfile cannot record this tarball, the hashed
+/// `packageManager` the update just wrote stays, so the digest is not lost.
+/// Returns whether `packageManager` was dropped. `had_pin` says whether the
+/// project carried one before the update wrote it, which decides whether the
+/// removal is news to print.
+fn record_pnpm_range_pin(
+    root: &Path,
+    version: &str,
+    write: &nub_core::pm::resolve::DeclaredPmWrite,
+    had_pin: bool,
+) -> Result<bool> {
+    use base64::Engine as _;
+    if let Err(e) = crate::pm_engine::record_pnpm_package_manager_pin(root, Some(version)) {
+        eprintln!("nub: could not record pnpm@{version} in pnpm-lock.yaml: {e:#}");
+    }
+    let want = hex_to_bytes(&write.sha512_hex).map(|bytes| {
+        format!(
+            "sha512-{}",
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        )
+    });
+    if want.is_none() || crate::pm_engine::pnpm_lockfile_integrity(root, version) != want {
+        eprintln!(
+            "nub: packageManager keeps pnpm@{version} (+sha512) until pnpm-lock.yaml records it"
+        );
+        return Ok(false);
+    }
+    nub_core::pm::resolve::remove_package_manager_pin(root)?;
+    eprintln!("nub: pnpm-lock.yaml: packageManagerDependencies = pnpm@{version} (+integrity)");
+    if had_pin {
+        eprintln!("nub: package.json: packageManager removed; devEngines.packageManager pins pnpm");
+    }
+    Ok(true)
+}
+
+/// The manifest fields [`keep_pnpm_pin_digest`] hashes for pnpm `version`.
+fn hashed_pin_fields(version: &str) -> &'static str {
+    if nub_core::pm::resolve::pnpm_compares_pin_hashes(version) {
+        "packageManager and devEngines.packageManager"
+    } else {
+        "packageManager"
+    }
+}
+
+fn hex_to_bytes(hex: &str) -> Option<Vec<u8>> {
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
+fn sha512_file_hex(path: &Path) -> Result<String> {
+    use sha2::{Digest, Sha512};
+    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    Ok(nub_core::pm::hex_lower(&Sha512::digest(&bytes)))
 }
 
 /// `nub pm use <pm>[@<spec>]` — the four spec'd steps, in refuse-early order:
@@ -10682,7 +11205,15 @@ fn run_pm_use(name: &str, spec: &str, cwd: &Path) -> Result<i32> {
         return crate::pm_engine::use_nub::run_use_nub(&root, exact_pin);
     }
 
-    let plan = use_align::plan_alignment(&root, name)?;
+    // Yarn 2+ (Berry) is a separate package from classic yarn: a spec naming a
+    // 2+ major picks it, and so does a bare `use yarn` (no major) in a project
+    // whose yarn.lock is already Berry, rather than downgrading it to v1.
+    let berry = name == "yarn"
+        && match resolve::yarn_range_major(spec) {
+            Some(major) => major >= 2,
+            None => aube_lockfile::yarn::is_berry_path(&root.join("yarn.lock")),
+        };
+    let mut plan = use_align::plan_alignment(&root, name, berry)?;
 
     // Refuse a conversion the target format can't faithfully represent
     // (today: `use yarn` over a `workspace:`-protocol graph) BEFORE touching
@@ -10693,22 +11224,20 @@ fn run_pm_use(name: &str, spec: &str, cwd: &Path) -> Result<i32> {
     crate::pm_engine::engine_brand_preflight();
     use_align::refuse_unconvertible(&root, name, &plan)?;
 
-    let (version, write) = resolve_provision_declare(name, spec, cwd, true)?;
-
-    // A committed Berry release outranks packageManager in resolution —
-    // `use` never edits settings files (.yarnrc.yml), so say so out loud
-    // instead of leaving the declaration silently shadowed.
-    if let Some(release) = resolve::committed_yarn_path(cwd) {
-        eprintln!(
-            "nub: .yarnrc.yml yarnPath still points at {} — it outranks packageManager; \
-             remove it to complete the move to {name}.",
-            release.display()
-        );
-    }
+    let (version, write) = resolve_provision_declare(name, spec, cwd, true, berry, |pm| {
+        // A tag with no major (`yarn@berry`) can land on Yarn 2+: plan again
+        // for Berry so its refusals still fire before anything is written.
+        if !berry && pm == Some(nub_core::pm::Pm::YarnBerry) {
+            plan = use_align::plan_alignment(&root, name, true)?;
+        }
+        Ok(())
+    })?;
+    warn_if_yarn_path_shadows_pin(cwd, name);
 
     // Step 4 — the file-by-file summary (stdout). Nothing silent.
     println!("using {name}@{version}");
-    println!("  package.json: packageManager = {name}@{version} (+sha512)");
+    let hashed = if write.pin_hashed { " (+sha512)" } else { "" };
+    println!("  package.json: packageManager = {name}@{version}{hashed}");
     if let Some(range) = &write.dev_engines_range {
         println!(
             "  package.json: devEngines.packageManager = {{ name: \"{name}\", version: \"{range}\", onFail: \"warn\" }}"
@@ -10807,6 +11336,12 @@ fn run_pm_use(name: &str, spec: &str, cwd: &Path) -> Result<i32> {
                 "nub: could not record pnpm@{version} in pnpm-lock.yaml: {e:#}\n\
                  \x20 the next `nub install` records it"
             ),
+        }
+        if keep_pnpm_pin_digest(&root, &version, &write)? {
+            println!(
+                "  package.json: {} = pnpm@{version} (+sha512), until pnpm-lock.yaml records it",
+                hashed_pin_fields(&version)
+            );
         }
     }
     Ok(0)
@@ -10950,12 +11485,18 @@ fn fetch_verify_and_hash_tarball(
     })
 }
 
-/// The leading numeric major of a version/spec (`4.2.2` → 4, `9` → 9; `^9` /
-/// `latest` → None). The yarn classic-vs-Berry gate: only a spec that *names* a
-/// concrete major can be classified before resolution.
-fn leading_major(spec: &str) -> Option<u32> {
-    let digits: String = spec.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse().ok()
+/// The error for a pin field that names npm, pnpm or Yarn but can't be used (a
+/// dist-tag such as `yarn@stable`): the field, its value and why,
+/// instead of the generic "no package manager is pinned".
+fn unusable_pin_error(cwd: &Path) -> Option<anyhow::Error> {
+    match nub_core::pm::resolve::unusable_pin(cwd)? {
+        nub_core::pm::resolve::PinWarning::Ignored {
+            field,
+            spec,
+            reason,
+        } => Some(anyhow::anyhow!("{field} \"{spec}\": {reason}")),
+        _ => None,
+    }
 }
 
 /// `devEngines.packageManager.version` from the root manifest, when the field
@@ -10996,7 +11537,11 @@ fn list_pm_cache(pm_cache: &Path) -> Vec<String> {
         if !pm_entry.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
         }
-        let pm_name = pm_entry.file_name().to_string_lossy().into_owned();
+        let mut pm_name = pm_entry.file_name().to_string_lossy().into_owned();
+        // Berry has its own store dir but prints as `yarn`, like everywhere else.
+        if pm_name == nub_core::pm::Pm::YarnBerry.store_dir() {
+            pm_name = nub_core::pm::Pm::YarnBerry.to_string();
+        }
         let Ok(versions) = std::fs::read_dir(pm_entry.path()) else {
             continue;
         };
@@ -11032,13 +11577,18 @@ fn run_pm_shim_install(args: &[String]) -> Result<i32> {
     // `--route-installs` / `--no-route-installs` set or clear the marker; a
     // re-run without either leaves the current choice alone, so re-linking
     // after `nub upgrade` never silently switches routing off.
+    // `--no-modify-path` / `--modify-path` remember the same way.
     let mut route_installs: Option<bool> = None;
+    let mut modify_path: Option<bool> = None;
     for arg in args {
         match arg.as_str() {
             "--route-installs" => route_installs = Some(true),
             "--no-route-installs" => route_installs = Some(false),
+            "--modify-path" => modify_path = Some(true),
+            "--no-modify-path" => modify_path = Some(false),
             other => bail!(
-                "nub pm shim: unexpected argument {other:?} (accepted: --route-installs, --no-route-installs)"
+                "nub pm shim: unexpected argument {other:?} (accepted: --route-installs, \
+                 --no-route-installs, --modify-path, --no-modify-path)"
             ),
         }
     }
@@ -11047,6 +11597,7 @@ fn run_pm_shim_install(args: &[String]) -> Result<i32> {
     // same posture as every other `current_nub_binary` call site).
     let nub_binary = nub_core::node::spawn::current_nub_binary()?;
     let dir = shim::shim_dir()?;
+    let edit_profiles = modify_path.unwrap_or_else(|| shim::modify_path_enabled(&dir));
 
     // The shim dir moved out of `~/.nub`. Clear a pre-move install FIRST, along
     // with its PATH block, or the profile ends up carrying two blocks and the
@@ -11056,13 +11607,16 @@ fn run_pm_shim_install(args: &[String]) -> Result<i32> {
         .map(|home| shim::migrate_legacy_shim_dir(&home, shim::SHIMS_LEAF_PUBLIC))
         .transpose()?
         .flatten();
-    if migrated.is_some() {
+    if migrated.is_some() && edit_profiles {
         shim::remove_path_block()?;
     }
 
     let report = shim::install_shims(&nub_binary)?;
     if let Some(on) = route_installs {
         shim::set_route_installs(&dir, on)?;
+    }
+    if let Some(on) = modify_path {
+        shim::set_modify_path(&dir, on)?;
     }
 
     let count = |action: ShimAction| report.iter().filter(|s| s.action == action).count();
@@ -11128,39 +11682,52 @@ fn run_pm_shim_install(args: &[String]) -> Result<i32> {
         );
         return Ok(0);
     }
-    match shim::add_path_block()? {
-        ProfileOutcome::Added(profile) => println!(
-            "  added {} to PATH in {}\n  \
-             restart your shell, or run: source {}\n  \
-             (login/non-interactive profiles are wired automatically too, so\n  \
-             IDE- and GUI-spawned package managers see the shims)",
-            dir.display(),
-            profile.display(),
-            profile.display()
-        ),
-        ProfileOutcome::AlreadyPresent(profile) => {
-            println!("  PATH: already present in {}", profile.display())
+    if !edit_profiles {
+        println!(
+            "  no shell config file was edited (--no-modify-path)\n  \
+             Add this line to yours to put it on PATH:\n    {}",
+            shim::path_line()
+        );
+    } else {
+        match shim::add_path_block()? {
+            ProfileOutcome::Added(profile) => println!(
+                "  added {} to PATH in {}\n  \
+                 restart your shell, or run: source {}\n  \
+                 (login/non-interactive profiles are wired automatically too, so\n  \
+                 IDE- and GUI-spawned package managers see the shims)",
+                dir.display(),
+                profile.display(),
+                profile.display()
+            ),
+            ProfileOutcome::AlreadyPresent(profile) => {
+                println!("  PATH: already present in {}", profile.display())
+            }
+            // Reached on upgrade. The directory is a compile-time constant within
+            // one build, but the CONSTANT ITSELF moved under XDG in #752, so a
+            // profile written by an older nub still names `$HOME/.nub/shims` beneath
+            // this marker and the line is rewritten in place. Only when that legacy
+            // directory is already GONE — the migration above strips the block
+            // outright while it still exists — so the live shell carries a
+            // directory on PATH that holds no shims, which is why the re-source
+            // hint matters more here than on a fresh add.
+            ProfileOutcome::Rewritten(profile) => println!(
+                "  PATH: updated the entry in {} to point at {}\n  \
+                 restart your shell, or run: source {}",
+                profile.display(),
+                dir.display(),
+                profile.display()
+            ),
+            // No writable profile for this shell: print the line and exit 0 (the
+            // spec's manual fallback — the shims themselves are installed).
+            ProfileOutcome::Manual { line } => println!(
+                "  PATH: no known shell profile to edit — add this line to your shell config:\n    {line}"
+            ),
+            ProfileOutcome::Ephemeral { line } => println!(
+                "  PATH: {} is in the temporary directory, so no shell profile was edited\n  \
+                 for this session only, run:\n    {line}",
+                dir.display()
+            ),
         }
-        // Reached on upgrade. The directory is a compile-time constant within
-        // one build, but the CONSTANT ITSELF moved under XDG in #752, so a
-        // profile written by an older nub still names `$HOME/.nub/shims` beneath
-        // this marker and the line is rewritten in place. Only when that legacy
-        // directory is already GONE — the migration above strips the block
-        // outright while it still exists — so the live shell carries a
-        // directory on PATH that holds no shims, which is why the re-source
-        // hint matters more here than on a fresh add.
-        ProfileOutcome::Rewritten(profile) => println!(
-            "  PATH: updated the entry in {} to point at {}\n  \
-             restart your shell, or run: source {}",
-            profile.display(),
-            dir.display(),
-            profile.display()
-        ),
-        // No writable profile for this shell: print the line and exit 0 (the
-        // spec's manual fallback — the shims themselves are installed).
-        ProfileOutcome::Manual { line } => println!(
-            "  PATH: no known shell profile to edit — add this line to your shell config:\n    {line}"
-        ),
     }
 
     // Reachability (Volta's check_shim_reachable idea): meaningful only once
@@ -11235,12 +11802,26 @@ fn run_pm_unshim() -> Result<i32> {
 /// resolves through nub. Idempotent; re-run to refresh after `nub upgrade`.
 /// Mirrors [`run_pm_shim_install`] for the single `node` entry; the shim runs
 /// the resolved Node VANILLA (version management only — augmentation is `nub`).
-fn run_node_shim_install() -> Result<i32> {
+fn run_node_shim_install(args: &[String]) -> Result<i32> {
     use nub_core::node::shim;
     use nub_core::pm::shim::{ProfileOutcome, ShimAction};
 
+    // Remembered in the shim dir, as `nub pm shim` does.
+    let mut modify_path: Option<bool> = None;
+    for arg in args {
+        match arg.as_str() {
+            "--modify-path" => modify_path = Some(true),
+            "--no-modify-path" => modify_path = Some(false),
+            other => bail!(
+                "nub node shim: unexpected argument {other:?} (accepted: --modify-path, --no-modify-path)"
+            ),
+        }
+    }
+
     let nub_binary = nub_core::node::spawn::current_nub_binary()?;
     let dir = shim::node_shim_dir()?;
+    let edit_profiles =
+        modify_path.unwrap_or_else(|| nub_core::pm::shim::modify_path_enabled(&dir));
 
     // Same migration as the PM shims: clear the pre-move `~/.nub/node-shim` and
     // its PATH block, or a stale `node` keeps shadowing from earlier in PATH.
@@ -11248,11 +11829,14 @@ fn run_node_shim_install() -> Result<i32> {
         .map(|home| nub_core::pm::shim::migrate_legacy_shim_dir(&home, shim::NODE_SHIM_LEAF_PUBLIC))
         .transpose()?
         .flatten();
-    if migrated.is_some() {
+    if migrated.is_some() && edit_profiles {
         shim::remove_node_path_block()?;
     }
 
     let entry = shim::install_node_shim(&nub_binary)?;
+    if let Some(on) = modify_path {
+        nub_core::pm::shim::set_modify_path(&dir, on)?;
+    }
     if let Some(old) = &migrated {
         println!("moved the node shim out of {}", old.display());
     }
@@ -11273,7 +11857,7 @@ fn run_node_shim_install() -> Result<i32> {
     // The shim runs the resolved Node VANILLA — state it so nobody expects
     // TypeScript / `.env` loading from a bare `node`; that's what `nub` is for.
     println!(
-        "  `node` now resolves through nub (version management only — no augmentation; run `nub` for that)"
+        "  the shimmed `node` runs through nub (version management only — no augmentation; run `nub` for that)"
     );
 
     if shim::check_node_shim_noexec(&dir) {
@@ -11293,34 +11877,47 @@ fn run_node_shim_install() -> Result<i32> {
         );
         return Ok(0);
     }
-    match shim::add_node_path_block()? {
-        ProfileOutcome::Added(profile) => println!(
-            "  added {} to PATH in {}\n  restart your shell, or run: source {}",
-            dir.display(),
-            profile.display(),
-            profile.display()
-        ),
-        ProfileOutcome::AlreadyPresent(profile) => {
-            println!("  PATH: already present in {}", profile.display())
+    if !edit_profiles {
+        println!(
+            "  no shell config file was edited (--no-modify-path)\n  \
+             Add this line to yours to put it on PATH:\n    {}",
+            shim::node_path_line()
+        );
+    } else {
+        match shim::add_node_path_block()? {
+            ProfileOutcome::Added(profile) => println!(
+                "  added {} to PATH in {}\n  restart your shell, or run: source {}",
+                dir.display(),
+                profile.display(),
+                profile.display()
+            ),
+            ProfileOutcome::AlreadyPresent(profile) => {
+                println!("  PATH: already present in {}", profile.display())
+            }
+            // Reached on upgrade. The directory is a compile-time constant within
+            // one build, but the CONSTANT ITSELF moved under XDG in #752, so a
+            // profile written by an older nub still names `$HOME/.nub/node-shim` beneath
+            // this marker and the line is rewritten in place. Only when that legacy
+            // directory is already GONE — the migration above strips the block
+            // outright while it still exists — so the live shell carries a
+            // directory on PATH that holds no shims, which is why the re-source
+            // hint matters more here than on a fresh add.
+            ProfileOutcome::Rewritten(profile) => println!(
+                "  PATH: updated the entry in {} to point at {}\n  \
+                 restart your shell, or run: source {}",
+                profile.display(),
+                dir.display(),
+                profile.display()
+            ),
+            ProfileOutcome::Manual { line } => println!(
+                "  PATH: no known shell profile to edit — add this line to your shell config:\n    {line}"
+            ),
+            ProfileOutcome::Ephemeral { line } => println!(
+                "  PATH: {} is in the temporary directory, so no shell profile was edited\n  \
+                 for this session only, run:\n    {line}",
+                dir.display()
+            ),
         }
-        // Reached on upgrade. The directory is a compile-time constant within
-        // one build, but the CONSTANT ITSELF moved under XDG in #752, so a
-        // profile written by an older nub still names `$HOME/.nub/node-shim` beneath
-        // this marker and the line is rewritten in place. Only when that legacy
-        // directory is already GONE — the migration above strips the block
-        // outright while it still exists — so the live shell carries a
-        // directory on PATH that holds no shims, which is why the re-source
-        // hint matters more here than on a fresh add.
-        ProfileOutcome::Rewritten(profile) => println!(
-            "  PATH: updated the entry in {} to point at {}\n  \
-             restart your shell, or run: source {}",
-            profile.display(),
-            dir.display(),
-            profile.display()
-        ),
-        ProfileOutcome::Manual { line } => println!(
-            "  PATH: no known shell profile to edit — add this line to your shell config:\n    {line}"
-        ),
     }
 
     // Reachability check is meaningful only once the dir is on THIS process's
@@ -11416,11 +12013,9 @@ enum ShimPlan {
     /// `npm ci` / `npm install` under `nub pm shim --route-installs`: run the
     /// install on nub's engine, in this process (`nub ci` / `nub install
     /// --no-frozen-lockfile` with npm's flags translated, every lifecycle
-    /// script allowed as npm allows them). `ignore_scripts` is npm's
-    /// effective value: the command line, else its config.
+    /// script allowed as npm allows them).
     EngineInstall {
         route: nub_core::pm::shim::NpmEngineInstall,
-        ignore_scripts: bool,
     },
 }
 
@@ -11458,20 +12053,14 @@ fn run_pm_shim(invoked: nub_core::pm::shim::ShimName, args: &[String]) -> Result
             Ok(1)
         }
         ShimPlan::Exec { program, args, env } => exec_program(&program, &args, &env),
-        ShimPlan::EngineInstall {
-            route,
-            ignore_scripts,
-        } => run_shim_engine_install(route, ignore_scripts),
+        ShimPlan::EngineInstall { route } => run_shim_engine_install(route),
     }
 }
 
 /// The routed install: the corepack-style notice names what runs in place of
 /// npm, then the engine runs in-process exactly as `nub ci` / `nub install`
 /// would from this cwd.
-fn run_shim_engine_install(
-    route: nub_core::pm::shim::NpmEngineInstall,
-    ignore_scripts: bool,
-) -> Result<i32> {
+fn run_shim_engine_install(route: nub_core::pm::shim::NpmEngineInstall) -> Result<i32> {
     use nub_core::pm::shim::NpmInstallVerb;
     // npm hands every lifecycle script `NODE_ENV=production` exactly when
     // dev dependencies are effectively omitted (`buildOmitList` in npm's
@@ -11497,7 +12086,7 @@ fn run_shim_engine_install(
     match route.verb {
         NpmInstallVerb::Ci => crate::pm_engine::run_ci(crate::pm_engine::CiFlags {
             prod: route.prod,
-            ignore_scripts,
+            ignore_scripts: route.ignore_scripts,
             no_optional: route.no_optional,
             allow_all_builds: true,
             npm_lifecycle: true,
@@ -11506,7 +12095,7 @@ fn run_shim_engine_install(
         NpmInstallVerb::Install => crate::pm_engine::run_install(crate::pm_engine::InstallFlags {
             no_frozen_lockfile: true,
             prod: route.prod,
-            ignore_scripts,
+            ignore_scripts: route.ignore_scripts,
             no_optional: route.no_optional,
             allow_all_builds: true,
             npm_lifecycle: true,
@@ -11562,7 +12151,20 @@ fn shim_plan_at(
     use nub_core::pm::resolve::{self, PmTarget};
     use nub_core::pm::shim::{self, Nesting, ShimDecision, ShimName};
 
-    let target = resolve::resolve_target(cwd);
+    let resolution = resolve::resolve_target_with_source(cwd);
+    // A range pnpm 10+ ignores in `packageManager` still runs, with the warning
+    // `nub pm which` prints. A pin field nub can't use at all (a dist-tag such
+    // as `yarn@stable`) runs the project unpinned — but says so too.
+    if let Some(res) = &resolution {
+        for w in &res.warnings {
+            if matches!(w, resolve::PinWarning::RangeInPackageManager { .. }) {
+                eprintln!("{w}");
+            }
+        }
+    } else if let Some(w) = resolve::unusable_pin(cwd) {
+        eprintln!("{w}");
+    }
+    let target = resolution.map(|r| r.target);
     let pin_state = shim_pin_state(cwd, target.as_ref());
 
     // A GLOBAL op (`npm install -g`, `yarn global add`, `npm ls -g`) writes the
@@ -11600,14 +12202,7 @@ fn shim_plan_at(
     {
         let root = shim_lockfile_root(cwd);
         if root.join("package-lock.json").is_file() || root.join("npm-shrinkwrap.json").is_file() {
-            // The command line outranks npm's config, as it does for npm.
-            let ignore_scripts = route
-                .ignore_scripts
-                .unwrap_or_else(|| shim::npm_ignore_scripts_configured(&root));
-            return Ok(ShimPlan::EngineInstall {
-                route,
-                ignore_scripts,
-            });
+            return Ok(ShimPlan::EngineInstall { route });
         }
     }
 
@@ -11621,19 +12216,14 @@ fn shim_plan_at(
         ShimDecision::RefuseNubPinned { provenance } => Ok(ShimPlan::Refuse {
             message: shim_nub_refusal_message(invoked, provenance, args),
         }),
-        // A Berry pin never provisions: exec the committed `yarnPath` release
-        // under the project's Node, or surface the no-release error.
-        ShimDecision::RunPinned {
-            pm: Pm::YarnBerry, ..
-        } => {
-            let Some(PmTarget::YarnPath(release)) = target else {
-                bail!(berry_no_yarn_path_msg());
-            };
-            exec_under_project_node(cwd, release, args)
-        }
         ShimDecision::RunPinned { bin_entry, .. } => {
-            let Some(PmTarget::Provision(mut pin)) = target else {
-                unreachable!("RunPinned with a provisionable pm implies a Provision target")
+            let mut pin = match target {
+                // A committed Berry release runs as-is under the project's Node.
+                Some(PmTarget::YarnPath(release)) => {
+                    return exec_under_project_node(cwd, release, args);
+                }
+                Some(PmTarget::Provision(pin)) => pin,
+                None => unreachable!("RunPinned implies a resolved target"),
             };
             // A name-only pin (devEngines.packageManager without a version)
             // constrains the NAME, not the version — prefer the user's own
@@ -11651,10 +12241,10 @@ fn shim_plan_at(
                         env: Vec::new(),
                     });
                 }
-                pin.version = Some(
-                    lockfile_family_spec(pin.pm, &shim_lockfile_root(cwd))
-                        .unwrap_or_else(|| "latest".to_string()),
-                );
+                pin = lockfile_family(pin.pm, &shim_lockfile_root(cwd)).unwrap_or(resolve::PmPin {
+                    pm: pin.pm,
+                    version: Some("latest".to_string()),
+                });
             }
             // Cache-first: an exact pin already in the store is zero-network.
             // The corepack-style notice (a dim, stderr-only `pnpm@9.5.0 (via nub
@@ -11692,16 +12282,13 @@ fn shim_plan_at(
             // call resolves and execs with zero network, and the install path
             // prints its own Installing…/Installed… lines when it does run.
             let root = shim_lockfile_root(cwd);
-            let (spec, why) = dynamic_default_spec(invoked.pm(), &root)?;
+            let (pin, why) = dynamic_default_pin(invoked.pm(), &root)?;
             eprintln!(
-                "nub: no {} on PATH — using {}@{spec} ({why}); one-time default, no pin written",
+                "nub: no {} on PATH — using {}@{} ({why}); one-time default, no pin written",
                 invoked.as_str(),
-                invoked.pm()
+                invoked.pm(),
+                pin.version.as_deref().unwrap_or_default()
             );
-            let pin = resolve::PmPin {
-                pm: invoked.pm(),
-                version: Some(spec),
-            };
             let prov = nub_core::pm::provision::provision_pm(&pin, &pm_store_root()?, cwd, None)?;
             let bin = shim::sibling_bin(&prov.bin, invoked.bin_entry())?;
             exec_under_project_node(cwd, bin, args)
@@ -11746,13 +12333,6 @@ fn shim_pin_state(
         },
         Some(PmTarget::Provision(pin)) => PinState::Pinned {
             pm: pin.pm,
-            provenance: field_pin_provenance(cwd),
-        },
-        // Berry pinned by field, no committed release: still a yarn pin at the
-        // name level (npm/pnpm refuse; invoked yarn surfaces the no-release
-        // error from the RunPinned arm).
-        Some(PmTarget::BerryNoYarnPath) => PinState::Pinned {
-            pm: Pm::YarnBerry,
             provenance: field_pin_provenance(cwd),
         },
     }
@@ -11848,33 +12428,36 @@ fn shim_lockfile_root(cwd: &Path) -> PathBuf {
     }
 }
 
-/// The lockfile-implied version family of `pm` itself, when the committed
-/// lockfile belongs to that PM (`lockfile_version::infer`); `None` otherwise
-/// (no lockfile, or it belongs to a different PM — bun included). The single
-/// home for the name-level family rule (Display collapses classic/Berry yarn);
-/// both [`lockfile_family_spec`] and [`dynamic_default_spec`] route their
-/// "same PM → its range" branch through here so the comparison can't drift.
-fn lockfile_family(pm: nub_core::pm::Pm, root: &Path) -> Option<String> {
+/// The lockfile-implied pin for `pm`, when the committed lockfile belongs to that
+/// PM at the NAME level (`lockfile_version::infer`); `None` otherwise (no
+/// lockfile, or it belongs to a different PM — bun included). The lockfile also
+/// settles classic vs Berry yarn, so the returned pin's `pm` can differ from
+/// `pm` there. The single home for the name-level family rule: both the
+/// name-only-pin PATH miss in [`shim_plan_at`] and [`dynamic_default_pin`]
+/// route their "same PM → its range" branch through here so the comparison
+/// can't drift.
+fn lockfile_family(pm: nub_core::pm::Pm, root: &Path) -> Option<nub_core::pm::resolve::PmPin> {
     use nub_core::pm::lockfile_version::{LockfileHint, infer};
     match infer(root) {
-        Some(LockfileHint::Pm(hint)) if hint.pm.to_string() == pm.to_string() => Some(hint.range),
+        Some(LockfileHint::Pm(hint)) if hint.pm.to_string() == pm.to_string() => {
+            Some(nub_core::pm::resolve::PmPin {
+                pm: hint.pm,
+                version: Some(hint.range),
+            })
+        }
         _ => None,
     }
 }
 
-/// The lockfile-implied version family of `pm` itself; `None` → caller defaults
-/// to `latest`. Thin alias over [`lockfile_family`] for the cache-first PATH-miss
-/// site, which wants silent fallthrough with no bun bail and no why-string.
-fn lockfile_family_spec(pm: nub_core::pm::Pm, root: &Path) -> Option<String> {
-    lockfile_family(pm, root)
-}
-
-/// The dynamic-default spec for a PATH miss (decision 3): the lockfile-implied
+/// The dynamic-default pin for a PATH miss (decision 3): the lockfile-implied
 /// family of the invoked PM, else the registry `latest`; a bun lockfile errors
-/// naming bun (nub never provisions bun). Returns `(spec, why)` — `why` feeds
+/// naming bun (nub never provisions bun). Returns `(pin, why)` — `why` feeds
 /// the stderr announcement. Layers the bun-bail and the why-strings on top of
 /// the shared [`lockfile_family`] name rule.
-fn dynamic_default_spec(pm: nub_core::pm::Pm, root: &Path) -> Result<(String, String)> {
+fn dynamic_default_pin(
+    pm: nub_core::pm::Pm,
+    root: &Path,
+) -> Result<(nub_core::pm::resolve::PmPin, String)> {
     use nub_core::pm::lockfile_version::{LockfileHint, infer};
     // The bun lockfile is a hard error before the name rule: nub never
     // provisions bun, so we refuse rather than silently fall to `latest`.
@@ -11885,9 +12468,10 @@ fn dynamic_default_spec(pm: nub_core::pm::Pm, root: &Path) -> Result<(String, St
         );
     }
     Ok(match lockfile_family(pm, root) {
-        Some(range) => {
+        Some(pin) => {
+            let range = pin.version.as_deref().unwrap_or_default();
             let why = format!("the committed lockfile implies {pm} {range}");
-            (range, why)
+            (pin, why)
         }
         None => {
             // No lockfile, or one belonging to a different PM — both land on
@@ -11899,7 +12483,11 @@ fn dynamic_default_spec(pm: nub_core::pm::Pm, root: &Path) -> Result<(String, St
                 ),
                 _ => "no lockfile to infer a version from; using the registry latest".to_string(),
             };
-            ("latest".to_string(), why)
+            let pin = nub_core::pm::resolve::PmPin {
+                pm,
+                version: Some("latest".to_string()),
+            };
+            (pin, why)
         }
     })
 }
@@ -12031,6 +12619,9 @@ fn resolution_source(cwd: &Path, node: &nub_core::node::discovery::ResolvedNode)
     {
         return source.to_string();
     }
+    if node.cache_fallback {
+        return "nub's cache (newest — no pin, no node on PATH)".to_string();
+    }
     match nub_core::node::discovery::resolve_pin_chain(cwd) {
         Ok(chain) => match chain.pin {
             Some((raw, _pin, source)) => format!("{source} ({raw})"),
@@ -12043,6 +12634,53 @@ fn resolution_source(cwd: &Path, node: &nub_core::node::discovery::ResolvedNode)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The runtime takes its cache root from this answer (runtime/cache-root.cjs), and a
+    /// nested launch resolves its own rather than inheriting the parent's.
+    #[test]
+    fn the_runtime_config_carries_the_launchers_cache_root() {
+        let json = runtime_config_json(&crate::project_config::RuntimeConfig::default()).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            value["cacheRoot"].as_str().map(PathBuf::from),
+            nub_core::node::discovery::cache_dir()
+        );
+        let inherited: crate::project_config::RuntimeConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(inherited.cache_root, None);
+    }
+
+    #[test]
+    fn nubr_fast_path_takes_only_a_lone_snapshot_blob() {
+        let args = |items: &[&str]| items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert!(is_standalone_snapshot_args(&args(&[
+            "--snapshot-blob",
+            "app.blob"
+        ])));
+        assert!(is_standalone_snapshot_args(&args(&[
+            "--snapshot-blob=app.blob"
+        ])));
+        assert!(is_standalone_snapshot_args(&args(&["--snapshot-blob"])));
+        assert!(is_standalone_snapshot_args(&args(&[
+            "--snapshot_blob",
+            "app.blob"
+        ])));
+        assert!(is_standalone_snapshot_args(&args(&[
+            "--snapshot_blob=app.blob"
+        ])));
+        assert!(!is_standalone_snapshot_args(&args(&[
+            "--snapshot-blob",
+            "app.blob",
+            "main.js"
+        ])));
+        assert!(!is_standalone_snapshot_args(&args(&[
+            "--snapshot-blob",
+            "--trace-warnings"
+        ])));
+        assert!(!is_standalone_snapshot_args(&args(&[
+            "--inspect",
+            "--snapshot-blob=app.blob"
+        ])));
+    }
 
     fn parse<'a>(args: &[&'a str]) -> Result<Cli, usage_rs::Error<'static, 'a>> {
         let v: Vec<&'a std::ffi::OsStr> = args.iter().map(|s| std::ffi::OsStr::new(*s)).collect();
@@ -12196,11 +12834,64 @@ mod tests {
         );
     }
 
+    #[test]
+    fn preload_chainers_with_different_entries_never_share_a_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let write = |entry: &str| {
+            write_preload_chain(dir.path(), true, &[entry.to_string()], 0, None)
+                .unwrap()
+                .unwrap()
+        };
+        let a = write("/hooks/a.mjs");
+        let b = write("/hooks/b.mjs");
+        assert_ne!(a, b);
+        let body = |path: &PathBuf| std::fs::read_to_string(path).unwrap();
+        assert!(body(&a).contains("/hooks/a.mjs") && body(&b).contains("/hooks/b.mjs"));
+        assert_eq!(
+            write("/hooks/a.mjs"),
+            a,
+            "the same entries reuse their file"
+        );
+    }
+
     // `nub watch` regression guard (#207): the watch path injects via `Command::env`
     // ONLY the vars whose `${VAR}` expansion changed their raw value. Plain vars are
     // left to Node's `--env-file` (which re-reads on every restart), so editing
     // `.env` is picked up live instead of freezing at startup. `watch_inject_vars`
     // is the selection; the integration suite separately locks the real restart.
+    #[test]
+    fn node_options_config_refuses_what_would_start_watch_mode_below_every_process() {
+        for value in [
+            "--watch",
+            "--watch=1",
+            "--watch-path=src",
+            "--watch_path=src",
+        ] {
+            let err = validate_runtime_node_option(value, None, &"26.5.0").unwrap_err();
+            assert!(err.to_string().contains("watch mode"), "{value}: {err}");
+        }
+        validate_runtime_node_option("--watch-preserve-output", None, &"26.5.0").unwrap();
+    }
+
+    #[test]
+    fn node_options_config_accepts_every_spelling_node_accepts() {
+        let accepted: BTreeSet<String> = ["--max-old-space-size", "--no-warnings", "-r"]
+            .map(String::from)
+            .into();
+        for value in [
+            "--max_old_space_size=100",
+            "--max-old-space-size=100",
+            "--no_warnings",
+            "-r",
+        ] {
+            validate_runtime_node_option(value, Some(&accepted), &"26.13.0")
+                .unwrap_or_else(|err| panic!("{value}: {err}"));
+        }
+        let err = validate_runtime_node_option("--stack_size=99", Some(&accepted), &"26.13.0")
+            .unwrap_err();
+        assert!(err.to_string().contains("`--stack_size`"), "{err}");
+    }
+
     #[test]
     fn watch_injects_only_expansion_changed_vars() {
         // A plain var (raw == expanded) and an expansion-changed var.
@@ -12353,7 +13044,8 @@ mod tests {
 
     #[test]
     fn watch_env_file_arg_stays_absolute_for_windows_watchers() {
-        let root = std::env::temp_dir().join("nub-watch-env-arg-windows");
+        let root =
+            std::env::temp_dir().join(format!("nub-watch-env-arg-windows-{}", std::process::id()));
         let path = root.join(".env");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
@@ -12657,6 +13349,16 @@ mod tests {
             norm(&["-r", "-F", "x", "exec", "tsc"]),
             Some(v(&["exec", "-r", "-F", "x", "tsc"]))
         );
+        // Every `run` flag reorders, not only the scheduling ones: a flag missing
+        // from the list reached Node as `node: bad option`.
+        assert_eq!(
+            norm(&["--if-present", "run", "build"]),
+            Some(v(&["run", "--if-present", "build"]))
+        );
+        assert_eq!(
+            norm(&["--reporter-hide-prefix", "run", "build"]),
+            Some(v(&["run", "--reporter-hide-prefix", "build"]))
+        );
 
         // Left untouched (None):
         assert_eq!(norm(&["run", "-r", "build"]), None); // already canonical
@@ -12695,6 +13397,34 @@ mod tests {
             .is_err(),
             "the frozen-lockfile flags are mutually exclusive"
         );
+    }
+
+    #[test]
+    fn a_false_global_keeps_install_on_the_project() {
+        let args = |parts: &[&str]| parts.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let route = |parts: &[&str]| {
+            let words =
+                crate::switches::normalize(Cli::command(), &args(parts), FORWARDING_SUBCOMMANDS)
+                    .unwrap();
+            install_to_add_args(&words)
+        };
+        for spelled in [
+            &["install", "--global", "false"][..],
+            &["install", "-g", "false"],
+            &["i", "--global=false"],
+            &["install", "-g=false"],
+        ] {
+            assert_eq!(route(spelled), None, "{spelled:?} installs the project");
+        }
+        assert_eq!(
+            route(&["install", "--global", "false", "express"]),
+            Some(args(&["add", "express"]))
+        );
+        assert_eq!(
+            route(&["install", "--global", "true", "express"]),
+            Some(args(&["add", "--global", "express"]))
+        );
+        assert_eq!(route(&["install", "-Pg"]), Some(args(&["add", "-g"])));
     }
 
     #[test]
@@ -13095,17 +13825,6 @@ mod tests {
         }
     }
 
-    // The channel flags are mutually exclusive, and an explicit version pins a
-    // stable release so it can't combine with either channel flag.
-    #[test]
-    fn subcommand_upgrade_channel_flags_conflict() {
-        assert!(parse(&["nub", "upgrade", "--canary"]).is_ok());
-        assert!(parse(&["nub", "upgrade", "--stable"]).is_ok());
-        assert!(parse(&["nub", "upgrade", "--canary", "--stable"]).is_err());
-        assert!(parse(&["nub", "upgrade", "--version", "1.2.3", "--canary"]).is_err());
-        assert!(parse(&["nub", "upgrade", "--version", "1.2.3", "--stable"]).is_err());
-    }
-
     // P0 regression guard: a self-owned upgrade must leave bin/nub EXECUTABLE.
     // The release tarball ships the binary at 0644 (CI's artifact round-trip
     // strips +x), so after the staging-extract + swap_dir the freshly-installed
@@ -13234,27 +13953,129 @@ mod tests {
         );
     }
 
+    // mise routing reads mise's own install record, so it holds under a custom
+    // data dir (`data/`, not `mise/`), for every record format mise writes, and
+    // ahead of the node_modules rung the npm backend's path would hit. The walk
+    // stops at the first record: a nub that npm installed into a mise-managed
+    // Node sits under the `node` tool's record and stays npm's to upgrade.
+    #[test]
+    fn detect_channel_routes_mise_installs_by_install_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let installs = tmp.path().join("data").join("installs");
+        let write = |rel: &str, body: &str| {
+            let path = installs.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        };
+        write(
+            "nub/.mise.backend.toml",
+            "short = \"nub\"\nfull = \"github:nubjs/nub\"\n",
+        );
+        write(
+            "npm-nubjs-nub/.mise.backend.toml",
+            "short = \"npm:@nubjs/nub\"\nfull = \"npm:@nubjs/nub\"\n",
+        );
+        write(
+            "github-nubjs-nub/.mise.backend",
+            "github:nubjs/nub\ngithub:nubjs/nub\n1\n",
+        );
+        write(
+            "nub-xqeuclcz/.mise-install.toml",
+            "requested_as = \"nub\"\n\n[identity]\nbackend = \"github:nubjs/nub\"\n",
+        );
+        write(
+            "node/.mise.backend.toml",
+            "short = \"node\"\nfull = \"core:node\"\n",
+        );
+
+        let mise = |tool: &str, root: &str| UpgradeChannel::Mise {
+            tool: tool.to_string(),
+            install_root: installs.join(root),
+        };
+        let cases = [
+            ("nub/0.9.7/bin/nub", mise("nub", "nub/0.9.7")),
+            (
+                "npm-nubjs-nub/0.9.5/node_modules/.mise/node_modules/@nubjs/nub-linux-x64/bin/nub",
+                mise("npm:@nubjs/nub", "npm-nubjs-nub/0.9.5"),
+            ),
+            (
+                "github-nubjs-nub/0.9.5/bin/nub",
+                mise("github:nubjs/nub", "github-nubjs-nub/0.9.5"),
+            ),
+            ("nub-xqeuclcz/bin/nub", mise("nub", "nub-xqeuclcz")),
+            (
+                "node/24.11.0/lib/node_modules/@nubjs/nub/bin/nub",
+                UpgradeChannel::Npm,
+            ),
+        ];
+        for (rel, expected) in cases {
+            assert_eq!(detect_channel(&installs.join(rel)), expected, "{rel}");
+        }
+    }
+
+    // `mise ls --json <tool>`: an entry's `source.path` is the request, whether or
+    // not that version is installed yet (mise then says `active: false`). With no
+    // config file behind the request, `mise upgrade` exits 0 having moved nothing,
+    // so the upgrade must refuse rather than report success.
+    #[test]
+    fn parse_mise_request_source_reads_the_config_behind_the_request() {
+        let installed_only =
+            serde_json::json!({"version": "0.9.5", "installed": true, "active": false});
+        let requested = |installed: bool| {
+            serde_json::json!([installed_only, {
+                "version": "0.9.6",
+                "requested_version": "0.9.6",
+                "source": {"type": "mise.toml", "path": "/proj/mise.toml"},
+                "installed": installed,
+                "active": installed
+            }])
+        };
+        let source = Some(PathBuf::from("/proj/mise.toml"));
+        assert_eq!(parse_mise_request_source(&requested(true)), source);
+        assert_eq!(parse_mise_request_source(&requested(false)), source);
+
+        let from_env = serde_json::json!([{
+            "version": "0.9.5",
+            "source": {"type": "environment", "key": "MISE_NUB_VERSION", "value": "0.9.5"},
+            "active": true
+        }]);
+        assert_eq!(parse_mise_request_source(&from_env), None);
+        assert_eq!(
+            parse_mise_request_source(&serde_json::json!([installed_only])),
+            None
+        );
+        assert_eq!(parse_mise_request_source(&serde_json::json!({})), None);
+    }
+
+    // `latest` is `upgrade --bump`: without `--bump` an exact pin never moves, and
+    // naming no version lets mise keep the request's precision. An explicit version
+    // goes through `use --path`, because `upgrade --bump <tool>@<version>` ignores
+    // the version on older mise.
+    #[test]
+    fn mise_upgrade_args_pick_the_command_by_version_spec() {
+        let source = Path::new("/proj/mise.toml");
+        assert_eq!(
+            mise_upgrade_args("nub", "latest", source),
+            ["upgrade", "--bump", "nub"]
+        );
+        assert_eq!(
+            mise_upgrade_args("npm:@nubjs/nub", "v0.9.6", source),
+            ["use", "--path", "/proj/mise.toml", "npm:@nubjs/nub@0.9.6"]
+        );
+    }
+
     // #664: `nub upgrade` on an up-to-date install must report that instead of
     // re-downloading the archive it is already running. The two non-short-circuit
     // cases are the point of the test — each is a request the version match does
     // not actually satisfy.
     #[test]
-    fn stable_upgrade_skips_the_download_only_for_an_unpinned_matching_stable() {
-        assert!(stable_upgrade_is_current("0.7.4", "0.7.4", "latest"));
-        assert!(!stable_upgrade_is_current("0.7.5", "0.7.4", "latest"));
+    fn upgrade_skips_the_download_only_for_an_unpinned_matching_release() {
+        assert!(upgrade_is_current("0.7.4", "0.7.4", "latest"));
+        assert!(!upgrade_is_current("0.7.5", "0.7.4", "latest"));
 
         // An explicit `--version` is a re-install request — matching the running
         // version is exactly when a user repairs a damaged install.
-        assert!(!stable_upgrade_is_current("0.7.4", "0.7.4", "0.7.4"));
-
-        // A canary carries the version it was cut from, so `--stable` off a
-        // canary can resolve to a stable release it is NOT running. Downloading
-        // is what performs the channel switch.
-        assert!(!stable_upgrade_is_current(
-            "0.7.4",
-            "0.7.4-canary.20260809.1",
-            "latest"
-        ));
+        assert!(!upgrade_is_current("0.7.4", "0.7.4", "0.7.4"));
     }
 
     // Receipt-based self-owned detection: a relocated NUB_INSTALL_DIR (not named
@@ -13332,8 +14153,7 @@ mod tests {
     }
 
     /// Serializes the tests that read or mutate the release-URL env seams
-    /// (`NUB_RELEASE_BASE_URL` / `NUB_RELEASE_LATEST_URL` /
-    /// `NUB_RELEASE_CANARY_URL`). Those vars are
+    /// (`NUB_RELEASE_BASE_URL` / `NUB_RELEASE_LATEST_URL`). Those vars are
     /// process-global, so a test that sets them mustn't run concurrently with one
     /// that asserts the unset-default URL shape.
     static RELEASE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -13369,53 +14189,6 @@ mod tests {
             sha256_hex(b""),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
-    }
-
-    // The rolling canary tag's URLs: un-versioned `download/canary/` path, the
-    // same `.sha256` pairing + per-platform extension rules as stable, and the
-    // release-by-tag resolve endpoint. Default (env-seam unset) shapes, so it
-    // holds the release-env lock like the stable URL test above.
-    #[test]
-    fn canary_urls_use_the_rolling_tag_path() {
-        let _g = RELEASE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        assert_eq!(
-            archive_url_for_tag(CANARY_TAG, "linux-x64"),
-            "https://github.com/nubjs/nub/releases/download/canary/nub-linux-x64.tar.gz"
-        );
-        assert_eq!(
-            checksum_url_for_tag(CANARY_TAG, "win32-x64"),
-            "https://github.com/nubjs/nub/releases/download/canary/nub-win32-x64.zip.sha256"
-        );
-        assert_eq!(
-            release_canary_api(),
-            "https://api.github.com/repos/nubjs/nub/releases/tags/canary"
-        );
-    }
-
-    // The bun-mirrored channel decision table: `--canary` opts in, a canary
-    // build's bare `nub upgrade` stays on canary, and `--stable` or an explicit
-    // `--version` opts back to the stable channel.
-    #[test]
-    fn release_channel_decision_mirrors_bun() {
-        use ReleaseChannel::*;
-        // (flag_canary, flag_stable, explicit_version, running_is_canary) → chosen
-        let cases = [
-            ((false, false, false, false), Stable),
-            ((true, false, false, false), Canary),
-            ((false, true, false, false), Stable),
-            ((false, false, true, false), Stable),
-            ((false, false, false, true), Canary),
-            ((false, true, false, true), Stable),
-            ((false, false, true, true), Stable),
-            ((true, false, false, true), Canary),
-        ];
-        for ((c, s, v, r), want) in cases {
-            assert_eq!(
-                choose_release_channel(c, s, v, r),
-                want,
-                "choose_release_channel({c}, {s}, {v}, {r})"
-            );
-        }
     }
 
     // END-TO-END upgrade test against a LOCAL fake release — closes the "upgrade
@@ -13520,7 +14293,7 @@ mod tests {
         );
 
         // The full download→verify→extract→swap→chmod→symlink path.
-        let result = perform_selfowned_upgrade(&install, ReleaseChannel::Stable, "latest");
+        let result = perform_selfowned_upgrade(&install, "latest");
 
         // Wrong-checksum sub-case: corrupt the archive after digesting it and prove
         // the verify step REFUSES it (run before asserting the happy path so a
@@ -13534,7 +14307,7 @@ mod tests {
             format!("{}  nub-{target}.tar.gz\n", "0".repeat(64)),
         )
         .unwrap();
-        let bad = perform_selfowned_upgrade(&bad_install, ReleaseChannel::Stable, "latest");
+        let bad = perform_selfowned_upgrade(&bad_install, "latest");
 
         // Restore env BEFORE asserting so a failed assertion can't leak the seam.
         unsafe {
@@ -13664,7 +14437,7 @@ mod tests {
         unsafe {
             std::env::set_var(RELEASE_DOWNLOAD_BASE_ENV, &base_url);
         }
-        let result = perform_selfowned_upgrade(&install, ReleaseChannel::Stable, FAKE_VERSION);
+        let result = perform_selfowned_upgrade(&install, FAKE_VERSION);
         unsafe {
             std::env::remove_var(RELEASE_DOWNLOAD_BASE_ENV);
         }
@@ -13678,114 +14451,6 @@ mod tests {
         assert!(
             !install.join("runtime").exists(),
             "the new upgrader removes ~/.nub/runtime; the archive's runtime/ is ignored"
-        );
-    }
-
-    // CANARY CHANNEL e2e: drives `ReleaseChannel::Canary` through the same
-    // file:// seams. (a) With the release-by-tag API advertising a version other
-    // than this build's, the full download→verify→swap runs from the
-    // UN-VERSIONED rolling-tag asset path (`releases/download/canary/…` — no
-    // `v` prefix, the exact layout the canary pipeline publishes). (b) With the API
-    // advertising THIS build's own version, the upgrade short-circuits as
-    // already-up-to-date and leaves the install untouched.
-    #[cfg(unix)]
-    #[test]
-    fn canary_upgrade_pulls_the_rolling_tag_and_short_circuits_when_current() {
-        let Some(target) = platform_target() else {
-            eprintln!("skipping: no published tarball target for this platform");
-            return;
-        };
-        let _g = RELEASE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-
-        const NEW_NUB_BYTES: &[u8] = b"#!/bin/sh\necho fake-canary-nub\n";
-        let fixture = tempfile::tempdir().expect("fixture root");
-
-        let build = fixture.path().join("build");
-        std::fs::create_dir_all(build.join("bin")).unwrap();
-        std::fs::write(build.join("bin").join("nub"), NEW_NUB_BYTES).unwrap();
-
-        let asset_dir = fixture
-            .path()
-            .join("releases")
-            .join("download")
-            .join(CANARY_TAG);
-        std::fs::create_dir_all(&asset_dir).unwrap();
-        let archive = asset_dir.join(format!("nub-{target}.tar.gz"));
-        assert!(
-            std::process::Command::new("tar")
-                .arg("-czf")
-                .arg(&archive)
-                .arg("-C")
-                .arg(&build)
-                .args(["bin"])
-                .status()
-                .expect("tar the fixture archive")
-                .success(),
-            "fixture archive must tar cleanly"
-        );
-        let digest = sha256_hex(&std::fs::read(&archive).unwrap());
-        std::fs::write(
-            asset_dir.join(format!("nub-{target}.tar.gz.sha256")),
-            format!("{digest}  nub-{target}.tar.gz\n"),
-        )
-        .unwrap();
-
-        // The release-by-tag response: `name` is release.yml's `Canary <ver>`
-        // title form; the advertised version here ≠ this build's version.
-        let canary_json = fixture.path().join("canary.json");
-        std::fs::write(
-            &canary_json,
-            r#"{"tag_name":"canary","name":"Canary 9.9.10-canary.20990101.7"}"#,
-        )
-        .unwrap();
-
-        let install = fixture.path().join(".nub");
-        std::fs::create_dir_all(install.join("bin")).unwrap();
-        std::fs::write(install.join("bin").join("nub"), b"OLD\n").unwrap();
-
-        let base_url = format!("file://{}/releases/download", fixture.path().display());
-        unsafe {
-            std::env::set_var(RELEASE_DOWNLOAD_BASE_ENV, &base_url);
-            std::env::set_var(
-                RELEASE_CANARY_API_ENV,
-                format!("file://{}", canary_json.display()),
-            );
-        }
-
-        // (a) advertised ≠ running → the rolling-tag download+swap runs.
-        let upgraded = perform_selfowned_upgrade(&install, ReleaseChannel::Canary, "latest");
-
-        // (b) advertised == running → short-circuit, nothing touched.
-        let current_install = fixture.path().join(".nub-current");
-        std::fs::create_dir_all(current_install.join("bin")).unwrap();
-        std::fs::write(current_install.join("bin").join("nub"), b"OLD\n").unwrap();
-        std::fs::write(
-            &canary_json,
-            format!(
-                r#"{{"tag_name":"canary","name":"Canary {}"}}"#,
-                env!("CARGO_PKG_VERSION")
-            ),
-        )
-        .unwrap();
-        let current = perform_selfowned_upgrade(&current_install, ReleaseChannel::Canary, "latest");
-
-        unsafe {
-            std::env::remove_var(RELEASE_DOWNLOAD_BASE_ENV);
-            std::env::remove_var(RELEASE_CANARY_API_ENV);
-        }
-
-        upgraded.expect("canary upgrade against the local fake rolling release must succeed");
-        assert_eq!(
-            std::fs::read(install.join("bin").join("nub")).unwrap(),
-            NEW_NUB_BYTES,
-            "canary upgrade must swap in the rolling-tag archive's bytes"
-        );
-
-        current.expect("an already-current canary upgrade must succeed as a no-op");
-        assert_eq!(
-            std::fs::read(current_install.join("bin").join("nub")).unwrap(),
-            b"OLD\n",
-            "an already-current canary must short-circuit without touching the install"
         );
     }
 
@@ -14070,11 +14735,16 @@ mod tests {
         let _ctx = crate::pm_engine::ENGINE_GLOBAL_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let prev = env::current_dir().unwrap();
+        // Restored on unwind too, so a failing test does not move every later one.
+        struct Restore(PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = env::set_current_dir(&self.0);
+            }
+        }
+        let _restore = Restore(env::current_dir().unwrap());
         env::set_current_dir(dir).unwrap();
-        let out = f();
-        env::set_current_dir(prev).unwrap();
-        out
+        f()
     }
 
     #[test]
@@ -14264,58 +14934,6 @@ mod tests {
     }
 
     #[test]
-    fn use_and_update_refuse_berry_pointing_at_the_committed_release_tool() {
-        // `use yarn@<2+>` refuses before anything is written — nub can't
-        // provision Berry, so a pin it can't honestly hash would be a lie.
-        let before = r#"{"packageManager":"yarn@1.22.19"}"#;
-        let dir = offline_project("use-berry", before);
-        let err = with_cwd(&dir, || run_pm(&["use".into(), "yarn@4.2.2".into()]))
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("Berry") && err.contains("committed release"),
-            "use yarn@4.2.2 must refuse with the berry message, got: {err}"
-        );
-        assert_eq!(
-            std::fs::read_to_string(dir.join("package.json")).unwrap(),
-            before,
-            "a refused berry use must write nothing"
-        );
-
-        // With a yarnPath already committed, the refusal must NOT instruct the
-        // user to commit one (they did) — it points at `yarn set version`, the
-        // tool that manages the committed release.
-        let dir = offline_project("berry-has-yarnpath", r#"{"packageManager":"yarn@4.2.2"}"#);
-        std::fs::write(
-            dir.join(".yarnrc.yml"),
-            "yarnPath: .yarn/releases/yarn-4.2.2.cjs\n",
-        )
-        .unwrap();
-        let err = with_cwd(&dir, || run_pm(&["use".into(), "yarn@4.9.0".into()]))
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("yarn set version") && err.contains("committed release"),
-            "the with-yarnPath refusal must point at `yarn set version`, got: {err}"
-        );
-        assert!(
-            !err.contains("Commit a release"),
-            "must not instruct committing a release that already exists, got: {err}"
-        );
-
-        // `update` on a Berry-pinned project refuses too, pointing at the tool
-        // that actually manages committed releases.
-        let dir = offline_project("update-berry", r#"{"packageManager":"yarn@4.2.2"}"#);
-        let err = with_cwd(&dir, || run_pm(&["update".into()]))
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("yarn set version"),
-            "update on a Berry pin must point at `yarn set version`, got: {err}"
-        );
-    }
-
-    #[test]
     fn use_args_error_naming_the_form_the_supported_set_and_the_gated_nub() {
         let dir = offline_project("pm-args", r#"{"name":"app"}"#);
         let run = |args: &[&str]| {
@@ -14447,11 +15065,16 @@ mod tests {
             std::fs::create_dir_all(pm.join("pnpm").join(v).join("package")).unwrap();
         }
         std::fs::create_dir_all(pm.join("pnpm").join(".tmp-9.9.9-123")).unwrap(); // work dir
+        std::fs::create_dir_all(pm.join("yarn-berry/4.18.1/package")).unwrap();
         let node = root.join("node/22.0.0");
         std::fs::create_dir_all(&node).unwrap();
 
-        // Listing is sorted `<pm>@<version>`, work dirs excluded.
-        assert_eq!(list_pm_cache(&pm), vec!["pnpm@10.0.0", "pnpm@9.1.0"]);
+        // Listing is sorted `<pm>@<version>`, work dirs excluded; Berry's own
+        // store dir lists as `yarn`.
+        assert_eq!(
+            list_pm_cache(&pm),
+            vec!["pnpm@10.0.0", "pnpm@9.1.0", "yarn@4.18.1"]
+        );
 
         // Clear removes the pm dir; the sibling node/ dir survives untouched.
         std::fs::remove_dir_all(&pm).unwrap();
@@ -14801,13 +15424,7 @@ mod tests {
         )
         .unwrap();
         match top_level_plan(ShimName::Npm, &ci, &dir, true).unwrap() {
-            ShimPlan::EngineInstall {
-                route,
-                ignore_scripts,
-            } => {
-                assert_eq!(route.verb, NpmInstallVerb::Ci);
-                assert!(!ignore_scripts, "no config and no flag: scripts run");
-            }
+            ShimPlan::EngineInstall { route } => assert_eq!(route.verb, NpmInstallVerb::Ci),
             other => {
                 panic!("an opted-in npm ci with an npm lockfile runs on the engine, got {other:?}")
             }
@@ -14819,25 +15436,6 @@ mod tests {
             ),
             "without the opt-in the real npm runs"
         );
-        // npm's config decides when the command line is silent, and the
-        // command line wins when it is not.
-        std::fs::write(dir.join(".npmrc"), "ignore-scripts=true\n").unwrap();
-        assert!(matches!(
-            top_level_plan(ShimName::Npm, &ci, &dir, true).unwrap(),
-            ShimPlan::EngineInstall {
-                ignore_scripts: true,
-                ..
-            }
-        ));
-        let explicit = vec!["ci".to_string(), "--ignore-scripts=false".to_string()];
-        assert!(matches!(
-            top_level_plan(ShimName::Npm, &explicit, &dir, true).unwrap(),
-            ShimPlan::EngineInstall {
-                ignore_scripts: false,
-                ..
-            }
-        ));
-        std::fs::remove_file(dir.join(".npmrc")).unwrap();
         // A pinned npm still routes the install; the pin governs npm's other verbs.
         std::fs::write(
             dir.join("package.json"),
@@ -14947,14 +15545,19 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_default_spec_follows_the_lockfile_and_errors_on_bun() {
+    fn dynamic_default_pin_follows_the_lockfile_and_errors_on_bun() {
         use nub_core::pm::Pm;
+        let version = |pm, dir: &Path| dynamic_default_pin(pm, dir).unwrap().0.version.unwrap();
 
         // Matching lockfile → the implied family (pnpm-lock 6.0 → pnpm 8).
         let dir = pm_tmpdir("dyndef-pnpm");
         std::fs::write(dir.join("pnpm-lock.yaml"), "lockfileVersion: '6.0'\n").unwrap();
-        let (spec, why) = dynamic_default_spec(Pm::Pnpm, &dir).unwrap();
-        assert_eq!(spec, "8", "lockfileVersion 6.0 implies the pnpm 8 family");
+        let (pin, why) = dynamic_default_pin(Pm::Pnpm, &dir).unwrap();
+        assert_eq!(
+            pin.version.as_deref(),
+            Some("8"),
+            "lockfileVersion 6.0 implies the pnpm 8 family"
+        );
         assert!(
             why.contains("pnpm 8"),
             "the announcement names the family: {why}"
@@ -14962,8 +15565,8 @@ mod tests {
 
         // A DIFFERENT PM's lockfile → the invoked PM's latest, never the
         // lockfile owner's (decision 3).
-        let (spec, why) = dynamic_default_spec(Pm::Npm, &dir).unwrap();
-        assert_eq!(spec, "latest");
+        let (pin, why) = dynamic_default_pin(Pm::Npm, &dir).unwrap();
+        assert_eq!(pin.version.as_deref(), Some("latest"));
         assert!(
             why.contains("pnpm"),
             "the why names whose lockfile it actually is: {why}"
@@ -14971,14 +15574,26 @@ mod tests {
 
         // No lockfile at all → latest.
         let bare = pm_tmpdir("dyndef-bare");
-        assert_eq!(dynamic_default_spec(Pm::Yarn, &bare).unwrap().0, "latest");
+        assert_eq!(version(Pm::Yarn, &bare), "latest");
+
+        // `yarn` over a Berry yarn.lock runs the Berry releases that write its
+        // format, not classic (which would rewrite the lockfile as v1).
+        let dir = pm_tmpdir("dyndef-berry");
+        std::fs::write(
+            dir.join("yarn.lock"),
+            "__metadata:\n  version: 8\n  cacheKey: 10c0\n",
+        )
+        .unwrap();
+        let (pin, _) = dynamic_default_pin(Pm::Yarn, &dir).unwrap();
+        assert_eq!(
+            (pin.pm, pin.version.as_deref()),
+            (Pm::YarnBerry, Some(">=4.0 <4.14"))
+        );
 
         // A bun lockfile errors naming bun — nub never provisions bun.
         let dir = pm_tmpdir("dyndef-bun");
         std::fs::write(dir.join("bun.lockb"), b"\x00bun\x00").unwrap();
-        let err = dynamic_default_spec(Pm::Pnpm, &dir)
-            .unwrap_err()
-            .to_string();
+        let err = dynamic_default_pin(Pm::Pnpm, &dir).unwrap_err().to_string();
         assert!(
             err.contains("bun") && err.contains("never provisions"),
             "the bun lockfile error must name bun, got: {err}"
@@ -14996,6 +15611,188 @@ mod tests {
             m["packageManager"].as_str().unwrap_or_default().to_string(),
             m["devEngines"]["packageManager"].clone(),
         )
+    }
+
+    /// `nub pm use pnpm@11.x` keeps the verified digest in the manifest until
+    /// `pnpm-lock.yaml` records the same one, so a fresh checkout's first cold
+    /// download is checked against it. Below pnpm 11.8 it rides on
+    /// `packageManager` alone; from 11.8, which warns on a hash on one field
+    /// only, on both fields.
+    #[test]
+    fn pnpm_11_pin_keeps_its_digest_until_the_lockfile_records_it() {
+        let hex = "ab".repeat(64);
+        let use_pnpm = |version: &str, lockfile: Option<String>| {
+            let dir = pm_tmpdir("pnpm11-digest");
+            std::fs::write(dir.join("package.json"), "{\"name\":\"app\"}\n").unwrap();
+            if let Some(lockfile) = lockfile {
+                std::fs::write(dir.join("pnpm-lock.yaml"), lockfile).unwrap();
+            }
+            let write = nub_core::pm::resolve::write_declared_pm("pnpm", version, &hex, &dir, true)
+                .unwrap();
+            let hashed = keep_pnpm_pin_digest(&dir, version, &write).unwrap();
+            let (pin, dev) = read_declaration(&dir);
+            let _ = std::fs::remove_dir_all(&dir);
+            (
+                hashed,
+                pin,
+                dev["version"].as_str().unwrap_or_default().to_string(),
+            )
+        };
+        let with_hash = |v: &str| format!("{v}+sha512.{hex}");
+
+        for version in ["11.1.3", "11.7.0"] {
+            assert_eq!(
+                use_pnpm(version, None),
+                (
+                    true,
+                    format!("pnpm@{}", with_hash(version)),
+                    version.to_string()
+                ),
+                "pnpm {version}: the hash on packageManager alone"
+            );
+        }
+        for version in ["11.8.0", "11.29.0", "12.23.0"] {
+            assert_eq!(
+                use_pnpm(version, None),
+                (
+                    true,
+                    format!("pnpm@{}", with_hash(version)),
+                    with_hash(version)
+                ),
+                "pnpm {version}: the same hash on both fields"
+            );
+        }
+
+        let env_doc = |integrity: &str| {
+            format!(
+                "---\nlockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    configDependencies: {{}}\n    \
+                 packageManagerDependencies:\n      pnpm:\n        specifier: 11.29.0\n        \
+                 version: 11.29.0\n\npackages:\n\n  pnpm@11.29.0:\n    resolution: \
+                 {{integrity: {integrity}}}\n\nsnapshots:\n\n  pnpm@11.29.0: {{}}\n\n---\n\
+                 lockfileVersion: '9.0'\n\nimporters:\n\n  .: {{}}\n"
+            )
+        };
+        let recorded = format!(
+            "sha512-{}",
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [0xab; 64])
+        );
+        assert_eq!(
+            use_pnpm("11.29.0", Some(env_doc(&recorded))),
+            (false, "pnpm@11.29.0".to_string(), "11.29.0".to_string()),
+            "the lockfile carries the digest, so the pair stays hashless"
+        );
+        assert_eq!(
+            use_pnpm("11.29.0", Some(env_doc("sha512-AAAA"))),
+            (
+                true,
+                format!("pnpm@{}", with_hash("11.29.0")),
+                with_hash("11.29.0")
+            ),
+            "a lockfile recording another tarball keeps the hash"
+        );
+    }
+
+    /// `nub pm update` moves a user's range pin into the lockfile only where
+    /// pnpm keeps one there: 11.1.3 and later, and never under `onFail: "ignore"`,
+    /// whose hashed `packageManager` stays.
+    #[test]
+    fn a_range_update_keeps_the_hashed_pin_under_on_fail_ignore() {
+        let project = |on_fail: &str| {
+            let dir = pm_tmpdir("range-update");
+            std::fs::write(
+                dir.join("package.json"),
+                format!(
+                    r#"{{"devEngines":{{"packageManager":{{"name":"pnpm","version":"^11.20.0","onFail":"{on_fail}"}}}}}}"#
+                ),
+            )
+            .unwrap();
+            dir
+        };
+        let warn = project("warn");
+        assert!(range_update_uses_lockfile(&warn, "11.29.0", true));
+        assert!(!range_update_uses_lockfile(&warn, "11.1.2", true));
+        assert!(!range_update_uses_lockfile(&warn, "11.29.0", false));
+        let ignore = project("ignore");
+        assert!(!range_update_uses_lockfile(&ignore, "11.29.0", true));
+        let _ = std::fs::remove_dir_all(&warn);
+        let _ = std::fs::remove_dir_all(&ignore);
+    }
+
+    /// A pnpm 11.1.3+ `devEngines.packageManager` range with no `packageManager`
+    /// runs the pnpm `pnpm-lock.yaml` records, while the range allows it, rather
+    /// than re-resolving the newest release in range on every run.
+    #[test]
+    fn a_pnpm_range_pin_runs_the_version_the_lockfile_records() {
+        use nub_core::pm::resolve::{PinSource, PmTarget, resolve_target_with_source};
+        crate::pm_engine::register_incumbent_probe();
+        let resolve = |manifest: &str, recorded: &str| {
+            let dir = pm_tmpdir("pnpm-range-lock");
+            std::fs::write(dir.join("package.json"), manifest).unwrap();
+            std::fs::write(
+                dir.join("pnpm-lock.yaml"),
+                format!(
+                    "---\nlockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    \
+                     packageManagerDependencies:\n      pnpm:\n        specifier: {recorded}\n        \
+                     version: {recorded}\n\n---\nlockfileVersion: '9.0'\n"
+                ),
+            )
+            .unwrap();
+            let res = resolve_target_with_source(&dir).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            match res.target {
+                PmTarget::Provision(pin) => (pin.version.unwrap_or_default(), res.source),
+                PmTarget::YarnPath(_) => unreachable!(),
+            }
+        };
+        let range = |r: &str| {
+            format!(
+                r#"{{"devEngines":{{"packageManager":{{"name":"pnpm","version":"{r}","onFail":"warn"}}}}}}"#
+            )
+        };
+
+        assert_eq!(
+            resolve(&range("^11.20.0"), "11.20.0"),
+            ("11.20.0".to_string(), PinSource::PnpmLockfile)
+        );
+        assert_eq!(
+            resolve(&range(">=11.21.0 <12"), "11.20.0"),
+            (">=11.21.0 <12".to_string(), PinSource::DevEngines),
+            "a record outside the range leaves the range to resolve"
+        );
+        assert_eq!(
+            resolve(&range(">=11.0.0 <11.2"), "11.1.2"),
+            (">=11.0.0 <11.2".to_string(), PinSource::DevEngines),
+            "pnpm below 11.1.3 never records its pin, so nub does not read one"
+        );
+        assert_eq!(
+            resolve(
+                r#"{"packageManager":"pnpm@11.29.0","devEngines":{"packageManager":{"name":"pnpm","version":"^11.20.0"}}}"#,
+                "11.20.0"
+            ),
+            ("11.29.0".to_string(), PinSource::PackageManager),
+            "packageManager still wins"
+        );
+        for npm_only in ["11.20.0 - 11.29.0", "^11.20.0 || ^12.0.0"] {
+            assert_eq!(
+                resolve(&range(npm_only), "11.20.0"),
+                ("11.20.0".to_string(), PinSource::PnpmLockfile),
+                "{npm_only} is read with npm's grammar"
+            );
+        }
+        let empty_first_set = ">=11.29.0 <=11.20.* || 11.15.0";
+        assert_eq!(
+            resolve(&range(empty_first_set), "11.20.0"),
+            (empty_first_set.to_string(), PinSource::DevEngines),
+            "npm reads the first set as empty, so 11.20.0 is outside the range"
+        );
+        assert_eq!(
+            resolve(
+                r#"{"devEngines":{"packageManager":{"name":"pnpm","version":"^11.20.0","onFail":"ignore"}}}"#,
+                "11.20.0"
+            ),
+            ("^11.20.0".to_string(), PinSource::DevEngines),
+            "onFail ignore: pnpm does not follow the record, so nub does not either"
+        );
     }
 
     /// Real-network e2e for `nub pm use`: declare an exact pnpm, and confirm the
@@ -15430,13 +16227,14 @@ mod tests {
     }
 
     /// nub's own environment variable accepts only values nub implements — the
-    /// same subset `nub.jsonc` takes. pnpm's `install`/`prompt` reach the policy
-    /// solely through the pnpm-mirroring surfaces.
+    /// same subset `nub.jsonc` takes. pnpm's `prompt` reaches the policy solely
+    /// through the pnpm-mirroring surfaces.
     #[test]
     fn the_verify_deps_variable_accepts_only_the_values_nub_implements() {
         use crate::project_config::VerifyDeps;
         assert_eq!(parse_verify_deps_env("  ERROR "), Some(VerifyDeps::Error));
         assert_eq!(parse_verify_deps_env("warn"), Some(VerifyDeps::Warn));
+        assert_eq!(parse_verify_deps_env("install"), Some(VerifyDeps::Install));
         assert_eq!(
             parse_verify_deps_env("true"),
             Some(VerifyDeps::Enabled(true))
@@ -15448,13 +16246,11 @@ mod tests {
                 "`{off}` disables the gate"
             );
         }
-        for unimplemented in ["install", "prompt"] {
-            assert_eq!(
-                parse_verify_deps_env(unimplemented),
-                None,
-                "`{unimplemented}` is pnpm-only; accepting it would do something other than what it says"
-            );
-        }
+        assert_eq!(
+            parse_verify_deps_env("prompt"),
+            None,
+            "`prompt` is pnpm-only; accepting it would do something other than what it says"
+        );
         assert_eq!(parse_verify_deps_env(""), None);
     }
 }

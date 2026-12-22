@@ -80,10 +80,9 @@
 //!   strings, several of which name engine paths nub's embedder tier
 //!   replaces, so substituting them wholesale here would lie). On non-unix
 //!   the substitution is inert (it rides the fd capture, a documented
-//!   no-op there) and `undefined` still prints. Note the scope asymmetry
-//!   Delete follows set's scope contract, including the protected-credential
-//!   user default, so an unqualified delete reaches the file an unqualified set
-//!   populated.
+//!   no-op there) and `undefined` still prints. Delete follows set's scope
+//!   contract, including the protected-credential user default, so an
+//!   unqualified delete reaches the file an unqualified set populated.
 //! - A key naming a `nub.jsonc` field (`nodeCompat`, `install.linker`,
 //!   `dlx.consent`, …) is claimed by [`try_nub_field`] before any of the
 //!   `.npmrc` routing above and handled by [`crate::config_fields`]. The two
@@ -620,7 +619,7 @@ fn try_nub_config(parsed: &ConfigArgs, global: bool) -> Option<i32> {
 fn try_nub_field(parsed: &ConfigArgs, global: bool) -> Option<i32> {
     use crate::config_fields::{self, Scope};
 
-    let write_scope = |local: bool| {
+    let scope = |local: bool| {
         if global {
             Scope::Global
         } else if local {
@@ -632,22 +631,15 @@ fn try_nub_field(parsed: &ConfigArgs, global: bool) -> Option<i32> {
     let outcome = match &parsed.command {
         Some(ConfigCommand::Get(get)) => {
             let field = config_fields::field(&get.key)?;
-            let scope = if global {
-                Scope::Global
-            } else if get.local {
-                Scope::Project
-            } else {
-                Scope::Auto
-            };
-            config_fields::get(field, scope, get.json)
+            config_fields::get(field, scope(get.local), get.json)
         }
         Some(ConfigCommand::Set(set)) => {
             let field = config_fields::field(&set.key)?;
-            config_fields::set(field, &set.value, write_scope(set.local))
+            config_fields::set(field, &set.value, scope(set.local))
         }
         Some(ConfigCommand::Delete(del)) => {
             let field = config_fields::field(&del.key)?;
-            config_fields::delete(field, write_scope(del.local))
+            config_fields::delete(field, scope(del.local))
         }
         _ => return None,
     };
@@ -934,7 +926,7 @@ mod npmrc_first {
     ///
     /// `scalar_to_yaml` is true ONLY for a pnpm-**v11+** incumbent — the one
     /// version whose config home for non-layout scalar settings is
-    /// `pnpm-workspace.yaml` (see `pnpm_uses_yaml_scalar_home`). It decides ONLY
+    /// `pnpm-workspace.yaml` (see `config_model::pnpm_scalar_home`). It decides ONLY
     /// where a non-shared, non-layout scalar lands: `pnpm-workspace.yaml` under v11, the neutral project
     /// `.npmrc` for pnpm v10/v9, the unknown-version default, and every
     /// non-pnpm / nub-identity surface. npm-shared keys (`.npmrc`) and map
@@ -1154,20 +1146,37 @@ mod npmrc_first {
     /// Minimal format-preserving `.npmrc` edit: the first line defining
     /// any swept spelling is replaced in place, later duplicates drop,
     /// everything else (comments, unrelated keys, ordering) is untouched;
-    /// a missing key appends. (The engine's `NpmrcEdit` is crate-private
+    /// a missing key goes after the other settings. A `[section]` and every
+    /// line after it is left alone, since no reader takes a key there. (The engine's `NpmrcEdit` is crate-private
     /// at the pinned API.)
     fn npmrc_set(path: &Path, sweep: &[String], write_key: &str, value: &str) -> Result<()> {
-        let original = std::fs::read_to_string(path).unwrap_or_default();
+        // Only a missing file is empty, as in the engine's `NpmrcEdit::load`:
+        // reading an unreadable file (UTF-16, say) as empty would replace it.
+        let original = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                return Err(e).with_context(|| format!("failed to read {}", path.display()));
+            }
+        };
         let mut out: Vec<String> = Vec::new();
         let mut written = false;
-        for line in original.lines() {
-            let defines_key = line
-                .split_once('=')
-                .map(|(k, _)| k.trim())
-                .is_some_and(|k| sweep.iter().any(|s| s == k));
+        let assignment = format!(
+            "{}={}",
+            aube_npmrc::encode(write_key),
+            aube_npmrc::encode(value)
+        );
+        let mut in_section = false;
+        for line in aube_npmrc::lines(&original) {
+            in_section |= aube_npmrc::is_section_header(line);
+            let defines_key = !in_section
+                && aube_npmrc::entries(line).iter().any(|(k, _)| {
+                    let base = aube_settings::npmrc_base_key(k);
+                    sweep.iter().any(|s| s == k || s == base)
+                });
             if defines_key {
                 if !written {
-                    out.push(format!("{write_key}={value}"));
+                    out.push(assignment.clone());
                     written = true;
                 }
             } else {
@@ -1175,7 +1184,8 @@ mod npmrc_first {
             }
         }
         if !written {
-            out.push(format!("{write_key}={value}"));
+            let at = aube_npmrc::setting_insert_index(&out);
+            out.insert(at, assignment);
         }
         let mut text = out.join("\n");
         text.push('\n');
@@ -1228,9 +1238,9 @@ mod npmrc_first {
             .map(no_npmrc_home_error)
     }
 
-    /// Name the surfaces that DO read the setting. Both settings in this class
-    /// today (`pnpmfilePath`, `globalPnpmfile`) carry a CLI flag, and only
-    /// `pnpmfilePath` also has a workspace-yaml key.
+    /// Name the surfaces that DO read the setting: its CLI flag, its
+    /// workspace-yaml key, or a non-engine env var. No scalar setting lacks an
+    /// `.npmrc` key today; the refusal is for the next one that does.
     ///
     /// An `AUBE_*` variable is never offered: `env_prefix: None` means nub does
     /// not read the engine's env family, so naming one would replace a dead
@@ -1364,9 +1374,9 @@ mod npmrc_first {
                 SetRoute::ProjectNpmrc
             ));
 
-            // A known scalar `some-custom-key` is unknown to the registry, so
-            // it's free-form → `.npmrc` even in the yaml-home (v11) case (no
-            // workspace-yaml schema for an arbitrary key).
+            // `some-custom-key` is unknown to the registry, so it's free-form →
+            // `.npmrc` even in the yaml-home (v11) case (no workspace-yaml
+            // schema for an arbitrary key).
             assert!(matches!(
                 classify_set("some-custom-key", true),
                 SetRoute::ProjectNpmrc
@@ -1414,26 +1424,41 @@ mod npmrc_first {
         ///
         /// Both halves matter and they pull opposite ways. `write_plan` falls
         /// back to the key verbatim, so without the refusal the line lands and
-        /// nothing reads it; but `pnpmfilePath` DOES have a workspace-yaml key,
-        /// which a pnpm-v11 incumbent reads back — so a blanket refusal would
-        /// take away the one home that works. The invariant is per-ROUTE, not
-        /// per-setting. `autoInstallPeers` is the control: an ordinary scalar
-        /// with an `.npmrc` alias is untouched on both routes.
+        /// nothing reads it; but a workspace-yaml key is read back by a pnpm-v11
+        /// incumbent, so a blanket refusal would take away the one home that
+        /// works. The invariant is per-ROUTE, not per-setting. No scalar is in
+        /// the class today, so the loop guards the next one; the pnpmfile
+        /// settings left it when they gained the `.npmrc` keys pnpm 10 reads.
+        /// `autoInstallPeers` is the control: an ordinary scalar with an
+        /// `.npmrc` alias is untouched on both routes.
         #[test]
         fn a_setting_with_no_npmrc_alias_is_refused_on_the_npmrc_route() {
-            for key in ["pnpmfilePath", "globalPnpmfile"] {
+            let homeless = meta::all()
+                .filter(|m| setting_for_key(m.name).is_some())
+                .filter(|m| m.npmrc_keys.is_empty() && m.type_ != "object" && !m.layout);
+            for meta in homeless {
+                let key = meta.name;
                 assert!(
                     matches!(classify_set(key, false), SetRoute::Refuse(_)),
                     "{key} has no .npmrc alias and must not be written there"
                 );
+                if !meta.workspace_yaml_keys.is_empty() {
+                    assert!(
+                        matches!(classify_set(key, true), SetRoute::ProjectWorkspaceYaml),
+                        "{key} has a workspace-yaml key a pnpm-v11 incumbent reads back"
+                    );
+                }
             }
-            assert!(
-                matches!(
-                    classify_set("pnpmfilePath", true),
-                    SetRoute::ProjectWorkspaceYaml
-                ),
-                "pnpmfilePath has a workspace-yaml key a pnpm-v11 incumbent reads back"
-            );
+            for key in ["pnpmfile", "globalPnpmfile"] {
+                assert!(
+                    matches!(classify_set(key, false), SetRoute::ProjectNpmrc),
+                    "{key} has an .npmrc key pnpm 10 reads"
+                );
+                assert!(
+                    matches!(classify_set(key, true), SetRoute::ProjectWorkspaceYaml),
+                    "{key} has a workspace-yaml key pnpm 11 reads"
+                );
+            }
             for scalar_to_yaml in [true, false] {
                 assert!(
                     no_npmrc_home_refusal("autoInstallPeers").is_none(),
@@ -1486,12 +1511,62 @@ mod npmrc_first {
                 "first alias line replaced in place, duplicate alias swept, rest preserved"
             );
 
+            // A `key[]=` list is the same key, so it goes too.
+            std::fs::write(
+                &path,
+                "public-hoist-pattern[]=a\nregistry=https://example.com\npublic-hoist-pattern[]=b\n",
+            )
+            .unwrap();
+            let (sweep, write_key) = write_plan("public-hoist-pattern");
+            npmrc_set(&path, &sweep, &write_key, "c").unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                "public-hoist-pattern=c\nregistry=https://example.com\n"
+            );
+
             // Missing key appends.
             npmrc_set(&path, &["store-dir".to_string()], "store-dir", "/tmp/s").unwrap();
             assert!(
                 std::fs::read_to_string(&path)
                     .unwrap()
                     .ends_with("store-dir=/tmp/s\n")
+            );
+
+            // A `[section]` holds no settings: the write goes above it, and the
+            // same key inside it stays.
+            std::fs::write(&path, "store-dir=/a\n[meta]\nstore-dir=/x\n").unwrap();
+            npmrc_set(&path, &["store-dir".to_string()], "store-dir", "/b").unwrap();
+            npmrc_set(&path, &["registry".to_string()], "registry", "https://r/").unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                "store-dir=/b\nregistry=https://r/\n[meta]\nstore-dir=/x\n"
+            );
+
+            // A lone `\r` ends a setting for every reader, so the line after it
+            // is another setting and stays.
+            std::fs::write(&path, "cafile=/old\rregistry=https://r/\r").unwrap();
+            npmrc_set(&path, &["cafile".to_string()], "cafile", "/new").unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&path).unwrap(),
+                "cafile=/new\nregistry=https://r/\n"
+            );
+        }
+
+        /// A `.npmrc` that exists but is not UTF-8 (a Windows shell redirect
+        /// writes UTF-16) must stop the write; reading it as empty would
+        /// replace the file with the one line being set.
+        #[test]
+        fn npmrc_set_refuses_an_unreadable_npmrc_rather_than_replacing_it() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(".npmrc");
+            let utf16 = b"\xff\xfer\x00e\x00g\x00=\x00x\x00\n\x00";
+            std::fs::write(&path, utf16).unwrap();
+            let result = npmrc_set(&path, &["store-dir".to_string()], "store-dir", "/tmp/s");
+            assert!(result.is_err(), "an unreadable .npmrc must be an error");
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                utf16,
+                "the existing .npmrc must be left byte-for-byte untouched"
             );
         }
 

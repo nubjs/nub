@@ -112,7 +112,7 @@ pub async fn run(args: PatchArgs) -> Result<()> {
     }
 
     // Build the edit + source dirs. Defaults live under
-    // `<tmp>/aube-patch-<name>-<version>-<pid>/` so concurrent
+    // `<tmp>/aube-patch-<name>-<version>-<token>/` so concurrent
     // `aube patch` runs in different terminals don't collide.
     let parent = match args.edit_dir {
         Some(p) => p,
@@ -276,7 +276,7 @@ fn locked_entries(
     version: &str,
 ) -> Result<Vec<aube_lockfile::LockedPackage>> {
     let manifest = super::load_manifest_or_default(cwd)?;
-    let graph = match aube_lockfile::parse_lockfile(cwd, &manifest) {
+    let graph = match super::install::parse_installed_graph(cwd, &manifest, false) {
         Ok(graph) => graph,
         Err(aube_lockfile::Error::NotFound(_)) => return Ok(Vec::new()),
         Err(e) => return Err(miette::Report::new(e)).wrap_err("failed to parse lockfile"),
@@ -410,7 +410,7 @@ fn default_edit_parent(name: &str, version: &str) -> Result<PathBuf> {
     let safe_name = name.replace('/', "+");
     let dir = std::env::temp_dir().join(format!(
         "aube-patch-{safe_name}-{version}-{}",
-        std::process::id()
+        aube_util::fs_atomic::unique_token()
     ));
     std::fs::create_dir_all(&dir)
         .into_diagnostic()

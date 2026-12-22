@@ -18,9 +18,14 @@
 #   nub   → overrides   (2.0.0); both honored, overrides wins (no warn)
 set -uo pipefail
 
+# shellcheck source=../lib/host-guard.sh
+. "$(cd "$(dirname "$0")" && pwd)/../lib/host-guard.sh" || exit 2
+require_disposable_host "the config-scope matrix installs real registry packages with nub and the reference package managers"
+
 NUB="${NUB:-$(cd "$(dirname "$0")/../.." && pwd)/target/debug/nub}"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
+sandbox_user_env "$WORK/sandbox"
 PASS=0; FAIL=0
 
 mk_fixture() {

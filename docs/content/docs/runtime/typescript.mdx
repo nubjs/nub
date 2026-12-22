@@ -1,0 +1,179 @@
+---
+title: TypeScript
+description: How Nub runs every TypeScript feature on stock Node, including non-erasable syntax, resource-management downleveling, and source maps.
+---
+
+Nub runs every TypeScript feature, not just the erasable subset Node's built-in type stripping accepts. Files ending in `.ts`, `.tsx`, `.mts`, and `.cts` run directly.
+
+```bash
+nub index.ts
+nub server.tsx
+```
+
+Nub transpiles each file before Node sees it, so these features work from the Node 18.19 floor up.
+
+<Callout title="Types are stripped, not checked">
+Nub does not type-check. Keep `tsc --noEmit` in your editor and CI for type validation.
+</Callout>
+
+## Non-erasable syntax
+
+Syntax like `enum`, `namespace`, parameter properties, and `import =` needs a runtime form, not just type removal, and Node's type stripping rejects it. Nub emits the runtime form.
+
+```ts
+enum Color { Red, Green, Blue }
+
+namespace Geometry {
+  export const PI = 3.14159;
+}
+
+class User {
+  constructor(public id: string, private name: string) {}
+}
+
+import fs = require("node:fs");
+```
+
+JSX and decorators have their own pages: [JSX](/docs/runtime/jsx) and [Decorators](/docs/runtime/decorators).
+
+## Explicit resource management
+
+The `using` and `await using` declarations run from Node 18.19 up. Node 22's V8 cannot parse `using`, so Nub lowers it to a helper-based form.
+
+```ts
+class Handle {
+  [Symbol.dispose]() { console.log("disposed"); }
+}
+
+{
+  using h = new Handle();
+  console.log("using h");
+}
+console.log("after scope");
+```
+
+```console
+$ nub resource.ts
+using h
+disposed
+after scope
+```
+
+<Callout>
+Read the [full docs](https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Statements/using) for `using` on developer.mozilla.org.
+</Callout>
+
+## Source maps
+
+Nub generates an inline source map for every transpiled file and injects `--enable-source-maps`. Stack traces point at your TypeScript source, and breakpoints set in `.ts` files land correctly under `nub --inspect`.
+
+```console
+$ nub app.ts
+/path/to/app.ts:2
+	throw new Error("kaboom");
+	^
+
+Error: kaboom
+    at boom (/path/to/app.ts:2:8)
+    at Object.<anonymous> (/path/to/app.ts:4:1)
+```
+
+To turn it off, pass `--no-enable-source-maps`.
+
+On Node 26.0 through 26.7, Nub does not inject the flag, so stack traces are not remapped there. A Node regression on those releases ([nodejs/node#63169](https://github.com/nodejs/node/issues/63169)) makes a no-message `assert(false)` throw a `TypeError` when source maps are on; 26.8 fixes it.
+
+## Plain JavaScript
+
+Your project's `.js`, `.mjs`, and `.cjs` files go through the same pipeline. Modern syntax that older Node cannot parse is lowered as it is in a `.ts` file: `using` and `await using`, `v`-flag RegExps like `/\p{Letter}/v`, and decorators.
+
+```js title="app.js"
+using handle = openHandle();
+const letters = /\p{Letter}/v;
+```
+
+Files inside `node_modules` are never transpiled.
+
+## CommonJS output
+
+On Node 22.15 and later, a tsconfig that sets `"module": "commonjs"` runs `.ts` and `.tsx` files as CommonJS, the way `tsc` compiles them.
+
+```jsonc title="tsconfig.json"
+{
+  "compilerOptions": {
+    "module": "commonjs"
+  }
+}
+```
+
+Imports become `require()` calls, so `__dirname` and `require` work beside them.
+
+```ts title="server.ts"
+import path from "node:path";
+
+const publicDir = path.join(__dirname, "public");
+```
+
+A `.cts` file is always CommonJS, so its `import` and `export` compile this way on every Node version, with no tsconfig setting.
+
+These files stay ES modules:
+
+- files under a package.json with `"type": "module"`
+- `.mts` files
+- files that use top-level `await` or `import.meta`
+- every file under `@nubjs/runner/esm`, which installs no `require()` hooks
+- every file on Node versions below 22.15
+
+Default imports follow `esModuleInterop`, as in `tsc`. When the tsconfig leaves it unset, Nub uses the installed TypeScript's default, which is off in TypeScript 5 and on from 6.
+
+A dynamic `import()` follows `tsc` too: it's a `require()` a turn later, so it reaches the same copy of a package as a static import. It's a real import for an ES module that uses top-level `await` or `import.meta`, a package or `#` specifier whose only target is under `import`, a URL, a path with a query or a hash (`./x.mjs?t=1`), and an `import()` with import attributes.
+
+Before Node 26, a compiled file with no `import` or `export` that an ES module imports runs in Node's ES module loader. An `import()` in it is a real import, and a CommonJS module still comes back as it does in `tsc`'s output.
+
+Some things work as they do in `tsc`'s output, not as in an ES module:
+
+- A package's `exports` and `imports` resolve with the `require` condition, not `import`.
+- A default import of a module that sets `__esModule` but exports no `default` is `undefined`.
+- A JSON import needs no `with { type: "json" }`.
+- A static import of a file that uses top-level `await` throws `ERR_REQUIRE_ASYNC_MODULE`, since `require()` can't wait for it.
+- An `import()` of an ES module with top-level `await` deeper in its graph throws `ERR_REQUIRE_ASYNC_MODULE`. Remove the `await`, or set `"module"` to `"nodenext"`.
+- An import cycle between an ES module and a compiled file throws `ERR_REQUIRE_CYCLE_MODULE`.
+- An ES module that imports a compiled file gets its exports as they were when the file finished running, not live bindings.
+- An ES module that imports a file with `export =` gets only its `default`.
+- The `__esModule` marker on a compiled file's exports is not enumerable.
+- An import used before its line runs throws, since each `require()` runs where its import was.
+- A top-level declaration named `require`, `module`, `exports`, `__filename` or `__dirname` is a syntax error.
+- A stack frame for a call through an import or an exported `const` points at the call's parenthesis.
+- Hooks registered with `module.register()` don't see static imports or `import()` calls, as with any `require()`. Hooks from `module.registerHooks()` do.
+
+Where the difference has nothing to do with `require()`, Nub follows the ES module:
+
+- Top-level `this` is `undefined`.
+- An export updates when a `for…of` or `for…in` head or a later `var` declaration assigns it.
+- An anonymous function or class assigned to an exported binding takes the binding's name, and an anonymous default export is named `default`.
+
+## Choosing a tsconfig
+
+Nub reads the nearest `tsconfig.json` for [module resolution](/docs/runtime/resolution) and transform defaults. To have the runtime read a different file, name it in [nub.jsonc](/docs/config#tsconfig).
+
+```jsonc title="nub.jsonc"
+{
+  // ...
+  "tsconfig": "./tsconfig.runtime.json"  // read instead of ./tsconfig.json
+}
+```
+
+JSX and decorator options can also be set in [nub.jsonc](/docs/config#jsx) directly.
+
+A tsconfig Nub cannot read in full stops the run.
+
+```console
+$ nub main.ts
+Nub: /app/tsconfig.json: File './base.json' not found.
+Error: the project's tsconfig.json could not be read in full (see above).
+Fix the config, or use --node to run without Nub's TypeScript features,
+path aliases included.
+```
+
+<Callout>
+Read the [full docs](https://www.typescriptlang.org/tsconfig/) for `tsconfig.json` on typescriptlang.org.
+</Callout>

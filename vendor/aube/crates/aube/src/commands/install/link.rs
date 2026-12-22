@@ -43,6 +43,8 @@ pub(super) fn resolve_node_linker(
 
 pub(super) struct LinkPhaseInput<'a> {
     pub(super) cwd: &'a std::path::Path,
+    /// The tree holds what an install that never finished left of it.
+    pub(super) after_unfinished: bool,
     /// Whether to record this project in the store registry once the link
     /// succeeds. False for the `dlx` scratch project, which is deleted on
     /// exit — see `InstallOptions::register_in_store`.
@@ -65,16 +67,11 @@ pub(super) struct LinkPhaseInput<'a> {
     pub(super) modules_dir_name: &'a str,
     pub(super) virtual_store_dir_max_length: usize,
     pub(super) link_concurrency_setting: Option<usize>,
-    pub(super) use_global_virtual_store_override: Option<bool>,
-    pub(super) planned_gvs: bool,
-    /// Pre-folded materialization computed once in the command layer under the
-    /// `gvs_over_default_hoist` embedder profile. When present, `run_link_phase`
-    /// hands the linker `use_global_virtual_store` + `hoist` (build-hidden-tree)
-    /// from it directly, so the linker's own `use_global_virtual_store && hoist`
-    /// fallback (which bakes in the stock coupling) is never reached. `None` on
-    /// standalone aube's default path, where the linker re-derives from the raw
-    /// override + resolved hoist, byte-for-byte unchanged.
-    pub(super) gvs_hoist_decision: Option<super::gvs::Materialization>,
+    /// The store mode and hidden-tree decision, made once in the command
+    /// layer. The linker is handed both, so its own `use_global_virtual_store
+    /// && hoist` fallback is never reached and what it reports having used is
+    /// what every later record (registry, `.modules.yaml`, state) writes.
+    pub(super) materialization: super::gvs::Materialization,
     pub(super) has_workspace: bool,
     pub(super) dep_selection_filtered: bool,
     pub(super) workspace_filter_empty: bool,
@@ -99,20 +96,22 @@ pub(super) struct LinkPhaseOutput {
     pub(super) managed_bin_links: ManagedBinLinks,
 }
 
-/// Dep paths whose hoisted placement can be left in place rather than wiped
-/// and refilled. See the call site for why each condition is load-bearing.
+/// Hoisted placements that can be left as they are rather than wiped and
+/// refilled. See the call site for why each condition is load-bearing.
 ///
 /// Returns empty on any doubt — a missing state file, a layout switch, an
 /// interrupted previous link — which degrades exactly to the unconditional
 /// wipe this replaces.
-fn reusable_hoisted_dep_paths(
+fn reusable_hoisted_placements(
     cwd: &std::path::Path,
+    after_unfinished: bool,
     graph: &aube_lockfile::LockfileGraph,
     patch_hashes: &BTreeMap<String, String>,
-) -> std::collections::HashSet<String> {
+    modules_dir_name: &str,
+) -> aube_linker::ReusableHoisted {
     use crate::state::InstallLayoutMode;
 
-    if !crate::state::link_completed_cleanly(cwd) {
+    if after_unfinished {
         tracing::debug!("hoisted: previous link did not complete; refusing to reuse placements");
         return Default::default();
     }
@@ -125,17 +124,35 @@ fn reusable_hoisted_dep_paths(
     let Some(prior) = crate::state::read_state_package_content_hashes(cwd) else {
         return Default::default();
     };
+    let Some(placements) = crate::state::read_hoisted_placements(cwd, modules_dir_name) else {
+        return Default::default();
+    };
     let (current, _) = super::delta::compute_leaf_and_subtree_hashes(graph, patch_hashes, cwd);
-    current
+    // See `LocalSource::git_prepared_source`.
+    let is_git_prepared = |dep_path: &str| {
+        graph.packages.get(dep_path).is_some_and(|pkg| {
+            pkg.local_source
+                .as_ref()
+                .is_some_and(aube_lockfile::LocalSource::is_git_prepared)
+        })
+    };
+    let unchanged: std::collections::HashSet<String> = current
         .into_iter()
-        .filter(|(dep_path, hash)| prior.get(dep_path) == Some(hash))
+        .filter(|(dep_path, hash)| prior.get(dep_path) == Some(hash) && !is_git_prepared(dep_path))
         .map(|(dep_path, _)| dep_path)
-        .collect()
+        .collect();
+    tracing::debug!(
+        "hoisted: {} of {} packages unchanged (rest wiped + refilled)",
+        unchanged.len(),
+        graph.packages.len()
+    );
+    aube_linker::ReusableHoisted::new(unchanged, &placements)
 }
 
 pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPhaseOutput> {
     let LinkPhaseInput {
         cwd,
+        after_unfinished,
         register_in_store,
         settings_ctx,
         store,
@@ -152,9 +169,7 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
         modules_dir_name,
         virtual_store_dir_max_length,
         link_concurrency_setting,
-        use_global_virtual_store_override,
-        planned_gvs,
-        gvs_hoist_decision,
+        materialization,
         has_workspace,
         dep_selection_filtered,
         workspace_filter_empty,
@@ -173,7 +188,8 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
     // accessor, which collapses unknown values to `None` so they behave
     // like an absent setting.
     super::control::check_cancelled()?;
-    let strategy = resolve_link_strategy(cwd, settings_ctx, planned_gvs)?;
+    let shared_store = materialization.uses_shared_store();
+    let strategy = resolve_link_strategy(cwd, settings_ctx, shared_store)?;
     if let Some(p) = prog_ref {
         p.set_phase("linking");
     }
@@ -181,22 +197,7 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
 
     let shamefully_hoist = aube_settings::resolved::shamefully_hoist(settings_ctx);
     let public_hoist_pattern = aube_settings::resolved::public_hoist_pattern(settings_ctx);
-    // Under the `gvs_over_default_hoist` profile the command layer pre-folded the
-    // (effective GVS, hidden-tree) decision: `hoist` becomes "build the hidden
-    // tree" and the GVS override becomes the effective mode, so the linker's own
-    // `use_global_virtual_store && hoist` fallback is never reached. Standalone
-    // aube (`None`) resolves hoist and keeps the raw override — the linker
-    // re-derives, byte-for-byte unchanged.
-    let (hoist, use_global_virtual_store_override) = match gvs_hoist_decision {
-        Some(materialization) => (
-            materialization.build_hidden_tree(),
-            Some(materialization.uses_shared_store()),
-        ),
-        None => (
-            aube_settings::resolved::hoist(settings_ctx),
-            use_global_virtual_store_override,
-        ),
-    };
+    let hoist = materialization.build_hidden_tree();
     let hoist_pattern = aube_settings::resolved::hoist_pattern(settings_ctx);
     let hoist_workspace_packages = aube_settings::resolved::hoist_workspace_packages(settings_ctx);
     let hoisting_limits = crate::commands::settings_hoisting_limits_to_linker(
@@ -248,13 +249,11 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
             graph_for_link.packages.values(),
         ))
         .with_disk_materialize(&dm_plan.names);
-    if planned_gvs && node_linker == aube_linker::NodeLinker::Isolated {
+    if shared_store {
         linker = linker
             .with_project_local_dep_paths(gvs::legacy_vite_project_local_closure(graph_for_link));
     }
-    if let Some(enabled) = use_global_virtual_store_override {
-        linker = linker.with_use_global_virtual_store(enabled);
-    }
+    linker = linker.with_use_global_virtual_store(shared_store);
     // Feed the progress UI its live file-linking counter so the linking
     // phase surfaces a ticking file count. Gated on the embedder opting
     // into the redesigned progress UX (nub), OR on Events mode, whose
@@ -291,13 +290,19 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
     } else {
         (None, None)
     };
-    if !linker.uses_global_virtual_store()
-        && let Some(current_subtree_hashes) = current_subtree_hashes.as_ref()
+    if let Some(current_subtree_hashes) = current_subtree_hashes.as_ref()
         && let Some(prior_subtrees) = state::read_state_subtree_hashes(cwd)
     {
         let touched = delta::changed_subtree_roots(&prior_subtrees, current_subtree_hashes);
-        let invalidated =
-            invalidate_changed_aube_entries(aube_dir, &touched, virtual_store_dir_max_length);
+        // Under the shared store a changed package moves to a new store path, and its
+        // link is re-pointed. Only an entry materialized in the project (ejected, or
+        // `file:`) keeps its path, and its dependency links with it.
+        let invalidated = invalidate_changed_aube_entries(
+            aube_dir,
+            &touched,
+            virtual_store_dir_max_length,
+            linker.uses_global_virtual_store(),
+        );
         if invalidated > 0 {
             tracing::debug!("delta: invalidated {invalidated} changed .aube entry/entries");
         }
@@ -421,31 +426,30 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
     // need touching so the linker can leave them alone, matching what npm and
     // pnpm already do.
     //
-    // Three conditions, and all three are needed:
+    // Four conditions, and all four are needed:
     //   * the last link ran to COMPLETION — the install state is written at
     //     the end of a successful install but survives a later one that died
     //     partway, so state alone would happily vouch for a half-written tree;
     //   * the last install used the SAME layout, since an isolated tree's
     //     directories are not where the hoisted pass expects them;
     //   * the package's content fingerprint is UNCHANGED, so the bytes a
-    //     refill would write are the bytes already there.
+    //     refill would write are the bytes already there;
+    //   * it was placed in that same directory, which a version move elsewhere
+    //     in the tree can hand to another package.
     // Any doubt and the dep path is simply left out, which is exactly today's
     // wipe-and-refill.
     //
     // Only computed for hoisted, so the isolated default pays nothing.
     if matches!(node_linker, aube_linker::NodeLinker::Hoisted) {
-        let reusable = reusable_hoisted_dep_paths(cwd, graph_for_link, &patch_hashes);
-        tracing::debug!(
-            "hoisted: reusing {} of {} placements (rest wiped + refilled)",
-            reusable.len(),
-            graph_for_link.packages.len()
+        let reusable = reusable_hoisted_placements(
+            cwd,
+            after_unfinished,
+            graph_for_link,
+            &patch_hashes,
+            modules_dir_name,
         );
         linker = linker.with_reusable_hoisted(reusable);
     }
-
-    // From here until the install finishes, the tree on disk is not
-    // trustworthy. Cleared in `finalize`.
-    crate::state::mark_link_in_progress(cwd);
 
     // The sweep lock is already held for this whole install — taken in
     // `run_inner` before the fetch phase, which publishes store entries of
@@ -459,7 +463,13 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
             .wrap_err("failed to register project with global virtual store")?;
     }
 
-    let stats = if has_workspace {
+    // An npm `file:` directory is an importer too, outside any workspace.
+    let links_importers = has_workspace
+        || graph_for_link
+            .importers
+            .keys()
+            .any(|path| path != "." && aube_linker::is_physical_importer(path));
+    let stats = if links_importers {
         linker
             .link_workspace(cwd, graph_for_link, package_indices, ws_dirs)
             .map_err(|error| (error, "failed to link workspace node_modules"))

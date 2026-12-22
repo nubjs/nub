@@ -1,0 +1,47 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": null,
+  "buildCommand": "pnpm run build",
+  "ignoreCommand": "[ -n \"$VERCEL_GIT_PREVIOUS_SHA\" ] && git rev-parse -q --verify \"$VERCEL_GIT_PREVIOUS_SHA^{commit}\" >/dev/null && git diff --quiet \"$VERCEL_GIT_PREVIOUS_SHA\" HEAD -- . ../npm/nub/package.json",
+  "outputDirectory": "build/client",
+  "cleanUrls": true,
+  "trailingSlash": false,
+  "redirects": [
+    { "source": "/", "destination": "https://nubjs.com/docs", "permanent": true },
+    { "source": "/docs/running-files", "destination": "/docs/runtime", "permanent": true },
+    { "source": "/docs/files", "destination": "/docs/runtime", "permanent": true },
+    { "source": "/docs/running-scripts", "destination": "/docs/run", "permanent": true },
+    { "source": "/docs/runner", "destination": "/docs/nubx", "permanent": true },
+    { "source": "/docs/runner/run", "destination": "/docs/run", "permanent": true },
+    { "source": "/docs/runner/exec", "destination": "/docs/nubx?section=nub-exec#nub-exec", "permanent": true },
+    { "source": "/docs/runner/dlx", "destination": "/docs/nubx?section=nub-dlx#nub-dlx", "permanent": true },
+    { "source": "/docs/runner/:path*", "destination": "/docs/nubx", "permanent": true },
+    { "source": "/docs/managing-node", "destination": "/docs/node", "permanent": true },
+    { "source": "/docs/setup-nub", "destination": "/docs/deployment/github-action", "permanent": true },
+    { "source": "/docs/docker", "destination": "/docs/deployment/docker", "permanent": true },
+    { "source": "/docs/pm-shim", "destination": "/docs/pm/pm-shim", "permanent": true },
+    { "source": "/docs/guides/:path*", "destination": "/guides/:path*", "permanent": true },
+    { "source": "/docs/loader", "destination": "/docs/standalone", "permanent": true },
+    { "source": "/docs/install/extensions", "destination": "/docs/install?section=packageextensions#packageextensions", "permanent": true }
+  ],
+  "headers": [
+    {
+      "source": "/(docs|guides)/:page*",
+      "headers": [
+        { "key": "Vary", "value": "Accept" }
+      ]
+    },
+    {
+      "source": "/docs/_assets/(.*)",
+      "headers": [
+        { "key": "Cache-Control", "value": "public, max-age=31536000, immutable" }
+      ]
+    },
+    {
+      "source": "/(docs|guides)/(llms\\.txt|.*\\.md)",
+      "headers": [
+        { "key": "Content-Type", "value": "text/markdown; charset=utf-8" }
+      ]
+    }
+  ]
+}

@@ -10,8 +10,14 @@ pub struct ImportArgs {
     /// Accepted for compatibility — `aube import` today only writes the
     /// lockfile and does not chain into install, so this is a
     /// no-op, kept so wrappers that already pass it keep working.
-    #[usage(long, hide)]
-    pub ignore_scripts: bool,
+    #[usage(
+        long,
+        hide,
+        value_name = "BOOL",
+        require_equals,
+        default_missing = "true"
+    )]
+    pub ignore_scripts: Option<bool>,
     /// Write only the converted lockfile and skip linking
     /// `node_modules` afterwards.
     ///
@@ -51,7 +57,7 @@ pub async fn run(args: ImportArgs) -> miette::Result<()> {
         ));
     }
 
-    let (graph, kind) = match aube_lockfile::parse_for_import(&cwd, &manifest) {
+    let (mut graph, kind) = match aube_lockfile::parse_for_import(&cwd, &manifest) {
         Ok(pair) => pair,
         Err(aube_lockfile::Error::NotFound(_)) => {
             return Err(miette!(
@@ -64,10 +70,12 @@ pub async fn run(args: ImportArgs) -> miette::Result<()> {
         }
     };
 
+    super::install::backfill_imported_graph(&mut graph, kind, &cwd).await?;
+
     // install treats aube-lock.yaml as an already peer-resolved incumbent, so a
     // suffix-less source (npm / bun) has to be contextualized here or the
     // written lockfile is missing peer edges nothing downstream restores (#453).
-    let graph = aube_resolver::peer_pass_for_import(graph, kind)
+    let graph = aube_resolver::peer_pass_for_import(graph, kind, &cwd)
         .map_err(|e| miette!("peer-context pass failed: {e}"))?;
 
     let pkg_count = graph.packages.len();

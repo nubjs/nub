@@ -1,8 +1,8 @@
 use super::jsonc::strip_jsonc;
 use super::raw::{BunEntry, RawBunLockfile};
 use super::source::{
-    bin_value_to_map, bun_key_to_alias_name, classify_bun_ident,
-    rebase_workspace_scoped_local_source, resolve_nested_bun, resolve_workspace_dep, split_ident,
+    bin_value_to_map, bun_key_to_alias_name, classify_bun_ident, rebase_member_tarball,
+    resolve_nested_bun, resolve_workspace_dep, split_ident,
 };
 use crate::{
     DepType, DirectDep, Error, LockedPackage, LockfileGraph, PeerDepMeta, version_protocol,
@@ -138,7 +138,7 @@ pub fn parse(path: &Path) -> Result<LockfileGraph, Error> {
             continue;
         }
         let local_source = local_source
-            .map(|local| rebase_workspace_scoped_local_source(key, local, &workspace_scopes));
+            .map(|local| rebase_member_tarball(key, local, &raw.workspaces, &workspace_scopes));
         key_info.insert(key.clone(), (name.clone(), version.clone()));
 
         let dep_path = format!("{name}@{version}");
@@ -282,6 +282,11 @@ pub fn parse(path: &Path) -> Result<LockfileGraph, Error> {
                     let optional = !entry.meta.dependencies.contains_key(dep_name);
                     crate::unsupported_edge(u, optional, path)?;
                 }
+            } else if let Some(range) = entry.meta.dependencies.get(dep_name) {
+                // A required child with no entry: the lockfile is broken. Keep the
+                // edge, pointing at nothing, as the pnpm and npm readers do, so the
+                // drift check can see it and a re-resolve fetches the child.
+                resolved.insert(dep_name.clone(), range.clone());
             }
         }
         // bun writes no edge for a peer: the package finds it by node

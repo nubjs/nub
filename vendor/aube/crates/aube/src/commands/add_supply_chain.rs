@@ -63,9 +63,23 @@ use miette::miette;
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::Path;
 
+/// Which reputation gates this invocation was told to skip. Each gate has a
+/// flag named after it, so a refusal can point at the one that clears it and
+/// leave the other two standing: a name that both resembles a popular package
+/// and was registered last week should have to answer for both.
+///
+/// `--allow-low-downloads` predates the split and keeps clearing all three,
+/// because scripts have relied on that since the gates shipped.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ReputationOverrides {
+    pub(crate) similar_name: bool,
+    pub(crate) new_name: bool,
+    pub(crate) low_downloads: bool,
+}
+
 #[derive(Clone)]
 pub(crate) struct ReputationPolicy<'a> {
-    pub(crate) allow: bool,
+    pub(crate) overrides: ReputationOverrides,
     pub(crate) prompt: LowDownloadPrompt,
     pub(crate) minimum_package_age_minutes: u64,
     pub(crate) registry_client: &'a aube_registry::client::RegistryClient,
@@ -98,9 +112,9 @@ pub(crate) enum LowDownloadPrompt {
 /// a malicious version) and a bare install whose resolved version is
 /// itself malicious.
 ///
-/// `reputation_policy` controls the per-invocation
-/// `--allow-low-downloads` override and whether the caller permits a
-/// terminal prompt or delegates confirmation to an embedding host.
+/// `reputation_policy` controls the per-invocation overrides
+/// ([`ReputationOverrides`]) and whether the caller permits a terminal
+/// prompt or delegates confirmation to an embedding host.
 ///
 /// `allowed_unpopular_globs` are the `allowedUnpopularPackages`
 /// setting entries: full-name globs that exempt matching names from
@@ -118,10 +132,11 @@ pub(crate) async fn run_gates(
     if exact_advisory_pairs.is_empty() && download_names.is_empty() {
         return Ok(());
     }
-    let gated_reputation_names = if !reputation_policy.allow {
-        download_names_to_gate(download_names, allowed_unpopular_globs)
-    } else {
+    let overrides = reputation_policy.overrides;
+    let gated_reputation_names = if overrides.low_downloads {
         Vec::new()
+    } else {
+        download_names_to_gate(download_names, allowed_unpopular_globs)
     };
     // One lightweight client shared across OSV and downloads probes.
     // Package age uses the standard RegistryClient supplied by the
@@ -180,7 +195,7 @@ pub(crate) async fn run_gates(
         .await?;
     }
     if !gated_reputation_names.is_empty() {
-        let cutoff = (reputation_policy.minimum_package_age_minutes > 0)
+        let cutoff = (reputation_policy.minimum_package_age_minutes > 0 && !overrides.new_name)
             .then(|| aube_resolver::MinimumReleaseAge {
                 minutes: reputation_policy.minimum_package_age_minutes,
                 ..Default::default()
@@ -194,7 +209,9 @@ pub(crate) async fn run_gates(
             cutoff.is_some(),
         )
         .await?;
-        similar_name_gate(&gated_reputation_names, &reputation_policy.prompt).await?;
+        if !overrides.similar_name {
+            similar_name_gate(&gated_reputation_names, &reputation_policy.prompt).await?;
+        }
         if let Some(cutoff) = cutoff.as_deref() {
             package_age_gate(
                 &package_created,
@@ -365,42 +382,163 @@ fn is_new_package_name(created: &str, cutoff: &str) -> bool {
 /// on `Off`, but skip the call entirely so an empty graph
 /// doesn't get a useless `transitive_registry_pairs` walk.
 ///
-/// Returns whether an OSV gate actually covered this install (`true`
-/// = one of the three backends ran against the graph). The
-/// `defaultTrust` build-policy floor consults this: it only trusts a
+/// Returns whether an OSV gate covered this install: see [`AdvisoryVerdict`].
+/// The `defaultTrust` build-policy floor consults this: it only trusts a
 /// listed package when the advisory machinery vouched for the graph,
 /// so turning every advisory check off turns the floor off with it.
+///
+/// An `--offline` install runs what needs no network: see
+/// [`advisory_check_offline`]. `cache_dir` holds the bloom and the mirror.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_post_resolve_osv_routing(
     cwd: &std::path::Path,
     graph: &aube_lockfile::LockfileGraph,
+    network_mode: aube_registry::NetworkMode,
+    cache_dir: Option<&Path>,
     fresh_resolution: bool,
     osv_transitive_check: bool,
     advisory_check: AdvisoryCheck,
     advisory_check_on_install: AdvisoryCheckOnInstall,
     advisory_bloom_check: AdvisoryBloomCheck,
     advisory_check_every_install: bool,
-) -> miette::Result<bool> {
+) -> miette::Result<AdvisoryVerdict> {
+    let offline = network_mode == aube_registry::NetworkMode::Offline;
     let needs_live_api = osv_transitive_check || advisory_check_every_install || fresh_resolution;
     if needs_live_api {
         if !matches!(advisory_check, AdvisoryCheck::Off) {
+            if offline {
+                return advisory_check_offline(
+                    cwd,
+                    graph,
+                    cache_dir,
+                    Offline::Live(advisory_check),
+                );
+            }
             run_transitive_osv_gate(cwd, graph, advisory_check).await?;
-            return Ok(true);
+            return Ok(AdvisoryVerdict::Vetted);
         }
     } else if !matches!(advisory_bloom_check, AdvisoryBloomCheck::Off) {
+        if offline {
+            return advisory_check_offline(
+                cwd,
+                graph,
+                cache_dir,
+                Offline::Bloom(advisory_bloom_check),
+            );
+        }
         // Bloom preferred over the local-mirror fallback when both
         // are configured: it's <1 MB on the wire vs the mirror's
         // 200 MB zip, and bloom hits escalate to the same live-API
         // oracle the fresh-resolution path uses, so a confirmed
         // hit produces the identical `ERR_AUBE_MALICIOUS_PACKAGE`
         // either way.
-        run_transitive_osv_gate_via_bloom(cwd, graph, advisory_bloom_check).await?;
-        return Ok(true);
+        run_transitive_osv_gate_via_bloom(cwd, graph, cache_dir, advisory_bloom_check).await?;
+        return Ok(AdvisoryVerdict::Vetted);
     } else if !matches!(advisory_check_on_install, AdvisoryCheckOnInstall::Off) {
-        run_transitive_osv_gate_via_mirror(cwd, graph, advisory_check_on_install).await?;
-        return Ok(true);
+        if offline {
+            let policy = Offline::Mirror(advisory_check_on_install);
+            return advisory_check_offline(cwd, graph, cache_dir, policy);
+        }
+        run_transitive_osv_gate_via_mirror(cwd, graph, cache_dir, advisory_check_on_install)
+            .await?;
+        return Ok(AdvisoryVerdict::Vetted);
     }
-    Ok(false)
+    Ok(AdvisoryVerdict::Unchecked)
+}
+
+/// What the post-resolve advisory routing established about an install's graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdvisoryVerdict {
+    /// A gate checked it and found nothing, or it holds nothing to check.
+    Vetted,
+    /// The install runs no advisory check.
+    Unchecked,
+    /// A check the install runs could not, for want of the network: it is
+    /// owed to the next install that can run it.
+    Owed,
+}
+
+/// The advisory backend an `--offline` install was routed to, with its policy.
+#[derive(Clone, Copy)]
+enum Offline {
+    Live(AdvisoryCheck),
+    Bloom(AdvisoryBloomCheck),
+    Mirror(AdvisoryCheckOnInstall),
+}
+
+/// The verdict of an `--offline` install's advisory check. A graph with nothing
+/// to ask OSV about needs no network, and a mirror or bloom synced within its
+/// refresh window answers from disk, as an online install would without a
+/// refresh, except that a bloom hit needs the live API to confirm. Anything else
+/// needs OSV: a policy that requires a verdict fails, as an unreachable OSV
+/// does, and any other leaves the check owed, so the `defaultTrust` floor
+/// defers what only vetting would allow to the next install that can vet it.
+fn advisory_check_offline(
+    cwd: &Path,
+    graph: &aube_lockfile::LockfileGraph,
+    cache_dir: Option<&Path>,
+    backend: Offline,
+) -> miette::Result<AdvisoryVerdict> {
+    let pairs = transitive_registry_pairs(cwd, graph);
+    if pairs.is_empty() {
+        return Ok(AdvisoryVerdict::Vetted);
+    }
+    let (setting, required) = match backend {
+        Offline::Live(policy) => ("advisoryCheck", matches!(policy, AdvisoryCheck::Required)),
+        Offline::Bloom(policy) => (
+            "advisoryBloomCheck",
+            matches!(policy, AdvisoryBloomCheck::Required),
+        ),
+        Offline::Mirror(policy) => (
+            "advisoryCheckOnInstall",
+            matches!(policy, AdvisoryCheckOnInstall::Required),
+        ),
+    };
+    match (backend, cache_dir) {
+        (Offline::Mirror(_), Some(dir)) => {
+            let mirror = OsvMirror::open(dir);
+            if mirror.load_if_fresh(aube_registry::osv_mirror::DEFAULT_MAX_AGE)
+                && let Ok(hits) = mirror.lookup_advisories_versioned(&pairs)
+            {
+                return mirror_verdict(&hits).map(|()| AdvisoryVerdict::Vetted);
+            }
+        }
+        (Offline::Bloom(_), Some(dir)) => {
+            let bloom = OsvBloomClient::open(dir);
+            if bloom.load_if_fresh(aube_registry::osv_bloom_client::DEFAULT_MAX_AGE)
+                && bloom
+                    .probe_lockfile(&pairs)
+                    .is_ok_and(|hits| hits.is_empty())
+            {
+                return Ok(AdvisoryVerdict::Vetted);
+            }
+        }
+        _ => {}
+    }
+    if required {
+        return Err(miette!(
+            code = ERR_AUBE_ADVISORY_CHECK_FAILED,
+            "an offline install cannot check OSV advisories and `{setting} = required` is set"
+        ));
+    }
+    tracing::debug!("offline install; skipping the `{setting}` advisory check");
+    Ok(AdvisoryVerdict::Owed)
+}
+
+/// What the mirror's hits say about an install.
+fn mirror_verdict(hits: &[MaliciousAdvisory]) -> miette::Result<()> {
+    if hits.is_empty() {
+        return Ok(());
+    }
+    Err(miette!(
+        code = ERR_AUBE_MALICIOUS_PACKAGE,
+        "{}",
+        format_malicious_message(
+            "refusing to install malicious package(s):",
+            hits,
+            "Set `advisoryCheckOnInstall = off` to bypass (not recommended).",
+        ),
+    ))
 }
 
 /// Live-API transitive OSV `MAL-*` check.
@@ -480,6 +618,7 @@ pub async fn run_transitive_osv_gate(
 pub async fn run_transitive_osv_gate_via_mirror(
     cwd: &std::path::Path,
     graph: &aube_lockfile::LockfileGraph,
+    cache_dir: Option<&Path>,
     policy: AdvisoryCheckOnInstall,
 ) -> miette::Result<()> {
     if matches!(policy, AdvisoryCheckOnInstall::Off) {
@@ -489,7 +628,7 @@ pub async fn run_transitive_osv_gate_via_mirror(
     if pairs.is_empty() {
         return Ok(());
     }
-    let Some(cache_dir) = aube_store::dirs::cache_dir() else {
+    let Some(cache_dir) = cache_dir else {
         // `$HOME` (or platform equivalent) is unset, so we can't
         // open the mirror. Same policy split as a refresh failure
         // — `Required` is a hard stop, `On` is a warning.
@@ -505,7 +644,7 @@ pub async fn run_transitive_osv_gate_via_mirror(
         }
         return Ok(());
     };
-    let mirror = OsvMirror::open(&cache_dir);
+    let mirror = OsvMirror::open(cache_dir);
     let client = match OsvMirror::build_client() {
         Ok(c) => c,
         Err(e) => {
@@ -557,18 +696,7 @@ pub async fn run_transitive_osv_gate_via_mirror(
             return Ok(());
         }
     };
-    if hits.is_empty() {
-        return Ok(());
-    }
-    Err(miette!(
-        code = ERR_AUBE_MALICIOUS_PACKAGE,
-        "{}",
-        format_malicious_message(
-            "refusing to install malicious package(s):",
-            &hits,
-            "Set `advisoryCheckOnInstall = off` to bypass (not recommended).",
-        ),
-    ))
+    mirror_verdict(&hits)
 }
 
 /// Bloom-prefilter transitive OSV `MAL-*` check for lockfile-driven
@@ -592,6 +720,7 @@ pub async fn run_transitive_osv_gate_via_mirror(
 pub async fn run_transitive_osv_gate_via_bloom(
     cwd: &std::path::Path,
     graph: &aube_lockfile::LockfileGraph,
+    cache_dir: Option<&Path>,
     policy: AdvisoryBloomCheck,
 ) -> miette::Result<()> {
     if matches!(policy, AdvisoryBloomCheck::Off) {
@@ -601,7 +730,7 @@ pub async fn run_transitive_osv_gate_via_bloom(
     if pkgs.is_empty() {
         return Ok(());
     }
-    let Some(cache_dir) = aube_store::dirs::cache_dir() else {
+    let Some(cache_dir) = cache_dir else {
         tracing::warn!(
             code = WARN_AUBE_OSV_BLOOM_REFRESH_FAILED,
             "OSV bloom cache dir unavailable (HOME/XDG_CACHE_HOME unset); skipping bloom check"
@@ -614,7 +743,7 @@ pub async fn run_transitive_osv_gate_via_bloom(
         }
         return Ok(());
     };
-    let bloom_client = OsvBloomClient::open(&cache_dir);
+    let bloom_client = OsvBloomClient::open(cache_dir);
     let http = match OsvBloomClient::build_client() {
         Ok(c) => c,
         Err(e) => {
@@ -955,13 +1084,14 @@ async fn similar_name_gate(names: &[String], prompt: &LowDownloadPrompt) -> miet
 /// 10,000** (measured): `ws` for `ms`, `qs` for `ms`, `micromatch` for
 /// `picomatch`, `safer-buffer` for `safe-buffer` — all legitimate, and this gate
 /// hard-fails a non-interactive install. Clearing corpus members outright takes
-/// that to **0 of the top 10,000** while `lodahs`, `raect`, `axois`, `expresss`
-/// are all still caught, because a squat that nobody installs cannot rank.
+/// that to **0 of the top 10,000** while `raect`, `axois` and `expresss` are all
+/// still caught, because a squat that nobody installs cannot rank.
 ///
 /// What it gives up is a squat popular enough to be in the corpus itself
-/// (`expres`, #58196). That one has real download volume, which is the OSV
-/// advisory check's and the downloads floor's territory rather than a
-/// spelling heuristic's.
+/// (`expres`, and `lodahs` since the December 2026 ranking). Those have real
+/// download volume, which is the OSV advisory check's and the downloads floor's
+/// territory rather than a spelling heuristic's: OSV lists every version of
+/// `lodahs` as malicious, so an advisory hit still refuses it.
 fn find_similar_package_name(name: &str, corpus: &str) -> Option<PackageNameSuggestion> {
     let mut best: Option<PackageNameSuggestion> = None;
     for (index, candidate) in corpus.lines().enumerate() {
@@ -971,15 +1101,14 @@ fn find_similar_package_name(name: &str, corpus: &str) -> Option<PackageNameSugg
         let Some((requested_part, candidate_part)) = comparable_name_parts(name, candidate) else {
             continue;
         };
-        let threshold = if requested_part.len().max(candidate_part.len()) >= 5 {
-            2
-        } else {
-            1
-        };
+        let threshold = edit_limit(requested_part, candidate_part);
         let Some(distance) = bounded_damerau_levenshtein(requested_part, candidate_part, threshold)
         else {
             continue;
         };
+        if !edits_fit_each_word(requested_part, candidate_part) {
+            continue;
+        }
         let suggestion = PackageNameSuggestion {
             name: candidate.to_string(),
             rank: index + 1,
@@ -993,6 +1122,48 @@ fn find_similar_package_name(name: &str, corpus: &str) -> Option<PackageNameSugg
         }
     }
     best
+}
+
+fn edit_limit(left: &str, right: &str) -> u8 {
+    if left.len().max(right.len()) >= 5 {
+        2
+    } else {
+        1
+    }
+}
+
+/// A name is a run of words joined by `@`, `/`, `-`, `.` and `_`, and the edit
+/// budget only makes sense against the word the edits land in. Measured over the
+/// whole name, two edits in a twelve-character name look like a slip, but in
+/// `@ui-sdk/core` and `@aa-sdk/core` they replace all of `ui`, and in
+/// `eslint-plugin-pug` and `eslint-plugin-vue` all but one letter of `pug`. Those
+/// name different things, not a misspelling of one thing.
+///
+/// So when both names have the same words in the same arrangement, each word
+/// that differs must be within the limit for its own length. A name whose
+/// separators differ (`crossenv` and `cross-env`) has no word-for-word
+/// alignment and keeps the whole-name comparison alone. Measured against the
+/// real corpus, names ranked 50,001 to 100,000 checked against the top 50,000
+/// (every one a legitimate package) go from 131 of a 2,000-name sample flagged
+/// to 101. Of a 50-name sample of published and hand-made typosquats, the only
+/// one it stops flagging is `http-proxy.js`, which had matched `tcp-proxy.js`.
+/// That is a spot check, not a recall guarantee.
+fn edits_fit_each_word(requested: &str, candidate: &str) -> bool {
+    let is_separator = |c: char| matches!(c, '@' | '/' | '-' | '.' | '_');
+    if !requested
+        .chars()
+        .filter(|&c| is_separator(c))
+        .eq(candidate.chars().filter(|&c| is_separator(c)))
+    {
+        return true;
+    }
+    requested
+        .split(is_separator)
+        .zip(candidate.split(is_separator))
+        .all(|(left, right)| {
+            left == right
+                || bounded_damerau_levenshtein(left, right, edit_limit(left, right)).is_some()
+        })
 }
 
 fn comparable_name_parts<'a>(requested: &'a str, candidate: &'a str) -> Option<(&'a str, &'a str)> {
@@ -1055,20 +1226,22 @@ fn bounded_damerau_levenshtein(left: &str, right: &str, limit: u8) -> Option<u8>
     (distance <= u16::from(limit)).then_some(distance as u8)
 }
 
+fn similar_name_refusal(name: &str, suggestion: &PackageNameSuggestion) -> miette::Report {
+    miette!(
+        code = ERR_AUBE_SIMILAR_PACKAGE_NAME,
+        "refusing to add {name}: did you mean {} (top-100,000 rank #{}, edit distance {})? After verifying the package name, pass --allow-similar-name, or add it to `allowedUnpopularPackages` in .npmrc to keep it allowed.",
+        suggestion.name,
+        suggestion.rank,
+        suggestion.distance
+    )
+}
+
 async fn confirm_similar_package(
     prompt: &LowDownloadPrompt,
     name: &str,
     suggestion: &PackageNameSuggestion,
 ) -> miette::Result<bool> {
-    let refusal = || {
-        miette!(
-            code = ERR_AUBE_SIMILAR_PACKAGE_NAME,
-            "refusing to add {name}: did you mean {} (top-100,000 rank #{}, edit distance {})? Pass --allow-low-downloads after verifying the package name.",
-            suggestion.name,
-            suggestion.rank,
-            suggestion.distance
-        )
-    };
+    let refusal = || similar_name_refusal(name, suggestion);
     match prompt {
         LowDownloadPrompt::Terminal
             if std::io::stdin().is_terminal() && std::io::stderr().is_terminal() =>
@@ -1186,18 +1359,20 @@ async fn downloads_gate(
     Ok(())
 }
 
+fn low_download_refusal(name: &str, weekly: u64, threshold: u64) -> miette::Report {
+    miette!(
+        code = ERR_AUBE_LOW_DOWNLOAD_PACKAGE,
+        "refusing to add {name}: only {weekly} weekly downloads (threshold: {threshold}). After verifying the package, pass --allow-low-downloads, or add it to `allowedUnpopularPackages` in .npmrc to keep it allowed. `lowDownloadThreshold = 0` turns this check off."
+    )
+}
+
 async fn confirm_low_download(
     prompt: &LowDownloadPrompt,
     name: &str,
     weekly: u64,
     threshold: u64,
 ) -> miette::Result<bool> {
-    let refusal = || {
-        miette!(
-            code = ERR_AUBE_LOW_DOWNLOAD_PACKAGE,
-            "refusing to add {name}: only {weekly} weekly downloads (threshold: {threshold}). Pass --allow-low-downloads to bypass, or set `lowDownloadThreshold = 0`."
-        )
-    };
+    let refusal = || low_download_refusal(name, weekly, threshold);
     match prompt {
         LowDownloadPrompt::Terminal
             if std::io::stdin().is_terminal() && std::io::stderr().is_terminal() =>
@@ -1241,18 +1416,20 @@ fn prompt_continue(name: &str, weekly: u64, threshold: u64) -> miette::Result<bo
     Ok(answer == "y" || answer == "yes")
 }
 
+fn new_name_refusal(name: &str, created: &str, minimum_age_minutes: u64) -> miette::Report {
+    miette!(
+        code = ERR_AUBE_NEW_PACKAGE_NAME,
+        "refusing to add {name}: the package name was first published at {created}, within the configured `minimumPackageAge` of {minimum_age_minutes} minutes. After verifying the package, pass --allow-new-name, or add it to `allowedUnpopularPackages` in .npmrc to keep it allowed."
+    )
+}
+
 async fn confirm_new_package(
     prompt: &LowDownloadPrompt,
     name: &str,
     created: &str,
     minimum_age_minutes: u64,
 ) -> miette::Result<bool> {
-    let refusal = || {
-        miette!(
-            code = ERR_AUBE_NEW_PACKAGE_NAME,
-            "refusing to add {name}: the package name was first published at {created}, within the configured `minimumPackageAge` of {minimum_age_minutes} minutes. Pass --allow-low-downloads to approve this new name explicitly."
-        )
-    };
+    let refusal = || new_name_refusal(name, created, minimum_age_minutes);
     match prompt {
         LowDownloadPrompt::Terminal
             if std::io::stdin().is_terminal() && std::io::stderr().is_terminal() =>
@@ -1340,7 +1517,7 @@ mod tests {
                 AdvisoryCheck::Required,
                 1000,
                 ReputationPolicy {
-                    allow: false,
+                    overrides: ReputationOverrides::default(),
                     prompt: LowDownloadPrompt::Terminal,
                     minimum_package_age_minutes: 43_200,
                     registry_client: &crate::commands::make_client(std::path::Path::new(".")),
@@ -1387,7 +1564,7 @@ mod tests {
             AdvisoryCheck::Off,
             0,
             ReputationPolicy {
-                allow: false,
+                overrides: ReputationOverrides::default(),
                 prompt: LowDownloadPrompt::Terminal,
                 minimum_package_age_minutes: 0,
                 registry_client: &client,
@@ -1652,9 +1829,22 @@ mod tests {
 
     #[test]
     fn bundled_corpus_detects_common_package_typo() {
-        let suggestion =
-            find_similar_package_name("lodahs", aube_resolver::popular_package_names())
-                .expect("lodash should be present in the popularity corpus");
+        // The corpus is live download data, and a squat that ranks into it is a
+        // package by design (`lodahs` did, at #95918). Take a misspelling the
+        // corpus doesn't hold, so this checks the embedded data rather than
+        // which squats are popular this week.
+        let corpus = aube_resolver::popular_package_names();
+        let held = |name: &str| corpus.lines().any(|n| n == name);
+        assert!(
+            held("lodash"),
+            "lodash should be present in the popularity corpus"
+        );
+        let typo = ["lodahs", "oldash", "lodasj", "lodashh"]
+            .into_iter()
+            .find(|typo| !held(typo))
+            .expect("one misspelling of lodash should be absent from the corpus");
+        let suggestion = find_similar_package_name(typo, corpus)
+            .unwrap_or_else(|| panic!("{typo} should be caught as a misspelling of lodash"));
         assert_eq!(suggestion.name, "lodash");
         assert_eq!(suggestion.distance, 1);
     }
@@ -1677,6 +1867,36 @@ mod tests {
             find_similar_package_name("@type/node", "@types/node\n"),
             Some(PackageNameSuggestion {
                 name: "@types/node".to_string(),
+                rank: 1,
+                distance: 1,
+            })
+        );
+    }
+
+    // Two edits that rewrite a whole short word name a different package, however
+    // long the rest of the name is. A slip inside a word is still caught.
+    #[test]
+    fn similar_name_ignores_a_rewritten_word() {
+        assert_eq!(
+            find_similar_package_name("@ui-sdk/core", "@aa-sdk/core\n"),
+            None
+        );
+        assert_eq!(
+            find_similar_package_name("eslint-plugin-pug", "eslint-plugin-vue\n"),
+            None
+        );
+        assert_eq!(
+            find_similar_package_name("@ab-sdk/coer", "@aa-sdk/core\n"),
+            Some(PackageNameSuggestion {
+                name: "@aa-sdk/core".to_string(),
+                rank: 1,
+                distance: 2,
+            })
+        );
+        assert_eq!(
+            find_similar_package_name("crossenv", "cross-env\n"),
+            Some(PackageNameSuggestion {
+                name: "cross-env".to_string(),
                 rank: 1,
                 distance: 1,
             })
@@ -1753,6 +1973,53 @@ mod tests {
                 distance: 1,
             })
         );
+    }
+
+    /// Each refusal has to name the flag that clears that gate and the setting
+    /// that clears it for good; a flag named for another gate is how a user gets
+    /// sent looking at the wrong check.
+    #[test]
+    fn each_refusal_names_its_own_flag_and_the_durable_setting() {
+        let suggestion = PackageNameSuggestion {
+            name: "regl".to_string(),
+            rank: 11387,
+            distance: 2,
+        };
+        for (refusal, code, flag) in [
+            (
+                similar_name_refusal("reylo", &suggestion),
+                ERR_AUBE_SIMILAR_PACKAGE_NAME,
+                "--allow-similar-name",
+            ),
+            (
+                new_name_refusal("reylo", "2026-11-01T00:00:00.000Z", 43_200),
+                ERR_AUBE_NEW_PACKAGE_NAME,
+                "--allow-new-name",
+            ),
+            (
+                low_download_refusal("reylo", 3, 1000),
+                ERR_AUBE_LOW_DOWNLOAD_PACKAGE,
+                "--allow-low-downloads",
+            ),
+        ] {
+            let message = refusal.to_string();
+            assert_eq!(refusal.code().map(|c| c.to_string()).as_deref(), Some(code));
+            assert!(message.contains(flag), "{code} must name {flag}: {message}");
+            assert!(
+                message.contains("`allowedUnpopularPackages` in .npmrc"),
+                "{code} must name the durable setting: {message}"
+            );
+            for other in [
+                "--allow-similar-name",
+                "--allow-new-name",
+                "--allow-low-downloads",
+            ] {
+                assert!(
+                    other == flag || !message.contains(other),
+                    "{code} must not point at {other}: {message}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2189,9 +2456,14 @@ mod tests {
         };
         let tmp = tempfile::tempdir().expect("tempdir");
         assert!(
-            run_transitive_osv_gate_via_mirror(tmp.path(), &graph, AdvisoryCheckOnInstall::Off,)
-                .await
-                .is_ok()
+            run_transitive_osv_gate_via_mirror(
+                tmp.path(),
+                &graph,
+                Some(tmp.path()),
+                AdvisoryCheckOnInstall::Off
+            )
+            .await
+            .is_ok()
         );
     }
 
@@ -2202,9 +2474,125 @@ mod tests {
         let graph = aube_lockfile::LockfileGraph::default();
         let tmp = tempfile::tempdir().expect("tempdir");
         assert!(
-            run_transitive_osv_gate_via_mirror(tmp.path(), &graph, AdvisoryCheckOnInstall::On,)
-                .await
-                .is_ok()
+            run_transitive_osv_gate_via_mirror(
+                tmp.path(),
+                &graph,
+                Some(tmp.path()),
+                AdvisoryCheckOnInstall::On
+            )
+            .await
+            .is_ok()
         );
+    }
+
+    /// An `--offline` install checks what needs no network: a graph with
+    /// nothing to ask OSV about, and a mirror synced within its window. Any
+    /// other check fails under a policy that requires a verdict, and is
+    /// otherwise owed rather than counted as covering the install.
+    #[tokio::test]
+    async fn an_offline_install_checks_only_what_needs_no_network() {
+        use AdvisoryBloomCheck as Bloom;
+        use AdvisoryCheck as Live;
+        use AdvisoryCheckOnInstall as Mirror;
+        let registry = aube_lockfile::LockfileGraph {
+            packages: [(
+                "lodash@4.17.21".to_string(),
+                registry_pkg("lodash", "4.17.21"),
+            )]
+            .into(),
+            ..Default::default()
+        };
+        let mut linked = registry_pkg("@workspace/util", "1.0.0");
+        linked.local_source = Some(aube_lockfile::LocalSource::Link("../util".into()));
+        let local = aube_lockfile::LockfileGraph {
+            packages: [("@workspace/util@1.0.0".to_string(), linked)].into(),
+            ..Default::default()
+        };
+        let (tmp, cache) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (tmp, cache) = (&tmp, &cache);
+        let route = move |graph, fresh, live, bloom, mirror| {
+            run_post_resolve_osv_routing(
+                tmp.path(),
+                graph,
+                aube_registry::NetworkMode::Offline,
+                Some(cache.path()),
+                fresh,
+                false,
+                live,
+                mirror,
+                bloom,
+                false,
+            )
+        };
+        let required = [
+            (
+                true,
+                Live::Required,
+                Bloom::Off,
+                Mirror::Off,
+                "advisoryCheck",
+            ),
+            (
+                false,
+                Live::On,
+                Bloom::Required,
+                Mirror::Off,
+                "advisoryBloomCheck",
+            ),
+            (
+                false,
+                Live::On,
+                Bloom::Off,
+                Mirror::Required,
+                "advisoryCheckOnInstall",
+            ),
+        ];
+        for (fresh, live, bloom, mirror, setting) in required {
+            let error = route(&registry, fresh, live, bloom, mirror).await;
+            let error = error.expect_err(setting).to_string();
+            assert!(
+                error.contains("offline") && error.contains(setting),
+                "{error}"
+            );
+            let nothing_to_ask = route(&local, fresh, live, bloom, mirror).await;
+            assert_eq!(nothing_to_ask.expect(setting), AdvisoryVerdict::Vetted);
+        }
+        for (fresh, bloom, mirror) in [
+            (true, Bloom::Off, Mirror::Off),
+            (false, Bloom::On, Mirror::Off),
+            (false, Bloom::Off, Mirror::On),
+        ] {
+            let skipped = route(&registry, fresh, Live::On, bloom, mirror).await;
+            let skipped = skipped.expect("a check that is not required is skipped");
+            assert_eq!(skipped, AdvisoryVerdict::Owed);
+        }
+        let none = route(&registry, false, Live::On, Bloom::Off, Mirror::Off).await;
+        assert_eq!(none.unwrap(), AdvisoryVerdict::Unchecked);
+
+        let index = OsvMirror::open(cache.path()).index_path();
+        std::fs::create_dir_all(index.parent().unwrap()).unwrap();
+        let synced = |minutes_ago, version| {
+            let fetched_at = aube_resolver::MinimumReleaseAge {
+                minutes: minutes_ago,
+                ..Default::default()
+            }
+            .cutoff();
+            let advisories =
+                serde_json::json!({ "lodash": [{ "id": "MAL-1", "versions": [version] }] });
+            let index_file = serde_json::json!({ "fetched_at": fetched_at, "format": 2, "advisories": advisories });
+            std::fs::write(&index, index_file.to_string()).unwrap();
+            route(&registry, false, Live::On, Bloom::Off, Mirror::Required)
+        };
+        let answered = synced(1, "4.17.20").await;
+        assert_eq!(
+            answered.expect("a fresh mirror answers offline"),
+            AdvisoryVerdict::Vetted
+        );
+        let flagged = synced(1, "4.17.21").await.expect_err("the mirror's hit");
+        assert!(flagged.to_string().contains("lodash@4.17.21"), "{flagged}");
+        let stale = synced(2 * 24 * 60, "4.17.20")
+            .await
+            .expect_err("a stale mirror");
+        assert!(stale.to_string().contains("offline"), "{stale}");
     }
 }

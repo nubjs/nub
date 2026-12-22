@@ -28,6 +28,7 @@ pub(super) fn parse_classic_str(
     let strict = aube_util::embedder().strict_unsupported_source;
     let mut unsupported: BTreeMap<String, crate::UnsupportedSpec> = BTreeMap::new();
     let mut skipped_optional: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let local_resolutions = local_resolutions(manifest);
 
     for block in &blocks {
         let version = block
@@ -41,8 +42,8 @@ pub(super) fn parse_classic_str(
             })?
             .clone();
 
-        // All specs in the key map to the same resolved package.
-        // Extract the package name from the first spec.
+        // All specs in the key share one resolution. The first spec's name
+        // classifies the source.
         let name = parse_spec_name(&block.specs[0]).ok_or_else(|| {
             Error::parse(
                 path,
@@ -52,18 +53,6 @@ pub(super) fn parse_classic_str(
                 ),
             )
         })?;
-        // npm-protocol alias: `<alias>@npm:<real-name>@<version>`. `name`
-        // stays the alias (matches the npm parser's convention — it keys
-        // node_modules/<alias>/ and is what consumers refer to); the real
-        // registry name lives in `alias_of` so registry_name() returns it.
-        // Scan every spec — our writer emits the canonical `name@version`
-        // first and the npm-alias spec alongside it, so checking only
-        // specs[0] would miss the alias on round-trips.
-        let alias_of = block
-            .specs
-            .iter()
-            .find_map(|s| parse_npm_alias_real_name(s))
-            .filter(|real| real.as_str() != name);
 
         // A `link:` / `file:` / `portal:` spec points at a local on-disk
         // package, not a registry one — yarn records `version "0.0.0"`
@@ -91,6 +80,15 @@ pub(super) fn parse_classic_str(
                 }
             }
         }
+        // A dependency that a `resolutions` entry sends to a local folder is
+        // recorded under its own pattern with no `resolved`: the folder is in
+        // the resolution.
+        if classic_src == ClassicSource::Registry
+            && resolved.is_none()
+            && let Some(target) = local_resolutions.get(&name)
+        {
+            classic_src = classic_local_source(&format!("{name}@{target}"), &name, None);
+        }
         let local_source = match classic_src {
             ClassicSource::Registry => None,
             ClassicSource::Local(src) => Some(src),
@@ -115,88 +113,94 @@ pub(super) fn parse_classic_str(
                 None
             }
         };
-        let dep_path = match &local_source {
-            Some(src) => src.dep_path(&name),
-            None => format!("{name}@{version}"),
-        };
-
+        // Yarn merges an npm alias into the block of the package it names
+        // (`"string-width-cjs@npm:string-width@^4.2.0", string-width@^4.1.0:`).
+        // Each name in the key gets a package of its own, as the npm and berry
+        // readers give an alias one, so a spec always resolves to a package of
+        // its own name. An alias keeps its name (it keys node_modules/<alias>/)
+        // and carries the registry name in `alias_of`.
+        let mut by_name: Vec<(String, Vec<&String>)> = Vec::new();
         for spec in &block.specs {
-            spec_to_dep_path.insert(spec.clone(), dep_path.clone());
-        }
-
-        // Only insert the first occurrence; dedup is fine because yarn.lock
-        // already guarantees unique (name, version) entries.
-        if !packages.contains_key(&dep_path) {
-            // Yarn records the declared ranges on each block's
-            // `dependencies:` subsection exactly as they appear in the
-            // package's own manifest — preserve them so re-emit keeps
-            // the original specifiers.
-            let declared: BTreeMap<String, String> = block
-                .dependencies
-                .iter()
-                .map(|(n, r)| (n.clone(), r.clone()))
-                .collect();
-            let tarball_url = block
-                .fields
-                .get("resolved")
-                .and_then(|url| yarn_resolved_tarball_url(url));
-            let extra_meta = tarball_url
-                .as_deref()
-                .filter(|url| yarn_resolved_tarball_url_needs_preserve(url))
-                .map(|_| {
-                    BTreeMap::from([(
-                        EXTRA_PRESERVE_TARBALL_URL.to_string(),
-                        serde_json::Value::Bool(true),
-                    )])
-                })
-                .unwrap_or_default();
-            packages.insert(
-                dep_path.clone(),
-                LockedPackage {
-                    name: name.clone(),
-                    version: version.clone(),
-                    integrity: block.fields.get("integrity").cloned(),
-                    tarball_url,
-                    // Store raw "name@range" pairs for now; resolve below.
-                    dependencies: block
-                        .dependencies
-                        .iter()
-                        .map(|(n, r)| (n.clone(), format!("{n}@{r}")))
-                        .collect(),
-                    dep_path,
-                    declared_dependencies: declared,
-                    declared_dependencies_known: true,
-                    alias_of: alias_of.clone(),
-                    local_source: local_source.clone(),
-                    extra_meta,
-                    ..Default::default()
-                },
-            );
-        }
-    }
-
-    // Second pass: resolve transitive dep references to dep_paths. Classic
-    // tracks only `dependencies:` sections (the tokenizer drops
-    // `optionalDependencies:`), so every transitive edge here is non-optional
-    // — an unsupported one is therefore an eager fatal, never a warn.
-    let mut resolved: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-    for (dep_path, pkg) in &packages {
-        let mut deps: BTreeMap<String, String> = BTreeMap::new();
-        for (name, raw_spec) in &pkg.dependencies {
-            if let Some(resolved_path) =
-                crate::resolve_dep_spec(raw_spec, false, &spec_to_dep_path, &unsupported, path)?
-            {
-                deps.insert(
-                    name.clone(),
-                    crate::npm::dep_path_tail(name, &resolved_path).to_string(),
-                );
+            let spec_name = parse_spec_name(spec).unwrap_or_else(|| name.clone());
+            match by_name.iter_mut().find(|(n, _)| *n == spec_name) {
+                Some((_, specs)) => specs.push(spec),
+                None => by_name.push((spec_name, vec![spec])),
             }
         }
-        resolved.insert(dep_path.clone(), deps);
-    }
-    for (dep_path, deps) in resolved {
-        if let Some(pkg) = packages.get_mut(&dep_path) {
-            pkg.dependencies = deps;
+        for (name, specs) in by_name {
+            let alias_of = specs
+                .iter()
+                .find_map(|s| parse_npm_alias_real_name(s))
+                .filter(|real| *real != name);
+            let dep_path = match &local_source {
+                Some(src) => src.dep_path(&name),
+                None => format!("{name}@{version}"),
+            };
+
+            for spec in specs {
+                spec_to_dep_path.insert(spec.clone(), dep_path.clone());
+            }
+
+            // Only insert the first occurrence; dedup is fine because yarn.lock
+            // already guarantees unique (name, version) entries.
+            if !packages.contains_key(&dep_path) {
+                // Yarn records the declared ranges on each block's
+                // `dependencies:` subsection exactly as they appear in the
+                // package's own manifest — preserve them so re-emit keeps
+                // the original specifiers.
+                let declared: BTreeMap<String, String> = block
+                    .dependencies
+                    .iter()
+                    .chain(block.optional_dependencies.iter())
+                    .map(|(n, r)| (n.clone(), r.clone()))
+                    .collect();
+                let tarball_url = block
+                    .fields
+                    .get("resolved")
+                    .and_then(|url| yarn_resolved_tarball_url(url));
+                let extra_meta = tarball_url
+                    .as_deref()
+                    .filter(|url| yarn_resolved_tarball_url_needs_preserve(url))
+                    .map(|_| {
+                        BTreeMap::from([(
+                            EXTRA_PRESERVE_TARBALL_URL.to_string(),
+                            serde_json::Value::Bool(true),
+                        )])
+                    })
+                    .unwrap_or_default();
+                packages.insert(
+                    dep_path.clone(),
+                    LockedPackage {
+                        name: name.clone(),
+                        version: version.clone(),
+                        integrity: block.fields.get("integrity").cloned().or_else(|| {
+                            local_source
+                                .is_none()
+                                .then(|| resolved.and_then(resolved_sha1_integrity))
+                                .flatten()
+                        }),
+                        tarball_url,
+                        // Store raw "name@range" pairs for now; resolve below.
+                        dependencies: block
+                            .dependencies
+                            .iter()
+                            .map(|(n, r)| (n.clone(), format!("{n}@{r}")))
+                            .collect(),
+                        optional_dependencies: block
+                            .optional_dependencies
+                            .iter()
+                            .map(|(n, r)| (n.clone(), format!("{n}@{r}")))
+                            .collect(),
+                        dep_path,
+                        declared_dependencies: declared,
+                        declared_dependencies_known: true,
+                        alias_of,
+                        local_source: local_source.clone(),
+                        extra_meta,
+                        ..Default::default()
+                    },
+                );
+            }
         }
     }
 
@@ -211,6 +215,7 @@ pub(super) fn parse_classic_str(
     // so we don't re-read them when building each member's importer.
     let project_dir = path.parent().unwrap_or_else(|| Path::new("."));
     let mut member_versions: BTreeMap<String, String> = BTreeMap::new();
+    let mut member_dirs: BTreeMap<String, String> = BTreeMap::new();
     let mut member_manifests: Vec<(String, aube_manifest::PackageJson)> = Vec::new();
     if let Some(workspaces) = &manifest.workspaces {
         for member_dir in super::discover_workspace_members(project_dir, workspaces.patterns()) {
@@ -223,6 +228,7 @@ pub(super) fn parse_classic_str(
                     name.clone(),
                     member_pj.version.clone().unwrap_or_else(|| "0.0.0".into()),
                 );
+                member_dirs.insert(name.clone(), member_dir.clone());
             }
             member_manifests.push((member_dir, member_pj));
         }
@@ -256,6 +262,61 @@ pub(super) fn parse_classic_str(
         };
         matches.then(|| format!("{name}@{version}"))
     };
+
+    // Second pass: resolve transitive dep references to dep_paths. An
+    // unsupported source on a `dependencies:` edge is an eager fatal; on an
+    // `optionalDependencies:` edge it is warned and skipped. Active optional
+    // edges are mirrored into `dependencies`, as the npm and pnpm readers do,
+    // so graph walks and the linker see them while `filter_graph` can still
+    // prune a platform mismatch through `optional_dependencies`.
+    let mut links: BTreeMap<String, LockedPackage> = BTreeMap::new();
+    let mut resolved_deps: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut resolved_opts: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    for (dep_path, pkg) in &packages {
+        let mut deps: BTreeMap<String, String> = BTreeMap::new();
+        let mut optional_deps: BTreeMap<String, String> = BTreeMap::new();
+        for (name, raw_spec, optional) in pkg
+            .dependencies
+            .iter()
+            .map(|(n, s)| (n, s, false))
+            .chain(pkg.optional_dependencies.iter().map(|(n, s)| (n, s, true)))
+        {
+            let range = &raw_spec[name.len() + 1..];
+            let tail = if let Some(resolved_path) =
+                crate::resolve_dep_spec(raw_spec, optional, &spec_to_dep_path, &unsupported, path)?
+            {
+                crate::npm::dep_path_tail(name, &resolved_path).to_string()
+            } else if workspace_link(name, range).is_some()
+                && let Some(dir) = member_dirs.get(name)
+            {
+                // Yarn binds a published package's dependency to a workspace
+                // that satisfies it, and locks no entry for that.
+                let link = super::workspace_link_package(name, Path::new(dir));
+                let tail = crate::npm::dep_path_tail(name, &link.dep_path).to_string();
+                links.insert(link.dep_path.clone(), link);
+                tail
+            } else {
+                // Keep the edge, pointing at nothing, as every reader does, so
+                // `check_required_entries` reports it. An optional one stays too:
+                // Yarn 1 resolves either kind from the registry instead of failing
+                // (`fill_yarn_classic_holes` in the engine).
+                range.to_string()
+            };
+            if optional {
+                optional_deps.insert(name.clone(), tail.clone());
+            }
+            deps.insert(name.clone(), tail);
+        }
+        resolved_deps.insert(dep_path.clone(), deps);
+        resolved_opts.insert(dep_path.clone(), optional_deps);
+    }
+    for (dep_path, deps) in resolved_deps {
+        if let Some(pkg) = packages.get_mut(&dep_path) {
+            pkg.dependencies = deps;
+            pkg.optional_dependencies = resolved_opts.remove(&dep_path).unwrap_or_default();
+        }
+    }
+    packages.extend(links);
 
     // Build direct deps from the manifest, cross-referencing against
     // spec_to_dep_path; falling back to a workspace-sibling link.
@@ -303,31 +364,16 @@ pub(super) fn parse_classic_str(
         }
         Ok(())
     };
-    for (name, range) in &manifest.dependencies {
+    // A yarn.lock records a name declared in several sections once.
+    let no_ignored = std::collections::BTreeSet::new();
+    let yarn1 = crate::SectionPrecedence::Yarn1;
+    for (name, range, dep_type) in
+        crate::declared_dependencies(manifest, &no_ignored, yarn1, |_| false)
+    {
         push_dep(
             name,
             range,
-            DepType::Production,
-            ".",
-            &mut direct,
-            &mut skipped_optional,
-        )?;
-    }
-    for (name, range) in &manifest.dev_dependencies {
-        push_dep(
-            name,
-            range,
-            DepType::Dev,
-            ".",
-            &mut direct,
-            &mut skipped_optional,
-        )?;
-    }
-    for (name, range) in &manifest.optional_dependencies {
-        push_dep(
-            name,
-            range,
-            DepType::Optional,
+            dep_type,
             ".",
             &mut direct,
             &mut skipped_optional,
@@ -350,37 +396,40 @@ pub(super) fn parse_classic_str(
     // same way the root importer is built.
     for (member_dir, member_pj) in &member_manifests {
         let mut member_direct: Vec<DirectDep> = Vec::new();
-        for (name, range) in &member_pj.dependencies {
+        for (name, range, dep_type) in
+            crate::declared_dependencies(member_pj, &no_ignored, yarn1, |_| false)
+        {
             push_dep(
                 name,
                 range,
-                DepType::Production,
-                member_dir,
-                &mut member_direct,
-                &mut skipped_optional,
-            )?;
-        }
-        for (name, range) in &member_pj.dev_dependencies {
-            push_dep(
-                name,
-                range,
-                DepType::Dev,
-                member_dir,
-                &mut member_direct,
-                &mut skipped_optional,
-            )?;
-        }
-        for (name, range) in &member_pj.optional_dependencies {
-            push_dep(
-                name,
-                range,
-                DepType::Optional,
+                dep_type,
                 member_dir,
                 &mut member_direct,
                 &mut skipped_optional,
             )?;
         }
         importers.insert(member_dir.clone(), member_direct);
+    }
+    // Peers last: a candidate has to be something the declared graph installs.
+    let reached = super::reached(importers.values().flatten(), &packages);
+    let peers: Vec<(String, Vec<DirectDep>)> = std::iter::once((".".to_string(), manifest))
+        .chain(member_manifests.iter().map(|(dir, pj)| (dir.clone(), pj)))
+        .map(|(dir, pj)| {
+            let peers = super::importer_peers(
+                pj,
+                &importers["."],
+                &packages,
+                &reached,
+                workspace_link,
+                true,
+            );
+            (dir, peers)
+        })
+        .collect();
+    for (dir, peers) in peers {
+        if let Some(direct) = importers.get_mut(&dir) {
+            direct.extend(peers);
+        }
     }
 
     Ok(LockfileGraph {
@@ -399,6 +448,11 @@ struct Block {
     fields: BTreeMap<String, String>,
     /// Nested dependencies section: name -> range
     dependencies: BTreeMap<String, String>,
+    /// Nested `optionalDependencies:` section: name -> range. Yarn v1
+    /// records every platform variant here (`@rolldown/binding-*`,
+    /// `@esbuild/*`) with no `os`/`cpu`, deciding installability from
+    /// each package's own manifest at install time.
+    optional_dependencies: BTreeMap<String, String>,
 }
 
 /// Tokenize the yarn.lock body into blocks. This is a line-based parser that
@@ -406,11 +460,17 @@ struct Block {
 /// - Comments (`# …`) and blank lines
 /// - Header lines ending in `:` (block keys)
 /// - Fields indented with 2 spaces
-/// - A special nested `dependencies:` section indented with 4 spaces
+/// - Nested `dependencies:` / `optionalDependencies:` sections indented with 4 spaces
 fn tokenize_blocks(content: &str) -> Result<Vec<Block>, String> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Section {
+        None,
+        Deps,
+        OptionalDeps,
+    }
     let mut blocks: Vec<Block> = Vec::new();
     let mut current: Option<Block> = None;
-    let mut in_deps = false;
+    let mut section = Section::None;
 
     for (lineno, raw_line) in content.lines().enumerate() {
         let line_num = lineno + 1;
@@ -428,7 +488,7 @@ fn tokenize_blocks(content: &str) -> Result<Vec<Block>, String> {
             if let Some(b) = current.take() {
                 blocks.push(b);
             }
-            in_deps = false;
+            section = Section::None;
 
             let header = line.trim_end_matches(':').trim();
             if !line.ends_with(':') {
@@ -442,6 +502,7 @@ fn tokenize_blocks(content: &str) -> Result<Vec<Block>, String> {
                 specs,
                 fields: BTreeMap::new(),
                 dependencies: BTreeMap::new(),
+                optional_dependencies: BTreeMap::new(),
             });
             continue;
         }
@@ -451,34 +512,34 @@ fn tokenize_blocks(content: &str) -> Result<Vec<Block>, String> {
         })?;
 
         if indent == 2 {
-            in_deps = false;
+            section = Section::None;
             let body = line.trim_start();
 
-            // Check for nested section markers (e.g. `dependencies:`)
+            // Nested section markers. Any other 2-space section header
+            // (`peerDependencies:`, …) is skipped along with its entries.
             if body.ends_with(':') {
-                let section = body.trim_end_matches(':').trim();
-                if section == "dependencies"
-                    || section == "optionalDependencies"
-                    || section == "peerDependencies"
-                {
-                    // Only track `dependencies:` for our resolution graph; ignore others.
-                    in_deps = section == "dependencies";
-                    continue;
-                }
-                // Unknown 2-space section header — ignore.
+                section = match body.trim_end_matches(':').trim() {
+                    "dependencies" => Section::Deps,
+                    "optionalDependencies" => Section::OptionalDeps,
+                    _ => Section::None,
+                };
                 continue;
             }
 
             let (key, value) = split_key_value(body)
                 .ok_or_else(|| format!("line {line_num}: could not parse '{body}'"))?;
             block.fields.insert(key, value);
-        } else if indent >= 4 && in_deps {
+        } else if indent >= 4 && section != Section::None {
             let body = line.trim_start();
             let (name, range) = split_key_value(body)
                 .ok_or_else(|| format!("line {line_num}: could not parse dep '{body}'"))?;
-            block.dependencies.insert(name, range);
+            if section == Section::Deps {
+                block.dependencies.insert(name, range);
+            } else {
+                block.optional_dependencies.insert(name, range);
+            }
         }
-        // Deeper indents outside `dependencies:` are ignored.
+        // Deeper indents outside a tracked section are ignored.
     }
 
     if let Some(b) = current.take() {
@@ -491,7 +552,13 @@ fn tokenize_blocks(content: &str) -> Result<Vec<Block>, String> {
 /// Parse a header like `"foo@^1.0.0", "foo@^1.1.0"` or `foo@^1.0.0` into specs.
 fn parse_header_specs(header: &str) -> Result<Vec<String>, String> {
     let mut specs = Vec::new();
-    for raw in header.split(',') {
+    // A range can hold a comma of its own (`"foo@>=1.0.0, <2.0.0"`). Yarn quotes
+    // any spec that does.
+    let mut quoted = false;
+    for raw in header.split(|c| {
+        quoted ^= c == '"';
+        c == ',' && !quoted
+    }) {
         let s = raw.trim();
         let unquoted = unquote_yarn_scalar(s);
         if unquoted.is_empty() {
@@ -524,6 +591,26 @@ fn unquote_yarn_scalar(value: &str) -> &str {
     } else {
         value
     }
+}
+
+/// The `sha1-` SRI of a `resolved "<url>#<sha1>"` fragment: what Yarn 1
+/// verifies the tarball against when the entry has no `integrity`, as every
+/// lockfile written before Yarn 1.10 does.
+pub(super) fn resolved_sha1_integrity(resolved: &str) -> Option<String> {
+    use base64::Engine;
+    let (_, hex) = resolved.rsplit_once('#')?;
+    if hex.len() != 40 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let digest: Vec<u8> = (0..40)
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
+        .collect::<Result<_, _>>()
+        .ok()?;
+    Some(format!(
+        "sha1-{}",
+        base64::engine::general_purpose::STANDARD.encode(digest)
+    ))
 }
 
 fn yarn_resolved_tarball_url(resolved: &str) -> Option<String> {
@@ -560,6 +647,46 @@ fn http_url_host(url: &str) -> Option<String> {
             .map_or(host_port, |(host, _)| host)
             .to_ascii_lowercase(),
     )
+}
+
+/// The root's `resolutions` that send a package to a local folder, by package
+/// name. Yarn 1 keys a resolution by a dependency path (`parent/**/name`),
+/// whose last segment, with its scope, is the name. A name sent to two
+/// different places is left out.
+fn local_resolutions(manifest: &aube_manifest::PackageJson) -> BTreeMap<String, String> {
+    let Some(serde_json::Value::Object(rules)) = manifest.extra.get("resolutions") else {
+        return BTreeMap::new();
+    };
+    let mut targets: BTreeMap<String, Option<&str>> = BTreeMap::new();
+    for (path, target) in rules {
+        let Some(target) = target.as_str() else {
+            continue;
+        };
+        if !["link:", "file:", "portal:"]
+            .iter()
+            .any(|p| target.starts_with(p))
+        {
+            continue;
+        }
+        let mut segments = path.rsplit('/');
+        let last = segments.next().unwrap_or_default();
+        let name = match segments.next() {
+            Some(scope) if scope.starts_with('@') => format!("{scope}/{last}"),
+            _ => last.to_string(),
+        };
+        targets
+            .entry(name)
+            .and_modify(|t| {
+                if *t != Some(target) {
+                    *t = None;
+                }
+            })
+            .or_insert(Some(target));
+    }
+    targets
+        .into_iter()
+        .filter_map(|(name, target)| Some((name, target?.to_string())))
+        .collect()
 }
 
 /// Extract the package name from a spec like `foo@^1.0.0` or `@scope/pkg@^1.0.0`.
@@ -1025,29 +1152,47 @@ pub fn write_classic(
             out.push('\n');
         }
 
-        // `  dependencies:` block — prefer the declared range from the
-        // package's own manifest (what yarn itself writes) over the
-        // resolved pin. Falls back to the pin when the source
-        // lockfile didn't carry declared ranges (e.g. pnpm → yarn).
-        let nonempty_deps: BTreeMap<&str, String> = pkg
+        // `  dependencies:` then `  optionalDependencies:` — yarn's own
+        // section order. Optional edges are mirrored into `dependencies`
+        // in the graph, so they are split back out here; writing one under
+        // `dependencies:` would make yarn treat a foreign-platform binding
+        // as required. Prefer the declared range from the package's own
+        // manifest (what yarn itself writes) over the resolved pin. Falls
+        // back to the pin when the source lockfile didn't carry declared
+        // ranges (e.g. pnpm → yarn).
+        let mut deps: BTreeMap<&str, String> = BTreeMap::new();
+        let mut optional_deps: BTreeMap<&str, String> = BTreeMap::new();
+        for (n, v) in pkg
             .dependencies
             .iter()
-            .filter_map(|(n, v)| {
-                let key = crate::npm::child_canonical_key(n, v);
-                if !canonical.contains_key(&key) {
-                    return None;
-                }
-                let rendered = pkg
-                    .declared_dependencies
-                    .get(n)
-                    .cloned()
-                    .unwrap_or_else(|| crate::npm::dep_value_as_version(n, v).to_string());
-                Some((n.as_str(), rendered))
-            })
-            .collect();
-        if !nonempty_deps.is_empty() {
-            out.push_str("  dependencies:\n");
-            for (dep_name, dep_version) in &nonempty_deps {
+            .chain(pkg.optional_dependencies.iter())
+        {
+            let key = crate::npm::child_canonical_key(n, v);
+            if !canonical.contains_key(&key) {
+                continue;
+            }
+            let rendered = pkg
+                .declared_dependencies
+                .get(n)
+                .cloned()
+                .unwrap_or_else(|| crate::npm::dep_value_as_version(n, v).to_string());
+            if pkg.optional_dependencies.contains_key(n) {
+                optional_deps.insert(n.as_str(), rendered);
+            } else {
+                deps.insert(n.as_str(), rendered);
+            }
+        }
+        for (section, entries) in [
+            ("dependencies", &deps),
+            ("optionalDependencies", &optional_deps),
+        ] {
+            if entries.is_empty() {
+                continue;
+            }
+            out.push_str("  ");
+            out.push_str(section);
+            out.push_str(":\n");
+            for (dep_name, dep_version) in entries {
                 out.push_str("    ");
                 push_classic_dep_key(&mut out, dep_name);
                 out.push_str(" \"");
@@ -1059,6 +1204,6 @@ pub fn write_classic(
         out.push('\n');
     }
 
-    crate::atomic_write_lockfile(path, out.as_bytes())?;
+    crate::atomic_write_lockfile(path, out.as_bytes(), crate::LockfileKind::Yarn)?;
     Ok(())
 }

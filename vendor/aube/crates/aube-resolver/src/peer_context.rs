@@ -1,6 +1,6 @@
 //! Peer-dependency post-processing over an already-resolved graph.
 //!
-//! Two user-visible passes live here:
+//! The user-visible passes that live here:
 //!
 //! * [`hoist_auto_installed_peers`] — temporarily promotes peers declared
 //!   by direct dependencies up to importer direct deps so the passes that
@@ -12,21 +12,29 @@
 //!   into the lockfile's `importers:` section or links them into the
 //!   project's top-level `node_modules/`. Idempotent on graphs that
 //!   already ship with those hoists (npm v7+ output).
+//! * [`hoist_missing_peers`] — the same for peers any of an importer's packages
+//!   miss, from the versions the graph already holds.
+//! * [`bind_database_peers`] — wires an embedder database's optional peers as
+//!   plain optional edges, after the passes they must not reach.
 //! * [`apply_peer_contexts`] — computes pnpm-style `(peer@ver)` suffixes
 //!   on contextualized `dep_path`s. Drives the sibling-symlink wiring in
 //!   `aube-linker` so each subtree that pins different peer versions gets
 //!   its own virtual-store entry.
 //!
-//! [`detect_unmet_peers`] reports what the two passes above couldn't wire
+//! [`detect_unmet_peers`] reports what the passes above couldn't wire
 //! up, so the CLI can surface warnings.
 //!
 //! Call order from `Resolver::resolve`: `hoist_auto_installed_peers`
-//! (fresh resolves only) → `apply_peer_contexts` →
-//! `remove_auto_installed_peers` → `detect_unmet_peers`.
+//! (fresh resolves only) → `database_peer_targets` → `hoist_missing_peers` →
+//! `apply_peer_contexts` → `remove_auto_installed_peers` →
+//! `bind_database_peers` → `detect_unmet_peers`.
 
+use crate::package_ext::database_peers_by_package;
 use crate::version_satisfies;
-use crate::{FxHashMap, FxHashSet};
-use aube_lockfile::{DepType, DirectDep, LocalSource, LockedPackage, LockfileGraph, LockfileKind};
+use crate::{FxHashMap, FxHashSet, PackageExtension};
+use aube_lockfile::{
+    DepType, DirectDep, LocalSource, LockedPackage, LockfileGraph, LockfileKind, PeerDepMeta,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A peer dependency whose declared range doesn't match the version the
@@ -115,10 +123,10 @@ pub type AutoInstalledPeers = BTreeMap<String, BTreeSet<String>>;
 /// declare that isn't already a direct dep of the importer into a synthetic
 /// importer entry — mirroring how pnpm's `auto-install-peers=true`
 /// resolution treats a missing REQUIRED peer as if the root had requested
-/// it. An optional peer (`peerDependenciesMeta.optional`) is never
-/// promoted; the synthetic entry inherits the requiring package's
-/// dependency kind so section-filtered installs retain it only when they
-/// retain the package that needs it.
+/// it. An optional peer (`peerDependenciesMeta.optional`) is
+/// [`hoist_missing_peers`]'s to promote; the synthetic entry inherits the
+/// requiring package's dependency kind so section-filtered installs retain
+/// it only when they retain the package that needs it.
 ///
 /// The hoisted entries exist so that [`apply_peer_contexts`] can resolve
 /// peers from the importer scope and so reachability-based passes
@@ -182,10 +190,9 @@ pub fn hoist_auto_installed_peers(mut graph: LockfileGraph) -> (LockfileGraph, A
                 }
                 // Optional peers (`peerDependenciesMeta.optional = true`)
                 // are opt-in integrations — pnpm's `auto-install-peers`
-                // only fills in *required* peers and never promotes an
-                // optional one to the importer, even when another
-                // dependency already pulled a matching version into the
-                // graph. Mirrors the enqueue-side skip in
+                // only installs *required* peers, and an optional one is
+                // promoted only by `hoist_missing_peers`, from what the
+                // graph already holds. Mirrors the enqueue-side skip in
                 // `resolve/driver.rs`. Skipped before the dep_type
                 // reconciliation below so an optional declaration can't
                 // reclassify an entry hoisted for a required peer.
@@ -283,6 +290,420 @@ pub fn hoist_auto_installed_peers(mut graph: LockfileGraph) -> (LockfileGraph, A
     (graph, hoisted_names)
 }
 
+/// What each package's `database_peers` point at: `package key -> peer -> target
+/// key`, all canonical. See [`database_peer_targets`].
+pub(crate) type DatabasePeerTargets = BTreeMap<String, BTreeMap<String, String>>;
+
+/// The highest version of each `database_peers` target any context of the package
+/// holds on its path. A context is what the peer-context pass visits, so this
+/// finds what an optional peer would, from the same places: a target nothing on
+/// the path provides stays unbound, and the package's phantom eject still decides
+/// how its import resolves.
+///
+/// One target per package, whatever its consumers depend on, is what keeps a
+/// database entry from splitting the package. As a peer it gives two workspace
+/// members on different versions of the target two copies where pnpm, which has
+/// no such entry, installs one. pnpm's answer to the same import is likewise one
+/// copy resolving one hoisted target.
+///
+/// `link_members` stands in the workspace members importers chose, which the graph
+/// holds no package for yet, so a target can be one of them.
+pub(crate) fn database_peer_targets(
+    graph: &LockfileGraph,
+    extensions: &[PackageExtension],
+    options: &PeerContextOptions,
+    link_members: impl FnOnce(&mut LockfileGraph),
+) -> DatabasePeerTargets {
+    let declared = database_peers_by_package(graph, extensions);
+    if declared.is_empty() {
+        return DatabasePeerTargets::new();
+    }
+    let mut linked = LockfileGraph {
+        importers: graph.importers.clone(),
+        packages: graph.packages.clone(),
+        ..Default::default()
+    };
+    link_members(&mut linked);
+    let graph = &linked;
+    let bound = probe_peer_pass(graph, options, |probe| {
+        for (key, peers) in &declared {
+            let Some(pkg) = probe.packages.get_mut(key) else {
+                continue;
+            };
+            for (peer, range) in peers {
+                pkg.peer_dependencies.insert(peer.clone(), range.clone());
+                pkg.peer_dependencies_meta
+                    .insert(peer.clone(), PeerDepMeta { optional: true });
+            }
+        }
+    });
+
+    let mut candidates: BTreeMap<(&str, &str), Vec<&LockedPackage>> = BTreeMap::new();
+    for (variant, pkg) in &bound.packages {
+        let Some((key, peers)) = declared.get_key_value(canonical_tail(variant)) else {
+            continue;
+        };
+        for peer in peers.keys() {
+            let target = pkg.dependencies.get(peer).and_then(|tail| {
+                graph
+                    .packages
+                    .get(&format!("{peer}@{}", canonical_tail(tail)))
+            });
+            if let Some(target) = target {
+                candidates
+                    .entry((key.as_str(), peer.as_str()))
+                    .or_default()
+                    .push(target);
+            }
+        }
+    }
+    let mut targets = DatabasePeerTargets::new();
+    for ((key, peer), bucket) in candidates {
+        if let Some(target) = highest_version(bucket.into_iter(), |_| true) {
+            targets
+                .entry(key.to_string())
+                .or_default()
+                .insert(peer.to_string(), target.dep_path.clone());
+        }
+    }
+    targets
+}
+
+/// Wire each package's [`database_peer_targets`] as an optional edge, once the
+/// peer-context pass is over. An edge in that pass would be a path pnpm does not
+/// have, carrying the package's dependencies into its target's subtree as peer
+/// providers and the target's peers back into the package's own key.
+///
+/// A target with several variants offers its largest, ties going to the greater
+/// key, the variant [`absorb_peer_subsets`] would keep.
+pub(crate) fn bind_database_peers(graph: &mut LockfileGraph, targets: &DatabasePeerTargets) {
+    if targets.is_empty() {
+        return;
+    }
+    let mut largest: BTreeMap<&str, &LockedPackage> = BTreeMap::new();
+    for (key, pkg) in &graph.packages {
+        // Ascending key order makes the later of two equal sizes the greater key.
+        let canonical = canonical_tail(key);
+        if largest
+            .get(canonical)
+            .is_none_or(|other| pkg.dependencies.len() >= other.dependencies.len())
+        {
+            largest.insert(canonical, pkg);
+        }
+    }
+    let mut edges: Vec<(String, String, String)> = Vec::new();
+    for key in graph.packages.keys() {
+        let Some(peers) = targets.get(canonical_tail(key)) else {
+            continue;
+        };
+        for (peer, target) in peers {
+            if let Some(variant) = largest.get(target.as_str()) {
+                let tail = variant
+                    .dep_path
+                    .strip_prefix(&format!("{peer}@"))
+                    .unwrap_or(&variant.version);
+                edges.push((key.clone(), peer.clone(), tail.to_string()));
+            }
+        }
+    }
+    for (key, peer, tail) in edges {
+        if let Some(pkg) = graph.packages.get_mut(&key) {
+            pkg.optional_dependencies.insert(peer.clone(), tail.clone());
+            pkg.dependencies.insert(peer, tail);
+        }
+    }
+}
+
+/// One run of the peer-context pass over a copy of `graph` that `edit` changed.
+fn probe_peer_pass(
+    graph: &LockfileGraph,
+    options: &PeerContextOptions,
+    edit: impl FnOnce(&mut LockfileGraph),
+) -> LockfileGraph {
+    let mut probe = LockfileGraph {
+        importers: graph.importers.clone(),
+        packages: graph.packages.clone(),
+        ..Default::default()
+    };
+    edit(&mut probe);
+    apply_peer_contexts_once(probe, options)
+}
+
+/// The highest semver version among `packages` that `qualifies`. An unparseable
+/// version never wins.
+fn highest_version<'g>(
+    packages: impl Iterator<Item = &'g LockedPackage>,
+    qualifies: impl Fn(&LockedPackage) -> bool,
+) -> Option<&'g LockedPackage> {
+    packages
+        .filter(|p| qualifies(p))
+        .filter_map(|p| {
+            node_semver::Version::parse(&p.version)
+                .ok()
+                .map(|version| (version, p))
+        })
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, p)| p)
+}
+
+/// Temporarily promote the peers an importer's packages miss to the importer's
+/// direct deps, from the versions the graph already holds. pnpm's `hoistPeers`,
+/// `addResolvedPeerProviders` and `getHoistableOptionalPeers`, in pnpm's order:
+/// required peers until none can be hoisted, then the providers of peers that
+/// packages bound from a parent, then one round of optional ones.
+///
+/// This is why pnpm installs `my-bad@0.2.11(vite@7.3.7)` once where a provider on
+/// only some paths would otherwise leave a bare copy beside the bound one: a
+/// package that misses the peer binds it here too. The order decides the version:
+/// with `@babel/core` 8 in the graph through `@angular/compiler-cli`, `styled-jsx`'s
+/// optional `@babel/core` takes 7 if a package elsewhere requires `^7` with nothing
+/// providing it, or binds 7 from a parent. Otherwise it takes the highest version
+/// its range accepts. Nothing new is installed, since a peer with no version in the
+/// graph stays missing.
+///
+/// A peer is missing when the peer-context pass finds no provider on the package's
+/// path, so that pass decides it. Each round can expose more: a hoisted provider's
+/// own peers are visited for the first time from the importer. Every round hoists a
+/// new name or ends the loop, so it ends.
+///
+/// An optional candidate whose own peers the importer provides at versions outside
+/// their ranges is passed over (pnpm's `peersAcceptProvidedVersions`): hoisting it
+/// would create a peer conflict the importer never asked for. A workspace root's
+/// own dependency needs no bound, since the pass already resolves a missing peer
+/// from the root (`resolve_from_workspace_root`). Additions are recorded in
+/// `hoisted` for [`remove_auto_installed_peers`].
+pub fn hoist_missing_peers(
+    mut graph: LockfileGraph,
+    hoisted: &mut AutoInstalledPeers,
+    options: &PeerContextOptions,
+    auto_install_peers: bool,
+) -> LockfileGraph {
+    loop {
+        let path_only = probe_peer_pass(&graph, options, require_providers_on_path);
+        let mut additions = hoistable_peers(&graph, &path_only, false, options);
+        if additions.is_empty() && auto_install_peers {
+            additions = parent_provided_peers(&graph, &path_only, options);
+        }
+        if additions.is_empty() {
+            let bound = probe_peer_pass(&graph, options, |_| {});
+            additions = hoistable_peers(&graph, &bound, true, options);
+        }
+        if additions.is_empty() {
+            return graph;
+        }
+        for (importer_path, deps) in additions {
+            let names = hoisted.entry(importer_path.clone()).or_default();
+            names.extend(deps.iter().map(|d| d.name.clone()));
+            if let Some(direct_deps) = graph.importers.get_mut(&importer_path) {
+                direct_deps.extend(deps);
+                direct_deps.sort_by(|a, b| a.name.cmp(&b.name));
+            }
+        }
+    }
+}
+
+/// Leave a required peer nothing but its path to bind from, the way an optional
+/// one has: without the copy the resolver auto-installed beside the package, or
+/// the pass's graph-wide scan. What is then unbound is what pnpm finds missing.
+fn require_providers_on_path(probe: &mut LockfileGraph) {
+    for pkg in probe.packages.values_mut() {
+        let required: Vec<String> = pkg
+            .peer_dependencies
+            .keys()
+            .filter(|peer| {
+                !pkg.peer_dependencies_meta
+                    .get(*peer)
+                    .is_some_and(|meta| meta.optional)
+            })
+            .cloned()
+            .collect();
+        for peer in required {
+            pkg.dependencies.remove(&peer);
+            pkg.peer_dependencies_meta
+                .insert(peer, PeerDepMeta { optional: true });
+        }
+    }
+}
+
+/// One round of [`hoist_missing_peers`]: what each importer can hoist of the peers
+/// that are `optional` or else required in `graph`, given `bound`, the outcome of a
+/// peer-context pass over it.
+fn hoistable_peers(
+    graph: &LockfileGraph,
+    bound: &LockfileGraph,
+    optional: bool,
+    options: &PeerContextOptions,
+) -> BTreeMap<String, Vec<DirectDep>> {
+    let mut providers: FxHashMap<&str, Vec<&LockedPackage>> = FxHashMap::default();
+    for pkg in graph.packages.values() {
+        providers.entry(pkg.name.as_str()).or_default().push(pkg);
+    }
+    let direct_versions = |deps: &[DirectDep]| -> FxHashMap<String, String> {
+        deps.iter()
+            .filter_map(|d| {
+                let pkg = graph.packages.get(&d.dep_path)?;
+                Some((d.name.clone(), pkg.version.clone()))
+            })
+            .collect()
+    };
+    let root_versions = graph
+        .importers
+        .get(".")
+        .map(|deps| direct_versions(deps))
+        .unwrap_or_default();
+
+    let mut additions: BTreeMap<String, Vec<DirectDep>> = BTreeMap::new();
+    for (importer_path, deps) in &bound.importers {
+        let direct_deps = graph.importers.get(importer_path);
+        let mut provided = root_versions.clone();
+        provided.extend(direct_versions(
+            direct_deps.map(Vec::as_slice).unwrap_or_default(),
+        ));
+        for (peer, ranges) in missing_peers(graph, bound, deps, optional, options) {
+            if direct_deps.is_some_and(|deps| deps.iter().any(|d| d.name == peer)) {
+                continue;
+            }
+            let provider = providers.get(peer.as_str()).and_then(|bucket| {
+                highest_version(bucket.iter().copied(), |candidate| {
+                    ranges
+                        .iter()
+                        .all(|range| version_satisfies(&candidate.version, range))
+                        && (!optional
+                            || candidate.peer_dependencies.iter().all(|(name, range)| {
+                                provided
+                                    .get(name)
+                                    .is_none_or(|version| version_satisfies(version, range))
+                            }))
+                })
+            });
+            if let Some(provider) = provider {
+                additions
+                    .entry(importer_path.clone())
+                    .or_default()
+                    .push(DirectDep {
+                        name: peer,
+                        dep_path: provider.dep_path.clone(),
+                        dep_type: DepType::Optional,
+                        specifier: None,
+                    });
+            }
+        }
+    }
+    additions
+}
+
+/// What each importer can hoist of the peers its packages bound from a parent in
+/// `path_only`, where nothing but the path provides a required peer. A package
+/// elsewhere under the importer that misses one takes that version ahead of the
+/// highest in the graph. pnpm keeps whichever parent it reached last, which depends
+/// on its traversal; several versions here give the highest. A peer named only in
+/// `peerDependenciesMeta` counts only with
+/// [`PeerContextOptions::hoist_meta_only_peers`].
+fn parent_provided_peers(
+    graph: &LockfileGraph,
+    path_only: &LockfileGraph,
+    options: &PeerContextOptions,
+) -> BTreeMap<String, Vec<DirectDep>> {
+    let mut additions: BTreeMap<String, Vec<DirectDep>> = BTreeMap::new();
+    for (importer_path, roots) in &path_only.importers {
+        let mut bound: BTreeMap<&str, Vec<&LockedPackage>> = BTreeMap::new();
+        for pkg in reachable(path_only, roots) {
+            let declared = graph.packages.get(canonical_tail(&pkg.dep_path));
+            for peer in pkg.peer_dependencies.keys() {
+                if !options.hoist_meta_only_peers
+                    && declared.is_some_and(|pkg| pkg.meta_only_peers.contains(peer))
+                {
+                    continue;
+                }
+                let provider = pkg.dependencies.get(peer).and_then(|tail| {
+                    graph
+                        .packages
+                        .get(&format!("{peer}@{}", canonical_tail(tail)))
+                });
+                if let Some(provider) = provider {
+                    bound.entry(peer).or_default().push(provider);
+                }
+            }
+        }
+        for (peer, bucket) in bound {
+            if roots.iter().any(|d| d.name == peer) {
+                continue;
+            }
+            if let Some(provider) = highest_version(bucket.into_iter(), |_| true) {
+                additions
+                    .entry(importer_path.clone())
+                    .or_default()
+                    .push(DirectDep {
+                        name: peer.to_string(),
+                        dep_path: provider.dep_path.clone(),
+                        dep_type: DepType::Optional,
+                        specifier: None,
+                    });
+            }
+        }
+    }
+    additions
+}
+
+/// The peers with no provider on the path of a package reachable from `roots`,
+/// that `graph` declares `optional` or else required, with the ranges declared for
+/// each. `bound` records a resolved peer as an edge in `dependencies`, so a missing
+/// one has none. A peer named only in `peerDependenciesMeta` counts only with
+/// [`PeerContextOptions::hoist_meta_only_peers`].
+fn missing_peers(
+    graph: &LockfileGraph,
+    bound: &LockfileGraph,
+    roots: &[DirectDep],
+    optional: bool,
+    options: &PeerContextOptions,
+) -> BTreeMap<String, BTreeSet<String>> {
+    let mut missing: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for pkg in reachable(bound, roots) {
+        let declared = graph.packages.get(canonical_tail(&pkg.dep_path));
+        for (peer, range) in &pkg.peer_dependencies {
+            if !options.hoist_meta_only_peers
+                && declared.is_some_and(|pkg| pkg.meta_only_peers.contains(peer))
+            {
+                continue;
+            }
+            let declared_optional = declared.map(|pkg| {
+                pkg.peer_dependencies_meta
+                    .get(peer)
+                    .is_some_and(|meta| meta.optional)
+            });
+            if declared_optional == Some(optional) && !pkg.dependencies.contains_key(peer) {
+                missing
+                    .entry(peer.clone())
+                    .or_default()
+                    .insert(range.clone());
+            }
+        }
+    }
+    missing
+}
+
+/// The packages of `graph` reachable from `roots`, following its dependency edges.
+fn reachable<'g>(graph: &'g LockfileGraph, roots: &[DirectDep]) -> Vec<&'g LockedPackage> {
+    let mut packages = Vec::new();
+    let mut seen: FxHashSet<String> = FxHashSet::default();
+    let mut stack: Vec<String> = roots.iter().map(|d| d.dep_path.clone()).collect();
+    while let Some(key) = stack.pop() {
+        let Some(pkg) = graph.packages.get(&key) else {
+            continue;
+        };
+        if !seen.insert(key) {
+            continue;
+        }
+        packages.push(pkg);
+        stack.extend(
+            pkg.dependencies
+                .iter()
+                .map(|(name, tail)| format!("{name}@{tail}")),
+        );
+    }
+    packages
+}
+
 /// Strip the importer entries [`hoist_auto_installed_peers`] synthesized,
 /// once the peer-context and graph-filter passes that needed them have
 /// run.
@@ -298,6 +719,12 @@ pub fn remove_auto_installed_peers(graph: &mut LockfileGraph, hoisted: &AutoInst
         if let Some(deps) = graph.importers.get_mut(importer_path) {
             deps.retain(|d| !names.contains(&d.name));
         }
+    }
+    // A hoisted provider was also visited from the importer, and its peers may
+    // bind differently there than under the packages that use it. Nothing
+    // reaches that variant once the importer entry is gone.
+    if !hoisted.is_empty() {
+        graph.retain_reached();
     }
 }
 
@@ -378,6 +805,10 @@ pub struct PeerContextOptions {
     /// suffix is replaced by a parenthesized short hash `(<short-hash>)`
     /// (pnpm's `createPeerDepGraphHash`). pnpm's default is 1000.
     pub peers_suffix_max_length: usize,
+    /// When true, the optional round of [`hoist_missing_peers`] also supplies
+    /// peers a package names only in `peerDependenciesMeta`, as pnpm 11 does.
+    /// pnpm 9 and 10 take their missing peers from `peerDependencies` alone.
+    pub hoist_meta_only_peers: bool,
 }
 
 impl Default for PeerContextOptions {
@@ -387,6 +818,7 @@ impl Default for PeerContextOptions {
             dedupe_peers: false,
             resolve_from_workspace_root: true,
             peers_suffix_max_length: 1000,
+            hoist_meta_only_peers: true,
         }
     }
 }
@@ -519,7 +951,7 @@ pub fn apply_peer_contexts(
 /// before writing the converted one. A no-op for source formats that already
 /// carry peer context.
 ///
-/// npm/bun lockfiles serialize a flat, pre-hoisted tree with no peer-context
+/// npm, yarn and bun lockfiles serialize a flat, pre-hoisted tree with no peer-context
 /// suffixes and no mirrored peer edges — while install deliberately SKIPS its
 /// own peer pass for pnpm/aube incumbents, on the assumption that such a
 /// lockfile is already peer-resolved. An import that writes a suffix-less
@@ -531,9 +963,8 @@ pub fn apply_peer_contexts(
 ///
 /// * [`platform::filter_graph`](crate::platform::filter_graph) is NOT run — an
 ///   imported lockfile stays cross-platform, so no host pruning.
-/// * Yarn is excluded because real `yarn.lock` files record no per-entry
-///   `peerDependencies`; the pass would be a no-op without a packument fetch,
-///   which is a separate, deeper change.
+/// * A yarn v1 graph has to have its `peerDependencies` filled in first (the
+///   format records none), or the pass has nothing to resolve.
 /// * [`PeerContextOptions::default()`] is used because import threads no
 ///   settings context. Those defaults match aube's own settings defaults, so a
 ///   project with no peer-knob overrides gets install-identical suffixes; one
@@ -544,38 +975,56 @@ pub fn apply_peer_contexts(
 pub fn peer_pass_for_import(
     graph: LockfileGraph,
     kind: LockfileKind,
+    project_dir: &std::path::Path,
 ) -> Result<LockfileGraph, crate::Error> {
-    if !matches!(
-        kind,
-        LockfileKind::Npm | LockfileKind::NpmShrinkwrap | LockfileKind::Bun
-    ) {
+    if kind.records_peer_contexts() {
         return Ok(graph);
     }
-    let (hoisted, auto_installed) = hoist_auto_installed_peers(graph);
-    let mut graph = apply_peer_contexts(hoisted, &PeerContextOptions::default())?;
+    let options = PeerContextOptions::default();
+    resolve_lockfile_peers(graph, project_dir, &options, true, |_| {})
+}
+
+/// Resolve the peers of a graph read from a lockfile that records no peer
+/// contexts, the way a fresh resolve does on its way out. `filter` drops what
+/// isn't wanted: after the hoist, because bun keeps a peer nothing else depends
+/// on reachable only through it, and before the rest, so that nothing dropped
+/// can be what a peer resolves to.
+pub fn resolve_lockfile_peers(
+    mut graph: LockfileGraph,
+    project_dir: &std::path::Path,
+    options: &PeerContextOptions,
+    auto_install_peers: bool,
+    filter: impl FnOnce(&mut LockfileGraph),
+) -> Result<LockfileGraph, crate::Error> {
+    for pkg in graph.packages.values_mut() {
+        pkg.peer_dependencies = pkg.peer_dependencies_with_meta_defaults();
+    }
+    let (mut graph, mut auto_installed) = hoist_auto_installed_peers(graph);
+    filter(&mut graph);
+    let mut graph = hoist_missing_peers(graph, &mut auto_installed, options, auto_install_peers);
+    let members = crate::resolve::link_lockfile_members(&mut graph, project_dir);
+    let mut graph = apply_peer_contexts(graph, options)?;
+    // The hoisted importer entries were scaffolding for the passes above; pnpm
+    // never surfaces auto-installed peers as importer deps.
     remove_auto_installed_peers(&mut graph, &auto_installed);
+    members.unlink(&mut graph);
     Ok(graph)
 }
 
 /// Cross-subtree peer-variant dedupe. When `dedupe-peer-dependents` is
 /// on, packages that landed at different contextualized dep_paths but
-/// resolved every declared peer to the *same* version (ignoring the
-/// nested peer suffix on each peer tail) collapse into a single
+/// resolved every declared peer to the *same* copy collapse into a single
 /// canonical variant — chosen as the lexicographically smallest key in
-/// the equivalence class. References in every surviving
-/// `LockedPackage.dependencies` map and every `importers[*]` direct
-/// dep get rewritten through the old→canonical map, and the
-/// non-canonical entries are dropped from `packages`.
+/// the equivalence class — and a variant missing peers another one
+/// resolved collapses into that one ([`absorb_peer_subsets`]). References
+/// in every surviving `LockedPackage.dependencies` map and every
+/// `importers[*]` direct dep get rewritten through the old→canonical map,
+/// and the non-canonical entries are dropped from `packages`.
 ///
 /// Packages whose `peer_dependencies` map is empty — i.e. the canonical
 /// base already has only one variant — are skipped.
 pub(crate) fn dedupe_peer_variants(graph: LockfileGraph) -> LockfileGraph {
     let canonical_base = |key: &str| -> String { canonical_tail(key).to_string() };
-    // Only the peer-bearing part of the resolved peer tail is
-    // comparable across subtrees — the nested suffix could differ even
-    // for peer-equivalent variants on mid-iterations of the outer
-    // fixed-point loop.
-    let peer_base = |tail: &str| -> String { canonical_tail(tail).to_string() };
 
     // Group dep_paths by their peer-free base name.
     let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -595,7 +1044,11 @@ pub(crate) fn dedupe_peer_variants(graph: LockfileGraph) -> LockfileGraph {
         keys.sort();
         // Union-find over equivalence classes. Two variants are
         // equivalent when each declared peer name resolves to the same
-        // peer base in both (or is missing from both).
+        // copy in both (or is missing from both). The whole tail decides:
+        // `plugin(vite@7(terser@5.30))` must not stand in for
+        // `plugin(vite@7(terser@5.31))`, which would hand one workspace
+        // member's plugin the other member's `vite`. A nested suffix that
+        // is only a subset is `absorb_peer_subsets`' to collapse.
         let mut parent: Vec<usize> = (0..keys.len()).collect();
         fn find(parent: &mut [usize], i: usize) -> usize {
             if parent[i] == i {
@@ -628,7 +1081,7 @@ pub(crate) fn dedupe_peer_variants(graph: LockfileGraph) -> LockfileGraph {
                         pa.dependencies.get(name.as_str()),
                         pb.dependencies.get(name.as_str()),
                     ) {
-                        (Some(va), Some(vb)) => peer_base(va) == peer_base(vb),
+                        (Some(va), Some(vb)) => va == vb,
                         (None, None) => true,
                         _ => false,
                     }
@@ -667,6 +1120,13 @@ pub(crate) fn dedupe_peer_variants(graph: LockfileGraph) -> LockfileGraph {
                     rewrite.insert(keys[i].clone(), canonical);
                 }
             }
+            let absorbed = absorb_peer_subsets(class_rep.into_values().collect(), &graph);
+            for canonical in rewrite.values_mut() {
+                if let Some(larger) = absorbed.get(canonical) {
+                    *canonical = larger.clone();
+                }
+            }
+            rewrite.extend(absorbed);
         }
     }
 
@@ -744,6 +1204,68 @@ pub(crate) fn dedupe_peer_variants(graph: LockfileGraph) -> LockfileGraph {
         extra_fields,
         workspace_extra_fields,
     }
+}
+
+/// The rest of pnpm's `dedupePeerDependents`: a variant whose dependencies and
+/// resolved peers are all present in a larger variant of the same package
+/// collapses into it. `variants` are mutually inequivalent; returns `smaller ->
+/// larger`.
+///
+/// A larger variant is taken first, ties going to the greater key
+/// (`createDepCountSorter`), so a variant that fits two incompatible larger ones
+/// lands on a choice no iteration order can change. A variant is removed before
+/// it can absorb anything else, so a target is never itself absorbed.
+fn absorb_peer_subsets(
+    mut variants: Vec<String>,
+    graph: &LockfileGraph,
+) -> BTreeMap<String, String> {
+    let deps = |key: &str| &graph.packages[key].dependencies;
+    variants.sort_by(|a, b| deps(a).len().cmp(&deps(b).len()).then_with(|| a.cmp(b)));
+    let mut absorbed = BTreeMap::new();
+    while let Some(larger) = variants.pop() {
+        variants.retain(|smaller| {
+            let fits = variant_fits(graph, smaller, &larger);
+            if fits {
+                absorbed.insert(smaller.clone(), larger.clone());
+            }
+            !fits
+        });
+    }
+    absorbed
+}
+
+/// Whether every dependency and resolved peer of `smaller` is in `larger`, as the
+/// same package or as a variant of it that itself fits (pnpm's
+/// `isCompatibleAndHasMoreDeps`). That recursion lets a package whose child carries
+/// a peer suffix absorb the variant whose child does not, while a child bound to
+/// another version of a peer keeps the two apart. A pair reached twice counts as
+/// fitting, which ends a dependency cycle.
+fn variant_fits(graph: &LockfileGraph, smaller: &str, larger: &str) -> bool {
+    let mut seen: FxHashSet<(String, String)> = FxHashSet::default();
+    let mut pending = vec![(smaller.to_string(), larger.to_string())];
+    while let Some((smaller, larger)) = pending.pop() {
+        let (Some(smaller), Some(larger)) =
+            (graph.packages.get(&smaller), graph.packages.get(&larger))
+        else {
+            return false;
+        };
+        for (name, tail) in &smaller.dependencies {
+            let Some(other) = larger.dependencies.get(name) else {
+                return false;
+            };
+            if other == tail {
+                continue;
+            }
+            if canonical_tail(other) != canonical_tail(tail) {
+                return false;
+            }
+            let pair = (format!("{name}@{tail}"), format!("{name}@{other}"));
+            if seen.insert(pair.clone()) {
+                pending.push(pair);
+            }
+        }
+    }
+    true
 }
 
 /// Single pass of the peer-context computation. See `apply_peer_contexts`
@@ -896,21 +1418,24 @@ fn canonical_tail(s: &str) -> &str {
     s.split('(').next().unwrap_or(s)
 }
 
-/// A peer provider's graph target and semver identity.
+/// A peer provider's graph target, semver identity and peer id.
 ///
-/// Those are normally the same tail. For linked directories, the target
-/// remains the content-addressed local dep path while peer matching and
-/// suffixes use the target manifest's version.
+/// Those are normally the same tail. For local directories, the target
+/// remains the content-addressed local dep path while peer matching uses
+/// the target manifest's version. A `link:` provider is named in the
+/// suffix by its path, as pnpm names it.
 #[derive(Debug, Clone)]
 struct PeerProvider {
     /// Tail used to find and link the package in the graph.
     target_tail: String,
-    /// Tail used for semver checks and the consumer's peer suffix.
+    /// Tail used for semver checks.
     context_tail: String,
+    /// What the consumer's peer suffix names.
+    suffix_tail: String,
 }
 
 fn peer_provider(graph: &LockfileGraph, name: &str, target_tail: &str) -> PeerProvider {
-    let context_tail =
+    let local =
         aube_lockfile::resolve_dep_edge(name, target_tail, |key| graph.packages.contains_key(key))
             .and_then(|key| graph.packages.get(&key))
             .filter(|pkg| {
@@ -918,12 +1443,47 @@ fn peer_provider(graph: &LockfileGraph, name: &str, target_tail: &str) -> PeerPr
                     pkg.local_source,
                     Some(LocalSource::Directory(_) | LocalSource::Link(_) | LocalSource::Portal(_))
                 )
-            })
-            .map(|pkg| pkg.version.clone())
-            .unwrap_or_else(|| target_tail.to_string());
+            });
+    let context_tail = local
+        .map(|pkg| pkg.version.clone())
+        .unwrap_or_else(|| target_tail.to_string());
+    let suffix_tail = match local.and_then(|pkg| pkg.local_source.as_ref()) {
+        Some(link @ LocalSource::Link(_)) => link_path_to_peer_version(&link.path_posix()),
+        _ => context_tail.clone(),
+    };
     PeerProvider {
         target_tail: target_tail.to_string(),
         context_tail,
+        suffix_tail,
+    }
+}
+
+/// pnpm's `linkPathToPeerVersion`: the peer id of a `link:` provider is its
+/// path relative to the lockfile directory, made filename-safe the way
+/// filenamify v4 did it, so pnpm 10 and 12 write the same suffix. Leading
+/// dots are dropped and every run of `/`, `\`, `+`, a reserved filename
+/// character or a control character becomes one `+`: `packages/react` is
+/// `(react@packages+react)`. Lossy by pnpm's own choice (pnpm/pnpm#11272).
+fn link_path_to_peer_version(rel_path: &str) -> String {
+    let replaced = |c: char| (c as u32) < 32 || "\"*+/:<>?\\|".contains(c);
+    let mut out = String::with_capacity(rel_path.len());
+    let mut last_was_plus = true;
+    for c in rel_path.trim_start_matches('.').chars() {
+        if !replaced(c) {
+            out.push(c);
+            last_was_plus = false;
+        } else if !last_was_plus {
+            out.push('+');
+            last_was_plus = true;
+        }
+    }
+    let trimmed = out.trim_end_matches(['+', '.']);
+    if !trimmed.is_empty() {
+        trimmed.to_string()
+    } else if rel_path.is_empty() {
+        String::new()
+    } else {
+        "+".to_string()
     }
 }
 
@@ -979,6 +1539,17 @@ fn short_peer_hash(input: &str) -> String {
         let _ = write!(out, "{byte:02x}");
     }
     out
+}
+
+/// Concatenate `(name@version…)` segments into a peer suffix, in the order
+/// pnpm's `createPeerDepGraphHash` sorts its peer ids: by the whole
+/// `name@version(…)` string, so `(react-dom@19.2.0(react@19.2.0))` comes
+/// before `(react@19.2.0)`. Every segment opens with `(` and names differ,
+/// so sorting the wrapped segments gives the same order.
+fn join_peer_segments(segments: impl Iterator<Item = String>) -> String {
+    let mut segments: Vec<String> = segments.collect();
+    segments.sort_unstable();
+    segments.concat()
 }
 
 /// Final peer-context tail for an already-built `(name@version)…`
@@ -1097,32 +1668,149 @@ fn peer_name_from_segment(seg: &str) -> Option<&str> {
     head.rfind('@').map(|idx| &head[..idx])
 }
 
-/// Collect every peer name reachable from a set of outer-paren segments,
-/// recursing into nested `(name@version(...))` forms so that a self
-/// segment like `(helper@1.0.0(core@1.0.0))` reports both `helper` and
-/// `core`. Used by `propagate_peer_suffixes_to_ancestors` to suppress
-/// flat-segment additions for peer names already encoded transitively
-/// in a package's own (possibly nested) self-suffix.
-fn peer_names_in_segments_recursive(segments: &[&str]) -> BTreeSet<String> {
-    let mut names = BTreeSet::new();
-    for seg in segments {
-        if let Some(name) = peer_name_from_segment(seg) {
-            names.insert(name.to_string());
-        }
-        // Recurse into the nested portion (everything after the first
-        // inner `(` and before the final `)`).
-        let Some(inner) = seg.strip_prefix('(').and_then(|s| s.strip_suffix(')')) else {
+/// The strongly connected component of every node in `edges`, numbered, by
+/// Kosaraju's two passes. Two nodes share a number exactly when each reaches the
+/// other, and a node on a self-loop shares one with itself.
+fn strongly_connected(
+    nodes: &[String],
+    edges: &BTreeMap<String, Vec<String>>,
+) -> BTreeMap<String, usize> {
+    let mut finished: Vec<&str> = Vec::with_capacity(nodes.len());
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for start in nodes {
+        if !seen.insert(start) {
             continue;
-        };
-        if let Some(open) = inner.find('(') {
-            let nested = &inner[open..];
-            let nested_segments = outer_paren_segments(nested);
-            for nested_name in peer_names_in_segments_recursive(&nested_segments) {
-                names.insert(nested_name);
+        }
+        let mut stack: Vec<(&str, usize)> = vec![(start, 0)];
+        while let Some((node, next)) = stack.pop() {
+            match edges.get(node).and_then(|out| out.get(next)) {
+                Some(target) => {
+                    stack.push((node, next + 1));
+                    if seen.insert(target) {
+                        stack.push((target, 0));
+                    }
+                }
+                None => finished.push(node),
             }
         }
     }
-    names
+    let mut reverse: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (node, out) in edges {
+        for target in out {
+            reverse.entry(target).or_default().push(node);
+        }
+    }
+    let mut component: BTreeMap<String, usize> = BTreeMap::new();
+    for (id, root) in finished.iter().rev().enumerate() {
+        if component.contains_key(*root) {
+            continue;
+        }
+        let mut stack = vec![*root];
+        component.insert(root.to_string(), id);
+        while let Some(node) = stack.pop() {
+            for source in reverse.get(node).into_iter().flatten() {
+                if !component.contains_key(*source) {
+                    component.insert(source.to_string(), id);
+                    stack.push(source);
+                }
+            }
+        }
+    }
+    component
+}
+
+/// `cumulative`, widened where a key names a package on a peer cycle. That package
+/// is written bare, so the key takes the peers whose provider differs between the
+/// package's occurrences, which would otherwise be all that told them apart: two
+/// workspace members on different ESLint versions each keep their own
+/// `eslint-module-utils`, and the one context of a single-member project adds
+/// nothing. pnpm's `propagateCyclicPeerContexts`, to the same fixed point. pnpm
+/// skips it under `dedupe-peers`, and its two members then share one `utils`
+/// snapshot bound to the first member's ESLint; here the keys stay apart.
+fn with_cyclic_peer_contexts(
+    graph: &LockfileGraph,
+    pkg_keys: &[String],
+    cumulative: &BTreeMap<String, BTreeMap<String, PeerSegment>>,
+    on_cycle: &BTreeSet<String>,
+) -> BTreeMap<String, BTreeMap<String, PeerSegment>> {
+    let mut segments_of = cumulative.clone();
+    if on_cycle.is_empty() {
+        return segments_of;
+    }
+    let mut occurrences: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for key in pkg_keys {
+        occurrences
+            .entry(canonical_tail(key))
+            .or_default()
+            .push(key);
+    }
+    let identity = |seg: &PeerSegment| seg.provider.clone().unwrap_or_else(|| seg.text.clone());
+    loop {
+        let mut changed = false;
+        for key in pkg_keys {
+            let (Some(pkg), Some(own)) = (graph.packages.get(key), segments_of.get(key)) else {
+                continue;
+            };
+            let targets: Vec<String> = own
+                .values()
+                .filter_map(|seg| seg.provider.clone())
+                .filter(|provider| on_cycle.contains(provider))
+                .collect();
+            for target in targets {
+                let Some(target_segments) = segments_of.get(&target).cloned() else {
+                    continue;
+                };
+                let others = &occurrences[canonical_tail(&target)];
+                for (alias, seg) in target_segments {
+                    if alias == pkg.name
+                        || seg.provider.as_deref() == Some(key.as_str())
+                        || segments_of[key].contains_key(&alias)
+                    {
+                        continue;
+                    }
+                    let varies = others.iter().any(|other| {
+                        segments_of
+                            .get(*other)
+                            .and_then(|segs| segs.get(&alias))
+                            .is_none_or(|theirs| identity(theirs) != identity(&seg))
+                    });
+                    if varies && let Some(own) = segments_of.get_mut(key) {
+                        own.insert(alias, seg);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            return segments_of;
+        }
+    }
+}
+
+/// One `(name@version…)` segment of a peer suffix, with the key of the package
+/// it names when that is certain: the segment's text is the target of the owning
+/// package's edge for the peer, in full or bare, as a peer cycle member is written
+/// once the first pass shortens it. A `file:` peer shows its manifest version,
+/// which can also be the key of an unrelated registry copy, so its provider stays
+/// unknown and its segment is kept as written.
+#[derive(Clone)]
+struct PeerSegment {
+    text: String,
+    provider: Option<String>,
+}
+
+impl PeerSegment {
+    fn new(text: &str, owner: Option<&LockedPackage>, name: &str) -> Self {
+        let target = text.strip_prefix('(').and_then(|s| s.strip_suffix(')'));
+        let provider = owner
+            .and_then(|pkg| pkg.dependencies.get(name))
+            .map(|tail| format!("{name}@{tail}"))
+            .filter(|edge| target.is_some_and(|t| t == edge || t == canonical_tail(edge)));
+        Self {
+            text: text.to_string(),
+            provider,
+        }
+    }
 }
 
 /// Walk the resolved graph from each node and accumulate the union of
@@ -1154,7 +1842,7 @@ fn peer_names_in_segments_recursive(segments: &[&str]) -> BTreeSet<String> {
 /// a peer-declarer's key — that diverged from pnpm and churned the
 /// lockfile (different `node_modules/.pnpm` paths). Two observable
 /// shapes the corrected behavior lines up with:
-///   - `@testing-library/react@14.0.0(react@18.2.0)(react-dom@18.2.0(react@18.2.0))`
+///   - `@testing-library/react@14.0.0(react-dom@18.2.0(react@18.2.0))(react@18.2.0)`
 ///     — declares peers; its descendant peers union into the suffix
 ///     too (here `react`/`react-dom` are exactly the declared set, so
 ///     the union adds nothing visible, but a descendant peer the
@@ -1164,7 +1852,11 @@ fn peer_names_in_segments_recursive(segments: &[&str]) -> BTreeSet<String> {
 ///
 /// Algorithm:
 ///  1. Build a forward dep map: `pkg_key → [child_key]` from each
-///     LockedPackage's `dependencies`.
+///     LockedPackage's `dependencies`, leaving out the edges to its own
+///     resolved peers. A peer's own peers resolve where the peer is
+///     installed, in the parent's scope, so they reach the node's key
+///     only nested inside the peer's segment: pnpm's children are real
+///     dependencies, never peers.
 ///  2. Memoized DFS. For each node, compute
 ///     `cumulative_segments = outer_paren_segments(node.key)`, then
 ///     union in `⋃ cumulative(child)` for every node.
@@ -1173,10 +1865,12 @@ fn peer_names_in_segments_recursive(segments: &[&str]) -> BTreeSet<String> {
 ///     through non-cycle paths, so returning the empty set on
 ///     re-entry is safe (the non-cycle entry path computes the full
 ///     set).
-///  4. Dedupe by peer name. Suppressed names: every peer name reachable
-///     transitively in self-segments (so `(helper@1(core@1))` covers
-///     `core` and a flat `(core@1)` from descendants is dropped); the
-///     package's own canonical name (mutual-peer cycle break); and
+///  4. Dedupe by peer name, keeping the node's own segment. A name
+///     nested inside one of its segments is still listed on its own
+///     when a real descendant resolves it, as pnpm writes
+///     `d(@react-router/node@8.5.0(…)(typescript@5.9.3))(typescript@5.9.3)`.
+///     Suppressed names: the package's own canonical name (mutual-peer
+///     cycle break); and
 ///     every direct-child name of the node — pnpm's
 ///     `resolvePeersOfChildren` only bubbles up child-resolved peers
 ///     whose alias is NOT a direct child (`if (!children[alias])`), so
@@ -1193,27 +1887,32 @@ fn propagate_peer_suffixes_to_ancestors(
     // (e.g. an unresolved peer that `detect_unmet_peers` will warn
     // about) are dropped — they can't contribute cumulative peers.
     let mut forward: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut child_names: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for (key, pkg) in &graph.packages {
         let children: Vec<String> = pkg
             .dependencies
             .iter()
+            .filter(|(n, _)| !pkg.peer_dependencies.contains_key(*n))
             .map(|(n, t)| format!("{n}@{t}"))
             .filter(|k| graph.packages.contains_key(k))
             .collect();
         forward.insert(key.clone(), children);
+        child_names.insert(key.clone(), pkg.dependencies.keys().cloned().collect());
     }
 
     // Memoized DFS. `cumulative` stores the by-name segment map per
     // package key; `visiting` is the cycle-break stack.
-    let mut cumulative: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut cumulative: BTreeMap<String, BTreeMap<String, PeerSegment>> = BTreeMap::new();
     let mut visiting: BTreeSet<String> = BTreeSet::new();
 
     fn collect(
         key: &str,
+        packages: &BTreeMap<String, LockedPackage>,
         forward: &BTreeMap<String, Vec<String>>,
-        cumulative: &mut BTreeMap<String, BTreeMap<String, String>>,
+        child_names: &BTreeMap<String, BTreeSet<String>>,
+        cumulative: &mut BTreeMap<String, BTreeMap<String, PeerSegment>>,
         visiting: &mut BTreeSet<String>,
-    ) -> BTreeMap<String, String> {
+    ) -> BTreeMap<String, PeerSegment> {
         if let Some(c) = cumulative.get(key) {
             return c.clone();
         }
@@ -1232,11 +1931,11 @@ fn propagate_peer_suffixes_to_ancestors(
         // entry. Nested segments like `(react-dom@18.2.0(react@18.2.0))`
         // are preserved as a single segment with the nested form intact.
         let self_segments = outer_paren_segments(key);
-        let mut acc: BTreeMap<String, String> = BTreeMap::new();
+        let mut acc: BTreeMap<String, PeerSegment> = BTreeMap::new();
         for seg in &self_segments {
             if let Some(name) = peer_name_from_segment(seg) {
                 acc.entry(name.to_string())
-                    .or_insert_with(|| seg.to_string());
+                    .or_insert_with(|| PeerSegment::new(seg, packages.get(key), name));
             }
         }
 
@@ -1252,12 +1951,7 @@ fn propagate_peer_suffixes_to_ancestors(
         // node key — so the union is self ∪ descendants for every node.)
 
         // Names suppressed when merging child contributions:
-        //   1. Every peer name reachable transitively in self segments —
-        //      e.g. a self segment `(helper@1.0.0(core@1.0.0))` covers
-        //      both `helper` and `core`, so a descendant flat-listing
-        //      `(core@1.0.0)` shouldn't double-emit. Pnpm lists each
-        //      peer name once; we match.
-        //   2. The package's own canonical name — for mutual-peer
+        //   1. The package's own canonical name — for mutual-peer
         //      cycles `a` peers on `b` and `b` peers on `a`, the
         //      descendant set lifts `(a@…)` back up onto `a` itself,
         //      which would write `a@1.0.0(a@…)(b@…)`. Self-listing
@@ -1265,7 +1959,7 @@ fn propagate_peer_suffixes_to_ancestors(
         //      only when this branch handles a node with no declared
         //      peers — but defensive in case future graph shapes
         //      surface a self-cycle through a peer-less node.)
-        //   3. Every DIRECT-child name of this node — pnpm's
+        //   2. Every DIRECT-child name of this node — pnpm's
         //      `resolvePeersOfChildren` builds the set that bubbles up
         //      (`unknownResolvedPeersOfChildren`) by keeping only
         //      child-resolved peers whose alias is NOT itself a direct
@@ -1277,30 +1971,21 @@ fn propagate_peer_suffixes_to_ancestors(
         //      a descendant peer that the node directly depends on
         //      would over-union onto the node's suffix (e.g. emit
         //      `mid@1.0.0(desc-peer@…)` when `desc-peer` is mid's own
-        //      direct dep — pnpm emits `mid@1.0.0`). Child keys are
-        //      `name@version(...)`; strip to the bare name.
+        //      direct dep — pnpm emits `mid@1.0.0`).
         let canonical_name = canonical_tail(key)
             .rsplit_once('@')
             .map(|(name, _ver)| name.to_string())
             .unwrap_or_default();
-        let mut suppressed: BTreeSet<String> = peer_names_in_segments_recursive(&self_segments);
+        let mut suppressed: BTreeSet<String> = child_names.get(key).cloned().unwrap_or_default();
         if !canonical_name.is_empty() {
             suppressed.insert(canonical_name);
-        }
-        if let Some(children) = forward.get(key) {
-            for child in children {
-                if let Some((child_name, _ver)) = canonical_tail(child).rsplit_once('@')
-                    && !child_name.is_empty()
-                {
-                    suppressed.insert(child_name.to_string());
-                }
-            }
         }
 
         // Child contributions.
         if let Some(children) = forward.get(key) {
             for child in children {
-                let child_peers = collect(child, forward, cumulative, visiting);
+                let child_peers =
+                    collect(child, packages, forward, child_names, cumulative, visiting);
                 for (name, seg) in child_peers {
                     if suppressed.contains(&name) {
                         continue;
@@ -1319,20 +2004,33 @@ fn propagate_peer_suffixes_to_ancestors(
     // below is deterministic.
     let pkg_keys: Vec<String> = graph.packages.keys().cloned().collect();
     for key in &pkg_keys {
-        collect(key, &forward, &mut cumulative, &mut visiting);
+        collect(
+            key,
+            &graph.packages,
+            &forward,
+            &child_names,
+            &mut cumulative,
+            &mut visiting,
+        );
     }
     for deps in graph.importers.values() {
         for dep in deps {
-            collect(&dep.dep_path, &forward, &mut cumulative, &mut visiting);
+            collect(
+                &dep.dep_path,
+                &graph.packages,
+                &forward,
+                &child_names,
+                &mut cumulative,
+                &mut visiting,
+            );
         }
     }
 
     // Build rewrite map. A package's new key is its canonical_base
-    // (`name@version`) plus the cumulative segments concatenated in
-    // peer-name lex order — same order `apply_peer_contexts_once`
-    // already produces for self segments, so when a package's
-    // cumulative is identical to its self set the rewrite is a no-op
-    // and we skip it.
+    // (`name@version`) plus the cumulative segments joined by
+    // `join_peer_segments`, as `visit_peer_context` joins self
+    // segments, so when a package's cumulative is identical to its
+    // self set the rewrite is a no-op and we skip it.
     //
     // Hashed-suffix keys (`name@version(<short-hash>)`, produced when a
     // package's own peer suffix exceeded `peersSuffixMaxLength`) are
@@ -1347,44 +2045,105 @@ fn propagate_peer_suffixes_to_ancestors(
     // If the propagated suffix itself exceeds the cap, hash it the
     // same way `visit_peer_context` does for self suffixes — keeps
     // dep_path keys bounded across the whole graph.
-    let mut rewrite: BTreeMap<String, String> = BTreeMap::new();
-    for key in &pkg_keys {
-        let Some(segments) = cumulative.get(key) else {
-            continue;
+    //
+    // A segment naming another package is that package's own propagated
+    // key, as pnpm builds every key bottom-up: `storybook`'s propagated
+    // `(@testing-library/dom@…)(vite@…)` shows inside
+    // `@storybook/builder-vite@9.1.21(storybook@9.1.21(…)(…))(vite@…)`.
+    //
+    // Git / remote-tarball (globally-shareable) packages keep a bare
+    // dep_path keyed solely by their content-pinned URL — pnpm does not
+    // append a descendant's `(peer@ver)` to a non-registry depPath. Every
+    // git/tarball key in a real pnpm-lock.yaml is bare even when its
+    // subtree resolves peers: e.g. `<pkg>@<url>` sits bare above a
+    // registry descendant like `<child>@6.5.1(@types/node@…)`.
+    // Absorbing a descendant's `(@types/node@…)` here would (a) diverge
+    // from the lockfile and (b) give the same content-identical tarball
+    // a different dep_path per consuming subtree, splitting the single
+    // shared global-virtual-store entry into duplicates (so one
+    // content-pinned singleton would load twice → "Cannot find
+    // module"). The descendant peers still propagate onto this node's
+    // *registry* ancestors through `cumulative`, so a registry parent
+    // keeps its own `(@types/node@…)` suffix; only the git/tarball node
+    // itself stays bare.
+    fn propagated_key(
+        key: &str,
+        graph: &LockfileGraph,
+        segments_of: &BTreeMap<String, BTreeMap<String, PeerSegment>>,
+        options: &PeerContextOptions,
+        on_cycle: &BTreeSet<String>,
+        memo: &mut BTreeMap<String, String>,
+    ) -> String {
+        if let Some(done) = memo.get(key) {
+            return done.clone();
+        }
+        let (Some(pkg), Some(segments)) = (graph.packages.get(key), segments_of.get(key)) else {
+            return key.to_string();
         };
-        // Git / remote-tarball (globally-shareable) packages keep a bare
-        // dep_path keyed solely by their content-pinned URL — pnpm never
-        // appends a `(peer@ver)` suffix to a non-registry depPath. Every
-        // git/tarball key in a real pnpm-lock.yaml is bare even when its
-        // subtree resolves peers: e.g. `<pkg>@<url>` sits bare above a
-        // registry descendant like `<child>@6.5.1(@types/node@…)`.
-        // Absorbing a descendant's `(@types/node@…)` here would (a) diverge
-        // from the lockfile and (b) give the same content-identical tarball
-        // a different dep_path per consuming subtree, splitting the single
-        // shared global-virtual-store entry into duplicates (so one
-        // content-pinned singleton would load twice → "Cannot find
-        // module"). The descendant peers still propagate onto this node's
-        // *registry* ancestors through `cumulative`, so a registry parent
-        // keeps its own `(@types/node@…)` suffix; only the git/tarball node
-        // itself stays bare.
-        if graph
-            .packages
-            .get(key)
-            .and_then(|p| p.local_source.as_ref())
-            .is_some_and(|s| s.is_globally_shareable())
-        {
-            continue;
-        }
         let canonical = canonical_tail(key);
-        if is_hashed_peer_suffix(&key[canonical.len()..]) {
-            // Original key already carries the hashed suffix `(…)` — see
-            // comment above. Its textual peer set is irrecoverable, so
-            // leave the key untouched.
-            continue;
+        if pkg
+            .local_source
+            .as_ref()
+            .is_some_and(|s| s.is_globally_shareable())
+            || is_hashed_peer_suffix(&key[canonical.len()..])
+        {
+            return key.to_string();
         }
-        let suffix: String = segments.values().cloned().collect();
+        let suffix = join_peer_segments(segments.values().map(|seg| {
+            let Some(provider) = &seg.provider else {
+                return seg.text.clone();
+            };
+            // A package on a peer cycle is named bare, as `name@version`, in
+            // every key that names it: pnpm settles each dep path on a cycle to
+            // that, so the members' own keys and `eslint-module-utils`, which
+            // names `eslint-import-resolver-typescript` from outside its cycle
+            // with `eslint-plugin-import`, all show it bare. The cycle is over
+            // contextualized keys: two contexts of one `name@version` on an
+            // acyclic chain both expand.
+            if on_cycle.contains(provider) {
+                return format!("({})", canonical_tail(provider));
+            }
+            format!(
+                "({})",
+                propagated_key(provider, graph, segments_of, options, on_cycle, memo)
+            )
+        }));
         let effective_suffix = effective_peer_suffix(&suffix, options.peers_suffix_max_length);
         let new_key = format!("{canonical}{effective_suffix}");
+        memo.insert(key.to_string(), new_key.clone());
+        new_key
+    }
+    let providers: BTreeMap<String, Vec<String>> = cumulative
+        .iter()
+        .map(|(key, segments)| {
+            let named = segments
+                .values()
+                .filter_map(|seg| seg.provider.clone())
+                .filter(|provider| graph.packages.contains_key(provider))
+                .collect();
+            (key.clone(), named)
+        })
+        .collect();
+    let component = strongly_connected(&pkg_keys, &providers);
+    let mut sizes: BTreeMap<usize, usize> = BTreeMap::new();
+    for id in component.values() {
+        *sizes.entry(*id).or_default() += 1;
+    }
+    let on_cycle: BTreeSet<String> = component
+        .iter()
+        .filter(|(key, id)| {
+            sizes[*id] > 1
+                || providers
+                    .get(*key)
+                    .is_some_and(|named| named.contains(*key))
+        })
+        .map(|(key, _)| key.clone())
+        .collect();
+    let segments_of = with_cyclic_peer_contexts(&graph, &pkg_keys, &cumulative, &on_cycle);
+    let mut rewrite: BTreeMap<String, String> = BTreeMap::new();
+    let mut memo: BTreeMap<String, String> = BTreeMap::new();
+    for key in &pkg_keys {
+        let new_key = propagated_key(key, &graph, &segments_of, options, &on_cycle, &mut memo);
         if new_key != *key {
             rewrite.insert(key.clone(), new_key);
         }
@@ -1413,19 +2172,18 @@ fn propagate_peer_suffixes_to_ancestors(
                 continue;
             }
             let Some(tail) = seg
-                .strip_prefix('(')
-                .and_then(|s| s.strip_suffix(')'))
-                .and_then(|s| s.strip_prefix(name.as_str()))
+                .provider
+                .as_deref()
+                .filter(|provider| graph.packages.contains_key(*provider))
+                .and_then(|provider| provider.strip_prefix(name.as_str()))
                 .and_then(|s| s.strip_prefix('@'))
             else {
                 continue;
             };
-            if graph.packages.contains_key(&format!("{name}@{tail}")) {
-                peer_edges
-                    .entry(key.clone())
-                    .or_default()
-                    .push((name.clone(), tail.to_string()));
-            }
+            peer_edges
+                .entry(key.clone())
+                .or_default()
+                .push((name.clone(), tail.to_string()));
         }
     }
 
@@ -1645,6 +2403,7 @@ pub(crate) fn dedupe_peer_suffixes(graph: LockfileGraph) -> LockfileGraph {
                 optional_dependencies: new_optional_dependencies,
                 peer_dependencies: pkg.peer_dependencies,
                 peer_dependencies_meta: pkg.peer_dependencies_meta,
+                meta_only_peers: pkg.meta_only_peers,
                 dep_path: new_key,
                 local_source: pkg.local_source,
                 os: pkg.os,
@@ -1828,22 +2587,10 @@ fn visit_peer_context<'g>(
     // it's left out of the context entirely — `detect_unmet_peers`
     // will surface it as a warning after the pass.
     //
-    // Only peers the package actually *declares* in `peerDependencies`
-    // build a dep_path suffix here. A name present solely in
-    // `peerDependenciesMeta` (a meta-only optional peer — the way
-    // `follow-redirects` declares `debug`, for instance) is deliberately
-    // NOT folded in: pnpm treats such a peer as resolvable but then
-    // collapses the binding back out via `dedupe-peer-dependents`
-    // whenever a peer-free path exists, so the realistic lockfile leaves
-    // the whole chain bare even when a distant ancestor carries that peer
-    // as a plain dependency. Eagerly binding the meta-only peer from that
-    // ancestor scope produced `(peer@ver)`-suffixed variants that aube's
-    // dedupe pass (which only collapses *declared*-peer variants) never
-    // merged, so the same subtree hashed differently per install scope
-    // (whole-workspace vs single-member), splitting a shared
-    // global-virtual-store singleton in two and surfacing at runtime as a
-    // duplicate-instance "Cannot find module". Matching pnpm's *deduped*
-    // output — bare — keeps the singleton intact.
+    // Only names in `peer_dependencies` build a dep_path suffix here. The
+    // resolver records a registry package's `peerDependenciesMeta`-only name
+    // there as `*` (`follow-redirects`' `debug`), as pnpm 11 and later do, so a
+    // name is left out only when the graph never recorded it as a peer.
     let mut peer_context: Vec<(String, PeerProvider)> = Vec::new();
     for (peer_name, declared_range) in &pkg.peer_dependencies {
         let satisfies_declared = |provider: &PeerProvider| -> bool {
@@ -1925,11 +2672,10 @@ fn visit_peer_context<'g>(
         // `peerDependenciesMeta.optional`) only from the resolution path it
         // is actually on — the nearest ancestor, the package's own deps, or
         // the workspace root — and otherwise leaves it unresolved so it
-        // surfaces under `transitivePeerDependencies`. It never scans the
-        // whole graph for an unrelated copy. Mirroring that is what lets
-        // `typescript` (an optional peer the root provides) take a dep-path
-        // suffix while debug's optional `supports-color` (which nothing on
-        // the path provides) bubbles up instead of binding to a cousin.
+        // surfaces under `transitivePeerDependencies`. A cousin's copy reaches
+        // it only by `hoist_missing_peers` putting that copy on the path,
+        // which weighs every package missing the peer against one version; a
+        // per-package scan here would bind each to its own pick.
         //
         // A provider on the path binds even when its version is outside
         // the declared range: pnpm's `resolvePeersFromParents` takes the
@@ -1983,18 +2729,15 @@ fn visit_peer_context<'g>(
     // the same version would false-positive). `dedupe-peers` is
     // applied as a post-pass over the final graph in
     // `dedupe_peer_suffixes` after cycle detection is done.
-    let suffix: String = peer_context
-        .iter()
-        .map(|(n, provider)| {
-            let cycles_back = contains_canonical_back_ref(&provider.context_tail, &canonical_base);
-            let display_v = if cycles_back {
-                canonical_tail(&provider.context_tail).to_string()
-            } else {
-                provider.context_tail.clone()
-            };
-            format!("({n}@{display_v})")
-        })
-        .collect();
+    let suffix = join_peer_segments(peer_context.iter().map(|(n, provider)| {
+        let cycles_back = contains_canonical_back_ref(&provider.context_tail, &canonical_base);
+        let display_v = if cycles_back {
+            canonical_tail(&provider.context_tail).to_string()
+        } else {
+            provider.suffix_tail.clone()
+        };
+        format!("({n}@{display_v})")
+    }));
     // pnpm's `peersSuffixMaxLength`: when the suffix body exceeds the
     // cap, `effective_peer_suffix` replaces the whole suffix with a
     // parenthesized short hash `(<hash>)` so the lockfile key stays
@@ -2142,6 +2885,7 @@ fn visit_peer_context<'g>(
             optional_dependencies: new_optional_dependencies,
             peer_dependencies: pkg.peer_dependencies.clone(),
             peer_dependencies_meta: pkg.peer_dependencies_meta.clone(),
+            meta_only_peers: pkg.meta_only_peers.clone(),
             dep_path: contextualized.clone(),
             local_source: pkg.local_source.clone(),
             os: pkg.os.clone(),
@@ -2186,6 +2930,56 @@ mod tests {
                 .map(|(n, v)| ((*n).to_string(), (*v).to_string()))
                 .collect(),
             ..Default::default()
+        }
+    }
+
+    /// Two contexts of `a@1.0.0` on one acyclic chain, `a(b(a))`, are not a peer
+    /// cycle: the inner `a` is another package, and its own propagated peer
+    /// `(z@…)` shows in the outer key, as pnpm writes it.
+    #[test]
+    fn a_namesake_on_an_acyclic_chain_still_expands() {
+        let with_key = |mut pkg: LockedPackage, key: &str, peers: &[&str]| {
+            pkg.dep_path = key.to_string();
+            for peer in peers {
+                pkg.peer_dependencies
+                    .insert((*peer).to_string(), "*".to_string());
+            }
+            pkg
+        };
+        let mut g = LockfileGraph::default();
+        g.importers.insert(
+            ".".to_string(),
+            vec![DirectDep {
+                name: "a".to_string(),
+                dep_path: "a@1.0.0(b@1.0.0(a@1.0.0))".to_string(),
+                dep_type: DepType::Production,
+                specifier: None,
+            }],
+        );
+        for p in [
+            with_key(
+                locked("a", &[("b", "1.0.0(a@1.0.0)")]),
+                "a@1.0.0(b@1.0.0(a@1.0.0))",
+                &["b"],
+            ),
+            with_key(locked("b", &[("a", "1.0.0")]), "b@1.0.0(a@1.0.0)", &["a"]),
+            locked("a", &[("k", "1.0.0(z@1.0.0)")]),
+            with_key(locked("k", &[("z", "1.0.0")]), "k@1.0.0(z@1.0.0)", &["z"]),
+            locked("z", &[]),
+        ] {
+            g.packages.insert(p.dep_path.clone(), p);
+        }
+        let out = propagate_peer_suffixes_to_ancestors(g, &PeerContextOptions::default());
+        for key in [
+            "a@1.0.0(z@1.0.0)",
+            "b@1.0.0(a@1.0.0(z@1.0.0))",
+            "a@1.0.0(b@1.0.0(a@1.0.0(z@1.0.0)))",
+        ] {
+            assert!(
+                out.packages.contains_key(key),
+                "{key} missing from {:?}",
+                out.packages.keys().collect::<Vec<_>>()
+            );
         }
     }
 
@@ -2385,14 +3179,32 @@ mod tests {
 
         let out = apply_peer_contexts(g, &PeerContextOptions::default()).expect("peer pass");
 
+        // pnpm 10 and 12 write `plugin@1.0.0(theme@theme)`: the range is checked
+        // against the manifest version, and the suffix names the link path.
         let plugin = out
             .packages
-            .get("plugin@1.0.0(theme@4.10.0)")
+            .get("plugin@1.0.0(theme@theme)")
             .expect("linked root dependency should satisfy the peer at its manifest version");
         assert_eq!(
             plugin.dependencies.get("theme").map(String::as_str),
             Some("link+0123456789abcdef"),
-            "the peer suffix uses the manifest version while the linker keeps the local target"
+            "the linker keeps the local target"
         );
+    }
+
+    #[test]
+    fn a_link_path_becomes_the_peer_id_pnpm_writes() {
+        for (path, id) in [
+            ("packages/react", "packages+react"),
+            ("./packages/b", "packages+b"),
+            ("../packages/b", "packages+b"),
+            (".hidden/pkg", "hidden+pkg"),
+            ("react-local", "react-local"),
+            ("a//b+c/", "a+b+c"),
+            ("..", "+"),
+            ("", ""),
+        ] {
+            assert_eq!(link_path_to_peer_version(path), id, "{path}");
+        }
     }
 }

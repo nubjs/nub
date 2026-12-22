@@ -9,17 +9,24 @@
 # The nested case here found a real defect: two versions of one package at
 # different depths both resolved to the same payload path, one silently replaced
 # the other, and the artifact still exited 0 printing the right answer because
-# those two versions happened to be compatible. Nothing observable from outside
-# the binary would have caught it — which is why each case inspects the payload
-# rather than only running the artifact.
+# those two versions happened to be compatible. So each case inspects the payload
+# rather than only running the artifact, and the nested case also asks WHICH copy
+# answered: with both copies shipped, `holder` went on loading the top-level one.
 #
 # Usage: NUB=/path/to/nub tests/compile-corpus/layouts.sh [workdir]
 set -uo pipefail
+
+# shellcheck source=../lib/host-guard.sh
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../lib/host-guard.sh" || exit 2
+require_disposable_host "the compile layouts harness installs native npm packages, with their install scripts"
 
 NUB="${NUB:?set NUB to the nub binary under test}"
 WORK="${1:-${TMPDIR:-/tmp}/nub-compile-layouts}"
 : "${NODE_PIN:=26.5.0}"
 pass=0; fail=0
+# `nub add` and any Node the compile provisions land in a sandboxed HOME.
+mkdir -p "$WORK"
+sandbox_user_env "$(cd "$WORK" && pwd)/.home"
 
 report() { # name result detail
   printf '%-22s %-6s %s\n' "$1" "$2" "${3:-}"
@@ -50,12 +57,13 @@ d="$WORK/nested"; rm -rf "$d"; mkdir -p "$d"; (
   node -e 'const f="node_modules/holder/node_modules/better-sqlite3/package.json";
            const j=require("fs").readFileSync(f,"utf8");const o=JSON.parse(j);
            o.version="9.9.9-nested";require("fs").writeFileSync(f,JSON.stringify(o))'
+  printf '\nmodule.exports.__copy = "nested";\n' >> node_modules/holder/node_modules/better-sqlite3/lib/index.js
   cat > node_modules/holder/package.json <<'EOF'
 {"name":"holder","version":"1.0.0","main":"index.js","dependencies":{"better-sqlite3":"*"}}
 EOF
   cat > node_modules/holder/index.js <<'EOF'
 const D = require("better-sqlite3");
-module.exports = () => { const db = new D(":memory:"); db.exec("create table h(x)"); return db.prepare("select count(*) c from h").get().c; };
+module.exports = () => { const db = new D(":memory:"); db.exec("create table h(x)"); return db.prepare("select count(*) c from h").get().c + ":" + D.__copy; };
 EOF
   # A STATIC import. Using createRequire here would test the dynamic-require path
   # instead, and the resulting failure would be the fixture's, not nub's.
@@ -70,7 +78,7 @@ if "$NUB" compile "$d/app.mjs" --out "$d/bin" >"$d/log" 2>&1; then
   out=$(run_detached "$d" "$d/bin")
   app=$(payload_dir "$d")
   n=$(find "$app/node_modules" -name package.json -path '*better-sqlite3*' 2>/dev/null | wc -l | tr -d ' ')
-  if [ "$out" != "ok:0:0" ]; then report nested-versions FAIL "ran '$out', want ok:0:0"
+  if [ "$out" != "ok:0:0:nested" ]; then report nested-versions FAIL "ran '$out', want ok:0:0:nested"
   elif [ "$n" != 2 ]; then report nested-versions FAIL "$n copies in payload, want 2 — one overwrote the other"
   else report nested-versions PASS "both versions at distinct paths"; fi
 else report nested-versions FAIL "compile failed"; fi

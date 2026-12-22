@@ -92,8 +92,7 @@ fn readable_value(meta: &aube_settings::SettingMeta, raw: &str) -> Option<String
 }
 
 /// The items of a comma-separated setting value: trimmed, blanks dropped. Every
-/// list-valued setting reaches this module as one such string, whatever tier it
-/// came from.
+/// list-valued setting outside `.npmrc` reaches this module as one such string.
 fn comma_items(raw: &str) -> impl Iterator<Item = &str> {
     raw.split(',')
         .map(str::trim)
@@ -283,6 +282,23 @@ impl SourceIndex {
         }
     }
 
+    /// A list setting's items in effect, and their tier. A `.npmrc` value is
+    /// read by the engine's own rule, since under pnpm a comma in it belongs to
+    /// one pattern; every other tier reaches here comma-joined.
+    pub(super) fn resolve_list(&self, setting: &str) -> Option<(Vec<String>, Option<Source>)> {
+        let (raw, source) = self.resolve(setting)?;
+        if source == Some(Source::Npmrc) {
+            let (key, raw) = [&self.project_npmrc, &self.user_npmrc]
+                .into_iter()
+                .find_map(|entries| aube_settings::values::npmrc_list_entry(setting, entries))?;
+            return Some((
+                aube_settings::values::npmrc_list_items(setting, key, raw),
+                source,
+            ));
+        }
+        Some((comma_items(&raw).map(str::to_string).collect(), source))
+    }
+
     /// The value in effect for `setting`, and the tier that supplied it when
     /// this index can name one. `None` means no readable tier claims the setting
     /// — or one claims it in a shape this index cannot render, reported the same
@@ -341,8 +357,13 @@ impl SourceIndex {
         }
         for entries in [&self.project_npmrc, &self.user_npmrc] {
             if let Some(value) = entries.iter().rev().find_map(|(key, raw)| {
+                // A folded `key[]=` list keeps its brackets.
+                let key = match meta.type_ {
+                    "list<string>" => aube_settings::npmrc_base_key(key),
+                    _ => key.as_str(),
+                };
                 meta.npmrc_keys
-                    .contains(&key.as_str())
+                    .contains(&key)
                     .then(|| readable_value(meta, raw))
                     .flatten()
             }) {
@@ -647,8 +668,8 @@ fn gvs_incompatible_package(index: &SourceIndex) -> Option<String> {
     {
         return None;
     }
-    let (raw, _) = index.resolve("disableGlobalVirtualStoreForPackages")?;
-    comma_items(&raw).find_map(|pattern| {
+    let (patterns, _) = index.resolve_list("disableGlobalVirtualStoreForPackages")?;
+    patterns.iter().find_map(|pattern| {
         index
             .declared_packages
             .iter()
@@ -700,11 +721,12 @@ fn hoisting_rows(index: &SourceIndex) -> Vec<Row> {
     ["publicHoistPattern", "hoistPattern"]
         .into_iter()
         .filter_map(|setting| {
-            let (raw, source) = match (setting, &shamefully_hoist) {
-                ("publicHoistPattern", Some((_, source))) => ("*".to_string(), source.clone()),
-                _ => index.resolve(setting)?,
+            let (patterns, source) = match (setting, &shamefully_hoist) {
+                ("publicHoistPattern", Some((_, source))) => {
+                    (vec!["*".to_string()], source.clone())
+                }
+                _ => index.resolve_list(setting)?,
             };
-            let patterns: Vec<String> = comma_items(&raw).map(str::to_string).collect();
             if patterns.is_empty() {
                 return None;
             }
@@ -753,7 +775,7 @@ pub(super) fn resolved_rows(index: &SourceIndex) -> Vec<Row> {
 }
 
 /// Print the resolved layout ahead of the engine's progress display. Silent
-/// under `--silent`; otherwise always prints at least the `layout` row, so a
+/// under `--silent`; otherwise always prints at least the `linker` row, so a
 /// default install is one line here and one line at the end.
 pub(super) fn print_resolved_layout(
     cwd: &Path,
@@ -790,6 +812,9 @@ pub(super) enum Reason {
     LegacyVite,
     /// Named by `install.linker.eject`, or by nub's own built-in seed.
     Configured,
+    /// Depends on a package that only materializes per project, so a link from the
+    /// shared store would dangle.
+    LocalDependency(String),
     /// Imports a package that had to move, so it moves too — otherwise it would
     /// keep resolving the store-resident copy and split the singleton.
     ImporterOf(String),
@@ -812,6 +837,7 @@ impl fmt::Display for Reason {
             Reason::ProjectContext => f.write_str("build script reads the project"),
             Reason::LegacyVite => f.write_str("vite below 8.1"),
             Reason::Configured => f.write_str("named by config"),
+            Reason::LocalDependency(name) => write!(f, "depends on local package {name}"),
             Reason::ImporterOf(spec) => write!(f, "imports {spec}"),
             Reason::Closure => f.write_str("pulled in by the materialized set"),
         }
@@ -1320,6 +1346,22 @@ mod tests {
         let rows = resolved_rows(&narrowed);
         let hoisting = rows.iter().find(|row| row.label == "hoisting").unwrap();
         assert_eq!(hoisting.values, vec!["@types/*"]);
+    }
+
+    /// `key[]=` lines reach the index folded into one JSON array, whose items
+    /// may hold commas of their own.
+    #[test]
+    fn npmrc_list_lines_report_one_pattern_each() {
+        let index = SourceIndex {
+            project_npmrc: vec![(
+                "public-hoist-pattern[]".to_string(),
+                r#"["*eslint*,*prettier*","@types/*"]"#.to_string(),
+            )],
+            ..empty_index()
+        };
+        let rows = resolved_rows(&index);
+        let hoisting = rows.iter().find(|row| row.label == "hoisting").unwrap();
+        assert_eq!(hoisting.values, vec!["*eslint*,*prettier*", "@types/*"]);
     }
 
     /// A project that wrote its layout into another tool's config file gets one

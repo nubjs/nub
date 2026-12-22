@@ -14,10 +14,8 @@
 //! anything outside that set.
 
 use aube_lockfile::DepType;
-use aube_lockfile::dep_path_filename::{
-    DEFAULT_VIRTUAL_STORE_DIR_MAX_LENGTH, dep_path_to_filename,
-};
-use miette::{Context, IntoDiagnostic};
+use aube_lockfile::dep_path_filename::dep_path_to_filename;
+use miette::{Context, IntoDiagnostic, miette};
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
@@ -42,7 +40,15 @@ pub async fn run(args: PruneArgs) -> miette::Result<()> {
 
     let manifest = super::load_manifest(&cwd.join("package.json"))?;
 
-    let graph = aube_lockfile::parse_lockfile(&cwd, &manifest)
+    if crate::state::installed_links_outdated(&cwd) {
+        return Err(miette!(
+            "node_modules was linked by an older version\nhelp: run `{}` before `{}`",
+            aube_util::cmd("install"),
+            aube_util::cmd("prune")
+        ));
+    }
+
+    let graph = super::install::parse_installed_graph(&cwd, &manifest, true)
         .map_err(miette::Report::new)
         .wrap_err(format!(
             "failed to read lockfile — run `{}` first",
@@ -64,10 +70,11 @@ pub async fn run(args: PruneArgs) -> miette::Result<()> {
     // routing each reachable dep_path through the same filename
     // encoder the linker uses, so the directory names on disk match
     // what we're comparing against here.
+    let max_length = super::resolve_virtual_store_dir_max_length_for_cwd(&cwd);
     let allowed_dep_paths: HashSet<String> = filtered
         .packages
         .keys()
-        .map(|dp| dep_path_to_filename(dp, DEFAULT_VIRTUAL_STORE_DIR_MAX_LENGTH))
+        .map(|dp| dep_path_to_filename(dp, max_length))
         .collect();
 
     // Whether the layout on disk flattens transitive deps into the
@@ -87,7 +94,16 @@ pub async fn run(args: PruneArgs) -> miette::Result<()> {
     // here would miss it). The state does not record `shamefully-hoist`,
     // so resolve that from settings. Fall back to full settings resolution
     // when there is no state (a tree installed by another tool).
-    let flattens_transitives = match crate::state::read_state_layout_linker(&cwd) {
+    //
+    // A filtered install (`--prod`) writes no state, but it does record where a
+    // hoisted link put each package, which an isolated one doesn't.
+    let modules_dir_name = super::resolve_modules_dir_name_for_cwd(&cwd);
+    let placements = crate::state::read_hoisted_placements(&cwd, &modules_dir_name);
+    let linker = match crate::state::read_state_layout_linker(&cwd) {
+        None if placements.is_some() => Some(crate::state::InstallLayoutMode::Hoisted),
+        linker => linker,
+    };
+    let flattens_transitives = match linker {
         Some(crate::state::InstallLayoutMode::Hoisted) => true,
         Some(crate::state::InstallLayoutMode::Isolated) => {
             super::with_settings_ctx(&cwd, aube_settings::resolved::shamefully_hoist)
@@ -113,12 +129,54 @@ pub async fn run(args: PruneArgs) -> miette::Result<()> {
     } else {
         HashSet::new()
     };
+    // The isolated linker also links into the root what `shamefully-hoist` and
+    // `public-hoist-pattern` hoist there, workspace members included, by the
+    // same rules.
+    let hoisted_to_root: Vec<String> =
+        if matches!(linker, Some(crate::state::InstallLayoutMode::Hoisted)) {
+            Vec::new()
+        } else {
+            super::with_settings_ctx(&cwd, |ctx| {
+                let shamefully_hoist = aube_settings::resolved::shamefully_hoist(ctx);
+                let public_hoist = aube_linker::NamePatterns::new(
+                    &aube_settings::resolved::public_hoist_pattern(ctx),
+                );
+                let mut names: Vec<String> =
+                    aube_linker::hoisted_to_root(&filtered, shamefully_hoist, &public_hoist)
+                        .into_iter()
+                        .map(str::to_string)
+                        .collect();
+                if aube_settings::resolved::hoist_workspace_packages(ctx) {
+                    let members = aube_workspace::find_workspace_packages(&cwd).unwrap_or_default();
+                    names.extend(
+                        members
+                            .iter()
+                            .filter_map(|dir| {
+                                aube_manifest::PackageJson::from_path(&dir.join("package.json"))
+                                    .ok()?
+                                    .name
+                            })
+                            .filter(|name| {
+                                aube_linker::hoists_workspace_member(
+                                    name,
+                                    shamefully_hoist,
+                                    &public_hoist,
+                                )
+                            }),
+                    );
+                }
+                names
+            })
+        };
     let allowed_top_level: BTreeMap<String, HashSet<String>> = filtered
         .importers
         .iter()
         .map(|(path, deps)| {
             let mut names: HashSet<String> = deps.iter().map(|d| d.name.clone()).collect();
             names.extend(closure_names.iter().cloned());
+            if path == "." {
+                names.extend(hoisted_to_root.iter().cloned());
+            }
             (path.clone(), names)
         })
         .collect();
@@ -130,15 +188,29 @@ pub async fn run(args: PruneArgs) -> miette::Result<()> {
     // `resolve_virtual_store_dir_for_cwd` honors the setting (or falls
     // back to `<modulesDir>/.aube` when unset) so prune lands on the
     // same directory the linker wrote to.
-    let modules_dir_name = super::resolve_modules_dir_name_for_cwd(&cwd);
     let aube_dir = super::resolve_virtual_store_dir_for_cwd(&cwd);
     if aube_dir.is_dir() {
         prune_aube_store(&aube_dir, &allowed_dep_paths, &mut stats)?;
     }
 
+    // A hoisted tree nests a package wherever its version conflicts with the
+    // one above, so a keep-set of names can't find it. The install recorded
+    // every place it put each package.
+    if matches!(linker, Some(crate::state::InstallLayoutMode::Hoisted))
+        && let Some(placements) = &placements
+    {
+        for (dep_path, dir) in placements.iter() {
+            if !filtered.packages.contains_key(dep_path) && dir.symlink_metadata().is_ok() {
+                super::remove_existing(dir)?;
+                stats.top_level += 1;
+            }
+        }
+    }
+
     // Walk each importer's top-level node_modules/ and remove stale direct
     // entries. `filtered.importers` has `"."` for the root; workspace entries
     // are relative paths like `"packages/app"`.
+    let managed = crate::state::managed_modules_dirs(&cwd, &modules_dir_name);
     for (importer_path, allowed) in &allowed_top_level {
         let importer_dir = if importer_path == "." {
             cwd.clone()
@@ -146,7 +218,7 @@ pub async fn run(args: PruneArgs) -> miette::Result<()> {
             cwd.join(importer_path)
         };
         let nm = importer_dir.join(&modules_dir_name);
-        if !nm.is_dir() {
+        if !nm.is_dir() || !nm.canonicalize().is_ok_and(|nm| managed.contains(&nm)) {
             continue;
         }
         // When `virtualStoreDir` lives directly under this importer's

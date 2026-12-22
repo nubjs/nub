@@ -1,9 +1,6 @@
 use tracing::trace;
 
-use crate::patches::{
-    applied_patches_sidecar_name, current_patch_hashes, read_applied_patches,
-    wipe_changed_patched_entries, write_applied_patches,
-};
+use crate::patches::{reconcile_patched_entries, record_applied_patches};
 use crate::pool::with_link_pool;
 use crate::sweep::{
     EntryState, classify_entry_state, classify_local_entry_state, is_physical_importer, mkdirp,
@@ -27,11 +24,9 @@ impl Linker {
             hashes: self.hashes.clone(),
             virtual_store_dir_max_length: self.virtual_store_dir_max_length,
             shamefully_hoist: self.shamefully_hoist,
-            public_hoist_patterns: self.public_hoist_patterns.clone(),
-            public_hoist_negations: self.public_hoist_negations.clone(),
+            public_hoist: self.public_hoist.clone(),
             hoist: self.hoist,
-            hoist_patterns: self.hoist_patterns.clone(),
-            hoist_negations: self.hoist_negations.clone(),
+            hoist_pattern: self.hoist_pattern.clone(),
             hoist_workspace_packages: self.hoist_workspace_packages,
             hoisting_limits: self.hoisting_limits,
             dedupe_direct_deps: self.dedupe_direct_deps,
@@ -130,7 +125,7 @@ impl Linker {
 
         // Reclaim space from prior aborted installs. A crash or
         // Ctrl+C between materialize_into and the atomic rename
-        // leaves `.tmp-<pid>-*` dirs in the virtual store. Sweep
+        // leaves `.tmp-*` dirs in the virtual store. Sweep
         // them now so the current install starts clean.
         sweep_stale_tmp_dirs(&aube_dir);
 
@@ -143,17 +138,11 @@ impl Linker {
         // set of scope prefixes and preserve any entry that matches.
         let mut root_dep_names: std::collections::HashSet<&str> =
             graph.root_deps().iter().map(|d| d.name.as_str()).collect();
-        if self.shamefully_hoist {
-            for pkg in graph.packages.values() {
-                root_dep_names.insert(pkg.name.as_str());
-            }
-        } else if !self.public_hoist_patterns.is_empty() {
-            for pkg in graph.packages.values() {
-                if pkg.local_source.is_none() && self.public_hoist_matches(&pkg.name) {
-                    root_dep_names.insert(pkg.name.as_str());
-                }
-            }
-        }
+        root_dep_names.extend(crate::hoisted_to_root(
+            graph,
+            self.shamefully_hoist,
+            &self.public_hoist,
+        ));
         // Preserve the virtual-store leaf name when `aube_dir` sits
         // directly under `nm`. With the default `.aube` the dotfile
         // check inside the sweep covers it, but a user who sets
@@ -170,27 +159,17 @@ impl Linker {
 
         let mut stats = LinkStats::default();
 
-        // Reconcile previously-applied patches against the current
-        // `self.patches` set. Without graph hashes (CI / no-global-store
-        // mode) the `.aube/<dep_path>` directory name doesn't change
-        // when a patch is added or removed, so the simple "exists?
-        // skip!" check would otherwise leave stale patched bytes in
-        // place after `aube patch-remove` or fail to apply a brand new
-        // patch after `aube patch-commit`. We track the per-`(name,
-        // version)` patch fingerprint in a sidecar file under
-        // `node_modules/` and wipe the matching `.aube/<dep_path>`
-        // entries whenever the fingerprint changes.
-        let prev_applied = read_applied_patches(&nm);
-        let curr_applied = current_patch_hashes(&self.patches);
-        if !self.use_global_virtual_store {
-            wipe_changed_patched_entries(
-                &aube_dir,
-                graph,
-                &prev_applied,
-                &curr_applied,
-                self.virtual_store_dir_max_length,
-            );
-        }
+        // `.aube/<dep_path>` is named by dep_path alone, so the "exists?
+        // skip!" checks below would keep stale bytes after `patch-remove`
+        // or never apply a new `patch-commit`. Wipe the entries whose patch
+        // changed first, in every layout (see `reconcile_patched_entries`).
+        let curr_applied = reconcile_patched_entries(
+            &nm,
+            &aube_dir,
+            graph,
+            &self.patches,
+            self.virtual_store_dir_max_length,
+        );
 
         let nested_link_targets = build_nested_link_targets(&project_dir, graph);
 
@@ -255,14 +234,7 @@ impl Linker {
                 continue;
             };
             let aube_entry = aube_dir.join(self.aube_dir_entry_name(dep_path));
-            // `file:` directories and portals are mutable while their
-            // dep_path is intentionally stable (it identifies the source
-            // path, not one generation of its contents). A full install has
-            // just re-imported the current tree, so replace the existing
-            // materialization instead of treating the path-keyed entry as a
-            // cache hit. The install-state warm path prevents this work when
-            // the source fingerprint is unchanged.
-            if matches!(local, LocalSource::Directory(_) | LocalSource::Portal(_)) {
+            if replaced_on_full_install(local) {
                 try_remove_entry(&aube_entry);
                 if aube_entry.exists() {
                     return Err(Error::Io(
@@ -277,7 +249,7 @@ impl Linker {
                 stats.packages_cached += 1;
                 crate::quarantine::strip_cached_entry(&aube_entry, &pkg.name, index);
             } else {
-                // Staged through `.tmp-<pid>-<id>` + atomic rename rather than
+                // Staged through `.tmp-*` + atomic rename rather than
                 // written straight into the final entry. A direct write that
                 // fails partway leaves a half-populated `<dep_path>/` behind —
                 // and the `exists()` gate above then reports that package as
@@ -376,7 +348,7 @@ impl Linker {
         } else {
             use rayon::prelude::*;
 
-            // `wipe_changed_patched_entries` above already removed any
+            // `reconcile_patched_entries` above already removed any
             // `.aube/<dep_path>` whose patch fingerprint changed since
             // the last install, so the existence check below will fall
             // through to `materialize_into` for those packages and
@@ -405,6 +377,13 @@ impl Linker {
                                 // deliberately omits this dep_path from
                                 // `package_indices` on the fast path, so
                                 // do the existence check first.
+                                self.reconcile_aube_dir_entry(
+                                    &aube_dir,
+                                    dep_path,
+                                    graph,
+                                    pkg,
+                                    nested_link_targets.as_ref(),
+                                )?;
                                 local_stats.packages_cached += 1;
                                 return Ok(local_stats);
                             }
@@ -467,13 +446,7 @@ impl Linker {
         // driver's responsibility to skip in this mode.
         if self.virtual_store_only {
             self.link_hidden_hoist(&aube_dir, graph)?;
-            if let Err(e) = write_applied_patches(&nm, &curr_applied) {
-                let sidecar = applied_patches_sidecar_name();
-                tracing::error!(
-                    code = aube_codes::errors::ERR_AUBE_PATCHES_TRACKING_WRITE,
-                    "failed to write {sidecar}: {e}. next install may miss stale patched entries"
-                );
-            }
+            record_applied_patches(&nm, &curr_applied);
             return Ok(stats);
         }
 
@@ -566,7 +539,7 @@ impl Linker {
         // everything else. Both use first-write-wins so direct deps
         // keep their symlinks and the pattern-matched names take
         // precedence over the bulk hoist.
-        if !self.public_hoist_patterns.is_empty() {
+        if !self.public_hoist.is_empty() {
             self.hoist_remaining_into(
                 &nm,
                 &aube_dir,
@@ -588,13 +561,7 @@ impl Linker {
         // root-level symlinks even on name clashes.
         self.link_hidden_hoist(&aube_dir, graph)?;
 
-        if let Err(e) = write_applied_patches(&nm, &curr_applied) {
-            let sidecar = applied_patches_sidecar_name();
-            tracing::error!(
-                code = aube_codes::errors::ERR_AUBE_PATCHES_TRACKING_WRITE,
-                "failed to write {sidecar}: {e}. next install may miss stale patched entries"
-            );
-        }
+        record_applied_patches(&nm, &curr_applied);
         Ok(stats)
     }
 
@@ -771,30 +738,21 @@ impl Linker {
         mkdirp(&root_nm)?;
 
         // Mirrors `link_all`. A crash or Ctrl+C between materialize and the
-        // atomic rename strands a `.tmp-<pid>-*` dir, and nothing else
+        // atomic rename strands a `.tmp-*` dir, and nothing else
         // reclaims them — `link_workspace` was missing this sweep entirely, so
         // its staged materializations leaked one per aborted install.
         sweep_stale_tmp_dirs(&aube_dir);
 
         let mut stats = LinkStats::default();
 
-        // Patch reconciliation. Mirrors `link_all`'s logic: wipe
-        // `.aube/<dep_path>` for any package whose patch fingerprint
-        // changed between the previous and current install. Only
-        // applies to per-project (non-gvs) mode because the gvs path
-        // already folds patches into the hashed `.aube/<dep_path>`
-        // name via `with_graph_hashes`.
-        let prev_applied = read_applied_patches(&root_nm);
-        let curr_applied = current_patch_hashes(&self.patches);
-        if !self.use_global_virtual_store {
-            wipe_changed_patched_entries(
-                &aube_dir,
-                graph,
-                &prev_applied,
-                &curr_applied,
-                self.virtual_store_dir_max_length,
-            );
-        }
+        // Patch reconciliation, shared with `link_all`.
+        let curr_applied = reconcile_patched_entries(
+            &root_nm,
+            &aube_dir,
+            graph,
+            &self.patches,
+            self.virtual_store_dir_max_length,
+        );
 
         let nested_link_targets = build_nested_link_targets(&root_dir, graph);
 
@@ -843,7 +801,7 @@ impl Linker {
                 continue;
             };
             let aube_entry = aube_dir.join(self.aube_dir_entry_name(dep_path));
-            if matches!(local, LocalSource::Directory(_) | LocalSource::Portal(_)) {
+            if replaced_on_full_install(local) {
                 try_remove_entry(&aube_entry);
                 if aube_entry.exists() {
                     return Err(Error::Io(
@@ -956,6 +914,13 @@ impl Linker {
                             let mut local_stats = LinkStats::default();
                             let aube_entry = aube_dir.join(self.aube_dir_entry_name(dep_path));
                             if aube_entry.exists() {
+                                self.reconcile_aube_dir_entry(
+                                    &aube_dir,
+                                    dep_path,
+                                    graph,
+                                    pkg,
+                                    nested_link_targets.as_ref(),
+                                )?;
                                 local_stats.packages_cached += 1;
                                 return Ok(local_stats);
                             }
@@ -1036,13 +1001,7 @@ impl Linker {
                 }
             }
             self.link_hidden_hoist(&aube_dir, graph)?;
-            if let Err(e) = write_applied_patches(&root_nm, &curr_applied) {
-                let sidecar = applied_patches_sidecar_name();
-                tracing::error!(
-                    code = aube_codes::errors::ERR_AUBE_PATCHES_TRACKING_WRITE,
-                    "failed to write {sidecar}: {e}. next install may miss stale patched entries"
-                );
-            }
+            record_applied_patches(&root_nm, &curr_applied);
             return Ok(stats);
         }
 
@@ -1103,17 +1062,11 @@ impl Linker {
             let mut preserve: std::collections::HashSet<&str> =
                 deps.iter().map(|d| d.name.as_str()).collect();
             if importer_path == "." {
-                if self.shamefully_hoist {
-                    for pkg in graph.packages.values() {
-                        preserve.insert(pkg.name.as_str());
-                    }
-                } else if !self.public_hoist_patterns.is_empty() {
-                    for pkg in graph.packages.values() {
-                        if pkg.local_source.is_none() && self.public_hoist_matches(&pkg.name) {
-                            preserve.insert(pkg.name.as_str());
-                        }
-                    }
-                }
+                preserve.extend(crate::hoisted_to_root(
+                    graph,
+                    self.shamefully_hoist,
+                    &self.public_hoist,
+                ));
             }
             let aube_leaf_here = if importer_path == "." {
                 aube_dir_leaf_root.as_deref()
@@ -1286,7 +1239,7 @@ impl Linker {
         // selective public-hoist-pattern first so matched names take
         // precedence, then `shamefully_hoist` sweeps up everything
         // else.
-        if !self.public_hoist_patterns.is_empty() {
+        if !self.public_hoist.is_empty() {
             self.hoist_remaining_into(
                 &root_nm,
                 &aube_dir,
@@ -1321,13 +1274,7 @@ impl Linker {
         // here is sufficient for the whole workspace.
         self.link_hidden_hoist(&aube_dir, graph)?;
 
-        if let Err(e) = write_applied_patches(&root_nm, &curr_applied) {
-            let sidecar = applied_patches_sidecar_name();
-            tracing::error!(
-                code = aube_codes::errors::ERR_AUBE_PATCHES_TRACKING_WRITE,
-                "failed to write {sidecar}: {e}. next install may miss stale patched entries"
-            );
-        }
+        record_applied_patches(&root_nm, &curr_applied);
         Ok(stats)
     }
 
@@ -1417,6 +1364,7 @@ impl Linker {
             let local_is_real_dir = aube_util::fs::is_real_dir(&local_aube_entry);
             if store_pkg_dir.exists() && local_is_real_dir {
                 // Both placements already correct.
+                self.reconcile_aube_dir_entry(aube_dir, dep_path, graph, pkg, nested_link_targets)?;
                 local_stats.packages_cached += 1;
                 return Ok(local_stats);
             }
@@ -1459,6 +1407,7 @@ impl Linker {
                 // still in hand here, so strip it too rather than
                 // leave the two halves of one branch inconsistent.
                 crate::quarantine::strip_cached_entry(&local_aube_entry, &pkg.name, index);
+                self.reconcile_aube_dir_entry(aube_dir, dep_path, graph, pkg, nested_link_targets)?;
                 return Ok(local_stats);
             }
             // Drop a stale shared-store symlink/junction left by
@@ -1522,7 +1471,9 @@ impl Linker {
         };
 
         if matches!(state, EntryState::Fresh) {
-            if !project_local {
+            if project_local {
+                self.reconcile_aube_dir_entry(aube_dir, dep_path, graph, pkg, nested_link_targets)?;
+            } else {
                 self.reconcile_virtual_store_entry(dep_path, pkg, nested_link_targets)?;
             }
             local_stats.packages_cached += 1;
@@ -1601,7 +1552,7 @@ impl Linker {
     /// Populate (or sweep) the project-local hidden modules directory at
     /// `aube_dir/node_modules/<name>`. When `self.hoist` is enabled,
     /// walks every non-local package in the graph and creates a symlink
-    /// for names that match `hoist_patterns` into each corresponding
+    /// for names that match `hoist_pattern` into each corresponding
     /// virtual-store package entry.
     /// When disabled, wipes the directory so previously-hoisted
     /// symlinks don't keep resolving through Node's parent walk.
@@ -1692,63 +1643,15 @@ impl Linker {
     /// deduplicated by name — pnpm's undeclared-import version choice when the
     /// app and a transitive dep bring different versions of the same name.
     /// `select` is the per-name gate: `hoist_matches` for the pattern-driven
-    /// GVS-off tree, `|_| true` for the blanket collective tree.
-    ///
-    /// Claim order mirrors pnpm's hoist sort ("by depth and then
-    /// alphabetically"): root direct dependencies reserve their name first, then
-    /// the SHALLOWEST copy of each remaining name wins, dep_path breaking a tie.
-    /// Sweeping `graph.packages` instead claims in dep_path order, which tracks
-    /// nothing about the graph — `1.0.0` beats `2.0.0` while `10.0.0` beats
-    /// `9.0.0`. Shallowest-wins reproduces what a hoisted npm install leaves at
-    /// top level, which is the resolution a phantom-importing author relied on.
-    ///
-    /// Divergence from pnpm: pnpm ranks a candidate by its PARENT's depth and
-    /// ties on the parent's node id; this ranks by the candidate's own depth and
-    /// ties on its own dep_path. Root priority is NOT a divergence — pnpm
-    /// pre-reserves the root importer's aliases the same way.
+    /// GVS-off tree, `|_| true` for the blanket collective tree. The order is
+    /// [`LockfileGraph::hoist_order`], which also picks the copy an unresolved
+    /// optional peer is linked to.
     fn collect_hidden_hoist_packages<'g>(
         &self,
         graph: &'g LockfileGraph,
         select: &dyn Fn(&str) -> bool,
     ) -> Vec<(&'g str, &'g LockedPackage)> {
-        // FxHashSet over the borrowed name (lives for the lockfile graph
-        // lifetime) drops the SipHash overhead and the per-insert `String`
-        // clone the `HashSet<String>` version forced.
-        let mut claimed: rustc_hash::FxHashSet<&str> = rustc_hash::FxHashSet::default();
-        let mut packages = Vec::new();
-        for direct in graph.root_deps() {
-            let Some(pkg) = graph.packages.get(&direct.dep_path) else {
-                continue;
-            };
-            if pkg.local_source.is_some() || !select(&pkg.name) {
-                continue;
-            }
-            if claimed.insert(pkg.name.as_str()) {
-                packages.push((direct.dep_path.as_str(), pkg));
-            }
-        }
-
-        let depths = graph.dependency_depths();
-        let mut candidates: Vec<(&'g str, &'g LockedPackage)> = graph
-            .packages
-            .iter()
-            .filter(|(_, pkg)| pkg.local_source.is_none() && select(&pkg.name))
-            .map(|(dep_path, pkg)| (dep_path.as_str(), pkg))
-            .collect();
-        // Unreachable sorts last rather than being dropped: it is still a real
-        // package in the graph, and a name nothing else claims should get its
-        // alias rather than none at all.
-        candidates.sort_by(|(a, _), (b, _)| {
-            let a_depth = depths.get(a).copied().unwrap_or(usize::MAX);
-            let b_depth = depths.get(b).copied().unwrap_or(usize::MAX);
-            a_depth.cmp(&b_depth).then_with(|| a.cmp(b))
-        });
-        for (dep_path, pkg) in candidates {
-            if claimed.insert(pkg.name.as_str()) {
-                packages.push((dep_path, pkg));
-            }
-        }
-        packages
+        graph.hoist_order(select)
     }
 
     /// Wipe then repopulate a hidden hoist tree at `hidden_root/node_modules/`
@@ -1938,14 +1841,14 @@ impl Linker {
         workspace_dirs: &BTreeMap<String, PathBuf>,
         stats: &mut LinkStats,
     ) -> Result<(), Error> {
-        if !self.shamefully_hoist && self.public_hoist_patterns.is_empty() {
+        if !self.shamefully_hoist && self.public_hoist.is_empty() {
             return Ok(());
         }
         let direct_dep_names: std::collections::HashSet<&str> =
             graph.root_deps().iter().map(|d| d.name.as_str()).collect();
 
         for (name, ws_dir) in workspace_dirs {
-            if !self.shamefully_hoist && !self.public_hoist_matches(name) {
+            if !crate::hoists_workspace_member(name, self.shamefully_hoist, &self.public_hoist) {
                 continue;
             }
             // The root importer is not its own dependency, and a direct dep
@@ -2005,6 +1908,21 @@ impl Linker {
 /// symlink, Windows normalizes to an absolute path before calling
 /// `junction::create`. A plain `read_link == expected` check that
 /// works on Unix would miss every warm run on Windows.
+/// Whether a project-local entry for `local` is materialized again on every
+/// full install rather than kept as a cache hit. `file:` directories,
+/// tarballs and portals are mutable while their dep_path is intentionally
+/// stable (it identifies the source path, not one generation of its
+/// contents), and a git-prepared package's dep_path names a commit that
+/// imports with or without the output of its `prepare`. A full install has
+/// just re-imported them. The install-state warm path prevents this work when
+/// the source fingerprint is unchanged.
+fn replaced_on_full_install(local: &LocalSource) -> bool {
+    matches!(
+        local,
+        LocalSource::Directory(_) | LocalSource::Tarball(_) | LocalSource::Portal(_)
+    ) || local.is_git_prepared()
+}
+
 pub(crate) fn reconcile_top_level_link(
     link_path: &Path,
     expected_target: &Path,

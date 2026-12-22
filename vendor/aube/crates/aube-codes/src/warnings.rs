@@ -8,7 +8,6 @@
 use crate::CodeMeta;
 
 // ── pnpmfile / hooks ────────────────────────────────────────────────
-pub const WARN_AUBE_PNPMFILE_NOT_FOUND: &str = "WARN_AUBE_PNPMFILE_NOT_FOUND";
 pub const WARN_AUBE_PNPMFILE_STDERR_FORWARDER: &str = "WARN_AUBE_PNPMFILE_STDERR_FORWARDER";
 pub const WARN_AUBE_PNPMFILE_CHECKSUM_FAILED: &str = "WARN_AUBE_PNPMFILE_CHECKSUM_FAILED";
 pub const WARN_AUBE_HOOK_IMPORTER_MUTATED: &str = "WARN_AUBE_HOOK_IMPORTER_MUTATED";
@@ -28,6 +27,7 @@ pub const WARN_AUBE_DEPRECATED_PACKAGE_SUMMARY: &str = "WARN_AUBE_DEPRECATED_PAC
 #[rustfmt::skip] pub const WARN_AUBE_SUSPICIOUS_LIFECYCLE_SCRIPT: &str = "WARN_AUBE_SUSPICIOUS_LIFECYCLE_SCRIPT";
 #[rustfmt::skip] pub const WARN_AUBE_WINDOWS_JOB_OBJECT_UNAVAILABLE: &str = "WARN_AUBE_WINDOWS_JOB_OBJECT_UNAVAILABLE";
 pub const WARN_AUBE_MISSING_INTEGRITY: &str = "WARN_AUBE_MISSING_INTEGRITY";
+pub const WARN_AUBE_ADD_ROLLBACK_FAILED: &str = "WARN_AUBE_ADD_ROLLBACK_FAILED";
 pub const WARN_AUBE_CACHE_WRITE_FAILED: &str = "WARN_AUBE_CACHE_WRITE_FAILED";
 pub const WARN_AUBE_CLONE_STRATEGY_FALLBACK: &str = "WARN_AUBE_CLONE_STRATEGY_FALLBACK";
 pub const WARN_AUBE_LTHASH_MISMATCH: &str = "WARN_AUBE_LTHASH_MISMATCH";
@@ -103,6 +103,7 @@ pub const WARN_AUBE_INVALID_CLIENT_CERT: &str = "WARN_AUBE_INVALID_CLIENT_CERT";
 // ── resolver ────────────────────────────────────────────────────────
 pub const WARN_AUBE_UNSUPPORTED_PLATFORM_INSTALL: &str = "WARN_AUBE_UNSUPPORTED_PLATFORM_INSTALL";
 #[rustfmt::skip] pub const WARN_AUBE_SKIPPED_OPTIONAL_NO_MATCHING_VERSION: &str = "WARN_AUBE_SKIPPED_OPTIONAL_NO_MATCHING_VERSION";
+#[rustfmt::skip] pub const WARN_AUBE_SKIPPED_OPTIONAL_OFFLINE: &str = "WARN_AUBE_SKIPPED_OPTIONAL_OFFLINE";
 pub const WARN_AUBE_EXOTIC_SUBDEP_SKIPPED: &str = "WARN_AUBE_EXOTIC_SUBDEP_SKIPPED";
 pub const WARN_AUBE_PEER_DEDUPE_COLLISION: &str = "WARN_AUBE_PEER_DEDUPE_COLLISION";
 #[rustfmt::skip] pub const WARN_AUBE_TRUST_DOWNGRADE_SKIPPED: &str = "WARN_AUBE_TRUST_DOWNGRADE_SKIPPED";
@@ -176,12 +177,6 @@ pub mod category {
 /// self-tests in `lib.rs`. New codes must be added here.
 pub const ALL: &[CodeMeta] = &[
     // pnpmfile / hooks
-    CodeMeta {
-        name: WARN_AUBE_PNPMFILE_NOT_FOUND,
-        category: category::PNPMFILE_HOOKS,
-        description: "A pnpmfile path (CLI arg, workspace setting, global) pointed at a missing file.",
-        exit_code: None,
-    },
     CodeMeta {
         name: WARN_AUBE_PNPMFILE_STDERR_FORWARDER,
         category: category::PNPMFILE_HOOKS,
@@ -277,6 +272,12 @@ pub const ALL: &[CodeMeta] = &[
         name: WARN_AUBE_WINDOWS_JOB_OBJECT_UNAVAILABLE,
         category: category::INSTALL_LIFECYCLE,
         description: "Windows: couldn't create or assign a kill-on-job-close job object for a lifecycle script. The script still runs, but on abort/failure its grandchildren (node-gyp / MSBuild / node) may be orphaned. Usually caused by a restrictive parent job or enterprise policy.",
+        exit_code: None,
+    },
+    CodeMeta {
+        name: WARN_AUBE_ADD_ROLLBACK_FAILED,
+        category: category::INSTALL_LIFECYCLE,
+        description: "An `add` failed and a project file it had changed could not be put back.",
         exit_code: None,
     },
     CodeMeta {
@@ -603,6 +604,12 @@ pub const ALL: &[CodeMeta] = &[
         name: WARN_AUBE_SKIPPED_OPTIONAL_NO_MATCHING_VERSION,
         category: category::RESOLVER,
         description: "No version of an optional dep matched its range, so the dep was skipped instead of failing the install.",
+        exit_code: None,
+    },
+    CodeMeta {
+        name: WARN_AUBE_SKIPPED_OPTIONAL_OFFLINE,
+        category: category::RESOLVER,
+        description: "An offline install skipped an optional dep from a yarn v1 lockfile whose files are not in the store, instead of failing the install.",
         exit_code: None,
     },
     CodeMeta {

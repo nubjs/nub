@@ -29,11 +29,9 @@ impl Linker {
             hashes: None,
             virtual_store_dir_max_length: DEFAULT_VIRTUAL_STORE_DIR_MAX_LENGTH,
             shamefully_hoist: false,
-            public_hoist_patterns: Vec::new(),
-            public_hoist_negations: Vec::new(),
+            public_hoist: NamePatterns::default(),
             hoist: true,
-            hoist_patterns: vec![glob::Pattern::new("*").expect("'*' is a valid glob pattern")],
-            hoist_negations: Vec::new(),
+            hoist_pattern: NamePatterns::new(&["*".to_string()]),
             hoist_workspace_packages: true,
             hoisting_limits: HoistingLimits::None,
             dedupe_direct_deps: false,
@@ -45,12 +43,11 @@ impl Linker {
             no_integrity_read_keys: std::collections::BTreeMap::new(),
             link_progress: None,
             disk_materialize: crate::PackageNameMatcher::default(),
-            reusable_hoisted: std::collections::HashSet::new(),
+            reusable_hoisted: crate::ReusableHoisted::default(),
         }
     }
 
-    /// Vouch that these dep paths are already correctly and completely placed
-    /// on disk, letting the hoisted pass skip its wipe-and-refill for them.
+    /// Vouch that these placements are already correct and complete on disk, letting the hoisted pass skip its wipe-and-refill for them.
     ///
     /// The caller owns this judgement (see the field docs on [`Linker`]): it
     /// has to combine an unchanged content fingerprint with proof that the
@@ -58,8 +55,8 @@ impl Linker {
     /// actually partial would leave that package permanently broken, so the
     /// driver errs toward not vouching. Standalone aube never calls this, so
     /// the set stays empty and the hoisted pass is unchanged.
-    pub fn with_reusable_hoisted(mut self, dep_paths: std::collections::HashSet<String>) -> Self {
-        self.reusable_hoisted = dep_paths;
+    pub fn with_reusable_hoisted(mut self, reusable: crate::ReusableHoisted) -> Self {
+        self.reusable_hoisted = reusable;
         self
     }
 
@@ -257,11 +254,7 @@ impl Linker {
     /// pnpm), so a typo in `.npmrc` degrades to "not hoisted" instead
     /// of failing the install.
     pub fn with_public_hoist_pattern(mut self, patterns: &[String]) -> Self {
-        push_glob_patterns(
-            patterns,
-            &mut self.public_hoist_patterns,
-            &mut self.public_hoist_negations,
-        );
+        self.public_hoist = NamePatterns::new(patterns);
         self
     }
 
@@ -285,13 +278,7 @@ impl Linker {
     /// empty list or only-negation list means "hoist nothing";
     /// leaving this unconfigured keeps the default `*` match.
     pub fn with_hoist_pattern(mut self, patterns: &[String]) -> Self {
-        self.hoist_patterns.clear();
-        self.hoist_negations.clear();
-        push_glob_patterns(
-            patterns,
-            &mut self.hoist_patterns,
-            &mut self.hoist_negations,
-        );
+        self.hoist_pattern = NamePatterns::new(patterns);
         self
     }
 
@@ -334,7 +321,7 @@ impl Linker {
     /// patterns, or when no positive pattern matches. Matching is
     /// case-insensitive, matching pnpm.
     pub(crate) fn hoist_matches(&self, pkg_name: &str) -> bool {
-        self.hoist && matches_with_negations(pkg_name, &self.hoist_patterns, &self.hoist_negations)
+        self.hoist && self.hoist_pattern.matches(pkg_name)
     }
 
     /// Whether `pkg_name` should be promoted to the root
@@ -343,11 +330,7 @@ impl Linker {
     /// matches a positive pattern is still rejected if any negation
     /// also matches. Matching is case-insensitive.
     pub(crate) fn public_hoist_matches(&self, pkg_name: &str) -> bool {
-        matches_with_negations(
-            pkg_name,
-            &self.public_hoist_patterns,
-            &self.public_hoist_negations,
-        )
+        self.public_hoist.matches(pkg_name)
     }
 
     /// Override the virtual-store directory name length cap. Primarily
@@ -432,6 +415,61 @@ impl Linker {
         self.patches = patches;
         self
     }
+}
+
+/// A `hoist-pattern` or `public-hoist-pattern`: globs matched against package
+/// names, case-insensitively, where a leading `!` negates. Invalid patterns
+/// are dropped (pnpm parity), so a typo degrades to "not hoisted".
+#[derive(Debug, Clone, Default)]
+pub struct NamePatterns {
+    positives: Vec<glob::Pattern>,
+    negations: Vec<glob::Pattern>,
+}
+
+impl NamePatterns {
+    pub fn new(patterns: &[String]) -> Self {
+        let mut names = Self::default();
+        push_glob_patterns(patterns, &mut names.positives, &mut names.negations);
+        names
+    }
+
+    /// No positive pattern, so nothing matches.
+    pub fn is_empty(&self) -> bool {
+        self.positives.is_empty()
+    }
+
+    pub fn matches(&self, name: &str) -> bool {
+        matches_with_negations(name, &self.positives, &self.negations)
+    }
+}
+
+/// The names an install links into the root `node_modules` beyond the root's
+/// own dependencies: every package under `shamefully-hoist`, otherwise the
+/// non-local ones `public-hoist-pattern` matches.
+pub fn hoisted_to_root<'g>(
+    graph: &'g aube_lockfile::LockfileGraph,
+    shamefully_hoist: bool,
+    public_hoist: &NamePatterns,
+) -> Vec<&'g str> {
+    graph
+        .packages
+        .values()
+        .filter(|pkg| {
+            shamefully_hoist || (pkg.local_source.is_none() && public_hoist.matches(&pkg.name))
+        })
+        .map(|pkg| pkg.name.as_str())
+        .collect()
+}
+
+/// Whether `hoist-workspace-packages` links workspace member `name` into the
+/// root `node_modules`: every member under `shamefully-hoist`, otherwise the
+/// ones `public-hoist-pattern` matches. A member needn't be in the graph.
+pub fn hoists_workspace_member(
+    name: &str,
+    shamefully_hoist: bool,
+    public_hoist: &NamePatterns,
+) -> bool {
+    shamefully_hoist || public_hoist.matches(name)
 }
 
 fn push_glob_patterns(

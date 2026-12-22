@@ -110,13 +110,23 @@ pub fn registry_config(root: &std::path::Path) -> RegistryConfig {
         .find_map(|(path, trusted)| read_npmrc_key(path, "registry").map(|r| (Some(r), *trusted)))
         .unwrap_or((None, false));
     let user_registry = home_npmrc().and_then(|p| read_npmrc_key(&p, "registry"));
+    let env = crate::incumbent::env_config();
+    let env_registry = env
+        .iter()
+        .rev()
+        .find(|(k, v)| k == "registry" && !v.trim().is_empty())
+        .map(|(_, v)| v.clone());
     let base = resolve_base(
-        env_nonempty("npm_config_registry"),
+        env_registry.clone(),
         project_registry,
         user_registry,
         project_trusted,
     );
-    let auth = npmrc_auth_for(&project, &base);
+    let auth = npmrc_auth_for(
+        &project,
+        &env_auth_text(&env, env_registry.as_deref()),
+        &base,
+    );
     RegistryConfig { base, auth }
 }
 
@@ -146,11 +156,23 @@ pub fn registry_config(root: &std::path::Path) -> RegistryConfig {
 /// `.npmrc` plus, per incumbent, the invoking member's
 /// ([`crate::workspace::npmrc::project_npmrc_paths`]). Each carries its own trust,
 /// so the opt-in re-trusts only the file it names. Returned lowest precedence first.
+///
+/// A project file that IS the user rc (`NPM_CONFIG_USERCONFIG` naming the
+/// project's `.npmrc`, or a project at `$HOME`) is left out: it is read once, as
+/// the user file, the way the install engine dedupes it.
 fn project_npmrc_layers(root: &std::path::Path) -> Vec<(PathBuf, bool)> {
+    project_npmrc_layers_beside(root, home_npmrc().as_deref())
+}
+
+fn project_npmrc_layers_beside(
+    root: &std::path::Path,
+    user_rc: Option<&Path>,
+) -> Vec<(PathBuf, bool)> {
     let auth_file = env_nonempty("PNPM_CONFIG_NPMRC_AUTH_FILE");
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     crate::workspace::npmrc::project_npmrc_paths(root)
         .into_iter()
+        .filter(|path| !user_rc.is_some_and(|user| same_file(path, user)))
         .map(|path| {
             let trusted = auth_file
                 .as_deref()
@@ -158,6 +180,15 @@ fn project_npmrc_layers(root: &std::path::Path) -> Vec<(PathBuf, bool)> {
             (path, trusted)
         })
         .collect()
+}
+
+/// Whether two paths name one physical file: canonical paths when both resolve,
+/// else the paths as written.
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
 }
 
 /// PURE: does the configured `PNPM_CONFIG_NPMRC_AUTH_FILE` path point AT the
@@ -179,30 +210,24 @@ fn auth_file_trusts_project(configured: &str, cwd: &Path, project_rc: &Path) -> 
     }
 }
 
-/// The user-level `~/.npmrc` path, if a home directory resolves.
+/// The user-level `.npmrc`: `NPM_CONFIG_USERCONFIG` when set, else `~/.npmrc` —
+/// the file the install engine reads (asked through [`crate::incumbent`]).
 fn home_npmrc() -> Option<PathBuf> {
-    dirs_next::home_dir().map(|h| h.join(".npmrc"))
+    crate::incumbent::user_npmrc()
 }
 
 /// Read a single `key=value` setting from ONE `.npmrc` file — no project→user
 /// fallback, no `${VAR}` expansion (the caller applies trust-aware expansion).
-/// Surrounding quotes are stripped and a blank value is treated as absent, matching
+/// The last assignment wins and a blank value is treated as absent, matching
 /// [`crate::workspace::scripts::npmrc_value`]. Kept local so registry resolution can
 /// read the PROJECT and USER files independently and expand each per its trust.
 fn read_npmrc_key(path: &std::path::Path, key: &str) -> Option<String> {
     let content = std::fs::read_to_string(path).ok()?;
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if let Some((k, value)) = trimmed.split_once('=')
-            && k.trim() == key
-        {
-            let value = value.trim().trim_matches('"').trim_matches('\'');
-            if !value.is_empty() {
-                return Some(value.to_string());
-            }
-        }
-    }
-    None
+    aube_npmrc::entries(&content)
+        .into_iter()
+        .rfind(|(k, _)| k == key)
+        .map(|(_, value)| value)
+        .filter(|value| !value.is_empty())
 }
 
 /// PURE base selection for the ecosystem-standard stack (the COREPACK override is
@@ -265,30 +290,16 @@ fn interpolate_env(value: &str) -> String {
     interpolate_with(value, |name| std::env::var(name).ok())
 }
 
-/// Expand `${VAR}` references in an `.npmrc` / env value, the way npm does, using
-/// `lookup` to resolve each name (PURE — the env source is injected so the
-/// expansion rules are unit-tested without mutating the process environment). An
-/// undefined variable expands to the empty string (npm's behavior); `$VAR`
-/// without braces is left verbatim (npm only interpolates the braced form). The
-/// common shapes are `${NPM_TOKEN}` in a token line and `${HOME}` in a path.
-fn interpolate_with(value: &str, mut lookup: impl FnMut(&str) -> Option<String>) -> String {
-    let mut out = String::with_capacity(value.len());
-    let bytes = value.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-            if let Some(close) = value[i + 2..].find('}') {
-                let name = &value[i + 2..i + 2 + close];
-                out.push_str(&lookup(name).unwrap_or_default());
-                i = i + 2 + close + 1;
-                continue;
-            }
-        }
-        let ch = value[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
+/// Expand `${VAR}` references in an `.npmrc` / env value through `lookup` (PURE,
+/// so the rules are unit-tested without mutating the process environment).
+///
+/// An unset variable reads as empty, pnpm 11's reading, rather than npm's
+/// literal `${VAR}`: this resolves the registry and credential that fetch a
+/// package manager itself, before any project's major is known, and a
+/// `${NPM_TOKEN}` line on a machine without the variable then fetches
+/// anonymously instead of sending the placeholder as a token.
+fn interpolate_with(value: &str, lookup: impl FnMut(&str) -> Option<String>) -> String {
+    aube_npmrc::expand(value, aube_npmrc::Env::Pnpm11, lookup)
 }
 
 /// Collect every line of the relevant `.npmrc` files (project, then `~/.npmrc`)
@@ -296,7 +307,36 @@ fn interpolate_with(value: &str, mut lookup: impl FnMut(&str) -> Option<String>)
 /// matching `registry_base`. This is npm's nerfDart resolution: an auth line is
 /// keyed by a registry URL minus its scheme (`//npm.example.com/path/:_authToken`),
 /// and the most-specific (longest) matching prefix wins.
-fn npmrc_auth_for(project: &[(PathBuf, bool)], registry_base: &str) -> Option<Auth> {
+/// The environment's auth entries as `.npmrc` text: `//host/:key=value` lines
+/// as the environment scoped them (`YARN_NPM_AUTH_TOKEN` arrives scoped to
+/// `YARN_NPM_REGISTRY_SERVER`), and an unscoped `_authToken` / `_auth` (Bun's
+/// `BUN_CONFIG_TOKEN`) scoped to the registry the environment names, the only
+/// one it can mean. With no environment registry an unscoped credential is
+/// dropped rather than sent to whatever host the files pick.
+fn env_auth_text(env: &[(String, String)], env_registry: Option<&str>) -> String {
+    let mut text = String::new();
+    for (key, value) in env {
+        let key = if key.starts_with("//") {
+            key.clone()
+        } else if matches!(key.as_str(), "_authToken" | "_auth")
+            && let Some(registry) = env_registry
+        {
+            format!("{}/:{key}", nerf_dart(registry))
+        } else {
+            continue;
+        };
+        let line = format!("{}={}", aube_npmrc::encode(&key), aube_npmrc::encode(value));
+        text.push_str(&line);
+        text.push('\n');
+    }
+    text
+}
+
+fn npmrc_auth_for(
+    project: &[(PathBuf, bool)],
+    env_auth: &str,
+    registry_base: &str,
+) -> Option<Auth> {
     let project: Vec<(String, bool)> = project
         .iter()
         .map(|(path, trusted)| (std::fs::read_to_string(path).unwrap_or_default(), *trusted))
@@ -313,6 +353,8 @@ fn npmrc_auth_for(project: &[(PathBuf, bool)], registry_base: &str) -> Option<Au
         .map(|(text, trusted)| (text.as_str(), *trusted))
         .collect();
     sources.push((&user, true));
+    // The environment outranks both files, as it does for the registry URL.
+    sources.push((env_auth, true));
     parse_npmrc_auth(&sources, registry_base, |name| std::env::var(name).ok())
 }
 
@@ -338,8 +380,9 @@ fn parse_npmrc_auth(
     registry_base: &str,
     mut lookup: impl FnMut(&str) -> Option<String>,
 ) -> Option<Auth> {
-    // The base, scheme-stripped and trailing-slash-trimmed: `//host/path`.
-    let base_nerf = strip_scheme(registry_base).trim_end_matches('/');
+    // The base in nerfDart form: `//host/path`.
+    let base_nerf = nerf_dart(registry_base);
+    let base_nerf = base_nerf.as_str();
 
     // Group auth fields by their `//host[/path]` prefix.
     #[derive(Default)]
@@ -351,21 +394,27 @@ fn parse_npmrc_auth(
     }
     let mut by_prefix: rustc_hash::FxHashMap<String, Fields> = rustc_hash::FxHashMap::default();
 
-    // Flatten the layers to one `(line, trusted)` stream, low precedence first, so
+    // Flatten the layers to one `(entry, trusted)` stream, low precedence first, so
     // a later layer's field overwrites an earlier one for the same prefix (npm's
-    // last-writer-wins) while each line keeps its source's trust.
-    let lines = sources
-        .iter()
-        .flat_map(|(npmrc, trusted)| npmrc.lines().map(move |line| (line, *trusted)));
-    for (line, trusted) in lines {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-            continue;
-        }
-        let Some((key, raw_val)) = line.split_once('=') else {
-            continue;
+    // last-writer-wins) while each entry keeps its source's trust.
+    let entries = sources.iter().flat_map(|(npmrc, trusted)| {
+        aube_npmrc::entries(npmrc)
+            .into_iter()
+            .map(move |entry| (entry, *trusted))
+    });
+    for ((key, raw), trusted) in entries {
+        // Trust-aware expansion, of the key as of the value (as the engine
+        // does): only a trusted source interpolates `${VAR}`; an untrusted
+        // (repo-controlled) line stays literal so a committed secret
+        // placeholder can never resolve to the caller's environment.
+        let (key, val) = if trusted {
+            (
+                interpolate_with(&key, &mut lookup),
+                interpolate_with(&raw, &mut lookup),
+            )
+        } else {
+            (key, raw)
         };
-        let key = key.trim();
         // Only `//…:field` lines carry auth. The prefix is everything before the
         // final `:` that introduces the field name.
         if !key.starts_with("//") {
@@ -374,17 +423,8 @@ fn parse_npmrc_auth(
         let Some((prefix, field)) = key.rsplit_once(':') else {
             continue;
         };
-        let prefix = prefix.trim_end_matches('/');
-        let raw = raw_val.trim().trim_matches('"').trim_matches('\'');
-        // Trust-aware expansion: only a trusted source interpolates `${VAR}`; an
-        // untrusted (repo-controlled) value stays literal so a committed secret
-        // placeholder can never resolve to the caller's environment.
-        let val = if trusted {
-            interpolate_with(raw, &mut lookup)
-        } else {
-            raw.to_string()
-        };
-        let entry = by_prefix.entry(prefix.to_string()).or_default();
+        let prefix = nerf_dart_key(prefix, registry_base);
+        let entry = by_prefix.entry(prefix).or_default();
         match field {
             "_authToken" => entry.auth_token = Some(val),
             "_auth" => entry.auth_basic = Some(val),
@@ -394,9 +434,19 @@ fn parse_npmrc_auth(
         }
     }
 
-    // Longest `//host[/path]` prefix that is a prefix of the base wins.
+    // Longest `//host[/path]` prefix that is a prefix of the base AND carries a
+    // credential wins — the engine's `has_credential_material` rule. A
+    // path-scoped entry holding only TLS settings (`cafile`), or a username with
+    // no `_password` key, must not shadow the host's token. A `_password` key
+    // that is present but empty completes the pair (`user:`), as in the engine.
+    let has_credential = |f: &Fields| {
+        let set = |v: &Option<String>| v.as_ref().is_some_and(|v| !v.is_empty());
+        set(&f.auth_token) || set(&f.auth_basic) || (set(&f.username) && f.password.is_some())
+    };
     let best = by_prefix
-        .keys()
+        .iter()
+        .filter(|(_, fields)| has_credential(fields))
+        .map(|(prefix, _)| prefix)
         .filter(|prefix| {
             let p = prefix.trim_start_matches("//");
             let base = base_nerf.trim_start_matches("//");
@@ -421,6 +471,25 @@ fn parse_npmrc_auth(
     None
 }
 
+/// npm's nerfDart form of a registry URL, `//host[:port]/path`, as the engine
+/// keys it ([`aube_npmrc::registry_key`]) without the trailing slash, which
+/// the prefix match in [`parse_npmrc_auth`] does not want.
+fn nerf_dart(url: &str) -> String {
+    aube_npmrc::registry_key(url)
+        .trim_end_matches('/')
+        .to_string()
+}
+
+/// The same form for an `.npmrc` credential key, which carries no scheme:
+/// only the default port of the registry it is matched against is dropped, so
+/// `//host:443/npm/` and `//host/npm/` are one key for an https registry.
+fn nerf_dart_key(key: &str, registry: &str) -> String {
+    let default_port = aube_npmrc::default_port(registry);
+    aube_npmrc::credential_key(key, default_port.as_slice())
+        .trim_end_matches('/')
+        .to_string()
+}
+
 /// npm stores `:_password` base64-encoded; decode it back to plaintext before
 /// re-encoding `user:pass`. A value that doesn't decode (someone wrote a literal)
 /// is used verbatim — fail-soft, since a malformed password line shouldn't abort
@@ -432,23 +501,20 @@ fn decode_npmrc_password(b64: &str) -> String {
     }
 }
 
-/// Strip the `https:` / `http:` scheme, leaving the `//host/path` nerfDart form
-/// npm keys auth lines by. A value with no scheme is returned unchanged.
-fn strip_scheme(url: &str) -> &str {
-    url.strip_prefix("https:")
-        .or_else(|| url.strip_prefix("http:"))
-        .unwrap_or(url)
-}
-
 /// Rewrite a packument's `dist.tarball` so it is fetched from the SAME registry
 /// the packument came from. `dist.tarball` is an ABSOLUTE URL that the publisher
 /// (or a replicating mirror) often hardcodes to the public registry even when the
 /// packument was served by a private mirror — so a mirrored/air-gapped install
 /// would otherwise download the tarball from the wrong (often unreachable) host.
-/// npm/pnpm rewrite the origin: keep the path + query, swap scheme+host+port to
-/// the configured registry's. Only rewritten when a NON-public registry is
-/// configured; a public-registry config leaves the URL untouched (the common
-/// case, and the safe one — never redirect a public tarball).
+/// The origin is swapped to the configured registry's, and a registry that
+/// lives under a path (`https://host/artifactory/api/npm/npm`) keeps that path:
+/// `…/pnpm/-/pnpm-10.0.0.tgz` on the public registry becomes
+/// `https://host/artifactory/api/npm/npm/pnpm/-/pnpm-10.0.0.tgz`, as corepack
+/// rewrites it (npm's origin-only swap drops the prefix and 404s there). A tarball
+/// path that already starts with the registry's path keeps it as is. Only
+/// rewritten when a NON-public registry is configured; a public-registry config
+/// leaves the URL untouched (the common case, and the safe one — never redirect a
+/// public tarball).
 fn rewrite_tarball_origin(tarball: &str, registry_base: &str) -> String {
     // No rewrite when the configured registry is the public one.
     if origin_of(registry_base) == Some(origin_of(PUBLIC_REGISTRY).unwrap()) {
@@ -461,9 +527,16 @@ fn rewrite_tarball_origin(tarball: &str, registry_base: &str) -> String {
     if reg_origin == tar_origin {
         return tarball.to_string(); // already on the mirror
     }
-    // Swap the origin (scheme+host[+port]); keep the rest of the URL verbatim.
     let rest = &tarball[tar_origin.len()..];
-    format!("{reg_origin}{rest}")
+    let prefix = registry_base[reg_origin.len()..].trim_end_matches('/');
+    let under_prefix = rest
+        .strip_prefix(prefix)
+        .is_some_and(|after| after.is_empty() || after.starts_with('/'));
+    if prefix.is_empty() || under_prefix {
+        format!("{reg_origin}{rest}")
+    } else {
+        format!("{reg_origin}{prefix}{rest}")
+    }
 }
 
 /// The registry credential to present when DOWNLOADING `tarball_url` — `cfg.auth`,
@@ -501,8 +574,8 @@ fn origin_of(url: &str) -> Option<&str> {
 
 /// Resolve `spec` against an already-fetched packument. PURE — no network, no env
 /// — so the resolution rules are unit-tested offline. Handles:
-///   - an exact `X.Y.Z` (verbatim key lookup; a typo'd version errors here rather
-///     than attempting a doomed download),
+///   - an exact `X.Y.Z` (verbatim key lookup; a typo'd version errors rather than
+///     resolving a neighbour — see [`normalize_range`]),
 ///   - a dist-tag (`latest`, `next`, …) via the `dist-tags` map,
 ///   - a semver range (`^9`, `10`, `>=9 <11`) via the highest satisfying key.
 ///
@@ -512,7 +585,7 @@ fn origin_of(url: &str) -> Option<&str> {
 /// `>=9 <11` pin resolves rather than erroring. The `||` OR operator is NOT
 /// supported (Cargo's `semver` has no OR) — vanishingly rare in a PM pin.
 fn resolve_dist(packument: &Value, spec: &str) -> Result<VersionDist> {
-    let spec = spec.trim();
+    let spec = aube_semver::js_trim(spec);
     let versions = packument
         .get("versions")
         .and_then(Value::as_object)
@@ -536,7 +609,7 @@ fn resolve_dist(packument: &Value, spec: &str) -> Result<VersionDist> {
     }
 
     // 3. Otherwise treat the spec as a semver range and pick the highest match.
-    let req = semver::VersionReq::parse(&normalize_range(spec)).with_context(|| {
+    let req = PmRange::parse(spec).with_context(|| {
         format!("\"{spec}\" is not an exact version, dist-tag, or semver range")
     })?;
     let best = versions
@@ -549,18 +622,79 @@ fn resolve_dist(packument: &Value, spec: &str) -> Result<VersionDist> {
     dist_from_meta(best, &versions[best])
 }
 
+/// A package-manager version range, read and matched as npm's `semver` reads
+/// them, which is how pnpm and the vendored engine read them
+/// (`11.20.0 - 11.29.0`, `^11.20.0 || ^12.0.0`). npm's grammar has no commas,
+/// so a comma-separated spec keeps Cargo's reading, as before npm's grammar
+/// was used; any other spec npm rejects is no range.
+pub(crate) enum PmRange {
+    Npm(aube_semver::Range),
+    Cargo(semver::VersionReq),
+}
+
+impl PmRange {
+    pub(crate) fn parse(spec: &str) -> Option<Self> {
+        if spec.contains(',') {
+            return semver::VersionReq::parse(&normalize_range(spec))
+                .ok()
+                .map(PmRange::Cargo);
+        }
+        aube_semver::Range::parse(spec).map(PmRange::Npm)
+    }
+
+    pub(crate) fn matches(&self, version: &semver::Version) -> bool {
+        match self {
+            PmRange::Npm(range) => range.satisfies_str(&version.to_string()),
+            PmRange::Cargo(req) => req.matches(version),
+        }
+    }
+}
+
 /// Translate a node-semver range into the form Cargo's `semver` crate parses:
 /// space-separated comparators (`>=9 <11`) become comma-separated (`>=9, <11`).
 /// A spec that already uses commas, or that is a single comparator (`^9`, `10`,
 /// `>=9`), is returned unchanged. This is a syntactic bridge only — it does not
 /// translate the `||` OR operator (unsupported by Cargo's `semver`).
+///
+/// node-semver also allows a space between an operator and its version
+/// (`>= 9 < 10`), so an operator-only token stays attached to the token after
+/// it rather than becoming a comparator of its own.
+///
+/// A comparator with no operator means different things to the two: Cargo
+/// reads every bare version as caret, node-semver reads `9.1.0` as exactly
+/// that version and `9.1` as `9.1.x`. Those two forms get node's operator
+/// (`=`, `~`); a bare major (`10`) means `10.x` to both and stays as is.
+/// Without it an exact pin to an unpublished `9.1.0` resolved to the newest 9.x.
 pub(crate) fn normalize_range(spec: &str) -> String {
     let spec = spec.trim();
-    // Single token, or the user already comma-separated → nothing to do.
-    if spec.contains(',') || !spec.contains(char::is_whitespace) {
+    // The user already comma-separated → nothing to do.
+    if spec.contains(',') {
         return spec.to_string();
     }
-    spec.split_whitespace().collect::<Vec<_>>().join(", ")
+    let mut comparators: Vec<String> = Vec::new();
+    for token in spec.split_whitespace() {
+        match comparators.last_mut() {
+            Some(op) if op.chars().all(|c| matches!(c, '<' | '>' | '=' | '^' | '~')) => {
+                op.push_str(token);
+            }
+            _ => comparators.push(token.to_string()),
+        }
+    }
+    comparators
+        .iter()
+        .map(|c| {
+            let core = c.split(['-', '+']).next().unwrap_or_default();
+            let numeric = core
+                .split('.')
+                .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+            match core.split('.').count() {
+                3 if numeric => format!("={c}"),
+                2 if numeric => format!("~{c}"),
+                _ => c.clone(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Reject a registry-declared version string before it becomes a STORE PATH
@@ -635,17 +769,22 @@ fn dist_from_meta(version: &str, meta: &Value) -> Result<VersionDist> {
 /// space-separated — pick the sha512 entry), then fall back to the hex
 /// `dist.shasum` (sha1).
 fn parse_integrity(dist: &Value) -> Option<Integrity> {
-    if let Some(sri) = dist.get("integrity").and_then(Value::as_str) {
-        if let Some(sha512) = sri
-            .split_whitespace()
-            .find_map(|tok| tok.strip_prefix("sha512-"))
-        {
-            return Some(Integrity::Sha512(sha512.to_string()));
-        }
+    if let Some(sri) = dist.get("integrity").and_then(Value::as_str)
+        && let Some(integrity) = parse_sri(sri)
+    {
+        return Some(integrity);
     }
     dist.get("shasum")
         .and_then(Value::as_str)
         .map(|hex| Integrity::Sha1(hex.to_string()))
+}
+
+/// The sha512 digest of an SRI string (`sha512-<base64>`, possibly one of several
+/// space-separated hashes) — the only algorithm the registry and lockfiles use.
+pub(crate) fn parse_sri(sri: &str) -> Option<Integrity> {
+    sri.split_whitespace()
+        .find_map(|tok| tok.strip_prefix("sha512-"))
+        .map(|b64| Integrity::Sha512(b64.to_string()))
 }
 
 /// The bin path to run, relative to the package root. npm's `bin` is either a
@@ -661,7 +800,11 @@ pub(crate) fn bin_subpath(meta: &Value) -> Option<PathBuf> {
         return node_bin_subpath(meta, path);
     }
     let map = bin.as_object()?;
-    let name = meta.get("name").and_then(Value::as_str);
+    // Berry's `@yarnpkg/cli-dist` names its launcher `yarn` (beside `yarnpkg`).
+    let name = match meta.get("name").and_then(Value::as_str) {
+        Some("@yarnpkg/cli-dist") => Some("yarn"),
+        other => other,
+    };
     let chosen = name
         .and_then(|n| map.get(n))
         .or_else(|| (map.len() == 1).then(|| map.values().next()).flatten())?;
@@ -745,22 +888,47 @@ const CORGI_ACCEPT: &str = "application/vnd.npm.install-v1+json";
 /// packument, so no registry the packument path handled regresses. A TRANSPORT
 /// failure (host unreachable) propagates instead, since the packument fetch
 /// would only re-run the same doomed connect (and take its own retries doing it).
+///
+/// The manifest must name `pkg` itself. `spec` is a project's pin text (or a
+/// `nub pm use` argument) spliced into a URL path, and the HTTP client resolves
+/// dot segments, so `pnpm@../npm/10.9.0` fetches npm's manifest. Without the
+/// check, that package installs into the store as pnpm 10.9.0, where every
+/// later exact `pnpm@10.9.0` pin on the machine takes it as a cache hit.
 pub fn resolve_version_authed(cfg: &RegistryConfig, pkg: &str, spec: &str) -> Result<VersionDist> {
-    let spec = spec.trim();
+    let dist = resolve_version_unchecked(cfg, pkg, spec)?;
+    // An exact request is answered by that version or not at all. A registry
+    // that returns another one (a version manifest naming a different version,
+    // or a packument missing the key, whose fallback reads the spec as a caret
+    // range) would otherwise be installed, and checked, as a release nobody
+    // pinned.
+    let spec = aube_semver::js_trim(spec);
+    if semver::Version::parse(spec).is_ok() && dist.version != spec {
+        bail!(
+            "the registry answered {pkg}@{spec} with version {} — refusing a release other than the one pinned",
+            dist.version
+        );
+    }
+    Ok(dist)
+}
+
+fn resolve_version_unchecked(cfg: &RegistryConfig, pkg: &str, spec: &str) -> Result<VersionDist> {
+    let spec = aube_semver::js_trim(spec);
     let base = cfg.base.trim_end_matches('/');
     let is_exact = semver::Version::parse(spec).is_ok();
-    let is_range = !is_exact && semver::VersionReq::parse(&normalize_range(spec)).is_ok();
+    let is_range = !is_exact && PmRange::parse(spec).is_some();
     if !is_range {
         let url = format!("{base}/{pkg}/{spec}");
         match download::fetch_text_accept_auth(&url, None, cfg.auth.as_ref()) {
             Ok(body) => {
                 if let Ok(meta) = serde_json::from_str::<Value>(&body)
+                    && meta.get("name").and_then(Value::as_str) == Some(pkg)
                     && let Ok(mut dist) = resolve_dist_from_version_manifest(&meta)
                 {
                     dist.tarball = rewrite_tarball_origin(&dist.tarball, &cfg.base);
                     return Ok(dist);
                 }
-                // 200 but not a version manifest → packument fallback below.
+                // 200 but not this package's version manifest → packument
+                // fallback below.
             }
             Err(e) if e.status.is_none() => {
                 return Err(e.error).with_context(|| format!("fetching {url}"));
@@ -856,8 +1024,9 @@ fn base64_decode(s: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Standard-alphabet base64 encode — only used to render the *actual* digest in a
-/// mismatch message (the happy path never encodes).
+/// Standard-alphabet base64 encode — builds the Basic credential from a
+/// username + password, and renders the *actual* digest in an integrity
+/// mismatch message.
 fn base64_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
@@ -994,14 +1163,234 @@ mod tests {
         );
     }
 
+    /// A loopback registry answering `GET /pnpm` with a one-version pnpm
+    /// packument and every other path with npm's 10.9.0 version manifest. The
+    /// accept loop rides a detached thread for the rest of the test process.
+    fn mock_registry_with_a_foreign_version_manifest() -> String {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let manifest = |name: &str| {
+            format!(
+                r#"{{ "name": "{name}", "version": "10.9.0", "bin": {{ "{name}": "bin/{name}.js" }},
+                     "dist": {{ "tarball": "http://127.0.0.1:{port}/{name}/-/{name}-10.9.0.tgz",
+                                "integrity": "sha512-AAAA" }} }}"#
+            )
+        };
+        let packument = format!(
+            r#"{{ "name": "pnpm", "versions": {{ "10.9.0": {} }} }}"#,
+            manifest("pnpm")
+        );
+        let foreign = manifest("npm");
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut conn) = conn else { break };
+                let mut buf = [0u8; 4096];
+                let n = conn.read(&mut buf).unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let body = if head.starts_with("GET /pnpm ") {
+                    &packument
+                } else {
+                    &foreign
+                };
+                let _ = conn.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                         content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
+    #[test]
+    fn a_version_manifest_naming_another_package_is_never_used() {
+        let cfg = RegistryConfig {
+            base: mock_registry_with_a_foreign_version_manifest(),
+            auth: None,
+        };
+        // The version endpoint answers with npm's manifest, so the exact pin
+        // resolves through pnpm's own packument instead.
+        let dist = resolve_version_authed(&cfg, "pnpm", "10.9.0").unwrap();
+        assert!(
+            dist.tarball.ends_with("/pnpm/-/pnpm-10.9.0.tgz"),
+            "an exact pin must resolve to pnpm's tarball, not npm's: {}",
+            dist.tarball
+        );
+        // A spec that walks out of `/pnpm/` reaches npm's manifest over the
+        // wire; it must fail rather than install npm as pnpm 10.9.0.
+        let err = resolve_version_authed(&cfg, "pnpm", "../npm/10.9.0").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("resolving pnpm@../npm/10.9.0"),
+            "a traversing spec must fail to resolve: {err:#}"
+        );
+    }
+
+    #[test]
+    fn registry_resolution_reads_npm_range_grammar() {
+        let meta = |v: &str| {
+            serde_json::json!({
+                "name": "pnpm",
+                "bin": { "pnpm": "bin/pnpm.cjs" },
+                "dist": { "tarball": format!("https://r/pnpm-{v}.tgz"), "shasum": "00" }
+            })
+        };
+        let packument = serde_json::json!({
+            "dist-tags": { "latest": "13.0.0" },
+            "versions": {
+                "11.19.0": meta("11.19.0"),
+                "11.29.0": meta("11.29.0"),
+                "12.23.0": meta("12.23.0"),
+                "13.0.0": meta("13.0.0")
+            }
+        });
+        let pick = |spec: &str| resolve_dist(&packument, spec).map(|d| d.version);
+        assert_eq!(pick("^11.20.0 || ^12.0.0").unwrap(), "12.23.0");
+        assert_eq!(pick("11.20.0 - 11.29.0").unwrap(), "11.29.0");
+        // npm reads the first set as empty, so only the second can match.
+        assert_eq!(pick(">=11.29.0 <=11.20.* || 11.19.0").unwrap(), "11.19.0");
+        assert!(pick(">=12 <11").is_err());
+        // Trimmed as JavaScript trims, as the lockfile check reads the range:
+        // U+FEFF is whitespace there, U+0085 is not.
+        assert_eq!(
+            pick("\u{FEFF}^11.20.0 || ^12.0.0\u{FEFF}").unwrap(),
+            "12.23.0"
+        );
+        assert!(pick("\u{85}^11.20.0").is_err());
+        assert!(pick("^11.20.0\u{85}").is_err());
+    }
+
+    /// A range npm rejects is rejected, never rewritten into one it accepts,
+    /// and no part's arithmetic can overflow. Verdicts are npm `semver`
+    /// 7.8.6's `validRange` and `satisfies`.
+    #[test]
+    fn pm_ranges_reject_what_npm_rejects() {
+        for spec in [
+            "<=11.029",
+            "1.02.3",
+            "<=01",
+            "~1.02",
+            "<=99999999999999999999",
+            "<=18446744073709551615",
+            "^18446744073709551615",
+            "<=9007199254740991",
+        ] {
+            assert!(PmRange::parse(spec).is_none(), "{spec}");
+        }
+        let v = |s: &str| semver::Version::parse(s).unwrap();
+        let empty = PmRange::parse(">=11.29.0 <=11.20.0").expect("npm accepts an empty set");
+        assert!(
+            ["11.0.0", "11.20.0", "11.29.0", "12.0.0"]
+                .iter()
+                .all(|x| !empty.matches(&v(x)))
+        );
+        let either = PmRange::parse(">=11.29.0 <=11.20.* || 11.15.0").expect("parses");
+        assert!(either.matches(&v("11.15.0")));
+        assert!(!either.matches(&v("11.20.0")) && !either.matches(&v("11.29.0")));
+    }
+
+    /// Every range × version verdict here is npm's own: `semver` 7.8.6's
+    /// `satisfies`, recorded 2026-11-23. A comma-separated range, which npm
+    /// rejects, keeps Cargo's reading, as before npm's grammar was used.
+    #[test]
+    fn pm_ranges_match_npm_semver() {
+        let versions = [
+            "10.0.0",
+            "11.0.0-rc.1",
+            "11.0.0",
+            "11.2.0",
+            "11.2.3",
+            "11.2.9",
+            "11.3.0",
+            "11.29.0",
+            "11.29.5",
+            "11.30.0",
+            "12.0.0-rc.1",
+            "12.0.0",
+            "13.0.0",
+        ];
+        let npm = [
+            ("<=11", "YnYYYYYYYYnnn"),
+            ("<= 11", "YnYYYYYYYYnnn"),
+            ("<=11.x", "YnYYYYYYYYnnn"),
+            ("<=11.*", "YnYYYYYYYYnnn"),
+            ("<=11.2", "YnYYYYnnnnnnn"),
+            ("<=11.2.x", "YnYYYYnnnnnnn"),
+            ("<=11.2.3", "YnYYYnnnnnnnn"),
+            ("<11", "Ynnnnnnnnnnnn"),
+            ("<11.2", "YnYnnnnnnnnnn"),
+            (">11", "nnnnnnnnnnnYY"),
+            (">11.2", "nnnnnnYYYYnYY"),
+            (">=11.x", "nnYYYYYYYYnYY"),
+            ("~11.2", "nnnYYYnnnnnnn"),
+            ("^11.2", "nnnYYYYYYYnnn"),
+            (">=9 <=11", "YnYYYYYYYYnnn"),
+            ("<=11 || >=13", "YnYYYYYYYYnnY"),
+            (">=11.20.0 <=11.29", "nnnnnnnYYnnnn"),
+            ("11.20.0 - 11.29", "nnnnnnnYYnnnn"),
+            ("^11.20.0 || ^12.0.0", "nnnnnnnYYYnYn"),
+        ];
+        for (range, row) in npm {
+            let parsed = PmRange::parse(range).unwrap_or_else(|| panic!("{range} parses"));
+            for (version, want) in versions.iter().zip(row.chars()) {
+                let got = parsed.matches(&semver::Version::parse(version).unwrap());
+                assert_eq!(got, want == 'Y', "{range} against {version}");
+            }
+        }
+        let comma = PmRange::parse(">=11.25.0, <12.0.0").expect("comma range parses");
+        assert!(!comma.matches(&semver::Version::parse("11.20.0").unwrap()));
+        assert!(comma.matches(&semver::Version::parse("11.29.0").unwrap()));
+    }
+
+    #[test]
+    fn pm_ranges_read_npm_grammar() {
+        let v = |s: &str| semver::Version::parse(s).unwrap();
+        let allows = |spec: &str, version: &str| {
+            PmRange::parse(spec)
+                .unwrap_or_else(|| panic!("{spec} parses"))
+                .matches(&v(version))
+        };
+        // Ranges Cargo's grammar can't read, which pnpm writes and accepts.
+        assert!(allows("11.20.0 - 11.29.0", "11.29.0"));
+        assert!(!allows("11.20.0 - 11.29.0", "11.29.1"));
+        assert!(allows("^11.20.0 || ^12.0.0", "12.23.0"));
+        assert!(!allows("^11.20.0 || ^12.0.0", "11.19.0"));
+        // The forms read before keep their meaning.
+        assert!(allows(">= 9 < 10", "9.5.0") && !allows(">= 9 < 10", "10.0.0"));
+        assert!(allows("9.1.0", "9.1.0") && !allows("9.1.0", "9.1.1"));
+        assert!(allows("9.1", "9.1.7") && !allows("9.1", "9.2.0"));
+        assert!(allows("10", "10.4.0") && allows(">=9, <11", "10.0.0"));
+        assert!(!allows("^11.0.0", "11.1.0-rc.1"));
+        // Dist-tags are not ranges.
+        for tag in ["latest", "next", "berry", "stable"] {
+            assert!(PmRange::parse(tag).is_none(), "{tag}");
+        }
+    }
+
+    #[test]
+    fn normalize_range_keeps_a_spaced_operator_on_its_version() {
+        assert_eq!(normalize_range(">= 9 < 10"), ">=9, <10");
+        assert_eq!(normalize_range("^ 9"), "^9");
+        assert!(semver::VersionReq::parse(&normalize_range(">= 9 < 10")).is_ok());
+    }
+
     #[test]
     fn normalize_range_bridges_space_separated_comparators_only() {
         // Space-separated comparators → comma form (the only translation).
         assert_eq!(normalize_range(">=9 <11"), ">=9, <11");
         assert_eq!(normalize_range(">=9   <11"), ">=9, <11"); // runs of space collapse
-        // Single comparators and bare versions pass through untouched.
+        // Single comparators and bare majors pass through untouched.
         assert_eq!(normalize_range("^9"), "^9");
         assert_eq!(normalize_range("10"), "10");
+        // A bare full or partial version gets node-semver's meaning, not
+        // Cargo's caret: exactly `9.1.0`, and `9.1.x`.
+        assert_eq!(normalize_range("9.1.0"), "=9.1.0");
+        assert_eq!(normalize_range("9.1"), "~9.1");
+        assert_eq!(normalize_range(">=9 9.1.0"), ">=9, =9.1.0");
+        assert_eq!(normalize_range("9.1.x"), "9.1.x");
         // An already-comma'd spec is left alone (no double-comma).
         assert_eq!(normalize_range(">=9, <11"), ">=9, <11");
     }
@@ -1009,9 +1398,15 @@ mod tests {
     #[test]
     fn nonexistent_exact_and_unsatisfiable_range_error() {
         let p = packument();
-        // An exact version that isn't published isn't a valid range either, so it
-        // surfaces the range parse/resolution error rather than a doomed fetch.
-        assert!(resolve_dist(&p, "9.9.9").is_err());
+        // An unpublished exact version errors rather than resolving the newest
+        // release above it (9.5.0 here, under Cargo's caret reading of `9.1.0`),
+        // and a partial version stays within its minor.
+        for spec in ["9.1.0", "9.9.9", "9.4"] {
+            assert!(
+                resolve_dist(&p, spec).is_err(),
+                "{spec} must not resolve to a different published version"
+            );
+        }
         // A range with no matching key errors naming the spec.
         let err = resolve_dist(&p, ">=20").unwrap_err().to_string();
         assert!(
@@ -1035,6 +1430,15 @@ mod tests {
         // 8.0.0's bin map has two entries; the one keyed by the package name wins.
         let dist = resolve_dist(&packument(), "8.0.0").unwrap();
         assert_eq!(dist.bin_subpath, PathBuf::from("bin/pnpm.cjs"));
+
+        // Berry's package isn't named for its launcher; `yarn` is picked out of
+        // the two-entry map. (The published map points both entries at
+        // `bin/yarn.js`; distinct paths here show which entry won.)
+        let berry = serde_json::json!({
+            "name": "@yarnpkg/cli-dist",
+            "bin": { "yarn": "bin/yarn.js", "yarnpkg": "bin/yarnpkg.js" }
+        });
+        assert_eq!(bin_subpath(&berry), Some(PathBuf::from("bin/yarn.js")));
     }
 
     #[test]
@@ -1289,6 +1693,50 @@ mod tests {
     }
 
     #[test]
+    fn a_project_npmrc_that_is_the_user_rc_is_read_only_as_user_config() {
+        // `NPM_CONFIG_USERCONFIG=.npmrc` in CI names the project's own file; read
+        // as project config too, its unexpanded `${VAR}` would win.
+        let root = std::env::temp_dir().join(format!("nub-rc-dedupe-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        std::fs::write(root.join(".npmrc"), "registry=${CI_REGISTRY}\n").unwrap();
+        let rc = root.join(".npmrc");
+        assert!(project_npmrc_layers_beside(&root, Some(&rc)).is_empty());
+        assert_eq!(
+            project_npmrc_layers_beside(&root, Some(&root.join("elsewhere.npmrc")))
+                .into_iter()
+                .map(|(p, _)| p)
+                .collect::<Vec<_>>(),
+            vec![rc]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tarball_rewrite_keeps_the_registry_path_prefix() {
+        let public = "https://registry.npmjs.org/pnpm/-/pnpm-10.0.0.tgz";
+        let base = "https://npm.corp.test/artifactory/api/npm/npm";
+        assert_eq!(
+            rewrite_tarball_origin(public, base),
+            "https://npm.corp.test/artifactory/api/npm/npm/pnpm/-/pnpm-10.0.0.tgz"
+        );
+        // A foreign host already under the same path keeps a single prefix.
+        assert_eq!(
+            rewrite_tarball_origin(
+                "https://old.corp.test/artifactory/api/npm/npm/pnpm/-/pnpm-10.0.0.tgz",
+                base
+            ),
+            "https://npm.corp.test/artifactory/api/npm/npm/pnpm/-/pnpm-10.0.0.tgz"
+        );
+        // A root-path mirror swaps only the origin; the public registry rewrites nothing.
+        assert_eq!(
+            rewrite_tarball_origin(public, "http://127.0.0.1:4873"),
+            "http://127.0.0.1:4873/pnpm/-/pnpm-10.0.0.tgz"
+        );
+        assert_eq!(rewrite_tarball_origin(public, PUBLIC_REGISTRY), public);
+    }
+
+    #[test]
     fn registry_base_reads_npmrc_and_normalizes_the_trailing_slash() {
         // The `npm_config_registry` branch is process-global env (flaky to mutate
         // under the parallel harness) — covered by the documented single-override
@@ -1432,8 +1880,8 @@ mod tests {
 
     /// The USER `~/.npmrc` is operator-controlled, so its `registry` value IS
     /// env-expanded (the normal behavior). Deterministic without touching process
-    /// env: an UNDEFINED var expands to empty (npm's rule), so the `${...}` is
-    /// consumed — proving interpolation ran — rather than left literal.
+    /// env: an UNDEFINED var expands to empty ([`interpolate_with`]), so the
+    /// `${...}` is consumed — proving interpolation ran — rather than left literal.
     #[test]
     fn user_registry_is_env_expanded() {
         let base = resolve_base(
@@ -1476,6 +1924,168 @@ mod tests {
             Some(Auth::Bearer("${NPM_TOKEN}".to_string())),
             "an untrusted auth line must stay literal, never expand the secret"
         );
+    }
+
+    /// Auth lines read as npm's ini parser reads them: an inline comment ends a
+    /// token, quotes come off, and a trusted line expands `${VAR}` in its key.
+    #[test]
+    fn auth_lines_decode_as_npm_reads_them() {
+        let user = "//a.example/:_authToken=tok # rotated\n\
+                    //b.example/:_authToken=\"q#t\"\n\
+                    ${HOST}:_authToken=keyed\n";
+        let lookup = |name: &str| (name == "HOST").then(|| "//c.example/".to_string());
+        let token = |base: &str| parse_npmrc_auth(&[(user, true)], base, lookup);
+        assert_eq!(
+            token("https://a.example/"),
+            Some(Auth::Bearer("tok".into()))
+        );
+        assert_eq!(
+            token("https://b.example/"),
+            Some(Auth::Bearer("q#t".into()))
+        );
+        assert_eq!(
+            token("https://c.example/"),
+            Some(Auth::Bearer("keyed".into()))
+        );
+    }
+
+    /// The scheme's default port is optional on both sides: a registry URL and
+    /// a credential key match whichever of them spells `:443` out, the way npm
+    /// and the engine key them; a non-default port still has to match exactly.
+    #[test]
+    fn default_port_spelling_matches_the_credential_key() {
+        let none = |_: &str| None;
+        for key in [
+            "//mirror.example.test/npm/:_authToken=tok\n",
+            "//mirror.example.test:443/npm/:_authToken=tok\n",
+        ] {
+            for base in [
+                "https://mirror.example.test:443/npm/",
+                "https://mirror.example.test/npm",
+            ] {
+                assert_eq!(
+                    parse_npmrc_auth(&[(key, true)], base, none),
+                    Some(Auth::Bearer("tok".to_string())),
+                    "{key} for {base}"
+                );
+            }
+            assert_eq!(
+                parse_npmrc_auth(
+                    &[(key, true)],
+                    "https://mirror.example.test:8443/npm/",
+                    none
+                ),
+                None,
+                "{key} must not reach another port"
+            );
+        }
+        // `:443` is not http's default port, so for an http registry it names
+        // another host:port.
+        assert_eq!(
+            parse_npmrc_auth(
+                &[("//mirror.example.test:443/npm/:_authToken=tok\n", true)],
+                "http://mirror.example.test/npm/",
+                none
+            ),
+            None
+        );
+        assert_eq!(nerf_dart("http://h:80/x/"), "//h/x");
+        assert_eq!(nerf_dart("http://h:443/x/"), "//h:443/x");
+    }
+
+    /// The scheme and host match in any case on either side, as they name the
+    /// same server; the path is case-sensitive.
+    #[test]
+    fn credential_key_matches_the_registry_host_in_any_case() {
+        let none = |_: &str| None;
+        for (key, base) in [
+            (
+                "//mirror.example.test/npm/",
+                "HTTPS://Mirror.Example.Test:443/npm/",
+            ),
+            (
+                "//Mirror.Example.Test/npm/",
+                "https://mirror.example.test/npm",
+            ),
+        ] {
+            assert_eq!(
+                parse_npmrc_auth(&[(&format!("{key}:_authToken=tok\n"), true)], base, none),
+                Some(Auth::Bearer("tok".to_string())),
+                "{key} for {base}"
+            );
+        }
+        assert_eq!(
+            parse_npmrc_auth(
+                &[("//mirror.example.test/NPM/:_authToken=tok\n", true)],
+                "https://mirror.example.test/npm/",
+                none
+            ),
+            None
+        );
+    }
+
+    /// Only an entry carrying a credential competes for the longest-prefix
+    /// match: a path-scoped `cafile` (here spelled with `:443`) leaves the
+    /// host's token in force.
+    #[test]
+    fn a_tls_only_path_entry_does_not_shadow_the_host_token() {
+        let npmrc = "//mirror.example.test/:_authToken=tok\n\
+                     //mirror.example.test:443/npm/:cafile=/etc/ssl/mirror.pem\n";
+        assert_eq!(
+            parse_npmrc_auth(&[(npmrc, true)], "https://mirror.example.test/npm/", |_| {
+                None
+            }),
+            Some(Auth::Bearer("tok".to_string()))
+        );
+    }
+
+    /// A username with a `_password` key, even an empty one, is a credential
+    /// (Basic `user:`); a username with no `_password` key is not.
+    #[test]
+    fn a_username_needs_a_password_key_even_an_empty_one() {
+        let reg = "https://mirror.example.test/";
+        let with_empty =
+            "//mirror.example.test/:username=user\n//mirror.example.test/:_password=\n";
+        assert_eq!(
+            parse_npmrc_auth(&[(with_empty, true)], reg, |_| None),
+            Some(Auth::Basic(base64_encode(b"user:")))
+        );
+        let without = "//mirror.example.test/:username=user\n";
+        assert_eq!(parse_npmrc_auth(&[(without, true)], reg, |_| None), None);
+    }
+
+    /// The environment's credential travels with the environment's registry and
+    /// stays scoped to it: Yarn's pair arrives host-scoped, Bun's token unscoped
+    /// and is pinned to the registry the environment names, and it outranks the
+    /// files.
+    #[test]
+    fn env_auth_goes_with_the_env_registry_and_outranks_the_files() {
+        let reg = "http://127.0.0.1:4873/";
+        let none = |_: &str| None;
+        let yarn = env_auth_text(
+            &[
+                ("registry".into(), reg.into()),
+                ("//127.0.0.1:4873/:_authToken".into(), "yarn#tok;1".into()),
+            ],
+            Some(reg),
+        );
+        let user = "//127.0.0.1:4873/:_authToken=file-tok\n";
+        assert_eq!(
+            parse_npmrc_auth(&[(user, true), (&yarn, true)], reg, none),
+            Some(Auth::Bearer("yarn#tok;1".to_string())),
+            "an env token reads whole, `#` and `;` included"
+        );
+        assert_eq!(
+            parse_npmrc_auth(&[(&yarn, true)], "https://registry.npmjs.org/", none),
+            None,
+            "the token must not reach another host"
+        );
+        let bun = env_auth_text(&[("_authToken".into(), "bun-tok".into())], Some(reg));
+        assert_eq!(
+            parse_npmrc_auth(&[(&bun, true)], reg, none),
+            Some(Auth::Bearer("bun-tok".to_string()))
+        );
+        assert!(env_auth_text(&[("_authToken".into(), "bun-tok".into())], None).is_empty());
     }
 
     /// A TRUSTED source (the user `~/.npmrc`, or a project file opted in via the

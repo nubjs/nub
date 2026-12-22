@@ -413,6 +413,7 @@ struct NpmrcCacheKey {
     read_branded_pnpm_config: bool,
     read_pnpm_config_env_registry: bool,
     npmrc_settings_allowlist: bool,
+    npmrc_lossy_env: bool,
     workspace_npmrc: aube_util::WorkspaceNpmrc,
     read_yarn_config: bool,
     synthetic_user_npmrc_entries: Vec<(String, String)>,
@@ -439,6 +440,7 @@ fn npmrc_cache_key(project_dir: &Path) -> NpmrcCacheKey {
         read_branded_pnpm_config: ctx.read_branded_pnpm_config,
         read_pnpm_config_env_registry: ctx.read_pnpm_config_env_registry,
         npmrc_settings_allowlist: ctx.npmrc_settings_allowlist,
+        npmrc_lossy_env: ctx.npmrc_lossy_env,
         workspace_npmrc: ctx.workspace_npmrc,
         read_yarn_config: ctx.read_yarn_config,
         synthetic_user_npmrc_entries: ctx.synthetic_user_npmrc_entries,
@@ -1019,6 +1021,34 @@ pub(super) fn userconfig_override_from_env(
 }
 pub(super) fn home_dir() -> Option<PathBuf> {
     aube_util::env::home_dir()
+}
+
+/// The user-level `.npmrc` the engine reads: a `*_CONFIG_USERCONFIG` override,
+/// else `$HOME/.npmrc`. For an embedder that reads the user rc itself (nub's
+/// package-manager download) and must agree with the engine on which file it is.
+pub fn user_npmrc_path() -> Option<PathBuf> {
+    resolve_user_rc_path(home_dir().as_deref())
+}
+
+/// The registry-client settings the process environment sets, as `.npmrc`
+/// entries in the engine's precedence order, lowest first (last write wins):
+/// Yarn env (when Yarn mirroring is on), then `npm_config_*` / `NPM_CONFIG_*`
+/// (and pnpm 11's `pnpm_config_*` when enabled), then Bun's env (when Bun
+/// mirroring is on). Carries the default `registry` with the auth that goes
+/// with it (`YARN_NPM_AUTH_TOKEN` arrives scoped to `YARN_NPM_REGISTRY_SERVER`),
+/// for an embedder that reads `.npmrc` files itself and must layer the
+/// environment on top the way the engine does.
+pub fn env_config_entries() -> Vec<(String, String)> {
+    let env = aube_util::env::utf8_vars();
+    let mut entries = Vec::new();
+    if aube_util::engine_context().read_yarn_config {
+        entries.extend(yarnrc::yarn_env_entries_from(&env));
+    }
+    entries.extend(npm_config_env_entries_from(&env));
+    if aube_util::engine_context().read_bun_config {
+        entries.extend(bun_env_entries_from(&env));
+    }
+    entries
 }
 
 /// Resolve the builtin + global `npmrc` paths the way npm does, reading

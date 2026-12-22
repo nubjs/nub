@@ -21,10 +21,11 @@ on:
       - "vendor/aube/**"
       - "vendor/libsui/**"
       - "tests/docker-smoke/**"
+      - "tests/lib/**"
       - ".dockerignore"
       - ".github/workflows/docker-smoke.yml"
   pull_request:
-    # PR CI is opt-in — request a run with `gh pr edit <n> --add-label ci`. Rationale: ci.yml.
+    # Not part of plain `ci`: request a run with `gh pr edit <n> --add-label ci-full`. Rationale: ci.yml.
     types: [labeled]
     branches: [main]
     paths:
@@ -33,11 +34,12 @@ on:
       - "vendor/aube/**"
       - "vendor/libsui/**"
       - "tests/docker-smoke/**"
+      - "tests/lib/**"
       - ".dockerignore"
       - ".github/workflows/docker-smoke.yml"
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}${{ github.event.label.name != 'ci-full' && github.event.label.name || '' }}
   cancel-in-progress: true
 
 permissions: {}
@@ -45,7 +47,7 @@ permissions: {}
 jobs:
   glibc:
     name: Docker smoke (glibc, node:22-slim)
-    if: github.event_name != 'pull_request' || github.event.label.name == 'ci'
+    if: github.event_name != 'pull_request' || github.event.label.name == 'ci-full'
     runs-on: ubuntu-latest
     # Rust compile inside Docker + the smoke install can take a while on a cold runner.
     timeout-minutes: 30
@@ -55,8 +57,16 @@ jobs:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd  # v5.0.1
         with:
           persist-credentials: false
+      # Buildx v0.39.0 (on the runner image from 2026-11) fails to load a build
+      # context whose .dockerignore has more than 490 patterns with HTTP 431, and
+      # ours has ~920 (docker/buildx#4209, fixed in v0.39.1). The pinned binary
+      # is downloaded every run, never restored from the Actions cache, which
+      # any workflow on the repo can write (zizmor's cache-poisoning audit).
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f  # v3
+        with:
+          version: v0.39.1
+          cache-binary: false
       - name: Build glibc image
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8  # v6
         with:
@@ -65,13 +75,16 @@ jobs:
           tags: nub-smoke:glibc
           load: true
           cache-from: type=gha,scope=docker-smoke-glibc
-          cache-to: type=gha,mode=max,scope=docker-smoke-glibc
+          # Written from main only: a PR's cache is visible to that PR alone but counts
+          # against the repo's 10 GB cache limit.
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=docker-smoke-glibc' || '' }}
+      # smoke.sh refuses to run unless it sees GITHUB_ACTIONS (tests/lib/host-guard.sh).
       - name: Run glibc smoke
-        run: docker run --rm nub-smoke:glibc
+        run: docker run --rm -e GITHUB_ACTIONS nub-smoke:glibc
 
   musl:
     name: Docker smoke (musl, node:22-alpine)
-    if: github.event_name != 'pull_request' || github.event.label.name == 'ci'
+    if: github.event_name != 'pull_request' || github.event.label.name == 'ci-full'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -82,6 +95,9 @@ jobs:
           persist-credentials: false
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f  # v3
+        with:
+          version: v0.39.1  # docker/buildx#4209, see the glibc job
+          cache-binary: false
       - name: Build musl image
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8  # v6
         with:
@@ -90,6 +106,8 @@ jobs:
           tags: nub-smoke:musl
           load: true
           cache-from: type=gha,scope=docker-smoke-musl
-          cache-to: type=gha,mode=max,scope=docker-smoke-musl
+          # Written from main only: a PR's cache is visible to that PR alone but counts
+          # against the repo's 10 GB cache limit.
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=docker-smoke-musl' || '' }}
       - name: Run musl smoke
-        run: docker run --rm nub-smoke:musl
+        run: docker run --rm -e GITHUB_ACTIONS nub-smoke:musl

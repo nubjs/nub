@@ -4,6 +4,8 @@ Compiles real npm packages and runs each artifact cold and warm, with its source
 `node_modules` hidden. Every run must exit successfully and match the complete stdout
 of a successful plain-Node control.
 
+It installs real packages with their install scripts, so `run.sh` and `layouts.sh` run only on CI or the disposable builder and exit 2 on a developer machine (`tests/lib/host-guard.sh`).
+
 ```sh
 NUB=$(scripts/rust-build.sh --print-target)/fast/nub tests/compile-corpus/run.sh
 ```

@@ -396,9 +396,13 @@ pub(super) fn read_merged(cwd: &Path) -> miette::Result<Vec<(String, String)>> {
     let workspace_yaml = read_workspace_yaml_raw(cwd);
     let mut out = Vec::new();
     out.extend(aube_settings::embedder_defaults().iter().cloned());
-    out.extend(files.user_npmrc);
+    out.extend(aube_settings::values::unbracket_npmrc_lists(
+        files.user_npmrc,
+    ));
     out.extend(files.user_aube_config);
-    out.extend(files.project_npmrc);
+    out.extend(aube_settings::values::unbracket_npmrc_lists(
+        files.project_npmrc,
+    ));
     out.extend(files.project_aube_config);
     out.extend(read_yaml_flat(&files.global_config_yaml));
     out.extend(read_yaml_flat(&workspace_yaml));
@@ -462,7 +466,9 @@ pub(super) fn primary_entry_key(meta: &settings_meta::SettingMeta) -> String {
 
 pub(super) fn read_user_entries(cwd: &Path) -> miette::Result<Vec<(String, String)>> {
     let mut out = Vec::new();
-    out.extend(aube_registry::config::load_user_npmrc_entries(cwd));
+    out.extend(aube_settings::values::unbracket_npmrc_lists(
+        aube_registry::config::load_user_npmrc_entries(cwd),
+    ));
     out.extend(aube_config::load_user_entries());
     out.extend(read_yaml_flat(&crate::commands::load_global_config_yaml()));
     Ok(out)
@@ -471,7 +477,9 @@ pub(super) fn read_user_entries(cwd: &Path) -> miette::Result<Vec<(String, Strin
 pub(super) fn read_project_entries(cwd: &Path) -> miette::Result<Vec<(String, String)>> {
     let workspace_yaml = read_workspace_yaml_raw(cwd);
     let mut out = Vec::new();
-    out.extend(aube_registry::config::load_project_npmrc_entries(cwd));
+    out.extend(aube_settings::values::unbracket_npmrc_lists(
+        aube_registry::config::load_project_npmrc_entries(cwd),
+    ));
     out.extend(aube_config::load_project_entries(cwd));
     out.extend(read_yaml_flat(&workspace_yaml));
     Ok(out)
@@ -585,8 +593,7 @@ pub(super) fn read_single(path: &std::path::Path) -> miette::Result<Vec<(String,
         return Ok(Vec::new());
     }
     let edit = NpmrcEdit::load(path)?;
-    Ok(edit
-        .entries()
+    Ok(aube_settings::values::unbracket_npmrc_lists(edit.entries())
         .into_iter()
         .filter(|(key, _)| npmrc_entry_is_supported(key))
         .collect())

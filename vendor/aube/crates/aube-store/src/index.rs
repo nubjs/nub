@@ -198,6 +198,19 @@ impl Store {
         self.load_index_inner(name, version, integrity, true)
     }
 
+    /// Read a cached package index as written, without checking its
+    /// files or touching the store: for a reader that opens one file
+    /// through it and falls back when that open fails.
+    pub fn peek_index(
+        &self,
+        name: &str,
+        version: &str,
+        integrity: Option<&str>,
+    ) -> Option<PackageIndex> {
+        let buf = xx::file::read(self.index_path(name, version, integrity)?).ok()?;
+        sonic_rs::from_slice(&buf).ok()
+    }
+
     fn load_index_inner(
         &self,
         name: &str,

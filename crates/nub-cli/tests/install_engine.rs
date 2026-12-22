@@ -16,11 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn nub_binary() -> PathBuf {
-    let mut path = std::env::current_exe().unwrap();
-    path.pop(); // deps/
-    path.pop(); // debug/
-    path.push("nub");
-    path
+    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
 }
 
 /// A unique temp project dir under the system temp root (never under $HOME,
@@ -268,6 +264,56 @@ fn install_truly_fresh_project_claims_nub_identity() {
         manifest.get("packageManager").is_none(),
         "the virgin stamp writes only the devEngines range, never the exact packageManager pin: {manifest}"
     );
+}
+
+/// `node_modules/.modules.yaml` names Nub as its `packageManager`. VS Code's
+/// npm task detection (through `which-pm`) indexes that field unguarded, so a
+/// file without it throws in every editor that opens the project (#1185). A
+/// file left by a release that never wrote the field must be repaired by the
+/// next plain install, not skipped by the warm path.
+#[test]
+fn install_names_nub_as_the_modules_yaml_package_manager() {
+    if test_registry().is_none() {
+        eprintln!("skipping: NUB_TEST_REGISTRY not set — run: source tests/registry/start.bash");
+        return;
+    }
+    let dir = pm_tmpdir("modules-yaml-pm");
+    std::fs::write(
+        dir.join("package.json"),
+        r#"{"name":"modules-yaml-pm","version":"1.0.0","dependencies":{"is-positive":"3.1.0"}}"#,
+    )
+    .unwrap();
+    // One store and cache for both installs, so the second can take the warm path.
+    let data = pm_tmpdir("modules-yaml-pm-data");
+    let cache = pm_tmpdir("modules-yaml-pm-cache");
+    let install = || {
+        let mut cmd = Command::new(nub_binary());
+        cmd.arg("install")
+            .current_dir(&dir)
+            .env("XDG_DATA_HOME", &data)
+            .env("XDG_CACHE_HOME", &cache);
+        apply_test_registry(&mut cmd, &dir);
+        let out = cmd.output().expect("failed to spawn nub");
+        assert!(
+            out.status.success(),
+            "install failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let metadata_path = dir.join("node_modules/.modules.yaml");
+    let read_metadata = || -> serde_json::Map<String, serde_json::Value> {
+        serde_json::from_str(&std::fs::read_to_string(&metadata_path).unwrap()).unwrap()
+    };
+    let expected = concat!("nub@", env!("CARGO_PKG_VERSION"));
+
+    install();
+    let mut metadata = read_metadata();
+    assert_eq!(metadata["packageManager"], expected, "{metadata:?}");
+
+    metadata.remove("packageManager");
+    std::fs::write(&metadata_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+    install();
+    assert_eq!(read_metadata()["packageManager"], expected);
 }
 
 /// `--silent` (and its spellings) quiet the install: nothing on stderr but a
@@ -693,6 +739,12 @@ fn install_refuses_to_mutate_a_drifted_yarn_lock() {
         stderr2.contains("refusing to modify yarn.lock"),
         "the explicit-rewrite path must hit the same gate: {stderr2}"
     );
+    let (_, stderr3, code3) = run_install(&dir, &["install", "--fix-lockfile"]);
+    assert_ne!(code3, 0, "--fix-lockfile must be refused: {stderr3}");
+    assert!(
+        stderr3.contains("refusing to modify yarn.lock"),
+        "--fix-lockfile must hit the same gate: {stderr3}"
+    );
 
     assert_eq!(
         std::fs::read_to_string(dir.join("yarn.lock")).unwrap(),
@@ -703,6 +755,267 @@ fn install_refuses_to_mutate_a_drifted_yarn_lock() {
         !dir.join("aube-lock.yaml").exists(),
         "the gate must not leave an aube-lock.yaml behind"
     );
+}
+
+/// A lockfile whose specifiers all match reads as up to date, and one whose
+/// resolved graph is unchanged is never rewritten, whatever else in it is wrong.
+/// `--fix-lockfile` writes it anyway, with or without `--lockfile-only`, and keeps
+/// the pins: `is-odd` stays at 0.1.2 under a range that 3.0.1 also satisfies.
+#[test]
+fn fix_lockfile_rewrites_an_up_to_date_lockfile_and_keeps_its_pins() {
+    if test_registry().is_none() {
+        eprintln!("skipping: NUB_TEST_REGISTRY unset");
+        return;
+    }
+    let manifest = |range: &str| {
+        format!(
+            r#"{{"name":"fixlock","version":"1.0.0","packageManager":"npm@10.8.2","devDependencies":{{"is-odd":"{range}"}}}}"#
+        )
+    };
+    let dir = pm_tmpdir("fixlock");
+    std::fs::write(dir.join("package.json"), manifest("0.1.2")).unwrap();
+    let (_, stderr, code) = run_install(&dir, &["install", "--lockfile-only"]);
+    assert_eq!(code, 0, "generating the lockfile failed: {stderr}");
+
+    let lockfile = dir.join("package-lock.json");
+    let mut lock: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&lockfile).unwrap()).unwrap();
+    lock["packages"][""]["devDependencies"]["is-odd"] = ">=0.1.2".into();
+    let entry = lock["packages"]["node_modules/is-odd"]
+        .as_object_mut()
+        .expect("is-odd is in the lockfile");
+    entry.remove("dev");
+    entry.insert("devOptional".to_string(), true.into());
+    let stale = serde_json::to_string_pretty(&lock).unwrap();
+    std::fs::write(dir.join("package.json"), manifest(">=0.1.2")).unwrap();
+
+    std::fs::write(&lockfile, &stale).unwrap();
+    let (_, stderr, code) = run_install(&dir, &["install", "--lockfile-only"]);
+    assert_eq!(code, 0, "plain --lockfile-only failed: {stderr}");
+    assert_eq!(
+        std::fs::read_to_string(&lockfile).unwrap(),
+        stale,
+        "without the flag an up-to-date lockfile must stay as it is"
+    );
+
+    // The last row runs over the tree the row before it linked.
+    for (args, links) in [
+        (&["install", "--fix-lockfile", "--lockfile-only"][..], false),
+        (&["install", "--fix-lockfile"][..], true),
+        (&["install", "--fix-lockfile"][..], true),
+    ] {
+        std::fs::write(&lockfile, &stale).unwrap();
+        let (_, stderr, code) = run_install(&dir, args);
+        assert_eq!(code, 0, "{args:?} failed: {stderr}");
+        let fixed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&lockfile).unwrap()).unwrap();
+        let entry = &fixed["packages"]["node_modules/is-odd"];
+        assert_eq!(entry["version"], "0.1.2", "{args:?} moved the pin: {entry}");
+        assert_eq!(entry["dev"], true, "{args:?} left the flag: {entry}");
+        assert!(
+            entry.get("devOptional").is_none(),
+            "{args:?} left devOptional: {entry}"
+        );
+        assert_eq!(
+            dir.join("node_modules/is-odd").exists(),
+            links,
+            "{args:?} linked the wrong tree"
+        );
+    }
+}
+
+/// `--fix-lockfile` keeps the version each importer is locked to even when an
+/// earlier version of the same name, nested under another package, also
+/// satisfies the importer's range.
+#[test]
+fn fix_lockfile_keeps_a_root_pin_over_a_nested_copy() {
+    if test_registry().is_none() {
+        eprintln!("skipping: NUB_TEST_REGISTRY unset");
+        return;
+    }
+    let manifest = |range: &str| {
+        format!(
+            r#"{{"name":"fixpin","version":"1.0.0","packageManager":"npm@10.8.2","dependencies":{{"is-number":"{range}","is-odd":"0.1.2"}}}}"#
+        )
+    };
+    let dir = pm_tmpdir("fixpin");
+    std::fs::write(dir.join("package.json"), manifest("7.0.0")).unwrap();
+    let (_, stderr, code) = run_install(&dir, &["install", "--lockfile-only"]);
+    assert_eq!(code, 0, "generating the lockfile failed: {stderr}");
+
+    let lockfile = dir.join("package-lock.json");
+    let mut lock: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&lockfile).unwrap()).unwrap();
+    lock["packages"][""]["dependencies"]["is-number"] = ">=3.0.0".into();
+    assert_eq!(
+        lock["packages"]["node_modules/is-odd/node_modules/is-number"]["version"], "3.0.0",
+        "the fixture needs the nested copy: {lock}"
+    );
+    std::fs::write(&lockfile, serde_json::to_string_pretty(&lock).unwrap()).unwrap();
+    std::fs::write(dir.join("package.json"), manifest(">=3.0.0")).unwrap();
+
+    let (_, stderr, code) = run_install(&dir, &["install", "--fix-lockfile", "--lockfile-only"]);
+    assert_eq!(code, 0, "--fix-lockfile failed: {stderr}");
+    let fixed: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&lockfile).unwrap()).unwrap();
+    assert_eq!(
+        fixed["packages"]["node_modules/is-number"]["version"], "7.0.0",
+        "the root pin moved: {}",
+        fixed["packages"]
+    );
+}
+
+/// The pin does not outlive the package: retargeting an alias re-resolves it even
+/// when the locked version also satisfies the new range.
+#[test]
+fn fix_lockfile_follows_a_retargeted_alias() {
+    if test_registry().is_none() {
+        eprintln!("skipping: NUB_TEST_REGISTRY unset");
+        return;
+    }
+    let manifest = |spec: &str| {
+        format!(
+            r#"{{"name":"fixalias","version":"1.0.0","packageManager":"npm@10.8.2","dependencies":{{"x":"{spec}"}}}}"#
+        )
+    };
+    let dir = pm_tmpdir("fixalias");
+    std::fs::write(dir.join("package.json"), manifest("npm:is-number@3.0.0")).unwrap();
+    let (_, stderr, code) = run_install(&dir, &["install", "--lockfile-only"]);
+    assert_eq!(code, 0, "generating the lockfile failed: {stderr}");
+
+    std::fs::write(dir.join("package.json"), manifest("npm:is-odd@>=0.1.0")).unwrap();
+    let (_, stderr, code) = run_install(&dir, &["install", "--fix-lockfile", "--lockfile-only"]);
+    assert_eq!(code, 0, "--fix-lockfile failed: {stderr}");
+    let fixed: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("package-lock.json")).unwrap())
+            .unwrap();
+    let entry = &fixed["packages"]["node_modules/x"];
+    assert_eq!(
+        entry["name"], "is-odd",
+        "the alias kept its old target: {entry}"
+    );
+}
+
+/// A lockfile missing a required child's entry reads as broken rather than up to
+/// date: a plain install repairs it, and a frozen one fails instead of exiting 0
+/// with a tree that cannot load.
+#[test]
+fn a_missing_required_entry_is_repaired_or_refused() {
+    if test_registry().is_none() {
+        eprintln!("skipping: NUB_TEST_REGISTRY unset");
+        return;
+    }
+    let dir = pm_tmpdir("missingentry");
+    std::fs::write(
+        dir.join("package.json"),
+        r#"{"name":"missingentry","version":"1.0.0","packageManager":"npm@10.8.2","dependencies":{"is-odd":"0.1.2"}}"#,
+    )
+    .unwrap();
+    let (_, stderr, code) = run_install(&dir, &["install", "--lockfile-only"]);
+    assert_eq!(code, 0, "generating the lockfile failed: {stderr}");
+
+    let lockfile = dir.join("package-lock.json");
+    let mut lock: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&lockfile).unwrap()).unwrap();
+    lock["packages"]
+        .as_object_mut()
+        .unwrap()
+        .remove("node_modules/is-number")
+        .expect("is-number is in the lockfile");
+    let broken = serde_json::to_string_pretty(&lock).unwrap();
+
+    for args in [&["install", "--frozen-lockfile"][..], &["ci"][..]] {
+        std::fs::write(&lockfile, &broken).unwrap();
+        let (_, stderr, code) = run_install(&dir, args);
+        assert_ne!(code, 0, "{args:?} must refuse a broken lockfile: {stderr}");
+        assert!(
+            stderr.contains("ERR_NUB_OUTDATED_LOCKFILE") && stderr.contains("is-number"),
+            "{args:?} must name the missing entry: {stderr}"
+        );
+        assert!(
+            !dir.join("node_modules/is-odd").exists(),
+            "{args:?} must link nothing"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&lockfile).unwrap(),
+            broken,
+            "{args:?} must not write the lockfile"
+        );
+    }
+
+    // Explicit, because a plain install is frozen when `CI` is set.
+    std::fs::write(&lockfile, &broken).unwrap();
+    let (_, stderr, code) = run_install(&dir, &["install", "--prefer-frozen-lockfile"]);
+    assert_eq!(code, 0, "a plain install must repair it: {stderr}");
+    let fixed: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&lockfile).unwrap()).unwrap();
+    assert_eq!(
+        fixed["packages"]["node_modules/is-number"]["version"], "3.0.0",
+        "the entry must come back: {}",
+        fixed["packages"]
+    );
+    let parent = std::fs::canonicalize(dir.join("node_modules/is-odd")).unwrap();
+    assert!(
+        parent.with_file_name("is-number/package.json").exists(),
+        "the child must be linked beside {}",
+        parent.display()
+    );
+}
+
+/// A package-lock.json missing a required child's entry gets the child back from
+/// `--fix-lockfile`, in the lockfile and on disk, with the parent's edge intact.
+#[test]
+fn fix_lockfile_restores_a_missing_required_entry() {
+    if test_registry().is_none() {
+        eprintln!("skipping: NUB_TEST_REGISTRY unset");
+        return;
+    }
+    let dir = pm_tmpdir("fixmissing");
+    std::fs::write(
+        dir.join("package.json"),
+        r#"{"name":"fixmissing","version":"1.0.0","packageManager":"npm@10.8.2","dependencies":{"is-odd":"0.1.2"}}"#,
+    )
+    .unwrap();
+    let (_, stderr, code) = run_install(&dir, &["install", "--lockfile-only"]);
+    assert_eq!(code, 0, "generating the lockfile failed: {stderr}");
+
+    let lockfile = dir.join("package-lock.json");
+    let mut lock: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&lockfile).unwrap()).unwrap();
+    lock["packages"]
+        .as_object_mut()
+        .unwrap()
+        .remove("node_modules/is-number")
+        .expect("is-number is in the lockfile");
+    let broken = serde_json::to_string_pretty(&lock).unwrap();
+
+    for (args, links) in [
+        (&["install", "--fix-lockfile", "--lockfile-only"][..], false),
+        (&["install", "--fix-lockfile"][..], true),
+    ] {
+        std::fs::write(&lockfile, &broken).unwrap();
+        let (_, stderr, code) = run_install(&dir, args);
+        assert_eq!(code, 0, "{args:?} failed: {stderr}");
+        let fixed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&lockfile).unwrap()).unwrap();
+        let packages = &fixed["packages"];
+        assert_eq!(
+            packages["node_modules/is-number"]["version"], "3.0.0",
+            "{args:?} did not restore the child: {packages}"
+        );
+        assert_eq!(
+            packages["node_modules/is-odd"]["dependencies"]["is-number"], "^3.0.0",
+            "{args:?} lost the parent's edge: {packages}"
+        );
+        if links {
+            let parent = std::fs::canonicalize(dir.join("node_modules/is-odd")).unwrap();
+            assert!(
+                parent.with_file_name("is-number/package.json").exists(),
+                "{args:?} did not link the child beside {}",
+                parent.display()
+            );
+        }
+    }
 }
 
 #[test]
@@ -781,6 +1094,93 @@ fn frozen_yarn_berry_installs_reject_a_drifted_workspace_member() {
             "{args:?} must fail before linking any dependency"
         );
     }
+}
+
+/// A Yarn Berry lockfile lists optional platform bindings under
+/// `dependencies:`, flags them in `dependenciesMeta`, and records each
+/// binding's platform as `conditions:`. The isolated layout must link
+/// transitive deps by version and install only the host's binding.
+#[test]
+fn yarn_berry_lockfile_links_transitive_deps_and_only_the_host_binding() {
+    if test_registry().is_none() {
+        eprintln!("skipping: NUB_TEST_REGISTRY not set — run: source tests/registry/start.bash");
+        return;
+    }
+    let bindings = [
+        ("darwin-arm64", "os=darwin & cpu=arm64"),
+        ("darwin-x64", "os=darwin & cpu=x64"),
+        ("linux-arm64", "os=linux & cpu=arm64"),
+        ("linux-x64", "os=linux & cpu=x64"),
+        ("win32-x64", "os=win32 & cpu=x64"),
+    ];
+    // The offline registry stores tarballs only for the suite's hosts
+    // (`tests/registry/seed.mts`); the other bindings are packument-only and
+    // must be pruned without a fetch.
+    let seeded_hosts = [
+        ("darwin-arm64", "macos", "aarch64"),
+        ("linux-arm64", "linux", "aarch64"),
+        ("linux-x64", "linux", "x86_64"),
+    ];
+    let Some(host) = seeded_hosts
+        .iter()
+        .find(|(_, os, arch)| *os == std::env::consts::OS && *arch == std::env::consts::ARCH)
+        .map(|(name, ..)| *name)
+    else {
+        eprintln!("skipping: the offline registry has no esbuild binding for this host");
+        return;
+    };
+
+    let dir = pm_tmpdir("yarn-berry-optional-binding");
+    std::fs::write(
+        dir.join("package.json"),
+        r#"{"name":"berry-optional","private":true,"packageManager":"yarn@4.9.2","dependencies":{"esbuild":"0.21.5","is-odd":"3.0.1"}}"#,
+    )
+    .unwrap();
+    std::fs::write(dir.join(".yarnrc.yml"), "nodeLinker: node-modules\n").unwrap();
+    let mut lock = String::from("__metadata:\n  version: 8\n  cacheKey: 10c0\n\n");
+    for (name, conditions) in bindings {
+        lock.push_str(&format!(
+            "\"@esbuild/{name}@npm:0.21.5\":\n  version: 0.21.5\n  resolution: \"@esbuild/{name}@npm:0.21.5\"\n  conditions: {conditions}\n  languageName: node\n  linkType: hard\n\n"
+        ));
+    }
+    lock.push_str("\"esbuild@npm:0.21.5\":\n  version: 0.21.5\n  resolution: \"esbuild@npm:0.21.5\"\n  dependencies:\n");
+    for (name, ..) in bindings {
+        lock.push_str(&format!("    \"@esbuild/{name}\": \"npm:0.21.5\"\n"));
+    }
+    lock.push_str("  dependenciesMeta:\n");
+    for (name, ..) in bindings {
+        lock.push_str(&format!("    \"@esbuild/{name}\":\n      optional: true\n"));
+    }
+    lock.push_str("  languageName: node\n  linkType: hard\n\n");
+    lock.push_str(
+        "\"is-number@npm:^6.0.0\":\n  version: 6.0.0\n  resolution: \"is-number@npm:6.0.0\"\n  languageName: node\n  linkType: hard\n\n\
+\"is-odd@npm:3.0.1\":\n  version: 3.0.1\n  resolution: \"is-odd@npm:3.0.1\"\n  dependencies:\n    is-number: \"npm:^6.0.0\"\n  languageName: node\n  linkType: hard\n\n\
+\"berry-optional@workspace:.\":\n  version: 0.0.0-use.local\n  resolution: \"berry-optional@workspace:.\"\n  dependencies:\n    esbuild: \"npm:0.21.5\"\n    is-odd: \"npm:3.0.1\"\n  languageName: unknown\n  linkType: soft\n",
+    );
+    std::fs::write(dir.join("yarn.lock"), &lock).unwrap();
+
+    let (_, stderr, code) = run_install(&dir, &["install", "--ignore-scripts"]);
+    assert_eq!(code, 0, "install from a berry yarn.lock failed: {stderr}");
+    let store = dir.join("node_modules/.store");
+    for (name, ..) in bindings {
+        let installed = store.join(format!("@esbuild+{name}@0.21.5")).exists();
+        assert_eq!(
+            installed,
+            name == host,
+            "@esbuild/{name} installed={installed} on host binding {host}"
+        );
+    }
+    let is_number = dir.join("node_modules/is-odd/../is-number/package.json");
+    assert!(
+        std::fs::canonicalize(&is_number).is_ok(),
+        "is-odd's sibling link to is-number must resolve: {}",
+        is_number.display()
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("yarn.lock")).unwrap(),
+        lock,
+        "a matching install must leave yarn.lock byte-identical"
+    );
 }
 
 /// pnpm parity (`opts.ci && !opts.lockfileOnly`): under `CI=true` nub
@@ -966,8 +1366,7 @@ fn prefer_offline_does_not_trip_the_yarn_offline_mirror_fatal() {
 /// No network: every dep is a local member, the yarn.lock is empty, and the
 /// install is a frozen read (yarn.lock left byte-identical). Before the fix
 /// nub printed "✓ Already up to date" and linked nothing, so `@x/app` could not
-/// resolve `@x/utils`. The differential reference (real yarn 1.x links both)
-/// lives in `.fray/yarn-workspace-member-linking.md`; this guards the nub side.
+/// resolve `@x/utils`. Real yarn 1.x links both; this guards the nub side.
 #[test]
 fn install_links_yarn_workspace_member_into_consumer() {
     let dir = pm_tmpdir("yarn-ws-link");
@@ -1264,8 +1663,7 @@ fn lockfile_false_does_not_demand_the_pnpm_pin() {
 /// provenance attestation `10.3.1` carried — and `trustPolicy=no-downgrade`
 /// aborts during resolution, before anything is linked. (Depends on
 /// `node-gyp@10.3.0`'s live registry provenance metadata staying a downgrade vs
-/// `10.3.1`; the canonical case is recorded in
-/// `.fray/install-warm-fastpath-trust-gate.md`.)
+/// `10.3.1`.)
 #[test]
 #[ignore = "network: resolves node-gyp@10.3.0 from the npm registry to assert the trust-downgrade abort"]
 fn cold_install_with_trust_downgrade_still_aborts() {
@@ -1703,12 +2101,119 @@ fn ci_dep_axis_flags_select_which_dependency_sets_link() {
         "`ci -D` must omit dependencies: {err}"
     );
 
+    // pnpm 10 and 11 let `--prod` win over `--dev` rather than refuse the pair.
+    for args in [
+        &["ci", "-PD"][..],
+        &["ci", "--dev", "--prod"],
+        &["install", "-DP", "--frozen-lockfile"],
+    ] {
+        let _ = std::fs::remove_dir_all(dir.join("node_modules"));
+        let (err, code) = run_install_in_store(&dir, &store, &cache, args);
+        assert_eq!(code, 0, "`nub {}` must succeed: {err}", args.join(" "));
+        assert!(
+            dir.join("node_modules/prod-pkg").exists()
+                && !dir.join("node_modules/dev-pkg").exists(),
+            "`nub {}` must link only dependencies: {err}",
+            args.join(" ")
+        );
+    }
+
     // `ci` deletes node_modules first, so this re-links from scratch.
     let (err, code) = run_install_in_store(&dir, &store, &cache, &["ci"]);
     assert_eq!(code, 0, "bare `nub ci` must succeed: {err}");
     assert!(
         dir.join("node_modules/prod-pkg").exists() && dir.join("node_modules/dev-pkg").exists(),
         "bare `ci` must link both dep sets: {err}"
+    );
+}
+
+/// A production install from a lockfile fetches only what it links. The
+/// devDependency is a local tarball whose marker can reach the store only
+/// through the fetch, so finding it there means the fetch walked the whole
+/// lockfile graph while `node_modules` linked the filtered one (#1120).
+#[test]
+fn prod_install_leaves_dev_dependencies_out_of_the_store() {
+    let root = pm_tmpdir("prod-fetch");
+    let src = root.join("src/package");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("package.json"),
+        r#"{"name":"dev-pkg","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    let marker = format!("prod-fetch-dev-marker-{}", std::process::id());
+    std::fs::write(src.join("marker.txt"), &marker).unwrap();
+    let status = Command::new("tar")
+        .args(["-czf", "dev.tgz", "package"])
+        .current_dir(root.join("src"))
+        .status()
+        .expect("failed to spawn tar");
+    assert!(status.success(), "tar must pack the fixture tarball");
+    let prod = root.join("prod-pkg");
+    std::fs::create_dir_all(&prod).unwrap();
+    std::fs::write(
+        prod.join("package.json"),
+        r#"{"name":"prod-pkg","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    let proj = root.join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    std::fs::write(
+        proj.join("package.json"),
+        r#"{"name":"app","private":true,"dependencies":{"prod-pkg":"file:../prod-pkg"},"devDependencies":{"dev-pkg":"file:../src/dev.tgz"}}"#,
+    )
+    .unwrap();
+    let (err, code) = run_install_in_store(
+        &proj,
+        &pm_tmpdir("prod-fetch-seed-store"),
+        &pm_tmpdir("prod-fetch-seed-cache"),
+        &["install", "--lockfile-only"],
+    );
+    assert_eq!(code, 0, "lockfile seed must succeed: {err}");
+
+    fn tree_contains(dir: &Path, needle: &str) -> bool {
+        std::fs::read_dir(dir).into_iter().flatten().any(|e| {
+            let path = e.unwrap().path();
+            if path.is_dir() {
+                tree_contains(&path, needle)
+            } else {
+                std::fs::read(&path)
+                    .is_ok_and(|b| b.windows(needle.len()).any(|w| w == needle.as_bytes()))
+            }
+        })
+    }
+
+    for args in [
+        &["install", "--prod", "--frozen-lockfile"][..],
+        &["ci", "--prod"][..],
+    ] {
+        let store = pm_tmpdir("prod-fetch-store");
+        let cache = pm_tmpdir("prod-fetch-cache");
+        let (err, code) = run_install_in_store(&proj, &store, &cache, args);
+        assert_eq!(code, 0, "`nub {}` must succeed: {err}", args.join(" "));
+        assert!(
+            proj.join("node_modules/prod-pkg").exists()
+                && !proj.join("node_modules/dev-pkg").exists(),
+            "`nub {}` must link only the production dependency: {err}",
+            args.join(" ")
+        );
+        assert!(
+            !tree_contains(&store, &marker) && !tree_contains(&cache, &marker),
+            "`nub {}` imported the devDependency into the store",
+            args.join(" ")
+        );
+        let _ = std::fs::remove_dir_all(proj.join("node_modules"));
+    }
+
+    // Positive control: the same lockfile without `--prod` does import it,
+    // so the absence above is the filter and not a broken probe.
+    let store = pm_tmpdir("prod-fetch-full-store");
+    let cache = pm_tmpdir("prod-fetch-full-cache");
+    let (err, code) = run_install_in_store(&proj, &store, &cache, &["ci"]);
+    assert_eq!(code, 0, "bare `nub ci` must succeed: {err}");
+    assert!(
+        tree_contains(&store, &marker) || tree_contains(&cache, &marker),
+        "bare `nub ci` must import the devDependency, or the probe above proves nothing"
     );
 }
 
@@ -2359,6 +2864,67 @@ fn an_owed_dependency_build_stops_the_next_install_reporting_up_to_date() {
     );
 }
 
+/// With `hoist=true` the linker keeps every package in the project, and the
+/// install must record that. It recorded the requested shared store instead, so
+/// every install after the first read the tree as the other mode, removed
+/// `node_modules`, and ran each approved build again.
+#[test]
+fn an_add_in_a_hoisted_project_keeps_the_tree() {
+    let dir = pm_tmpdir("hoist-add");
+    for name in ["one", "other"] {
+        std::fs::create_dir_all(dir.join(name)).unwrap();
+        std::fs::write(
+            dir.join(name).join("package.json"),
+            format!(r#"{{"name":"{name}","version":"1.0.0"}}"#),
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        dir.join("package.json"),
+        r#"{"name":"app","version":"1.0.0","private":true,"dependencies":{"one":"file:./one"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join(".npmrc"),
+        "hoist=true\nregistry=http://127.0.0.1:1/\nfetch-retries=0\n",
+    )
+    .unwrap();
+    let nub = |args: &[&str]| -> String {
+        let out = Command::new(nub_binary())
+            .args(args)
+            .current_dir(&dir)
+            .env("XDG_DATA_HOME", dir.join("xdg-data"))
+            .env("XDG_CACHE_HOME", dir.join("xdg-cache"))
+            .env_remove("CI")
+            .output()
+            .expect("failed to spawn nub");
+        let output = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.status.code(), Some(0), "nub {args:?} failed: {output}");
+        output
+    };
+
+    nub(&["install"]);
+    let metadata = std::fs::read_to_string(dir.join("node_modules/.modules.yaml")).unwrap();
+    assert!(
+        !metadata.contains("xdg-cache"),
+        "the packages are in the project, so .modules.yaml must not name the shared store: {metadata}"
+    );
+    let kept = dir.join("node_modules/.kept");
+    std::fs::write(&kept, "").unwrap();
+
+    let output = nub(&["add", "file:./other"]);
+    assert!(
+        !output.contains("GVS_MODE_CHANGED"),
+        "the add must not see a store-mode change: {output}"
+    );
+    assert!(dir.join("node_modules/other/package.json").exists());
+    assert!(kept.exists(), "the add must keep node_modules: {output}");
+}
+
 /// The three manifest-ROOT install keys nub used to read, and no longer does.
 ///
 /// No package manager reads a top-level `auditConfig`, `allowUnusedPatches` or
@@ -2526,4 +3092,507 @@ fs.writeFileSync(target, JSON.stringify({ compilerOptions: { strict: true } }));
         !err.contains("tsconfig"),
         "the install must not report the tsconfig the script generates: {err}"
     );
+}
+
+/// A yarn v1 lockfile records every platform binding under the parent's
+/// `optionalDependencies:` with no `os`/`cpu`, so the install must read those
+/// edges and then install only the host's binding, and none under
+/// `--no-optional` (nubjs/nub#1153). An older lockfile that pins each tarball
+/// only by a `#<sha1>` URL fragment must prune the same way, and an offline
+/// reinstall must find the binding in the store it was installed into, going
+/// by the stored package over cached registry metadata that disagrees.
+#[test]
+fn yarn_classic_lockfile_installs_only_the_host_optional_binding() {
+    if test_registry().is_none() {
+        eprintln!("skipping: NUB_TEST_REGISTRY not set — run: source tests/registry/start.bash");
+        return;
+    }
+    // The offline registry stores tarballs only for the suite's hosts
+    // (`tests/registry/seed.mts`); the other bindings are packument-only and
+    // must be pruned without a fetch.
+    let bindings = [
+        "darwin-arm64",
+        "darwin-x64",
+        "linux-arm64",
+        "linux-x64",
+        "win32-x64",
+    ];
+    let seeded_hosts = [
+        ("darwin-arm64", "macos", "aarch64"),
+        ("linux-arm64", "linux", "aarch64"),
+        ("linux-x64", "linux", "x86_64"),
+    ];
+    let Some(host) = seeded_hosts
+        .iter()
+        .find(|(_, os, arch)| *os == std::env::consts::OS && *arch == std::env::consts::ARCH)
+        .map(|(name, _, _)| *name)
+    else {
+        eprintln!("skipping: the offline registry has no esbuild binding for this host");
+        return;
+    };
+    let storage = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/registry/storage");
+    let dist = |name: &str, field: &str| -> String {
+        let doc: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(storage.join(name).join("package.json")).unwrap(),
+        )
+        .unwrap();
+        doc["versions"]["0.21.5"]["dist"][field]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let integrity = |name: &str| dist(name, "integrity");
+    let mut lock = String::from("# yarn lockfile v1\n\n\n");
+    for name in bindings {
+        let pkg = format!("@esbuild/{name}");
+        lock.push_str(&format!(
+            "\"{pkg}@0.21.5\":\n  version \"0.21.5\"\n  resolved \"https://registry.yarnpkg.com/{pkg}/-/{name}-0.21.5.tgz\"\n  integrity {}\n\n",
+            integrity(&pkg)
+        ));
+    }
+    lock.push_str(&format!(
+        "esbuild@0.21.5:\n  version \"0.21.5\"\n  resolved \"https://registry.yarnpkg.com/esbuild/-/esbuild-0.21.5.tgz\"\n  integrity {}\n  optionalDependencies:\n",
+        integrity("esbuild")
+    ));
+    for name in bindings {
+        lock.push_str(&format!("    \"@esbuild/{name}\" \"0.21.5\"\n"));
+    }
+
+    for (tag, args, expect_host) in [
+        (
+            "yarn-classic-optional",
+            &["install", "--ignore-scripts"][..],
+            true,
+        ),
+        (
+            "yarn-classic-no-optional",
+            &["install", "--ignore-scripts", "--no-optional"][..],
+            false,
+        ),
+    ] {
+        let dir = pm_tmpdir(tag);
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"name":"yarn-classic-optional","private":true,"dependencies":{"esbuild":"0.21.5"}}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("yarn.lock"), &lock).unwrap();
+        let (_, stderr, code) = run_install(&dir, args);
+        assert_eq!(code, 0, "{args:?} from yarn.lock failed: {stderr}");
+        let store = dir.join("node_modules/.store");
+        assert!(
+            store.join("esbuild@0.21.5").exists(),
+            "{args:?} must install esbuild"
+        );
+        for name in bindings {
+            let installed = store.join(format!("@esbuild+{name}@0.21.5")).exists();
+            assert_eq!(
+                installed,
+                expect_host && name == host,
+                "{args:?}: @esbuild/{name} installed={installed} on host binding {host}"
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.join("yarn.lock")).unwrap(),
+            lock,
+            "{args:?} must leave yarn.lock byte-identical"
+        );
+    }
+
+    let mut legacy = String::from("# yarn lockfile v1\n\n\n");
+    for name in bindings {
+        let pkg = format!("@esbuild/{name}");
+        legacy.push_str(&format!(
+            "\"{pkg}@0.21.5\":\n  version \"0.21.5\"\n  resolved \"https://registry.yarnpkg.com/{pkg}/-/{name}-0.21.5.tgz#{}\"\n\n",
+            dist(&pkg, "shasum")
+        ));
+    }
+    legacy.push_str(&format!(
+        "esbuild@0.21.5:\n  version \"0.21.5\"\n  resolved \"https://registry.yarnpkg.com/esbuild/-/esbuild-0.21.5.tgz#{}\"\n  optionalDependencies:\n",
+        dist("esbuild", "shasum")
+    ));
+    for name in bindings {
+        legacy.push_str(&format!("    \"@esbuild/{name}\" \"0.21.5\"\n"));
+    }
+    let dir = pm_tmpdir("yarn-classic-sha1");
+    std::fs::write(
+        dir.join("package.json"),
+        r#"{"name":"yarn-classic-sha1","private":true,"dependencies":{"esbuild":"0.21.5"}}"#,
+    )
+    .unwrap();
+    std::fs::write(dir.join("yarn.lock"), &legacy).unwrap();
+    let (data, cache) = (pm_tmpdir("xdg-data"), pm_tmpdir("xdg-cache"));
+    let install = |args: &[&str]| {
+        let mut cmd = Command::new(nub_binary());
+        cmd.args(args)
+            .current_dir(&dir)
+            .env("XDG_DATA_HOME", &data)
+            .env("XDG_CACHE_HOME", &cache);
+        apply_test_registry(&mut cmd, &dir);
+        cmd.output().expect("failed to spawn nub")
+    };
+    let offline = [
+        "install",
+        "--ignore-scripts",
+        "--offline",
+        "--frozen-lockfile",
+    ];
+    for (step, args) in [&["install", "--ignore-scripts"][..], &offline[..]]
+        .into_iter()
+        .enumerate()
+    {
+        if step == 1 {
+            assert!(
+                retarget_cached_os(&cache, &format!("@esbuild/{host}")) > 0,
+                "the cached packument for @esbuild/{host} must be found under {cache:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir.join("node_modules"));
+        let out = install(args);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "{args:?} from a sha1 yarn.lock failed: {stderr}"
+        );
+        assert!(
+            !stderr.contains("SKIPPED_OPTIONAL_OFFLINE"),
+            "{args:?} must find the stored binding: {stderr}"
+        );
+        let store = dir.join("node_modules/.store");
+        for name in bindings {
+            let installed = store.join(format!("@esbuild+{name}@0.21.5")).exists();
+            assert_eq!(
+                installed,
+                name == host,
+                "{args:?}: @esbuild/{name} installed={installed} on host binding {host}"
+            );
+        }
+    }
+    assert_eq!(
+        std::fs::read_to_string(dir.join("yarn.lock")).unwrap(),
+        legacy,
+        "a sha1 yarn.lock must stay byte-identical"
+    );
+}
+
+/// Rewrite every cached packument version of `name` under `dir` to claim
+/// `os: ["aix"]`, returning how many versions were changed.
+fn retarget_cached_os(dir: &Path, name: &str) -> usize {
+    fn walk(value: &mut serde_json::Value, name: &str) -> usize {
+        match value {
+            serde_json::Value::Object(map) => {
+                let mut n = 0;
+                if map.get("name").and_then(|v| v.as_str()) == Some(name) && map.contains_key("os")
+                {
+                    map.insert("os".into(), serde_json::json!(["aix"]));
+                    n += 1;
+                }
+                n + map.values_mut().map(|v| walk(v, name)).sum::<usize>()
+            }
+            serde_json::Value::Array(items) => items.iter_mut().map(|v| walk(v, name)).sum(),
+            _ => 0,
+        }
+    }
+    let mut changed = 0;
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            changed += retarget_cached_os(&path, name);
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let n = walk(&mut doc, name);
+        if n > 0 {
+            // A manifest linked out of the store shares the store's inode.
+            std::fs::remove_file(&path).unwrap();
+            std::fs::write(&path, serde_json::to_string(&doc).unwrap()).unwrap();
+            changed += n;
+        }
+    }
+    changed
+}
+
+/// The file a lockfile of `kind` lives in, and the one the kind's own package
+/// manager wrote for `peer-lockfiles/package.json`. Exhaustive, so a new kind
+/// has to bring its lockfile to the test below.
+fn peer_lockfile(kind: aube_lockfile::LockfileKind) -> (&'static str, &'static str) {
+    use aube_lockfile::LockfileKind;
+    macro_rules! fixture {
+        ($name:literal) => {
+            include_str!(concat!("../../../tests/fixtures/peer-lockfiles/", $name))
+        };
+    }
+    match kind {
+        LockfileKind::Aube => ("nub.lock", fixture!("pnpm-lock.yaml")),
+        LockfileKind::Pnpm => ("pnpm-lock.yaml", fixture!("pnpm-lock.yaml")),
+        LockfileKind::Npm => ("package-lock.json", fixture!("package-lock.json")),
+        LockfileKind::NpmShrinkwrap => ("npm-shrinkwrap.json", fixture!("package-lock.json")),
+        LockfileKind::Yarn => ("yarn.lock", fixture!("yarn-classic.lock")),
+        LockfileKind::YarnBerry => ("yarn.lock", fixture!("yarn-berry.lock")),
+        LockfileKind::Bun => ("bun.lock", fixture!("bun.lock")),
+    }
+}
+
+/// `react-dom` finds its peer `react` whatever lockfile the project has,
+/// under both layouts, after a `prune`, and after a conversion to
+/// `pnpm-lock.yaml`. Each format records peers differently (yarn v1 not at
+/// all), and a format left out of the peer pass installs cleanly and fails at
+/// `require`.
+#[test]
+fn every_lockfile_kind_links_peers_under_every_layout_and_after_import() {
+    use aube_lockfile::LockfileKind;
+    let Some(registry) = test_registry() else {
+        eprintln!("skipping: NUB_TEST_REGISTRY not set — run: source tests/registry/start.bash");
+        return;
+    };
+    let loads_peer = |dir: &Path, what: &str| {
+        let out = Command::new("node")
+            .args(["-e", "require('react-dom/server')"])
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{what}: react-dom must find react: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    for kind in LockfileKind::ALL {
+        let (file, lock) = peer_lockfile(kind);
+        let lock = lock
+            .replace("https://registry.npmjs.org", &registry)
+            .replace("https://registry.yarnpkg.com", &registry);
+        let project = |tag: &str| {
+            let dir = pm_tmpdir(tag);
+            std::fs::write(
+                dir.join("package.json"),
+                r#"{"name":"root","version":"1.0.0","private":true,"dependencies":{"react":"18.3.1","react-dom":"18.3.1"}}"#,
+            )
+            .unwrap();
+            if kind == LockfileKind::YarnBerry {
+                std::fs::write(dir.join(".yarnrc.yml"), "nodeLinker: node-modules\n").unwrap();
+            }
+            std::fs::write(dir.join(file), &lock).unwrap();
+            dir
+        };
+        let install = ["install", "--ignore-scripts", "--frozen-lockfile"];
+        for layout in ["isolated", "hoisted"] {
+            let dir = project("peer-layout");
+            let args = [&install[..], &["--node-linker", layout]].concat();
+            let (_, stderr, code) = run_install(&dir, &args);
+            assert_eq!(code, 0, "{kind:?} {layout} install failed: {stderr}");
+            loads_peer(&dir, &format!("{kind:?} under {layout}"));
+            let (_, stderr, code) = run_install(&dir, &["prune"]);
+            assert_eq!(code, 0, "{kind:?} {layout} prune failed: {stderr}");
+            loads_peer(&dir, &format!("{kind:?} under {layout} after a prune"));
+        }
+        if matches!(kind, LockfileKind::Aube | LockfileKind::Pnpm) {
+            continue;
+        }
+        let dir = project("peer-import");
+        let (_, stderr, code) = run_install(&dir, &["import"]);
+        assert_eq!(code, 0, "{kind:?} import failed: {stderr}");
+        std::fs::remove_file(dir.join(file)).unwrap();
+        let (_, stderr, code) = run_install(&dir, &install);
+        assert_eq!(code, 0, "{kind:?} imported install failed: {stderr}");
+        loads_peer(&dir, &format!("{kind:?} imported to pnpm-lock.yaml"));
+    }
+}
+
+/// A workspace member can be what a dependency's peer resolves to. A yarn
+/// lockfile holds no package for the member, only the member's own manifest
+/// does, so `react-dom` has to be linked to its directory.
+#[test]
+fn a_workspace_member_provides_a_peer_from_a_yarn_lockfile() {
+    use aube_lockfile::LockfileKind;
+    let Some(registry) = test_registry() else {
+        eprintln!("skipping: NUB_TEST_REGISTRY not set — run: source tests/registry/start.bash");
+        return;
+    };
+    for kind in [LockfileKind::Yarn, LockfileKind::YarnBerry] {
+        let (file, lock) = peer_lockfile(kind);
+        // The member stands in for the registry's react.
+        let lock = lock
+            .split("\n\n")
+            .filter(|block| {
+                !block
+                    .trim_start()
+                    .trim_start_matches('"')
+                    .starts_with("react@")
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
+            .replace("https://registry.yarnpkg.com", &registry);
+        for layout in ["isolated", "hoisted"] {
+            let dir = pm_tmpdir("peer-member");
+            let write = |path: &str, text: &str| {
+                let path = dir.join(path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, text).unwrap();
+            };
+            write(
+                "package.json",
+                r#"{"name":"root","version":"1.0.0","private":true,"workspaces":["packages/*"]}"#,
+            );
+            write(
+                "packages/react/package.json",
+                r#"{"name":"react","version":"18.3.1","main":"index.js"}"#,
+            );
+            write("packages/react/index.js", "module.exports = 'member';");
+            write(
+                "packages/app/package.json",
+                r#"{"name":"app","version":"1.0.0","dependencies":{"react":"18.3.1","react-dom":"18.3.1"}}"#,
+            );
+            write(file, &lock);
+            if kind == LockfileKind::YarnBerry {
+                write(".yarnrc.yml", "nodeLinker: node-modules\n");
+            }
+            let (_, stderr, code) = run_install(
+                &dir,
+                &["install", "--ignore-scripts", "--node-linker", layout],
+            );
+            assert_eq!(code, 0, "{kind:?} {layout} install failed: {stderr}");
+            let out = Command::new("node")
+                .args([
+                    "-p",
+                    "require(require.resolve('react', { paths: [require.resolve('react-dom')] }))",
+                ])
+                .current_dir(dir.join("packages/app"))
+                .output()
+                .unwrap();
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout).trim(),
+                "member",
+                "{kind:?} {layout}: react-dom must load the member: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}
+
+/// An upgrade leaves the lockfile alone, so a tree an older version linked
+/// without its peers looks up to date. The next install links it again, once;
+/// until then `prune`, which can't match its directories, leaves it alone. A
+/// pnpm lockfile records which copy of each peer a package gets, so its tree
+/// changed only in the shared store, where optional peers it leaves unresolved
+/// are now linked.
+#[test]
+fn a_tree_linked_by_an_older_version_is_linked_again() {
+    use aube_lockfile::LockfileKind;
+    let Some(registry) = test_registry() else {
+        eprintln!("skipping: NUB_TEST_REGISTRY not set — run: source tests/registry/start.bash");
+        return;
+    };
+    for (kind, relinks) in [
+        (LockfileKind::Yarn, true),
+        (LockfileKind::YarnBerry, true),
+        (LockfileKind::Npm, true),
+        (LockfileKind::Bun, true),
+        (LockfileKind::Pnpm, false),
+    ] {
+        let (file, lock) = peer_lockfile(kind);
+        let dir = pm_tmpdir("peer-upgrade");
+        let (data, cache) = (pm_tmpdir("xdg-data"), pm_tmpdir("xdg-cache"));
+        let run = |args: &[&str]| run_install_in_store(&dir, &data, &cache, args);
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"name":"root","version":"1.0.0","private":true,"dependencies":{"react":"18.3.1","react-dom":"18.3.1"}}"#,
+        )
+        .unwrap();
+        if kind == LockfileKind::YarnBerry {
+            std::fs::write(dir.join(".yarnrc.yml"), "nodeLinker: node-modules\n").unwrap();
+        }
+        let lock = lock
+            .replace("https://registry.npmjs.org", &registry)
+            .replace("https://registry.yarnpkg.com", &registry);
+        std::fs::write(dir.join(file), lock).unwrap();
+        // Not `--ignore-scripts`, which records no build state, so the
+        // next install always runs.
+        let install = ["install"];
+        let (stderr, code) = run(&install);
+        assert_eq!(code, 0, "{kind:?} install failed: {stderr}");
+        // A package in the shared store gains its unresolved optional peers.
+        let shared_store = std::fs::symlink_metadata(dir.join("node_modules/.store/react@18.3.1"))
+            .is_ok_and(|meta| meta.file_type().is_symlink());
+        let relinks = relinks || shared_store;
+
+        // The state an older version wrote has no revision.
+        let revised = || {
+            let mut files = Vec::new();
+            for entry in std::fs::read_dir(dir.join("node_modules/.store/.nub-state"))
+                .unwrap()
+                .flatten()
+            {
+                if let Ok(text) = std::fs::read_to_string(entry.path())
+                    && text.contains(r#""links_revision":2"#)
+                {
+                    files.push((entry.path(), text));
+                }
+            }
+            files
+        };
+        let states = revised();
+        assert!(
+            !states.is_empty(),
+            "{kind:?}: the state must record the revision"
+        );
+        for (path, text) in states {
+            std::fs::write(path, text.replace(r#""links_revision":2,"#, "")).unwrap();
+        }
+        assert!(revised().is_empty(), "{kind:?}: the revision must be gone");
+
+        let (stderr, code) = run(&["prune"]);
+        assert_eq!(
+            code != 0,
+            relinks,
+            "{kind:?} prune of the older tree: {stderr}"
+        );
+        assert!(
+            dir.join("node_modules/.store/react-dom@18.3.1_react@18.3.1/node_modules/react-dom/package.json")
+                .exists(),
+            "{kind:?}: prune must not remove react-dom: {stderr}"
+        );
+        // Only an install that linked writes the state.
+        let (stderr, code) = run(&install);
+        assert_eq!(
+            code, 0,
+            "{kind:?} install over the older tree failed: {stderr}"
+        );
+        let relinked = revised();
+        assert_eq!(
+            !relinked.is_empty(),
+            relinks,
+            "{kind:?} install over the older tree: {stderr}"
+        );
+        // The warm path names what it found changed; a hit says nothing.
+        let settled = |after: &str| {
+            let mut cmd = Command::new(nub_binary());
+            cmd.args(install)
+                .current_dir(&dir)
+                .env("XDG_DATA_HOME", &data)
+                .env("XDG_CACHE_HOME", &cache)
+                .env("RUST_LOG", "debug");
+            apply_test_registry(&mut cmd, &dir);
+            let out = cmd.output().expect("failed to spawn nub");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let miss = stderr.lines().find(|line| line.contains("warm path miss"));
+            assert!(
+                out.status.success() && miss.is_none(),
+                "{kind:?}: an install after {after} must have nothing to do: {}",
+                miss.unwrap_or(&stderr)
+            );
+        };
+        settled("the relink");
+        let (stderr, code) = run(&["prune"]);
+        assert_eq!(
+            code, 0,
+            "{kind:?} prune of the relinked tree failed: {stderr}"
+        );
+        settled("a prune");
+    }
 }

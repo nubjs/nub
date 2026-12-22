@@ -34,14 +34,17 @@ ONLY=("$@")
 REF="${REF:-0}"
 REFPM="${REFPM:-pnpm}"
 
+# shellcheck source=../../lib/host-guard.sh
+. "$HERE/../../lib/host-guard.sh" || exit 2
+# The default cells point every install at unreachable registries; the REF=1
+# differential runs the real package manager against the live registry.
+[ "$REF" = 1 ] && require_disposable_host "the REF=1 differential runs the reference package manager against the live registry"
+
 # Hermetic sandbox — the dev box's ~/.npmrc carries a DEAD proxy that breaks
 # fetches, so isolating HOME/XDG is mandatory (same discipline as the siblings).
 SANDBOX="$(mktemp -d "${TMPDIR:-/tmp}/nub-frontdoor.XXXXXX")"
-mkdir -p "$SANDBOX/home" "$SANDBOX/runs" "$SANDBOX/logs"
-export HOME="$SANDBOX/home"
-export XDG_DATA_HOME="$HOME/.local/share" XDG_CACHE_HOME="$HOME/.cache"
-export XDG_CONFIG_HOME="$HOME/.config" XDG_STATE_HOME="$HOME/.local/state"
-mkdir -p "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME"
+mkdir -p "$SANDBOX/runs" "$SANDBOX/logs"
+sandbox_user_env "$SANDBOX"
 
 echo "== front-door pm-compat conformance matrix =="
 echo "nub:      $NUB ($("$NUB" --version 2>/dev/null || echo '?'))"

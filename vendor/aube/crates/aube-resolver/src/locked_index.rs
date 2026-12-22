@@ -85,15 +85,77 @@ impl<'a> LockedIndex<'a> {
     /// could bind to the integrity-less bundled entry (it sorts ahead of
     /// the real standalone entry in nested dep_path order) and fail
     /// offline. The real standalone entry, if any, is selected instead.
+    ///
+    /// Packages with a source of their own are excluded too: a range binds
+    /// to the registry, here as on a fresh resolve. Otherwise a URL or git
+    /// package keeps its source after the manifest entry or override that
+    /// asked for it is gone, because its version still satisfies the range.
+    ///
+    /// With `exact_identity`, entries for another package are excluded as well:
+    /// an alias retargeted to a new package (`x` from `npm:old@1` to `npm:new@1`)
+    /// keeps its name and can keep a satisfying version. The caller sets it when
+    /// the task states its package. An edge from a reused parent does not: it
+    /// names an aliased child by its locked version alone, and that child is the
+    /// entry to reuse.
     pub fn find_satisfying(
         &self,
         name: &str,
         range: &str,
         registry_name: &str,
+        exact_identity: bool,
         vulnerable_ranges: &BTreeMap<String, Vec<String>>,
     ) -> Option<&'a LockedPackage> {
-        self.bucket(name).iter().copied().find(|p| {
+        self.satisfying(
+            name,
+            range,
+            registry_name,
+            exact_identity,
+            vulnerable_ranges,
+        )
+        .next()
+    }
+
+    /// The highest version among [`Self::find_satisfying`]'s candidates, and
+    /// the first in dep-path order among its peer variants.
+    pub fn find_highest_satisfying(
+        &self,
+        name: &str,
+        range: &str,
+        registry_name: &str,
+        exact_identity: bool,
+        vulnerable_ranges: &BTreeMap<String, Vec<String>>,
+    ) -> Option<&'a LockedPackage> {
+        self.satisfying(
+            name,
+            range,
+            registry_name,
+            exact_identity,
+            vulnerable_ranges,
+        )
+        .reduce(|best, p| {
+            let higher = match (
+                node_semver::Version::parse(&p.version),
+                node_semver::Version::parse(&best.version),
+            ) {
+                (Ok(p), Ok(best)) => p > best,
+                _ => p.version > best.version,
+            };
+            if higher { p } else { best }
+        })
+    }
+
+    fn satisfying<'s>(
+        &'s self,
+        name: &'s str,
+        range: &'s str,
+        registry_name: &'s str,
+        exact_identity: bool,
+        vulnerable_ranges: &'s BTreeMap<String, Vec<String>>,
+    ) -> impl Iterator<Item = &'a LockedPackage> + 's {
+        self.bucket(name).iter().copied().filter(move |p| {
             !p.in_bundle
+                && p.local_source.is_none()
+                && (!exact_identity || p.registry_name() == registry_name)
                 && version_satisfies(&p.version, range)
                 && !is_vulnerable(registry_name, &p.version, vulnerable_ranges)
         })
@@ -112,6 +174,30 @@ impl<'a> LockedIndex<'a> {
             .iter()
             .copied()
             .find(|p| version_satisfies(&p.version, range))
+    }
+
+    /// The specifier behind a hashed local edge (`file+<hash>`, `link+<hash>`),
+    /// which is what a reused parent's edge has to be to re-resolve. `None` for
+    /// any edge that does not land on a local package.
+    pub fn local_specifier(&self, name: &str, tail: &str) -> Option<String> {
+        self.local_source(name, tail).map(LocalSource::specifier)
+    }
+
+    /// The local source a hashed edge lands on, if it lands on one. Peers do not
+    /// change the source, so a suffix on either side does not matter.
+    pub fn local_source(&self, name: &str, tail: &str) -> Option<&'a LocalSource> {
+        let tail = tail.split('(').next().unwrap_or(tail);
+        self.bucket(name)
+            .iter()
+            .copied()
+            .find(|pkg| {
+                pkg.dep_path
+                    .strip_prefix(name)
+                    .and_then(|rest| rest.strip_prefix('@'))
+                    .and_then(|rest| rest.split('(').next())
+                    == Some(tail)
+            })
+            .and_then(|pkg| pkg.local_source.as_ref())
     }
 
     /// Integrity of the first locked package matching `name` + a local
@@ -135,6 +221,24 @@ impl<'a> LockedIndex<'a> {
                 })
             })
             .and_then(|pkg| pkg.integrity.clone())
+    }
+
+    /// The locked package a remote tarball URL resolved to, when the
+    /// lockfile recorded its integrity.
+    pub fn remote_tarball(
+        &self,
+        name: &str,
+        url: &str,
+    ) -> Option<(&'a LockedPackage, &'a aube_lockfile::RemoteTarballSource)> {
+        self.bucket(name)
+            .iter()
+            .copied()
+            .find_map(|pkg| match &pkg.local_source {
+                Some(LocalSource::RemoteTarball(t)) if t.url == url && !t.integrity.is_empty() => {
+                    Some((pkg, t))
+                }
+                _ => None,
+            })
     }
 }
 
@@ -200,12 +304,43 @@ mod tests {
             // With no vulnerable ranges, find_satisfying matches too.
             assert_eq!(
                 index
-                    .find_satisfying(name, range, name, &vuln)
+                    .find_satisfying(name, range, name, false, &vuln)
                     .map(|p| &p.version),
                 want.map(|p| &p.version),
                 "find_satisfying diverged from linear scan for {name}@{range}",
             );
         }
+    }
+
+    /// A task that states its package only binds to that package. An edge from a
+    /// reused parent names an aliased child by its locked version alone, so without
+    /// `exact_identity` the aliased entry is the match: `h3-v2` here, which is not
+    /// a package of that name on the registry.
+    #[test]
+    fn exact_identity_separates_a_retargeted_alias_from_a_locked_edge() {
+        let aliased = LockedPackage {
+            alias_of: Some("h3".to_string()),
+            ..locked("h3-v2", "2.0.1")
+        };
+        let graph = LockfileGraph {
+            packages: BTreeMap::from([("h3-v2@2.0.1".to_string(), aliased)]),
+            ..Default::default()
+        };
+        let vuln = BTreeMap::new();
+        let index = LockedIndex::new(Some(&graph));
+        let found = |registry_name: &str, exact: bool| {
+            index
+                .find_satisfying("h3-v2", ">=2", registry_name, exact, &vuln)
+                .is_some()
+        };
+
+        assert!(found("h3", true), "the alias's own target must match");
+        assert!(!found("other", true), "a retargeted alias must not match");
+        assert!(
+            !found("h3-v2", true),
+            "a plain root must not bind to an alias"
+        );
+        assert!(found("h3-v2", false), "a locked edge must reach the alias");
     }
 
     /// `find_satisfying` skips a vulnerable first match and continues;
@@ -229,7 +364,7 @@ mod tests {
         // find_satisfying skips 1.0.0, returns 1.5.0.
         assert_eq!(
             index
-                .find_satisfying("pkg", "^1", "pkg", &vuln)
+                .find_satisfying("pkg", "^1", "pkg", false, &vuln)
                 .map(|p| p.version.as_str()),
             Some("1.5.0"),
         );
@@ -242,6 +377,31 @@ mod tests {
         );
     }
 
+    /// Dep-path order puts `7.10.0` and `7.3.8` ahead of `7.5.1`, so only a
+    /// version comparison picks `7.10.0`; a vulnerable higher version is
+    /// passed over as it is for the first match.
+    #[test]
+    fn the_highest_satisfying_version_wins_over_dep_path_order() {
+        let graph = LockfileGraph {
+            packages: BTreeMap::from([
+                ("sv@7.10.0".to_string(), locked("sv", "7.10.0")),
+                ("sv@7.3.8".to_string(), locked("sv", "7.3.8")),
+                ("sv@7.5.1".to_string(), locked("sv", "7.5.1")),
+                ("sv@8.0.0".to_string(), locked("sv", "8.0.0")),
+            ]),
+            ..Default::default()
+        };
+        let index = LockedIndex::new(Some(&graph));
+        let highest = |vuln: &BTreeMap<String, Vec<String>>| {
+            index
+                .find_highest_satisfying("sv", "^7.0.0", "sv", false, vuln)
+                .map(|p| p.version.as_str())
+        };
+        assert_eq!(highest(&BTreeMap::new()), Some("7.10.0"));
+        let vuln = BTreeMap::from([("sv".to_string(), vec!["7.10.0".to_string()])]);
+        assert_eq!(highest(&vuln), Some("7.5.1"));
+    }
+
     #[test]
     fn empty_index_when_no_existing_graph() {
         let index = LockedIndex::new(None);
@@ -249,7 +409,7 @@ mod tests {
         let vuln = BTreeMap::new();
         assert!(
             index
-                .find_satisfying("anything", "*", "anything", &vuln)
+                .find_satisfying("anything", "*", "anything", false, &vuln)
                 .is_none()
         );
     }

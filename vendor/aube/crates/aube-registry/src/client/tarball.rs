@@ -24,6 +24,10 @@ fn validate_tarball_url(client: &RegistryClient, url: &str) -> Result<(), Error>
     if client.network_mode == NetworkMode::Offline {
         return Err(Error::Offline(format!("tarball {safe_url}")));
     }
+    // Every tarball fetch passes here first, so this is where a test or
+    // development build stops package code reaching a developer machine.
+    aube_util::host_guard::check_code_fetch("a package tarball", url)
+        .map_err(|refusal| Error::Io(std::io::Error::other(refusal)))?;
     Ok(())
 }
 

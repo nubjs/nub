@@ -22,14 +22,14 @@ The choice of per-file hooks over a bundler pass is in [[research/augmentation-l
 
 Nub supports Node 18.19 and above. Across that range a feature may be native, gated behind a flag, or absent — so making it work means a different action per version.
 
-All of it lives in one table, 51 features deep. Each carries sorted, non-overlapping version bands, and each band names exactly one mitigation:
+All of it lives in one feature table. Each carries sorted, non-overlapping version bands, and each band names exactly one mitigation:
 
 | Mitigation | What Nub does |
 | --- | --- |
 | Native | Nothing. The version already ships it. |
 | Unflag | Injects the experimental flag, across the exact range where it exists and is still required |
-| Polyfill | Installs a JavaScript polyfill, guarded by a `typeof` feature detect |
-| Storage file | Passes a workspace-keyed `--localstorage-file` path, for Web Storage only |
+| Polyfill | Installs a JavaScript polyfill, guarded by a method or accessor feature detect |
+| Storage file | Injects nothing. `localStorage` needs a `--localstorage-file` path, which the user supplies and Nub forwards, for Web Storage only |
 | Unflag on argv | Injects a V8 flag Node accepts only on the command line, never through `NODE_OPTIONS` |
 | Runtime V8 flag | Turns a V8 flag on from inside the process, the first time a module that uses its syntax is loaded |
 
@@ -39,13 +39,19 @@ Below a feature's floor no band matches and Nub does nothing — the feature is 
 
 Banding is exact because it has to be. Injecting an experimental flag on a version that does not have it is a hard startup abort, not a warning. Several rows carry two disjoint bands where a backport reached one release line and not another; `node:sqlite` is the clearest case, having been unflagged, re-flagged, and unflagged again. ShadowRealm is never injected at all, because the flag crashes embedded Node through a snapshot hash mismatch. That hazard generalizes, and it is why no version-gated flag rides `NODE_OPTIONS`. That string is inherited by every process below, including an embedded Node booting from a V8 snapshot, and the set Nub builds is matched to the version of the Node it resolved — so a descendant running an older Node meets a flag it cannot parse and aborts at startup. Every injected flag travels on argv instead, reaching the process Nub spawns and nothing beneath it; a child `node` gets its own copy by re-entering Nub through the PATH shim. What stays in `NODE_OPTIONS` is the preload, which every Node accepts, and flags whose floor sits at or below Nub's own support floor.
 
+Native Web Workers are opt-in with Node's `--experimental-web-worker` flag (26.9+), and on by default in Node 28 nightlies. The runtime and compiled preamble preserve an existing constructor. The worker shim recognizes `DedicatedWorkerGlobalScope` and leaves its native event handlers and descriptors intact; ordinary `node:worker_threads` still receive the fallback scope. Native workers read Blob URLs directly, so the main preload skips the fallback Blob source capture when a Worker already exists. Node reads and evaluates a native worker's entry directly, without consulting module hooks, so Nub transpiles only what that entry imports.
+
 The flag-injection logic in [[crates/nub-core/src/node/flags.rs#compute_inject_flags]] reads the table in [[crates/nub-core/src/node/feature_matrix.rs#FEATURES]] rather than keeping its own copy, so a version-gated claim traces to a row. A band that runs to infinity would eventually inject a flag the running Node has dropped, so both unflag shapes are checked against the real binary before injection, by different probes. The ordinary set is filtered against the list Node reports as accepted in `NODE_OPTIONS` — a cheap read that stays a valid existence check even though the flags themselves travel on argv. The argv-only and runtime sets cannot use that list, since a flag Node refuses there is absent from it by construction, so each is checked by spawning the binary with it once and caching the verdict. A flag the binary no longer takes is dropped rather than aborting it at startup. Surveys behind the bands: [[research/node-experimental-flag-lifecycle]], [[research/node-flag-arity]].
 
 When Node lacks Temporal, the shared runtime installer copies the polyfill's members into an ordinary extensible namespace. Its value properties are writable, non-enumerable, and configurable; its `Symbol.toStringTag` is `"Temporal"`, non-writable, non-enumerable, and configurable. Member identities are preserved. Both lazy preload and compiled-artifact getters use this installer, and the package replacement exports the resulting global. See [The Temporal Object](https://tc39.es/proposal-temporal/#sec-temporal-objects) and the [built-in property defaults](https://tc39.es/ecma262/#sec-ecmascript-standard-built-in-objects).
 
+The shared polyfills cover Node 27 Alpha's `Math.sumPrecise`, `Intl.Locale.prototype.variants` and its constructor option, `Iterator.zip`, `Iterator.zipKeyed`, and iterator `includes`/`join`. Their feature-table bands record native support starting at 27, while runtime guards preserve any implementation already supplied by Node. Where the option is absent, a wrapper around `Intl.Locale` applies it, sharing the native prototype. Math sums accumulate exact integer multiples of the smallest subnormal before one ties-to-even rounding; joint iteration closes remaining inputs in reverse order, and where the host has native helpers, a fallback helper wraps in a native `map` so its prototype is the engine's. Missing `Promise.try`, iterator `take`/`drop`, and async iterator disposal follow the revised specification, without replacing earlier native implementations. The native-versus-fallback regression corpus is `scripts/node27-polyfills.test.mts`.
+
 ## Two tiers
 
 The runtime exists in two shapes, chosen by the availability of the synchronous hooks API and carried as [[crates/nub-core/src/node/version.rs#SupportTier]]. The floor of 18.19 is set by what the extension mechanisms permit.
+
+The CJS preload loads `runtime/primordials.cjs` before application code. It captures built-in references once per realm, following [Node's primordials](https://github.com/nodejs/node/blob/main/lib/internal/per_context/primordials.js) with receiver-first prototype methods. Shared preload helpers, lazy property installation, PnP format checks, the util facade, and Blob source bookkeeping use these references so later replacement of the adopted built-ins does not redirect internal operations. Node APIs that support user hooks remain live. This is scoped hardening, not a sandbox: runtime code outside these paths and some string/iterator operations still read mutable properties. Nothing freezes application globals.
 
 | | Fast tier | Compat tier |
 | --- | --- | --- |

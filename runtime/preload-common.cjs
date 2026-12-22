@@ -15,14 +15,65 @@
 // on the fast tier; the compat entry passes its already-imported core bindings in
 // (it imported them as ESM), so this module never require()s the core there.
 
-const compileBootstrap = process[Symbol.for("nub.compile.bootstrap")];
+const {
+  ArrayIsArray,
+  ArrayPrototypeIncludes,
+  ArrayPrototypeJoin,
+  ArrayPrototypeSome,
+  ArrayPrototypePush,
+  ArrayPrototypeSplice,
+  AtomicsStore,
+  Boolean,
+  Date,
+  Int32Array,
+  JSONParse,
+  JSONStringify,
+  Map,
+  MapPrototypeDelete,
+  MapPrototypeGet,
+  MapPrototypeSet,
+  Number,
+  ObjectCreate,
+  ObjectDefineProperty,
+  ObjectFreeze,
+  ObjectGetOwnPropertyDescriptor,
+  ObjectGetOwnPropertyNames,
+  ObjectGetOwnPropertySymbols,
+  ObjectHasOwn,
+  ObjectKeys,
+  Promise,
+  PromisePrototypeThen,
+  PromiseResolve,
+  ReflectApply,
+  RegExpPrototypeTest,
+  Set,
+  SetPrototypeAdd,
+  SetPrototypeDelete,
+  SetPrototypeHas,
+  SharedArrayBuffer,
+  String,
+  StringPrototypeIncludes,
+  StringPrototypeReplace,
+  StringPrototypeReplaceAll,
+  StringPrototypeSplit,
+  StringPrototypeStartsWith,
+  SymbolFor,
+  SymbolToStringTag,
+  WeakMap,
+  WeakMapPrototypeDelete,
+  WeakMapPrototypeGet,
+  WeakMapPrototypeSet,
+} = require("./primordials.cjs");
+const { LOADER_OPTIONS, optionName, optionValues, splitNodeOptions, startupArgs } = require("./node-options.cjs");
+
+const compileBootstrap = process[SymbolFor("nub.compile.bootstrap")];
 const getBuiltin = typeof compileBootstrap?.getBuiltin === "function"
   ? compileBootstrap.getBuiltin
   : require;
 const module_ = getBuiltin("node:module");
 const { readdirSync, existsSync } = getBuiltin("node:fs");
 const { fileURLToPath, pathToFileURL } = getBuiltin("node:url");
-const { join, dirname, extname: pathExtname, resolve: pathResolve } = getBuiltin("node:path");
+const { join, dirname, extname: pathExtname, isAbsolute: pathIsAbsolute, resolve: pathResolve } = getBuiltin("node:path");
 
 // Hide nub's ARGV-only V8 flags from `process.execArgv`, FIRST — before any user
 // code, and before anything here can hand the array out.
@@ -75,7 +126,7 @@ try {
       workerThreads?.setEnvironmentData(ARGV_ONLY_FLAGS_KEY, fromEnv);
     }
     const injected = new Set(String(injectedArgvFlags).split(" ").filter(Boolean));
-    if (Array.isArray(process.execArgv)) {
+    if (ArrayIsArray(process.execArgv)) {
       process.execArgv = process.execArgv.filter((arg) => !injected.has(arg));
     }
   }
@@ -124,6 +175,8 @@ function dataUrlMimeToFormat(mime) {
 // Returns true when `url` is a `data:` URL whose MIME maps to no module format —
 // i.e. the case where Node would ultimately throw ERR_UNKNOWN_MODULE_FORMAT.
 function unknownDataUrlFormat(url) {
+  // With no comma Node's load refuses the URL itself (ERR_INVALID_URL) first.
+  if (url.indexOf(",") === -1) return false;
   // Strip the `data:` scheme; Node parses the pathname (everything after `data:`).
   const m = /^([^/]+\/[^;,]+)(?:[^,]*?)(;base64)?,/.exec(url.slice(5));
   const mime = m ? m[1] : null;
@@ -186,13 +239,13 @@ function installWatchReporting(core) {
   function flushWatchDeps() {
     watchFlushScheduled = false;
     if (watchPending.length === 0) return;
-    const batch = watchPending.splice(0, watchPending.length);
+    const batch = ArrayPrototypeSplice(watchPending, 0, watchPending.length);
     try { process.send({ "watch:require": batch }); } catch {}
   }
   function reportWatchDep(path) {
-    if (!WATCH_REPORTING || !path || watchReported.has(path)) return;
-    watchReported.add(path);
-    watchPending.push(path);
+    if (!WATCH_REPORTING || !path || SetPrototypeHas(watchReported, path)) return;
+    SetPrototypeAdd(watchReported, path);
+    ArrayPrototypePush(watchPending, path);
     if (!watchFlushScheduled) {
       watchFlushScheduled = true;
       // A scheduled immediate is drained before the loop would exit, so even a
@@ -205,8 +258,8 @@ function installWatchReporting(core) {
   // per directory, lazily.
   const watchEnvScannedDirs = new Set();
   function reportEnvFilesIn(dir) {
-    if (!WATCH_REPORTING || watchEnvScannedDirs.has(dir)) return;
-    watchEnvScannedDirs.add(dir);
+    if (!WATCH_REPORTING || SetPrototypeHas(watchEnvScannedDirs, dir)) return;
+    SetPrototypeAdd(watchEnvScannedDirs, dir);
     let entries;
     try { entries = readdirSync(dir); } catch { return; }
     for (const name of entries) {
@@ -235,22 +288,141 @@ let __userHooksRegistered = false;
 // what nub hands back. A resolve-only user hook that labels a `.ts` file with a
 // bare `commonjs`/`module` still relies on nub as the transformer.
 let __userLoadHookRegistered = false;
-function installUserHookDetector() {
+function installUserHookDetector(core) {
   if (typeof module_.registerHooks !== "function") return;
   const orig = module_.registerHooks;
   if (orig.__nubWrapped) return;
   let seen = 0;
   const wrapped = function (...args) {
     // Call #1 is nub's own preload registration; #2+ are user hooks.
-    if (seen >= 1) {
+    const user = seen >= 1;
+    if (user) {
       __userHooksRegistered = true;
       if (args[0] && typeof args[0].load === "function") __userLoadHookRegistered = true;
     }
     seen += 1;
-    return orig.apply(this, args);
+    const handle = ReflectApply(orig, this, args);
+    if (!user) {
+      nubHooksRegistered = true;
+    } else {
+      if (commonJsEmit) armFacadeHooks(orig, core);
+      armOutDirFallback(orig);
+    }
+    return handle;
   };
   wrapped.__nubWrapped = true;
   try { module_.registerHooks = wrapped; } catch {}
+  // A user's `import { registerHooks } from "node:module"` reads the live binding.
+  try { module_.syncBuiltinESMExports(); } catch {}
+}
+
+// An ES module's import of a file compiled to CommonJS gets a facade, which runs the
+// file through Node's CommonJS loader (transform-core `commonJsFacade`). Under a
+// user's `registerHooks` hooks, the facade is made above them, so they see the file
+// once, as the CommonJS a `require()` of it gets, as under plain Node with `tsc`'s
+// output: nub's load hook hands the import the CommonJS (`facadesPending`), this
+// hook turns what the user's hooks made of it into the facade, and answers the
+// facade's own `require()` of the file with that same source, past their hooks.
+// Re-registered after each user registration, since the last one registered runs
+// first.
+let facadeHooks = null;
+let facadeRequire = null;
+const facadesPending = new Map();
+const requireSources = new Map();
+function armFacadeHooks(register, core) {
+  if (facadeHooks !== null) facadeHooks.deregister();
+  facadeHooks = ReflectApply(register, module_, [{
+    resolve(specifier, context, nextResolve) {
+      if (facadeRequire !== null && specifier === facadeRequire && context.importAttributes === undefined) {
+        return { url: pathToFileURL(specifier).href, format: "commonjs", shortCircuit: true };
+      }
+      return nextResolve(specifier, context);
+    },
+    load(url, context, nextLoad) {
+      if (context.importAttributes === undefined) {
+        const source = MapPrototypeGet(requireSources, url);
+        if (source === undefined) return nextLoad(url, context);
+        MapPrototypeDelete(requireSources, url);
+        return { format: "commonjs", source, shortCircuit: true };
+      }
+      const result = nextLoad(url, context);
+      const compiled = MapPrototypeGet(facadesPending, url);
+      if (compiled === undefined) return result;
+      MapPrototypeDelete(facadesPending, url);
+      if (!result || result.format !== "commonjs" || result.source == null) return result;
+      const facade = core.forImport(url, { format: "commonjs", source: compiled });
+      // As in nub's load hook: the CommonJS loader runs a compiled file, whichever
+      // thread its source came from.
+      if (facade.format !== "module") return { ...result, format: "commonjs-sync" };
+      MapPrototypeSet(requireSources, url, result.source);
+      return facade;
+    },
+  }]);
+}
+
+// The unbuilt workspace package's source (transform-core `outDirSource`) is the last
+// answer a resolution gets, after every resolver a user put in front of Node's: a
+// `registerHooks` hook, a `module.register` hook, a wrapper around
+// `Module._resolveFilename`. So the layer that sees Node fail only RECORDS the
+// source, keyed by the very error Node raised, and the outermost layer answers with
+// it when that same error reaches it. A user's fallback runs first, and an error a
+// user's hook raises itself maps to nothing.
+//
+// The outermost layer is nub's own resolve hook until a user registers one, and from
+// then on this fallback-only hook, re-registered after each user registration since
+// the last one registered runs first. Below nub's hook sits the `_resolveFilename`
+// patch, which records instead of answering while a `require()` is inside the hooks
+// (`requireHookDepth`). The loader-worker tier maps only while no user async hook
+// exists (`userAsyncHooks`).
+const outDirPending = new WeakMap();
+let outDirFallbackHooks = null;
+let requireHookDepth = 0;
+function armOutDirFallback(register) {
+  if (outDirFallbackHooks !== null) outDirFallbackHooks.deregister();
+  outDirFallbackHooks = ReflectApply(register, module_, [{
+    resolve(specifier, context, nextResolve) {
+      try {
+        return nextResolve(specifier, context);
+      } catch (err) {
+        const source = takeOutDirSource(err);
+        if (source !== null) return source;
+        throw err;
+      }
+    },
+  }]);
+}
+
+function takeOutDirSource(err) {
+  const source = WeakMapPrototypeGet(outDirPending, err);
+  if (source === undefined) return null;
+  WeakMapPrototypeDelete(outDirPending, err);
+  return source;
+}
+
+// The loader-worker tier's rule is simpler: once the user has an async hook of their
+// own, a `module.register` hook or a `--loader`, the worker's resolve hook stops
+// mapping, which is how Node behaves without nub. Any layer nub put above such a hook
+// would be a module that hook resolves and loads itself, and so sees, and a hook that
+// logs, counts or transforms every module would see one the program never imported.
+// The flag goes up once `register()` has returned, so the hook and its own imports
+// still load with the fallback, and a registration that throws leaves it on. The
+// worker reads it with no round trip and checks for a `--loader` itself
+// (preload-async-hooks.mjs `resolve`). A hook registered before nub's, from a
+// `--require` preload, or a command-line `--import` on 18.19, is invisible here, and
+// nub's hook runs above it.
+const userAsyncHooks = new Int32Array(new SharedArrayBuffer(4));
+function watchUserAsyncHooks() {
+  const register = module_.register;
+  if (typeof register !== "function" || register.__nubUserHooksWatched) return;
+  const wrapped = function (...args) {
+    const result = ReflectApply(register, this, args);
+    AtomicsStore(userAsyncHooks, 0, 1);
+    return result;
+  };
+  wrapped.__nubUserHooksWatched = true;
+  wrapped.__nubRegister = register;
+  try { module_.register = wrapped; } catch {}
+  try { module_.syncBuiltinESMExports(); } catch {}
 }
 
 // True once a USER async ESM loader is active — registered via `module.register()`
@@ -260,7 +432,9 @@ function installUserHookDetector() {
 // runtime registrations; the static CLI-flag forms (`--experimental-loader`/`--loader`
 // /`--import`) are read separately from `process.execArgv` (see userAsyncLoaderActive).
 let __userAsyncLoaderRegistered = false;
-function installUserAsyncLoaderDetector() {
+// `beforeFirst(register)` runs once, ahead of the user's first registration, with the
+// unwrapped `register` (`registerBeneathUserHooks`).
+function installUserAsyncLoaderDetector(beforeFirst = null) {
   if (typeof module_.register !== "function") return;
   const orig = module_.register;
   if (orig.__nubAsyncWrapped) return;
@@ -269,11 +443,19 @@ function installUserAsyncLoaderDetector() {
     // user's. (registerLoaderWorker — nub's only register caller — is the compat /
     // require(esm)-off path, which does not run the fast-tier sync load hook that
     // performs the commonjs-sync relabel, so a false positive there is harmless.)
+    if (beforeFirst !== null && !insideNubRegister) {
+      const first = beforeFirst;
+      beforeFirst = null;
+      first(orig);
+    }
+    const result = ReflectApply(orig, this, args);
     __userAsyncLoaderRegistered = true;
-    return orig.apply(this, args);
+    return result;
   };
   wrapped.__nubAsyncWrapped = true;
   try { module_.register = wrapped; } catch {}
+  // A user's `import { register } from "node:module"` reads the live binding.
+  try { module_.syncBuiltinESMExports(); } catch {}
 }
 
 // Did the process start with a CLI flag that registers a user async ESM loader?
@@ -294,17 +476,7 @@ function cliAsyncLoaderPresent() {
   let present = false;
   try {
     const argv = process.execArgv;
-    if (Array.isArray(argv)) {
-      for (const a of argv) {
-        if (typeof a !== "string") continue;
-        if (
-          a === "--loader" || a.startsWith("--loader=") ||
-          a === "--experimental-loader" || a.startsWith("--experimental-loader=") ||
-          a === "--experimental_loader" || a.startsWith("--experimental_loader=") ||
-          a === "--import" || a.startsWith("--import=")
-        ) { present = true; break; }
-      }
-    }
+    if (ArrayIsArray(argv)) present = optionValues(argv, LOADER_OPTIONS).length > 0;
   } catch { /* execArgv unavailable — treat as no loader */ }
   __cliAsyncLoaderCache = present;
   return present;
@@ -331,8 +503,9 @@ function userAsyncLoaderActive(foreignLoaderFlagPresent) {
 }
 
 // The Node band where the async `module.register` loader's `resolveSync`/`loadSync`
-// are unimplemented stubs that throw `ERR_METHOD_NOT_IMPLEMENTED`: 22.15.0 ..= 24.11.0
-// (fixed in 24.11.1, nodejs/node#59666). Mirrors the Rust `node_hook_compose_broken`
+// are unimplemented stubs that throw `ERR_METHOD_NOT_IMPLEMENTED`: 22.15.0 up to
+// 24.12.0, plus 25.0 and 25.1 (fixed in 24.12.0 and 25.2.0, nodejs/node#59666; 24.11.1,
+// 25.0.0 and 25.1.0 measured with tsx). Mirrors the Rust `node_hook_compose_broken`
 // (spawn.rs) for every RELEASE version; a pre-release like `22.15.0-rc.1` reads as in-band
 // here (the numeric parse ignores the `-rc` tag) where the Rust semver sorts it just below
 // the 22.15.0 floor — a harmless over-selection (the async tier is always correct and the
@@ -342,10 +515,9 @@ function nodeHookComposeBroken() {
   const p = String(process.versions.node).split(".");
   const maj = parseInt(p[0], 10) || 0;
   const min = parseInt(p[1], 10) || 0;
-  const pat = parseInt(p[2], 10) || 0;
+  if (maj === 25) return min < 2;
   const geFloor = maj > 22 || (maj === 22 && min >= 15);
-  const leCeil = maj < 24 || (maj === 24 && (min < 11 || (min === 11 && pat === 0)));
-  return geFloor && leCeil;
+  return geFloor && (maj < 24 || (maj === 24 && min < 12));
 }
 
 // Does a foreign async ESM loader flag (`--import` / `--loader` / `--experimental-loader`)
@@ -358,7 +530,7 @@ function nodeHookComposeBroken() {
 // `--loader`) on this band, and its compat-tier `--import preload.mjs` lives below 22.15
 // (outside the broken band this gates on), so any such flag here is FOREIGN.
 // nub's OWN preload chainer is not a foreign loader. It rides `--import` like one, so
-// a plain regex over NODE_OPTIONS matches it and nub forces ITSELF onto the async
+// a scan for loader flags finds it and nub forces ITSELF onto the async
 // tier — which spawns a loader worker, and Node re-runs every `--require` preload in
 // that worker's realm, so the CJS chain runs twice. Recognise and skip it.
 const NUB_CHAIN_MARKER = /[\\/]\.nub[\\/]preload-chain\./;
@@ -376,14 +548,8 @@ function foreignAsyncLoaderFlagPresent() {
 
 function computeForeignAsyncLoaderFlagPresent() {
   if (cliAsyncLoaderPresent()) return true; // execArgv channel
-  const opts = process.env.NODE_OPTIONS;
-  if (typeof opts !== "string" || opts === "") return false;
-  const re = /(?:^|\s)--(?:experimental[-_])?(?:import|loader)(?:=|\s)("[^"]*"|\S*)/g;
-  for (const match of opts.matchAll(re)) {
-    const value = (match[1] || "").replace(/^"|"$/g, "");
-    if (!NUB_CHAIN_MARKER.test(value)) return true;
-  }
-  return false;
+  const values = optionValues(splitNodeOptions(process.env.NODE_OPTIONS), LOADER_OPTIONS);
+  return ArrayPrototypeSome(values, (value) => !RegExpPrototypeTest(NUB_CHAIN_MARKER, value));
 }
 
 // Should nub auto-select its async loader-worker tier at PRELOAD time because a foreign
@@ -398,8 +564,183 @@ function computeForeignAsyncLoaderFlagPresent() {
 // cannot be registered from inside another loader's registration on this band). Deliberately
 // conservative: any such flag on the band takes the async tier, even the rare one that
 // registers no loader — a small worker-startup cost on a shrinking Node band, never a crash.
+//
+// An inherited `--import` the launcher folded into its preload chainer counts as the flag
+// would. Folding takes it out of NODE_OPTIONS, so the launch records it in the runtime
+// snapshot every descendant carries, whichever path folded it (a file, a script, an
+// install script, a re-entrant `node`). The launcher routes preloads on the same list
+// (`async_tier_coming` in prepare_preload_chain).
 function shouldAutoAsyncTierAtPreload() {
-  return nodeHookComposeBroken() && foreignAsyncLoaderFlagPresent();
+  return nodeHookComposeBroken() && (foreignAsyncLoaderFlagPresent() || foldedImportPresent());
+}
+
+function foldedImportPresent() {
+  try {
+    const folded = JSONParse(process.env.__NUB_RUNTIME_CONFIG || "{}").foldedImports;
+    return ArrayIsArray(folded) && folded.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+// Does this Node's load validator refuse a missing source for CommonJS? Measured per
+// release: every registerHooks release through 22.22.2, 23.x, and 24.x through 24.11.0.
+function nodeLoadValidatorStrict() {
+  const p = StringPrototypeSplit(String(process.versions.node), ".");
+  const maj = parseInt(p[0], 10) || 0;
+  const min = parseInt(p[1], 10) || 0;
+  const pat = parseInt(p[2], 10) || 0;
+  if (maj === 22) return min < 22 || (min === 22 && pat < 3);
+  return maj === 23 || (maj === 24 && (min < 11 || (min === 11 && pat === 0)));
+}
+
+// On the async tier a user's `registerHooks` call moves every load onto `#loadSync`,
+// whose default step asks the async default load, and that returns no source for
+// CommonJS (nodejs/node#57327). Where Node's validator is strict it then throws inside
+// the register's own `next()`, so one pass-through hook breaks every CJS file in a run
+// where plain `node --import` works. Answer that one failure from disk, beneath every
+// user hook, as `commonjs`, which matches plain Node there: `commonjs-sync` would give a
+// real `require.cache` but dies on a required `.cts`, because this tier has no
+// main-thread require shim. Beside a foreign loader on the broken-compose band it has
+// one (`classicRequire`), and the loader worker answers a file Nub compiles as
+// `commonjs-sync`, with Nub's compiled CommonJS, shown to user hooks as `commonjs` as
+// below; any other file keeps plain Node's answer. Where the validator is permissive the missing source passes
+// and a hook reading `source` finds nothing, so fill it in, as `commonjs-sync` because
+// plain Node keeps a real `require.cache` on those releases.
+//
+// This hook lives exactly as long as a user load hook does, because on a strict release
+// it moves CommonJS onto the translator whose `require` has no `.cache`: a run with no
+// user load hook, whether it never registered one, registered only `resolve`, or
+// deregistered it, must keep Node's own path, as plain Node does.
+//
+// Only Node's own "no source" result qualifies: a user loader's wrong-typed `source`
+// names that loader's hook and surfaces as under plain Node. A loader's nullish `source`
+// on a CommonJS file reads the same and cannot be told apart on a strict release, and
+// elsewhere the only failure this message can name is a loader's, so it stays an error
+// there. Matching the message is tolerable because this validator exists only on frozen
+// release lines, and a change in its wording fails closed to the crash.
+const ASYNC_TIER_NO_SOURCE = /"source" from the "load" hook but got (undefined|null)\b/;
+// Beside Nub's classic `require()`, what the user's sync load hooks returned for an
+// import of a file Nub compiles to CommonJS, keyed by path, for the `require()` that
+// import hands the file to: the hooks run once per load, as under Node.
+const hookSources = new Map();
+// Paths Nub's classic `require()` is loading through Node's own handler, so the user's
+// sync load hooks run for it, and the number of those hooks.
+const requiringThroughHooks = new Set();
+let classicUserLoadHooks = 0;
+// `core` is passed where `require()` takes Nub's classic path with the CommonJS
+// compile (`classicRequire` in preload.cjs).
+function installAsyncTierCjsSource(core = null) {
+  if (typeof module_.registerHooks !== "function") return;
+  const classicRequire = core !== null;
+  const orig = module_.registerHooks;
+  const strict = nodeLoadValidatorStrict();
+  const isFileUrl = (url) => typeof url === "string" && StringPrototypeStartsWith(url, "file:");
+  const readSource = (url) => getBuiltin("node:fs").readFileSync(fileURLToPath(url));
+  const textOf = (source) => (typeof source === "string" ? source : new TextDecoder().decode(source));
+  // Beside Nub's classic `require()`, a file it compiles is shown to hooks as that
+  // CommonJS, as Nub's sync hooks show it, and Node reads its export names from it.
+  const compiles = (url) => classicRequire && !core.isDependency(url) &&
+    SetPrototypeHas(core.TRANSPILE_EXTS, pathExtname(fileURLToPath(url)));
+  const sourceFor = (url) => (compiles(url) ? core.loadTranspile(url, pathExtname(fileURLToPath(url))).source : readSource(url));
+  // A user hook sees what plain Node and Nub's sync hooks show it: `commonjs`, never the
+  // `commonjs-sync` beneath it, and for an import of a file compiled to CommonJS, that
+  // CommonJS rather than the facade that loads it (`armFacadeHooks` on the sync tier).
+  // Each is restored for Node on the way back out, and Nub's classic `require()`, which
+  // the import hands the file to, compiles what the hooks returned (`hookSources`).
+  const showCommonjsFormat = (load) => function (url, context, next) {
+    let filled = false;
+    let facade;
+    const result = ReflectApply(load, this, [url, context, (...args) => {
+      const inner = ReflectApply(next, undefined, args);
+      if (classicRequire && core.isFacade(url, inner)) {
+        facade = inner;
+        const path = fileURLToPath(url);
+        const source = MapPrototypeGet(hookSources, path) ?? core.loadTranspile(url, pathExtname(path)).source;
+        return { format: "commonjs", source, responseURL: url };
+      }
+      if (inner?.format !== "commonjs-sync") return inner;
+      filled = true;
+      return { ...inner, format: "commonjs" };
+    }]);
+    if ((!filled && facade === undefined) || result?.format !== "commonjs" || result.source == null) return result;
+    // Kept only for a file Node is about to compile: one already loaded answers from
+    // `require.cache`, and a source kept for it would outlive this load.
+    const path = compiles(url) ? fileURLToPath(url) : undefined;
+    if (path !== undefined && !module_._cache[path]?.loaded) MapPrototypeSet(hookSources, path, textOf(result.source));
+    return facade ?? { ...result, format: "commonjs-sync" };
+  };
+  let recovery = null;
+  let userLoadHooks = 0;
+  const release = () => {
+    if (classicRequire) classicUserLoadHooks--;
+    if (--userLoadHooks === 0) {
+      recovery.deregister();
+      recovery = null;
+    }
+  };
+  module_.registerHooks = function (hooks) {
+    if (typeof hooks?.load !== "function") return ReflectApply(orig, this, arguments);
+    userLoadHooks++;
+    if (classicRequire) classicUserLoadHooks++;
+    // Registered first, because hooks run last-registered first and this one has to
+    // sit beneath every user hook.
+    recovery ??= ReflectApply(orig, this, [{
+      load(url, context, next) {
+        // Nub's classic `require()` asking through Node's handler gets Nub's compile here,
+        // beneath the user's hooks, in place of Node's read of the file.
+        if (classicRequire && isFileUrl(url) && SetPrototypeHas(requiringThroughHooks, fileURLToPath(url))) {
+          const { format, source } = core.loadTranspile(url, pathExtname(fileURLToPath(url)));
+          return { format, source, responseURL: url, shortCircuit: true };
+        }
+        let result;
+        try {
+          result = next(url, context);
+        } catch (err) {
+          if (strict && err && err.code === "ERR_INVALID_RETURN_PROPERTY_VALUE" &&
+              RegExpPrototypeTest(ASYNC_TIER_NO_SOURCE, err.message) &&
+              context.format !== "module" && isFileUrl(url)) {
+            return {
+              format: compiles(url) ? "commonjs-sync" : "commonjs",
+              source: sourceFor(url),
+              shortCircuit: true,
+            };
+          }
+          throw err;
+        }
+        // A permissive release lets the missing source through, which leaves a user
+        // hook that reads or rewrites `source` with nothing where plain Node has bytes.
+        if (result && result.format === "commonjs" && result.source == null && isFileUrl(url)) {
+          return { ...result, format: "commonjs-sync", source: sourceFor(url) };
+        }
+        return result;
+      },
+    }]);
+    let handle;
+    try {
+      handle = strict && !classicRequire
+        ? ReflectApply(orig, this, arguments)
+        : ReflectApply(orig, this, [{ resolve: hooks.resolve, load: showCommonjsFormat(hooks.load) }]);
+    } catch (err) {
+      release();
+      throw err;
+    }
+    // Node freezes the handle, so its `deregister` can only be shadowed by a new object.
+    let released = false;
+    return ObjectFreeze(ObjectCreate(handle, {
+      deregister: {
+        value() {
+          handle.deregister();
+          if (!released) {
+            released = true;
+            release();
+          }
+        },
+      },
+    }));
+  };
+  // A register's `import { registerHooks } from "node:module"` reads the live binding.
+  module_.syncBuiltinESMExports();
 }
 
 // ── Internal `module.register()` without the DEP0205 leak ────────────
@@ -418,26 +759,188 @@ function shouldAutoAsyncTierAtPreload() {
 // any other deprecation) still warns normally. Default-preserving: only nub's
 // internal call is silenced, only for DEP0205, only on the versions that emit it.
 function registerLoaderWorker(specifier, parentURL, options) {
+  const register = module_.register.__nubRegister ?? module_.register;
+  const withFlag = { ...options, data: { ...(options && options.data), userAsyncHooks } };
+  let result;
+  try {
+    result = withoutRegisterDeprecation(() => ReflectApply(register, module_, [specifier, parentURL, withFlag]));
+  } catch (err) {
+    if (err?.code === "ERR_ACCESS_DENIED" && err.permission === "WorkerThreads") throw hookWorkerDeniedError();
+    throw err;
+  }
+  watchUserAsyncHooks();
+  return result;
+}
+
+// `module.register` starts Node's hook thread, a worker the permission model refuses
+// without `--allow-worker`.
+function hookWorkerDeniedError() {
+  const err = new Error(
+    `Cannot start Nub's hooks — the permission model blocks worker threads.\n` +
+    `On Node ${process.versions.node}, Nub's hooks run in a worker thread. Add ` +
+    `--allow-worker to the permission flags.`,
+  );
+  err.code = "ERR_ACCESS_DENIED";
+  err.permission = "WorkerThreads";
+  return err;
+}
+
+// In the hook thread a user's `module.register` starts, put Nub's async hooks first in
+// that thread's chain (async-hooks.cjs has why), so Node's chaining holds: a hook
+// registered earlier serves the modules of hooks registered after it. `data` goes to
+// the hooks' `initialize`, as a `module.register` call's would.
+//
+// Node adds a hook module to the chain only once its import finishes, a few microtasks
+// after this preload returns, while the `--require` preloads after this one (and the
+// user's `preload` entries) run straight away and could import TypeScript or register
+// hooks of their own before Nub's are in. So they wait: Node's preload loop calls
+// `require` on its `internal/preload` module, which defers those calls until the
+// chain holds Nub's hooks, signalled by Node calling the hook module's `initialize`
+// right after it adds them. That happens within the same microtask run, before the
+// thread serves the main thread or reads a message. They then go through Node's own
+// preload loop, so they still see `module.isPreloading`, and each other's wrappers.
+//
+// `require()` here can't use the thread's ESM default step through 24.11 and 25.1,
+// where Node's `resolveSync` is a stub, so on every release CommonJS loads the way it
+// does on 22.14 and below:
+// through `require.extensions` (installCjsRequireHooks's classic path), with
+// Nub-transpiled CommonJS handed to Node as `commonjs-sync`, which Node evaluates
+// with the CommonJS loader, not the ESM translator's `require`.
+// Node's hook thread, where a `--require` preload runs again once a user's
+// `module.register` starts it. 23.5 and 23.6 have no `isInternalThread`; on every
+// release the hook thread is the one thread off the main one with no `parentPort`,
+// which every user Worker has.
+function inNodeHookThread() {
+  const { isInternalThread, isMainThread, parentPort } = getBuiltin("node:worker_threads");
+  return isInternalThread ?? (!isMainThread && parentPort === null);
+}
+
+const HOOK_THREAD_HOOKS = SymbolFor("nub.hookThreadHooks");
+const HOOK_THREAD_MODULE = "data:text/javascript," + encodeURIComponent(
+  "const k = Symbol.for('nub.hookThreadHooks'), h = globalThis[k]; delete globalThis[k];" +
+  "export const resolve = h.resolve, load = h.load, initialize = h.ready;");
+function registerFirstInHookThread(core, data) {
+  const protoRequire = module_.prototype.require;
+  const chain = userPreloadChain();
+  const deferred = chain === null ? [] : [chain];
+  let registered = false;
+  const gate = function require(id) {
+    if (!registered && this && this.id === "internal/preload") {
+      ArrayPrototypePush(deferred, id);
+      return;
+    }
+    return ReflectApply(protoRequire, this, arguments);
+  };
+  module_.prototype.require = gate;
+  // A preload that throws here would have failed the thread's start-up, which Node
+  // reports by throwing the error on the main thread. Start-up is over by now, so the
+  // hooks throw it instead, and the main thread's next request reports it.
+  let failure = null;
+  const ready = () => {
+    registered = true;
+    if (module_.prototype.require === gate) module_.prototype.require = protoRequire;
+    try {
+      if (deferred.length > 0) module_._preloadModules(deferred);
+    } catch (err) {
+      failure = { err };
+    }
+  };
+  const hooks = require("./async-hooks.cjs").makeAsyncHooks(core);
+  // This thread exists because the user registered an async hook, so, by the worker
+  // tier's rule (`userAsyncHooks`), these hooks map no unbuilt workspace package: the
+  // main thread's fallback answers that, after the user's hooks have seen the import.
+  hooks.initialize({ ...data, userAsyncHooks: new Int32Array([1]) });
+  const resolve = (specifier, context, nextResolve) => {
+    if (failure !== null) throw failure.err;
+    return hooks.resolve(specifier, context, nextResolve);
+  };
+  // CommonJS Nub compiled goes to this thread's loader as `commonjs-sync`, which runs
+  // it with the CommonJS loader. A load the main thread's hooks asked for
+  // (`core.MAIN_THREAD_LOAD`) runs there and is handed to that loader there, so the user's
+  // hooks see it as `commonjs`, as a `registerHooks` hook does.
+  const load = async (url, context, nextLoad) => {
+    if (failure !== null) throw failure.err;
+    let passed = false;
+    const result = await hooks.load(url, context, (...args) => {
+      passed = true;
+      return ReflectApply(nextLoad, undefined, args);
+    });
+    if (passed || result?.format !== "commonjs" || context?.[core.MAIN_THREAD_LOAD] !== undefined) return result;
+    return { ...result, format: "commonjs-sync" };
+  };
+  globalThis[HOOK_THREAD_HOOKS] = { resolve, load, ready };
+  withoutRegisterDeprecation(() => ReflectApply(module_.register, module_, [HOOK_THREAD_MODULE]));
+}
+
+// The standalone runner's `--import` entries run only in the main thread, so no Nub
+// hooks wait in the hook thread a user's `register()` starts. Registering Nub's there
+// first, from the main thread, puts them beneath the user's, as the `--require` entry's
+// `registerFirstInHookThread` does. Inside the user's call, the deprecation Nub's own
+// registration used up is the user's to see now.
+function registerBeneathUserHooks(register) {
+  withoutRegisterDeprecation(() => ReflectApply(register, module_, [
+    "./preload-async-hooks.mjs",
+    pathToFileURL(__filename).href,
+    { data: { standaloneLoader: true, userAsyncHooks: new Int32Array([1]) } },
+  ]));
+  if (owedRegisterDeprecation === null) return;
+  const owed = owedRegisterDeprecation;
+  owedRegisterDeprecation = null;
+  process.emitWarning(owed, "DeprecationWarning", "DEP0205");
+}
+
+function withoutRegisterDeprecation(fn) {
   const realEmitWarning = process.emitWarning;
   let restored = false;
+  let swallowed = null;
   const restore = () => {
     if (restored) return;
     restored = true;
     try { process.emitWarning = realEmitWarning; } catch {}
   };
   try {
+    insideNubRegister = true;
     process.emitWarning = function (warning, ...rest) {
       // Node calls emitWarning(msg, 'DeprecationWarning', 'DEP0205', ...) for the
       // module.register() deprecation. Swallow only that exact code; pass everything
       // else (including any non-DEP0205 deprecation) straight through.
       const code = typeof rest[0] === "object" && rest[0] !== null ? rest[0].code : rest[1];
-      if (code === "DEP0205") return;
-      return realEmitWarning.call(this, warning, ...rest);
+      if (code === "DEP0205") {
+        swallowed = warning;
+        return;
+      }
+      return ReflectApply(realEmitWarning, this, [warning, ...rest]);
     };
-    return module_.register(specifier, parentURL, options);
+    return fn();
   } finally {
+    insideNubRegister = false;
     restore();
+    if (swallowed !== null) oweRegisterDeprecation(swallowed);
   }
+}
+
+// Node warns about `module.register()` once per thread, so the warning Nub swallowed
+// above used that once up. The user's first call in the thread raises it instead, as
+// Node would have without Nub's call; Nub's own later calls pass through silently.
+// Node offers no call that leaves its warning unspent, so a reference to `register`
+// taken before Nub's preload ran stays silent in that thread.
+let insideNubRegister = false;
+let owedRegisterDeprecation = null;
+function oweRegisterDeprecation(message) {
+  owedRegisterDeprecation = message;
+  const register = module_.register;
+  if (register.__nubOwesDeprecation) return;
+  const wrapped = function (...args) {
+    if (owedRegisterDeprecation !== null && !insideNubRegister) {
+      const owed = owedRegisterDeprecation;
+      owedRegisterDeprecation = null;
+      process.emitWarning(owed, "DeprecationWarning", "DEP0205");
+    }
+    return ReflectApply(register, this, args);
+  };
+  wrapped.__nubOwesDeprecation = true;
+  try { module_.register = wrapped; } catch {}
+  try { module_.syncBuiltinESMExports(); } catch {}
 }
 
 // Is this error Node's "an async `module.register` loader cannot service a SYNCHRONOUS
@@ -508,6 +1011,90 @@ function resolveViaParentRequire(specifier, parentURL) {
   } catch {
     return null;
   }
+}
+
+// Whether the `_resolveFilename` patch lets Node answer first when the caller chose
+// the lookup (`cjsChosenLookup`). Only with `module.registerHooks` and no handler of
+// Nub's in `Module._extensions`: Node's search reads that table and takes no list in
+// its place, so with Nub's keys there Node's answer isn't plain Node's, and setting
+// them aside for one lookup changes what the next one finds. Older Nodes keep Nub's
+// own lookup, ahead of Node's and from the importer.
+let nodeFirst = false;
+
+// Whether Nub registered its loader hooks with `module.registerHooks` in this process.
+// Elsewhere they run in a loader worker that only an import reaches.
+let nubHooksRegistered = false;
+
+// Whether `.ts` files under `"module": "commonjs"` compile to CommonJS (transform-core
+// `setCommonJsEmit`). The emit's static imports are `require()` calls, which load what
+// an import loaded only where a `require()` runs Nub's hooks, for an ES module's own
+// imports too, and loads ES modules. That takes `registerHooks` hooks with no classic
+// shim in front of them, or, beside a foreign loader on the broken-compose band, the
+// classic shim behind a loader worker that keeps compiled CommonJS out of the ES module
+// loader (`installCjsRequireHooks` `compileCommonJs`). Everywhere else, below Node 22.15
+// included, such a file runs as an ES module, as it did before the emit.
+let commonJsEmit = false;
+// Whether this Node's `require()` loads an ES module (20.19+, 22.12+, or the flag).
+const REQUIRE_ESM = process.features != null && process.features.require_module === true;
+// What `Module.prototype._compile` makes of a third argument: a module format on
+// 20.19+ and 22.1+, a `loadAsESM` boolean on 20.17, 20.18 and 22.0, nothing before
+// 20.17 or on 21. A format string there is a truthy boolean, which loads the file as
+// an ES module, and `"module"` trips an internal assertion.
+const COMPILE_THIRD_ARGUMENT = RegExpPrototypeTest(/^v20\.1[78]\.|^v22\.0\./, process.version)
+  ? "loadAsESM"
+  : RegExpPrototypeTest(/^v(?:18|19|21)\.|^v20\.(?:\d|1[0-6])\./, process.version)
+    ? "ignored"
+    : "format";
+// Whether `_compile(source, filename, "module")` runs the main entry through the ES
+// module loader, as Node's own `.js` handler does for one it detects as an ES module,
+// require(esm) on or off.
+const MAIN_RUNS_AS_MODULE = COMPILE_THIRD_ARGUMENT === "format";
+
+// The directories to search when the caller chose them, or null when Node's defaults
+// stand: the roots of a `require.resolve` `paths` option, or a `module.paths` other
+// than the one Node built for the file. A chosen lookup is Node's to answer first, and
+// Nub adds to it only after Node finds nothing. Nub's own walk from the importer would
+// answer from the wrong place, and running ahead of Node it would hide what Node finds
+// in a later directory.
+function cjsChosenLookup(core, request, parent, options) {
+  const roots = options != null && ArrayIsArray(options.paths) ? options.paths : null;
+  if (StringPrototypeStartsWith(request, "./") || StringPrototypeStartsWith(request, "../")) {
+    if (roots === null) return null;
+    const dirs = [];
+    for (let i = 0; i < roots.length; i++) {
+      if (typeof roots[i] === "string") ArrayPrototypePush(dirs, pathResolve(roots[i]));
+    }
+    return dirs;
+  }
+  if (!core.isBareSubpath(request)) return null;
+  if (roots === null) {
+    if (parent == null || !ArrayIsArray(parent.paths)) return null;
+    if (typeof parent.filename === "string") {
+      const built = module_._nodeModulePaths(dirname(parent.filename));
+      let same = built.length === parent.paths.length;
+      for (let i = 0; same && i < built.length; i++) same = built[i] === parent.paths[i];
+      if (same) return null;
+    }
+  }
+  return cjsLookupPaths(request, parent, options);
+}
+
+// The `node_modules` directories Node's CommonJS resolver searched for a bare
+// request, built the way `Module._resolveFilename` builds them: each root of a
+// `require.resolve` `paths` option expanded on its own, else the parent's.
+function cjsLookupPaths(request, parent, options) {
+  if (!options || !ArrayIsArray(options.paths)) {
+    return module_._resolveLookupPaths(request, parent) || [];
+  }
+  const paths = [];
+  for (let i = 0; i < options.paths.length; i++) {
+    const root = { paths: module_._nodeModulePaths(options.paths[i]) };
+    const dirs = module_._resolveLookupPaths(request, root) || [];
+    for (let j = 0; j < dirs.length; j++) {
+      if (!ArrayPrototypeIncludes(paths, dirs[j])) ArrayPrototypePush(paths, dirs[j]);
+    }
+  }
+  return paths;
 }
 
 // Phantom-dependency remediation for nub's isolated layout. The isolated layout
@@ -585,12 +1172,13 @@ function phantomDepHint(specifier, fromPath) {
 function annotateError(err, hint) {
   try {
     if (!err || typeof err !== "object" || err.__nubPhantomHinted) return;
-    Object.defineProperty(err, "__nubPhantomHinted", { value: true, configurable: true });
+    ObjectDefineProperty(err, "__nubPhantomHinted", { value: true, configurable: true });
     const oldStack = typeof err.stack === "string" ? err.stack : null;
     const oldMsg = err.message;
     err.message = oldMsg + hint;
     if (oldStack !== null) {
-      err.stack = oldStack.includes(oldMsg) ? oldStack.replace(oldMsg, err.message) : oldStack + hint;
+      // A function replacement: the message carries paths, and a `$` in one is text.
+      err.stack = oldStack.includes(oldMsg) ? oldStack.replace(oldMsg, () => err.message) : oldStack + hint;
     }
   } catch {
     /* read-only error: leave verbatim */
@@ -643,15 +1231,45 @@ function restoreSchemeOnlyBuiltinURL(result) {
   }
 }
 
-function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsyncLoaderFlagPresent()) {
-  installUserHookDetector();
-  installUserAsyncLoaderDetector();
+// The filesystem path of a `file:` importer URL, or "" for any other parent.
+function filePathOf(parentURL) {
+  return typeof parentURL === "string" && parentURL.startsWith("file:") ? fileURLToPath(parentURL) : "";
+}
+
+// `hookThreadArmed`: this preload runs again in the hook thread a user's `register()`
+// starts and puts Nub's hooks first there (`registerFirstInHookThread`), as `--require`
+// preloads do. The standalone runner's `--import` entries do not.
+function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsyncLoaderFlagPresent(), hookThreadArmed = true) {
+  // A user's `module.register` hooks run beneath these hooks from Node 24.12 and 25.2,
+  // whose default step asks them synchronously; before then that step is a stub that
+  // throws (`isAsyncLoaderSyncStub`). A `--loader` registers without the wrapped
+  // `module.register`, so its flag counts too. Where this preload does not run in the
+  // hook thread, Nub's hooks go in beneath the user's first `register()`, and a
+  // `--loader`, registered before any preload runs, has none beneath it.
+  const asyncHooksReachable = !nodeHookComposeBroken();
+  let loaderFlag;
+  let nubBeneath = false;
+  function asyncHooksBelow() {
+    if (!asyncHooksReachable) return false;
+    loaderFlag ??= core.loaderFlagPresent();
+    return loaderFlag || (hookThreadArmed ? __userAsyncLoaderRegistered : nubBeneath);
+  }
+  // Nothing of Nub's runs beneath a `--loader` here: none in the hook thread, and the
+  // one `registerBeneathUserHooks` adds sits under a later `register()`, not the loader.
+  const loaderOverNothing = () => !hookThreadArmed && loaderFlag === true && !nubBeneath;
+  installUserHookDetector(core);
+  installUserAsyncLoaderDetector(hookThreadArmed || !asyncHooksReachable ? null : (register) => {
+    registerBeneathUserHooks(register);
+    nubBeneath = true;
+  });
   const { resolveUtilRateFacade } = require("./util/rate.cjs");
+  const textOf = (source) => (typeof source === "string" ? source : new TextDecoder().decode(source));
 
   function resolve(specifier, context, nextResolve) {
     // The fetch-handler pass tells the entry's own load from a preload's import of
     // the same file by Node resolving it first as the main, with no parent.
     noteEntryResolve(specifier, context);
+    if (isServeEntryImport(specifier, context.parentURL)) return { url: specifier, shortCircuit: true };
     const utilFacade = resolveUtilRateFacade(specifier, context, !!process.versions.nub);
     if (utilFacade) return utilFacade;
     // Unlike `module.register` hooks, these also run for `require()`. Node passes
@@ -659,8 +1277,21 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
     // and leaves it undefined for `require()` and `createRequire()`. The conditions
     // cannot tell the two apart: a user may add "require" as a custom condition.
     const fromRequire = context.importAttributes === undefined;
-    const r = core.resolveSpec(specifier, context.parentURL, fromRequire);
-    if (r) return r;
+    // A `require()` gets Nub's additive answer from the `_resolveFilename` patch inside
+    // Node's default step, with the parent module and any `require.resolve` options;
+    // this hook sees only the parent's URL. The hook keeps it under PnP, and where no
+    // such patch is installed (the runner's `/esm` entry).
+    //
+    // An import goes to the user's `module.register` hooks first where Node can run them
+    // from here, as its load does (`transpiled`): Nub's own resolution runs beneath
+    // theirs in the hook thread, so they see the specifier as written and can answer
+    // it. What Nub owns outright, its runtime's own imports, the helpers compiled output
+    // imports and a replaced package, is answered here.
+    const beneathUserHooks = !fromRequire && asyncHooksBelow();
+    const r = core.resolveSpec(specifier, context.parentURL, fromRequire,
+      beneathUserHooks || (fromRequire && nodeFirst && !process.versions.pnp));
+    if (r && !r.redirect) return r;
+    const nextContext = core.nextResolveContext(context);
     // Yarn PnP (ESM): PnP doesn't patch the ESM loader, so `import` of a PnP dep must
     // be resolved explicitly — through `pnpapi.resolveRequest`, passing Node's
     // `context.conditions` (the import-side set) so a DUAL package resolves to its
@@ -669,24 +1300,95 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
     // to `nextResolve`, which reaches nub's `_resolveFilename` override (delegating to
     // PnP) — so a plain dep still resolves; only a dual package's condition is lost.
     const pnp = pnpApi();
-    if (pnp && !module_.isBuiltin(specifier) && !specifier.startsWith("node:")) {
+    if (pnp && !r && !module_.isBuiltin(specifier) && !specifier.startsWith("node:")) {
       try {
-        const res = pnpResolveEsm(pnp, specifier, context);
+        // An import of a path with a `?` or `#` reaches PnP only for a file in a zip.
+        const suffixed = fromRequire ? null : core.suffixedImportPath(specifier, context.parentURL);
+        const res = pnpResolveEsm(pnp, specifier, nextContext, suffixed);
         if (res) return res;
       } catch { /* fall through to Node's resolver */ }
     }
     try {
-      return restoreSchemeOnlyBuiltinURL(nextResolve(specifier, context));
+      // A `paths` redirect for `require()` is left to the `_resolveFilename` patch,
+      // which Node's default step calls with the original specifier and the real
+      // parent: Node's CommonJS resolver ignores a `parentURL` passed here.
+      if (r && !fromRequire) {
+        const hit = core.resolveRedirect(r.redirect, nextContext, nextResolve);
+        if (hit) return hit;
+      }
+      // A tsconfig `paths` or `baseUrl` alias of a bare specifier Node also resolves,
+      // to an installed package of that name, never reaches the fallback for a miss
+      // below, and no Nub hook sits beneath a `--loader` here to apply it. The loader
+      // is asked first, as it is where Nub's hooks do sit beneath it: an answer it
+      // gives stands, and the package Node's own lookup finds means it passed the
+      // specifier on, so the alias goes down the chain in its place, as it does when
+      // Node finds no such package or the package withholds that path. A `#` import's
+      // answer lies in the importer's own package either way, so its alias goes first.
+      if (beneathUserHooks && loaderOverNothing() && isBareSpecifier(specifier)) {
+        const own = core.resolveSpec(specifier, context.parentURL);
+        if (own !== null) {
+          if (specifier[0] !== "#") {
+            let asked = null;
+            try {
+              asked = restoreSchemeOnlyBuiltinURL(core.nextResolveRequireSide(specifier, nextContext, nextResolve));
+            } catch (err) {
+              const code = errorCode(err);
+              if (!isResolveMiss(code) && !isResolveRefusal(code)) throw err;
+            }
+            if (asked !== null && !isPackageAnswer(asked.url, specifier, context.parentURL)) return asked;
+          }
+          const hit = own.redirect ? core.resolveRedirect(own.redirect, nextContext, nextResolve)
+            : nextResolve(own.url, nextContext);
+          if (hit) return hit;
+        }
+      }
+      if (!fromRequire) {
+        return restoreSchemeOnlyBuiltinURL(core.nextResolveRequireSide(specifier, nextContext, nextResolve));
+      }
+      requireHookDepth += 1;
+      try {
+        return restoreSchemeOnlyBuiltinURL(core.nextResolveRequireSide(specifier, nextContext, nextResolve));
+      } finally {
+        requireHookDepth -= 1;
+      }
     } catch (err) {
       if (isAsyncLoaderSyncStub(err)) {
         const fallback = resolveViaParentRequire(specifier, context.parentURL);
         if (fallback) return fallback;
       }
-      if (err && err.code === "ERR_MODULE_NOT_FOUND") {
+      // A hook thread that runs no Nub hooks of its own found nothing Nub would add:
+      // no file, a directory (`./lib` for `lib/index.ts`), or a `#` alias that only
+      // tsconfig `paths` names, a package's exports included.
+      if (beneathUserHooks && isResolveMiss(errorCode(err))) {
+        const own = core.resolveSpec(specifier, context.parentURL);
+        const hit = own?.redirect ? core.resolveRedirect(own.redirect, nextContext, nextResolve) : own;
+        if (hit) return hit;
+      }
+      // An unbuilt workspace package's source, answered only by the outermost layer
+      // (see `outDirPending`). A `require()` recorded it in the `_resolveFilename`
+      // patch inside Node's CommonJS step. For an import, Node resolves the source
+      // itself, so its realpath step and symlink settings key the module exactly as
+      // they would the built file.
+      const source = fromRequire ? takeOutDirSource(err) : importOutDirSource(err, specifier, context, nextResolve, nextContext);
+      if (source !== null) {
+        if (outDirFallbackHooks === null) return source;
+        WeakMapPrototypeSet(outDirPending, err, source);
+      } else if (err && err.code === "ERR_MODULE_NOT_FOUND") {
         const hint = phantomDepHint(specifier, context.parentURL);
         if (hint) annotateError(err, hint);
       }
       throw err;
+    }
+  }
+
+  function importOutDirSource(err, specifier, context, nextResolve, nextContext) {
+    const url = core.outDirSourceURL(err, specifier, filePathOf(context.parentURL),
+      context.parentURL === undefined);
+    if (!url) return null;
+    try {
+      return { ...nextResolve(url, nextContext), shortCircuit: true };
+    } catch {
+      return null;
     }
   }
 
@@ -698,20 +1400,20 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
   // data-extension, through loadData; otherwise hand back raw source with the derived
   // format. Returns null if it cannot (caller re-throws). A CJS result keeps source:null
   // and hands off to the native CommonJS loader, matching the default-load contract.
-  function loadViaDisk(url, ext) {
+  function loadViaDisk(url, ext, context) {
     try {
       const path = fileURLToPath(url);
-      if (core.TRANSPILE_EXTS.has(ext) && !core.isDependency(url)) {
-        return core.loadTranspile(url, ext);
+      if (SetPrototypeHas(core.TRANSPILE_EXTS, ext) && !core.isDependency(url)) {
+        return transpiled(url, ext, context);
       }
       // Plain JS: transpile only when transformable; else fall through to the raw-
       // source path below (which hands CJS back as `source:null` → Node's native
       // CJS loader), byte-identical to a non-intercepted file.
-      if (core.PLAIN_JS_EXTS.has(ext) && !core.isDependency(url)) {
+      if (SetPrototypeHas(core.PLAIN_JS_EXTS, ext) && !core.isDependency(url)) {
         const r = core.maybeTranspilePlainJs(url, ext);
         if (r) return r;
       }
-      if (ext in core.dataExtsFor(url)) return core.loadData(url, ext);
+      if (ext in core.dataExtsFor(url)) return loadDataFor(url, ext, context);
       const { readFileSync } = getBuiltin("node:fs");
       const source = readFileSync(path);
       const pkgType = core.getPackageType(dirname(path));
@@ -730,7 +1432,100 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
   function load(url, context, nextLoad) {
     // The fetch-handler pass may be waiting for Node to start loading the entry.
     noteEntryLoad(url);
-    return core.noteRuntimeV8FlagSource(loadInner(url, context, nextLoad));
+    if (REQUIRE_ESM || context?.importAttributes !== undefined) {
+      return core.noteRuntimeV8FlagSource(loadInner(url, context, nextLoad));
+    }
+    // A `require()`, or a CommonJS entry, with require(esm) off: Node's CommonJS loader
+    // refuses a file labelled `module`, the entry included. An ES module answer Nub made
+    // itself, never one `nextLoad` handed back, goes to it unlabelled, as plain Node
+    // would have it, so an ES module entry is detected and handed to the ES module
+    // loader and a `require()` of one fails as under plain Node.
+    let downstream = false;
+    const result = loadInner(url, context, (...args) => {
+      const answer = ReflectApply(nextLoad, undefined, args);
+      downstream = true;
+      return answer;
+    });
+    if (downstream || result?.format !== "module") return core.noteRuntimeV8FlagSource(result);
+    return core.noteRuntimeV8FlagSource({ ...result, format: context.format });
+  }
+
+  // A data document as an ES module, or as CommonJS for a `require()` (no
+  // `importAttributes`) that can't load an ES module because require(esm) is off.
+  function loadDataFor(url, ext, context) {
+    if (REQUIRE_ESM || context?.importAttributes !== undefined) return core.loadData(url, ext);
+    return { format: "commonjs", source: core.dataCommonJs(url, ext), responseURL: url, shortCircuit: true };
+  }
+
+  // A file compiled to CommonJS is Node's CommonJS loader's to run: a `require()`
+  // (no `importAttributes`, which Node passes for every import) gets the CommonJS
+  // source, and an import gets the facade that loads it there (transform-core
+  // `commonJsFacade`), made above a user's hooks where there are any
+  // (`armFacadeHooks`).
+  //
+  // An import goes through the user's `module.register` hooks first, as it would
+  // without Nub, wherever Node can run them from here (`asyncHooksBelow`). Nub's
+  // own hooks sit beneath theirs in the hook thread (`registerFirstInHookThread`) and
+  // compile the file there, so their hooks see Nub's output, as a `registerHooks` hook
+  // does, and what they return is what runs: the facade's `require()` of the file gets
+  // it (`requireSources`). A `require()` stays in Node's CommonJS loader, which asks no
+  // `module.register` hook, as with `tsc`'s output. Plain Node's own type stripping
+  // sends a CommonJS file's `require()` calls through those hooks, and an
+  // import-in-the-middle 1.x hook then hands `require("express")` back as a namespace.
+  function transpiled(url, ext, context, nextLoad) {
+    if (context && context.importAttributes === undefined) {
+      const kept = MapPrototypeGet(requireSources, url);
+      if (kept === undefined) return core.loadTranspile(url, ext);
+      MapPrototypeDelete(requireSources, url);
+      return { format: "commonjs", source: kept, responseURL: url, shortCircuit: true };
+    }
+    const viaHooks = asyncHooksBelow();
+    const result = viaHooks ? fromAsyncLoadHooks(url, ext, context, nextLoad) : core.loadTranspile(url, ext);
+    if (!result || result.format !== "commonjs" || typeof result.source !== "string") return result;
+    if (facadeHooks !== null) {
+      MapPrototypeSet(facadesPending, url, result.source);
+      return result;
+    }
+    const facade = core.forImport(url, result);
+    // With its source, Node runs a `commonjs` file in the ES module loader, whose
+    // `require()` sends its loads through every `module.register` hook, has no
+    // `.cache` on Node 22, 24.12 and earlier, and 25, and on 22.15 answers a file another
+    // import already loaded with an empty `module.exports` (22.20 does not);
+    // `commonjs-sync` hands it to the CommonJS loader, as Node runs `tsc`'s output.
+    if (facade === result) return { ...result, format: "commonjs-sync" };
+    if (viaHooks && !module_._cache[fileURLToPath(url)]?.loaded) MapPrototypeSet(requireSources, url, result.source);
+    return facade;
+  }
+
+  // The file as the `module.register` hooks returned it. Nub's hooks in the hook thread
+  // compile it beneath the user's; TypeScript coming back means they never saw it, so
+  // it compiles here.
+  function fromAsyncLoadHooks(url, ext, context, nextLoad) {
+    let answer;
+    try {
+      answer = nextLoad(url, { ...context, [core.MAIN_THREAD_LOAD]: { commonJsEmit } });
+    } catch (err) {
+      // With no Nub hooks beneath theirs (a `--loader` beside the runner's `--import`
+      // entry), what the user's hooks pass on reaches Node's own loader, which can't
+      // read `.tsx`.
+      if (err?.code !== "ERR_UNKNOWN_FILE_EXTENSION") throw err;
+      return core.loadTranspile(url, ext);
+    }
+    const format = answer?.format;
+    if (format === "commonjs" || format === "commonjs-sync") {
+      // A hook that drops the source leaves Node to read the file, which for a file
+      // Nub compiles means Nub's compile.
+      if (answer.source == null) {
+        const own = core.loadTranspile(url, ext);
+        return own.format === "commonjs" ? own : answer;
+      }
+      return { format: "commonjs", source: textOf(answer.source), responseURL: url, shortCircuit: true };
+    }
+    if (answer == null || answer.source == null) return answer;
+    if (format === "module-typescript" || format === "commonjs-typescript" || format === "typescript") {
+      return core.loadTranspile(url, ext, textOf(answer.source));
+    }
+    return answer;
   }
 
   function loadInner(url, context, nextLoad) {
@@ -804,8 +1599,14 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
     // branch keeps its own narrower gate: a non-transpiling async loader (a
     // telemetry `--import`) must not turn a bare 'typescript' from Node's own
     // CJS loader into a step-aside.
+    //
+    // Nor does a file whose tsconfig says `"module": "commonjs"` step aside on a bare
+    // 'typescript': nub's output for it is already CommonJS, so the objection above
+    // does not apply, and Node, handed the raw source, strips it, finds `export`, and
+    // loads it again as an ES module, which nub then answers with CommonJS. On a Node
+    // that strips types by default, that second answer ran nothing and exited 0.
     if (context && (
-      (__userHooksRegistered && context.format === "typescript") ||
+      (__userHooksRegistered && context.format === "typescript" && !core.emitsCommonJs(url)) ||
       ((__userLoadHookRegistered || userAsyncLoaderActive(foreignLoaderFlagPresent)) &&
         core.outerHookOwnsFormat(context.format, ext) && !core.isDependency(url))
     )) {
@@ -819,21 +1620,21 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
     // handling (and its error) applies. (The TS-parent extensionless resolution in
     // the resolve hook is intended and stays — only this load-time transpile is
     // gated.)
-    if (core.TRANSPILE_EXTS.has(ext) && !core.isDependency(url)) {
-      return core.loadTranspile(url, ext);
+    if (SetPrototypeHas(core.TRANSPILE_EXTS, ext) && !core.isDependency(url)) {
+      return transpiled(url, ext, context, nextLoad);
     }
     // Project-source plain JS (`.js`/`.mjs`/`.cjs`): transpile ONLY when it carries
     // transformable syntax. A no-op plain-JS file returns null here and falls through
     // to Node's native loader (the `nextLoad`/relabel path below) BYTE-FOR-BYTE — it
     // is never intercepted, so native CJS/ESM behavior (the relabel, require.cache,
     // the require-of-ESM-syntax-`.cjs` error) is preserved. node_modules excluded.
-    if (core.PLAIN_JS_EXTS.has(ext) && !core.isDependency(url)) {
+    if (SetPrototypeHas(core.PLAIN_JS_EXTS, ext) && !core.isDependency(url)) {
       const r = core.maybeTranspilePlainJs(url, ext);
       if (r) return r;
     }
     // Data-format imports. dataExtsFor pins node_modules to nub's BUILT-IN loaders, so
     // the project's `loader` config can't redefine how a dependency's imports load.
-    if (ext in core.dataExtsFor(url)) return core.loadData(url, ext);
+    if (ext in core.dataExtsFor(url)) return loadDataFor(url, ext, context);
 
     // Fidelity: a `data:` URL whose MIME maps to no module format (e.g.
     // `data:application/x-unknown,…`) must surface Node's ERR_UNKNOWN_MODULE_FORMAT.
@@ -878,10 +1679,28 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
           return { format: "builtin", source: null, shortCircuit: true };
         }
         if (url.startsWith("file:")) {
-          const recovered = loadViaDisk(url, ext);
+          const recovered = loadViaDisk(url, ext, context);
           if (recovered) return recovered;
         }
       }
+      // A user `module.register` loader answers a CommonJS file with no source, and
+      // where the sync validator is strict that answer throws on its way back to this
+      // hook; plain Node, with no sync hook, loads the file through its CommonJS
+      // loader. `commonjs-sync` is that loader: it reads the file itself and keeps a
+      // real `require.cache`, and the source only names its exports. The rejected
+      // result never reaches this hook, so the file's own format by Node's rules stands
+      // in for the one it declared: a JSON or ES module file keeps the error plain Node
+      // raises for its missing source, whatever `resolve` hinted.
+      if (nodeLoadValidatorStrict() && err && err.code === "ERR_INVALID_RETURN_PROPERTY_VALUE" &&
+          RegExpPrototypeTest(ASYNC_TIER_NO_SOURCE, err.message) &&
+          core.nodeFileFormat(url) === "commonjs") {
+        return {
+          format: "commonjs-sync",
+          source: getBuiltin("node:fs").readFileSync(fileURLToPath(url)),
+          shortCircuit: true,
+        };
+      }
+      core.explainMappedExtension(err, url);
       throw err;
     }
 
@@ -929,8 +1748,8 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
     if (
       r && r.format === "commonjs" && r.source != null &&
       typeof url === "string" && url.startsWith("file:") &&
-      Array.isArray(context && context.conditions) &&
-      context.conditions.includes("import") &&
+      ArrayIsArray(context && context.conditions) &&
+      ArrayPrototypeIncludes(context.conditions, "import") &&
       !__userHooksRegistered && !userAsyncLoaderActive(foreignLoaderFlagPresent)
     ) {
       return { ...r, format: "commonjs-sync" };
@@ -992,7 +1811,7 @@ function makeHooks(core, watchReporting, foreignLoaderFlagPresent = foreignAsync
 // whole trace.
 function nameInternalFrame(fn, name) {
   try {
-    Object.defineProperty(fn, "name", { value: name, configurable: true });
+    ObjectDefineProperty(fn, "name", { value: name, configurable: true });
   } catch { /* frozen/exotic: leave verbatim */ }
   return fn;
 }
@@ -1038,8 +1857,23 @@ function requireEsmError(filename) {
 // shadow Node's own native require(esm) of ES-module `.ts` files (breaking
 // `require("./esm.ts")`), and the resolve shim below plus the tier's load hook
 // already cover resolution + transpile.
-function installCjsRequireHooks(core, withClassicTranspile) {
+//
+// `esmThroughRequire`, set where the classic path runs on a Node that has require(esm)
+// (Node's hook thread, and the main thread beside a foreign loader on the
+// broken-compose band): an ES-module file goes to that, with Nub's transpiled source,
+// as sync hooks would have handed it.
+//
+// `compileCommonJs`, set beside a foreign loader on that band, where the loader worker
+// hands every compiled CommonJS import to Node's CommonJS loader (async-hooks.cjs
+// `classicRequire`), so this `require()` is the one that runs the emit.
+const NODE_TYPE_STRIPPING = { __proto__: null, ".ts": "loadTS", ".cts": "loadCTS", ".mts": "loadMTS" };
+function installCjsRequireHooks(core, withClassicTranspile, esmThroughRequire = false, compileCommonJs = false) {
   const origResolveFilename = nameInternalFrame(module_._resolveFilename, "_resolveFilename");
+  nodeFirst = !withClassicTranspile && typeof module_.registerHooks === "function";
+  const requireRunsLoaderHooks = !withClassicTranspile && nubHooksRegistered;
+  commonJsEmit = (requireRunsLoaderHooks || compileCommonJs) && REQUIRE_ESM;
+  core.setCommonJsEmit(commonJsEmit);
+  if (commonJsEmit) installCommonJsLoader(core);
 
   // The classic transpile handlers registered below put `.ts`/`.cts`/`.mts`/`.tsx`/
   // `.jsx` into `Module._extensions`, and Node's `_findPath` runs `tryExtensions` over
@@ -1073,9 +1907,22 @@ function installCjsRequireHooks(core, withClassicTranspile) {
   // "Cannot require() this file — it is an ES module". Node itself registers only
   // `.js`/`.json`/`.node`, so nothing but a user transpiler holds one of these
   // keys here.
+  //
+  // The exception is Node's own type stripping on 23.6–23.11, the one line that
+  // registers `.ts`/`.cts`/`.mts` handlers of its own (22.18+ and 24 strip inside the
+  // `.js` handler). Only the hook thread runs this classic path on a Node that strips
+  // types, and there those handlers would refuse an enum that Nub compiles.
+  const nodeStripsTypes = (ext) =>
+    withClassicTranspile && module_._extensions[ext]?.name === NODE_TYPE_STRIPPING[ext];
+  // A dependency's file still gets Node's own handler, and its error.
+  const nodeTypeHandlers = { __proto__: null };
+  for (const ext in NODE_TYPE_STRIPPING) {
+    if (nodeStripsTypes(ext)) nodeTypeHandlers[ext] = module_._extensions[ext];
+  }
   const foreignExts = new Set(
     [...core.TRANSPILE_EXTS, ...core.allDataExts(), ...NUB_ADDED_EXTS].filter((ext) =>
-      ext !== ".js" && ext !== ".json" && ext !== ".node" && Object.hasOwn(module_._extensions, ext)),
+      ext !== ".js" && ext !== ".json" && ext !== ".node" && ObjectHasOwn(module_._extensions, ext) &&
+      !nodeStripsTypes(ext)),
   );
   // Ownership of a key is decided per lookup, never frozen at start-up: user code
   // may install or replace a handler after nub's preload (`--import tsx` runs
@@ -1087,19 +1934,23 @@ function installCjsRequireHooks(core, withClassicTranspile) {
   // counts as theirs) and it still holds a function nub registered below
   // (`nubHandlers`). Anything else is not nub's to strip, nor to pre-judge.
   const nubHandlers = new Set();
-  const nubOwnsExt = (ext) => !foreignExts.has(ext) && nubHandlers.has(module_._extensions[ext]);
+  const nubOwnsExt = (ext) => !SetPrototypeHas(foreignExts, ext) && SetPrototypeHas(nubHandlers, module_._extensions[ext]);
   const withoutNubAddedExtensions = (fn) => {
     const saved = [];
-    for (const ext of NUB_ADDED_EXTS) {
+    for (let i = 0; i < NUB_ADDED_EXTS.length; i++) {
+      const ext = NUB_ADDED_EXTS[i];
       if (nubOwnsExt(ext)) {
-        saved.push([ext, module_._extensions[ext]]);
+        ArrayPrototypePush(saved, [ext, module_._extensions[ext]]);
         delete module_._extensions[ext];
       }
     }
     try {
       return fn();
     } finally {
-      for (const [ext, handler] of saved) module_._extensions[ext] = handler;
+      for (let i = 0; i < saved.length; i++) {
+        const pair = saved[i];
+        module_._extensions[pair[0]] = pair[1];
+      }
     }
   };
   const isDepAddedExtHit = (filename) =>
@@ -1107,32 +1958,83 @@ function installCjsRequireHooks(core, withClassicTranspile) {
     nubOwnsExt(pathExtname(filename)) &&
     core.isDependency(pathToFileURL(filename).href);
 
-  module_._resolveFilename = function (request, parent, isMain, options) {
-    let resolved = null;
-    try {
-      const parentPath = parent && typeof parent.filename === "string" ? parent.filename : null;
-      resolved = core.resolveCjsPath(request, parentPath);
-    } catch { /* fall through to Node */ }
-    if (resolved) {
-      // This pre-check stays at RESOLVE time even though `_resolveFilename` also
-      // answers `require.resolve()`, for which a path lookup is not a load. Below the
-      // Node #60380 fix, `require()` of a transpiled ES module dies inside the
-      // loader-worker translator with an opaque `cjsCache.get(...)` TypeError, and
-      // that happens before any load hook of ours can run — so a load-time refusal
-      // never gets its turn and Node's own crash is what the user sees.
-      //
-      // The cost is that `require.resolve()` of an ESM-syntax TS target throws here
-      // instead of returning the path. Telling the two callers apart is not reliable
-      // across the band this is live on: Node passes 3 arguments from `Module._load`
-      // and 4 from `require.resolve` up to 22.14, but 22.15 and 22.16 pass 4 for both
-      // while still lacking native TS — and the translator crash is present on
-      // exactly those versions. A clean error beats an opaque crash, so this stays.
-      if (withClassicTranspile && nubOwnsExt(pathExtname(resolved)) &&
-          core.requireTargetIsEsm(resolved, pathExtname(resolved))) {
-        throw requireEsmError(resolved);
-      }
-      return resolved;
+  const checkedTsTarget = (resolved, isMain = false) => {
+    // This pre-check stays at RESOLVE time even though `_resolveFilename` also
+    // answers `require.resolve()`, for which a path lookup is not a load. Below the
+    // Node #60380 fix, `require()` of a transpiled ES module dies inside the
+    // loader-worker translator with an opaque `cjsCache.get(...)` TypeError, and
+    // that happens before any load hook of ours can run — so a load-time refusal
+    // never gets its turn and Node's own crash is what the user sees.
+    //
+    // The cost is that `require.resolve()` of an ESM-syntax TS target throws here
+    // instead of returning the path. Telling the two callers apart is not reliable
+    // across the band this is live on: Node passes 3 arguments from `Module._load`
+    // and 4 from `require.resolve` up to 22.14, but 22.15 and 22.16 pass 4 for both
+    // while still lacking native TS — and the translator crash is present on
+    // exactly those versions. A clean error beats an opaque crash, so this stays,
+    // except in the hook thread, whose CommonJS loads through the classic loader and
+    // hands an ES module to require(esm) (`esmThroughRequire`), and for the main
+    // entry, which `compileModule` runs as an ES module.
+    if (withClassicTranspile && !esmThroughRequire && !(isMain && MAIN_RUNS_AS_MODULE) &&
+        nubOwnsExt(pathExtname(resolved)) && core.requireTargetIsEsm(resolved, pathExtname(resolved))) {
+      throw requireEsmError(resolved);
     }
+    return resolved;
+  };
+
+  const nubResolveFilename = function (request, parent, isMain, options) {
+    let resolved = null;
+    // The directories the caller chose, or null. A tsconfig alias belongs to the real
+    // importer and applies either way; the empty list leaves the rest until Node has
+    // answered.
+    let chosen = null;
+    const parentPath = parent && typeof parent.filename === "string" ? parent.filename : null;
+    try {
+      if (nodeFirst) chosen = cjsChosenLookup(core, request, parent, options);
+      resolved = core.resolveCjsPath(request, parentPath, chosen === null ? undefined : []);
+    } catch { /* fall through to Node */ }
+    if (resolved !== null && typeof resolved === "object") {
+      // A `paths` redirect (see transform-core `resolveRedirect`). Node's CommonJS
+      // resolver tries a self-reference from the parent's own package first, so a
+      // parent whose filename is the target's `package.json` makes it answer from
+      // that exact copy, with the require conditions and `options.conditions`.
+      const redirect = resolved;
+      resolved = redirect.otherwise ?? null;
+      for (const p of redirect.packages) {
+        if (core.namesABuiltin(p.specifier)) {
+          if (p.file) {
+            resolved = p.file;
+            break;
+          }
+          continue;
+        }
+        const anchor = {
+          __proto__: parent ?? null,
+          filename: p.packageJson,
+          paths: module_._nodeModulePaths(dirname(p.packageJson)),
+        };
+        // The parent is made up. Node caches a self-reference under the parent's
+        // lookup, which a later `paths` root inside this package shares, so that entry
+        // is kept out of Node's cache. Nor are the caller's `paths` this lookup.
+        const memo = nodeFirst ? module_._pathCache : null;
+        if (memo !== null) module_._pathCache = { __proto__: null };
+        try {
+          return ReflectApply(origResolveFilename, this,
+            [p.specifier, anchor, false, nodeFirst && options ? { ...options, paths: undefined } : options]);
+        } catch (err) {
+          if (!core.isPackageRefusal(err)) throw err;
+          if (p.file) {
+            resolved = p.file;
+            break;
+          }
+        } finally {
+          if (memo !== null) module_._pathCache = memo;
+        }
+      }
+    }
+    // Keyed by the file's real path, as Node keys what it resolves itself, so a file
+    // reached through a symlinked directory and directly is one module.
+    if (resolved) return checkedTsTarget(core.cjsRealPath(resolved, !!isMain), isMain);
     // Yarn PnP (CJS): `.pnp.cjs` already patched THIS function (origResolveFilename)
     // to resolve from PnP's manifest, including zip-stored deps — so we just delegate
     // to it. The one snag is that a registered customization hook makes Node thread a
@@ -1154,22 +2056,31 @@ function installCjsRequireHooks(core, withClassicTranspile) {
       delete options.conditions;
     }
     try {
-      const byNode = origResolveFilename.call(this, request, parent, isMain, options);
+      const byNode = ReflectApply(origResolveFilename, this, [request, parent, isMain, options]);
       if (withClassicTranspile && isDepAddedExtHit(byNode)) {
         // `_findPath` memoizes into `Module._pathCache` and returns that entry before
         // it ever consults the extension list, so the retry would be handed the same
         // TS hit and the removal below would look like a no-op. Drop the memo first.
         // Purging by VALUE rather than rebuilding the cache key keeps this off Node's
         // internal key format, which differs across the supported range.
-        for (const key of Object.keys(module_._pathCache)) {
+        const keys = ObjectKeys(module_._pathCache);
+        for (let i = 0; i < keys.length; i++) {
+          const key = keys[i];
           if (module_._pathCache[key] === byNode) delete module_._pathCache[key];
         }
         return withoutNubAddedExtensions(() =>
-          origResolveFilename.call(this, request, parent, isMain, options),
+          ReflectApply(origResolveFilename, this, [request, parent, isMain, options]),
         );
       }
       return byNode;
     } catch (e) {
+      // Node sets `requireStack` when its whole lookup found nothing. A package whose
+      // `exports`, `imports` or `main` target is missing ends the lookup without it.
+      if (chosen !== null && e && e.code === "MODULE_NOT_FOUND" && e.requireStack) {
+        let hit = core.resolveCjsPath(request, parentPath, chosen);
+        if (hit !== null && typeof hit === "object") hit = hit.otherwise;
+        if (hit) return checkedTsTarget(core.cjsRealPath(hit));
+      }
       // Under PnP, an in-tree issuer requiring a dep NOT in its manifest makes PnP
       // throw. That is nub's OWN transpile helpers (e.g. `@oxc-project/runtime`),
       // injected into transpiled user code and resolved via NODE_PATH globalPaths
@@ -1182,12 +2093,40 @@ function installCjsRequireHooks(core, withClassicTranspile) {
       }
       if (e && e.code === "MODULE_NOT_FOUND") {
         const fromPath = parent && typeof parent.filename === "string" ? parent.filename : null;
+        // The unbuilt workspace package's source comes last, after every resolver a
+        // user put in front of Node's (see `outDirPending`). Inside the resolve hooks
+        // a `require()` runs through, the outermost hook offers it once the error
+        // reaches it unrecovered. Below a user's own wrapper of this function, with no
+        // hook above, nothing can, so the wrapper's fallback and then Node's error
+        // stand, as on 95138fdf4.
+        const deferred = requireHookDepth > 0;
+        const source = (deferred || module_._resolveFilename === nubResolveFilename) &&
+          core.outDirSource(e, request, fromPath, !!isMain, () => cjsLookupPaths(request, parent, options));
+        if (source) {
+          let byNode;
+          try { byNode = ReflectApply(origResolveFilename, this, [source, parent, isMain, options]); } catch { throw e; }
+          // An ES module source is out of reach of the classic tier's `require()`, so
+          // Node's MODULE_NOT_FOUND stands rather than turning into ERR_REQUIRE_ESM:
+          // code that treats a missing optional package as absent keeps working.
+          if (withClassicTranspile && nubOwnsExt(pathExtname(byNode)) &&
+              core.requireTargetIsEsm(byNode, pathExtname(byNode))) {
+            throw e;
+          }
+          if (!deferred) return byNode;
+          WeakMapPrototypeSet(outDirPending, e, { url: pathToFileURL(byNode).href, shortCircuit: true });
+          throw e;
+        }
         const hint = phantomDepHint(request, fromPath);
         if (hint) annotateError(e, hint);
+      }
+      if (e && e.code === "ERR_PACKAGE_PATH_NOT_EXPORTED") {
+        const esm = core.importOnlyExport(request, parent && typeof parent.filename === "string" ? parent.filename : null);
+        if (esm) return esm;
       }
       throw e;
     }
   };
+  module_._resolveFilename = nubResolveFilename;
 
   if (!withClassicTranspile) return;
 
@@ -1195,7 +2134,9 @@ function installCjsRequireHooks(core, withClassicTranspile) {
   // target:'es2022' lowering (`using`), tsconfig, source maps, the Stage-3
   // decorator guard, and module-format detection are all identical to the fast
   // tier. The path is already a real TS file (Module._resolveFilename ran first).
-  // A module-format source can't be _compile'd as CJS — same clean error as above.
+  // A module-format source can't be _compile'd as CJS — same clean error as above —
+  // unless it is the main entry, which runs through the ES module loader, whose hooks
+  // transpile it, as Node runs a main `.js` file it detects as an ES module.
   //
   // A dependency's TypeScript is never transpiled — the same invariant the `.js`/
   // `.cjs` handler below states as its case (1). The resolution-side retry keeps
@@ -1206,13 +2147,40 @@ function installCjsRequireHooks(core, withClassicTranspile) {
   // no handler for falls back to `.js` via `findLongestRegisteredExtension`, so this
   // reproduces plain Node's own error instead of inventing one nub would have to own.
   const nativeJs = module_._extensions[".js"];
+  const COMPILE_AS_COMMONJS = COMPILE_THIRD_ARGUMENT === "loadAsESM" ? false : "commonjs";
+  const compileModule = (mod, filename, source) => {
+    if (!esmThroughRequire && !(mod.id === "." && MAIN_RUNS_AS_MODULE)) throw requireEsmError(filename);
+    mod._compile(source, filename, "module");
+  };
   const transpileExtension = (mod, filename) => {
     if (core.isDependency(pathToFileURL(filename).href)) {
-      return nativeJs.call(module_._extensions, mod, filename);
+      const handler = nodeTypeHandlers[pathExtname(filename)] ?? nativeJs;
+      return ReflectApply(handler, module_._extensions, [mod, filename]);
+    }
+    const hooked = MapPrototypeGet(hookSources, filename);
+    if (hooked !== undefined) {
+      MapPrototypeDelete(hookSources, filename);
+      return mod._compile(hooked, filename, COMPILE_AS_COMMONJS);
+    }
+    // Beside a user's sync load hooks (`installAsyncTierCjsSource`), a `require()` asks
+    // them as Node's own handlers do, through Node's `.js` handler, with Nub's compile
+    // beneath them.
+    if (classicUserLoadHooks > 0) {
+      SetPrototypeAdd(requiringThroughHooks, filename);
+      try {
+        return ReflectApply(nativeJs, module_._extensions, [mod, filename]);
+      } finally {
+        SetPrototypeDelete(requiringThroughHooks, filename);
+      }
     }
     const { source, format } = core.loadTranspile(pathToFileURL(filename).href, pathExtname(filename));
-    if (format === "module") throw requireEsmError(filename);
-    mod._compile(source, filename);
+    if (format === "module") return compileModule(mod, filename, source);
+    // The format is passed, not left for Node to guess: without it, 20.19+ and
+    // 22.12–22.14 run their own ES-module syntax detection on a `.ts` it has no rule
+    // for, and load `export` in a `"type": "commonjs"` package as an ES module —
+    // where every other tier, and Node's own type stripping, follows the package
+    // type and throws.
+    mod._compile(source, filename, COMPILE_AS_COMMONJS);
   };
   // Serve a data document the way the ESM load hook's `dataExtsFor` branch does.
   // Without any handler Node has none for `.yaml`/`.toml`/`.json5`/`.jsonc`/
@@ -1222,9 +2190,7 @@ function installCjsRequireHooks(core, withClassicTranspile) {
   const dataExtension = (mod, filename, url, ext) => {
     // Compiled from the same expression the ESM path exports, so a NaN, a
     // BigInt or a Date reaches `require()` exactly as it reaches `import`.
-    // `{__esModule, default}` is the shape require(esm) already yields on the
-    // fast tier, so the same file destructures identically on both.
-    mod._compile(`module.exports = { __esModule: true, default: ${core.dataExpression(url, ext)} };`, filename);
+    mod._compile(core.dataCommonJs(url, ext), filename);
   };
 
   // ONE handler, dispatching PER URL rather than per extension — because the
@@ -1243,10 +2209,10 @@ function installCjsRequireHooks(core, withClassicTranspile) {
     const url = pathToFileURL(filename).href;
     const ext = pathExtname(filename);
     if (ext in core.dataExtsFor(url)) return dataExtension(mod, filename, url, ext);
-    if (core.TRANSPILE_EXTS.has(ext)) return transpileExtension(mod, filename);
-    return nativeJs.call(module_._extensions, mod, filename);
+    if (SetPrototypeHas(core.TRANSPILE_EXTS, ext)) return transpileExtension(mod, filename);
+    return ReflectApply(nativeJs, module_._extensions, [mod, filename]);
   };
-  nubHandlers.add(nubExtension);
+  SetPrototypeAdd(nubHandlers, nubExtension);
 
   // Registered for every extension either path may claim, so the dispatcher is
   // reached at all; `nubExtension` then decides. Node's own `.js`/`.json`/`.node`
@@ -1267,10 +2233,10 @@ function installCjsRequireHooks(core, withClassicTranspile) {
   // resolution identical across tiers.
   const CODE_EXTS = new Set([".ts", ".cts", ".mts", ".tsx", ".jsx"]);
   for (const ext of new Set([...core.TRANSPILE_EXTS, ...core.allDataExts()])) {
-    if (ext === ".js" || ext === ".json" || ext === ".node" || foreignExts.has(ext)) continue;
-    Object.defineProperty(module_._extensions, ext, {
+    if (ext === ".js" || ext === ".json" || ext === ".node" || SetPrototypeHas(foreignExts, ext)) continue;
+    ObjectDefineProperty(module_._extensions, ext, {
       value: nubExtension,
-      enumerable: CODE_EXTS.has(ext),
+      enumerable: SetPrototypeHas(CODE_EXTS, ext),
       configurable: true,
       writable: true,
     });
@@ -1293,7 +2259,13 @@ function installCjsRequireHooks(core, withClassicTranspile) {
   // `.mjs` is ESM-only; Node registers no require.extensions handler for it, so a
   // `require()` of `.mjs` throws ERR_REQUIRE_ESM as before — we don't override it.
   // (`nativeJs` is captured above, before the TS handlers are registered.)
+  //
+  // `.cjs` gets a wrapper only over a user's own handler. Otherwise a `.cjs` file falls
+  // through to the `.js` one, as under Node, whose CommonJS export pre-parse follows a
+  // re-export (`module.exports = require("./x.cjs")`) only into a file served by the
+  // `.js` handler, so `import { name }` of the re-exporting file finds the name.
   for (const ext of [".js", ".cjs"]) {
+    if (ext === ".cjs" && !ObjectHasOwn(module_._extensions, ext)) continue;
     const origExtension = module_._extensions[ext] || nativeJs;
     const plainJsExtension = (mod, filename) => {
       // (0) The project pointed this extension at a data loader (`{".js":"text"}`),
@@ -1308,18 +2280,18 @@ function installCjsRequireHooks(core, withClassicTranspile) {
         return dataExtension(mod, filename, url, fileExt);
       }
       if (core.isDependency(url)) {
-        return origExtension.call(module_._extensions, mod, filename); // (1)
+        return ReflectApply(origExtension, module_._extensions, [mod, filename]); // (1)
       }
       const r = core.maybeTranspilePlainJs(pathToFileURL(filename).href, pathExtname(filename));
       if (r) {
-        if (r.format === "module") throw requireEsmError(filename); // (2)
+        if (r.format === "module") return compileModule(mod, filename, r.source); // (2)
         mod._compile(r.source, filename);
         return;
       }
-      return origExtension.call(module_._extensions, mod, filename); // (3)
+      return ReflectApply(origExtension, module_._extensions, [mod, filename]); // (3)
     };
     module_._extensions[ext] = plainJsExtension;
-    nubHandlers.add(plainJsExtension);
+    SetPrototypeAdd(nubHandlers, plainJsExtension);
   }
 }
 
@@ -1354,7 +2326,7 @@ function preloadPolyfillPackages(reqFromRuntime) {
 // path (test-startup-empty-regexp-statics). Deferring the resolve keeps `RegExp.$_`
 // empty at user-code start; the cost is paid only by a program that touches Temporal.
 const defineTemporal = (value) =>
-  Object.defineProperty(globalThis, "Temporal", {
+  ObjectDefineProperty(globalThis, "Temporal", {
     value,
     configurable: true,
     writable: true,
@@ -1372,7 +2344,7 @@ function installTemporalValue(polyfill) {
     typeof Date.prototype.toTemporalInstant !== "function" &&
     typeof polyfill.toTemporalInstant === "function"
   ) {
-    Object.defineProperty(Date.prototype, "toTemporalInstant", {
+    ObjectDefineProperty(Date.prototype, "toTemporalInstant", {
       value: polyfill.toTemporalInstant,
       configurable: true,
       writable: true,
@@ -1382,15 +2354,15 @@ function installTemporalValue(polyfill) {
   // The library exports a frozen module namespace; the global needs the
   // ordinary Temporal object's built-in property attributes and prototype.
   const T = {};
-  for (const name of Object.getOwnPropertyNames(polyfill.Temporal)) {
-    Object.defineProperty(T, name, {
+  for (const name of ObjectGetOwnPropertyNames(polyfill.Temporal)) {
+    ObjectDefineProperty(T, name, {
       value: polyfill.Temporal[name],
       writable: true,
       enumerable: false,
       configurable: true,
     });
   }
-  Object.defineProperty(T, Symbol.toStringTag, {
+  ObjectDefineProperty(T, SymbolToStringTag, {
     value: "Temporal",
     writable: false,
     enumerable: false,
@@ -1407,7 +2379,7 @@ function installTemporalGlobal(polyfill) {
 
 function installTemporalLazyGlobal(reqFromRuntime) {
   if (typeof globalThis.Temporal !== "undefined") return;
-  Object.defineProperty(globalThis, "Temporal", {
+  ObjectDefineProperty(globalThis, "Temporal", {
     configurable: true,
     enumerable: false,
     get() {
@@ -1450,6 +2422,15 @@ function installTemporalLazyGlobal(reqFromRuntime) {
 //      so we skip enabling there.
 // Best-effort throughout: a missing/unreadable sentinel or an enableCompileCache
 // failure just means no user compile cache — strictly safer than the old pollution.
+//
+// Nub's own DEFAULT dir never sits in NODE_COMPILE_CACHE. It travels in the
+// ownership marker the launcher and `nub run` stamp (nubsDefaultCompileCache),
+// which every descendant inherits and Node ignores, so no process boots
+// cache-warm — above all a coverage child the program spawns itself, whose spawn
+// neither spawn.rs nor the child_process wrap below sees when the program is an ES
+// module. Each preloaded process enables the default post-bootstrap, unless it is
+// collecting coverage.
+
 // `os.tmpdir()` without requiring `node:os`. Requiring os at preload pulls
 // `Internal Binding os` + `NativeModule os` into process.moduleLoadList on EVERY
 // startup (test-bootstrap-modules observes this) even though almost no run touches
@@ -1473,6 +2454,24 @@ function compileCacheSentinelPath() {
   return join(tmpdirNoOs(), `nub-ccache-${process.ppid}`);
 }
 
+const CCACHE_MARKER = "__NUB_AUGMENTED_NODE_COMPILE_CACHE";
+const CCACHE_PRESENT_MARKER = `${CCACHE_MARKER}_PRESENT`;
+// NODE_COMPILE_CACHE's slot in `__NUB_COMPAT_PRESENT` (spawn.rs RESTORABLE_VARS).
+const CCACHE_PRESENT_BIT = 1 << 3;
+
+// Nub's default compile-cache dir: the one the launcher's ownership marker records
+// with NODE_COMPILE_CACHE itself unset, where none was set before the outermost
+// augmentation. A user's dir is recorded under the same marker, with its presence
+// bit, and restored from the sentinel. Null for a user's dir or none.
+let nubsCompileCacheDir = null;
+function nubsDefaultCompileCache() {
+  const env = process.env;
+  if (env.NODE_COMPILE_CACHE !== undefined) return null;
+  if ((Number(env[COMPAT_PRESENT_ENV]) || 0) & CCACHE_PRESENT_BIT) return null;
+  if (env[CCACHE_PRESENT_MARKER] !== "1") return null;
+  return env[CCACHE_MARKER] || null;
+}
+
 function restoreCompileCacheEnv() {
   try {
     const { readFileSync, rmSync } = getBuiltin("node:fs");
@@ -1480,6 +2479,7 @@ function restoreCompileCacheEnv() {
     try { rmSync(compileCacheSentinelPath()); } catch {}
     if (value) process.env.NODE_COMPILE_CACHE = value;
   } catch { /* no sentinel: env was never set, or already consumed */ }
+  nubsCompileCacheDir = nubsDefaultCompileCache();
   // Propagate the R8 strip to node grandchildren the user spawns directly (plain
   // node inheriting nub's --require preload + a live NODE_COMPILE_CACHE → it would
   // cache nub's preload chain into the user's dir). The wrap MUST preserve each
@@ -1528,14 +2528,20 @@ function armChildProcessCompileCacheWrap() {
   __cpWrapArmed = true;
   if (typeof module_._load !== "function") return;
   const origLoad = nameInternalFrame(module_._load, "_load");
-  module_._load = function (request, parent, isMain) {
-    const exports = origLoad.call(this, request, parent, isMain);
+  // Assigned through the property so the wrapper stays anonymous: its frame keeps
+  // printing as `Module._load`.
+  const interceptor = (module_._load = function (request, parent, isMain) {
+    const exports = ReflectApply(origLoad, this, [request, parent, isMain]);
     if (request === "child_process" || request === "node:child_process") {
-      module_._load = origLoad; // restore: one-shot, no steady-state overhead
+      // One-shot, but only while this is still the installed `_load`. A hook the
+      // program wrapped around it since (mock-require, a test double) delegates
+      // through it, and putting the original back would silently drop that hook.
+      // Left in place, it passes through: the wrap below runs once.
+      if (module_._load === interceptor) module_._load = origLoad;
       try { wrapChildProcessCompileCache(exports); } catch {}
     }
     return exports;
-  };
+  });
 }
 
 // Monkey-patch child_process so node-targeted children the USER spawns with an
@@ -1568,10 +2574,8 @@ function wrapChildProcessCompileCache(cp) {
   // exact absent state, so a later compat boundary restores the captured user
   // value instead of mistaking this removal for a user mutation. Legacy parents
   // carry neither marker and keep their legacy fallback.
-  const CCACHE_MARKER = "__NUB_AUGMENTED_NODE_COMPILE_CACHE";
-  const CCACHE_PRESENT_MARKER = `${CCACHE_MARKER}_PRESENT`;
   const markCompileCacheAbsent = (env) => {
-    if (!Object.hasOwn(env, CCACHE_MARKER) && !Object.hasOwn(env, CCACHE_PRESENT_MARKER)) return;
+    if (!ObjectHasOwn(env, CCACHE_MARKER) && !ObjectHasOwn(env, CCACHE_PRESENT_MARKER)) return;
     env[CCACHE_MARKER] = "";
     env[CCACHE_PRESENT_MARKER] = "0";
   };
@@ -1582,15 +2586,9 @@ function wrapChildProcessCompileCache(cp) {
   //   • EXPLICIT env (options.env carries NODE_COMPILE_CACHE) — strip from it.
   //   • INHERITED env (no options.env, child inherits this process's env) — when
   //     OUR process.env carries a live NODE_COMPILE_CACHE, materialize an explicit
-  //     env from process.env with it removed. This case matters now that the
-  //     DEFAULT (nub-owned) cache also travels via the sentinel and gets restored
-  //     into process.env: a node child the user spawns with NO explicit env would
-  //     otherwise inherit it and enable the cache AT BOOTSTRAP — before any preload
-  //     gate — collapsing that child's V8 coverage if it runs under
-  //     --experimental-test-coverage (the test-runner coverage-width fixtures, which
-  //     are spawned with inherited env). Stripping here makes every node-target
-  //     child boot cache-off; its own preload re-enables the cache post-bootstrap
-  //     via reenableUserCompileCache UNLESS it's collecting coverage.
+  //     env from process.env with it removed; the child's preload restores it from
+  //     the sentinel. Only a user's dir is ever there: Nub's default never sits in
+  //     process.env (nubsDefaultCompileCache).
   const stripFromOptions = (options) => {
     const inheritedDir = process.env.NODE_COMPILE_CACHE;
     const opts = options && typeof options === "object" ? options : {};
@@ -1628,7 +2626,7 @@ function wrapChildProcessCompileCache(cp) {
   // result shape (broke test-child-process-promisified / -abortController /
   // util-promisify-custom-names / sync-io-option / test-output-abort).
   const preserveSymbols = (wrapped, orig) => {
-    for (const s of Object.getOwnPropertySymbols(orig)) {
+    for (const s of ObjectGetOwnPropertySymbols(orig)) {
       try { wrapped[s] = orig[s]; } catch { /* read-only symbol: skip */ }
     }
     return wrapped;
@@ -1638,13 +2636,13 @@ function wrapChildProcessCompileCache(cp) {
       let optIdx = -1;
       for (let i = rest.length - 1; i >= 0; i--) {
         const a = rest[i];
-        if (a && typeof a === "object" && !Array.isArray(a)) { optIdx = i; break; }
+        if (a && typeof a === "object" && !ArrayIsArray(a)) { optIdx = i; break; }
         if (typeof a === "function") continue; // execFile callback
-        if (Array.isArray(a)) break; // args array — no options object present
+        if (ArrayIsArray(a)) break; // args array — no options object present
       }
       if (optIdx >= 0) rest[optIdx] = stripFromOptions(rest[optIdx]);
     }
-    return orig.call(this, command, ...rest);
+    return ReflectApply(orig, this, [command, ...rest]);
   }, orig);
 
   cp.spawn = wrapSpawnLike(cp.spawn);
@@ -1662,18 +2660,18 @@ function wrapChildProcessCompileCache(cp) {
     let optIdx = -1;
     if (rest.length === 1) {
       const [arg] = rest;
-      if (arg !== null && typeof arg === "object" && !Array.isArray(arg)) optIdx = 0;
+      if (arg !== null && typeof arg === "object" && !ArrayIsArray(arg)) optIdx = 0;
     } else if (rest.length === 2) {
       const [args, options] = rest;
-      if ((Array.isArray(args) || args == null) &&
-          options !== null && typeof options === "object" && !Array.isArray(options)) {
+      if ((ArrayIsArray(args) || args == null) &&
+          options !== null && typeof options === "object" && !ArrayIsArray(options)) {
         optIdx = 1;
       }
     }
     if (__compiledArtifact && optIdx >= 0) {
       rest[optIdx] = stripFromOptions(rest[optIdx]);
     }
-    return origFork.call(this, modulePath, ...rest);
+    return ReflectApply(origFork, this, [modulePath, ...rest]);
   };
 }
 
@@ -1692,10 +2690,14 @@ function wrapChildProcessCompileCache(cp) {
 // snapshot tests, all of which warm-cache then collect coverage in a child.)
 function coverageActiveInProcess() {
   if (process.env.NODE_V8_COVERAGE) return true;
-  const hasCovFlag = (a) =>
-    typeof a === "string" &&
-    (a === "--experimental-test-coverage" || a.startsWith("--test-coverage"));
-  return (process.execArgv || []).some(hasCovFlag) || (process.argv || []).some(hasCovFlag);
+  // By name, so `--experimental_test_coverage` and `=1` count. Node refuses the
+  // switch in NODE_OPTIONS, which carries Nub's own `--test-coverage-exclude`.
+  const hasCovFlag = (a) => {
+    if (typeof a !== "string") return false;
+    const name = optionName(a);
+    return name === "--experimental-test-coverage" || StringPrototypeStartsWith(name, "--test-coverage");
+  };
+  return ArrayPrototypeSome(process.execArgv || [], hasCovFlag) || ArrayPrototypeSome(process.argv || [], hasCovFlag);
 }
 
 function reenableUserCompileCache() {
@@ -1738,17 +2740,13 @@ function reenableUserCompileCache() {
     }
     // Explicit NODE_COMPILE_CACHE present: the user's choice wins over coverage
     // precision (the maintainer, 2026-06-11) — same tradeoff they'd have on plain node.
-    // Narrow accepted caveat: a nub-DEFAULT dir restored from the sentinel is
-    // indistinguishable from a user dir here; that combination is reachable only
-    // when coverage is invisible to nub's own spawn (e.g. a c8-style grandchild
-    // setting NODE_V8_COVERAGE itself). Simple + documented beats provenance
-    // plumbing through the sentinel.
     try { module_.enableCompileCache(dir); } catch {}
     return;
   }
-  const dir = process.env.NODE_COMPILE_CACHE;
   // "0" is nub's disable signal (see transform-core); anything else is the user's
   // real cache dir, which we re-point Node's compile cache at for THEIR modules.
+  // Without one, Nub's default.
+  const dir = process.env.NODE_COMPILE_CACHE || nubsCompileCacheDir;
   if (!dir || dir === "0") return;
   try { module_.enableCompileCache(dir); } catch {}
 }
@@ -1766,7 +2764,7 @@ function installVersionMarker() {
   const v = process.env[VERSION_ENV];
   if (!v) return;
   try {
-    Object.defineProperty(process.versions, "nub", {
+    ObjectDefineProperty(process.versions, "nub", {
       value: v,
       writable: false,
       enumerable: true,
@@ -1840,7 +2838,7 @@ const COMPAT_PRESENT_ENV = "__NUB_COMPAT_PRESENT";
 const THREADPOOL_PRESENT_BIT = 1 << 5;
 const THREADPOOL_NODE_DEFAULT = 4;
 const THREADPOOL_EXTRA_NICE = 10;
-const THREADPOOL_WORKERS = Symbol.for("nub.threadpool.workers");
+const THREADPOOL_WORKERS = SymbolFor("nub.threadpool.workers");
 
 // The addon that owns the submit, or null where it cannot be loaded. It is the
 // sibling transform-core loads moments later, through the same filename, so Node's
@@ -1929,7 +2927,7 @@ function releaseThreadpool(addon, workers) {
     const before = linux ? new Set(tids()) : null;
     buildThreadpool(addon);
     const isWorker = (t) => {
-      if (!before.has(t)) return true;
+      if (!SetPrototypeHas(before, t)) return true;
       try {
         return fs.readFileSync(`/proc/self/task/${t}/comm`, "latin1").trim() === "libuv-worker";
       } catch {
@@ -1977,6 +2975,15 @@ const SERVE_ENTRY_ENV = "__NUB_SERVE_ENTRY";
 // the marked application.
 let serveEntry = null;
 
+// This file's URL, which Node reports as the parent of an `import()` made here.
+// Computed when first asked, never at load: `nub compile` bundles this file into an
+// ES module chunk, where `__filename` does not exist.
+let ownUrl = null;
+function ownURL() {
+  if (ownUrl === null) ownUrl = pathToFileURL(__filename).href;
+  return ownUrl;
+}
+
 // FIRST in each preload entry, before any user code — the configured preload chain
 // included: consume the marker, so nothing the user wrote ever sees it, and resolve
 // the entry, so the hooks know which URL announces it — unless Node is in a mode that
@@ -1989,16 +2996,28 @@ function claimServeEntry() {
   if (launchFlags === null) return;
   delete process.env[SERVE_ENTRY_ENV];
   if (!nodeRunsArgvAsProgram(launchFlags)) return;
-  const file = mainEntryPath();
-  if (!file) return;
+  const entry = mainEntry();
+  if (entry === null) return;
+  const urls = entryUrls(entry.file);
+  // An entry that runs from source is still the path Node was given when Node
+  // resolves it as its main.
+  if (entry.missing !== null) SetPrototypeAdd(urls, pathToFileURL(entry.missing).href);
   serveEntry = {
-    file,
-    urls: entryUrls(file),
+    file: entry.file,
+    urls,
+    importUrl: null,
     mayFollow: anotherPreloadMayFollow(),
+    loadWatched: false,
     taken: false,
     mainResolved: false,
     loadSeen: false,
     loadUrl: null,
+    started: false,
+    startUrl: null,
+    // The format the loader worker reported the entry in, and whether a preload had
+    // loaded it already (`noteEntryStart`, `noteEntryLoad`).
+    format: undefined,
+    cached: false,
     onLoad: null,
     channel: null,
   };
@@ -2015,10 +3034,15 @@ function claimServeEntry() {
 //   1. The first pass, which reads a CommonJS entry straight off `process.mainModule`
 //      and imports NOTHING. It may only `import()` when no preload can still follow
 //      nub's own (`anotherPreloadMayFollow`), or when a hook has already seen Node
-//      start loading the entry. WHEN it runs differs by tier, and the difference is
-//      what user code can see of it. A `--require` preload runs before Node calls
-//      `Module.runMain`, which loads a CommonJS entry synchronously, so the fast tier
-//      wraps that call once and runs the pass as it returns: a CommonJS entry is
+//      start loading the entry. Where nub's hooks run in a loader worker it always
+//      waits for the worker's word (trigger 2): Node's own import of the entry is a
+//      request the worker answers later, through every hook there, and one
+//      registered from a `--require` preload can hold it past the pass. The pass's
+//      `import()` then made the entry's job, and `require.main` was not the entry
+//      (measured on 20.20 and 22.13). WHEN it runs differs by tier, and the
+//      difference is what user code can see of it. A `--require` preload runs before
+//      Node calls `Module.runMain`, which loads a CommonJS entry synchronously, so the
+//      fast tier wraps that call once and runs the pass as it returns: a CommonJS entry is
 //      inspected in the same tick, with no timer, request or promise left for the
 //      program to observe — `async_hooks` sees no `before` it never saw an `init` for,
 //      `process.getActiveResourcesInfo()` is empty as under plain Node, and the loop
@@ -2032,10 +3056,22 @@ function claimServeEntry() {
 //      the pass, or a server whose module body does nothing asynchronous would exit
 //      before binding.
 //   2. The load hook seeing the entry (`noteEntryLoad`): Node imports the entry only
-//      after awaiting the last `--import`, so by then every preload has run and an
-//      `import()` can only join the job Node already made. This fires whatever the
-//      loop is doing, which is what serves a handler whose preload or module body
-//      holds a timer, a socket or a Worker for good.
+//      after awaiting the last `--import`, so by then every preload has run. Where
+//      no preload can follow nub's, the loader worker also reports Node's own
+//      resolve of the entry coming back (`noteEntryStart`), which is all a run shows
+//      when a hook registered after nub's answers the entry's load, or a preload
+//      imported the entry first. Either way the worker says what format the entry
+//      runs in, where it can tell. A CommonJS entry is never `import()`ed
+//      (`serveCommonJsEntry`): the pass waits for Node to run it and reads its
+//      exports. Anything else is, and that `import()` joins the job Node made for the
+//      entry, or, for one reported at its resolve, may make it. For an ES module these
+//      Nodes cannot show that (`import.meta.main` arrived in 22.18 and 24.2). A
+//      hook registered after nub's can run the entry in a format the worker did not
+//      report, or one it could not tell. Then an entry imported here may still run
+//      as CommonJS without `require.main`, and one reported as CommonJS that runs as
+//      an ES module is left to trigger 3. This fires whatever the loop is doing,
+//      which is what serves a handler whose preload or module body holds a timer, a
+//      socket or a Worker for good.
 //   3. `beforeExit`, for the hook configuration in which nub's hooks never see the
 //      entry at all — a foreign resolve hook that rewrites the entry's URL, say. It
 //      fires only once the loop drains, so it is the last resort and never the only
@@ -2053,35 +3089,29 @@ function claimServeEntry() {
 function installServeEntry(beforeMain) {
   const entry = serveEntry;
   if (entry === null) return;
-  const report = (err) => {
-    // A throwing entry is handled inside, so nothing here is expected to reject and
-    // anything that does is nub's own defect, named as such. Leaving the promise
-    // unhandled instead would change the process's exit path.
-    process.stderr.write(`nub: could not inspect the entry for a fetch handler: ${err}\n`);
-  };
   // Whichever late trigger fires, the other is withdrawn with it, so the process
   // carries neither once the entry has been inspected.
   const late = () => {
     process.removeListener("beforeExit", late);
-    return serveEntryIfHandler(entry, true).then(() => closeEntryChannel(entry)).catch(report);
+    return serveEntryIfHandler(entry, true).then(() => closeEntryChannel(entry)).catch(reportServeFault);
   };
   const pass = () =>
-    serveEntryIfHandler(entry, entry.loadSeen || !entry.mayFollow)
+    serveEntryIfHandler(entry, entry.loadSeen || entry.started || !(entry.mayFollow || entry.loadWatched))
       .then((deferred) => {
         if (!deferred) {
           closeEntryChannel(entry);
           return;
         }
         // Registered ONLY when the pass above declined for want of permission to
-        // import — never on an ordinary run. A `beforeExit` listener added up front
-        // is observable to the user's own code (`process.listenerCount("beforeExit")`
-        // reads 1 where plain Node reads 0), and an unconditional one made every
-        // `nub <file>` run carry it.
+        // import, and withdrawn once a hook sees the entry load. A `beforeExit`
+        // listener added up front is observable to the user's own code
+        // (`process.listenerCount("beforeExit")` reads 1 where plain Node reads 0),
+        // and an unconditional one made every `nub <file>` run carry it.
         entry.onLoad = late;
-        if (entry.loadSeen) fireEntryLoad(entry);
+        if (entry.loadSeen || entry.started) fireEntryLoad(entry);
         process.once("beforeExit", late);
       })
-      .catch(report);
+      .catch(reportServeFault);
   if (!beforeMain) {
     setImmediate(pass);
     return;
@@ -2096,16 +3126,16 @@ function installServeEntry(beforeMain) {
   // every ordinary run carried.
   module_.runMain = function (...args) {
     module_.runMain = runMain;
-    const result = runMain.apply(this, args);
+    const result = ReflectApply(runMain, this, args);
     let served;
     try {
       served = serveMainModuleIfHandler(entry);
     } catch (err) {
-      report(err);
+      reportServeFault(err);
       return result;
     }
     if (served) closeEntryChannel(entry);
-    else Promise.resolve().then(pass);
+    else PromisePrototypeThen(ReflectApply(PromiseResolve, Promise, []), pass);
     return result;
   };
 }
@@ -2118,9 +3148,10 @@ function installServeEntry(beforeMain) {
 // one that points the entry at another file has made it a different module, and
 // no URL of ours will ever name it.
 function entryUrls(file) {
-  const urls = new Set([pathToFileURL(file).href]);
+  const urls = new Set();
+  SetPrototypeAdd(urls, pathToFileURL(file).href);
   try {
-    urls.add(pathToFileURL(getBuiltin("node:fs").realpathSync(file)).href);
+    SetPrototypeAdd(urls, pathToFileURL(getBuiltin("node:fs").realpathSync(file)).href);
   } catch { /* unreadable — the unresolved spelling still matches Node's own */ }
   return urls;
 }
@@ -2135,18 +3166,30 @@ function entryUrls(file) {
 function noteEntryResolve(specifier, context) {
   const entry = serveEntry;
   if (entry === null || entry.mainResolved || context.parentURL !== undefined) return;
-  if (entry.urls.has(withoutQuery(String(specifier)))) entry.mainResolved = true;
+  if (SetPrototypeHas(entry.urls, withoutQuery(String(specifier)))) entry.mainResolved = true;
+}
+
+// The pass's own `import()` of the entry, which must join the job Node made for it
+// rather than resolve afresh: a symlinked entry under `--preserve-symlinks-main` is
+// that job's URL as written, and any import with a parent resolves past it to the
+// file it points at, evaluating the entry a second time.
+function isServeEntryImport(specifier, parentURL) {
+  const entry = serveEntry;
+  return entry !== null && entry.importUrl !== null && specifier === entry.importUrl &&
+    parentURL === ownURL();
 }
 
 // A load hook saw Node start loading `url`. Called from the fast tier's synchronous
 // hook for every load, and from the compat tier's loader worker over the channel
-// `loaderWorkerOptions` hands it. Free in every process but the marked application.
-function noteEntryLoad(url) {
+// `loaderWorkerOptions` hands it, which also says what format the entry loaded in.
+// Free in every process but the marked application.
+function noteEntryLoad(url, format) {
   const entry = serveEntry;
   if (entry === null || !entry.mainResolved || entry.loadSeen) return;
-  if (!entry.urls.has(withoutQuery(url))) return;
+  if (!SetPrototypeHas(entry.urls, withoutQuery(url))) return;
   entry.loadSeen = true;
   entry.loadUrl = url;
+  if (format !== undefined) entry.format = format;
   fireEntryLoad(entry);
 }
 
@@ -2165,32 +3208,139 @@ function fireEntryLoad(entry) {
   // `import()` joins it, and this is only ever reached after the first pass declined
   // to import — an entry on the ES-module loader's path, which Node's own loader
   // already leaves promise reactions of its own behind on.
-  Promise.resolve().then(onLoad);
+  PromisePrototypeThen(ReflectApply(PromiseResolve, Promise, []), onLoad);
 }
 
 // For `registerLoaderWorker`, on the tiers whose hooks run in a loader worker: the
-// port that worker announces the entry's load on, or nothing. Created only when the
-// pass will have to wait for that announcement, because the port is a handle the
-// process carries until the entry loads and an ordinary run should carry nothing.
+// port that worker announces the entry's load on, in every process marked to serve.
+// The first pass waits for that announcement there (trigger 1 above), and the port,
+// a handle the process carries until the entry loads, is closed once it is inspected.
 function loaderWorkerOptions() {
   const entry = serveEntry;
-  if (entry === null || !entry.mayFollow) return undefined;
+  if (entry === null) return undefined;
+  // What the pass imports the entry as, unless a load is announced first, so the
+  // worker can hand that import the job Node made for the entry (`isServeEntryImport`).
+  const serveImport = { parentURL: ownURL(), url: pathToFileURL(entry.file).href };
   const { MessageChannel } = getBuiltin("node:worker_threads");
   const channel = new MessageChannel();
   // The worker keeps the main-resolve note itself and announces only a load after
   // it (preload-async-hooks.mjs), so its word stands in for `noteEntryResolve` here.
-  channel.port1.on("message", (url) => {
+  channel.port1.on("message", (message) => {
     entry.mainResolved = true;
-    noteEntryLoad(url);
+    if (message.resolved === undefined) noteEntryLoad(message.loaded, message.format);
+    else noteEntryStart(entry, message);
   });
   // Never referenced, so an announcement that never comes cannot hold the process
   // open — see the triggers above `installServeEntry`.
   channel.port1.unref();
   entry.channel = channel;
+  entry.loadWatched = true;
   return {
-    data: { entryLoad: { port: channel.port2, urls: [...entry.urls] } },
+    data: {
+      serveImport,
+      entryLoad: { port: channel.port2, urls: [...entry.urls], onResolve: !entry.mayFollow },
+    },
     transferList: [channel.port2],
   };
+}
+
+// The loader worker saw Node's own resolve of the entry come back, in a run no preload
+// can follow nub's (`onResolve`), with the format the entry will run in where the
+// worker can tell (async-hooks.cjs `resolve`). It is what a run whose entry Nub's load
+// hook never sees has to go on: a hook registered after Nub's that supplies the
+// entry's source, or a preload that imported the entry first, so Node's import of it
+// reuses that job.
+function noteEntryStart(entry, { resolved, format, cached }) {
+  if (entry.loadSeen || entry.started) return;
+  entry.started = true;
+  entry.startUrl = resolved;
+  entry.format = format;
+  entry.cached = cached === true;
+  fireEntryLoad(entry);
+}
+
+// A throwing entry is handled inside, so nothing the pass does is expected to throw
+// and anything that does is nub's own defect, named as such. Leaving a promise
+// unhandled instead would change the process's exit path.
+function reportServeFault(err) {
+  process.stderr.write(`nub: could not inspect the entry for a fetch handler: ${err}\n`);
+}
+
+// A CommonJS entry is read off the module Node runs, never `import()`ed: whichever
+// import makes the entry's job decides whether Node runs it as the main module, so
+// one of ours that got there first left `require.main` wrong. Node's CommonJS
+// translator files the entry in `require.cache` as it compiles it, a few promise
+// reactions before it runs it, all within one drain of the microtask queue, so a
+// setter on that key hears it and a tick queued there runs after the entry has. The
+// trap stands in for whatever the key held: it reads through the user's own accessor
+// if there is one, and as it fires it puts that back, or deletes the key, and repeats
+// Node's assignment on it. So the user's setter sees the entry once, and the key ends
+// as plain Node leaves it. Where a getter of the user's hides the filed module, Node
+// 18's loader files and runs another as the main module, which is read instead. A
+// key it cannot redefine leaves the entry to `import()`, as before (false).
+// A query on the entry's URL is no second module here: the cache is keyed by file.
+function serveCommonJsEntry(entry) {
+  const cache = module_._cache;
+  const files = new Set();
+  for (const url of entry.urls) SetPrototypeAdd(files, fileURLToPath(url));
+  const inspect = (filed) => {
+    const main = process.mainModule;
+    let mod = null;
+    if (filed?.loaded) mod = filed;
+    else if (main?.loaded && SetPrototypeHas(files, main.filename)) mod = main;
+    if (mod === null) return;
+    try {
+      serveIfHandler(mod.exports);
+    } catch (err) {
+      reportServeFault(err);
+    }
+  };
+  for (const file of files) {
+    const mod = cache[file];
+    if (mod === undefined) continue;
+    entry.taken = true;
+    // Node ran it already, or a preload `require()`d it, which Node's import reuses.
+    if (mod.loaded) inspect(mod);
+    return true;
+  }
+  for (const file of files) {
+    if (ObjectGetOwnPropertyDescriptor(cache, file)?.configurable === false) return false;
+  }
+  entry.taken = true;
+  const traps = [];
+  const untrap = () => {
+    for (const { file, get, own } of traps) {
+      if (ObjectGetOwnPropertyDescriptor(cache, file)?.get !== get) continue;
+      if (own === undefined) delete cache[file];
+      else ObjectDefineProperty(cache, file, own);
+    }
+  };
+  for (const file of files) {
+    const held = ObjectGetOwnPropertyDescriptor(cache, file);
+    const own = held === undefined ? undefined : { __proto__: null, ...held };
+    const get = own === undefined
+      ? () => undefined
+      : () => (own.get === undefined ? own.value : ReflectApply(own.get, cache, []));
+    ArrayPrototypePush(traps, { file, get, own });
+    ObjectDefineProperty(cache, file, {
+      __proto__: null,
+      configurable: true,
+      enumerable: own !== undefined && own.enumerable,
+      get,
+      set(mod) {
+        untrap();
+        process.nextTick(inspect, mod);
+        assignStrict(cache, file, mod);
+      },
+    });
+  }
+  return true;
+}
+
+// Node's own assignment to a `require.cache` key, made from strict code as Node's is.
+function assignStrict(object, key, value) {
+  "use strict";
+  object[key] = value;
 }
 
 function closeEntryChannel(entry) {
@@ -2248,11 +3398,11 @@ function markedLaunchFlags(marker) {
 function markerTokens(marker) {
   let tokens;
   try {
-    tokens = JSON.parse(marker);
+    tokens = JSONParse(marker);
   } catch {
     return null;
   }
-  return Array.isArray(tokens) && tokens.every((token) => typeof token === "string")
+  return ArrayIsArray(tokens) && tokens.every((token) => typeof token === "string")
     ? tokens
     : null;
 }
@@ -2267,15 +3417,7 @@ function markerTokens(marker) {
 // foreign.
 function anotherPreloadMayFollow() {
   const ourDir = dirname(__filename);
-  let tokens = "";
-  try {
-    if (Array.isArray(process.execArgv)) tokens += process.execArgv.join(" ");
-  } catch { /* execArgv unavailable — the NODE_OPTIONS channel still answers */ }
-  const opts = process.env.NODE_OPTIONS;
-  if (typeof opts === "string") tokens += ` ${opts}`;
-  const re = /(?:^|\s)--(?:experimental[-_])?(?:import|loader)(?:=|\s)("[^"]*"|\S*)/g;
-  for (const match of tokens.matchAll(re)) {
-    const value = (match[1] || "").replace(/^"|"$/g, "");
+  for (const value of optionValues(startupArgs(), LOADER_OPTIONS)) {
     if (value === "") continue;
     let path = value;
     if (path.startsWith("file:")) {
@@ -2292,9 +3434,10 @@ function anotherPreloadMayFollow() {
 // namespace takes it SYNCHRONOUSLY, before any await, so no two can bind a listener.
 //
 // A CommonJS entry is already on `process.mainModule`, fully evaluated, so its
-// exports need no module-loader round trip. Anything else — an ES module entry, or a
-// CommonJS one the ESM loader owns on the `--import` compat tier — is reached through
-// `import()`, which returns the job Node already created for that URL. So the entry
+// exports need no module-loader round trip. One the ESM loader owns on the `--import`
+// compat tier is read once Node has run it (`serveCommonJsEntry`), unless a preload
+// loaded it first. Anything else is reached through `import()`, which returns the
+// job Node already created for that URL. So the entry
 // evaluates exactly once whichever of us gets there first, and the promise settles
 // only after the entry's own top-level await does. The URL imported is the one a
 // load hook saw the entry under, when one did: a foreign resolve hook that rewrote
@@ -2312,10 +3455,13 @@ async function serveEntryIfHandler(entry, mayImport) {
   if (entry.taken) return false;
   if (serveMainModuleIfHandler(entry)) return false;
   if (!mayImport) return true;
+  const commonJs = entry.format === "commonjs" || entry.format === "commonjs-sync";
+  if (commonJs && !entry.cached && serveCommonJsEntry(entry)) return false;
   entry.taken = true;
+  entry.importUrl = entry.loadUrl ?? entry.startUrl ?? pathToFileURL(entry.file).href;
   let ns;
   try {
-    ns = await import(entry.loadUrl ?? pathToFileURL(entry.file).href);
+    ns = await import(entry.importUrl);
   } catch {
     // The entry threw. Node has already reported that as an uncaught error, and this
     // is the same failure observed a second time, so it is dropped rather than
@@ -2360,7 +3506,7 @@ function serveIfHandler(exported) {
 // handler was served there and the run never ended. Either way the marker is
 // consumed before this is asked, so nothing the claimant spawns inherits it.
 function nodeRunsArgvAsProgram(launchFlags) {
-  const own = Array.isArray(process.execArgv) ? process.execArgv : [];
+  const own = ArrayIsArray(process.execArgv) ? process.execArgv : [];
   return modeRunsArgvAsProgram(own) && modeRunsArgvAsProgram(launchFlags);
 }
 
@@ -2381,7 +3527,7 @@ function modeRunsArgvAsProgram(flags) {
   let tests = false;
   for (const token of flags) {
     const flag = optionName(token);
-    if (EVAL_FLAGS.has(flag)) evaluates = true;
+    if (SetPrototypeHas(EVAL_FLAGS, flag)) evaluates = true;
     else if (flag === "-i" || flag === "--interactive") interactive = true;
     else if (flag === "--no-interactive") interactive = false;
     else if (flag === "-c" || flag === "--check") checks = true;
@@ -2392,12 +3538,167 @@ function modeRunsArgvAsProgram(flags) {
   return !(evaluates && !interactive) && !checks && !tests;
 }
 
-// A token as Node's parser names the option: a `--` option loses its `=value` and
-// reads `_` as `-`. A single-dash option takes no `=`, so it stays as written.
-function optionName(token) {
-  if (!token.startsWith("--")) return token;
-  const equals = token.indexOf("=");
-  return (equals === -1 ? token : token.slice(0, equals)).replace(/_/g, "-");
+// The function the facade of a file compiled to CommonJS calls to run it
+// (transform-core `commonJsFacade`): Node's CommonJS loader, as `tsc`'s output runs
+// under plain Node. The file is the program's main module when it is the entry Node
+// is running and nothing has become the main module yet, so `require.main ===
+// module` holds for an entry Node started through its ES module loader.
+function installCommonJsLoader(core) {
+  const key = SymbolFor(core.COMMONJS_LOADER);
+  if (ObjectHasOwn(globalThis, key)) return;
+  // What the CommonJS emit calls for an import with a `type` attribute other than
+  // `json` (cjs.rs `require_text`): the file as that type, shaped like the ES
+  // module the import would load, `{ default }`.
+  ObjectDefineProperty(globalThis, SymbolFor("nub.requireTyped"), {
+    value: function requireTyped(require, specifier, type) {
+      const filename = require.resolve(specifier);
+      if (type !== "text") {
+        const err = new TypeError(`Import attribute "type" with value "${type}" is not supported`);
+        err.code = "ERR_IMPORT_ATTRIBUTE_UNSUPPORTED";
+        throw err;
+      }
+      if (process.env.WATCH_REPORT_DEPENDENCIES && process.send) {
+        process.send({ "watch:require": [filename] });
+      }
+      return { __esModule: true, default: core.readTextImport(filename) };
+    },
+    configurable: true,
+  });
+  let main;
+  ObjectDefineProperty(globalThis, key, {
+    value: function loadCommonJs(filename) {
+      let isMain = false;
+      if (process.mainModule === undefined && main !== null) {
+        if (main === undefined) main = mainEntry()?.file ?? null;
+        isMain = filename === main;
+        if (isMain) {
+          main = null;
+          // Node 24.8 files every module its ES module loader runs under the file's
+          // path in the CommonJS cache, the facade included, and `Module._load` loads
+          // a file into that entry without making it the main module.
+          const cached = module_._cache[filename];
+          if (cached !== undefined && !cached.loaded && cachedByEsmLoader(cached)) delete module_._cache[filename];
+        }
+      }
+      const outer = facadeRequire;
+      facadeRequire = filename;
+      try {
+        return module_._load(filename, null, isMain);
+      } finally {
+        facadeRequire = outer;
+      }
+    },
+    configurable: true,
+  });
+  // What the CommonJS emit's `import()` (cjs.rs `__importDynamic`) imports, decided
+  // before anything loads. Null, the common case, means `require()` loads it, as in
+  // `tsc`'s output, an ES module included, whose graph's imports go through Nub's
+  // `registerHooks` hooks: an async import racing a sync `require()` of the same
+  // module is what Node refuses with ERR_REQUIRE_ESM_RACE_CONDITION. An ES module that
+  // uses top-level `await` or `import.meta` itself gets its URL, for a real import of
+  // the module `require()` resolved. A top-level `await` deeper in its graph throws
+  // ERR_REQUIRE_ASYNC_MODULE before anything runs, as under `tsc`.
+  // A URL, a path with a query or a hash (a cache-busting `./x.mjs?t=1`, whose suffix
+  // an import reads as a URL query or hash and `require()` as part of the path), and a
+  // specifier whose `require()` resolution Node refuses (an `imports` or `exports`
+  // entry with no `require` side) get the specifier itself, which Node resolves as an
+  // import.
+  //
+  // A `require` with no `cache` is the one Node gives CommonJS that its ES module
+  // loader runs from source (a CommonJS script an ES module imports, before Node 26).
+  // It loads through that loader, which has its own formats (a data file, a linked
+  // package's TypeScript and the compiled file's facade are ES modules there), and
+  // before 22.23 it throws reading `exports` once it has run an ES module, there or
+  // deeper in a CommonJS file's graph. An import goes through the same loader to the
+  // same modules and hooks, so there every file it can import is imported; JSON and
+  // addons, which that `require` loads without it, stay `require()` calls. A file the
+  // loader runs as CommonJS comes back as `{ url }`, and the emit hands its
+  // namespace's `default`, which is `module.exports`, to `__importStar`, so its exports
+  // read as under `tsc` rather than as Node's export scanner names them.
+  ObjectDefineProperty(globalThis, SymbolFor(core.IMPORT_TARGET), {
+    value: function importTarget(require, specifier) {
+      if (RegExpPrototypeTest(URL_SPECIFIER, specifier) && !StringPrototypeStartsWith(specifier, "node:")) {
+        return specifier;
+      }
+      if (RegExpPrototypeTest(core.PATH_WITH_SUFFIX, specifier)) return specifier;
+      let file;
+      try {
+        file = require.resolve(specifier);
+      } catch (error) {
+        return isResolveRefusal(errorCode(error)) ? specifier : null;
+      }
+      if (!pathIsAbsolute(file)) return null;
+      // A YAML, TOML, JSON5 or JSONC file's module has the parsed value as `default`,
+      // which the emit hands to `__importStar` as it does JSON's `require()` result.
+      // It is the `require()`'s module, the one the file's static imports share, but
+      // where `require` has no `cache`, which loads none.
+      if (core.parsesAsData(file)) {
+        return require.cache === undefined ? { data: true, url: pathToFileURL(file).href } : { data: true };
+      }
+      if (require.cache === undefined) {
+        const ext = pathExtname(file);
+        if (ext === ".json" || ext === ".node") return null;
+        const url = pathToFileURL(file).href;
+        return core.importLoadsCommonJs(file) ? { url } : url;
+      }
+      if (!core.requireLoadsEsModule(file)) return null;
+      return core.usesModuleOnlySyntax(file) ? pathToFileURL(file).href : null;
+    },
+    configurable: true,
+  });
+}
+
+// A specifier with a scheme of two or more characters, which `require()` can't load.
+const URL_SPECIFIER = /^[a-zA-Z][a-zA-Z\d+.-]+:/;
+
+function errorCode(error) {
+  return error !== null && typeof error === "object" ? error.code : undefined;
+}
+
+// A specifier Node looks up in `node_modules` or a package's `imports`: neither a
+// relative or absolute path nor a URL.
+function isBareSpecifier(specifier) {
+  const c = specifier[0];
+  return c !== "." && c !== "/" && c !== "\\" && !StringPrototypeIncludes(specifier, ":");
+}
+
+// Whether `url`, the hook chain's answer for a bare specifier, is a file of the package
+// Node's own lookup of that name finds. `findPackageJSON` walks `node_modules` for it
+// without running any hook, and ignores the package's `exports`.
+function isPackageAnswer(url, specifier, parentURL) {
+  if (typeof module_.findPackageJSON !== "function" || typeof url !== "string" ||
+      !StringPrototypeStartsWith(url, "file:")) {
+    return false;
+  }
+  try {
+    const manifest = module_.findPackageJSON(specifier, parentURL);
+    if (typeof manifest !== "string") return false;
+    const { realpathSync } = getBuiltin("node:fs");
+    const root = realpathSync(dirname(manifest)) + getBuiltin("node:path").sep;
+    return StringPrototypeStartsWith(realpathSync(fileURLToPath(url)), root);
+  } catch {
+    return false;
+  }
+}
+
+// What Node's resolver throws for a specifier Nub's own resolution can still answer.
+function isResolveMiss(code) {
+  return code === "ERR_MODULE_NOT_FOUND" || code === "ERR_UNSUPPORTED_DIR_IMPORT" ||
+    code === "ERR_PACKAGE_IMPORT_NOT_DEFINED";
+}
+
+function isResolveRefusal(code) {
+  return code === "ERR_PACKAGE_IMPORT_NOT_DEFINED" || code === "ERR_PACKAGE_PATH_NOT_EXPORTED";
+}
+
+// Node's marker on a CommonJS cache entry its ES module loader made for a module it
+// runs (24.8 only), which `Module._load` treats as not yet loaded.
+function cachedByEsmLoader(mod) {
+  const symbols = ObjectGetOwnPropertySymbols(mod);
+  for (let i = 0; i < symbols.length; i++) {
+    if (symbols[i].description === "kIsCachedByESMLoader") return mod[symbols[i]] === true;
+  }
+  return false;
 }
 
 // The entry as Node itself resolved it: `resolveMainPath` is `Module._findPath` over
@@ -2405,31 +3706,55 @@ function optionName(token) {
 // every main-specific behavior — extension and index probing, a directory's
 // package `main`, and `--preserve-symlinks-main` — instead of reimplementing a
 // second resolver that could name a different file than the one Node loaded.
-function mainEntryPath() {
+//
+// Where nothing is there, the entry is the source the outDir fallback runs in its
+// place (`nub dist/server.js` before the build, transform-core `outDirSource`), found
+// the same way, with the path Node was given kept as `missing`.
+function mainEntry() {
   const main = process.argv[1];
   // Absent for the REPL and for `--eval`/`--print` with no arguments (with arguments
   // it is the first of them, which `nodeRunsArgvAsProgram` has already declined);
   // `-` is stdin, which has no module identity to inspect.
   if (typeof main !== "string" || main === "" || main === "-") return null;
   try {
-    const found = module_._findPath(pathResolve(main), null, true);
-    return typeof found === "string" && found !== "" ? found : null;
+    const path = pathResolve(main);
+    const found = module_._findPath(path, null, true);
+    if (typeof found === "string" && found !== "") return { file: found, missing: null };
+    const source = outDirEntrySource(path);
+    const file = source === null ? false : module_._findPath(source, null, true);
+    return typeof file === "string" && file !== "" ? { file, missing: path } : null;
+  } catch {
+    return null;
+  }
+}
+
+// transform-core `outDirSource` for the entry, which this runs ahead of: the claim
+// comes before nub's core loads.
+function outDirEntrySource(path) {
+  let addon;
+  try {
+    addon = require(join(__dirname, "addons", "nub-native.node"));
+  } catch {
+    return null;
+  }
+  if (typeof addon.resolveOutDirSource !== "function") return null;
+  let tsconfig;
+  try { tsconfig = JSONParse(process.env.__NUB_RUNTIME_CONFIG || "{}").tsconfig || undefined; } catch {}
+  try {
+    return addon.resolveOutDirSource(path, path, "", true, tsconfig, null) || null;
   } catch {
     return null;
   }
 }
 
 // The handler object, or null when the default export is not one. A `.ts` or `.js`
-// entry that resolves as CommonJS carries `export default` as
-// `{ __esModule: true, default: … }` after transpilation, and Node's interop hands
-// that whole object over as the namespace `default` — so unwrap exactly one level of
-// it. A CommonJS entry written as `module.exports = { fetch }` needs no unwrapping
-// and is accepted as it stands.
+// entry compiled to CommonJS carries its ES exports on `module.exports` marked
+// `__esModule`, so only its `default` can be the handler, as for an ES module entry:
+// `export function fetch` is a named export, not a handler. A CommonJS entry written
+// as `module.exports = { fetch }` needs no unwrapping and is accepted as it stands.
 function fetchHandler(value) {
   let handler = value;
-  if (isPlainish(handler) && handler.__esModule === true && isPlainish(handler.default)) {
-    handler = handler.default;
-  }
+  if (isPlainish(handler) && handler.__esModule === true) handler = handler.default;
   return isPlainish(handler) && typeof handler.fetch === "function" ? handler : null;
 }
 
@@ -2461,7 +3786,7 @@ function isPlainish(value) {
 // user's entries twice.
 function userPreloadChain() {
   try {
-    const chain = JSON.parse(process.env.__NUB_RUNTIME_CONFIG || "{}").preloadChain;
+    const chain = JSONParse(process.env.__NUB_RUNTIME_CONFIG || "{}").preloadChain;
     return typeof chain === "string" && chain.length > 0 ? chain : null;
   } catch {
     return null;
@@ -2486,11 +3811,48 @@ async function importUserPreloadChain() {
   await import(pathToFileURL(chain).href);
 }
 
+// `--no-experimental-require-module` (`--no-require-module` from Node 25) turns off
+// require(esm), which is how a CommonJS preload loads the transform core, an ES
+// module, and Nodes before 20.19 and 22.12 have none. The core has no static imports,
+// and only `export function`, `export async function` and `export const`
+// declarations, so it runs as CommonJS once those and `import.meta.url` are rewritten
+// in place, line for line, keeping its stack lines. It runs in a function of its own,
+// as a module has its own scope, so its top-level names never meet the CommonJS
+// wrapper's (it declares a `module`). Anything else it grows is a SyntaxError here,
+// which the corpus's runs under the flag catch. No format is passed to `_compile`:
+// 20.17 and 20.18 read that argument as `loadAsESM`.
+function loadCoreAsCommonJs(file) {
+  const names = [];
+  let source = StringPrototypeReplace(
+    getBuiltin("node:fs").readFileSync(file, "utf8"),
+    /^export (async function|function|const) ([\w$]+)/gm,
+    (_, kind, name) => {
+      ArrayPrototypePush(names, name);
+      return `${kind} ${name}`;
+    },
+  );
+  source = StringPrototypeReplaceAll(source, "import.meta.url", JSONStringify(pathToFileURL(file).href));
+  const mod = new module_(file, module);
+  mod.filename = file;
+  mod.paths = module_._nodeModulePaths(dirname(file));
+  mod._compile(
+    `module.exports = (function () { "use strict";${source}\nreturn { ${ArrayPrototypeJoin(names, ", ")} };\n})();\n`,
+    file,
+  );
+  // floor-builtin.mjs's job on the ES module side: where `process.getBuiltinModule` is
+  // missing (18.19, 20.11–20.15, 22.0–22.2), the core reaches builtins through this.
+  mod.exports.setBootstrapCreateRequire(module_.createRequire);
+  return mod.exports;
+}
+
 module.exports = {
   installVersionMarker,
   installThreadpoolPolicy,
   installWatchReporting,
+  installAsyncTierCjsSource,
   registerLoaderWorker,
+  registerFirstInHookThread,
+  inNodeHookThread,
   makeHooks,
   shouldAutoAsyncTierAtPreload,
   // Consumed by the standalone loader entry (loader-entry.mjs), whose foreign-
@@ -2498,6 +3860,7 @@ module.exports = {
   // cannot reuse shouldAutoAsyncTierAtPreload directly.
   nodeHookComposeBroken,
   installCjsRequireHooks,
+  installCommonJsLoader,
   preloadPolyfillPackages,
   installTemporalGlobal,
   installTemporalLazyGlobal,
@@ -2514,4 +3877,5 @@ module.exports = {
   serveIfHandler,
   requireUserPreloadChain,
   importUserPreloadChain,
+  loadCoreAsCommonJs,
 };

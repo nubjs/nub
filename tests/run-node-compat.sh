@@ -14,6 +14,11 @@ SUITE_DIR="$SUITE_ROOT/test"
 CONFIG="$REPO_DIR/tests/node-compat-config.jsonc"
 NUB="$REPO_DIR/target/release/nub"
 
+# Node's own test files are third-party code.
+. "$SCRIPT_DIR/lib/host-guard.sh"
+require_disposable_host "runs Node's own test suite through node and nub"
+sandbox_user_env "$(mktemp -d "${TMPDIR:-/tmp}/nub-node-compat-env.XXXXXX")"
+
 MODE="${1:-both}"
 FILTER="${2:-}"
 

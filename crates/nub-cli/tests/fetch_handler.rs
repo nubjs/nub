@@ -38,11 +38,7 @@ use std::time::Duration;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn nub_binary() -> PathBuf {
-    let mut path = std::env::current_exe().unwrap();
-    path.pop(); // deps/
-    path.pop(); // debug/ or release/
-    path.push("nub");
-    path
+    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
 }
 
 fn fixture(name: &str) -> PathBuf {
@@ -112,11 +108,14 @@ fn launch(dir: &Path, args: &[&str], env: &[(&str, &str)], name: &str) -> Server
     };
     let mut seen = Vec::new();
     loop {
-        let line = server.stderr.recv_timeout(STARTUP_TIMEOUT).unwrap_or_else(|_| {
-            panic!(
+        let line = server
+            .stderr
+            .recv_timeout(STARTUP_TIMEOUT)
+            .unwrap_or_else(|_| {
+                panic!(
                 "{name}: no `Listening on` line within {STARTUP_TIMEOUT:?}; stderr so far: {seen:?}"
             )
-        });
+            });
         if let Some((host, port)) = listening_address(&line) {
             server.host = host;
             server.port = port;
@@ -311,6 +310,90 @@ fn commonjs_entry_is_served() {
     assert_eq!(get(&s, "/").body, "hello from commonjs");
 }
 
+/// `nub dist/server.js` before the build runs the source the build would come from,
+/// and serves it exactly as `nub src/server.ts` would: as an ES module and as
+/// CommonJS.
+#[test]
+fn an_unbuilt_entry_is_served_from_its_source() {
+    for (kind, manifest, output, source, handler) in [
+        (
+            "esm",
+            r#"{"type":"module"}"#,
+            "dist/server.js",
+            "src/server.ts",
+            "export default { fetch(): Response { return new Response(\"from source\"); } };\n",
+        ),
+        (
+            "cjs",
+            r#"{}"#,
+            "dist/server.cjs",
+            "src/server.cts",
+            "module.exports = { fetch(): Response { return new Response(\"from source\"); } };\n",
+        ),
+    ] {
+        let dir =
+            std::env::temp_dir().join(format!("nub-fetch-unbuilt-{kind}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("package.json"), manifest).unwrap();
+        std::fs::write(
+            dir.join("tsconfig.json"),
+            r#"{"compilerOptions":{"outDir":"dist","rootDir":"src"}}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join(source), handler).unwrap();
+        let s = launch(&dir, &[output], &[], kind);
+        assert_eq!(get(&s, "/").body, "from source", "{kind}");
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A symlinked entry runs once, under `--preserve-symlinks-main` as well, where Node
+/// keys it by the link's path: the handler served is the module Node ran, not a second
+/// copy the detection pass imported by the file the link points at.
+#[cfg(unix)]
+#[test]
+fn a_symlinked_entry_is_served_once() {
+    let dir = std::env::temp_dir().join(format!("nub-fetch-symlink-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("real")).unwrap();
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("package.json"), r#"{"type":"module"}"#).unwrap();
+    std::fs::write(
+        dir.join("tsconfig.json"),
+        r#"{"compilerOptions":{"outDir":"dist","rootDir":"src"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("real/server.ts"),
+        r#"const runs: number = ((globalThis as any).runs ?? 0) + 1;
+(globalThis as any).runs = runs;
+const at = import.meta.url.split("/").slice(-2).join("/");
+export default { fetch: () => new Response(`${runs} ${at}`) };
+"#,
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("../real/server.ts", dir.join("src/server.ts")).unwrap();
+    for (entry, options, body) in [
+        ("src/server.ts", "", "1 real/server.ts"),
+        (
+            "src/server.ts",
+            "--preserve-symlinks-main",
+            "1 src/server.ts",
+        ),
+        (
+            "dist/server.js",
+            "--preserve-symlinks-main",
+            "1 src/server.ts",
+        ),
+    ] {
+        let s = launch(&dir, &[entry], &[("NODE_OPTIONS", options)], entry);
+        assert_eq!(get(&s, "/").body, body, "{entry} with {options:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A handler assembled after a top-level await is still found: the detection pass
 /// awaits the entry's own module job rather than assuming evaluation has landed.
 #[test]
@@ -346,6 +429,84 @@ fn a_foreign_preload_holding_the_loop_does_not_block_binding() {
             body,
             "{name} behind `--import {preload}`"
         );
+    }
+}
+
+/// A `nub.jsonc` preload runs inside Nub's own, so nothing follows it, and so does a
+/// `--require` in `NODE_OPTIONS`. An entry that holds the loop is still served when
+/// Nub's load hook never sees Node load it: a hook such a preload registers answers
+/// the entry's load itself, for an ES module, CommonJS or TypeScript entry alike, or
+/// for one in a language only the hook knows, or the preload imports the entry first
+/// and Node reuses that module. The last only where Nub's hooks run in a loader
+/// worker. A CommonJS entry is read off the module Node runs, so it is still the main
+/// module.
+#[test]
+fn an_entry_a_preload_loads_first_is_served() {
+    let hook = r#"import { readFileSync } from "node:fs";
+const formats = { mjs: "module", cjs: "commonjs", ts: "module", mylang: "module" };
+export async function load(url, context, next) {
+  const format = formats[/\/server\.(\w+)$/.exec(url)?.[1]];
+  if (format === undefined) return next(url, context);
+  return { format, source: readFileSync(new URL(url), "utf8"), shortCircuit: true };
+}
+"#;
+    let configured =
+        "import { register } from 'node:module';\nregister('./hook.mjs', import.meta.url);\n";
+    let required = "require('node:module').register('./hook.mjs', require('node:url').pathToFileURL(__filename));\n";
+    let cjs = "module.exports = { fetch: () => new Response(`cjs ${require.main === module}`) };\nsetInterval(() => {}, 1000);\n";
+    let ts = "setInterval(() => {}, 1000);\nexport default { fetch: () => new Response('ts') };\n";
+    let mylang =
+        "setInterval(() => {}, 1000);\nexport default { fetch: () => new Response('mylang') };\n";
+    let worker = Command::new("node")
+        .args(["-p", "typeof require('node:module').registerHooks"])
+        .env_remove("NODE_OPTIONS")
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim() != "function")
+        .unwrap();
+    // (entry, its handler's body, a `nub.jsonc` preload, `NODE_OPTIONS`)
+    let mut runs = Vec::new();
+    for (entry, body) in [
+        ("server.mjs", "holds the loop"),
+        ("server.cjs", "cjs true"),
+        ("server.ts", "ts"),
+        ("server.mylang", "mylang"),
+    ] {
+        runs.push((entry, body, Some("configured.mjs"), None));
+        runs.push((entry, body, None, Some("--require=./required.cjs")));
+    }
+    if worker {
+        runs.push(("server.mjs", "holds the loop", Some("warm.mjs"), None));
+    }
+    for (entry, body, preload, node_options) in runs {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for (name, text) in [
+            ("package.json", "{}"),
+            ("hook.mjs", hook),
+            ("configured.mjs", configured),
+            ("required.cjs", required),
+            ("warm.mjs", "await import('./server.mjs');\n"),
+            ("server.cjs", cjs),
+            ("server.ts", ts),
+            ("server.mylang", mylang),
+        ] {
+            std::fs::write(root.join(name), text).unwrap();
+        }
+        std::fs::copy(fixture("holds-loop.mjs"), root.join("server.mjs")).unwrap();
+        if let Some(preload) = preload {
+            std::fs::write(
+                root.join("nub.jsonc"),
+                format!(r#"{{ "preload": ["./{preload}"] }}"#),
+            )
+            .unwrap();
+        }
+        let env: Vec<_> = node_options
+            .map(|o| ("NODE_OPTIONS", o))
+            .into_iter()
+            .collect();
+        let what = format!("{entry} behind {}", preload.or(node_options).unwrap());
+        let s = launch(root, &[entry], &env, &what);
+        assert_eq!(get(&s, "/").body, body, "{what}");
     }
 }
 
@@ -595,7 +756,6 @@ fn the_node_hijack_does_not_serve() {
 /// than from one nub spawned directly.
 #[cfg(unix)]
 fn wrapped_project(tag: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let dir = std::env::temp_dir().join(format!("nub-fetch-wrapped-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let bin = dir.join("node_modules/.bin");
@@ -612,7 +772,7 @@ fn wrapped_project(tag: &str) -> PathBuf {
     )
     .unwrap();
     let loader = bin.join("varlock");
-    std::fs::write(
+    nub_core::test_support::write_executable(
         &loader,
         "#!/usr/bin/env node\n\
          const { spawnSync } = require(\"node:child_process\");\n\
@@ -620,9 +780,7 @@ fn wrapped_project(tag: &str) -> PathBuf {
          const cmd = argv.slice(argv.indexOf(\"--\") + 1);\n\
          const res = spawnSync(cmd[0], cmd.slice(1), { stdio: \"inherit\", env: { ...process.env, FROM_LOADER: \"yes\" } });\n\
          process.exit(res.status ?? 1);\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&loader, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     dir
 }
 
@@ -735,4 +893,29 @@ fn an_unusable_port_names_its_source() {
     let (_stdout, stderr, code) = run_to_completion("server.mjs", &[], &[("PORT", "not-a-port")]);
     assert_eq!(code, 1, "stderr: {stderr}");
     assert!(stderr.contains("PORT must be an integer"), "got {stderr:?}");
+}
+
+/// A blank `PORT` is unset rather than `Number("")`, which is the ephemeral port 0.
+/// Asked of the parser directly because the default, 3000, is a fixed port.
+#[test]
+fn a_blank_port_means_the_default() {
+    let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap();
+    let adapter = Path::new(&manifest).join("../../runtime/fetch-serve.cjs");
+    let script = r#"
+        const { listenOptions } = require(process.argv[1]);
+        const ports = ["", " ", "\t", "0", " 8080 "].map((PORT) => listenOptions({ PORT }).port);
+        console.log(ports.join());
+    "#;
+    let out = Command::new("node")
+        .args(["-e", script])
+        .arg(&adapter)
+        .output()
+        .expect("failed to spawn node");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "3000,3000,3000,0,8080",
+        "blank values take the default, while an explicit 0 and a padded port are kept"
+    );
 }

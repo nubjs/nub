@@ -72,7 +72,7 @@ async fn rebuild_project(packages: &[String], importers: Option<&[String]>) -> m
     let settings_ctx = files.ctx(&raw_workspace, &env_snapshot, &[]);
     super::configure_script_settings(&cwd, &settings_ctx, Some("rebuild"));
 
-    let graph = match super::install::parse_project_lockfile(&project_dir, &project_manifest) {
+    let graph = match super::install::parse_installed_graph(&project_dir, &project_manifest, true) {
         Ok(graph) => Some(graph),
         Err(aube_lockfile::Error::NotFound(_)) => None,
         Err(e) => return Err(miette::Report::new(e)).wrap_err("failed to parse lockfile"),
@@ -144,8 +144,8 @@ async fn rebuild_project(packages: &[String], importers: Option<&[String]>) -> m
                     "node-linker=pnp is not supported by aube; use `isolated` (default) or `hoisted`"
                 ));
             }
-            aube_settings::resolved::NodeLinker::Hoisted => {
-                Some(match crate::state::read_hoisted_placements(&cwd) {
+            aube_settings::resolved::NodeLinker::Hoisted => Some(
+                match crate::state::read_hoisted_placements(&cwd, &modules_dir_name) {
                     Some(placements) => placements,
                     None => aube_linker::HoistedPlacements::from_graph(
                         &cwd,
@@ -153,8 +153,8 @@ async fn rebuild_project(packages: &[String], importers: Option<&[String]>) -> m
                         &modules_dir_name,
                         hoisting_limits,
                     )?,
-                })
-            }
+                },
+            ),
             aube_settings::resolved::NodeLinker::Isolated => None,
         };
 
@@ -176,7 +176,7 @@ async fn rebuild_project(packages: &[String], importers: Option<&[String]>) -> m
             let node_version = crate::engines::build_node_version();
             // Re-emit per-dep `.bin/` shims so a rebuild on a tree
             // that pre-dates the transitive-bin fix still lands them
-            // on PATH for the lifecycle scripts. `link_bins_for_dep`
+            // on PATH for the lifecycle scripts. `link_dep_bins`
             // is idempotent, so re-running on an already-wired tree
             // is a no-op.
             let isolated = !matches!(
@@ -216,6 +216,7 @@ async fn rebuild_project(packages: &[String], importers: Option<&[String]>) -> m
                 preserved: None,
             })?;
             super::install::run_dep_lifecycle_scripts(
+                super::LifecycleScripts::REQUESTED,
                 &cwd,
                 &modules_dir_name,
                 &aube_dir,
@@ -235,7 +236,9 @@ async fn rebuild_project(packages: &[String], importers: Option<&[String]>) -> m
                         // cache may not write, but it must not restore and
                         // skip the script work either.
                         if aube_settings::resolved::side_effects_cache_readonly(&settings_ctx) {
-                            super::install::SideEffectsCacheConfig::Disabled
+                            super::install::SideEffectsCacheConfig::RunAgain {
+                                node_version: node_version.as_deref(),
+                            }
                         } else {
                             super::install::SideEffectsCacheConfig::SaveOnlyOverwrite(
                                 super::install::SideEffectsCacheLocation {
@@ -245,9 +248,15 @@ async fn rebuild_project(packages: &[String], importers: Option<&[String]>) -> m
                             )
                         }
                     })
-                    .unwrap_or(super::install::SideEffectsCacheConfig::Disabled),
+                    .unwrap_or(super::install::SideEffectsCacheConfig::RunAgain {
+                        node_version: node_version.as_deref(),
+                    }),
                 &jail_policy,
-                closure.as_ref(),
+                closure.as_ref().map_or(
+                    super::install::BuildCandidates::All,
+                    super::install::BuildCandidates::Only,
+                ),
+                None,
                 selected.as_ref(),
             )
             .await?;

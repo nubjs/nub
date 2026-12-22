@@ -13,14 +13,17 @@ use super::version::{NodeVersion, VersionPin};
 /// A resolved Node binary: its path on disk and its parsed version.
 /// `pin_source` records where the version was pinned (e.g. `.nvmrc`,
 /// `.node-version`) when discovery walked up and found a pin file; it
-/// is `None` when the version came from the shell PATH alone, so the
-/// hard-error message can reference the pin source cleanly when it's
-/// known.
+/// is `None` when nothing pinned the version, so the hard-error message
+/// can reference the pin source cleanly when it's known.
 #[derive(Debug, Clone)]
 pub struct ResolvedNode {
     pub path: Utf8PathBuf,
     pub version: NodeVersion,
     pub pin_source: Option<String>,
+    /// Unpinned, with no `node` on PATH: the newest supported Node in nub's
+    /// store, or the latest release a run downloaded into it. The status
+    /// commands report this as the source; `pin_source` alone would credit PATH.
+    pub cache_fallback: bool,
 }
 
 impl ResolvedNode {
@@ -29,26 +32,49 @@ impl ResolvedNode {
             path: Utf8PathBuf::from("node"),
             version: NodeVersion::new(22, 15, 0),
             pin_source: None,
+            cache_fallback: false,
         }
     }
 }
 
 #[derive(Error, Debug)]
 pub enum DiscoveryError {
+    /// The pin is not on PATH, in nub's store, or in nvm. `shell_version` is the
+    /// PATH node that failed to satisfy it, `None` when PATH has no node at all.
     #[error(
-        "pinned Node version {pin} not found\n\
-         \x20\x20Active shell Node: {shell_version} (does not satisfy pin)\n\
-         \x20\x20Provision it with: nub node install {pin}\n\
-         \x20\x20(nub auto-provisions the pinned Node when you run a file; `nub run` / `nubx` use what's already installed.)"
+        "pinned Node version {pin} not found\n{}\
+         \x20\x20Provision it with: {}\n\
+         \x20\x20(nub auto-provisions the pinned Node when you run a file; `nub run` / `nubx` use what's already installed.)",
+        shell_version_line(.shell_version.as_deref()),
+        pinned_install_command(.pin)
     )]
-    PinnedNotFound { pin: String, shell_version: String },
+    PinnedNotFound {
+        pin: String,
+        shell_version: Option<String>,
+    },
 
+    /// No pin, no `node` on PATH, and no supported Node in nub's store: the one
+    /// state a read-only lookup cannot answer, since a run downloads the latest
+    /// release here ([`discover_or_provision_node`]).
     #[error(
-        "no Node binary found on PATH\n\
-         \x20\x20nub augments your installed Node — it doesn't bundle one.\n\
-         \x20\x20Pin a version and nub provisions it on demand: nub node pin <version>"
+        "no Node found (no pin, no node on PATH, none in nub's cache)\n\
+         \x20\x20Install latest: nub node install latest (running a file downloads it)\n\
+         \x20\x20Pin a version:  nub node pin <version>"
     )]
     NoNodeOnPath,
+
+    /// [`NoNodeOnPath`](Self::NoNodeOnPath), when the project does have a pin
+    /// file but its content isn't a version — naming the file is the diagnosis,
+    /// where "no Node on PATH" would send the user looking in the wrong place.
+    #[error(
+        "{file} pins \"{raw}\", which is not a Node version, and no Node is on PATH or in nub's cache\n\
+         \x20\x20{hint}"
+    )]
+    UnusablePin {
+        file: String,
+        raw: String,
+        hint: String,
+    },
 
     /// The discovered Node is older than `NodeVersion::MIN_SUPPORTED`
     /// (18.19.0). No hook API exists below this floor that can carry
@@ -172,6 +198,32 @@ fn format_node_executable_failure(
     )
 }
 
+fn shell_version_line(shell_version: Option<&str>) -> String {
+    shell_version
+        .map(|v| format!("  Active shell Node: {v} (does not satisfy pin)\n"))
+        .unwrap_or_default()
+}
+
+/// The `nub node install` command the `PinnedNotFound` remedy prints. A concrete
+/// version, major or major.minor is named, since `nub node install <spec>`
+/// resolves exactly those; anything else — a range, which that form rejects and
+/// the shell would misread (`>=20 <23`), or an alias — gets the bare command,
+/// which resolves the project's own pin. Public so the CLI's status-path rewrite
+/// of this error prints the same command.
+pub fn pinned_install_command(pin: &str) -> String {
+    let named = matches!(
+        pin.parse::<VersionPin>(),
+        Ok(VersionPin::Exact(_) | VersionPin::Major(_) | VersionPin::MajorMinor(..))
+    ) && pin
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'));
+    if named {
+        format!("nub node install {pin}")
+    } else {
+        "nub node install".to_string()
+    }
+}
+
 /// Format the `Unsupported` error text. Centralized so the canonical
 /// wording (per `internal/research/supported-node-versions.md` line 52)
 /// lives in one place; tests pin to the output of this function.
@@ -218,11 +270,17 @@ fn format_unsupported(version: &NodeVersion, pin_source: Option<&str>) -> String
 ///    (#3) → `.tool-versions` (#4, asdf/mise) → `package.json#engines.node`
 ///    (#5, a resolution range). `devEngines.runtime` `onFail: "warn"` notices
 ///    print here (once per invocation), then resolution falls through.
-/// 2. If no pin: use `node` on PATH.
+/// 2. If no pin: use `node` on PATH, else the newest supported Node in nub's
+///    store.
 /// 3. If pinned: PATH node satisfies → nub's own download store
-///    (`~/.cache/nub/node/<version>/`) → nvm scan → error. (The download +
-///    install step that populates the store, replacing the error, is
-///    [`discover_or_provision_node`].)
+///    (`~/.cache/nub/node/<version>/`) → nvm scan → error.
+///
+/// This is everything a run resolves except the download, which is all
+/// [`discover_or_provision_node`] adds. Every caller that must not download —
+/// `nub node which`, `nub run`'s `npm_node_execpath`, the install's lifecycle
+/// Node — therefore names the binary a run would use. The unpinned store step
+/// once lived only on the provisioning side, and each of them reported no Node
+/// (or a different one) on a machine whose only Node was in the store.
 ///
 /// The hard floor (Node 18.19) is **not** enforced here — call
 /// [`check_min_version`] afterwards. Discovery deliberately stays
@@ -245,10 +303,15 @@ pub fn discover_node(cwd: &Path) -> Result<ResolvedNode, DiscoveryError> {
     }
 
     match chain.pin {
-        None => {
-            // No pin file — use whatever node is on PATH.
-            shell_path_node(None)
-        }
+        // A `node` that leads back to nub (`NodeShimLoop`) is not "no node": it is
+        // most likely a version manager with nothing active, and reporting it beats
+        // quietly running a cached Node in its place.
+        None => match shell_path_node(None) {
+            Err(DiscoveryError::NoNodeOnPath) => {
+                highest_store_node().ok_or(DiscoveryError::NoNodeOnPath)
+            }
+            resolved => resolved,
+        },
         Some((pin_str, parsed_pin, pin_source)) => {
             let parsed_pin = concretize_alias(parsed_pin, &pin_str);
             // Try shell PATH first (covers fnm/Volta/mise auto-switch).
@@ -269,7 +332,7 @@ pub fn discover_node(cwd: &Path) -> Result<ResolvedNode, DiscoveryError> {
                 }
                 return Err(DiscoveryError::PinnedNotFound {
                     pin: pin_str,
-                    shell_version: format!("v{}", node.version),
+                    shell_version: Some(format!("v{}", node.version)),
                 });
             }
             // No usable node on PATH — try nub's own store, then nvm.
@@ -283,7 +346,10 @@ pub fn discover_node(cwd: &Path) -> Result<ResolvedNode, DiscoveryError> {
             }
             match path_node {
                 Err(error @ DiscoveryError::NodeShimLoop { .. }) => Err(error),
-                _ => Err(DiscoveryError::NoNodeOnPath),
+                _ => Err(DiscoveryError::PinnedNotFound {
+                    pin: pin_str,
+                    shell_version: None,
+                }),
             }
         }
     }
@@ -321,7 +387,12 @@ pub fn discover_node_cached(cwd: &Path) -> Option<ResolvedNode> {
     let chain = resolve_pin_chain(cwd).ok()?;
 
     match chain.pin {
-        None => shell_path_node_cached(None),
+        // The store step mirrors `discover_node`; a store version is free to read.
+        None => match which_node() {
+            Ok(node_path) => path_node_cached(node_path, None),
+            Err(DiscoveryError::NoNodeOnPath) => highest_store_node(),
+            Err(_) => None,
+        },
         Some((pin_str, parsed_pin, pin_source)) => {
             let parsed_pin = concretize_alias(parsed_pin, &pin_str);
             // PATH node, version from cache only — and only if it satisfies the pin.
@@ -348,13 +419,17 @@ pub fn discover_node_cached(cwd: &Path) -> Option<ResolvedNode> {
 /// cache — never by spawning `node --version`. Returns `None` on a cache miss so
 /// the latency-critical caller stays spawn-free. Companion to [`shell_path_node`].
 fn shell_path_node_cached(pin_source: Option<String>) -> Option<ResolvedNode> {
-    let node_path = which_node().ok()?;
+    path_node_cached(which_node().ok()?, pin_source)
+}
+
+fn path_node_cached(node_path: PathBuf, pin_source: Option<String>) -> Option<ResolvedNode> {
     let version = read_version_cache(&node_path)?;
     let utf8_path = Utf8PathBuf::try_from(node_path).ok()?;
     Some(ResolvedNode {
         path: utf8_path,
         version,
         pin_source,
+        cache_fallback: false,
     })
 }
 
@@ -387,9 +462,9 @@ pub fn discover_or_provision_node(cwd: &Path) -> Result<ResolvedNode, DiscoveryE
     // not re-printed — the discover_node call above already emitted them; a
     // refusal can't reach here (discover_node returned it as `other`).
     let Some((raw, pin, pin_source)) = resolve_pin_chain(cwd)?.pin else {
-        // No pin AND no node on PATH (discover_node's no-pin branch returns Ok
-        // when PATH has a node). Rather than dead-ending on a fresh machine,
-        // auto-provision so the zero-config "default node runner" just works.
+        // No pin, no node on PATH, nothing in nub's store (discover_node's no-pin
+        // branch returns Ok for either). Rather than dead-ending on a fresh
+        // machine, auto-provision so the zero-config "default node runner" works.
         return match looped {
             Some(error) => Err(error),
             None => provision_unpinned_node(),
@@ -453,18 +528,16 @@ pub fn discover_or_provision_node(cwd: &Path) -> Result<ResolvedNode, DiscoveryE
         path: bin,
         version: concrete,
         pin_source: Some(pin_source),
+        cache_fallback: false,
     })
 }
 
-/// Provision a Node when the project has NO pin and NO node is on PATH — the
-/// fresh-machine case (#294). Two states, cheapest first:
-///
-/// - **Store-first (silent):** reuse the highest version already in nub's store,
-///   so a warm store never triggers a surprise download and repeat runs stay
-///   instant. Matches the silent behavior of a pinned store hit.
-/// - **Empty store:** download `latest` from nodejs.org — the same on-demand
-///   fetch the pinned path uses (announced by [`provision_node`]'s Using /
-///   Installing lines, so the multi-hundred-MB download is never a silent hang).
+/// Provision a Node when the project has NO pin, NO node is on PATH, and nub's
+/// store is empty — the fresh-machine case (#294). A warm store never gets here:
+/// [`discover_node`] already took its newest version, silently, as a pinned
+/// store hit is. Downloads `latest` from nodejs.org — the same on-demand fetch
+/// the pinned path uses (announced by [`provision_node`]'s Using / Installing
+/// lines, so the multi-hundred-MB download is never a silent hang).
 ///
 /// Unpinned `latest` is a deliberate moving target: no pin is written, so each
 /// fresh-machine run picks up the newest secure release. A project that wants a
@@ -472,10 +545,6 @@ pub fn discover_or_provision_node(cwd: &Path) -> Result<ResolvedNode, DiscoveryE
 /// the pinned provisioning path instead. `pin_source` stays `None` — the run is
 /// genuinely unpinned, so downstream pin-disagreement warnings don't fire.
 fn provision_unpinned_node() -> Result<ResolvedNode, DiscoveryError> {
-    if let Some(node) = highest_store_node() {
-        return Ok(node);
-    }
-
     let fail = |reason: String| DiscoveryError::UnpinnedProvisionFailed { reason };
     let host = crate::version_management::HostTarget::detect()
         .ok_or_else(|| fail("this host is not a platform nodejs.org publishes".to_string()))?;
@@ -498,6 +567,7 @@ fn provision_unpinned_node() -> Result<ResolvedNode, DiscoveryError> {
         path: bin,
         version: concrete,
         pin_source: None,
+        cache_fallback: true,
     })
 }
 
@@ -514,6 +584,10 @@ fn highest_store_node_in(store: &Path) -> Option<ResolvedNode> {
         &VersionPin::Range(vec![semver::VersionReq::STAR]),
         NodeVersion::is_supported,
     )
+    .map(|node| ResolvedNode {
+        cache_fallback: true,
+        ..node
+    })
 }
 
 fn highest_store_node() -> Option<ResolvedNode> {
@@ -560,6 +634,49 @@ pub fn check_min_version(node: &ResolvedNode) -> Result<(), DiscoveryError> {
 /// orders all five; this helper is only the pin-file middle of the chain.
 // @lat: [[research/node-version-discovery#Node version discovery and pin-file resolution#2. Pin-file conventions matrix]]
 fn walk_up_for_pin(cwd: &Path) -> Option<(String, VersionPin, String)> {
+    walk_up_for_pin_noting(cwd, &mut None)
+}
+
+/// A `.node-version` / `.nvmrc` the walk found but could not use as a pin. The
+/// walk steps past it either way (a parent's pin may still apply); this record is
+/// what keeps that from being silent — [`resolve_pin_chain`] turns it into a
+/// warning, and [`discover_node`] into an error naming the file when nothing else
+/// resolves.
+#[derive(Debug, Clone)]
+pub struct IgnoredPin {
+    pub file: String,
+    pub raw: String,
+    /// The content is a semver range. Ranges belong in `engines.node` /
+    /// `devEngines.runtime`: nvm, fnm and asdf read only a version-ish from these
+    /// files, so Nub keeps the files' meaning portable rather than widening it.
+    range: bool,
+}
+
+impl IgnoredPin {
+    pub fn warning(&self) -> String {
+        let why = if self.range {
+            "pin files take a version, not a range; put the range in package.json#engines.node"
+        } else {
+            "not a version nub can model"
+        };
+        format!("Warning: ignoring {} \"{}\" — {why}.", self.file, self.raw)
+    }
+
+    fn remedy(&self) -> String {
+        if self.range {
+            "Move the range to package.json#engines.node, or pin a version: nub node pin <version>"
+                .to_string()
+        } else {
+            "Pin a version: nub node pin <version>".to_string()
+        }
+    }
+}
+
+/// [`walk_up_for_pin`], recording in `ignored` the first pin file it had to skip.
+fn walk_up_for_pin_noting(
+    cwd: &Path,
+    ignored: &mut Option<IgnoredPin>,
+) -> Option<(String, VersionPin, String)> {
     let home = dirs_next::home_dir();
     let mut dir = cwd.to_path_buf();
     let max_depth = 16;
@@ -584,7 +701,7 @@ fn walk_up_for_pin(cwd: &Path) -> Option<(String, VersionPin, String)> {
                     // silently dropping the pin. The serde_json path
                     // (packageManager/devEngines) handles BOMs already.
                     let content = content.strip_prefix('\u{FEFF}').unwrap_or(&content);
-                    let trimmed = content.trim();
+                    let trimmed = pin_file_text(content);
                     if !trimmed.is_empty() {
                         if let Ok(pin) = trimmed.parse::<VersionPin>() {
                             tracing::debug!(path = %pin_path.display(), pin = trimmed, "found pin file");
@@ -595,6 +712,19 @@ fn walk_up_for_pin(cwd: &Path) -> Option<(String, VersionPin, String)> {
                             content = trimmed,
                             "pin file found but unparseable — skipping"
                         );
+                        // `system` is nvm's "the node on PATH", which is exactly
+                        // where an unpinned run lands, so skipping it is honoring it.
+                        if ignored.is_none() && !trimmed.eq_ignore_ascii_case("system") {
+                            // Several lines left after comments is not one spec, even
+                            // when the range grammar would read them as AND-ed bounds.
+                            let one_line = !trimmed.contains('\n');
+                            *ignored = Some(IgnoredPin {
+                                file: (*filename).to_string(),
+                                raw: trimmed.escape_debug().to_string(),
+                                range: one_line
+                                    && VersionPin::parse_allowing_ranges(trimmed).is_ok(),
+                            });
+                        }
                     }
                 }
             }
@@ -614,6 +744,20 @@ fn walk_up_for_pin(cwd: &Path) -> Option<(String, VersionPin, String)> {
     }
 
     None
+}
+
+/// The pin text of a `.nvmrc` or `.node-version`, read as nvm reads a `.nvmrc`:
+/// `#` starts a comment and blank lines do not count. More than one line left is
+/// not a pin, so the content comes back whole and fails to parse.
+fn pin_file_text(content: &str) -> &str {
+    let mut lines = content
+        .lines()
+        .map(|line| line.split('#').next().unwrap_or("").trim())
+        .filter(|line| !line.is_empty());
+    match (lines.next(), lines.next()) {
+        (Some(line), None) => line,
+        _ => content.trim(),
+    }
 }
 
 /// Read the Node pin from an asdf/mise `.tool-versions` in `dir` (precedence #4).
@@ -818,6 +962,9 @@ pub struct PinChain {
     /// invocation by the entry point ([`discover_node`], or the `nub node`
     /// verbs when they resolve the chain themselves).
     pub(crate) warnings: Vec<String>,
+    /// A pin file the walk skipped (its warning is already in `warnings`). Every
+    /// run continues past it; only [`explain_no_node`] turns it into an error.
+    pub ignored_pin: Option<IgnoredPin>,
 }
 
 /// The pin-source chain in spec precedence order
@@ -840,6 +987,7 @@ pub fn resolve_pin_chain(cwd: &Path) -> Result<PinChain, DiscoveryError> {
                 return Ok(PinChain {
                     pin: Some((raw, pin, DEV_ENGINES_RUNTIME_SOURCE.to_string())),
                     warnings,
+                    ignored_pin: None,
                 });
             }
             RuntimeOutcome::Refuse { runtime } => {
@@ -848,10 +996,16 @@ pub fn resolve_pin_chain(cwd: &Path) -> Result<PinChain, DiscoveryError> {
             RuntimeOutcome::FallThrough { warnings: w } => warnings = w,
         }
     }
-    if let Some(pin) = walk_up_for_pin(cwd) {
+    let mut ignored_pin = None;
+    let walked = walk_up_for_pin_noting(cwd, &mut ignored_pin);
+    if let Some(ignored) = &ignored_pin {
+        warnings.push(ignored.warning());
+    }
+    if let Some(pin) = walked {
         return Ok(PinChain {
             pin: Some(pin),
             warnings,
+            ignored_pin,
         });
     }
     // #5: engines.node — a resolution *range* ("resolve to the newest available
@@ -863,6 +1017,7 @@ pub fn resolve_pin_chain(cwd: &Path) -> Result<PinChain, DiscoveryError> {
                 return Ok(PinChain {
                     pin: Some((range, pin, source)),
                     warnings,
+                    ignored_pin,
                 });
             }
             Err(_) => warnings.push(format!(
@@ -874,7 +1029,35 @@ pub fn resolve_pin_chain(cwd: &Path) -> Result<PinChain, DiscoveryError> {
     Ok(PinChain {
         pin: None,
         warnings,
+        ignored_pin,
     })
+}
+
+/// For `nub node which` and the bare `nub node` status: a [`NoNodeOnPath`] in a
+/// project whose pin file was skipped is better reported as that file. Run paths
+/// never call this; they fall back to the unpinned provisioning, so the skipped
+/// file only ever costs a warning there.
+///
+/// [`NoNodeOnPath`]: DiscoveryError::NoNodeOnPath
+pub fn explain_no_node(cwd: &Path, error: DiscoveryError) -> DiscoveryError {
+    if !matches!(error, DiscoveryError::NoNodeOnPath) {
+        return error;
+    }
+    // Only when nothing valid pins the version: a lower source that does (say
+    // `engines.node`) is what failed to resolve, and the skipped file is beside
+    // the point.
+    let ignored = resolve_pin_chain(cwd)
+        .ok()
+        .filter(|chain| chain.pin.is_none())
+        .and_then(|chain| chain.ignored_pin);
+    match ignored {
+        Some(ignored) => DiscoveryError::UnusablePin {
+            hint: ignored.remedy(),
+            file: ignored.file,
+            raw: ignored.raw,
+        },
+        None => error,
+    }
 }
 
 /// Warn when pin sources disagree — a project misconfiguration the user should
@@ -1037,6 +1220,7 @@ fn shell_path_node(pin_source: Option<String>) -> Result<ResolvedNode, Discovery
             path: utf8_path,
             version,
             pin_source,
+            cache_fallback: false,
         });
     }
 }
@@ -1340,6 +1524,7 @@ fn node_executable_from(
         path: utf8_path,
         version,
         pin_source: Some(source.to_string()),
+        cache_fallback: false,
     }))
 }
 
@@ -1629,6 +1814,7 @@ fn cached_node_executable_override() -> Option<ResolvedNode> {
         path: Utf8PathBuf::try_from(path).ok()?,
         version,
         pin_source: Some(source.to_string()),
+        cache_fallback: false,
     })
 }
 
@@ -1697,26 +1883,43 @@ fn windows_exe(path: PathBuf) -> PathBuf {
 /// normal Windows user profile keeps the established `~/.cache/nub` so existing
 /// caches aren't orphaned; an explicit `XDG_CACHE_HOME` still wins everywhere.
 pub fn cache_dir() -> Option<PathBuf> {
-    if let Some(xdg) = env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+    cache_dir_with(
+        |name| {
+            let value = env::var_os(name).filter(|v| !v.is_empty());
+            #[cfg(windows)]
+            if name == "LOCALAPPDATA" {
+                return value.or_else(|| dirs_next::cache_dir().map(PathBuf::into_os_string));
+            }
+            value
+        },
+        dirs_next::home_dir(),
+        cfg!(windows),
+    )
+}
+
+/// [`cache_dir`]'s rule with its inputs passed in. runtime/cache-root.cjs is its
+/// JavaScript twin, because the runtime keeps its own caches under this root and
+/// sweeps the one the launcher fills there; `cache_root_vectors.json` holds the
+/// cases both are checked against.
+fn cache_dir_with(
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+    home: Option<PathBuf>,
+    windows: bool,
+) -> Option<PathBuf> {
+    let var = |name: &str| var(name).filter(|v| !v.is_empty());
+    if let Some(xdg) = var("XDG_CACHE_HOME") {
         return Some(PathBuf::from(xdg).join("nub"));
     }
-
-    #[cfg(windows)]
-    {
+    if windows {
         windows_cache_dir(
-            dirs_next::home_dir(),
-            env::var_os("LOCALAPPDATA")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .or_else(dirs_next::cache_dir),
-            env::var_os("SystemRoot")
-                .or_else(|| env::var_os("windir"))
+            home,
+            var("LOCALAPPDATA").map(PathBuf::from),
+            var("SystemRoot")
+                .or_else(|| var("windir"))
                 .map(PathBuf::from),
         )
-    }
-    #[cfg(not(windows))]
-    {
-        dirs_next::home_dir().map(|h| h.join(".cache").join("nub"))
+    } else {
+        home.map(|h| h.join(".cache").join("nub"))
     }
 }
 
@@ -1775,7 +1978,6 @@ fn windows_config_dir(
 /// Resolve nub's Windows cache dir when there is no `XDG_CACHE_HOME` override.
 /// Pure (takes its env inputs) so the decision is unit-testable off Windows.
 /// See [`cache_dir`] for the rationale.
-#[cfg(any(windows, test))]
 fn windows_cache_dir(
     home: Option<PathBuf>,
     local_app_data: Option<PathBuf>,
@@ -1794,7 +1996,6 @@ fn windows_cache_dir(
 /// whose `~/.cache` is not a usable per-user location. Case-insensitive (Windows
 /// paths are), and boundary-aware so a sibling like `C:\WINDOWS.old\me` never
 /// matches.
-#[cfg(any(windows, test))]
 fn is_windows_system_home(home: &Path, system_root: Option<&Path>) -> bool {
     let root_l = system_root
         .unwrap_or_else(|| Path::new("C:\\Windows"))
@@ -1890,12 +2091,7 @@ fn write_version_cache(node_path: &Path, version: Option<&NodeVersion>) {
         .and_then(|c| serde_json::from_str(&c).ok())
         .unwrap_or_else(|| serde_json::json!({}));
 
-    let mtime = fs::metadata(node_path)
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let mtime = node_mtime_secs(node_path).unwrap_or(0);
 
     let key = node_path.to_string_lossy().to_string();
     data[key] = match version {
@@ -2208,7 +2404,7 @@ fn update_flag_entry_in(
     let staging = dir.join(format!(
         "{}.{}.tmp",
         flag_entry_name(node_path, version),
-        std::process::id()
+        crate::rand_suffix()
     ));
     if fs::write(&staging, body).is_ok() && fs::rename(&staging, &final_path).is_err() {
         let _ = fs::remove_file(&staging);
@@ -2249,6 +2445,7 @@ fn scan_nvm(pin: &VersionPin) -> Option<ResolvedNode> {
             // filename when it had one; left `None` here so this
             // helper stays usable in isolation.
             pin_source: None,
+            cache_fallback: false,
         })
     })
 }
@@ -2343,6 +2540,7 @@ fn nub_store_node_where(
             version,
             // Caller overwrites with the pin filename; left None for isolation.
             pin_source: None,
+            cache_fallback: false,
         })
 }
 
@@ -2465,6 +2663,29 @@ mod tests {
             windows_cache_dir(Some(PathBuf::from("C:\\Windows")), None, sysroot),
             None,
         );
+    }
+
+    /// The cases runtime/cache-root.cjs is held to as well. A Windows path joined
+    /// off Windows keeps `/`, so separators are compared per the case's platform.
+    #[test]
+    fn the_cache_root_rule_matches_the_shared_vectors() {
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("cache_root_vectors.json")).unwrap();
+        for case in vectors["cases"].as_array().unwrap() {
+            let windows = case["platform"] == "win32";
+            let env = case["env"].as_object().unwrap();
+            let var = |name: &str| env.get(name).map(|v| v.as_str().unwrap().into());
+            let home = case["home"].as_str().map(PathBuf::from);
+            let root = cache_dir_with(var, home, windows).map(|p| {
+                let p = p.to_string_lossy().into_owned();
+                if windows {
+                    p.replace('/', "\\")
+                } else {
+                    p.replace('\\', "/")
+                }
+            });
+            assert_eq!(root.as_deref(), case["root"].as_str(), "{case}");
+        }
     }
 
     #[test]
@@ -2720,9 +2941,7 @@ mod tests {
 
     #[cfg(unix)]
     fn write_fake_node(path: &Path) {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::write(path, b"#!/bin/sh\necho v0.0.0\n").unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_support::write_executable(path, "#!/bin/sh\necho v0.0.0\n");
     }
     #[cfg(windows)]
     fn write_fake_node(path: &Path) {
@@ -2756,13 +2975,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn argv_flag_probe_caches_a_rejection_but_not_a_transient_failure() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = unique_tmp("argvprobe");
         let fake = |name: &str, script: &str| {
             let path = dir.join(name);
-            std::fs::write(&path, script).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_support::write_executable(&path, script);
             path
         };
 
@@ -2880,6 +3096,20 @@ mod tests {
     }
 
     #[test]
+    fn a_pin_file_may_carry_comments() {
+        let dir = resolution_tmpdir("pin-comments");
+        std::fs::write(dir.join(".nvmrc"), "# pinned for CI\n\n20.11.0 # LTS\n").unwrap();
+        let (raw, pin, source) = walk_up_for_pin(&dir).expect("a commented pin file");
+        assert_eq!((raw.as_str(), source.as_str()), ("20.11.0", ".nvmrc"));
+        assert_eq!(pin, "20.11.0".parse().unwrap());
+
+        // Two versions are not a pin, with or without comments.
+        let two = pin_file_text("20 # one\n22 # two\n");
+        assert!(two.parse::<VersionPin>().is_err(), "{two:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn reads_engines_node_from_the_governing_manifest() {
         let dir = resolution_tmpdir("eng");
         std::fs::write(dir.join("package.json"), r#"{"engines":{"node":">=20"}}"#).unwrap();
@@ -2906,6 +3136,7 @@ mod tests {
             path: Utf8PathBuf::from("/x/node"),
             version: NodeVersion::new(18, 19, 0),
             pin_source: Some(".nvmrc".to_string()),
+            cache_fallback: false,
         };
         let warning = engines_disagreement_warning(&dir, &node).expect("a disagreement warning");
         assert!(
@@ -3113,6 +3344,48 @@ mod tests {
     }
 
     #[test]
+    fn range_in_a_pin_file_warns_naming_the_file_and_falls_through() {
+        // Pin files take a version, not a range. Nub must not drop one silently:
+        // the chain names the file and points at engines.node, then takes the
+        // next source.
+        let dir = resolution_tmpdir("pinfile-range");
+        std::fs::write(dir.join(".nvmrc"), "^22.18.0\n").unwrap();
+        std::fs::write(dir.join("package.json"), r#"{"engines":{"node":"^24"}}"#).unwrap();
+        let chain = resolve_pin_chain(&dir).unwrap();
+        let (_, _, source) = chain.pin.expect("falls through to engines.node");
+        assert_eq!(source, ENGINES_NODE_SOURCE);
+        assert_eq!(chain.warnings.len(), 1, "{:?}", chain.warnings);
+        let warning = &chain.warnings[0];
+        assert!(
+            warning.contains(".nvmrc \"^22.18.0\"") && warning.contains("engines.node"),
+            "the warning names the file, the range and where ranges go: {warning}"
+        );
+
+        // `system` means "the node on PATH", which an unpinned run already uses.
+        std::fs::write(dir.join(".nvmrc"), "system\n").unwrap();
+        let chain = resolve_pin_chain(&dir).unwrap();
+        assert!(chain.warnings.is_empty() && chain.ignored_pin.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_node_blames_a_skipped_pin_file_only_when_nothing_else_pins() {
+        let dir = resolution_tmpdir("explain-no-node");
+        std::fs::write(dir.join(".nvmrc"), "^22\n").unwrap();
+        assert!(matches!(
+            explain_no_node(&dir, DiscoveryError::NoNodeOnPath),
+            DiscoveryError::UnusablePin { ref file, .. } if file == ".nvmrc"
+        ));
+        // engines.node pins the version, so the skipped file isn't why nothing ran.
+        std::fs::write(dir.join("package.json"), r#"{"engines":{"node":"^24"}}"#).unwrap();
+        assert!(matches!(
+            explain_no_node(&dir, DiscoveryError::NoNodeOnPath),
+            DiscoveryError::NoNodeOnPath
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn dev_engines_bun_only_refuses_naming_the_runtime() {
         // A devEngines.runtime naming only non-node runtimes fails by default
         // (the field's onFail default is error) — even when a pin file exists
@@ -3219,6 +3492,7 @@ mod tests {
             path: Utf8PathBuf::from("/x/node"),
             version: NodeVersion::new(22, 13, 0),
             pin_source: Some(DEV_ENGINES_RUNTIME_SOURCE.to_string()),
+            cache_fallback: false,
         };
         let warning = engines_disagreement_warning(&dir, &node).expect("a disagreement warning");
         assert!(
@@ -3465,6 +3739,7 @@ mod tests {
             path: Utf8PathBuf::from("/x/node"),
             version: NodeVersion::new(20, 11, 0),
             pin_source: Some(".node-version".to_string()),
+            cache_fallback: false,
         };
         assert!(engines_disagreement_warning(&dir, &satisfied).is_none());
         // No pin file (PATH-resolved) — engines alone has nothing to disagree with.
@@ -3472,6 +3747,7 @@ mod tests {
             path: Utf8PathBuf::from("/x/node"),
             version: NodeVersion::new(16, 0, 0),
             pin_source: None,
+            cache_fallback: false,
         };
         assert!(engines_disagreement_warning(&dir, &unpinned).is_none());
         let _ = std::fs::remove_dir_all(&dir);
@@ -3562,23 +3838,54 @@ mod tests {
     }
 
     #[test]
+    fn pinned_not_found_prints_an_install_command_that_works_for_the_pin() {
+        let remedy = |pin: &str| {
+            DiscoveryError::PinnedNotFound {
+                pin: pin.to_string(),
+                shell_version: Some("v26.11.1".to_string()),
+            }
+            .to_string()
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("Provision it with: "))
+            .map(str::to_string)
+            .expect("the message carries a remedy line")
+        };
+        // `nub node install <spec>` resolves a concrete version, major or
+        // major.minor, so those are named.
+        assert_eq!(remedy("22.13.0"), "nub node install 22.13.0");
+        assert_eq!(remedy("22"), "nub node install 22");
+        // It rejects a range, and the shell would read `>=20 <23` as redirections;
+        // the bare form resolves the project's pin, whatever its kind.
+        assert_eq!(remedy(">=20 <23"), "nub node install");
+        assert_eq!(remedy("20.11.0 || 22"), "nub node install");
+        assert_eq!(remedy("lts/iron"), "nub node install");
+        // The rest of the message still names the pin and the shell Node.
+        let msg = DiscoveryError::PinnedNotFound {
+            pin: ">=20 <23".to_string(),
+            shell_version: Some("v26.11.1".to_string()),
+        }
+        .to_string();
+        assert!(
+            msg.starts_with("pinned Node version >=20 <23 not found\n"),
+            "{msg}"
+        );
+        assert!(msg.contains("Active shell Node: v26.11.1"), "{msg}");
+    }
+
+    #[test]
     fn no_node_on_path_offers_a_working_remedy() {
-        // The remedy must point at a command that actually works from a fresh,
-        // pin-free machine. Bare `nub node install` used to be suggested here but
-        // itself errors with no pin (#294) — the message now points at
-        // `nub node pin <version>`, which succeeds.
+        // Every remedy must work from a fresh, pin-free machine. Bare
+        // `nub node install` errors with no pin (#294), so it is never offered
+        // without a version.
         let msg = DiscoveryError::NoNodeOnPath.to_string();
         assert!(
-            msg.contains("nub node pin"),
-            "points at the working pin command: {msg}"
+            msg.contains("nub node install latest") && msg.contains("nub node pin <version>"),
+            "{msg}"
         );
         assert!(
-            !msg.contains("nub node install"),
+            !msg.lines()
+                .any(|l| l.trim_end().ends_with("nub node install")),
             "must not resurrect the dead-ending bare-install hint: {msg}"
-        );
-        assert!(
-            msg.contains("doesn't bundle one"),
-            "explains nub augments rather than bundles Node: {msg}"
         );
     }
 
@@ -3588,6 +3895,7 @@ mod tests {
             path: Utf8PathBuf::from("/usr/bin/node"),
             version: NodeVersion::new(18, 19, 0),
             pin_source: None,
+            cache_fallback: false,
         };
         assert!(check_min_version(&node).is_ok());
     }
@@ -3600,6 +3908,7 @@ mod tests {
             path: Utf8PathBuf::from("/usr/bin/node"),
             version: NodeVersion::new(22, 14, 5),
             pin_source: None,
+            cache_fallback: false,
         };
         assert!(check_min_version(&node).is_ok());
     }
@@ -3610,6 +3919,7 @@ mod tests {
             path: Utf8PathBuf::from("/usr/bin/node"),
             version: NodeVersion::new(18, 18, 2),
             pin_source: Some(".nvmrc".to_string()),
+            cache_fallback: false,
         };
         match check_min_version(&node) {
             Err(DiscoveryError::Unsupported {
@@ -3632,7 +3942,15 @@ mod tests {
                 assert!(!node.path.as_str().is_empty());
                 assert!(node.version.major() >= 18);
             }
-            Err(DiscoveryError::NoNodeOnPath) => {
+            // No Node on this machine at all: unpinned, or the repo's own
+            // `engines.node` pin with nothing on PATH to fall short of it.
+            Err(
+                DiscoveryError::NoNodeOnPath
+                | DiscoveryError::PinnedNotFound {
+                    shell_version: None,
+                    ..
+                },
+            ) => {
                 eprintln!("skipping: no node on PATH");
             }
             Err(e) => panic!("unexpected error: {e}"),

@@ -192,7 +192,11 @@ fn missing_aube_key_error(
     if let Ok(npmrc_path) = location.path()
         && npmrc_path.exists()
         && let Ok(edit) = NpmrcEdit::load(&npmrc_path)
-        && edit.entries().iter().any(|(k, _)| aliases.contains(k))
+        && edit.entries().iter().any(|(k, _)| {
+            aliases
+                .iter()
+                .any(|a| a == aube_settings::npmrc_base_key(k))
+        })
     {
         return miette!(
             "{key} is not set in {config_label} but an entry exists in {}.\n\

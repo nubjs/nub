@@ -51,6 +51,8 @@ agreement (a coarse but high-signal check; deep output diffing is future work).
 
 ## Usage
 
+On CI or the disposable builder only, never a developer machine: it installs a real project's dependencies and runs its scripts, so `run.sh` exits 2 anywhere else (`tests/lib/host-guard.sh`).
+
 ```sh
 # build the dev nub first (see the dev-loop skill), then:
 tests/conformance/cmdflag/run.sh /path/to/nub /path/to/fixture-checkout

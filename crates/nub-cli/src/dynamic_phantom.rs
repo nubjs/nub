@@ -148,20 +148,8 @@ pub fn register() {
 /// per-content sidecar. Best-effort throughout — any failure simply leaves no
 /// sidecar for the linker to find. The linker retries the scan from the CAS;
 /// only an unavailable index or failed retry degrades to "no eject" (a scan
-/// miss must never itself force materialization).
-///
-/// Panic-safety rests on the scan being panic-free BY CONSTRUCTION, not on the
-/// `catch_unwind`: oxc reports an unparseable/hostile file via a return flag (not
-/// an unwind), `serde`/`fs` return `Result`, and the graph walk is depth- and
-/// size-bounded — so a crafted tarball degrades to a scan miss, never a crash.
-/// The `catch_unwind` is a redundant guard that only engages under an unwinding
-/// profile (dev/test); the shipped release profile is `panic = "abort"`, where it
-/// is inert. Do not treat it as a production safety net.
-///
-/// The written JSON is the serialized [`nub_phantom_scan::ScanResult`], read back
-/// by the CONSUMER ([`crate::pm_engine::phantom_closure`]) — which, being in
-/// nub-cli, deserializes it into the typed `ScanResult` (no cross-fork string
-/// coupling) to seed the disk-materialize closure.
+/// miss must never itself force materialization). Panic safety and the sidecar
+/// format are documented on [`scan_of_index`] and [`write_sidecar_atomic`].
 fn scan_and_cache(dir: &Path, index: &PackageIndex) {
     let fingerprint = index_content_fingerprint(index);
     let sidecar = sidecar_path(dir, &fingerprint);
@@ -266,14 +254,11 @@ fn write_sidecar_atomic(sidecar: &Path, fingerprint: &str, result: &ScanResult) 
     // Atomic publish: write a per-call-unique temp then rename, so a concurrent
     // installer's linker never observes a half-written sidecar. (The reader
     // treats a torn read as a miss and retries the scan, but rename closes the
-    // window.) The temp name carries the pid AND a process-wide sequence: two
-    // rayon tasks scanning the SAME content fingerprint — an
-    // npm-alias and its real package can share one CAS index — must not write the
-    // same temp path. Concurrent renames of the same content to the same target
-    // are last-writer-wins and byte-identical.
-    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = subdir.join(format!("{fingerprint}.{}.{seq}.tmp", std::process::id()));
+    // window.) The temp name is unique per call: two rayon tasks scanning the
+    // SAME content fingerprint — an npm-alias and its real package can share one
+    // CAS index — must not write the same temp path. Concurrent renames of the
+    // same content to the same target are last-writer-wins and byte-identical.
+    let tmp = subdir.join(format!("{fingerprint}.{}.tmp", nub_core::rand_suffix()));
     if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, sidecar).is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -343,7 +328,7 @@ pub(crate) fn phantom_cache_dir() -> Option<PathBuf> {
 /// after upgrade; harmless and expected (the whole point is to pick up the better
 /// verdict). Just bump the number when the scanner logic changes — the coupling
 /// is structural, nothing else to remember.
-pub(crate) const PHANTOM_SCANNER_VERSION: u32 = 6;
+pub(crate) const PHANTOM_SCANNER_VERSION: u32 = 7;
 
 /// Version of what the linker's GVS-populate pass WRITES TO DISK for a given eject
 /// set — bumped when the same plan produces a different on-disk shape.
@@ -358,6 +343,10 @@ pub(crate) const PHANTOM_SCANNER_VERSION: u32 = 6;
 /// broken layout survives the upgrade. Only the users who filed the bug have such
 /// a tree, so without this salt the fix reaches nobody until unrelated churn
 /// (a lockfile edit, `--force`) happens to bust the state.
+///
+/// Version 2 is the same story through the planner: ejecting a registry package
+/// with a project-local child moves no hash either, so a tree holding that dangling
+/// link would otherwise stay "up to date".
 ///
 /// Same shape and same remedy as aube's `hoisted_layout_algo` salt, which exists
 /// because a hoisted-layout algorithm change likewise left the graph hash
@@ -375,7 +364,7 @@ pub(crate) const PHANTOM_SCANNER_VERSION: u32 = 6;
 /// non-empty" is NOT available — the closure needs the resolved graph, and this
 /// hash is computed before resolution. The auto-install path (`nub run`) does not
 /// pay it at all: it passes no CLI flags, which skips the settings-hash check.
-pub(crate) const GVS_EJECT_ALGO_VERSION: u32 = 1;
+pub(crate) const GVS_EJECT_ALGO_VERSION: u32 = 2;
 
 /// THE single source of truth for a phantom sidecar's location: the versioned
 /// subdir `<phantom_cache_dir>/s<PHANTOM_SCANNER_VERSION>/<fingerprint>.json`.

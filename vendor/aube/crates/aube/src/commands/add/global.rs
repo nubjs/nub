@@ -4,8 +4,10 @@ use std::collections::BTreeMap;
 
 pub(super) struct GlobalAddOptions {
     pub(super) allow_build: Vec<String>,
+    pub(super) allow_similar_name: bool,
+    pub(super) allow_new_name: bool,
     pub(super) allow_low_downloads: bool,
-    pub(super) dangerously_allow_all_builds: bool,
+    pub(super) dangerously_allow_all_builds: Option<bool>,
     pub(super) deny_build: Vec<String>,
     /// An explicitly named pnpmfile survives the hop into the throwaway
     /// global install dir. Only the cwd-DEFAULT discovery is meaningless
@@ -17,7 +19,8 @@ pub(super) struct GlobalAddOptions {
     /// temporary directory instead of one beside the user's project.
     pub(super) pnpmfile: Option<std::path::PathBuf>,
     pub(super) global_pnpmfile: Option<std::path::PathBuf>,
-    pub(super) ignore_pnpmfile: bool,
+    pub(super) ignore_pnpmfile: Option<bool>,
+    pub(super) ignore_scripts: Option<bool>,
 }
 
 /// `aube add -g <pkg>...` — install into an isolated global install dir
@@ -45,7 +48,7 @@ pub(super) async fn run_global(
 ) -> miette::Result<()> {
     use crate::commands::global;
 
-    let mut layout = global::GlobalLayout::resolve()?;
+    let mut layout = global::GlobalLayout::resolve_for_write()?;
     let install_dir_raw = global::create_install_dir(&layout.pkg_dir)?;
 
     // Canonicalize both the install dir and the layout's pkg dir so the
@@ -58,7 +61,7 @@ pub(super) async fn run_global(
     // orphan install dirs or leave duplicate hash pointers behind.
     // Use `dirs::canonicalize` (not `std::fs::canonicalize`) so the
     // result on Windows is a plain drive path, not the `\\?\C:\…`
-    // verbatim form. `link_bin_entries` later concatenates this dir
+    // verbatim form. `create_bin_link` later concatenates this dir
     // into the relative bin-shim target via `%~dp0\{rel}`; a verbatim
     // prefix in `{rel}` produces a path neither `cmd.exe` nor Node can
     // resolve and surfaces as `Cannot find module '<bin>\?\<target>'`.
@@ -137,12 +140,15 @@ async fn run_global_inner(
     use crate::commands::global;
     let GlobalAddOptions {
         allow_build,
+        allow_similar_name,
+        allow_new_name,
         allow_low_downloads,
         dangerously_allow_all_builds,
         deny_build,
         pnpmfile,
         global_pnpmfile,
         ignore_pnpmfile,
+        ignore_scripts,
     } = options;
 
     // Seed a minimal package.json so the resolver has a project to work
@@ -189,11 +195,15 @@ async fn run_global_inner(
         packages: packages.to_vec(),
         save_dev: false,
         save_exact: true,
+        no_save_exact: false,
         global: false,
         save_optional: false,
-        ignore_scripts: false,
+        ignore_scripts,
         no_save: false,
         save_peer: false,
+        save_types: false,
+        // A global add never follows a project's `saveTypes`.
+        no_save_types: true,
         save_workspace_protocol: false,
         no_save_workspace_protocol: false,
         // The throwaway install dir is never a workspace root, but
@@ -227,16 +237,19 @@ async fn run_global_inner(
         // install" even when the user explicitly approved the dep
         // (see Discussion #617).
         allow_build,
-        dangerously_allow_all_builds,
+        dangerously_allow_all_builds: dangerously_allow_all_builds == Some(true),
+        no_dangerously_allow_all_builds: dangerously_allow_all_builds == Some(false),
         // Same contract as `allow_build`, but force-denies matching
         // packages so global installs can satisfy `strictDepBuilds=true`
         // while keeping selected lifecycle scripts skipped.
         deny_build,
         // The synthetic inner `run()` is the one that actually fires
         // the supply-chain gate (`add` only checks once, in the main
-        // path). Forward the outer caller's `--allow-low-downloads`
-        // through so `aube add -g --allow-low-downloads <pkg>` skips
-        // the prompt as expected.
+        // path). Forward the outer caller's overrides through so
+        // `aube add -g --allow-similar-name <pkg>` skips the prompt as
+        // expected.
+        allow_similar_name,
+        allow_new_name,
         allow_low_downloads,
         // Propagate the outer caller's flag groups through so the inner
         // run()'s `install_overrides()` calls reset the global slots to the

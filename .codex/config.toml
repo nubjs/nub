@@ -6,16 +6,13 @@ CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS = "1"
 
 [mcp_servers.lat]
 command = "npx"
-args = ["--yes", "lat.md@0.12.2", "mcp"]
+args = ["--yes", "--ignore-scripts", "lat.md@0.12.2", "mcp"]
 startup_timeout_sec = 60
 tool_timeout_sec = 600
 
 [mcp_servers.chrome-devtools]
-command = "npx"
-args = [
-    "-y",
-    "chrome-devtools-mcp@latest",
-]
+command = "node"
+args = ["scripts/chrome-devtools-mcp.mjs"]
 
 [mcp_servers.chrome-devtools.tools.evaluate_script]
 approval_mode = "approve"

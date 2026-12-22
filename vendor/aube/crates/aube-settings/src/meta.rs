@@ -85,6 +85,19 @@ pub fn token_names(raw: &str) -> Vec<&str> {
     found
 }
 
+/// Where a declared source of a setting is read, when the generated accessor
+/// does not read it.
+#[derive(Debug, Clone, Copy)]
+pub enum ReadBy {
+    /// `code` appears in `file` (relative to `crates/`), outside comments.
+    Code {
+        file: &'static str,
+        code: &'static str,
+    },
+    /// The source is accepted and changes nothing, for this reason.
+    Nothing(&'static str),
+}
+
 /// Metadata for one setting. Every field is `'static` because the
 /// containing `SETTINGS` slice is a `const` built from string
 /// literals at compile time.
@@ -118,16 +131,11 @@ pub struct SettingMeta {
     pub workspace_yaml_keys: &'static [&'static str],
     /// Example invocations
     pub examples: &'static [&'static str],
-    /// Escape hatch for the workspace-level accessor audit in
-    /// `tests/accessor_audit.rs`. `true` means "this setting is
-    /// honored but not via its generated `resolved::<name>` typed
-    /// accessor" — e.g. read through `std::env::var` behind a
-    /// hand-rolled `LazyLock`, looked up in `NpmConfig` by string
-    /// key, or accepted for pnpm parity with no behavior wired.
-    /// Default `false`; the audit fails CI when a setting with a
-    /// supported scalar type has no `resolved::<name>` call site
-    /// anywhere in the workspace and this flag is not set.
-    pub typed_accessor_unused: bool,
+    /// Who reads each declared source (`cli`, `env`, `npmrc`,
+    /// `workspaceYaml`), for a setting with no `resolved::<name>` caller.
+    /// Empty when the typed accessor is the reader. Audited in
+    /// `tests/accessor_audit.rs`.
+    pub read_by: &'static [(&'static str, ReadBy)],
     /// Marks a setting as part of the npm-shared `.npmrc` surface:
     /// npm (and yarn / pnpm) read it from `.npmrc` too, so
     /// `aube config set` writes it there to keep the multi-tool
@@ -211,10 +219,16 @@ pub fn unsupported_for_key(key: &str) -> Option<&'static SettingMeta> {
     })
 }
 
+/// The setting an `.npmrc` key names: `key[]` is one element of `key`'s list.
+pub fn npmrc_base_key(key: &str) -> &str {
+    key.strip_suffix("[]").unwrap_or(key)
+}
+
 /// Whether an `.npmrc` key spells a `layout`-flagged setting, under any of
 /// its aliases. Lets a caller filtering `.npmrc` entries by key — where no
 /// [`SettingMeta`] is in hand — ask the layout question.
 pub fn is_layout_npmrc_key(key: &str) -> bool {
+    let key = npmrc_base_key(key);
     SETTINGS
         .iter()
         .any(|meta| meta.layout && meta.npmrc_keys.contains(&key) && is_supported(meta.name))

@@ -19,22 +19,22 @@ pub use detect::{
 pub use drift::DriftStatus;
 pub use io::{
     Error, LockfileKind, ParseOptions, active_lockfile_has_conflict_markers, aube_lock_filename,
-    build_canonical_map, detect_existing_lockfile_kind, parse_for_import, parse_json,
-    parse_lockfile, parse_lockfile_with_kind, parse_lockfile_with_kind_and_options,
-    pnpm_lock_filename, read_lockfile, write_lockfile, write_lockfile_as,
+    build_canonical_map, detect_existing_lockfile_kind, lockfile_to_read, parse_for_import,
+    parse_json, parse_lockfile, parse_lockfile_with_kind, parse_lockfile_with_kind_and_options,
+    pnpm_lock_filename, read_lockfile, rewrite_lockfile_as, write_lockfile, write_lockfile_as,
     write_lockfile_preserving_existing,
 };
 pub(crate) use io::{atomic_write_lockfile, current_git_branch};
 pub use merge::{MergeReport, merge_branch_lockfiles};
-pub(crate) use source::normalize_git_fragment;
 pub use source::{
     GitSource, HostedGit, HostedGitHost, LocalSource, RemoteTarballSource, git_commits_match,
-    parse_git_spec, parse_hosted_git, parse_hosted_git_tarball, resolve_dep_edge,
+    git_remote_urls, parse_git_spec, parse_hosted_git, parse_hosted_git_tarball, resolve_dep_edge,
     shared_local_dep_path,
 };
 
 pub(crate) const EXTRA_PRESERVE_TARBALL_URL: &str = "__aube_preserve_tarball_url";
 
+use aube_util::overrides::OverrideMap;
 use smallvec::SmallVec;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -66,7 +66,7 @@ pub struct LockfileGraph {
     /// re-running the resolver. The resolver parses these into
     /// `override_rule::OverrideRule`s at the start of each resolve
     /// pass.
-    pub overrides: BTreeMap<String, String>,
+    pub overrides: OverrideMap,
     /// pnpm's top-level `packageExtensionsChecksum:` — a `sha256-`
     /// prefixed `object-hash` of the effective `packageExtensions`
     /// config. Lets pnpm detect that the extensions changed (and the
@@ -311,6 +311,149 @@ pub enum DepType {
     Optional,
 }
 
+/// Which section a name declared in several of a project's dependency
+/// sections is installed from. A name counted twice would get two
+/// `DirectDep` rows, and the linker's parallel step 2 would race to create
+/// the same `node_modules/<name>` symlink from two tasks, producing an
+/// `EEXIST` on the loser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SectionPrecedence {
+    /// pnpm's `getWantedDependencies`: `optionalDependencies`, then
+    /// `dependencies`, then `devDependencies`. Optional outranks the rest for
+    /// the reason `aube_registry::drop_optional_overlap` gives, so a name in
+    /// `ignoredOptionalDependencies` gets no edge even when `dependencies`
+    /// lists it too, as pnpm's optional-dependency remover deletes it from
+    /// both.
+    #[default]
+    Pnpm,
+    /// npm's: Arborist loads a project's `dependencies`, then its
+    /// `optionalDependencies`, then its `devDependencies`, each replacing the
+    /// edge of the same name, so `devDependencies` wins, then
+    /// `optionalDependencies` (measured, npm 11.20, for the root, a member
+    /// and a linked directory alike).
+    Npm,
+    /// Yarn 1's `cleanDependencies`: pnpm's order of sections, but under the
+    /// first range in that order that is neither empty nor `*`, wherever it
+    /// was written (measured, 1.22.22). typescript-eslint v6's website-eslint
+    /// declares a package at 6.0.0 and as a 5.62.0 dev dependency, and its
+    /// yarn.lock holds only 6.0.0.
+    Yarn1,
+    /// Yarn 2 and later: pnpm's order of sections, under the range npm's order
+    /// picks, `devDependencies` then `optionalDependencies` then
+    /// `dependencies`, `*` included (measured, 4.9.1). A production install
+    /// re-resolves the `dependencies` range, which a lockfile cannot record.
+    YarnBerry,
+}
+
+impl SectionPrecedence {
+    /// The precedence of the package manager that writes `kind`.
+    pub fn of(kind: LockfileKind) -> Self {
+        match kind {
+            LockfileKind::Npm | LockfileKind::NpmShrinkwrap => Self::Npm,
+            LockfileKind::Yarn => Self::Yarn1,
+            LockfileKind::YarnBerry => Self::YarnBerry,
+            LockfileKind::Aube | LockfileKind::Pnpm | LockfileKind::Bun => Self::Pnpm,
+        }
+    }
+}
+
+/// The dependencies `manifest` declares, each name once, from the section
+/// `precedence` installs it from.
+///
+/// Under npm's precedence a name `is_workspace_member` accepts is the root's
+/// link to that member: Arborist gives the root a `workspace` edge for every
+/// member, and no declaration of the name replaces it, so it is installed in
+/// every mode, `--omit=dev` included. It counts once, as a production
+/// dependency declared in `dependencies`, else `optionalDependencies`, else
+/// `devDependencies`. Pass `|_| false` for any other importer.
+pub fn declared_dependencies<'m>(
+    manifest: &'m aube_manifest::PackageJson,
+    ignored_optional_dependencies: &'m BTreeSet<String>,
+    precedence: SectionPrecedence,
+    is_workspace_member: impl Fn(&str) -> bool + Copy + 'm,
+) -> impl Iterator<Item = (&'m String, &'m String, DepType)> + 'm {
+    let npm = precedence == SectionPrecedence::Npm;
+    // The range a name installs under: its own section's, except under Yarn.
+    let range = move |name: &str, own: &'m String| -> &'m String {
+        let (order, skip_unversioned) = match precedence {
+            SectionPrecedence::Pnpm | SectionPrecedence::Npm => return own,
+            SectionPrecedence::Yarn1 => (
+                [
+                    &manifest.optional_dependencies,
+                    &manifest.dependencies,
+                    &manifest.dev_dependencies,
+                ],
+                true,
+            ),
+            SectionPrecedence::YarnBerry => (
+                [
+                    &manifest.dev_dependencies,
+                    &manifest.optional_dependencies,
+                    &manifest.dependencies,
+                ],
+                false,
+            ),
+        };
+        order
+            .into_iter()
+            .filter_map(|section| section.get(name))
+            .find(|r| !skip_unversioned || (!r.is_empty() && r.as_str() != "*"))
+            .unwrap_or(own)
+    };
+    let member = move |name: &str| npm && is_workspace_member(name);
+    let in_production = move |name: &str| manifest.dependencies.contains_key(name);
+    let in_optional = move |name: &str| manifest.optional_dependencies.contains_key(name);
+    let in_dev = move |name: &str| npm && manifest.dev_dependencies.contains_key(name);
+    let production = manifest
+        .dependencies
+        .iter()
+        .filter(move |(name, _)| {
+            member(name.as_str()) || (!in_optional(name.as_str()) && !in_dev(name.as_str()))
+        })
+        .map(move |(name, own)| (name, range(name, own), DepType::Production));
+    let dev = manifest
+        .dev_dependencies
+        .iter()
+        .filter(move |(name, _)| {
+            if member(name.as_str()) {
+                !in_production(name.as_str()) && !in_optional(name.as_str())
+            } else {
+                npm || if in_optional(name.as_str()) {
+                    ignored_optional_dependencies.contains(*name)
+                } else {
+                    !in_production(name.as_str())
+                }
+            }
+        })
+        .map(move |(name, own)| {
+            let section = if member(name.as_str()) {
+                DepType::Production
+            } else {
+                DepType::Dev
+            };
+            (name, range(name, own), section)
+        });
+    let optional = manifest
+        .optional_dependencies
+        .iter()
+        .filter(move |(name, _)| {
+            if member(name.as_str()) {
+                !in_production(name.as_str())
+            } else {
+                !ignored_optional_dependencies.contains(*name) && !in_dev(name.as_str())
+            }
+        })
+        .map(move |(name, own)| {
+            let section = if member(name.as_str()) {
+                DepType::Production
+            } else {
+                DepType::Optional
+            };
+            (name, range(name, own), section)
+        });
+    production.chain(dev).chain(optional)
+}
+
 /// Render a `DepType` as the matching `package.json` field name
 /// (`dependencies` / `devDependencies` / `optionalDependencies`).
 /// Single source of truth so drift diagnostics, install summaries,
@@ -486,6 +629,11 @@ pub struct LockedPackage {
     pub peer_dependencies: BTreeMap<String, String>,
     /// `peerDependenciesMeta` entries, keyed by peer name.
     pub peer_dependencies_meta: BTreeMap<String, PeerDepMeta>,
+    /// Peers named only in `peerDependenciesMeta`, which the resolver lists in
+    /// `peer_dependencies` with a `*` range as pnpm does. pnpm 9 and 10 never
+    /// hoist one of these to supply it. Empty for a package read back from a
+    /// lockfile, which records both kinds alike.
+    pub meta_only_peers: BTreeSet<String>,
     /// The dep_path key used in the lockfile. For packages with resolved
     /// peer contexts this includes the suffix, e.g.
     /// `"styled-components@6.1.0(react@18.2.0)"`.
@@ -707,7 +855,7 @@ impl LockedPackage {
     pub fn source_approval_key(&self) -> Option<String> {
         self.local_source
             .as_ref()
-            .map(|source| format!("{}@{}", self.registry_name(), source.specifier()))
+            .map(|source| format!("{}@{}", self.registry_name(), source.pnpm_specifier()))
     }
 
     /// Every exact-source approval key: [`Self::source_approval_key`] first,
@@ -764,6 +912,7 @@ mod locked_package_tests {
             optional_dependencies: BTreeMap::new(),
             peer_dependencies: BTreeMap::new(),
             peer_dependencies_meta: BTreeMap::new(),
+            meta_only_peers: BTreeSet::new(),
             dep_path: "pkg@1.0.0".to_string(),
             local_source: None,
             os: PlatformList::default(),
@@ -864,6 +1013,17 @@ mod locked_package_tests {
             pkg.source_approval_key(),
             Some("pkg@file:vendor/pkg".to_string())
         );
+    }
+
+    #[test]
+    fn source_approval_key_normalizes_a_local_path() {
+        let mut pkg = pkg();
+        pkg.local_source = Some(LocalSource::Directory(PathBuf::from("./vendor/pkg")));
+        assert_eq!(
+            pkg.source_approval_key(),
+            Some("pkg@file:vendor/pkg".to_string())
+        );
+        assert_eq!(pkg.source_approval_keys(), ["pkg@file:vendor/pkg"]);
     }
 
     #[test]
@@ -1001,7 +1161,11 @@ impl LockfileGraph {
             let Some(pkg) = self.packages.get(&dep_path) else {
                 continue;
             };
-            for (child_name, child_version) in &pkg.dependencies {
+            // Readers mirror active optional edges into `dependencies`; a graph
+            // built by hand need not.
+            for (child_name, child_version) in
+                pkg.dependencies.iter().chain(&pkg.optional_dependencies)
+            {
                 // Resolve across reader conventions (yarn full dep_path,
                 // npm/pnpm tail, git/tarball URL); `None` = edge outside the
                 // graph, skip. A raw `name@tail` reconstruction doubled the
@@ -1177,6 +1341,105 @@ impl LockfileGraph {
         depths
     }
 
+    /// The package each name resolves to from a hidden hoist tree, one per
+    /// name, in claim order. `select` gates the names.
+    ///
+    /// Claim order mirrors pnpm's hoist sort ("by depth and then
+    /// alphabetically"): root direct dependencies reserve their name first,
+    /// then the SHALLOWEST copy of each remaining name wins, dep_path breaking
+    /// a tie. Sweeping `packages` instead claims in dep_path order, which
+    /// tracks nothing about the graph — `1.0.0` beats `2.0.0` while `10.0.0`
+    /// beats `9.0.0`. Shallowest-wins reproduces what a hoisted npm install
+    /// leaves at top level, which is the resolution a phantom-importing author
+    /// relied on.
+    ///
+    /// Divergence from pnpm: pnpm ranks a candidate by its PARENT's depth and
+    /// ties on the parent's node id; this ranks by the candidate's own depth
+    /// and ties on its own dep_path. Root priority is NOT a divergence — pnpm
+    /// pre-reserves the root importer's aliases the same way.
+    pub fn hoist_order(&self, select: &dyn Fn(&str) -> bool) -> Vec<(&str, &LockedPackage)> {
+        let mut claimed: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut packages = Vec::new();
+        for direct in self.root_deps() {
+            let Some((dep_path, pkg)) = self.packages.get_key_value(&direct.dep_path) else {
+                continue;
+            };
+            if pkg.local_source.is_some() || !select(&pkg.name) {
+                continue;
+            }
+            if claimed.insert(pkg.name.as_str()) {
+                packages.push((dep_path.as_str(), pkg));
+            }
+        }
+
+        let depths = self.dependency_depths();
+        let mut candidates: Vec<(&str, &LockedPackage)> = self
+            .packages
+            .iter()
+            .filter(|(_, pkg)| pkg.local_source.is_none() && select(&pkg.name))
+            .map(|(dep_path, pkg)| (dep_path.as_str(), pkg))
+            .collect();
+        // Unreachable sorts last rather than being dropped: it is still a real
+        // package in the graph, and a name nothing else claims should get its
+        // alias rather than none at all.
+        candidates.sort_by(|(a, _), (b, _)| {
+            let a_depth = depths.get(a).copied().unwrap_or(usize::MAX);
+            let b_depth = depths.get(b).copied().unwrap_or(usize::MAX);
+            a_depth.cmp(&b_depth).then_with(|| a.cmp(b))
+        });
+        for (dep_path, pkg) in candidates {
+            if claimed.insert(pkg.name.as_str()) {
+                packages.push((dep_path, pkg));
+            }
+        }
+        packages
+    }
+
+    /// Link each optional peer a package declares but the graph leaves
+    /// unresolved to the copy a hidden hoist tree would expose to it. pnpm
+    /// resolves a peer only from the package's ancestors, and the package then
+    /// reaches a copy elsewhere in the tree through the hidden hoist, which a
+    /// package in a shared store can't see. `hoisted` is the names the hoist
+    /// admits. Only packages already in the graph are linked, so the graph has
+    /// to be filtered to the host first, or a copy reached only through another
+    /// platform's package could win.
+    pub fn link_unresolved_optional_peers(&mut self, hoisted: &dyn Fn(&str) -> bool) {
+        let wanted: BTreeSet<&str> = self
+            .packages
+            .values()
+            .flat_map(|pkg| {
+                pkg.peer_dependencies_meta
+                    .iter()
+                    .filter(|(name, meta)| meta.optional && !pkg.dependencies.contains_key(*name))
+                    .map(|(name, _)| name.as_str())
+            })
+            .collect();
+        if wanted.is_empty() {
+            return;
+        }
+        let targets: BTreeMap<String, String> = self
+            .hoist_order(&|name| wanted.contains(name) && hoisted(name))
+            .into_iter()
+            .map(|(dep_path, pkg)| {
+                let edge = dep_path
+                    .strip_prefix(&format!("{}@", pkg.name))
+                    .unwrap_or(dep_path);
+                (pkg.name.clone(), edge.to_string())
+            })
+            .collect();
+        for pkg in self.packages.values_mut() {
+            let links: Vec<(String, String)> = pkg
+                .peer_dependencies_meta
+                .iter()
+                .filter(|(name, meta)| {
+                    meta.optional && **name != pkg.name && !pkg.dependencies.contains_key(*name)
+                })
+                .filter_map(|(name, _)| Some((name.clone(), targets.get(name)?.clone())))
+                .collect();
+            pkg.dependencies.extend(links);
+        }
+    }
+
     /// Clone only the `packages` entries whose keys are in `reachable`.
     /// Paired with `transitive_closure` to produce the pruned
     /// `LockfileGraph.packages` for `filter_deps` / `subset_to_importer`.
@@ -1189,6 +1452,25 @@ impl LockfileGraph {
             .filter(|(dep_path, _)| reachable.contains(*dep_path))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect()
+    }
+
+    /// The graph restricted to what some importer reaches. A lockfile can still
+    /// carry an entry nothing requests; Yarn 1 and pnpm install none, and the
+    /// install drops it through [`Self::retain_reached`], the same walk.
+    pub fn reached(&self) -> LockfileGraph {
+        self.filter_deps(|_| true)
+    }
+
+    /// Drop every package no importer reaches, in place.
+    pub fn retain_reached(&mut self) {
+        let reached = self.transitive_closure(
+            self.importers
+                .values()
+                .flatten()
+                .map(|dep| dep.dep_path.as_str()),
+        );
+        self.packages
+            .retain(|dep_path, _| reached.contains(dep_path));
     }
 
     /// Produce a new `LockfileGraph` containing only the direct deps that match
@@ -1351,10 +1633,15 @@ impl LockfileGraph {
                 LocalSource::Git(_) | LocalSource::RemoteTarball(_) => continue,
             };
             *path = rebase(path);
-            // A peer-context suffix after the hashed base stays as it was.
-            if let Some(rest) = key.strip_prefix(&old_base) {
-                renames.insert(key.clone(), format!("{}{rest}", local.dep_path(&pkg.name)));
-            }
+            // A peer-context suffix after the base stays as it was. The pnpm
+            // reader keeps a transitive-only local under its raw key
+            // (`foo@file:../lib.tgz`), which names a different package in
+            // each frame, so it takes the hashed key too.
+            let rest = key.strip_prefix(&old_base).unwrap_or_else(|| {
+                let tail = key.strip_prefix(&format!("{}@", pkg.name)).unwrap_or(key);
+                tail.find('(').map_or("", |i| &tail[i..])
+            });
+            renames.insert(key.clone(), format!("{}{rest}", local.dep_path(&pkg.name)));
         }
         renames.retain(|old, new| old != new);
         if renames.is_empty() {
@@ -1738,5 +2025,146 @@ mod graph_traversal_tests {
         let depths = g.dependency_depths();
         assert_eq!(depths.get("reachable@1.0.0"), Some(&0));
         assert_eq!(depths.get("orphan@1.0.0"), None);
+    }
+}
+
+#[cfg(test)]
+mod section_precedence_tests {
+    use super::*;
+
+    fn picked(
+        precedence: SectionPrecedence,
+        ignored: &[&str],
+        members: &'static [&'static str],
+    ) -> Vec<(String, DepType)> {
+        let manifest: aube_manifest::PackageJson = serde_json::from_str(
+            r#"{
+                "dependencies": {"a": "1", "b": "1", "c": "1", "d": "1"},
+                "devDependencies": {"a": "2", "c": "2", "e": "2"},
+                "optionalDependencies": {"b": "3", "c": "3", "e": "3"}
+            }"#,
+        )
+        .unwrap();
+        let ignored = ignored.iter().map(|name| name.to_string()).collect();
+        let mut picked: Vec<_> = declared_dependencies(&manifest, &ignored, precedence, |name| {
+            members.contains(&name)
+        })
+        .map(|(name, _, section)| (name.clone(), section))
+        .collect();
+        picked.sort();
+        picked
+    }
+
+    /// Both Yarn majors keep pnpm's sections and take the range from another:
+    /// Yarn 1 the first that names a version in pnpm's order, Yarn 2 and later
+    /// the first in npm's.
+    #[test]
+    fn yarn_takes_a_name_s_range_from_its_own_order_of_sections() {
+        let manifest: aube_manifest::PackageJson = serde_json::from_str(
+            r#"{
+                "dependencies": {"star": "*", "empty": "", "own": "1.0.0", "both": "^6.0.0", "devstar": "^6.0.0"},
+                "devDependencies": {"star": "^2.0.0", "empty": "^3.0.0", "own": "^4.0.0", "opt": "^5.0.0", "devstar": "*"},
+                "optionalDependencies": {"opt": "*", "both": "7.0.0"}
+            }"#,
+        )
+        .unwrap();
+        let rows = |precedence| {
+            let mut rows: Vec<String> =
+                declared_dependencies(&manifest, &BTreeSet::new(), precedence, |_| false)
+                    .map(|(name, range, section)| format!("{name} {range} {section:?}"))
+                    .collect();
+            rows.sort();
+            rows
+        };
+        assert_eq!(
+            rows(SectionPrecedence::Pnpm),
+            [
+                "both 7.0.0 Optional",
+                "devstar ^6.0.0 Production",
+                "empty  Production",
+                "opt * Optional",
+                "own 1.0.0 Production",
+                "star * Production",
+            ]
+        );
+        assert_eq!(
+            rows(SectionPrecedence::Yarn1),
+            [
+                "both 7.0.0 Optional",
+                "devstar ^6.0.0 Production",
+                "empty ^3.0.0 Production",
+                "opt ^5.0.0 Optional",
+                "own 1.0.0 Production",
+                "star ^2.0.0 Production",
+            ]
+        );
+        assert_eq!(
+            rows(SectionPrecedence::YarnBerry),
+            [
+                "both 7.0.0 Optional",
+                "devstar * Production",
+                "empty ^3.0.0 Production",
+                "opt ^5.0.0 Optional",
+                "own ^4.0.0 Production",
+                "star ^2.0.0 Production",
+            ]
+        );
+    }
+
+    #[test]
+    fn each_name_counts_once_from_its_package_manager_s_section() {
+        use DepType::{Dev, Optional, Production};
+        let expect = |rows: &[(&str, DepType)]| -> Vec<(String, DepType)> {
+            rows.iter()
+                .map(|(name, t)| (name.to_string(), *t))
+                .collect()
+        };
+        assert_eq!(
+            picked(SectionPrecedence::Pnpm, &[], &[]),
+            expect(&[
+                ("a", Production),
+                ("b", Optional),
+                ("c", Optional),
+                ("d", Production),
+                ("e", Optional),
+            ])
+        );
+        assert_eq!(
+            picked(SectionPrecedence::Npm, &[], &[]),
+            expect(&[
+                ("a", Dev),
+                ("b", Optional),
+                ("c", Dev),
+                ("d", Production),
+                ("e", Dev),
+            ])
+        );
+        // pnpm removes an ignored optional dependency from every section but
+        // `devDependencies`.
+        assert_eq!(
+            picked(SectionPrecedence::Pnpm, &["b", "e"], &[]),
+            expect(&[
+                ("a", Production),
+                ("c", Optional),
+                ("d", Production),
+                ("e", Dev)
+            ])
+        );
+        // npm's root links a member under its name whatever declares it.
+        assert_eq!(
+            picked(SectionPrecedence::Npm, &[], &["a", "e"]),
+            expect(&[
+                ("a", Production),
+                ("b", Optional),
+                ("c", Dev),
+                ("d", Production),
+                ("e", Production),
+            ])
+        );
+        // pnpm links a member by `workspace:` only.
+        assert_eq!(
+            picked(SectionPrecedence::Pnpm, &[], &["a", "e"]),
+            picked(SectionPrecedence::Pnpm, &[], &[])
+        );
     }
 }

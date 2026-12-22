@@ -1,10 +1,15 @@
-# Dependency build approvals. pnpm 11+ reads allowBuilds; pnpm 9 and 10 read onlyBuiltDependencies.
+# No dependency install script runs, on any machine. Neither package needs one: esbuild's binary
+# and sharp's prebuilt libvips arrive as platform packages, and their scripts only re-check them
+# (sharp 0.35 dropped its script entirely). pnpm 11+, current pnpm 10 and Nub read `false` as an
+# explicit denial, which also outranks Nub's default-trust list. An older pnpm 10 without
+# allowBuilds builds nothing outside onlyBuiltDependencies, and ignoredBuiltDependencies skips
+# these two without a warning.
 # `packages` is required: pnpm 9 rejects a pnpm-workspace.yaml without it. This makes `.` the only workspace project, which is what it already is.
 packages:
   - .
 allowBuilds:
-  esbuild: true
-  sharp: true
-onlyBuiltDependencies:
+  esbuild: false
+  sharp: false
+ignoredBuiltDependencies:
   - esbuild
   - sharp

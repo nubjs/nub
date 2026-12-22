@@ -40,17 +40,15 @@ use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
 pub const PNPMFILE_MJS_NAME: &str = ".pnpmfile.mjs";
 pub const PNPMFILE_CJS_NAME: &str = ".pnpmfile.cjs";
 
-/// Whether [`detect`] probes the cwd-default `.pnpmfile.mjs` /
-/// `.pnpmfile.cjs` when no explicit `--pnpmfile` / `pnpm-workspace.yaml`
-/// `pnpmfilePath` override is given. Sourced from the engine context;
-/// defaults to `true` (upstream behavior). An embedder whose active
-/// package manager isn't pnpm — and for whom a stray cwd `.pnpmfile` is
-/// another tool's resolution-shaping config, not theirs to honor — sets
-/// `pnpmfile_default_enabled = false` on the context to gate the default
-/// arm off. The explicit `--pnpmfile` / `--global-pnpmfile` /
-/// workspace-yaml `pnpmfilePath` overrides are untouched: a path a user
-/// named on purpose still loads. See the brand-boundary note in nub's
-/// `engine_brand_preflight`.
+/// Whether [`Pnpmfiles::resolve`] reads the `pnpmfile` / `globalPnpmfile`
+/// settings and probes the cwd-default `.pnpmfile.mjs` / `.pnpmfile.cjs`.
+/// Sourced from the engine context; defaults to `true` (upstream
+/// behavior). An embedder whose active package manager isn't pnpm — and
+/// for whom a pnpmfile is another tool's resolution-shaping config, not
+/// theirs to honor — sets `pnpmfile_default_enabled = false` on the
+/// context. A `--pnpmfile` / `--global-pnpmfile` path is untouched: a
+/// path named on the command line still loads. See the brand-boundary
+/// note in nub's `engine_brand_preflight`.
 fn pnpmfile_default_enabled() -> bool {
     aube_util::engine_context().pnpmfile_default_enabled
 }
@@ -98,109 +96,238 @@ const HOOK_LOG_SENTINEL: &str = "__AUBE_HOOK_LOG__ ";
 /// it verbatim on its own stdout, which is where pnpm puts it.
 const HOOK_STDOUT_SENTINEL: &str = "__AUBE_HOOK_STDOUT__ ";
 
-/// Return the path to the project's pnpmfile if one exists.
+/// The pnpmfiles a command runs, resolved as pnpm's `requireHooks` does:
+/// the global one first, then the project's.
 ///
-/// Override precedence is `cli > workspace_yaml > default`:
-/// * `cli_pnpmfile` mirrors pnpm's `--pnpmfile <path>` flag — relative
-///   paths resolve against `cwd`. A typo here is a hard miss (returns
-///   `None`) with a warning so the user notices.
-/// * `workspace_pnpmfile_path` is the `pnpmfilePath` override from
-///   `pnpm-workspace.yaml` (pnpm v10 lets users keep the hook file
-///   outside the project root). Same hard-miss semantics on a typo.
-/// * Otherwise: `cwd/.pnpmfile.mjs` (preferred) or `cwd/.pnpmfile.cjs`,
-///   *unless* the cwd-default is gated off via the engine context's
-///   `pnpmfile_default_enabled` (a non-pnpm embedder treating a
-///   stray `.pnpmfile` as another tool's config). The missing-default
-///   case stays silent because "no pnpmfile" is the common case, not a
-///   misconfiguration.
-pub fn detect(
-    cwd: &Path,
-    cli_pnpmfile: Option<&Path>,
-    workspace_pnpmfile_path: Option<&str>,
-) -> Option<PathBuf> {
-    // Every path this returns is handed to a `node -e` shim that
-    // `require()`s it, and Node cannot dereference a Windows verbatim
-    // path: `path.resolve(r"\\?\C:\…")` mangles the prefix and the
-    // require dies with `EISDIR … lstat 'C:'`. `cwd` here is whatever
-    // the command resolved as its project root, which on some paths is
-    // already canonicalized (and so verbatim), so strip on the way out
-    // rather than trusting every producer.
-    let plain = aube_util::path::strip_verbatim_prefix;
-    if let Some(rel) = cli_pnpmfile {
-        let p = if rel.is_absolute() {
-            plain(rel)
-        } else {
-            plain(&cwd.join(rel))
+/// The project's are what `--pnpmfile` names, else the `pnpmfile` setting
+/// (one path or several), else the cwd-default `.pnpmfile.mjs` (preferred)
+/// or `.pnpmfile.cjs`. A named file replaces the default rather than joining
+/// it. The global one is `--global-pnpmfile`, else the `globalPnpmfile`
+/// setting. A named path resolves against `cwd` (`~/` against the home
+/// directory), and a named file that is missing is an error, as in pnpm 10
+/// and 11; only the default may be absent.
+///
+/// None run when `--ignore-pnpmfile` says so, or, with no such flag, the
+/// `ignorePnpmfile` setting. The engine context's `pnpmfile_default_enabled`
+/// (off for a non-pnpm embedder, for whom a pnpmfile is another tool's
+/// resolution-shaping config) gates the default and all three settings. A
+/// path named on the command line still loads.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Pnpmfiles {
+    pub global: Option<PathBuf>,
+    /// Each file once, in the order named: the files hooks run from and the
+    /// files `pnpmfileChecksum` hashes are this one list.
+    pub local: Vec<PathBuf>,
+    /// None run because `ignorePnpmfile` (or the flag) said so.
+    pub ignored: bool,
+}
+
+/// A command's three pnpmfile flags, carried as one value so a path that
+/// resolves pnpmfiles cannot drop one of them.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PnpmfileFlags {
+    /// `--ignore-pnpmfile[=BOOL]`.
+    pub ignore: Option<bool>,
+    /// `--pnpmfile`.
+    pub local: Option<PathBuf>,
+    /// `--global-pnpmfile`.
+    pub global: Option<PathBuf>,
+}
+
+impl PnpmfileFlags {
+    /// The pnpmfiles these flags select at `cwd`.
+    pub fn resolve(&self, cwd: &Path) -> Result<Pnpmfiles> {
+        Pnpmfiles::resolve(
+            cwd,
+            self.ignore,
+            self.local.as_deref(),
+            self.global.as_deref(),
+        )
+    }
+
+    /// The same flags with relative paths anchored at `cwd`, for a command
+    /// that resolves them again from another directory (a workspace root
+    /// stamping a member's update). `~/` paths stay home-relative.
+    pub fn anchored(&self, cwd: &Path) -> Self {
+        let anchor = |path: &Option<PathBuf>| {
+            path.as_ref().map(|p| {
+                let home_relative = p
+                    .to_str()
+                    .is_some_and(|s| s.starts_with("~/") || s.starts_with("~\\"));
+                if p.is_absolute() || home_relative {
+                    p.clone()
+                } else {
+                    cwd.join(p)
+                }
+            })
         };
-        if !p.is_file() {
-            tracing::warn!(
-                code = aube_codes::warnings::WARN_AUBE_PNPMFILE_NOT_FOUND,
-                "--pnpmfile override {:?} points at a missing file — hooks will not run",
-                p.display().to_string(),
-            );
-            return None;
+        Self {
+            ignore: self.ignore,
+            local: anchor(&self.local),
+            global: anchor(&self.global),
         }
-        return Some(p);
     }
-    if let Some(rel) = workspace_pnpmfile_path {
-        let p = plain(&cwd.join(rel));
-        if !p.is_file() {
-            tracing::warn!(
-                code = aube_codes::warnings::WARN_AUBE_PNPMFILE_NOT_FOUND,
-                "pnpmfilePath override {:?} (from pnpm-workspace.yaml) points at a missing file — hooks will not run",
-                p.display().to_string(),
-            );
-            return None;
-        }
-        return Some(p);
-    }
-    // The cwd-default arm is gated by the embedder seam: under a
-    // non-pnpm incumbent a stray `.pnpmfile` is another tool's
-    // resolution-shaping config and is not honored. Explicit overrides
-    // above are unaffected.
-    if !pnpmfile_default_enabled() {
-        return None;
-    }
-    default_path(cwd).map(|p| plain(&p))
 }
 
-/// Resolve `--global-pnpmfile <path>`. Unlike [`detect`], there is no
-/// default location for the global pnpmfile — pnpm requires the path
-/// to be passed explicitly. Relative paths resolve against `cwd` (so
-/// `--global-pnpmfile=../hooks.cjs` works the same as in pnpm). A typo
-/// is a hard miss with a warning, matching the local-pnpmfile shape.
-pub fn detect_global(cwd: &Path, cli_global: Option<&Path>) -> Option<PathBuf> {
-    let rel = cli_global?;
-    // Non-verbatim for the same reason as [`detect`].
-    let p = if rel.is_absolute() {
-        aube_util::path::strip_verbatim_prefix(rel)
-    } else {
-        aube_util::path::strip_verbatim_prefix(&cwd.join(rel))
-    };
-    if !p.is_file() {
-        tracing::warn!(
-            code = aube_codes::warnings::WARN_AUBE_PNPMFILE_NOT_FOUND,
-            "--global-pnpmfile override {:?} points at a missing file — global hooks will not run",
-            p.display().to_string(),
-        );
-        return None;
-    }
-    Some(p)
+/// What a reused pnpm lockfile's `pnpmfileChecksum` has to say for the
+/// lockfile to stand, as pnpm's `getOutdatedLockfileSetting` decides it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LockfileChecksum {
+    /// The checksum of the running project's pnpmfiles; `None` when none of
+    /// them exports hooks, so none is recorded.
+    Expected(Option<String>),
+    /// Not compared: pnpm 11 leaves a recorded checksum standing for a run
+    /// that skips the pnpmfile with `ignorePnpmfile`.
+    Unchecked,
 }
 
-/// Order pnpm runs hook files in: global first, then local. Local hook
-/// mutations land on top of global ones so a project can override its
-/// org-wide rules. Use this to flatten the (`global`, `local`) pair into
-/// a single iteration order at every call site.
-pub fn ordered_paths(global: Option<&Path>, local: Option<&Path>) -> Vec<PathBuf> {
-    let mut paths = Vec::with_capacity(2);
-    if let Some(p) = global {
-        paths.push(p.to_path_buf());
+impl Pnpmfiles {
+    /// The pnpmfiles to run at `cwd`. `ignore` is `--ignore-pnpmfile[=BOOL]`.
+    pub fn resolve(
+        cwd: &Path,
+        ignore: Option<bool>,
+        cli: Option<&Path>,
+        cli_global: Option<&Path>,
+    ) -> Result<Self> {
+        let none_run = Self {
+            ignored: true,
+            ..Self::default()
+        };
+        if ignore == Some(true) {
+            return Ok(none_run);
+        }
+        let configured = pnpmfile_default_enabled();
+        let (local, global, ignored) = if configured {
+            crate::commands::with_settings_ctx(cwd, |ctx| {
+                (
+                    aube_settings::resolved::pnpmfile(ctx),
+                    aube_settings::resolved::global_pnpmfile(ctx),
+                    aube_settings::resolved::ignore_pnpmfile(ctx),
+                )
+            })
+        } else {
+            (None, None, false)
+        };
+        if ignore.unwrap_or(ignored) {
+            return Ok(none_run);
+        }
+        Self::from_names(
+            cwd,
+            cli.map(|p| vec![p.to_path_buf()])
+                .or_else(|| local.map(|names| names.into_iter().map(PathBuf::from).collect())),
+            cli_global
+                .map(Path::to_path_buf)
+                .or_else(|| global.map(PathBuf::from)),
+            configured,
+            aube_util::env::home_dir().as_deref(),
+        )
     }
-    if let Some(p) = local {
-        paths.push(p.to_path_buf());
+
+    fn from_names(
+        cwd: &Path,
+        local: Option<Vec<PathBuf>>,
+        global: Option<PathBuf>,
+        default_enabled: bool,
+        home: Option<&Path>,
+    ) -> Result<Self> {
+        // Every path here reaches a `node -e` shim that `require()`s it, and
+        // Node cannot dereference a Windows verbatim path: `path.resolve(r"\\?\C:\…")`
+        // mangles the prefix and the require dies with `EISDIR … lstat 'C:'`.
+        // `cwd` is sometimes canonicalized (and so verbatim), so strip on the
+        // way out rather than trusting every producer.
+        let plain = aube_util::path::strip_verbatim_prefix;
+        let named = |name: &Path| {
+            let home_relative = name
+                .to_str()
+                .and_then(|n| n.strip_prefix("~/").or_else(|| n.strip_prefix("~\\")));
+            let path = match (home_relative, home) {
+                (Some(rest), Some(home)) => home.join(rest),
+                _ => cwd.join(name),
+            };
+            let path = plain(&path);
+            if path.is_file() {
+                Ok(path)
+            } else {
+                Err(miette!(
+                    code = aube_codes::errors::ERR_AUBE_PNPMFILE_NOT_FOUND,
+                    "pnpmfile at \"{}\" is not found",
+                    path.display()
+                ))
+            }
+        };
+        let mut local: Vec<PathBuf> = match local {
+            Some(names) => names
+                .iter()
+                .map(PathBuf::as_path)
+                .map(&named)
+                .collect::<Result<_>>()?,
+            None if default_enabled => default_path(cwd).map(|p| plain(&p)).into_iter().collect(),
+            None => Vec::new(),
+        };
+        let mut seen = std::collections::HashSet::new();
+        local.retain(|path| seen.insert(path.clone()));
+        let global = global.as_deref().map(named).transpose()?;
+        Ok(Self {
+            global,
+            local,
+            ignored: false,
+        })
     }
-    paths
+
+    /// The `pnpmfileChecksum` a lockfile reused for this run must record.
+    pub async fn lockfile_checksum(&self) -> LockfileChecksum {
+        if self.ignored && aube_util::engine_context().ignored_pnpmfile_keeps_checksum {
+            return LockfileChecksum::Unchecked;
+        }
+        LockfileChecksum::Expected(self.checksum().await)
+    }
+
+    /// pnpm's `pnpmfileChecksum`: the hash of the project's files, `None`
+    /// unless one of the files that run, the global one included, exports
+    /// hooks. A global file's hooks alone record the hash of no files. A file
+    /// that fails to load or read counts as hookless, with a warning. A
+    /// project file that is also the global one is hashed as pnpm 11 does;
+    /// pnpm 10 loads it once, as the global, and leaves it out.
+    pub async fn checksum(&self) -> Option<String> {
+        let mut hooked = false;
+        for path in self.ordered() {
+            match exports_hooks(&path).await {
+                Ok(exports) => hooked |= exports,
+                Err(e) => tracing::warn!(
+                    code = aube_codes::warnings::WARN_AUBE_PNPMFILE_CHECKSUM_FAILED,
+                    "failed to inspect pnpmfile {} for hooks: {e}",
+                    path.display()
+                ),
+            }
+        }
+        if !hooked {
+            return None;
+        }
+        let global_hashed = aube_util::engine_context().global_pnpmfile_duplicate_hashed;
+        hash_off_worker(self.hashed_files(global_hashed)).await
+    }
+
+    /// The files `pnpmfileChecksum` covers: the project's, less one that is
+    /// also the global file unless `global_hashed`.
+    fn hashed_files(&self, global_hashed: bool) -> Vec<PathBuf> {
+        self.local
+            .iter()
+            .filter(|path| global_hashed || self.global.as_ref() != Some(*path))
+            .cloned()
+            .collect()
+    }
+
+    /// The order pnpm runs them in: global first, so a project's hooks land
+    /// on top of org-wide ones. A file named twice runs once.
+    pub fn ordered(&self) -> Vec<PathBuf> {
+        let mut paths: Vec<PathBuf> = Vec::with_capacity(self.local.len() + 1);
+        for path in self.global.iter().chain(&self.local) {
+            if !paths.contains(path) {
+                paths.push(path.clone());
+            }
+        }
+        paths
+    }
 }
 
 /// The object at `root[key]`, or an empty one, so the walks below stay
@@ -1210,6 +1337,29 @@ loadPnpmfile(process.env.AUBE_PNPMFILE)
   });
 "#;
 
+/// `pnpmfile_checksum` on a blocking thread, since it reads with std I/O.
+async fn hash_off_worker(files: Vec<PathBuf>) -> Option<String> {
+    let hashed =
+        tokio::task::spawn_blocking(move || aube_lockfile::pnpm::pnpmfile_checksum(&files)).await;
+    match hashed {
+        Ok(Ok(sum)) => Some(sum),
+        Ok(Err(e)) => {
+            tracing::warn!(
+                code = aube_codes::warnings::WARN_AUBE_PNPMFILE_CHECKSUM_FAILED,
+                "failed to read a pnpmfile for checksum: {e}"
+            );
+            None
+        }
+        Err(e) => {
+            tracing::warn!(
+                code = aube_codes::warnings::WARN_AUBE_PNPMFILE_CHECKSUM_FAILED,
+                "pnpmfile checksum task failed: {e}"
+            );
+            None
+        }
+    }
+}
+
 /// Whether the pnpmfile, loaded the way pnpm loads it, exports a
 /// `hooks` object.
 ///
@@ -1252,13 +1402,13 @@ pub async fn exports_hooks(pnpmfile: &Path) -> Result<bool> {
 
 /// `pnpmfile_default_enabled` is a process-global embedder seam, so a test that
 /// flips it races every test that relies on its default under cargo's parallel
-/// runner — the reader observes the flipped value and `detect` returns `None`.
+/// runner — the reader observes the flipped value and finds no pnpmfile.
 /// Both sides of the seam take this lock.
 ///
 /// It lives at module scope, not inside `mod tests`, because the readers are
 /// NOT all in this file: every module of this crate shares one lib test binary,
 /// so `state`'s and `commands::install::settings`'s tests reach the same seam
-/// through `detect` and have to be able to take the same lock.
+/// through [`Pnpmfiles::resolve`] and have to be able to take the same lock.
 ///
 /// Restoring the seam from a trailing statement is not enough on its own
 /// either: a panic mid-body would skip it and leak the flipped value into the
@@ -1275,6 +1425,47 @@ pub(crate) fn default_gate_lock() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The checksum reads leave the async worker free. Opening a FIFO blocks
+    /// until a writer arrives, and on a one-thread runtime the writer is a
+    /// task on that same thread, so the hash completes only when the read
+    /// runs elsewhere.
+    #[cfg(unix)]
+    #[test]
+    fn checksum_reads_run_off_the_async_worker() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("hook.cjs");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated path for the call's duration.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (reader, writer) = (fifo.clone(), fifo.clone());
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let sum = rt.block_on(async move {
+                let write = tokio::spawn(async move { tokio::fs::write(writer, "x").await });
+                let sum = hash_off_worker(vec![reader]).await;
+                write.await.unwrap().unwrap();
+                sum
+            });
+            let _ = tx.send(sum);
+        });
+        let sum = rx.recv_timeout(std::time::Duration::from_secs(20));
+        if sum.is_err() {
+            // Release the reader blocked on the worker before failing.
+            let _ = std::fs::write(&fifo, "x");
+        }
+        let plain = dir.path().join("plain.cjs");
+        std::fs::write(&plain, "x").unwrap();
+        assert_eq!(
+            sum.expect("the checksum read blocked the async worker"),
+            aube_lockfile::pnpm::pnpmfile_checksum(&[plain]).ok()
+        );
+    }
 
     struct DefaultGateGuard {
         old: bool,
@@ -1295,148 +1486,154 @@ mod tests {
         }
     }
 
+    /// The default is `.pnpmfile.mjs`, else `.pnpmfile.cjs`, and may be absent.
     #[test]
-    fn detect_returns_default_when_present_and_no_override() {
-        let _lock = default_gate_lock();
+    fn the_default_pnpmfile_prefers_mjs_and_may_be_absent() {
         let dir = tempfile::tempdir().unwrap();
+        let local = || {
+            Pnpmfiles::from_names(dir.path(), None, None, true, None)
+                .unwrap()
+                .local
+        };
+        assert!(local().is_empty());
         std::fs::write(dir.path().join(PNPMFILE_CJS_NAME), "").unwrap();
-        let found = detect(dir.path(), None, None);
-        assert_eq!(
-            found.as_deref(),
-            Some(dir.path().join(PNPMFILE_CJS_NAME).as_path())
-        );
-    }
-
-    #[test]
-    fn detect_returns_mjs_when_only_mjs_present() {
-        let _lock = default_gate_lock();
-        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(local(), [dir.path().join(PNPMFILE_CJS_NAME)]);
         std::fs::write(dir.path().join(PNPMFILE_MJS_NAME), "").unwrap();
-        let found = detect(dir.path(), None, None);
-        assert_eq!(
-            found.as_deref(),
-            Some(dir.path().join(PNPMFILE_MJS_NAME).as_path())
-        );
+        assert_eq!(local(), [dir.path().join(PNPMFILE_MJS_NAME)]);
     }
 
+    /// Named pnpmfiles replace the default and run after the global one,
+    /// resolve against the project or, for `~/`, the home directory, and
+    /// fail when missing, as in pnpm.
     #[test]
-    fn detect_prefers_mjs_over_cjs() {
-        let _lock = default_gate_lock();
+    fn named_pnpmfiles_replace_the_default_and_must_exist() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(PNPMFILE_MJS_NAME), "").unwrap();
-        std::fs::write(dir.path().join(PNPMFILE_CJS_NAME), "").unwrap();
-        let found = detect(dir.path(), None, None);
-        assert_eq!(
-            found.as_deref(),
-            Some(dir.path().join(PNPMFILE_MJS_NAME).as_path())
-        );
-    }
-
-    #[test]
-    fn detect_returns_none_when_default_missing_and_no_override() {
-        // Holds the lock even though a flipped seam would also return `None`:
-        // without it this passes for the gated reason rather than the absent-file
-        // one it names.
-        let _lock = default_gate_lock();
-        let dir = tempfile::tempdir().unwrap();
-        assert!(detect(dir.path(), None, None).is_none());
-    }
-
-    #[test]
-    fn detect_honors_workspace_pnpmfile_path_override() {
-        // pnpm v10 allows `pnpmfilePath: config/hooks.cjs` in
-        // pnpm-workspace.yaml to keep hooks outside the project root.
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(dir.path().join("config")).unwrap();
-        let custom = dir.path().join("config/hooks.cjs");
-        std::fs::write(&custom, "").unwrap();
-        // Even though .pnpmfile.cjs doesn't exist at the default
-        // location, the workspace override points at the real file.
-        let found = detect(dir.path(), None, Some("config/hooks.cjs"));
-        assert_eq!(found.as_deref(), Some(custom.as_path()));
-    }
-
-    #[test]
-    fn detect_workspace_override_returns_none_when_target_missing() {
-        // A typo in `pnpmfilePath` must surface as "not loaded" rather
-        // than silently falling back to `.pnpmfile.cjs` — otherwise the
-        // user thinks their hooks are running when they aren't.
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join(PNPMFILE_CJS_NAME), "").unwrap();
-        assert!(detect(dir.path(), None, Some("typo/missing.cjs")).is_none());
-    }
-
-    #[test]
-    fn detect_cli_override_beats_workspace_yaml() {
-        // pnpm's `--pnpmfile <path>` flag takes precedence over the
-        // workspace yaml `pnpmfilePath` entry.
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(dir.path().join("config")).unwrap();
-        std::fs::create_dir(dir.path().join("ws")).unwrap();
-        let cli_target = dir.path().join("config/cli.cjs");
-        let yaml_target = dir.path().join("ws/yaml.cjs");
-        std::fs::write(&cli_target, "").unwrap();
-        std::fs::write(&yaml_target, "").unwrap();
-        let found = detect(
+        let home = tempfile::tempdir().unwrap();
+        let absolute = dir.path().join("b.cjs");
+        for file in [
+            dir.path().join(PNPMFILE_CJS_NAME),
+            dir.path().join("a.cjs"),
+            absolute.clone(),
+            home.path().join("g.cjs"),
+        ] {
+            std::fs::write(file, "").unwrap();
+        }
+        let found = Pnpmfiles::from_names(
             dir.path(),
-            Some(Path::new("config/cli.cjs")),
-            Some("ws/yaml.cjs"),
+            Some(vec!["a.cjs".into(), absolute.clone()]),
+            Some("~/g.cjs".into()),
+            true,
+            Some(home.path()),
+        )
+        .unwrap();
+        assert_eq!(
+            found.ordered(),
+            [
+                home.path().join("g.cjs"),
+                dir.path().join("a.cjs"),
+                absolute
+            ]
         );
-        assert_eq!(found.as_deref(), Some(cli_target.as_path()));
+        let twice = Pnpmfiles::from_names(
+            dir.path(),
+            Some(vec!["a.cjs".into()]),
+            Some("a.cjs".into()),
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(twice.ordered(), [dir.path().join("a.cjs")]);
+        // The list hooks run from is the list the checksum hashes, so a file
+        // named twice is in it once.
+        let repeated = Pnpmfiles::from_names(
+            dir.path(),
+            Some(vec!["a.cjs".into(), "b.cjs".into(), "a.cjs".into()]),
+            None,
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            repeated.local,
+            [dir.path().join("a.cjs"), dir.path().join("b.cjs")]
+        );
+        let missing = Pnpmfiles::from_names(
+            dir.path(),
+            Some(vec!["missing.cjs".into()]),
+            None,
+            true,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(
+            missing.to_string(),
+            format!(
+                "pnpmfile at \"{}\" is not found",
+                dir.path().join("missing.cjs").display()
+            )
+        );
+        assert!(
+            Pnpmfiles::from_names(dir.path(), None, Some("missing.cjs".into()), true, None)
+                .is_err()
+        );
     }
 
+    /// A non-pnpm embedder gates off the default and both settings; a path
+    /// named on the command line still loads.
     #[test]
-    fn detect_cli_override_returns_none_when_target_missing() {
+    fn the_gate_leaves_only_command_line_pnpmfiles() {
+        let _lock = default_gate_lock();
+        let _gate = DefaultGateGuard::set(false);
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(PNPMFILE_CJS_NAME), "").unwrap();
-        assert!(detect(dir.path(), Some(Path::new("typo/missing.cjs")), None).is_none());
+        std::fs::write(dir.path().join("a.cjs"), "").unwrap();
+        std::fs::write(
+            dir.path().join(".npmrc"),
+            "pnpmfile=a.cjs\nglobal-pnpmfile=a.cjs\n",
+        )
+        .unwrap();
+        let resolve = |cli: Option<&Path>| Pnpmfiles::resolve(dir.path(), None, cli, None).unwrap();
+        assert_eq!(resolve(None), Pnpmfiles::default());
+        assert_eq!(
+            resolve(Some(Path::new("a.cjs"))).local,
+            [dir.path().join("a.cjs")]
+        );
     }
 
+    /// `ignorePnpmfile` drops every pnpmfile, and `--ignore-pnpmfile[=BOOL]`
+    /// outranks it in both directions.
     #[test]
-    fn detect_cli_override_supports_absolute_path() {
-        // pnpm tests pass absolute paths via `path.resolve('..',
-        // '.pnpmfile.cjs')`. An absolute CLI path must NOT get joined
-        // onto cwd.
-        let dir = tempfile::tempdir().unwrap();
-        let custom = dir.path().join("hooks.cjs");
-        std::fs::write(&custom, "").unwrap();
-        let found = detect(dir.path(), Some(custom.as_path()), None);
-        assert_eq!(found.as_deref(), Some(custom.as_path()));
-    }
-
-    #[test]
-    fn detect_global_returns_none_when_unset() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(detect_global(dir.path(), None).is_none());
-    }
-
-    #[test]
-    fn detect_global_resolves_absolute_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let custom = dir.path().join("global.cjs");
-        std::fs::write(&custom, "").unwrap();
-        let found = detect_global(dir.path(), Some(custom.as_path()));
-        assert_eq!(found.as_deref(), Some(custom.as_path()));
-    }
-
-    #[test]
-    fn detect_global_returns_none_when_missing() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(detect_global(dir.path(), Some(Path::new("nope.cjs"))).is_none());
+    fn the_ignore_setting_yields_to_the_flag() {
+        let _lock = default_gate_lock();
+        let _gate = DefaultGateGuard::set(true);
+        let project = |npmrc: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("package.json"), "{}").unwrap();
+            std::fs::write(dir.path().join(".npmrc"), npmrc).unwrap();
+            std::fs::write(dir.path().join(PNPMFILE_CJS_NAME), "").unwrap();
+            dir
+        };
+        let run = |dir: &tempfile::TempDir, flag: Option<bool>| {
+            Pnpmfiles::resolve(dir.path(), flag, None, None)
+                .unwrap()
+                .ordered()
+                .len()
+        };
+        let plain = project("");
+        assert_eq!(run(&plain, None), 1);
+        assert_eq!(run(&plain, Some(true)), 0);
+        let ignored = project("ignore-pnpmfile=true\n");
+        assert_eq!(run(&ignored, None), 0);
+        assert_eq!(run(&ignored, Some(false)), 1);
     }
 
     /// Node cannot dereference a Windows verbatim path — the shim's
-    /// `path.resolve()` mangles the `\\?\` prefix and the `require`
-    /// dies with `EISDIR … lstat 'C:'`. A caller whose project root was
-    /// canonicalized hands one of these in, so both detectors have to
-    /// return the plain form whatever they were given.
+    /// `path.resolve()` mangles the `\\?\` prefix and the `require` dies with
+    /// `EISDIR … lstat 'C:'`. A caller whose project root was canonicalized
+    /// hands one of these in, so every resolved path is the plain form.
     #[cfg(windows)]
     #[test]
-    fn detected_paths_are_never_windows_verbatim() {
-        // The default-file arm below reads the process-global gate that
-        // sibling tests flip, so take the same lock they do.
-        let _lock = default_gate_lock();
-        let _gate = DefaultGateGuard::set(true);
+    fn resolved_paths_are_never_windows_verbatim() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(PNPMFILE_CJS_NAME), "").unwrap();
         std::fs::write(dir.path().join("hooks.cjs"), "").unwrap();
@@ -1445,65 +1642,28 @@ mod tests {
         // unopenable `\\?\\\?\C:\…` a blind prefix would build.
         let plain_dir = aube_util::path::strip_verbatim_prefix(dir.path());
         let verbatim = PathBuf::from(format!(r"\\?\{}", plain_dir.display()));
-
-        for found in [
-            detect(&verbatim, None, None),
-            detect(&verbatim, Some(Path::new("hooks.cjs")), None),
-            detect_global(&verbatim, Some(Path::new("hooks.cjs"))),
-        ] {
-            let found = found.expect("the file exists under both spellings");
+        let default = Pnpmfiles::from_names(&verbatim, None, None, true, None).unwrap();
+        let named = Pnpmfiles::from_names(
+            &verbatim,
+            Some(vec!["hooks.cjs".into()]),
+            Some("hooks.cjs".into()),
+            true,
+            None,
+        )
+        .unwrap();
+        let found: Vec<PathBuf> = default
+            .ordered()
+            .into_iter()
+            .chain(named.ordered())
+            .collect();
+        assert_eq!(found.len(), 2, "the files exist under both spellings");
+        for path in found {
             assert!(
-                !found.to_string_lossy().starts_with(r"\\?\"),
+                !path.to_string_lossy().starts_with(r"\\?\"),
                 "a verbatim path reaches Node's require and fails there: {}",
-                found.display()
+                path.display()
             );
         }
-    }
-
-    #[test]
-    fn ordered_paths_runs_global_before_local() {
-        let global = PathBuf::from("/g.cjs");
-        let local = PathBuf::from("/l.cjs");
-        let paths = ordered_paths(Some(&global), Some(&local));
-        assert_eq!(paths, vec![global.clone(), local.clone()]);
-    }
-
-    #[test]
-    fn ordered_paths_skips_absent_entries() {
-        let local = PathBuf::from("/l.cjs");
-        assert_eq!(ordered_paths(None, Some(&local)), vec![local.clone()]);
-        assert!(ordered_paths(None, None).is_empty());
-    }
-
-    #[test]
-    fn default_gate_off_suppresses_cwd_default_but_default_path_still_sees_it() {
-        let _lock = default_gate_lock();
-        let _gate = DefaultGateGuard::set(false);
-        let dir = tempfile::tempdir().unwrap();
-        let f = dir.path().join(PNPMFILE_CJS_NAME);
-        std::fs::write(&f, "").unwrap();
-        // detect() honors the gate: the cwd default is not loaded.
-        assert!(
-            detect(dir.path(), None, None).is_none(),
-            "gated-off default must not load"
-        );
-        // default_path() ignores the gate so an embedder can warn about
-        // the file it just suppressed.
-        assert_eq!(default_path(dir.path()).as_deref(), Some(f.as_path()));
-    }
-
-    #[test]
-    fn explicit_override_loads_even_when_default_gate_off() {
-        // Gating the cwd default off must NOT suppress an explicitly named
-        // `--pnpmfile` path — a path the user pointed at on purpose still
-        // loads regardless of the incumbent.
-        let _lock = default_gate_lock();
-        let _gate = DefaultGateGuard::set(false);
-        let dir = tempfile::tempdir().unwrap();
-        let custom = dir.path().join("hooks.cjs");
-        std::fs::write(&custom, "").unwrap();
-        let found = detect(dir.path(), Some(custom.as_path()), None);
-        assert_eq!(found.as_deref(), Some(custom.as_path()));
     }
 
     /// True iff `node --version` exits 0. The `exports_hooks` tests gate

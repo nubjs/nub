@@ -12,10 +12,11 @@
 //! `_auth`-bearing [`fetch_text_auth`] / [`download_to_file_auth`] variants carry
 //! it (the credential-free `fetch_text` / `download_to_file` delegate with no
 //! auth, so the Node path is untouched). Attempt failures retry a bounded
-//! number of times ([`MAX_ATTEMPTS`]); 4xx and integrity failures fail fast.
+//! number of times ([`MAX_ATTEMPTS`]); refusals and integrity failures fail fast.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -43,12 +44,58 @@ impl Auth {
 }
 
 /// Bounded retry for transient transport failures (connection reset mid-stream,
-/// 5xx, timeout). 4xx and integrity mismatches are NOT transient and fail on the
-/// first attempt. Three total attempts with brief linear backoff is enough to
-/// ride out a flaky proxy / a registry hiccup without turning a hard failure into
-/// a multi-minute hang.
+/// DNS, 5xx, timeout). Refusals and integrity mismatches are NOT transient and fail
+/// on the first attempt. Three attempts, 1s then 2s apart — the schedule install.sh
+/// and install.ps1 use — so a hard failure still surfaces in seconds. A 400ms base
+/// gave up after 1.2s, which a macOS CI runner's DNS miss for nodejs.org outlasted.
 const MAX_ATTEMPTS: u32 = 3;
-const RETRY_BACKOFF: Duration = Duration::from_millis(400);
+const RETRY_BACKOFF: Duration = Duration::from_secs(1);
+
+/// How long a connection may send nothing before it counts as dead and the
+/// attempt fails. The limit is on silence, never on total time: a slow download
+/// that keeps moving runs to the end. It is the package manager's
+/// `fetchStallTimeout` default, and install.sh and install.ps1 use the same one.
+const STALL_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Run a `curl` download with the limits and retries of [`client`]'s. Left alone,
+/// curl waits on a silent connection forever. `curl` already names the URL and an
+/// `--output`, which each attempt starts over.
+///
+/// curl's own `--retry` would wait as long as a busy server's `Retry-After` says
+/// to. `--retry-max-time` refuses that wait, but curl 8.14 to 8.23 then exit 0
+/// with nothing downloaded.
+pub fn run_curl(curl: &mut Command) -> std::io::Result<ExitStatus> {
+    // A `file://` source is a local copy (the release-asset test seam), not a
+    // download, so only a network URL meets the host guard.
+    if let Some(url) = curl
+        .get_args()
+        .filter_map(|arg| arg.to_str())
+        .find(|arg| arg.starts_with("https://") || arg.starts_with("http://"))
+    {
+        nub_host_guard::check_code_fetch("a release asset", url).map_err(std::io::Error::other)?;
+    }
+    curl.args(["--connect-timeout", "30"])
+        .args(["--speed-limit", "1", "--speed-time", "60"])
+        .args(["--write-out", "%{http_code}"])
+        .stderr(Stdio::inherit());
+    let mut attempt = 1;
+    loop {
+        let out = curl.output()?;
+        let refused = String::from_utf8_lossy(&out.stdout)
+            .parse::<reqwest::StatusCode>()
+            .is_ok_and(|status| status.is_client_error() && !status_is_transient(status));
+        if out.status.success() || refused || attempt == MAX_ATTEMPTS {
+            return Ok(out.status);
+        }
+        std::thread::sleep(RETRY_BACKOFF * attempt);
+        attempt += 1;
+    }
+}
+
+/// [`STALL_TIMEOUT`] and [`MAX_ATTEMPTS`] for `wget`, in the short spellings GNU
+/// wget and BusyBox share. BusyBox accepts `-t` and still makes one attempt. GNU
+/// wget's own defaults are 15 minutes of silence and 20 attempts.
+pub const WGET_STALL_ARGS: [&str; 4] = ["-T", "60", "-t", "3"];
 
 /// Blocking HTTP client: rustls (no OpenSSL), native roots so corporate MITM CAs
 /// keep working, and `HTTP(S)_PROXY` / `NO_PROXY` honored for free by reqwest.
@@ -60,12 +107,22 @@ const RETRY_BACKOFF: Duration = Duration::from_millis(400);
 /// to `http://<same-host>/` would otherwise carry the `_authToken` (which
 /// `fetch_text_auth` / `download_to_file_auth` attach) into cleartext. The hop
 /// cap matches reqwest's own default (≤10) so the only behavior change is the
-/// scheme guard.
+/// scheme guard. `attempt.stop()` hands the 3xx back as the response, which
+/// `error_for_status` passes, so every request through this client also goes
+/// through [`refuse_downgrade`].
+///
+/// The blocking client's `timeout` bounds the wait for the response head and then
+/// each read of the body, so it is the stall limit. `text()` and `bytes()` are
+/// one read under it, which would cap the whole body: read the body instead.
 fn client() -> Result<reqwest::blocking::Client> {
+    client_with_stall_timeout(STALL_TIMEOUT)
+}
+
+fn client_with_stall_timeout(stall: Duration) -> Result<reqwest::blocking::Client> {
     reqwest::blocking::Client::builder()
         .user_agent(concat!("nub/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(30))
-        .timeout(Duration::from_secs(600))
+        .timeout(stall)
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() >= 10 {
                 return attempt.error("too many redirects");
@@ -93,7 +150,8 @@ fn with_auth(
 }
 
 /// Whether a transport error is worth retrying: a timeout or a
-/// connection-level fault (reset / refused / DNS blip) is transient; a TLS or
+/// connection-level fault (reset / refused / DNS blip) is transient, and so is a
+/// failed TLS handshake, which reqwest reports through the same connect error; a
 /// redirect-policy error is not. `error_for_status` produces a `status()`-bearing
 /// error for non-2xx — those are classified by [`status_is_transient`], not here.
 fn err_is_transient(err: &reqwest::Error) -> bool {
@@ -106,10 +164,63 @@ fn err_is_transient(err: &reqwest::Error) -> bool {
     err.status().is_none() && !err.is_builder() && !err.is_redirect()
 }
 
-/// 5xx (and 429) are transient; every other status (notably 4xx auth/not-found)
-/// is a hard failure that must not retry.
+/// Retry server errors, request timeouts and rate limits, not refusals such as
+/// a missing release or an auth error. Matches both installers.
 fn status_is_transient(status: reqwest::StatusCode) -> bool {
-    status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+    use reqwest::StatusCode;
+    status.is_server_error()
+        || matches!(
+            status,
+            StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+        )
+}
+
+/// Fail a response that is the 3xx [`client`]'s redirect policy stopped on. Not
+/// transient, and it keeps its status: `attempt.error` would surface as a
+/// status-less transport error, which tells a caller with a sibling endpoint
+/// (`resolve_version_authed`) not to try it.
+fn refuse_downgrade(
+    resp: reqwest::blocking::Response,
+) -> std::result::Result<reqwest::blocking::Response, Attempt> {
+    let location = resp
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|v| v.to_str().ok());
+    match downgrade_refusal(resp.status(), resp.url(), location) {
+        Some(error) => Err(Attempt {
+            error,
+            transient: false,
+            status: Some(resp.status().as_u16()),
+        }),
+        None => Ok(resp),
+    }
+}
+
+/// The error for a redirect from an https `from` to any other scheme, or
+/// `None` when the response is not one. Only the statuses reqwest follows count,
+/// since only those reach the redirect policy.
+fn downgrade_refusal(
+    status: reqwest::StatusCode,
+    from: &reqwest::Url,
+    location: Option<&str>,
+) -> Option<anyhow::Error> {
+    use reqwest::StatusCode;
+    let followed = [
+        StatusCode::MOVED_PERMANENTLY,
+        StatusCode::FOUND,
+        StatusCode::SEE_OTHER,
+        StatusCode::TEMPORARY_REDIRECT,
+        StatusCode::PERMANENT_REDIRECT,
+    ];
+    if !followed.contains(&status) || from.scheme() != "https" {
+        return None;
+    }
+    let to = from.join(location?).ok()?;
+    (to.scheme() != "https").then(|| {
+        anyhow::anyhow!(
+            "refused a {status} redirect to {to}: a redirect from https must stay on https"
+        )
+    })
 }
 
 /// Brief linear backoff between attempts (no jitter — this is a single-process
@@ -190,8 +301,11 @@ fn try_fetch_text(
     }
     let resp = req.send().map_err(Attempt::from_send)?;
     let resp = resp.error_for_status().map_err(Attempt::from_status)?;
-    resp.text()
-        .map_err(|e| Attempt::transient(anyhow::Error::new(e)))
+    let mut resp = refuse_downgrade(resp)?;
+    let mut body = Vec::new();
+    resp.read_to_end(&mut body)
+        .map_err(|e| Attempt::transient(anyhow::Error::new(e).context("reading response body")))?;
+    Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
 /// A failed attempt plus whether the retry loop should try again. `status` is
@@ -227,7 +341,7 @@ impl Attempt {
             status: None,
         }
     }
-    /// A non-2xx status from `error_for_status`: only 5xx/429 retry.
+    /// A non-2xx status from `error_for_status`: see [`status_is_transient`].
     fn from_status(err: reqwest::Error) -> Self {
         let transient = err.status().map(status_is_transient).unwrap_or(false);
         let status = err.status().map(|s| s.as_u16());
@@ -235,6 +349,65 @@ impl Attempt {
             error: anyhow::Error::new(err),
             transient,
             status,
+        }
+    }
+}
+
+/// The `Installing…` line an installer prints when its download starts. On a
+/// terminal the line is left open so the closing line overwrites it, and a
+/// finished install shows two lines; elsewhere (CI logs, pipes) each is its own
+/// line. Dropping it while open ends the line, so an error the caller prints
+/// starts on its own.
+pub(crate) struct InstallLine {
+    label: &'static str,
+    tty: bool,
+    announced: bool,
+    open: bool,
+}
+
+impl InstallLine {
+    pub(crate) fn new(label: &'static str) -> Self {
+        Self {
+            label,
+            tty: std::io::IsTerminal::is_terminal(&std::io::stderr()),
+            announced: false,
+            open: false,
+        }
+    }
+
+    /// A download progress report. The first one announces the install, with
+    /// the size when the server gave one; a retried download reports again and
+    /// prints nothing.
+    pub(crate) fn progress(&mut self, total: Option<u64>) {
+        if self.announced {
+            return;
+        }
+        self.announced = true;
+        let size = match total {
+            Some(t) => format!(" ({} MB)", t / 1_000_000),
+            None => String::new(),
+        };
+        if self.tty {
+            eprint!("{}{size}", self.label);
+            self.open = true;
+        } else {
+            eprintln!("{}{size}", self.label);
+        }
+    }
+
+    /// Print the closing line. `\r` and clear-to-end-of-line put it over the
+    /// open line on a terminal.
+    pub(crate) fn finish(mut self, line: std::fmt::Arguments<'_>) {
+        let rewrite = if self.tty { "\r\x1b[K" } else { "" };
+        self.open = false;
+        eprintln!("{rewrite}{line}");
+    }
+}
+
+impl Drop for InstallLine {
+    fn drop(&mut self) {
+        if self.open {
+            eprintln!();
         }
     }
 }
@@ -254,15 +427,16 @@ pub(crate) fn download_to_file(
 /// [`download_to_file`] with an optional private-registry `Authorization` header
 /// and bounded transient-failure retry. A mid-stream connection drop, a 5xx, or a
 /// timeout retries from scratch (the dest file is truncated on each attempt, so a
-/// partial body never corrupts the result); a 4xx fails fast. The `progress`
-/// callback may fire on a doomed attempt — callers gate their announce line on a
-/// latch (see `provision`), so a retried download announces at most once.
+/// partial body never corrupts the result); a refusal fails fast. The `progress`
+/// callback may fire on a doomed attempt — [`InstallLine`] announces on the first
+/// report only, so a retried download announces at most once.
 pub fn download_to_file_auth(
     url: &str,
     dest: &Path,
     auth: Option<&Auth>,
     mut progress: impl FnMut(u64, Option<u64>),
 ) -> Result<String> {
+    nub_host_guard::check_code_fetch("a package or runtime archive", url)?;
     let client = client()?;
     let mut attempt = 0;
     loop {
@@ -300,7 +474,8 @@ fn try_download(
         .header(reqwest::header::ACCEPT_ENCODING, "identity")
         .send()
         .map_err(Attempt::from_send)?;
-    let mut resp = resp.error_for_status().map_err(Attempt::from_status)?;
+    let resp = resp.error_for_status().map_err(Attempt::from_status)?;
+    let mut resp = refuse_downgrade(resp)?;
     let total = resp.content_length();
 
     if let Some(parent) = dest.parent() {
@@ -351,6 +526,7 @@ pub fn download_and_extract_tar_xz(
     stage_parent: &Path,
     mut progress: impl FnMut(u64, Option<u64>),
 ) -> Result<(String, PathBuf)> {
+    nub_host_guard::check_code_fetch("a runtime archive", url)?;
     let client = client()?;
     let source_name = url.rsplit('/').next().unwrap_or(url).to_string();
     let mut attempt = 0;
@@ -377,10 +553,14 @@ fn try_download_extract(
     stage_parent: &Path,
     progress: &mut impl FnMut(u64, Option<u64>),
 ) -> std::result::Result<(String, PathBuf), Attempt> {
+    // Identity for the same reason as `try_download`: the hash must cover the
+    // published bytes, not a transfer re-encoding of them.
     let resp = with_auth(client.get(url), None)
+        .header(reqwest::header::ACCEPT_ENCODING, "identity")
         .send()
         .map_err(Attempt::from_send)?;
-    let mut resp = resp.error_for_status().map_err(Attempt::from_status)?;
+    let resp = resp.error_for_status().map_err(Attempt::from_status)?;
+    let mut resp = refuse_downgrade(resp)?;
     let total = resp.content_length();
 
     let stage = stage_parent.join("stream-extract");
@@ -579,9 +759,9 @@ mod tests {
     }
 
     #[test]
-    fn only_5xx_and_429_status_codes_retry() {
+    fn only_server_errors_timeouts_and_rate_limits_retry() {
         use reqwest::StatusCode;
-        // Server faults and rate-limit are transient.
+        assert!(status_is_transient(StatusCode::REQUEST_TIMEOUT));
         assert!(status_is_transient(StatusCode::INTERNAL_SERVER_ERROR));
         assert!(status_is_transient(StatusCode::BAD_GATEWAY));
         assert!(status_is_transient(StatusCode::SERVICE_UNAVAILABLE));
@@ -592,6 +772,46 @@ mod tests {
         assert!(!status_is_transient(StatusCode::FORBIDDEN));
         assert!(!status_is_transient(StatusCode::NOT_FOUND));
         assert!(!status_is_transient(StatusCode::OK));
+    }
+
+    #[test]
+    fn a_stopped_https_to_http_redirect_is_an_error_naming_the_redirect() {
+        use reqwest::{StatusCode, Url};
+        let from = Url::parse("https://registry.example/pkg").unwrap();
+        let err = downgrade_refusal(
+            StatusCode::FOUND,
+            &from,
+            Some("http://registry.example/pkg"),
+        )
+        .expect("a downgrade is refused");
+        let msg = err.to_string();
+        assert!(msg.contains("302 Found"), "{msg}");
+        assert!(msg.contains("http://registry.example/pkg"), "{msg}");
+        assert!(msg.contains("must stay on https"), "{msg}");
+        // A relative or https target is one the policy followed.
+        assert!(downgrade_refusal(StatusCode::FOUND, &from, Some("/other")).is_none());
+        assert!(
+            downgrade_refusal(
+                StatusCode::MOVED_PERMANENTLY,
+                &from,
+                Some("https://cdn.example/x")
+            )
+            .is_none()
+        );
+        // A 3xx reqwest never follows reaches the caller as before.
+        assert!(
+            downgrade_refusal(
+                StatusCode::NOT_MODIFIED,
+                &from,
+                Some("http://registry.example/")
+            )
+            .is_none()
+        );
+        // So does any redirect from a plain-http origin.
+        let http = Url::parse("http://registry.example/pkg").unwrap();
+        assert!(
+            downgrade_refusal(StatusCode::FOUND, &http, Some("http://registry.example/")).is_none()
+        );
     }
 
     // A realistic SHASUMS256.txt slice (two-space separator, real format).
@@ -642,6 +862,155 @@ not-a-valid-hash  node-v22.13.0-win-x64.zip
         assert_eq!(
             sha256_file(&f).unwrap(),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Serve one connection: read the request, then write `chunks` with `gap`
+    /// before each, and hold the socket open without sending anything else.
+    fn serve(chunks: Vec<String>, gap: Duration) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let _ = socket.read(&mut [0u8; 4096]);
+            for chunk in chunks {
+                std::thread::sleep(gap);
+                if socket.write_all(chunk.as_bytes()).is_err() {
+                    return;
+                }
+            }
+            // Bound the fixture too, in case the client stops timing out.
+            socket
+                .set_read_timeout(Some(Duration::from_secs(15)))
+                .unwrap();
+            let _ = socket.read(&mut [0u8; 1]);
+        });
+        url
+    }
+
+    #[test]
+    fn a_silent_connection_fails_as_transient_and_a_slow_one_finishes() {
+        let stall = Duration::from_secs(1);
+        let client = client_with_stall_timeout(stall).unwrap();
+        let dir = std::env::temp_dir().join(format!("nub-dl-stall-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("file");
+        let head = "HTTP/1.1 200 OK\r\ncontent-length: 8\r\n\r\n".to_string();
+        let at_once = Duration::ZERO;
+
+        for (case, chunks) in [
+            ("never answers", vec![]),
+            ("stops partway", vec![format!("{head}half")]),
+        ] {
+            let started = std::time::Instant::now();
+            let text = try_fetch_text(&client, &serve(chunks.clone(), at_once), None, None)
+                .expect_err(case);
+            assert!(text.transient, "{case}: text fetch must retry");
+            let file = try_download(
+                &client,
+                &serve(chunks, at_once),
+                &dest,
+                None,
+                &mut |_, _| {},
+            )
+            .expect_err(case);
+            assert!(file.transient, "{case}: download must retry");
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "{case}: took {:?}",
+                started.elapsed()
+            );
+        }
+
+        // Longer than the limit in total, never silent for that long.
+        let mut slow = vec![head];
+        slow.extend("complete".chars().map(String::from));
+        let gap = stall / 5;
+        let text = try_fetch_text(&client, &serve(slow.clone(), gap), None, None);
+        assert_eq!(text.map_err(|e| e.error).unwrap(), "complete");
+        let file = try_download(&client, &serve(slow, gap), &dest, None, &mut |_, _| {});
+        file.map_err(|e| e.error).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"complete");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_outage_shorter_than_the_backoff_is_ridden_out() {
+        // 503 until 1.5s after the first request, which outlasts a 400ms base's
+        // three attempts. A DNS miss takes the same retries and backoff. Timing
+        // from the first request, not from bind, means a late client start
+        // cannot skip the outage.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut first = None;
+            let mut answers = Vec::new();
+            for _ in 0..MAX_ATTEMPTS {
+                let (mut socket, _) = listener.accept().unwrap();
+                let _ = socket.read(&mut [0u8; 4096]);
+                let since = first.get_or_insert_with(std::time::Instant::now).elapsed();
+                let up = since >= Duration::from_millis(1500);
+                let head = if up { "200 OK" } else { "503 Busy" };
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 {head}\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok"
+                );
+                answers.push(head);
+                if up {
+                    break;
+                }
+            }
+            answers
+        });
+        assert_eq!(fetch_text(&url).unwrap(), "ok");
+        let answers = server.join().unwrap();
+        assert!(answers.len() > 1, "never retried: {answers:?}");
+    }
+
+    /// Answer one connection with each of `responses`, then stop listening.
+    fn respond(responses: [&'static str; 2]) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for head in responses {
+                let (mut socket, _) = listener.accept().unwrap();
+                let _ = socket.read(&mut [0u8; 4096]);
+                let _ = write!(
+                    socket,
+                    "HTTP/1.1 {head}\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok"
+                );
+            }
+        });
+        url
+    }
+
+    #[test]
+    fn curl_retries_a_busy_server_without_its_retry_after_and_never_a_refusal() {
+        let dir = std::env::temp_dir().join(format!("nub-dl-curl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |url: &str| {
+            let mut curl = Command::new("curl");
+            curl.args(["--fail", "--silent", "--noproxy", "*", "--output"])
+                .arg(dir.join("file"))
+                .arg(url);
+            run_curl(&mut curl).unwrap()
+        };
+
+        let started = std::time::Instant::now();
+        let busy = run(&respond(["503 Busy\r\nretry-after: 30", "200 OK"]));
+        assert!(busy.success(), "a 503 is retried: {busy}");
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "waited out the server's Retry-After: {:?}",
+            started.elapsed()
+        );
+        assert!(run(&respond(["408 Request Timeout", "200 OK"])).success());
+        let missing = respond(["404 Not Found", "200 OK"]);
+        assert!(!run(&missing).success(), "a 404 is final");
+        assert!(
+            run(&missing).success(),
+            "the second response was not consumed"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

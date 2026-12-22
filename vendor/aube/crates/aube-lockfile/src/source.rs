@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 /// Non-registry source for a locked package.
@@ -174,6 +175,29 @@ impl LocalSource {
         matches!(self, LocalSource::Git(_) | LocalSource::RemoteTarball(_))
     }
 
+    /// The repository a package is checked out from and built by its own
+    /// `prepare`: a git dependency, or a hosted one recorded as its codeload
+    /// archive. Its key names a commit, which imports with or without the
+    /// output of that `prepare`, so the key vouches for nothing on disk.
+    /// Fetch, the install state and both linkers decide by this one answer.
+    pub fn git_prepared_source(&self) -> Option<std::borrow::Cow<'_, GitSource>> {
+        match self {
+            LocalSource::Git(git) => Some(std::borrow::Cow::Borrowed(git)),
+            LocalSource::RemoteTarball(tarball) => {
+                tarball.as_hosted_git_source().map(std::borrow::Cow::Owned)
+            }
+            LocalSource::Directory(_)
+            | LocalSource::Tarball(_)
+            | LocalSource::Link(_)
+            | LocalSource::Portal(_)
+            | LocalSource::Exec(_) => None,
+        }
+    }
+
+    pub fn is_git_prepared(&self) -> bool {
+        self.git_prepared_source().is_some()
+    }
+
     /// The path as a POSIX-style string with forward-slash separators.
     /// `Path::display()` and `to_string_lossy()` honor the host's
     /// separator (backslash on Windows), which would make `dep_path`
@@ -193,8 +217,12 @@ impl LocalSource {
     /// accepted under pnpm's `<name>@git+<url>#<commit>` spelling, the key
     /// pnpm prints and writes, so a project's existing pnpm approval
     /// matches here too.
+    ///
+    /// A `file:` or `link:` source is named as pnpm names it (`dep@file:dep`),
+    /// which is also how the lockfile hands it back. `BuildPolicy` normalizes
+    /// the keys it is configured with, so any spelling of the path matches.
     pub fn source_approval_keys(&self, name: &str) -> Vec<String> {
-        let specifier = self.specifier();
+        let specifier = self.pnpm_specifier();
         let mut keys = vec![format!("{name}@{specifier}")];
         if matches!(self, LocalSource::Git(_)) && !specifier.starts_with("git+") {
             keys.push(format!("{name}@git+{specifier}"));
@@ -228,11 +256,38 @@ impl LocalSource {
     pub fn specifier(&self) -> String {
         match self {
             LocalSource::Git(g) => match &g.subpath {
-                Some(sub) => format!("{}#{}&path:/{}", g.url, g.resolved, sub),
+                Some(sub) => format!("{}#{}&{}", g.url, g.resolved, subpath_fragment(sub)),
                 None => format!("{}#{}", g.url, g.resolved),
             },
             LocalSource::RemoteTarball(t) => t.url.clone(),
             _ => format!("{}:{}", self.kind_str(), self.path_posix()),
+        }
+    }
+
+    /// A `file:` or `link:` path as pnpm records it: lexically normalized, so
+    /// a manifest's `./llink` is `llink`. The graph keeps the manifest's
+    /// spelling, which hashes to the same package key, and the reader takes
+    /// either form. `portal:` and `exec:`, which pnpm lacks, stay as spelled.
+    pub fn pnpm_path(&self) -> String {
+        let (LocalSource::Directory(path) | LocalSource::Tarball(path) | LocalSource::Link(path)) =
+            self
+        else {
+            return self.path_posix();
+        };
+        aube_util::path::normalize_dep_path(&path.to_string_lossy())
+    }
+
+    /// [`Self::specifier`] with the path as [`Self::pnpm_path`] gives it: how
+    /// a local package is written to a lockfile and named to the user, so a
+    /// fresh resolve and a read of its lockfile agree on its identity.
+    /// `specifier` itself stays as spelled, for looking up the lockfile's own
+    /// keys.
+    pub fn pnpm_specifier(&self) -> String {
+        match self {
+            LocalSource::Directory(_) | LocalSource::Tarball(_) | LocalSource::Link(_) => {
+                format!("{}:{}", self.kind_str(), self.pnpm_path())
+            }
+            _ => self.specifier(),
         }
     }
 
@@ -516,7 +571,66 @@ pub fn parse_git_spec(spec: &str) -> Option<(String, Option<String>, Option<Stri
     } else {
         return None;
     };
-    Some((url, committish, subpath))
+    Some((
+        correct_scp_like_ssh_url(&url).into_owned(),
+        committish,
+        subpath,
+    ))
+}
+
+/// pnpm's `correctUrl`: in `ssh://git@host:owner/repo.git` the colon starts an
+/// SCP-style path, but git reads it as a port and dials host `git@host:owner`.
+/// npm's own docs use this form (`git+ssh://git@github.com:npm/cli.git`). A
+/// port git itself accepts, digits after an optional `+` or nothing at all,
+/// is kept, where pnpm would move it into the path.
+///
+/// Applied where a URL is parsed ([`parse_git_spec`]) and again where one is
+/// used ([`parse_hosted_git`], [`git_remote_urls`]): Yarn Berry's lockfile
+/// records this spelling verbatim, and its reader builds a [`GitSource`]
+/// without going through [`parse_git_spec`].
+fn correct_scp_like_ssh_url(url: &str) -> Cow<'_, str> {
+    let (git_plus, rest) = url
+        .strip_prefix("git+")
+        .map_or(("", url), |rest| ("git+", rest));
+    let Some(rest) = rest.strip_prefix("ssh://") else {
+        return Cow::Borrowed(url);
+    };
+    let authority = rest
+        .split_once('/')
+        .map_or(rest, |(authority, _)| authority);
+    let Some(colon) = authority.rfind(':') else {
+        return Cow::Borrowed(url);
+    };
+    let port = &authority[colon + 1..];
+    let digits = port.strip_prefix('+').unwrap_or(port);
+    let is_port =
+        port.is_empty() || (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()));
+    // A colon in the userinfo (`user:pass@host`) or inside an IPv6 literal
+    // (`[::1]`) is not the host's.
+    if is_port || port.contains(['@', ']']) {
+        return Cow::Borrowed(url);
+    }
+    Cow::Owned(format!(
+        "{git_plus}ssh://{}/{}",
+        &authority[..colon],
+        &rest[colon + 1..]
+    ))
+}
+
+/// The URLs to hand `git` for a stored clone URL, in the order to try them,
+/// so two stored URLs name the same repository when their lists are equal.
+/// A hosted repo goes over HTTPS first, so a host with no SSH key can install
+/// a public one, and over SSH second, so a private one installs on a host
+/// whose only credential is an SSH key; npm and pnpm do the same. Anything
+/// else keeps its transport, with the `git+` tag dropped (git knows
+/// `git+ssh://` but no `git+https://` or `git+file://`) and an SCP-style path
+/// after `ssh://` corrected.
+pub fn git_remote_urls(url: &str) -> Vec<String> {
+    if let Some(hosted) = parse_hosted_git(url) {
+        return vec![hosted.https_url(), hosted.ssh_url()];
+    }
+    let url = correct_scp_like_ssh_url(url);
+    vec![url.strip_prefix("git+").unwrap_or(&url).to_string()]
 }
 
 /// `user/repo` — a single `/`, both segments non-empty, ASCII
@@ -644,10 +758,13 @@ impl HostedGitHost {
 /// - `git://github.com/owner/repo[.git]`
 /// - `ssh://git@github.com/owner/repo[.git]`
 /// - `git+ssh://git@github.com/owner/repo[.git]` (npm canonical lockfile form)
+/// - `git+ssh://git@github.com:owner/repo[.git]` (an SCP-style path after
+///   `ssh://`, which Yarn Berry's lockfile keeps verbatim)
 /// - `git@github.com:owner/repo[.git]` (scp shorthand, in case a caller
 ///   parses raw lockfile fields without going through `parse_git_spec`)
 pub fn parse_hosted_git(url: &str) -> Option<HostedGit> {
-    let body = url.strip_prefix("git+").unwrap_or(url);
+    let url = correct_scp_like_ssh_url(url);
+    let body = url.strip_prefix("git+").unwrap_or(&url);
     let after_scheme = if let Some(rest) = body.strip_prefix("https://") {
         rest
     } else if let Some(rest) = body.strip_prefix("http://") {
@@ -783,56 +900,145 @@ fn parse_scp_url(body: &str) -> Option<String> {
     Some(format!("ssh://{user}@{host}/{path}"))
 }
 
-/// Normalize git URL fragments used by npm-compatible lockfiles.
-///
-/// Plain git accepts `#<ref>`, while npm and Yarn Berry also write
-/// key/value fragments such as `#commit=<sha>` for pinned git deps.
-/// Downstream code passes this value directly to `git ls-remote` and
-/// `git checkout`, so strip the selector key here and keep only the
-/// actual ref name or SHA.
-pub(crate) fn normalize_git_fragment(fragment: &str) -> Option<String> {
-    parse_git_fragment(fragment).0
+/// `%XX`-decode `s`, or `None` when an escape is malformed or the result
+/// is not UTF-8.
+pub(crate) fn percent_decode(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// A git subpath as the fragment field `parse_git_fragment` reads back
+/// unchanged. pnpm's `path:` form is decoded before the fragment is split at
+/// `&`, so it cannot carry an `&`; a name holding `%`, `&` or `#` is written
+/// as the query field `path=`, encoded. Any other name keeps pnpm's
+/// spelling, so lockfiles written before this do not change.
+pub(crate) fn subpath_fragment(sub: &str) -> String {
+    if !sub.contains(['%', '&', '#']) {
+        return format!("path:/{sub}");
+    }
+    let mut field = String::from("path=");
+    for c in sub.chars() {
+        match c {
+            '%' => field.push_str("%25"),
+            '&' => field.push_str("%26"),
+            '#' => field.push_str("%23"),
+            _ => field.push(c),
+        }
+    }
+    field
 }
 
 /// Parse a git URL fragment into `(committish, subpath)`. Handles the
 /// pnpm/hosted-git-info form `<ref>&path:/sub/dir` (the `path:` key
 /// uses a colon, not `=`, by historical convention) as well as the
-/// `key=value` form npm/Yarn Berry write. Unknown selectors are
-/// ignored. Subpath is returned without leading slash so the caller
-/// can join it with a clone dir without tripping the absolute-path
-/// branch of `Path::join`.
+/// `key=value` form npm/Yarn Berry write. Subpath is returned without
+/// leading slash so the caller can join it with a clone dir without
+/// tripping the absolute-path branch of `Path::join`.
 pub(crate) fn parse_git_fragment(fragment: &str) -> (Option<String>, Option<String>) {
-    if fragment.is_empty() {
-        return (None, None);
+    // Each field is decoded as the tool that defines it decodes it. A
+    // `key=` selector (Yarn's, or `path=`) is a query field, decoded after
+    // the split at `&`, so `tag=a%26b` names the tag `a&b` and `path=a%26b`
+    // the directory `a&b`; in a `semver=` range `+` is a space
+    // (`semver=%3E%3D1.2.0+%3C2`) while `%2B` stays a plus. Any other field
+    // is pnpm's, which decodes before splitting, so `#semver:%3E%3D1.0.0` is
+    // `#semver:>=1.0.0` and an encoded `&` still separates fields. Either way
+    // the `path:` checks below see decoded text, so an encoded `..` is judged
+    // as what it decodes to. Text that is not valid percent-encoding is read
+    // as written.
+    let decode = |s: &str| percent_decode(s).unwrap_or_else(|| s.to_string());
+    let mut parts = Vec::new();
+    for field in fragment.split('&') {
+        match field.split_once('=') {
+            Some(("semver", range)) => {
+                parts.push(format!("semver={}", decode(&range.replace('+', " "))));
+            }
+            Some(("commit" | "head" | "tag" | "workspace" | "path", _)) => {
+                parts.push(decode(field));
+            }
+            _ => parts.extend(decode(field).split('&').map(str::to_string)),
+        }
     }
 
-    let mut fallback: Option<&str> = None;
-    let mut preferred: Option<&str> = None;
+    // When a fragment names more than one ref, the kind of selector decides
+    // rather than its position, as each tool reads it: Yarn takes commit,
+    // then head, then tag, then semver, and pnpm takes a `semver:` range
+    // over a bare ref. `branch=` is no Yarn selector, so it ranks as a bare
+    // ref. Within one kind the first wins.
+    const COMMIT: u8 = 0;
+    const HEAD: u8 = 1;
+    const TAG: u8 = 2;
+    const SEMVER: u8 = 3;
+    const REF: u8 = 4;
+    const UNKNOWN: u8 = 5;
+    fn offer<'a>(
+        slot: &mut Option<(u8, std::borrow::Cow<'a, str>)>,
+        rank: u8,
+        value: std::borrow::Cow<'a, str>,
+    ) {
+        if slot.as_ref().is_none_or(|(held, _)| rank < *held) {
+            *slot = Some((rank, value));
+        }
+    }
+    let mut selected = None;
     let mut subpath: Option<String> = None;
-    for part in fragment.split('&') {
+    for part in parts.iter().map(String::as_str) {
         if part.is_empty() {
             continue;
         }
-        // Try `key=value` first; fall back to `key:value` only for
-        // the small set of selectors we actually handle below. A tag
-        // name with a colon (e.g. `release:2026-01`) is left alone —
-        // and `semver:^1.0.0` stays as a literal ref so `ls-remote`
-        // surfaces an explicit error rather than silently HEAD-ing.
-        let split = part.split_once('=').or_else(|| {
-            part.split_once(':')
-                .filter(|(k, _)| matches!(*k, "commit" | "tag" | "head" | "branch" | "path"))
-        });
+        // `semver:<range>` stays whole for the resolver, which picks the
+        // highest tag in the range (`pick_semver_tag`). It is matched
+        // before the `=` split, which would otherwise cut `>=1.2.0` in
+        // two and drop the selector. pnpm and npm read an empty range as
+        // no range at all.
+        if let Some(range) = part.strip_prefix("semver:") {
+            if !range.is_empty() {
+                offer(&mut selected, SEMVER, part.into());
+            }
+            continue;
+        }
+        // A `key:value` selector we handle below is matched before the
+        // `=` split, so `path:/a=b` keeps its whole value, as `semver:`
+        // does above. Anything else splits at `=`; a tag name with a
+        // colon (e.g. `release:2026-01`) is left alone.
+        let split = part
+            .split_once(':')
+            .filter(|(k, _)| matches!(*k, "commit" | "tag" | "head" | "branch" | "path"))
+            .or_else(|| part.split_once('='));
         let (key, value) = split.unwrap_or(("", part));
+        // Yarn's spelling of the `semver:` selector. Yarn reads an empty
+        // range as the one that admits every release, which is `*`.
+        if key == "semver" {
+            let range = if value.is_empty() { "*" } else { value };
+            offer(&mut selected, SEMVER, format!("semver:{range}").into());
+            continue;
+        }
         if value.is_empty() {
             continue;
         }
         match key {
-            "commit" => {
-                preferred.get_or_insert(value);
-            }
-            "tag" | "head" | "branch" => {
-                fallback.get_or_insert(value);
-            }
+            "commit" => offer(&mut selected, COMMIT, value.into()),
+            // Yarn looks `head=` up among branches and `tag=` among tags
+            // only; the full ref name keeps the lookup there when a branch
+            // and a tag share a name. `head=HEAD` is the default branch.
+            "head" if value == "HEAD" => offer(&mut selected, HEAD, value.into()),
+            "head" => offer(&mut selected, HEAD, format!("refs/heads/{value}").into()),
+            "branch" => offer(&mut selected, REF, value.into()),
+            "tag" => offer(&mut selected, TAG, format!("refs/tags/{value}").into()),
+            // Yarn's `workspace=<name>` picks a package inside the
+            // repository and names no ref, so the ref stays HEAD.
+            "workspace" => continue,
             "path" => {
                 // Strip leading slashes (pnpm writes `path:/sub`) and
                 // reject any `..` / `.` component. Without this, a
@@ -840,7 +1046,7 @@ pub(crate) fn parse_git_fragment(fragment: &str) -> (Option<String>, Option<Stri
                 // resolver and installer escape the clone dir and
                 // import an arbitrary host directory into the store.
                 if subpath.is_some() {
-                    // First-wins, matching the other selectors above.
+                    // First wins, as within each kind of ref.
                     continue;
                 }
                 let trimmed = value.trim_start_matches('/');
@@ -855,14 +1061,18 @@ pub(crate) fn parse_git_fragment(fragment: &str) -> (Option<String>, Option<Stri
                 }
                 subpath = Some(trimmed.to_string());
             }
-            "" => {
-                fallback.get_or_insert(value);
-            }
-            _ => {}
+            "" => offer(&mut selected, REF, value.into()),
+            // Not a selector, so a ref whose name holds `=`: pnpm reads
+            // anything but `semver:` and `path:` as the ref. Dropping it
+            // would install HEAD in its place, so it is kept, below the
+            // real selectors so it never overrides one.
+            _ => offer(&mut selected, UNKNOWN, part.into()),
         }
     }
-
-    (preferred.or(fallback).map(ToString::to_string), subpath)
+    (
+        selected.map(|(_, committish)| committish.into_owned()),
+        subpath,
+    )
 }
 
 #[cfg(test)]
@@ -1054,6 +1264,91 @@ mod tests {
     }
 
     #[test]
+    fn ssh_url_with_scp_style_path_uses_a_slash() {
+        let (url, committish, _) =
+            parse_git_spec("git+ssh://git@github.com:npm/cli.git#v1.0.27").unwrap();
+        assert_eq!(url, "ssh://git@github.com/npm/cli.git");
+        assert_eq!(committish.as_deref(), Some("v1.0.27"));
+        assert!(parse_hosted_git(&url).is_some());
+
+        let (url, _, _) =
+            parse_git_spec("git+ssh://git@git.example.com:group/sub/repo.git").unwrap();
+        assert_eq!(url, "ssh://git@git.example.com/group/sub/repo.git");
+        let (url, _, _) = parse_git_spec("ssh://git@git.example.com:group/repo.git").unwrap();
+        assert_eq!(url, "ssh://git@git.example.com/group/repo.git");
+
+        let (url, _, _) =
+            parse_git_spec("git+ssh://git@git.example.com:2222/group/repo.git").unwrap();
+        assert_eq!(url, "ssh://git@git.example.com:2222/group/repo.git");
+        let (url, _, _) = parse_git_spec("git+ssh://git@[::1]/group/repo.git").unwrap();
+        assert_eq!(url, "ssh://git@[::1]/group/repo.git");
+        let (url, _, _) = parse_git_spec("git+ssh://git@[::1]:group/repo.git").unwrap();
+        assert_eq!(url, "ssh://git@[::1]/group/repo.git");
+        let (url, _, _) = parse_git_spec("git+ssh://me:secret@git.example.com/repo.git").unwrap();
+        assert_eq!(url, "ssh://me:secret@git.example.com/repo.git");
+    }
+
+    #[test]
+    fn git_remote_urls_are_urls_git_can_dial() {
+        for stored in [
+            "git+ssh://git@github.com/npm/cli.git",
+            "git+ssh://git@github.com:npm/cli.git",
+            "ssh://git@github.com:npm/cli",
+            "git+https://github.com/npm/cli.git",
+        ] {
+            assert_eq!(
+                git_remote_urls(stored),
+                [
+                    "https://github.com/npm/cli.git",
+                    "ssh://git@github.com/npm/cli.git"
+                ],
+                "{stored}"
+            );
+        }
+        for (stored, remote) in [
+            (
+                "git+ssh://git@git.example.com:group/repo.git",
+                "ssh://git@git.example.com/group/repo.git",
+            ),
+            (
+                "git+https://git.example.com/group/repo.git",
+                "https://git.example.com/group/repo.git",
+            ),
+            (
+                "ssh://git@git.example.com:2222/group/repo.git",
+                "ssh://git@git.example.com:2222/group/repo.git",
+            ),
+            (
+                "ssh://git@git.example.com:+22/group/repo.git",
+                "ssh://git@git.example.com:+22/group/repo.git",
+            ),
+            (
+                "ssh://git@git.example.com:/~git/repo.git",
+                "ssh://git@git.example.com:/~git/repo.git",
+            ),
+        ] {
+            assert_eq!(git_remote_urls(stored), [remote], "{stored}");
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn an_scp_style_path_after_ssh_names_the_same_repo_as_a_slash(
+            owner in "[a-z][a-z0-9-]{0,12}",
+            repo in "[a-z0-9][a-z0-9._-]{0,12}",
+            host in "(github\\.com|gitlab\\.com|bitbucket\\.org|git\\.example\\.com)",
+            port in 1u16..,
+        ) {
+            proptest::prop_assert_eq!(
+                git_remote_urls(&format!("git+ssh://git@{host}:{owner}/{repo}.git")),
+                git_remote_urls(&format!("git+ssh://git@{host}/{owner}/{repo}.git"))
+            );
+            let with_port = format!("ssh://git@{host}:{port}/{owner}/{repo}.git");
+            proptest::prop_assert_eq!(correct_scp_like_ssh_url(&with_port), with_port.as_str());
+        }
+    }
+
+    #[test]
     fn scp_form_recognized() {
         let (url, committish, _) =
             parse_git_spec("git@github.com:EthanHenrickson/math-mcp.git").unwrap();
@@ -1101,7 +1396,117 @@ mod tests {
     fn named_selector_fragment_normalizes_to_ref() {
         let (url, committish, _) = parse_git_spec("git+https://host/user/repo#tag=v1.2.3").unwrap();
         assert_eq!(url, "https://host/user/repo");
-        assert_eq!(committish.as_deref(), Some("v1.2.3"));
+        assert_eq!(committish.as_deref(), Some("refs/tags/v1.2.3"));
+        // Each selector keeps its namespace, so a branch and a tag sharing
+        // a name stay apart; `head=HEAD` is the default branch.
+        for (fragment, want) in [
+            ("tag:v1.2.3", "refs/tags/v1.2.3"),
+            ("head=main", "refs/heads/main"),
+            ("head=HEAD", "HEAD"),
+        ] {
+            let (_, committish, _) = parse_git_spec(&format!("github:org/dep#{fragment}")).unwrap();
+            assert_eq!(committish.as_deref(), Some(want), "{fragment}");
+        }
+    }
+
+    #[test]
+    fn semver_selector_keeps_its_whole_range() {
+        for range in ["^4", ">=1.3.0 <2", "<=2.0.0", "=1.3.8"] {
+            let (_, committish, subpath) =
+                parse_git_spec(&format!("github:npm/ini#semver:{range}&path:/pkg")).unwrap();
+            assert_eq!(committish, Some(format!("semver:{range}")));
+            assert_eq!(subpath.as_deref(), Some("pkg"));
+        }
+        // pnpm and npm read an empty range as none, so HEAD resolves.
+        let (_, committish, _) = parse_git_spec("github:npm/ini#semver:").unwrap();
+        assert_eq!(committish, None);
+    }
+
+    #[test]
+    fn fragment_is_percent_decoded_before_it_is_read() {
+        let (_, committish, _) =
+            parse_git_spec("github:npm/ini#semver:%3E%3D4.0.0%20%3C5.0.0").unwrap();
+        assert_eq!(committish.as_deref(), Some("semver:>=4.0.0 <5.0.0"));
+        // An encoded `..` is still a traversal.
+        let (_, committish, subpath) =
+            parse_git_spec("github:org/dep#v1.0.0&path:/a%2F..%2F..%2Fetc").unwrap();
+        assert_eq!(committish.as_deref(), Some("v1.0.0"));
+        assert_eq!(subpath, None);
+        // pnpm decodes before splitting, so an encoded `&` separates fields;
+        // Yarn's query form splits first, so it stays inside the value.
+        let (_, committish, subpath) = parse_git_spec("github:org/dep#v1.0.0%26path:/pkg").unwrap();
+        assert_eq!(committish.as_deref(), Some("v1.0.0"));
+        assert_eq!(subpath.as_deref(), Some("pkg"));
+        let (_, committish, subpath) =
+            parse_git_spec("github:org/dep#tag=release%26qa&path=packages%2Fui%26examples")
+                .unwrap();
+        assert_eq!(committish.as_deref(), Some("refs/tags/release&qa"));
+        assert_eq!(subpath.as_deref(), Some("packages/ui&examples"));
+        // The rule is per field, so the first field does not decide for the
+        // rest: a ref holding `=` is pnpm's, and `semver=` after `path:` is
+        // still Yarn's.
+        for (fragment, want) in [
+            ("release=notes%26path:/pkg", "release=notes"),
+            ("path:/pkg&semver=%3E%3D1.2.0+%3C2", "semver:>=1.2.0 <2"),
+        ] {
+            let (_, committish, subpath) =
+                parse_git_spec(&format!("github:org/dep#{fragment}")).unwrap();
+            assert_eq!(committish.as_deref(), Some(want), "{fragment}");
+            assert_eq!(subpath.as_deref(), Some("pkg"), "{fragment}");
+        }
+    }
+
+    #[test]
+    fn unknown_selector_is_kept_as_the_ref_below_real_selectors() {
+        // A ref named `release=notes` (or its encoded form) must not
+        // silently become HEAD.
+        for spec in [
+            "github:org/dep#release=notes",
+            "github:org/dep#release%3Dnotes",
+        ] {
+            let (_, committish, _) = parse_git_spec(spec).unwrap();
+            assert_eq!(committish.as_deref(), Some("release=notes"), "{spec}");
+        }
+        let (_, committish, _) = parse_git_spec("github:org/dep#release=notes&tag=v1.0.0").unwrap();
+        assert_eq!(committish.as_deref(), Some("refs/tags/v1.0.0"));
+    }
+
+    #[test]
+    fn yarn_selectors_are_read_as_yarn_reads_them() {
+        // `workspace=` names a package in the repository, not a ref, so
+        // a spec with no pin still resolves HEAD.
+        let (_, committish, subpath) =
+            parse_git_spec("github:org/dep#workspace=pkg&path:/packages/pkg").unwrap();
+        assert_eq!(committish, None);
+        assert_eq!(subpath.as_deref(), Some("packages/pkg"));
+        let (_, committish, _) = parse_git_spec("github:org/dep#workspace=pkg&tag=v1.0.0").unwrap();
+        assert_eq!(committish.as_deref(), Some("refs/tags/v1.0.0"));
+        // `semver=` is Yarn's spelling of `semver:`, read as a query-string
+        // value: `+` is a space, `%2B` a plus, and an empty range is `*`.
+        for (fragment, want) in [
+            ("semver=>=1.2.0 <2", "semver:>=1.2.0 <2"),
+            ("semver=%3E%3D1.2.0+%3C2", "semver:>=1.2.0 <2"),
+            ("semver=1.0.0%2Bbuild", "semver:1.0.0+build"),
+            ("semver=", "semver:*"),
+        ] {
+            let (_, committish, _) = parse_git_spec(&format!("github:org/dep#{fragment}")).unwrap();
+            assert_eq!(committish.as_deref(), Some(want), "{fragment}");
+        }
+    }
+
+    #[test]
+    fn several_selectors_resolve_by_kind_not_position() {
+        for (fragment, want) in [
+            ("semver=&tag=v1.0.0", "refs/tags/v1.0.0"),
+            ("tag=v1.0.0&head=main", "refs/heads/main"),
+            ("tag=v1.0.0&branch=main", "refs/tags/v1.0.0"),
+            ("semver=^1&branch=main", "semver:^1"),
+            ("head=main&commit=abc1234", "abc1234"),
+            ("v1.0.0&semver:^1", "semver:^1"),
+        ] {
+            let (_, committish, _) = parse_git_spec(&format!("github:org/dep#{fragment}")).unwrap();
+            assert_eq!(committish.as_deref(), Some(want), "{fragment}");
+        }
     }
 
     #[test]
@@ -1113,6 +1518,10 @@ mod tests {
         assert_eq!(url, "https://github.com/org/dep.git");
         assert_eq!(committish.as_deref(), Some("v0.1.4"));
         assert_eq!(subpath.as_deref(), Some("packages/special"));
+        // The `path:` prefix is read before any `=` in the value.
+        let (_, committish, subpath) = parse_git_spec("github:org/dep#v0.1.4&path:/a=b").unwrap();
+        assert_eq!(committish.as_deref(), Some("v0.1.4"));
+        assert_eq!(subpath.as_deref(), Some("a=b"));
     }
 
     #[test]
@@ -1226,6 +1635,27 @@ mod tests {
                 "{url} must not be treated as a hosted git tarball",
             );
         }
+    }
+
+    #[test]
+    fn a_hosted_git_archive_is_git_prepared_and_a_plain_tarball_is_not() {
+        let tarball = |url: &str| {
+            LocalSource::RemoteTarball(RemoteTarballSource {
+                url: url.to_string(),
+                integrity: String::new(),
+                git_hosted: false,
+            })
+        };
+        let sha = "1c6264b795492e8fdecbc82cb8802fcfbfc08d26";
+        let archive = tarball(&format!("https://codeload.github.com/o/r/tar.gz/{sha}"));
+        assert_eq!(
+            archive
+                .git_prepared_source()
+                .map(|git| git.resolved.clone()),
+            Some(sha.to_string())
+        );
+        assert!(!tarball("https://example.com/r.tgz").is_git_prepared());
+        assert!(!LocalSource::Directory("r".into()).is_git_prepared());
     }
 
     #[test]
@@ -1434,6 +1864,87 @@ mod tests {
                 shared_local_dep_path("dep", value).is_none(),
                 "{value:?} must not be treated as a shareable local source",
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod git_fragment_proptests {
+    use super::{GitSource, LocalSource, parse_git_spec};
+    use proptest::prelude::*;
+
+    fn comparator() -> impl Strategy<Value = String> {
+        (
+            prop::sample::select(vec!["", "^", "~", "=", ">", ">=", "<", "<="]),
+            0u32..30,
+            0u32..30,
+            0u32..30,
+        )
+            .prop_map(|(op, a, b, c)| format!("{op}{a}.{b}.{c}"))
+    }
+
+    fn encode(s: &str) -> String {
+        s.bytes()
+            .map(|b| match b {
+                b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b'.' => (b as char).to_string(),
+                _ => format!("%{b:02X}"),
+            })
+            .collect()
+    }
+
+    proptest! {
+        #[test]
+        fn semver_range_survives_every_spelling(
+            comparators in prop::collection::vec(comparator(), 1..3),
+        ) {
+            let range = comparators.join(" ");
+            let want = Some(format!("semver:{range}"));
+            // pnpm's `semver:` raw and percent-encoded, and Yarn's `semver=`
+            // raw, percent-encoded and form-encoded (`+` for a space).
+            let form = encode(&range).replace("%20", "+");
+            for fragment in [
+                format!("semver:{range}"),
+                format!("semver:{}", encode(&range)),
+                format!("semver={range}"),
+                format!("semver={}", encode(&range)),
+                format!("semver={form}"),
+            ] {
+                for spec in [format!("{fragment}&path:/pkg"), format!("path:/pkg&{fragment}")] {
+                    let (_, committish, subpath) =
+                        parse_git_spec(&format!("github:org/dep#{spec}")).unwrap();
+                    prop_assert_eq!(&committish, &want, "fragment {}", spec);
+                    prop_assert_eq!(subpath.as_deref(), Some("pkg"), "fragment {}", spec);
+                }
+            }
+        }
+
+        #[test]
+        fn subpath_roundtrips_through_specifier(
+            segments in prop::collection::vec("[a-zA-Z0-9 _.&%#=+:-]{1,6}", 1..4)
+                .prop_filter("not a traversal", |v| v.iter().all(|s| s != "." && s != ".."))
+        ) {
+            let sub = segments.join("/");
+            let source = LocalSource::Git(GitSource {
+                url: "https://github.com/org/dep.git".to_string(),
+                committish: None,
+                resolved: "abcdef0123456789abcdef0123456789abcdef01".to_string(),
+                integrity: None,
+                subpath: Some(sub.clone()),
+            });
+            let spec = source.specifier();
+            let (_, _, subpath) = parse_git_spec(&spec).unwrap();
+            prop_assert_eq!(subpath.as_deref(), Some(sub.as_str()), "{}", spec);
+        }
+
+        #[test]
+        fn yarn_tag_survives_percent_encoding(name in "[a-z0-9.&+=/_-]{1,12}") {
+            let tag = format!("tag={}", encode(&name));
+            for spec in [format!("{tag}&path:/pkg"), format!("path:/pkg&{tag}")] {
+                let (_, committish, subpath) =
+                    parse_git_spec(&format!("github:org/dep#{spec}")).unwrap();
+                prop_assert_eq!(committish, Some(format!("refs/tags/{name}")), "{}", spec);
+                prop_assert_eq!(subpath.as_deref(), Some("pkg"), "{}", spec);
+            }
         }
     }
 }

@@ -14,7 +14,6 @@
 
 #![cfg(unix)]
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -25,11 +24,7 @@ const WRAPPER_CAP: usize = 200;
 const MAX_DEPTH: usize = 64;
 
 fn nub_binary() -> PathBuf {
-    let mut path = std::env::current_exe().unwrap();
-    path.pop(); // deps/
-    path.pop(); // debug/ (or fast/)
-    path.push("nub");
-    path
+    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
 }
 
 fn tmp(tag: &str) -> PathBuf {
@@ -99,8 +94,7 @@ impl Fixture {
             log = log.display(),
         );
         let node = bin.join("node");
-        std::fs::write(&node, script).unwrap();
-        std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).unwrap();
+        nub_core::test_support::write_executable(&node, &script);
         Self { root, bin }
     }
 

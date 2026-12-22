@@ -10,7 +10,8 @@ use std::time::SystemTime;
 pub struct Project {
     /// The project root (nearest package.json).
     pub root: PathBuf,
-    /// The workspace root, if different from root.
+    /// The workspace root, when one was found. Equal to `root` when the project
+    /// root is itself the workspace root.
     pub workspace_root: Option<PathBuf>,
     /// Parsed package.json at root.
     pub manifest: serde_json::Value,
@@ -125,7 +126,14 @@ fn detect_project_walk(cwd: &Path) -> Option<(Project, Vec<PathBuf>)> {
             if project_root.is_none() {
                 project_root = Some((dir.clone(), manifest.clone()));
             }
-            if manifest.get("workspaces").is_some() {
+            // A `workspaces` object without `packages` (a Yarn 1 member
+            // setting only `nohoist`) names no workspace: Yarn 1 walks on.
+            let names_workspaces = match manifest.get("workspaces") {
+                Some(serde_json::Value::Object(ws)) => ws.contains_key("packages"),
+                Some(serde_json::Value::Null) | None => false,
+                Some(_) => true,
+            };
+            if names_workspaces {
                 workspace_root = Some(dir.clone());
                 break;
             }
@@ -364,6 +372,30 @@ mod tests {
     // incumbent PM (a committed `pnpm-lock.yaml`). A root package.json with no
     // `workspaces` field isolates the pnpm-workspace.yaml signal.
 
+    /// A Yarn 1 member setting only `nohoist` in `workspaces` is no workspace
+    /// root; the walk goes on to the one that lists packages.
+    #[test]
+    fn a_nohoist_only_member_is_not_the_workspace_root() {
+        let dir = fixture("nohoist");
+        std::fs::remove_file(dir.join("pnpm-workspace.yaml")).unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":{"packages":["pkgs/*"]}}"#,
+        )
+        .unwrap();
+        let member = dir.join("pkgs/m");
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::write(
+            member.join("package.json"),
+            r#"{"name":"m","workspaces":{"nohoist":["x"]}}"#,
+        )
+        .unwrap();
+        let proj = detect_project(&member).expect("member package.json detected");
+        assert_eq!(proj.root, member);
+        assert_eq!(proj.workspace_root.as_deref(), Some(dir.as_path()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn pnpm_workspace_yaml_does_not_set_root_when_pnpm_not_incumbent() {
         let dir = fixture("no-lock");
@@ -512,12 +544,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // The pullfrog vector (detect.rs): `workspace_root` also depends on the
-    // PRESENCE of `pnpm-lock.yaml`/`pnpm-workspace.yaml`, not just package.json
-    // mtime/size. An install creating a `pnpm-lock.yaml` (with the
-    // pnpm-workspace.yaml already there) flips the dir into the workspace root —
-    // WITHOUT touching package.json. The memo must invalidate on that, or it
-    // serves a stale `workspace_root: None`.
+    // Adding pnpm-lock.yaml beside pnpm-workspace.yaml can turn a directory
+    // into a workspace root without changing package.json.
     #[test]
     fn pnpm_lock_appearing_invalidates_the_memo() {
         // fixture() writes both package.json AND pnpm-workspace.yaml, but no

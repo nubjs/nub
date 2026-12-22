@@ -139,9 +139,8 @@ pub fn spawn_with_eagain_retry(cmd: &mut Command) -> std::io::Result<std::proces
         match cmd.spawn() {
             Ok(child) => return Ok(child),
             Err(e) => {
-                let transient = matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::OutOfMemory)
-                    || e.raw_os_error() == Some(libc_eagain())
-                    || e.raw_os_error() == Some(libc_enomem());
+                // std decodes EAGAIN as `WouldBlock` and ENOMEM as `OutOfMemory`.
+                let transient = matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::OutOfMemory);
                 if !transient || attempt >= MAX_RETRIES {
                     return Err(e);
                 }
@@ -156,33 +155,16 @@ pub fn spawn_with_eagain_retry(cmd: &mut Command) -> std::io::Result<std::proces
     }
 }
 
-#[cfg(unix)]
-fn libc_eagain() -> i32 {
-    libc::EAGAIN
-}
-#[cfg(unix)]
-fn libc_enomem() -> i32 {
-    libc::ENOMEM
-}
-#[cfg(not(unix))]
-fn libc_eagain() -> i32 {
-    -1
-}
-#[cfg(not(unix))]
-fn libc_enomem() -> i32 {
-    -1
-}
-
 /// Terminating-signal forwarding to the current child, registered once per
 /// process. Nub catches SIGINT (Ctrl-C), SIGTERM (docker stop / systemd / CI
 /// cancel) and SIGHUP (terminal hangup) and re-sends the SAME signal to the Node
 /// child, so the child runs its own handler and exits with the matching code —
 /// instead of being reparented to PID 1 and running forever, which is what
-/// happened when only SIGINT was handled. A single background thread reads the
-/// current child's pid from a global atomic that each spawn updates, so
-/// sequential / re-entrant spawns forward to the right child, and a stray signal
-/// after a child exits (pid cleared to 0) is a no-op rather than a kill of a
-/// reused pid.
+/// happened when only SIGINT was handled. A single background thread signals
+/// every target in a global set that each spawn adds to and removes from on exit,
+/// so sequential / concurrent spawns forward to the right children, and a stray
+/// signal after the last child exits (empty set) is a no-op rather than a kill of
+/// a reused pid.
 ///
 /// The diagnostic signals SIGUSR1, SIGUSR2 and SIGQUIT are forwarded too, for a
 /// different reason than the terminating ones. Node assigns them meaning at the
@@ -376,8 +358,8 @@ pub fn untrack_child(pid: u32) {
 /// straight to it — so we also suppress nub's now-redundant SIGINT forward (see
 /// [`ctrl_c::set_suppress_sigint_forward`]) to keep #26's exactly-once.
 ///
-/// Only meaningful when stdin is a real TTY and stdio is inherited — callers gate
-/// on `foreground_handoff_applicable`. Returns `None` (no-op) off a TTY, off Unix,
+/// Only meaningful when stdin is a real TTY and stdio is inherited, which is how
+/// every caller spawns; the TTY half is checked here. Returns `None` (no-op) off a TTY, off Unix,
 /// or if the handoff syscalls fail, in which case behavior is exactly the prior
 /// own-group-without-tcsetpgrp path (correct for non-interactive children).
 #[cfg(unix)]
@@ -526,9 +508,7 @@ const PDEATH_DISARM: u8 = b'D';
 /// On the normal path the guard writes [`PDEATH_DISARM`] before closing, and
 /// the watcher exits without signaling anyone. The guard then reaps the
 /// watcher, so nub processes that spawn many sequential children (workspace
-/// `-r` runs) don't accumulate zombies. (`nub watch` is NOT covered: its
-/// spawn path predates `group_on_spawn` entirely, so it has neither pdeathsig
-/// nor this reaper — a pre-existing gap on both platforms.)
+/// `-r` runs) don't accumulate zombies.
 ///
 /// Returns `None` off macOS (Linux is already covered kernel-side; a second
 /// mechanism would be redundant) and on any setup failure — the backstop
@@ -924,27 +904,50 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
         super::discovery::mark_node_launch(&mut cmd, config.node.path.as_std_path());
     }
 
-    // Permission model detection and auto-grant.
-    let has_permission = config.user_args.iter().any(|a| is_permission_flag(a));
-    let has_allow_addons = config.user_args.iter().any(|a| a == "--allow-addons");
+    // Every scan for the user's Node flags reads only Node's own options: an argument
+    // after the entry (`nub app.js --permission`) is the program's. Two readers keep
+    // the full argv on purpose: `force_async_tier_env` looks for a `tsx` ENTRY, and
+    // `gc::eligible` inspects where the entry sits.
+    let node_args = super::argv::leading_options(config.user_args);
+    // Read the inherited NODE_OPTIONS once and reuse it for the permission scan,
+    // the re-entrancy check and the flag-injection block below — the env value is
+    // constant across a single spawn.
+    let node_options = env::var("NODE_OPTIONS").ok();
+    // The permission model is on when Node ends up with its switch on. Node reads
+    // NODE_OPTIONS before the command line and the last of a flag and its `--no-`
+    // form decides, so the flags are scanned in that order. An `--allow-*` flag
+    // alone does not turn the model on: Node fails that itself with
+    // ERR_MISSING_OPTION, which names the switch.
+    let permission_flags: Vec<String> = node_options
+        .as_deref()
+        .map(split_node_options)
+        .unwrap_or_default()
+        .into_iter()
+        .chain(node_args.iter().cloned())
+        .collect();
+    let permission = permission_switch(&permission_flags, &config.node.version);
+    let has_permission = permission.is_some();
+    let has_allow_addons = option_enabled(&permission_flags, "--allow-addons");
 
-    if has_permission && !has_allow_addons && !config.compat_mode {
+    if let Some(switch) = permission
+        && !has_allow_addons
+        && !config.compat_mode
+    {
+        if permission_model_lacks_allow_addons(&config.node.version) {
+            anyhow::bail!(
+                "nub: {switch} blocks Nub's native addon on Node {}\n\
+                 \x20\x20Nub's TypeScript compiler is a native addon, and Node's\n\
+                 \x20\x20--allow-addons flag exists only from 20.12 and 21.6.\n\
+                 \x20\x20Use --node to run without Nub's augmentation, or a newer Node.",
+                config.node.version
+            );
+        }
         anyhow::bail!(
-            "nub: --permission requires --allow-addons\n\
-             \x20\x20Nub's transpiler uses a native addon (oxc-transform).\n\
+            "nub: {switch} requires --allow-addons\n\
+             \x20\x20Nub's TypeScript compiler is a native addon.\n\
              \x20\x20Add --allow-addons to your Node permission flags,\n\
              \x20\x20or use --node to run without Nub's augmentation."
         );
-    }
-
-    if has_permission && !config.compat_mode {
-        // Auto-grant read access to Nub's install directory.
-        let install_dir = config
-            .nub_binary
-            .parent()
-            .and_then(|p| p.parent())
-            .unwrap_or(config.nub_binary);
-        cmd.arg(format!("--allow-fs-read={}", install_dir.display()));
     }
 
     // Removes the compile-cache sentinel (R8) on drop, after the child exits.
@@ -957,6 +960,31 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
     // substring, which would false-positive on a user's own `--import` of an
     // unrelated file named preload.mjs and silently disable augmentation (A26).
     let preload = find_preload(config.nub_binary);
+
+    if has_permission && !config.compat_mode {
+        // Auto-grant read access to Nub's install directory, and to the runtime
+        // directory the preload and addon load from. The runtime is not under the
+        // install directory: a shipped build extracts it to the cache, and a dev build
+        // reads the in-repo `runtime/`. Derived from the same `preload` the
+        // `--require`/`--import` token is built from, so the two cannot disagree.
+        let install_dir = config
+            .nub_binary
+            .parent()
+            .and_then(|p| p.parent())
+            .unwrap_or(config.nub_binary);
+        let runtime_dir = preload.as_deref().and_then(|p| Path::new(p).parent());
+        // Node 20 and 22 abort on a read grant for a directory they already hold
+        // one for, so a directory the user granted is not granted again.
+        let mut granted = user_read_grants(&permission_flags, config.cwd);
+        for dir in [Some(install_dir), runtime_dir].into_iter().flatten() {
+            let key = read_grant_key(&dir.to_string_lossy(), config.cwd);
+            if !granted.contains(&key) {
+                cmd.arg(format!("--allow-fs-read={}", dir.display()));
+                granted.push(key);
+            }
+        }
+    }
+
     // The injected form is tier-specific: `--require <path>` (fast tier, CJS
     // preload.cjs) or `--import <url>` (compat tier, ESM preload.mjs). Re-entrancy
     // is detected by finding that exact `--flag=value` token in the child's
@@ -969,10 +997,6 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
         .as_deref()
         .map(|p| preload_injection(p, &config.node.version));
     let reentrancy_key = injection.as_ref().map(|i| i.node_options_token());
-    // Read the inherited NODE_OPTIONS once and reuse it for both the re-entrancy
-    // check and the flag-injection block below — the env value is constant across
-    // a single spawn.
-    let node_options = env::var("NODE_OPTIONS").ok();
     let is_reentrant = is_reentrant_in(node_options.as_deref(), reentrancy_key.as_deref());
 
     // A compat re-entry may arrive through an augmented parent's PATH shim.
@@ -983,6 +1007,15 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
     if config.compat_mode {
         restore_compat_environment(&mut cmd);
     }
+
+    // After the restore, so a compat launch reads the value it will start with. The
+    // assembly below then builds on what is left.
+    let watch_flags = lift_inherited_watch_flags(&mut cmd);
+    let node_options = if watch_flags.is_empty() {
+        node_options
+    } else {
+        effective_node_options(&cmd)
+    };
 
     // Augment only when we can locate our own preload. If `find_preload` fails —
     // a broken install, or (Windows, A-WIN2) the PATH-shim `node.exe` running
@@ -1007,7 +1040,7 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
         );
         flags::compute_inject_flags(
             config.node.version.clone(),
-            config.user_args,
+            node_args,
             node_options.as_deref(),
             config.show_warnings,
             accepted.as_ref(),
@@ -1063,24 +1096,11 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
         // loader (tsx/ts-node/--import) on a Node whose sync/async hook composition
         // is broken — the sync fast tier would otherwise crash with
         // ERR_METHOD_NOT_IMPLEMENTED (see force_async_tier_env / node_hook_compose_broken).
-        // An inherited `--import` is FOLDED into nub's chainer below, which removes it
-        // from NODE_OPTIONS — and with it the signal both this scan and the runtime's
-        // own intrinsic check read. A folded import can still register a loader (an
-        // `--import tsx` is exactly that), so stand in a synthetic token for it and
-        // keep the conservative "any such flag on the band takes the async tier"
-        // policy. Without this nub stays on the sync fast tier and a real tsx loader
-        // crashes on the resolveSync stub (nub#460).
-        let folded_import_marker: &[&str] = match node_options.as_deref() {
-            Some(value) if !split_inherited_preloads(value).2.is_empty() => &["--import"],
-            _ => &[],
-        };
+        // An inherited `--import` the chainer folds is counted by the runtime, from the
+        // snapshot (`foldedImportPresent` in preload-common.cjs).
         if let Some((k, val)) = force_async_tier_env(
             &config.node.version,
-            config
-                .user_args
-                .iter()
-                .map(String::as_str)
-                .chain(folded_import_marker.iter().copied()),
+            config.user_args.iter().map(String::as_str),
         ) {
             cmd.env(k, val);
         }
@@ -1117,7 +1137,7 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
         if flags::test_coverage_exclude_supported(&config.node.version) {
             for glob in coverage_exclude_globs(
                 &config.node.version,
-                config.user_args,
+                node_args,
                 node_options.as_deref(),
                 preload.as_deref(),
             ) {
@@ -1158,7 +1178,7 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
         // NODE_DISABLE_COMPILE_CACHE=1 so descendants boot cache-off).
         let node_v8_coverage = env::var("NODE_V8_COVERAGE").ok();
         let coverage = coverage_active_for_cache(
-            config.user_args,
+            node_args,
             node_options.as_deref(),
             node_v8_coverage.as_deref(),
         );
@@ -1199,34 +1219,22 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
             // skipped when unchanged); small graphs measure at noise, and a stale/
             // incompatible blob is validated-and-rejected by V8, never trusted.
             //
-            // Route it through the SAME strip+sentinel dance as the user-set branch
-            // (not a bare `cmd.env(NODE_COMPILE_CACHE, dir)`). Leaving the dir in the
-            // child env meant EVERY descendant — including a coverage child the user's
-            // test code spawns directly (`spawnSync(execPath, [fixtureWithCoverage])`),
-            // which nub's own spawn path never sees — inherited it and enabled the
-            // cache AT BOOTSTRAP, before any preload could gate it, collapsing that
-            // child's V8 coverage ranges (the test-runner coverage-width snapshot
-            // tests). With the sentinel, NODE_COMPILE_CACHE is absent from the child
-            // env, so nothing boots cache-warm; each nub-preloaded process re-enables
-            // the cache post-bootstrap via reenableUserCompileCache, which SKIPS the
-            // re-enable (and sets NODE_DISABLE_COMPILE_CACHE=1 for its own descendants)
-            // when that process is collecting coverage. Cost: the preload chain itself
-            // is no longer bootstrap-cached on the default path — but that chain was
-            // never the perf target (big user bundles are), and not caching nub's own
-            // modules is strictly better for the R8 pollution invariant too.
-            // Escape hatches unchanged: NODE_COMPILE_CACHE yourself, or
+            // The dir travels in the ownership marker alone, never in
+            // NODE_COMPILE_CACHE: every descendant inherits that variable and Node
+            // enables the cache from it AT BOOTSTRAP, before any preload can gate it,
+            // so a coverage child the program spawns itself
+            // (`spawnSync(execPath, [fixtureWithCoverage])`, which nub's own spawn path
+            // never sees) would collect its coverage with the cache warm. Each
+            // nub-preloaded process reads the marker and enables the cache
+            // post-bootstrap (preload-common.cjs `reenableUserCompileCache`), unless
+            // it is collecting coverage. Cost: the preload chain itself is not
+            // bootstrap-cached on the default path — but that chain was never the perf
+            // target (big user bundles are) — and Node 22.1–22.7, which read the
+            // variable but lack `module.enableCompileCache`, run uncached. Escape
+            // hatches unchanged: NODE_COMPILE_CACHE yourself, or
             // NODE_DISABLE_COMPILE_CACHE=1 (honored by Node).
             cmd.env_remove("NODE_COMPILE_CACHE");
-            let dir = dir.to_str();
-            let sentinel_written = dir.is_some_and(|dir| write_compile_cache_sentinel(dir).is_ok());
-            if sentinel_written {
-                _ccache_guard = Some(CompileCacheSentinelGuard);
-            }
-            mark_augmented(
-                &mut cmd,
-                "NODE_COMPILE_CACHE",
-                dir.filter(|_| sentinel_written).map(OsStr::new),
-            );
+            mark_augmented(&mut cmd, "NODE_COMPILE_CACHE", dir.to_str().map(OsStr::new));
         }
 
         // Dual-channel injection: set NODE_OPTIONS so hardcoded-path `node`
@@ -1285,7 +1293,7 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
             .map(str::to_string);
         let mut node_opts_parts: Vec<String> = flags::node_options_safe_inject_flags(
             &config.node.version,
-            config.user_args,
+            node_args,
             node_options.as_deref(),
         )
         .into_iter()
@@ -1317,7 +1325,7 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
             config
                 .runtime_node_options
                 .iter()
-                .map(|opt| node_options_token(opt)),
+                .map(|opt| node_option_token(opt)),
         );
         // Coverage-exclude nub's own runtime (R9) — via NODE_OPTIONS, not just argv.
         // The CLI-arg form at the `cmd.arg(glob)` site above only reaches the DIRECT
@@ -1407,6 +1415,15 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
         }
     }
 
+    if !config.compat_mode
+        && is_reentrant
+        && let Some(node_options) =
+            reentrant_node_options(node_options.as_deref(), config.runtime_node_options)
+    {
+        cmd.env("NODE_OPTIONS", &node_options);
+        mark_augmented(&mut cmd, "NODE_OPTIONS", Some(OsStr::new(&node_options)));
+    }
+
     // `preload.is_some()` is kept from the augment block's guard: without our preload
     // there is nothing to augment, and injecting flags alone is the "half-setup" that
     // block's comment warns about. Only `!is_reentrant` is dropped, which is the point.
@@ -1438,8 +1455,7 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
         //
         // nub ALWAYS injects it on the band where it is the enabling mechanism (Node
         // 22.4 through <25, i.e. `webstorage_flag_needed`), regardless of whether the
-        // user opted into localStorage persistence (the maintainer, 2026-06-15: "a flag
-        // that we inject no matter what"). On that band `sessionStorage` needs ONLY the
+        // user opted into localStorage persistence. On that band sessionStorage needs ONLY the
         // flag (no file) — gating it behind a `--localstorage-file` opt-in wrongly broke
         // out-of-the-box sessionStorage. So inject unconditionally in-band; this makes
         // sessionStorage work everywhere on 22.4–24 and installs the `localStorage`
@@ -1457,7 +1473,7 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
         // nub never re-enables over a user negation).
         if flags::should_inject_experimental_webstorage(
             &config.node.version,
-            config.user_args,
+            node_args,
             node_options.as_deref(),
         ) {
             cmd.arg("--experimental-webstorage");
@@ -1479,7 +1495,7 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
         // (brand-boundary-permitted plumbing).
         if flags::should_neutralize_experimental_webstorage_localstorage(
             &config.node.version,
-            config.user_args,
+            node_args,
             node_options.as_deref(),
         ) {
             cmd.env(flags::NEUTRALIZE_LOCALSTORAGE_ENV, "1");
@@ -1516,7 +1532,7 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
         let argv_only = flags::argv_inject_flags(
             Some(config.node.path.as_std_path()),
             &config.node.version,
-            config.user_args,
+            node_args,
         );
         // Tell the preload which flags to hide from `process.execArgv`; see
         // `flags::ARGV_ONLY_FLAGS_ENV` for why leaving them visible breaks real builds.
@@ -1531,7 +1547,7 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
         let runtime_v8 = flags::runtime_inject_flags(
             Some(config.node.path.as_std_path()),
             &config.node.version,
-            config.user_args,
+            node_args,
         );
         if !runtime_v8.is_empty() {
             cmd.env(
@@ -1592,7 +1608,8 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
     }
 
     // User args always pass through, compat mode included: with a runner or watcher
-    // flag spelled `--flag=<value>`, Node recurses on its older releases.
+    // flag in a spelling Node's filters miss, Node recurses.
+    cmd.args(watch_flags);
     cmd.args(super::argv::child_safe_modes(config.user_args));
 
     // Inherit stdio.
@@ -1620,7 +1637,7 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
         .with_context(|| format!("failed to spawn {}", config.node.path))?;
 
     // Forward terminating/diagnostic signals to the child's process GROUP.
-    // Registered once; the current target lives in a global atomic (see `ctrl_c`).
+    // Registered once; the live targets are held in a global set (see `ctrl_c`).
     // The child is its own group leader (see `group_on_spawn` above), so the
     // negative target signals the child and its descendants exactly once.
     // (No-op off Unix.)
@@ -2192,8 +2209,9 @@ fn shim_dir_utf8(path: PathBuf) -> Result<Utf8PathBuf> {
 /// Compute the augmentation environment variables (NODE_OPTIONS + PATH)
 /// that script runners need to set on child shells so that `node` invocations
 /// inside scripts get nub's transpilation, polyfills, and flag injection — the
-/// same augmentation `nub <file>` applies via direct args. (Web Storage is
-/// opt-in and never injected here; see `spawn_node`.)
+/// same augmentation `nub <file>` applies via direct args. (Web Storage's flag
+/// rides only the argv of each `node` that re-enters through the shim, never this
+/// inherited environment; see `spawn_node`.)
 ///
 /// Returns `None` if already re-entrant (parent nub already set up augmentation)
 /// or if compat mode is active.
@@ -2312,7 +2330,7 @@ pub fn compute_augmentation_env(
     node_opts_parts.extend(
         runtime_node_options
             .iter()
-            .map(|opt| node_options_token(opt)),
+            .map(|opt| node_option_token(opt)),
     );
     // Web Storage is deliberately NOT pushed here (mirrors `spawn_node`). This env
     // is inherited by the whole script subtree, and the flag's 22.4 floor is above
@@ -2437,15 +2455,6 @@ impl AugmentationEnv {
         }
     }
 
-    /// The PATH-shim's `node` entry (a symlink/hardlink → nub), suitable as the
-    /// `$NODE` value that npm/pnpm set so userland `$NODE child.js` (and
-    /// `spawn(process.env.NODE, …)`) invoke "the same Node this script runs under."
-    /// Pointing `$NODE` here — rather than the raw binary — makes an absolute-path
-    /// `$NODE` re-enter nub and stay augmented, identical to a bare `node` (which
-    /// reaches the shim via PATH). The shim is a faithful node front-end
-    /// (`$NODE --version` prints Node's version; `process.execPath` still reports the
-    /// real binary), so introspection is preserved. `None` when no shim was set up
-    /// (then callers fall back to the real binary for plain npm/pnpm parity).
     /// Apply the localStorage-neutralize signal to a child command's environment
     /// when this augmentation calls for it (sets the internal
     /// `__NUB_NEUTRALIZE_LOCALSTORAGE` env var the preload reads, then deletes). A
@@ -2459,6 +2468,15 @@ impl AugmentationEnv {
         }
     }
 
+    /// The PATH-shim's `node` entry (a symlink/hardlink → nub), suitable as the
+    /// `$NODE` value that npm/pnpm set so userland `$NODE child.js` (and
+    /// `spawn(process.env.NODE, …)`) invoke "the same Node this script runs under."
+    /// Pointing `$NODE` here — rather than the raw binary — makes an absolute-path
+    /// `$NODE` re-enter nub and stay augmented, identical to a bare `node` (which
+    /// reaches the shim via PATH). The shim is a faithful node front-end
+    /// (`$NODE --version` prints Node's version; `process.execPath` still reports the
+    /// real binary), so introspection is preserved. `None` when no shim was set up
+    /// (then callers fall back to the real binary for plain npm/pnpm parity).
     pub fn node_shim_exe(&self) -> Option<OsString> {
         self.shim_dir.as_deref().map(|dir| {
             #[cfg(windows)]
@@ -2470,35 +2488,84 @@ impl AugmentationEnv {
     }
 }
 
-/// Node's permission-model flags — the *exact, closed* set that, when present,
-/// engages Node's `--permission` sandbox (and therefore needs `--allow-addons`
-/// for nub's native oxc-transform addon to dlopen). This MUST be an exact
-/// allowlist, not a `starts_with("--allow-")` prefix match: V8 exposes flags that
-/// share the `--allow-` prefix but are NOT permission flags — most notably
-/// `--allow-natives-syntax` (enables `%`-prefixed V8 natives like
-/// `%OptimizeFunctionOnNextCall`). The old prefix match misclassified it as a
-/// permission flag and aborted `nub --allow-natives-syntax x.js` with
-/// "--permission requires --allow-addons", where stock node runs it (exit 0).
-/// `--allow-ffi` is a real Node permission flag on the versions that carry it
-/// (it is gone on node 25, where node itself rejects it as a bad option) and is
-/// deliberately kept here so it classifies correctly wherever it exists. Match
-/// the token up to any `=`, since the value-taking flags appear as
-/// `--allow-fs-read=/path`, `--allow-net=host`, etc.
-fn is_permission_flag(arg: &str) -> bool {
-    const PERMISSION_FLAGS: &[&str] = &[
-        "--permission",
-        "--allow-addons",
-        "--allow-child-process",
-        "--allow-ffi",
-        "--allow-fs-read",
-        "--allow-fs-write",
-        "--allow-inspector",
-        "--allow-net",
-        "--allow-wasi",
-        "--allow-worker",
-    ];
-    let token = arg.split('=').next().unwrap_or(arg);
-    PERMISSION_FLAGS.contains(&token)
+/// The permission-model switch Node ends up with on after reading `flags` in
+/// order. The last of a switch and its `--no-` form decides. Each spelling
+/// counts only where Node has it, so that anywhere else Node reports its own
+/// bad option: `--experimental-permission` exists on 20.0 through 23.x, and
+/// `--permission` from 22.13 on the 22 line and from 23.5. Where Node has both
+/// they are one option, so either `--no-` form turns the other off.
+///
+/// Only a switch counts. Matching on the `--allow-` prefix once refused
+/// `nub --allow-natives-syntax x.js`, a V8 flag that plain Node runs.
+fn permission_switch(flags: &[String], node: &NodeVersion) -> Option<&'static str> {
+    let stable = *node >= NodeVersion::new(22, 13, 0)
+        && !(NodeVersion::new(23, 0, 0)..NodeVersion::new(23, 5, 0)).contains(node);
+    let experimental = (NodeVersion::new(20, 0, 0)..NodeVersion::new(24, 0, 0)).contains(node);
+    let mut on = None;
+    for flag in flags {
+        match option_name(flag).as_str() {
+            "--permission" if stable => on = Some("--permission"),
+            "--experimental-permission" if experimental => {
+                on = Some("--experimental-permission");
+            }
+            "--no-permission" if stable => on = None,
+            "--no-experimental-permission" if experimental => on = None,
+            _ => {}
+        }
+    }
+    on
+}
+
+/// The directories the user's `--allow-fs-read` flags name, as
+/// [`read_grant_key`]s. The value follows `=` or is the next argument. `*` alone
+/// grants everything and names no directory.
+fn user_read_grants(flags: &[String], cwd: &Path) -> Vec<PathBuf> {
+    let mut grants = Vec::new();
+    let mut flags = flags.iter();
+    while let Some(flag) = flags.next() {
+        if option_name(flag) != "--allow-fs-read" {
+            continue;
+        }
+        let value = match flag.split_once('=') {
+            Some((_, value)) => value,
+            None => match flags.next() {
+                Some(next) => next.as_str(),
+                None => break,
+            },
+        };
+        if value != "*" {
+            grants.push(read_grant_key(value, cwd));
+        }
+    }
+    grants
+}
+
+/// The directory a read grant names, as Node compares grants: resolved against
+/// the working directory, with `.` and `..` folded and a trailing `*` dropped.
+fn read_grant_key(grant: &str, cwd: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut key = PathBuf::new();
+    for part in cwd.join(grant).components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                key.pop();
+            }
+            part => key.push(part),
+        }
+    }
+    if key.file_name() == Some(OsStr::new("*")) {
+        key.pop();
+    }
+    key
+}
+
+/// Whether this Node has the permission model without `--allow-addons`, which
+/// arrived in 20.12 and 21.6. The model blocks every native addon there, so
+/// there is no flag to suggest.
+fn permission_model_lacks_allow_addons(node: &NodeVersion) -> bool {
+    (NodeVersion::new(20, 0, 0)..NodeVersion::new(20, 12, 0)).contains(node)
+        || (NodeVersion::new(21, 0, 0)..NodeVersion::new(21, 6, 0)).contains(node)
 }
 
 /// Carries the running binary's version (`env!("CARGO_PKG_VERSION")`) to the
@@ -3080,15 +3147,17 @@ pub unsafe fn restore_fresh_invocation_environment() {
 /// `loadSync` are unimplemented stubs that throw `ERR_METHOD_NOT_IMPLEMENTED`.
 /// nub's sync `module.registerHooks` fast tier forces resolution synchronous, so
 /// composing it with a foreign async loader (tsx/ts-node) reaches that throwing
-/// stub and crashes the run. Node implemented these methods in 24.11.1
-/// (block-on-loader-worker), so the broken window is 22.15.0 ..= 24.11.0
-/// inclusive; 24.11.1+/25.2+/26 are fine. Refs nodejs/node#59666. (A later 22.x
-/// that backported the fix would be over-covered here — harmless, since the
-/// async tier composes correctly on every version.)
+/// stub and crashes the run. Node implemented these methods
+/// (block-on-loader-worker) in 24.12.0 and 25.2.0, so the broken window is
+/// 22.15.0 up to 24.12.0, plus 25.0 and 25.1; 24.11.1 is inside it, measured
+/// with tsx. Refs nodejs/node#59666. (A later 22.x that backported the fix is
+/// over-covered here — harmless, since the async tier composes correctly on
+/// every version.)
 // @lat: [[research/registerhooks-coverage-matrix#registerHooks coverage & sync/async-composition matrix (empirical)#Consequences]]
 fn node_hook_compose_broken(v: &super::version::NodeVersion) -> bool {
     use super::version::NodeVersion;
-    *v >= NodeVersion::new(22, 15, 0) && *v <= NodeVersion::new(24, 11, 0)
+    (NodeVersion::new(22, 15, 0)..NodeVersion::new(24, 12, 0)).contains(v)
+        || (NodeVersion::new(25, 0, 0)..NodeVersion::new(25, 2, 0)).contains(v)
 }
 
 /// Whether the child nub is about to launch hosts a FOREIGN async ESM loader — a
@@ -3133,16 +3202,11 @@ pub fn force_async_tier_env<'a>(
 /// (`nub` has no separate coverage verb; coverage is engaged solely by that flag,
 /// so detecting it in either channel is the complete trigger.)
 fn coverage_active(user_args: &[String], node_options: Option<&str>) -> bool {
-    let in_argv = user_args
-        .iter()
-        .any(|a| a == "--experimental-test-coverage");
-    let in_opts = node_options
-        .map(|o| {
-            o.split_whitespace()
-                .any(|t| t == "--experimental-test-coverage")
-        })
-        .unwrap_or(false);
-    in_argv || in_opts
+    let inherited = node_options.map(split_node_options).unwrap_or_default();
+    option_enabled(
+        inherited.iter().chain(user_args),
+        "--experimental-test-coverage",
+    )
 }
 
 /// Whether V8 coverage is active for the compile-cache gate — the same
@@ -3212,9 +3276,7 @@ fn user_supplied_coverage_exclude(
     node_options: Option<&str>,
     own_runtime_glob: Option<&str>,
 ) -> bool {
-    let is_exclude = |token: &str| {
-        token == "--test-coverage-exclude" || token.starts_with("--test-coverage-exclude=")
-    };
+    let is_exclude = |token: &str| option_name(token) == "--test-coverage-exclude";
     let is_own = |token: &str| {
         own_runtime_glob.is_some_and(|glob| {
             token
@@ -3302,6 +3364,17 @@ fn is_reentrant_in(node_options: Option<&str>, preload: Option<&str>) -> bool {
     }
 }
 
+/// Whether a launch of `version` from this process would count as re-entrant in
+/// [`spawn_node`]. A binary that cannot find its preload passes `NODE_OPTIONS` through
+/// untouched, which also continues the parent's invocation.
+pub fn is_reentrant_launch(nub_binary: &Path, version: &NodeVersion) -> bool {
+    let Some(preload) = find_preload(nub_binary) else {
+        return true;
+    };
+    let key = preload_injection(&preload, version).node_options_token();
+    is_reentrant_in(env::var("NODE_OPTIONS").ok().as_deref(), Some(&key))
+}
+
 /// Strip Windows' verbatim / extended-length path prefixes (`\\?\` and
 /// `\\?\UNC\`) that `fs::canonicalize` emits. Node's module loader and NODE_PATH
 /// reject them. Returns a native Windows path (backslashes preserved — valid for
@@ -3365,6 +3438,28 @@ fn is_absolute_path(spec: &str, windows: bool) -> bool {
         && (bytes[2] == b'\\' || bytes[2] == b'/')
 }
 
+/// Escape what the URL parser would otherwise read as syntax rather than as part
+/// of the path: `#` starts a fragment, `?` a query, `%` an escape, and the parser
+/// drops tabs and newlines. A Unix path may also hold a backslash, which a `file:`
+/// URL reads as a separator. The same set `url.pathToFileURL` escapes, so a cache
+/// directory under such a name still loads.
+fn escape_url_path(path: &str, windows: bool) -> String {
+    let mut out = String::with_capacity(path.len());
+    for ch in path.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '#' => out.push_str("%23"),
+            '?' => out.push_str("%3F"),
+            '\t' => out.push_str("%09"),
+            '\n' => out.push_str("%0A"),
+            '\r' => out.push_str("%0D"),
+            '\\' if !windows => out.push_str("%5C"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 /// Convert a filesystem path to a `file://` URL Node's loader accepts on every
 /// platform. On Windows a path is `C:\a\b` (or a canonicalized `\\?\C:\a\b`); a
 /// naive `format!("file://{path}")` yields `file://C:\a\b`, which Node's
@@ -3379,11 +3474,36 @@ pub fn file_url_for(path: &str) -> String {
     to_file_url(path, cfg!(windows))
 }
 
+/// [`file_url_for`] for a path known to name a file on disk, such as a runtime or
+/// generated module, rather than an import specifier a user wrote.
+pub fn file_url_for_path(path: &str) -> String {
+    path_to_file_url(path, cfg!(windows))
+}
+
+/// Keeps the spelling of an absolute specifier a user wrote for Node, such as an
+/// inherited `--import /tmp/a%20b.mjs?mode=test`: Node reads that as a URL, so its
+/// escapes and query must reach the loader as written.
 fn to_file_url(path: &str, windows: bool) -> String {
+    file_url(path, windows, false)
+}
+
+/// For a path on disk, where every character is literal; see [`escape_url_path`].
+fn path_to_file_url(path: &str, windows: bool) -> String {
+    file_url(path, windows, true)
+}
+
+fn file_url(path: &str, windows: bool, escape: bool) -> String {
+    let encode = |p: &str| {
+        if escape {
+            escape_url_path(p, windows)
+        } else {
+            p.to_owned()
+        }
+    };
     if !windows {
-        return format!("file://{path}");
+        return format!("file://{}", encode(path));
     }
-    let forward = strip_verbatim(path, true).replace('\\', "/");
+    let forward = encode(&strip_verbatim(path, true).replace('\\', "/"));
     if forward.starts_with("//") {
         // UNC: //server/share/... -> file://server/share/...
         format!("file:{forward}")
@@ -3476,6 +3596,19 @@ pub fn node_options_token(value: &str) -> String {
     }
 }
 
+/// One complete option for NODE_OPTIONS, quoting its value alone: `--flag="a value"`.
+/// Node's tokenizer accepts a quote anywhere in a token, but the runtime's own scans
+/// (`anotherPreloadMayFollow`, `foreignAsyncLoaderFlagPresent`) look for `--import=` at a
+/// token's start. One they cannot see is a chainer they let the entry run ahead of.
+pub fn node_option_token(option: &str) -> String {
+    match option.split_once('=') {
+        Some((flag, value)) if flag.starts_with("--") && !value.is_empty() => {
+            format!("{flag}={}", node_options_token(value))
+        }
+        _ => node_options_token(option),
+    }
+}
+
 /// Whether a `--require` / `--import` value names one of NUB'S OWN preload entry
 /// points — the runtime preload, or a synthesized preload chainer — rather than a
 /// user's. `value` must already be slash-normalized; a `file://` prefix is
@@ -3511,8 +3644,14 @@ fn is_nub_preload_entry(value: &str) -> bool {
         "preload.mjs" | "preload.cjs" | THREADPOOL_SNAPSHOT_SIDECAR => {
             is_nub_runtime_dir(parent.rsplit('/').next().unwrap_or_default())
         }
-        // The chainer nub synthesizes into `<preload root>/node_modules/.nub/`.
-        "preload-chain.mjs" | "preload-chain.cjs" => parent.ends_with("/.nub"),
+        // The chainer nub synthesizes into `<preload root>/node_modules/.nub/`, whose
+        // name carries a content hash when it holds tsconfig mapper registers. The
+        // runtime's `NUB_CHAIN_MARKER` matches the same `preload-chain.` prefix.
+        _ if file.starts_with("preload-chain.")
+            && (file.ends_with(".mjs") || file.ends_with(".cjs")) =>
+        {
+            parent.ends_with("/.nub")
+        }
         _ => false,
     }
 }
@@ -3540,15 +3679,6 @@ fn is_nub_runtime_dir(dir: &str) -> bool {
             .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
 }
 
-/// Split a NODE_OPTIONS-shaped string into individual flag tokens — the inverse of
-/// [`node_options_token`], mirroring Node's own `ParseNodeOptionsEnvVar`
-/// (.repos/node/src/node_options.cc): split on whitespace EXCEPT inside a
-/// double-quoted run, where a backslash escapes the next character.
-///
-/// Needed because callers that accept a raw NODE_OPTIONS string from OUTSIDE
-/// nub.jsonc (npm's `node-options` npmrc field) must hand `compute_augmentation_env`
-/// one element PER FLAG: it re-quotes every element individually, so pushing
-/// `--a --b` as a single element would emit the one broken token `"--a --b"`.
 /// Preload entries carried by an INHERITED `NODE_OPTIONS`, split out so nub can fold
 /// them into its own chainers instead of letting them ride as extra tokens.
 ///
@@ -3579,7 +3709,9 @@ pub fn split_inherited_preloads(value: &str) -> (String, Vec<String>, Vec<String
         v.ends_with(".pnp.cjs") || v.ends_with(".pnp.loader.mjs") || is_nub_preload_entry(&v)
     }
 
-    let tokens = split_node_options(value);
+    let Ok(tokens) = parse_node_options(value) else {
+        return (value.to_string(), Vec::new(), Vec::new());
+    };
     let mut passthrough: Vec<String> = Vec::new();
     let mut requires: Vec<String> = Vec::new();
     let mut imports: Vec<String> = Vec::new();
@@ -3624,7 +3756,7 @@ pub fn split_inherited_preloads(value: &str) -> (String, Vec<String>, Vec<String
     (
         passthrough
             .iter()
-            .map(|token| node_options_token(token))
+            .map(|token| node_option_token(token))
             .collect::<Vec<_>>()
             .join(" "),
         requires,
@@ -3632,19 +3764,125 @@ pub fn split_inherited_preloads(value: &str) -> (String, Vec<String>, Vec<String
     )
 }
 
+/// The `NODE_OPTIONS` for a re-entrant launch whose chainer differs from the inherited
+/// one (its entry brought tsconfig mappers, say), or `None` to leave the inherited
+/// value alone. Chainers are named for their content, so a different one has a
+/// different name.
+///
+/// A re-entrant launch otherwise keeps `NODE_OPTIONS` as it is, so a new chainer has to
+/// take the old one's place here or an ordinary spawned grandchild never sees it. It
+/// must REPLACE rather than sit beside the old one: the new chainer holds the whole
+/// effective set in order, and a preload the old one registered first would then be a
+/// module-cache hit, leaving a new mapper above an explicit `preload` entry. Argv was
+/// no alternative, since `spawn` inherits the environment and not `execArgv`. Entries
+/// folded out of the inherited value are in the new chainer too, so they go as well.
+fn reentrant_node_options(existing: Option<&str>, runtime_options: &[String]) -> Option<String> {
+    let chain = runtime_options
+        .iter()
+        .find(|token| {
+            token
+                .strip_prefix("--import=")
+                .is_some_and(|value| is_nub_preload_entry(&value.replace('\\', "/")))
+        })?
+        .clone();
+    let (rest, _, _) = split_inherited_preloads(existing?);
+    let tokens = parse_node_options(&rest).ok()?;
+    if tokens.contains(&chain) {
+        return None;
+    }
+    let mut out: Vec<String> = Vec::with_capacity(tokens.len() + 1);
+    let mut placed = false;
+    let mut tokens = tokens.into_iter().peekable();
+    while let Some(token) = tokens.next() {
+        let is_chain = |value: &str| {
+            let value = value.replace('\\', "/");
+            is_nub_preload_entry(&value) && value.ends_with(".mjs")
+        };
+        let inherited_chain = match token.strip_prefix("--import=") {
+            Some(value) => is_chain(value),
+            None if token == "--import" && tokens.peek().is_some_and(|v| is_chain(v)) => {
+                tokens.next();
+                true
+            }
+            None => false,
+        };
+        if !inherited_chain {
+            out.push(token);
+        } else if !placed {
+            out.push(chain.clone());
+            placed = true;
+        }
+    }
+    if !placed {
+        out.push(chain);
+    }
+    Some(
+        out.iter()
+            .map(|token| node_option_token(token))
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
+/// `NODE_OPTIONS` read the way Node's `ParseNodeOptionsEnvVar` reads it: only a space
+/// separates tokens, so a tab or newline stays inside one. A double quote opens or
+/// closes a quoted run and adds no character, so `""` adds no argument; inside a
+/// quoted run a backslash takes the next character literally, and outside one it is an
+/// ordinary character. Single quotes mean nothing. The inverse of
+/// [`node_options_token`].
+///
+/// The one NODE_OPTIONS tokenizer: runtime/node-options.cjs is its JavaScript twin, and
+/// `node_options_vectors.json` holds the cases both are checked against, which
+/// `crates/nub-cli/tests/node_options.rs` also checks against Node's own parser.
+///
+/// Needed because callers that accept a raw NODE_OPTIONS string from OUTSIDE
+/// nub.jsonc (npm's `node-options` npmrc field) must hand `compute_augmentation_env`
+/// one element PER FLAG: it re-quotes every element individually, so pushing
+/// `--a --b` as a single element would emit the one broken token `"--a --b"`.
+///
+/// A string Node refuses yields what was read before the fault; [`parse_node_options`]
+/// reports it instead. Anything that REWRITES an inherited value parses it with that
+/// and leaves a refused one as written, so the child exits 9 with Node's own message
+/// instead of running on a repaired copy.
 pub fn split_node_options(value: &str) -> Vec<String> {
+    match parse_node_options(value) {
+        Ok(tokens) | Err(NodeOptionsError { tokens, .. }) => tokens,
+    }
+}
+
+/// Why Node refuses a `NODE_OPTIONS` string, with the tokens read before the fault.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeOptionsError {
+    pub kind: NodeOptionsErrorKind,
+    pub tokens: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeOptionsErrorKind {
+    /// A quoted run never closes. Node: "invalid value for NODE_OPTIONS (unterminated string)".
+    UnterminatedString,
+    /// A quoted run ends in a backslash. Node: "invalid value for NODE_OPTIONS (invalid escape)".
+    InvalidEscape,
+}
+
+/// [`split_node_options`], refusing what Node refuses.
+pub fn parse_node_options(value: &str) -> Result<Vec<String>, NodeOptionsError> {
     let mut out: Vec<String> = Vec::new();
     let mut in_string = false;
     let mut start_new = true;
     let mut chars = value.chars();
     while let Some(mut c) = chars.next() {
         if c == '\\' && in_string {
-            // A trailing escape is malformed; Node aborts, we simply drop it.
             match chars.next() {
                 Some(next) => c = next,
-                None => break,
+                None => {
+                    return Err(NodeOptionsError {
+                        kind: NodeOptionsErrorKind::InvalidEscape,
+                        tokens: out,
+                    });
+                }
             }
-        } else if c.is_whitespace() && !in_string {
+        } else if c == ' ' && !in_string {
             start_new = true;
             continue;
         } else if c == '"' {
@@ -3657,7 +3895,82 @@ pub fn split_node_options(value: &str) -> Vec<String> {
         }
         out.last_mut().expect("pushed above").push(c);
     }
-    out
+    if in_string {
+        return Err(NodeOptionsError {
+            kind: NodeOptionsErrorKind::UnterminatedString,
+            tokens: out,
+        });
+    }
+    Ok(out)
+}
+
+/// An option's name as Node matches it: without its `=value`, and with `_` read as `-`
+/// in a `--` name (`--experimental_loader` is `--experimental-loader`). Twin of
+/// `optionName` in runtime/node-options.cjs; the shared vectors hold the cases.
+pub fn option_name(arg: &str) -> String {
+    let name = arg.split_once('=').map_or(arg, |(name, _)| name);
+    if name.starts_with("--") {
+        name.replace('_', "-")
+    } else {
+        name.to_string()
+    }
+}
+
+/// Whether the boolean option `name` (`--` included) is on once Node has read `args`
+/// in order, NODE_OPTIONS before argv: `name` or `name=<anything>` turns it on, its
+/// `--no-` form off, and the last one decides. Twin of `optionEnabled`.
+pub fn option_enabled<S: AsRef<str>>(args: impl IntoIterator<Item = S>, name: &str) -> bool {
+    let negated = format!("--no-{}", name.trim_start_matches("--"));
+    let mut on = false;
+    for arg in args {
+        let flag = option_name(arg.as_ref());
+        if flag == name {
+            on = true;
+        } else if flag == negated {
+            on = false;
+        }
+    }
+    on
+}
+
+/// A V8 flag as V8's own parser reads it (`SplitArgument`, deps/v8/src/flags/flags.cc):
+/// its name, `_` read as `-` and without `--`, and whether it is negated. One or two
+/// leading dashes, and `no` with or without a `-` after it, so `-nojs-x`,
+/// `--no_js_x` and `--no-js-x` all turn `js-x` off. `None` for an argument that is
+/// not a flag. Twin of `v8Flag` in runtime/node-options.cjs.
+pub fn v8_flag(arg: &str) -> Option<(String, bool)> {
+    let rest = arg.strip_prefix('-')?;
+    let rest = rest.strip_prefix('-').unwrap_or(rest);
+    let (rest, negated) = match rest.strip_prefix("no") {
+        Some(after) => (after.strip_prefix(['-', '_']).unwrap_or(after), true),
+        None => (rest, false),
+    };
+    let name = rest.split_once('=').map_or(rest, |(name, _)| name);
+    Some((name.replace('_', "-"), negated))
+}
+
+/// The `NODE_OPTIONS` `cmd` will start with: its own setting, or else this process's.
+fn effective_node_options(cmd: &Command) -> Option<String> {
+    match cmd
+        .get_envs()
+        .find(|(name, _)| *name == OsStr::new("NODE_OPTIONS"))
+    {
+        Some((_, value)) => value.and_then(OsStr::to_str).map(str::to_string),
+        None => env::var("NODE_OPTIONS").ok(),
+    }
+}
+
+/// Take the watch flags out of the `NODE_OPTIONS` `cmd` would start with, and return
+/// them for its argv. See [`super::argv::lift_watch_flags`].
+pub fn lift_inherited_watch_flags(cmd: &mut Command) -> Vec<String> {
+    let Some((rest, flags)) = effective_node_options(cmd)
+        .as_deref()
+        .and_then(super::argv::lift_watch_flags)
+    else {
+        return Vec::new();
+    };
+    cmd.env("NODE_OPTIONS", rest);
+    flags
 }
 
 /// Pick the preload injection for a Node version, given the located ESM preload
@@ -3694,7 +4007,7 @@ fn preload_injection_for(
             .map(|dir| format!("{dir}{THREADPOOL_SNAPSHOT_SIDECAR}"));
         PreloadInjection {
             flag: "--import",
-            value: to_file_url(preload_mjs, windows),
+            value: path_to_file_url(preload_mjs, windows),
             sidecar,
         }
     }
@@ -4188,6 +4501,85 @@ mod tests {
     }
 
     #[test]
+    fn a_reentrant_launch_replaces_the_chainer_only_when_it_changes() {
+        let ours = "--require=/nub/runtime/preload.cjs";
+        let hashed = "--import=file:///p/node_modules/.nub/preload-chain.aaaa.mjs";
+        let new = "--import=file:///p/node_modules/.nub/preload-chain.bbbb.mjs";
+        // The one name older releases gave every chainer without mappers.
+        let fixed = "--import=file:///p/node_modules/.nub/preload-chain.mjs";
+        let options = |token: &str| vec!["--conditions=nub".to_string(), token.to_string()];
+
+        // In place, with the rest kept and an already-folded entry gone.
+        assert_eq!(
+            reentrant_node_options(
+                Some(&format!(
+                    "{ours} {hashed} --max-old-space-size=99 --import=/agent.mjs"
+                )),
+                &options(new)
+            )
+            .as_deref(),
+            Some(format!("{ours} {new} --max-old-space-size=99").as_str())
+        );
+        // The inherited chainer may be the fixed-name one, or absent.
+        assert_eq!(
+            reentrant_node_options(Some(&format!("{ours} {fixed}")), &options(new)).as_deref(),
+            Some(format!("{ours} {new}").as_str())
+        );
+        assert_eq!(
+            reentrant_node_options(Some(ours), &options(new)).as_deref(),
+            Some(format!("{ours} {new}").as_str())
+        );
+        // Unchanged, or no chainer in the new launch: the inherited value stands.
+        assert_eq!(
+            reentrant_node_options(Some(&format!("{ours} {new}")), &options(new)),
+            None
+        );
+        let no_chain = vec!["--conditions=nub".to_string()];
+        assert_eq!(
+            reentrant_node_options(Some(&format!("{ours} {hashed}")), &no_chain),
+            None
+        );
+
+        // A space in the project's path: quoted once, as one token.
+        let spaced = "--import=file:///sp ace/node_modules/.nub/preload-chain.bbbb.mjs";
+        assert_eq!(
+            reentrant_node_options(Some(ours), &options(spaced)).as_deref(),
+            Some(format!("{ours} --import=\"{}\"", &spaced[9..]).as_str())
+        );
+    }
+
+    #[test]
+    fn windows_spelled_nub_tokens_are_not_folded_and_the_chainer_is_replaced() {
+        let chain = |hash: &str| {
+            format!(
+                "--import=file:///C:/Users/RUNNER~1/AppData/Local/Temp/.tmpAb/node_modules/.nub/preload-chain.{hash}.mjs"
+            )
+        };
+        let inherited = format!(
+            r"--require=D:\a\nub\nub\runtime\preload.cjs --conditions=nub {}",
+            chain("15e604a265d9faa0")
+        );
+        let (rest, requires, imports) = split_inherited_preloads(&inherited);
+        assert!(
+            requires.is_empty() && imports.is_empty(),
+            "{requires:?} {imports:?}"
+        );
+        assert_eq!(rest, inherited);
+
+        let quoted = r#"--require="C:\\Program Files\\nub\\runtime\\preload.cjs""#;
+        let (_, requires, _) = split_inherited_preloads(quoted);
+        assert!(requires.is_empty(), "{requires:?}");
+
+        assert_eq!(
+            reentrant_node_options(Some(&inherited), &[chain("97573208cbce4ee3")]),
+            Some(format!(
+                r"--require=D:\a\nub\nub\runtime\preload.cjs --conditions=nub {}",
+                chain("97573208cbce4ee3")
+            ))
+        );
+    }
+
+    #[test]
     fn split_inherited_preloads_folds_only_the_names_nub_emits() {
         let (rest, req, imp) = split_inherited_preloads(
             "--enable-source-maps --require /a.cjs --import /b.mjs --title=x",
@@ -4328,6 +4720,55 @@ mod tests {
         }
     }
 
+    /// The cases runtime/node-options.cjs is held to as well, and which
+    /// crates/nub-cli/tests/node_options.rs checks against Node's own parser.
+    #[test]
+    fn the_option_grammar_matches_the_shared_vectors() {
+        let vectors: serde_json::Value =
+            serde_json::from_str(include_str!("node_options_vectors.json")).unwrap();
+        for case in vectors["names"].as_array().unwrap() {
+            let arg = case["arg"].as_str().unwrap();
+            assert_eq!(option_name(arg), case["name"].as_str().unwrap(), "{arg:?}");
+        }
+        for case in vectors["v8"].as_array().unwrap() {
+            let arg = case["arg"].as_str().unwrap();
+            let expected = case["name"]
+                .as_str()
+                .map(|name| (name.to_string(), case["negated"].as_bool().unwrap()));
+            assert_eq!(v8_flag(arg), expected, "{arg:?}");
+        }
+        for case in vectors["enabled"].as_array().unwrap() {
+            let args: Vec<String> = serde_json::from_value(case["args"].clone()).unwrap();
+            let name = case["name"].as_str().unwrap();
+            let on = case["on"].as_bool().unwrap();
+            assert_eq!(option_enabled(&args, name), on, "{name} after {args:?}");
+        }
+        for case in vectors["split"].as_array().unwrap() {
+            let input = case["input"].as_str().unwrap();
+            let tokens: Vec<String> = serde_json::from_value(case["tokens"].clone()).unwrap();
+            let parsed = parse_node_options(input);
+            match case["error"].as_str() {
+                None => assert_eq!(parsed, Ok(tokens.clone()), "{input:?}"),
+                Some(error) => {
+                    let kind = match error {
+                        "unterminated string" => NodeOptionsErrorKind::UnterminatedString,
+                        "invalid escape" => NodeOptionsErrorKind::InvalidEscape,
+                        other => panic!("unknown error {other:?}"),
+                    };
+                    assert_eq!(
+                        parsed,
+                        Err(NodeOptionsError {
+                            kind,
+                            tokens: tokens.clone()
+                        }),
+                        "{input:?}"
+                    );
+                }
+            }
+            assert_eq!(split_node_options(input), tokens, "{input:?}");
+        }
+    }
+
     #[test]
     fn split_node_options_is_the_inverse_of_node_options_token() {
         // One element per FLAG is the contract: `compute_augmentation_env` re-quotes
@@ -4348,7 +4789,12 @@ mod tests {
             split_node_options(r#""--require=C:\\Users\\John Doe\\x.cjs""#),
             vec![r#"--require=C:\Users\John Doe\x.cjs"#]
         );
-        // Empty and whitespace-only inputs yield nothing, never a bogus empty flag.
+        // Only a space separates, as in Node.
+        assert_eq!(
+            split_node_options("--title=foo\tbar --trace-warnings"),
+            vec!["--title=foo\tbar", "--trace-warnings"]
+        );
+        // Empty and space-only inputs yield nothing, never a bogus empty flag.
         assert!(split_node_options("").is_empty());
         assert!(split_node_options("   ").is_empty());
 
@@ -4356,6 +4802,7 @@ mod tests {
         for value in [
             "--title=plain",
             "--title=a b c",
+            "--title=foo\tbar",
             r#"--title=a"b"#,
             r#"--require=C:\Users\John Doe\x.cjs"#,
         ] {
@@ -4440,17 +4887,17 @@ mod tests {
         assert!(!flags::should_inject_experimental_webstorage(
             &version,
             &[],
-            Some("'--experimental-webstorage'"),
+            Some("\"--experimental-webstorage\""),
         ));
         assert!(
             !flags::should_neutralize_experimental_webstorage_localstorage(
                 &version,
                 &[],
-                Some("'--experimental-webstorage'"),
+                Some("\"--experimental-webstorage\""),
             )
         );
 
-        let storage_file = "--localstorage-file='/tmp/nub storage.sqlite'";
+        let storage_file = "\"--localstorage-file=/tmp/nub storage.sqlite\"";
         assert!(flags::should_inject_experimental_webstorage(
             &version,
             &[],
@@ -4466,24 +4913,27 @@ mod tests {
     }
 
     #[test]
-    fn hook_compose_broken_band_is_22_15_through_24_11_0_inclusive() {
-        // Broken (async-loader resolveSync stub throws): the whole 22.15.0–24.11.0 window.
+    fn hook_compose_broken_band_is_22_15_up_to_24_12_and_25_0_up_to_25_2() {
+        // Broken (async-loader resolveSync stub throws). 24.11.1, 25.0.0 and 25.1.0
+        // were measured with tsx: the fix shipped in 24.12.0 and 25.2.0.
         for v in [
             NodeVersion::new(22, 15, 0),
             NodeVersion::new(22, 16, 0),
             NodeVersion::new(23, 11, 0),
             NodeVersion::new(24, 11, 0),
+            NodeVersion::new(24, 11, 1),
+            NodeVersion::new(25, 0, 0),
+            NodeVersion::new(25, 1, 0),
         ] {
             assert!(
                 node_hook_compose_broken(&v),
                 "{v:?} must be in the broken band"
             );
         }
-        // Fixed at 24.11.1 (Node implemented resolveSync/loadSync), and below the
-        // fast-tier floor there is no sync registerHooks to force the crash.
+        // Fixed from 24.12.0 and 25.2.0 (Node implemented resolveSync/loadSync), and
+        // below the fast-tier floor there is no sync registerHooks to force the crash.
         for v in [
             NodeVersion::new(22, 14, 99),
-            NodeVersion::new(24, 11, 1),
             NodeVersion::new(24, 12, 0),
             NodeVersion::new(25, 2, 0),
             NodeVersion::new(26, 2, 0),
@@ -6139,23 +6589,194 @@ mod tests {
     }
 
     #[test]
-    fn permission_flag_classifier_is_exact_not_a_prefix_match() {
-        // Real permission flags engage Node's sandbox (and need --allow-addons).
-        assert!(is_permission_flag("--permission"));
-        assert!(is_permission_flag("--allow-addons"));
-        // Value-taking permission flags appear as `--flag=value`; match up to `=`.
-        assert!(is_permission_flag("--allow-fs-read=/tmp"));
-        assert!(is_permission_flag("--allow-net=localhost"));
-        // --allow-ffi is a real permission flag on the Node versions that have it.
-        assert!(is_permission_flag("--allow-ffi"));
+    fn a_permission_switch_counts_only_where_node_has_it() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let switch = |flags: &[&str], version: (u32, u32, u32)| {
+            let (major, minor, patch) = version;
+            permission_switch(&args(flags), &NodeVersion::new(major, minor, patch))
+        };
+        let experimental = Some("--experimental-permission");
+        let stable = Some("--permission");
 
-        // The bug R5 fixes: a V8 flag that shares the --allow- prefix but is NOT a
-        // permission flag. Stock node runs `--allow-natives-syntax x.js`; the old
-        // prefix match aborted it as "--permission requires --allow-addons".
-        assert!(!is_permission_flag("--allow-natives-syntax"));
-        // Plain user args and other --allow-*-looking-but-unknown tokens don't trip it.
-        assert!(!is_permission_flag("--enable-source-maps"));
-        assert!(!is_permission_flag("script.js"));
+        // 20.0 through 23.x have the experimental spelling; 18.x predates it and
+        // 24.0 removed it, and there Node rejects it itself.
+        for (version, expected) in [
+            ((18, 20, 0), None),
+            ((20, 0, 0), experimental),
+            ((22, 12, 0), experimental),
+            ((23, 11, 0), experimental),
+            ((24, 0, 0), None),
+        ] {
+            assert_eq!(
+                switch(&["--experimental-permission"], version),
+                expected,
+                "{version:?}"
+            );
+        }
+        // The stable spelling arrived in 22.13 and 23.5.
+        for (version, expected) in [
+            ((18, 20, 0), None),
+            ((20, 19, 0), None),
+            ((22, 12, 0), None),
+            ((22, 13, 0), stable),
+            ((23, 4, 0), None),
+            ((23, 5, 0), stable),
+            ((26, 0, 0), stable),
+        ] {
+            assert_eq!(switch(&["--permission"], version), expected, "{version:?}");
+        }
+        // An `--allow-*` flag is no switch, and neither is a V8 flag that shares
+        // the prefix.
+        assert_eq!(
+            switch(&["--allow-fs-read=/tmp", "--allow-addons"], (26, 0, 0)),
+            None
+        );
+        assert_eq!(switch(&["--allow-natives-syntax"], (26, 0, 0)), None);
+        // A value on the switch does not hide it.
+        assert_eq!(switch(&["--permission=true"], (26, 0, 0)), stable);
+    }
+
+    /// Each row is what plain Node does with the flags in that order, which is the
+    /// order it reads them: NODE_OPTIONS, then the command line.
+    #[test]
+    fn the_last_of_a_permission_flag_and_its_negation_decides() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let switch = |flags: &[&str], version: (u32, u32, u32)| {
+            let (major, minor, patch) = version;
+            permission_switch(&args(flags), &NodeVersion::new(major, minor, patch))
+        };
+        let experimental = Some("--experimental-permission");
+        let stable = Some("--permission");
+
+        for (flags, version, expected) in [
+            (&["--permission", "--no-permission"][..], (26, 0, 0), None),
+            (&["--no-permission", "--permission"][..], (26, 0, 0), stable),
+            (
+                &["--experimental-permission", "--no-experimental-permission"][..],
+                (20, 19, 0),
+                None,
+            ),
+            (
+                &["--no-experimental-permission", "--experimental-permission"][..],
+                (22, 12, 0),
+                experimental,
+            ),
+            // Where Node has both spellings they are one option.
+            (
+                &["--permission", "--no-experimental-permission"][..],
+                (22, 13, 0),
+                None,
+            ),
+            (
+                &["--experimental-permission", "--no-permission"][..],
+                (23, 11, 0),
+                None,
+            ),
+            // A negation this Node lacks is its bad option, not a switch turned off.
+            (
+                &["--experimental-permission", "--no-permission"][..],
+                (20, 19, 0),
+                experimental,
+            ),
+            (
+                &["--permission", "--no-experimental-permission"][..],
+                (24, 0, 0),
+                stable,
+            ),
+        ] {
+            assert_eq!(switch(flags, version), expected, "{flags:?} on {version:?}");
+        }
+
+        let addons = |flags: &[&str]| option_enabled(flags, "--allow-addons");
+        assert!(addons(&["--allow-addons"]));
+        assert!(addons(&["--no-allow-addons", "--allow-addons"]));
+        assert!(!addons(&["--allow-addons", "--no-allow-addons"]));
+        assert!(!addons(&["--allow-fs-read=/tmp"]));
+
+        // Node takes `_` for `-` in a name and ignores a value on a boolean.
+        assert_eq!(
+            switch(
+                &[
+                    "--permission",
+                    "--no-permission",
+                    "--experimental_permission"
+                ],
+                (22, 13, 0)
+            ),
+            experimental
+        );
+        assert_eq!(
+            switch(&["--permission", "--no_permission"], (26, 0, 0)),
+            None
+        );
+        assert_eq!(switch(&["--permission=false"], (26, 0, 0)), stable);
+        assert_eq!(
+            switch(&["--permission", "--no-permission=1"], (26, 0, 0)),
+            None
+        );
+        assert!(addons(&[
+            "--allow-addons",
+            "--no-allow-addons",
+            "--allow-addons=true"
+        ]));
+        assert!(addons(&["--no-allow-addons", "--allow_addons"]));
+        assert!(addons(&["--allow-addons=false"]));
+        assert!(!addons(&["--allow-addons", "--no_allow_addons"]));
+        assert!(!addons(&["--allow-addons", "--no-allow_addons=1"]));
+    }
+
+    /// Each spelling is one Node 22.13 takes for the same grant as `/work/app`:
+    /// with a second grant of that directory it aborts.
+    #[test]
+    fn a_read_grant_is_keyed_as_node_compares_it() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let cwd = Path::new("/work");
+        let app = Path::new("/work/app");
+        for flags in [
+            &["--allow-fs-read=/work/app"][..],
+            &["--allow-fs-read=/work/app/"][..],
+            &["--allow-fs-read=/work/app/*"][..],
+            &["--allow-fs-read=app"][..],
+            &["--allow-fs-read=/work//app/sub/.."][..],
+            &["--allow-fs-read", "/work/app"][..],
+            &["--allow_fs_read=/work/app"][..],
+        ] {
+            assert_eq!(user_read_grants(&args(flags), cwd), [app], "{flags:?}");
+        }
+        // A parent or a child is a different grant, and other flags and `*` name none.
+        assert_eq!(
+            user_read_grants(
+                &args(&[
+                    "--permission",
+                    "--allow-fs-read=/work",
+                    "--allow-fs-write=/work/app",
+                    "--allow-fs-read=*",
+                    "--allow-fs-read=/work/app/sub",
+                ]),
+                cwd
+            ),
+            [Path::new("/work"), Path::new("/work/app/sub")]
+        );
+    }
+
+    #[test]
+    fn allow_addons_is_missing_only_on_early_20_and_21() {
+        for (version, lacks) in [
+            ((18, 20, 0), false),
+            ((20, 0, 0), true),
+            ((20, 11, 1), true),
+            ((20, 12, 0), false),
+            ((21, 5, 0), true),
+            ((21, 6, 0), false),
+            ((22, 0, 0), false),
+        ] {
+            let (major, minor, patch) = version;
+            assert_eq!(
+                permission_model_lacks_allow_addons(&NodeVersion::new(major, minor, patch)),
+                lacks,
+                "Node {major}.{minor}.{patch}"
+            );
+        }
     }
 
     #[test]
@@ -6273,6 +6894,12 @@ mod tests {
         assert!(coverage_active_for_cache(
             &plain_argv,
             Some("--experimental-test-coverage"),
+            None
+        ));
+        // Node unquotes a NODE_OPTIONS token, so a quoted flag engages coverage too.
+        assert!(coverage_active_for_cache(
+            &plain_argv,
+            Some(r#"--no-warnings "--experimental-test-coverage""#),
             None
         ));
         // (3) Coverage via NODE_V8_COVERAGE env (no flag anywhere) — the channel
@@ -6704,6 +7331,22 @@ mod tests {
         assert_eq!(
             to_file_url("/opt/nub/runtime/preload.mjs", false),
             "file:///opt/nub/runtime/preload.mjs"
+        );
+    }
+
+    #[test]
+    fn file_url_escapes_a_disk_path_but_keeps_a_specifier_as_written() {
+        assert_eq!(
+            path_to_file_url("/c#1/100%/a?b/x\\y/preload.mjs", false),
+            "file:///c%231/100%25/a%3Fb/x%5Cy/preload.mjs"
+        );
+        assert_eq!(
+            path_to_file_url(r"\\?\C:\Users\a#b\preload.mjs", true),
+            "file:///C:/Users/a%23b/preload.mjs"
+        );
+        assert_eq!(
+            to_file_url("/tmp/hello%20world.mjs?mode=test", false),
+            "file:///tmp/hello%20world.mjs?mode=test"
         );
     }
 

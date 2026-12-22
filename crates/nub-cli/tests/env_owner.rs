@@ -60,9 +60,9 @@ fn write(root: &Path, path: &str, contents: &str) {
 fn install_stub_loader(root: &Path, tally: &Path) {
     let bin = root.join("node_modules/.bin/varlock");
     std::fs::create_dir_all(bin.parent().expect("parent")).expect("mkdir");
-    std::fs::write(
+    nub_core::test_support::write_executable(
         &bin,
-        format!(
+        &format!(
             r#"#!/usr/bin/env node
 const {{ appendFileSync }} = require("node:fs");
 const {{ spawnSync }} = require("node:child_process");
@@ -105,10 +105,7 @@ process.exit(res.status ?? 1);
 "#,
             tally = tally.to_string_lossy()
         ),
-    )
-    .expect("write stub");
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    );
 }
 
 struct Run {
@@ -1037,9 +1034,9 @@ fn a_node_based_prefix_in_front_of_the_loader_gets_one_resolution() {
     install_stub_loader(dir.path(), &tally);
     let wrapper_tally = dir.path().join("wrapper-tally");
     let wrap = dir.path().join("node_modules/.bin/wrap");
-    std::fs::write(
+    nub_core::test_support::write_executable(
         &wrap,
-        format!(
+        &format!(
             r#"#!/usr/bin/env node
 require("node:fs").appendFileSync({wrapper_tally:?}, "ran\n");
 const argv = process.argv.slice(2);
@@ -1051,10 +1048,7 @@ process.exit(res.status ?? 1);
 "#,
             wrapper_tally = wrapper_tally.to_string_lossy()
         ),
-    )
-    .expect("write wrapper");
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&wrap, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    );
 
     let run = run(dir.path());
     let count = |path: &Path| {

@@ -63,7 +63,7 @@ enum Shape {
     Command,
     /// `boolean | "varlock" | string[]` (`envFile`).
     EnvFile,
-    /// `boolean | "warn" | "error"` (`verifyDeps`).
+    /// `boolean | "warn" | "error" | "install"` (`verifyDeps`).
     VerifyDeps,
     /// A strategy name; the object form arrives as JSON (`install.linker`).
     Linker,

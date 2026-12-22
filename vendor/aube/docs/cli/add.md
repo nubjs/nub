@@ -22,9 +22,15 @@ Add a dependency
   Writes `allowBuilds: { <pkg>: true }` into the workspace yaml (or `package.json#aube.allowBuilds`) before the install runs, so the named package's `preinstall` / `install` / `postinstall` scripts execute on this invocation. Repeatable — pass the flag once per package. Mirrors `pnpm add --allow-build=<pkg>`.
 
   Conflicts with `--no-save`, which only snapshots `package.json` and the lockfile and would leave an orphaned approval in the workspace yaml on restore. Also conflicts with `--deny-build` for the same package name.
-- **`--allow-low-downloads`** — Bypass the similar-name, new-name, and `lowDownloadThreshold` confirm prompts / refusals for this invocation.
+- **`--allow-low-downloads`** — Bypass the `lowDownloadThreshold`, similar-name, and new-name confirm prompts / refusals for this invocation.
 
-  `aube add` looks up each candidate's weekly download count and prompts (interactive) or fails (CI) when the count is below `lowDownloadThreshold`, resembles a top-100,000 npm package, or is newer than `minimumPackageAge`. The flag is intended for cases where you've already verified the package out-of-band. It does not affect the OSV malicious-package check, which remains a hard block.
+  `aube add` looks up each candidate's weekly download count and prompts (interactive) or fails (CI) when the count is below `lowDownloadThreshold`. This flag also clears the two checks that have flags of their own, `--allow-similar-name` and `--allow-new-name`. It is intended for cases where you've already verified the package out-of-band. It does not affect the OSV malicious-package check, which remains a hard block.
+- **`--allow-new-name`** — Bypass the new-name confirm prompt / refusal for this invocation.
+
+  `aube add` prompts (interactive) or fails (CI) when a name was first published within `minimumPackageAge`. The similar-name and `lowDownloadThreshold` checks still run. List the package in `allowedUnpopularPackages` to keep it allowed.
+- **`--allow-similar-name`** — Bypass the similar-name confirm prompt / refusal for this invocation.
+
+  `aube add` prompts (interactive) or fails (CI) when a name closely resembles a top-100,000 npm package. The new-name and `lowDownloadThreshold` checks still run. List the package in `allowedUnpopularPackages` to keep it allowed.
 - **`--dangerously-allow-all-builds`** — Allow every dependency's lifecycle scripts to run.
 
   Bypasses the `allowBuilds` allowlist for this invocation. Do not use in CI. Mirrors pnpm's `--dangerously-allow-all-builds`.
@@ -38,6 +44,7 @@ Add a dependency
   Snapshots `package.json` and the lockfile, links the named packages into `node_modules`, and then restores both files — so the dependency is usable for the current process but the project's committed state is untouched.
 
   Handy for one-off experiments and for scripts that install a tool transiently. Mirrors `pnpm add --no-save`. Conflicts with `-g`/`--global`, which has to persist the install to its global manifest.
+- **`--no-save-types`** — Inverse of `--save-types`, for a project with `saveTypes` turned on.
 - **`--no-save-workspace-protocol`** — Inverse of `--save-workspace-protocol`.
 
   Forces the manifest specifier into a registry-style spec (`^<version>`) for this invocation, even when `linkWorkspacePackages` matched a local sibling. The install pipeline still prefers the local workspace copy at resolve time — this flag only controls what's written to `package.json`. Mirrors `pnpm add --no-save-workspace-protocol`.
@@ -54,6 +61,9 @@ Add a dependency
 - **`--save-peer`** — Add as a peer dependency (written to `peerDependencies` in package.json).
 
   By convention you usually pair this with `--save-dev` so the peer is also installed for local development; that's what pnpm does.
+- **`--save-types`** — Also save the matching `@types/*` package to `devDependencies`.
+
+  For each registry package that ships no TypeScript types, looks up its DefinitelyTyped package (`@scope/pkg` becomes `@types/scope__pkg`) and saves its newest release on the same major version. Nothing is added for a package that declares `types`, `typings` or a `types` condition on its root export, for an `@types/*` package, when the project already lists the `@types` package, or when the registry has no matching release.
 - **`--save-workspace-protocol`** — Force the manifest specifier into `workspace:` form for this invocation, overriding `saveWorkspaceProtocol` from the workspace yaml / `.npmrc` / env.
 
   Only meaningful when `linkWorkspacePackages` (or a workspace sibling already exists for the named package). With this flag the entry written to `package.json` is `workspace:^` (rolling) or `workspace:^<version>` (pinned), depending on the resolved `saveWorkspaceProtocol` value.

@@ -44,7 +44,7 @@ git merge-base --is-ancestor HEAD origin/main && echo "✓ LANDED" || echo "⛔ 
 The workflow has a **`packages` debug input**. When set, the runner SKIPS the queue entirely — no claim, no completion, no commit of results — and measures exactly those specs with `--force`, publishing only the ARTIFACT. That is what makes it safe to run against a live corpus.
 
 ```sh
-gh workflow run corpus-queue-runner.yml -R nubjs/build-jail-corpus \
+keyward --reason "<the task>" -- gh workflow run corpus-queue-runner.yml -R nubjs/build-jail-corpus \
   -f os=macos \                       # linux | macos | windows
   -f nub_sha=<40-char sha> \
   -f chain=false \                    # ⛔ or it self-dispatches a whole chain
@@ -101,6 +101,6 @@ Read the cell **one rung below the winner** — that is where the reason lives. 
 
 **Use it for** a hypothesis about one package, verifying a harness or nub fix on a real runner, or getting cell logs for a package whose artifact expired (30-day retention).
 
-**Not for** running the corpus — that is the self-dispatching queue chain (`chain=true`). Not for local iteration either: build nub locally and run `harness/search.mjs` directly against a `/tmp` fixture when the question does not need a specific OS.
+**Not for** running the corpus — that is the self-dispatching queue chain (`chain=true`). When the question does not need a specific OS, run `harness/search.mjs` inside a builder adhoc script (`nub scripts/remote-build.ts --job adhoc --script <file> --detach`) with HOME and every XDG dir sandboxed. **Never run `search.mjs` or any corpus cell on the dev Mac**: it installs registry packages and executes their lifecycle scripts, including an unjailed control arm.
 
 **Related:** `harness/divergence-scan.mjs` finds packages whose grant disagrees across OSes and ranks them — the usual source of the hypothesis you are about to test.

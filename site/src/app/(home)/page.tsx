@@ -201,19 +201,22 @@ const heroLines = (major: string) => [
 function HeroPill() {
   return (
     <Link
-      href="/blog/nub-0-7-0"
+      href="/blog/nub-0-11-0"
       className="group inline-flex max-w-full items-center gap-2 rounded-full border border-fd-border bg-fd-card/50 py-1 pl-1 pr-3 text-sm leading-none text-fd-muted-foreground hover:border-ember/50"
     >
       {/* flex items-center centers all three optically (verified to <0.25px against the
           pill center); no manual vertical nudges. The title is the only shrinkable
           child — `max-w-full` bounds the pill to the hero column and `min-w-0` lets
           the title shrink below its intrinsic width, so a narrow viewport ellipsizes
-          it instead of wrapping the pill to two lines. Badge and arrow stay whole. */}
+          it instead of wrapping the pill to two lines. Badge and arrow stay whole.
+          `truncate` clips at the padding box and `leading-none` makes the line box one
+          em tall, so descenders were cut off; `py-1 -my-1` grows the clip box without
+          moving the title or changing the pill's height. */}
       <span className="shrink-0 rounded-full bg-ember px-2.5 py-0.5 font-mono text-[0.7rem] font-medium uppercase tracking-wider text-[#fffdf8] dark:text-[#160c08]">
         New
       </span>
-      <span className="min-w-0 truncate text-fd-foreground">
-        Nub v0.7 — nub.jsonc, Varlock support, Promise.allKeyed, and more
+      <span className="-my-1 min-w-0 truncate py-1 text-fd-foreground">
+        Nub v0.11 — content mappers, nub add --save-types, and more
       </span>
       <span
         aria-hidden
@@ -252,14 +255,7 @@ async function Hero() {
   const node = await getLatestNode();
   return (
     <section className="relative border-b border-fd-border">
-      <div
-        aria-hidden
-        className="pointer-events-none absolute inset-0 opacity-50"
-        style={{
-          background:
-            'radial-gradient(55% 50% at 50% -5%, rgba(255,93,59,0.16), transparent 70%)',
-        }}
-      />
+      <div aria-hidden className="dot-grid pointer-events-none absolute inset-0" />
       {/* Handwritten "Leave a star" annotation in the hero's top-right; its arrow
           swoops up to the star pill in the bar above. Mounted here but PORTALS to
           <body> so it renders over the nav (escaping the hero's stacking context);
@@ -1363,14 +1359,7 @@ function HypermanagerBand() {
 async function FinalCta() {
   return (
     <section className="relative border-b border-fd-border">
-      <div
-        aria-hidden
-        className="pointer-events-none absolute inset-0 opacity-60"
-        style={{
-          background:
-            'radial-gradient(50% 60% at 50% 120%, rgba(255,93,59,0.14), transparent 70%)',
-        }}
-      />
+      <div aria-hidden className="dot-grid pointer-events-none absolute inset-0" />
       <Container className="relative py-32 text-center md:py-[180px]">
         <img
           src="/icon.svg"

@@ -2,9 +2,8 @@
 //! in-process.
 //!
 //! Split out of `compile::run` because the bundler-flag surface is COMMON to
-//! `nub compile` and the planned `nub build` (design record:
-//! wiki/commands/compile.md, "Shared compiler block") — compile is build plus a
-//! launcher wrap. Everything here is therefore expressed against
+//! `nub compile` and the planned `nub build` — compile is build plus a launcher
+//! wrap. Everything here is therefore expressed against
 //! [`BundleOptions`] and a target *description*, never against the compile
 //! pipeline's own state, so `nub build` can drive it unchanged.
 //!
@@ -34,12 +33,12 @@
 //! successfully" mean the output is at least loadable.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result, anyhow, bail};
 use oxc_ast::ast::{BinaryExpression, BinaryOperator, Expression, NewExpression, Program};
@@ -230,10 +229,17 @@ pub struct BundleResult {
     /// Static `--external` imports with the authored importer retained for a
     /// compiled artifact's runtime hook. Empty for the generic build path.
     pub external_imports: Vec<ExternalImport>,
+    /// Each package directory the bundle placed, as its bundle-relative path and its
+    /// source path, for the runtime hook to look an external up from. Empty unless the
+    /// build has `--external`. Compile applies the payload layout to the first.
+    pub shipped_sources: Vec<(String, String)>,
     /// The public worker entry named from application code and its private
     /// bundled implementation chunk.  Compile writes a tiny public wrapper for
     /// each pair after it knows whether a runtime resolve hook is needed.
     pub worker_roots: Vec<WorkerRoot>,
+    /// Whether an application module (or native island) can name `Worker`, so the
+    /// artifact needs the preamble-only chunk [`bundle_worker_scope`] builds.
+    pub uses_worker: bool,
     /// The `--metafile` report, serialized. `None` unless
     /// [`BundleOptions::metafile`] asked for one.
     pub metafile: Option<metafile::Metafile>,
@@ -262,7 +268,7 @@ pub struct ExternalImport {
 
 #[cfg(test)]
 pub fn bundle(entry_abs: &Path, opts: &BundleOptions) -> Result<BundleResult> {
-    bundle_inner(entry_abs, opts, None)
+    bundle_inner(entry_abs, opts, None, &BTreeMap::new())
 }
 
 /// Compile's artifact hook needs the original importer, whereas `nub build`
@@ -272,13 +278,110 @@ pub fn bundle_for_compile(
     opts: &BundleOptions,
     launch_root: &Path,
 ) -> Result<BundleResult> {
-    bundle_inner(entry_abs, opts, Some(launch_root))
+    bundle_inner(entry_abs, opts, Some(launch_root), &BTreeMap::new())
+}
+
+/// The preamble-only chunk a worker started on anything but a traced entry
+/// preloads, through the generated wrapper [`WORKER_SCOPE_NAME`] at the payload
+/// root. `compile-bootstrap.cjs` and the single-executable loader name both.
+pub const WORKER_SCOPE_CHUNK: &str = "__nub_worker_scope-code.mjs";
+pub const WORKER_SCOPE_NAME: &str = "__nub_worker_scope.mjs";
+
+/// Bundle the compile preamble ALONE, as [`WORKER_SCOPE_CHUNK`].
+///
+/// A build of its own rather than a second root in the program's. A second root
+/// moves the preamble out of the entry chunk into one both share, and that split
+/// cost a program naming `Worker` 2.3 ms of every start (child CPU, darwin-arm64,
+/// Node 26.13) whether or not it ever started one. A copy in its own file costs
+/// payload bytes instead. The two copies never meet: a worker that loads this one
+/// is never a traced entry, which carries the program's.
+///
+/// Built from the program's options so the preamble is stripped for the same
+/// target, minus everything that only describes the program's own graph.
+pub fn bundle_worker_scope(opts: &BundleOptions) -> Result<Vec<u8>> {
+    let dir = tempfile::tempdir().context("staging the worker-scope entry")?;
+    let entry = dir.path().join(WORKER_SCOPE_CHUNK);
+    std::fs::write(&entry, "export {};\n").context("staging the worker-scope entry")?;
+    let scope = BundleOptions {
+        module_mirror: ModuleMirror::default(),
+        minify: opts.minify,
+        keep_names: opts.keep_names,
+        sourcemap: SourcemapMode::None,
+        sources_content: false,
+        define: opts.define.clone(),
+        auto_define: opts.auto_define.clone(),
+        tree_shake: opts.tree_shake,
+        ignore_annotations: opts.ignore_annotations,
+        alias: Vec::new(),
+        conditions: opts.conditions.clone(),
+        external: Vec::new(),
+        unbundled: Vec::new(),
+        bundled: Vec::new(),
+        allow_dynamic_import: Vec::new(),
+        tsconfig: None,
+        loaders: Vec::new(),
+        native_target: opts.native_target,
+        drop_console: opts.drop_console,
+        drop_debugger: opts.drop_debugger,
+        metafile: false,
+        target_node: opts.target_node,
+        eager_startup: opts.eager_startup,
+    };
+    let built = bundle_inner(&entry, &scope, Some(dir.path()), &BTreeMap::new())
+        .context("bundling the worker scope")?;
+    match built.files.as_slice() {
+        [chunk] if chunk.name == WORKER_SCOPE_CHUNK && built.assets.is_empty() => {
+            Ok(chunk.bytes.clone())
+        }
+        files => bail!(
+            "the worker scope bundled into {:?} rather than one chunk",
+            files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>()
+        ),
+    }
+}
+
+/// Name the worker-scope module and the traced worker wrappers in the bootstrap.
+///
+/// `compile-bootstrap.cjs` declares both empty; a payload that can name `Worker`
+/// gets them filled in, as payload names relative to the bootstrap. The traced
+/// wrappers are named so the bootstrap can leave them out: each already imports
+/// the program's preamble, and loading the scope's copy as well would install
+/// the worker scope twice.
+pub fn configure_bootstrap_worker_scope(bootstrap: &[u8], traced: &[String]) -> Result<Vec<u8>> {
+    // One declaration per needle, without its line ending: a Windows checkout
+    // gives the runtime files CRLF.
+    let text = std::str::from_utf8(bootstrap).context("the compile bootstrap is not utf-8")?;
+    let declarations = [
+        (
+            "const workerScope = undefined;",
+            format!(
+                "const workerScope = {};",
+                serde_json::to_string(WORKER_SCOPE_NAME)?
+            ),
+        ),
+        (
+            "const tracedWorkers = [];",
+            format!("const tracedWorkers = {};", serde_json::to_string(traced)?),
+        ),
+    ];
+    let mut filled = text.to_string();
+    for (needle, value) in &declarations {
+        if filled.matches(needle).count() != 1 {
+            bail!(
+                "the compile bootstrap no longer declares its worker scope the way the \
+                 compiler expects, so nub cannot name it"
+            );
+        }
+        filled = filled.replacen(needle, value, 1);
+    }
+    Ok(filled.into_bytes())
 }
 
 fn bundle_inner(
     entry_abs: &Path,
     opts: &BundleOptions,
     launch_root: Option<&Path>,
+    own_installs: &BTreeMap<PathBuf, String>,
 ) -> Result<BundleResult> {
     let cwd = entry_abs
         .parent()
@@ -428,14 +531,20 @@ fn bundle_inner(
         Arc::clone(&collected),
     ));
     let mut prelude = CompilePreamble::new(entry_abs, opts.target_node, opts.eager_startup)?;
-    let runtime_names = Arc::new(RuntimeNames::new(&prelude.runtime_dir));
-    if !opts.minify {
-        prelude.region_names = Some((cwd.clone(), Arc::clone(&runtime_names)));
+    if options.sourcemap.is_some() || !opts.minify {
+        let names = Arc::new(ModuleNames::new(
+            &prelude.runtime_dir,
+            &canonicalize_for_bundler(launch_root.unwrap_or(&cwd)),
+        ));
+        if options.sourcemap.is_some() {
+            options.sourcemap_path_transform = Some(source_map_names(Arc::clone(&names)));
+        }
+        if !opts.minify {
+            prelude.region_cwd = Some(cwd.clone());
+        }
+        prelude.module_names = Some(names);
     }
     let prelude = Arc::new(prelude);
-    if options.sourcemap.is_some() {
-        options.sourcemap_path_transform = Some(runtime_source_names(runtime_names));
-    }
     let new_urls = Arc::new(NewUrlAssets {
         collected: Arc::clone(&collected),
         files: Arc::clone(&files_plugin),
@@ -451,6 +560,8 @@ fn bundle_inner(
             loader_plan.claims_extension("node"),
             opts.unbundled.clone(),
             opts.bundled.clone(),
+            opts.external.clone(),
+            own_installs.clone(),
         ))
     });
     let external_plugin = launch_root
@@ -552,6 +663,20 @@ fn bundle_inner(
     // precise v1 boundary rather than merely a plugin name.
     new_urls.reject_unsupported_workers()?;
 
+    // Excluding a module is a resolve-time answer, and the packages that have to leave
+    // the bundle are known only once every importer has been seen, by which time their
+    // modules are in it. So the bundle runs again without them. Each run moves at least
+    // one package, and nothing has been written or reported yet. A tree that needs this
+    // pays for it; every other one finds nothing to move.
+    if let Some(plugin) = &native_plugin {
+        let moved = plugin.out_of_reach(entry_abs);
+        if !moved.is_empty() {
+            let mut own_installs = own_installs.clone();
+            own_installs.extend(moved);
+            return bundle_inner(entry_abs, opts, launch_root, &own_installs);
+        }
+    }
+
     // `preload-common.cjs` is bundled whole, and two of its functions reach a
     // preload chain through a specifier built at run time. In an artifact they are
     // DEAD: their only caller is `preload.mjs`'s top level, which compile does not
@@ -598,9 +723,9 @@ fn bundle_inner(
         nothing_installed(entry_abs),
     )?;
     let dynamic_import_sites = if !opts.allow_dynamic_import.is_empty() {
-        // Both `import()` shapes are excused by the flag and both are served by
-        // the same runtime hook, so both are counted — omitting the variable-held
-        // one would ship an artifact whose hook the build decided it did not need.
+        // Every `import()` shape is excused by the flag and served by the same
+        // runtime hook, so all are counted — omitting the variable-held one would
+        // ship an artifact whose hook the build decided it did not need.
         let deferred: Vec<&DynamicSite> = sites
             .iter()
             .filter(|s| s.kind != SiteKind::Indirect)
@@ -717,15 +842,30 @@ fn bundle_inner(
     // copying starts here, after tree-shaking: a foreign optional variant whose
     // wrapper disappeared cannot affect this target's payload or fail the build.
     let planned_native = if let Some(plugin) = &native_plugin {
-        plugin.plan_survivors(&mut files, entry_abs, opts.minify, opts.keep_names)?
+        let external = external_plugin
+            .as_ref()
+            .map(|plugin| Arc::clone(plugin) as SharedPluginable);
+        plugin.plan_survivors(
+            &mut files,
+            entry_abs,
+            external.as_ref(),
+            opts.minify,
+            opts.keep_names,
+        )?
     } else {
         native::PlannedNative {
             files: Vec::new(),
             summaries: Vec::new(),
+            placed: Vec::new(),
         }
     };
     let native_files = planned_native.files;
     let native_addons = planned_native.summaries;
+    let shipped_sources = launch_root
+        .filter(|_| !opts.external.is_empty())
+        .map_or_else(Vec::new, |root| {
+            shipped_sources(&planned_native.placed, &canonicalize_for_bundler(root))
+        });
     // Reported AFTER tree-shaking so a package the program never actually reaches
     // is not named. These bundled clean — a package that finds its addon through
     // `node-gyp-build` or `bindings` never puts a `.node` in the import graph — so
@@ -801,7 +941,9 @@ fn bundle_inner(
         dynamic_import_sites,
         native_addons,
         external_imports,
+        shipped_sources,
         worker_roots: new_urls.worker_roots(),
+        uses_worker: prelude.app_uses_worker.load(AtomicOrdering::Relaxed),
         metafile,
     })
 }
@@ -982,14 +1124,6 @@ pub struct ModuleMirror {
 }
 
 impl ModuleMirror {
-    /// The `/`-separated step from the chunk's directory to `module`'s own, or
-    /// `None` to leave `__dirname` at the chunk's directory.
-    ///
-    /// `None` covers everything the mirror does not describe: a module outside the
-    /// anchor, and a bundled dependency, which is laid out nowhere. A module that
-    /// sits in the entry's own directory yields `Some("")`, which the caller reads
-    /// as "no offset" — the pre-existing behavior, and the overwhelmingly common
-    /// case, so it costs no generated code.
     /// Record `dir` and every ancestor as a directory the payload creates. `dir` is
     /// anchor-relative and `/`-separated; `""` is the app root.
     pub fn materialize(&mut self, dir: &str) {
@@ -1004,6 +1138,14 @@ impl ModuleMirror {
         }
     }
 
+    /// The `/`-separated step from the chunk's directory to `module`'s own, or
+    /// `None` to leave `__dirname` at the chunk's directory.
+    ///
+    /// `None` covers everything the mirror does not describe: a module outside the
+    /// anchor, and a bundled dependency, which is laid out nowhere. A module that
+    /// sits in the entry's own directory yields `Some("")`, which the caller reads
+    /// as "no offset" — the pre-existing behavior, and the overwhelmingly common
+    /// case, so it costs no generated code.
     fn offset_to(&self, module: &Path) -> Option<String> {
         // The default (no mirror) must reject everything, and `strip_prefix` will
         // not do it: an EMPTY prefix succeeds and hands back the whole path, so an
@@ -1127,9 +1269,9 @@ impl Plugin for CjsPathGlobals {
     }
 }
 
-/// Every correction a module needs before Rolldown scans it, as `(byte offset,
-/// text)` pairs. Both are pure insertions and neither reads the other's output, so
-/// they are independent and order-free.
+/// Every correction a module needs before Rolldown scans it. Neither producer reads
+/// the other's output, so they are independent; [`apply_source_inserts`] decides
+/// the order the edits land in.
 fn commonjs_source_inserts(path: &str, source: &str, mirror: &ModuleMirror) -> Vec<SourceEdit> {
     let mut inserts: Vec<SourceEdit> = concise_arrow_require_inserts(path, source)
         .into_iter()
@@ -2141,10 +2283,11 @@ struct CompilePreamble {
     /// prelude is bundled; otherwise the emitted chunk resolves them from the
     /// extraction directory and fails before application code runs.
     support_files: Vec<(String, Vec<u8>)>,
-    /// The bundler's `cwd` and the runtime's output names, for
-    /// [`rename_runtime_regions`]. Unset when minifying, which strips those comments,
-    /// and where nothing renders a chunk.
-    region_names: Option<(PathBuf, Arc<RuntimeNames>)>,
+    /// What emitted output calls each module. Unset when nothing emits a name.
+    module_names: Option<Arc<ModuleNames>>,
+    /// The bundler's `cwd`, for [`rename_regions`]. Unset when minifying, which strips
+    /// those comments.
+    region_cwd: Option<PathBuf>,
     /// Runtime bootstrap extracted at the payload root rather than beside the
     /// content-addressed bundle layout. The launcher loads it before the entry.
     root_support_files: Vec<(String, Vec<u8>)>,
@@ -2257,20 +2400,6 @@ fn strip_regions(source: &str, prefix: &str, drop: &[&str]) -> String {
     out
 }
 
-/// Can this module reach a builtin by a name the substring scan cannot read?
-///
-/// Compiled CommonJS deliberately PRESERVES a non-static `require(expr)` rather
-/// than failing the build (see [`Requires::classify_require`], which declines to
-/// flag them because every real instance measured was a guarded optional loader).
-/// That is correct for the bundler and fatal for a literal scan:
-/// `require(["child", "process"].join("_")).fork(...)` reaches the builtin naming
-/// neither marker, and stripping the fork identity patch there would let `fork()`
-/// silently re-run the artifact instead of real Node.
-///
-/// So a module that can compute a specifier counts as using EVERYTHING. The same
-/// applies to the indirect accessors, which take a specifier this scan never sees.
-/// A template literal counts as computed even when its body is constant — the
-/// distinction is not worth reading, and the cheap answer is the safe one.
 /// Is the text after a `require(` / `import(` a WHOLE static specifier?
 ///
 /// Opening with a quote proves nothing: `require("child" + "_process")` starts
@@ -2300,7 +2429,7 @@ fn argument_is_one_static_string(after_paren: &str) -> bool {
             None => return false,
             // An ESCAPE makes the literal's VALUE differ from its SPELLING, and the
             // marker check that follows reads the spelling. A specifier written with
-            // `_` in place of the underscore is perfectly static and resolves
+            // `\x5f` in place of the underscore is perfectly static and resolves
             // the builtin at run time, while containing no contiguous marker — so
             // accepting it would strip the fork patch for a payload that really
             // forks. Decoding would be the precise answer; declining to read an
@@ -2317,6 +2446,21 @@ fn argument_is_one_static_string(after_paren: &str) -> bool {
     )
 }
 
+/// Can this module reach a builtin by a name the substring scan cannot read?
+///
+/// Compiled CommonJS deliberately PRESERVES a non-static `require(expr)` rather
+/// than failing the build (see `classify_require` in [`scan_unresolvable_with_rewrites`],
+/// which declines to flag them because every real instance measured was a guarded
+/// optional loader).
+/// That is correct for the bundler and fatal for a literal scan:
+/// `require(["child", "process"].join("_")).fork(...)` reaches the builtin naming
+/// neither marker, and stripping the fork identity patch there would let `fork()`
+/// silently re-run the artifact instead of real Node.
+///
+/// So a module that can compute a specifier counts as using EVERYTHING. The same
+/// applies to the indirect accessors, which take a specifier this scan never sees.
+/// A template literal counts as computed even when its body is constant — the
+/// distinction is not worth reading, and the cheap answer is the safe one.
 fn has_computed_module_access(code: &str) -> bool {
     for accessor in ["createRequire", "getBuiltinModule", "process.binding"] {
         if code.contains(accessor) {
@@ -2407,7 +2551,8 @@ impl CompilePreamble {
                 COMPILE_PREAMBLE_ID.to_string()
             ]))),
             support_files: Vec::new(),
-            region_names: None,
+            module_names: None,
+            region_cwd: None,
             root_support_files: Vec::new(),
             app_uses_child_process: AtomicBool::new(false),
             app_uses_worker: AtomicBool::new(false),
@@ -2670,19 +2815,26 @@ impl Plugin for CompilePreamble {
             | HookUsage::RenderChunk
     }
 
-    /// See [`hoist_module_wrappers`] and [`rename_runtime_regions`]. No source map
-    /// is returned: the first rewrite is confined to the wrapper's own declaration
-    /// head and tail and the second to comment text, so every line of module code
-    /// keeps its position and the incoming map stays accurate.
+    /// See [`hoist_module_wrappers`] and [`rename_regions`]. No source map is returned:
+    /// the first rewrite is confined to the wrapper's own declaration head and tail and
+    /// the second to comment text, so every line of module code keeps its position and
+    /// the incoming map stays accurate.
     fn render_chunk(
         &self,
-        _ctx: &PluginContext,
+        ctx: &PluginContext,
         args: &HookRenderChunkArgs<'_>,
     ) -> impl Future<Output = HookRenderChunkReturn> + Send {
+        if let Some(names) = &self.module_names {
+            names.note_modules(|| ctx.get_module_ids());
+        }
         let rewritten = hoist_module_wrappers(&args.code).map(|hoisted| {
-            let renamed = self.region_names.as_ref().and_then(|(cwd, names)| {
-                rename_runtime_regions(hoisted.as_deref().unwrap_or(&args.code), cwd, names)
-            });
+            let renamed = self
+                .module_names
+                .as_ref()
+                .zip(self.region_cwd.as_ref())
+                .and_then(|(names, cwd)| {
+                    rename_regions(hoisted.as_deref().unwrap_or(&args.code), cwd, names)
+                });
             renamed.or(hoisted)
         });
         async move {
@@ -3670,10 +3822,11 @@ fn reject_unsupported_workers(refusals: &mut Vec<WorkerRefusal>) -> Result<()> {
     bail!(
         "nub compile cannot augment these worker sources in v1:\n{}\n\n\
          \x20\x20Compile can inject its ESM prelude into file-backed workers written as\n\
-         \x20\x20new Worker(new URL(\"./worker.js\", import.meta.url)). `data:`, `blob:`,\n\
-         \x20\x20and `{{ eval: true }}` workers execute code without a module root, so there is\n\
-         \x20\x20no safe place to install the prelude. Move the worker body into a file-backed\n\
-         \x20\x20module. A constructor compile cannot tie to Node's Worker is refused rather\n\
+         \x20\x20new Worker(new URL(\"./worker.js\", import.meta.url)), and loads it ahead of\n\
+         \x20\x20any other worker's entry. `{{ eval: true }}` workers execute source text before\n\
+         \x20\x20anything can be loaded ahead of it, so there is no safe place to install the\n\
+         \x20\x20prelude. Move the worker body into a file-backed module, or a `data:` URL.\n\
+         \x20\x20A constructor compile cannot tie to Node's Worker is refused rather\n\
          \x20\x20than shipped as data: reach it through the global Worker, globalThis.Worker,\n\
          \x20\x20or an import from node:worker_threads, and bind it with a plain const.\n\
          \x20\x20Dynamic or unresolved file worker specifiers keep their existing behavior.",
@@ -3925,8 +4078,7 @@ fn scan_new_urls(id: &str, source: &str) -> NewUrlScan {
                 self.worker_aliases,
             );
             if callee == WorkerCallee::Proven
-                && let Some(reason) =
-                    unsupported_worker_reason(it, self.semantic, self.node_builtins)
+                && let Some(reason) = unsupported_worker_reason(it)
             {
                 self.worker_refusals.push(WorkerRefusal {
                     source: self.module.clone(),
@@ -4122,10 +4274,7 @@ fn spelled_worker_url_argument<'a>(expr: &'a NewExpression<'a>) -> Option<&'a Ne
     if !matches!(&expr.callee, Expression::Identifier(callee) if callee.name == "Worker") {
         return None;
     }
-    match expr.arguments.first()?.as_expression()? {
-        Expression::NewExpression(url) => Some(url),
-        _ => None,
-    }
+    new_url_argument(expr)
 }
 
 /// The syntactic URL shape shared by native/global workers and the explicit
@@ -4149,11 +4298,7 @@ fn is_cjs_worker_constructor(
     let Expression::Identifier(callee) = &expr.callee else {
         return false;
     };
-    callee
-        .reference_id
-        .get()
-        .and_then(|id| semantic.scoping().get_reference(id).symbol_id())
-        .is_some_and(|symbol| bindings.contains(&symbol))
+    resolved_symbol(callee, semantic).is_some_and(|symbol| bindings.contains(&symbol))
 }
 
 /// How strongly a `new` expression's callee can be tied to Node's `Worker`.
@@ -4450,55 +4595,24 @@ fn is_compiler_builtin(
     node_builtins: &BTreeMap<oxc_semantic::SymbolId, &'static str>,
 ) -> bool {
     (identifier.name == name && is_unbound_global(identifier, semantic))
-        || identifier
-            .reference_id
-            .get()
-            .and_then(|id| semantic.scoping().get_reference(id).symbol_id())
-            .is_some_and(|symbol| {
-                node_builtins
-                    .get(&symbol)
-                    .is_some_and(|imported| *imported == name)
-            })
+        || resolved_symbol(identifier, semantic).is_some_and(|symbol| {
+            node_builtins
+                .get(&symbol)
+                .is_some_and(|imported| *imported == name)
+        })
 }
 
 /// Name the executable worker forms that have no module root to wrap.  This is
 /// deliberately a positive, syntactic check: a computed path or an ordinary
 /// unresolved worker without `{ eval: true }` stays on the compiler's existing
 /// policy instead of being rejected merely because this pass cannot prove it.
-fn unsupported_worker_reason(
-    expr: &NewExpression<'_>,
-    semantic: &oxc_semantic::Semantic<'_>,
-    node_builtins: &BTreeMap<oxc_semantic::SymbolId, &'static str>,
-) -> Option<String> {
-    if worker_options_enable_eval(expr) {
-        return Some("`new Worker(..., { eval: true })` executes arbitrary source text".into());
-    }
-    let first = expr.arguments.first()?.as_expression()?;
-    let specifier = match first.get_inner_expression() {
-        Expression::NewExpression(url) if is_url_constructor(url, semantic, node_builtins) => {
-            static_specifier(url.arguments.first()?.as_expression()?)?
-        }
-        other => static_specifier(other)?,
-    };
-    inline_worker_scheme(&specifier)
-        .then(|| format!("`new Worker({specifier:?})` has no file-backed module root"))
-}
-
-fn is_url_constructor(
-    expr: &NewExpression<'_>,
-    semantic: &oxc_semantic::Semantic<'_>,
-    node_builtins: &BTreeMap<oxc_semantic::SymbolId, &'static str>,
-) -> bool {
-    matches!(&expr.callee, Expression::Identifier(callee) if is_compiler_builtin(callee, "URL", semantic, node_builtins))
-}
-
-fn inline_worker_scheme(specifier: &str) -> bool {
-    specifier
-        .get(..5)
-        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
-        || specifier
-            .get(..5)
-            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("blob:"))
+/// `data:` and `blob:` workers are not refused: the artifact preloads the
+/// preamble into every worker that is not a traced entry (`compile-bootstrap.cjs`,
+/// `installCompiledWorkerScope`). Node runs no `--import` before eval source, so
+/// `{ eval: true }` is the one form that preload cannot reach.
+fn unsupported_worker_reason(expr: &NewExpression<'_>) -> Option<String> {
+    worker_options_enable_eval(expr)
+        .then(|| "`new Worker(..., { eval: true })` executes arbitrary source text".into())
 }
 
 fn worker_options_enable_eval(expr: &NewExpression<'_>) -> bool {
@@ -4654,9 +4768,8 @@ fn static_specifier(expr: &Expression<'_>) -> Option<String> {
 /// is the conditional one.
 ///
 /// Rolldown otherwise honors `preserve` by emitting raw JSX — syntax no JavaScript
-/// otherwise honors by emitting raw JSX — syntax no JavaScript engine parses, so
-/// the artifact dies on first run. "Preserve" means "a later tool transforms
-/// this"; when nub compiles, there IS no later tool, and `nub run` already
+/// engine parses, so the artifact dies on first run. "Preserve" means "a later tool
+/// transforms this"; when nub compiles, there IS no later tool, and `nub run` already
 /// refuses to preserve (runtime/transform-core.mjs maps everything but `"react"`
 /// to the automatic runtime), so honoring it here would also drift compile from
 /// run.
@@ -4724,29 +4837,43 @@ fn effective_jsx_setting(entry_abs: &Path, explicit_tsconfig: Option<&Path>) -> 
     tsconfig.compiler_options.jsx.clone()
 }
 
-/// What nub's own runtime modules are called in emitted output: their place in the
-/// runtime, never where the building machine keeps it.
+/// What modules are called in emitted output when Rolldown's own spelling would carry
+/// the building machine's layout: their path relative to the output or the project,
+/// which reached every artifact through its source map and, unminified, its
+/// `//#region` comments. Every other module keeps Rolldown's spelling.
 ///
-/// The prelude is bundled from the runtime extraction cache, so Rolldown names
-/// each of its files by its path relative to the output or the project —
-/// `../../.cache/nub/runtime-0.9.7-…/compile-record.mjs`, or a temporary
-/// `XDG_CACHE_HOME` — and that reached every artifact through its source map and,
-/// unminified, its `//#region` comments. `runtime/<file>` names it instead, which
-/// a single executable's map resolves to `/N:/$nub/runtime/compile-record.mjs`.
+/// Nub's runtime is bundled from its extraction cache (`../../.cache/nub/runtime-0.9.7-…/
+/// compile-record.mjs`, or a temporary `XDG_CACHE_HOME`) and is named `runtime/<file>`
+/// instead, which a single executable's map resolves to
+/// `/N:/$nub/runtime/compile-record.mjs`. Its vendored packages (a Temporal polyfill on
+/// a target without one) sit in its own `node_modules/` once extracted, but a
+/// development build resolves them from the checkout, outside the runtime directory.
+/// Each is resolved from the runtime as Node would and named
+/// `runtime/node_modules/<pkg>/…` wherever it lives. An application's own copy of one
+/// of those packages is not one of them.
 ///
-/// The runtime's vendored packages (a Temporal polyfill on a target without one)
-/// sit in its own `node_modules/` once extracted, but a development build resolves
-/// them from the checkout, outside the runtime directory. Each is resolved from the
-/// runtime as Node would and named `runtime/node_modules/<pkg>/…` wherever it
-/// lives. Every other module, including an application's own copy of one of those
-/// packages, keeps Rolldown's spelling.
+/// A package in a global store is named `node_modules/<pkg>/<file>`, as
+/// [`store_relative`] defines it. Two copies in one build would then share a name, and
+/// Node finds a mapped source's text by the first `sources` entry with that name, so a
+/// stack frame in one would print the other's line. So versions tell copies apart,
+/// `node_modules/<pkg>@<version>/<file>`, and two git or tarball copies of one version
+/// add a short id from their store directory's name:
+/// `node_modules/<pkg>@<version>_<id>/<file>`. No version can hold a `_`, so that
+/// name never matches another copy's version. The directory name hashes the package's
+/// identity and dependencies, not where the store or the project is, so a build stays
+/// byte-identical across locations.
 #[derive(Debug)]
-struct RuntimeNames {
+struct ModuleNames {
     roots: Vec<(PathBuf, String)>,
+    launch_root: PathBuf,
+    /// What each copy of a package with more than one store directory is called, by
+    /// package and directory. Known once a chunk renders, which comes before any map is
+    /// written.
+    copies: OnceLock<HashMap<(String, PathBuf), String>>,
 }
 
-impl RuntimeNames {
-    fn new(runtime_dir: &Path) -> Self {
+impl ModuleNames {
+    fn new(runtime_dir: &Path, launch_root: &Path) -> Self {
         let mut roots: Vec<(PathBuf, String)> = Vec::new();
         let mut add = |dir: &Path, name: String| {
             for spelling in [dir.to_path_buf(), canonicalize_for_bundler(dir)] {
@@ -4768,7 +4895,11 @@ impl RuntimeNames {
                 add(&dir, format!("runtime/node_modules/{package}"));
             }
         }
-        Self { roots }
+        Self {
+            roots,
+            launch_root: launch_root.to_path_buf(),
+            copies: OnceLock::new(),
+        }
     }
 
     /// `relative` is resolved lexically against `base`, the way both Node (for a
@@ -4784,15 +4915,121 @@ impl RuntimeNames {
                 other => absolute.push(other),
             }
         }
+        self.runtime_name(&absolute)
+            .or_else(|| self.store_name(&absolute))
+    }
+
+    fn runtime_name(&self, path: &Path) -> Option<String> {
         self.roots.iter().find_map(|(root, name)| {
-            let rel = absolute.strip_prefix(root).ok()?;
+            let rel = path.strip_prefix(root).ok()?;
             Some(format!("{name}/{}", slash_path(rel)))
         })
     }
+
+    fn store_name(&self, path: &Path) -> Option<String> {
+        let name = store_relative(path, &self.launch_root)?;
+        let renamed = store_package(&name).and_then(|(package, file)| {
+            let tree = native::install_tree_root(path)?;
+            let copy = self.copies.get()?.get(&(package.to_string(), tree))?;
+            Some(format!("{copy}/{file}"))
+        });
+        Some(renamed.unwrap_or(name))
+    }
+
+    /// Runs once, over the whole module graph, so a name does not depend on which chunk
+    /// happens to be written first.
+    fn note_modules<Ids>(&self, ids: impl FnOnce() -> Ids)
+    where
+        Ids: IntoIterator,
+        Ids::Item: AsRef<str>,
+    {
+        self.copies.get_or_init(|| {
+            let mut directories: BTreeMap<String, BTreeSet<PathBuf>> = BTreeMap::new();
+            for id in ids() {
+                let path = Path::new(id.as_ref());
+                if self.runtime_name(path).is_some() {
+                    continue;
+                }
+                let inner = store_relative(path, &self.launch_root);
+                let package = inner.as_deref().and_then(store_package);
+                if let (Some((package, _)), Some(tree)) = (package, native::install_tree_root(path))
+                {
+                    directories
+                        .entry(package.to_string())
+                        .or_default()
+                        .insert(tree);
+                }
+            }
+            let mut copies = HashMap::new();
+            for (package, trees) in directories {
+                if trees.len() > 1 {
+                    name_store_copies(&package, trees, &mut copies);
+                }
+            }
+            copies
+        });
+    }
+}
+
+fn name_store_copies(
+    package: &str,
+    trees: BTreeSet<PathBuf>,
+    copies: &mut HashMap<(String, PathBuf), String>,
+) {
+    let mut by_version: BTreeMap<Option<String>, Vec<PathBuf>> = BTreeMap::new();
+    for tree in trees {
+        let manifest = std::fs::read(tree.join(package).join("package.json")).ok();
+        let manifest: Option<serde_json::Value> =
+            manifest.and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        let version = manifest.and_then(|m| m["version"].as_str().map(str::to_owned));
+        by_version.entry(version).or_default().push(tree);
+    }
+    for (version, trees) in by_version {
+        let leaf = |tree: &PathBuf| {
+            tree.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        };
+        let short = |tree: &PathBuf| {
+            let leaf = leaf(tree);
+            let id = leaf.rsplit('-').next().unwrap_or_default();
+            id.chars().take(8).collect::<String>()
+        };
+        // A store that names its directories otherwise may share that tail, and then
+        // only the whole name tells them apart.
+        let distinct = trees.iter().map(short).collect::<BTreeSet<_>>().len() == trees.len();
+        let shared = trees.len() > 1;
+        for tree in trees {
+            let mut name = package.to_string();
+            if let Some(version) = &version {
+                name = format!("{name}@{version}");
+            }
+            if shared {
+                let id = if distinct { short(&tree) } else { leaf(&tree) };
+                name = format!("{name}_{id}");
+            }
+            copies.insert((package.to_string(), tree), name);
+        }
+    }
+}
+
+/// Splits [`store_relative`]'s path into the package, `node_modules/<name>` with any
+/// scope, and the file inside it.
+fn store_package(inner: &str) -> Option<(&str, &str)> {
+    let start = inner.rfind("node_modules/")? + "node_modules/".len();
+    let name = &inner[start..];
+    let mut slashes = name.match_indices('/').map(|(at, _)| at);
+    let end = if name.starts_with('@') {
+        slashes.nth(1)
+    } else {
+        slashes.next()
+    }?;
+    Some((&inner[..start + end], &name[end + 1..]))
 }
 
 /// A map's `sources` arrive relative to the map's own directory.
-fn runtime_source_names(names: Arc<RuntimeNames>) -> SourceMapPathTransform {
+fn source_map_names(names: Arc<ModuleNames>) -> SourceMapPathTransform {
     SourceMapPathTransform::new(Arc::new(move |source: &str, map_path: &str| {
         let named = Path::new(map_path)
             .parent()
@@ -4807,7 +5044,7 @@ fn runtime_source_names(names: Arc<RuntimeNames>) -> SourceMapPathTransform {
 /// because a template literal can hold the same line as data. Only comment text
 /// changes, so no mapped line moves. An unparseable chunk is left for
 /// `reject_invalid_chunks`, as in [`hoist_module_wrappers`].
-fn rename_runtime_regions(code: &str, cwd: &Path, names: &RuntimeNames) -> Option<String> {
+fn rename_regions(code: &str, cwd: &Path, names: &ModuleNames) -> Option<String> {
     use oxc_allocator::Allocator;
     use oxc_parser::Parser;
     use oxc_span::SourceType;
@@ -4941,36 +5178,6 @@ fn defines(opts: &BundleOptions) -> Result<FxIndexMap<String, String>> {
     Ok(map)
 }
 
-/// A `--define` value like `https://example.com`, which is a valid JS expression and
-/// therefore invisible to every other stage of the build.
-///
-/// It parses as the bare identifier `https` followed by a `//` line comment, so oxc
-/// accepts it, the define key validates, the bundle emits `console.log(https)`, and the
-/// only symptom is a `ReferenceError` in the shipped executable — after distribution,
-/// potentially long after. A correctly quoted value (`API="https://x"`) starts with a
-/// quote and never reaches this test, so matching `<scheme>://` costs nothing legitimate:
-/// there is no reason to write an expression followed immediately by a comment.
-///
-/// The scheme grammar is the UNION of two things, because either is enough to make the
-/// value truncate silently. JavaScript identifier characters cover `https`, `_foo` and
-/// `$x`. RFC 3986's `+`, `-` and `.` cover the schemes that are not identifiers at all
-/// and truncate into a different shape: `git+ssh://host` parses as the sum `git + ssh`,
-/// `ms-appx://host` as the difference `ms - appx`, and `obj.http://x` as a member
-/// access — each one accepted by oxc, each one a `ReferenceError` in the shipped binary.
-/// Measured against all three before this was widened.
-///
-/// Leading whitespace is skipped for the same reason oxc skips it: it is trivia, so
-/// ` https://example.com` is the identical trap with a space in front, and testing the
-/// raw first byte walked straight past it.
-/// The three pieces an unquoted-URL diagnostic needs, which stop being the same string
-/// as soon as the scheme is punctuated.
-///
-/// `url` is the value without leading trivia, so the suggested replacement does not
-/// bake a stray space into the string. `expr` is what JavaScript actually keeps, since
-/// `//` opens a comment and everything after it is discarded. `failing` is the first
-/// identifier in that expression, which is the name the `ReferenceError` will really
-/// carry — `git+ssh://h` keeps `git+ssh` and dies on `git`, so quoting the whole scheme
-/// into the message would print an error the user never sees.
 /// What JavaScript would actually keep from a `--define` value, when that is less
 /// than what the user wrote.
 pub(crate) struct SwallowedDefine {
@@ -5043,6 +5250,20 @@ fn leading_identifier(kept: &str) -> Option<String> {
 ///
 /// Anything the parser rejects outright is left alone: oxc reports that itself, and
 /// its message is about the syntax rather than a guess at intent.
+///
+/// A correctly quoted value (`API="https://x"`) starts with a quote and never matches
+/// the scheme test, so matching `<scheme>://` costs nothing legitimate: there is no
+/// reason to write an expression followed immediately by a comment.
+///
+/// The scheme grammar is the UNION of two things, because either is enough to make the
+/// value truncate silently. JavaScript identifier characters cover `https`, `_foo` and
+/// `$x`. RFC 3986's `+`, `-` and `.` cover the schemes that are not identifiers at all
+/// and truncate into a different shape: `git+ssh://host` parses as the sum `git + ssh`,
+/// `ms-appx://host` as the difference `ms - appx`, and `obj.http://x` as a member
+/// access — each one accepted by oxc, each one a `ReferenceError` in the shipped binary.
+///
+/// Leading whitespace is skipped for the same reason oxc skips it: it is trivia, so
+/// ` https://example.com` is the identical trap with a space in front.
 pub(crate) fn swallowed_define(value: &str) -> Option<SwallowedDefine> {
     let allocator = oxc_allocator::Allocator::default();
     let expr = oxc_parser::Parser::new(&allocator, value, oxc_span::SourceType::default())
@@ -5171,7 +5392,7 @@ fn validate_external_packages(packages: &[String]) -> Result<()> {
 }
 
 /// Does `specifier` name `pkg` or one of its subpaths?
-fn is_package_specifier(specifier: &str, pkg: &str) -> bool {
+pub(super) fn is_package_specifier(specifier: &str, pkg: &str) -> bool {
     specifier == pkg
         || (specifier.starts_with(pkg) && specifier.as_bytes().get(pkg.len()) == Some(&b'/'))
 }
@@ -5288,6 +5509,43 @@ impl Plugin for ExternalImports {
     }
 }
 
+/// Where each package directory the bundle placed sits relative to the launch directory.
+/// A package from a store has no such place, so it counts as sitting where it was placed.
+fn shipped_sources(placed: &[(String, PathBuf)], launch_root: &Path) -> Vec<(String, String)> {
+    placed
+        .iter()
+        .filter_map(|(at, instance)| {
+            let instance = canonicalize_for_bundler(instance);
+            let source = if store_relative(&instance, launch_root).is_some() {
+                at.clone()
+            } else {
+                portable_importer(&instance.to_string_lossy(), launch_root)?
+            };
+            Some((at.clone(), source))
+        })
+        .collect()
+}
+
+/// A module's path inside its package manager's store, if that is where it lives: the
+/// install tree it hangs off is neither above nor below the launch directory, and is no
+/// project of its own.
+///
+/// Its path means nothing on another machine, and written down it would carry this
+/// one's home directory into the artifact. A sibling workspace member's tree looks the
+/// same from here but has a manifest at its root, where a store's per-package directory
+/// holds only `node_modules`, and there the relative path is real source layout.
+fn store_relative(path: &Path, launch_root: &Path) -> Option<String> {
+    let tree = native::install_tree_root(path)?;
+    if launch_root.starts_with(&tree)
+        || tree.starts_with(launch_root)
+        || tree.join("package.json").is_file()
+    {
+        return None;
+    }
+    let inner = path.strip_prefix(&tree).ok()?;
+    Some(inner.to_string_lossy().replace('\\', "/"))
+}
+
 /// Convert only a genuine file importer to a path portable from the launch cwd.
 /// Opaque virtual/data ids intentionally keep the old cwd resolution behavior.
 fn portable_importer(id: &str, launch_root: &Path) -> Option<String> {
@@ -5303,6 +5561,9 @@ fn portable_importer(id: &str, launch_root: &Path) -> Option<String> {
     };
     if path.is_relative() {
         path = launch_root.join(path);
+    }
+    if let Some(inner) = store_relative(&path, launch_root) {
+        return Some(inner);
     }
     pathdiff::diff_paths(path, launch_root)
         .map(|relative| relative.to_string_lossy().replace('\\', "/"))
@@ -5822,18 +6083,6 @@ fn render_diagnostics(err: &rolldown_error::BatchedBuildDiagnostic) -> String {
         .join("\n")
 }
 
-/// Fail the build on any import the bundler could not resolve — the
-/// `import(expr)` / `require(…)` sites the scan found, plus Rolldown's own
-/// UNRESOLVED_IMPORT warnings for named specifiers that resolved to nothing.
-///
-/// `allow_dynamic` excuses the `import()` sites ONLY — both the computed and the
-/// variable-held shape, since the runtime hook serves them identically — and only
-/// those whose IMPORTER a pattern selects, so a site the globs do not name is
-/// refused exactly as it would be with no flag at all. An
-/// indirect `require` is a different defect with a different fix (the resolver
-/// picked a UMD build), and an UNRESOLVED_IMPORT is a static specifier that
-/// resolved to nothing — neither is served by a runtime resolve hook, so neither
-/// is opted out of.
 /// Whether nothing is installed at all: no `node_modules` above the entry.
 ///
 /// Separate from the Plug'n'Play check, which also finds no `node_modules` but
@@ -5878,19 +6127,24 @@ fn dynamic_import_allowed(patterns: &[String], cwd: &Path, module: &str) -> bool
     let Ok(rel) = Path::new(module).strip_prefix(cwd) else {
         return false;
     };
-    let rel = to_slash_path(rel);
+    let rel = slash_path(rel);
     patterns
         .iter()
         .any(|pattern| glob_match::glob_match(pattern, &rel))
 }
 
-fn to_slash_path(path: &Path) -> String {
-    path.components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join("/")
-}
-
+/// Fail the build on any import the bundler could not resolve — the
+/// `import(expr)` / `require(…)` sites the scan found, plus Rolldown's own
+/// UNRESOLVED_IMPORT warnings for named specifiers that resolved to nothing.
+///
+/// `allow_dynamic` excuses the `import()` sites ONLY — the computed, the
+/// variable-held and the attributed shape, since the runtime hook serves them
+/// identically — and only those whose IMPORTER a pattern selects, so a site the
+/// globs do not name is refused exactly as it would be with no flag at all. An
+/// indirect `require` is a different defect with a different fix (the resolver
+/// picked a UMD build), and an UNRESOLVED_IMPORT is a static specifier that
+/// resolved to nothing — neither is served by a runtime resolve hook, so neither
+/// is opted out of.
 fn reject_unresolved(
     sites: &[DynamicSite],
     warnings: &[BuildDiagnostic],
@@ -6200,8 +6454,7 @@ fn report_unbundled_packages(packages: &[String]) {
 /// directory, which for a self-contained binary usually has no `node_modules` at
 /// all. That lands as `Cannot find package …` on the deploy machine with nothing
 /// at build time to attribute it to. Refusing is not available — the flag exists
-/// precisely to allow this, and the maintainer confirmed it is needed in the wild
-/// — so the build says which sites it deferred, and what each resolves to when
+/// precisely to allow this, and real projects need it — so the build says which sites it deferred, and what each resolves to when
 /// that is knowable, which is the difference between an author seeing their
 /// platform package go unbundled and finding out on the deploy machine.
 fn warn_deferred_imports(sites: &[&DynamicSite]) {
@@ -6289,20 +6542,316 @@ mod tests {
     /// A line that only looks like a region comment is the application's data.
     #[test]
     fn a_region_rename_leaves_a_template_holding_the_same_line_alone() {
-        let names = RuntimeNames {
-            roots: vec![(PathBuf::from("/build/runtime"), "runtime".to_string())],
-        };
+        let names = ModuleNames::new(Path::new("/build/runtime"), Path::new("/build/app"));
         let template =
             "export const raw = String.raw`\n//#region ../runtime/compile-record.mjs\n`;\n";
         let code = format!(
             "//#region ../runtime/compile-record.mjs\nvar a = 1;\n//#endregion\n{template}"
         );
-        let renamed = rename_runtime_regions(&code, Path::new("/build/app"), &names)
+        let renamed = rename_regions(&code, Path::new("/build/app"), &names)
             .expect("the real region comment should be renamed");
         assert_eq!(
             renamed,
             format!("//#region runtime/compile-record.mjs\nvar a = 1;\n//#endregion\n{template}")
         );
+    }
+
+    /// A store's layout is the building machine's, so it gives way to the package. What
+    /// a reader can find in the source tree keeps its path, and only a package with two
+    /// directories in the build needs its version to tell them apart.
+    #[test]
+    fn a_store_package_is_named_by_package_and_the_source_tree_keeps_its_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = canonicalize_for_bundler(dir.path());
+        let project = root.join("repo/packages/app");
+        let package = |tree: &str, name: &str, version: &str| {
+            let at = root.join(tree).join("node_modules").join(name);
+            std::fs::create_dir_all(&at).unwrap();
+            std::fs::write(
+                at.join("package.json"),
+                format!("{{ \"version\": \"{version}\" }}"),
+            )
+            .unwrap();
+        };
+        package("store/ms@2.0.0-aaa", "ms", "2.0.0");
+        package("store/ms@2.1.3-bbb", "ms", "2.1.3");
+        package("store/@s+solo@1.0.0-ccc", "@s/solo", "1.0.0");
+        package("store/git@1.0.0-aaaa1111ffff", "git", "1.0.0");
+        package("store/git@1.0.0-bbbb2222ffff", "git", "1.0.0");
+        package(
+            "store/git@1.0.0-aaaa1111-cccc3333ffff",
+            "git",
+            "1.0.0-aaaa1111",
+        );
+        package("cache/odd-one-copy.zip", "odd", "1.0.0");
+        package("cache/odd-two-copy.zip", "odd", "1.0.0");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(root.join("repo/packages/lib/node_modules")).unwrap();
+        std::fs::write(root.join("repo/packages/lib/package.json"), "{}").unwrap();
+
+        let names = ModuleNames::new(&root.join("no-runtime"), &project);
+        let id = |path: &str| root.join(path).to_string_lossy().into_owned();
+        let named = |path: &str| names.name(&project, &id(path));
+
+        // Before the graph is known, and with one copy in it, the name is the package's.
+        assert_eq!(
+            named("store/ms@2.0.0-aaa/node_modules/ms/index.js").as_deref(),
+            Some("node_modules/ms/index.js")
+        );
+        names.note_modules(|| {
+            [
+                "store/ms@2.0.0-aaa/node_modules/ms/index.js",
+                "store/ms@2.1.3-bbb/node_modules/ms/index.js",
+                "store/ms@2.1.3-bbb/node_modules/ms/lib/util.js",
+                "store/@s+solo@1.0.0-ccc/node_modules/@s/solo/lib/index.js",
+                "store/git@1.0.0-aaaa1111ffff/node_modules/git/index.js",
+                "store/git@1.0.0-bbbb2222ffff/node_modules/git/index.js",
+                "store/git@1.0.0-aaaa1111-cccc3333ffff/node_modules/git/index.js",
+                "cache/odd-one-copy.zip/node_modules/odd/index.js",
+                "cache/odd-two-copy.zip/node_modules/odd/index.js",
+                "repo/packages/lib/node_modules/ms/index.js",
+                "repo/packages/app/node_modules/.pnpm/ms@1.0.0/node_modules/ms/index.js",
+            ]
+            .map(id)
+        });
+        for (path, expected) in [
+            (
+                "store/ms@2.0.0-aaa/node_modules/ms/index.js",
+                Some("node_modules/ms@2.0.0/index.js"),
+            ),
+            (
+                "store/ms@2.1.3-bbb/node_modules/ms/index.js",
+                Some("node_modules/ms@2.1.3/index.js"),
+            ),
+            (
+                "store/ms@2.1.3-bbb/node_modules/ms/lib/util.js",
+                Some("node_modules/ms@2.1.3/lib/util.js"),
+            ),
+            (
+                "store/@s+solo@1.0.0-ccc/node_modules/@s/solo/lib/index.js",
+                Some("node_modules/@s/solo/lib/index.js"),
+            ),
+            (
+                "store/git@1.0.0-aaaa1111ffff/node_modules/git/index.js",
+                Some("node_modules/git@1.0.0_aaaa1111/index.js"),
+            ),
+            (
+                "store/git@1.0.0-bbbb2222ffff/node_modules/git/index.js",
+                Some("node_modules/git@1.0.0_bbbb2222/index.js"),
+            ),
+            (
+                "store/git@1.0.0-aaaa1111-cccc3333ffff/node_modules/git/index.js",
+                Some("node_modules/git@1.0.0-aaaa1111/index.js"),
+            ),
+            (
+                "cache/odd-one-copy.zip/node_modules/odd/index.js",
+                Some("node_modules/odd@1.0.0_odd-one-copy.zip/index.js"),
+            ),
+            (
+                "cache/odd-two-copy.zip/node_modules/odd/index.js",
+                Some("node_modules/odd@1.0.0_odd-two-copy.zip/index.js"),
+            ),
+            ("repo/packages/lib/node_modules/ms/index.js", None),
+            ("repo/packages/lib/index.js", None),
+            (
+                "repo/packages/app/node_modules/.pnpm/ms@1.0.0/node_modules/ms/index.js",
+                None,
+            ),
+            ("repo/packages/app/src/main.ts", None),
+        ] {
+            assert_eq!(named(path).as_deref(), expected, "{path}");
+        }
+    }
+
+    /// What a build emits names no path on the machine that built it, minified or not.
+    /// The target is old enough to bundle the runtime's vendored polyfills, which a
+    /// development build resolves from the checkout. The application's own `jsbi` shares
+    /// a name with one of them, and the store's packages sit outside the project, two of
+    /// them versions of one package.
+    #[test]
+    fn emitted_chunks_and_maps_name_no_path_on_the_building_machine() {
+        let root = canonicalize_for_bundler(&fixture_dir("portable-names"));
+        let project = root.join("project");
+        let package = |dir: PathBuf, name: &str, version: &str, file: &str, tag: &str| {
+            let module = dir.join(file);
+            std::fs::create_dir_all(module.parent().unwrap()).unwrap();
+            std::fs::write(
+                dir.join("package.json"),
+                format!(
+                    "{{ \"name\": \"{name}\", \"version\": \"{version}\", \"type\": \"module\", \
+                     \"exports\": \"./{file}\" }}"
+                ),
+            )
+            .unwrap();
+            std::fs::write(module, format!("export const tag = \"{tag}\";\n")).unwrap();
+        };
+        package(
+            project.join("node_modules/jsbi"),
+            "jsbi",
+            "0.0.1",
+            "index.mjs",
+            "own jsbi",
+        );
+        let store = root.join("store/v1");
+        package(
+            store.join("dup@1.0.0-aaaa/node_modules/dup"),
+            "dup",
+            "1.0.0",
+            "index.mjs",
+            "dup one",
+        );
+        package(
+            store.join("dup@2.0.0-bbbb/node_modules/dup"),
+            "dup",
+            "2.0.0",
+            "index.mjs",
+            "dup two",
+        );
+        package(
+            store.join("twin@1.0.0-aaaa1111ffff0000/node_modules/twin"),
+            "twin",
+            "1.0.0",
+            "index.mjs",
+            "twin first",
+        );
+        package(
+            store.join("twin@1.0.0-bbbb2222ffff0000/node_modules/twin"),
+            "twin",
+            "1.0.0",
+            "index.mjs",
+            "twin second",
+        );
+        package(
+            store.join("twin@1.0.0-aaaa1111-cccc3333ffff0000/node_modules/twin"),
+            "twin",
+            "1.0.0-aaaa1111",
+            "index.mjs",
+            "twin prerelease",
+        );
+        package(
+            store.join("@scope+solo@3.0.0-cccc/node_modules/@scope/solo"),
+            "@scope/solo",
+            "3.0.0",
+            "lib/index.mjs",
+            "solo",
+        );
+        let entry = project.join("app.ts");
+        std::fs::write(
+            &entry,
+            "import { tag } from \"jsbi\";\n\
+             import { tag as one } from \"../store/v1/dup@1.0.0-aaaa/node_modules/dup/index.mjs\";\n\
+             import { tag as two } from \"../store/v1/dup@2.0.0-bbbb/node_modules/dup/index.mjs\";\n\
+             import { tag as solo } from \"../store/v1/@scope+solo@3.0.0-cccc/node_modules/@scope/solo/lib/index.mjs\";\n\
+             import { tag as first } from \"../store/v1/twin@1.0.0-aaaa1111ffff0000/node_modules/twin/index.mjs\";\n\
+             import { tag as second } from \"../store/v1/twin@1.0.0-bbbb2222ffff0000/node_modules/twin/index.mjs\";\n\
+             import { tag as pre } from \"../store/v1/twin@1.0.0-aaaa1111-cccc3333ffff0000/node_modules/twin/index.mjs\";\n\
+             console.log(tag, one, two, solo, first, second, pre);\n",
+        )
+        .unwrap();
+
+        let checkout =
+            canonicalize_for_bundler(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
+        let mut machine = vec![root.clone(), checkout];
+        machine.extend(std::env::var_os("HOME").map(PathBuf::from));
+        let assert_portable = |what: &str, text: &str| {
+            for path in &machine {
+                let path = path.to_string_lossy();
+                assert!(!text.contains(path.as_ref()), "{what} names {path}");
+            }
+        };
+
+        for minify in [false, true] {
+            let mut o = opts();
+            o.target_node = Some((22, 20, 0));
+            o.minify = minify;
+            o.sourcemap = SourcemapMode::External;
+            let res = bundle_for_compile(&entry, &o, &project).expect("bundle the fixture");
+
+            let map_text = String::from_utf8(res.detached_maps[0].bytes.clone()).unwrap();
+            let map: serde_json::Value = serde_json::from_str(&map_text).unwrap();
+            assert_portable("the source map", &map_text);
+            let sources: Vec<&str> = map["sources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|source| source.as_str().unwrap())
+                .collect();
+            let (runtime, mut others): (Vec<&str>, Vec<&str>) = sources
+                .iter()
+                .partition(|source| source.starts_with("runtime/"));
+            others.sort_unstable();
+            assert_eq!(
+                others,
+                [
+                    "../app.ts",
+                    "../node_modules/jsbi/index.mjs",
+                    "node_modules/@scope/solo/lib/index.mjs",
+                    "node_modules/dup@1.0.0/index.mjs",
+                    "node_modules/dup@2.0.0/index.mjs",
+                    "node_modules/twin@1.0.0-aaaa1111/index.mjs",
+                    "node_modules/twin@1.0.0_aaaa1111/index.mjs",
+                    "node_modules/twin@1.0.0_bbbb2222/index.mjs",
+                ],
+                "minify={minify}, the runtime's: {runtime:?}"
+            );
+            for vendored in ["@js-temporal/polyfill", "jsbi"] {
+                let prefix = format!("runtime/node_modules/{vendored}/");
+                assert!(
+                    runtime.iter().any(|source| source.starts_with(&prefix)),
+                    "a 22.20 target bundles the runtime's {vendored}: {runtime:?}"
+                );
+            }
+            // Node reads a mapped source's text from the first entry with its name.
+            for (name, tag) in [
+                ("node_modules/dup@1.0.0/index.mjs", "dup one"),
+                ("node_modules/dup@2.0.0/index.mjs", "dup two"),
+                ("node_modules/twin@1.0.0_aaaa1111/index.mjs", "twin first"),
+                ("node_modules/twin@1.0.0_bbbb2222/index.mjs", "twin second"),
+                (
+                    "node_modules/twin@1.0.0-aaaa1111/index.mjs",
+                    "twin prerelease",
+                ),
+            ] {
+                let at = sources.iter().position(|source| *source == name).unwrap();
+                let text = map["sourcesContent"][at].as_str().unwrap();
+                assert!(text.contains(tag), "{name} carries {text:?}");
+            }
+
+            let chunk = emitted_chunk_code(&res);
+            assert_portable("the chunk", &chunk);
+            assert!(
+                !chunk.contains("store/v1"),
+                "the chunk reaches the store by a relative path"
+            );
+            let regions: Vec<&str> = chunk
+                .lines()
+                .filter_map(|line| line.trim_start().strip_prefix("//#region "))
+                .collect();
+            if !minify {
+                for prefix in [
+                    "runtime/compile-record.mjs",
+                    "runtime/node_modules/@js-temporal/polyfill/",
+                    "node_modules/jsbi/index.mjs",
+                    "node_modules/dup@1.0.0/index.mjs",
+                    "node_modules/dup@2.0.0/index.mjs",
+                    "node_modules/twin@1.0.0_aaaa1111/index.mjs",
+                    "node_modules/twin@1.0.0_bbbb2222/index.mjs",
+                    "node_modules/twin@1.0.0-aaaa1111/index.mjs",
+                    "node_modules/@scope/solo/lib/index.mjs",
+                ] {
+                    assert!(
+                        regions.iter().any(|id| id.starts_with(prefix)),
+                        "no region for {prefix}: {regions:?}"
+                    );
+                }
+            }
+            let stray: Vec<&&str> = regions
+                .iter()
+                .filter(|id| id.starts_with("..") || Path::new(id).is_absolute())
+                .collect();
+            assert!(stray.is_empty(), "{stray:?}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn opts() -> BundleOptions {
@@ -9951,25 +10500,21 @@ console.log('ESM_ENTRY_MARK', path.sep);
     }
 
     #[test]
-    fn inline_worker_forms_are_refused_but_dynamic_file_workers_remain_unresolved() {
-        let forbidden = [
+    fn eval_workers_are_refused_but_url_and_dynamic_workers_compile() {
+        for (tag, source) in [
             ("data", "new Worker('data:text/javascript,postMessage(1)')"),
-            (
-                "blob",
-                "new Worker(new URL('blob:opaque', import.meta.url))",
-            ),
-            ("eval", "new Worker(source, { eval: true })"),
-        ];
-        let mut refusals = Vec::new();
-        for (tag, source) in forbidden {
+            ("blob", "new Worker(URL.createObjectURL(blob))"),
+        ] {
             let scan = scan_new_urls(&format!("/tmp/{tag}.ts"), source);
-            assert_eq!(scan.worker_refusals.len(), 1, "{tag}: {scan:?}");
-            refusals.extend(scan.worker_refusals);
+            assert!(scan.worker_refusals.is_empty(), "{tag}: {scan:?}");
         }
+        let mut refusals =
+            scan_new_urls("/tmp/eval.ts", "new Worker(source, { eval: true })").worker_refusals;
+        assert_eq!(refusals.len(), 1, "{refusals:?}");
         let err = reject_unsupported_workers(&mut refusals)
-            .expect_err("inline worker forms must fail compilation with an actionable diagnostic");
+            .expect_err("an eval worker must fail compilation with an actionable diagnostic");
         let message = format!("{err:#}");
-        assert!(message.contains("data:") && message.contains("blob:") && message.contains("eval"));
+        assert!(message.contains("eval"), "{message}");
         assert!(message.contains("file-backed module"), "{message}");
         let dynamic = scan_new_urls("/tmp/dynamic.ts", "new Worker(workerPath)");
         assert!(dynamic.worker_refusals.is_empty());
@@ -11041,6 +11586,49 @@ const pkg = require("./package.json");
         );
     }
 
+    /// A store's path means nothing on another machine and carries this one's home
+    /// directory; everything else is layout a deployment can reproduce.
+    #[test]
+    fn an_importer_keeps_its_relative_path_unless_it_lives_in_a_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = canonicalize_for_bundler(dir.path());
+        let launch = root.join("repo/packages/app");
+        let member = root.join("repo/packages/lib");
+        std::fs::create_dir_all(&launch).unwrap();
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::write(member.join("package.json"), "{}").unwrap();
+        for (importer, expected) in [
+            (
+                "home/.cache/store/v1/foo@1-abc/node_modules/foo/lib/index.js",
+                "node_modules/foo/lib/index.js",
+            ),
+            (
+                "home/.cache/store/v1/foo@1-abc/node_modules/foo/node_modules/bar/index.js",
+                "node_modules/foo/node_modules/bar/index.js",
+            ),
+            ("repo/packages/lib/index.js", "../lib/index.js"),
+            (
+                "repo/packages/lib/node_modules/x/index.js",
+                "../lib/node_modules/x/index.js",
+            ),
+            (
+                "repo/node_modules/.pnpm/x@1/node_modules/x/index.js",
+                "../../node_modules/.pnpm/x@1/node_modules/x/index.js",
+            ),
+            (
+                "repo/packages/app/node_modules/.store/x@1/node_modules/x/index.js",
+                "node_modules/.store/x@1/node_modules/x/index.js",
+            ),
+        ] {
+            let id = root.join(importer);
+            assert_eq!(
+                portable_importer(&id.to_string_lossy(), &launch).as_deref(),
+                Some(expected),
+                "{importer}"
+            );
+        }
+    }
+
     #[test]
     fn the_transitive_compile_prelude_graph_cannot_be_externalized() {
         let dir = fixture_dir("private-prelude-external");
@@ -11564,6 +12152,36 @@ after
         );
         cluster.note_island_usage(b"require('cluster')");
         assert!(!cluster.bootstrap_optional());
+    }
+
+    /// The compiler fills the worker scope into the bootstrap the runtime ships,
+    /// and refuses one whose declaration moved rather than shipping it unnamed.
+    #[test]
+    fn the_bootstrap_names_the_worker_scope_and_the_traced_workers() {
+        let shipped = std::fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/compile-bootstrap.cjs"),
+        )
+        .expect("the compile bootstrap ships in the runtime directory");
+        let filled = configure_bootstrap_worker_scope(&shipped, &["src/w-1.mjs".to_string()])
+            .expect("the shipped bootstrap carries the declaration");
+        let filled = String::from_utf8(filled).unwrap();
+        assert!(
+            filled.contains(&format!("const workerScope = \"{WORKER_SCOPE_NAME}\";"))
+                && filled.contains("const tracedWorkers = [\"src/w-1.mjs\"];"),
+            "{filled}"
+        );
+        let crlf = String::from_utf8(shipped)
+            .unwrap()
+            .replace("\r\n", "\n")
+            .replace('\n', "\r\n");
+        let filled_crlf = configure_bootstrap_worker_scope(crlf.as_bytes(), &[]).unwrap();
+        assert!(
+            String::from_utf8(filled_crlf)
+                .unwrap()
+                .contains(&format!("const workerScope = \"{WORKER_SCOPE_NAME}\";\r\n")),
+            "a CRLF checkout of the bootstrap must be filled in too"
+        );
+        assert!(configure_bootstrap_worker_scope(b"const workerScope = 1;\n", &[]).is_err());
     }
 
     /// The bootstrap keeps an eager builtin load exactly when the app graph names

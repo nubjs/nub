@@ -69,7 +69,8 @@ import { readFileSync, globSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
-const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+const siteRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
+const repoRoot = join(siteRoot, '..');
 const limitArg = process.argv.indexOf('--limit');
 const OVERRIDE = limitArg !== -1 ? Number(process.argv[limitArg + 1]) : null;
 
@@ -82,7 +83,9 @@ const CALLOUT_INSET = 6;
 
 function limitFor(rel) {
   if (OVERRIDE !== null) return OVERRIDE;
-  const area = rel.split('/')[1];
+  const parts = rel.split('/');
+  const contentIdx = parts.indexOf('content');
+  const area = contentIdx !== -1 ? parts[contentIdx + 1] : parts[1];
   return LIMITS[area] ?? DEFAULT_LIMIT;
 }
 
@@ -120,7 +123,10 @@ function renderedColumns(line, lang) {
   return width;
 }
 
-const files = globSync('content/**/*.{md,mdx}', { cwd: root }).sort();
+const files = [
+  ...globSync('docs/content/**/*.{md,mdx}', { cwd: repoRoot }),
+  ...globSync('site/content/**/*.{md,mdx}', { cwd: repoRoot }),
+].sort();
 
 let violations = 0;
 let exemptBlocks = 0;
@@ -128,7 +134,7 @@ const byFile = new Map();
 
 for (const rel of files) {
   const fileLimit = limitFor(rel);
-  const lines = readFileSync(join(root, rel), 'utf8').split('\n');
+  const lines = readFileSync(join(repoRoot, rel), 'utf8').split('\n');
   let inFence = false;
   let fenceMarker = '';
   let fenceLang = '';

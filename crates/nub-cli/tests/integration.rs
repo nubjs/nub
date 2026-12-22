@@ -5,15 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn nub_binary() -> PathBuf {
-    let mut path = std::env::current_exe().unwrap();
-    path.pop(); // deps/
-    path.pop(); // debug/
-    // `nub` on unix, `nub.exe` on Windows. `Command::new` auto-appends `.exe`
-    // on Windows so the bare name spawns fine, but a literal `std::fs::copy` of
-    // this path (the nubx argv0 test) does NOT — it needs the real filename or
-    // the source doesn't exist and the copy panics. EXE_SUFFIX is "" off Windows.
-    path.push(format!("nub{}", std::env::consts::EXE_SUFFIX));
-    path
+    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
 }
 
 fn fixtures_dir() -> PathBuf {
@@ -779,6 +771,85 @@ named.on("message", (message) => {
     );
 }
 
+/// A worker the compiler did not trace gets the worker scope and the `--external`
+/// hook, as a traced one does.
+///
+/// The target is a shipped file reached through a helper, so it runs as Node's
+/// own entry rather than a bundled one: before the artifact preloaded the
+/// preamble into such a worker it had no `postMessage`, and since module hooks are
+/// per thread its `import("peer")` could not find the external. Each failure
+/// surfaces as a different `worker-error:` line, so the assertion names which.
+#[cfg(feature = "compile")]
+#[test]
+fn an_untraced_worker_gets_the_worker_scope_and_reaches_an_external() {
+    let runtime = compile_test_runtime();
+    let work = unique_test_cache();
+    let package = work.join("node_modules").join("peer");
+    std::fs::create_dir_all(&package).expect("create the installed package dir");
+    std::fs::write(
+        package.join("package.json"),
+        "{ \"name\": \"peer\", \"version\": \"1.0.0\", \"main\": \"index.js\" }\n",
+    )
+    .expect("write the package manifest");
+    std::fs::write(
+        package.join("index.js"),
+        "module.exports = (n) => `peer-answered:${n}`;\n",
+    )
+    .expect("write the package");
+    std::fs::write(
+        work.join("worker.mjs"),
+        "import(\"peer\").then((m) => postMessage(`${typeof self}:${m.default(42)}`));\n",
+    )
+    .expect("write the worker");
+    let entry = work.join("app.mjs");
+    std::fs::write(
+        &entry,
+        r#"const start = (url) => new Worker(url);
+const worker = start(new URL("./worker.mjs", import.meta.url));
+worker.onmessage = (event) => {
+  console.log(event.data);
+  worker.terminate();
+};
+worker.onerror = (event) => {
+  console.log("worker-error:", event.message);
+  worker.terminate();
+};
+"#,
+    )
+    .expect("write entry");
+
+    let artifact = work.join(format!("app{}", std::env::consts::EXE_SUFFIX));
+    let compiled = Command::new(nub_binary())
+        .args(["compile", "--smol", "--target", &runtime.node_target])
+        .args(["--external", "peer", "--out"])
+        .arg(&artifact)
+        .arg(&entry)
+        .current_dir(&work)
+        .env("XDG_CACHE_HOME", work.join("cache"))
+        .env("__NUB_LAUNCHER_TEMPLATE", &runtime.launcher)
+        .output()
+        .expect("spawn nub compile");
+    assert!(
+        compiled.status.success(),
+        "compile failed: {}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let mut command = Command::new(&artifact);
+    command
+        .current_dir(&work)
+        .env("XDG_CACHE_HOME", work.join("artifact-cache"));
+    let ran =
+        run_compiled_artifact_command_with_timeout(command, std::time::Duration::from_secs(30));
+    let stdout = String::from_utf8_lossy(&ran.stdout);
+    assert_eq!(
+        stdout.trim(),
+        "object:peer-answered:42",
+        "the untraced worker must see `self` and resolve the external; stderr: {}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
 /// The `sources` of a compiled program's source map, split into nub's own runtime
 /// (`runtime/…`) and everything else, which is sorted.
 #[cfg(feature = "compile")]
@@ -800,11 +871,16 @@ fn compiled_map_sources(map: &serde_json::Value) -> (Vec<String>, Vec<String>) {
 /// header from the throw site, so every such program printed the loader's
 /// `throw error;` as the location of its own bug.
 ///
-/// The map half is checked twice. A host-targeted build maps the runtime's own
-/// files. A 22.20 target, which lacks Temporal, URLPattern and Float16Array, also
-/// bundles the runtime's vendored polyfill packages, and a development build
-/// resolves those from the checkout rather than from the runtime directory. The
-/// fixture's own `jsbi` shares a name with one of them and must keep its own.
+/// Unminified, a region comment heads each module, and the blob stores the chunk raw,
+/// so those names are read out of the executable without launching it. The names for
+/// a target old enough to bundle the runtime's vendored polyfills are checked at the
+/// bundler, since this is the one half that needs a Node download.
+///
+/// The fixture's own `jsbi` shares a name with a package the runtime vendors and must
+/// keep its own. It also reaches packages laid out like a global store's, outside the
+/// project, two of them versions of one package. They are imported by path so the case
+/// needs no symlink, which a Windows runner may refuse, and resolves to the same module
+/// id a store's link would.
 #[cfg(feature = "compile")]
 #[test]
 fn a_single_executable_reports_an_uncaught_error_where_it_was_thrown() {
@@ -836,17 +912,98 @@ fn a_single_executable_reports_an_uncaught_error_where_it_was_thrown() {
          throw new Error(\"no such order\");\n  }\n  return id;\n}\n",
     )
     .expect("write the module");
+    let store = unique_test_cache();
+    let store_name = store
+        .file_name()
+        .expect("the store has a name")
+        .to_string_lossy()
+        .into_owned();
+    let store_package = |dir: &str, package: &str, version: &str, file: &str, tag: &str| {
+        let root = store
+            .join("v1")
+            .join(dir)
+            .join("node_modules")
+            .join(package);
+        let module = root.join(file);
+        std::fs::create_dir_all(module.parent().unwrap()).expect("create the store package");
+        std::fs::write(
+            root.join("package.json"),
+            format!(
+                "{{ \"name\": \"{package}\", \"version\": \"{version}\", \"type\": \"module\" }}\n"
+            ),
+        )
+        .expect("write the store package's manifest");
+        std::fs::write(&module, format!("export const tag = \"{tag}\";\n"))
+            .expect("write the store package");
+        format!("../{store_name}/v1/{dir}/node_modules/{package}/{file}")
+    };
+    let dup_one = store_package("dup@1.0.0-aaaa", "dup", "1.0.0", "index.mjs", "dup one");
+    let dup_two = store_package("dup@2.0.0-bbbb", "dup", "2.0.0", "index.mjs", "dup two");
+    let solo = store_package(
+        "@scope+solo@3.0.0-cccc",
+        "@scope/solo",
+        "3.0.0",
+        "lib/index.mjs",
+        "solo",
+    );
     std::fs::write(
         work.join("app.ts"),
-        "import { tag } from \"jsbi\";\nimport { loadOrder } from \"./src/order.ts\";\n\n\
-         console.log(tag);\nconsole.log(loadOrder(\"zz\"));\n",
+        format!(
+            "import {{ tag }} from \"jsbi\";\nimport {{ loadOrder }} from \"./src/order.ts\";\n\
+             import {{ tag as one }} from \"{dup_one}\";\n\
+             import {{ tag as two }} from \"{dup_two}\";\n\
+             import {{ tag as solo }} from \"{solo}\";\n\n\
+             console.log(tag);\nconsole.log(one, two, solo);\nconsole.log(loadOrder(\"zz\"));\n"
+        ),
     )
     .expect("write the entry");
     let app_sources = [
         "../app.ts",
         "../node_modules/jsbi/index.mjs",
         "../src/order.ts",
+        "node_modules/@scope/solo/lib/index.mjs",
+        "node_modules/dup@1.0.0/index.mjs",
+        "node_modules/dup@2.0.0/index.mjs",
     ];
+    let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut machine_paths = vec![work.clone(), cache.clone(), store.clone(), checkout];
+    machine_paths.extend(std::env::var_os("HOME").map(PathBuf::from));
+    let assert_no_machine_path = |what: &str, text: &str| {
+        for path in &machine_paths {
+            for spelling in [
+                path.clone(),
+                std::fs::canonicalize(path).unwrap_or(path.clone()),
+            ] {
+                let spelling = spelling.to_string_lossy().into_owned();
+                assert!(
+                    !text.contains(&spelling),
+                    "{what} names {spelling}, a path on the building machine"
+                );
+            }
+        }
+    };
+    // Node finds a mapped source's text by the first `sources` entry with its name, so
+    // two versions sharing one would print each other's lines in a stack trace.
+    let assert_each_version_keeps_its_text = |map: &serde_json::Value| {
+        let sources = compiled_json_string_array(&map["sources"]);
+        let contents = map["sourcesContent"]
+            .as_array()
+            .expect("the map embeds its sources");
+        for (name, tag) in [
+            ("node_modules/dup@1.0.0/index.mjs", "dup one"),
+            ("node_modules/dup@2.0.0/index.mjs", "dup two"),
+        ] {
+            let at = sources
+                .iter()
+                .position(|source| source == name)
+                .unwrap_or_else(|| panic!("the map has no {name}: {sources:?}"));
+            let text = contents[at].as_str().unwrap_or_default();
+            assert!(
+                text.contains(tag),
+                "{name} should carry its own text, not {text:?}"
+            );
+        }
+    };
     let compile = |args: &[&str], out: &Path| {
         let compiled = Command::new(nub_binary())
             .arg("compile")
@@ -871,101 +1028,13 @@ fn a_single_executable_reports_an_uncaught_error_where_it_was_thrown() {
         )
     };
 
-    // Ahead of the single-executable half, so it runs on every host. `--smol`
-    // embeds no Node, so the old target costs no download, and `external` writes
-    // the map beside the artifact under the entry chunk's name.
-    let floor = work.join(format!("orders-floor{}", std::env::consts::EXE_SUFFIX));
-    compile(
-        &[
-            "--smol",
-            "--target",
-            "22.20.0",
-            "--sourcemap=external",
-            "--no-minify",
-        ],
-        &floor,
-    );
-    let floor_map: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(work.join("app.mjs.map")).expect("the external map is beside the artifact"),
-    )
-    .expect("the external map is JSON");
-    let (runtime_sources, others) = compiled_map_sources(&floor_map);
-    assert_eq!(
-        others, app_sources,
-        "every source outside the application must be named under `runtime/`, never by \
-         where the building machine keeps the runtime or its packages: {runtime_sources:?}"
-    );
-    for package in ["@js-temporal/polyfill", "jsbi"] {
-        let prefix = format!("runtime/node_modules/{package}/");
-        assert!(
-            runtime_sources
-                .iter()
-                .any(|source| source.starts_with(&prefix)),
-            "a 22.20 target bundles the runtime's {package}, which should be named under \
-             {prefix}: {runtime_sources:?}"
-        );
-    }
-
-    // Unminified, every module is headed by a `//#region <name>` comment, and those
-    // names ship. A map makes this shape extract on first run, so the chunk Node
-    // actually loads is on disk to read.
-    let extracted = work.join("artifact-cache");
-    let mut command = Command::new(&floor);
-    command
-        .current_dir(&work)
-        .env("__NUB_COMPILE_CACHE_DIR", &extracted);
-    run_compiled_artifact_command_with_timeout(command, std::time::Duration::from_secs(20));
-    let mut pending = vec![extracted.clone()];
-    let mut chunk = None;
-    while let Some(dir) = pending.pop() {
-        for entry in std::fs::read_dir(&dir).expect("read the extraction cache") {
-            let path = entry.expect("read an extraction entry").path();
-            if path.is_dir() {
-                pending.push(path);
-            } else if path.file_name().is_some_and(|name| name == "app.mjs") {
-                chunk = Some(path);
-            }
-        }
-    }
-    let chunk = chunk.expect("the artifact extracted its entry chunk");
-    let text = std::fs::read_to_string(&chunk).expect("read the extracted chunk");
-    let regions: Vec<&str> = text
-        .lines()
-        .filter_map(|line| line.trim_start().strip_prefix("//#region "))
-        .collect();
-    let stray: Vec<&&str> = regions
-        .iter()
-        .filter(|id| {
-            !(id.starts_with("runtime/") || id.starts_with("\\0"))
-                && (id.starts_with("..") || Path::new(id).is_absolute())
-        })
-        .collect();
-    assert!(
-        stray.is_empty(),
-        "a region names a module outside the project by its place on this machine: {stray:?}"
-    );
-    for prefix in ["runtime/", "runtime/node_modules/@js-temporal/polyfill/"] {
-        assert!(
-            regions.iter().any(|id| id.starts_with(prefix)),
-            "an unminified chunk should head the runtime's modules with `//#region {prefix}…`: \
-             {regions:?}"
-        );
-    }
-    let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut machine_paths = vec![work.clone(), cache.clone(), checkout];
-    machine_paths.extend(std::env::var_os("HOME").map(PathBuf::from));
-    for path in machine_paths {
-        for spelling in [path.clone(), std::fs::canonicalize(&path).unwrap_or(path)] {
-            let spelling = spelling.to_string_lossy().into_owned();
-            assert!(
-                !text.contains(&spelling),
-                "the bundled chunk names {spelling}, a path on the building machine"
-            );
-        }
-    }
-
     let summary = compile(
-        &["--sourcemap", "--target", &runtime.node_target],
+        &[
+            "--sourcemap",
+            "--no-minify",
+            "--target",
+            &runtime.node_target,
+        ],
         &artifact,
     );
     if !summary.contains("a single-executable application") {
@@ -986,8 +1055,8 @@ fn a_single_executable_reports_an_uncaught_error_where_it_was_thrown() {
         "an uncaught error must exit 1\nstderr: {stderr}"
     );
     assert_eq!(
-        stdout, "own jsbi\n",
-        "the application's own jsbi must be the one it imports"
+        stdout, "own jsbi\ndup one dup two solo\n",
+        "the application's own jsbi must be the one it imports, and each store package its own"
     );
     let mut lines = stderr.lines().skip_while(|line| line.trim().is_empty());
     let header = lines.next().unwrap_or_default();
@@ -1001,6 +1070,27 @@ fn a_single_executable_reports_an_uncaught_error_where_it_was_thrown() {
 
     // The inline map rides inside the chunk, so it is read out of the executable.
     let bytes = std::fs::read(&artifact).expect("read the artifact");
+    let text = String::from_utf8_lossy(&bytes);
+    let regions: Vec<&str> = text
+        .lines()
+        .filter_map(|line| line.trim_start().strip_prefix("//#region "))
+        .collect();
+    for name in [
+        "runtime/compile-record.mjs",
+        "node_modules/dup@1.0.0/index.mjs",
+        "node_modules/dup@2.0.0/index.mjs",
+        "node_modules/@scope/solo/lib/index.mjs",
+    ] {
+        assert!(
+            regions.contains(&name),
+            "the chunk should head that module with `//#region {name}`: {regions:?}"
+        );
+    }
+    assert_no_machine_path("the executable", &text);
+    assert!(
+        !regions.iter().any(|id| id.contains(&store_name)),
+        "a region reaches the store by a relative path: {regions:?}"
+    );
     let marker = b"sourceMappingURL=data:application/json;charset=utf-8;base64,";
     let start = bytes
         .windows(marker.len())
@@ -1022,9 +1112,11 @@ fn a_single_executable_reports_an_uncaught_error_where_it_was_thrown() {
     let (runtime_sources, others) = compiled_map_sources(&map);
     assert_eq!(
         others, app_sources,
-        "every source outside the application must be named under `runtime/`, never by \
-         where the building machine keeps the runtime: {runtime_sources:?}"
+        "every source outside the application must be named under `runtime/` or by its \
+         package, never by where the building machine keeps it: {runtime_sources:?}"
     );
+    assert_no_machine_path("the inline source map", &map.to_string());
+    assert_each_version_keeps_its_text(&map);
     assert!(
         !runtime_sources.is_empty(),
         "the prelude's runtime modules should still be mapped: {others:?}"
@@ -1348,6 +1440,547 @@ fn two_unbundled_packages_share_a_stub_of_their_dependency() {
     );
 }
 
+/// The files of one installed package. A dependency spelled `peer:<name>` goes in
+/// `peerDependencies`, and an empty body returns the package's name and version.
+#[cfg(all(feature = "compile", unix))]
+type FixtureTree = Vec<(String, String)>;
+
+#[cfg(all(feature = "compile", unix))]
+fn fixture_package(at: &str, version: &str, deps: &[&str], body: &str) -> FixtureTree {
+    let name = at.rsplit_once("node_modules/").map_or(at, |(_, name)| name);
+    let field = |peer: bool| {
+        let names: Vec<String> = deps
+            .iter()
+            .filter(|dep| dep.starts_with("peer:") == peer)
+            .map(|dep| format!(r#""{}":"*""#, dep.trim_start_matches("peer:")))
+            .collect();
+        names.join(",")
+    };
+    let body = if body.is_empty() {
+        format!("module.exports = () => \"{name} {version}\";\n")
+    } else {
+        body.to_string()
+    };
+    vec![
+        (
+            format!("{at}/package.json"),
+            format!(
+                r#"{{"name":"{name}","version":"{version}","main":"index.js","dependencies":{{{}}},"peerDependencies":{{{}}}}}"#,
+                field(false),
+                field(true)
+            ),
+        ),
+        (format!("{at}/index.js"), body),
+    ]
+}
+#[cfg(all(feature = "compile", unix))]
+fn fixture_store(version: &str, name: &str) -> String {
+    format!("node_modules/.store/{name}@{version}/node_modules/{name}")
+}
+
+/// `--external` holds wherever the importing module ships. The artifact runs from a
+/// deployment tree with the source tree gone, and each plugin says which copy it is.
+/// A copy installed at build time must not travel: it is the one the program would
+/// silently run instead of the deployment's.
+#[cfg(all(feature = "compile", unix))]
+#[test]
+fn an_external_answers_from_the_launch_tree_wherever_its_importer_ships() {
+    let pkg = fixture_package;
+    let plugin = |at: &str, whose: &str| {
+        let mut tree = pkg(
+            at,
+            "1.0.0",
+            &[],
+            &format!("module.exports = () => \"plugin from {whose}\";\n"),
+        );
+        tree.push((
+            format!("{at}/sub.js"),
+            format!("module.exports = () => \"plugin/sub from {whose}\";\n"),
+        ));
+        tree
+    };
+    let deployed = || plugin("node_modules/plugin", "deployment");
+    let built = || plugin("node_modules/plugin", "build time");
+    let calls_plugin = "module.exports = () => require(\"plugin\")();\n";
+    let moved =
+        "module.exports = () => require(\"pino-pretty\")() + \" \" + require(\"plugin\")();\n";
+    let imports_foo = "import foo from \"foo\";\nconsole.log(foo());\n";
+    let imports_a =
+        "import a from \"a\";\nimport top from \"pino-pretty\";\nconsole.log(a(), top());\n";
+    let guarded = "module.exports = () => {\n  try { return require(\"plugin\")(); }\n  \
+                   catch (e) { if (e.code !== \"MODULE_NOT_FOUND\") throw e; return \"no plugin\"; }\n};\n";
+    // Compile directory, and the entry's path from it.
+    const ROOT: [&str; 2] = ["", "app.mjs"];
+    let unbundled_foo: &[&str] = &["--unbundled", "foo", "--external", "plugin"];
+    let external_only: &[&str] = &["--external", "plugin"];
+    // A package with its own install of pino-pretty, so it moves out of the bundle.
+    let competing = |extra: &[&str]| {
+        let mut deps = vec!["pino-pretty"];
+        deps.extend(extra);
+        [
+            pkg("node_modules/a", "1.0.0", &deps, moved),
+            pkg("node_modules/a/node_modules/pino-pretty", "2.0.0", &[], ""),
+            pkg("node_modules/pino-pretty", "1.0.0", &[], ""),
+        ]
+        .concat()
+    };
+    // Name, source tree, its symlinks, deployment tree, where the entry is and what it
+    // says, flags, and either the
+    // artifact's stdout or what its failure has to say.
+    type Case<'a> = (
+        &'a str,
+        FixtureTree,
+        Vec<(&'a str, &'a str)>,
+        FixtureTree,
+        ([&'a str; 2], &'a str),
+        &'a [&'a str],
+        Result<&'a str, &'a str>,
+    );
+    let cases: Vec<Case> = vec![
+        (
+            "an unbundled importer, plugin absent at build time",
+            pkg("node_modules/foo", "1.0.0", &[], calls_plugin),
+            vec![],
+            deployed(),
+            (ROOT, imports_foo),
+            unbundled_foo,
+            Ok("plugin from deployment"),
+        ),
+        (
+            "an unbundled importer, plugin installed at build time",
+            [
+                pkg("node_modules/foo", "1.0.0", &["plugin"], calls_plugin),
+                built(),
+            ]
+            .concat(),
+            vec![],
+            deployed(),
+            (ROOT, imports_foo),
+            unbundled_foo,
+            Ok("plugin from deployment"),
+        ),
+        (
+            "a moved importer, plugin absent at build time",
+            competing(&[]),
+            vec![],
+            deployed(),
+            (ROOT, imports_a),
+            external_only,
+            Ok("pino-pretty 2.0.0 plugin from deployment pino-pretty 1.0.0"),
+        ),
+        (
+            "a moved importer, plugin installed at build time",
+            [competing(&["plugin"]), built()].concat(),
+            vec![],
+            deployed(),
+            (ROOT, imports_a),
+            external_only,
+            Ok("pino-pretty 2.0.0 plugin from deployment pino-pretty 1.0.0"),
+        ),
+        // Inlined into a chunk, which only the closure bundle's own externals can stop.
+        (
+            "a closure member, plugin installed at build time",
+            [
+                pkg(
+                    "node_modules/foo",
+                    "1.0.0",
+                    &["dep"],
+                    "module.exports = () => require(\"dep\")();\n",
+                ),
+                pkg("node_modules/dep", "1.0.0", &["plugin"], calls_plugin),
+                built(),
+            ]
+            .concat(),
+            vec![],
+            deployed(),
+            (ROOT, imports_foo),
+            unbundled_foo,
+            Ok("plugin from deployment"),
+        ),
+        (
+            "an ESM importer of a subpath",
+            vec![
+                (
+                    "node_modules/foo/package.json".to_string(),
+                    r#"{"name":"foo","version":"1.0.0","type":"module","exports":"./index.js"}"#
+                        .to_string(),
+                ),
+                (
+                    "node_modules/foo/index.js".to_string(),
+                    "import sub from \"plugin/sub.js\";\nexport default () => sub();\n".to_string(),
+                ),
+            ],
+            vec![],
+            deployed(),
+            (ROOT, imports_foo),
+            unbundled_foo,
+            Ok("plugin/sub from deployment"),
+        ),
+        // Only the source path reaches this one, the way a bundled importer's would:
+        // from the payload's `node_modules/foo` the store directory is out of the walk.
+        (
+            "an importer whose source path differs from its payload path",
+            pkg(&fixture_store("1.0.0", "foo"), "1.0.0", &[], calls_plugin),
+            vec![("node_modules/foo", ".store/foo@1.0.0/node_modules/foo")],
+            plugin(
+                "node_modules/.store/foo@1.0.0/node_modules/plugin",
+                "the store",
+            ),
+            (ROOT, imports_foo),
+            unbundled_foo,
+            Ok("plugin from the store"),
+        ),
+        // What the deployed plugin imports is its own business, resolved from where it
+        // is: the nested copy, which a lookup from the launch directory would miss.
+        (
+            "an external named by the deployed package",
+            pkg("node_modules/foo", "1.0.0", &[], calls_plugin),
+            vec![],
+            [
+                pkg(
+                    "node_modules/plugin",
+                    "1.0.0",
+                    &[],
+                    "module.exports = () => require(\"other\")();\n",
+                ),
+                pkg("node_modules/plugin/node_modules/other", "2.0.0", &[], ""),
+                pkg("node_modules/other", "1.0.0", &[], ""),
+            ]
+            .concat(),
+            (ROOT, imports_foo),
+            &[
+                "--unbundled",
+                "foo",
+                "--external",
+                "plugin",
+                "--external",
+                "other",
+            ],
+            Ok("other 2.0.0"),
+        ),
+        // The payload puts everything under `src/` here, and the source mapping has to
+        // follow, or the lookup starts at `src/node_modules/foo` and finds the competitor.
+        (
+            "an importer under an entry prefix",
+            [
+                pkg(&fixture_store("1.0.0", "foo"), "1.0.0", &[], calls_plugin),
+                vec![("asset.txt".to_string(), "data\n".to_string())],
+            ]
+            .concat(),
+            vec![("node_modules/foo", ".store/foo@1.0.0/node_modules/foo")],
+            [
+                plugin(
+                    "node_modules/.store/foo@1.0.0/node_modules/plugin",
+                    "the store",
+                ),
+                deployed(),
+            ]
+            .concat(),
+            (["", "src/app.mjs"], imports_foo),
+            &[
+                "--unbundled",
+                "foo",
+                "--external",
+                "plugin",
+                "--include",
+                "asset.txt",
+            ],
+            Ok("plugin from the store"),
+        ),
+        // A store outside the project, as nub's global one is. Its path is this machine's
+        // and leads nowhere on another, so the importer counts as installed here.
+        (
+            "a bundled package in a store outside the project",
+            pkg(
+                "../store/v1/foo@1.0.0-abc/node_modules/foo",
+                "1.0.0",
+                &[],
+                calls_plugin,
+            ),
+            vec![(
+                "node_modules/foo",
+                "../../store/v1/foo@1.0.0-abc/node_modules/foo",
+            )],
+            deployed(),
+            (ROOT, imports_foo),
+            external_only,
+            Ok("plugin from deployment"),
+        ),
+        // The tree a sibling's dependency hangs off looks like a store from the launch
+        // directory, but it is real layout that a deployment reproduces.
+        (
+            "a sibling workspace member and its own dependency",
+            [
+                pkg(
+                    "packages/lib",
+                    "1.0.0",
+                    &["x"],
+                    "module.exports = () => require(\"x\")() + \" \" + require(\"plugin\")();\n",
+                ),
+                pkg("packages/lib/node_modules/x", "1.0.0", &[], calls_plugin),
+            ]
+            .concat(),
+            vec![("packages/app/node_modules/@w/lib", "../../../lib")],
+            [
+                plugin("packages/lib/node_modules/plugin", "the member"),
+                plugin("packages/app/node_modules/plugin", "the launch directory"),
+            ]
+            .concat(),
+            (
+                ["packages/app", "app.mjs"],
+                "import lib from \"@w/lib\";\nconsole.log(lib());\n",
+            ),
+            external_only,
+            Ok("plugin from the member plugin from the member"),
+        ),
+        // A chunk holds modules from several packages, so the lookup has to start at the
+        // module that made the import, not at the chunk.
+        (
+            "a module inlined into a closure chunk, with competing deployed copies",
+            [
+                pkg(
+                    "node_modules/foo",
+                    "1.0.0",
+                    &["dep"],
+                    "module.exports = () => require(\"dep\")();\n",
+                ),
+                pkg(
+                    "node_modules/dep",
+                    "1.0.0",
+                    &["inner"],
+                    "module.exports = () => require(\"inner\")();\n",
+                ),
+                pkg(
+                    "node_modules/dep/node_modules/inner",
+                    "1.0.0",
+                    &[],
+                    calls_plugin,
+                ),
+            ]
+            .concat(),
+            vec![],
+            [
+                plugin(
+                    "node_modules/dep/node_modules/inner/node_modules/plugin",
+                    "inner's copy",
+                ),
+                deployed(),
+            ]
+            .concat(),
+            (ROOT, imports_foo),
+            unbundled_foo,
+            Ok("plugin from inner's copy"),
+        ),
+        (
+            "a module in a shared closure chunk, with competing deployed copies",
+            [
+                pkg(
+                    "node_modules/foo",
+                    "1.0.0",
+                    &["dep-a", "dep-b"],
+                    "module.exports = () => require(\"dep-a\")() + \" \" + require(\"dep-b\")();\n",
+                ),
+                pkg(
+                    "node_modules/dep-a",
+                    "1.0.0",
+                    &["inner"],
+                    "module.exports = () => require(\"inner\")();\n",
+                ),
+                pkg(
+                    "node_modules/dep-b",
+                    "1.0.0",
+                    &["inner"],
+                    "module.exports = () => require(\"inner\")();\n",
+                ),
+                pkg("node_modules/inner", "1.0.0", &[], calls_plugin),
+            ]
+            .concat(),
+            vec![],
+            [
+                plugin("node_modules/inner/node_modules/plugin", "inner's copy"),
+                deployed(),
+            ]
+            .concat(),
+            (ROOT, imports_foo),
+            unbundled_foo,
+            Ok("plugin from inner's copy plugin from inner's copy"),
+        ),
+        // An optional plugin stays optional wherever the import ends up: Node's code, not
+        // one its guard never heard of.
+        (
+            "a guarded optional require in the bundle",
+            pkg("node_modules/foo", "1.0.0", &[], guarded),
+            vec![],
+            vec![],
+            (ROOT, imports_foo),
+            external_only,
+            Ok("no plugin"),
+        ),
+        (
+            "a guarded optional require in a closure chunk",
+            [
+                pkg(
+                    "node_modules/foo",
+                    "1.0.0",
+                    &["dep"],
+                    "module.exports = () => require(\"dep\")();\n",
+                ),
+                pkg("node_modules/dep", "1.0.0", &[], guarded),
+            ]
+            .concat(),
+            vec![],
+            vec![],
+            (ROOT, imports_foo),
+            unbundled_foo,
+            Ok("no plugin"),
+        ),
+        (
+            "a guarded optional require",
+            pkg("node_modules/foo", "1.0.0", &[], guarded),
+            vec![],
+            vec![],
+            (ROOT, imports_foo),
+            unbundled_foo,
+            Ok("no plugin"),
+        ),
+        (
+            "a plugin the deployment does not have",
+            pkg("node_modules/foo", "1.0.0", &[], calls_plugin),
+            vec![],
+            vec![],
+            (ROOT, imports_foo),
+            unbundled_foo,
+            Err("compiled with --external plugin"),
+        ),
+    ];
+
+    let runtime = compile_test_runtime();
+    for (case, files, links, deployment, ([cwd, entry_at], entry), flags, expected) in cases {
+        let work = unique_test_cache();
+        let (source, deploy) = (work.join("source"), work.join("deploy"));
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&deploy).unwrap();
+        for (root, tree) in [(&source, files), (&deploy, deployment)] {
+            for (path, text) in tree {
+                let path = root.join(path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, text).unwrap();
+            }
+        }
+        for (path, target) in links {
+            let path = source.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(target, path).unwrap();
+        }
+        let entry_path = source.join(cwd).join(entry_at);
+        std::fs::create_dir_all(entry_path.parent().unwrap()).unwrap();
+        std::fs::write(entry_path, entry).unwrap();
+        let artifact = work.join("app");
+        let compiled = Command::new(nub_binary())
+            .args(["compile", "--smol", "--target", &runtime.node_target])
+            .args(flags)
+            .arg("--out")
+            .arg(&artifact)
+            .arg(entry_at)
+            .current_dir(source.join(cwd))
+            .env("XDG_CACHE_HOME", work.join("cache"))
+            .env("__NUB_LAUNCHER_TEMPLATE", &runtime.launcher)
+            .output()
+            .expect("spawn nub compile");
+        assert!(
+            compiled.status.success(),
+            "{case}: compile failed: {}",
+            String::from_utf8_lossy(&compiled.stderr)
+        );
+        std::fs::remove_dir_all(&source).unwrap();
+        let _ = std::fs::remove_dir_all(work.join("store"));
+        let extracted = work.join("run-cache");
+        std::fs::create_dir_all(deploy.join(cwd)).unwrap();
+        let mut run = Command::new(&artifact);
+        run.current_dir(deploy.join(cwd))
+            .env("XDG_CACHE_HOME", &extracted);
+        let ran =
+            run_compiled_artifact_command_with_timeout(run, std::time::Duration::from_secs(10));
+        let (stdout, stderr) = (
+            String::from_utf8_lossy(&ran.stdout),
+            String::from_utf8_lossy(&ran.stderr),
+        );
+        match expected {
+            Ok(line) => assert_eq!(stdout.trim(), line, "{case}\nstderr: {stderr}"),
+            Err(message) => assert!(
+                !ran.status.success() && stderr.contains(message),
+                "{case}: the failure must say `{message}`\nstderr: {stderr}"
+            ),
+        }
+        // No build-time copy under any path, and none inlined into a chunk.
+        let mut dirs = vec![extracted];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
+                let text = std::fs::read(&path).unwrap_or_default();
+                let text = String::from_utf8_lossy(&text);
+                assert!(
+                    !path.to_string_lossy().contains("/plugin/")
+                        && !text.contains("plugin from build time"),
+                    "{case}: a copy of the plugin shipped at {}",
+                    path.display()
+                );
+                // The hook is written at build time, so it is where this machine's own
+                // paths would reach the artifact, as in a chunk's `//#region` lines.
+                if path
+                    .file_name()
+                    .is_some_and(|name| name == "__nub_external.mjs")
+                {
+                    let mut machine_paths = vec![work.clone()];
+                    machine_paths.extend(std::env::var_os("HOME").map(PathBuf::from));
+                    for machine in machine_paths {
+                        let machine = machine.to_string_lossy().into_owned();
+                        assert!(
+                            !text.contains(&machine),
+                            "{case}: the hook names {machine}, a path on the building machine"
+                        );
+                    }
+                    assert!(
+                        !text.contains("store/v1"),
+                        "{case}: the hook names a store outside the project"
+                    );
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    // The hook is what serves this, so a target without it is refused even when no
+    // bundled module names the plugin.
+    let work = unique_test_cache();
+    std::fs::create_dir_all(&work).unwrap();
+    for (path, text) in pkg("node_modules/foo", "1.0.0", &[], calls_plugin) {
+        let path = work.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    std::fs::write(work.join("app.mjs"), imports_foo).unwrap();
+    let refused = Command::new(nub_binary())
+        .args(["compile", "--smol", "--target", "22.14.0"])
+        .args(unbundled_foo)
+        .args(["--out", "app", "app.mjs"])
+        .current_dir(&work)
+        .env("XDG_CACHE_HOME", work.join("cache"))
+        .env("__NUB_LAUNCHER_TEMPLATE", &runtime.launcher)
+        .output()
+        .expect("spawn nub compile");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    let _ = std::fs::remove_dir_all(&work);
+    assert!(
+        !refused.status.success() && stderr.contains("needs module.registerHooks"),
+        "a target without the hook must be refused: {stderr}"
+    );
+}
+
 /// A compiled package finds its dependencies by Node walking up from where it landed,
 /// so the layout has to answer each lookup with the install that answers it uncompiled.
 /// Each package prints its own version, so every case says WHICH copy loaded, and plain
@@ -1357,37 +1990,8 @@ fn two_unbundled_packages_share_a_stub_of_their_dependency() {
 #[cfg(all(feature = "compile", unix))]
 #[test]
 fn a_compiled_closure_loads_the_installs_its_packages_resolve() {
-    type Tree = Vec<(String, String)>;
-    fn pkg(at: &str, version: &str, deps: &[&str], body: &str) -> Tree {
-        let name = at.rsplit_once("node_modules/").map_or(at, |(_, name)| name);
-        let field = |peer: bool| {
-            let names: Vec<String> = deps
-                .iter()
-                .filter(|dep| dep.starts_with("peer:") == peer)
-                .map(|dep| format!(r#""{}":"*""#, dep.trim_start_matches("peer:")))
-                .collect();
-            names.join(",")
-        };
-        let body = if body.is_empty() {
-            format!("module.exports = () => \"{name} {version}\";\n")
-        } else {
-            body.to_string()
-        };
-        vec![
-            (
-                format!("{at}/package.json"),
-                format!(
-                    r#"{{"name":"{name}","version":"{version}","main":"index.js","dependencies":{{{}}},"peerDependencies":{{{}}}}}"#,
-                    field(false),
-                    field(true)
-                ),
-            ),
-            (format!("{at}/index.js"), body),
-        ]
-    }
-    fn store(version: &str, name: &str) -> String {
-        format!("node_modules/.store/{name}@{version}/node_modules/{name}")
-    }
+    let (pkg, store) = (fixture_package, fixture_store);
+    type Tree = FixtureTree;
     // `pino` stands in for the real one: left unbundled by name, it resolves a target
     // from its caller. `pino-pretty` is unbundled by name, so it is a verbatim package
     // that needs no flag.
@@ -1408,6 +2012,8 @@ fn a_compiled_closure_loads_the_installs_its_packages_resolve() {
     let calls_mid = "module.exports = () => require(\"mid\")();\n";
     let calls_m = "module.exports = () => require(\"m\")();\n";
     let calls_pretty = "module.exports = () => require(\"pino-pretty\")();\n";
+    let imports_a_and_pretty =
+        "import a from \"a\";\nimport top from \"pino-pretty\";\nconsole.log(a(), top());\n";
     let main_two_imports =
         "import r from \"r\";\nimport top from \"pino-pretty\";\nconsole.log(r(), top());\n";
     let wrapper_and_holder = "import logger from \"logger\";\nimport holder from \"holder\";\nconsole.log(logger(), holder());\n";
@@ -1879,6 +2485,115 @@ fn a_compiled_closure_loads_the_installs_its_packages_resolve() {
              console.log(r(), top(), pino({ transport: { target } }, import.meta.url), holder());\n",
             &["--unbundled", "r", "--unbundled", "extra"],
             Ok("pino-pretty 2.0.0 pino-pretty 1.0.0 extra 1.0.0 fake-transport 2.0.0"),
+        ),
+        // A bundled package whose own install of an unbundled one is not what a bare
+        // name finds from the app root, where its code would run. The nested copy looks
+        // itself up by name, which only works from a directory that keeps its name.
+        (
+            "a bundled package's own install beside a top-level one, hoisted",
+            [
+                pkg("node_modules/a", "1.0.0", &["pino-pretty"], calls_pretty),
+                pkg(
+                    "node_modules/a/node_modules/pino-pretty",
+                    "2.0.0",
+                    &[],
+                    "module.exports = () => \"pino-pretty \" + require(\"pino-pretty/package.json\").version;\n",
+                ),
+                pkg("node_modules/pino-pretty", "1.0.0", &[], ""),
+            ]
+            .concat(),
+            vec![],
+            imports_a_and_pretty,
+            &[],
+            Ok("pino-pretty 2.0.0 pino-pretty 1.0.0"),
+        ),
+        (
+            "a bundled package's own install beside a top-level one, isolated",
+            [
+                pkg(&store("1.0.0", "a"), "1.0.0", &["pino-pretty"], calls_pretty),
+                pkg(&store("1.0.0", "pino-pretty"), "1.0.0", &[], ""),
+                pkg(&store("2.0.0", "pino-pretty"), "2.0.0", &[], ""),
+            ]
+            .concat(),
+            [
+                ("node_modules/a", ".store/a@1.0.0/node_modules/a"),
+                (
+                    "node_modules/pino-pretty",
+                    ".store/pino-pretty@1.0.0/node_modules/pino-pretty",
+                ),
+                (
+                    "node_modules/.store/a@1.0.0/node_modules/pino-pretty",
+                    "../../pino-pretty@2.0.0/node_modules/pino-pretty",
+                ),
+            ]
+            .map(|(at, to)| (at.to_string(), to.to_string()))
+            .to_vec(),
+            imports_a_and_pretty,
+            &[],
+            Ok("pino-pretty 2.0.0 pino-pretty 1.0.0"),
+        ),
+        (
+            "a bundled package's own install with nothing at the top level",
+            [
+                pkg("node_modules/a", "1.0.0", &["pino-pretty"], calls_pretty),
+                pkg("node_modules/a/node_modules/pino-pretty", "2.0.0", &[], ""),
+            ]
+            .concat(),
+            vec![],
+            "import a from \"a\";\nconsole.log(a());\n",
+            &[],
+            Ok("pino-pretty 2.0.0"),
+        ),
+        (
+            "two bundled packages with their own versions and nothing at the top level",
+            [
+                pkg("node_modules/a", "1.0.0", &["pino-pretty"], calls_pretty),
+                pkg("node_modules/a/node_modules/pino-pretty", "2.0.0", &[], ""),
+                pkg("node_modules/b", "1.0.0", &["pino-pretty"], calls_pretty),
+                pkg("node_modules/b/node_modules/pino-pretty", "3.0.0", &[], ""),
+            ]
+            .concat(),
+            vec![],
+            "import a from \"a\";\nimport b from \"b\";\nconsole.log(a(), b());\n",
+            &[],
+            Ok("pino-pretty 2.0.0 pino-pretty 3.0.0"),
+        ),
+        // Three bundles: the nested `a` leaves first, and that makes `b` the bundled
+        // package with an install the root cannot serve.
+        (
+            "a package that moves makes its own dependent move",
+            [
+                pkg("node_modules/b", "1.0.0", &["a"], "module.exports = () => require(\"a\")();\n"),
+                pkg("node_modules/b/node_modules/a", "1.0.0", &["pino-pretty"], calls_pretty),
+                pkg(
+                    "node_modules/b/node_modules/a/node_modules/pino-pretty",
+                    "2.0.0",
+                    &[],
+                    "",
+                ),
+                pkg("node_modules/a", "9.0.0", &[], ""),
+                pkg("node_modules/pino-pretty", "1.0.0", &[], ""),
+            ]
+            .concat(),
+            vec![],
+            "import b from \"b\";\nimport a from \"a\";\nimport top from \"pino-pretty\";\n\
+             console.log(b(), a(), top());\n",
+            &[],
+            Ok("pino-pretty 2.0.0 a 9.0.0 pino-pretty 1.0.0"),
+        ),
+        // The author said to keep it bundled, so nothing can serve both.
+        (
+            "a package kept bundled by --bundled",
+            [
+                pkg("node_modules/a", "1.0.0", &["pino-pretty"], calls_pretty),
+                pkg("node_modules/a/node_modules/pino-pretty", "2.0.0", &[], ""),
+                pkg("node_modules/pino-pretty", "1.0.0", &[], ""),
+            ]
+            .concat(),
+            vec![],
+            imports_a_and_pretty,
+            &["--bundled", "a"],
+            Err("two different packages would occupy node_modules/pino-pretty"),
         ),
         // A bundled package's stub under `v` sits on `v`'s own lookup path, ahead of the
         // top-level install `v` resolves.
@@ -3571,11 +4286,13 @@ fn the_entry_tsconfig_check_follows_the_real_path_and_skips_dependencies() {
 
         // `--preserve-symlinks-main` keeps Node on the link path, so the check reads
         // the link directory's config, whose `extends` does not resolve from there.
-        // Node accepts `_` for `-` in option names, from argv and NODE_OPTIONS alike.
+        // Node accepts `_` for `-` in option names, from argv and NODE_OPTIONS alike,
+        // and takes `=<anything>` on a boolean as the flag itself.
         let entry = "node_modules/@repro/cli/bin.cjs";
         for (args, env) in [
             (vec!["--preserve-symlinks-main", entry], vec![]),
             (vec!["--preserve_symlinks_main", entry], vec![]),
+            (vec!["--preserve-symlinks-main=1", entry], vec![]),
             (
                 vec![entry],
                 vec![("NODE_OPTIONS", "--preserve_symlinks_main")],
@@ -3591,6 +4308,27 @@ fn the_entry_tsconfig_check_follows_the_real_path_and_skips_dependencies() {
                 stderr.contains("@repro/cli/tsconfig.json"),
                 "{args:?} {env:?}: {stderr}"
             );
+        }
+
+        // The last spelling decides, NODE_OPTIONS before argv: here the flag ends
+        // off, so Node runs the entry from its real path and its config is fine.
+        for (args, env) in [
+            (
+                vec![
+                    "--preserve-symlinks-main",
+                    "--no-preserve-symlinks-main",
+                    entry,
+                ],
+                vec![],
+            ),
+            (
+                vec!["--no-preserve-symlinks-main", entry],
+                vec![("NODE_OPTIONS", "--preserve-symlinks-main")],
+            ),
+        ] {
+            let (stdout, stderr, code) = run_with(&args, &env);
+            assert_eq!(code, Some(0), "{args:?} {env:?}: {stderr}");
+            assert!(stdout.contains("linked-ok"), "{args:?} {env:?}: {stdout}");
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -4160,7 +4898,9 @@ fn version_flag_copies_nodes_format_with_resolved_node_on_stderr() {
     // brand-correct prefix is on stderr, never stdout.
     if stderr.contains("» node v") {
         assert!(
-            stderr.contains("from PATH") || stderr.contains("resolved from"),
+            stderr.contains("from PATH")
+                || stderr.contains("resolved from")
+                || stderr.contains("nub's cache"),
             "resolved-node line must carry provenance: {stderr:?}"
         );
     }
@@ -4200,17 +4940,13 @@ fn version_flag_never_spawns_node_even_when_node_is_slow() {
     // spawn unmissable in CI wall-time even if the marker check ever regressed.
     let marker = tmp.join("node-was-spawned");
     let fake_node = bin.join("node");
-    std::fs::write(
+    nub_core::test_support::write_executable(
         &fake_node,
-        format!(
+        &format!(
             "#!/bin/sh\ntouch '{}'\nsleep 3\necho v22.16.0\n",
             marker.to_string_lossy()
         ),
-    )
-    .unwrap();
-    let mut perms = std::fs::metadata(&fake_node).unwrap().permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
-    std::fs::set_permissions(&fake_node, perms).unwrap();
+    );
 
     // A pin the fake node satisfies, so discovery would pick it.
     std::fs::write(
@@ -4280,7 +5016,7 @@ fn bare_node_prints_status_then_help() {
     // PREPENDS the resolved-Node status block WHEN a Node resolves. The status
     // block is environment-dependent — on a clean machine whose only Node is
     // below the project's `engines.node` floor (the CI compat-tier legs), nothing
-    // resolves and bare `nub node` degrades to help-only. So this test asserts
+    // resolves and the block says why instead. So this test asserts
     // the stable contract (verb listing always present; exit 0) plus the
     // status-THEN-help ordering invariant only when the status block appears.
     let bare = Command::new(nub_binary())
@@ -4619,6 +5355,7 @@ fn polyfills_never_clobber_native() {
 import { createRequire } from "node:module";
 const TAP = Object.getPrototypeOf(Int8Array.prototype);
 const IP = Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]()));
+const AIP = Object.getPrototypeOf(Object.getPrototypeOf(Object.getPrototypeOf((async function* () {})())));
 const targets = [
   [Promise, "allKeyed"], [Promise, "allSettledKeyed"], [Promise, "withResolvers"], [Promise, "try"],
   [RegExp, "escape"], [Error, "isError"], [URL, "parse"],
@@ -4635,7 +5372,7 @@ const targets = [
   [Math, "sumPrecise"],
   [IP, "map"], [IP, "filter"], [IP, "take"], [IP, "drop"], [IP, "flatMap"], [IP, "reduce"],
   [IP, "toArray"], [IP, "some"], [IP, "every"], [IP, "find"], [IP, "forEach"],
-  [IP, "chunks"], [IP, "windows"], [IP, "includes"], [IP, "join"], [IP, Symbol.dispose],
+  [IP, "chunks"], [IP, "windows"], [IP, "includes"], [IP, "join"], [IP, Symbol.dispose], [AIP, Symbol.asyncDispose],
   [Uint8Array.prototype, "toBase64"], [Uint8Array.prototype, "toHex"], [Uint8Array, "fromBase64"],
   [globalThis, "DisposableStack"], [globalThis, "AsyncDisposableStack"],
   [globalThis, "SuppressedError"], [globalThis, "reportError"],
@@ -4657,16 +5394,23 @@ const jsonSentinel = function nubSentinel(text) {
 };
 Object.defineProperty(JSON, "parse", { value: jsonSentinel, writable: true, enumerable: false, configurable: true });
 planted.push([JSON, "parse", jsonSentinel]);
-// The one accessor in the set needs its own sentinel shape.
-Object.defineProperty(ArrayBuffer.prototype, "detached", {
-  get: function nubSentinelGetter() { return "SENTINEL"; },
-  enumerable: false, configurable: true,
-});
+// The accessors in the set need their own sentinel shape.
+const accessors = [[ArrayBuffer.prototype, "detached"], [Intl.Locale.prototype, "variants"]];
+for (const [holder, key] of accessors) {
+  Object.defineProperty(holder, key, {
+    get: function nubSentinelGetter() { return "SENTINEL"; },
+    enumerable: false, configurable: true,
+  });
+}
+const NativeLocale = Intl.Locale;
 createRequire(import.meta.url)(process.argv[2]).installSyncPolyfills({});
-const clobbered = planted.filter(([h, k, s]) => h[k] !== s).map(([, k]) => k);
-const d = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "detached");
-if (!d || d.get?.name !== "nubSentinelGetter") clobbered.push("detached");
-console.log(JSON.stringify({ checked: planted.length + 1, clobbered }));
+const clobbered = planted.filter(([h, k, s]) => h[k] !== s).map(([, k]) => String(k));
+for (const [holder, key] of accessors) {
+  const d = Object.getOwnPropertyDescriptor(holder, key);
+  if (!d || d.get?.name !== "nubSentinelGetter") clobbered.push(key);
+}
+if (Intl.Locale !== NativeLocale) clobbered.push("Intl.Locale");
+console.log(JSON.stringify({ checked: planted.length + accessors.length + 1, clobbered }));
 "#,
     )
     .unwrap();
@@ -4701,8 +5445,8 @@ console.log(JSON.stringify({ checked: planted.length + 1, clobbered }));
 #[test]
 fn iterator_stage4_helpers_and_promise_try_follow_spec() {
     // The final Stage 4 text of iterator chunking/includes/join, plus the generic
-    // `this` of Promise.try. No Node release ships the four iterator methods, and
-    // Promise.try is deleted first so its fallback runs on 23+ too; each case below
+    // `this` of Promise.try. Promise.try is deleted first so its fallback runs on 23+
+    // too, and includes/join are native from Node 27; each case below
     // is one the pre-Stage-4 polyfill got wrong. Full conformance is checked against
     // test262 (built-ins/Iterator/prototype, built-ins/Promise/try); this pins the
     // observable contract. Plain `node` against the runtime file, as the no-clobber
@@ -4935,8 +5679,7 @@ fn esnext_library_polyfills() {
     // surface (helpers + from/concat/zip/zipKeyed + the Stage 3 chunks/windows/
     // includes/join), Map/WeakMap getOrInsert, Math.sumPrecise and Symbol.metadata.
     // Spec fidelity is verified by batteries that run the SAME assertions against
-    // the polyfill and against native (and, for Math.sumPrecise which no Node ships,
-    // against bun's native implementation); this asserts reachability + correctness
+    // the polyfill and against native; this asserts reachability + correctness
     // through nub's real preload chain. Isolated tmpdir + cache as elsewhere.
     let work = unique_test_cache();
     std::fs::create_dir_all(&work).unwrap();
@@ -6896,6 +7639,27 @@ fn worker_from_data_url() {
 }
 
 #[test]
+fn worker_starts_under_a_per_process_node_flag() {
+    // A flag such as `--max-old-space-size` reaches the parent's execArgv, which the
+    // global Worker forwards as an explicit list. Node refuses it there, so it must
+    // be dropped the way inheritance drops it, while one the caller passes throws.
+    let fixture = fixtures_dir().join("worker");
+    let output = Command::new(nub_binary())
+        .args(["--max-old-space-size=200", "per-process-flag-main.ts"])
+        .current_dir(&fixture)
+        .env("XDG_CACHE_HOME", unique_test_cache())
+        .output()
+        .expect("failed to spawn nub");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        stdout.trim(),
+        "per-process-flag:started:ERR_WORKER_INVALID_EXEC_ARGV",
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn worker_from_blob_url() {
     // WHATWG standard inline mechanism: a `blob:` URL worker via
     // URL.createObjectURL(new Blob([src])). nub wraps createObjectURL so the
@@ -8196,7 +8960,6 @@ fn no_env_file_wins_over_env_file_if_exists() {
 #[cfg(unix)]
 #[test]
 fn no_env_file_is_honored_on_standalone_nubx() {
-    use std::os::unix::fs::PermissionsExt as _;
     let dir = unique_test_cache();
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -8209,12 +8972,10 @@ fn no_env_file_is_honored_on_standalone_nubx() {
     let bin_dir = dir.join("node_modules").join(".bin");
     std::fs::create_dir_all(&bin_dir).unwrap();
     let bin = bin_dir.join("showenv");
-    std::fs::write(
+    nub_core::test_support::write_executable(
         &bin,
         "#!/usr/bin/env node\nconsole.log('SECRET=[' + (process.env.SECRET ?? '') + ']');\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let out = Command::new(&nubx)
         .args(["--no-env-file", "showenv"])
@@ -8739,6 +9500,89 @@ fn watch_reloads_explicit_env_file_across_restarts() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Node's own parser reads `EMPTY= ` as taking the next line, so in `a.env` it
+/// swallows `OVERRIDDEN=a` and the `CONFIG` line, then reads the quoted value's
+/// inner `PORT=9999` as an assignment; Node 20 also keeps the tab before
+/// `TABBED`'s value. The watched child must see Nub's values anyway on every
+/// Node that takes `--env-file`, while `OVERRIDDEN`, which `b.env` sets and Node
+/// therefore reads correctly, keeps reloading from the file.
+#[test]
+fn watch_delivers_values_node_misparses_and_keeps_the_rest_live() {
+    if !node_supports_watch_env_files() {
+        eprintln!("skipping: target Node has no --env-file");
+        return;
+    }
+
+    let dir = unique_test_cache();
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("a.env"),
+        "PORT=3000\nTABBED=\tx\nEMPTY= \nOVERRIDDEN=a\nBLANK=\t\nCONFIG=\"header\nPORT=9999\nfooter\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("b.env"), "OVERRIDDEN=b\n").unwrap();
+    let snapshots = dir.join("snapshots.ndjson");
+    let stderr = dir.join("stderr.txt");
+    std::fs::write(
+        dir.join("probe.cjs"),
+        format!(
+            "const fs = require('fs');\n\
+             const pick = ['PORT', 'TABBED', 'EMPTY', 'BLANK', 'CONFIG', 'OVERRIDDEN'];\n\
+             const snapshot = Object.fromEntries(pick.map((k) => [k, process.env[k] ?? null]));\n\
+             fs.appendFileSync({path:?}, JSON.stringify(snapshot) + '\\n');\n",
+            path = snapshots.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    let stderr_file = std::fs::File::create(&stderr).unwrap();
+    let mut cmd = Command::new(nub_binary());
+    cmd.args([
+        "--env-file=a.env",
+        "--env-file=b.env",
+        "--watch",
+        "probe.cjs",
+    ])
+    .current_dir(&dir)
+    .env("XDG_CACHE_HOME", dir.join("cache"))
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::from(stderr_file));
+    remove_ambient_watch_control_vars(&mut cmd);
+    let mut child = spawn_watch_probe(&mut cmd);
+
+    let first = wait_for_watch_snapshot(&snapshots, r#""OVERRIDDEN":"b""#, &mut child, &stderr);
+    let expected = r#"{"PORT":"3000","TABBED":"x","EMPTY":"","BLANK":"","CONFIG":"header\nPORT=9999\nfooter","OVERRIDDEN":"b"}"#;
+    assert_eq!(first.trim(), expected, "first child");
+    if !node_reloads_watched_env_files() {
+        finish_watch_probe(&mut child);
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+
+    let b_env = dir.join("b.env");
+    std::fs::write(&b_env, "OVERRIDDEN=b2\n").unwrap();
+    let reloaded = wait_for_watch_reload(
+        &snapshots,
+        r#""OVERRIDDEN":"b2""#,
+        &mut child,
+        &stderr,
+        || {
+            let _ = std::fs::write(&b_env, "OVERRIDDEN=b2\n");
+        },
+    );
+    finish_watch_probe(&mut child);
+
+    let last = reloaded.lines().last().unwrap_or_default();
+    assert_eq!(
+        last,
+        expected.replace(r#""b""#, r#""b2""#),
+        "reloaded child"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Ambient runtime-control values remain shell-wins. The cleanup preload must run
 /// before the user's ambient preload and restore the sanitized NODE_OPTIONS text
 /// rather than exposing Nub's temporary guard token.
@@ -9113,6 +9957,45 @@ fn watch_env_guard_rejects_non_utf8_ambient_node_options() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A Unix environment may hold a value that is not UTF-8. Commands that read
+/// their settings from the environment skip it rather than panic.
+#[cfg(unix)]
+#[test]
+fn pm_commands_run_with_a_non_utf8_value_in_the_environment() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let dir = unique_test_cache();
+    let _ = std::fs::remove_dir_all(&dir);
+    let project = dir.join("app");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(
+        project.join("package.json"),
+        r#"{"name":"env-bytes","version":"1.0.0","scripts":{"hi":"echo hi"}}"#,
+    )
+    .unwrap();
+    for args in [&["install"][..], &["run", "hi"]] {
+        let output = Command::new(nub_binary())
+            .args(args)
+            .current_dir(&project)
+            .env("HOME", dir.join("home"))
+            .env("USERPROFILE", dir.join("home"))
+            .env("XDG_CONFIG_HOME", dir.join("config"))
+            .env("XDG_DATA_HOME", dir.join("data"))
+            .env("XDG_CACHE_HOME", dir.join("cache"))
+            .env("XDG_STATE_HOME", dir.join("state"))
+            .env("npm_config_registry", "http://127.0.0.1:1/")
+            .env("ENV_BYTES", std::ffi::OsString::from_vec(vec![b'a', 0xff]))
+            .output()
+            .expect("spawn nub");
+        assert!(
+            output.status.success(),
+            "nub {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `--no-env-file` on the watch path: the `.env*` files are neither handed to the
 /// watched Node as `--env-file` args nor injected via `Command::env`, so the child
 /// sees none of them. The watch loop never exits on its own, so the probe writes
@@ -9370,14 +10253,12 @@ fn exec_runs_node_and_non_node_bins() {
     // fixtures are POSIX shebang scripts created at runtime (node_modules is
     // gitignored); the Windows .cmd/.exe path is unit-tested via find_bin and
     // validated on the windows-latest CI leg.
-    use std::os::unix::fs::PermissionsExt;
     let tmp = std::env::temp_dir().join(format!("nub-exec-a40-{}", std::process::id()));
     let bin = tmp.join("node_modules").join(".bin");
     std::fs::create_dir_all(&bin).unwrap();
     let write_exec = |name: &str, body: &str| {
         let p = bin.join(name);
-        std::fs::write(&p, body).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        nub_core::test_support::write_executable(&p, body);
     };
     write_exec(
         "greet",
@@ -9447,7 +10328,6 @@ fn exec_runs_node_and_non_node_bins() {
 #[cfg(unix)]
 #[test]
 fn exec_bin_reports_role_aware_user_agent() {
-    use std::os::unix::fs::PermissionsExt;
     let nub_version = env!("CARGO_PKG_VERSION");
     let base = std::env::temp_dir().join(format!("nub-exec-ua-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
@@ -9459,8 +10339,7 @@ fn exec_bin_reports_role_aware_user_agent() {
         let bin = dir.join("node_modules").join(".bin");
         std::fs::create_dir_all(&bin).unwrap();
         let write_exec = |path: std::path::PathBuf, body: &str| {
-            std::fs::write(&path, body).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            nub_core::test_support::write_executable(&path, body);
         };
         write_exec(
             bin.join("printua"),
@@ -11109,7 +11988,6 @@ fn run_aggregate_output_blocks_do_not_tear_under_concurrency() {
 #[cfg(unix)]
 #[test]
 fn run_script_shell_invokes_the_named_shell() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = std::env::temp_dir().join(format!("nub-script-shell-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -11119,12 +11997,10 @@ fn run_script_shell_invokes_the_named_shell() {
     )
     .unwrap();
     let fake = dir.join("fakeshell");
-    std::fs::write(
+    nub_core::test_support::write_executable(
         &fake,
         "#!/bin/sh\necho FAKESHELL-USED\nexec /bin/sh \"$@\"\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     // With --script-shell <fake>: the marker appears AND the body still runs.
     let out = Command::new(nub_binary())
@@ -11172,12 +12048,11 @@ fn run_script_shell_invokes_the_named_shell() {
 /// the PATH as `shim:system:.bin:system`, putting `node_modules/.bin` *after* the
 /// system PATH, so a system tool won the name collision (the opposite of npm/pnpm).
 /// The fix composes `shim:.bin:system`, so the local tool wins. Unix-only because the
-/// fixture relies on a shebang script + `0o755`; the PATH-ordering logic itself is
+/// fixture relies on an executable shebang script; the PATH-ordering logic itself is
 /// platform-agnostic (it's pure string composition in `cli.rs`).
 #[cfg(unix)]
 #[test]
 fn run_prefers_local_node_modules_bin_over_system_path() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = std::env::temp_dir().join(format!("nub-bin-shadow-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let local_bin = dir.join("node_modules").join(".bin");
@@ -11191,8 +12066,7 @@ fn run_prefers_local_node_modules_bin_over_system_path() {
     .unwrap();
     // Same tool name, different output, in the local .bin and on the system PATH.
     let mk = |path: &std::path::Path, marker: &str| {
-        std::fs::write(path, format!("#!/bin/sh\necho {marker}\n")).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        nub_core::test_support::write_executable(path, &format!("#!/bin/sh\necho {marker}\n"));
     };
     mk(&local_bin.join("collide"), "LOCAL-BIN");
     mk(&sys_bin.join("collide"), "SYSTEM-BIN");
@@ -11939,6 +12813,676 @@ fn pm_which_without_a_pin_errors_through_the_binary() {
     );
 }
 
+/// A range in `packageManager` resolves for pnpm and Yarn alike, warning only
+/// where pnpm itself would drop it. The registry is a dead local port, so the
+/// error naming it proves nub went on to resolve the range.
+#[test]
+fn pm_which_resolves_a_range_in_package_manager() {
+    let which = |spec: &str| {
+        let dir = unique_test_cache();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            format!(r#"{{"packageManager":"{spec}"}}"#),
+        )
+        .unwrap();
+        let mut cmd = Command::new(nub_binary());
+        cmd.args(["pm", "which"])
+            .current_dir(&dir)
+            .env("HOME", &dir)
+            .env("XDG_CACHE_HOME", dir.join("cache"));
+        for var in [
+            "npm_config_registry",
+            "npm_config_userconfig",
+            "NPM_CONFIG_USERCONFIG",
+            "COREPACK_NPM_REGISTRY",
+        ] {
+            cmd.env_remove(var);
+        }
+        let out = cmd
+            .env("NPM_CONFIG_REGISTRY", "http://127.0.0.1:1/")
+            .output()
+            .expect("spawn nub pm which");
+        let _ = std::fs::remove_dir_all(&dir);
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+
+    let stderr = which("pnpm@^10");
+    assert!(
+        stderr.contains(r#"packageManager "pnpm@^10" is not an exact version"#)
+            && stderr.contains("devEngines.packageManager")
+            && stderr.contains("127.0.0.1:1"),
+        "a pnpm 10 range must warn, then resolve: {stderr}"
+    );
+
+    let stderr = which("yarn@^4");
+    assert!(
+        !stderr.contains("is not an exact version")
+            && !stderr.contains("no package manager is pinned")
+            && stderr.contains("127.0.0.1:1"),
+        "a Yarn range must resolve without a warning: {stderr}"
+    );
+}
+
+/// The package-manager download reads the registry from the same places the
+/// install engine does: the `.npmrc` `NPM_CONFIG_USERCONFIG` names, and
+/// `NPM_CONFIG_REGISTRY` in either case. Each points at a dead local port, so
+/// the error proves which registry was asked (and nothing reaches the network).
+#[test]
+fn pm_download_follows_userconfig_and_uppercase_registry_env() {
+    let work = unique_test_cache();
+    let home = work.join("home");
+    let proj = work.join("proj");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&proj).unwrap();
+    std::fs::write(proj.join("package.json"), r#"{"name":"app"}"#).unwrap();
+    let rc = work.join("ci-npmrc");
+    std::fs::write(&rc, "registry=http://127.0.0.1:1/userconfig/\n").unwrap();
+
+    let run = |envs: &[(&str, &str)]| {
+        let mut cmd = Command::new(nub_binary());
+        cmd.args(["pm", "use", "pnpm@10.0.0"])
+            .current_dir(&proj)
+            .env("HOME", &home)
+            .env("XDG_CACHE_HOME", work.join("cache"));
+        for var in [
+            "npm_config_registry",
+            "NPM_CONFIG_REGISTRY",
+            "npm_config_userconfig",
+            "NPM_CONFIG_USERCONFIG",
+            "COREPACK_NPM_REGISTRY",
+        ] {
+            cmd.env_remove(var);
+        }
+        cmd.envs(envs.iter().copied());
+        let out = cmd.output().expect("spawn nub pm use");
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let (code, stderr) = run(&[("NPM_CONFIG_USERCONFIG", rc.to_str().unwrap())]);
+    assert_ne!(code, Some(0));
+    assert!(
+        stderr.contains("127.0.0.1:1/userconfig"),
+        "NPM_CONFIG_USERCONFIG's registry must be used: {stderr}"
+    );
+
+    let (code, stderr) = run(&[("NPM_CONFIG_REGISTRY", "http://127.0.0.1:1/upper/")]);
+    assert_ne!(code, Some(0));
+    assert!(
+        stderr.contains("127.0.0.1:1/upper"),
+        "NPM_CONFIG_REGISTRY must be used: {stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// A loopback registry answering each `(path, body)` route, 404 elsewhere. The
+/// routes are built from the bound port so a manifest can point its tarball
+/// back here. The accept loop rides a detached thread for the test process.
+fn serve_registry_routes(routes: impl FnOnce(u16) -> Vec<(String, Vec<u8>)>) -> String {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let routes: std::collections::HashMap<String, Vec<u8>> = routes(port).into_iter().collect();
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut conn) = conn else { break };
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && conn.read(&mut byte).is_ok_and(|n| n == 1) {
+                head.push(byte[0]);
+            }
+            let head = String::from_utf8_lossy(&head);
+            let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+            let reply = match routes.get(&path) {
+                Some(body) => {
+                    let mut r = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .into_bytes();
+                    r.extend_from_slice(body);
+                    r
+                }
+                None => b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    .to_vec(),
+            };
+            let _ = conn.write_all(&reply);
+        }
+    });
+    format!("http://127.0.0.1:{port}/")
+}
+
+/// One package-manager release a test registry serves: its package name, the
+/// bin entry's name and path, and the version.
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+struct PmRelease {
+    name: &'static str,
+    version: &'static str,
+    bin_name: &'static str,
+    bin: &'static str,
+}
+
+#[cfg(unix)]
+impl PmRelease {
+    fn new(name: &'static str, version: &'static str, bin: &'static str) -> Self {
+        Self {
+            name,
+            version,
+            bin_name: name,
+            bin,
+        }
+    }
+
+    fn bin_json(&self) -> String {
+        format!(r#"{{"{}":"{}"}}"#, self.bin_name, self.bin)
+    }
+
+    /// The release tarball (`package/package.json` plus its bin), packed with
+    /// the system `tar`, and its `sha512-` SRI.
+    fn pack(&self, work: &Path) -> (Vec<u8>, String) {
+        use base64::Engine as _;
+        use sha2::Digest as _;
+        let root = work.join(format!(
+            "pack-{}-{}",
+            self.name.replace('/', "_"),
+            self.version
+        ));
+        let pkg = root.join("package");
+        std::fs::create_dir_all(pkg.join("bin")).unwrap();
+        std::fs::write(
+            pkg.join("package.json"),
+            format!(
+                r#"{{"name":"{}","version":"{}","bin":{}}}"#,
+                self.name,
+                self.version,
+                self.bin_json()
+            ),
+        )
+        .unwrap();
+        std::fs::write(pkg.join(self.bin), "console.log('stub')\n").unwrap();
+        let tgz = root.with_extension("tgz");
+        let status = Command::new("tar")
+            .args([
+                "czf",
+                tgz.to_str().unwrap(),
+                "-C",
+                root.to_str().unwrap(),
+                "package",
+            ])
+            .status()
+            .expect("spawn tar");
+        assert!(status.success());
+        let bytes = std::fs::read(&tgz).unwrap();
+        let sri = format!(
+            "sha512-{}",
+            base64::engine::general_purpose::STANDARD.encode(sha2::Sha512::digest(&bytes))
+        );
+        (bytes, sri)
+    }
+
+    fn manifest(&self, port: u16, sri: &str) -> String {
+        format!(
+            r#"{{"name":"{name}","version":"{version}","bin":{bin},
+                 "dist":{{"tarball":"http://127.0.0.1:{port}/{name}-{version}.tgz","integrity":"{sri}"}}}}"#,
+            name = self.name,
+            version = self.version,
+            bin = self.bin_json(),
+        )
+    }
+}
+
+/// The routes npm serves for `releases`: each version manifest and tarball, and
+/// one packument per package listing its versions, the last one `latest`.
+#[cfg(unix)]
+fn pm_registry_routes(
+    port: u16,
+    releases: Vec<(PmRelease, Vec<u8>, String)>,
+) -> Vec<(String, Vec<u8>)> {
+    let mut routes = Vec::new();
+    let mut packuments: std::collections::BTreeMap<&str, Vec<(&str, String)>> = Default::default();
+    for (release, tgz, sri) in releases {
+        let manifest = release.manifest(port, &sri);
+        routes.push((
+            format!("/{}/{}", release.name, release.version),
+            manifest.clone().into_bytes(),
+        ));
+        routes.push((format!("/{}-{}.tgz", release.name, release.version), tgz));
+        packuments
+            .entry(release.name)
+            .or_default()
+            .push((release.version, manifest));
+    }
+    for (name, versions) in packuments {
+        let latest = versions.last().unwrap().0;
+        let entries: Vec<String> = versions
+            .iter()
+            .map(|(v, m)| format!(r#""{v}":{m}"#))
+            .collect();
+        let packument = format!(
+            r#"{{"name":"{name}","dist-tags":{{"latest":"{latest}"}},"versions":{{{}}}}}"#,
+            entries.join(",")
+        );
+        routes.push((format!("/{name}"), packument.into_bytes()));
+    }
+    routes
+}
+
+/// A test registry serving `releases`, packed under `work`.
+#[cfg(unix)]
+fn serve_pm_releases(work: &Path, releases: &[PmRelease]) -> String {
+    let packed: Vec<_> = releases
+        .iter()
+        .map(|r| {
+            let (tgz, sri) = r.pack(work);
+            (*r, tgz, sri)
+        })
+        .collect();
+    serve_registry_routes(|port| pm_registry_routes(port, packed))
+}
+
+/// `nub pm` against a project whose `.npmrc` names the test registry, with the
+/// ambient registry and userconfig variables cleared.
+fn pm_cmd(dir: &Path, args: &[&str]) -> std::process::Output {
+    let mut cmd = Command::new(nub_binary());
+    cmd.arg("pm")
+        .args(args)
+        .current_dir(dir)
+        .env("HOME", dir)
+        .env("XDG_CACHE_HOME", dir.join("cache"));
+    for var in [
+        "npm_config_registry",
+        "NPM_CONFIG_REGISTRY",
+        "npm_config_userconfig",
+        "NPM_CONFIG_USERCONFIG",
+        "COREPACK_NPM_REGISTRY",
+    ] {
+        cmd.env_remove(var);
+    }
+    cmd.output().expect("spawn nub pm")
+}
+
+/// An unhashed pnpm 11 pin (the pair pnpm 11 reads silently) is checked on a
+/// cold download against the integrity `pnpm-lock.yaml` records, so a registry
+/// serving a different tarball with matching metadata is refused.
+#[cfg(unix)]
+#[test]
+fn pm_cold_pnpm_11_download_checks_the_lockfile_integrity() {
+    let work = unique_test_cache();
+    std::fs::create_dir_all(&work).unwrap();
+    let release = PmRelease::new("pnpm", "11.0.0", "bin/pnpm.cjs");
+    let (tgz, sri) = release.pack(&work);
+    let recorded_sri = sri.clone();
+    let registry =
+        serve_registry_routes(|port| pm_registry_routes(port, vec![(release, tgz, sri)]));
+    let sri = recorded_sri;
+    let which = |recorded: &str| {
+        let dir = unique_test_cache();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"packageManager":"pnpm@11.0.0","devEngines":{"packageManager":{"name":"pnpm","version":"11.0.0","onFail":"warn"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join(".npmrc"), format!("registry={registry}\n")).unwrap();
+        std::fs::write(
+            dir.join("pnpm-lock.yaml"),
+            format!(
+                "---\nlockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    configDependencies: {{}}\n    \
+                 packageManagerDependencies:\n      pnpm:\n        specifier: 11.0.0\n        \
+                 version: 11.0.0\n\npackages:\n\n  pnpm@11.0.0:\n    resolution: {{integrity: {recorded}}}\n\n\
+                 snapshots:\n\n  pnpm@11.0.0: {{}}\n\n---\nlockfileVersion: '9.0'\n"
+            ),
+        )
+        .unwrap();
+        let out = pm_cmd(&dir, &["which"]);
+        let _ = std::fs::remove_dir_all(&dir);
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let (code, stderr) = which(&sri);
+    assert_eq!(code, Some(0), "the recorded tarball must install: {stderr}");
+
+    let tampered = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+    let (code, stderr) = which(tampered);
+    assert_ne!(code, Some(0));
+    assert!(
+        stderr.contains("against the integrity pnpm-lock.yaml records"),
+        "a tarball the lockfile doesn't record must be refused: {stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// With no `pnpm-lock.yaml` to carry the digest, `nub pm use pnpm@11.x` keeps
+/// the `+sha512` hash on the pin, so a cold download still has one to check.
+#[cfg(unix)]
+#[test]
+fn pm_use_keeps_the_hash_when_the_lockfile_cannot_record_pnpm() {
+    let dir = unique_test_cache();
+    std::fs::create_dir_all(&dir).unwrap();
+    let registry = serve_pm_releases(&dir, &[PmRelease::new("pnpm", "11.0.0", "bin/pnpm.cjs")]);
+    std::fs::write(dir.join("package.json"), r#"{"name":"app"}"#).unwrap();
+    std::fs::write(dir.join(".npmrc"), format!("registry={registry}\n")).unwrap();
+    let out = pm_cmd(&dir, &["use", "pnpm@11.0.0"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("package.json")).unwrap()).unwrap();
+    assert!(
+        manifest["packageManager"]
+            .as_str()
+            .is_some_and(|p| p.starts_with("pnpm@11.0.0+sha512.")),
+        "the pin must keep its hash: {manifest}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A cold `nub pm which` reads the registry by the project's config policy, as
+/// an install would: a pnpm 11 project takes `PNPM_CONFIG_REGISTRY`. The port is
+/// dead, so the error naming it proves which registry was asked.
+#[test]
+fn pm_which_reads_the_registry_by_the_project_config_policy() {
+    let dir = unique_test_cache();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("package.json"),
+        r#"{"packageManager":"pnpm@11.0.0","devEngines":{"packageManager":{"name":"pnpm","version":"11.0.0","onFail":"warn"}}}"#,
+    )
+    .unwrap();
+    let mut cmd = Command::new(nub_binary());
+    cmd.args(["pm", "which"])
+        .current_dir(&dir)
+        .env("HOME", &dir)
+        .env("XDG_CACHE_HOME", dir.join("cache"));
+    for var in [
+        "npm_config_registry",
+        "NPM_CONFIG_REGISTRY",
+        "pnpm_config_registry",
+        "COREPACK_NPM_REGISTRY",
+    ] {
+        cmd.env_remove(var);
+    }
+    let out = cmd
+        .env("PNPM_CONFIG_REGISTRY", "http://127.0.0.1:1/pnpm11/")
+        .output()
+        .expect("spawn nub pm which");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("127.0.0.1:1/pnpm11"),
+        "a pnpm 11 project's PNPM_CONFIG_REGISTRY must be used: {stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An exact `devEngines.packageManager` version that is not the pnpm 11 pair is
+/// the user's constraint: `nub pm update` keeps it and its `onFail`.
+#[cfg(unix)]
+#[test]
+fn pm_update_keeps_an_exact_dev_engines_constraint() {
+    let dir = unique_test_cache();
+    std::fs::create_dir_all(&dir).unwrap();
+    let registry = serve_pm_releases(&dir, &[PmRelease::new("npm", "10.9.2", "bin/npm-cli.js")]);
+    let constraint = serde_json::json!({ "name": "npm", "version": "10.9.2", "onFail": "error" });
+    std::fs::write(
+        dir.join("package.json"),
+        serde_json::json!({ "devEngines": { "packageManager": constraint } }).to_string(),
+    )
+    .unwrap();
+    std::fs::write(dir.join(".npmrc"), format!("registry={registry}\n")).unwrap();
+    let out = pm_cmd(&dir, &["update"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    let manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("package.json")).unwrap()).unwrap();
+    assert_eq!(
+        manifest["devEngines"]["packageManager"], constraint,
+        "update must leave the exact constraint and its onFail alone"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An exact pin is answered by that version or refused: a registry whose
+/// version manifest reports another one is not installed as the pin.
+#[cfg(unix)]
+#[test]
+fn pm_refuses_a_registry_answering_an_exact_pin_with_another_version() {
+    let dir = unique_test_cache();
+    std::fs::create_dir_all(&dir).unwrap();
+    let other = PmRelease::new("pnpm", "11.0.1", "bin/pnpm.cjs");
+    let (tgz, sri) = other.pack(&dir);
+    let registry = serve_registry_routes(|port| {
+        let manifest = other.manifest(port, &sri);
+        vec![
+            ("/pnpm/11.0.0".to_string(), manifest.into_bytes()),
+            ("/pnpm-11.0.1.tgz".to_string(), tgz),
+        ]
+    });
+    std::fs::write(
+        dir.join("package.json"),
+        r#"{"packageManager":"pnpm@11.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(dir.join(".npmrc"), format!("registry={registry}\n")).unwrap();
+    let out = pm_cmd(&dir, &["which"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_ne!(out.status.code(), Some(0));
+    assert!(
+        stderr.contains("answered pnpm@11.0.0 with version 11.0.1"),
+        "a different version must be refused: {stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `store status` fails on a dependency link missing from a shared store entry,
+/// which leaves the package unloadable from every project linked to that entry.
+#[cfg(unix)]
+#[test]
+fn store_status_reports_a_dependency_link_missing_from_a_store_entry() {
+    use base64::Engine as _;
+    use sha2::Digest as _;
+    let dir = unique_test_cache();
+    let project = dir.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let packages = [("dep-a", r#"{"dep-b":"1.0.0"}"#), ("dep-b", "{}")];
+    let packed: Vec<_> = packages
+        .iter()
+        .map(|(name, deps)| {
+            let pkg = dir.join(format!("pack-{name}/package"));
+            std::fs::create_dir_all(&pkg).unwrap();
+            std::fs::write(
+                pkg.join("package.json"),
+                format!(r#"{{"name":"{name}","version":"1.0.0","dependencies":{deps}}}"#),
+            )
+            .unwrap();
+            let tgz = dir.join(format!("{name}.tgz"));
+            let status = Command::new("tar")
+                .arg("czf")
+                .arg(&tgz)
+                .arg("-C")
+                .arg(pkg.parent().unwrap())
+                .arg("package")
+                .status()
+                .expect("spawn tar");
+            assert!(status.success());
+            let bytes = std::fs::read(&tgz).unwrap();
+            let sri = format!(
+                "sha512-{}",
+                base64::engine::general_purpose::STANDARD.encode(sha2::Sha512::digest(&bytes))
+            );
+            (*name, *deps, bytes, sri)
+        })
+        .collect();
+    let registry = serve_registry_routes(|port| {
+        packed
+            .into_iter()
+            .flat_map(|(name, deps, tgz, sri)| {
+                let packument = format!(
+                    r#"{{"name":"{name}","dist-tags":{{"latest":"1.0.0"}},
+                        "time":{{"1.0.0":"2020-01-01T00:00:00.000Z"}},"versions":{{"1.0.0":
+                        {{"name":"{name}","version":"1.0.0","dependencies":{deps},
+                        "dist":{{"tarball":"http://127.0.0.1:{port}/{name}-1.0.0.tgz","integrity":"{sri}"}}}}}}}}"#
+                );
+                [
+                    (format!("/{name}"), packument.into_bytes()),
+                    (format!("/{name}-1.0.0.tgz"), tgz),
+                ]
+            })
+            .collect()
+    });
+    std::fs::write(
+        project.join("package.json"),
+        r#"{"dependencies":{"dep-a":"1.0.0"}}"#,
+    )
+    .unwrap();
+    std::fs::write(project.join(".npmrc"), format!("registry={registry}\n")).unwrap();
+    let nub = |args: &[&str]| {
+        let mut cmd = Command::new(nub_binary());
+        cmd.args(args)
+            .current_dir(&project)
+            .env("HOME", &dir)
+            .env("XDG_CACHE_HOME", dir.join("cache"))
+            .env_remove("NUB_CACHE_DIR")
+            .env("NUB_SELF_SHIM", "0")
+            // CI turns the shared store off, and it is the store under test.
+            .env_remove("CI");
+        for (name, _) in std::env::vars_os() {
+            let lower = name.to_string_lossy().to_ascii_lowercase();
+            if lower.starts_with("npm_config_") || lower.starts_with("pnpm_config_") {
+                cmd.env_remove(&name);
+            }
+        }
+        cmd.output().expect("spawn nub")
+    };
+    let out = nub(&["install"]);
+    assert!(
+        out.status.success(),
+        "install: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = nub(&["store", "status"]);
+    assert!(
+        out.status.success(),
+        "a fresh install is consistent: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let store = dir.join("cache/nub/pm/store/v1");
+    let entry = std::fs::read_dir(&store)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("dep-a@1.0.0"))
+        })
+        .unwrap_or_else(|| panic!("no dep-a entry in the shared store at {}", store.display()));
+    let link = entry.join("node_modules/dep-b");
+    let target = std::fs::read_link(&link).expect("dep-a's entry links dep-b");
+    std::fs::remove_file(&link).unwrap();
+
+    let out = nub(&["store", "status"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_ne!(out.status.code(), Some(0), "{stdout}{stderr}");
+    assert!(
+        stdout.contains(&format!("{}: missing dependency link", link.display())),
+        "the missing link is named by its store path: {stdout}"
+    );
+    assert!(
+        stderr.contains("1 broken dependency link"),
+        "summary counts the link: {stderr}"
+    );
+
+    std::os::unix::fs::symlink(target, &link).unwrap();
+    assert!(nub(&["store", "status"]).status.success());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A Yarn range spanning Classic and Berry takes the newest match across both
+/// packages, and provisions a Berry pick as Berry.
+#[cfg(unix)]
+#[test]
+fn pm_yarn_range_spanning_classic_and_berry_takes_the_newest() {
+    let dir = unique_test_cache();
+    std::fs::create_dir_all(&dir).unwrap();
+    let registry = serve_pm_releases(
+        &dir,
+        &[
+            PmRelease::new("yarn", "1.22.22", "bin/yarn.js"),
+            PmRelease::new("yarn", "2.4.3", "bin/yarn.js"),
+            PmRelease {
+                name: "@yarnpkg/cli-dist",
+                version: "4.19.0",
+                bin_name: "yarn",
+                bin: "bin/yarn.js",
+            },
+        ],
+    );
+    std::fs::write(
+        dir.join("package.json"),
+        r#"{"packageManager":"yarn@>=1 <5"}"#,
+    )
+    .unwrap();
+    std::fs::write(dir.join(".npmrc"), format!("registry={registry}\n")).unwrap();
+    let out = pm_cmd(&dir, &["which"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+    assert!(
+        stdout.contains("yarn-berry/4.19.0/"),
+        "the newest match, 4.19.0 from @yarnpkg/cli-dist, must provision as Berry: {stdout}{stderr}"
+    );
+
+    // Offline, the same range finds that Berry release in the cache.
+    std::fs::write(dir.join(".npmrc"), "registry=http://127.0.0.1:1/\n").unwrap();
+    let out = pm_cmd(&dir, &["which"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.code() == Some(0) && stdout.contains("yarn-berry/4.19.0/"),
+        "the cached Berry release must answer the range offline: {stdout}{stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The `pnpm` shim prints the warning `nub pm which` does for a range pnpm 10+
+/// ignores in `packageManager`. The registry is a dead port: the warning comes
+/// before any download.
+#[cfg(unix)]
+#[test]
+fn pm_shim_warns_about_a_range_in_package_manager() {
+    let dir = unique_test_cache();
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::os::unix::fs::symlink(nub_binary(), bin.join("pnpm")).unwrap();
+    std::fs::write(dir.join("package.json"), r#"{"packageManager":"pnpm@^10"}"#).unwrap();
+    let out = Command::new(bin.join("pnpm"))
+        .arg("--version")
+        .current_dir(&dir)
+        .env("HOME", &dir)
+        .env("XDG_CACHE_HOME", dir.join("cache"))
+        .env_remove("npm_config_registry")
+        .env("NPM_CONFIG_REGISTRY", "http://127.0.0.1:1/")
+        .output()
+        .expect("spawn the pnpm shim");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(r#"packageManager "pnpm@^10" is not an exact version"#),
+        "the shim must warn about the range: {stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ── Section 8: exec/nubx workspace flags (-r / --filter / --parallel) ───
 //
 // Unix-only: the `.bin` entries are POSIX-shebang node scripts created at
@@ -11951,7 +13495,6 @@ fn pm_which_without_a_pin_errors_through_the_binary() {
 /// so a test can give each member a distinguishable bin. Returns the root dir.
 #[cfg(unix)]
 fn make_exec_workspace(tag: &str, bin: &str, make_body: impl Fn(&str) -> String) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
     let root = std::env::temp_dir().join(format!("nub-execws-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
@@ -11970,8 +13513,7 @@ fn make_exec_workspace(tag: &str, bin: &str, make_body: impl Fn(&str) -> String)
         )
         .unwrap();
         let bin_file = bin_dir.join(bin);
-        std::fs::write(&bin_file, make_body(member)).unwrap();
-        std::fs::set_permissions(&bin_file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        nub_core::test_support::write_executable(&bin_file, &make_body(member));
     }
     root
 }
@@ -12133,7 +13675,6 @@ fn exec_filter_value_does_not_steal_the_bin_and_forwards_trailing_flags() {
 #[cfg(unix)]
 #[test]
 fn exec_recursive_node_bin_uses_each_members_cwd_and_env() {
-    use std::os::unix::fs::PermissionsExt;
     let root = std::env::temp_dir().join(format!("nub-execws-cwd-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
@@ -12146,12 +13687,10 @@ fn exec_recursive_node_bin_uses_each_members_cwd_and_env() {
     let root_bin = root.join("node_modules").join(".bin");
     std::fs::create_dir_all(&root_bin).unwrap();
     let bin_file = root_bin.join("whoami-env");
-    std::fs::write(
+    nub_core::test_support::write_executable(
         &bin_file,
         "#!/usr/bin/env node\nconsole.log('who:' + (process.env.WHO ?? 'unset'));\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&bin_file, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     for member in ["a", "b"] {
         let dir = root.join("packages").join(member);
         std::fs::create_dir_all(&dir).unwrap();
@@ -12304,12 +13843,11 @@ fn node_which_unsatisfiable_pin_gives_nub_remedy_not_nvm() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     let _ = std::fs::remove_dir_all(&work);
 
-    // No node on PATH at all surfaces a different (NoNodeOnPath) error — skip,
-    // since this test is specifically about the PinnedNotFound remedy text.
-    if stderr.contains("no Node binary found on PATH") {
-        eprintln!("skipping: no node on PATH to drive PinnedNotFound");
-        return;
-    }
+    // With or without a node on PATH, an unsatisfiable pin is a pin problem.
+    assert!(
+        stderr.contains("pinned Node version 0.0.1 not found"),
+        "{stderr:?}"
+    );
     assert_ne!(out.status.code(), Some(0), "an unsatisfiable pin must fail");
     assert!(
         stderr.contains("nub node install"),
@@ -12319,6 +13857,163 @@ fn node_which_unsatisfiable_pin_gives_nub_remedy_not_nvm() {
         !stderr.to_lowercase().contains("nvm install")
             && !stderr.to_lowercase().contains("compat mode"),
         "the nvm-install / compat-mode suggestions contradict nub and must be gone: {stderr:?}"
+    );
+}
+
+/// A range in `.nvmrc` is not a pin. With nothing else to resolve, `nub node
+/// which` must name that file rather than report a bare "no Node on PATH",
+/// which points the user away from the actual problem.
+#[test]
+fn node_which_names_a_pin_file_holding_a_range() {
+    let work = unique_test_cache();
+    let proj = work.join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    std::fs::write(proj.join(".nvmrc"), "^22.18.0\n").unwrap();
+    let empty_nvm = work.join("empty-nvm");
+    std::fs::create_dir_all(&empty_nvm).unwrap();
+
+    let out = Command::new(nub_binary())
+        .args(["node", "which"])
+        .current_dir(&proj)
+        .env("XDG_CACHE_HOME", work.join("cache"))
+        .env("NVM_DIR", &empty_nvm)
+        .env("PATH", "")
+        .env_remove("NODE_EXECUTABLE")
+        .output()
+        .expect("spawn nub node which");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let _ = std::fs::remove_dir_all(&work);
+
+    assert_ne!(out.status.code(), Some(0), "nothing resolves: {stderr:?}");
+    assert!(
+        stderr.contains(".nvmrc pins \"^22.18.0\"") && stderr.contains("engines.node"),
+        "the error names the file and where a range goes: {stderr:?}"
+    );
+    assert!(!stderr.contains("no Node found"), "{stderr:?}");
+}
+
+/// With no pin and no `node` on PATH, a run uses the newest Node in nub's cache,
+/// so every read-only report must name that binary too, not "no Node": `nub node
+/// which`, bare `nub node`, and `nub --version`. The cached version is also not
+/// guarded against `uninstall`, since no pin exists to change. With an empty
+/// cache, `which` fails with a remedy that works and bare `nub node` says why.
+#[cfg(unix)]
+#[test]
+fn unpinned_status_reports_the_newest_cached_node() {
+    let work = unique_test_cache();
+    let proj = work.join("proj");
+    let store = work.join("cache").join("nub").join("node");
+    std::fs::create_dir_all(&proj).unwrap();
+    std::fs::create_dir_all(work.join("empty-nvm")).unwrap();
+    for version in ["24.0.0", "22.13.0"] {
+        let bin = store.join(version).join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("node"), "#!/bin/sh\nexit 1\n").unwrap();
+        let mut perms = std::fs::metadata(bin.join("node")).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+        std::fs::set_permissions(bin.join("node"), perms).unwrap();
+    }
+    let nub = |args: &[&str]| {
+        let out = Command::new(nub_binary())
+            .args(args)
+            .current_dir(&proj)
+            .env("XDG_CACHE_HOME", work.join("cache"))
+            .env("NVM_DIR", work.join("empty-nvm"))
+            .env("PATH", "")
+            .env_remove("NODE_EXECUTABLE")
+            .output()
+            .expect("spawn nub");
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let newest = store.join("24.0.0").join("bin").join("node");
+
+    let (code, stdout, stderr) = nub(&["node", "which"]);
+    assert_eq!(code, Some(0), "stderr: {stderr:?}");
+    assert_eq!(stdout.trim(), newest.to_str().unwrap());
+    assert!(
+        stderr.contains("nub's cache"),
+        "names the source: {stderr:?}"
+    );
+
+    let (code, stdout, stderr) = nub(&["node"]);
+    assert_eq!(code, Some(0), "stderr: {stderr:?}");
+    assert!(
+        stdout.starts_with("node 24.0.0\n") && stdout.contains("nub's cache"),
+        "{stdout:?}"
+    );
+
+    let (_, _, stderr) = nub(&["--version"]);
+    assert!(
+        stderr.contains("node v24.0.0 (newest in nub's cache)"),
+        "{stderr:?}"
+    );
+
+    let (code, _, stderr) = nub(&["node", "uninstall", "24.0.0"]);
+    assert_eq!(code, Some(0), "stderr: {stderr:?}");
+    let (_, stdout, _) = nub(&["node", "which"]);
+    assert!(
+        stdout.contains("22.13.0"),
+        "the next newest takes over: {stdout:?}"
+    );
+
+    std::fs::remove_dir_all(&store).unwrap();
+    let (code, _, stderr) = nub(&["node", "which"]);
+    assert_ne!(code, Some(0));
+    assert!(
+        stderr.contains("none in nub's cache") && stderr.contains("nub node install latest"),
+        "{stderr:?}"
+    );
+    let (code, stdout, _) = nub(&["node"]);
+    let _ = std::fs::remove_dir_all(&work);
+    assert_eq!(code, Some(0));
+    assert!(stdout.starts_with("node: none resolved\n"), "{stdout:?}");
+}
+
+/// A skipped pin file costs only a warning on a run: with no node on PATH the
+/// run still takes the unpinned fallback, here the newest Node in a warm store,
+/// so no network is involved. (Unix only — the stored `node` is `#!/bin/sh`.)
+#[cfg(unix)]
+#[test]
+fn run_with_a_range_in_nvmrc_warns_and_uses_the_store() {
+    let work = unique_test_cache();
+    let proj = work.join("proj");
+    let bin = work
+        .join("cache")
+        .join("nub")
+        .join("node")
+        .join("24.0.0")
+        .join("bin");
+    std::fs::create_dir_all(&proj).unwrap();
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(work.join("empty-nvm")).unwrap();
+    std::fs::write(proj.join(".nvmrc"), "^22.18.0\n").unwrap();
+    std::fs::write(proj.join("app.js"), "").unwrap();
+    let node = bin.join("node");
+    nub_core::test_support::write_executable(&node, "#!/bin/sh\necho stored-node-ran\n");
+
+    let out = Command::new(nub_binary())
+        .arg("app.js")
+        .current_dir(&proj)
+        .env("XDG_CACHE_HOME", work.join("cache"))
+        .env("NVM_DIR", work.join("empty-nvm"))
+        .env("PATH", "")
+        .env_remove("NODE_EXECUTABLE")
+        .env_remove("NODE_COMPAT")
+        .output()
+        .expect("spawn nub app.js");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let _ = std::fs::remove_dir_all(&work);
+
+    assert_eq!(out.status.code(), Some(0), "stderr: {stderr:?}");
+    assert!(stdout.contains("stored-node-ran"), "stdout: {stdout:?}");
+    assert!(
+        stderr.contains("ignoring .nvmrc \"^22.18.0\""),
+        "the skipped file is named: {stderr:?}"
     );
 }
 
@@ -12444,9 +14139,10 @@ fn external_subcommand_runs_local_plugin_and_forwards_argv() {
     // A shell-script plugin that echoes its args and exits non-zero so we also
     // confirm the child's exit code is what propagates (not nub's own).
     let plugin = bin.join("nub-foo");
-    std::fs::write(&plugin, "#!/bin/sh\necho \"plugin-args: $*\"\nexit 7\n").unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&plugin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    nub_core::test_support::write_executable(
+        &plugin,
+        "#!/bin/sh\necho \"plugin-args: $*\"\nexit 7\n",
+    );
 
     let out = Command::new(nub_binary())
         .args(["foo", "a", "b", "--c"])
@@ -12502,9 +14198,10 @@ fn external_subcommand_never_shadows_a_builtin() {
     std::fs::create_dir_all(&bin).unwrap();
     std::fs::write(dir.join("package.json"), r#"{"name":"app"}"#).unwrap();
     let plugin = bin.join("nub-run");
-    std::fs::write(&plugin, "#!/bin/sh\necho INTERCEPTED-BY-PLUGIN\nexit 0\n").unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&plugin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    nub_core::test_support::write_executable(
+        &plugin,
+        "#!/bin/sh\necho INTERCEPTED-BY-PLUGIN\nexit 0\n",
+    );
 
     let out = Command::new(nub_binary())
         .args(["run", "nonexistent-script"])
@@ -12538,9 +14235,10 @@ fn external_subcommand_never_shadows_an_engine_verb() {
     std::fs::create_dir_all(&bin).unwrap();
     std::fs::write(dir.join("package.json"), r#"{"name":"app"}"#).unwrap();
     let plugin = bin.join("nub-add");
-    std::fs::write(&plugin, "#!/bin/sh\necho INTERCEPTED-BY-PLUGIN\nexit 0\n").unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&plugin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    nub_core::test_support::write_executable(
+        &plugin,
+        "#!/bin/sh\necho INTERCEPTED-BY-PLUGIN\nexit 0\n",
+    );
 
     let out = Command::new(nub_binary())
         .arg("add")
@@ -12636,6 +14334,44 @@ fn phantom_dependency_miss_points_at_the_hoisted_opt_out() {
     assert!(
         !typo.contains("phantom dependency"),
         "a package absent from .store is a genuine miss, not a phantom dep — no hint: {typo}"
+    );
+}
+
+/// The hint is spliced into the printed stack in place of the original message.
+/// That message names the requiring file, and a `$` in its path is text, not a
+/// replacement pattern. The entry is CommonJS because `require` gets the hint on
+/// every Node tier.
+#[test]
+fn phantom_dependency_hint_keeps_a_dollar_sign_in_the_requiring_path() {
+    let dir = unique_test_cache().join("a$$b");
+    let mk = |rel: &str, body: &str| {
+        let p = dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, body).unwrap();
+    };
+    mk("package.json", r#"{"name":"app","version":"1.0.0"}"#);
+    mk(
+        "node_modules/.store/ghost@1.0.0/node_modules/ghost/package.json",
+        r#"{"name":"ghost","version":"1.0.0"}"#,
+    );
+    mk("app.cjs", "require('ghost');\n");
+
+    let out = Command::new(nub_binary())
+        .arg("app.cjs")
+        .current_dir(&dir)
+        .env("XDG_CACHE_HOME", unique_test_cache())
+        .output()
+        .expect("spawn nub");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("phantom dependency"), "{stderr}");
+    // The `Require stack` entry is the part of the message that carries the path.
+    let line = stderr
+        .lines()
+        .find(|line| line.starts_with("- ") && line.ends_with("app.cjs"))
+        .unwrap_or_else(|| panic!("no require-stack line: {stderr}"));
+    assert!(
+        line.contains("a$$b"),
+        "the requiring path must print verbatim: {line}"
     );
 }
 

@@ -21,9 +21,14 @@ use napi_derive::napi;
 
 use oxc::{
     allocator::Allocator,
-    ast::ast::{ImportDeclarationSpecifier, RegExpFlags, Statement, VariableDeclaration},
+    ast::ast::{
+        ArrowFunctionExpression, AwaitExpression, ForOfStatement, Function, ImportDeclaration,
+        ImportDeclarationSpecifier, MetaProperty, RegExpFlags, Statement, VariableDeclaration,
+        VariableDeclarationKind,
+    },
     ast_visit::Visit,
     parser::Parser,
+    syntax::scope::ScopeFlags,
 };
 use oxc_napi::get_source_type;
 
@@ -69,13 +74,19 @@ pub struct ModuleInfo {
     /// the target-version-gated SYNTAX triggers (using ∪ v-flag-regexp); the JS gate
     /// ORs it with `has_decorators`.
     pub transformable_syntax: bool,
+
+    /// True when the source uses something CommonJS cannot express: top-level
+    /// `await` (`for await` and `await using` included), `import.meta`, or an
+    /// import phase (`import defer`, `import source`). Such a file runs as an ES
+    /// module even where its tsconfig says `"module": "commonjs"`.
+    pub blocks_commonjs: bool,
 }
 
 /// Detect a file's module-format and decorator shape. `lang` is `'ts'`, `'tsx'`,
 /// or `'jsx'` (matching the JS callers); it selects the parser's `SourceType`
 /// exactly as the `transform` path does via `get_source_type`.
 #[allow(clippy::needless_pass_by_value, clippy::allow_attributes)]
-#[napi]
+#[napi(catch_unwind)]
 pub fn detect_module_info(
     filename: String,
     source_text: String,
@@ -100,6 +111,7 @@ pub fn detect_module_info(
             has_value_esm_syntax: false,
             has_decorators: false,
             transformable_syntax: false,
+            blocks_commonjs: false,
         };
     }
 
@@ -115,6 +127,8 @@ pub fn detect_module_info(
     let mut finder = SyntaxFinder {
         decorators: false,
         transformable: false,
+        function_depth: 0,
+        blocks_commonjs: false,
     };
     finder.visit_program(&ret.program);
 
@@ -122,6 +136,7 @@ pub fn detect_module_info(
         has_value_esm_syntax,
         has_decorators: finder.decorators,
         transformable_syntax: finder.transformable,
+        blocks_commonjs: finder.blocks_commonjs,
     }
 }
 
@@ -165,21 +180,17 @@ fn has_value_esm(body: &[Statement<'_>], has_module_syntax: bool, has_import_met
                     continue;
                 }
                 // `export const x = ...` (a declaration) or any non-type specifier
-                // is a value export. `export {}` (the empty marker) carries module
-                // syntax but no value binding — matched by the has_module_syntax
-                // top-level-await fallthrough below, exactly like the old JS
-                // (`se.entries.length === 0` counted as a value export there, but
-                // the empty-export marker is stripped post-transpile, so treating
-                // a lone `export {}` as the module-syntax/TLA case is equivalent —
-                // both yield `module`).
+                // is a value export.
                 if decl.declaration.is_some()
                     || decl.specifiers.iter().any(|s| !s.export_kind.is_type())
                 {
                     return true;
                 }
                 // A lone bare `export {}` (no declaration, no specifiers): value
-                // export per the old JS `entries.length === 0` rule.
-                if decl.declaration.is_none() && decl.specifiers.is_empty() {
+                // export per the old JS `entries.length === 0` rule. It has to be
+                // decided here, because `saw_import_export` keeps the
+                // top-level-await fallthrough below from seeing it.
+                if decl.specifiers.is_empty() {
                     return true;
                 }
             }
@@ -196,11 +207,7 @@ fn has_value_esm(body: &[Statement<'_>], has_module_syntax: bool, has_import_met
 
     // Top-level await: `has_module_syntax` is set with no static import/export/meta
     // (import.meta already returned above). This is the JS TLA branch.
-    if has_module_syntax && !saw_import_export {
-        return true;
-    }
-
-    false
+    has_module_syntax && !saw_import_export
 }
 
 fn specifier_is_type(spec: &ImportDeclarationSpecifier<'_>) -> bool {
@@ -222,6 +229,10 @@ fn specifier_is_type(spec: &ImportDeclarationSpecifier<'_>) -> bool {
 struct SyntaxFinder {
     decorators: bool,
     transformable: bool,
+    /// Functions and arrows entered, so `await` outside all of them is top-level.
+    function_depth: u32,
+    /// See `ModuleInfo::blocks_commonjs`.
+    blocks_commonjs: bool,
 }
 
 impl<'a> Visit<'a> for SyntaxFinder {
@@ -235,7 +246,49 @@ impl<'a> Visit<'a> for SyntaxFinder {
         if it.kind.is_using() {
             self.transformable = true;
         }
+        if it.kind == VariableDeclarationKind::AwaitUsing && self.function_depth == 0 {
+            self.blocks_commonjs = true;
+        }
         oxc::ast_visit::walk::walk_variable_declaration(self, it);
+    }
+
+    fn visit_function(&mut self, it: &Function<'a>, flags: ScopeFlags) {
+        self.function_depth += 1;
+        oxc::ast_visit::walk::walk_function(self, it, flags);
+        self.function_depth -= 1;
+    }
+
+    fn visit_arrow_function_expression(&mut self, it: &ArrowFunctionExpression<'a>) {
+        self.function_depth += 1;
+        oxc::ast_visit::walk::walk_arrow_function_expression(self, it);
+        self.function_depth -= 1;
+    }
+
+    fn visit_await_expression(&mut self, it: &AwaitExpression<'a>) {
+        if self.function_depth == 0 {
+            self.blocks_commonjs = true;
+        }
+        oxc::ast_visit::walk::walk_await_expression(self, it);
+    }
+
+    fn visit_for_of_statement(&mut self, it: &ForOfStatement<'a>) {
+        if it.r#await && self.function_depth == 0 {
+            self.blocks_commonjs = true;
+        }
+        oxc::ast_visit::walk::walk_for_of_statement(self, it);
+    }
+
+    fn visit_meta_property(&mut self, it: &MetaProperty<'a>) {
+        if it.meta.name == "import" {
+            self.blocks_commonjs = true;
+        }
+    }
+
+    fn visit_import_declaration(&mut self, it: &ImportDeclaration<'a>) {
+        if !it.import_kind.is_type() && it.phase.is_some() {
+            self.blocks_commonjs = true;
+        }
+        oxc::ast_visit::walk::walk_import_declaration(self, it);
     }
 
     fn visit_reg_exp_literal(&mut self, it: &oxc::ast::ast::RegExpLiteral<'a>) {

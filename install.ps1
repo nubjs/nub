@@ -16,27 +16,104 @@ switch ($Arch) {
     default { Write-Error "Unsupported architecture: $Arch"; exit 1 }
 }
 
+# --- Downloads ---
+
+# Save $Url to $OutFile. A connection that sends nothing for this long is dead: it
+# is dropped and tried again, twice. The limit is on silence and never on total
+# time, so a slow download that keeps moving runs to the end.
+#
+# Invoke-WebRequest can't do this everywhere. Left alone, a server that never
+# answers holds it forever, and so does a download that stalls partway on pwsh
+# (five minutes on Windows PowerShell 5.1). Its -TimeoutSec stops counting once the
+# headers arrive, the parameter that doesn't is new in pwsh 7.4, and its retry
+# count covers HTTP errors only. A caller with a fallback (the setup-node action)
+# never reached it.
+$StallSeconds = 60
+
+function Get-WebRequestDefault([string] $Name) {
+    foreach ($key in $PSDefaultParameterValues.Keys) {
+        if ("Invoke-WebRequest:$Name" -like $key) { return $PSDefaultParameterValues[$key] }
+    }
+}
+
+function Save-NubDownload {
+    param([string] $Url, [string] $OutFile, [hashtable] $Headers = @{})
+
+    for ($attempt = 1; ; $attempt++) {
+        $request = [System.Net.WebRequest]::Create($Url)
+        $request.UserAgent = "nub-installer"  # GitHub's API refuses a request with none
+        # A company network may set its proxy only as a default for Invoke-WebRequest.
+        $proxy = Get-WebRequestDefault "Proxy"
+        if ($proxy) {
+            $request.Proxy = New-Object System.Net.WebProxy $proxy
+            $credential = Get-WebRequestDefault "ProxyCredential"
+            if ($credential) { $request.Proxy.Credentials = $credential.GetNetworkCredential() }
+            elseif (Get-WebRequestDefault "ProxyUseDefaultCredentials") { $request.Proxy.UseDefaultCredentials = $true }
+        }
+        foreach ($name in $Headers.Keys) { $request.Headers[$name] = $Headers[$name] }
+        $file = $null
+        try {
+            $response = $request.GetResponseAsync()
+            $file = [System.IO.File]::Create($OutFile)
+            $copy = $null
+            $received = 0
+            $lastData = [DateTime]::UtcNow
+            # Poll, so Ctrl+C still works: PowerShell can't interrupt a .NET call.
+            while (-not ($copy -and $copy.IsCompleted)) {
+                if (-not $copy -and $response.IsCompleted) {
+                    $copy = $response.GetAwaiter().GetResult().GetResponseStream().CopyToAsync($file)
+                    $lastData = [DateTime]::UtcNow
+                }
+                if ($file.Position -ne $received) {
+                    $received = $file.Position
+                    $lastData = [DateTime]::UtcNow
+                }
+                if (([DateTime]::UtcNow - $lastData).TotalSeconds -ge $StallSeconds) {
+                    throw "no data for $StallSeconds seconds"
+                }
+                Start-Sleep -Milliseconds 50
+            }
+            $null = $copy.GetAwaiter().GetResult()
+            return
+        } catch {
+            $cause = $_.Exception.GetBaseException()
+            $status = 0
+            if ($cause -is [System.Net.WebException] -and $cause.Response) { $status = [int] $cause.Response.StatusCode }
+            $refused = $status -ge 400 -and $status -lt 500 -and $status -notin 408, 429
+            $reason = $cause.Message.TrimEnd(".")
+            if ($refused -or $attempt -ge 3) {
+                throw "Failed to download $Url - $reason. Try installing via npm: npm install -g @nubjs/nub"
+            }
+            Write-Host "Download failed - $reason. Retrying..."
+            Start-Sleep -Seconds $attempt
+        } finally {
+            # 5.1 allows two connections per host, so an attempt that kept its own
+            # would block the third.
+            $request.Abort()
+            if ($file) { $file.Dispose() }
+        }
+    }
+}
+
 # --- Version ---
 $Version = if ($args.Count -gt 0) { $args[0] } else { "latest" }
-if ($Version -eq "canary") {
-    # The rolling canary prerelease — rebuilt nightly from main and published
-    # under the un-versioned `canary` tag, so there is no version to resolve.
-    # May be broken; `nub upgrade --stable` returns to a release.
-    $ReleaseTag = "canary"
-    $DisplayVersion = "canary"
-} else {
-    if ($Version -eq "latest") {
-        # Authenticate the GitHub API call when a token is available: CI runners share
-        # an IP and hit the 60/hr unauthenticated rate limit (403). Real users without
-        # GITHUB_TOKEN use the anonymous path unchanged.
-        $apiHeaders = @{}
-        if ($env:GITHUB_TOKEN) { $apiHeaders["Authorization"] = "token $env:GITHUB_TOKEN" }
-        $Release = Invoke-RestMethod "https://api.github.com/repos/nubjs/nub/releases/latest" -Headers $apiHeaders
-        $Version = $Release.tag_name -replace "^v", ""
+if ($Version -eq "latest") {
+    # Authenticate the GitHub API call when a token is available: CI runners share
+    # an IP and hit the 60/hr unauthenticated rate limit (403). Real users without
+    # GITHUB_TOKEN use the anonymous path unchanged.
+    $apiHeaders = @{}
+    if ($env:GITHUB_TOKEN) { $apiHeaders["Authorization"] = "token $env:GITHUB_TOKEN" }
+    $TmpLatest = Join-Path $env:TEMP "nub-latest-$PID.json"
+    try {
+        Save-NubDownload "https://api.github.com/repos/nubjs/nub/releases/latest" $TmpLatest $apiHeaders
+        $Release = [System.IO.File]::ReadAllText($TmpLatest) | ConvertFrom-Json
+    } finally {
+        if (Test-Path $TmpLatest) { Remove-Item -Force $TmpLatest }
     }
-    $ReleaseTag = "v$Version"
-    $DisplayVersion = "v$Version"
+    $Version = $Release.tag_name -replace "^v", ""
 }
+$ReleaseTag = "v$Version"
+$DisplayVersion = "v$Version"
 
 Write-Host "Installing nub $DisplayVersion for $Target..." -ForegroundColor Cyan
 
@@ -63,13 +140,13 @@ Write-Host "Downloading from $Url..."
 
 $TmpZip = Join-Path $env:TEMP "nub-$Target-$PID.zip"
 $TmpChecksum = Join-Path $env:TEMP "nub-$Target-$PID.zip.sha256"
-# Suppress the per-chunk progress bar — it re-renders on every received byte
-# and dominates the total download time in PowerShell.
+# Expand-Archive redraws its progress bar for every entry, which dominates its
+# running time in PowerShell.
 $prevProgressPreference = $ProgressPreference
 try {
     $ProgressPreference = 'SilentlyContinue'
-    Invoke-WebRequest -Uri $Url -OutFile $TmpZip -UseBasicParsing
-    Invoke-WebRequest -Uri $ChecksumUrl -OutFile $TmpChecksum -UseBasicParsing
+    Save-NubDownload $Url $TmpZip
+    Save-NubDownload $ChecksumUrl $TmpChecksum
 
     # The sidecar detects corrupt, truncated, stale-cache, or mismatched assets. It
     # is not an independent authenticity check because both files share an origin.
@@ -88,7 +165,7 @@ try {
     # Replace any prior nub artifacts for a clean upgrade. In the default ~\.nub —
     # which nub owns outright — drop the whole bin\ and a stale runtime\ from a
     # pre-single-binary install. A user-supplied NUB_INSTALL_DIR may hold unrelated
-    # files, so there remove only the two executables we wrote. Then extract bin\.
+    # files, so there remove only the executables we wrote. Then extract bin\.
     if ($InstallDir -ieq $DefaultInstallDir) {
         if (Test-Path $BinDir) { Remove-Item -Recurse -Force $BinDir }
         if (Test-Path "$InstallDir\runtime") { Remove-Item -Recurse -Force "$InstallDir\runtime" }
@@ -238,11 +315,28 @@ if ($NoModifyPath -in @("1", "yes", "true", "on")) {
     exit 1
 }
 
-$UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
+# Reads the User PATH, or writes it when -Value is given. This exists for the
+# installer tests: they set __NUB_INSTALL_TEST_USER_PATH_FILE to a scratch file,
+# read and written in place of the registry, so a test run never edits the real
+# User PATH. It is not a user setting.
+function NubUserPath {
+    param([string] $Value)
+    $file = $env:__NUB_INSTALL_TEST_USER_PATH_FILE
+    $write = $PSBoundParameters.ContainsKey('Value')
+    if ($file) {
+        if ($write) { [System.IO.File]::WriteAllText($file, $Value); return }
+        if (Test-Path -LiteralPath $file) { return ([System.IO.File]::ReadAllText($file)).TrimEnd([char[]]"`r`n") }
+        return ""
+    }
+    if ($write) { [Environment]::SetEnvironmentVariable("Path", $Value, "User"); return }
+    return [Environment]::GetEnvironmentVariable("Path", "User")
+}
+
+$UserPath = NubUserPath
 # Compare against the exact segments rather than a substring match: a custom
 # NUB_INSTALL_DIR could be a substring of an unrelated existing entry.
 if (($UserPath -split ';') -notcontains $BinDir) {
-    [Environment]::SetEnvironmentVariable("Path", "$BinDir;$UserPath", "User")
+    NubUserPath -Value "$BinDir;$UserPath"
     $env:Path = "$BinDir;$env:Path"
     Write-Host "Added $BinDir to PATH" -ForegroundColor Green
 } else {

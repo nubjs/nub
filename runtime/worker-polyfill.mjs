@@ -40,6 +40,37 @@
 let _bootstrapCreateRequire = null;
 // Compiled global Workers must carry their fixed-root bootstrap exactly once.
 let _compiledBootstrapRequireArg = null;
+
+// The compile bootstrap's parser, verbatim (compile-bootstrap.cjs carries why).
+function withoutRefusedExecArgv(execArgv, error) {
+  if (error?.code !== "ERR_WORKER_INVALID_EXEC_ARGV") return null;
+  const report = String(error.message);
+  const start = report.indexOf(": ");
+  if (start === -1) return null;
+  let cursor = start + 2;
+  const kept = [];
+  const refused = [];
+  for (let i = 0; i < execArgv.length; i++) {
+    const arg = execArgv[i];
+    const end = cursor + arg.length;
+    if (
+      arg !== "" &&
+      report.startsWith(arg, cursor) &&
+      (end === report.length || report.startsWith(", ", end))
+    ) {
+      refused.push(arg);
+      cursor = end === report.length ? end : end + 2;
+      const next = execArgv[i + 1];
+      if (!arg.includes("=") && next !== undefined && !next.startsWith("-")) {
+        refused.push(next);
+        i++;
+      }
+    } else {
+      kept.push(arg);
+    }
+  }
+  return cursor === report.length && refused.length > 0 ? { kept, refused } : null;
+}
 // The blob-URL registry, supplied by an importer that already holds it. Set only
 // by the compile preamble: a compiled bundle has no sibling files to
 // `createRequire` (see the load below), and it is the ONE importer for which the
@@ -60,7 +91,7 @@ function __getBuiltin(id) {
   return _bootstrapCreateRequire(import.meta.url)(id);
 }
 
-// `ErrorEvent` only became a global in Node 26. On the 22/24 floor it is
+// `ErrorEvent` only became a global in Node 25. On the 22/24 floor it is
 // undefined, so `new ErrorEvent(...)` below would throw a ReferenceError inside
 // the worker's "error" handler — crashing the PARENT thread on every worker
 // that throws. Resolve the constructor lazily and memoize on first use: use the
@@ -81,16 +112,54 @@ function getErrorEventCtor() {
   return (_ErrorEventCtor ??=
     typeof globalThis.ErrorEvent === "function"
       ? globalThis.ErrorEvent
-      : class ErrorEvent extends Event {
-          constructor(type, init = {}) {
-            super(type, init);
-            this.message = init.message ?? "";
-            this.error = init.error ?? null;
-            this.filename = init.filename ?? "";
-            this.lineno = init.lineno ?? 0;
-            this.colno = init.colno ?? 0;
-          }
-        });
+      : fallbackErrorEvent());
+}
+
+// The five fields are read-only accessors on the prototype, as on Node 25+'s
+// native ErrorEvent; nothing is an own property of the instance.
+function fallbackErrorEvent() {
+  class ErrorEvent extends Event {
+    #message;
+    #error;
+    #filename;
+    #lineno;
+    #colno;
+    constructor(type, init = {}) {
+      super(type, init);
+      this.#message = init.message ?? "";
+      // Left undefined when the caller gives none, as the native class leaves it.
+      this.#error = init.error;
+      this.#filename = init.filename ?? "";
+      this.#lineno = init.lineno ?? 0;
+      this.#colno = init.colno ?? 0;
+    }
+    get message() {
+      return this.#message;
+    }
+    get filename() {
+      return this.#filename;
+    }
+    get lineno() {
+      return this.#lineno;
+    }
+    get colno() {
+      return this.#colno;
+    }
+    get error() {
+      return this.#error;
+    }
+  }
+  // WebIDL attributes are enumerable; class accessors are not.
+  const enumerable = { enumerable: true };
+  Object.defineProperties(ErrorEvent.prototype, {
+    message: enumerable,
+    filename: enumerable,
+    lineno: enumerable,
+    colno: enumerable,
+    error: enumerable,
+    [Symbol.toStringTag]: { value: "ErrorEvent", configurable: true },
+  });
+  return ErrorEvent;
 }
 
 // Define the browser-shape `Worker` global (main thread) + the worker-side scope
@@ -291,7 +360,25 @@ export function installWorkerPolyfill() {
       }
       if (this.#name) nodeOptions.name = this.#name;
 
-      this.#worker = new NodeWorker(spawnTarget, nodeOptions);
+      // Node accepts a per-process flag such as `--max-old-space-size` only by
+      // inheritance, and refuses it in an explicit list, naming each. A worker
+      // that inherits drops it silently, so drop the ones that came from this
+      // process and retry; one the caller passed still throws, as Node's does.
+      // Node stops reading flags at a stray value, so a retry can surface more.
+      // Only the flags Node named count against the caller: a dropped separate value
+      // never starts with `-`, and may equal one of the caller's own values.
+      const given = Array.isArray(options.execArgv) ? options.execArgv : [];
+      const callerPassed = arg => arg.startsWith("-") && given.includes(arg);
+      for (;;) {
+        try {
+          this.#worker = new NodeWorker(spawnTarget, nodeOptions);
+          break;
+        } catch (error) {
+          const retry = withoutRefusedExecArgv(nodeOptions.execArgv, error);
+          if (retry === null || retry.refused.some(callerPassed)) throw error;
+          nodeOptions.execArgv = retry.kept;
+        }
+      }
 
       this.#worker.on("message", (data) => {
         this.dispatchEvent(new MessageEvent("message", { data }));
@@ -309,7 +396,8 @@ export function installWorkerPolyfill() {
         this.dispatchEvent(
           new ErrorEventCtor("error", {
             error: err,
-            message: err.message,
+            // A worker may throw any value, `null` and `undefined` included.
+            message: err?.message,
             filename,
             lineno,
             colno,
@@ -480,7 +568,11 @@ export function installWorkerPolyfill() {
 // (verified), so the polyfill provides the whole surface. Without the inbound
 // wiring, `self.onmessage` / `self.addEventListener("message", …)` never fire
 // and a parent→worker round-trip hangs — see internal/research/worker-polyfill.md.
-if (!isMainThread && parentPort) {
+// Native Web Workers already own their scope. Ordinary worker_threads still
+// need this shim, even when the native Worker constructor is enabled.
+const nativeWorkerScope = typeof DedicatedWorkerGlobalScope === "function" &&
+  globalThis instanceof DedicatedWorkerGlobalScope;
+if (!isMainThread && parentPort && !nativeWorkerScope) {
   const scope = globalThis;
   // All of nub's worker-scope global injections below (self, addEventListener,
   // removeEventListener, dispatchEvent, postMessage, close) are defined

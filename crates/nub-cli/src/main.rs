@@ -13,6 +13,7 @@ mod cli;
 mod compile;
 mod config;
 mod config_fields;
+mod content_mappers;
 mod dynamic_phantom;
 mod env_owner;
 mod init;
@@ -24,6 +25,7 @@ mod pm_engine;
 mod prefix;
 mod project_config;
 mod self_shim;
+mod switches;
 mod verify_deps;
 
 use anyhow::Result;

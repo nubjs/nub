@@ -1,6 +1,6 @@
 {
   "name": "@nubjs/runner",
-  "version": "0.9.7",
+  "version": "0.11.5",
   "description": "Run TypeScript on Node.js — TypeScript, JSX, tsconfig paths, and data-format imports through a native transform, as the `nubr` runner for files, scripts and installed bins, or as a preload the way tsx and ts-node are registered",
   "license": "MIT",
   "repository": "https://github.com/nubjs/nub",
@@ -42,16 +42,22 @@
     "loader-register.cjs",
     "loader-esm.mjs",
     "loader-entry.mjs",
+    "loader-arm.cjs",
     "loader-addon-env.mjs",
     "loader-platform.cjs",
     "transform-core.mjs",
     "preload-common.cjs",
     "preload-async-hooks.mjs",
+    "async-hooks.cjs",
     "util/rate.cjs",
     "util/debounce.cjs",
     "util/throttle.cjs",
     "util/internals.cjs",
     "pnp-util.cjs",
+    "primordials.cjs",
+    "node-options.cjs",
+    "cache-root.cjs",
+    "cjs-lexer.cjs",
     "floor-builtin.mjs",
     "cache-evict.mjs",
     "fetch-serve.cjs",
@@ -62,13 +68,13 @@
     "@oxc-project/runtime": "0.140.0"
   },
   "optionalDependencies": {
-    "@nubjs/runner-darwin-arm64": "0.9.7",
-    "@nubjs/runner-darwin-x64": "0.9.7",
-    "@nubjs/runner-linux-x64": "0.9.7",
-    "@nubjs/runner-linux-x64-musl": "0.9.7",
-    "@nubjs/runner-linux-arm64": "0.9.7",
-    "@nubjs/runner-linux-arm64-musl": "0.9.7",
-    "@nubjs/runner-win32-x64": "0.9.7",
-    "@nubjs/runner-win32-arm64": "0.9.7"
+    "@nubjs/runner-darwin-arm64": "0.11.5",
+    "@nubjs/runner-darwin-x64": "0.11.5",
+    "@nubjs/runner-linux-x64": "0.11.5",
+    "@nubjs/runner-linux-x64-musl": "0.11.5",
+    "@nubjs/runner-linux-arm64": "0.11.5",
+    "@nubjs/runner-linux-arm64-musl": "0.11.5",
+    "@nubjs/runner-win32-x64": "0.11.5",
+    "@nubjs/runner-win32-arm64": "0.11.5"
   }
 }

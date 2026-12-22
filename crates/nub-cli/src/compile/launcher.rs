@@ -16,7 +16,8 @@
 //! alternative was shipping all eight in every package; that adds ~4 MB of dead
 //! weight to every install for a capability only a release pipeline uses, and it
 //! would force the eight parallel build jobs to rendezvous before any package
-//! could be assembled. The design record is `wiki/commands/compile.md`.
+//! could be assembled. The lookup is stage 4 of the build pipeline in
+//! `wiki/commands/compile-architecture.md`.
 //!
 //! The transport is `nub upgrade`'s — same base URL, same curl, same `.sha256`
 //! sidecar convention — because these are assets of the same release and one
@@ -41,7 +42,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use nub_core::compile::TargetPlatform;
 use nub_core::node::discovery;
 
-use super::inject;
+use super::{FileGuard, inject};
 use crate::cli::{curl_download, fetch_expected_sha256, sha256_hex};
 
 /// Internal development override, and the only path that works with no network.
@@ -180,12 +181,12 @@ fn fetch(target: &TargetPlatform, sources: &Sources) -> Result<PathBuf> {
     fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
 
     super::note(&format!("Fetching the {} launcher …", target.triple()));
-    // PID-scoped, so two concurrent compiles for the same triple cannot write
+    // Unique, so two concurrent compiles for the same triple cannot write
     // each other's bytes mid-download. They still race on the commit below.
     let staged = dir.join(format!(
         "{}.{}.part",
         asset_name(target),
-        std::process::id()
+        nub_core::rand_suffix()
     ));
     let _guard = FileGuard(staged.clone());
 
@@ -291,7 +292,7 @@ fn entry_matches_digest(entry: &Path, expected: &str) -> bool {
 /// tolerant of losing that race for the same reason the entry's commit is.
 fn commit_sidecar(dir: &Path, dest: &Path, hex: &str, target: &TargetPlatform) -> Result<()> {
     let name = asset_name(target);
-    let staged = dir.join(format!("{name}.{}.sha256.part", std::process::id()));
+    let staged = dir.join(format!("{name}.{}.sha256.part", nub_core::rand_suffix()));
     let _guard = FileGuard(staged.clone());
     let contents = format!("{hex}  {name}\n");
     fs::write(&staged, &contents).with_context(|| format!("writing {}", staged.display()))?;
@@ -370,11 +371,9 @@ fn cache_path(cache_root: &Path, target: &TargetPlatform) -> PathBuf {
 
 /// The immutable release tag carrying this binary's launchers.
 ///
-/// Every build, including a canary, pins the template to its exact package
-/// version. The release workflow publishes a matching immutable prerelease for
-/// each canary before updating the rolling `canary` release used by installers.
-/// A launcher and payload writer are a format-coupled pair, so a mutable tag
-/// would allow a later canary launcher to be injected into an earlier build.
+/// Every build pins the template to its exact package version. A launcher and
+/// payload writer are a format-coupled pair, so a mutable tag would allow a
+/// later launcher to be injected into an earlier build.
 fn release_tag() -> String {
     format!("v{}", env!("CARGO_PKG_VERSION"))
 }
@@ -410,13 +409,6 @@ fn unavailable(target: &TargetPlatform, sources: &Sources, why: &str) -> anyhow:
         asset_name(target),
         url = asset_url(&sources.base_url, target),
     )
-}
-
-struct FileGuard(PathBuf);
-impl Drop for FileGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
 }
 
 #[cfg(test)]
@@ -568,9 +560,8 @@ mod tests {
     }
 
     /// The fetch resolves against the immutable release that published THIS
-    /// binary — including a canary's exact `v<version>` prerelease, never a
-    /// rolling channel tag or "latest", because the launcher and payload writer
-    /// share a container format.
+    /// binary, never a rolling channel tag or "latest", because the launcher and
+    /// payload writer share a container format.
     #[test]
     fn the_asset_url_pins_this_release() {
         let target = TargetPlatform::parse("win32-arm64").unwrap();

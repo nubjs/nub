@@ -31,6 +31,7 @@ on:
       - "vendor/libsui/**"
       - "tests/native-deps/**"
       - "tests/node-gyp-headers/**"
+      - "tests/lib/**"
       - ".github/workflows/native-deps.yml"
   pull_request:
     # PR CI is opt-in — request a run with `gh pr edit <n> --add-label ci`. Rationale: ci.yml.
@@ -42,10 +43,11 @@ on:
       - "vendor/libsui/**"
       - "tests/native-deps/**"
       - "tests/node-gyp-headers/**"
+      - "tests/lib/**"
       - ".github/workflows/native-deps.yml"
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}${{ github.event.label.name != 'ci' && github.event.label.name != 'ci-full' && github.event.label.name || '' }}
   cancel-in-progress: true
 
 permissions: {}
@@ -56,7 +58,7 @@ env:
 jobs:
   native-deps:
     name: Native-dep floor (ubuntu)
-    if: github.event_name != 'pull_request' || github.event.label.name == 'ci'
+    if: github.event_name != 'pull_request' || github.event.label.name == 'ci' || github.event.label.name == 'ci-full'
     runs-on: ubuntu-latest
     # node-gyp compile (better-sqlite3) + real registry installs can be slow on cold runners.
     timeout-minutes: 30
@@ -67,10 +69,17 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30  # stable # zizmor: ignore[impostor-commit,ref-version-mismatch] dtolnay force-pushes its version tags, so pinned SHAs go unreachable; commit verified genuine upstream
-      # Trunk writes, pull requests read — see the note in daily-driver.yml.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # Restores ci.yml's Test leg cache and writes none. This debug `nub-cli` +
+          # `nub-native` build is a subset of that leg's `cargo test` build, so it costs
+          # about a minute more than a cache of its own did, and that cache pushed the
+          # repo past GitHub's 10 GB cache limit, evicting the Test legs' caches.
+          shared-key: ci-test-${{ runner.os }}
+          save-if: false
+          workspaces: |
+            .
+            crates/nub-native
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444  # v5
         with:
           node-version: "24"

@@ -29,11 +29,14 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=../lib/host-guard.sh
+. "$HERE/../lib/host-guard.sh"
 
 if [ $# -lt 1 ]; then
   echo "usage: run.sh <path-to-nub> [fixture ...]" >&2
   exit 2
 fi
+require_disposable_host "lockfile conformance installs real registry and GitHub packages and runs pnpm and npm through npx"
 NUB="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
 # Windows (Git Bash): tolerate a path given without the .exe suffix.
 { [ -x "$NUB" ] || ! [ -x "$NUB.exe" ]; } || NUB="$NUB.exe"
@@ -63,27 +66,10 @@ if [ -z "${SANDBOX_ROOT:-}" ]; then
   SANDBOX_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/nub-conformance.XXXXXX")"
   CREATED_SANDBOX=1
 fi
-mkdir -p "$SANDBOX_ROOT/home" "$SANDBOX_ROOT/runs" "$SANDBOX_ROOT/logs"
-export HOME="$SANDBOX_ROOT/home"
-export XDG_DATA_HOME="$HOME/.local/share"
-export XDG_CACHE_HOME="$HOME/.cache"
-export XDG_CONFIG_HOME="$HOME/.config"
-export XDG_STATE_HOME="$HOME/.local/state"
-mkdir -p "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME"
-# Windows (Git Bash): Node tools resolve os.homedir() from USERPROFILE, and
-# npm roots its cache/userconfig in LOCALAPPDATA/APPDATA — HOME alone doesn't
-# sandbox them on this OS, so point all three into the sandbox home too.
-# (nub itself follows the XDG_* overrides above on every OS: those are plain
-# env reads, checked before any platform known-folder fallback.)
-case "$(uname -s)" in
-  MINGW*|MSYS*|CYGWIN*)
-    mkdir -p "$HOME/AppData/Roaming" "$HOME/AppData/Local"
-    USERPROFILE="$(cygpath -w "$HOME")"
-    APPDATA="$(cygpath -w "$HOME/AppData/Roaming")"
-    LOCALAPPDATA="$(cygpath -w "$HOME/AppData/Local")"
-    export USERPROFILE APPDATA LOCALAPPDATA
-    ;;
-esac
+mkdir -p "$SANDBOX_ROOT/runs" "$SANDBOX_ROOT/logs"
+# HOME, every XDG dir and, on Windows (Git Bash), USERPROFILE/APPDATA/
+# LOCALAPPDATA, which Node tools and npm read instead of HOME there.
+sandbox_user_env "$SANDBOX_ROOT"
 # Format steering must come only from the per-leg env below.
 unset npm_config_default_lockfile_format NPM_CONFIG_DEFAULT_LOCKFILE_FORMAT 2>/dev/null || true
 

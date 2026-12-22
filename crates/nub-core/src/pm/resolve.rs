@@ -3,7 +3,7 @@
 //!
 //! Resolution sources, in precedence order:
 //!   1. `.yarnrc.yml`'s `yarnPath:` — a committed Berry release short-circuits
-//!      everything (run that file directly; never provision).
+//!      everything (run that file directly; never download).
 //!   2. `package.json#packageManager` — the Corepack standard.
 //!   3. `package.json#devEngines.packageManager` (object form only).
 //!
@@ -35,11 +35,8 @@ pub struct PmPin {
 pub enum PmTarget {
     /// A committed Berry release at this path — exec it directly, never download.
     YarnPath(PathBuf),
-    /// Provision (download/cache) the pinned manager.
+    /// Provision (download/cache) the pinned manager, Berry included.
     Provision(PmPin),
-    /// A bare Berry pin (`yarn@>=2`) with no `yarnPath` — Nub can't synthesize a
-    /// Berry release, so the engine surfaces a clear error.
-    BerryNoYarnPath,
 }
 
 /// WHICH field supplied the pin — the provenance `nub pm which` must report. The
@@ -56,6 +53,9 @@ pub enum PinSource {
     PackageManager,
     /// The `package.json#devEngines.packageManager` fallback.
     DevEngines,
+    /// The pnpm `pnpm-lock.yaml` records in `packageManagerDependencies`, inside
+    /// a `devEngines.packageManager` range (see [`apply_pnpm_lockfile_pin`]).
+    PnpmLockfile,
 }
 
 impl std::fmt::Display for PinSource {
@@ -65,19 +65,17 @@ impl std::fmt::Display for PinSource {
             PinSource::YarnPath => ".yarnrc.yml yarnPath",
             PinSource::PackageManager => "packageManager",
             PinSource::DevEngines => "devEngines.packageManager",
+            PinSource::PnpmLockfile => "pnpm-lock.yaml within devEngines.packageManager",
         })
     }
 }
 
-/// A resolved [`PmTarget`] with its provenance and any advisory warnings. The
-/// source is `None` only for [`PmTarget::BerryNoYarnPath`] reached via a bare
-/// Berry `packageManager`/`devEngines` pin — there the CLI surfaces an error, not
-/// a provenance line. Warnings are structured (never printed here): the CLI owns
-/// all stderr output.
+/// A resolved [`PmTarget`] with its provenance and any advisory warnings.
+/// Warnings are structured (never printed here): the CLI owns all stderr output.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PmTargetResolution {
     pub target: PmTarget,
-    pub source: Option<PinSource>,
+    pub source: PinSource,
     pub warnings: Vec<PinWarning>,
 }
 
@@ -86,7 +84,7 @@ pub struct PmTargetResolution {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PmPinResolution {
     pub pin: PmPin,
-    source: PinSource,
+    pub source: PinSource,
     pub warnings: Vec<PinWarning>,
 }
 
@@ -96,8 +94,8 @@ pub struct PmPinResolution {
 /// on the variant, not on a formatted string.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PinWarning {
-    /// A pin field is present but unusable (`yarn@^4` in the exact-only
-    /// `packageManager`; an unsupported manager; a missing version) — the project
+    /// A pin field is present but unusable (a yarn dist-tag such as
+    /// `yarn@stable`; an unsupported manager; a missing version) — the project
     /// resolves as unpinned. `field` names where it came from, `spec` is the raw
     /// value, `reason` is the parser's message.
     Ignored {
@@ -114,6 +112,11 @@ pub enum PinWarning {
         dev_engines: String,
         kind: DisagreementKind,
     },
+    /// `packageManager` names pnpm by a range or partial version (`pnpm@10`).
+    /// nub resolves it to the newest matching release, as for npm and Yarn, but
+    /// pnpm 10 and later ignore a non-exact `packageManager` (with a warning of
+    /// their own), so the range belongs in `devEngines.packageManager`.
+    RangeInPackageManager { spec: String },
 }
 
 /// Which pin field a [`PinWarning::Ignored`] refers to — drives the field name in
@@ -151,6 +154,11 @@ impl std::fmt::Display for PinWarning {
                 spec,
                 reason,
             } => write!(f, "nub: ignoring {field} \"{spec}\": {reason}"),
+            PinWarning::RangeInPackageManager { spec } => write!(
+                f,
+                "nub: packageManager \"{spec}\" is not an exact version, which pnpm 10 and \
+                 later ignore — a range belongs in devEngines.packageManager"
+            ),
             PinWarning::Disagreement {
                 package_manager,
                 dev_engines,
@@ -193,7 +201,7 @@ pub fn resolve_target_with_source(cwd: &Path) -> Option<PmTargetResolution> {
     if let Some(path) = committed_yarn_path(cwd) {
         return Some(PmTargetResolution {
             target: PmTarget::YarnPath(path),
-            source: Some(PinSource::YarnPath),
+            source: PinSource::YarnPath,
             warnings: Vec::new(),
         });
     }
@@ -207,15 +215,10 @@ pub fn resolve_target_with_source(cwd: &Path) -> Option<PmTargetResolution> {
         // here (resolve_pin_with_source is the channel that returns them).
         return None;
     };
-    let target = if pin.pm == Pm::YarnBerry {
-        // Berry pinned but no committed release to run — unresolvable.
-        PmTarget::BerryNoYarnPath
-    } else {
-        PmTarget::Provision(pin)
-    };
+    let (pin, source) = apply_pnpm_lockfile_pin(pin, source, &manifest, cwd);
     Some(PmTargetResolution {
-        target,
-        source: Some(source),
+        target: PmTarget::Provision(apply_yarnrc_signal(pin, cwd)),
+        source,
         warnings: resolved.warnings,
     })
 }
@@ -246,11 +249,119 @@ pub fn resolve_pin_with_source(cwd: &Path) -> Option<PmPinResolution> {
     let manifest = root_manifest(cwd)?;
     let resolved = pin_from_manifest(&manifest);
     let (pin, source) = resolved.pin?;
+    let (pin, source) = apply_pnpm_lockfile_pin(pin, source, &manifest, cwd);
     Some(PmPinResolution {
-        pin,
+        pin: apply_yarnrc_signal(pin, cwd),
         source,
         warnings: resolved.warnings,
     })
+}
+
+/// Why a project whose pin field names npm, pnpm or Yarn still resolves as
+/// unpinned: the [`PinWarning::Ignored`] for that field (`yarn@stable`, a
+/// dist-tag with no major to classify by). `None` when the project resolves, carries no pin
+/// field, or declares a manager nub doesn't provision (bun has its own message).
+/// [`resolve_pin_with_source`] drops these warnings on `None`; callers that
+/// report "unpinned" ask here first so the reason reaches the user.
+pub fn unusable_pin(cwd: &Path) -> Option<PinWarning> {
+    if committed_yarn_path(cwd).is_some() {
+        return None;
+    }
+    let manifest = root_manifest(cwd)?;
+    let resolved = pin_from_manifest(&manifest);
+    if resolved.pin.is_some() {
+        return None;
+    }
+    resolved.warnings.into_iter().find(|w| {
+        matches!(w, PinWarning::Ignored { spec, .. }
+            if matches!(spec.split('@').next(), Some("npm" | "pnpm" | "yarn")))
+    })
+}
+
+/// A pnpm `devEngines.packageManager` range with no `packageManager` field runs
+/// the pnpm `pnpm-lock.yaml` records in `packageManagerDependencies`, when the
+/// range allows it, as pnpm itself does: pnpm 11.1.3 and later record the pnpm
+/// they run there and keep that record while the range allows it. Without
+/// this, every run would re-resolve the newest release in range, drifting from
+/// the lockfile as new releases ship, and a cold download would find no
+/// project-pinned digest for the version it fetched. A record the range does
+/// not allow, or one below 11.1.3, leaves the range to resolve as before. So
+/// does `onFail: "ignore"`, under which pnpm neither records nor follows the
+/// pin and stays on the pnpm that launched it.
+fn apply_pnpm_lockfile_pin(
+    pin: PmPin,
+    source: PinSource,
+    manifest: &serde_json::Value,
+    cwd: &Path,
+) -> (PmPin, PinSource) {
+    if source != PinSource::DevEngines || pin.pm != Pm::Pnpm || dev_engines_ignored(manifest) {
+        return (pin, source);
+    }
+    let Some(range) = pin.version.as_deref() else {
+        return (pin, source);
+    };
+    if semver::Version::parse(range).is_ok() {
+        return (pin, source);
+    }
+    let recorded = crate::incumbent::pnpm_lockfile_version(&pin_target_dir(cwd))
+        .filter(|v| pnpm_records_own_pin(v) && pnpm_range_allows(range, v));
+    match recorded {
+        Some(version) => (
+            PmPin {
+                pm: Pm::Pnpm,
+                version: Some(version),
+            },
+            PinSource::PnpmLockfile,
+        ),
+        None => (pin, source),
+    }
+}
+
+/// Whether the manifest's `devEngines.packageManager` sets `onFail: "ignore"`.
+fn dev_engines_ignored(manifest: &serde_json::Value) -> bool {
+    manifest
+        .get("devEngines")
+        .and_then(|d| d.get("packageManager"))
+        .and_then(|p| p.get("onFail"))
+        .and_then(|f| f.as_str())
+        == Some("ignore")
+}
+
+/// Whether the workspace-root `devEngines.packageManager` sets
+/// `onFail: "ignore"`: pnpm then keeps no record of the pin in
+/// `pnpm-lock.yaml`, so `nub pm update` keeps the hashed `packageManager`.
+pub fn pnpm_pin_ignored(cwd: &Path) -> bool {
+    root_manifest(cwd).is_some_and(|m| dev_engines_ignored(&m))
+}
+
+/// Whether `range` admits `version`, read with npm's grammar as pnpm reads it
+/// and as provisioning resolves the range against the registry.
+fn pnpm_range_allows(range: &str, version: &str) -> bool {
+    match (
+        super::registry::PmRange::parse(range),
+        semver::Version::parse(version),
+    ) {
+        (Some(range), Ok(version)) => range.matches(&version),
+        _ => false,
+    }
+}
+
+/// A version-less yarn pin (a name-only `devEngines` entry, a URL
+/// `packageManager`) can't split classic from Berry by major, so a
+/// `.yarnrc.yml` beside the pin decides it, as [`project_pm_identity`] does.
+/// [`pin_from_manifest`] sees only the manifest, so the file check lives here.
+fn apply_yarnrc_signal(pin: PmPin, cwd: &Path) -> PmPin {
+    let yarnrc_present = || pin_target_dir(cwd).join(".yarnrc.yml").is_file();
+    match pin {
+        PmPin {
+            pm: Pm::Yarn,
+            version: None,
+        } if yarnrc_present() => PmPin {
+            pm: classify_yarn(None, true),
+            version: None,
+        },
+        pin => pin,
+    }
 }
 
 /// The pure core of [`resolve_pin`]: the pin (with its source) from an
@@ -275,6 +386,11 @@ fn pin_from_manifest(manifest: &serde_json::Value) -> ManifestPin {
                 // Both fields present + agreeing → silent; disagreeing → warn,
                 // packageManager (the field nub executes) wins.
                 let mut warnings = Vec::new();
+                if pnpm_ignores_range(&pin) {
+                    warnings.push(PinWarning::RangeInPackageManager {
+                        spec: spec.to_string(),
+                    });
+                }
                 if let Some(w) = disagreement_warning(spec, &pin, manifest) {
                     warnings.push(w);
                 }
@@ -385,8 +501,7 @@ fn disagreement_warning(
     let parsed = semver::Version::parse(pm_bare).ok()?;
     let accepts = |(_, version): &(&str, Option<&str>)| {
         version.is_none_or(|range| {
-            semver::VersionReq::parse(&crate::pm::registry::normalize_range(range))
-                .map_or(true, |req| req.matches(&parsed))
+            crate::pm::registry::PmRange::parse(range).is_none_or(|req| req.matches(&parsed))
         })
     };
     if same_pm.iter().any(accepts) {
@@ -648,6 +763,55 @@ fn root_manifest(cwd: &Path) -> Option<std::sync::Arc<serde_json::Value>> {
 pub struct DeclaredPmWrite {
     path: PathBuf,
     pub dev_engines_range: Option<String>,
+    /// Whether `packageManager` carries the `+sha512.<hex>` suffix — every pin
+    /// but pnpm 11+, whose hash lives in `pnpm-lock.yaml` instead.
+    pub pin_hashed: bool,
+    /// The tarball's sha512, hex — on the pin when `pin_hashed`, and the digest
+    /// the caller checks `pnpm-lock.yaml` against when not.
+    pub sha512_hex: String,
+}
+
+/// Put the `+sha512.<hex>` hash back on an unhashed pnpm 11+ pin, for when
+/// `pnpm-lock.yaml` does not yet record the verified digest (no lockfile, a
+/// sync that failed, or a pnpm that never records it): a cold download on a
+/// fresh checkout then still has a project-pinned digest to check. The hash
+/// goes where the pinned pnpm accepts it without a warning: on
+/// `packageManager` alone below 11.8, on both fields from 11.8 (see
+/// [`pnpm_compares_pin_hashes`]). Once the lockfile records the same digest,
+/// `nub pm use` writes the pair hashless again.
+pub fn hash_package_manager_pin(
+    cwd: &Path,
+    name: &str,
+    version: &str,
+    sha512_hex: &str,
+) -> Result<()> {
+    let hashed = format!("{version}+sha512.{sha512_hex}");
+    let both = pnpm_compares_pin_hashes(version);
+    edit_manifest(cwd, |obj| {
+        obj.insert(
+            "packageManager".to_string(),
+            serde_json::Value::String(format!("{name}@{hashed}")),
+        );
+        if !both {
+            return;
+        }
+        let entries = match obj
+            .get_mut("devEngines")
+            .and_then(|d| d.get_mut("packageManager"))
+        {
+            Some(serde_json::Value::Array(items)) => items.iter_mut().collect::<Vec<_>>(),
+            Some(entry) => vec![entry],
+            None => Vec::new(),
+        };
+        for entry in entries {
+            let ours = entry.get("name").and_then(|n| n.as_str()) == Some(name)
+                && entry.get("version").and_then(|v| v.as_str()) == Some(version);
+            if ours {
+                entry["version"] = serde_json::Value::String(hashed.clone());
+            }
+        }
+    })?;
+    Ok(())
 }
 
 /// Write the `packageManager` declaration into the workspace-root
@@ -665,7 +829,8 @@ pub struct DeclaredPmWrite {
 ///   - when `maintain_dev_engines` is true (`nub pm use` — the
 ///     identity-setting verb), `devEngines.packageManager` is written
 ///     alongside — `{ "name": "<name>", "version": "^<exact>", "onFail":
-///     "warn" }`, replacing the prior object-form value (array form is
+///     "warn" }` (for pnpm 11+ both fields hold the bare exact version
+///     instead; see [`dev_engines_mirrors_pin`]), replacing the prior object-form value (array form is
 ///     spliced — see below) while `devEngines` siblings
 ///     (`runtime`/`os`/`cpu`/`libc`) survive.
 ///     Not duplication (the 2026-06-10 ruling that killed never-create):
@@ -708,12 +873,23 @@ pub fn write_declared_pm(
         );
     }
 
-    let range = maintain_dev_engines.then(|| format!("^{version}"));
+    // Only a pair nub writes in full mirrors: with devEngines left alone (a
+    // hand-written range `update` floats within), the hash stays on the pin.
+    let mirrors = maintain_dev_engines && dev_engines_mirrors_pin(name, version);
+    let range = maintain_dev_engines.then(|| {
+        if mirrors {
+            version.to_string()
+        } else {
+            format!("^{version}")
+        }
+    });
+    let pin = if mirrors {
+        format!("{name}@{version}")
+    } else {
+        format!("{name}@{version}+sha512.{sha512_hex}")
+    };
     let path = edit_manifest(cwd, |obj| {
-        obj.insert(
-            "packageManager".to_string(),
-            serde_json::Value::String(format!("{name}@{version}+sha512.{sha512_hex}")),
-        );
+        obj.insert("packageManager".to_string(), serde_json::Value::String(pin));
         let Some(range) = &range else { return };
         let entry = serde_json::json!({ "name": name, "version": range, "onFail": "warn" });
         let dev = obj
@@ -748,7 +924,62 @@ pub fn write_declared_pm(
     Ok(DeclaredPmWrite {
         path,
         dev_engines_range: range,
+        pin_hashed: !mirrors,
+        sha512_hex: sha512_hex.to_string(),
     })
+}
+
+/// pnpm 11 prints a warning on every command when `packageManager` and
+/// `devEngines.packageManager` disagree. Up to 11.5 it compares the pin's version
+/// (hash stripped) with the devEngines version as written; from 11.8 it also
+/// compares hashes, and a hash on one side only warns. The one pair both accept is
+/// the one pnpm's own `pnpm init` and `self-update` write: the same exact version
+/// in both fields and no hash, which pnpm records in `pnpm-lock.yaml` instead. So
+/// for pnpm 11 and later nub writes that pair; every other manager keeps the
+/// `+sha512` pin and the `^<exact>` range.
+fn dev_engines_mirrors_pin(name: &str, version: &str) -> bool {
+    name == "pnpm" && semver::Version::parse(version).is_ok_and(|v| v.major >= 11)
+}
+
+/// Whether pnpm `version` compares the hashes on `packageManager` and
+/// `devEngines.packageManager`: from 11.8 a hash on one field alone warns on
+/// every command and the same hash on both does not; 11.0 to 11.7 warn on a
+/// hash in `devEngines` and accept one on `packageManager` alone. pnpm 12
+/// accepts either. Measured with real pnpm 11.0.0 to 11.29.0 and 12.23.0.
+pub fn pnpm_compares_pin_hashes(version: &str) -> bool {
+    semver::Version::parse(version).is_ok_and(|v| v >= semver::Version::new(11, 8, 0))
+}
+
+/// Whether pnpm `version`, pinned by `devEngines.packageManager`, records its
+/// own integrity in `pnpm-lock.yaml`'s `packageManagerDependencies` on its
+/// first command, creating the lockfile when there is none. 11.1.3 is the
+/// first release that does; 11.0.0 to 11.1.2 leave the pin out of the
+/// lockfile (measured against every minor from 11.0 to 11.29, and 12.23).
+pub fn pnpm_records_own_pin(version: &str) -> bool {
+    semver::Version::parse(version).is_ok_and(|v| v >= semver::Version::new(11, 1, 3))
+}
+
+/// Drop `packageManager` from the workspace-root manifest, for a pnpm 11.1.3+
+/// project pinned by a `devEngines.packageManager` range: pnpm warns on every
+/// command when the two fields hold different versions, and the version a
+/// range resolves to lives in `pnpm-lock.yaml` instead.
+pub fn remove_package_manager_pin(cwd: &Path) -> Result<()> {
+    edit_manifest(cwd, |obj| {
+        obj.shift_remove("packageManager");
+    })?;
+    Ok(())
+}
+
+/// Whether `packageManager: pnpm@<v>` and a `devEngines.packageManager.version`
+/// form the pnpm 11+ pair [`write_declared_pm`] writes (and `pnpm init` writes):
+/// the same exact version in both, hash ignored. `nub pm update` floats such a
+/// pair within the pin's major and rewrites both, as `pnpm self-update` does,
+/// rather than reading the exact version as a range that admits nothing newer.
+/// Any other exact devEngines version is the user's constraint and stays put.
+pub fn is_pnpm_11_pair(name: &str, dev_engines_version: &str, pin_version: &str) -> bool {
+    let bare = |v: &str| v.split_once('+').map_or(v, |(b, _)| b).trim().to_string();
+    let dev = bare(dev_engines_version);
+    dev_engines_mirrors_pin(name, &dev) && dev == bare(pin_version)
 }
 
 /// Whether a `devEngines.packageManager.version` is exactly the shape nub
@@ -761,6 +992,43 @@ pub fn nub_shaped_range(range: &str) -> bool {
     range
         .strip_prefix('^')
         .is_some_and(|v| semver::Version::parse(v).is_ok())
+}
+
+/// Whether `nub pm update` rewrites `devEngines.packageManager` along with the
+/// pin, given its `range` and the `packageManager` version beside it (`None`
+/// when that field is absent). Only the pairs Nub itself writes move with the
+/// pin: a pnpm 11+ exact pair, or `^x.y.z` beside `packageManager` x.y.z with
+/// the `onFail: "warn"` Nub writes. Any other range is the user's and is kept:
+/// a bare `^x.y.z` with no `packageManager` (what `pnpm init` writes), or a
+/// caret under another `onFail` beside the hashed pin an earlier update left
+/// as its fallback. No range at all gets one.
+pub fn update_rewrites_dev_engines(
+    name: &str,
+    range: Option<&str>,
+    package_manager_version: Option<&str>,
+    on_fail: Option<&str>,
+) -> bool {
+    let Some(range) = range else {
+        return true;
+    };
+    let Some(pin) = package_manager_version else {
+        return false;
+    };
+    let bare = pin.split_once('+').map_or(pin, |(b, _)| b).trim();
+    is_pnpm_11_pair(name, range, pin)
+        || (nub_shaped_range(range)
+            && range.strip_prefix('^') == Some(bare)
+            && on_fail == Some("warn"))
+}
+
+/// The workspace-root `devEngines.packageManager.onFail`, when set.
+pub fn dev_engines_on_fail(cwd: &Path) -> Option<String> {
+    root_manifest(cwd)?
+        .get("devEngines")?
+        .get("packageManager")?
+        .get("onFail")?
+        .as_str()
+        .map(str::to_string)
 }
 
 /// Detected surface formatting of a manifest: the per-level indent unit (taken
@@ -845,11 +1113,17 @@ fn edit_manifest(
     let serialized = serialize_manifest(&manifest, &format)
         .with_context(|| format!("serializing {}", path.display()))?;
 
-    let tmp = dir.join(format!(".package.json.nub-{}.tmp", std::process::id()));
+    // A symlinked manifest (one package.json shared by several checkouts) is
+    // edited at its target: renaming over the link itself would replace it with
+    // a private copy and leave the shared file unchanged.
+    let target =
+        std::fs::canonicalize(&path).with_context(|| format!("resolving {}", path.display()))?;
+    let target_dir = target.parent().unwrap_or(&dir);
+    let tmp = target_dir.join(format!(".package.json.nub-{}.tmp", crate::rand_suffix()));
     std::fs::write(&tmp, &serialized).with_context(|| format!("writing {}", tmp.display()))?;
-    if let Err(e) = std::fs::rename(&tmp, &path) {
+    if let Err(e) = std::fs::rename(&tmp, &target) {
         let _ = std::fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("replacing {}", path.display()));
+        return Err(e).with_context(|| format!("replacing {}", target.display()));
     }
 
     Ok(path)
@@ -892,7 +1166,7 @@ fn serialize_manifest(manifest: &serde_json::Value, format: &ManifestFormat) -> 
 /// Resolve where a pin is written: the workspace root if one is above `cwd`,
 /// else the nearest project root, else `cwd`. Mirrors `manage::pin_target_dir`'s
 /// rule (a `packageManager` pin is repo-wide, like the Node pin).
-fn pin_target_dir(cwd: &Path) -> PathBuf {
+pub fn pin_target_dir(cwd: &Path) -> PathBuf {
     if let Some(project) = detect_project(cwd) {
         return project.workspace_root.unwrap_or(project.root);
     }
@@ -904,9 +1178,6 @@ fn pin_target_dir(cwd: &Path) -> PathBuf {
 /// errors naming the required `name@version` shape. The Corepack hash suffix
 /// (`yarn@4.2.2+sha512.xxxx`) is kept verbatim in `version` — resolution never
 /// lies about what was written; the engine strips it before download.
-///
-/// Public so the CLI's pin consumers parse through the SAME pin parser the
-/// `packageManager` reader uses — there is no second spec parser.
 fn parse_spec(spec: &str) -> Result<PmPin> {
     let spec = spec.trim();
     let (name, version) = spec.split_once('@').with_context(|| {
@@ -936,6 +1207,17 @@ fn is_url_version_ref(version: &str) -> bool {
     v.contains("://") || v.starts_with("git+") || v.starts_with("git@") || v.starts_with("file:")
 }
 
+/// Whether pnpm itself would drop this `packageManager` pin: pnpm 10 and later
+/// ignore a non-exact version there, while pnpm 9, npm and Yarn read one. Judged
+/// by the range's lower-bound major, the line `pnpm@10` or `pnpm@^10.2` resolves
+/// to; a version with no major (`pnpm@latest`) resolves past 10.
+fn pnpm_ignores_range(pin: &PmPin) -> bool {
+    let (Pm::Pnpm, Some(v)) = (pin.pm, pin.version.as_deref()) else {
+        return false;
+    };
+    semver::Version::parse(v.trim()).is_err() && yarn_range_major(v).is_none_or(|m| m >= 10)
+}
+
 /// Map a `(name, version)` pair to a [`PmPin`], applying the yarn classic/berry
 /// split. The version (with any hash suffix) is stored verbatim.
 fn classify(name: &str, version: Option<&str>) -> Result<PmPin> {
@@ -943,22 +1225,21 @@ fn classify(name: &str, version: Option<&str>) -> Result<PmPin> {
         "npm" => Pm::Npm,
         "pnpm" => Pm::Pnpm,
         "yarn" => {
-            // A *pinned* yarn (version present) must classify by major to pick the
-            // classic-tarball vs Berry provisioning path. A dist-tag/range whose
-            // version has no leading numeric major (`yarn@stable`, `yarn@berry`)
-            // can't be split, and Corepack requires an exact version anyway — reject
-            // it here naming the requirement, rather than silently provisioning the
-            // wrong (classic-tarball) artifact for a Berry tag. A genuinely absent
-            // version (the lockfile-inference seam) still flows through the yarnrc
-            // signal in `classify_yarn`.
-            if let Some(v) = version
-                && yarn_major(v).is_none()
-            {
-                bail!(
-                    "yarn \"{v}\" must be an exact version (e.g. yarn@4.2.2) — \
-                     dist-tags and ranges (yarn@stable, yarn@berry) are unsupported \
-                     in a yarn pin"
-                );
+            // A *pinned* yarn (version present) must classify by major to pick
+            // the `yarn` vs `@yarnpkg/cli-dist` package. An exact version or a
+            // range (`yarn@^4`, in either field, as for pnpm and npm) carries one;
+            // a dist-tag (`yarn@stable`, `yarn@berry`) can't be split, so it is
+            // rejected naming the requirement rather than silently provisioning
+            // classic for a Berry tag. A genuinely absent version (the
+            // lockfile-inference seam) still flows through the yarnrc signal in
+            // `classify_yarn`.
+            if let Some(v) = version {
+                if yarn_range_major(v).is_none() {
+                    bail!(
+                        "yarn \"{v}\" needs a numeric version or range (e.g. 4.2.2, ^4) — \
+                         dist-tags (stable, berry) can't tell classic yarn from Berry"
+                    );
+                }
             }
             classify_yarn(version, false)
         }
@@ -976,12 +1257,12 @@ fn classify(name: &str, version: Option<&str>) -> Result<PmPin> {
 ///     (`yarnrc_present`): a sibling means Berry, otherwise classic.
 ///
 /// The pinned route ([`classify`]) calls this with the version. The unpinned route
-/// does NOT reach here — it defers to whatever `yarn` is on PATH and so needs no
-/// classic/Berry split. The `None`-version arm is the seam a future
-/// provisioning-from-lockfile path would use; it is exercised by tests but has no
-/// production caller today.
+/// does NOT reach here — it defers to whatever `yarn` is on PATH, or to the
+/// lockfile's format. [`project_pm_identity`] and [`apply_yarnrc_signal`] call
+/// the `None`-version arm: a versionless yarn declaration beside a
+/// `.yarnrc.yml` is Berry.
 fn classify_yarn(version: Option<&str>, yarnrc_present: bool) -> Pm {
-    match version.and_then(yarn_major) {
+    match version.and_then(yarn_range_major) {
         Some(major) if major >= 2 => Pm::YarnBerry,
         Some(_) => Pm::Yarn,
         // No usable version: fall back to the .yarnrc.yml signal.
@@ -996,6 +1277,16 @@ fn classify_yarn(version: Option<&str>, yarnrc_present: bool) -> Pm {
 fn yarn_major(version: &str) -> Option<u32> {
     let leading: String = version.chars().take_while(|c| c.is_ascii_digit()).collect();
     leading.parse().ok()
+}
+
+/// [`yarn_major`] for a range's lower bound: `^4.5.0`, `~4.2`, `>=2 <5` and
+/// `v4` all lead with the major once the operator is stripped. An upper-bound-
+/// only range (`<5`) or a wildcard has no major and stays `None`. The CLI's
+/// classic-vs-Berry gate for `nub pm use yarn@<spec>` too.
+pub fn yarn_range_major(version: &str) -> Option<u32> {
+    yarn_major(version.trim_start_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '^' | '~' | '>' | '=' | 'v')
+    }))
 }
 
 /// Read the single `yarnPath:` key from `.yarnrc.yml` at the project root,
@@ -1040,7 +1331,7 @@ pub fn committed_yarn_path(cwd: &Path) -> Option<PathBuf> {
 /// `# comment` removed — `yarnPath: .yarn/releases/x.cjs # pinned` is the path,
 /// not `… # pinned`. Comments are only recognized on unquoted values (a `#`
 /// inside quotes is part of the path).
-fn strip_yaml_value(rest: &str) -> &str {
+pub fn strip_yaml_value(rest: &str) -> &str {
     let rest = rest.trim();
     for quote in ['"', '\''] {
         if let Some(inner) = rest.strip_prefix(quote)
@@ -1049,10 +1340,14 @@ fn strip_yaml_value(rest: &str) -> &str {
             return &inner[..end];
         }
     }
-    // Unquoted: an inline comment starts at the first ` #` (space then hash);
-    // a bare `#` mid-token is not a comment in flow scalars.
-    match rest.split_once(" #") {
-        Some((value, _comment)) => value.trim_end(),
+    // Unquoted: a comment starts at a `#` that opens the value or follows a space
+    // or a tab. A `#` inside a token is part of the value.
+    let comment = rest
+        .match_indices('#')
+        .map(|(at, _)| at)
+        .find(|&at| at == 0 || rest[..at].ends_with([' ', '\t']));
+    match comment {
+        Some(at) => rest[..at].trim_end(),
         None => rest,
     }
 }
@@ -1161,7 +1456,7 @@ mod tests {
     fn resolve_target_yarn_path_short_circuits_to_yarn_path() {
         let dir = tmpdir("target-yarnpath");
         // A committed Berry release + a Berry pin: yarnPath must win, never
-        // Provision/BerryNoYarnPath.
+        // Provision.
         write_pkg(&dir, r#"{"packageManager":"yarn@4.2.2"}"#);
         let release = dir.join(".yarn/releases");
         std::fs::create_dir_all(&release).unwrap();
@@ -1177,10 +1472,46 @@ mod tests {
     }
 
     #[test]
-    fn resolve_target_bare_berry_without_yarn_path_is_unresolvable() {
+    fn berry_pin_without_yarn_path_provisions_from_either_field() {
         let dir = tmpdir("target-berry-bare");
-        write_pkg(&dir, r#"{"packageManager":"yarn@4.2.2"}"#);
-        assert_eq!(resolve_target(&dir), Some(PmTarget::BerryNoYarnPath));
+        write_pkg(&dir, r#"{"packageManager":"yarn@4.2.2+sha512.abc"}"#);
+        assert_eq!(
+            resolve_target(&dir),
+            Some(PmTarget::Provision(PmPin {
+                pm: Pm::YarnBerry,
+                version: Some("4.2.2+sha512.abc".to_string()),
+            }))
+        );
+
+        // devEngines is range-capable: a caret range still classifies by its
+        // major, rather than being ignored as a non-exact yarn spec.
+        let dir = tmpdir("target-berry-devengines");
+        write_pkg(
+            &dir,
+            r#"{"devEngines":{"packageManager":{"name":"yarn","version":"^4.5.0"}}}"#,
+        );
+        assert_eq!(
+            resolve_target(&dir),
+            Some(PmTarget::Provision(PmPin {
+                pm: Pm::YarnBerry,
+                version: Some("^4.5.0".to_string()),
+            }))
+        );
+
+        // A name-only yarn pin has no major; a `.yarnrc.yml` beside it (a file
+        // only Berry reads) makes it Berry, and its absence leaves classic.
+        let dir = tmpdir("target-yarn-name-only");
+        write_pkg(&dir, r#"{"devEngines":{"packageManager":{"name":"yarn"}}}"#);
+        assert_eq!(resolve_pin(&dir).unwrap().pm, Pm::Yarn);
+        std::fs::write(dir.join(".yarnrc.yml"), "nodeLinker: node-modules\n").unwrap();
+        assert_eq!(resolve_pin(&dir).unwrap().pm, Pm::YarnBerry);
+        assert_eq!(
+            resolve_target(&dir),
+            Some(PmTarget::Provision(PmPin {
+                pm: Pm::YarnBerry,
+                version: None,
+            }))
+        );
     }
 
     #[test]
@@ -1237,6 +1568,31 @@ mod tests {
                 .version
                 .as_deref(),
             Some("4.2.2+sha512.abc")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_manifest_is_edited_at_its_target_and_stays_a_link() {
+        let shared = tmpdir("manifest-target");
+        write_pkg(&shared, "{\n  \"name\": \"app\"\n}\n");
+        let proj = tmpdir("manifest-link");
+        std::os::unix::fs::symlink(shared.join("package.json"), proj.join("package.json")).unwrap();
+
+        write_declared_pm("pnpm", "9.1.0", "abc", &proj, false).unwrap();
+
+        let link = std::fs::symlink_metadata(proj.join("package.json")).unwrap();
+        assert!(
+            link.file_type().is_symlink(),
+            "the link must survive the edit"
+        );
+        let target: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(shared.join("package.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            target["packageManager"].as_str(),
+            Some("pnpm@9.1.0+sha512.abc"),
+            "the shared target carries the edit"
         );
     }
 
@@ -1353,6 +1709,60 @@ mod tests {
     }
 
     #[test]
+    fn update_moves_only_the_dev_engines_ranges_nub_writes() {
+        // Nub's own pairs move with the pin.
+        assert!(update_rewrites_dev_engines(
+            "pnpm",
+            Some("^9.1.0"),
+            Some("9.1.0+sha512.ab"),
+            Some("warn")
+        ));
+        assert!(update_rewrites_dev_engines(
+            "pnpm",
+            Some("11.29.0"),
+            Some("11.29.0"),
+            Some("warn")
+        ));
+        assert!(update_rewrites_dev_engines(
+            "pnpm",
+            None,
+            Some("9.1.0"),
+            None
+        ));
+        // `pnpm init` writes a caret range with no packageManager: the user's.
+        assert!(!update_rewrites_dev_engines(
+            "pnpm",
+            Some("^11.8.0"),
+            None,
+            Some("download")
+        ));
+        // A caret over another version, or a hand-written range, stays too.
+        assert!(!update_rewrites_dev_engines(
+            "pnpm",
+            Some("^11.8.0"),
+            Some("11.29.0"),
+            Some("warn")
+        ));
+        assert!(!update_rewrites_dev_engines(
+            "pnpm",
+            Some(">=11.20.0 <12"),
+            Some("11.29.0"),
+            Some("warn")
+        ));
+        // A second update of an authored `^11.29.0` under `onFail: "ignore"`
+        // finds the hashed pin the first one left; that is not Nub's pair, which
+        // always carries `onFail: "warn"`.
+        for on_fail in [Some("ignore"), Some("download"), None] {
+            assert!(!update_rewrites_dev_engines(
+                "pnpm",
+                Some("^11.29.0"),
+                Some("11.29.0+sha512.ab"),
+                on_fail
+            ));
+        }
+    }
+
+    #[test]
     fn pin_is_read_and_written_at_the_workspace_root_from_a_member() {
         // A monorepo pins `packageManager` once at the root; a member's package.json
         // carries none. Resolving from the member must still find the root pin (read
@@ -1398,21 +1808,65 @@ mod tests {
     }
 
     #[test]
-    fn yarn_dist_tag_or_range_pin_is_rejected_naming_the_exact_version_rule() {
+    fn yarn_dist_tag_pin_is_rejected_naming_the_numeric_version_rule() {
         // A non-numeric yarn version (`yarn@stable`, `yarn@berry`) can't be split
-        // into classic-vs-Berry and Corepack requires an exact version — so the
-        // parser errors here rather than silently misclassifying it as classic and
-        // attempting a doomed classic-tarball provision.
+        // into classic-vs-Berry — so the parser errors here rather than silently
+        // misclassifying it as classic and attempting a doomed classic-tarball
+        // provision.
         for spec in ["yarn@stable", "yarn@berry"] {
             let err = parse_spec(spec).unwrap_err().to_string();
             assert!(
-                err.contains("exact version"),
-                "{spec} must be rejected naming the exact-version rule, got: {err}"
+                err.contains("dist-tags"),
+                "{spec} must be rejected naming the dist-tag rule, got: {err}"
             );
         }
-        // An exact version (even partial) still classifies fine.
-        assert_eq!(parse_spec("yarn@4").unwrap().pm, Pm::YarnBerry);
+        // An exact version classifies by its major.
+        assert_eq!(parse_spec("yarn@4.2.2").unwrap().pm, Pm::YarnBerry);
         assert_eq!(parse_spec("yarn@1.22.19").unwrap().pm, Pm::Yarn);
+    }
+
+    #[test]
+    fn package_manager_range_resolves_and_warns_only_where_pnpm_drops_it() {
+        // A range or partial version in `packageManager` resolves for npm, pnpm
+        // and Yarn alike. pnpm 10+ ignores one itself, so only those pins warn.
+        let read = |spec: &str| pin_from_manifest(&serde_json::json!({ "packageManager": spec }));
+        for spec in ["pnpm@10", "pnpm@^10.2.0", "pnpm@11", "pnpm@latest"] {
+            let r = read(spec);
+            let (pin, source) = r.pin.expect("a pnpm range must still resolve");
+            assert_eq!((pin.pm, source), (Pm::Pnpm, PinSource::PackageManager));
+            assert_eq!(
+                r.warnings,
+                vec![PinWarning::RangeInPackageManager {
+                    spec: spec.to_string()
+                }],
+                "{spec}: pnpm 10+ drops a non-exact packageManager, so nub must say so"
+            );
+            assert!(
+                r.warnings[0]
+                    .to_string()
+                    .contains("devEngines.packageManager"),
+                "the warning must point at devEngines"
+            );
+        }
+        for (spec, pm) in [
+            ("pnpm@9", Pm::Pnpm),
+            ("pnpm@^9.1.0", Pm::Pnpm),
+            ("npm@10", Pm::Npm),
+            ("yarn@1", Pm::Yarn),
+            ("yarn@^4", Pm::YarnBerry),
+            ("pnpm@10.0.0", Pm::Pnpm),
+            ("pnpm@11.5.3+sha512.ab12", Pm::Pnpm),
+        ] {
+            let r = read(spec);
+            let (pin, _) = r.pin.unwrap_or_else(|| panic!("{spec} must resolve"));
+            assert_eq!(pin.pm, pm, "{spec}");
+            assert_eq!(pin.version.as_deref(), spec.split_once('@').map(|(_, v)| v));
+            assert!(
+                r.warnings.is_empty(),
+                "{spec} must not warn: {:?}",
+                r.warnings
+            );
+        }
     }
 
     #[test]
@@ -1433,6 +1887,11 @@ mod tests {
             ".yarn/releases/with space.cjs",
             "a quoted value keeps its spaces and is taken verbatim"
         );
+        // YAML separates a comment with a space or a tab, and a `#` inside a
+        // token belongs to the value.
+        assert_eq!(strip_yaml_value(" pnp\t# linker"), "pnp");
+        assert_eq!(strip_yaml_value(" a#b # c"), "a#b");
+        assert_eq!(strip_yaml_value(" # nothing set"), "");
 
         // End to end: a commented yarnPath still resolves to the real release path.
         let dir = tmpdir("yarnpath-comment");
@@ -1451,12 +1910,12 @@ mod tests {
 
     #[test]
     fn present_but_unusable_pin_warns_once_and_resolves_unpinned() {
-        // A yarn range in `packageManager` is unusable (classify needs an exact
-        // version for the classic/Berry split) — it must resolve as unpinned WITH
-        // exactly one structured warning naming the field, the raw spec, and the
-        // reason. The warning vec holds exactly that one entry.
+        // A yarn dist-tag in `packageManager` is unusable (classify needs a major
+        // for the classic/Berry split) — it must resolve as unpinned WITH exactly
+        // one structured warning naming the field, the raw spec, and the reason.
+        // The warning vec holds exactly that one entry.
         let manifest: serde_json::Value =
-            serde_json::from_str(r#"{"packageManager":"yarn@^4"}"#).unwrap();
+            serde_json::from_str(r#"{"packageManager":"yarn@stable"}"#).unwrap();
         let resolved = pin_from_manifest(&manifest);
         assert!(
             resolved.pin.is_none(),
@@ -1470,18 +1929,19 @@ mod tests {
                     reason,
                 },
             ] => {
-                assert_eq!(spec, "yarn@^4", "the warning carries the raw spec");
+                assert_eq!(spec, "yarn@stable", "the warning carries the raw spec");
                 assert!(
-                    reason.contains("exact version"),
-                    "the reason names the exact-version rule, got: {reason}"
+                    reason.contains("dist-tags"),
+                    "the reason names the dist-tag rule, got: {reason}"
                 );
             }
             other => panic!("expected one packageManager Ignored warning, got: {other:?}"),
         }
 
-        // The same rule covers the devEngines fallback, naming its field.
+        // devEngines admits a range, but a dist-tag still can't be split into
+        // classic-vs-Berry — it warns the same way, naming its field.
         let manifest: serde_json::Value = serde_json::from_str(
-            r#"{"devEngines":{"packageManager":{"name":"yarn","version":"^4"}}}"#,
+            r#"{"devEngines":{"packageManager":{"name":"yarn","version":"stable"}}}"#,
         )
         .unwrap();
         let resolved = pin_from_manifest(&manifest);
@@ -1538,7 +1998,7 @@ mod tests {
         let dir = tmpdir("src-pkgmgr");
         write_pkg(&dir, r#"{"packageManager":"pnpm@9.1.0"}"#);
         let r = resolve_target_with_source(&dir).unwrap();
-        assert_eq!(r.source, Some(PinSource::PackageManager));
+        assert_eq!(r.source, PinSource::PackageManager);
         assert_eq!(PinSource::PackageManager.to_string(), "packageManager");
 
         // A committed yarnPath reports the yarnPath source and never reads a
@@ -1554,7 +2014,7 @@ mod tests {
         )
         .unwrap();
         let r = resolve_target_with_source(&dir).unwrap();
-        assert_eq!(r.source, Some(PinSource::YarnPath));
+        assert_eq!(r.source, PinSource::YarnPath);
         assert!(r.warnings.is_empty());
         assert_eq!(PinSource::YarnPath.to_string(), ".yarnrc.yml yarnPath");
     }
@@ -1670,6 +2130,43 @@ mod tests {
                 && version.contains("running packageManager"),
             "version-disagreement Display, got: {version}"
         );
+    }
+
+    #[test]
+    fn pnpm_11_dev_engines_repeats_the_pin() {
+        // pnpm 11 warns on every command unless packageManager and
+        // devEngines.packageManager hold the same exact version with no hash;
+        // pnpm 10 keeps the hashed pin and the caret range.
+        let dir = tmpdir("pnpm11-pair");
+        write_pkg(&dir, "{\n  \"name\": \"app\"\n}\n");
+        let write = write_declared_pm("pnpm", "11.5.3", "abc123", &dir, true).unwrap();
+        assert_eq!(write.dev_engines_range.as_deref(), Some("11.5.3"));
+        assert!(!write.pin_hashed);
+        let m: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&write.path).unwrap()).unwrap();
+        assert_eq!(m["packageManager"].as_str(), Some("pnpm@11.5.3"));
+        assert_eq!(
+            m["devEngines"]["packageManager"]["version"].as_str(),
+            Some("11.5.3"),
+            "the two fields must agree exactly, with no hash on either"
+        );
+
+        let write = write_declared_pm("pnpm", "10.12.1", "abc123", &dir, true).unwrap();
+        assert_eq!(write.dev_engines_range.as_deref(), Some("^10.12.1"));
+        assert!(write.pin_hashed);
+
+        // `nub pm update` reads that pair (also `pnpm init`'s) as moving
+        // together; a range, a different version, an older pnpm, or another
+        // manager is not that pair.
+        assert!(is_pnpm_11_pair("pnpm", "11.5.3", "11.5.3"));
+        assert!(!is_pnpm_11_pair("pnpm", "^11.5.3", "11.5.3+sha512.abc123"));
+        assert!(!is_pnpm_11_pair("pnpm", "11.5.2", "11.5.3"));
+        assert!(!is_pnpm_11_pair("pnpm", "10.12.1", "10.12.1"));
+        assert!(!is_pnpm_11_pair("npm", "10.9.2", "10.9.2"));
+
+        // A pin-only write (update under a hand-written range) keeps the hash.
+        let write = write_declared_pm("pnpm", "11.5.3", "abc123", &dir, false).unwrap();
+        assert!(write.pin_hashed);
     }
 
     #[test]
@@ -1982,10 +2479,10 @@ mod tests {
             "a committed yarnPath IS a yarn-Berry identity"
         );
 
-        // (b) A present-but-unusable spec still names its PM (and classifies
-        // yarn@^4 + no yarnrc via the version-less seam — classic here).
+        // (b) A present-but-unusable spec still names its PM (`yarn@stable` is a
+        // dist-tag with no major to classify by).
         let dir = tmpdir("ident-range");
-        write_pkg(&dir, r#"{"packageManager":"yarn@^4"}"#);
+        write_pkg(&dir, r#"{"packageManager":"yarn@stable"}"#);
         assert_eq!(
             project_pm_identity(&dir).map(|i| i.name),
             Some("yarn".to_string()),

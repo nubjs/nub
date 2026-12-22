@@ -16,6 +16,9 @@ pub struct TsCompilerOptions {
     pub jsx_fragment_factory: Option<String>,
     pub experimental_decorators: Option<bool>,
     pub emit_decorator_metadata: Option<bool>,
+    pub module: Option<String>,
+    pub es_module_interop: Option<bool>,
+    pub verbatim_module_syntax: Option<bool>,
 }
 
 impl From<nub_tsconfig::TsCompilerOptions> for TsCompilerOptions {
@@ -27,6 +30,9 @@ impl From<nub_tsconfig::TsCompilerOptions> for TsCompilerOptions {
             jsx_fragment_factory: o.jsx_fragment_factory,
             experimental_decorators: o.experimental_decorators,
             emit_decorator_metadata: o.emit_decorator_metadata,
+            module: o.module,
+            es_module_interop: o.es_module_interop,
+            verbatim_module_syntax: o.verbatim_module_syntax,
         }
     }
 }
@@ -38,16 +44,25 @@ pub struct TsconfigResult {
     pub path: Option<String>,
     pub compiler_options: Option<TsCompilerOptions>,
     pub tsconfig_hash: String,
+    /// `compilerOptions.customConditions`, merged through `extends`, verbatim.
+    pub custom_conditions: Vec<String>,
+    /// Why the config could not be read in full; empty on a clean parse.
+    pub diagnostics: Vec<String>,
+    /// A parent `nub` already settled this config's warning (`__NUB_TSCONFIG_REPORTED`).
+    pub reported_by_parent: bool,
 }
 
 /// Parse + resolve the project's tsconfig: `explicit` when the project names one, else
 /// the nearest found walking up from `dir`. Memoized per pair in `nub_tsconfig`.
-#[napi]
+#[napi(catch_unwind)]
 pub fn load_tsconfig(dir: String, explicit: Option<String>) -> TsconfigResult {
     let r = nub_tsconfig::load_tsconfig(&dir, explicit.as_deref());
     TsconfigResult {
         path: r.path,
         compiler_options: r.compiler_options.map(Into::into),
         tsconfig_hash: r.tsconfig_hash,
+        custom_conditions: r.custom_conditions,
+        diagnostics: r.diagnostics,
+        reported_by_parent: r.reported_by_parent,
     }
 }

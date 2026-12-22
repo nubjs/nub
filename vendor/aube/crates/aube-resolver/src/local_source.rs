@@ -1,7 +1,7 @@
 use crate::{Error, ResolveTask};
-use aube_lockfile::{LocalSource, LockedPackage};
+use aube_lockfile::{GitSource, LocalSource, LockedPackage, git_commits_match, git_remote_urls};
 use aube_registry::client::RegistryClient;
-use aube_util::path::normalize_lexical;
+use aube_util::path::{normalize_dep_path, normalize_lexical};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 /// deps, peers, bundled deps and platform constraints honored exactly
 /// like the registry copy of the same package would.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub(crate) struct LocalManifest {
+pub struct LocalManifest {
     pub version: String,
     pub dependencies: BTreeMap<String, String>,
     pub optional_dependencies: BTreeMap<String, String>,
@@ -24,7 +24,7 @@ pub(crate) struct LocalManifest {
 }
 
 impl LocalManifest {
-    pub(crate) fn from_package_json(pj: aube_manifest::PackageJson) -> Self {
+    pub fn from_package_json(pj: aube_manifest::PackageJson) -> Self {
         // npm accepts `"os": "linux"` as well as an array, and napi-rs
         // writes `"libc": [null]`; keep the string entries only, the
         // same normalization `aube_util::string_or_seq` gives packuments.
@@ -83,6 +83,25 @@ impl LocalManifest {
             .map(Self::from_package_json)
             .map_err(|e| e.to_string())
     }
+}
+
+/// An override value as pnpm records it for a dependency of the importer at
+/// `importer_path`. A relative `file:` or `link:` path is written from the
+/// project root in an override, and from the importer in its specifier.
+pub(crate) fn importer_specifier(value: &str, importer_path: &str) -> String {
+    let relative = |protocol: &str| {
+        let path = Path::new(value.strip_prefix(protocol)?);
+        if path.is_absolute() || path.starts_with("~") {
+            return None;
+        }
+        let importer = normalize_lexical(Path::new(importer_path));
+        let path = pathdiff::diff_paths(normalize_lexical(path), importer)?;
+        let path = normalize_dep_path(&path.to_string_lossy());
+        Some(format!("{protocol}{path}"))
+    };
+    relative("file:")
+        .or_else(|| relative("link:"))
+        .unwrap_or_else(|| value.to_string())
 }
 
 /// Rewrite a `LocalSource` whose path is relative to `importer_root`
@@ -181,7 +200,7 @@ pub fn resolve_exec_script_path(
 const MAX_RESOLVE_TARBALL_DECOMPRESSED_BYTES: u64 = 1 << 30;
 const MAX_RESOLVE_PACKAGE_JSON_BYTES: u64 = 8 * 1024 * 1024;
 
-fn read_tarball_package_json(bytes: &[u8]) -> Result<Vec<u8>, String> {
+pub fn read_tarball_package_json(bytes: &[u8]) -> Result<Vec<u8>, String> {
     read_tarball_package_json_capped(bytes, MAX_RESOLVE_TARBALL_DECOMPRESSED_BYTES)
 }
 
@@ -232,7 +251,7 @@ fn read_tarball_package_json_capped(
 /// directly. For `LocalSource::Tarball` we open the `.tgz`, find the
 /// first `*/package.json` entry, and parse its contents without
 /// extracting the rest of the archive.
-pub(crate) fn read_local_manifest(
+pub fn read_local_manifest(
     local: &LocalSource,
     importer_root: &Path,
 ) -> Result<LocalManifest, Error> {
@@ -366,6 +385,51 @@ pub(crate) fn is_non_registry_specifier(s: &str) -> bool {
     s.starts_with("file:")
 }
 
+/// Whether `held`, the source a locked edge lands on, is what `declared` asks for.
+/// One git repository has several spellings and can be stored as its hosted archive,
+/// so git compares by repository and commit. A branch or tag has no commit to compare,
+/// and the commit the lockfile pinned is what reuse is there to keep.
+pub(crate) fn source_matches_declaration(held: &LocalSource, declared: &str) -> bool {
+    fn git_source(source: &LocalSource) -> Option<GitSource> {
+        match source {
+            LocalSource::Git(git) => Some(git.clone()),
+            LocalSource::RemoteTarball(tarball) => tarball.as_hosted_git_source(),
+            _ => None,
+        }
+    }
+    let Some(declared) = LocalSource::parse(declared, Path::new("")) else {
+        return false;
+    };
+    match (git_source(held), git_source(&declared)) {
+        (Some(held), Some(declared)) => {
+            let names_a_commit = |git_ref: &&str| {
+                git_ref.len() >= 7 && git_ref.bytes().all(|b| b.is_ascii_hexdigit())
+            };
+            git_remote_urls(&held.url) == git_remote_urls(&declared.url)
+                && held.subpath == declared.subpath
+                && declared
+                    .committish
+                    .as_deref()
+                    .or(Some(declared.resolved.as_str()))
+                    .filter(names_a_commit)
+                    .is_none_or(|commit| git_commits_match(&held.resolved, commit))
+        }
+        (None, None) => held.pnpm_specifier() == declared.pnpm_specifier(),
+        _ => false,
+    }
+}
+
+/// Whether a lockfile edge holds a source rather than a registry version: a
+/// specifier, or the hashed tail of a local package's key (`file+<16 hex>`).
+pub(crate) fn edge_names_a_source(edge: &str) -> bool {
+    is_non_registry_specifier(edge)
+        || edge.split_once('+').is_some_and(|(kind, hash)| {
+            kind.bytes().all(|b| b.is_ascii_lowercase())
+                && hash.len() == 16
+                && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+}
+
 pub(crate) fn should_block_exotic_subdep(
     task: &ResolveTask,
     resolved: &BTreeMap<String, LockedPackage>,
@@ -478,6 +542,88 @@ fn read_git_package_manifest(
     })
 }
 
+/// The commit for a `#semver:<range>` git spec, as pnpm's git resolver picks
+/// it: the highest `refs/tags/[v]X.Y.Z[-pre|+build]` tag that satisfies the
+/// range (both read loosely, prereleases only when the range names one), and
+/// for an annotated tag the commit its `^{}` line points at. `refs` is
+/// `git ls-remote` output.
+fn pick_semver_tag(refs: &str, range: &str) -> Result<String, String> {
+    let parsed = aube_semver::Range::parse_loose(range)
+        .ok_or_else(|| format!("invalid semver range `{range}` in git spec"))?;
+    let mut tags: Vec<(&str, Option<&str>, Option<&str>)> = Vec::new();
+    for line in refs.lines() {
+        let Some((sha, name)) = line.split_once('\t') else {
+            continue;
+        };
+        let Some(tag) = name.trim().strip_prefix("refs/tags/") else {
+            continue;
+        };
+        let (tag, peeled) = match tag.strip_suffix("^{}") {
+            Some(tag) => (tag, true),
+            None => (tag, false),
+        };
+        if !is_version_tag(tag) {
+            continue;
+        }
+        let entry = match tags.iter().position(|(t, _, _)| *t == tag) {
+            Some(i) => &mut tags[i],
+            None => {
+                tags.push((tag, None, None));
+                tags.last_mut().expect("just pushed")
+            }
+        };
+        let sha = sha.trim();
+        if peeled {
+            entry.2 = Some(sha)
+        } else {
+            entry.1 = Some(sha)
+        }
+    }
+    let mut best: Option<(aube_semver::Version, &str)> = None;
+    for (tag, _, _) in &tags {
+        let Some(version) = aube_semver::Version::parse_loose(tag) else {
+            continue;
+        };
+        if parsed.satisfies(&version) && best.as_ref().is_none_or(|(b, _)| version > *b) {
+            best = Some((version, tag));
+        }
+    }
+    let Some((_, tag)) = best else {
+        let available: Vec<&str> = tags.iter().map(|(t, _, _)| *t).collect();
+        return Err(format!(
+            "no tag satisfies semver:{range}; available versions are: {}",
+            available.join(", ")
+        ));
+    };
+    let (_, direct, peeled) = tags
+        .iter()
+        .find(|(t, _, _)| *t == tag)
+        .expect("picked from tags");
+    Ok(peeled
+        .or(*direct)
+        .expect("a listed tag has a sha")
+        .to_string())
+}
+
+/// pnpm's tag filter, `/^v?\d+\.\d+\.\d+(?:[-+].+)?$/`.
+fn is_version_tag(tag: &str) -> bool {
+    let rest = tag.strip_prefix('v').unwrap_or(tag);
+    let mut parts = rest.splitn(3, '.');
+    let (Some(major), Some(minor), Some(tail)) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    let patch_len = tail.bytes().take_while(u8::is_ascii_digit).count();
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    digits(major)
+        && digits(minor)
+        && patch_len > 0
+        && match tail.as_bytes().get(patch_len) {
+            None => true,
+            Some(b'-' | b'+') => tail.len() > patch_len + 1,
+            Some(_) => false,
+        }
+}
+
 /// Turn a raw `GitSource` (committish parsed from the user's
 /// specifier, empty `resolved`) into a fully-resolved one by either
 /// fetching a hosted-tarball over HTTPS (github / gitlab / bitbucket
@@ -492,7 +638,9 @@ fn read_git_package_manifest(
 /// Hosted-tarball routing matches npm/pnpm semantics: the lockfile's
 /// stored `url` is canonical-identity only — even when it carries an
 /// SSH form the user has no key for, we re-derive an HTTPS URL from
-/// the `(host, owner, repo)` tuple at fetch time. Returns the
+/// the `(host, owner, repo)` tuple at fetch time, and fall back to its
+/// SSH URL when HTTPS cannot reach the repo, as a private one on a host
+/// with only an SSH key ([`aube_lockfile::git_remote_urls`]). Returns the
 /// original URL unchanged in `LocalSource::Git.url` so a subsequent
 /// `aube install` produces the same lockfile bytes (cross-tool
 /// compat with pnpm / npm / yarn).
@@ -501,30 +649,37 @@ pub(crate) async fn resolve_git_source(
     git: &aube_lockfile::GitSource,
     shallow: bool,
     client: Option<&RegistryClient>,
+    locked_tarball: impl FnOnce(&str) -> Option<(LocalSource, LocalManifest)>,
 ) -> Result<(LocalSource, LocalManifest, Option<String>), Error> {
     let original_url = git.url.clone();
     let committish = git.committish.clone();
     let subpath = git.subpath.clone();
     let hosted = aube_lockfile::parse_hosted_git(&original_url);
-    // Use the HTTPS form when talking to git for hosted hosts — the
-    // lockfile-canonical `git+ssh://git@…` URL would dial SSH and
-    // fail for users with no `~/.ssh/`. Non-hosted URLs go through
-    // unchanged so SSH-only setups keep working.
-    let runtime_url = hosted
-        .as_ref()
-        .map(|h| h.https_url())
-        .unwrap_or_else(|| original_url.clone());
+    let remotes = aube_lockfile::git_remote_urls(&original_url);
 
     // Resolve the committish to a 40-char SHA. `git_resolve_ref`
     // short-circuits on a SHA and shells `git ls-remote` for branch /
-    // tag / HEAD. Passing the rewritten HTTPS URL means hosted
+    // tag / HEAD. Trying the rewritten HTTPS URL first means hosted
     // branch/tag refs are pinnable from a host with no SSH key
     // configured.
-    let runtime_url_for_ref = runtime_url.clone();
+    let remotes_for_ref = remotes.clone();
     let committish_for_ref = committish.clone();
     let name_for_ref = name.to_string();
     let resolved_sha = tokio::task::spawn_blocking(move || -> Result<String, Error> {
-        let seed = aube_store::git_resolve_ref(&runtime_url_for_ref, committish_for_ref.as_deref())
+        if let Some(range) = committish_for_ref
+            .as_deref()
+            .and_then(|c| c.strip_prefix("semver:"))
+        {
+            let (url, refs) = aube_store::git_ls_first_remote(&remotes_for_ref)
+                .map_err(|e| Error::Registry(name_for_ref.clone(), e.to_string()))?;
+            return pick_semver_tag(&refs, range).map_err(|e| {
+                Error::Registry(
+                    name_for_ref.clone(),
+                    format!("{e} in {}", aube_util::url::redact_url(url)),
+                )
+            });
+        }
+        let seed = aube_store::git_resolve_ref(&remotes_for_ref, committish_for_ref.as_deref())
             .map_err(|e| Error::Registry(name_for_ref.clone(), e.to_string()))?;
         // Only full SHAs survive — abbreviated user-written prefixes
         // come back unchanged from `git_resolve_ref` and need to fall
@@ -541,6 +696,20 @@ pub(crate) async fn resolve_git_source(
     })??;
 
     let codeload_url = hosted.as_ref().and_then(|h| h.tarball_url(&resolved_sha));
+
+    // The lockfile already records this commit as its codeload tarball,
+    // and the store holds those bytes: the ref lookup above is all the
+    // network this resolve needs.
+    if subpath.is_none()
+        && let Some(url) = codeload_url.as_deref()
+        && let Some((local, manifest)) = locked_tarball(url)
+    {
+        let integrity = match &local {
+            LocalSource::RemoteTarball(t) => Some(t.integrity.clone()),
+            _ => None,
+        };
+        return Ok((local, manifest, integrity));
+    }
 
     // Cache hit fast path: skip the HTTPS round-trip when a prior call
     // (the resolver's earlier visit to this dep, or a previous install)
@@ -675,17 +844,16 @@ pub(crate) async fn resolve_git_source(
         }
     }
 
-    // Fallback: shallow git clone over the rewritten HTTPS URL (or the
-    // original URL for non-hosted hosts). Same `spawn_blocking` dance
-    // the original implementation used.
-    let runtime_url_for_clone = runtime_url;
+    // Fallback: shallow git clone over the rewritten HTTPS URL, then SSH
+    // (or the original URL for non-hosted hosts). Same `spawn_blocking`
+    // dance the original implementation used.
     let original_url_for_lockfile = original_url.clone();
     let resolved_sha_for_clone = resolved_sha.clone();
     let subpath_for_clone = subpath.clone();
     let name_for_clone = name.to_string();
     let (local, manifest) = tokio::task::spawn_blocking(move || -> Result<_, Error> {
         let (clone_dir, resolved) =
-            aube_store::git_shallow_clone(&runtime_url_for_clone, &resolved_sha_for_clone, shallow)
+            aube_store::git_shallow_clone(&remotes, &resolved_sha_for_clone, shallow)
                 .map_err(|e| Error::Registry(name_for_clone.clone(), e.to_string()))?;
         let pkg_root = match &subpath_for_clone {
             Some(sub) => clone_dir.join(sub),
@@ -758,6 +926,21 @@ pub(crate) async fn resolve_remote_tarball(
     ))
 }
 
+/// A remote tarball the lockfile already pins, answered from the store:
+/// the index the install saved under `(name, version, integrity)` plus
+/// the `package.json` it points at. `None` on any miss, so the caller
+/// downloads as before.
+pub(crate) fn cached_remote_tarball(
+    store: &aube_store::Store,
+    locked: &aube_lockfile::LockedPackage,
+    tarball: &aube_lockfile::RemoteTarballSource,
+) -> Option<(LocalSource, LocalManifest)> {
+    let index = store.peek_index(&locked.name, &locked.version, Some(&tarball.integrity))?;
+    let bytes = std::fs::read(&index.get("package.json")?.store_path).ok()?;
+    let manifest = LocalManifest::parse(&bytes).ok()?;
+    Some((LocalSource::RemoteTarball(tarball.clone()), manifest))
+}
+
 /// Compressed bytes read from the head of a remote tarball when probing
 /// for its manifest. npm-packed tarballs carry `package.json` as the
 /// first entry, so this is generous; a tarball that puts it later just
@@ -784,6 +967,116 @@ pub(crate) async fn probe_remote_tarball_manifest(
         .ok()?;
     let manifest_bytes = read_tarball_package_json(&prefix).ok()?;
     LocalManifest::parse(&manifest_bytes).ok()
+}
+
+#[cfg(test)]
+mod source_match_tests {
+    use super::*;
+
+    #[test]
+    fn a_local_override_is_recorded_from_its_importer() {
+        for (value, importer, recorded) in [
+            ("file:./bare", ".", "file:bare"),
+            ("link:./libs/x", "packages/a", "link:../../libs/x"),
+            ("link:../x", "packages/a", "link:../../../x"),
+            ("link:./packages/a", "packages/a", "link:."),
+            ("file:~/x", "packages/a", "file:~/x"),
+            ("^1.0.0", "packages/a", "^1.0.0"),
+        ] {
+            assert_eq!(importer_specifier(value, importer), recorded);
+            assert!(
+                aube_util::overrides::records_override(recorded, value, importer),
+                "{value} from {importer}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_held_source_matches_only_the_declaration_it_came_from() {
+        let parse = |spec: &str| LocalSource::parse(spec, Path::new("")).unwrap();
+        let tarball = parse("https://example.com/a.tgz");
+        assert!(source_matches_declaration(
+            &tarball,
+            "https://example.com/a.tgz"
+        ));
+        assert!(!source_matches_declaration(
+            &tarball,
+            "https://example.com/fork.tgz"
+        ));
+        assert!(!source_matches_declaration(&tarball, "^1.0.0"));
+        assert!(source_matches_declaration(
+            &parse("file:vendor/a"),
+            "file:./vendor/a"
+        ));
+    }
+
+    #[test]
+    fn a_held_git_source_matches_by_repository_and_commit() {
+        let sha = "98e8ff1da1a89f93d1397a24d7413ed15421c139";
+        let git = |url: &str, subpath: Option<&str>| {
+            LocalSource::Git(GitSource {
+                url: url.to_string(),
+                committish: None,
+                resolved: sha.to_string(),
+                integrity: None,
+                subpath: subpath.map(str::to_string),
+            })
+        };
+        let cloned = git("git+ssh://git@github.com/acme/child.git", None);
+        // Yarn Berry's lockfile keeps an SCP-style path after `ssh://` verbatim.
+        let berry = git("git+ssh://git@github.com:acme/child.git", None);
+        let archived = LocalSource::parse(
+            &format!("https://codeload.github.com/acme/child/tar.gz/{sha}"),
+            Path::new(""),
+        )
+        .unwrap();
+        for held in [&cloned, &berry, &archived] {
+            for declared in [
+                format!("github:acme/child#{sha}"),
+                format!("acme/child#{sha}"),
+                format!("git+ssh://git@github.com:acme/child.git#{sha}"),
+                format!("git+ssh://git@github.com/acme/child.git#{sha}"),
+                format!("git+https://github.com/acme/child.git#{}", &sha[..7]),
+                format!("https://codeload.github.com/acme/child/tar.gz/{sha}"),
+                "github:acme/child#main".to_string(),
+                "github:acme/child".to_string(),
+            ] {
+                assert!(
+                    source_matches_declaration(held, &declared),
+                    "{held:?} is what {declared} asks for"
+                );
+            }
+            for declared in [
+                format!("github:acme/fork#{sha}"),
+                "github:acme/child#0000000000000000000000000000000000000000".to_string(),
+                "https://example.com/child.tgz".to_string(),
+                "^1.0.0".to_string(),
+            ] {
+                assert!(
+                    !source_matches_declaration(held, &declared),
+                    "{held:?} is not what {declared} asks for"
+                );
+            }
+        }
+
+        let other_host = git("https://git.example.com/a.git", None);
+        assert!(source_matches_declaration(
+            &other_host,
+            "git+https://git.example.com/a.git#main"
+        ));
+        assert!(!source_matches_declaration(
+            &other_host,
+            "git+https://git.example.com/fork.git"
+        ));
+        assert!(!source_matches_declaration(
+            &git("https://git.example.com/a.git", Some("packages/a")),
+            "git+https://git.example.com/a.git"
+        ));
+        assert!(source_matches_declaration(
+            &git("git+ssh://git@git.example.com:group/a.git", None),
+            "git+ssh://git@git.example.com:group/a.git#main"
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -1127,5 +1420,46 @@ mod git_package_manifest_tests {
                 .contains("stat git package root in clone at /packages/missing"),
             "{err}"
         );
+    }
+}
+
+#[cfg(test)]
+mod semver_tag_tests {
+    use super::*;
+
+    const REFS: &str = "\
+1111111111111111111111111111111111111111\tHEAD
+1111111111111111111111111111111111111111\trefs/heads/main
+2222222222222222222222222222222222222222\trefs/tags/1.9.0
+3333333333333333333333333333333333333333\trefs/tags/v2.0.0
+4444444444444444444444444444444444444444\trefs/tags/v2.1.0
+5555555555555555555555555555555555555555\trefs/tags/v2.1.0^{}
+6666666666666666666666666666666666666666\trefs/tags/v2.2.0-beta.1
+7777777777777777777777777777777777777777\trefs/tags/v3.0.0
+8888888888888888888888888888888888888888\trefs/tags/release-2.9
+";
+
+    #[test]
+    fn picks_the_highest_satisfying_tag_and_its_peeled_commit() {
+        // v2.1.0 is annotated: the commit is its `^{}` line, not the tag object.
+        assert_eq!(pick_semver_tag(REFS, "^2.0.0").unwrap(), "5".repeat(40));
+        assert_eq!(pick_semver_tag(REFS, "~2.0.0").unwrap(), "3".repeat(40));
+        assert_eq!(pick_semver_tag(REFS, "1.x").unwrap(), "2".repeat(40));
+        // A prerelease only when the range names one on the same tuple.
+        assert_eq!(
+            pick_semver_tag(REFS, "^2.2.0-beta.0").unwrap(),
+            "6".repeat(40)
+        );
+    }
+
+    #[test]
+    fn reports_the_tags_it_could_choose_from() {
+        let err = pick_semver_tag(REFS, "^4.0.0").unwrap_err();
+        assert!(err.contains("semver:^4.0.0"), "{err}");
+        assert!(
+            err.contains("1.9.0, v2.0.0, v2.1.0, v2.2.0-beta.1, v3.0.0"),
+            "{err}"
+        );
+        assert!(!err.contains("release-2.9"), "{err}");
     }
 }

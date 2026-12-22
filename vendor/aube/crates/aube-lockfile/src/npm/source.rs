@@ -118,11 +118,21 @@ pub(super) fn npm_resolved_field(pkg: &LockedPackage) -> Option<String> {
                 format!("git+{}", git.url)
             };
             match &git.subpath {
-                Some(subpath) => Some(format!("{url}#{}&path:/{subpath}", git.resolved)),
+                Some(subpath) => Some(format!(
+                    "{url}#{}&{}",
+                    git.resolved,
+                    crate::source::subpath_fragment(subpath)
+                )),
                 None => Some(format!("{url}#{}", git.resolved)),
             }
         }
         Some(LocalSource::RemoteTarball(tarball)) => Some(tarball.url.clone()),
+        // `file:tar-1.0.0.tgz`: npm drops a leading `./`, as it does for a
+        // linked directory's path.
+        Some(tarball @ LocalSource::Tarball(_)) => {
+            let path = tarball.path_posix();
+            Some(format!("file:{}", path.strip_prefix("./").unwrap_or(&path)))
+        }
         _ => None,
     })
 }

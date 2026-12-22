@@ -85,7 +85,7 @@ pub struct EngineContext {
     /// project (e.g. honoring only the active package manager's native field).
     /// aube assigns no policy — it consumes whatever map the embedder computed,
     /// typically from `PackageJson::tagged_overrides`.
-    pub embedder_overrides: Option<BTreeMap<String, String>>,
+    pub embedder_overrides: Option<crate::overrides::OverrideMap>,
 
     /// Whether Bun's top-level `trustedDependencies` array contributes to the
     /// lifecycle build allowlist. `true` (default) preserves upstream behavior
@@ -207,6 +207,46 @@ pub struct EngineContext {
     /// posture on or off.
     pub npmrc_settings_allowlist: bool,
 
+    /// Whether a trusted `.npmrc` expands `${VAR}` as pnpm 11 does: an unset
+    /// variable reads as empty, and `${VAR-default}` / `${VAR:-default}`
+    /// supply a value. `false` (default) is npm's and pnpm 10's reading, where
+    /// an unset `${VAR}` stays as written.
+    pub npmrc_lossy_env: bool,
+
+    /// Whether a fresh resolve supplies an optional peer that a package names
+    /// only in `peerDependenciesMeta` from elsewhere in the graph, as pnpm 11
+    /// does. An embedder mirroring a pnpm 9 or 10 incumbent sets it `false`.
+    pub hoist_meta_only_peers: bool,
+
+    /// Whether a run that skips the pnpmfile (`ignorePnpmfile`) leaves the
+    /// lockfile's recorded `pnpmfileChecksum` standing, as pnpm 11 does. pnpm
+    /// 10 compares it against no checksum, so a frozen install fails; an
+    /// embedder mirroring a pnpm 9 or 10 incumbent sets it `false`.
+    pub ignored_pnpmfile_keeps_checksum: bool,
+
+    /// Whether `pnpmfileChecksum` covers a project pnpmfile that is also the
+    /// global one, as pnpm 11 does. pnpm 10 loads such a file once, as the
+    /// global, and leaves it out; an embedder mirroring a pnpm 9 or 10
+    /// incumbent sets it `false`.
+    pub global_pnpmfile_duplicate_hashed: bool,
+
+    /// Whether `--frozen-lockfile` installs a `pnpm-lock.yaml` that no longer
+    /// matches a `file:` package's manifest, as pnpm does before 11.28.7.
+    /// Refusing it is the default.
+    pub frozen_accepts_local_drift: bool,
+
+    /// The ways the project's package manager may select among the overrides
+    /// that match one dependency, which decide the specifier its lockfile
+    /// records. Every pnpm's when no version is known, as any may have written
+    /// the lockfile. Resolution applies the first.
+    pub override_selections: &'static [crate::overrides::OverrideSelection],
+
+    /// Whether a list setting's plain `key=value` line in a `.npmrc` file is
+    /// one element, as npm's `ini` reads it and pnpm keeps it:
+    /// `public-hoist-pattern=a,b` is the single pattern `a,b`. An embedder
+    /// playing pnpm sets it; off, the value splits on its commas.
+    pub npmrc_lists_verbatim: bool,
+
     /// Whether the invoking package's `.npmrc` layers over the workspace
     /// root's; see [`WorkspaceNpmrc`]. Both layers are project-scope, so both
     /// keep the project trust tier.
@@ -269,10 +309,11 @@ pub struct EngineContext {
     /// mirroring another package manager.
     pub read_manifest_root_config: bool,
 
-    /// Whether the cwd-default `.pnpmfile` is detected. `true` (default) is
-    /// upstream. An embedder under a non-pnpm incumbent sets `false`: a stray
-    /// `.pnpmfile` is another tool's resolution-shaping config and is not
-    /// honored. Explicit `pnpmfilePath` overrides are unaffected.
+    /// Whether the cwd-default `.pnpmfile` is detected and the `pnpmfile` /
+    /// `globalPnpmfile` settings are read. `true` (default) is upstream. An
+    /// embedder under a non-pnpm incumbent sets `false`: a pnpmfile is
+    /// another tool's resolution-shaping config and is not honored. A path
+    /// named on the command line is unaffected.
     pub pnpmfile_default_enabled: bool,
 
     /// Additional user-scope `.npmrc`-shaped entries supplied by an embedder.
@@ -503,6 +544,13 @@ impl Default for EngineContext {
             read_layout_from_workspace_yaml: true,
             read_pnpm_config_env_registry: false,
             npmrc_settings_allowlist: false,
+            npmrc_lossy_env: false,
+            hoist_meta_only_peers: true,
+            ignored_pnpmfile_keeps_checksum: true,
+            global_pnpmfile_duplicate_hashed: true,
+            frozen_accepts_local_drift: false,
+            override_selections: &crate::overrides::OverrideSelection::ALL,
+            npmrc_lists_verbatim: false,
             workspace_npmrc: WorkspaceNpmrc::RootBeneathMember,
             invocation_dir: None,
             read_yarn_config: false,

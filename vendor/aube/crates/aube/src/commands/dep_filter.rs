@@ -12,8 +12,7 @@ pub(crate) enum DepFilter {
 }
 
 impl DepFilter {
-    /// Collapse the two mutually-exclusive boolean flags into a filter.
-    /// `(true, _)` wins because clap enforces `conflicts_with = "dev"`.
+    /// Collapse the two boolean flags into a filter. `prod` wins, as in pnpm.
     pub(crate) fn from_flags(prod: bool, dev: bool) -> Self {
         match (prod, dev) {
             (true, _) => Self::ProdOnly,

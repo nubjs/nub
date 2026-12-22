@@ -1,0 +1,54 @@
+{
+  "name": "app",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "app",
+      "version": "1.0.0",
+      "dependencies": {
+        "dep": "file:./dep",
+        "outside": "file:../outside"
+      }
+    },
+    "../outside": {
+      "version": "1.0.0",
+      "dependencies": {
+        "util": "file:../app/util"
+      }
+    },
+    "dep": {
+      "version": "1.0.0",
+      "dependencies": {
+        "util": "file:../util"
+      },
+      "devDependencies": {
+        "leaf": "file:./leaf"
+      }
+    },
+    "dep/leaf": {
+      "version": "1.0.0",
+      "dev": true
+    },
+    "node_modules/dep": {
+      "resolved": "dep",
+      "link": true
+    },
+    "node_modules/leaf": {
+      "resolved": "dep/leaf",
+      "link": true
+    },
+    "node_modules/outside": {
+      "resolved": "../outside",
+      "link": true
+    },
+    "node_modules/util": {
+      "resolved": "util",
+      "link": true
+    },
+    "util": {
+      "version": "1.0.0"
+    }
+  }
+}

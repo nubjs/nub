@@ -1,0 +1,2958 @@
+//! What an install links from a lockfile that leaves something out, and what
+//! later commands make of that tree. The registry is in-process.
+
+use aube_lockfile::LockfileKind;
+use base64::Engine as _;
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha512};
+use std::collections::{BTreeMap, HashMap};
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread;
+use std::time::Duration;
+
+/// `name@version` specs throughout, and every range is that exact version.
+#[derive(Clone, Copy, Default)]
+struct Package {
+    spec: &'static str,
+    dependencies: &'static [&'static str],
+    peers: &'static [&'static str],
+    /// Peers named in `peerDependenciesMeta` alone.
+    meta_peers: &'static [&'static str],
+    optional: &'static [&'static str],
+    /// The `os` list its manifest declares.
+    os: &'static [&'static str],
+    source: &'static str,
+    /// Has a `postinstall` that writes a `built` file.
+    builds: bool,
+    /// The program its `postinstall` runs, when that is another one.
+    postinstall: &'static str,
+}
+
+fn split(spec: &str) -> (&str, &str) {
+    spec.rsplit_once('@').unwrap()
+}
+
+fn ranges(specs: &[&str]) -> Map<String, Value> {
+    specs
+        .iter()
+        .map(|spec| (split(spec).0.to_string(), split(spec).1.into()))
+        .collect()
+}
+
+fn optional(names: &[&str]) -> Map<String, Value> {
+    names
+        .iter()
+        .map(|name| (name.to_string(), json!({ "optional": true })))
+        .collect()
+}
+
+struct Registry {
+    root: PathBuf,
+    url: String,
+    packages: Vec<Package>,
+    integrity: HashMap<&'static str, String>,
+    stop: Arc<AtomicBool>,
+    server: Option<thread::JoinHandle<()>>,
+}
+
+impl Registry {
+    fn start(packages: &[Package]) -> Self {
+        let root = tmpdir();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+
+        let mut responses = HashMap::new();
+        let mut integrities = HashMap::new();
+        let mut packuments: BTreeMap<&str, Map<String, Value>> = BTreeMap::new();
+        for pkg in packages {
+            let (name, version) = split(pkg.spec);
+            let src = root.join("src").join(pkg.spec).join("package");
+            std::fs::create_dir_all(&src).unwrap();
+            let mut manifest = json!({
+                "name": name,
+                "version": version,
+                "dependencies": ranges(pkg.dependencies),
+                "peerDependencies": ranges(pkg.peers),
+                "peerDependenciesMeta": optional(pkg.meta_peers),
+                "optionalDependencies": ranges(pkg.optional),
+            });
+            if !pkg.os.is_empty() {
+                manifest["os"] = json!(pkg.os);
+            }
+            if pkg.builds {
+                manifest["scripts"] = json!({
+                    "postinstall": "node -e \"require('fs').writeFileSync('built','')\"",
+                });
+            }
+            if !pkg.postinstall.is_empty() {
+                manifest["scripts"] = json!({ "postinstall": "node build.js" });
+                std::fs::write(src.join("build.js"), pkg.postinstall).unwrap();
+            }
+            std::fs::write(src.join("package.json"), manifest.to_string()).unwrap();
+            std::fs::write(src.join("index.js"), pkg.source).unwrap();
+            let status = Command::new("tar")
+                .args(["-czf", "package.tgz", "package"])
+                .current_dir(src.parent().unwrap())
+                .status()
+                .expect("failed to spawn tar");
+            assert!(status.success(), "tar must pack {}", pkg.spec);
+            let tarball = std::fs::read(src.parent().unwrap().join("package.tgz")).unwrap();
+            let integrity = format!(
+                "sha512-{}",
+                base64::engine::general_purpose::STANDARD.encode(Sha512::digest(&tarball))
+            );
+            let path = format!("{name}/-/{name}-{version}.tgz");
+            manifest["hasInstallScript"] = (pkg.builds || !pkg.postinstall.is_empty()).into();
+            manifest["dist"] = json!({ "tarball": format!("{url}{path}"), "integrity": integrity });
+            integrities.insert(pkg.spec, integrity);
+            let versions = packuments.entry(name).or_default();
+            versions.insert(version.to_string(), manifest);
+            responses.insert(format!("/{path}"), tarball);
+        }
+        for (name, versions) in packuments {
+            let latest = versions.keys().next_back().unwrap().clone();
+            let time: Map<String, Value> = versions
+                .keys()
+                .map(|version| (version.clone(), "2020-01-01T00:00:00.000Z".into()))
+                .collect();
+            let packument = json!({
+                "name": name,
+                "dist-tags": { "latest": latest },
+                "versions": versions,
+                "time": time,
+            });
+            responses.insert(format!("/{name}"), serde_json::to_vec(&packument).unwrap());
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = stop.clone();
+        let responses = Arc::new(responses);
+        let server = thread::spawn(move || {
+            while !server_stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let responses = responses.clone();
+                        thread::spawn(move || {
+                            let _ = serve_one(stream, &responses);
+                        });
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("registry fixture failed: {error}"),
+                }
+            }
+        });
+        Self {
+            root,
+            url,
+            packages: packages.to_vec(),
+            integrity: integrities,
+            stop,
+            server: Some(server),
+        }
+    }
+
+    /// A lockfile of every package whose spec is in `specs`, as its package
+    /// manager writes it, for a project with the `direct` dependencies.
+    fn lockfile(&self, kind: LockfileKind, direct: &[&str], specs: &[&str]) -> String {
+        let locked = self.packages.iter().filter(|p| specs.contains(&p.spec));
+        let tarball = |spec: &str| {
+            let (name, version) = split(spec);
+            format!("{}{name}/-/{name}-{version}.tgz", self.url)
+        };
+        let section = |title: &str, specs: &[&str], range: &dyn Fn(&str) -> String| {
+            let lines: String = specs
+                .iter()
+                .map(|spec| format!("    {}{}\n", split(spec).0, range(split(spec).1)))
+                .collect();
+            match specs {
+                [] => String::new(),
+                _ => format!("  {title}:\n{lines}"),
+            }
+        };
+        match kind {
+            LockfileKind::Yarn => {
+                let blocks: String = locked
+                    .map(|pkg| {
+                        let (spec, version) = (pkg.spec, split(pkg.spec).1);
+                        format!(
+                            "\n{spec}:\n  version \"{version}\"\n  resolved \"{}\"\n  integrity {}\n{}",
+                            tarball(spec),
+                            self.integrity[spec],
+                            section("dependencies", pkg.dependencies, &|v| format!(" \"{v}\"")),
+                        )
+                    })
+                    .collect();
+                format!("# yarn lockfile v1\n\n{blocks}")
+            }
+            LockfileKind::YarnBerry => {
+                let npm = |v: &str| format!(": \"npm:{v}\"");
+                let blocks: String = locked
+                    .map(|pkg| {
+                        let (name, version) = split(pkg.spec);
+                        let meta: String = pkg
+                            .meta_peers
+                            .iter()
+                            .map(|peer| format!("    {peer}:\n      optional: true\n"))
+                            .collect();
+                        format!(
+                            "\n\"{name}@npm:{version}\":\n  version: {version}\n  resolution: \"{name}@npm:{version}\"\n{}{}{}  languageName: node\n  linkType: hard\n",
+                            section("dependencies", pkg.dependencies, &npm),
+                            section("peerDependencies", pkg.peers, &|v| format!(": {v}")),
+                            match pkg.meta_peers {
+                                [] => String::new(),
+                                _ => format!("  peerDependenciesMeta:\n{meta}"),
+                            },
+                        )
+                    })
+                    .collect();
+                format!(
+                    "__metadata:\n  version: 8\n  cacheKey: 10c0\n{blocks}\n\"app@workspace:.\":\n  version: 0.0.0-use.local\n  resolution: \"app@workspace:.\"\n{}  languageName: unknown\n  linkType: soft\n",
+                    section("dependencies", direct, &npm),
+                )
+            }
+            LockfileKind::Npm => {
+                let mut packages = Map::new();
+                packages.insert(
+                    String::new(),
+                    json!({ "name": "app", "version": "1.0.0", "dependencies": ranges(direct) }),
+                );
+                for pkg in locked {
+                    let (name, version) = split(pkg.spec);
+                    packages.insert(
+                        format!("node_modules/{name}"),
+                        json!({
+                            "version": version,
+                            "resolved": tarball(pkg.spec),
+                            "integrity": self.integrity[pkg.spec],
+                            "dependencies": ranges(pkg.dependencies),
+                            "peerDependencies": ranges(pkg.peers),
+                            "peerDependenciesMeta": optional(pkg.meta_peers),
+                        }),
+                    );
+                }
+                json!({ "name": "app", "version": "1.0.0", "lockfileVersion": 3, "packages": packages })
+                    .to_string()
+            }
+            // As pnpm writes it: a peer none of a package's ancestors provide
+            // gets no edge.
+            LockfileKind::Pnpm => {
+                let locked: Vec<&Package> = locked.collect();
+                let importer: String = direct
+                    .iter()
+                    .map(|spec| {
+                        let (name, version) = split(spec);
+                        format!("      {name}:\n        specifier: {version}\n        version: {version}\n")
+                    })
+                    .collect();
+                let packages: String = locked
+                    .iter()
+                    .map(|pkg| {
+                        let peers: String = pkg
+                            .peers
+                            .iter()
+                            .map(|spec| format!("      {}: '{}'\n", split(spec).0, split(spec).1))
+                            .chain(
+                                pkg.meta_peers
+                                    .iter()
+                                    .map(|name| format!("      {name}: '*'\n")),
+                            )
+                            .collect();
+                        let meta: String = pkg
+                            .meta_peers
+                            .iter()
+                            .map(|name| format!("      {name}:\n        optional: true\n"))
+                            .collect();
+                        format!(
+                            "\n  {}:\n    resolution: {{integrity: {}}}\n{}{}",
+                            pkg.spec,
+                            self.integrity[pkg.spec],
+                            match peers.as_str() {
+                                "" => String::new(),
+                                _ => format!("    peerDependencies:\n{peers}"),
+                            },
+                            match meta.as_str() {
+                                "" => String::new(),
+                                _ => format!("    peerDependenciesMeta:\n{meta}"),
+                            },
+                        )
+                    })
+                    .collect();
+                let snapshots: String = locked
+                    .iter()
+                    .map(|pkg| match pkg.dependencies {
+                        [] => format!("\n  {}: {{}}\n", pkg.spec),
+                        deps => {
+                            let edges: String = deps
+                                .iter()
+                                .map(|spec| format!("      {}: {}\n", split(spec).0, split(spec).1))
+                                .collect();
+                            format!("\n  {}:\n    dependencies:\n{edges}", pkg.spec)
+                        }
+                    })
+                    .collect();
+                format!(
+                    "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: false\n\nimporters:\n\n  .:\n    dependencies:\n{importer}\npackages:\n{packages}\nsnapshots:\n{snapshots}"
+                )
+            }
+            LockfileKind::Aube | LockfileKind::NpmShrinkwrap | LockfileKind::Bun => {
+                unreachable!("no test locks a project with it")
+            }
+        }
+    }
+
+    fn project(&self) -> Project {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let project = Project {
+            dir: self.root.join(format!("project-{seq}")),
+            home: self.root.join("home"),
+        };
+        std::fs::create_dir_all(&project.dir).unwrap();
+        project.write(
+            ".npmrc",
+            &format!("registry={}\nfetch-retries=0\n", self.url),
+        );
+        project
+    }
+
+    /// A Yarn 1 project with this `package.json`, locking `specs`.
+    fn yarn_project(&self, manifest: Value, specs: &[&str]) -> Project {
+        let project = self.project();
+        project.write("package.json", &manifest.to_string());
+        project.write("yarn.lock", &self.lockfile(LockfileKind::Yarn, &[], specs));
+        project
+    }
+}
+
+impl Drop for Registry {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(server) = self.server.take() {
+            let _ = server.join();
+        }
+    }
+}
+
+/// Half-closes and drains, since closing a socket with unread bytes aborts the
+/// response; BSD `accept` inherits the listener's non-blocking flag.
+fn serve_one(mut stream: TcpStream, responses: &HashMap<String, Vec<u8>>) -> std::io::Result<()> {
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+    let mut buf = [0_u8; 4096];
+    let mut request = Vec::new();
+    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+        match stream.read(&mut buf)? {
+            0 => break,
+            size => request.extend_from_slice(&buf[..size]),
+        }
+    }
+    let request = String::from_utf8_lossy(&request);
+    let path = request.split_whitespace().nth(1).unwrap_or("/");
+    let (status, body) = match responses.get(path) {
+        Some(body) => ("200 OK", body.as_slice()),
+        None => ("404 Not Found", b"not found".as_slice()),
+    };
+    let headers = format!(
+        "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(headers.as_bytes())?;
+    stream.write_all(body)?;
+    stream.flush()?;
+    stream.shutdown(Shutdown::Write)?;
+    while stream.read(&mut buf)? > 0 {}
+    Ok(())
+}
+
+fn tmpdir() -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "nub-lockfile-linking-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+struct Project {
+    dir: PathBuf,
+    home: PathBuf,
+}
+
+impl Project {
+    fn write(&self, file: &str, text: &str) {
+        std::fs::write(self.dir.join(file), text).unwrap();
+    }
+
+    fn nub(&self, args: &[&str]) -> String {
+        let out = self.run(args);
+        assert!(
+            out.status.success(),
+            "nub {args:?} failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// The stderr of a `nub` command that must fail.
+    fn nub_fails(&self, args: &[&str]) -> String {
+        let out = self.run(args);
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(!out.status.success(), "nub {args:?} must fail:\n{stderr}");
+        stderr
+    }
+
+    fn run(&self, args: &[&str]) -> std::process::Output {
+        self.command(args)
+            // Turns the global virtual store off, so `node_modules` holds its
+            // own copies and outlives the store.
+            .env("CI", "true")
+            .output()
+            .expect("spawn nub")
+    }
+
+    /// [`Self::nub`] with the global virtual store on.
+    fn nub_shared_store(&self, args: &[&str]) {
+        let out = self
+            .command(args)
+            .env_remove("CI")
+            .output()
+            .expect("spawn nub");
+        assert!(
+            out.status.success(),
+            "nub {args:?} failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_nub"));
+        command
+            .args(args)
+            .current_dir(&self.dir)
+            .env_remove("NODE_COMPAT")
+            .env("HOME", &self.home)
+            .env("USERPROFILE", &self.home)
+            .env("XDG_CONFIG_HOME", self.home.join("config"))
+            .env("XDG_DATA_HOME", self.home.join("data"))
+            .env("XDG_CACHE_HOME", self.home.join("cache"))
+            .env("NUB_SELF_SHIM", "0");
+        command
+    }
+
+    fn load(&self, name: &str) -> String {
+        let out = Command::new("node")
+            .args(["-p", &format!("require({name:?})")])
+            .current_dir(&self.dir)
+            .output()
+            .expect("spawn node");
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout).trim(),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    }
+
+    fn entry(&self, name: &str) -> PathBuf {
+        self.dir.join("node_modules/.store").join(name)
+    }
+
+    /// The version of the package at every path in the hoisted tree.
+    fn tree(&self) -> BTreeMap<String, String> {
+        fn walk(nm: &Path, at: &str, tree: &mut BTreeMap<String, String>) {
+            for entry in std::fs::read_dir(nm).into_iter().flatten().flatten() {
+                let name = entry.file_name().into_string().unwrap();
+                let Ok(manifest) = std::fs::read(entry.path().join("package.json")) else {
+                    continue;
+                };
+                let manifest: Value = serde_json::from_slice(&manifest).unwrap();
+                let at = format!("{at}/{name}");
+                walk(&entry.path().join("node_modules"), &at, tree);
+                tree.insert(at, manifest["version"].as_str().unwrap().to_string());
+            }
+        }
+        let mut tree = BTreeMap::new();
+        walk(&self.dir.join("node_modules"), "", &mut tree);
+        tree
+    }
+}
+
+/// `first` has the devDependency `second` as a peer, and `second` has the
+/// devDependency `third`, so each one's tarball is what brings the next into a
+/// `--prod` selection. The tree then loses its store, as a copied one does.
+#[test]
+fn a_cold_prod_install_follows_a_chain_of_peers() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "first@1.0.0",
+            peers: &["second@1.0.0"],
+            source: "module.exports = 'first ' + require('second');",
+            ..Default::default()
+        },
+        Package {
+            spec: "second@1.0.0",
+            peers: &["third@1.0.0"],
+            source: "module.exports = 'second ' + require('third');",
+            ..Default::default()
+        },
+        Package {
+            spec: "third@1.0.0",
+            source: "module.exports = 'third';",
+            ..Default::default()
+        },
+    ]);
+    let project = registry.yarn_project(
+        json!({
+            "name": "app", "version": "1.0.0", "private": true,
+            "dependencies": { "first": "1.0.0" },
+            "devDependencies": { "second": "1.0.0", "third": "1.0.0" },
+        }),
+        &["first@1.0.0", "second@1.0.0", "third@1.0.0"],
+    );
+    project.nub(&["install", "--prod", "--frozen-lockfile"]);
+    assert_eq!(project.load("first"), "first second third");
+    std::fs::remove_dir_all(&project.home).unwrap();
+    project.nub(&["prune", "--prod"]);
+    assert_eq!(project.load("first"), "first second third");
+}
+
+/// A Docker stage that copies `node_modules` without the store has no manifest
+/// to read peers from, and the directory's name doesn't carry them either. The
+/// project declares Yarn beside another tool's lockfile.
+#[test]
+fn prune_without_a_store_keeps_a_package_in_a_hashed_directory() {
+    const LONG: &str = "a-transitive-package-whose-name-is-so-long-that-the-directory-it-is-linked-into-has-to-be-truncated-and-hashed@1.0.0";
+    let registry = Registry::start(&[
+        Package {
+            spec: "parent@1.0.0",
+            dependencies: &[LONG],
+            source: "module.exports = 'parent ' + require(Object.keys(require('./package.json').dependencies)[0]);",
+            ..Default::default()
+        },
+        Package {
+            spec: LONG,
+            peers: &["provider@1.0.0"],
+            source: "module.exports = 'long ' + require('provider');",
+            ..Default::default()
+        },
+        Package {
+            spec: "provider@1.0.0",
+            source: "module.exports = 'provider';",
+            ..Default::default()
+        },
+    ]);
+    let project = registry.yarn_project(
+        json!({
+            "name": "app", "version": "1.0.0", "private": true,
+            "packageManager": "yarn@1.22.22",
+            "dependencies": { "parent": "1.0.0", "provider": "1.0.0" },
+        }),
+        &[LONG, "parent@1.0.0", "provider@1.0.0"],
+    );
+    project.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
+    project.nub(&["install", "--frozen-lockfile"]);
+    assert_eq!(project.load("parent"), "parent long provider");
+    assert!(
+        !project.entry(&format!("{LONG}_provider@1.0.0")).exists(),
+        "the name must be long enough to be hashed"
+    );
+
+    std::fs::remove_dir_all(&project.home).unwrap();
+    project.nub(&["prune"]);
+    assert_eq!(project.load("parent"), "parent long provider");
+}
+
+/// An offline install skips an optional dependency that isn't in the store, so
+/// what it links has no peer on it. `prune` goes by that, not by the peer the
+/// lockfile would give a complete install.
+#[test]
+fn prune_after_an_offline_install_keeps_what_it_linked() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "consumer@1.0.0",
+            peers: &["provider@1.0.0"],
+            source: "module.exports = 'consumer';",
+            ..Default::default()
+        },
+        Package {
+            spec: "provider@1.0.0",
+            source: "module.exports = 'provider';",
+            ..Default::default()
+        },
+    ]);
+    let seed = registry.yarn_project(
+        json!({
+            "name": "seed", "version": "1.0.0", "private": true,
+            "dependencies": { "consumer": "1.0.0" },
+        }),
+        &["consumer@1.0.0"],
+    );
+    seed.nub(&["install", "--frozen-lockfile"]);
+
+    let project = registry.yarn_project(
+        json!({
+            "name": "app", "version": "1.0.0", "private": true,
+            "dependencies": { "consumer": "1.0.0" },
+            "optionalDependencies": { "provider": "1.0.0" },
+        }),
+        &["consumer@1.0.0", "provider@1.0.0"],
+    );
+    project.nub(&["install", "--offline", "--frozen-lockfile"]);
+    assert!(
+        project.entry("consumer@1.0.0").exists(),
+        "the provider must be skipped, or the prune below has nothing to get wrong"
+    );
+    project.nub(&["prune"]);
+    assert_eq!(project.load("consumer"), "consumer");
+
+    // The skip isn't remembered as complete: the next install links it.
+    project.nub(&["install", "--frozen-lockfile"]);
+    assert!(project.entry("consumer@1.0.0_provider@1.0.0").exists());
+}
+
+/// A package can name an optional peer in `peerDependenciesMeta` alone, as
+/// `@typescript-eslint/eslint-plugin` does `typescript`.
+#[test]
+fn a_peer_named_only_in_peer_dependencies_meta_is_linked() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "consumer@1.0.0",
+            meta_peers: &["provider"],
+            ..Default::default()
+        },
+        Package {
+            spec: "provider@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    let specs = ["consumer@1.0.0", "provider@1.0.0"];
+    for kind in [
+        LockfileKind::Yarn,
+        LockfileKind::YarnBerry,
+        LockfileKind::Npm,
+    ] {
+        let project = registry.project();
+        let manifest = json!({
+            "name": "app", "version": "1.0.0", "private": true, "dependencies": ranges(&specs),
+        });
+        project.write("package.json", &manifest.to_string());
+        let lockfile = registry.lockfile(kind, &specs, &specs);
+        project.write(kind.filename(), &lockfile);
+        if kind == LockfileKind::YarnBerry {
+            project.write(".yarnrc.yml", "nodeLinker: node-modules\n");
+        }
+        project.nub(&["install", "--frozen-lockfile"]);
+        let linked = project.entry("consumer@1.0.0_provider@1.0.0");
+        assert!(
+            linked.join("node_modules/provider/package.json").exists(),
+            "{kind:?}: consumer must be linked to provider"
+        );
+        assert_eq!(
+            std::fs::read_to_string(project.dir.join(kind.filename())).unwrap(),
+            lockfile,
+            "{kind:?}: the lockfile must not change"
+        );
+    }
+}
+
+/// A package in the global virtual store can't see the project's hidden
+/// hoist, which is where pnpm leaves it to find an optional peer none of its
+/// ancestors provide, as `debug` finds `supports-color`. It is linked to the
+/// copy the hoist would have shown it, and the lockfile doesn't change.
+#[test]
+fn an_optional_peer_no_ancestor_provides_is_linked_in_the_shared_store() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "user@1.0.0",
+            dependencies: &["dbg@1.0.0"],
+            source: "module.exports = require('dbg');",
+            ..Default::default()
+        },
+        Package {
+            spec: "dbg@1.0.0",
+            meta_peers: &["color"],
+            source: "try { module.exports = require('color'); } catch { module.exports = 'none'; }",
+            ..Default::default()
+        },
+        Package {
+            spec: "other@1.0.0",
+            dependencies: &["color@1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "color@1.0.0",
+            source: "module.exports = 'color';",
+            ..Default::default()
+        },
+    ]);
+    let specs = ["user@1.0.0", "dbg@1.0.0", "other@1.0.0", "color@1.0.0"];
+    let manifest = json!({
+        "name": "app", "version": "1.0.0", "private": true,
+        "dependencies": ranges(&["user@1.0.0", "other@1.0.0"]),
+    });
+    let lockfile = registry.lockfile(LockfileKind::Pnpm, &["user@1.0.0", "other@1.0.0"], &specs);
+    let project = |store: bool, settings: &str| {
+        let project = registry.project();
+        let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+        project.write(".npmrc", &format!("{npmrc}{settings}"));
+        project.write("package.json", &manifest.to_string());
+        project.write("pnpm-lock.yaml", &lockfile);
+        let install = ["install", "--frozen-lockfile"];
+        if store {
+            project.nub_shared_store(&install);
+        } else {
+            project.nub(&install);
+        }
+        project
+    };
+    // The hoist decides, in either layout.
+    for (settings, expected) in [
+        ("", "color"),
+        ("hoist=false\n", "none"),
+        ("hoist-pattern[]=*\nhoist-pattern[]=!color\n", "none"),
+    ] {
+        let control = project(false, settings);
+        assert_eq!(
+            control.load("user"),
+            expected,
+            "{settings:?} through the hidden hoist"
+        );
+        let project = project(true, settings);
+        assert_eq!(
+            project.load("user"),
+            expected,
+            "{settings:?} in the shared store"
+        );
+    }
+
+    let project = project(true, "");
+    assert_eq!(
+        std::fs::read_to_string(project.dir.join("pnpm-lock.yaml")).unwrap(),
+        lockfile,
+        "the lockfile must not change"
+    );
+    project.nub_shared_store(&["prune"]);
+    assert_eq!(project.load("user"), "color", "after prune");
+
+    // A tree an older version linked: its entry for `dbg` has no `color`,
+    // and its state records no links revision. The store's entries are
+    // junctions on Windows.
+    #[cfg(unix)]
+    {
+        // Each entry links its dependencies' entries in the store, so an
+        // older `user` links an older `dbg`.
+        let store = project.dir.join("node_modules/.store");
+        let shared = store.join(std::fs::read_link(store.join("dbg@1.0.0")).unwrap());
+        let old = |name: &str| shared.parent().unwrap().join(format!("{name}-older"));
+        for name in ["user", "dbg"] {
+            let files = old(name).join("node_modules").join(name);
+            std::fs::create_dir_all(&files).unwrap();
+            let entry = store.join(format!("{name}@1.0.0/node_modules/{name}"));
+            for file in std::fs::read_dir(entry).unwrap().flatten() {
+                std::fs::copy(file.path(), files.join(file.file_name())).unwrap();
+            }
+        }
+        std::os::unix::fs::symlink(
+            old("dbg").join("node_modules/dbg"),
+            old("user").join("node_modules/dbg"),
+        )
+        .unwrap();
+        for name in ["user", "dbg"] {
+            let entry = store.join(format!("{name}@1.0.0"));
+            std::fs::remove_file(&entry).unwrap();
+            std::os::unix::fs::symlink(old(name), &entry).unwrap();
+        }
+        assert_eq!(project.load("user"), "none");
+        // The state that older tree's install wrote.
+        fn forget(json: &mut Value, dir: &std::path::Path) {
+            match json {
+                Value::Object(fields) => {
+                    fields.remove("links_revision");
+                    if let Some(Value::Object(links)) = fields.get_mut("gvs_nested_links") {
+                        links.retain(|path, _| !path.ends_with("/color"));
+                        for (path, target) in links.iter_mut() {
+                            let actual = std::fs::read_link(dir.join(path)).unwrap();
+                            *target = Value::from(actual.to_str().unwrap());
+                        }
+                    }
+                    fields.values_mut().for_each(|json| forget(json, dir));
+                }
+                Value::Array(items) => items.iter_mut().for_each(|json| forget(json, dir)),
+                _ => {}
+            }
+        }
+        let state = project.dir.join("node_modules/.store/.nub-state");
+        for file in ["fresh.json", "state.json"] {
+            let Ok(text) = std::fs::read_to_string(state.join(file)) else {
+                continue;
+            };
+            let mut json: Value = serde_json::from_str(&text).unwrap();
+            forget(&mut json, &project.dir);
+            std::fs::write(state.join(file), json.to_string()).unwrap();
+        }
+        project.nub_shared_store(&["install", "--frozen-lockfile"]);
+        assert_eq!(project.load("user"), "color", "after upgrading");
+    }
+}
+
+/// `public-hoist-pattern` links the packages it matches into the root
+/// `node_modules`, a workspace member nothing depends on included, and
+/// `prune` keeps them there.
+#[test]
+fn prune_keeps_what_public_hoist_pattern_hoists() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "parent@1.0.0",
+            dependencies: &["child@1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "child@1.0.0",
+            source: "module.exports = 'child';",
+            ..Default::default()
+        },
+    ]);
+    for store in [false, true] {
+        let project = registry.project();
+        let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+        project.write(
+            ".npmrc",
+            &format!("{npmrc}public-hoist-pattern[]=child\npublic-hoist-pattern[]=@app/ui\n"),
+        );
+        let manifest = json!({
+            "name": "app", "version": "1.0.0", "private": true,
+            "dependencies": ranges(&["parent@1.0.0"]),
+        });
+        project.write("package.json", &manifest.to_string());
+        project.write("pnpm-workspace.yaml", "packages:\n  - ui\n");
+        std::fs::create_dir_all(project.dir.join("ui")).unwrap();
+        project.write(
+            "ui/package.json",
+            r#"{"name": "@app/ui", "version": "1.0.0", "main": "index.js"}"#,
+        );
+        project.write("ui/index.js", "module.exports = 'ui';");
+        let run = |args: &[&str]| {
+            if store {
+                project.nub_shared_store(args);
+            } else {
+                project.nub(args);
+            }
+        };
+        run(&["install", "--no-frozen-lockfile"]);
+        for (name, expected) in [("child", "child"), ("@app/ui", "ui")] {
+            assert_eq!(project.load(name), expected, "store: {store}");
+        }
+        run(&["prune"]);
+        for (name, expected) in [("child", "child"), ("@app/ui", "ui")] {
+            assert_eq!(project.load(name), expected, "store: {store}, after prune");
+        }
+    }
+}
+
+/// pnpm documents one `public-hoist-pattern[]=` line per pattern. Under pnpm 11,
+/// whose `.npmrc` otherwise carries only auth and network keys, Nub still reads
+/// it as a layout key.
+#[test]
+fn bracketed_public_hoist_pattern_lines_hoist_under_every_pnpm_major() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "parent@1.0.0",
+            dependencies: &["child@1.0.0", "other@1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "child@1.0.0",
+            source: "module.exports = 'child';",
+            ..Default::default()
+        },
+        Package {
+            spec: "other@1.0.0",
+            source: "module.exports = 'other';",
+            ..Default::default()
+        },
+    ]);
+    for pnpm in ["10.34.9", "11.3.0"] {
+        let project = registry.project();
+        let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+        project.write(
+            ".npmrc",
+            &format!("{npmrc}public-hoist-pattern[]=child\npublic-hoist-pattern[]=other\n"),
+        );
+        let manifest = json!({
+            "name": "app", "version": "1.0.0", "private": true,
+            "packageManager": format!("pnpm@{pnpm}"),
+            "dependencies": ranges(&["parent@1.0.0"]),
+        });
+        project.write("package.json", &manifest.to_string());
+        project.nub(&["install", "--no-frozen-lockfile"]);
+        for name in ["child", "other"] {
+            assert_eq!(project.load(name), name, "pnpm {pnpm}");
+        }
+        assert_eq!(
+            project.nub(&["config", "get", "publicHoistPattern"]).trim(),
+            r#"["child","other"]"#,
+            "pnpm {pnpm}"
+        );
+    }
+}
+
+/// Nub recorded age-gate exclusions in `.npmrc` as one comma list, pnpm
+/// projects included, so that list still splits under a pnpm pin. The test
+/// registry dates every version 2020, well inside a 100-year window.
+#[test]
+fn a_comma_list_of_age_gate_exclusions_still_applies_under_pnpm() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "child@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "other@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    let project = registry.project();
+    let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+    project.write(
+        ".npmrc",
+        &format!("{npmrc}minimumReleaseAge=52560000\nminimumReleaseAgeExclude=other,child\n"),
+    );
+    let manifest = json!({
+        "name": "app", "version": "1.0.0", "private": true,
+        "packageManager": "pnpm@10.34.9",
+        "dependencies": ranges(&["child@1.0.0", "other@1.0.0"]),
+    });
+    project.write("package.json", &manifest.to_string());
+    project.nub(&["install", "--no-frozen-lockfile"]);
+    assert!(project.dir.join("node_modules/child").exists());
+}
+
+/// pnpm keeps a plain `.npmrc` list value whole: `child,other` is one pattern,
+/// and so is `["child","other"]`. Neither names a package, so nothing is
+/// hoisted.
+#[test]
+fn a_plain_pnpm_npmrc_list_value_is_one_pattern() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "parent@1.0.0",
+            dependencies: &["child@1.0.0", "other@1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "child@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "other@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    for value in ["child,other", r#"["child","other"]"#] {
+        let project = registry.project();
+        let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+        project.write(".npmrc", &format!("{npmrc}public-hoist-pattern={value}\n"));
+        let manifest = json!({
+            "name": "app", "version": "1.0.0", "private": true,
+            "packageManager": "pnpm@10.34.9",
+            "dependencies": ranges(&["parent@1.0.0"]),
+        });
+        project.write("package.json", &manifest.to_string());
+        project.nub(&["install", "--no-frozen-lockfile"]);
+        for name in ["child", "other"] {
+            assert!(
+                !project.dir.join("node_modules").join(name).exists(),
+                "{name} was hoisted under public-hoist-pattern={value}"
+            );
+        }
+    }
+}
+
+/// pnpm reads `--x=false` as false, so it overrides a setting that is true and
+/// takes back a switch like `--prod`, rather than meaning the switch.
+#[test]
+fn a_switch_set_to_false_is_false() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "child@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "tool@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    let project = registry.project();
+    let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+    project.write(".npmrc", &format!("{npmrc}save-exact=true\n"));
+    let manifest = json!({
+        "name": "app", "version": "1.0.0", "private": true,
+        "packageManager": "pnpm@10.34.9",
+        "devDependencies": ranges(&["tool@1.0.0"]),
+    });
+    project.write("package.json", &manifest.to_string());
+    project.nub(&["add", "child", "--save-exact=false"]);
+    let written: Value =
+        serde_json::from_slice(&std::fs::read(project.dir.join("package.json")).unwrap()).unwrap();
+    assert_eq!(written["dependencies"]["child"], "^1.0.0");
+    std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+    project.nub(&["install", "--prod=false"]);
+    assert!(project.dir.join("node_modules/tool").exists());
+}
+
+/// Yarn 2+ records no tarball integrity, and pnpm refuses an entry without one.
+#[test]
+fn a_converted_berry_lockfile_records_every_integrity() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "parent@1.0.0",
+            dependencies: &["child@1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "child@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    let specs = ["parent@1.0.0", "child@1.0.0"];
+    let project = registry.project();
+    let manifest = json!({
+        "name": "app", "version": "1.0.0", "private": true,
+        "dependencies": ranges(&specs[..1]),
+    });
+    project.write("package.json", &manifest.to_string());
+    project.write(
+        "yarn.lock",
+        &registry.lockfile(LockfileKind::YarnBerry, &specs[..1], &specs),
+    );
+    project.write(".yarnrc.yml", "nodeLinker: node-modules\n");
+    project.nub(&["import"]);
+    let lock = std::fs::read_to_string(project.dir.join("pnpm-lock.yaml")).unwrap();
+    for spec in specs {
+        let entry = format!("resolution: {{integrity: {}}}", registry.integrity[spec]);
+        assert!(lock.contains(&entry), "no {entry} in\n{lock}");
+    }
+}
+
+/// Which version of a package sits at the top of a hoisted tree can move with
+/// the lockfile. An unchanged package is left as it is, build output included,
+/// but only where it was before.
+#[test]
+fn a_hoisted_tree_relinked_after_a_version_moves_matches_a_fresh_one() {
+    let one = |spec| Package {
+        spec,
+        dependencies: &["dep@1.0.0"],
+        ..Default::default()
+    };
+    let two = |spec| Package {
+        spec,
+        dependencies: &["dep@2.0.0"],
+        ..Default::default()
+    };
+    let leaf = |spec| Package {
+        spec,
+        ..Default::default()
+    };
+    let packages = [
+        one("a@1.0.0"),
+        one("b@1.0.0"),
+        two("c@1.0.0"),
+        two("d@1.0.0"),
+        two("e@1.0.0"),
+        Package {
+            builds: true,
+            ..leaf("dep@1.0.0")
+        },
+        leaf("dep@2.0.0"),
+        leaf("still@1.0.0"),
+    ];
+    let registry = Registry::start(&packages);
+    let lock = |project: &Project, direct: &[&str]| {
+        let manifest = json!({
+            "name": "app", "version": "1.0.0", "private": true,
+            "dependencies": ranges(direct), "allowScripts": { "dep": true },
+        });
+        project.write("package.json", &manifest.to_string());
+        let locked: Vec<&str> = packages
+            .iter()
+            .map(|p| p.spec)
+            .filter(|spec| direct.contains(spec) || spec.starts_with("dep@"))
+            .collect();
+        let lockfile = registry.lockfile(LockfileKind::Yarn, &[], &locked);
+        project.write("yarn.lock", &lockfile);
+        project.nub(&["install", "--frozen-lockfile", "--node-linker", "hoisted"]);
+    };
+    // `dep@1.0.0` has the top with `c`'s copy nested, then the other way round.
+    let before = ["a@1.0.0", "b@1.0.0", "c@1.0.0", "still@1.0.0"];
+    let after = ["b@1.0.0", "c@1.0.0", "d@1.0.0", "e@1.0.0", "still@1.0.0"];
+
+    let project = registry.project();
+    lock(&project, &before);
+    assert_eq!(project.tree()["/dep"], "1.0.0");
+    assert_eq!(project.tree()["/c/dep"], "2.0.0");
+    let built = |at: &str| project.dir.join("node_modules").join(at).join("built");
+    assert!(built("dep").exists(), "the build must be allowed to run");
+    std::fs::write(built("still"), "").unwrap();
+
+    lock(&project, &after);
+    let fresh = registry.project();
+    lock(&fresh, &after);
+    assert_eq!(fresh.tree()["/dep"], "2.0.0");
+    assert_eq!(project.tree(), fresh.tree());
+    assert!(
+        built("still").exists(),
+        "an unmoved package must be left alone"
+    );
+    assert!(
+        built("b/node_modules/dep").exists(),
+        "a moved package must be built where it is now"
+    );
+}
+
+/// In a hoisted tree a development-only version can hold the top slot while
+/// the production one is nested, or be nested itself.
+#[test]
+fn a_hoisted_prod_prune_removes_every_development_version() {
+    let uses = |spec, dep| Package {
+        spec,
+        dependencies: dep,
+        source: "module.exports = require('dep/package.json').version;",
+        ..Default::default()
+    };
+    let packages = [
+        uses("prod@1.0.0", &["dep@1.0.0"]),
+        uses("dev-a@1.0.0", &["dep@2.0.0"]),
+        uses("dev-b@1.0.0", &["dep@2.0.0"]),
+        Package {
+            spec: "dep@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "dep@2.0.0",
+            ..Default::default()
+        },
+    ];
+    let registry = Registry::start(&packages);
+    let specs: Vec<&str> = packages.iter().map(|p| p.spec).collect();
+    let project = registry.yarn_project(
+        json!({
+            "name": "app", "version": "1.0.0", "private": true,
+            "dependencies": { "prod": "1.0.0" },
+            "devDependencies": { "dev-a": "1.0.0", "dev-b": "1.0.0" },
+        }),
+        &specs,
+    );
+    // A production install records no state of its own.
+    project.nub(&[
+        "install",
+        "--prod",
+        "--frozen-lockfile",
+        "--node-linker",
+        "hoisted",
+    ]);
+    project.nub(&["prune", "--prod"]);
+    assert_eq!(project.load("prod"), "1.0.0");
+    project.nub(&["install", "--frozen-lockfile", "--node-linker", "hoisted"]);
+    assert_eq!(
+        project.tree()["/dep"],
+        "2.0.0",
+        "the dev version must win the top"
+    );
+    assert_eq!(project.tree()["/prod/dep"], "1.0.0");
+    project.nub(&["prune", "--prod"]);
+    let tree = project.tree();
+    assert!(
+        tree.iter()
+            .all(|(at, version)| !at.ends_with("/dep") || version == "1.0.0"),
+        "dep@2.0.0 must be gone: {tree:?}"
+    );
+    assert!(tree.keys().all(|at| !at.starts_with("/dev-")), "{tree:?}");
+    assert_eq!(project.load("prod"), "1.0.0");
+}
+
+/// Under per-project lockfiles a member's lockfile names only itself, and
+/// `hoistingLimits: workspaces` keeps the member's packages in its own
+/// `node_modules`.
+#[test]
+fn a_member_package_under_per_project_lockfiles_is_found_where_it_was_placed() {
+    let registry = Registry::start(&[Package {
+        spec: "built@1.0.0",
+        builds: true,
+        ..Default::default()
+    }]);
+    let project = registry.project();
+    let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+    project.write(
+        ".npmrc",
+        &format!("{npmrc}node-linker=hoisted\nhoisting-limits=workspaces\nsharedWorkspaceLockfile=false\n"),
+    );
+    project.write(
+        "package.json",
+        &json!({
+            "name": "root", "version": "1.0.0", "private": true,
+            "workspaces": ["packages/*"], "allowScripts": { "built": true },
+        })
+        .to_string(),
+    );
+    std::fs::create_dir_all(project.dir.join("packages/app")).unwrap();
+    project.write(
+        "packages/app/package.json",
+        &json!({ "name": "app", "version": "1.0.0", "dependencies": { "built": "1.0.0" } })
+            .to_string(),
+    );
+    project.nub(&["install"]);
+    let built = project.dir.join("packages/app/node_modules/built");
+    assert!(
+        built.join("built").exists(),
+        "the build must run on install"
+    );
+
+    let member = Project {
+        dir: project.dir.join("packages/app"),
+        home: project.home.clone(),
+    };
+    std::fs::remove_file(built.join("built")).unwrap();
+    member.nub(&["rebuild"]);
+    assert!(
+        built.join("built").exists(),
+        "rebuild must build it where it is"
+    );
+    let licenses = member.nub(&["licenses", "list", "--long"]);
+    assert!(
+        licenses.contains("packages/app/node_modules/built"),
+        "licenses must report where it is:\n{licenses}"
+    );
+    // The root's lockfile doesn't name the member's dependencies.
+    project.nub(&["prune"]);
+    assert!(
+        built.join("package.json").exists(),
+        "prune at the root must keep it"
+    );
+}
+
+/// Under per-project lockfiles the root's lockfile doesn't name a member's
+/// dependencies, while the root's store holds them.
+#[test]
+fn a_root_prune_under_per_project_lockfiles_keeps_the_members_packages() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "consumer@1.0.0",
+            peers: &["provider@^1.0.0"],
+            source: "module.exports = 'consumer ' + require('provider');",
+            ..Default::default()
+        },
+        Package {
+            spec: "provider@1.0.0",
+            source: "module.exports = 'provider';",
+            ..Default::default()
+        },
+    ]);
+    let project = registry.project();
+    let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+    project.write(".npmrc", &format!("{npmrc}sharedWorkspaceLockfile=false\n"));
+    project.write(
+        "package.json",
+        &json!({ "name": "root", "version": "1.0.0", "private": true, "workspaces": ["packages/*"] })
+            .to_string(),
+    );
+    std::fs::create_dir_all(project.dir.join("packages/app")).unwrap();
+    project.write(
+        "packages/app/package.json",
+        &json!({
+            "name": "app", "version": "1.0.0",
+            "dependencies": { "consumer": "1.0.0", "provider": "1.0.0" },
+        })
+        .to_string(),
+    );
+    project.nub(&["install"]);
+    let member = Project {
+        dir: project.dir.join("packages/app"),
+        home: project.home.clone(),
+    };
+    assert_eq!(member.load("consumer"), "consumer provider");
+
+    project.nub(&["prune"]);
+    assert_eq!(member.load("consumer"), "consumer provider");
+
+    let lockfile = std::fs::read_dir(&member.dir)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.extension()
+                .is_some_and(|ext| ext == "yaml" || ext == "json" || ext == "lock")
+                && path.file_name().is_some_and(|name| name != "package.json")
+        })
+        .expect("the member's lockfile");
+    std::fs::remove_file(&lockfile).unwrap();
+    let stderr = project.nub_fails(&["prune"]);
+    assert!(
+        stderr.contains("packages/app"),
+        "prune must name the member:\n{stderr}"
+    );
+    assert_eq!(member.load("consumer"), "consumer provider");
+}
+
+/// A lockfile can name an importer anywhere, and `prune` only sweeps the
+/// `node_modules` of the project and its workspace members.
+#[test]
+fn prune_leaves_a_lockfile_importer_outside_the_workspace_alone() {
+    let registry = Registry::start(&[]);
+    let project = registry.project();
+    project.write(
+        "package.json",
+        &json!({ "name": "root", "version": "1.0.0" }).to_string(),
+    );
+    project.write(
+        "pnpm-lock.yaml",
+        "lockfileVersion: '9.0'\n\nimporters:\n\n  .: {}\n\n  ../outside: {}\n",
+    );
+    std::fs::create_dir_all(project.dir.join("node_modules")).unwrap();
+    let stray = project.dir.join("../outside/node_modules/stray");
+    std::fs::create_dir_all(&stray).unwrap();
+    std::fs::write(
+        stray.join("package.json"),
+        r#"{"name":"stray","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    project.nub(&["prune"]);
+    assert!(
+        stray.join("package.json").exists(),
+        "prune must not sweep ../outside"
+    );
+}
+
+/// A `--filter` install under per-project lockfiles writes no lockfile for a
+/// member it leaves out, and links nothing for it. A `--prod` one writes no
+/// install state either.
+#[test]
+fn a_root_prune_after_a_filtered_install_passes_a_member_it_left_out() {
+    let registry = Registry::start(&[Package {
+        spec: "dep@1.0.0",
+        source: "module.exports = 'dep';",
+        ..Default::default()
+    }]);
+    for filter in [
+        &["--filter", "root", "--filter", "app"][..],
+        &["--prod", "--filter", "root", "--filter", "app"],
+    ] {
+        let project = registry.project();
+        let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+        project.write(".npmrc", &format!("{npmrc}sharedWorkspaceLockfile=false\n"));
+        project.write(
+        "package.json",
+        &json!({ "name": "root", "version": "1.0.0", "private": true, "workspaces": ["packages/*"] })
+            .to_string(),
+    );
+        for member in ["app", "other"] {
+            std::fs::create_dir_all(project.dir.join("packages").join(member)).unwrap();
+            project.write(
+                &format!("packages/{member}/package.json"),
+                &json!({ "name": member, "version": "1.0.0", "dependencies": { "dep": "1.0.0" } })
+                    .to_string(),
+            );
+        }
+        project.nub(&[&["install"][..], filter].concat());
+        assert!(!project.dir.join("packages/other/node_modules").exists());
+        let app = Project {
+            dir: project.dir.join("packages/app"),
+            home: project.home.clone(),
+        };
+        assert_eq!(app.load("dep"), "dep");
+
+        project.nub(&["prune"]);
+        assert_eq!(app.load("dep"), "dep", "{filter:?}");
+        project.nub(&["rebuild"]);
+
+        // An older version recorded a filtered selection in the install state.
+        std::fs::remove_file(
+            project
+                .dir
+                .join("node_modules/.store/.nub-state/linked-importers.json"),
+        )
+        .unwrap();
+        if !filter.contains(&"--prod") {
+            project.nub(&["prune"]);
+            project.nub(&["rebuild"]);
+            assert_eq!(app.load("dep"), "dep");
+        }
+    }
+}
+
+/// A hoisted tree puts every member's packages in the root `node_modules`, so
+/// an install that links part of the workspace hoists every member the last
+/// install linked, as pnpm does, and a member it leaves out keeps its packages.
+/// An isolated install links only what it was asked for.
+#[test]
+fn a_filtered_hoisted_install_keeps_the_packages_of_a_member_it_left_out() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "odd@1.0.0",
+            source: "module.exports = 'odd';",
+            ..Default::default()
+        },
+        Package {
+            spec: "even@1.0.0",
+            source: "module.exports = 'even';",
+            ..Default::default()
+        },
+        Package {
+            spec: "even@2.0.0",
+            source: "module.exports = 'even2';",
+            ..Default::default()
+        },
+        Package {
+            spec: "extra@1.0.0",
+            source: "module.exports = 'extra';",
+            ..Default::default()
+        },
+        Package {
+            spec: "lone@1.0.0",
+            source: "module.exports = 'lone';",
+            ..Default::default()
+        },
+    ]);
+    for (linker, shared) in [
+        ("hoisted", true),
+        ("hoisted", false),
+        ("isolated", true),
+        ("isolated", false),
+    ] {
+        let case = format!("{linker}, sharedWorkspaceLockfile={shared}");
+        let project = registry.project();
+        let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+        let settings = format!("{npmrc}node-linker={linker}\nsharedWorkspaceLockfile={shared}\n");
+        project.write(".npmrc", &settings);
+        project.write(
+            "package.json",
+            &json!({ "name": "root", "version": "1.0.0", "private": true, "workspaces": ["packages/*"] })
+                .to_string(),
+        );
+        for (member, dep) in [("a", "odd"), ("b", "even")] {
+            std::fs::create_dir_all(project.dir.join("packages").join(member)).unwrap();
+            project.write(
+                &format!("packages/{member}/package.json"),
+                &json!({ "name": member, "version": "1.0.0", "dependencies": { dep: "1.0.0" } })
+                    .to_string(),
+            );
+        }
+        project.nub(&["install"]);
+        let b = Project {
+            dir: project.dir.join("packages/b"),
+            home: project.home.clone(),
+        };
+        assert_eq!(b.load("even"), "even", "{case}");
+        // An isolated install leaves a member it didn't select alone.
+        let b_modules = b.dir.join("node_modules");
+        if linker == "isolated" {
+            std::fs::remove_dir_all(&b_modules).unwrap();
+        }
+
+        project.write(
+            "packages/a/package.json",
+            &json!({ "name": "a", "version": "1.0.0", "dependencies": { "odd": "1.0.0", "extra": "1.0.0" } })
+                .to_string(),
+        );
+        // b moves to a new version, and c joins after the last install.
+        project.write(
+            "packages/b/package.json",
+            &json!({ "name": "b", "version": "1.0.0", "dependencies": { "even": "2.0.0" } })
+                .to_string(),
+        );
+        std::fs::create_dir_all(project.dir.join("packages/c")).unwrap();
+        project.write(
+            "packages/c/package.json",
+            &json!({ "name": "c", "version": "1.0.0", "dependencies": { "lone": "1.0.0" } })
+                .to_string(),
+        );
+        let lone_linked = || {
+            project.dir.join("node_modules/lone").exists()
+                || project.dir.join("packages/c/node_modules/lone").exists()
+        };
+        project.nub(&[
+            "install",
+            "--no-frozen-lockfile",
+            "--filter",
+            "a",
+            "--filter",
+            "root",
+        ]);
+        let a = Project {
+            dir: project.dir.join("packages/a"),
+            home: project.home.clone(),
+        };
+        assert_eq!(a.load("extra"), "extra", "{case}");
+        assert!(!lone_linked(), "{case}: c was never linked");
+        if linker == "hoisted" {
+            assert_eq!(b.load("even"), "even2", "{case}: b must keep its package");
+            // b's lockfile records the version linked for it.
+            project.nub(&["prune"]);
+            assert_eq!(
+                b.load("even"),
+                "even2",
+                "{case}: prune must keep b's package"
+            );
+        }
+
+        // An install of the root alone links the members the same way.
+        project.write(".npmrc", &format!("{settings}recursive-install=false\n"));
+        project.write(
+            "package.json",
+            &json!({ "name": "root", "version": "1.0.0", "private": true, "workspaces": ["packages/*"], "dependencies": { "extra": "1.0.0" } })
+                .to_string(),
+        );
+        project.nub(&["install", "--no-frozen-lockfile"]);
+        assert_eq!(project.load("extra"), "extra", "{case}");
+        assert!(!lone_linked(), "{case}: c was never linked");
+        if linker == "hoisted" {
+            assert_eq!(b.load("even"), "even2", "{case}: b must keep its package");
+        } else {
+            assert!(!b_modules.exists(), "{case}: b must be left alone");
+            continue;
+        }
+
+        // A tree an older version linked, which recorded no coverage.
+        project.write(".npmrc", &settings);
+        project.nub(&["install", "--no-frozen-lockfile"]);
+        let state = project.dir.join("node_modules/.store/.nub-state");
+        std::fs::remove_file(state.join("linked-importers.json")).unwrap();
+        for file in ["fresh.json", "state.json"] {
+            let Ok(text) = std::fs::read_to_string(state.join(file)) else {
+                continue;
+            };
+            let mut json: Value = serde_json::from_str(&text).unwrap();
+            let fields = json.as_object_mut().unwrap();
+            fields.retain(|key, _| !key.starts_with("workspace_selection"));
+            std::fs::write(state.join(file), json.to_string()).unwrap();
+        }
+        project.write(
+            "packages/a/package.json",
+            &json!({ "name": "a", "version": "1.0.0", "dependencies": { "odd": "1.0.0" } })
+                .to_string(),
+        );
+        project.nub(&[
+            "install",
+            "--no-frozen-lockfile",
+            "--filter",
+            "a",
+            "--filter",
+            "root",
+        ]);
+        assert_eq!(
+            b.load("even"),
+            "even2",
+            "{case}: b must keep its package after an upgrade"
+        );
+    }
+}
+
+/// `typescript@7.1.1-rc` lists its platform bindings in both `dependencies` and
+/// `optionalDependencies`, and one binding had no `7.1.1-rc` on the registry.
+/// npm and pnpm treat a name in both maps as one optional edge and skip the
+/// missing binding. Each package manager's lockfile records the binding that
+/// resolved as optional, never the missing one, and installs again from itself
+/// unchanged. The release-age window is on, as it was when this was reported.
+#[test]
+fn a_binding_in_both_dependency_maps_with_no_matching_version_is_skipped() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "tsc-like@1.0.0",
+            dependencies: &["bind-here@1.0.0", "bind-missing@1.0.0"],
+            optional: &["bind-here@1.0.0", "bind-missing@1.0.0"],
+            source: "module.exports = require('bind-here');",
+            ..Default::default()
+        },
+        Package {
+            spec: "bind-here@1.0.0",
+            source: "module.exports = 'bound';",
+            ..Default::default()
+        },
+        Package {
+            spec: "bind-missing@0.9.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "bind-missing@1.1.0-beta",
+            ..Default::default()
+        },
+    ]);
+    for (manager, lockfile) in [
+        (None, "nub.lock"),
+        (Some("pnpm@10.0.0"), "pnpm-lock.yaml"),
+        (Some("npm@10.0.0"), "package-lock.json"),
+        (Some("bun@1.2.0"), "bun.lock"),
+    ] {
+        let project = registry.project();
+        project.write(
+            ".npmrc",
+            &format!(
+                "registry={}\nfetch-retries=0\nminimumReleaseAge=1440\n",
+                registry.url
+            ),
+        );
+        let mut manifest = json!({
+            "name": "app", "version": "1.0.0", "private": true,
+            "dependencies": { "tsc-like": "1.0.0" },
+        });
+        if let Some(manager) = manager {
+            manifest["packageManager"] = manager.into();
+        }
+        project.write("package.json", &manifest.to_string());
+
+        project.nub(&["install"]);
+        assert_eq!(project.load("tsc-like"), "bound", "{lockfile}");
+        let locked = std::fs::read_to_string(project.dir.join(lockfile)).unwrap();
+        assert!(!locked.contains("bind-missing"), "{lockfile}:\n{locked}");
+        assert!(
+            locked.contains("optionalDependencies"),
+            "{lockfile}:\n{locked}"
+        );
+        if lockfile == "package-lock.json" {
+            let tsc = &serde_json::from_str::<Value>(&locked).unwrap()["packages"]["node_modules/tsc-like"];
+            assert_eq!(tsc["optionalDependencies"], json!({ "bind-here": "1.0.0" }));
+            assert!(tsc.get("dependencies").is_none(), "{locked}");
+        }
+
+        std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+        project.nub(&["install", "--frozen-lockfile"]);
+        assert_eq!(project.load("tsc-like"), "bound", "{lockfile}");
+        project.nub(&["install", "--no-frozen-lockfile"]);
+        assert_eq!(
+            std::fs::read_to_string(project.dir.join(lockfile)).unwrap(),
+            locked,
+            "{lockfile} must not change on a second resolve"
+        );
+    }
+}
+
+const APP_WITH_ADDON: &str = r#"{
+    "name": "app", "version": "1.0.0", "private": true,
+    "dependencies": { "addon": "1.0.0" }, "allowScripts": { "addon": true }
+}"#;
+
+/// The shared store is a cache. An entry it lost comes back as the package was
+/// published, so its build is owed again though nothing in the project changed.
+#[test]
+fn a_package_put_back_in_the_shared_store_is_built_again() {
+    let registry = Registry::start(&[Package {
+        spec: "addon@1.0.0",
+        builds: true,
+        ..Default::default()
+    }]);
+    for npmrc in ["", "side-effects-cache=false\n"] {
+        let project = registry.project();
+        let registry_line = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+        project.write(".npmrc", &format!("{registry_line}{npmrc}"));
+        project.write("package.json", APP_WITH_ADDON);
+        let built = project.dir.join("node_modules/addon/built");
+        project.nub_shared_store(&["install"]);
+        assert!(built.exists(), "control: the build is allowed to run");
+
+        std::fs::remove_dir_all(project.home.join("cache")).unwrap();
+        project.nub_shared_store(&["install"]);
+
+        assert!(built.exists(), "{npmrc:?}: the package was left unbuilt");
+    }
+}
+
+/// The projects build in one directory, the package's in the shared store.
+#[test]
+fn installs_that_need_the_same_build_run_it_once() {
+    let registry = Registry::start(&[Package {
+        spec: "addon@1.0.0",
+        postinstall: "const fs = require('fs');\n\
+                      fs.appendFileSync(process.env.BUILDS, 'start ');\n\
+                      setTimeout(() => {\n\
+                        fs.writeFileSync('built', '');\n\
+                        fs.appendFileSync(process.env.BUILDS, 'end ');\n\
+                      }, 1500);\n",
+        ..Default::default()
+    }]);
+    let log = registry.root.join("builds.log");
+    let projects = [registry.project(), registry.project()];
+    let installs = projects.each_ref().map(|project| {
+        project.write("package.json", APP_WITH_ADDON);
+        project
+            .command(&["install"])
+            .env_remove("CI")
+            .env("BUILDS", &log)
+            .spawn()
+            .unwrap()
+    });
+    for (project, mut install) in projects.iter().zip(installs) {
+        assert!(install.wait().unwrap().success());
+        assert!(project.dir.join("node_modules/addon/built").exists());
+    }
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "start end ");
+}
+
+/// Install scripts that download a file skip the download when the file exists,
+/// so one that a failed build left half written would stay, for every project.
+#[test]
+fn a_build_after_a_failed_one_starts_from_the_package_as_published() {
+    let registry = Registry::start(&[Package {
+        spec: "addon@1.0.0",
+        postinstall: "const fs = require('fs');\n\
+                      if (fs.existsSync('tool')) process.exit(0);\n\
+                      fs.writeFileSync('tool', 'half');\n\
+                      if (process.env.CUT_SHORT) process.exit(1);\n\
+                      fs.writeFileSync('tool', 'whole');\n",
+        ..Default::default()
+    }]);
+    let projects = [registry.project(), registry.project()];
+    for project in &projects {
+        project.write("package.json", APP_WITH_ADDON);
+    }
+    let failed = projects[0]
+        .command(&["install"])
+        .env_remove("CI")
+        .env("CUT_SHORT", "1")
+        .output()
+        .unwrap();
+    assert!(!failed.status.success(), "control: the build fails");
+
+    for project in &projects {
+        project.nub_shared_store(&["install"]);
+        let tool = project.dir.join("node_modules/addon/tool");
+        assert_eq!(std::fs::read_to_string(tool).unwrap(), "whole");
+    }
+}
+
+/// A hoisted tree keeps one directory for a package across its versions, so what
+/// a failed build left beside it may be of another version.
+#[test]
+fn a_failed_build_does_not_bring_an_older_version_back() {
+    let addon = |spec: &'static str| Package {
+        spec,
+        postinstall: "process.exit(process.env.CUT_SHORT ? 1 : 0);\n",
+        ..Default::default()
+    };
+    let registry = Registry::start(&[addon("addon@1.0.0"), addon("addon@2.0.0")]);
+    let project = registry.project();
+    let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+    project.write(".npmrc", &format!("{npmrc}node-linker=hoisted\n"));
+    project.write("package.json", APP_WITH_ADDON);
+    let failed = project
+        .command(&["install"])
+        .env("CUT_SHORT", "1")
+        .output()
+        .unwrap();
+    assert!(!failed.status.success(), "control: the build fails");
+
+    let newer = APP_WITH_ADDON.replace(r#""addon": "1.0.0""#, r#""addon": "2.0.0""#);
+    project.write("package.json", &newer);
+    project.nub(&["install", "--no-frozen-lockfile"]);
+
+    assert_eq!(project.tree()["/addon"], "2.0.0");
+}
+
+/// The script goes on after its own install failed half-way, and so does the
+/// outer install, which must not record the tree as the one it linked.
+#[test]
+fn a_failed_install_inside_a_script_leaves_the_tree_unfinished() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "dep@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "dep@2.0.0",
+            postinstall: "process.exit(1);\n",
+            ..Default::default()
+        },
+    ]);
+    let project = registry.project();
+    project.write(
+        "nest.js",
+        "if (process.env.NEST) require('child_process').spawnSync(\n\
+         process.env.NEST, ['add', 'dep@2.0.0'], { stdio: 'inherit' });\n",
+    );
+    project.write(
+        "package.json",
+        r#"{
+            "name": "app", "version": "1.0.0", "private": true,
+            "dependencies": { "dep": "1.0.0" }, "allowScripts": { "dep": true },
+            "scripts": { "postinstall": "node nest.js" }
+        }"#,
+    );
+    let installed = || {
+        let manifest = project.dir.join("node_modules/dep/package.json");
+        let manifest = std::fs::read(manifest).unwrap();
+        serde_json::from_slice::<Value>(&manifest).unwrap()["version"].clone()
+    };
+    let outer = project
+        .command(&["install", "--no-frozen-lockfile"])
+        .env("NEST", env!("CARGO_BIN_EXE_nub"))
+        .output()
+        .unwrap();
+    assert!(outer.status.success(), "{outer:?}");
+    assert_eq!(installed(), "2.0.0", "control: the tree changed");
+
+    let manifest = std::fs::read_to_string(project.dir.join("package.json")).unwrap();
+    assert!(!manifest.contains("2.0.0"), "control: the add was undone");
+    project.nub_shared_store(&["install"]);
+
+    assert_eq!(installed(), "1.0.0");
+}
+
+/// npm installs what a linked `file:` directory's `package.json` declares as
+/// the install read it. A `prepare` there that adds a dependency edits it after
+/// that read, so the next install installs the dependency.
+#[test]
+fn a_dependency_a_linked_directory_adds_while_it_builds_is_installed_next() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "one@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "two@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    let project = registry.project();
+    std::fs::create_dir_all(project.dir.join("dep")).unwrap();
+    project.write(
+        "dep/add.js",
+        "const fs = require('fs');\n\
+         const manifest = JSON.parse(fs.readFileSync('package.json'));\n\
+         manifest.dependencies = { two: '1.0.0' };\n\
+         fs.writeFileSync('package.json', JSON.stringify(manifest));\n",
+    );
+    project.write(
+        "dep/package.json",
+        r#"{"name":"dep","version":"1.0.0","scripts":{"prepare":"node add.js"}}"#,
+    );
+    project.write(
+        "package.json",
+        r#"{"name":"app","version":"1.0.0","private":true,
+            "dependencies":{"dep":"file:./dep","one":"1.0.0"}}"#,
+    );
+    project.write(
+        "package-lock.json",
+        r#"{"name":"app","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{"":{"name":"app","version":"1.0.0"}}}"#,
+    );
+    let two = project.dir.join("dep/node_modules/two");
+
+    project.nub_shared_store(&["install"]);
+    assert!(!two.exists(), "control: added after the install read it");
+    project.nub_shared_store(&["install"]);
+
+    assert!(two.exists(), "the next install installs it");
+}
+
+/// A yarn.lock written before Yarn 1.10 records no `integrity`, and Yarn 1
+/// checks such a tarball against the SHA-1 after `#` in `resolved`. With
+/// neither, the tarball goes in unchecked, and the warning names the lockfile.
+#[test]
+fn a_yarn_1_entry_without_integrity_is_checked_against_its_resolved_sha1() {
+    let registry = Registry::start(&[Package {
+        spec: "dep@1.0.0",
+        ..Default::default()
+    }]);
+    let project = registry.project();
+    project.write(
+        "package.json",
+        r#"{"name":"app","version":"1.0.0","dependencies":{"dep":"1.0.0"}}"#,
+    );
+    let lock = |fragment: &str| {
+        let url = format!("{}dep/-/dep-1.0.0.tgz{fragment}", registry.url);
+        let entry = format!("dep@1.0.0:\n  version \"1.0.0\"\n  resolved \"{url}\"\n");
+        project.write("yarn.lock", &format!("# yarn lockfile v1\n\n\n{entry}"));
+    };
+    let installed = || project.dir.join("node_modules/dep/package.json").exists();
+
+    lock("");
+    let out = project.run(&["install", "--frozen-lockfile"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("the lockfile records no integrity") && !stderr.contains("dist.integrity"),
+        "{stderr}"
+    );
+    std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+
+    lock(&format!("#{}", "0".repeat(40)));
+    let refused = project.nub_fails(&["install", "--frozen-lockfile"]);
+    assert!(!installed(), "{refused}");
+    let actual: String = refused
+        .split("got sha1-")
+        .nth(1)
+        .unwrap_or_else(|| panic!("names the tarball's SHA-1:\n{refused}"))
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
+        .collect();
+    let digest = base64::engine::general_purpose::STANDARD
+        .decode(actual)
+        .unwrap();
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+
+    lock(&format!("#{hex}"));
+    project.nub(&["install", "--frozen-lockfile"]);
+    assert!(installed());
+}
+
+/// pnpm and Bun give a range their lockfile has no answer for the highest
+/// version it locks that satisfies the range. Dep-path order, and the order a
+/// resolve settles versions in, both put `7.3.8` first.
+#[test]
+fn a_new_range_takes_the_highest_locked_version_that_satisfies_it() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "sv@7.3.8",
+            source: "module.exports = '7.3.8'",
+            ..Default::default()
+        },
+        Package {
+            spec: "sv@7.5.1",
+            source: "module.exports = '7.5.1'",
+            ..Default::default()
+        },
+        Package {
+            spec: "sv@7.6.0",
+            source: "module.exports = '7.6.0'",
+            ..Default::default()
+        },
+        Package {
+            spec: "pa@1.0.0",
+            dependencies: &["sv@7.3.8"],
+            ..Default::default()
+        },
+        Package {
+            spec: "pb@1.0.0",
+            dependencies: &["sv@7.5.1"],
+            ..Default::default()
+        },
+        Package {
+            spec: "pc@1.0.0",
+            dependencies: &["sv@^7.0.0"],
+            source: "module.exports = require('sv')",
+            ..Default::default()
+        },
+    ]);
+    let pnpm = Some("lockfileVersion: '9.0'\n");
+    for (lockfile, seed) in [("nub.lock", None), ("pnpm-lock.yaml", pnpm)] {
+        // A new package's dependency, then a new range of the project's own.
+        for (added, from) in [("pc@1.0.0", "pc"), ("sv@^7.0.0", "sv")] {
+            let project = registry.project();
+            let manifest = |deps: &[&str]| {
+                json!({ "name": "app", "version": "1.0.0", "dependencies": ranges(deps) })
+                    .to_string()
+            };
+            project.write("package.json", &manifest(&["pa@1.0.0", "pb@1.0.0"]));
+            if let Some(seed) = seed {
+                project.write(lockfile, seed);
+            }
+            project.nub_shared_store(&["install"]);
+            assert!(project.dir.join(lockfile).exists(), "{lockfile}");
+            project.write("package.json", &manifest(&["pa@1.0.0", "pb@1.0.0", added]));
+            project.nub_shared_store(&["install"]);
+            assert_eq!(project.load(from), "7.5.1", "{lockfile}, adding {added}");
+        }
+    }
+}
+
+/// An edit elsewhere in the manifest leaves each importer on the version its
+/// lockfile entry binds, as pnpm does, whichever of the versions locked for the
+/// name that is. The highest locked version is for a range with no entry.
+#[test]
+fn an_unrelated_edit_keeps_each_importer_on_its_locked_version() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "picocolors@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "picocolors@1.1.1",
+            ..Default::default()
+        },
+        Package {
+            spec: "is-number@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    let binding = |specifier: &str, version: &str| {
+        format!("      picocolors:\n        specifier: {specifier}\n        version: {version}\n")
+    };
+    for (root, member) in [("1.0.0", "1.1.1"), ("1.1.1", "1.0.0")] {
+        let project = registry.project();
+        project.write("pnpm-workspace.yaml", "packages:\n  - packages/*\n");
+        std::fs::create_dir_all(project.dir.join("packages/m")).unwrap();
+        let deps = json!({ "picocolors": member });
+        project.write(
+            "packages/m/package.json",
+            &json!({ "name": "m", "version": "1.0.0", "dependencies": deps }).to_string(),
+        );
+        let packages: String = ["1.0.0", "1.1.1"]
+            .iter()
+            .map(|version| {
+                let integrity = &registry.integrity[format!("picocolors@{version}").as_str()];
+                format!("\n  picocolors@{version}:\n    resolution: {{integrity: {integrity}}}\n")
+            })
+            .collect();
+        project.write(
+            "pnpm-lock.yaml",
+            &format!(
+                "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: false\n\nimporters:\n\n  .:\n    dependencies:\n{}\n  packages/m:\n    dependencies:\n{}\npackages:\n{packages}\nsnapshots:\n\n  picocolors@1.0.0: {{}}\n\n  picocolors@1.1.1: {{}}\n",
+                binding("^1.0.0", root),
+                binding(member, member),
+            ),
+        );
+        let deps = json!({ "picocolors": "^1.0.0", "is-number": "1.0.0" });
+        project.write(
+            "package.json",
+            &json!({ "name": "app", "version": "1.0.0", "private": true, "dependencies": deps })
+                .to_string(),
+        );
+        project.nub(&["install", "--lockfile-only"]);
+        let lockfile = std::fs::read_to_string(project.dir.join("pnpm-lock.yaml")).unwrap();
+        assert!(lockfile.contains("is-number"), "{lockfile}");
+        assert!(
+            lockfile.contains(&binding("^1.0.0", root)),
+            "the root stays on {root}:\n{lockfile}"
+        );
+    }
+}
+
+/// `dedupe --check` passes on a lockfile the package manager just wrote, as its
+/// own check does: a yarn.lock or package-lock.json keys a package with a peer
+/// by its version alone, and a release published since locking is no
+/// duplicate.
+#[test]
+fn dedupe_check_passes_on_a_lockfile_with_peers_and_a_newer_release() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "provider@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "consumer@1.0.0",
+            peers: &["provider@1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "sv@7.5.1",
+            ..Default::default()
+        },
+        Package {
+            spec: "sv@7.6.0",
+            ..Default::default()
+        },
+    ]);
+    let specs = ["provider@1.0.0", "consumer@1.0.0", "sv@7.5.1"];
+    for (kind, file) in [
+        (LockfileKind::YarnBerry, "yarn.lock"),
+        (LockfileKind::Npm, "package-lock.json"),
+        (LockfileKind::Pnpm, "pnpm-lock.yaml"),
+    ] {
+        // The helper writes pnpm's file without the peer a sibling provides.
+        let locked = match kind {
+            LockfileKind::Pnpm => &specs[2..],
+            _ => &specs[..],
+        };
+        let project = registry.project();
+        let deps: Map<String, Value> = locked
+            .iter()
+            .map(|spec| match split(spec) {
+                ("sv", _) => ("sv".to_string(), "^7.0.0".into()),
+                (name, version) => (name.to_string(), version.into()),
+            })
+            .collect();
+        project.write(
+            "package.json",
+            &json!({ "name": "app", "version": "1.0.0", "dependencies": deps }).to_string(),
+        );
+        // As each tool records `sv@^7.0.0` resolved to 7.5.1.
+        let lockfile = registry.lockfile(kind, locked, locked);
+        let lockfile = match kind {
+            LockfileKind::YarnBerry => lockfile
+                .replace("\"sv@npm:7.5.1\":", "\"sv@npm:^7.0.0\":")
+                .replace("sv: \"npm:7.5.1\"", "sv: \"npm:^7.0.0\""),
+            LockfileKind::Npm => lockfile.replace("\"sv\":\"7.5.1\"", "\"sv\":\"^7.0.0\""),
+            _ => lockfile.replace("specifier: 7.5.1", "specifier: ^7.0.0"),
+        };
+        project.write(file, &lockfile);
+        if matches!(kind, LockfileKind::YarnBerry) {
+            project.write(".yarnrc.yml", "nodeLinker: node-modules\n");
+        }
+        let out = project.run(&["dedupe", "--check"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{file}:\n{stderr}");
+        assert!(stderr.contains("already deduped"), "{file}:\n{stderr}");
+    }
+}
+
+/// `dedupe --check` follows the format's own dedupe. Yarn's moves each range to
+/// the highest version the lockfile holds. pnpm's weighs a version any manifest
+/// names above the rest, so a member's `^1.0.0` moves onto the root's `1.0.0` and
+/// the root's onto a member's alike. Both report a range that moves onto a
+/// version another importer keeps.
+#[test]
+fn dedupe_check_follows_the_formats_own_dedupe() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "picocolors@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "picocolors@1.1.1",
+            ..Default::default()
+        },
+    ]);
+    // Each importer's picocolors specifier and locked version; then what Yarn
+    // 4 and pnpm 10 report for the lockfile, and the lines Nub must print.
+    type Importers<'a> = &'a [(&'a str, &'a str, &'a str)];
+    let cases: [(Importers, bool, bool, &[&str]); 3] = [
+        (
+            &[(".", "1.0.0", "1.0.0"), ("packages/m", "^1.0.0", "1.1.1")],
+            true,
+            false,
+            &[
+                "- picocolors@1.1.1",
+                "~ packages/m: picocolors 1.1.1 → 1.0.0",
+            ],
+        ),
+        (
+            &[(".", "^1.0.0", "1.1.1"), ("packages/m", "1.0.0", "1.0.0")],
+            true,
+            false,
+            &["- picocolors@1.1.1", "~ .: picocolors 1.1.1 → 1.0.0"],
+        ),
+        (
+            &[
+                (".", "^1.0.0", "1.0.0"),
+                ("packages/a", "1.0.0", "1.0.0"),
+                ("packages/b", "1.1.1", "1.1.1"),
+            ],
+            false,
+            false,
+            &["~ .: picocolors 1.0.0 → 1.1.1"],
+        ),
+    ];
+    for (importers, yarn_deduped, pnpm_deduped, changes) in cases {
+        for (kind, deduped) in [
+            (LockfileKind::YarnBerry, yarn_deduped),
+            (LockfileKind::Pnpm, pnpm_deduped),
+        ] {
+            let project = registry.project();
+            let mut root = json!({ "name": "app", "version": "1.0.0", "private": true });
+            for &(importer, specifier, _) in importers {
+                let deps = json!({ "picocolors": specifier });
+                if importer == "." {
+                    root["dependencies"] = deps;
+                    continue;
+                }
+                let name = importer.trim_start_matches("packages/");
+                std::fs::create_dir_all(project.dir.join(importer)).unwrap();
+                project.write(
+                    &format!("{importer}/package.json"),
+                    &json!({ "name": name, "version": "1.0.0", "dependencies": deps }).to_string(),
+                );
+            }
+            let lockfile = match kind {
+                LockfileKind::YarnBerry => {
+                    root["workspaces"] = json!(["packages/*"]);
+                    project.write(".yarnrc.yml", "nodeLinker: node-modules\n");
+                    let mut blocks: Vec<String> = importers
+                        .iter()
+                        .map(|&(importer, specifier, _)| {
+                            let name = match importer {
+                                "." => "app",
+                                member => member.trim_start_matches("packages/"),
+                            };
+                            format!(
+                                "\n\"{name}@workspace:{importer}\":\n  version: 0.0.0-use.local\n  resolution: \"{name}@workspace:{importer}\"\n  dependencies:\n    picocolors: \"npm:{specifier}\"\n  languageName: unknown\n  linkType: soft\n"
+                            )
+                        })
+                        .collect();
+                    for version in ["1.0.0", "1.1.1"] {
+                        let mut descriptors: Vec<String> = importers
+                            .iter()
+                            .filter(|&&(_, _, locked)| locked == version)
+                            .map(|&(_, specifier, _)| format!("picocolors@npm:{specifier}"))
+                            .collect();
+                        descriptors.sort();
+                        descriptors.dedup();
+                        blocks.push(format!(
+                            "\n\"{}\":\n  version: {version}\n  resolution: \"picocolors@npm:{version}\"\n  languageName: node\n  linkType: hard\n",
+                            descriptors.join(", ")
+                        ));
+                    }
+                    format!(
+                        "__metadata:\n  version: 8\n  cacheKey: 10c0\n{}",
+                        blocks.concat()
+                    )
+                }
+                _ => {
+                    project.write("pnpm-workspace.yaml", "packages:\n  - packages/*\n");
+                    let importers: String = importers
+                        .iter()
+                        .map(|(importer, specifier, version)| {
+                            format!(
+                                "\n  {importer}:\n    dependencies:\n      picocolors:\n        specifier: {specifier}\n        version: {version}\n"
+                            )
+                        })
+                        .collect();
+                    let packages: String = ["1.0.0", "1.1.1"]
+                        .iter()
+                        .map(|version| {
+                            let integrity =
+                                &registry.integrity[format!("picocolors@{version}").as_str()];
+                            format!(
+                                "\n  picocolors@{version}:\n    resolution: {{integrity: {integrity}}}\n"
+                            )
+                        })
+                        .collect();
+                    format!(
+                        "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: false\n\nimporters:\n{importers}\npackages:\n{packages}\nsnapshots:\n\n  picocolors@1.0.0: {{}}\n\n  picocolors@1.1.1: {{}}\n"
+                    )
+                }
+            };
+            project.write(kind.filename(), &lockfile);
+            project.write("package.json", &root.to_string());
+            let out = project.run(&["dedupe", "--check"]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                out.status.success(),
+                deduped,
+                "{kind:?} {importers:?}:\n{stderr}"
+            );
+            if !deduped {
+                for change in changes {
+                    assert!(
+                        stderr.contains(change),
+                        "{kind:?} {importers:?}, {change}:\n{stderr}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Yarn locks every platform's optional variant, with its `os` as the block's
+/// `conditions:`, whatever host writes the lockfile. `dedupe --check` passes on
+/// such a lockfile; the re-resolve it compares against once dropped the variant
+/// this host never installs and read it as a removal.
+#[test]
+fn dedupe_check_keeps_another_platforms_optional_dependency_in_a_yarn_lockfile() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "tool@1.0.0",
+            optional: &["tool-aix@1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "tool-aix@1.0.0",
+            os: &["aix"],
+            ..Default::default()
+        },
+    ]);
+    let project = registry.project();
+    project.write(
+        "package.json",
+        &json!({
+            "name": "app",
+            "version": "1.0.0",
+            "private": true,
+            "dependencies": { "tool": "1.0.0" },
+        })
+        .to_string(),
+    );
+    project.write(".yarnrc.yml", "nodeLinker: node-modules\n");
+    project.write(
+        "yarn.lock",
+        r#"__metadata:
+  version: 8
+  cacheKey: 10c0
+
+"app@workspace:.":
+  version: 0.0.0-use.local
+  resolution: "app@workspace:."
+  dependencies:
+    tool: "npm:1.0.0"
+  languageName: unknown
+  linkType: soft
+
+"tool-aix@npm:1.0.0":
+  version: 1.0.0
+  resolution: "tool-aix@npm:1.0.0"
+  conditions: os=aix
+  languageName: node
+  linkType: hard
+
+"tool@npm:1.0.0":
+  version: 1.0.0
+  resolution: "tool@npm:1.0.0"
+  dependencies:
+    tool-aix: "npm:1.0.0"
+  dependenciesMeta:
+    tool-aix:
+      optional: true
+  languageName: node
+  linkType: hard
+"#,
+    );
+    let out = project.run(&["dedupe", "--check"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(stderr.contains("already deduped"), "{stderr}");
+}
+
+/// Yarn's dedupe moves a package's dependency as it moves an importer's: with
+/// `1.0.0` and `1.1.1` both kept by the workspaces, `parent`'s `^1.0.0` moves from
+/// 1.0.0 to 1.1.1, which adds and removes no package, and Yarn 4's `dedupe --check`
+/// reports it.
+#[test]
+fn dedupe_check_reports_a_moved_transitive_dependency() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "picocolors@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "picocolors@1.1.1",
+            ..Default::default()
+        },
+        Package {
+            spec: "parent@1.0.0",
+            dependencies: &["picocolors@^1.0.0"],
+            ..Default::default()
+        },
+    ]);
+    let project = registry.project();
+    project.write(
+        "package.json",
+        &json!({
+            "name": "app",
+            "version": "1.0.0",
+            "private": true,
+            "workspaces": ["packages/*"],
+            "dependencies": { "parent": "1.0.0", "picocolors": "1.0.0" },
+        })
+        .to_string(),
+    );
+    std::fs::create_dir_all(project.dir.join("packages/m")).unwrap();
+    project.write(
+        "packages/m/package.json",
+        &json!({ "name": "m", "version": "1.0.0", "dependencies": { "picocolors": "1.1.1" } })
+            .to_string(),
+    );
+    project.write(".yarnrc.yml", "nodeLinker: node-modules\n");
+    project.write(
+        "yarn.lock",
+        r#"__metadata:
+  version: 8
+  cacheKey: 10c0
+
+"app@workspace:.":
+  version: 0.0.0-use.local
+  resolution: "app@workspace:."
+  dependencies:
+    parent: "npm:1.0.0"
+    picocolors: "npm:1.0.0"
+  languageName: unknown
+  linkType: soft
+
+"m@workspace:packages/m":
+  version: 0.0.0-use.local
+  resolution: "m@workspace:packages/m"
+  dependencies:
+    picocolors: "npm:1.1.1"
+  languageName: unknown
+  linkType: soft
+
+"parent@npm:1.0.0":
+  version: 1.0.0
+  resolution: "parent@npm:1.0.0"
+  dependencies:
+    picocolors: "npm:^1.0.0"
+  languageName: node
+  linkType: hard
+
+"picocolors@npm:1.0.0, picocolors@npm:^1.0.0":
+  version: 1.0.0
+  resolution: "picocolors@npm:1.0.0"
+  languageName: node
+  linkType: hard
+
+"picocolors@npm:1.1.1":
+  version: 1.1.1
+  resolution: "picocolors@npm:1.1.1"
+  languageName: node
+  linkType: hard
+"#,
+    );
+    let out = project.run(&["dedupe", "--check"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("~ parent@1.0.0: picocolors 1.0.0 → 1.1.1"),
+        "{stderr}"
+    );
+}
+
+/// Yarn 1 installs from a yarn.lock that has no entry for a package's
+/// dependency: it resolves that one from the registry and leaves the lockfile
+/// as it was, under `--frozen-lockfile` too. A conversion writes the entry out.
+#[test]
+fn a_yarn_1_lockfile_missing_an_entry_gets_it_from_the_registry() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "parent@1.0.0",
+            dependencies: &["child@1.0.0"],
+            source: "module.exports = require('child')",
+            ..Default::default()
+        },
+        Package {
+            spec: "child@1.0.0",
+            source: "module.exports = 'child 1.0.0'",
+            ..Default::default()
+        },
+    ]);
+    let manifest = json!({
+        "name": "app", "version": "1.0.0", "private": true,
+        "dependencies": ranges(&["parent@1.0.0"]),
+    });
+    let project = registry.yarn_project(manifest, &["parent@1.0.0"]);
+    let lock = std::fs::read_to_string(project.dir.join("yarn.lock")).unwrap();
+    project.nub(&["install", "--frozen-lockfile"]);
+    assert_eq!(project.load("parent"), "child 1.0.0");
+    let after = std::fs::read_to_string(project.dir.join("yarn.lock")).unwrap();
+    assert_eq!(after, lock, "yarn.lock must stay as it was");
+    project.nub(&["import"]);
+    let pnpm = std::fs::read_to_string(project.dir.join("pnpm-lock.yaml")).unwrap();
+    assert!(
+        pnpm.contains(&registry.integrity["child@1.0.0"]),
+        "no child@1.0.0 in\n{pnpm}"
+    );
+}
+
+/// What the Yarn 1 fill resolves was never locked, so it is vetted as a fresh
+/// resolve's picks are, before anything is fetched: here, by the security
+/// scanner.
+#[test]
+fn a_yarn_1_fill_is_vetted_as_a_fresh_resolve() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "parent@1.0.0",
+            dependencies: &["child@1.0.0"],
+            source: "module.exports = require('child')",
+            ..Default::default()
+        },
+        Package {
+            spec: "child@1.0.0",
+            source: "module.exports = 'child 1.0.0'",
+            ..Default::default()
+        },
+    ]);
+    let manifest = json!({
+        "name": "app", "version": "1.0.0", "private": true,
+        "dependencies": ranges(&["parent@1.0.0"]),
+    });
+    let project = registry.yarn_project(manifest, &["parent@1.0.0"]);
+    let scanner = project.dir.join("scanner.mjs");
+    project.write(
+        "scanner.mjs",
+        "export const scanner = { version: '1', async scan({ packages }) {\n\
+         \x20 return packages.filter((p) => p.name === 'child')\n\
+         \x20   .map((p) => ({ level: 'fatal', package: p.name, description: 'flagged by the test' }));\n\
+         } };\n",
+    );
+    let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+    project.write(
+        ".npmrc",
+        &format!("{npmrc}securityScanner={}\n", scanner.display()),
+    );
+    let stderr = project.nub_fails(&["install", "--frozen-lockfile"]);
+    assert!(stderr.contains("flagged by the test"), "{stderr}");
+    assert!(!project.dir.join("node_modules/parent").exists());
+}
+
+/// The fill resolves in the install's own network mode, so under `--offline`
+/// it reads only the cache and names the entry it could not resolve there.
+#[test]
+fn an_offline_yarn_1_fill_reads_only_the_cache() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "parent@1.0.0",
+            dependencies: &["child@1.0.0"],
+            source: "module.exports = require('child')",
+            ..Default::default()
+        },
+        Package {
+            spec: "child@1.0.0",
+            source: "module.exports = 'child 1.0.0'",
+            ..Default::default()
+        },
+    ]);
+    let manifest = json!({
+        "name": "app", "version": "1.0.0", "private": true,
+        "dependencies": ranges(&["parent@1.0.0"]),
+    });
+    // Both tarballs in the store, and no metadata: a complete yarn.lock needs none.
+    registry
+        .yarn_project(manifest.clone(), &["parent@1.0.0", "child@1.0.0"])
+        .nub(&["install", "--frozen-lockfile"]);
+    let project = registry.yarn_project(manifest, &["parent@1.0.0"]);
+    let stderr = project.nub_fails(&["install", "--frozen-lockfile", "--offline"]);
+    assert!(
+        stderr.contains("no entry for child@1.0.0") && stderr.contains("offline"),
+        "{stderr}"
+    );
+}
+
+/// Yarn 1 installs only what the manifests request, so a leftover yarn.lock
+/// entry whose own dependency has no entry, and exists nowhere, stops nothing.
+#[test]
+fn a_leftover_yarn_1_entry_is_not_filled() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "parent@1.0.0",
+            source: "module.exports = 'parent'",
+            ..Default::default()
+        },
+        Package {
+            spec: "leftover@1.0.0",
+            dependencies: &["ghost@1.0.0"],
+            source: "module.exports = 'leftover'",
+            ..Default::default()
+        },
+    ]);
+    let manifest = json!({
+        "name": "app", "version": "1.0.0", "private": true,
+        "dependencies": ranges(&["parent@1.0.0"]),
+    });
+    let project = registry.yarn_project(manifest, &["parent@1.0.0", "leftover@1.0.0"]);
+    project.nub(&["install", "--frozen-lockfile"]);
+    assert_eq!(project.load("parent"), "parent");
+    assert!(!project.dir.join("node_modules/leftover").exists());
+}
+
+/// OSV says nothing about packages from another registry, so an offline install
+/// of them owes no advisory check, even a required one.
+#[test]
+fn an_offline_install_with_nothing_to_ask_osv_passes_a_required_check() {
+    let registry = Registry::start(&[Package {
+        spec: "parent@1.0.0",
+        source: "module.exports = 'parent'",
+        ..Default::default()
+    }]);
+    let manifest = json!({
+        "name": "app", "version": "1.0.0", "private": true,
+        "dependencies": ranges(&["parent@1.0.0"]),
+    });
+    let project = registry.yarn_project(manifest, &["parent@1.0.0"]);
+    project.nub(&["install", "--frozen-lockfile"]);
+    std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+    let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+    project.write(
+        ".npmrc",
+        &format!("{npmrc}advisoryCheckOnInstall=required\n"),
+    );
+    project.nub(&["install", "--offline", "--frozen-lockfile"]);
+    assert_eq!(project.load("parent"), "parent");
+}
+
+/// A package the Yarn 1 fill resolves keeps the publish time the resolve
+/// recorded, so the `defaultTrust` floor's cooling window can clear its build.
+/// The complete lockfile is the control: its pick is inherited, and an
+/// inherited pick has no time to read.
+#[test]
+fn a_default_trusted_build_the_yarn_1_fill_resolves_runs() {
+    for specs in [&["parent@1.0.0", "esbuild@1.0.0"][..], &["parent@1.0.0"]] {
+        let registry = Registry::start(&[
+            Package {
+                spec: "parent@1.0.0",
+                dependencies: &["esbuild@1.0.0"],
+                source: "module.exports = 'parent'",
+                ..Default::default()
+            },
+            Package {
+                spec: "esbuild@1.0.0",
+                postinstall: "require('fs').appendFileSync(process.env.BUILDS, 'esbuild ')",
+                ..Default::default()
+            },
+        ]);
+        let manifest = json!({
+            "name": "app", "version": "1.0.0", "private": true,
+            "dependencies": ranges(&["parent@1.0.0"]),
+        });
+        let project = registry.yarn_project(manifest, specs);
+        let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+        project.write(
+            ".npmrc",
+            &format!("{npmrc}defaultTrust=true\nminimumReleaseAge=1440\n"),
+        );
+        let log = registry.root.join("builds.log");
+        let out = project
+            .command(&["install", "--frozen-lockfile"])
+            .env("CI", "true")
+            .env("BUILDS", &log)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{specs:?}: {stderr}");
+        let builds = std::fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(builds, "esbuild ", "{specs:?}: {stderr}");
+    }
+}
+
+/// What the Yarn 1 fill vets is what the install reaches, as a fresh resolve
+/// vets what it resolved: a leftover yarn.lock entry nothing requests is not a
+/// pick, so a scanner verdict on it stops nothing.
+#[test]
+fn a_yarn_1_fill_vets_only_what_the_install_reaches() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "parent@1.0.0",
+            dependencies: &["child@1.0.0"],
+            source: "module.exports = require('child')",
+            ..Default::default()
+        },
+        Package {
+            spec: "child@1.0.0",
+            source: "module.exports = 'child 1.0.0'",
+            ..Default::default()
+        },
+        Package {
+            spec: "leftover@1.0.0",
+            source: "module.exports = 'leftover'",
+            ..Default::default()
+        },
+    ]);
+    let manifest = json!({
+        "name": "app", "version": "1.0.0", "private": true,
+        "dependencies": ranges(&["parent@1.0.0"]),
+    });
+    let project = registry.yarn_project(manifest, &["parent@1.0.0", "leftover@1.0.0"]);
+    let scanned = project.dir.join("scanned.txt");
+    project.write(
+        "scanner.mjs",
+        &format!(
+            "import {{ writeFileSync }} from 'node:fs';\n\
+             export const scanner = {{ version: '1', async scan({{ packages }}) {{\n\
+             \x20 writeFileSync({}, packages.map((p) => p.name).sort().join(' '));\n\
+             \x20 return packages.filter((p) => p.name === 'leftover')\n\
+             \x20   .map((p) => ({{ level: 'fatal', package: p.name, description: 'flagged by the test' }}));\n\
+             }} }};\n",
+            json!(scanned.display().to_string()),
+        ),
+    );
+    let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+    let scanner = project.dir.join("scanner.mjs");
+    project.write(
+        ".npmrc",
+        &format!("{npmrc}securityScanner={}\n", scanner.display()),
+    );
+    project.nub(&["install", "--frozen-lockfile"]);
+    assert_eq!(std::fs::read_to_string(&scanned).unwrap(), "child parent");
+    assert_eq!(project.load("parent"), "child 1.0.0");
+}
+
+/// The Yarn 1 fill's scanner sees the graph the install links, peers bound:
+/// a yarn.lock records no peers, so the provider of one is reached only once
+/// the packages' manifests are read.
+#[test]
+fn a_yarn_1_fill_vets_the_peer_its_install_binds() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "parent@1.0.0",
+            dependencies: &["child@1.0.0"],
+            peers: &["provider@1.0.0"],
+            source: "module.exports = require('provider')",
+            ..Default::default()
+        },
+        Package {
+            spec: "child@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "provider@1.0.0",
+            source: "module.exports = 'provider'",
+            ..Default::default()
+        },
+    ]);
+    let manifest = json!({
+        "name": "app", "version": "1.0.0", "private": true,
+        "dependencies": ranges(&["parent@1.0.0"]),
+    });
+    let project = registry.yarn_project(manifest, &["parent@1.0.0", "provider@1.0.0"]);
+    let scanned = project.dir.join("scanned.txt");
+    project.write(
+        "scanner.mjs",
+        &format!(
+            "import {{ writeFileSync }} from 'node:fs';\n\
+             export const scanner = {{ version: '1', async scan({{ packages }}) {{\n\
+             \x20 writeFileSync({}, packages.map((p) => p.name).sort().join(' '));\n\
+             \x20 return [];\n\
+             }} }};\n",
+            json!(scanned.display().to_string()),
+        ),
+    );
+    let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+    let scanner = project.dir.join("scanner.mjs");
+    project.write(
+        ".npmrc",
+        &format!("{npmrc}securityScanner={}\n", scanner.display()),
+    );
+    project.nub(&["install", "--frozen-lockfile"]);
+    assert_eq!(project.load("parent"), "provider");
+    let scanned = std::fs::read_to_string(&scanned).unwrap();
+    assert_eq!(scanned, "child parent provider");
+}
+
+/// Yarn 1 and pnpm install nothing for a lockfile entry no importer reaches,
+/// and so run no build of it, however its build is allowed.
+#[test]
+fn an_entry_no_importer_reaches_is_neither_installed_nor_built() {
+    fn holds(dir: &Path, name: &str) -> bool {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| {
+                let file = entry.file_name().into_string().unwrap();
+                file == name
+                    || file.starts_with(&format!("{name}@"))
+                    || (entry.file_type().unwrap().is_dir() && holds(&entry.path(), name))
+            })
+    }
+    let registry = Registry::start(&[
+        Package {
+            spec: "parent@1.0.0",
+            source: "module.exports = 'parent'",
+            ..Default::default()
+        },
+        Package {
+            spec: "leftover@1.0.0",
+            postinstall: "require('fs').appendFileSync(process.env.BUILDS, 'leftover ')",
+            ..Default::default()
+        },
+    ]);
+    let log = registry.root.join("builds.log");
+    let specs = ["parent@1.0.0", "leftover@1.0.0"];
+    for (kind, file) in [
+        (LockfileKind::Yarn, "yarn.lock"),
+        (LockfileKind::Pnpm, "pnpm-lock.yaml"),
+    ] {
+        let project = registry.project();
+        project.write(
+            "package.json",
+            &json!({
+                "name": "app", "version": "1.0.0", "private": true,
+                "dependencies": ranges(&["parent@1.0.0"]),
+                "allowScripts": { "leftover": true },
+            })
+            .to_string(),
+        );
+        project.write(file, &registry.lockfile(kind, &["parent@1.0.0"], &specs));
+        let out = project
+            .command(&["install", "--frozen-lockfile"])
+            .env("CI", "true")
+            .env("BUILDS", &log)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{file}: {stderr}");
+        assert_eq!(project.load("parent"), "parent", "{file}");
+        let node_modules = project.dir.join("node_modules");
+        assert!(
+            !holds(&node_modules, "leftover"),
+            "{file}: leftover was installed"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap_or_default(),
+            "",
+            "{file}"
+        );
+    }
+}
+
+/// Yarn installs none of a workspace member's own peers, but it links every
+/// workspace and hoists packages to the root, so the member reaches a peer that
+/// a workspace or the lockfile provides. The install links those into the
+/// member, and leaves one nothing provides unmet instead of calling yarn.lock
+/// out of date.
+#[test]
+fn a_yarn_workspace_member_reaches_the_peers_its_workspace_provides() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "parent@1.0.0",
+            dependencies: &["leaf@1.0.0"],
+            source: "module.exports = 'parent'",
+            ..Default::default()
+        },
+        Package {
+            spec: "leaf@1.0.0",
+            source: "module.exports = 'leaf 1.0.0'",
+            ..Default::default()
+        },
+    ]);
+    let manifest = json!({
+        "name": "root", "version": "1.0.0", "private": true, "workspaces": ["a", "b"],
+        "dependencies": ranges(&["parent@1.0.0"]),
+    });
+    let project = registry.yarn_project(manifest, &["parent@1.0.0", "leaf@1.0.0"]);
+    for (dir, manifest) in [
+        (
+            "a",
+            json!({ "name": "a", "version": "1.0.0",
+                "peerDependencies": { "b": "^1.0.0", "leaf": "^1.0.0", "absent": "^1.0.0" } }),
+        ),
+        ("b", json!({ "name": "b", "version": "1.0.0" })),
+    ] {
+        std::fs::create_dir_all(project.dir.join(dir)).unwrap();
+        project.write(&format!("{dir}/package.json"), &manifest.to_string());
+    }
+    project.write("b/index.js", "module.exports = 'b'");
+    project.nub(&["install", "--frozen-lockfile"]);
+    let member = Project {
+        dir: project.dir.join("a"),
+        home: project.home.clone(),
+    };
+    assert_eq!(member.load("b"), "b");
+    assert_eq!(member.load("leaf"), "leaf 1.0.0");
+}
+
+/// Yarn 1 keeps a dependency declared in two sections once, in
+/// `dependencies` over `devDependencies`, and locks only that one; the other
+/// range is not drift.
+#[test]
+fn a_yarn_1_dependency_repeated_as_a_dev_dependency_installs_as_yarn_1_reads_it() {
+    let registry = Registry::start(&[Package {
+        spec: "parent@1.0.0",
+        source: "module.exports = 'parent'",
+        ..Default::default()
+    }]);
+    let manifest = json!({
+        "name": "root", "version": "1.0.0", "private": true, "workspaces": ["a", "b"],
+        "dependencies": ranges(&["parent@1.0.0"]),
+    });
+    let project = registry.yarn_project(manifest, &["parent@1.0.0"]);
+    for (dir, manifest) in [
+        (
+            "a",
+            json!({ "name": "a", "version": "1.0.0",
+                "dependencies": { "b": "1.0.0" }, "devDependencies": { "b": "0.9.0" } }),
+        ),
+        ("b", json!({ "name": "b", "version": "1.0.0" })),
+    ] {
+        std::fs::create_dir_all(project.dir.join(dir)).unwrap();
+        project.write(&format!("{dir}/package.json"), &manifest.to_string());
+    }
+    project.write("b/index.js", "module.exports = 'b 1.0.0'");
+    project.nub(&["install", "--frozen-lockfile"]);
+    let member = Project {
+        dir: project.dir.join("a"),
+        home: project.home.clone(),
+    };
+    assert_eq!(member.load("b"), "b 1.0.0");
+}
+
+/// Yarn 2 and later install a name declared in two sections under its
+/// `devDependencies` range, still as a production dependency, and lock only
+/// that range; the other is not drift.
+#[test]
+fn a_yarn_berry_dependency_repeated_as_a_dev_dependency_installs_under_the_dev_range() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "child@1.0.0",
+            source: "module.exports = 'child 1.0.0'",
+            ..Default::default()
+        },
+        Package {
+            spec: "child@2.0.0",
+            source: "module.exports = 'child 2.0.0'",
+            ..Default::default()
+        },
+    ]);
+    let project = registry.project();
+    let manifest = json!({
+        "name": "app", "version": "1.0.0", "private": true,
+        "dependencies": { "child": "2.0.0" }, "devDependencies": { "child": "1.0.0" },
+    });
+    project.write("package.json", &manifest.to_string());
+    let lockfile = registry.lockfile(LockfileKind::YarnBerry, &["child@1.0.0"], &["child@1.0.0"]);
+    project.write("yarn.lock", &lockfile);
+    project.write(".yarnrc.yml", "nodeLinker: node-modules\n");
+    project.nub(&["install", "--frozen-lockfile"]);
+    assert_eq!(project.load("child"), "child 1.0.0");
+}
+
+/// Yarn 1 records a dependency that `resolutions` sends to a local folder
+/// under the dependency's own pattern, with no tarball. The install links the
+/// folder instead of fetching version 0.0.0 from the registry.
+#[test]
+fn a_yarn_1_resolution_to_a_local_folder_installs_the_folder() {
+    let registry = Registry::start(&[Package {
+        spec: "parent@1.0.0",
+        dependencies: &["plat@1.3.55"],
+        source: "module.exports = require('plat')",
+        ..Default::default()
+    }]);
+    let manifest = json!({
+        "name": "app", "version": "1.0.0", "private": true,
+        "dependencies": ranges(&["parent@1.0.0"]),
+        "resolutions": { "plat": "link:./dummy" },
+    });
+    let project = registry.yarn_project(manifest, &["parent@1.0.0"]);
+    let lock = std::fs::read_to_string(project.dir.join("yarn.lock")).unwrap();
+    project.write(
+        "yarn.lock",
+        &format!(
+            "{lock}\nplat@1.3.55:\n  version \"0.0.0\"\n  uid \"\"\n\n\"plat@link:./dummy\":\n  version \"0.0.0\"\n  uid \"\"\n"
+        ),
+    );
+    std::fs::create_dir_all(project.dir.join("dummy")).unwrap();
+    project.write("dummy/package.json", r#"{"name":"plat","version":"0.0.0"}"#);
+    project.write("dummy/index.js", "module.exports = 'dummy'");
+    project.nub(&["install", "--frozen-lockfile"]);
+    assert_eq!(project.load("parent"), "dummy");
+}
+
+/// A Yarn 1 workspace may set only `nohoist` in its own `workspaces`. It is
+/// still a member, and its siblings link to it.
+#[test]
+fn a_yarn_1_member_that_sets_only_nohoist_is_still_a_member() {
+    let registry = Registry::start(&[Package {
+        spec: "parent@1.0.0",
+        source: "module.exports = 'parent'",
+        ..Default::default()
+    }]);
+    let manifest = json!({
+        "name": "root", "version": "1.0.0", "private": true,
+        "workspaces": { "packages": ["a", "b"], "nohoist": ["**/parent"] },
+        "dependencies": ranges(&["parent@1.0.0"]),
+    });
+    let project = registry.yarn_project(manifest, &["parent@1.0.0"]);
+    for (dir, manifest) in [
+        (
+            "a",
+            json!({ "name": "a", "version": "1.0.0", "dependencies": { "b": "1.0.0" } }),
+        ),
+        (
+            "b",
+            json!({ "name": "b", "version": "1.0.0", "private": true,
+                "workspaces": { "nohoist": ["x", "x/**"] } }),
+        ),
+    ] {
+        std::fs::create_dir_all(project.dir.join(dir)).unwrap();
+        project.write(&format!("{dir}/package.json"), &manifest.to_string());
+    }
+    project.write("b/index.js", "module.exports = 'b'");
+    project.nub(&["install", "--frozen-lockfile"]);
+    let member = Project {
+        dir: project.dir.join("a"),
+        home: project.home.clone(),
+    };
+    assert_eq!(member.load("b"), "b");
+}

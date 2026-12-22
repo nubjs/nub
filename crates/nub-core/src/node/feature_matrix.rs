@@ -32,13 +32,15 @@
 //!   for every internal compiled afterwards. Never enters argv or `NODE_OPTIONS`;
 //!   [`runtime_v8_flags_for`] serves the spawn sites, which hand the set to the
 //!   preload through `super::flags::RUNTIME_V8_FLAGS_ENV`.
-//! - **`StorageFile`** — webstorage-specific: the global is native (or unflagged)
-//!   but still needs a runtime-computed `--localstorage-file=<path>` to
-//!   materialize. The path is workspace-keyed, so it lives in `spawn.rs`; this
-//!   row records the *floor* and *intent*, not the path.
+//! - **`StorageFile`** — webstorage-specific: the global is native (unflagged),
+//!   and `localStorage` materializes only with a `--localstorage-file=<path>`.
+//!   Nub never synthesizes that path — persistence is the user's opt-in, and a
+//!   user-supplied one is forwarded verbatim — so this row records the *floor*
+//!   and *intent*, and nothing is injected.
 //! - **`Polyfill { runtime_file, global }`** — no Node version ships it (or the
 //!   floor doesn't), so nub installs a JS polyfill from `runtime/<file>`, gated
-//!   at runtime by a `typeof <global>` feature-detect. The matrix records the
+//!   at runtime by a `typeof <global>` feature-detect (`"key" in owner` for an
+//!   accessor, whose getter throws on its prototype). The matrix records the
 //!   intent + the floor; it does **not** version-gate the polyfill in Rust (the
 //!   polyfill bows out on its own when the global is already present). A unit
 //!   test asserts each named file exists and contains the named feature-detect.
@@ -116,8 +118,8 @@ pub enum Mitigation {
     /// isolate-creation state) — see the `import-defer` row for the proof shape.
     /// Never enters argv or `NODE_OPTIONS`. See [`runtime_v8_flags_for`].
     RuntimeV8Flag(&'static str),
-    /// Webstorage: the global is native/unflagged but still needs a
-    /// runtime-computed `--localstorage-file=<path>` (handled in spawn.rs).
+    /// Webstorage: the global is native/unflagged; `localStorage` still needs a
+    /// user-supplied `--localstorage-file=<path>`, which nub never synthesizes.
     StorageFile,
     /// nub installs a JS polyfill from `runtime/<runtime_file>`, gated at runtime
     /// by a `typeof <global>` feature-detect. The matrix records intent + floor;
@@ -246,8 +248,8 @@ static FEATURES: &[Feature] = &[
     // runtime/worker-polyfill.mjs already strips it for the same harmony reason.
     // Only snapshot-NEUTRAL Node feature flags (vm-modules, eventsource, sqlite, …)
     // are safe to auto-unflag. The cost of NOT injecting: `globalThis.ShadowRealm`
-    // (TC39 Stage 3) is no longer auto-provided — deferred until Node ships it
-    // default-on, at which point no flag is needed and the snapshot hazard is gone.
+    // is not auto-provided. Node 28 drops the flag and its ShadowRealm integration
+    // altogether (nodejs/node#65650).
     // Full rationale + evidence: internal/runtime/harmony-flag-policy.md.
     //
     // ── EventSource global ──────────────────────────────────────────────────
@@ -323,11 +325,11 @@ static FEATURES: &[Feature] = &[
     // "addon" for a `.node` URL, so `import x from './foo.node'` loads the native
     // addon directly. Flag added on the 23.x line at 23.6.0 and backported to the
     // 22.x LTS line at 22.20.0 (the same dual-line split as node:sqlite). It is
-    // Stability 1.0 (Early development) and NEVER default-on through Node 27
-    // nightly, so the Unflag bands are open-ended on the high side — there is no
-    // native cutover. The flag does not exist below 22.20.0 or on [23.0, 23.6)
-    // (the 23.x line before the backport landed), where injecting it is a "bad
-    // option" startup abort. Injection set: [22.20.0, 23.0.0) ∪ [23.6.0, ∞).
+    // Stability 1.0 (Early development). Node turned it on by default in 24.19.0 and
+    // 26.5.0 and still accepts it there, so the Unflag bands stay open-ended on the
+    // high side and are redundant past those floors. The flag does not exist below
+    // 22.20.0 or on [23.0, 23.6) (the 23.x line before the backport landed), where
+    // injecting it is a "bad option" startup abort. Injection set: [22.20.0, 23.0.0) ∪ [23.6.0, ∞).
     Feature {
         name: "addon-modules",
         mitigations: &[
@@ -340,7 +342,7 @@ static FEATURES: &[Feature] = &[
                 Mitigation::Unflag("--experimental-addon-modules"),
             ),
         ],
-        evidence: "flag added 23.6.0 (23.x) / 22.20.0 (22.x backport); Stability 1.0; never default-on through Node 27",
+        evidence: "flag added 23.6.0 (23.x) / 22.20.0 (22.x backport); Stability 1.0; on by default from 24.19.0 and 26.5.0, still off on 25.x",
     },
     // ── import-text (importing source as text via import attributes) ─────────
     // `import txt from './x.txt' with { type: 'text' }` — the module's default export
@@ -584,24 +586,23 @@ static FEATURES: &[Feature] = &[
     // below it both are "bad option" (compat tier 18.19–22.3 runs without
     // webstorage — no band). The experimental flag was unflagged (defaults on) in
     // Node 25.0.0 (PR #57666). So:
-    //   • [22.4.0, 25.0.0) → Unflag("--experimental-webstorage") + a storage file.
+    //   • [22.4.0, 25.0.0) → Unflag("--experimental-webstorage").
     //   • [25.0.0, ∞)      → StorageFile only (global is native; the
     //                        `--localstorage-file` is STILL required for the global
     //                        to materialize — without it Node leaves localStorage
     //                        undefined and throws on access).
-    // The `--localstorage-file=<path>` itself is workspace-keyed and runtime-
-    // computed, so it lives in spawn.rs (`compute_localstorage_path`); this row
-    // records the floor + the per-band flag intent. The webstorage predicates in
-    // `super::flags` are derived from these two bands.
+    // Nub never synthesizes `--localstorage-file` on either band: persistence is
+    // the user's opt-in, forwarded verbatim. This row records the floor + the
+    // per-band flag intent. The webstorage predicates in `super::flags` are derived
+    // from these two bands.
     Feature {
         name: "webstorage",
         mitigations: &[
             (
                 band((22, 4, 0), Some((25, 0, 0))),
-                // + StorageFile: the --localstorage-file is injected on this band
-                // too (the file is required on the whole >=22.4 range — see
-                // super::flags::webstorage_supported). The single-valued
-                // Mitigation enum records the flag intent; the file rides along.
+                // A user-supplied `--localstorage-file` matters on this band too
+                // (see super::flags::webstorage_supported); the single-valued
+                // Mitigation enum records only the flag nub injects.
                 Mitigation::Unflag("--experimental-webstorage"),
             ),
             (band((25, 0, 0), None), Mitigation::StorageFile),
@@ -769,33 +770,91 @@ static FEATURES: &[Feature] = &[
         ],
         evidence: "Stage 4 (iterator-sequencing); native on Node 26+",
     },
-    // joint-iteration is the ITERATOR twin of Promise.allKeyed -- the await-dictionary
-    // proposal explicitly follows its shape. Stage 4 yet shipped by no engine.
     Feature {
         name: "Iterator.zip",
-        mitigations: &[(
-            band((18, 19, 0), None),
-            Mitigation::Polyfill {
-                runtime_file: "polyfills.cjs",
-                global: "Iterator.zip",
-            },
-        )],
-        evidence: "Stage 4 (joint-iteration); absent on every Node through 26.5",
+        mitigations: &[
+            (
+                band((18, 19, 0), Some((27, 0, 0))),
+                Mitigation::Polyfill {
+                    runtime_file: "polyfills.cjs",
+                    global: "Iterator.zip",
+                },
+            ),
+            (band((27, 0, 0), None), Mitigation::Native),
+        ],
+        evidence: "Stage 4 (joint-iteration); native in Node 27 Alpha (V8 15.6)",
     },
     Feature {
         name: "Iterator.zipKeyed",
-        mitigations: &[(
-            band((18, 19, 0), None),
-            Mitigation::Polyfill {
-                runtime_file: "polyfills.cjs",
-                global: "Iterator.zipKeyed",
-            },
-        )],
-        evidence: "Stage 4 (joint-iteration); absent on every Node through 26.5",
+        mitigations: &[
+            (
+                band((18, 19, 0), Some((27, 0, 0))),
+                Mitigation::Polyfill {
+                    runtime_file: "polyfills.cjs",
+                    global: "Iterator.zipKeyed",
+                },
+            ),
+            (band((27, 0, 0), None), Mitigation::Native),
+        ],
+        evidence: "Stage 4 (joint-iteration); native in Node 27 Alpha (V8 15.6)",
     },
-    // Anchor for the Stage 4 prototype additions: chunks/windows (iterator-chunking),
-    // includes (iterator-includes) and join (iterator-join). These install even where
-    // the ES2025 helpers above are already native.
+    Feature {
+        name: "Iterator.includes",
+        mitigations: &[
+            (
+                band((18, 19, 0), Some((27, 0, 0))),
+                Mitigation::Polyfill {
+                    runtime_file: "polyfills.cjs",
+                    global: "Iterator.prototype.includes",
+                },
+            ),
+            (band((27, 0, 0), None), Mitigation::Native),
+        ],
+        evidence: "iterator-includes; native in Node 27 Alpha (V8 15.6)",
+    },
+    Feature {
+        name: "Iterator.join",
+        mitigations: &[
+            (
+                band((18, 19, 0), Some((27, 0, 0))),
+                Mitigation::Polyfill {
+                    runtime_file: "polyfills.cjs",
+                    global: "Iterator.prototype.join",
+                },
+            ),
+            (band((27, 0, 0), None), Mitigation::Native),
+        ],
+        evidence: "iterator-join; native in Node 27 Alpha (V8 15.6)",
+    },
+    Feature {
+        name: "Intl.Locale.variants",
+        mitigations: &[
+            (
+                band((18, 19, 0), Some((27, 0, 0))),
+                Mitigation::Polyfill {
+                    runtime_file: "polyfills.cjs",
+                    global: "Intl.Locale.prototype.variants",
+                },
+            ),
+            (band((27, 0, 0), None), Mitigation::Native),
+        ],
+        evidence: "Intl.Locale variants accessor; native in Node 27 Alpha (V8 15.6)",
+    },
+    Feature {
+        name: "Math.sumPrecise",
+        mitigations: &[
+            (
+                band((18, 19, 0), Some((27, 0, 0))),
+                Mitigation::Polyfill {
+                    runtime_file: "polyfills.cjs",
+                    global: "Math.sumPrecise",
+                },
+            ),
+            (band((27, 0, 0), None), Mitigation::Native),
+        ],
+        evidence: "Stage 4 (proposal-math-sum); native in Node 27 Alpha (V8 15.6)",
+    },
+    // chunks/windows are separate from the includes/join methods native in 27.
     Feature {
         name: "Iterator.chunks",
         mitigations: &[(
@@ -805,18 +864,7 @@ static FEATURES: &[Feature] = &[
                 global: "Iterator.prototype.chunks",
             },
         )],
-        evidence: "Stage 4 (iterator-chunking/includes/join, 2026-09); absent on every Node through 26.10 (V8 14.6)",
-    },
-    Feature {
-        name: "Math.sumPrecise",
-        mitigations: &[(
-            band((18, 19, 0), None),
-            Mitigation::Polyfill {
-                runtime_file: "polyfills.cjs",
-                global: "Math.sumPrecise",
-            },
-        )],
-        evidence: "Stage 3 (proposal-math-sum); absent on every Node through 26.5 (bun ships it)",
+        evidence: "Stage 4 (iterator-chunking); absent in Node 27 Alpha (V8 15.6)",
     },
     // JSON.parse exists everywhere, so this anchor's runtime detect probes the
     // options behavior rather than the global's presence.
@@ -1119,9 +1167,11 @@ static FEATURES: &[Feature] = &[
         evidence: "TC39 Stage 4; native on Node 26+ (typeof probe on 25.9.0 vs 26.0.0); lazy global (A37)",
     },
     // ── Worker (browser-shape global) ───────────────────────────────────────
-    // The browser-shape `Worker` global is not shipped by any Node version (Node
-    // has `node:worker_threads.Worker`, not the browser global), so nub polyfills
-    // it across the floor, wrapping `worker_threads.Worker` with EventTarget.
+    // Node's own browser-shape `Worker` global exists only behind
+    // `--experimental-web-worker` (26.9+), which nub does not inject, so nub polyfills
+    // it across the floor, wrapping `worker_threads.Worker` with EventTarget. With
+    // that flag set, the polyfill finds a constructor already there and stands aside.
+    // Node 28 nightlies default the flag on (nodejs/node#65323), so it stands aside there.
     Feature {
         name: "Worker",
         mitigations: &[(
@@ -1131,7 +1181,7 @@ static FEATURES: &[Feature] = &[
                 global: "globalThis.Worker",
             },
         )],
-        evidence: "browser-shape Worker not in any Node; wraps node:worker_threads",
+        evidence: "browser-shape Worker only behind --experimental-web-worker (26.9+); wraps node:worker_threads",
     },
     // ── navigator global ────────────────────────────────────────────────────
     // The `navigator` object (hardwareConcurrency / userAgent / language / languages
@@ -1252,11 +1302,14 @@ pub(crate) fn runtime_v8_flags_for(node_version: &NodeVersion) -> Vec<&'static s
 /// The lowest Node version at which `flag` EXISTS — the minimum `lo` across every
 /// `Unflag(flag)` band in the matrix — or `None` if no band unflags `flag`.
 ///
-/// Once Node ships an experimental flag it keeps ACCEPTING it (as a default-true
-/// no-op bool) at every higher version, so the band where Node REJECTS the flag is
-/// exactly `[0, floor)`. [`super::flags::strip_unsupported_node_options`] uses this
-/// to snip a below-floor gated flag out of an inherited NODE_OPTIONS. Derived from
-/// the same matrix the inject path reads — no parallel floor table.
+/// Once Node ships an experimental flag it usually keeps ACCEPTING it (as a
+/// default-true no-op bool) at every higher version, so Node REJECTS the flag on
+/// `[0, floor)`. Not only there: a release line that never got the flag (21.x for
+/// eventsource and detect-module) and a later removal (async-context-frame at 24.0)
+/// reject it above the floor too, and this floor does not describe those.
+/// [`super::flags::strip_unsupported_node_options`] uses this to snip a below-floor
+/// gated flag out of an inherited NODE_OPTIONS. Derived from the same matrix the
+/// inject path reads — no parallel floor table.
 pub(crate) fn unflag_floor(flag: &str) -> Option<NodeVersion> {
     FEATURES
         .iter()
@@ -1386,8 +1439,14 @@ mod tests {
                         )
                     });
                     let needle = format!("typeof {global}");
+                    // Accessor guards must not read the getter on its prototype:
+                    // Intl.Locale accessors require a branded instance.
+                    let property_guard = global
+                        .rsplit_once('.')
+                        .map(|(owner, key)| format!("\"{key}\" in {owner}"));
                     assert!(
-                        src.contains(&needle),
+                        src.contains(&needle)
+                            || property_guard.is_some_and(|guard| src.contains(&guard)),
                         "feature {:?}: {} does not contain feature-detect {:?}",
                         f.name,
                         runtime_file,

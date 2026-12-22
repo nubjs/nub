@@ -22,8 +22,9 @@ aube generates this page from [`settings.toml`](https://github.com/aubepkg/aube/
 | [`auditConfig.ignoreCves`](#setting-auditconfig-ignorecves) | `list<string>` | Deprecated list of CVE identifiers ignored by audit. |
 | [`supportedArchitectures`](#setting-supportedarchitectures) | `object` | Specify architectures for optional dependency installation. |
 | [`ignoredOptionalDependencies`](#setting-ignoredoptionaldependencies) | `list<string>` | Skip optional dependencies by name. |
-| [`pnpmfilePath`](#setting-pnpmfilepath) | `string` | Location of the pnpmfile hook file. |
+| [`pnpmfile`](#setting-pnpmfile) | `list<string>` | The project's pnpmfiles, run in place of the default one. |
 | [`globalPnpmfile`](#setting-globalpnpmfile) | `string` | Path to a second pnpmfile that runs before the project's pnpmfile. |
+| [`ignorePnpmfile`](#setting-ignorepnpmfile) | `bool` | Run no pnpmfile at all, the global one included. |
 | [`minimumReleaseAge`](#setting-minimumreleaseage) | `int` | Delay installation of newly published versions (minutes). |
 | [`minimumPackageAge`](#setting-minimumpackageage) | `int` | Challenge newly registered package names during `aube add` (minutes). |
 | [`minimumReleaseAgeExclude`](#setting-minimumreleaseageexclude) | `list<string>` | Packages exempt from the `minimumReleaseAge` requirement. |
@@ -128,6 +129,7 @@ aube generates this page from [`settings.toml`](https://github.com/aubepkg/aube/
 | [`runtimeOnFail`](#setting-runtimeonfail) | `"download" \| "error" \| "warn" \| "ignore"` | Override the `onFail` policy applied when the active Node.js doesn't satisfy the project's runtime requirement. |
 | [`savePrefix`](#setting-saveprefix) | `"^" \| "~" \| ""` | Version prefix used when installing a package. |
 | [`linkWorkspacePackages`](#setting-linkworkspacepackages) | `"false" \| "true" \| "deep"` | Resolve `aube add &lt;name&gt;` against local workspace siblings before falling back to the registry. |
+| [`saveTypes`](#setting-savetypes) | `bool` | Also save the matching `@types/*` package when adding a dependency. |
 | [`saveWorkspaceProtocol`](#setting-saveworkspaceprotocol) | `"true" \| "false" \| "rolling"` | Spec form written to `package.json` when `aube add` resolves against a workspace sibling. |
 | [`tag`](#setting-tag) | `string` | Default dist-tag used by `aube add` without a version. |
 | [`globalDir`](#setting-globaldir) | `path` | Directory where globally installed packages live. |
@@ -328,25 +330,22 @@ Skip optional dependencies by name.
 Named entries are skipped even if their platform/arch matches. Distinct
 from `--no-optional`, which drops *all* optional deps at install time.
 
-### `pnpmfilePath` {#setting-pnpmfilepath}
+### `pnpmfile` {#setting-pnpmfile}
 
-Location of the pnpmfile hook file.
+The project's pnpmfiles, run in place of the default one.
 
-- Type: `string`
+- Type: `list<string>`
 - Default: `undefined`
 - CLI flags: `--pnpmfile`
-- Environment: `AUBE_PNPMFILE_PATH`
-- Workspace YAML keys: `pnpmfilePath`
+- .npmrc keys: `pnpmfile`
+- Workspace YAML keys: `pnpmfile`
 
-Override for the pnpmfile discovery path. Defaults to
-`<project>/.pnpmfile.mjs` when present, otherwise `<project>/.pnpmfile.cjs`.
-Relative paths resolve against the project root; absolute paths are used
-as-is. A path that points at a missing file is a hard miss — aube emits a
-warning and runs with no pnpmfile rather than silently falling back to the
-default.
+Names the project's pnpmfile, or several, run in order in place of
+`<project>/.pnpmfile.mjs` / `<project>/.pnpmfile.cjs`. Relative paths resolve
+against the project root and `~/` against the home directory. A named file
+that is missing fails the command, as it does in pnpm.
 
-`--pnpmfile <path>` mirrors pnpm's CLI flag and takes precedence over the
-workspace yaml entry.
+`--pnpmfile <path>` takes precedence over the setting.
 
 Examples:
 
@@ -359,17 +358,36 @@ Path to a second pnpmfile that runs before the project's pnpmfile.
 - Type: `string`
 - Default: `undefined`
 - CLI flags: `--global-pnpmfile`
-- Environment: `AUBE_GLOBAL_PNPMFILE`
+- .npmrc keys: `global-pnpmfile`
+- Workspace YAML keys: `globalPnpmfile`
 
-Mirrors pnpm's `--global-pnpmfile <path>`. The global hook runs first and
-the local pnpmfile (if any) runs second, so per-project hooks can override
-org-wide rules. Relative paths resolve against the project root; absolute
-paths are used as-is. A typo (target missing) is a hard miss with a warning
-rather than a silent skip.
+Mirrors pnpm's `globalPnpmfile`. The global hook runs first and the
+project's pnpmfiles run after it, so per-project hooks can override
+org-wide rules. Relative paths resolve against the project root and `~/`
+against the home directory. A missing file fails the command, as it does
+in pnpm.
 
 Examples:
 
 - `aube install --global-pnpmfile ~/.config/aube/hooks.cjs`
+
+### `ignorePnpmfile` {#setting-ignorepnpmfile}
+
+Run no pnpmfile at all, the global one included.
+
+- Type: `bool`
+- Default: `false`
+- CLI flags: `--ignore-pnpmfile`
+- .npmrc keys: `ignore-pnpmfile`
+- Workspace YAML keys: `ignorePnpmfile`
+
+Mirrors pnpm's `ignorePnpmfile`: neither the project's pnpmfiles nor
+`globalPnpmfile` run. `--ignore-pnpmfile` and `--ignore-pnpmfile=false`
+override it for one command.
+
+Examples:
+
+- `aube install --ignore-pnpmfile`
 
 ### `minimumReleaseAge` {#setting-minimumreleaseage}
 
@@ -405,7 +423,7 @@ for confirmation; non-interactive sessions fail with
 `ERR_AUBE_NEW_PACKAGE_NAME`. Defaults to 30 days, deliberately much
 longer than the 24-hour `minimumReleaseAge` quarantine for ordinary new
 versions. Existing lockfile entries and `allowedUnpopularPackages` are
-trusted. Set to `0` to disable, or pass `--allow-low-downloads` after
+trusted. Set to `0` to disable, or pass `--allow-new-name` after
 verifying one new name out of band.
 If npm's creation-time metadata is missing or unavailable, the check fails
 closed with `ERR_AUBE_PACKAGE_AGE_CHECK_FAILED`.
@@ -2006,11 +2024,12 @@ Deduplicate packages that have peer dependencies.
 
 When true (the default), aube collapses packages that landed at
 different peer-suffixed dep_paths but resolved every declared peer to
-the same version into a single canonical variant. Ancestor dedupe
-happens inside the per-package DFS; this flag additionally controls
-the cross-subtree intersection pass that runs inside the fixed-point
-loop. Set to `false` to keep every distinct peer-suffixed variant
-(matching pnpm's opt-out).
+the same copy into a single canonical variant, and collapses a
+variant missing peers another variant resolved into that variant.
+Ancestor dedupe happens inside the per-package DFS; this flag
+additionally controls the cross-subtree intersection pass that runs
+inside the fixed-point loop. Set to `false` to keep every distinct
+peer-suffixed variant (matching pnpm's opt-out).
 
 ### `dedupePeers` {#setting-dedupepeers}
 
@@ -2629,6 +2648,20 @@ aube's resolver already prefers workspace siblings on bare semver
 ranges at install time, including transitives, so pnpm's `"deep"`
 mode is accepted as an alias for the add-time manifest behavior.
 
+### `saveTypes` {#setting-savetypes}
+
+Also save the matching `@types/*` package when adding a dependency.
+
+- Type: `bool`
+- Default: `false`
+- Environment: `npm_config_save_types`, `NPM_CONFIG_SAVE_TYPES`, `AUBE_SAVE_TYPES`
+- .npmrc keys: `save-types`, `saveTypes`
+- Workspace YAML keys: `saveTypes`
+
+Makes `add` behave as if `--save-types` were passed: a registry package that
+ships no TypeScript types also gets its DefinitelyTyped package saved to
+`devDependencies`. `--no-save-types` turns it off for one command.
+
 ### `saveWorkspaceProtocol` {#setting-saveworkspaceprotocol}
 
 Spec form written to `package.json` when `aube add` resolves against a workspace sibling.
@@ -3058,6 +3091,7 @@ How catalog references in `package.json` are handled by `aube add`.
 - Default: `"manual"`
 - Environment: `npm_config_catalog_mode`, `NPM_CONFIG_CATALOG_MODE`, `AUBE_CATALOG_MODE`
 - .npmrc keys: `catalogMode`, `catalog-mode`
+- Workspace YAML keys: `catalogMode`
 
 `manual` (the default) writes whatever range `aube add` resolved, even
 when the package is declared in the default catalog. `prefer` rewrites

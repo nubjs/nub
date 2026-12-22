@@ -489,8 +489,6 @@ dependencies = [
  "napi-sys",
  "nohash-hasher",
  "rustc-hash",
- "serde",
- "serde_json",
  "tokio",
 ]
 
@@ -573,23 +571,21 @@ version = "0.1.0"
 
 [[package]]
 name = "nub-native"
-version = "0.9.7"
+version = "0.11.5"
 dependencies = [
  "blake3",
- "jsonc-parser",
  "libloading",
  "napi",
  "napi-build",
  "napi-derive",
  "nub-cache-key",
  "nub-data-formats",
- "nub-json-guard",
  "nub-tsconfig",
  "oxc",
  "oxc_napi",
  "oxc_sourcemap",
+ "oxc_traverse",
  "rustc-hash",
- "serde",
  "serde_json",
 ]
 

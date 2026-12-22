@@ -70,7 +70,7 @@ nubr --max-old-space-size=4096 app.ts
 
 ## Node support
 
-Node 18.19 and newer. On Node 22.15+ hooks register synchronously in-thread (`module.registerHooks`); older versions run them in Node's loader worker (`module.register`). The `--require` delivery needs `require(esm)` (Node 20.19+ / 22.12+); below that use `--import`.
+Node 18.19 and newer. On Node 22.15+ hooks register synchronously in-thread (`module.registerHooks`); older versions run them in Node's loader worker (`module.register`). Before Node 20.19, and on Node 21 and 22.0, the `--require` delivery can't run an ES module entry outside a `"type": "module"` package. Use `--import` there.
 
 ## Relationship to the Nub CLI
 

@@ -29,8 +29,9 @@
 //! Extraction reuses the SAME oxc 0.140.0 parser nub transpiles with (via
 //! `nub-phantom-core`), so what the scan sees matches what nub actually loads.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use nub_core::workspace::detect::Project;
 use nub_phantom_core::builtins::is_builtin;
@@ -38,17 +39,29 @@ use nub_phantom_core::extract::extract;
 use nub_phantom_core::specifier::{self, SpecKind};
 
 /// Bound the first-party walk so the once-per-command pre-run path can't blow up
-/// on a giant repo: past these limits the scan stops and stays silent
-/// (under-warning is cheap; a slow start is not). A phantom import is
-/// overwhelmingly in a hand-written source file, which is small.
+/// on a giant repo (under-warning is cheap; a slow start is not). The two counts
+/// are deterministic, so a walk that hits one reports what it found, and the same
+/// findings on every run of an unchanged tree. A phantom import is overwhelmingly
+/// in a hand-written source file, which is small.
 const MAX_FILES: usize = 4096;
+/// Every directory entry the walk examines counts against this, source or not.
+/// The file budget alone left a tree of non-source entries unbounded: a data
+/// directory, or a whole home folder.
+const MAX_ENTRIES: usize = 20_000;
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
+/// Wall-clock cap on the whole scan, the backstop for a directory that is slow
+/// or blocks outright (a hung network mount, a privacy prompt the kernel waits
+/// on). A scan that misses it reports nothing, rather than a timing-dependent
+/// subset. Real apps of 1.5k–1.7k source files measured 35–180ms on a busy
+/// machine, well inside it.
+const SCAN_DEADLINE: Duration = Duration::from_millis(500);
 /// Cap emitted lines so a pathologically phantom-ridden project can't produce a
 /// wall of warnings; the rest are summarized.
 const MAX_REPORTED: usize = 10;
 
-/// Source extensions nub itself can load/transpile. `.d.ts` is intentionally
-/// excluded — it is type-only and carries no runtime imports.
+/// Source extensions nub itself can load/transpile. Declaration files
+/// (`.d.ts`/`.d.mts`/`.d.cts`) are intentionally excluded — they are type-only
+/// and carry no runtime imports.
 const SOURCE_EXTS: &[&str] = &["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx"];
 
 /// Directory names never descended into: third-party trees and generated output
@@ -57,8 +70,9 @@ const SOURCE_EXTS: &[&str] = &["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "t
 const SKIP_DIRS: &[&str] = &["node_modules", "dist", "build", "out", "coverage", "target"];
 
 /// Run the scan for `project` and print one warning per phantom. No-op when the
-/// check is disabled, or when nothing is installed (a phantom is by definition
-/// transitively PRESENT — with no tree there is nothing to diagnose).
+/// check is disabled, when nothing is installed (a phantom is by definition
+/// transitively PRESENT — with no tree there is nothing to diagnose), or when
+/// the project root is not something to walk (see [`is_unscannable_root`]).
 pub(crate) fn scan_and_warn(project: &Project) {
     if !policy_enabled(&project.root) {
         return;
@@ -66,24 +80,107 @@ pub(crate) fn scan_and_warn(project: &Project) {
     if !tree_installed(&project.root, project.workspace_root.as_deref()) {
         return;
     }
+    if is_unscannable_root(&project.root, dirs_next::home_dir().as_deref()) {
+        return;
+    }
 
+    let root = project.root.clone();
     let declared = declared_surface(&project.manifest);
     let self_name = project
         .manifest
         .get("name")
         .and_then(|v| v.as_str())
-        .unwrap_or("");
+        .unwrap_or("")
+        .to_string();
+    let deadline = Instant::now() + SCAN_DEADLINE;
+    let scanned = within_deadline(deadline, move || {
+        find_phantoms(&root, &declared, &self_name, Limits::for_run(deadline)).ok()
+    });
+    if let Some(phantoms) = scanned {
+        report(&phantoms);
+    }
+}
 
-    let candidates = collect_hard_candidates(&project.root, &declared, self_name);
+/// A project rooted at the home folder, at an ancestor of it, or at a filesystem
+/// root is not a package anyone is working in. It is a stray `package.json` (an
+/// `npm install` run from `~` leaves one), which every directory below it
+/// without a manifest of its own resolves to. Walking it means walking the whole
+/// home folder, and on macOS that reaches `~/Library/Containers`, where `open()`
+/// waits on an "access data from other apps" approval that never resolves for a
+/// CLI: every run under `~` hung there. The deadline would cut that short, but
+/// still at a cost on every run, so such a root is never walked at all.
+fn is_unscannable_root(root: &Path, home: Option<&Path>) -> bool {
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let root = real(root);
+    root.parent().is_none() || home.is_some_and(|home| real(home).starts_with(&root))
+}
+
+/// Run `scan` on its own thread and wait for it until `deadline`, returning
+/// `None` if it is late. The walk checks the deadline between entries, but a
+/// single `open()` blocked in the kernel cannot be interrupted from the thread
+/// that made it, so the run must not wait on that thread directly. A late
+/// thread is left to finish (or stay blocked) on its own; the process exiting
+/// takes it down.
+fn within_deadline<T: Send + 'static>(
+    deadline: Instant,
+    scan: impl FnOnce() -> Option<T> + Send + 'static,
+) -> Option<T> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("nub-phantom-scan".into())
+        .spawn(move || {
+            // The receiver is gone once the run moved on; nothing to do then.
+            let _ = tx.send(scan());
+        })
+        .ok()?;
+    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .ok()
+        .flatten()
+}
+
+/// How far one scan may go. See [`MAX_FILES`], [`MAX_ENTRIES`], [`SCAN_DEADLINE`].
+struct Limits {
+    files: usize,
+    entries: usize,
+    deadline: Instant,
+}
+
+impl Limits {
+    fn for_run(deadline: Instant) -> Self {
+        Limits {
+            files: MAX_FILES,
+            entries: MAX_ENTRIES,
+            deadline,
+        }
+    }
+}
+
+/// The scan ran past its deadline; its partial findings are dropped.
+#[derive(Debug)]
+struct OutOfTime;
+
+/// The phantoms under `root`, sorted: undeclared hard imports that resolve to a
+/// genuine hoisted dependency.
+fn find_phantoms(
+    root: &Path,
+    declared: &BTreeSet<String>,
+    self_name: &str,
+    mut limits: Limits,
+) -> Result<Vec<(String, String)>, OutOfTime> {
+    let candidates = collect_hard_candidates(root, declared, self_name, &mut limits)?;
     // Resolve-gate LAST (it touches the filesystem): keep only undeclared hard
     // imports that are genuinely present as a hoisted dependency.
-    let mut phantoms: Vec<(String, String)> = candidates
-        .into_iter()
-        .filter(|(name, _)| resolves_as_hoisted_dep(&project.root, name))
-        .collect();
+    let mut phantoms = Vec::new();
+    for (name, file) in candidates {
+        if Instant::now() >= limits.deadline {
+            return Err(OutOfTime);
+        }
+        if resolves_as_hoisted_dep(root, &name) {
+            phantoms.push((name, file));
+        }
+    }
     phantoms.sort();
-
-    report(&phantoms);
+    Ok(phantoms)
 }
 
 /// Whether an installed tree exists to diagnose against. A phantom is
@@ -110,8 +207,8 @@ fn report(phantoms: &[(String, String)]) {
 
 /// Every name that would make an import non-phantom if referenced: the union of
 /// the four dependency maps. Names only; ranges are irrelevant to declaredness.
-fn declared_surface(manifest: &serde_json::Value) -> std::collections::BTreeSet<String> {
-    let mut set = std::collections::BTreeSet::new();
+fn declared_surface(manifest: &serde_json::Value) -> BTreeSet<String> {
+    let mut set = BTreeSet::new();
     for key in [
         "dependencies",
         "devDependencies",
@@ -135,17 +232,17 @@ fn declared_surface(manifest: &serde_json::Value) -> std::collections::BTreeSet<
 /// optional and never surfaces here.
 fn collect_hard_candidates(
     root: &Path,
-    declared: &std::collections::BTreeSet<String>,
+    declared: &BTreeSet<String>,
     self_name: &str,
-) -> BTreeMap<String, String> {
+    limits: &mut Limits,
+) -> Result<BTreeMap<String, String>, OutOfTime> {
     struct Agg {
         hard: bool,
         example: String,
     }
     let mut by_pkg: BTreeMap<String, Agg> = BTreeMap::new();
-    let mut budget = MAX_FILES;
 
-    walk_source(root, &mut budget, &mut |path, source| {
+    walk_source(root, limits, &mut |path, source| {
         let rel = path
             .strip_prefix(root)
             .unwrap_or(path)
@@ -155,8 +252,9 @@ fn collect_hard_candidates(
             let SpecKind::Bare(name) = specifier::classify(&occ.spec) else {
                 continue;
             };
-            // Constant per-name exclusions — drop before aggregating.
-            if is_builtin(&name)
+            // Constant exclusions — drop before aggregating. Builtin-ness is
+            // judged on the whole specifier: `buffer/` is the npm package.
+            if is_builtin(&occ.spec)
                 || name == self_name
                 || name.starts_with("@types/")
                 || declared.contains(&name)
@@ -175,68 +273,89 @@ fn collect_hard_candidates(
                 e.hard = true;
             }
         }
-    });
+    })?;
 
-    by_pkg
+    Ok(by_pkg
         .into_iter()
         .filter(|(_, agg)| agg.hard)
         .map(|(name, agg)| (name, agg.example))
-        .collect()
+        .collect())
 }
 
-/// Recursively walk `dir`, invoking `visit(path, source)` for each readable
-/// source file, decrementing `budget` per file and stopping the whole walk when
-/// it hits zero. Skips third-party/output dirs and dotfile dirs; skips files
-/// larger than [`MAX_FILE_BYTES`] (generated/minified, not hand-written source).
-fn walk_source(dir: &Path, budget: &mut usize, visit: &mut dyn FnMut(&Path, &str)) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        if *budget == 0 {
-            return;
-        }
-        let path = entry.path();
-        let Ok(file_type) = entry.file_type() else {
+/// Walk the source tree under `root`, invoking `visit(path, source)` for each
+/// readable source file, until the tree, the file budget or the entry budget
+/// runs out (`Ok`) or the deadline passes (`Err`). Skips third-party/output dirs
+/// and dotfile dirs; skips files larger than [`MAX_FILE_BYTES`]
+/// (generated/minified, not hand-written source).
+///
+/// Breadth-first, so a deep tree of non-source files spends the entry budget
+/// only after every shallower directory, the `src/` beside it included, has
+/// been read.
+fn walk_source(
+    root: &Path,
+    limits: &mut Limits,
+    visit: &mut dyn FnMut(&Path, &str),
+) -> Result<(), OutOfTime> {
+    let mut queue = VecDeque::from([root.to_path_buf()]);
+    while let Some(dir) = queue.pop_front() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
-        // Do not follow symlinks — they point into node_modules or out of the
-        // project; first-party source is real files.
-        if file_type.is_symlink() {
-            continue;
-        }
-        if file_type.is_dir() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with('.') || SKIP_DIRS.contains(&name.as_ref()) {
+        for entry in entries.flatten() {
+            if Instant::now() >= limits.deadline {
+                return Err(OutOfTime);
+            }
+            if limits.files == 0 || limits.entries == 0 {
+                return Ok(());
+            }
+            limits.entries -= 1;
+            let path = entry.path();
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            // Do not follow symlinks — they point into node_modules or out of the
+            // project; first-party source is real files.
+            if file_type.is_symlink() {
                 continue;
             }
-            // A nested `package.json` marks a distinct package (a workspace
-            // member, a nested tool). Its imports are declared in ITS OWN
-            // manifest, not the root's — checking them against the root manifest
-            // would false-flag a member's properly-declared, root-hoisted dep. So
-            // the scan is scoped to ONE package: nub checks a member's phantoms
-            // when it runs inside that member (where `detect_project` roots there).
-            if path.join("package.json").is_file() {
-                continue;
-            }
-            walk_source(&path, budget, visit);
-        } else if file_type.is_file() && is_source_file(&path) {
-            if entry.metadata().map(|m| m.len()).unwrap_or(u64::MAX) > MAX_FILE_BYTES {
-                continue;
-            }
-            if let Ok(source) = std::fs::read_to_string(&path) {
-                *budget -= 1;
-                visit(&path, &source);
+            if file_type.is_dir() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with('.') || SKIP_DIRS.contains(&name.as_ref()) {
+                    continue;
+                }
+                // A nested `package.json` marks a distinct package (a workspace
+                // member, a nested tool). Its imports are declared in ITS OWN
+                // manifest, not the root's — checking them against the root
+                // manifest would false-flag a member's properly-declared,
+                // root-hoisted dep. So the scan is scoped to ONE package: nub
+                // checks a member's phantoms when it runs inside that member
+                // (where `detect_project` roots there).
+                if path.join("package.json").is_file() {
+                    continue;
+                }
+                queue.push_back(path);
+            } else if file_type.is_file() && is_source_file(&path) {
+                if entry.metadata().map(|m| m.len()).unwrap_or(u64::MAX) > MAX_FILE_BYTES {
+                    continue;
+                }
+                if let Ok(source) = std::fs::read_to_string(&path) {
+                    limits.files -= 1;
+                    visit(&path, &source);
+                }
             }
         }
     }
+    Ok(())
 }
 
 fn is_source_file(path: &Path) -> bool {
-    // `.d.ts` is type-only — exclude even though its extension is `ts`.
+    // A declaration file is type-only — exclude it even though its extension is
+    // `ts`/`mts`/`cts`. `extract` KEEPS type-only imports for a declaration file
+    // (it reads it as a package's type surface), so one admitted here would
+    // report a type import as an undeclared runtime dependency.
     if let Some(name) = path.file_name().and_then(|n| n.to_str())
-        && name.ends_with(".d.ts")
+        && (name.ends_with(".d.ts") || name.ends_with(".d.mts") || name.ends_with(".d.cts"))
     {
         return false;
     }
@@ -325,17 +444,104 @@ mod tests {
         .unwrap();
     }
 
+    /// The run's budgets with a deadline no test fixture can reach.
+    fn roomy() -> Limits {
+        Limits::for_run(Instant::now() + Duration::from_secs(600))
+    }
+
     fn run(root: &Path, manifest: &str) -> Vec<(String, String)> {
         let manifest: serde_json::Value = serde_json::from_str(manifest).unwrap();
         let declared = declared_surface(&manifest);
         let self_name = manifest.get("name").and_then(|v| v.as_str()).unwrap_or("");
-        let candidates = collect_hard_candidates(root, &declared, self_name);
-        let mut out: Vec<(String, String)> = candidates
-            .into_iter()
-            .filter(|(name, _)| resolves_as_hoisted_dep(root, name))
-            .collect();
-        out.sort();
-        out
+        find_phantoms(root, &declared, self_name, roomy()).unwrap()
+    }
+
+    fn names(found: &[(String, String)]) -> Vec<&str> {
+        found.iter().map(|(n, _)| n.as_str()).collect()
+    }
+
+    #[test]
+    fn home_its_ancestors_and_filesystem_roots_are_never_walked() {
+        // The 2026-11-09 hang: a stray `~/package.json` + `~/node_modules` made
+        // `~` the project root of every manifest-less directory under it, and
+        // the walk went into `~/Library/Containers`.
+        let base = tmpdir("home-guard");
+        let home = base.join("home");
+        let project = home.join("code").join("app");
+        fs::create_dir_all(&project).unwrap();
+        assert!(is_unscannable_root(&home, Some(&home)));
+        assert!(is_unscannable_root(&base, Some(&home)), "a root above home");
+        assert!(!is_unscannable_root(&project, Some(&home)));
+        assert!(!is_unscannable_root(&project, None));
+        let fs_root = Path::new(if cfg!(windows) { "C:\\" } else { "/" });
+        assert!(is_unscannable_root(fs_root, None));
+    }
+
+    #[test]
+    fn a_deep_non_source_tree_spends_the_entry_budget_after_shallow_source() {
+        let root = tmpdir("deep");
+        let mut dir = root.join("data");
+        for _ in 0..60 {
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("blob.json"), "{}").unwrap();
+            dir = dir.join("d");
+        }
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src").join("index.js"), "require('phantom-dep');").unwrap();
+        install_dep(&root, "phantom-dep");
+
+        let mut limits = Limits {
+            entries: 20,
+            ..roomy()
+        };
+        walk_source(&root, &mut limits, &mut |_, _| {}).unwrap();
+        assert_eq!(
+            limits.entries, 0,
+            "the walk must stop at the entry budget, 60 levels short of the bottom"
+        );
+
+        let limits = Limits {
+            entries: 20,
+            ..roomy()
+        };
+        let found = find_phantoms(&root, &BTreeSet::new(), "app", limits).unwrap();
+        assert_eq!(names(&found), ["phantom-dep"]);
+    }
+
+    #[test]
+    fn a_scan_past_its_deadline_reports_nothing() {
+        let root = tmpdir("late");
+        fs::write(root.join("index.js"), "require('phantom-dep');").unwrap();
+        install_dep(&root, "phantom-dep");
+        assert_eq!(names(&run(&root, r#"{"name":"app"}"#)), ["phantom-dep"]);
+        let expired = Limits {
+            deadline: Instant::now(),
+            ..roomy()
+        };
+        assert!(find_phantoms(&root, &BTreeSet::new(), "app", expired).is_err());
+    }
+
+    #[test]
+    fn a_blocked_scan_does_not_hold_up_the_run() {
+        // Stands in for an `open()` stuck in the kernel, which no check inside
+        // the walk can interrupt.
+        let (_keep_blocked, never) = std::sync::mpsc::channel::<()>();
+        let start = Instant::now();
+        let got = within_deadline(Instant::now() + Duration::from_millis(100), move || {
+            let _ = never.recv();
+            Some(())
+        });
+        assert_eq!(got, None);
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "waited {:?} on a blocked scan",
+            start.elapsed()
+        );
+        assert_eq!(
+            within_deadline(Instant::now() + Duration::from_secs(600), || Some(7)),
+            Some(7),
+            "a scan that finishes in time is returned"
+        );
     }
 
     #[test]
@@ -421,6 +627,35 @@ mod tests {
     }
 
     #[test]
+    fn declaration_files_of_every_module_flavor_are_not_scanned() {
+        // A declaration file's imports are type-only, and `extract` keeps them
+        // for one, so a scanned `.d.mts`/`.d.cts` would report a hoisted package
+        // it only names in a type as an undeclared runtime import.
+        let root = tmpdir("dts");
+        for file in ["env.d.ts", "env.d.mts", "env.d.cts"] {
+            fs::write(
+                root.join(file),
+                "import type { X } from 'hoisted-ghost';\nexport type Y = X;\n",
+            )
+            .unwrap();
+        }
+        install_dep(&root, "hoisted-ghost");
+        assert!(
+            run(&root, r#"{"name":"app"}"#).is_empty(),
+            "a declaration file never contributes a phantom"
+        );
+
+        // THE CONTROL: the same import as a runtime import in a source file is
+        // flagged, so the empty result above is the exclusion and not a fixture
+        // that could never fire.
+        fs::write(root.join("index.mts"), "import 'hoisted-ghost';").unwrap();
+        assert_eq!(
+            run(&root, r#"{"name":"app"}"#),
+            vec![("hoisted-ghost".to_string(), "index.mts".to_string())]
+        );
+    }
+
+    #[test]
     fn node_modules_and_output_dirs_are_not_scanned() {
         let root = tmpdir("skip");
         install_dep(&root, "phantom-dep");
@@ -481,6 +716,23 @@ mod tests {
             got.is_empty(),
             "member's declared dep must not be flagged at the root: {got:?}"
         );
+    }
+
+    #[test]
+    fn a_trailing_slash_builtin_name_is_the_npm_package() {
+        // `require('buffer/')` bypasses Node's builtin and loads the npm `buffer`
+        // from node_modules (`require('node:module').isBuiltin('buffer/')` is
+        // false), so an undeclared, hoisted one is a phantom. The plain builtin
+        // in the same file stays silent.
+        let root = tmpdir("slash");
+        fs::write(
+            root.join("index.js"),
+            "require('buffer'); require('node:fs'); require('buffer/');",
+        )
+        .unwrap();
+        install_dep(&root, "buffer");
+        let got = run(&root, r#"{"name":"app"}"#);
+        assert_eq!(got, vec![("buffer".to_string(), "index.js".to_string())]);
     }
 
     #[test]

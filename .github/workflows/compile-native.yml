@@ -21,9 +21,10 @@ on:
       - 'tests/compile-corpus/**'
       - 'tests/compile-metadata/**'
       - 'tests/compile-hide-console/**'
+      - 'tests/lib/**'
       - '.github/workflows/compile-native.yml'
   pull_request:
-    # PR CI is opt-in — request a run with `gh pr edit <n> --add-label ci`. Rationale: ci.yml.
+    # Not part of plain `ci`: request a run with `gh pr edit <n> --add-label ci-full`. Rationale: ci.yml.
     types: [labeled]
     branches: [main]
     paths:
@@ -41,13 +42,14 @@ on:
       - 'tests/compile-corpus/**'
       - 'tests/compile-metadata/**'
       - 'tests/compile-hide-console/**'
+      - 'tests/lib/**'
       - '.github/workflows/compile-native.yml'
   workflow_dispatch:
 
 permissions: {}
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}${{ github.event.label.name != 'ci-full' && github.event.label.name || '' }}
   cancel-in-progress: true
 
 env:
@@ -56,19 +58,19 @@ env:
 jobs:
   native-host:
     name: Native islands (${{ matrix.platform }})
-    if: github.event_name != 'pull_request' || github.event.label.name == 'ci'
+    if: github.event_name != 'pull_request' || github.event.label.name == 'ci-full'
     strategy:
       fail-fast: false
       matrix:
         include:
-          # macos-14 is an arm64 host, not an x64 runner cross-compiling arm64.
+          # macos-15 is an arm64 host, not an x64 runner cross-compiling arm64.
           - platform: darwin-arm64
-            runner: macos-14
+            runner: macos-15
           - platform: linux-x64
             runner: ubuntu-22.04
           - platform: win32-x64
             runner: windows-latest
-          # The last triple with no coverage. Same reason macos-14 is pinned
+          # The last triple with no coverage. Same reason macos-15 is pinned
           # above: a real arm64 host, not an x64 runner cross-compiling.
           - platform: win32-arm64
             runner: windows-11-arm
@@ -311,7 +313,7 @@ jobs:
   # would not exercise musl's dynamic-loader, N-API addon, or compiled app path.
   native-musl:
     name: Native islands (linux-x64-musl)
-    if: github.event_name != 'pull_request' || github.event.label.name == 'ci'
+    if: github.event_name != 'pull_request' || github.event.label.name == 'ci-full'
     runs-on: ubuntu-22.04
     timeout-minutes: 90
     permissions:
@@ -361,6 +363,10 @@ jobs:
       # The fixture contract is the same as native-host's prebuilt mode. `bash`
       # is installed inside Alpine because the fixture is intentionally a shell
       # harness; all compile/install/run activity occurs in real musl userspace.
+      # `--target` is the image's major, not its exact version: the official
+      # Alpine image ships a Node release the day it lands, while the musl build
+      # nub embeds comes from unofficial-builds, which publishes it hours to days
+      # later. An exact target fails for that whole window (Node 22.23.5).
       - name: Compile and run native island in Alpine
         shell: bash
         run: |
@@ -371,8 +377,9 @@ jobs:
             --volume "$RUNNER_TEMP/compile-native-islands-logs:/logs" \
             --workdir /work \
             --env COMPILE_NATIVE_LOG_DIR=/logs \
+            --env GITHUB_ACTIONS \
             node:22-alpine \
-            sh -ec 'apk add --no-cache bash && target="$(node --version)" && bash tests/compile-native-islands/run.sh --nub /work/.native-ci/musl/nub --launcher /work/.native-ci/musl/nub-launcher --target "${target#v}" --platform linux-x64-musl --mode prebuilt'
+            sh -ec 'apk add --no-cache bash && bash tests/compile-native-islands/run.sh --nub /work/.native-ci/musl/nub --launcher /work/.native-ci/musl/nub-launcher --target "$(node -p process.versions.node | cut -d. -f1)" --platform linux-x64-musl --mode prebuilt'
       - name: Upload musl native-island failure logs
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4

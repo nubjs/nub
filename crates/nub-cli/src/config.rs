@@ -4,8 +4,10 @@
 //! This is nub's OWN durable settings home, distinct from the registry/PM tuning
 //! that rides `.npmrc` and the ephemeral `NUB_*` env knobs: a setting lands here
 //! only when no neutral standard field expresses it AND it must survive a `nub
-//! cache clear` (the config-home ladder). Today the sole key is the dlx consent
-//! kill-switch `exec.implicitDlx`. It lives under `exec` because dlx literally
+//! cache clear` (the config-home ladder). Beside the project schema's fields,
+//! which it accepts as personal defaults ([`load_global_config`]), it holds the
+//! dlx consent kill-switch, whose legacy spelling `exec.implicitDlx` this
+//! module reads and writes directly. That spelling sits under `exec` because dlx literally
 //! means *download and exec* — a fetch-then-exec variant of local-binary exec,
 //! the same behavior class, not a separate domain — so `exec` holds config for
 //! both exec and dlx. (Config sections split by behavior class, not the nubx tier
@@ -120,7 +122,7 @@ pub(crate) const PROJECT_INIT_TEMPLATE: &str = r#"{
   // "jsxFragmentFactory": "Fragment",
   // "decorators": "legacy",
   // "emitDecoratorMetadata": true,
-  // "verifyDeps": "warn", // warn | error | true | false
+  // "verifyDeps": "warn", // warn | error | install | true | false
 
   // installs — layout applies to every project; release age only when Nub is the package manager
   // "install": {
@@ -155,7 +157,7 @@ pub(crate) const GLOBAL_INIT_TEMPLATE: &str = r#"{
   // "jsxFragmentFactory": "Fragment",
   // "decorators": "legacy",
   // "emitDecoratorMetadata": true,
-  // "verifyDeps": "warn", // warn | error | true | false
+  // "verifyDeps": "warn", // warn | error | install | true | false
 
   // installs — personal defaults; release age only where Nub is the package manager
   // "install": {
@@ -214,9 +216,9 @@ pub(crate) fn load_global_config() -> Option<crate::project_config::LoadedConfig
     }
 }
 
-/// Read `exec.implicitDlx`. Absent file / absent key / unparseable value / any
-/// unknown sibling key all mean the default (`Prompt`) — config is best-effort and
-/// never fails the gate.
+/// Read `exec.implicitDlx`. An absent or unparseable file, an absent key, or an
+/// unrecognized value means the default (`Prompt`), and unknown sibling keys are
+/// ignored — config is best-effort and never fails the gate.
 pub fn implicit_dlx() -> ImplicitDlx {
     let Some(path) = config_path() else {
         return ImplicitDlx::Prompt;
@@ -421,32 +423,31 @@ pub(crate) fn set_json_path(
 /// defeating, for exactly the files that carry a BOM, the point of the
 /// comment-preserving CST write. It is the byte-level sibling of keeping the
 /// author's CRLF line endings.
+///
+/// A symlink is written THROUGH, not over. The rename replaces whatever sits at
+/// its destination, so a config linked into a dotfiles checkout would come back
+/// a regular file holding the edit while the file the link named — the one the
+/// reader just read, and the one the user versions — kept the old content.
 fn write_preserving_mode(path: &Path, text: &str) -> std::io::Result<()> {
+    // The global file configures every project this user runs; a project's
+    // `nub.jsonc` is the project's own and not a persistent user location.
+    if config_path().is_some_and(|global| global == path) {
+        aube_util::host_guard::check_persistent_write(path, "global nub config")
+            .map_err(std::io::Error::other)?;
+    }
+    let target = if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+    let path = target.as_path();
     let prior = std::fs::metadata(path).ok().map(|m| m.permissions());
     let bytes = if crate::jsonc::starts_with_bom(path) {
         [crate::jsonc::UTF8_BOM, text.as_bytes()].concat()
     } else {
         text.as_bytes().to_vec()
     };
-    aube_util::fs_atomic::atomic_write_with_permissions(path, &bytes, prior)?;
-
-    // `Ok(())` from the atomic write is not proof the write landed: its rename
-    // reports success whenever the destination exists, which is right for the
-    // content-addressed store it was built for (a racing writer committed
-    // bit-identical bytes) and wrong here, where the destination always exists
-    // and the bytes are unique — so a file that cannot be renamed over leaves
-    // `nub config set` printing its success line over unchanged content. Reading
-    // back is the only check that separates the two; a length-and-mtime stat
-    // cannot see the common case of a key set to a same-width value. The
-    // comparison runs through the guarded reader against `text`, so it asserts
-    // what the success line actually claims — that the next read sees this edit.
-    if crate::jsonc::read_guarded(path).is_ok_and(|on_disk| on_disk == text) {
-        return Ok(());
-    }
-    Err(std::io::Error::other(format!(
-        "{} does not hold the update after writing it — the file may be read-only or immutable",
-        path.display()
-    )))
+    aube_util::fs_atomic::atomic_write_with_permissions(path, &bytes, prior)
 }
 
 /// Remove the key at `segments`, preserving the rest of the file. An absent
@@ -701,6 +702,41 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_ne!(mode, 0, "a brand-new file is left at the platform default");
         });
+    }
+
+    /// A config symlinked into a dotfiles checkout keeps its link, and both
+    /// `set` and `delete` land in the file the link names — the one every read
+    /// goes through.
+    #[cfg(unix)]
+    #[test]
+    fn set_and_unset_write_through_a_symlinked_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let dotfile = dir.path().join("dotfiles").join("nub.jsonc");
+        std::fs::create_dir_all(dotfile.parent().unwrap()).unwrap();
+        std::fs::write(&dotfile, "{\n  // mine\n}\n").unwrap();
+        let link = dir.path().join("config").join("nub.jsonc");
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&dotfile, &link).unwrap();
+        let is_link = |path: &Path| {
+            std::fs::symlink_metadata(path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        };
+
+        set_json_path(&link, &["nodeCompat"], CstInputValue::Bool(true)).unwrap();
+        assert!(is_link(&link), "set must not replace the link with a file");
+        let body = std::fs::read_to_string(&dotfile).unwrap();
+        assert!(body.contains("\"nodeCompat\": true"), "{body}");
+        assert!(body.contains("// mine"), "{body}");
+
+        assert!(unset_json_path(&link, &["nodeCompat"]).unwrap());
+        assert!(
+            is_link(&link),
+            "delete must not replace the link with a file"
+        );
+        let body = std::fs::read_to_string(&dotfile).unwrap();
+        assert!(!body.contains("nodeCompat"), "{body}");
     }
 
     #[test]
@@ -998,15 +1034,9 @@ mod tests {
         });
     }
 
-    /// The atomic rename underneath reports success whenever the destination
-    /// already exists — correct for the content-addressed store it was built
-    /// for, and wrong here, where the destination always exists. Without the
-    /// read-back, a file that cannot be renamed over leaves `nub config set`
-    /// printing its success line while the user's policy is unchanged.
-    ///
-    /// A directory at the destination is the portable way to make that rename
-    /// fail: it needs neither an immutable flag nor root, and it fails on every
-    /// platform.
+    /// A file that cannot be written over must fail `nub config set` rather
+    /// than leave its success line printed over unchanged content. A directory
+    /// at the destination makes the write fail on every platform without root.
     #[test]
     fn a_write_that_cannot_land_is_an_error_not_a_silent_success() {
         let dir = tempfile::tempdir().unwrap();
@@ -1015,11 +1045,7 @@ mod tests {
 
         let err = write_preserving_mode(&occupied, "{ \"nodeCompat\": true }\n")
             .expect_err("a write that did not land must not report success");
-        assert!(
-            err.to_string().contains("does not hold the update"),
-            "says the update is not there: {err}"
-        );
-        assert!(occupied.is_dir(), "and the destination is untouched");
+        assert!(occupied.is_dir(), "and the destination is untouched: {err}");
     }
 
     /// A duplicated key makes the reader and the writer disagree about which

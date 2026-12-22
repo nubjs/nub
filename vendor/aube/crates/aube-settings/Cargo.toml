@@ -22,6 +22,7 @@ toml = { workspace = true }
 [dependencies]
 aube-codes = { workspace = true }
 aube-util = { workspace = true }
+serde_json = { workspace = true }
 tracing = { workspace = true }
 yaml_serde = { workspace = true }
 

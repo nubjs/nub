@@ -22,16 +22,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 
 use super::node_index;
-use super::{HostTarget, provision_node, resolve_mirror_base};
+use super::{HostTarget, provision_node, resolve_mirror_base, version_dir_has_node};
 use crate::node::discovery;
 use crate::node::version::{NodeVersion, VersionPin};
-
-/// True when `<dir>` holds an installed Node (`bin/node` unix, `node.exe`
-/// windows) — the cache-hit / install-complete signal, matching the store
-/// layout `provision_node` writes.
-fn version_dir_has_node(dir: &Path) -> bool {
-    dir.join("bin").join("node").is_file() || dir.join("node.exe").is_file()
-}
 
 /// The concrete versions currently in `store` (`<store>/<version>/`), each dir
 /// name parsed as a version and confirmed to carry a Node binary. Newest first.
@@ -49,7 +42,7 @@ fn cached_versions(store: &Path) -> Vec<NodeVersion> {
     versions
 }
 
-/// The version the `cwd` currently resolves to, if any — used to mark `ls` and
+/// The Node the `cwd` currently resolves to, if any — used to mark `ls` and
 /// to guard `uninstall`. `None` when discovery can't resolve (no Node anywhere),
 /// which is not an error for these read/remove ops.
 ///
@@ -65,8 +58,8 @@ fn cached_versions(store: &Path) -> Vec<NodeVersion> {
 /// resolver), without mutating the process env to redirect `discover_node`'s
 /// real store — in-process `XDG_CACHE_HOME` mutation is an `unsafe` data race
 /// here (see `cli.rs`'s note), so we inject instead.
-fn resolved_version(cwd: &Path) -> Option<NodeVersion> {
-    discovery::discover_node(cwd).ok().map(|n| n.version)
+fn resolved_node(cwd: &Path) -> Option<discovery::ResolvedNode> {
+    discovery::discover_node(cwd).ok()
 }
 
 // ── install ──────────────────────────────────────────────────────────────
@@ -160,27 +153,23 @@ fn store_root_of(store: &Path) -> &Path {
     store.parent().unwrap_or(store)
 }
 
-/// The version of whatever `node` is on PATH, if any (skipping nub's own shim
-/// dirs is `which_node`'s job; here a plain probe is enough for the PATH-reuse
-/// skip check). `None` if no node is found or it doesn't report a version.
+/// The version of the `node` on PATH, with nub's own shims stepped over. A shim
+/// answers `--version` with the working directory's pin, and downloads that
+/// version first when it is not installed. `None` if no node is found or it
+/// doesn't report a version.
 fn path_node_version() -> Option<NodeVersion> {
-    let out = std::process::Command::new("node")
-        .arg("--version")
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+    discovery::discover_shell_node()
+        .ok()
+        .map(|node| node.version)
 }
 
 /// Bare `nub node install`: resolve the project pin through the FULL chain —
 /// `devEngines.runtime` (#1) → `.node-version` (#2) → `.nvmrc` (#3) →
-/// `engines.node` (#4), the same `resolve_pin_chain` the run path uses, so the
-/// version installed is the version a run would resolve (never the pin-file
-/// version when `devEngines.runtime` outranks it). Errors clearly when there's
-/// no pin to install; chain warnings (onFail:warn, unusable specs) land on
-/// stderr here since this entry point resolves the chain itself.
+/// `.tool-versions` (#4) → `engines.node` (#5), the same `resolve_pin_chain` the
+/// run path uses, so the version installed is the version a run would resolve
+/// (never the pin-file version when `devEngines.runtime` outranks it). Errors
+/// clearly when there's no pin to install; chain warnings (onFail:warn, unusable
+/// specs) land on stderr here since this entry point resolves the chain itself.
 pub fn install_from_pin(store: &Path, cwd: &Path) -> Result<InstallOutcome> {
     let chain = discovery::resolve_pin_chain(cwd)?;
     for warning in &chain.warnings {
@@ -225,7 +214,7 @@ pub struct LsEntry {
 /// is what would run here", not "something on PATH would run"). Cache-only:
 /// never scans nvm / system.
 pub fn ls(store: &Path, cwd: &Path) -> Vec<LsEntry> {
-    ls_with(store, resolved_version(cwd))
+    ls_with(store, resolved_node(cwd).map(|node| node.version))
 }
 
 /// `ls` core, parameterized over the resolved version so the active-marking
@@ -244,19 +233,27 @@ fn ls_with(store: &Path, active: Option<NodeVersion>) -> Vec<LsEntry> {
 
 /// Remove `version` from nub's cache. `version` is the literal spec the user
 /// typed; it must name a concrete cached version (`X.Y.Z`). Errors when the
-/// version isn't cached, or when the cwd currently resolves to it (removing the
-/// live version would break the current project's runs).
+/// version isn't cached, or when the binary the cwd runs lives in it: a pinned
+/// store hit, or a cached version whose `bin` is on PATH (`setup-node` puts one
+/// there). The test is the binary's location, not its version, so a same-version
+/// Node elsewhere on PATH does not protect a copy nothing runs.
+///
+/// The unpinned fallback to the newest cached version is not guarded. Every
+/// unpinned directory resolves to it, so the guard's remedy could not be
+/// followed; removing it moves the next unpinned run to the next cached version,
+/// or to a download of the latest.
 pub fn uninstall(version_spec: &str, store: &Path, cwd: &Path) -> Result<NodeVersion> {
-    uninstall_with(version_spec, store, resolved_version(cwd))
+    let live = resolved_node(cwd).filter(|node| !node.cache_fallback);
+    uninstall_with(
+        version_spec,
+        store,
+        live.as_ref().map(|node| node.path.as_std_path()),
+    )
 }
 
-/// `uninstall` core, parameterized over the resolved version so the active-guard
-/// is testable without touching `discover_node`'s real store.
-fn uninstall_with(
-    version_spec: &str,
-    store: &Path,
-    active: Option<NodeVersion>,
-) -> Result<NodeVersion> {
+/// `uninstall` core, parameterized over the live binary so the guard is
+/// testable without touching `discover_node`'s real store.
+fn uninstall_with(version_spec: &str, store: &Path, live: Option<&Path>) -> Result<NodeVersion> {
     let version: NodeVersion = version_spec.trim().parse().map_err(|_| {
         anyhow::anyhow!(
             "nub node uninstall takes a concrete version (e.g. 22.13.0), got \"{version_spec}\""
@@ -268,10 +265,14 @@ fn uninstall_with(
         bail!("Node {version} is not in nub's cache (nothing to uninstall)");
     }
 
-    if active.as_ref() == Some(&version) {
+    if let Some(live) = live
+        && let (Ok(live_real), Ok(dir_real)) = (live.canonicalize(), dir.canonicalize())
+        && live_real.starts_with(&dir_real)
+    {
         bail!(
-            "Node {version} is the version this directory currently resolves to — \
-             change the pin (or cd elsewhere) before uninstalling it"
+            "Node {version} is the version this directory currently resolves to ({}) — \
+             change the pin, take it off PATH, or cd elsewhere before uninstalling it",
+            live.display()
         );
     }
 
@@ -322,13 +323,21 @@ pub fn pin(spec: &str, cwd: &Path) -> Result<PinResult> {
     if spec.is_empty() {
         bail!("nub node pin requires a version (e.g. 22, lts, 22.13.0)");
     }
+
+    let dir = pin_target_dir(cwd);
+    // `devEngines.runtime` outranks every pin file, so writing `.node-version`
+    // beside a node entry there would change nothing the next run resolves.
+    // Edit the entry the chain actually reads instead.
+    if dev_engines_node_entry(&dir.join("package.json")) {
+        return pin_dev_engines(spec, cwd);
+    }
+
     // Reject only obvious garbage — a pin legitimately holds aliases (`lts`, `22`),
     // so anything that parses as a VersionPin is accepted without a network check.
     if spec.parse::<VersionPin>().is_err() {
         bail!("nub node pin: \"{spec}\" is not a valid Node version or alias");
     }
 
-    let dir = pin_target_dir(cwd);
     let file = pin_target_file(&dir);
     std::fs::write(&file, format!("{spec}\n"))
         .with_context(|| format!("writing {}", file.display()))?;
@@ -337,6 +346,191 @@ pub fn pin(spec: &str, cwd: &Path) -> Result<PinResult> {
     Ok(PinResult {
         path,
         spec: spec.to_string(),
+    })
+}
+
+/// Whether `manifest`'s `devEngines.runtime` (object or array form) carries an
+/// entry named `node`. An unreadable or non-JSON manifest counts as no entry, so
+/// `pin` falls back to the pin file rather than failing on someone else's syntax.
+fn dev_engines_node_entry(manifest: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(manifest) else {
+        return false;
+    };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(crate::strip_utf8_bom(&raw)) else {
+        return false;
+    };
+    match json.get("devEngines").and_then(|d| d.get("runtime")) {
+        Some(serde_json::Value::Array(items)) => items.iter().any(is_node_entry),
+        Some(entry) => is_node_entry(entry),
+        None => false,
+    }
+}
+
+fn is_node_entry(entry: &serde_json::Value) -> bool {
+    entry.get("name").and_then(|n| n.as_str()) == Some("node")
+}
+
+/// Set the `version` of the `node` entry in `devEngines.runtime`, through the
+/// same format-preserving, atomic manifest writer `nub pm` pins use. The field
+/// takes the `engines.node` grammar, so a range is accepted; an nvm alias is not
+/// (npm rejects `devEngines.runtime` versions like `lts`).
+fn pin_dev_engines(spec: &str, cwd: &Path) -> Result<PinResult> {
+    match VersionPin::parse_allowing_ranges(spec) {
+        Ok(VersionPin::Alias(_)) => bail!(
+            "nub node pin: \"{spec}\" is an alias, and this project pins Node in \
+             package.json#devEngines.runtime, which takes a version or range (e.g. 24, ^24, 24.11.0)"
+        ),
+        Ok(_) => {}
+        Err(_) => bail!("nub node pin: \"{spec}\" is not a valid Node version or range"),
+    }
+    let Some(spec) = node_semver_range(spec) else {
+        bail!("nub node pin: {}", untranslatable(spec));
+    };
+    let spec = spec.as_str();
+    let path = crate::pm::resolve::edit_root_manifest(cwd, |obj| {
+        let Some(runtime) = obj.get_mut("devEngines").and_then(|d| d.get_mut("runtime")) else {
+            return;
+        };
+        let entry = match runtime {
+            serde_json::Value::Array(items) => items.iter_mut().find(|e| is_node_entry(e)),
+            entry => Some(entry).filter(|e| is_node_entry(e)),
+        };
+        if let Some(serde_json::Value::Object(entry)) = entry {
+            entry.insert(
+                "version".to_string(),
+                serde_json::Value::String(spec.to_string()),
+            );
+        }
+    })?;
+    Ok(PinResult {
+        path,
+        spec: spec.to_string(),
+    })
+}
+
+/// Spell a range the way node-semver does, which is what npm checks
+/// `devEngines` with. The parser behind [`VersionPin::parse_allowing_ranges`]
+/// also takes Cargo's form, comparators joined by commas (`>=22, <25`), which
+/// node-semver rejects outright (npm then fails every command with
+/// `EBADDEVENGINES`). Each comma-joined alternative is rewritten comparator by
+/// comparator: the comma becomes a space, and an operator-less version gains the
+/// caret Cargo gives it (node-semver would read `24.0.0` as exactly 24.0.0).
+/// Alternatives without a comma, and specs without one, are kept as typed.
+///
+/// `None` for a comparator with a prerelease or build part, and when the rewrite
+/// would not admit the same versions, so the caller refuses rather than write a
+/// pin that means something else.
+fn node_semver_range(spec: &str) -> Option<String> {
+    if !spec.contains(',') {
+        return Some(spec.to_string());
+    }
+    // Prerelease and build parts don't carry over safely (`rc.x` isn't a
+    // wildcard, and the check below samples releases only): refuse them.
+    let (rewritten, suffixed) = comma_to_spaces(spec)?;
+    if suffixed {
+        return None;
+    }
+    let original = VersionPin::parse_allowing_ranges(spec).ok()?;
+    let reread = VersionPin::parse_allowing_ranges(&rewritten).ok()?;
+    same_matches(&original, &reread, spec).then_some(rewritten)
+}
+
+/// The comparator-by-comparator rewrite behind [`node_semver_range`], with no
+/// safety checks, and whether any rewritten comparator had a prerelease or
+/// build part. `None` only for a comparator it can't take apart.
+fn comma_to_spaces(spec: &str) -> Option<(String, bool)> {
+    let mut suffixed = false;
+    let mut alternatives = Vec::new();
+    for alt in spec.split("||") {
+        if !alt.contains(',') {
+            alternatives.push(alt.split_whitespace().collect::<Vec<_>>().join(" "));
+            continue;
+        }
+        let mut comparators = Vec::new();
+        for comparator in alt.split(',') {
+            let comparator: String = comparator.split_whitespace().collect();
+            let op_len = comparator
+                .find(|c: char| !matches!(c, '>' | '<' | '=' | '^' | '~'))
+                .unwrap_or(comparator.len());
+            let (op, version) = comparator.split_at(op_len);
+            if version.is_empty() {
+                return None;
+            }
+            let numbers = version.split(['-', '+']).next().unwrap_or(version);
+            suffixed |= numbers.len() != version.len();
+            // A wildcard (`24.22.x`, `*`) means the same bare in both grammars.
+            let wildcard = numbers
+                .split('.')
+                .any(|part| matches!(part, "*" | "x" | "X"));
+            let op = match op {
+                "" if wildcard => "",
+                "" => "^",
+                ">" | ">=" | "<" | "<=" | "=" | "^" | "~" => op,
+                _ => return None,
+            };
+            comparators.push(format!("{op}{version}"));
+        }
+        alternatives.push(comparators.join(" "));
+    }
+    Some((alternatives.join(" || "), suffixed))
+}
+
+/// Why [`node_semver_range`] refused `spec`. A concrete spelling is offered only
+/// for build metadata, and only when the spec without it passes the same
+/// translation and match check a pin would; every other refusal (prereleases
+/// included) gets the rule alone, since an unchecked rewrite can read differently
+/// in npm. Swapping commas for spaces alone isn't the rule: it drops the caret
+/// an operator-less version has in the comma form.
+fn untranslatable(spec: &str) -> String {
+    let shown = spec.escape_debug();
+    let mut without_build = String::new();
+    let mut in_build = false;
+    for c in spec.chars() {
+        in_build = match c {
+            '+' => true,
+            ',' | '|' => false,
+            c if c.is_whitespace() => false,
+            _ => in_build,
+        };
+        if !in_build {
+            without_build.push(c);
+        }
+    }
+    if without_build != spec
+        && let Some(rewritten) = node_semver_range(&without_build)
+    {
+        return format!(
+            "\"{shown}\" has build metadata, which the range syntax npm reads devEngines \
+             with can't carry; write it without the build part as `{rewritten}`"
+        );
+    }
+    format!(
+        "\"{shown}\" can't be rewritten for the range syntax npm reads devEngines with; \
+         write each comparator with an explicit operator, separated by spaces"
+    )
+}
+
+/// Whether two requirements admit the same release versions. Comparators only
+/// change their answer at a number the spec names or the one after it, so every
+/// combination of those numbers (each with its neighbours, plus 0 and a large
+/// value) covers each region the two could disagree in. Structural equality
+/// isn't enough: Cargo's `semver` keeps `24.22.x` and `=24.22.x` as different
+/// shapes that match the same versions.
+fn same_matches(a: &VersionPin, b: &VersionPin, spec: &str) -> bool {
+    let mut points = std::collections::BTreeSet::from([0u64, 1, 9999]);
+    for n in spec
+        .split(|c: char| !c.is_ascii_digit())
+        .filter_map(|t| t.parse::<u64>().ok())
+    {
+        points.extend([n.saturating_sub(1), n, n.saturating_add(1)]);
+    }
+    points.iter().all(|major| {
+        points.iter().all(|minor| {
+            points.iter().all(|patch| {
+                let v = NodeVersion(semver::Version::new(*major, *minor, *patch));
+                v.satisfies(a) == v.satisfies(b)
+            })
+        })
     })
 }
 
@@ -460,29 +654,30 @@ mod tests {
 
     #[test]
     fn uninstall_guards_the_active_version() {
-        // The version the cwd currently resolves to cannot be uninstalled. Driven
-        // deterministically through `uninstall_with` with the resolved version
+        // The cached version whose binary the cwd runs cannot be uninstalled.
+        // Driven deterministically through `uninstall_with` with the live binary
         // injected — no dependency on an ambient PATH node, so the guard is
         // exercised on a no-node CI leg too (the old form silently passed there).
         let store = tmpdir("guard-store");
         let active = NodeVersion::new(22, 13, 0);
         plant(&store, &active.to_string());
+        let cached = store.join(active.to_string()).join("bin").join("node");
 
-        let err = uninstall_with(&active.to_string(), &store, Some(active.clone()))
+        let err = uninstall_with(&active.to_string(), &store, Some(&cached))
             .unwrap_err()
             .to_string();
         assert!(
             err.contains("currently resolves to"),
             "the active-version guard fires with a clear message: {err}"
         );
-        assert!(
-            store
-                .join(active.to_string())
-                .join("bin")
-                .join("node")
-                .is_file(),
-            "the guarded version is NOT removed"
-        );
+        assert!(cached.is_file(), "the guarded version is NOT removed");
+
+        // The same version running from outside the store leaves this copy unused.
+        let elsewhere = tmpdir("guard-elsewhere");
+        plant(&elsewhere, &active.to_string());
+        let other = elsewhere.join(active.to_string()).join("bin").join("node");
+        uninstall_with(&active.to_string(), &store, Some(&other)).expect("an unused copy goes");
+        assert!(!cached.exists());
     }
 
     #[test]
@@ -555,6 +750,141 @@ mod tests {
         assert!(
             !root.join(".node-version").exists(),
             "no shadowing .node-version is created"
+        );
+    }
+
+    #[test]
+    fn pin_updates_the_dev_engines_node_entry_it_would_otherwise_lose_to() {
+        // devEngines.runtime outranks every pin file, so pin edits its node entry
+        // (object and array forms) instead of writing a .node-version that the
+        // next run would ignore.
+        let root = tmpdir("pin-devengines");
+        std::fs::write(
+            root.join("package.json"),
+            "{\n\t\"devEngines\": {\n\t\t\"runtime\": {\"name\": \"node\", \"version\": \"22.14.0\"}\n\t}\n}\n",
+        )
+        .unwrap();
+        let result = pin("^24", &root).expect("pin writes");
+        assert_eq!(result.path.file_name().unwrap(), "package.json");
+        let written = std::fs::read_to_string(root.join("package.json")).unwrap();
+        assert!(
+            written.contains("\t\"devEngines\""),
+            "tab indent kept: {written}"
+        );
+        let json: serde_json::Value = serde_json::from_str(&written).unwrap();
+        assert_eq!(json["devEngines"]["runtime"]["version"], "^24");
+        assert!(!root.join(".node-version").exists());
+        let (_, _, source) = discovery::resolve_pin_chain(&root).unwrap().pin.unwrap();
+        assert_eq!(source, "package.json#devEngines.runtime");
+
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"devEngines":{"runtime":[{"name":"bun","version":"^1"},{"name":"node","version":"20.x"}]}}"#,
+        )
+        .unwrap();
+        pin("24.11.0", &root).expect("pin writes the array form");
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("package.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            json["devEngines"]["runtime"][0]["version"], "^1",
+            "bun untouched"
+        );
+        assert_eq!(json["devEngines"]["runtime"][1]["version"], "24.11.0");
+
+        // npm reads the field with node-semver, which has no comma between bounds.
+        let result = pin(">=22, <25", &root).expect("pin writes");
+        assert_eq!(result.spec, ">=22 <25");
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(root.join("package.json")).unwrap())
+                .unwrap();
+        assert_eq!(json["devEngines"]["runtime"][1]["version"], ">=22 <25");
+
+        let before = std::fs::read_to_string(root.join("package.json")).unwrap();
+        // A tab separates comparators too; dropping the build part keeps `<24`.
+        let err = pin(">=22.0.0+local\t<24 || 26.0.0+local, <27", &root).expect_err("refused");
+        assert!(
+            err.to_string()
+                .ends_with("as `>=22.0.0 <24 || ^26.0.0 <27`"),
+            "{err}"
+        );
+        // A prerelease gets the rule, not a rewrite npm could read differently.
+        let err = pin("<=27, >=27.0.0-rc.1", &root).expect_err("refused");
+        assert!(
+            err.to_string().contains("explicit operator") && !err.to_string().contains('`'),
+            "{err}"
+        );
+        let err = pin("24.0.0+local, <25", &root).expect_err("build metadata is refused");
+        assert!(
+            err.to_string()
+                .contains("write it without the build part as `^24.0.0 <25`"),
+            "the message spells out the rewrite, caret included: {err}"
+        );
+        pin("27.0.0-rc.x, <27.0.0", &root).expect_err("a prerelease comma range is refused");
+        assert_eq!(
+            std::fs::read_to_string(root.join("package.json")).unwrap(),
+            before,
+            "a refused pin leaves the manifest alone"
+        );
+
+        let err = pin("lts", &root).expect_err("devEngines takes no aliases");
+        assert!(err.to_string().contains("alias"), "{err}");
+    }
+
+    #[test]
+    fn comma_ranges_are_rewritten_to_what_npm_reads_the_same_way() {
+        // npm checks devEngines with its `semver` package. Each rewrite must keep
+        // the exact set of versions Nub matched before, and npm must agree with it.
+        let cases = [
+            (">=22, <25", ">=22 <25"),
+            ("24.0.0, <25", "^24.0.0 <25"),
+            ("22.14, <23 || >=24, <25", "^22.14 <23 || >=24 <25"),
+            ("~22.1, >22.1.3 || 26", "~22.1 >22.1.3 || 26"),
+            ("24.22.x, <25", "24.22.x <25"),
+            (">=22, <=24", ">=22 <=24"),
+        ];
+        let versions = [
+            "20.19.0", "22.0.0", "22.1.2", "22.1.4", "22.14.0", "22.23.5", "24.0.0", "24.22.1",
+            "24.23.0", "25.0.0", "26.13.1",
+        ];
+        for (comma, expected) in cases {
+            let rewritten = node_semver_range(comma).expect("translatable");
+            assert_eq!(rewritten, expected);
+            let before = VersionPin::parse_allowing_ranges(comma).unwrap();
+            let after = VersionPin::parse_allowing_ranges(&rewritten).unwrap();
+            let npm = aube_semver::Range::parse(&rewritten).expect("npm reads it");
+            for v in versions {
+                let nub = v.parse::<NodeVersion>().unwrap();
+                let matched = nub.satisfies(&before);
+                assert_eq!(
+                    nub.satisfies(&after),
+                    matched,
+                    "{comma} → {rewritten} at {v}"
+                );
+                assert_eq!(npm.satisfies_str(v), matched, "npm on {rewritten} at {v}");
+            }
+        }
+
+        // Prerelease and build parts are refused rather than translated.
+        assert_eq!(node_semver_range("27.0.0-rc.x, <27.0.0"), None);
+        assert_eq!(
+            node_semver_range(">=22.0.0+18446744073709551615, <25"),
+            None
+        );
+
+        // A dotted wildcard stays one: a caret would widen it to 24.23.0.
+        let wildcard = VersionPin::parse_allowing_ranges("24.22.x <25").unwrap();
+        assert!(
+            "24.22.1"
+                .parse::<NodeVersion>()
+                .unwrap()
+                .satisfies(&wildcard)
+        );
+        assert!(
+            !"24.23.0"
+                .parse::<NodeVersion>()
+                .unwrap()
+                .satisfies(&wildcard)
         );
     }
 

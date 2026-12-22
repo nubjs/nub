@@ -2,7 +2,9 @@ mod builder;
 mod catalog;
 mod direct_dep_info;
 mod error;
+mod local_drift;
 mod local_source;
+mod npm_links;
 // `locked_index` is an internal lockfile-reuse index. It is only `pub` under
 // the `bench` feature so the `locked_lookup` bench can reach `LockedIndex`;
 // the default build keeps it `pub(crate)`, off the public surface.
@@ -10,7 +12,7 @@ mod local_source;
 pub mod locked_index;
 #[cfg(not(feature = "bench"))]
 pub(crate) mod locked_index;
-pub mod override_rule;
+pub use aube_util::overrides as override_rule;
 mod package_ext;
 mod peer_context;
 pub mod platform;
@@ -26,11 +28,16 @@ pub use error::{
     AgeGateDetails, CatalogDetails, Error, ExoticSubdepDetails, NoMatchDetails, UndatedDetails,
     WorkspacePkgNotFoundDetails, WorkspaceVersionMismatchDetails,
 };
-pub use local_source::resolve_exec_script_path;
+pub use local_drift::{LocalDependencyContext, local_archive_drift, local_dependency_drift};
+pub use local_source::{
+    LocalManifest, read_local_manifest, read_tarball_package_json, resolve_exec_script_path,
+};
+pub use npm_links::{LinkedDirectories, npm_linked_directories};
 pub use package_ext::is_deprecation_allowed;
 pub use peer_context::{
     AutoInstalledPeers, PeerContextOptions, UnmetPeer, apply_peer_contexts, detect_unmet_peers,
-    hoist_auto_installed_peers, peer_pass_for_import, remove_auto_installed_peers,
+    hoist_auto_installed_peers, hoist_missing_peers, peer_pass_for_import,
+    remove_auto_installed_peers, resolve_lockfile_peers,
 };
 pub use platform::{SupportedArchitectures, is_supported};
 pub use primer::{
@@ -79,7 +86,6 @@ use local_source::{dep_path_for, should_block_exotic_subdep};
 #[cfg(test)]
 use package_ext::{
     apply_package_extensions, apply_package_extensions_to_deps, package_selector_matches,
-    pick_override_spec,
 };
 #[cfg(test)]
 use peer_context::{
@@ -94,6 +100,7 @@ use types::format_iso8601_utc;
 use aube_lockfile::DepType;
 use aube_registry::Packument;
 use aube_registry::client::RegistryClient;
+use aube_util::overrides::OverrideMap;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -103,6 +110,11 @@ use tokio::sync::mpsc;
 // FxHashMap name to avoid touching every call site.
 pub(crate) use aube_util::collections::FxMap as FxHashMap;
 pub(crate) use aube_util::collections::FxSet as FxHashSet;
+
+/// Reads a linked directory's `package.json`. See
+/// [`Resolver::with_linked_manifest_reader`].
+pub type LinkedManifestReader =
+    std::sync::Arc<dyn Fn(&std::path::Path) -> Option<aube_manifest::PackageJson> + Send + Sync>;
 
 /// BFS dependency resolver.
 pub struct Resolver {
@@ -139,11 +151,13 @@ pub struct Resolver {
     /// replacement spec). Round-tripped verbatim through the lockfile
     /// for drift detection; the compiled form in `override_rules` is
     /// what the resolver hot loop actually consults.
-    overrides: BTreeMap<String, String>,
+    overrides: OverrideMap,
     /// Compiled view of `overrides`. Built by `with_overrides`.
     /// Unparseable selector keys are dropped at compile time so the
     /// matcher never has to think about them.
     override_rules: Vec<override_rule::OverrideRule>,
+    /// Which of `override_rules` applies when several match a dependency.
+    override_selection: override_rule::OverrideSelection,
     /// Names listed in the root manifest's `pnpm.ignoredOptionalDependencies`.
     /// Any optional dep (root or transitive) whose name is in this set is
     /// dropped before enqueueing — the resolver never fetches or locks it.
@@ -194,6 +208,28 @@ pub struct Resolver {
     /// `--ignore-pnpmfile` was not set.
     read_package_hook: Option<Box<dyn ReadPackageHook>>,
     dependency_policy: DependencyPolicy,
+    /// See [`Resolver::with_highest_locked_version`].
+    highest_locked_version: bool,
+    /// See [`Resolver::with_preferred_versions`].
+    preferred_versions: BTreeMap<String, Vec<String>>,
+    /// See [`Resolver::with_manifest_preferences`].
+    manifest_specifiers: BTreeMap<String, Vec<String>>,
+    /// See [`Resolver::with_highest_preferred_version`].
+    highest_preferred_version: bool,
+    /// See [`Resolver::with_npm_links`].
+    npm_links: bool,
+    /// See [`Resolver::with_section_precedence`].
+    section_precedence: aube_lockfile::SectionPrecedence,
+    /// The `file:` directories a resolve links, project-relative, found from
+    /// the importers when `npm_links` is set.
+    linked_directories: BTreeSet<String>,
+    /// See [`Resolver::with_linked_manifest_reader`].
+    linked_manifest_reader: Option<LinkedManifestReader>,
+    /// Each workspace member's name and directory. An npm root links a
+    /// member's name to the member, whatever section declares it and with
+    /// whatever specifier. Set by each resolve from its importers and
+    /// `workspace_member_importers`.
+    workspace_members: BTreeMap<String, String>,
     /// Advisory ranges to avoid when resolving audit fixes. The map is
     /// keyed by registry package name and values are npm semver ranges
     /// from `vulnerable_versions`. When a clean satisfying version
@@ -214,6 +250,11 @@ pub struct Resolver {
     /// explicitly if they want the pnpm list; keeping the list in
     /// one place (`settings.toml`) avoids drift.
     git_shallow_hosts: Vec<String>,
+    /// Content store consulted, read-only, for a remote tarball the
+    /// existing lockfile already pins with an integrity: its manifest is
+    /// read from the stored `package.json` instead of downloading the
+    /// tarball again. `None` (the default) always downloads.
+    store: Option<aube_store::Store>,
     /// pnpm's `peersSuffixMaxLength`. When the peer-ID suffix body on a
     /// `dep_path` (the `(name@version)(…)` portion without its outer
     /// parens) would exceed this many bytes, the post-pass replaces the
@@ -234,6 +275,10 @@ pub struct Resolver {
     /// full `(react@18.2.0)` form. Shorter dep_paths at the cost of
     /// peer-name fidelity in the snapshot. Defaults to false.
     dedupe_peers: bool,
+    /// See [`PeerContextOptions::hoist_meta_only_peers`]. With it off, a
+    /// lockfile package that may hold such a peer also goes back to its
+    /// packument, since a lockfile records one like a declared `*` peer.
+    hoist_meta_only_peers: bool,
     /// pnpm's `resolve-peers-from-workspace-root`. When true (pnpm's
     /// default), an importer's unresolved peer can be satisfied by a
     /// dependency declared in the root importer's `package.json`, even
@@ -317,6 +362,11 @@ pub(crate) struct ResolveTask {
     /// signal the local-source resolver would re-anchor `link:./libs/x`
     /// against the importer or parent dir and walk to a phantom path.
     pub(crate) range_from_override: bool,
+    /// Overrides have had their one say on this dependency. They apply to the
+    /// range a package declares, never to the value one wrote, so a task that is
+    /// parked and comes back, or a lockfile edge that already holds that value,
+    /// is not matched again.
+    pub(crate) override_decided: bool,
 }
 
 impl ResolveTask {
@@ -353,6 +403,7 @@ impl ResolveTask {
             real_name: None,
             ancestors: Arc::from([]),
             range_from_override: false,
+            override_decided: false,
         }
     }
 
@@ -379,6 +430,7 @@ impl ResolveTask {
             real_name: None,
             ancestors,
             range_from_override: false,
+            override_decided: false,
         }
     }
 }
@@ -388,3 +440,6 @@ mod tests;
 
 #[cfg(test)]
 mod remote_tarball_tests;
+
+#[cfg(test)]
+mod optional_peer_tests;

@@ -234,10 +234,12 @@ dependencies = [
  "aube-linker",
  "aube-lockfile",
  "aube-manifest",
+ "aube-npmrc",
  "aube-registry",
  "aube-resolver",
  "aube-runtime",
  "aube-scripts",
+ "aube-semver",
  "aube-settings",
  "aube-store",
  "aube-util",
@@ -344,6 +346,7 @@ version = "2.2.9"
 dependencies = [
  "aube-codes",
  "aube-manifest",
+ "aube-semver",
  "aube-settings",
  "aube-util",
  "aube-workspace",
@@ -379,7 +382,6 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.20",
  "yaml_serde",
- "yamlpatch",
  "yamlpath",
 ]
 
@@ -399,11 +401,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "aube-npmrc"
+version = "2.2.9"
+
+[[package]]
 name = "aube-registry"
 version = "2.2.9"
 dependencies = [
  "aube-codes",
  "aube-manifest",
+ "aube-npmrc",
  "aube-settings",
  "aube-store",
  "aube-util",
@@ -440,6 +447,7 @@ dependencies = [
  "aube-lockfile",
  "aube-manifest",
  "aube-registry",
+ "aube-semver",
  "aube-store",
  "aube-util",
  "base64 0.23.1",
@@ -468,6 +476,7 @@ version = "2.2.9"
 dependencies = [
  "aube-codes",
  "aube-manifest",
+ "aube-semver",
  "aube-util",
  "base64 0.23.1",
  "flate2",
@@ -507,6 +516,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "aube-semver"
+version = "2.2.9"
+dependencies = [
+ "node-semver",
+ "regex",
+]
+
+[[package]]
 name = "aube-settings"
 version = "2.2.9"
 dependencies = [
@@ -514,6 +531,7 @@ dependencies = [
  "aube-manifest",
  "aube-util",
  "serde",
+ "serde_json",
  "toml",
  "tracing",
  "yaml_serde",
@@ -550,10 +568,14 @@ name = "aube-util"
 version = "2.2.9"
 dependencies = [
  "aube-codes",
+ "aube-semver",
  "blake3",
  "bytes",
  "foldhash",
+ "indexmap 2.14.0",
  "libc",
+ "node-semver",
+ "nub-host-guard",
  "reflink-copy",
  "reqwest",
  "rustc-hash",
@@ -2793,6 +2815,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "nub-host-guard"
+version = "0.1.0"
+
+[[package]]
 name = "num-bigint"
 version = "0.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3723,9 +3749,9 @@ checksum = "f87165f0995f63a9fbeea62b64d10b4d9d8e78ec6d7d51fb2125fda7bb36788f"
 
 [[package]]
 name = "rustls-webpki"
-version = "0.103.15"
+version = "0.103.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f3c3cf1d8b1e7d4927e2d154c3fcb02979afb9939629c62cd9048d4f07b60ac2"
+checksum = "4443b1b6d39d7c663139942cc4558262562d2c84123bb6282ef177009ca8b281"
 dependencies = [
  "aws-lc-rs",
  "ring",
@@ -4403,17 +4429,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "subfeature"
-version = "1.29.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8789ac6b95c93b04102b7d30c297d7cb71b140139daaa4dc190cf5d1de0213b8"
-dependencies = [
- "memchr",
- "regex",
- "serde",
 ]
 
 [[package]]
@@ -5288,9 +5303,9 @@ dependencies = [
 
 [[package]]
 name = "webpki-root-certs"
-version = "1.0.9"
+version = "1.0.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b96554aa2acc8ccdb7e1c9a58a7a68dd5d13bccc69cd124cb09406db612a1c9b"
+checksum = "e49d0e65abc00c142e8f9428da991da9f1a250c39be97459901eb12b9b49f62a"
 dependencies = [
  "rustls-pki-types",
 ]
@@ -5836,21 +5851,6 @@ dependencies = [
  "libyaml-rs",
  "ryu",
  "serde",
-]
-
-[[package]]
-name = "yamlpatch"
-version = "1.26.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "919764173d845c2b685a44ca9a028534ef1127bcf713edc6b69787430f18b030"
-dependencies = [
- "indexmap 2.14.0",
- "line-index",
- "serde_json",
- "subfeature",
- "thiserror 2.0.20",
- "yaml_serde",
- "yamlpath",
 ]
 
 [[package]]

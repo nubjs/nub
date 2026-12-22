@@ -31,6 +31,10 @@ on:
       # lockfile conformance harness the aube-conformance job runs.
       - "tests/aube-bats/**"
       - "tests/aube-conformance/**"
+      # The shared host guard both harnesses source, and the pinned Verdaccio
+      # vendor/aube/test/registry/start.bash runs.
+      - "tests/lib/**"
+      - "tests/registry/package*.json"
   pull_request:
     # PR CI is opt-in — request a run with `gh pr edit <n> --add-label ci`. Rationale: ci.yml.
     types: [labeled]
@@ -40,6 +44,8 @@ on:
       - ".github/workflows/aube-parity.yml"
       - "tests/aube-bats/**"
       - "tests/aube-conformance/**"
+      - "tests/lib/**"
+      - "tests/registry/package*.json"
   schedule:
     # Nightly at 06:30 UTC. The Windows conformance leg is gated off
     # pull_request; the nightly schedule keeps that coverage running on a
@@ -53,7 +59,7 @@ on:
 # and 34 of the last 39 push:main runs were cancelled by the next push — so the
 # nightly is the one run guaranteed to refresh every trunk-scoped cache key.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}${{ github.event.label.name != 'ci' && github.event.label.name != 'ci-full' && github.event.label.name || '' }}
   cancel-in-progress: true
 
 permissions: {}
@@ -64,7 +70,7 @@ env:
 jobs:
   aube-parity:
     name: aube cargo test (ubuntu)
-    if: github.event_name != 'pull_request' || github.event.label.name == 'ci'
+    if: github.event_name != 'pull_request' || github.event.label.name == 'ci' || github.event.label.name == 'ci-full'
     # ubuntu-latest only for now; macOS legs come later (10×-billed runners,
     # same budgeting rationale as release.yml's linux_only debug mode).
     runs-on: ubuntu-latest
@@ -80,7 +86,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30  # stable # zizmor: ignore[impostor-commit,ref-version-mismatch] dtolnay force-pushes its version tags, so pinned SHAs go unreachable; commit verified genuine upstream
-      # Trunk writes, pull requests read — see the note in daily-driver.yml.
+      # Trunk writes, pull requests read: a cache saved from a PR ref is visible only to
+      # that pull request but still counts against the repo's 10 GB cache limit.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
         with:
           workspaces: vendor/aube
@@ -96,7 +103,7 @@ jobs:
 
   aube-clippy:
     name: aube clippy (ubuntu)
-    if: github.event_name != 'pull_request' || github.event.label.name == 'ci'
+    if: github.event_name != 'pull_request' || github.event.label.name == 'ci' || github.event.label.name == 'ci-full'
     # vendor/aube is a path dependency, so ci.yml's root clippy never lints its
     # test targets and never reads its workspace lints.
     runs-on: ubuntu-latest
@@ -110,7 +117,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30  # stable # zizmor: ignore[impostor-commit,ref-version-mismatch] dtolnay force-pushes its version tags, so pinned SHAs go unreachable; commit verified genuine upstream
         with:
           components: clippy
-      # Trunk writes, pull requests read — see the note in daily-driver.yml.
+      # Trunk writes, pull requests read: a cache saved from a PR ref is visible only to
+      # that pull request but still counts against the repo's 10 GB cache limit.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
         with:
           workspaces: vendor/aube
@@ -121,7 +129,7 @@ jobs:
 
   aube-parity-windows:
     name: aube cargo test (windows)
-    if: github.event_name != 'pull_request' || github.event.label.name == 'ci'
+    if: github.event_name != 'pull_request' || github.event.label.name == 'ci' || github.event.label.name == 'ci-full'
     # UNLIKE the conformance Windows leg below, this one DOES gate pull
     # requests. The linker's Windows arm is a genuinely separate
     # implementation — NTFS junctions instead of symlinks, reparse-point
@@ -147,7 +155,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30  # stable # zizmor: ignore[impostor-commit,ref-version-mismatch] dtolnay force-pushes its version tags, so pinned SHAs go unreachable; commit verified genuine upstream
-      # Trunk writes, pull requests read — see the note in daily-driver.yml.
+      # Trunk writes, pull requests read: a cache saved from a PR ref is visible only to
+      # that pull request but still counts against the repo's 10 GB cache limit.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
         with:
           workspaces: vendor/aube
@@ -158,7 +167,7 @@ jobs:
 
   aube-bats-nub:
     name: aube bats, nub-adapted (ubuntu)
-    if: github.event_name != 'pull_request' || github.event.label.name == 'ci'
+    if: github.event_name != 'pull_request' || github.event.label.name == 'ci' || github.event.label.name == 'ci-full'
     # Runs the curated install-family subset of aube's own bats e2e suite
     # against NUB's PM surface (tests/aube-bats/run.sh: an `aube` shim that
     # exec's nub, the offline Verdaccio registry, and the two skip lists —
@@ -174,21 +183,30 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30  # stable # zizmor: ignore[impostor-commit,ref-version-mismatch] dtolnay force-pushes its version tags, so pinned SHAs go unreachable; commit verified genuine upstream
-      # Trunk writes, pull requests read — see the note in daily-driver.yml.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # Restores ci.yml's Test leg cache without writing one (see daily-driver.yml).
+          shared-key: ci-test-${{ runner.os }}
+          save-if: false
+          workspaces: |
+            .
+            crates/nub-native
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444  # v5
         with:
           node-version: "24"
       - name: Build nub
         run: cargo build -p nub-cli
+      # vendor/aube/test/registry/start.bash runs this repo-local, pinned
+      # Verdaccio and never installs one globally.
+      - name: Install the pinned Verdaccio
+        working-directory: tests/registry
+        run: npm ci
       - name: Run aube bats suites against nub
         run: tests/aube-bats/run.sh target/debug/nub
 
   aube-conformance:
     name: lockfile conformance, real PMs (ubuntu)
-    if: github.event_name != 'pull_request' || github.event.label.name == 'ci'
+    if: github.event_name != 'pull_request' || github.event.label.name == 'ci' || github.event.label.name == 'ci-full'
     # nub writes each foreign lockfile format in a hermetic sandbox and the
     # REAL pinned package manager judges it (tests/aube-conformance/run.sh):
     # pnpm/npm frozen-accept + zero-churn rewrite, bun frozen-accept, and the
@@ -206,10 +224,14 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30  # stable # zizmor: ignore[impostor-commit,ref-version-mismatch] dtolnay force-pushes its version tags, so pinned SHAs go unreachable; commit verified genuine upstream
-      # Trunk writes, pull requests read — see the note in daily-driver.yml.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # Restores ci.yml's Test leg cache without writing one (see daily-driver.yml).
+          shared-key: ci-test-${{ runner.os }}
+          save-if: false
+          workspaces: |
+            .
+            crates/nub-native
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444  # v5
         with:
           node-version: "24"
@@ -226,7 +248,7 @@ jobs:
     # Gated off pull_request to keep Windows runners off the PR hot path; runs on
     # push (main / aube-integration, on a vendor/aube bump) and the nightly
     # schedule. The Linux conformance legs above still gate every PR.
-    if: (github.event_name != 'pull_request' || github.event.label.name == 'ci') && (github.event_name != 'pull_request')
+    if: (github.event_name != 'pull_request' || github.event.label.name == 'ci' || github.event.label.name == 'ci-full') && (github.event_name != 'pull_request')
     # Windows leg of the conformance matrix (the maintainer 2026-06-10). Budgeted
     # subset: the pnpm + npm judge legs over the simple, peer-heavy, and
     # workspace fixtures — the signal is lockfile semantics crossed with
@@ -249,10 +271,14 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30  # stable # zizmor: ignore[impostor-commit,ref-version-mismatch] dtolnay force-pushes its version tags, so pinned SHAs go unreachable; commit verified genuine upstream
-      # Trunk writes, pull requests read — see the note in daily-driver.yml.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # Restores ci.yml's Test leg cache without writing one (see daily-driver.yml).
+          shared-key: ci-test-${{ runner.os }}
+          save-if: false
+          workspaces: |
+            .
+            crates/nub-native
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444  # v5
         with:
           node-version: "24"

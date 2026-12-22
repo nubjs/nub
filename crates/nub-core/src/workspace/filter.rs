@@ -144,6 +144,7 @@ fn expand_member_patterns(workspace_root: &Path, patterns: &[String]) -> Vec<Wor
         PathBuf::new(),
         0,
         max_depth,
+        &include,
         &mut candidates,
     );
 
@@ -180,20 +181,37 @@ fn expand_member_patterns(workspace_root: &Path, patterns: &[String]) -> Vec<Wor
     members
 }
 
+/// Every directory [`collect_package_dirs`] lists, so a test can assert which
+/// parts of its own (unique temp) tree the walk never touched. Test-only.
+#[cfg(test)]
+static LISTED_DIRS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
 /// Walk the workspace tree, pushing the workspace-relative path of every directory
 /// that contains a `package.json`. Never descends into `node_modules`, `.git`, or
 /// any dot-directory; the workspace root itself (`rel == ""`) is never a candidate.
+///
+/// Only directories some `include` pattern could still match are entered (see
+/// [`could_hold_member`]): `packages/*` reads `packages/` and nothing else. Without
+/// that, the walk listed every directory down to the pattern's depth, a Rust
+/// `target/` included, and a workspace rooted at the home folder reached into
+/// `~/Library`.
 fn collect_package_dirs(
     workspace_root: &Path,
     rel: PathBuf,
     depth: usize,
     max_depth: usize,
+    include: &[String],
     out: &mut Vec<PathBuf>,
 ) {
     if depth > max_depth {
         return;
     }
     let abs = workspace_root.join(&rel);
+    #[cfg(test)]
+    LISTED_DIRS
+        .lock()
+        .expect("LISTED_DIRS lock poisoned")
+        .push(abs.clone());
     let Ok(entries) = fs::read_dir(&abs) else {
         return;
     };
@@ -211,11 +229,79 @@ fn collect_package_dirs(
             continue;
         }
         let child_rel = rel.join(name.as_ref());
+        if !include.iter().any(|p| could_hold_member(&child_rel, p)) {
+            continue;
+        }
         if entry.path().join("package.json").is_file() {
             out.push(child_rel.clone());
         }
-        collect_package_dirs(workspace_root, child_rel, depth + 1, max_depth, out);
+        collect_package_dirs(
+            workspace_root,
+            child_rel,
+            depth + 1,
+            max_depth,
+            include,
+            out,
+        );
     }
+}
+
+/// Whether `pattern` could match `rel` or a directory below it: each segment of
+/// `rel` matches the pattern's segment at the same position, until a `**`, which
+/// matches everything beneath. Only ever over-includes — a pattern that cannot be
+/// split into segments is never pruned — so the members found are the same as
+/// walking everything; the final include/exclude match still decides.
+fn could_hold_member(rel: &Path, pattern: &str) -> bool {
+    if !splits_into_segments(pattern) {
+        return true;
+    }
+    let mut pattern_segments = pattern.split('/');
+    for segment in rel.components() {
+        let segment = segment.as_os_str().to_string_lossy();
+        match pattern_segments.next() {
+            None => return false,
+            Some(p) if p.contains("**") => return true,
+            Some(p) if !glob_match::glob_match(p, &segment) => return false,
+            Some(_) => {}
+        }
+    }
+    true
+}
+
+/// False when a `/` sits inside a brace group (`{libs/core,apps}`) or a
+/// character class (`[^/]`), where splitting the pattern on `/` would cut the
+/// group in half. A class runs to the next `]` that is not its first member.
+fn splits_into_segments(pattern: &str) -> bool {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut brace_depth = 0usize;
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => i += 1,
+            '[' => {
+                let mut end = i + 1;
+                if matches!(chars.get(end), Some('!' | '^')) {
+                    end += 1;
+                }
+                if chars.get(end) == Some(&']') {
+                    end += 1;
+                }
+                while end < chars.len() && chars[end] != ']' {
+                    if chars[end] == '/' {
+                        return false;
+                    }
+                    end += 1;
+                }
+                i = end;
+            }
+            '{' => brace_depth += 1,
+            '}' => brace_depth = brace_depth.saturating_sub(1),
+            '/' if brace_depth > 0 => return false,
+            _ => {}
+        }
+        i += 1;
+    }
+    true
 }
 
 /// Whether pnpm is the project's incumbent PM at `workspace_root` — the gate that
@@ -237,16 +323,38 @@ fn read_pnpm_workspace(workspace_root: &Path) -> Option<Vec<String>> {
     let content = fs::read_to_string(&path).ok()?;
     let mut patterns = Vec::new();
     let mut in_packages = false;
-    for line in content.lines() {
+    let mut lines = content.lines();
+    while let Some(line) = lines.next() {
         let trimmed = line.trim();
-        if trimmed == "packages:" {
+        // The key alone, or with a comment after it, opens a block list.
+        if trimmed
+            .strip_prefix("packages:")
+            .is_some_and(|rest| rest.is_empty() || rest.trim_start().starts_with('#'))
+        {
             in_packages = true;
             continue;
         }
+        if !in_packages
+            && let Some(flow) = trimmed
+                .strip_prefix("packages:")
+                .and_then(|rest| rest.trim_start().strip_prefix('['))
+        {
+            // A flow sequence may wrap, so it reads on through the following lines.
+            let rest = std::iter::once(flow)
+                .chain(lines.by_ref())
+                .collect::<Vec<_>>()
+                .join("\n");
+            for item in yaml_flow_sequence_items(&rest).unwrap_or_default() {
+                let item = yaml_list_item(&item);
+                if !item.is_empty() {
+                    patterns.push(item.to_string());
+                }
+            }
+            break;
+        }
         if in_packages {
             if let Some(rest) = trimmed.strip_prefix("- ") {
-                let pattern = rest.trim().trim_matches('\'').trim_matches('"');
-                patterns.push(pattern.to_string());
+                patterns.push(yaml_list_item(rest).to_string());
             } else if !trimmed.is_empty() && !trimmed.starts_with('#') {
                 break;
             }
@@ -256,6 +364,70 @@ fn read_pnpm_workspace(workspace_root: &Path) -> Option<Vec<String>> {
         None
     } else {
         Some(patterns)
+    }
+}
+
+/// The raw items of a YAML flow sequence, `text` starting just after its `[`, for
+/// [`yaml_list_item`] to unquote. Commas and `]` inside quotes, and comments, do
+/// not end an item. `None` when the sequence never closes.
+fn yaml_flow_sequence_items(text: &str) -> Option<Vec<String>> {
+    let mut items = Vec::new();
+    let mut item = String::new();
+    let mut quote = None;
+    let mut after_space = true;
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            item.push(c);
+            if c == q {
+                quote = None;
+            }
+            after_space = false;
+            continue;
+        }
+        match c {
+            '\'' | '"' => {
+                quote = Some(c);
+                item.push(c);
+            }
+            '#' if after_space => {
+                chars.by_ref().find(|&c| c == '\n');
+                item.push(' ');
+                after_space = true;
+                continue;
+            }
+            ',' => items.push(std::mem::take(&mut item)),
+            ']' => {
+                items.push(item);
+                return Some(items);
+            }
+            _ => item.push(c),
+        }
+        after_space = c.is_whitespace();
+    }
+    None
+}
+
+/// The scalar of one `pnpm-workspace.yaml` sequence item, without its quotes
+/// or a trailing `# comment`. A quoted item ends at its closing quote. In a
+/// plain item YAML starts a comment only at a `#` preceded by whitespace, so
+/// `pkgs/a#b` keeps its `#`.
+fn yaml_list_item(item: &str) -> &str {
+    let item = item.trim();
+    match item.chars().next() {
+        Some(quote @ ('\'' | '"')) => {
+            let body = &item[1..];
+            body.find(quote).map_or(body, |end| &body[..end])
+        }
+        _ => {
+            let end = item
+                .match_indices(" #")
+                .chain(item.match_indices("\t#"))
+                .map(|(at, _)| at)
+                .min()
+                .unwrap_or(item.len());
+            item[..end].trim_end()
+        }
     }
 }
 
@@ -480,6 +652,61 @@ mod tests {
     }
 
     #[test]
+    fn discovery_lists_only_directories_a_pattern_can_reach() {
+        let root = scaffold_workspace(
+            "pruned",
+            &["packages/*", "{apps,tools}/*", "libs/**"],
+            &[
+                "packages/a",
+                "apps/web",
+                "tools/cli",
+                "libs/x/y",
+                "unlisted/z",
+            ],
+        );
+        for tree in ["target/debug/deps", "Library/Containers/app/Data"] {
+            fs::create_dir_all(root.join(tree)).unwrap();
+        }
+        assert_eq!(
+            discovered_names(&root),
+            HashSet::from(["a", "web", "cli", "y"].map(String::from)),
+        );
+        let listed: Vec<PathBuf> = LISTED_DIRS
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|dir| dir.starts_with(&root))
+            .cloned()
+            .collect();
+        for outside in ["target", "Library", "unlisted"] {
+            assert!(
+                !listed.iter().any(|dir| dir.starts_with(root.join(outside))),
+                "`{outside}` matches no pattern and must not be listed: {listed:?}"
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_slash_inside_a_class_or_brace_group_still_finds_its_members() {
+        // Splitting these on `/` would cut the group in half and prune the member.
+        // One workspace each: an unprunable pattern beside the other would let its
+        // member through even with the other's detection broken.
+        for (tag, pattern, member, name) in [
+            ("class", "packages/[^/]*", "packages/a", "a"),
+            ("brace", "{libs/core,tools}", "libs/core", "core"),
+        ] {
+            let root = scaffold_workspace(&format!("unsplittable-{tag}"), &[pattern], &[member]);
+            assert_eq!(
+                discovered_names(&root),
+                HashSet::from([name.to_string()]),
+                "`{pattern}` must still find `{member}`"
+            );
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
     fn double_star_discovers_nested_members() {
         // `packages/**` must reach nested members (`packages/group/deep`), which the
         // one-level read_dir could never see. `*` would stop at the first level.
@@ -659,6 +886,100 @@ mod tests {
         assert!(
             names.iter().any(|n| n == "@x/a"),
             "pnpm-workspace.yaml member must be discovered when pnpm-lock.yaml is present; got {names:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `# comment` after a sequence item is YAML, not part of the pattern, for
+    /// quoted and plain items alike; a `#` inside a plain scalar is not a comment.
+    #[test]
+    fn pnpm_workspace_yaml_items_may_carry_trailing_comments() {
+        let dir = ws_fixture("comments");
+        std::fs::write(dir.join("package.json"), r#"{"name":"root"}"#).unwrap();
+        std::fs::write(dir.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+        std::fs::write(
+            dir.join("pnpm-workspace.yaml"),
+            "packages:\n  - 'pkgs/*' # app packages\n  - tools/*\t# tooling\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join("tools/t")).unwrap();
+        std::fs::write(dir.join("tools/t/package.json"), r#"{"name":"@x/t"}"#).unwrap();
+
+        let names: HashSet<String> = discover_members(&dir).into_iter().map(|m| m.name).collect();
+        assert_eq!(
+            names,
+            HashSet::from(["@x/a".to_string(), "@x/t".to_string()]),
+            "commented items must still select their members"
+        );
+        assert_eq!(yaml_list_item("pkgs/a#b"), "pkgs/a#b");
+        assert_eq!(yaml_list_item("\"pkgs/*\"  # c"), "pkgs/*");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flow_sequence_packages_are_workspace_members() {
+        let dir = ws_fixture("flow");
+        std::fs::write(dir.join("package.json"), r#"{"name":"root"}"#).unwrap();
+        std::fs::write(dir.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+        for (rel, name) in [("tools/t", "@x/t"), ("pkgs/b", "@x/b")] {
+            std::fs::create_dir_all(dir.join(rel)).unwrap();
+            std::fs::write(
+                dir.join(rel).join("package.json"),
+                format!(r#"{{"name":"{name}"}}"#),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            dir.join("pnpm-workspace.yaml"),
+            "packages: ['pkgs/*', \"tools/*\", '!pkgs/b']\n",
+        )
+        .unwrap();
+
+        let names: HashSet<String> = discover_members(&dir).into_iter().map(|m| m.name).collect();
+        assert_eq!(
+            names,
+            HashSet::from(["@x/a".to_string(), "@x/t".to_string()])
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The flow shapes pnpm's YAML parser accepts: plain and quoted items, a list
+    /// wrapped over several lines with comments and a trailing comma, and an empty
+    /// list, which selects no members.
+    #[test]
+    fn flow_sequence_packages_read_like_a_yaml_parser() {
+        let dir = ws_fixture("flow-shapes");
+        let read = |yaml: &str| {
+            std::fs::write(dir.join("pnpm-workspace.yaml"), yaml).unwrap();
+            read_pnpm_workspace(&dir)
+        };
+        let owned = |v: &[&str]| Some(v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+
+        assert_eq!(
+            read("packages: ['a/*', \"b/*\", c/*] # members\n"),
+            owned(&["a/*", "b/*", "c/*"])
+        );
+        assert_eq!(
+            read(
+                "packages: [\n  'a/*', # apps\n  \"b,c/*\",\n  # tools\n  c/*\n  , '!**/test/**',\n]\nonlyBuiltDependencies: [esbuild]\n"
+            ),
+            owned(&["a/*", "b,c/*", "c/*", "!**/test/**"])
+        );
+        assert_eq!(read("packages: []\n"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_comment_after_the_packages_key_still_opens_the_block_list() {
+        let dir = ws_fixture("block-comment");
+        std::fs::write(
+            dir.join("pnpm-workspace.yaml"),
+            "packages: # every app\n  - 'apps/*'\n  # and the tools\n  - tools/*\ncatalog:\n  - not-a-member\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_pnpm_workspace(&dir),
+            Some(vec!["apps/*".to_string(), "tools/*".to_string()])
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

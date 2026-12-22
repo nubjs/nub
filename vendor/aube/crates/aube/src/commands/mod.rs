@@ -138,7 +138,7 @@ pub(crate) use fs_helpers::{
     format_virtual_store_display_prefix, is_link_or_junction_metadata, remove_existing, symlink_dir,
 };
 pub(crate) use manifest_io::{
-    load_manifest, load_manifest_or_default, update_manifest_json_object,
+    load_manifest, load_manifest_or_default, read_manifest, update_manifest_json_object,
     write_manifest_dep_sections, write_manifest_json,
 };
 pub(crate) use package_spec::{
@@ -147,17 +147,21 @@ pub(crate) use package_spec::{
 };
 pub(crate) use project_lock::take_install_project_lock;
 pub(crate) use project_lock::take_project_lock;
-pub(crate) use script_settings::{configure_script_settings, configure_script_settings_for_cwd};
+pub use script_settings::ignore_scripts_flag;
+pub(crate) use script_settings::{
+    LifecycleScripts, configure_script_settings, configure_script_settings_for_cwd,
+};
 pub(crate) use settings_context::{
     FileSources, GlobalOutputFlags, build_resolver, chained_frozen_mode, default_lockfile_kind,
     default_lockfile_kind_for_cwd, ensure_registry_auth_for_package, expand_setting_path,
     global_frozen_override, global_output_flags, global_virtual_store_dir,
     global_virtual_store_dir_with_ctx, global_virtual_store_flags, has_embedder_store_override,
     load_npm_config, lockfile_kind_for_write_with_ctx, make_client, metadata_cache_anchor,
-    open_store, open_store_for_maintenance, open_store_with_ctx, packument_cache_dir,
-    packument_cache_dir_for_cwd, packument_full_cache_dir, packument_full_cache_dir_for_cwd,
-    project_modules_dir, resolve_fetch_policy, resolve_lockfile_kind_for_write,
-    resolve_modules_dir_name_for_cwd, resolve_virtual_store_dir, resolve_virtual_store_dir_for_cwd,
+    open_store, open_store_for_maintenance, open_store_for_maintenance_with_ctx,
+    open_store_with_ctx, packument_cache_dir, packument_cache_dir_for_cwd,
+    packument_full_cache_dir, packument_full_cache_dir_for_cwd, project_modules_dir,
+    resolve_fetch_policy, resolve_lockfile_kind_for_write, resolve_modules_dir_name_for_cwd,
+    resolve_virtual_store_dir, resolve_virtual_store_dir_for_cwd,
     resolve_virtual_store_dir_max_length, resolve_virtual_store_dir_max_length_for_cwd,
     resolved_cache_dir, resolved_cache_dir_with_ctx, resolved_store_dir,
     resolved_store_dir_with_ctx, run_pnpmfile_pre_resolution, scope_embedder_install_overrides,

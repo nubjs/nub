@@ -1,0 +1,540 @@
+//! `nub install` after a `file:` package changes. The importer's specifier stays
+//! the same, so the lockfile has to be compared with the package's own manifest.
+//! Offline by construction: every dependency is a local one.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+struct Fixture {
+    root: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "nub-local-drift-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        Self { root }
+    }
+
+    fn write(&self, path: &str, contents: &str) {
+        let path = self.root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    }
+
+    fn read(&self, path: &str) -> String {
+        std::fs::read_to_string(self.root.join(path)).unwrap()
+    }
+
+    fn nub(&self, dir: &str, args: &[&str]) -> Output {
+        let home: &Path = &self.root.join("home");
+        Command::new(env!("CARGO_BIN_EXE_nub"))
+            .args(args)
+            .current_dir(self.root.join(dir))
+            .env_remove("CI")
+            .env_remove("NODE_COMPAT")
+            .env("HOME", home)
+            .env("USERPROFILE", home)
+            .env("XDG_CONFIG_HOME", home.join("config"))
+            .env("XDG_DATA_HOME", home.join("data"))
+            .env("XDG_CACHE_HOME", home.join("cache"))
+            .env("NUB_SELF_SHIM", "0")
+            .output()
+            .expect("spawn nub")
+    }
+
+    #[track_caller]
+    fn succeeds(&self, dir: &str, args: &[&str]) {
+        let out = self.nub(dir, args);
+        assert!(
+            out.status.success(),
+            "nub {args:?} failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[track_caller]
+    fn frozen_refuses(&self) {
+        let out = self.nub("app", &["install", "--frozen-lockfile"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && stderr.contains("ERR_NUB_OUTDATED_LOCKFILE"),
+            "frozen install should refuse the lockfile:\n{stderr}"
+        );
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn local_package(name: &str, dependencies: &str) -> String {
+    format!(r#"{{"name":"{name}","version":"1.0.0","dependencies":{{{dependencies}}}}}"#)
+}
+
+#[test]
+fn a_change_inside_a_file_dependency_reaches_the_lockfile() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "app/package.json",
+        &local_package("app", r#""dep":"file:./dep""#),
+    );
+    fixture.write("app/dep/package.json", &local_package("dep", ""));
+    fixture.write("app/leaf/package.json", &local_package("leaf", ""));
+    fixture.write("app/other/package.json", &local_package("leaf", ""));
+    fixture.succeeds("app", &["install"]);
+    fixture.succeeds("app", &["install", "--frozen-lockfile"]);
+
+    for (dependencies, recorded) in [
+        (r#""leaf":"file:../leaf""#, "leaf@file:leaf"),
+        (r#""leaf":"file:../other""#, "leaf@file:other"),
+        ("", ""),
+    ] {
+        fixture.write("app/dep/package.json", &local_package("dep", dependencies));
+        fixture.frozen_refuses();
+        // The removal goes through `--lockfile-only`, which has its own freshness check.
+        let update: &[&str] = if dependencies.is_empty() {
+            &["install", "--lockfile-only"]
+        } else {
+            &["install"]
+        };
+        fixture.succeeds("app", update);
+        let lock = fixture.read("app/nub.lock");
+        if recorded.is_empty() {
+            assert!(
+                !lock.contains("leaf@"),
+                "removed dependency stayed:\n{lock}"
+            );
+        } else {
+            assert!(lock.contains(recorded), "missing {recorded}:\n{lock}");
+        }
+        fixture.succeeds("app", &["install", "--frozen-lockfile"]);
+    }
+}
+
+#[test]
+fn frozen_follows_the_pinned_pnpm_version() {
+    for (pin, accepts) in [
+        ("pnpm@10.0.0", true),
+        ("pnpm@11.28.6", true),
+        ("pnpm@11.28.7", false),
+    ] {
+        let fixture = Fixture::new();
+        fixture.write(
+            "app/package.json",
+            &format!(
+                r#"{{"name":"app","version":"1.0.0","packageManager":"{pin}","dependencies":{{"dep":"file:./dep"}}}}"#
+            ),
+        );
+        fixture.write("app/dep/package.json", &local_package("dep", ""));
+        fixture.write("app/leaf/package.json", &local_package("leaf", ""));
+        fixture.succeeds("app", &["install"]);
+        fixture.write(
+            "app/dep/package.json",
+            &local_package("dep", r#""leaf":"file:../leaf""#),
+        );
+
+        if accepts {
+            fixture.succeeds("app", &["install", "--frozen-lockfile"]);
+        } else {
+            fixture.frozen_refuses();
+        }
+        // The plain install updates it, even after a frozen one let it pass.
+        fixture.succeeds("app", &["install"]);
+        let lock = fixture.read("app/pnpm-lock.yaml");
+        assert!(lock.contains("leaf@file:leaf"), "{pin}:\n{lock}");
+    }
+}
+
+#[test]
+fn an_install_and_the_frozen_check_take_the_override_the_pinned_pnpm_selects() {
+    let bare = ("dep", "file:./bare");
+    let ranged = ("dep@^1", "file:./ranged");
+    // Every pnpm takes the range-keyed override, but for pnpm through 11.28.12
+    // when the bare one is declared last.
+    for (pin, bare_last_wins) in [("pnpm@11.28.12", true), ("pnpm@11.28.13", false)] {
+        for [first, last] in [[bare, ranged], [ranged, bare]] {
+            let fixture = Fixture::new();
+            fixture.write(
+                "app/package.json",
+                &format!(
+                    r#"{{"name":"app","version":"1.0.0","packageManager":"{pin}","dependencies":{{"dep":"^1.0.0"}}}}"#
+                ),
+            );
+            let overrides = [first, last]
+                .map(|(key, value)| format!("  {key}: {value}\n"))
+                .concat();
+            fixture.write(
+                "app/pnpm-workspace.yaml",
+                &format!("packages: []\noverrides:\n{overrides}"),
+            );
+            fixture.write("app/bare/package.json", &local_package("dep", ""));
+            fixture.write("app/ranged/package.json", &local_package("dep", ""));
+
+            fixture.succeeds("app", &["install"]);
+            let lock = fixture.read("app/pnpm-lock.yaml");
+            let [picked, other] = if bare_last_wins && last == bare {
+                [bare, ranged]
+            } else {
+                [ranged, bare]
+            }
+            // pnpm records `file:./bare` as `file:bare`.
+            .map(|(_, value)| format!("specifier: {}\n", value.replace("./", "")));
+            assert!(
+                lock.contains(&picked) && lock.contains(&format!("overrides:\n{overrides}")),
+                "{pin}, {first:?} then {last:?}:\n{lock}"
+            );
+            fixture.succeeds("app", &["install", "--frozen-lockfile"]);
+            fixture.write("app/pnpm-lock.yaml", &lock.replace(&picked, &other));
+            fixture.frozen_refuses();
+        }
+    }
+}
+
+// npm takes the first override declared, Bun a range-keyed one ahead of a bare one.
+#[test]
+fn an_install_takes_the_override_the_projects_package_manager_selects() {
+    for (pin, picked) in [("npm@11.5.0", "bare"), ("bun@1.5.0", "ranged")] {
+        let fixture = Fixture::new();
+        fixture.write(
+            "app/package.json",
+            &format!(
+                r#"{{"name":"app","version":"1.0.0","packageManager":"{pin}","workspaces":["packages/*"],"overrides":{{"dep":"file:./bare","dep@^1":"file:./ranged"}}}}"#
+            ),
+        );
+        // npm refuses to override a dependency of the root project itself.
+        fixture.write(
+            "app/packages/a/package.json",
+            &local_package("a", r#""dep":"^1.0.0""#),
+        );
+        for dir in ["bare", "ranged"] {
+            fixture.write(
+                &format!("app/{dir}/package.json"),
+                &local_package("dep", ""),
+            );
+            fixture.write(&format!("app/{dir}/which"), dir);
+        }
+
+        fixture.succeeds("app", &["install"]);
+        let installed = ["app/packages/a", "app"]
+            .map(|dir| format!("{dir}/node_modules/dep/which"))
+            .into_iter()
+            .find(|path| fixture.root.join(path).exists());
+        assert_eq!(fixture.read(&installed.expect(pin)), picked, "{pin}");
+    }
+}
+
+// `^2.0.0`, the range the first override's package would give, meets the second.
+#[test]
+fn an_update_declares_the_range_it_is_given_and_never_an_overrides() {
+    for declared in ["^1.0.0", "catalog:"] {
+        let fixture = Fixture::new();
+        fixture.write(
+            "app/package.json",
+            &format!(
+                r#"{{"name":"app","version":"1.0.0","workspaces":{{"packages":[],"catalog":{{"dep":"^1.0.0"}}}},"dependencies":{{"dep":"{declared}"}},"overrides":{{"dep@^1":"file:./two","dep@^2":"file:./three"}}}}"#
+            ),
+        );
+        for (dir, version) in [("two", "2.0.0"), ("three", "3.0.0")] {
+            fixture.write(
+                &format!("app/{dir}/package.json"),
+                &local_package("dep", "").replace("1.0.0", version),
+            );
+        }
+        fixture.succeeds("app", &["install"]);
+        let manifest = fixture.read("app/package.json");
+        let lock = fixture.read("app/nub.lock");
+        assert!(lock.contains("specifier: file:two\n"), "{lock}");
+
+        fixture.succeeds("app", &["update", "dep"]);
+        assert_eq!(fixture.read("app/package.json"), manifest);
+        assert_eq!(fixture.read("app/nub.lock"), lock);
+
+        if declared == "^1.0.0" {
+            fixture.succeeds("app", &["update", "dep@2.0.0"]);
+            let manifest = fixture.read("app/package.json");
+            let compact = manifest.replace([' ', '\n'], "");
+            assert!(
+                compact.contains(r#""dependencies":{"dep":"^2.0.0"}"#),
+                "{manifest}"
+            );
+            let lock = fixture.read("app/nub.lock");
+            assert!(lock.contains("specifier: file:three\n"), "{lock}");
+        }
+    }
+}
+
+#[test]
+fn a_frozen_install_accepts_a_lockfile_without_the_dependency_an_override_removes() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "app/package.json",
+        r#"{"name":"app","version":"1.0.0","dependencies":{"dep":"^1.0.0"},"overrides":{"app>dep":"-"}}"#,
+    );
+    fixture.succeeds("app", &["install"]);
+    fixture.succeeds("app", &["install", "--frozen-lockfile"]);
+}
+
+// pnpm through 11.28.12 may take another override, and through 11.28.11 leaves the
+// catalog reference, so a lockfile from before the project moved to 11.29 can keep
+// what it declares.
+#[test]
+fn a_lockfile_that_keeps_an_overridden_declaration_is_out_of_date() {
+    for declared in ["catalog:", "^1.0.0"] {
+        let fixture = Fixture::new();
+        fixture.write(
+            "app/package.json",
+            &format!(
+                r#"{{"name":"app","version":"1.0.0","packageManager":"pnpm@11.29.1","dependencies":{{"dep":"{declared}"}}}}"#
+            ),
+        );
+        fixture.write(
+            "app/pnpm-workspace.yaml",
+            "packages: []\ncatalog:\n  dep: ^1.0.0\noverrides:\n  dep@^1: file:./ranged\n  dep: ^1.0.0\n",
+        );
+        fixture.write("app/ranged/package.json", &local_package("dep", ""));
+
+        fixture.succeeds("app", &["install"]);
+        let lock = fixture.read("app/pnpm-lock.yaml");
+        let overridden = "specifier: file:ranged\n";
+        assert!(lock.contains(overridden), "{lock}");
+        fixture.write(
+            "app/pnpm-lock.yaml",
+            &lock.replace(overridden, &format!("specifier: '{declared}'\n")),
+        );
+        fixture.frozen_refuses();
+        fixture.succeeds("app", &["install"]);
+        assert_eq!(fixture.read("app/pnpm-lock.yaml"), lock, "{declared}");
+    }
+}
+
+#[test]
+fn a_rebuilt_tarball_is_installed_again() {
+    let fixture = Fixture::new();
+    fixture.write(
+        "app/package.json",
+        &local_package("app", r#""dep":"file:./dep.tgz""#),
+    );
+    fixture.write("dep/package.json", &local_package("dep", ""));
+    let pack = |contents: &str| {
+        fixture.write("dep/index.js", contents);
+        fixture.succeeds("dep", &["pack"]);
+        std::fs::rename(
+            fixture.root.join("dep/dep-1.0.0.tgz"),
+            fixture.root.join("app/dep.tgz"),
+        )
+        .unwrap();
+    };
+
+    pack("module.exports = 'first'\n");
+    fixture.succeeds("app", &["install"]);
+    assert!(
+        fixture
+            .read("app/node_modules/dep/index.js")
+            .contains("first")
+    );
+
+    // A lockfile written without a checksum still installs frozen, and gets one from the
+    // next install that may write it.
+    let pinned = fixture.read("app/nub.lock");
+    let start = pinned.find("integrity: sha512-").expect("tarball checksum");
+    let end = start + pinned[start..].find(", ").unwrap() + 2;
+    fixture.write("app/nub.lock", &[&pinned[..start], &pinned[end..]].concat());
+    fixture.succeeds("app", &["install", "--frozen-lockfile"]);
+    // Nothing on disk changed since, and the next install still records it.
+    fixture.succeeds("app", &["install"]);
+    assert_eq!(fixture.read("app/nub.lock"), pinned);
+
+    pack("module.exports = 'second'\n");
+    // The lockfile records the archive's checksum, so a frozen install refuses the new one.
+    fixture.frozen_refuses();
+    fixture.succeeds("app", &["install"]);
+    assert!(
+        fixture
+            .read("app/node_modules/dep/index.js")
+            .contains("second")
+    );
+}
+
+/// npm links a `file:` directory and installs its dependencies, dev ones
+/// included, when it sits inside the project; one outside gets nothing. The
+/// lockfile is npm's own (npm 11.20.0), for `app/dep` with a `file:` child
+/// `leaf` among its devDependencies and a sibling `app/util`, and `outside`
+/// beyond the project.
+#[test]
+fn an_npm_file_directory_is_linked_with_its_own_dependencies() {
+    let npm_lock = include_str!(
+        "../../../vendor/aube/crates/aube-lockfile/tests/fixtures/npm-native-file-links.json"
+    )
+    .replace("\r\n", "\n");
+    let fixture = Fixture::new();
+    fixture.write(
+        "app/package.json",
+        &local_package("app", r#""dep":"file:./dep","outside":"file:../outside""#),
+    );
+    let dep = |dev: &str| {
+        format!(
+            r#"{{"name":"dep","version":"1.0.0","dependencies":{{"util":"file:../util"}},"devDependencies":{{{dev}}}}}"#
+        )
+    };
+    fixture.write("app/dep/package.json", &dep(r#""leaf":"file:./leaf""#));
+    fixture.write("app/dep/leaf/package.json", &local_package("leaf", ""));
+    fixture.write("app/util/package.json", &local_package("util", ""));
+    fixture.write(
+        "outside/package.json",
+        &local_package("outside", r#""util":"file:../app/util""#),
+    );
+    fixture.write("app/package-lock.json", &npm_lock);
+
+    fixture.succeeds("app", &["install", "--frozen-lockfile"]);
+    for installed in ["dep/node_modules/leaf", "dep/node_modules/util"] {
+        assert!(
+            fixture
+                .root
+                .join("app")
+                .join(installed)
+                .join("package.json")
+                .exists(),
+            "{installed} is missing"
+        );
+    }
+    assert!(!fixture.root.join("outside/node_modules").exists());
+    fixture.write("app/dep/index.js", "module.exports = 'linked'\n");
+    assert_eq!(
+        fixture.read("app/node_modules/dep/index.js"),
+        "module.exports = 'linked'\n",
+        "a `file:` directory is linked, not copied"
+    );
+
+    fixture.succeeds("app", &["install"]);
+    assert_eq!(
+        fixture.read("app/package-lock.json"),
+        npm_lock,
+        "an unchanged lockfile npm wrote is kept as it is"
+    );
+
+    // An edit inside the directory reaches the lockfile on a plain install,
+    // which must not take the warm path, and fails a frozen one.
+    fixture.write("app/extra/package.json", &local_package("extra", ""));
+    fixture.write(
+        "app/dep/package.json",
+        &dep(r#""leaf":"file:./leaf","extra":"file:../extra""#),
+    );
+    fixture.succeeds("app", &["install"]);
+    let lock = fixture.read("app/package-lock.json");
+    for entry in [
+        r#""extra": {"#,
+        r#""dep/leaf": {"#,
+        r#""extra": "file:../extra""#,
+    ] {
+        assert!(lock.contains(entry), "missing {entry}:\n{lock}");
+    }
+    assert!(
+        fixture
+            .root
+            .join("app/dep/node_modules/extra/package.json")
+            .exists()
+    );
+    fixture.succeeds("app", &["install", "--frozen-lockfile"]);
+
+    fixture.write("app/dep/package.json", &dep(r#""leaf":"file:./leaf""#));
+    fixture.frozen_refuses();
+    fixture.succeeds("app", &["install"]);
+    assert_eq!(fixture.read("app/package-lock.json"), npm_lock);
+}
+
+/// A project that writes `package-lock.json` from its first install links a
+/// `file:` directory, so that install runs the directory's own build, as npm
+/// does, rather than leaving it to a later one.
+#[test]
+fn a_first_npm_install_builds_a_linked_directory() {
+    let fx = Fixture::new();
+    fx.write("app/.npmrc", "default-lockfile-format=npm\n");
+    fx.write(
+        "app/package.json",
+        r#"{"name":"app","version":"1.0.0","dependencies":{"dep":"file:./dep"}}"#,
+    );
+    fx.write(
+        "app/dep/package.json",
+        r#"{"name":"dep","version":"1.0.0","scripts":{"prepare":"node -e \"require('fs').writeFileSync('built','')\""}}"#,
+    );
+    fx.succeeds("app", &["install"]);
+    assert!(fx.root.join("app/package-lock.json").exists());
+    assert!(
+        fx.root.join("app/dep/built").exists(),
+        "the first install should run the linked directory's prepare script"
+    );
+}
+
+/// A linked directory is installed through the edge that links it: a
+/// production install leaves out one only a devDependency reaches, and a
+/// `--filter` install brings along the ones its selection links. The root
+/// stays a project when a member links back to it.
+#[test]
+fn an_install_selection_follows_npm_file_links() {
+    let fx = Fixture::new();
+    fx.write("app/.npmrc", "default-lockfile-format=npm\n");
+    fx.write(
+        "app/package.json",
+        r#"{"name":"app","version":"1.0.0","private":true,"workspaces":["packages/*"],"dependencies":{"keep":"file:./keep"},"devDependencies":{"tool":"file:./tool"}}"#,
+    );
+    fx.write(
+        "app/keep/package.json",
+        &local_package("keep", r#""kept":"file:./kept""#),
+    );
+    fx.write("app/keep/kept/package.json", &local_package("kept", ""));
+    fx.write(
+        "app/tool/package.json",
+        &local_package("tool", r#""helper":"file:./helper""#),
+    );
+    fx.write("app/tool/helper/package.json", &local_package("helper", ""));
+    fx.write(
+        "app/packages/a/package.json",
+        r#"{"name":"a","version":"1.0.0","dependencies":{"shared":"file:../../vendor/shared"},"devDependencies":{"app":"file:../.."}}"#,
+    );
+    fx.write(
+        "app/vendor/shared/package.json",
+        &local_package("shared", r#""leaf":"file:./leaf""#),
+    );
+    fx.write(
+        "app/vendor/shared/leaf/package.json",
+        &local_package("leaf", ""),
+    );
+    fx.succeeds("app", &["install"]);
+    assert!(fx.root.join("app/package-lock.json").exists());
+    let installed = |path: &str| fx.root.join("app").join(path).join("package.json").exists();
+    let clean = || {
+        for dir in [
+            "node_modules",
+            "keep/node_modules",
+            "tool/node_modules",
+            "packages/a/node_modules",
+            "vendor/shared/node_modules",
+        ] {
+            let _ = std::fs::remove_dir_all(fx.root.join("app").join(dir));
+        }
+    };
+
+    clean();
+    fx.succeeds("app", &["install", "--prod"]);
+    assert!(installed("keep/node_modules/kept"));
+    assert!(
+        !installed("tool/node_modules/helper"),
+        "a production install should leave out what only a devDependency links"
+    );
+
+    clean();
+    fx.succeeds("app", &["install", "--filter", "a"]);
+    assert!(
+        installed("vendor/shared/node_modules/leaf"),
+        "a filtered install should install the directories its selection links"
+    );
+}

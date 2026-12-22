@@ -104,25 +104,31 @@ if (__isFastTier) {
   // On the compat tier proper (18.19–22.14, and 23.0–23.4) registerHooks doesn't
   // exist, so the loader-worker is the only hook surface; the user has no action
   // to take.
-  common.registerLoaderWorker(
-    "./preload-async-hooks.mjs",
-    import.meta.url,
-    common.loaderWorkerOptions(),
-  );
+  const classicTranspile = !__hasNativeTs || process.features?.require_module !== true;
+  const workerOptions = common.loaderWorkerOptions();
+  // Beside the classic `require()` below, an import of a file compiled to CommonJS
+  // gets the facade that hands it to that `require()` (transform-core
+  // `setCommonJsFacade`).
+  common.registerLoaderWorker("./preload-async-hooks.mjs", import.meta.url, {
+    ...workerOptions,
+    data: { ...workerOptions?.data, commonJsFacade: classicTranspile },
+  });
   // (The main-thread require() shim's module-format + decorator detection is a
   // synchronous native addon call now — no parser warm-up; the old
   // `await core.ensureParser()` for the ESM-only oxc-parser is gone.)
   // module.register() is ESM-loader-only; augment CommonJS require() on the main
   // thread too. The compat tier has no sync registerHooks, so require()'d `.ts`
-  // MUST be transpiled by the classic require.extensions shim — hence it always
-  // installs (true). KNOWN LIMITATION: on the require(esm)-capable slice of the
+  // MUST be transpiled by the classic require.extensions shim — hence it installs
+  // unless Node strips types itself and can require(esm), the one thing the shim
+  // would take away (below). KNOWN LIMITATION: on the require(esm)-capable slice of the
   // compat tier (22.12–22.14) an explicit `require('./esm-module.ts')` still
   // surfaces ERR_REQUIRE_ESM, because the classic shim shadows native require(esm)
   // and can't delegate to it from inside `_compile`. ESM `.ts` ENTRIES and `import`
   // of ESM `.ts` both work (they ride the ESM loader); only require()-of-ESM-`.ts`
   // is affected — an uncommon pattern. Below 22.12 the error is fully correct
   // (no require(esm) at all). Fast tier (22.15+) has none of this — see preload.cjs.
-  common.installCjsRequireHooks(core, !__hasNativeTs);
+  common.installCjsRequireHooks(core, classicTranspile);
+  if (classicTranspile) common.installCommonJsLoader(core);
 } else {
   process.stderr.write(
     `Nub requires Node 18.19+ on the 18.x line, or 20.6 or newer, for runtime augmentation; got ${process.versions.node}. Preload is inactive.\n`,
@@ -166,10 +172,11 @@ common.installTemporalLazyGlobal(__require);
 // ── Compile-cache: re-enable for the USER's modules (R8) ────────────
 // spawn.rs strips NODE_COMPILE_CACHE for every augmented spawn (both tiers), so
 // nub's preload chain is never cached into the user's dir. Re-point the cache at
-// the user's original dir (via the PID-keyed sentinel) so their own modules still
-// cache. `module.enableCompileCache` only exists on Node 22.8+, so on most of the
-// compat tier (< 22.8) this is a safe no-op; it benefits 22.8–22.14 users who set
-// NODE_COMPILE_CACHE. See reenableUserCompileCache for the full rationale.
+// the user's original dir (via the PID-keyed sentinel), or at Nub's default from
+// the ownership marker, so their own modules still cache. `module.enableCompileCache`
+// only exists on Node 22.8+, so on most of the compat tier (< 22.8) this is a safe
+// no-op and those runs go uncached. See reenableUserCompileCache for the full
+// rationale.
 common.reenableUserCompileCache();
 
 // ── Bounded-cache eviction ──────────────────────────────────────────

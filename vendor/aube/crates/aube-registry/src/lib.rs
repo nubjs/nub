@@ -165,6 +165,25 @@ pub mod supply_chain;
 // that already import this crate.
 pub use aube_manifest::BundledDependencies;
 
+/// Drop from `dependencies` every name `optional_dependencies` also declares.
+///
+/// A name in both maps is ONE edge, and it is optional: npm's Arborist loads
+/// `optionalDependencies` after `dependencies` so the optional edge replaces
+/// the required one, and pnpm marks any name `optionalDependencies` lists as
+/// optional. Publishers that list their platform bindings in both maps
+/// (`typescript@7.1.1-rc` lists all 21 in both) would otherwise turn a binding
+/// the registry lacks into a fatal required edge. Every path that derives a
+/// package's edges runs this, after anything that can add an entry
+/// (`packageExtensions`, a `readPackage` hook).
+pub fn drop_optional_overlap(
+    dependencies: &mut BTreeMap<String, String>,
+    optional_dependencies: &BTreeMap<String, String>,
+) {
+    if !optional_dependencies.is_empty() {
+        dependencies.retain(|name, _| !optional_dependencies.contains_key(name));
+    }
+}
+
 /// The lowercased `host[:port]` key of a registry or tarball URL, or `None`
 /// when the string can't be parsed as a URL with a host. Userinfo
 /// (`user:pass@`) is dropped.
@@ -568,10 +587,12 @@ struct VersionMetadataRaw {
 
 impl From<VersionMetadataRaw> for VersionMetadata {
     fn from(raw: VersionMetadataRaw) -> Self {
+        let mut dependencies = raw.dependencies;
+        drop_optional_overlap(&mut dependencies, &raw.optional_dependencies);
         Self {
             name: raw.name,
             version: raw.version,
-            dependencies: raw.dependencies,
+            dependencies,
             dev_dependencies: raw.dev_dependencies,
             peer_dependencies: raw.peer_dependencies,
             peer_dependencies_meta: raw.peer_dependencies_meta,
@@ -1672,6 +1693,22 @@ mod tests {
         assert_eq!(v.dev_dependencies.len(), 1);
         assert_eq!(v.peer_dependencies.len(), 1);
         assert_eq!(v.optional_dependencies.len(), 1);
+    }
+
+    /// `typescript@7.1.1-rc` lists its platform bindings in both maps. A
+    /// name in both is one optional edge, so it leaves `dependencies`.
+    #[test]
+    fn a_name_in_both_dependency_maps_is_only_optional() {
+        let v = parse(
+            r#"{
+                "name": "x",
+                "version": "1.0.0",
+                "dependencies": {"required": "^1", "binding": "1.0.0"},
+                "optionalDependencies": {"binding": "1.0.0"}
+            }"#,
+        );
+        assert_eq!(v.dependencies.keys().collect::<Vec<_>>(), ["required"]);
+        assert_eq!(v.optional_dependencies["binding"], "1.0.0");
     }
 
     /// Ancient publishes (e.g. `deep-diff@0.1.0`, published 2013) have

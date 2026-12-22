@@ -1,6 +1,7 @@
 use miette::{Context, IntoDiagnostic, miette};
 
 use super::{FrozenMode, InstallOptions, run};
+use crate::commands::LifecycleScripts;
 
 /// Unique-per-call scratch directory that `rm -rf`s itself on drop.
 /// Used to run a git dep's `prepare` script without mutating the
@@ -10,6 +11,12 @@ pub(super) struct ScratchDir(std::path::PathBuf);
 impl ScratchDir {
     pub(super) fn path(&self) -> &std::path::Path {
         &self.0
+    }
+
+    /// Remove the tree on a blocking thread, where an async caller would
+    /// otherwise run `Drop`'s `remove_dir_all` on its worker.
+    pub(super) async fn remove(self) {
+        let _ = tokio::task::spawn_blocking(move || drop(self)).await;
     }
 }
 
@@ -29,13 +36,80 @@ impl Drop for ScratchDir {
 /// prepare script can observe: symlinks stay symlinks, permission
 /// bits (the exec bit above all) survive through `fs::copy`, and file
 /// modification times are carried over best-effort.
-pub(super) fn prepare_scratch_copy(
-    src: &std::path::Path,
-    spec: &str,
+fn prepare_scratch_copy(src: &std::path::Path, spec: &str) -> miette::Result<ScratchDir> {
+    let scratch = new_scratch_dir(src, spec)?;
+    copy_checkout(src, scratch.path(), true)
+        .map_err(|e| miette!("git dep {spec}: scratch copy failed: {e}"))?;
+    Ok(scratch)
+}
+
+/// Write a hosted git dep's raw archive, as the store indexed it, into a
+/// fresh temp directory: the source a `prepare` build runs on when the
+/// archive's extracted checkout is no longer cached.
+fn scratch_from_index(index: &aube_store::PackageIndex, spec: &str) -> miette::Result<ScratchDir> {
+    let scratch = new_scratch_dir(std::path::Path::new(spec), spec)?;
+    for (rel, file) in index {
+        let rel = std::path::Path::new(rel);
+        if !rel
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err(miette!(
+                "git dep {spec}: unsafe path {} in index",
+                rel.display()
+            ));
+        }
+        let to = scratch.path().join(rel);
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| miette!("git dep {spec}: create {}: {e}", parent.display()))?;
+        }
+        std::fs::copy(&file.store_path, &to)
+            .map_err(|e| miette!("git dep {spec}: write {}: {e}", to.display()))?;
+        // Store files are read-only; a build may rewrite its sources.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = if file.executable { 0o755 } else { 0o644 };
+            std::fs::set_permissions(&to, std::fs::Permissions::from_mode(mode))
+                .map_err(|e| miette!("git dep {spec}: chmod {}: {e}", to.display()))?;
+        }
+        #[cfg(not(unix))]
+        {
+            let mut perms = std::fs::metadata(&to).into_diagnostic()?.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            std::fs::set_permissions(&to, perms).into_diagnostic()?;
+        }
+    }
+    Ok(scratch)
+}
+
+/// [`prepare_scratch_copy`] on a blocking thread: the copy walks a whole
+/// checkout with std I/O, which must stay off the async workers.
+pub(super) async fn scratch_copy_off_worker(
+    src: std::path::PathBuf,
+    spec: String,
 ) -> miette::Result<ScratchDir> {
+    tokio::task::spawn_blocking(move || prepare_scratch_copy(&src, &spec))
+        .await
+        .map_err(|e| miette!("scratch copy task panicked: {e}"))?
+}
+
+/// [`scratch_from_index`] on a blocking thread, for the same reason.
+pub(super) async fn scratch_from_index_off_worker(
+    index: aube_store::PackageIndex,
+    spec: String,
+) -> miette::Result<ScratchDir> {
+    tokio::task::spawn_blocking(move || scratch_from_index(&index, &spec))
+        .await
+        .map_err(|e| miette!("scratch rebuild task panicked: {e}"))?
+}
+
+fn new_scratch_dir(seed: &std::path::Path, spec: &str) -> miette::Result<ScratchDir> {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     use std::hash::{Hash, Hasher};
-    src.hash(&mut hasher);
+    seed.hash(&mut hasher);
     std::process::id().hash(&mut hasher);
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -52,14 +126,10 @@ pub(super) fn prepare_scratch_copy(
     }
     std::fs::create_dir_all(&dst)
         .map_err(|e| miette!("git dep {spec}: create scratch dir {}: {e}", dst.display()))?;
-
-    // Owning the directory before the fallible copy means a failure
-    // part-way through still removes the partial tree on drop instead
-    // of leaking it under `<tmp>/<tool>-git-prep-*`.
-    let scratch = ScratchDir(dst);
-    copy_checkout(src, scratch.path(), true)
-        .map_err(|e| miette!("git dep {spec}: scratch copy failed: {e}"))?;
-    Ok(scratch)
+    // Owned before the caller's fallible fill, so a failure part-way
+    // through still removes the partial tree on drop instead of leaking
+    // it under `<tmp>/<tool>-git-prep-*`.
+    Ok(ScratchDir(dst))
 }
 
 fn copy_checkout(
@@ -246,17 +316,16 @@ const GIT_PREPARE_MAX_DEPTH: u32 = 4;
 /// its `prepublish`/`prepack`/`publish` scripts, before the caller
 /// snapshots the tree via `aube pack`.
 ///
-/// `ignore_scripts` is forwarded from the outer install so a user
-/// who passed `--ignore-scripts` for security/reproducibility
-/// reasons doesn't have the git dep's full root lifecycle sequence
-/// execute regardless — the caller is expected to *skip* calling
-/// this function entirely under `--ignore-scripts`, but we still
-/// forward the flag as a belt-and-suspenders defense in case a
-/// nested install reaches this path through some other code path.
+/// Callers skip this entirely when the outer install ignores scripts; the
+/// answer is forwarded all the same, so a nested install reached some other
+/// way stays off too. When scripts are on, the nested install still resolves
+/// `ignoreScripts` for itself, so a checkout whose own `.npmrc` turns them
+/// off keeps its `prepare` off, as under pnpm, unless the command line said
+/// `--ignore-scripts=false` ([`LifecycleScripts::nested_flag`]).
 pub(super) async fn run_git_dep_prepare(
     clone_dir: &std::path::Path,
     spec: &str,
-    ignore_scripts: bool,
+    scripts: LifecycleScripts,
     depth: u32,
     inherited_build_policy: Option<std::sync::Arc<aube_scripts::BuildPolicy>>,
 ) -> miette::Result<()> {
@@ -265,9 +334,17 @@ pub(super) async fn run_git_dep_prepare(
             "git dep {spec}: `prepare` nesting exceeded {GIT_PREPARE_MAX_DEPTH} levels"
         ));
     }
+    // The nested install runs the dependency as its own root, so the check on
+    // dependency hooks never sees these scripts.
+    if !scripts.ignored() {
+        aube_util::host_guard::check_dependency_code(&format!(
+            "the prepare scripts of the git dependency {spec}"
+        ))
+        .map_err(|refusal| miette!("{refusal}"))?;
+    }
     let mut opts = InstallOptions::with_mode(super::super::chained_frozen_mode(FrozenMode::Prefer));
     opts.project_dir = Some(clone_dir.to_path_buf());
-    opts.ignore_scripts = ignore_scripts;
+    opts.set_ignore_scripts(scripts.nested_flag());
     opts.git_prepare_depth = depth + 1;
     opts.inherited_build_policy = inherited_build_policy;
     // Override the chained-call default: this nested install's "root" IS
@@ -284,19 +361,19 @@ pub(super) async fn run_git_dep_prepare(
         .push(("strictDepBuilds".to_string(), "false".to_string()));
     let spec = spec.to_string();
     let dir = clone_dir.to_path_buf();
+    // The outer install waits for these scripts too, on another thread.
+    let outer = aube_scripts::CurrentScope::capture();
     tokio::task::spawn_blocking(move || -> miette::Result<()> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .into_diagnostic()
             .wrap_err("failed to build nested git prepare runtime")?;
-        runtime.block_on(async move {
+        runtime.block_on(outer.run(async move {
             run(opts).await?;
-            if !ignore_scripts {
-                run_prepublish_scripts(&dir).await?;
-            }
-            Ok::<(), miette::Report>(())
-        })
+            // The checkout's own scripts, whatever project's script this run is in.
+            run_prepublish_scripts(scripts.inside_project_script(false), &dir).await
+        }))
     })
     .await
     .into_diagnostic()
@@ -394,13 +471,16 @@ fn yarn_spec_is_berry(spec: &str) -> Option<bool> {
     let spec = spec
         .split_once('+')
         .map_or(spec, |(version, _build)| version);
-    let range = node_semver::Range::parse(spec).ok()?;
-    Some(!range.allows_any(&node_semver::Range::parse("<2.0.0").ok()?))
+    let range = aube_semver::parse_range(spec).ok()?;
+    Some(!range.overlaps(&aube_semver::parse_range("<2.0.0-0").ok()?))
 }
 
 /// Run the `prepublish`/`prepack`/`publish` scripts the checkout declares,
 /// in that order, as pnpm does once its nested install is done.
-async fn run_prepublish_scripts(dir: &std::path::Path) -> miette::Result<()> {
+async fn run_prepublish_scripts(
+    scripts: LifecycleScripts,
+    dir: &std::path::Path,
+) -> miette::Result<()> {
     let manifest = aube_manifest::PackageJson::from_path(&dir.join("package.json"))
         .map_err(miette::Report::new)?;
     let modules_dir_name = crate::commands::resolve_modules_dir_name_for_cwd(dir);
@@ -419,8 +499,14 @@ async fn run_prepublish_scripts(dir: &std::path::Path) -> miette::Result<()> {
             vec![script.to_string()]
         };
         for stage in stages.iter().filter(|stage| has_script(&manifest, stage)) {
-            super::lifecycle::run_root_lifecycle_script(dir, &modules_dir_name, &manifest, stage)
-                .await?;
+            super::lifecycle::run_root_lifecycle_script(
+                scripts,
+                dir,
+                &modules_dir_name,
+                &manifest,
+                stage,
+            )
+            .await?;
         }
     }
     Ok(())
@@ -429,6 +515,66 @@ async fn run_prepublish_scripts(dir: &std::path::Path) -> miette::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The store's copy of a hosted archive becomes a writable source
+    /// tree a `prepare` build can run on, exec bits included.
+    #[test]
+    fn scratch_from_index_writes_the_archive_as_a_writable_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(src.join("bin")).unwrap();
+        std::fs::write(src.join("package.json"), "{}").unwrap();
+        std::fs::write(src.join("bin/build.sh"), "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                src.join("bin/build.sh"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
+        let store = aube_store::Store::at(dir.path().join("store"));
+        store.prepare_for_write().unwrap();
+        let index = store.import_directory(&src).unwrap();
+
+        let scratch = scratch_from_index(&index, "github:o/r#abc").unwrap();
+        let script = scratch.path().join("bin/build.sh");
+        assert_eq!(std::fs::read_to_string(&script).unwrap(), "#!/bin/sh\n");
+        assert!(scratch.path().join("package.json").is_file());
+        let meta = std::fs::metadata(&script).unwrap();
+        assert!(!meta.permissions().readonly(), "the build may rewrite it");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(meta.permissions().mode() & 0o777, 0o755);
+        }
+        let path = scratch.path().to_path_buf();
+        drop(scratch);
+        assert!(!path.exists(), "the scratch tree is removed on drop");
+
+        // A store missing one of the files is an error the caller treats
+        // as a miss and downloads instead.
+        let stored = &index["bin/build.sh"].store_path;
+        let mut perms = std::fs::metadata(stored).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        std::fs::set_permissions(stored, perms).unwrap();
+        std::fs::remove_file(stored).unwrap();
+        assert!(scratch_from_index(&index, "github:o/r#abc").is_err());
+    }
+
+    /// A range keeps Classic while its bounds still reach below 2.0.0, a
+    /// named 1.x prerelease included.
+    #[test]
+    fn a_yarn_range_is_berry_only_with_no_1_x_left() {
+        assert_eq!(yarn_spec_is_berry("^4.5.0"), Some(true));
+        assert_eq!(yarn_spec_is_berry("^1 || ^4"), Some(false));
+        assert_eq!(yarn_spec_is_berry("1.0.0-rc.1 || ^4"), Some(false));
+        // A 2.0.0 prerelease is Berry, though it sorts below 2.0.0.
+        assert_eq!(yarn_spec_is_berry("2.0.0-rc.27"), Some(true));
+        assert_eq!(yarn_spec_is_berry("latest"), None);
+    }
 
     #[test]
     fn scratch_copy_keeps_the_checkout_but_not_its_history() {
