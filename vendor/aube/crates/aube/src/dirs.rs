@@ -137,13 +137,15 @@ pub fn project_root_or_cwd() -> miette::Result<PathBuf> {
 /// non-workspace trees (no workspace yaml and no `package.json#workspaces`).
 pub fn workspace_or_project_root() -> miette::Result<PathBuf> {
     let initial_cwd = cwd()?;
-    if let Some(root) = find_workspace_root(&initial_cwd) {
-        return Ok(root);
-    }
-    if let Some(root) = find_project_root(&initial_cwd) {
-        return Ok(root);
-    }
-    Err(no_root_error(&initial_cwd))
+    find_install_root(&initial_cwd).ok_or_else(|| no_root_error(&initial_cwd))
+}
+
+/// The directory an install run from `start` belongs to, whose config files it
+/// reads: the enclosing workspace root, else the nearest `package.json`. The
+/// order matters for a workspace with a yaml and no `package.json`, below an
+/// unrelated project.
+pub fn find_install_root(start: &Path) -> Option<PathBuf> {
+    find_workspace_root(start).or_else(|| find_project_root(start))
 }
 
 fn no_root_error(initial_cwd: &Path) -> miette::Report {

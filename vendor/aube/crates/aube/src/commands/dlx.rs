@@ -213,7 +213,7 @@ pub async fn run_in(
     // it from. User- and global-scope config needs no copy: `install::run`
     // reads it regardless of cwd.
     write_project_config_into_scratch(
-        &crate::dirs::find_project_root(&initial_cwd).unwrap_or_else(|| initial_cwd.clone()),
+        &crate::dirs::find_install_root(&initial_cwd).unwrap_or_else(|| initial_cwd.clone()),
         &project_dir,
     )?;
 
@@ -600,15 +600,13 @@ fn write_project_workspace_yaml_into_scratch(
     root: &std::path::Path,
     scratch_dir: &std::path::Path,
 ) -> miette::Result<()> {
-    let Some(path) = crate::dirs::find_workspace_yaml_root(root)
-        .and_then(|dir| aube_manifest::workspace::workspace_yaml_existing(&dir))
-    else {
+    let Some(path) = aube_manifest::workspace::workspace_yaml_existing(root) else {
         return Ok(());
     };
-    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+    let Some(name) = path.file_name() else {
         return Ok(());
     };
-    let mut config = aube_manifest::workspace::load_raw(dir)
+    let mut config = aube_manifest::workspace::load_raw(root)
         .into_diagnostic()
         .wrap_err("failed to load workspace config")?;
     config.retain(|key, _| {

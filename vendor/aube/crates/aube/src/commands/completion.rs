@@ -280,9 +280,7 @@ fn bin_candidates(cwd: &Path) -> Vec<(String, String)> {
 }
 
 fn workspace_candidates(cwd: &Path) -> Vec<(String, String)> {
-    let root = crate::dirs::find_workspace_root(cwd)
-        .or_else(|| crate::dirs::find_project_root(cwd))
-        .unwrap_or_else(|| cwd.to_path_buf());
+    let root = crate::dirs::find_install_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
     aube_workspace::find_workspace_packages(&root)
         .unwrap_or_default()
         .into_iter()

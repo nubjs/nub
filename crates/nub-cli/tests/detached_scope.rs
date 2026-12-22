@@ -636,24 +636,32 @@ fn a_detached_install_reads_the_users_nub_jsonc() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// `pnpm dlx tool@catalog:` runs the version the workspace pins.
+/// `pnpm dlx tool@catalog:` runs the version the workspace pins, and a workspace
+/// needs no `package.json` of its own: one further up is not its root.
 #[test]
 fn dlx_reads_the_catalog_of_a_pnpm_workspace() {
     let registry = Registry::start();
     let root = tmpdir();
     let home = user_home(&root, &registry);
     let app = root.join("app");
-    std::fs::create_dir_all(&app).unwrap();
-    std::fs::write(
-        app.join("package.json"),
-        r#"{"name":"app","packageManager":"pnpm@11.0.0"}"#,
-    )
-    .unwrap();
+    let member = app.join("member");
+    std::fs::create_dir_all(&member).unwrap();
     std::fs::write(app.join("pnpm-workspace.yaml"), "catalog:\n  tool: 1.0.0\n").unwrap();
 
-    let dlx = nub(&app, &home, &["dlx", "tool@catalog:"]);
-    assert_ok(&dlx, "dlx tool@catalog:");
-    assert_eq!(last_line(&dlx), "1.1.0");
+    for manifest in [app.join("package.json"), root.join("package.json")] {
+        std::fs::write(
+            &manifest,
+            r#"{"name":"app","packageManager":"pnpm@11.0.0"}"#,
+        )
+        .unwrap();
+        for dir in [&app, &member] {
+            let case = format!("dlx tool@catalog: in {dir:?}, with {manifest:?}");
+            let dlx = nub(dir, &home, &["dlx", "tool@catalog:"]);
+            assert_ok(&dlx, &case);
+            assert_eq!(last_line(&dlx), "1.1.0", "{case}");
+        }
+        std::fs::remove_file(&manifest).unwrap();
+    }
 
     let _ = std::fs::remove_dir_all(&root);
 }
