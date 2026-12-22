@@ -311,7 +311,8 @@ mod tests {
             let raw = keys.iter().map(|(k, v)| (k.to_string(), v.to_string()));
             let rules = compile(&raw.collect());
             let projects = Projects {
-                root: Path::new("/work"),
+                // Without a drive, no path is absolute on Windows.
+                root: Path::new(if cfg!(windows) { "C:/work" } else { "/work" }),
                 manifests: &manifests,
                 read: &read,
             };
