@@ -256,8 +256,8 @@ pub struct EngineContext {
 
     /// Whether the lockfile takes the SSH address of a hosted Git repository
     /// that only SSH reached, as pnpm 9 to 11 do. pnpm 12 records the HTTPS one
-    /// for every machine and leaves SSH to Git's `insteadOf`; an embedder
-    /// mirroring it sets it `false`.
+    /// for every machine, for a dependency declared by its SSH address too, and
+    /// leaves SSH to Git's `insteadOf`; an embedder mirroring it sets it `false`.
     pub records_ssh_git_remote: bool,
 
     /// Whether a run that skips the pnpmfile (`ignorePnpmfile`) leaves the

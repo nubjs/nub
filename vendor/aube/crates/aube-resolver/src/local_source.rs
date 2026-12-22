@@ -866,12 +866,15 @@ pub(crate) async fn resolve_git_source(
         )?;
         // pnpm and Bun clone the recorded URL alone, so where only SSH reaches
         // the repository, that is the URL to record.
-        let ssh_url = hosted
-            .filter(|_| aube_util::engine_context().records_ssh_git_remote)
-            .map(|hosted| hosted.ssh_url());
-        let url = aube_store::git_clone_remote(&clone_dir)
-            .filter(|served| ssh_url.as_ref() == Some(served))
-            .unwrap_or(original_url);
+        let url = match hosted {
+            Some(hosted) if !aube_util::engine_context().records_ssh_git_remote => {
+                hosted.https_url()
+            }
+            Some(hosted) => aube_store::git_clone_remote(&clone_dir)
+                .filter(|served| *served == hosted.ssh_url())
+                .unwrap_or(original_url),
+            None => original_url,
+        };
         Ok((
             LocalSource::Git(aube_lockfile::GitSource {
                 url,

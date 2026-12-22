@@ -3068,8 +3068,8 @@ fn a_yarn_1_member_that_sets_only_nohoist_is_still_a_member() {
 }
 
 /// pnpm clones the address its lockfile records. Of a repository only SSH
-/// reaches, pnpm 11 records the SSH address and pnpm 12 the HTTPS one, and pnpm
-/// 12 refuses the marker of a host's archive on a clone.
+/// reaches, pnpm 11 records the SSH address and pnpm 12 the HTTPS one, however the
+/// project spells it, and pnpm 12 refuses the marker of a host's archive on a clone.
 #[test]
 fn a_repository_only_ssh_reaches_is_recorded_as_the_projects_pnpm_does() {
     let registry = Registry::start(&[]);
@@ -3113,15 +3113,20 @@ fn a_repository_only_ssh_reaches_is_recorded_as_the_projects_pnpm_does() {
         "pnpm-workspace.yaml",
         &format!("fetchRetries: 0\nhttpsProxy: {}\n", registry.url),
     );
-    for (pnpm, address) in [
-        ("11.29.1", "ssh://git@github.com/acme/leaf.git"),
-        ("12.30.1", "https://github.com/acme/leaf.git"),
+    let (https, ssh) = (
+        "https://github.com/acme/leaf.git",
+        "ssh://git@github.com/acme/leaf.git",
+    );
+    for (pnpm, declared, address) in [
+        ("11.29.1", "github:acme/leaf", ssh),
+        ("12.30.1", "github:acme/leaf", https),
+        ("12.30.1", "git+ssh://git@github.com/acme/leaf.git", https),
     ] {
         project.write(
             "package.json",
             &json!({
                 "name": "app", "packageManager": format!("pnpm@{pnpm}"),
-                "dependencies": { "leaf": "github:acme/leaf" },
+                "dependencies": { "leaf": declared },
             })
             .to_string(),
         );
@@ -3130,7 +3135,7 @@ fn a_repository_only_ssh_reaches_is_recorded_as_the_projects_pnpm_does() {
         let lockfile = std::fs::read_to_string(project.dir.join("pnpm-lock.yaml")).unwrap();
         assert!(
             lockfile.contains(&format!("repo: {address}")) && !lockfile.contains("gitHosted"),
-            "pnpm {pnpm}:\n{lockfile}"
+            "pnpm {pnpm}, {declared}:\n{lockfile}"
         );
     }
 }
