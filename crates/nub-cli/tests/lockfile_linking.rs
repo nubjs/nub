@@ -1634,6 +1634,40 @@ fn a_binding_in_both_dependency_maps_with_no_matching_version_is_skipped() {
     }
 }
 
+/// Bun also reads a workspace's catalogs at the top level of its `package.json`.
+/// No other package manager does.
+#[test]
+fn a_bun_workspace_may_keep_its_catalogs_at_the_top_level() {
+    let leaf = |spec| Package {
+        spec,
+        source: "module.exports = require('./package.json').version;",
+        ..Default::default()
+    };
+    let registry = Registry::start(&[leaf("leaf@1.0.0"), leaf("leaf@2.0.0")]);
+    let project = |manager: &str| {
+        let project = registry.project();
+        let manifest = json!({
+            "name": "app", "version": "1.0.0", "private": true,
+            "packageManager": manager,
+            "workspaces": ["packages/*"],
+            "catalog": { "leaf": "^1.0.0" },
+            "dependencies": { "leaf": "catalog:" },
+        });
+        project.write("package.json", &manifest.to_string());
+        project
+    };
+
+    let bun = project("bun@1.5.0");
+    bun.nub(&["install"]);
+    assert_eq!(bun.load("leaf"), "1.0.0");
+    std::fs::remove_dir_all(bun.dir.join("node_modules")).unwrap();
+    bun.nub(&["install", "--frozen-lockfile"]);
+    assert_eq!(bun.load("leaf"), "1.0.0");
+
+    let stderr = project("pnpm@10.34.4").nub_fails(&["install"]);
+    assert!(stderr.contains("ERR_NUB_UNKNOWN_CATALOG"), "{stderr}");
+}
+
 const APP_WITH_ADDON: &str = r#"{
     "name": "app", "version": "1.0.0", "private": true,
     "dependencies": { "addon": "1.0.0" }, "allowScripts": { "addon": true }

@@ -187,6 +187,12 @@ impl CacheCli {
     }
 }
 
+/// The table of top-level `get` and `set`, which [`run_config`] parses as the
+/// `config` subcommand of that name.
+pub(super) fn config_shorthand(name: &str) -> &'static usage_rs::Command<'static> {
+    crate::leading::subcommand(ConfigCli::command(), name).expect("a subcommand of config")
+}
+
 /// Parse + dispatch the three config spellings. Top-level `get`/`set` are
 /// aube's hidden shorthands for `config get` / `config set`; the
 /// subcommand name is spliced into the argv so all three flow through one
@@ -217,17 +223,20 @@ fn run_config(canonical: &str, typed: &str, args: &[String]) -> Result<i32> {
         ConfigRoute::Path(path) => return run_config_path(typed, &path),
         ConfigRoute::Unwired(sub) => return Err(unwired_config_sub(sub)),
     };
-    inherit_parent_scope(&mut parsed);
+    inherit_parent_options(&mut parsed);
     protect_default_auth_scope(&mut parsed);
     dispatch_config(parsed)
 }
 
-/// Scope flags are accepted on either side of a config subcommand. The engine
-/// flattens the bare-list flags into the parent command, so copy a parent scope
-/// into key subcommands before Nub intercepts their keys, then clear the parent
-/// copy so the engine does not reject it as a stray list flag. An explicit
-/// subcommand scope wins, matching [`aube::commands::config`]'s list behavior.
-fn inherit_parent_scope(parsed: &mut ConfigArgs) {
+/// An option is accepted on either side of a config subcommand that has it. The
+/// engine flattens the bare-list flags into the parent command, so copy them into
+/// key subcommands before Nub intercepts their keys, then clear the parent copy so
+/// the engine does not reject it as a stray list flag. An explicit subcommand scope
+/// wins, matching [`aube::commands::config`]'s list behavior.
+fn inherit_parent_options(parsed: &mut ConfigArgs) {
+    if let Some(ConfigCommand::Get(args)) = &mut parsed.command {
+        args.json |= std::mem::take(&mut parsed.list.json);
+    }
     let parent_global = parsed.list.global;
     let parent_local = parsed.list.local;
     let child_scope = match &mut parsed.command {
@@ -381,7 +390,10 @@ impl ConfigCli {
             Some(NubConfigCommand::Explain(_)) => return ConfigRoute::Unwired("explain"),
             Some(NubConfigCommand::Find(_)) => return ConfigRoute::Unwired("find"),
             Some(NubConfigCommand::Tui) => return ConfigRoute::Unwired("tui"),
-            Some(NubConfigCommand::Init(args)) => return ConfigRoute::Init(args),
+            Some(NubConfigCommand::Init(mut args)) => {
+                args.global |= self.list.global && !args.local;
+                return ConfigRoute::Init(args);
+            }
             Some(NubConfigCommand::Path(args)) => return ConfigRoute::Path(args),
         };
         ConfigRoute::Engine(ConfigArgs {
@@ -800,6 +812,47 @@ fn unwired_config_sub(sub: &str) -> anyhow::Error {
         "nub config {sub}: not supported yet\n\
          \x20\x20settings reference: https://pnpm.io/settings (nub reads the same `.npmrc` keys)"
     )
+}
+
+#[cfg(test)]
+mod option_tests {
+    use super::*;
+
+    fn route(line: &str) -> ConfigRoute {
+        let argv: Vec<String> = line.split(' ').map(str::to_string).collect();
+        match ConfigCli::parse_argv("nub config", &argv) {
+            Parsed::Ok(cli) => cli.route(),
+            Parsed::Exit(code) => panic!("nub config {line} exits {code}"),
+        }
+    }
+
+    #[test]
+    fn a_subcommand_takes_its_options_on_either_side() {
+        for line in ["get key --json --global", "--json --global get key"] {
+            let ConfigRoute::Engine(mut parsed) = route(line) else {
+                panic!("nub config {line} is not the engine's");
+            };
+            inherit_parent_options(&mut parsed);
+            let left = parsed.list.json || parsed.list.global;
+            let Some(ConfigCommand::Get(get)) = parsed.command else {
+                panic!("nub config {line} is no `get`");
+            };
+            assert_eq!((get.json, get.global, left), (true, true, false), "{line}");
+        }
+        for line in ["get key --json=false", "get key --no-json"] {
+            let line = format!("--json {line}");
+            let ConfigRoute::Engine(mut parsed) = route(&line) else {
+                panic!("nub config {line} is not the engine's");
+            };
+            inherit_parent_options(&mut parsed);
+            let text = matches!(parsed.command, Some(ConfigCommand::Get(get)) if !get.json);
+            assert!(text, "nub config {line} prints JSON");
+        }
+        for line in ["init --global", "--global init"] {
+            let init = matches!(route(line), ConfigRoute::Init(init) if init.global);
+            assert!(init, "nub config {line} creates the project's file");
+        }
+    }
 }
 
 #[cfg(test)]

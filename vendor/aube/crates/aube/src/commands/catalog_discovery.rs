@@ -5,6 +5,7 @@ pub(crate) enum CatalogSource {
     WorkspaceYaml(std::path::PathBuf),
     PackageJson {
         path: std::path::PathBuf,
+        /// The field that holds the catalogs, or `""` for the top level.
         namespace: String,
     },
 }
@@ -37,12 +38,22 @@ fn merge_catalog_source(
     }
 }
 
+/// The catalogs of a bun workspace that has them at the top level of its
+/// package.json rather than under `workspaces`.
+pub(crate) fn top_level_catalogs(
+    manifest: &aube_manifest::PackageJson,
+) -> Option<aube_manifest::Workspaces> {
+    let honored = aube_util::engine_context().read_bun_config;
+    honored.then(|| manifest.top_level_catalogs()).flatten()
+}
+
 /// Pull the bun-style `workspaces.catalog` / `workspaces.catalogs` and
 /// pnpm-style `pnpm.catalog` / `pnpm.catalogs` out of a single
 /// package.json and merge them into `out`. Precedence within one
 /// manifest: `pnpm.*` wins over `workspaces.*`.
 fn merge_manifest_catalogs(out: &mut CatalogMap, manifest: &aube_manifest::PackageJson) {
-    if let Some(ws) = &manifest.workspaces {
+    let top_level = top_level_catalogs(manifest);
+    if let Some(ws) = top_level.as_ref().or(manifest.workspaces.as_ref()) {
         merge_catalog_source(out, ws.catalog(), ws.catalogs());
     }
     merge_catalog_source(out, &manifest.pnpm_catalog(), &manifest.pnpm_catalogs());
@@ -80,7 +91,7 @@ fn merge_yarnrc_catalogs(out: &mut CatalogMap, dir: &std::path::Path) {
 /// Sources, in ascending precedence (later overrides earlier on a per-
 /// entry basis):
 /// 1. `workspaces.catalog` / `workspaces.catalogs` in the project-root
-///    `package.json` (bun style).
+///    `package.json` (bun style), or in a bun project the top-level fields.
 /// 2. `pnpm.catalog` / `pnpm.catalogs` in the project-root `package.json`.
 /// 3. Same two fields from the workspace-root `package.json` when it's
 ///    a different file (monorepo subpackage installs). The workspace
@@ -255,23 +266,24 @@ fn manifest_catalog_source(
     let root = json.as_object()?;
     let mut source = None;
     let id = aube_util::embedder();
-    let namespaces = std::iter::once("workspaces")
+    let manifest = aube_manifest::PackageJson::from_path(path).ok()?;
+    let workspaces = match top_level_catalogs(&manifest) {
+        Some(_) => "",
+        None => "workspaces",
+    };
+    let namespaces = std::iter::once(workspaces)
         .chain(id.compatible_names.iter().copied())
         .chain((!id.manifest_namespace.is_empty()).then_some(id.manifest_namespace));
     for namespace in namespaces {
-        let Some(config) = root.get(namespace).and_then(serde_json::Value::as_object) else {
+        let config = match namespace {
+            "" => Some(root),
+            _ => root.get(namespace).and_then(serde_json::Value::as_object),
+        };
+        let Some(config) = config else {
             continue;
         };
-        let entries = if catalog == "default" {
-            config.get("catalog").and_then(serde_json::Value::as_object)
-        } else {
-            config
-                .get("catalogs")
-                .and_then(serde_json::Value::as_object)
-                .and_then(|catalogs| catalogs.get(catalog))
-                .and_then(serde_json::Value::as_object)
-        };
-        if entries.is_some_and(|entries| entries.contains_key(package)) {
+        let mut fields = super::catalogs::catalog_fields(catalog).into_iter();
+        if fields.any(|field| super::catalogs::lists(config, &field, package) == Some(true)) {
             source = Some(CatalogSource::PackageJson {
                 path: path.to_path_buf(),
                 namespace: namespace.to_string(),
@@ -303,15 +315,9 @@ pub(crate) fn catalog_entry_source(
         && let Some(path) = aube_manifest::workspace::workspace_yaml_existing(&dir)
         && let Ok(config) = aube_manifest::workspace::WorkspaceConfig::load(&dir)
     {
-        let entries = if catalog == "default" {
-            config.catalog.get(package)
-        } else {
-            config
-                .catalogs
-                .get(catalog)
-                .and_then(|entries| entries.get(package))
-        };
-        if entries.is_some() {
+        let unnamed = (catalog == "default").then_some(&config.catalog);
+        let mut catalogs = unnamed.into_iter().chain(config.catalogs.get(catalog));
+        if catalogs.any(|entries| entries.contains_key(package)) {
             source = Some(CatalogSource::WorkspaceYaml(path));
         }
     }
@@ -364,6 +370,26 @@ mod tests {
         .unwrap();
 
         assert!(discover_catalogs(dir.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn finds_an_entry_in_either_field_of_the_default_catalog() {
+        for fields in [
+            r#""catalog": {"a": "1"}"#,
+            r#""catalogs": {"default": {"a": "1"}}"#,
+        ] {
+            for (file, content) in [
+                ("package.json", format!(r#"{{"workspaces": {{{fields}}}}}"#)),
+                ("pnpm-workspace.yaml", format!("{{{fields}}}")),
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                std::fs::write(dir.path().join("package.json"), "{}").unwrap();
+                std::fs::write(dir.path().join(file), &content).unwrap();
+                let source = |package| catalog_entry_source(dir.path(), "default", package);
+                assert!(source("a").is_some(), "{file}: {content}");
+                assert!(source("b").is_none(), "{file}: {content}");
+            }
+        }
     }
 
     /// Serializes the tests that toggle the process-global

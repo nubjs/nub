@@ -1,16 +1,16 @@
-//! `aube view [<pkg>[@version]] [field]` — print package info from the registry.
+//! `aube view [<pkg>[@version]] [field]...` — print package info from the registry.
 //!
 //! Mirrors `npm view` / `pnpm view`. Aliases: `info`, `show`. Fetches the
 //! *full* packument (no corgi header, so description/repo/license/etc. are
 //! preserved), resolves the target version from a tag or semver range, and
-//! prints either a human-readable summary, a single dotted field, or the
-//! raw JSON.
+//! prints a human-readable summary, the fields asked for, or everything as
+//! JSON.
 //!
 //! This is a read-only command — no project lock needed. When no package is
 //! passed, the target package name is read from the local manifest.
 
 use crate::commands::{make_client, packument_full_cache_dir, resolve_version, split_name_spec};
-use miette::{Context, IntoDiagnostic, miette};
+use miette::miette;
 use serde_json::Value;
 
 macro_rules! terminal_println {
@@ -51,6 +51,11 @@ Examples:
   $ aube view react dist.tarball
   https://registry.npmjs.org/react/-/react-18.3.1.tgz
 
+  # Several fields
+  $ aube view react version license
+  version = '18.3.1'
+  license = 'MIT'
+
   # All versions ever published
   $ aube view react versions --json
 
@@ -65,15 +70,14 @@ pub struct ViewArgs {
     /// Examples: `lodash`, `lodash@4.17.21`, `react@next`, `express@^4`.
     pub package: Option<String>,
 
-    /// Dotted path into the version metadata to print.
+    /// Fields to print, such as `version` or `dist.tarball`.
     ///
     /// Examples: `version`, `dependencies`, `dist.tarball`,
-    /// `maintainers.0.name`. When omitted, prints a formatted summary.
-    pub field: Option<String>,
+    /// `maintainers.0.name`, `versions`, `dist-tags`, `time.modified`. One the
+    /// package lacks prints empty. When omitted, prints a formatted summary.
+    pub fields: Vec<String>,
 
-    /// Print the full JSON of the selected version instead of the summary.
-    ///
-    /// Mutually exclusive with `field`.
+    /// Print the fields, or the version's full metadata, as JSON.
     #[usage(long)]
     pub json: bool,
     #[usage(flatten)]
@@ -81,9 +85,6 @@ pub struct ViewArgs {
 }
 
 pub async fn run(args: ViewArgs) -> miette::Result<()> {
-    if args.json && args.field.is_some() {
-        return Err(miette!("--json cannot be used with a field argument"));
-    }
     args.network.install_overrides();
     let cwd = crate::dirs::project_root_or_cwd()?;
     let package = match &args.package {
@@ -125,23 +126,93 @@ pub async fn run(args: ViewArgs) -> miette::Result<()> {
         .and_then(|v| v.get(&version))
         .ok_or_else(|| miette!("version {version} not present in packument for {name}"))?;
 
-    if let Some(field) = &args.field {
-        let value =
-            dotted_get(version_meta, field).ok_or_else(|| miette!("field not found: {field}"))?;
-        print_value(value);
+    if args.fields.is_empty() && !args.json {
+        print_summary(&packument, version_meta, &name, &version);
         return Ok(());
     }
 
-    if args.json {
-        let json = serde_json::to_string_pretty(version_meta)
-            .into_diagnostic()
-            .wrap_err("failed to serialize packument")?;
-        println!("{json}");
-        return Ok(());
+    let info = package_info(&packument, version_meta);
+    let output = if args.fields.is_empty() {
+        pretty(&info)
+    } else {
+        render_fields(&info, &args.fields, args.json)
+    };
+    // JSON goes out as it is: a script reads it.
+    if args.json && !output.is_empty() {
+        println!("{output}");
+    } else if !output.is_empty() {
+        terminal_println!("{output}");
     }
-
-    print_summary(&packument, version_meta, &name, &version);
     Ok(())
+}
+
+/// What a field is looked up in: the version's own metadata, with what the registry
+/// keeps for all of them, under pnpm's names.
+fn package_info(packument: &Value, version_meta: &Value) -> Value {
+    let keys = |field: Option<&Value>| -> Vec<Value> {
+        let object = field.and_then(Value::as_object).into_iter();
+        object
+            .flat_map(|it| it.keys())
+            .cloned()
+            .map(Value::from)
+            .collect()
+    };
+    let versions = keys(packument.get("versions"));
+    let deps = keys(version_meta.get("dependencies"));
+    let tags = packument.get("dist-tags");
+
+    let mut info = version_meta.as_object().cloned().unwrap_or_default();
+    for (name, value) in [
+        ("versionsCount", Some(versions.len().into())),
+        ("versions", Some(versions.into())),
+        ("depsCount", (!deps.is_empty()).then(|| deps.len().into())),
+        ("distTags", tags.cloned()),
+        ("dist-tags", tags.cloned()),
+        ("time", packument.get("time").cloned()),
+    ] {
+        if let Some(value) = value {
+            info.insert(name.to_string(), value);
+        }
+    }
+    Value::Object(info)
+}
+
+/// The fields as `pnpm view` prints them: the value of one alone, a line each for
+/// several. One the package lacks is empty, so that a script can ask whether a
+/// version is `deprecated`.
+fn render_fields(info: &Value, fields: &[String], json: bool) -> String {
+    let text = |value: Option<&Value>| match value {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(text)) => text.clone(),
+        Some(value) => pretty(value),
+    };
+    match (fields, json) {
+        ([field], true) => dotted_get(info, field).map(pretty).unwrap_or_default(),
+        ([field], false) => text(dotted_get(info, field)),
+        (_, true) => {
+            let found = fields.iter().filter_map(|field| {
+                let value = dotted_get(info, field)?;
+                Some((field.clone(), value.clone()))
+            });
+            pretty(&Value::Object(found.collect()))
+        }
+        (_, false) => {
+            let line = |field: &String| match dotted_get(info, field) {
+                Some(Value::String(text)) => format!("{field} = '{}'", one_line(text)),
+                Some(value @ (Value::Array(_) | Value::Object(_))) => format!("{field} = {value}"),
+                value => format!("{field} = {}", text(value)),
+            };
+            fields.iter().map(line).collect::<Vec<_>>().join("\n")
+        }
+    }
+}
+
+fn one_line(text: &str) -> String {
+    text.replace('\r', "").replace(['\n', '\t'], " ")
+}
+
+fn pretty(value: &Value) -> String {
+    serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
 }
 
 /// Walk a dotted path (`dist.tarball`, `maintainers.0.name`) into a JSON
@@ -155,21 +226,6 @@ fn dotted_get<'a>(mut value: &'a Value, path: &str) -> Option<&'a Value> {
         }
     }
     Some(value)
-}
-
-/// Print a JSON value at the shell — strings unquoted, everything else as
-/// pretty JSON. Matches `npm view`'s behavior for scalar vs structured
-/// field lookups.
-fn print_value(value: &Value) {
-    match value {
-        Value::String(s) => terminal_println!("{s}"),
-        Value::Null => {}
-        Value::Bool(_) | Value::Number(_) => terminal_println!("{value}"),
-        _ => {
-            let json = serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
-            terminal_println!("{json}");
-        }
-    }
 }
 
 /// Human-readable summary: header line, description, homepage, keywords,
@@ -356,6 +412,69 @@ mod tests {
             }
         });
         assert_eq!(resolve_version(&p, Some("^2")).as_deref(), Some("2.3.1"));
+    }
+
+    // Each output is what pnpm 11 and 12 print.
+    #[test]
+    fn fields_print_as_pnpm_prints_them() {
+        let packument = serde_json::json!({
+            "dist-tags": { "latest": "2.0.0" },
+            "time": { "created": "2015-02-24T05:53:13.392Z" },
+            "versions": {
+                "1.0.0": {},
+                "2.0.0": {
+                    "version": "2.0.0",
+                    "license": "MIT",
+                    "description": "one\r\ntwo\n\tthree",
+                    "dependencies": { "is-number": "^6.0.0" },
+                    "dist": { "unpackedSize": 6510 }
+                }
+            }
+        });
+        let info = package_info(&packument, &packument["versions"]["2.0.0"]);
+        let print = |line: &str, json: bool| {
+            let fields: Vec<String> = line.split(' ').map(str::to_string).collect();
+            render_fields(&info, &fields, json)
+        };
+        for (fields, text, json) in [
+            ("version", "2.0.0", "\"2.0.0\""),
+            ("dist.unpackedSize", "6510", "6510"),
+            ("dist-tags.latest", "2.0.0", "\"2.0.0\""),
+            (
+                "versions",
+                "[\n  \"1.0.0\",\n  \"2.0.0\"\n]",
+                "[\n  \"1.0.0\",\n  \"2.0.0\"\n]",
+            ),
+            ("deprecated", "", ""),
+            (
+                "license version",
+                "license = 'MIT'\nversion = '2.0.0'",
+                "{\n  \"license\": \"MIT\",\n  \"version\": \"2.0.0\"\n}",
+            ),
+            (
+                "description",
+                "one\r\ntwo\n\tthree",
+                "\"one\\r\\ntwo\\n\\tthree\"",
+            ),
+            (
+                "description version",
+                "description = 'one two  three'\nversion = '2.0.0'",
+                "{\n  \"description\": \"one\\r\\ntwo\\n\\tthree\",\n  \"version\": \"2.0.0\"\n}",
+            ),
+            (
+                "deprecated versionsCount",
+                "deprecated = \nversionsCount = 2",
+                "{\n  \"versionsCount\": 2\n}",
+            ),
+            (
+                "dependencies time.created",
+                "dependencies = {\"is-number\":\"^6.0.0\"}\ntime.created = '2015-02-24T05:53:13.392Z'",
+                "{\n  \"dependencies\": {\n    \"is-number\": \"^6.0.0\"\n  },\n  \"time.created\": \"2015-02-24T05:53:13.392Z\"\n}",
+            ),
+        ] {
+            assert_eq!(print(fields, false), text, "view pkg {fields}");
+            assert_eq!(print(fields, true), json, "view pkg {fields} --json");
+        }
     }
 
     #[test]

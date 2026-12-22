@@ -431,6 +431,40 @@ fn approve_builds_surfaces_and_runs_a_local_source_dep() {
         .stdout(predicates::str::contains("No ignored builds"));
 }
 
+/// The packages a dependency bundles are not resolved, so they have to come
+/// with its files.
+#[test]
+fn a_file_dependency_is_installed_with_what_it_bundles() {
+    let _guard = e2e_lock();
+    let sbx = Sandbox::new();
+    sbx.write_file(
+        "dep/package.json",
+        r#"{ "name": "dep", "version": "1.0.0", "dependencies": { "bundled": "1.0.0" }, "bundleDependencies": ["bundled"] }"#,
+    );
+    sbx.write_file(
+        "dep/node_modules/bundled/package.json",
+        r#"{ "name": "bundled", "version": "1.0.0" }"#,
+    );
+    sbx.write_file("dep/node_modules/bundled/index.js", "first");
+    sbx.write_manifest(r#"{ "name": "app", "dependencies": { "dep": "file:./dep" } }"#);
+    let installed = sbx
+        .project
+        .join("node_modules/dep/node_modules/bundled/index.js");
+    let bundled = || std::fs::read_to_string(&installed).unwrap_or_default();
+
+    sbx.cmd().arg("install").assert().success();
+    assert_eq!(bundled(), "first");
+    sbx.write_file("dep/node_modules/bundled/index.js", "changed");
+    sbx.cmd().arg("install").assert().success();
+    assert_eq!(bundled(), "changed", "a change to the bundle is installed");
+    sbx.cmd()
+        .arg("install")
+        .env("npm_config_deploy_all_files", "true")
+        .assert()
+        .success();
+    assert_eq!(bundled(), "changed", "deployAllFiles keeps the bundle");
+}
+
 /// A `file:` dependency whose postinstall writes `marker` into its own dir.
 fn write_marker_dep(sbx: &Sandbox, name: &str, marker: &str) {
     sbx.write_file(
