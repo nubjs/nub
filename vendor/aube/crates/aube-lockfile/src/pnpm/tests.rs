@@ -3230,9 +3230,8 @@ fn exclude_links_from_lockfile_drops_link_deps_from_importer() {
         importers,
         packages,
         settings: LockfileSettings {
-            auto_install_peers: true,
             exclude_links_from_lockfile: true,
-            lockfile_include_tarball_url: false,
+            ..Default::default()
         },
         ..Default::default()
     };

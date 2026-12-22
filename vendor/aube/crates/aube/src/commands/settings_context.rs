@@ -720,22 +720,12 @@ pub(crate) async fn run_pnpmfile_pre_resolution(
     // hook sees then are the ones pnpm stamps into its synthesized
     // empty lockfile. When a lockfile exists its own `settings:` header
     // is authoritative and this is never consulted.
-    let (settings, peers_suffix_max_length) = if existing.is_some() {
+    let settings = if existing.is_some() {
         // Unread on this arm: with a lockfile to project, the synthesized
-        // object these two feed is never built.
-        (aube_lockfile::LockfileSettings::default(), 0)
+        // object it feeds is never built.
+        aube_lockfile::LockfileSettings::default()
     } else {
-        with_settings_ctx(cwd, |ctx| {
-            (
-                aube_lockfile::LockfileSettings {
-                    auto_install_peers: aube_settings::resolved::auto_install_peers(ctx),
-                    exclude_links_from_lockfile:
-                        aube_settings::resolved::exclude_links_from_lockfile(ctx),
-                    ..Default::default()
-                },
-                aube_settings::resolved::peers_suffix_max_length(ctx),
-            )
-        })
+        with_settings_ctx(cwd, super::install::settings::recorded_settings)
     };
     let ctx = crate::pnpmfile::PreResolutionContext::from_existing(
         crate::pnpmfile::PreResolutionInputs {
@@ -745,7 +735,6 @@ pub(crate) async fn run_pnpmfile_pre_resolution(
             manifest,
             importer_ids,
             settings,
-            peers_suffix_max_length,
             registries,
         },
     );

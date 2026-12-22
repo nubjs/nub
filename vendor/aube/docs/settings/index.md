@@ -95,7 +95,7 @@ aube generates this page from [`settings.toml`](https://github.com/aubepkg/aube/
 | [`tarballMaxBytes`](#setting-tarballmaxbytes) | `int` | Hard cap on a tarball response body size in bytes (on-wire, still compressed). |
 | [`autoInstallPeers`](#setting-autoinstallpeers) | `bool` | Automatically install missing peer dependencies. |
 | [`dedupePeerDependents`](#setting-dedupepeerdependents) | `bool` | Deduplicate packages that have peer dependencies. |
-| [`dedupePeers`](#setting-dedupepeers) | `bool` | Use version-only identifiers for peer suffixes in the lockfile. |
+| [`dedupePeers`](#setting-dedupepeers) | `bool` | Leave the peers of peers out of the peer suffixes in the lockfile. |
 | [`strictPeerDependencies`](#setting-strictpeerdependencies) | `bool` | Fail if peer dependencies are missing or invalid. |
 | [`resolvePeersFromWorkspaceRoot`](#setting-resolvepeersfromworkspaceroot) | `bool` | Use root workspace dependencies for peer resolution. |
 | [`peerDependencyRules.ignoreMissing`](#setting-peerdependencyrules-ignoremissing) | `list<string>` | Suppress warnings for specific missing peer dependencies. |
@@ -2049,7 +2049,7 @@ peer-suffixed variant (matching pnpm's opt-out).
 
 ### `dedupePeers` {#setting-dedupepeers}
 
-Use version-only identifiers for peer suffixes in the lockfile.
+Leave the peers of peers out of the peer suffixes in the lockfile.
 
 - Type: `bool`
 - Default: `false`
@@ -2057,11 +2057,10 @@ Use version-only identifiers for peer suffixes in the lockfile.
 - .npmrc keys: `dedupePeers`, `dedupe-peers`
 - Workspace YAML keys: `dedupePeers`
 
-When true, lockfile peer suffixes emit `(18.2.0)` instead of the
-default `(react@18.2.0)`. Applied as a post-pass over the resolved
-graph — the resolver's cycle detection still runs against the full
-`name@version` form, so mutual-peer cycles converge the same way
-either form.
+When true, a peer suffix names each peer without the peers that peer
+resolved itself: `(react-dom@18.2.0)(react@18.2.0)` instead of
+`(react-dom@18.2.0(react@18.2.0))(react@18.2.0)`. Copies of a package
+that differ in nothing else become one.
 
 ### `strictPeerDependencies` {#setting-strictpeerdependencies}
 

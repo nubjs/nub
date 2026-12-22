@@ -278,6 +278,12 @@ pub struct LockfileSettings {
     /// pnpm's `exclude-links-from-lockfile` — not yet honored by aube
     /// but round-tripped for lockfile compatibility.
     pub exclude_links_from_lockfile: bool,
+    /// pnpm's `dedupePeers`: peer suffixes name each peer without its own peers.
+    /// pnpm refuses a frozen install when the lockfile and the project disagree.
+    pub dedupe_peers: bool,
+    /// pnpm's `peersSuffixMaxLength`: a longer peer suffix is written as a hash.
+    /// Compared as `dedupe_peers` is.
+    pub peers_suffix_max_length: u64,
     /// pnpm's `lockfile-include-tarball-url` — when true the writer
     /// emits the full registry tarball URL in each package's
     /// `resolution.tarball:` field alongside `integrity:`. Makes the
@@ -293,6 +299,8 @@ impl Default for LockfileSettings {
         Self {
             auto_install_peers: true,
             exclude_links_from_lockfile: false,
+            dedupe_peers: false,
+            peers_suffix_max_length: 1000,
             lockfile_include_tarball_url: false,
         }
     }

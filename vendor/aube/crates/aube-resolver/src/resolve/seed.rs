@@ -14,6 +14,7 @@ pub(super) fn seed_direct_deps(
     precedence: SectionPrecedence,
     workspace_members: &BTreeMap<String, String>,
     auto_install_peers: bool,
+    optional_importer_peers: bool,
     queue: &mut VecDeque<ResolveTask>,
     importers: &mut BTreeMap<String, Vec<DirectDep>>,
 ) {
@@ -63,7 +64,7 @@ pub(super) fn seed_direct_deps(
         }
         if auto_install_peers {
             for (name, range) in &manifest.peer_dependencies {
-                if manifest.peer_dependency_is_optional(name)
+                if (!optional_importer_peers && manifest.peer_dependency_is_optional(name))
                     || manifest.dependencies.contains_key(name)
                     || manifest.dev_dependencies.contains_key(name)
                     || manifest.optional_dependencies.contains_key(name)
@@ -71,8 +72,8 @@ pub(super) fn seed_direct_deps(
                 {
                     continue;
                 }
-                // pnpm materializes an importer's own required peers in its
-                // dependencies section when autoInstallPeers is enabled.
+                // pnpm lists an importer's own peers among its dependencies when
+                // autoInstallPeers is on.
                 queue.push_back(ResolveTask::root(
                     name.clone(),
                     range.clone(),

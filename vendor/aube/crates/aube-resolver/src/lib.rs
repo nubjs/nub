@@ -89,8 +89,7 @@ use package_ext::{
 };
 #[cfg(test)]
 use peer_context::{
-    apply_dedupe_peers_to_key, contains_canonical_back_ref, dedupe_peer_suffixes,
-    dedupe_peer_variants, effective_peer_suffix, is_hashed_peer_suffix,
+    contains_canonical_back_ref, dedupe_peer_variants, effective_peer_suffix, is_hashed_peer_suffix,
 };
 #[cfg(test)]
 use semver_util::{pick_version, strip_alias_prefix};
@@ -258,6 +257,8 @@ pub struct Resolver {
     /// read from the stored `package.json` instead of downloading the
     /// tarball again. `None` (the default) always downloads.
     store: Option<aube_store::Store>,
+    /// See [`Resolver::with_optional_importer_peers`].
+    optional_importer_peers: bool,
     /// pnpm's `peersSuffixMaxLength`. When the peer-ID suffix body on a
     /// `dep_path` (the `(name@version)(…)` portion without its outer
     /// parens) would exceed this many bytes, the post-pass replaces the
@@ -273,10 +274,8 @@ pub struct Resolver {
     /// debugging peer-context divergence or mimicking pnpm v6/v7
     /// behavior.
     dedupe_peer_dependents: bool,
-    /// pnpm's `dedupe-peers`. When true, peer suffixes in the lockfile
-    /// emit just the resolved version — `(18.2.0)` — instead of the
-    /// full `(react@18.2.0)` form. Shorter dep_paths at the cost of
-    /// peer-name fidelity in the snapshot. Defaults to false.
+    /// pnpm's `dedupe-peers`. When true, a peer suffix names each peer
+    /// without the peers that peer resolved itself. Defaults to false.
     dedupe_peers: bool,
     /// See [`PeerContextOptions::hoisting`]. Under [`PeerHoisting::Pnpm10`], a
     /// lockfile package that may hold a peer named only in `peerDependenciesMeta`

@@ -94,6 +94,14 @@ impl LockfileKind {
         }
     }
 
+    /// Whether a project's own *optional* peers are among its dependencies too.
+    /// pnpm's `autoInstallPeers` installs every peer a project declares, and its
+    /// frozen install refuses a lockfile that lacks one. npm and Bun leave an
+    /// optional peer to the project, and so do installs that write `nub.lock`.
+    pub fn records_optional_importer_peers(self) -> bool {
+        self == LockfileKind::Pnpm
+    }
+
     /// Whether the format records which copy of each peer every package was
     /// resolved against. A graph read from any other format needs the
     /// peer-context pass before it is linked or written as one that does.
@@ -659,6 +667,8 @@ fn records_same_config(kind: LockfileKind, a: &LockfileGraph, b: &LockfileGraph)
             let crate::LockfileSettings {
                 auto_install_peers,
                 exclude_links_from_lockfile,
+                dedupe_peers,
+                peers_suffix_max_length,
                 lockfile_include_tarball_url,
             } = settings;
             // pnpm records the URLs without the setting, so they are what counts.
@@ -666,6 +676,8 @@ fn records_same_config(kind: LockfileKind, a: &LockfileGraph, b: &LockfileGraph)
                 |pkg: &LockedPackage| pkg.local_source.is_none() && pkg.tarball_url.is_none();
             *auto_install_peers == b.settings.auto_install_peers
                 && *exclude_links_from_lockfile == b.settings.exclude_links_from_lockfile
+                && *dedupe_peers == b.settings.dedupe_peers
+                && *peers_suffix_max_length == b.settings.peers_suffix_max_length
                 && !(*lockfile_include_tarball_url && b.packages.values().any(lacks_url))
                 && *overrides == b.overrides
                 // Standalone aube never stamps this one.

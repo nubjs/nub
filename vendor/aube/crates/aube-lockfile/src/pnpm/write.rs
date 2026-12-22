@@ -3,7 +3,7 @@ use super::dep_path::{
     version_to_dep_path,
 };
 use super::format::to_pnpm_yaml;
-use crate::{DepType, Error, LocalSource, LockfileGraph, link_from_importer};
+use crate::{DepType, Error, LocalSource, LockfileGraph, LockfileSettings, link_from_importer};
 use aube_manifest::PackageJson;
 use aube_util::overrides::OverrideMap;
 use serde::Serialize;
@@ -933,6 +933,9 @@ pub(super) fn build(
         settings: WritableSettings {
             auto_install_peers: graph.settings.auto_install_peers,
             exclude_links_from_lockfile: graph.settings.exclude_links_from_lockfile,
+            dedupe_peers: graph.settings.dedupe_peers,
+            peers_suffix_max_length: Some(graph.settings.peers_suffix_max_length)
+                .filter(|max| *max != LockfileSettings::default().peers_suffix_max_length),
             lockfile_include_tarball_url: graph.settings.lockfile_include_tarball_url,
         },
         catalogs,
@@ -1160,7 +1163,13 @@ pub(super) struct WritablePnpmLockfile {
 #[serde(rename_all = "camelCase")]
 struct WritableSettings {
     auto_install_peers: bool,
+    /// Written only when true, as pnpm writes it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    dedupe_peers: bool,
     exclude_links_from_lockfile: bool,
+    /// Written only when it isn't pnpm's default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    peers_suffix_max_length: Option<u64>,
     /// Skipped at serialization time when false so pnpm-parity
     /// projects that don't opt into the tarball-URL recording keep
     /// byte-identical lockfiles.

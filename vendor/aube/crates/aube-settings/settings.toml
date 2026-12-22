@@ -2117,15 +2117,14 @@ sources.workspaceYaml = ["dedupePeerDependents"]
 examples = []
 
 [dedupePeers]
-description = "Use version-only identifiers for peer suffixes in the lockfile."
+description = "Leave the peers of peers out of the peer suffixes in the lockfile."
 type = "bool"
 default = "false"
 docs = """
-When true, lockfile peer suffixes emit `(18.2.0)` instead of the
-default `(react@18.2.0)`. Applied as a post-pass over the resolved
-graph — the resolver's cycle detection still runs against the full
-`name@version` form, so mutual-peer cycles converge the same way
-either form.
+When true, a peer suffix names each peer without the peers that peer
+resolved itself: `(react-dom@18.2.0)(react@18.2.0)` instead of
+`(react-dom@18.2.0(react@18.2.0))(react@18.2.0)`. Copies of a package
+that differ in nothing else become one.
 """
 sources.cli = []
 sources.env = ["npm_config_dedupe_peers", "NPM_CONFIG_DEDUPE_PEERS", "AUBE_DEDUPE_PEERS"]

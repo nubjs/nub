@@ -5433,3 +5433,68 @@ fn use_bun_moves_the_catalogs_out_of_yarnrc() {
     project.nub(&["install", "--frozen-lockfile"]);
     assert!(read("node_modules/lib/package.json").contains("1.0.0"));
 }
+
+/// pnpm's frozen install refuses a lockfile that differs from its own in the
+/// settings of the header, or that leaves out a peer the project declares. An
+/// install that always resolves writes both as pnpm does, and a plain one
+/// brings an older file up to date.
+#[test]
+fn a_pnpm_lockfile_records_peers_as_pnpm_does() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "consumer@1.0.0",
+            peers: &["provider@1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "provider@1.0.0",
+            peers: &["host@1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "host@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "extra@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    let project = registry.project();
+    let manifest = json!({
+        "name": "app", "version": "1.0.0", "private": true, "packageManager": "pnpm@11.29.1",
+        "dependencies": ranges(&["consumer@1.0.0", "provider@1.0.0", "host@1.0.0"]),
+        "peerDependencies": ranges(&["extra@1.0.0"]),
+        "peerDependenciesMeta": optional(&["extra"]),
+    });
+    project.write("package.json", &manifest.to_string());
+    let lockfile = || std::fs::read_to_string(project.dir.join("pnpm-lock.yaml")).unwrap();
+    let nested = "consumer@1.0.0(provider@1.0.0(host@1.0.0)):";
+    let row = "      extra:\n        specifier: 1.0.0\n        version: 1.0.0\n";
+
+    project.write("pnpm-workspace.yaml", "dedupePeers: true\n");
+    project.nub(&["install", "--no-frozen-lockfile"]);
+    let deduped = lockfile();
+    assert!(deduped.contains("\n  dedupePeers: true\n"), "{deduped}");
+    assert!(
+        deduped.contains("consumer@1.0.0(provider@1.0.0):"),
+        "{deduped}"
+    );
+    assert!(deduped.contains(row), "{deduped}");
+
+    project.write("pnpm-workspace.yaml", "dedupePeers: false\n");
+    project.nub_shared_store(&["install"]);
+    let plain = lockfile();
+    assert!(!plain.contains("dedupePeers"), "{plain}");
+    assert!(plain.contains(nested), "{plain}");
+    let older = plain.replace(row, "");
+    project.write("pnpm-lock.yaml", &older);
+    project.nub_shared_store(&["install"]);
+    assert_eq!(lockfile(), plain);
+
+    // A frozen install takes a file from before either was written.
+    project.write("pnpm-workspace.yaml", "dedupePeers: true\n");
+    project.write("pnpm-lock.yaml", &older);
+    project.nub(&["install", "--frozen-lockfile"]);
+    assert_eq!(lockfile(), older);
+}

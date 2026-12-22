@@ -283,6 +283,10 @@ pub(super) struct RawSettings {
     #[serde(default)]
     pub(super) exclude_links_from_lockfile: Option<bool>,
     #[serde(default)]
+    pub(super) dedupe_peers: Option<bool>,
+    #[serde(default)]
+    pub(super) peers_suffix_max_length: Option<u64>,
+    #[serde(default)]
     pub(super) lockfile_include_tarball_url: Option<bool>,
 }
 
