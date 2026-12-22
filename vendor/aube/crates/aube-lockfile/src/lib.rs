@@ -814,6 +814,26 @@ impl LockedPackage {
         self.alias_of.as_deref().unwrap_or(&self.name)
     }
 
+    /// Whether this package has its edge to `name` only for the peer it declares. npm,
+    /// Bun and Yarn 1 list no such edge among its dependencies. A name can be both
+    /// (vitest's `vite`), which only the declared ranges tell, so without them the
+    /// edge counts as a dependency's.
+    pub fn is_peer_edge(&self, name: &str) -> bool {
+        self.declared_dependencies_known
+            && self.peer_dependencies.contains_key(name)
+            && !self.declared_dependencies.contains_key(name)
+    }
+
+    /// The range that asks for this very package under [`Self::name`]. An alias names its
+    /// package, since a tool would look the version up under the alias.
+    pub fn exact_range(&self) -> String {
+        match (&self.local_source, &self.alias_of) {
+            (Some(source), _) => source.specifier(),
+            (None, Some(real)) => format!("npm:{real}@{}", self.version),
+            (None, None) => self.version.clone(),
+        }
+    }
+
     /// Canonical `"name@version"` key used as a handle in patches,
     /// approve-builds prompts, lockfile canonical maps, and display
     /// paths. Not the dep-path — that includes peer-context suffixes.

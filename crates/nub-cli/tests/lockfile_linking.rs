@@ -31,6 +31,8 @@ struct Package {
     builds: bool,
     /// The program its `postinstall` runs, when that is another one.
     postinstall: &'static str,
+    /// Has a command of its own name.
+    runs: bool,
 }
 
 fn split(spec: &str) -> (&str, &str) {
@@ -82,6 +84,9 @@ impl Registry {
                 "peerDependenciesMeta": optional(pkg.meta_peers),
                 "optionalDependencies": ranges(pkg.optional),
             });
+            if pkg.runs {
+                manifest["bin"] = "index.js".into();
+            }
             if !pkg.os.is_empty() {
                 manifest["os"] = json!(pkg.os);
             }
@@ -111,6 +116,10 @@ impl Registry {
             manifest["hasInstallScript"] = (pkg.builds || !pkg.postinstall.is_empty()).into();
             manifest["dist"] = json!({ "tarball": format!("{url}{path}"), "integrity": integrity });
             integrities.insert(pkg.spec, integrity);
+            responses.insert(
+                format!("/{name}/{version}"),
+                serde_json::to_vec(&manifest).unwrap(),
+            );
             let versions = packuments.entry(name).or_default();
             versions.insert(version.to_string(), manifest);
             responses.insert(format!("/{path}"), tarball);
@@ -2955,4 +2964,82 @@ fn a_yarn_1_member_that_sets_only_nohoist_is_still_a_member() {
         home: project.home.clone(),
     };
     assert_eq!(member.load("b"), "b");
+}
+
+/// pnpm's lockfile names a package's dependency like any of its peers when it is
+/// both, and holds no declared range. npm and Yarn take a package's dependencies
+/// from their lockfile, so the converted one follows each package's own manifest,
+/// except where an override picked a version the range excludes.
+#[test]
+fn a_lockfile_converted_from_pnpm_lists_what_each_package_declares() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "tool@1.0.0",
+            dependencies: &["engine@1.0.0", "leaf@1.0.0"],
+            peers: &["engine@1.0.0", "host@1.0.0"],
+            ..Package::default()
+        },
+        Package {
+            spec: "engine@1.0.0",
+            ..Package::default()
+        },
+        Package {
+            spec: "host@1.0.0",
+            ..Package::default()
+        },
+        Package {
+            spec: "leaf@1.0.0",
+            ..Package::default()
+        },
+        Package {
+            spec: "leaf@2.0.0",
+            ..Package::default()
+        },
+        Package {
+            spec: "yarn@1.22.22",
+            runs: true,
+            ..Package::default()
+        },
+        Package {
+            spec: "npm@11.21.3",
+            runs: true,
+            ..Package::default()
+        },
+    ]);
+    for (target, lockfile) in [
+        ("yarn@1.22.22", "yarn.lock"),
+        ("npm@11.21.3", "package-lock.json"),
+    ] {
+        let project = registry.project();
+        project.write(
+            "package.json",
+            &json!({
+                "name": "app", "packageManager": "pnpm@11.29.1",
+                "dependencies": { "host": "1.0.0", "tool": "1.0.0" },
+            })
+            .to_string(),
+        );
+        project.write("pnpm-workspace.yaml", "overrides:\n  leaf: 2.0.0\n");
+        project.nub(&["install", "--lockfile-only"]);
+        project.nub(&["pm", "use", target]);
+        let converted = std::fs::read_to_string(project.dir.join(lockfile)).unwrap();
+        let asks: BTreeMap<String, String> = match target {
+            "npm@11.21.3" => {
+                let lock: Value = serde_json::from_str(&converted).unwrap();
+                let tool = &lock["packages"]["node_modules/tool"]["dependencies"];
+                serde_json::from_value(tool.clone()).unwrap()
+            }
+            _ => {
+                let (_, tool) = converted.split_once("\ntool@1.0.0:\n").unwrap();
+                let (_, tool) = tool.split_once("  dependencies:\n").unwrap();
+                tool.lines()
+                    .map_while(|line| line.strip_prefix("    ")?.split_once(' '))
+                    .map(|(name, range)| (name.into(), range.trim_matches('"').into()))
+                    .collect()
+            }
+        };
+        let expected = [("engine", "1.0.0"), ("leaf", "2.0.0")];
+        let expected = expected.map(|(name, range)| (name.to_string(), range.to_string()));
+        assert_eq!(asks, BTreeMap::from(expected), "{target}:\n{converted}");
+    }
 }

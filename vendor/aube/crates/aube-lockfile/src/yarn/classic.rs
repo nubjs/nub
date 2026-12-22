@@ -1,9 +1,10 @@
 use super::berry::{file_protocol_source, strip_hash_fragment};
 use crate::{
     DepType, DirectDep, EXTRA_PRESERVE_TARBALL_URL, Error, LocalSource, LockedPackage,
-    LockfileGraph, RemoteTarballSource,
+    LockfileGraph, RemoteTarballSource, SectionPrecedence,
 };
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 /// Parse a yarn classic (v1) lockfile's pre-read contents.
@@ -868,48 +869,6 @@ pub(super) fn parse_npm_alias_real_name(spec: &str) -> Option<String> {
 // Writer: flat LockfileGraph → yarn.lock v1
 // ---------------------------------------------------------------------------
 
-/// Serialize a [`LockfileGraph`] as a yarn v1 lockfile.
-///
-/// yarn v1 is flat — unlike npm or bun, there's no nested install
-/// path. Every `(name, version)` pair gets exactly one block whose
-/// header is a comma-separated list of every spec that resolves to
-/// it. We always emit the exact `"name@version"` spec (so transitive
-/// deps emitted as `bar "2.5.0"` round-trip), and for direct root
-/// deps we *also* emit the manifest range spec (e.g. `"bar@^2.0.0"`)
-/// so `yarn install` and `aube install` — both of which look up
-/// manifest ranges against the block headers — find the entry.
-///
-/// Transitive deps that arrive through a semver *range* (e.g. `foo`
-/// depends on `bar "^2.0.0"`) are still technically lossy: the
-/// original range isn't preserved, so if the parent's resolved
-/// `bar` version differs from what the lockfile records, reparse
-/// will miss. In practice the writer only runs on a graph the
-/// resolver just produced, so the resolved versions match the
-/// transitive dep keys exactly and reparse finds them.
-///
-/// Peer-contextualized variants collapse to a single `name@version`
-/// entry (yarn v1's data model has no peer context). `resolved` URLs
-/// are omitted for the same reason as the npm writer: we don't
-/// persist the origin URL. yarn tolerates missing `resolved`.
-/// Append a dependency-map key to `out`, quoting it the way yarn v1
-/// does. Yarn classic's lockfile parser treats a leading `@` as the
-/// start of a scoped-package token and requires the whole key to be a
-/// double-quoted string — an unquoted `@scope/name` key produces an
-/// `Unknown token … INVALID` parse error. Real yarn v1 emits scoped
-/// keys quoted (`"@babel/helper-validator-identifier" "^7.x"`) and
-/// bare package names unquoted (`js-tokens "^4.0.0"`); we match that
-/// so the lockfile we write parses under `yarn install
-/// --frozen-lockfile`.
-/// Record `name -> range` into `map` when `range` is a local protocol
-/// descriptor (`file:`/`link:`/`portal:`), keeping the first one seen.
-/// Used to recover the literal declared range for a local-source block
-/// header (see [`write_classic`]).
-fn note_local_range<'a>(name: &'a str, range: &'a str, map: &mut BTreeMap<&'a str, &'a str>) {
-    if super::is_path(range) {
-        map.entry(name).or_insert(range);
-    }
-}
-
 /// Whether `range` asks for a git repository, a hosted one's page
 /// (`https://github.com/user/repo#ref`) included, which every package manager clones.
 fn is_git_range(range: &str) -> bool {
@@ -955,24 +914,103 @@ fn classic_token(text: &str) -> String {
     serde_json::Value::from(text).to_string()
 }
 
-/// What `pkg`'s entry asks for of its dependency `name`: the range it declares, or
-/// where the source lockfile kept none what it got. An alias names its package too,
-/// since yarn would look the version up under the alias.
-fn classic_dep_range(
+/// What each project asks yarn for, the root first: a name, the range the project
+/// declares, and the key of the package it got. The root's `manifest` may hold an unsaved
+/// edit. For a member that can't be read the lockfile's specifier stands in, which can be
+/// an override's.
+fn project_requests(
+    graph: &LockfileGraph,
+    manifest: &aube_manifest::PackageJson,
+    root: &Path,
+) -> VecDeque<(String, String, String)> {
+    let mut requests = VecDeque::new();
+    for (importer, deps) in &graph.importers {
+        let member = (importer != ".")
+            .then(|| root.join(importer).join("package.json"))
+            .and_then(|path| aube_manifest::PackageJson::from_path(&path).ok());
+        let manifest = match importer.as_str() {
+            "." => Some(manifest),
+            _ => member.as_ref(),
+        };
+        let ignored = BTreeSet::new();
+        let declared: Option<BTreeMap<&str, &str>> = manifest.map(|manifest| {
+            crate::declared_dependencies(manifest, &ignored, SectionPrecedence::Yarn1, |_| false)
+                .map(|(name, range, _)| (name.as_str(), range.as_str()))
+                .collect()
+        });
+        for dep in deps {
+            let range = match &declared {
+                Some(declared) => declared.get(dep.name.as_str()).copied(),
+                None => dep.specifier.as_deref(),
+            };
+            if let Some(range) = range {
+                requests.push_back((
+                    dep.name.clone(),
+                    super::classic_range(range, importer, root).into_owned(),
+                    crate::npm::canonical_key_from_dep_path(&dep.dep_path),
+                ));
+            }
+        }
+    }
+    requests
+}
+
+/// What `pkg`'s entry lists under its dependencies: by name, the range asked for and the
+/// key of the package it got. yarn installs no peers and does not look them up.
+fn classic_edges<'a>(
+    pkg: &'a LockedPackage,
+    canonical: &BTreeMap<String, &LockedPackage>,
+    root: &Path,
+) -> BTreeMap<&'a str, (String, String)> {
+    let folder = match &pkg.local_source {
+        Some(LocalSource::Directory(dir)) => dir.to_string_lossy(),
+        _ => Cow::Borrowed("."),
+    };
+    let edges = pkg.dependencies.iter().chain(&pkg.optional_dependencies);
+    edges
+        .filter(|(name, _)| !pkg.is_peer_edge(name))
+        .filter_map(|(name, tail)| {
+            let key = crate::npm::child_canonical_key(name, tail);
+            let range = match pkg.declared_dependencies.get(name) {
+                Some(range) => super::classic_range(range, &folder, root).into_owned(),
+                None => canonical.get(&key)?.exact_range(),
+            };
+            canonical
+                .contains_key(&key)
+                .then_some((name.as_str(), (range, key)))
+        })
+        .collect()
+}
+
+/// The `resolved` value of the entry that answers `range` with `pkg`. One git source can
+/// have two, since the spelling of `range` decides where yarn fetches it from.
+fn classic_resolved(
+    path: &Path,
     pkg: &LockedPackage,
-    name: &str,
-    value: &str,
-    target: &LockedPackage,
-) -> String {
-    let version = crate::npm::dep_value_as_version(name, value);
-    if let Some(range) = pkg.declared_dependencies.get(name) {
-        return range.clone();
+    range: &str,
+) -> Result<Option<String>, Error> {
+    let git = match &pkg.local_source {
+        None => return Ok(pkg.tarball_url.clone()),
+        Some(LocalSource::Git(git)) => git.clone(),
+        // The host's archive of a commit, which is how pnpm records a hosted repository.
+        Some(LocalSource::RemoteTarball(archive)) => match archive.as_hosted_git_source() {
+            Some(git) if range != archive.url => git,
+            _ => return Ok(Some(archive.url.clone())),
+        },
+        Some(_) => return Ok(None),
+    };
+    if is_git_range(range) {
+        return Ok(yarn_git_resolved(&git, range));
     }
-    match (&target.local_source, &target.alias_of) {
-        (Some(source), _) => source.specifier(),
-        (None, Some(real)) => format!("npm:{real}@{version}"),
-        (None, None) => version.to_string(),
-    }
+    let name = &pkg.name;
+    Err(Error::parse(
+        path,
+        format!(
+            "`{name}@{range}` is locked to a git dependency, which yarn v1 accepts only for a \
+             dependency declared as one. Declare it in package.json (e.g. \
+             `\"{name}\": \"<owner>/<repo>#<ref>\"`) before migrating to yarn."
+        ),
+    ))
 }
 
 /// Write `graph` as yarn v1 writes its own `yarn.lock`, so that yarn installs what it
@@ -986,7 +1024,8 @@ pub fn write_classic(
     graph: &LockfileGraph,
     manifest: &aube_manifest::PackageJson,
 ) -> Result<(), Error> {
-    // One entry for a registry version, whatever its peers, and one for each source.
+    let root = path.parent().unwrap_or_else(|| Path::new("."));
+    // One package for a registry version, whatever its peers, and one for each source.
     let mut canonical: BTreeMap<String, &LockedPackage> = BTreeMap::new();
     for (dep_path, pkg) in &graph.packages {
         let key = match pkg.local_source {
@@ -996,237 +1035,103 @@ pub fn write_classic(
         canonical.entry(key).or_insert(pkg);
     }
 
-    // The patterns each entry answers (`is-number@^6.0.0, is-number@~6.0.1:`), by
-    // canonical key: what every project and package that got it asks with. yarn
-    // gives one pattern one version, so where two dependents got different ones the
-    // projects' stands, then the first package's, and `yarn import` warns as well.
+    // The lookups yarn makes, from the projects down, and the entry that answers each. A
+    // pattern has one version, so where two dependents got different ones the first
+    // stands, as in `yarn import`, and what only the other one needs is not looked up.
+    let mut requests = project_requests(graph, manifest, root);
     let mut answered: BTreeMap<String, String> = BTreeMap::new();
-    let mut overruled = std::collections::BTreeSet::new();
-    let mut answer = |target: String, pattern: String| {
-        let held = answered.entry(pattern.clone()).or_insert(target.clone());
-        if *held != target {
-            overruled.insert((pattern, held.clone(), target));
-        }
-    };
-    for (dep, range) in super::declared_by_importers(graph, manifest) {
-        let target = crate::npm::canonical_key_from_dep_path(&dep.dep_path);
-        if canonical.contains_key(&target) {
-            answer(target, format!("{}@{range}", dep.name));
-        }
-    }
-    for pkg in canonical.values() {
-        for (name, value) in pkg.dependencies.iter().chain(&pkg.optional_dependencies) {
-            let target = crate::npm::child_canonical_key(name, value);
-            if let Some(package) = canonical.get(&target) {
-                let range = classic_dep_range(pkg, name, value, package);
-                answer(target, format!("{name}@{range}"));
-            }
-        }
-    }
-    for (pattern, held, other) in overruled {
-        tracing::warn!(
-            code = aube_codes::warnings::WARN_AUBE_YARN_ONE_VERSION_PER_RANGE,
-            "`{pattern}` was locked to {} and {}; yarn v1 locks it once, so all of them get {}",
-            canonical[&held].version,
-            canonical[&other].version,
-            canonical[&held].version,
-        );
-    }
-    let mut patterns: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
-    for (pattern, target) in answered {
-        patterns.entry(target).or_default().insert(pattern);
-    }
-
-    // Map each local-source package name to the literal protocol range
-    // its consumer declared (`file:./local-pkg`, `link:../sibling`).
-    // Yarn keys a local block by the *descriptor the consumer wrote*,
-    // and its `--frozen-lockfile` check compares that descriptor against
-    // the manifest byte-for-byte: a synthesized `file:local-pkg` (from a
-    // pnpm-lock conversion that dropped the `./`) wouldn't match the
-    // manifest's `file:./local-pkg`, so yarn demands a rewrite. We
-    // recover the exact declared range — from the root manifest for
-    // direct deps, from a parent's `declared_dependencies` for
-    // transitive ones — and prefer it over the source's reconstructed
-    // specifier.
-    let mut declared_local_range: BTreeMap<&str, &str> = BTreeMap::new();
-    for (name, range) in manifest
-        .dependencies
-        .iter()
-        .chain(manifest.dev_dependencies.iter())
-        .chain(manifest.optional_dependencies.iter())
-    {
-        note_local_range(name, range, &mut declared_local_range);
-    }
-    for pkg in canonical.values() {
-        for (name, range) in &pkg.declared_dependencies {
-            note_local_range(name, range, &mut declared_local_range);
-        }
-    }
-
-    let mut out = String::with_capacity(canonical.len().saturating_mul(256).max(4096));
-    out.push_str("# THIS IS AN AUTOGENERATED FILE. DO NOT EDIT THIS FILE DIRECTLY.\n");
-    out.push_str("# yarn lockfile v1\n\n\n");
-
-    let mut entries: BTreeMap<String, String> = BTreeMap::new();
-    for (canonical_key, pkg) in &canonical {
-        let mut patterns = patterns.remove(canonical_key).unwrap_or_default();
+    let mut overruled: BTreeSet<(String, String, String)> = BTreeSet::new();
+    let mut entries: BTreeMap<(String, Option<String>), BTreeSet<String>> = BTreeMap::new();
+    let mut walked: BTreeSet<String> = BTreeSet::new();
+    while let Some((name, range, key)) = requests.pop_front() {
+        let Some(pkg) = canonical.get(&key) else {
+            continue;
+        };
         // yarn links a project itself, and lists only one asked for by its path.
-        if let Some(link @ LocalSource::Link(_)) = &pkg.local_source
-            && !declared_local_range.contains_key(pkg.name.as_str())
-            && graph
-                .importers
-                .contains_key(&aube_util::path::normalize_dep_path(&link.path_posix()))
-        {
+        if graph.is_project(pkg) && !super::is_path(&range) {
             continue;
         }
-        // A `file:`/`link:`/`portal:` local-source package is keyed by
-        // its protocol descriptor, not `name@version`. Real yarn v1
-        // writes `"local-utils@file:./local-pkg":` (the range its
-        // consumer declared), with `version` but no `resolved`/
-        // `integrity` — keying it `"local-utils@0.0.0"` instead makes
-        // `yarn install --frozen-lockfile` reject the file with "Your
-        // lockfile needs to be updated", because yarn can't reconcile
-        // the `file:` range in package.json against a `name@version`
-        // header. We reproduce yarn's local-source header exactly.
-        // A git source is keyed by the specifier each dependent declared
-        // (`ms@vercel/ms#4ff48cec`), and how that is spelled decides its
-        // `resolved`, so it can take more than one entry. One whose specifier
-        // the source lockfile doesn't have is refused: yarn matches no other key.
-        // A hosted-git dependency fetched through a codeload archive (or
-        // recorded that way by pnpm v9+) arrives as a
-        // `RemoteTarball { git_hosted: true }` rather than a
-        // `LocalSource::Git`. yarn v1 keys such a dep by the declared git
-        // spec with a `resolved "<codeload tarball URL>"` line — keying it
-        // by the tarball URL with `version "0.0.0"` (the local-source
-        // fallback below) makes `yarn install --frozen-lockfile` reject the
-        // file. Normalize the stand-in tarball back to a git source so the
-        // git branch renders yarn's accepted form.
-        let hosted_git = match &pkg.local_source {
-            Some(LocalSource::RemoteTarball(rt)) => rt.as_hosted_git_source(),
-            _ => None,
-        };
-        let git_source = match &pkg.local_source {
-            Some(LocalSource::Git(git)) => Some(git.clone()),
-            _ => hosted_git,
-        };
-        let mut blocks: BTreeMap<Option<String>, std::collections::BTreeSet<String>> =
-            BTreeMap::new();
-        if let Some(git) = &git_source {
-            for pattern in patterns {
-                let range = &pattern[pkg.name.len() + 1..];
-                if is_git_range(range) {
-                    let resolved = yarn_git_resolved(git, range);
-                    blocks.entry(resolved).or_default().insert(pattern);
-                }
+        let pattern = format!("{name}@{range}");
+        if let Some(held) = answered.get(&pattern) {
+            if *held != key {
+                overruled.insert((pattern, held.clone(), key));
             }
-            if blocks.is_empty() {
-                return Err(Error::parse(
-                    path,
-                    format!(
-                        "dependency `{}` is a git dependency whose original \
-                         specifier could not be recovered from package.json, so it \
-                         can't be written to a yarn v1 lockfile that yarn would \
-                         accept. Declare it in package.json (e.g. \
-                         `\"{}\": \"<owner>/<repo>#<ref>\"`) before migrating to yarn.",
-                        pkg.name, pkg.name
-                    ),
-                ));
-            }
-        } else {
-            // A path or archive source is keyed by the declared protocol
-            // descriptor (recovered, else the source's reconstructed spec).
-            let (key, archive) = match &pkg.local_source {
-                None => (canonical_key.clone(), pkg.tarball_url.clone()),
-                Some(LocalSource::RemoteTarball(archive)) => (
-                    format!("{}@{}", pkg.name, archive.url),
-                    Some(archive.url.clone()),
-                ),
-                Some(path) => {
-                    let range = declared_local_range
-                        .get(pkg.name.as_str())
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| path.specifier());
-                    // A project's range is not listed: yarn links the project itself.
-                    patterns.clear();
-                    (format!("{}@{range}", pkg.name), None)
-                }
-            };
-            if patterns.is_empty() {
-                patterns.insert(key);
-            }
-            blocks.insert(archive, patterns);
+            continue;
         }
-        for (resolved, mut patterns) in blocks {
-            let mut out = String::with_capacity(256);
-            let header: Vec<String> = patterns.iter().map(|it| classic_token(it)).collect();
-            out.push_str(&header.join(", "));
-            out.push_str(":\n");
-            let field = |out: &mut String, name: &str, value: &str| {
-                out.push_str(&format!("  {name} {}\n", classic_token(value)));
-            };
-            // bun's lockfile has no version for a git or URL package. yarn takes the
-            // archive's own, but refuses the file over one that is none.
-            let version = match node_semver::Version::parse(&pkg.version) {
-                Ok(_) => pkg.version.as_str(),
-                Err(_) => "0.0.0",
-            };
-            field(&mut out, "version", version);
-
-            if let Some(resolved) = &resolved {
-                field(&mut out, "resolved", resolved);
-            }
-            if (pkg.local_source.is_none() || resolved.is_some())
-                && git_source.is_none()
-                && let Some(integrity) = &pkg.integrity
-            {
-                field(&mut out, "integrity", integrity);
-            }
-
-            // `  dependencies:` then `  optionalDependencies:` — yarn's own
-            // section order. Optional edges are mirrored into `dependencies`
-            // in the graph, so they are split back out here; writing one under
-            // `dependencies:` would make yarn treat a foreign-platform binding
-            // as required. Prefer the declared range from the package's own
-            // manifest (what yarn itself writes) over the resolved pin. Falls
-            // back to the pin when the source lockfile didn't carry declared
-            // ranges (e.g. pnpm → yarn).
-            let mut deps: BTreeMap<&str, String> = BTreeMap::new();
-            let mut optional_deps: BTreeMap<&str, String> = BTreeMap::new();
-            for (n, v) in pkg
-                .dependencies
-                .iter()
-                .chain(pkg.optional_dependencies.iter())
-            {
-                let Some(target) = canonical.get(&crate::npm::child_canonical_key(n, v)) else {
-                    continue;
-                };
-                let rendered = classic_dep_range(pkg, n, v, target);
-                if pkg.optional_dependencies.contains_key(n) {
-                    optional_deps.insert(n.as_str(), rendered);
-                } else {
-                    deps.insert(n.as_str(), rendered);
-                }
-            }
-            for (section, entries) in [
-                ("dependencies", &deps),
-                ("optionalDependencies", &optional_deps),
-            ] {
-                if entries.is_empty() {
-                    continue;
-                }
-                out.push_str("  ");
-                out.push_str(section);
-                out.push_str(":\n");
-                for (name, range) in entries {
-                    let (name, range) = (classic_token(name), classic_token(range));
-                    out.push_str(&format!("    {name} {range}\n"));
-                }
-            }
-            entries.insert(patterns.pop_first().unwrap_or_default(), out);
+        let resolved = classic_resolved(path, pkg, &range)?;
+        answered.insert(pattern.clone(), key.clone());
+        if walked.insert(key.clone()) {
+            let edges = classic_edges(pkg, &canonical, root).into_iter();
+            requests.extend(edges.map(|(name, (range, key))| (name.to_string(), range, key)));
         }
+        entries.entry((key, resolved)).or_default().insert(pattern);
     }
-    let entries: Vec<String> = entries.into_values().collect();
-    out.push_str(&entries.join("\n"));
+    let locked_to = |key: &str| match &canonical[key].local_source {
+        Some(source) => aube_util::url::redact_url(&source.specifier()),
+        None => canonical[key].version.clone(),
+    };
+    for (pattern, held, other) in overruled {
+        let (held, other) = (locked_to(&held), locked_to(&other));
+        tracing::warn!(
+            code = aube_codes::warnings::WARN_AUBE_YARN_ONE_VERSION_PER_RANGE,
+            "`{pattern}` was locked to {held} and {other}; yarn v1 locks it once, so all of \
+             them get {held}",
+        );
+    }
+
+    let mut blocks: BTreeMap<String, String> = BTreeMap::new();
+    for ((key, resolved), patterns) in entries {
+        let pkg = canonical[&key];
+        let mut out = String::with_capacity(256);
+        let header: Vec<String> = patterns.iter().map(|it| classic_token(it)).collect();
+        out.push_str(&header.join(", "));
+        out.push_str(":\n");
+        let field = |out: &mut String, name: &str, value: &str| {
+            out.push_str(&format!("  {name} {}\n", classic_token(value)));
+        };
+        // bun's lockfile has no version for a git or URL package. yarn takes the
+        // archive's own, but refuses the file over one that is none.
+        let version = match node_semver::Version::parse(&pkg.version) {
+            Ok(_) => pkg.version.as_str(),
+            Err(_) => "0.0.0",
+        };
+        field(&mut out, "version", version);
+        if let Some(resolved) = &resolved {
+            field(&mut out, "resolved", resolved);
+        }
+        let from_archive = match &pkg.local_source {
+            None => true,
+            Some(LocalSource::RemoteTarball(archive)) => resolved.as_ref() == Some(&archive.url),
+            Some(_) => false,
+        };
+        if let Some(integrity) = pkg.integrity.as_ref().filter(|_| from_archive) {
+            field(&mut out, "integrity", integrity);
+        }
+        // Optional edges are mirrored into `dependencies` in the graph. One written there
+        // would make yarn take a foreign platform's binding for a required package.
+        let (optional, required): (Vec<_>, Vec<_>) = classic_edges(pkg, &canonical, root)
+            .into_iter()
+            .partition(|(name, _)| pkg.optional_dependencies.contains_key(*name));
+        for (section, edges) in [
+            ("dependencies", required),
+            ("optionalDependencies", optional),
+        ] {
+            if !edges.is_empty() {
+                out.push_str(&format!("  {section}:\n"));
+            }
+            for (name, (range, _)) in edges {
+                let (name, range) = (classic_token(name), classic_token(&range));
+                out.push_str(&format!("    {name} {range}\n"));
+            }
+        }
+        blocks.insert(patterns.into_iter().next().unwrap_or_default(), out);
+    }
+
+    let mut out =
+        String::from("# THIS IS AN AUTOGENERATED FILE. DO NOT EDIT THIS FILE DIRECTLY.\n");
+    out.push_str("# yarn lockfile v1\n\n\n");
+    let blocks: Vec<String> = blocks.into_values().collect();
+    out.push_str(&blocks.join("\n"));
 
     crate::atomic_write_lockfile(path, out.as_bytes(), crate::LockfileKind::Yarn)?;
     Ok(())

@@ -9,7 +9,7 @@ For each ordered pair (source, target) over {npm, pnpm, bun, yarn}:
 1. **Generate** — the source PM installs into a clean fixture copy, writing its native lockfile.
 2. **Convert** — `nub pm use <target>[@<pin>]` reads the source lockfile and writes the target format.
 3. **Judge** — the target PM frozen-installs from the converted lockfile (the real PM is the honest judge).
-4. **Assert** — every direct dep from `package.json` exists in `node_modules`, and every project loads the version the source PM locked. A fixture's `older/` holds manifests that pin older releases: the source PM installs from those first, so its lockfile holds versions a target that picks afresh would not install.
+4. **Assert** — every direct dep from `package.json` exists in `node_modules`, and every project loads the version the source PM locked, as does each package it loads for its own dependencies. A fixture's `older/` holds manifests that pin older releases: the source PM installs from those first, so its lockfile holds versions a target that picks afresh would not install.
 
 **yarn-as-target** converts the source lockfile into a classic (v1) yarn.lock and checks that real `yarn install --frozen-lockfile` leaves it alone and installs the versions it lists. The second half matters: Yarn 1 exits 0 over an entry without the archive's URL, and picks that package's version afresh. `yarn→yarn` keeps the existing yarn.lock as-is.
 

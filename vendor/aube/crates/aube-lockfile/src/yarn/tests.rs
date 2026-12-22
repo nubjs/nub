@@ -3393,6 +3393,15 @@ fn test_write_berry_emits_bin_map() {
 /// `dependencies:` (matching real yarn, which writes
 /// `"@babel/helper-validator-identifier" "^7.x"`) while leaving plain
 /// names unquoted. Regression test for the 0.0.34 conformance gate.
+fn direct(name: &str, dep_path: &str, range: &str) -> crate::DirectDep {
+    crate::DirectDep {
+        name: name.to_string(),
+        dep_path: dep_path.to_string(),
+        dep_type: DepType::Production,
+        specifier: Some(range.to_string()),
+    }
+}
+
 #[test]
 fn test_write_classic_quotes_scoped_dependency_keys() {
     let mut packages = BTreeMap::new();
@@ -3431,11 +3440,14 @@ fn test_write_classic_quotes_scoped_dependency_keys() {
         },
     );
     let graph = LockfileGraph {
-        importers: BTreeMap::from([(".".to_string(), vec![])]),
+        importers: BTreeMap::from([(
+            ".".to_string(),
+            vec![direct("parent", "parent@1.0.0", "1.0.0")],
+        )]),
         packages,
         ..Default::default()
     };
-    let manifest = make_manifest(&[], &[]);
+    let manifest = make_manifest(&[("parent", "1.0.0")], &[]);
 
     let out = tempfile::NamedTempFile::new().unwrap();
     write_classic(out.path(), &graph, &manifest).unwrap();
@@ -3467,6 +3479,11 @@ fn test_write_classic_quotes_scoped_dependency_keys() {
 #[test]
 fn test_write_classic_file_dep_header_and_no_resolved() {
     let source = LocalSource::Directory(PathBuf::from("local-pkg"));
+    let local = direct(
+        "local-utils",
+        &source.dep_path("local-utils"),
+        "file:local-pkg",
+    );
     let mut packages = BTreeMap::new();
     packages.insert(
         source.dep_path("local-utils"),
@@ -3481,7 +3498,7 @@ fn test_write_classic_file_dep_header_and_no_resolved() {
         },
     );
     let graph = LockfileGraph {
-        importers: BTreeMap::from([(".".to_string(), vec![])]),
+        importers: BTreeMap::from([(".".to_string(), vec![local])]),
         packages,
         ..Default::default()
     };
@@ -3700,8 +3717,9 @@ fn test_write_classic_gives_each_git_specifier_its_own_commit() {
     assert_eq!(entries, expected);
 }
 
-/// yarn answers one pattern with one version, links a project itself unless it is asked
-/// for by its path, and refuses a version that is none.
+/// yarn answers one pattern with one version, the first asked for, and what only another
+/// version needs is left out. It links a project itself unless it is asked for by its
+/// path, and refuses a version that is none.
 #[test]
 fn test_write_classic_lists_what_yarn_looks_up() {
     let locked = |name: &str, version: &str| LockedPackage {
@@ -3721,8 +3739,12 @@ fn test_write_classic_lists_what_yarn_looks_up() {
         git_hosted: false,
     });
     let packages = [
-        locked("dup", "1.2.0"),
         locked("dup", "1.1.0"),
+        LockedPackage {
+            dependencies: BTreeMap::from([("unasked".to_string(), "1.0.0".to_string())]),
+            ..locked("dup", "1.2.0")
+        },
+        locked("unasked", "1.0.0"),
         LockedPackage {
             alias_of: Some("real".to_string()),
             ..locked("alias", "1.0.0")
@@ -3738,23 +3760,17 @@ fn test_write_classic_lists_what_yarn_looks_up() {
         project("by-path"),
         project("by-range"),
     ];
-    let direct = |name: &str, version: &str, range: &str| crate::DirectDep {
-        name: name.to_string(),
-        dep_path: format!("{name}@{version}"),
-        dep_type: DepType::Production,
-        specifier: Some(range.to_string()),
-    };
     let root = [
-        ("dup", "1.2.0", "^1.0.0"),
+        ("dup", "1.1.0", "^1.0.0"),
         ("parent", "1.0.0", "^1.0.0"),
         ("archive", url, url),
         ("by-path", "1.0.0", "file:packages/by-path"),
     ];
-    let member = [("dup", "1.1.0", "^1.0.0"), ("by-range", "1.0.0", "^1.0.0")];
+    let member = [("dup", "1.2.0", "^1.0.0"), ("by-range", "1.0.0", "^1.0.0")];
     let importer = |deps: &[(&str, &str, &str)]| {
         let deps = deps
             .iter()
-            .map(|(name, version, range)| direct(name, version, range));
+            .map(|(name, version, range)| direct(name, &format!("{name}@{version}"), range));
         deps.collect::<Vec<_>>()
     };
     let graph = LockfileGraph {
@@ -3782,16 +3798,131 @@ fn test_write_classic_lists_what_yarn_looks_up() {
 "by-path@file:packages/by-path":
   version "1.0.0"
 
-dup@1.1.0:
-  version "1.1.0"
-
 dup@^1.0.0:
-  version "1.2.0"
+  version "1.1.0"
 
 parent@^1.0.0:
   version "1.0.0"
   dependencies:
     alias "npm:real@1.0.0"
+"#;
+    assert_eq!(entries, expected);
+}
+
+/// yarn installs no peers: an edge to one is left out, and with it what only that edge
+/// asked for. A name a package declares as its dependency too stays.
+#[test]
+fn test_write_classic_leaves_peers_out() {
+    let edges = |names: &[(&str, &str)]| -> BTreeMap<String, String> {
+        let edges = names.iter();
+        edges
+            .map(|(name, range)| (name.to_string(), range.to_string()))
+            .collect()
+    };
+    let locked = |name: &str, version: &str, peers: &str| LockedPackage {
+        name: name.to_string(),
+        version: version.to_string(),
+        dep_path: format!("{name}@{version}{peers}"),
+        ..Default::default()
+    };
+    let widget = |react: &str| LockedPackage {
+        dependencies: edges(&[("react", react), ("both", "1.0.0"), ("extra", "1.0.0")]),
+        declared_dependencies: edges(&[("both", "^1.0.0")]),
+        declared_dependencies_known: true,
+        peer_dependencies: edges(&[("react", "*"), ("both", "*"), ("extra", "*")]),
+        ..locked("widget", "1.0.0", &format!("(react@{react})"))
+    };
+    let packages = [
+        widget("17.0.0"),
+        widget("18.0.0"),
+        locked("react", "17.0.0", ""),
+        locked("react", "18.0.0", ""),
+        locked("both", "1.0.0", ""),
+        locked("extra", "1.0.0", ""),
+    ];
+    let project = |react: &str| {
+        vec![
+            direct("react", &format!("react@{react}"), react),
+            direct("widget", &format!("widget@1.0.0(react@{react})"), "^1.0.0"),
+        ]
+    };
+    let graph = LockfileGraph {
+        importers: BTreeMap::from([
+            ("a".to_string(), project("17.0.0")),
+            ("b".to_string(), project("18.0.0")),
+        ]),
+        packages: packages.map(|pkg| (pkg.dep_path.clone(), pkg)).into(),
+        ..Default::default()
+    };
+    let out = tempfile::NamedTempFile::new().unwrap();
+    write_classic(out.path(), &graph, &make_manifest(&[], &[])).unwrap();
+    let written = std::fs::read_to_string(out.path()).unwrap();
+    let (_, entries) = written.split_once("\n\n\n").unwrap();
+    let expected = r#"both@^1.0.0:
+  version "1.0.0"
+
+react@17.0.0:
+  version "17.0.0"
+
+react@18.0.0:
+  version "18.0.0"
+
+widget@^1.0.0:
+  version "1.0.0"
+  dependencies:
+    both "^1.0.0"
+"#;
+    assert_eq!(entries, expected);
+}
+
+/// A path is listed as yarn spells it, from the root, whichever project or folder
+/// declares it.
+#[test]
+fn test_write_classic_spells_paths_from_the_root() {
+    let folder = |name: &str, dependencies: &[(&str, &str)]| {
+        let source = LocalSource::Directory(PathBuf::from(name));
+        LockedPackage {
+            name: name.to_string(),
+            version: "1.0.0".to_string(),
+            dep_path: source.dep_path(name),
+            dependencies: dependencies
+                .iter()
+                .map(|(name, _)| {
+                    let source = LocalSource::Directory(PathBuf::from(name));
+                    let tail = source.dep_path(name).replacen(&format!("{name}@"), "", 1);
+                    (name.to_string(), tail)
+                })
+                .collect(),
+            declared_dependencies: dependencies
+                .iter()
+                .map(|(name, range)| (name.to_string(), range.to_string()))
+                .collect(),
+            declared_dependencies_known: true,
+            local_source: Some(source),
+            ..Default::default()
+        }
+    };
+    let packages = [
+        folder("outer", &[("inner", "file:../inner")]),
+        folder("inner", &[]),
+    ];
+    let outer = direct("outer", &packages[0].dep_path, "file:../../outer");
+    let graph = LockfileGraph {
+        importers: BTreeMap::from([("packages/a".to_string(), vec![outer])]),
+        packages: packages.map(|pkg| (pkg.dep_path.clone(), pkg)).into(),
+        ..Default::default()
+    };
+    let out = tempfile::NamedTempFile::new().unwrap();
+    write_classic(out.path(), &graph, &make_manifest(&[], &[])).unwrap();
+    let written = std::fs::read_to_string(out.path()).unwrap();
+    let (_, entries) = written.split_once("\n\n\n").unwrap();
+    let expected = r#""inner@file:inner":
+  version "1.0.0"
+
+"outer@file:outer":
+  version "1.0.0"
+  dependencies:
+    inner "file:inner"
 "#;
     assert_eq!(entries, expected);
 }
@@ -3818,10 +3949,8 @@ fn test_write_classic_byte_identical_to_yarn() {
     assert_eq!(std::fs::read_to_string(out.path()).unwrap(), yarns);
 }
 
-// When a git dep's original descriptor can't be recovered from the
-// manifest (e.g. a transitive git dep absent from every package.json), the
-// writer must REFUSE rather than emit the unmatchable expanded-URL header
-// — never silently write a yarn-rejected lockfile.
+/// yarn locks to a repository only what is declared as one, so a range that an override
+/// sent there is refused.
 #[test]
 fn test_write_classic_git_dep_without_declared_descriptor_is_refused() {
     let git = crate::GitSource {
@@ -3832,6 +3961,7 @@ fn test_write_classic_git_dep_without_declared_descriptor_is_refused() {
         subpath: None,
     };
     let source = LocalSource::Git(git);
+    let ms = direct("ms", &source.dep_path("ms"), "^2.0.0");
     let mut packages = BTreeMap::new();
     packages.insert(
         source.dep_path("ms"),
@@ -3844,13 +3974,11 @@ fn test_write_classic_git_dep_without_declared_descriptor_is_refused() {
         },
     );
     let graph = LockfileGraph {
-        importers: BTreeMap::from([(".".to_string(), vec![])]),
+        importers: BTreeMap::from([(".".to_string(), vec![ms])]),
         packages,
         ..Default::default()
     };
-    // No `ms` in the manifest (nor any other package's declared deps): the
-    // descriptor is unrecoverable.
-    let manifest = make_manifest(&[], &[]);
+    let manifest = make_manifest(&[("ms", "^2.0.0")], &[]);
 
     let out = tempfile::NamedTempFile::new().unwrap();
     let err = write_classic(out.path(), &graph, &manifest).unwrap_err();
