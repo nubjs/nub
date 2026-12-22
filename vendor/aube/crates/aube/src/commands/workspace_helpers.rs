@@ -451,7 +451,7 @@ pub(crate) fn plain_ranges(ctx: &aube_settings::ResolveCtx<'_>) -> aube_util::pk
         Some(Setting::False) => PlainRanges::Registry,
         Some(Setting::True) => PlainRanges::Projects,
         Some(Setting::Deep) => PlainRanges::ProjectsDeep,
-        None => PlainRanges::Members,
+        None => aube_util::engine_context().plain_ranges,
     }
 }
 

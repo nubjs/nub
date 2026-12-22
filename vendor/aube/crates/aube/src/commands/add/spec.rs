@@ -40,8 +40,7 @@ pub(super) struct ParsedPkgSpec {
     /// `saveWorkspaceProtocol` to choose between rolling
     /// (`workspace:^`), pinned (`workspace:^<version>`), or
     /// registry-style (`^<version>`) — the resolver picks up the
-    /// sibling either way because aube already prefers workspace
-    /// matches on bare semver ranges.
+    /// sibling either way, because the same setting links plain ranges.
     pub(super) linked_workspace_version: Option<String>,
 }
 

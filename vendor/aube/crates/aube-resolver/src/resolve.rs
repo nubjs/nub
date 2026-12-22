@@ -39,10 +39,8 @@ impl Resolver {
     ///
     /// `manifests` is a list of (importer_path, PackageJson) — e.g. (".", root), ("packages/app", app).
     /// `workspace_packages` maps package name → version. Used both for
-    /// explicit `workspace:` protocol resolution and for yarn/npm/bun
-    /// style linkage where a bare semver range on a workspace-package
-    /// name resolves to the local copy when its version satisfies the
-    /// range.
+    /// explicit `workspace:` protocol resolution and for a bare semver range
+    /// that a member meets, where [`Self::with_plain_ranges`] links those.
     pub async fn resolve_workspace(
         &mut self,
         manifests: &[(String, PackageJson)],

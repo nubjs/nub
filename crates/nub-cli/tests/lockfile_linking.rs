@@ -6261,8 +6261,8 @@ fn an_audit_fix_stays_in_the_line_it_replaces() {
     }
 }
 
-/// `false` leaves a plain range to the registry, and `deep` links the member
-/// for an installed package too. Unset, Nub links what the projects declare.
+/// `false` leaves a plain range to the registry, as pnpm does when nothing is
+/// set, and `deep` links the member for an installed package too.
 #[test]
 fn link_workspace_packages_decides_what_a_plain_range_gets() {
     let registry = Registry::start(&[
@@ -6279,7 +6279,7 @@ fn link_workspace_packages_decides_what_a_plain_range_gets() {
         },
     ]);
     for (setting, app, tool, pinned) in [
-        ("", "member", "registry", "member"),
+        ("", "registry", "registry", "member"),
         (
             "linkWorkspacePackages: true",
             "member",
@@ -6328,4 +6328,83 @@ fn link_workspace_packages_decides_what_a_plain_range_gets() {
             }
         }
     }
+}
+
+#[test]
+fn without_the_setting_a_plain_range_gets_what_the_package_manager_gives_it() {
+    let registry = Registry::start(&[Package {
+        spec: "ui@1.2.3",
+        source: "module.exports = 'registry';",
+        ..Default::default()
+    }]);
+    for (manager, gets) in [
+        ("pnpm", "registry"),
+        ("pnpm@10.34.10", "registry"),
+        ("pnpm@>=8", "registry"),
+        ("pnpm@8.15.9", "member"),
+        ("npm@11.19.0", "member"),
+        ("bun@1.3.14", "member"),
+        ("nub", "member"),
+    ] {
+        let project = registry.project();
+        let mut root = json!({ "name": "root", "private": true });
+        if manager.starts_with("pnpm") {
+            project.write("pnpm-workspace.yaml", "packages: [\"packages/*\"]\n");
+        } else {
+            root["workspaces"] = json!(["packages/*"]);
+        }
+        if let Some((name, version)) = manager.split_once('@') {
+            root["devEngines"] = json!({ "packageManager": { "name": name, "version": version } });
+        }
+        project.write("package.json", &root.to_string());
+        project.write(
+            "packages/ui/package.json",
+            r#"{ "name": "ui", "version": "1.2.3" }"#,
+        );
+        project.write("packages/ui/index.js", "module.exports = 'member';");
+        project.write(
+            "packages/app/package.json",
+            r#"{ "name": "app", "version": "1.0.0", "dependencies": { "ui": "^1.0.0" } }"#,
+        );
+        project.write("packages/app/index.js", "module.exports = require('ui');");
+        project.nub(&["install"]);
+        assert_eq!(project.load("./packages/app"), gets, "{manager}");
+    }
+}
+
+/// pnpm says only that the registry has no such package.
+#[test]
+fn a_sibling_the_registry_lacks_is_named_with_the_setting_that_links_it() {
+    let registry = Registry::start(&[]);
+    let project = registry.project();
+    project.write(
+        "package.json",
+        r#"{ "name": "root", "private": true, "packageManager": "pnpm@10.34.10" }"#,
+    );
+    let workspace = "packages: [\"packages/*\"]\n";
+    project.write("pnpm-workspace.yaml", workspace);
+    let ui = r#"{ "name": "ui", "version": "1.2.3" }"#;
+    project.write("packages/ui/package.json", ui);
+    let app = |range: &str| json!({ "name": "app", "dependencies": { "ui": range } }).to_string();
+
+    project.write("packages/app/package.json", &app("^1.0.0"));
+    let told = project.nub_fails(&["install"]);
+    for part in [
+        "`ui` is a package",
+        "workspace:^1.0.0",
+        "linkWorkspacePackages:",
+    ] {
+        assert!(told.contains(part), "{part:?} is missing from:\n{told}");
+    }
+    // Linking would not help here.
+    project.write("packages/app/package.json", &app("^2.0.0"));
+    let told = project.nub_fails(&["install"]);
+    assert!(!told.contains("is a package"), "{told}");
+
+    project.write("packages/app/package.json", &app("^1.0.0"));
+    project.write(
+        "pnpm-workspace.yaml",
+        &format!("{workspace}linkWorkspacePackages: true\n"),
+    );
+    project.nub(&["install"]);
 }

@@ -500,8 +500,7 @@ pub(super) async fn update_manifest_for_add(
         // pinned) or a registry-form specifier per the resolved
         // `saveWorkspaceProtocol` setting and the per-invocation
         // override; the resolver picks the local copy regardless of
-        // the form because it already prefers workspace siblings on
-        // bare semver ranges.
+        // the form, because the same setting links plain ranges.
         if let Some(version) = spec.linked_workspace_version.as_deref() {
             apply_linked_workspace_to_manifest(
                 &mut manifest,
@@ -1084,8 +1083,8 @@ pub(super) fn collect_workspace_versions(cwd: &Path) -> std::collections::HashMa
 /// - rolling: `workspace:^` (or `~`/`*` per `savePrefix`)
 /// - true: `workspace:<prefix><version>` (e.g. `workspace:^1.2.3`)
 /// - false: `<prefix><version>` (e.g. `^1.2.3`) — the manifest looks
-///   like a registry dep but the resolver still links the local copy
-///   because aube prefers workspace siblings on bare semver ranges.
+///   like a registry dep but the resolver still links the local copy,
+///   because the same setting links plain ranges.
 ///
 /// Mirrors the duplicate-section scrub from the registry path so a
 /// follow-up `aube add` after a previous `--save-dev` add overwrites

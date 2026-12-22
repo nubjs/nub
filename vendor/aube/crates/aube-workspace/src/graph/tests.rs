@@ -56,8 +56,7 @@ fn a_spec_is_an_edge_when_it_resolves_to_the_sibling() {
         "file:../ui",
         "../ui",
         "npm:ui@^1.0.0",
-        // pnpm takes the registry's copy for these unless
-        // `linkWorkspacePackages` is on, and has no edge.
+        // Plain ranges, under `PlainRanges::Members`.
         "*",
         "",
         "^1.0.0",

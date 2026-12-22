@@ -24,6 +24,7 @@
 //! runtime analogue of [`AUBE`](crate::identity::AUBE) being the unset
 //! [`Embedder`] fallback.
 
+use crate::pkg::PlainRanges;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -185,6 +186,11 @@ pub struct EngineContext {
     /// `package.json` approves or turns down counts under every pnpm: see
     /// `PackageJson::build_policy_objects`.
     pub pnpm_settings: PnpmSettings,
+
+    /// What a dependency on a plain range gets where the project doesn't set
+    /// `linkWorkspacePackages`. npm, Yarn 1, Bun and pnpm 8 link the workspace
+    /// member that meets it; pnpm 9 and later take the registry's package.
+    pub plain_ranges: PlainRanges,
 
     /// Whether aube reads pnpm's GLOBAL / user-scope pnpm-named config files:
     /// `<configDir>/config.yaml` (pnpm v11's global settings file) and
@@ -666,6 +672,7 @@ impl Default for EngineContext {
             runtime_downloads: None,
             read_branded_pnpm_config: true,
             pnpm_settings: PnpmSettings::ManifestFirst,
+            plain_ranges: PlainRanges::Members,
             read_pnpm_global_config: true,
             read_layout_from_workspace_yaml: true,
             read_pnpm_config_env_registry: false,

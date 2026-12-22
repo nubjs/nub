@@ -2797,8 +2797,8 @@ examples = []
 description = "Link workspace siblings to plain version ranges, and to `aube add <name>`."
 type = '"false" | "true" | "deep"'
 default = "\"false\""
-# An install links siblings when nothing is set, so it has to tell that from
-# an explicit `false`.
+# Unset, an install follows the project's package manager, so it has to tell
+# that from an explicit `false`.
 explicitAccessor = true
 docs = """
 When `true` or `"deep"`, `aube add <name>` checks the workspace for
@@ -2811,12 +2811,14 @@ sibling's version must satisfy it — otherwise the spec falls through
 to the registry path so an incompatible local copy isn't silently
 linked.
 
-Off by default to match pnpm 8+ — opt in via `pnpm-workspace.yaml`
-when you want every `aube add` to prefer the local copy of a sibling.
+`aube add` prefers the registry's copy unless this is on. Set it in
+`pnpm-workspace.yaml` when you want every `aube add` to take the sibling.
 
-An install links the sibling a project's plain range (`^1.2.0`) meets both
-when this is on and when it isn't set, as npm, Yarn 1 and Bun do. Set it to
-`false` to take the registry's copy there, so that only `workspace:` links.
+An install links the sibling a project's plain range (`^1.2.0`) meets when
+this is on. With `false` it takes the registry's copy, so that only
+`workspace:` links. Unset, a pnpm project installs the registry's copy, as
+pnpm 9 and later do, and every other project links the sibling, as npm,
+Yarn 1, Bun and pnpm 8 do.
 With `"deep"`, the dependencies of installed packages link siblings too.
 A sibling that meets the range links even when the registry has a newer
 version, as with pnpm's `preferWorkspacePackages`.

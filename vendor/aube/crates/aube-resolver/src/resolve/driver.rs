@@ -162,6 +162,10 @@ pub(crate) struct ResolveDriver<'a> {
     /// so the two can never disagree about the member set.
     workspace_member_importers: BTreeMap<String, String>,
 
+    /// The current task's name and range, when a member meets them and
+    /// [`PlainRanges::Registry`] leaves it unlinked.
+    unlinked_sibling: Option<(String, String)>,
+
     /// The importer dependencies that bound to a workspace member, as importer ->
     /// dependency name -> (member directory, member version). `name@version`
     /// alone cannot say so: `latest` can select the registry copy at the member's
@@ -472,6 +476,7 @@ impl<'a> ResolveDriver<'a> {
             existing,
             workspace_packages,
             workspace_member_importers,
+            unlinked_sibling: None,
             importer_member_links: BTreeMap::new(),
             existing_names,
             locked_index,
@@ -792,7 +797,16 @@ impl<'a> ResolveDriver<'a> {
                 return Ok(());
             };
 
-            self.process_task(task).await?;
+            self.unlinked_sibling = None;
+            let done = self.process_task(task).await;
+            done.map_err(|error| match self.unlinked_sibling.take() {
+                Some((name, range)) => Error::UnlinkedSibling {
+                    name,
+                    range,
+                    error: Box::new(error),
+                },
+                None => error,
+            })?;
         }
     }
 }
@@ -3168,8 +3182,11 @@ impl<'a> ResolveDriver<'a> {
             // `handle_local_source_task` and the exotic-subdep guard.
             None if task.range.starts_with("link:") || task.range.starts_with("portal:") => true,
             None => {
-                self.resolver.links_plain_range(&task.name)
-                    && range_binds_member(ws_version, &task.range, false)
+                let meets = range_binds_member(ws_version, &task.range, false);
+                if meets && self.resolver.plain_ranges == PlainRanges::Registry {
+                    self.unlinked_sibling = Some((task.name.clone(), task.range.clone()));
+                }
+                meets && self.resolver.links_plain_range(&task.name)
             }
         };
         if !matches {

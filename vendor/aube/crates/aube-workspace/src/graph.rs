@@ -7,11 +7,10 @@
 //! because the names agree. So `"ui": "npm:other@1"`, a git URL or a range the
 //! sibling does not meet point at nothing in the workspace.
 //!
-//! One difference is deliberate. Where `linkWorkspacePackages` isn't set, a
-//! plain range (`"ui": "^1.0.0"`) is no edge in pnpm, which installs the
-//! registry's copy. Nub links the sibling there, as npm, Yarn 1 and Bun do, so
-//! the edge follows the link: [`PlainRanges`] and [`range_binds_member`] are the
-//! resolver's own rule.
+//! Whether a plain range (`"ui": "^1.0.0"`) links the sibling that meets it is
+//! up to `linkWorkspacePackages`, and without it to the package manager the
+//! project uses. The edge follows the link: [`PlainRanges`] and
+//! [`range_binds_member`] are the resolver's own rule.
 
 use aube_manifest::PackageJson;
 use aube_util::overrides::{Above, Blocks, OverrideRule, OverrideSelection};

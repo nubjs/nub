@@ -153,8 +153,8 @@ pub fn parse_workspace_spec(spec: &str) -> Option<WorkspaceSpec<'_>> {
 }
 
 /// Which project of its workspace a plain range (`^1.0.0`, not `workspace:`) links
-/// when the project's version meets it: `linkWorkspacePackages`, or what an install
-/// does without it.
+/// when the project's version meets it: `linkWorkspacePackages`, and without it
+/// [`EngineContext::plain_ranges`](crate::EngineContext::plain_ranges).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PlainRanges {
     /// None. The range asks for the registry's package (`false`).
