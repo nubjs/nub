@@ -17,7 +17,7 @@
 //! later refactor.
 
 use super::ImporterMemberLinks;
-use super::fetch::{FetchKey, FetchScheduler, TrustHistory};
+use super::fetch::{FetchKey, FetchScheduler, FetchSource, TrustHistory};
 use super::seed::seed_direct_deps;
 use super::vulnerable::{is_vulnerable, prefer_non_vulnerable_pick};
 use crate::local_drift::apply_local_manifest_rules;
@@ -41,6 +41,7 @@ use crate::{
 };
 use aube_lockfile::{DepType, DirectDep, LocalSource, LockedPackage, LockfileGraph};
 use aube_manifest::PackageJson;
+use aube_registry::NetworkMode;
 use aube_util::PeerHoisting;
 use aube_util::adaptive::{AdaptiveLimit, PersistentState};
 use aube_util::pkg::{WorkspaceSpec, parse_workspace_spec, strip_alias_prefix};
@@ -224,6 +225,9 @@ pub(crate) struct ResolveDriver<'a> {
     /// Checked after the fetch-wait loop to decide skip (optional) vs
     /// propagate (required).
     failed_fetches: FxHashMap<FetchKey, Error>,
+    /// Manifests fetched one version at a time, by registry name and version. They stay
+    /// out of the packument cache, where a pick would take them for the whole history.
+    manifests: FxHashMap<(String, String), aube_registry::VersionMetadata>,
     /// Compact trust histories fetched alongside an exact optional pick,
     /// keyed by registry name. Presence also marks the cached packument as
     /// non-authoritative, forcing a full refresh before a range pick.
@@ -452,6 +456,7 @@ impl<'a> ResolveDriver<'a> {
             resolved_times: BTreeMap::new(),
             skipped_optional_dependencies: BTreeMap::new(),
             failed_fetches: FxHashMap::default(),
+            manifests: FxHashMap::default(),
             trust_histories: FxHashMap::default(),
             trust_repicks: FxHashSet::default(),
             catalog_picks: BTreeMap::new(),
@@ -602,6 +607,24 @@ impl<'a> ResolveDriver<'a> {
         }
     }
 
+    /// Have the manifest of `name@version` on its way, unless it is known, it cannot be
+    /// had, or the disk cache comes first. Returns whether to wait for it.
+    fn ensure_manifest_fetch(&mut self, name: &str, version: &str) -> bool {
+        let id = (name.to_string(), version.to_string());
+        if self.resolver.client.network_mode() != NetworkMode::Online
+            || self.cache_satisfies(name, Some(version))
+            || self.manifests.contains_key(&id)
+        {
+            return false;
+        }
+        let key = FetchKey::Manifest(id.0, id.1);
+        if self.failed_fetches.contains_key(&key) {
+            return false;
+        }
+        self.fetcher.ensure_manifest_fetch(name, version);
+        true
+    }
+
     fn cache_satisfies(&self, name: &str, exact_optional_version: Option<&str>) -> bool {
         let Some(packument) = self.resolver.cache.get(name) else {
             return false;
@@ -744,12 +767,17 @@ impl<'a> ResolveDriver<'a> {
     /// Wait for one in-flight packument fetch and record what came back.
     async fn record_next_fetch(&mut self, fetch_name: &str) -> Result<(), Error> {
         match self.fetcher.join_next().await {
+            Some(Ok((_, Ok((name, packument, FetchSource::Manifest, _))))) => {
+                for (version, manifest) in packument.versions {
+                    self.manifests.insert((name.clone(), version), manifest);
+                }
+            }
             Some(Ok((key, Ok((name, packument, source, trust_history))))) => {
                 if let FetchKey::Exact(exact_name, _) = &key {
                     self.failed_fetches
                         .remove(&FetchKey::Full(exact_name.clone()));
                 }
-                if let super::fetch::FetchSource::Primer { sparse } = source {
+                if let FetchSource::Primer { sparse } = source {
                     self.fetcher
                         .note_primer_seeded(name.clone(), super::fetch::PrimerSeed { sparse });
                 }
@@ -783,23 +811,39 @@ impl<'a> ResolveDriver<'a> {
         Ok(())
     }
 
-    /// Whether `edge`'s package declares it, going by the published manifest after
-    /// package extensions and `readPackage`, as a fresh resolve sees it. A manifest
-    /// that cannot be read keeps the edge: a stale repair costs one package, a lost
-    /// dependency breaks one.
+    /// Whether `edge`'s package declares it. A manifest that cannot be read keeps the
+    /// edge: a stale repair costs one package, a lost dependency breaks one.
     async fn parent_declares(&mut self, edge: &ResolveTask) -> Result<bool, Error> {
-        let Some(parent) = edge.parent.as_ref().and_then(|p| self.resolved.get(p)) else {
-            return Ok(true);
+        Ok(self.own_dependency(edge).await? != OwnDependency::No)
+    }
+
+    /// `edge` as its package declares it, going by the published manifest after
+    /// package extensions and `readPackage`, as a fresh resolve sees it.
+    async fn own_dependency(&mut self, edge: &ResolveTask) -> Result<OwnDependency, Error> {
+        let Some((name, version)) = self.published_parent(edge) else {
+            return Ok(OwnDependency::Unknown);
         };
-        let name = parent.registry_name().to_string();
-        let version = parent.version.clone();
-        Ok(self
-            .manifest_of(&name, &version)
-            .await?
-            .is_none_or(|manifest| {
-                manifest.dependencies.contains_key(&edge.name)
-                    || manifest.optional_dependencies.contains_key(&edge.name)
-            }))
+        let Some(mut manifest) = self.manifest_of(&name, &version).await? else {
+            return Ok(OwnDependency::Unknown);
+        };
+        // The registry can list an optional dependency under `dependencies` as well.
+        let optional = manifest.optional_dependencies.remove(&edge.name);
+        let ignored = &self.resolver.ignored_optional_dependencies;
+        Ok(match (optional, manifest.dependencies.remove(&edge.name)) {
+            (Some(_), _) if ignored.contains(&edge.name) => OwnDependency::No,
+            (Some(range), _) => OwnDependency::Range(DepType::Optional, range),
+            (None, Some(range)) => OwnDependency::Range(DepType::Production, range),
+            (None, None) => OwnDependency::No,
+        })
+    }
+
+    /// The registry name and version of `edge`'s package, if it came from a registry.
+    fn published_parent(&self, edge: &ResolveTask) -> Option<(String, String)> {
+        let parent = self.resolved.get(edge.parent.as_ref()?)?;
+        parent
+            .local_source
+            .is_none()
+            .then(|| (parent.registry_name().to_string(), parent.version.clone()))
     }
 
     /// Decide whether a primer-seeded `Found` pick must be refetched
@@ -1799,7 +1843,7 @@ impl<'a> ResolveDriver<'a> {
                 meta_only_peers.insert(name.clone());
             }
         }
-        let peer_meta: BTreeMap<String, aube_lockfile::PeerDepMeta> = version_meta
+        let mut peer_meta: BTreeMap<String, aube_lockfile::PeerDepMeta> = version_meta
             .peer_dependencies_meta
             .iter()
             .map(|(k, v)| {
@@ -1811,6 +1855,11 @@ impl<'a> ResolveDriver<'a> {
                 )
             })
             .collect();
+        self.drop_own_optional_peers(
+            &mut peer_deps,
+            &mut peer_meta,
+            &version_meta.optional_dependencies,
+        );
         // `bundledDependencies` names are shipped inside the
         // tarball itself and must not be resolved from the
         // registry. If we did enqueue them, we'd fetch a
@@ -2339,7 +2388,7 @@ impl<'a> ResolveDriver<'a> {
             dependencies: mut target_deps,
             optional_dependencies: mut target_optional_deps,
             peer_dependencies,
-            peer_dependencies_meta,
+            mut peer_dependencies_meta,
             bundled_dependencies,
             os,
             cpu,
@@ -2411,6 +2460,11 @@ impl<'a> ResolveDriver<'a> {
                 meta_only_peers.insert(name.clone());
             }
         }
+        self.drop_own_optional_peers(
+            &mut peer_deps,
+            &mut peer_dependencies_meta,
+            &target_optional_deps,
+        );
         let dep_path = local.dep_path(&task.name);
         let linked_name = task.name.clone();
 
@@ -2576,6 +2630,28 @@ impl<'a> ResolveDriver<'a> {
             self.note_root_done();
         }
         Ok(())
+    }
+
+    /// Under pnpm's rules a package's own optional dependency is never its peer too:
+    /// nothing on the path replaces it, and the lockfile lists no peer of that name.
+    /// npm's and Bun's lockfiles list what the manifest does.
+    fn drop_own_optional_peers(
+        &self,
+        peers: &mut BTreeMap<String, String>,
+        meta: &mut BTreeMap<String, aube_lockfile::PeerDepMeta>,
+        optional: &BTreeMap<String, String>,
+    ) {
+        if !matches!(
+            self.resolver.peer_hoisting,
+            PeerHoisting::Pnpm11 | PeerHoisting::Pnpm10
+        ) {
+            return;
+        }
+        let ignored = &self.resolver.ignored_optional_dependencies;
+        for name in optional.keys().filter(|name| !ignored.contains(*name)) {
+            peers.remove(name);
+            meta.remove(name);
+        }
     }
 
     /// Park the required peers of a just-resolved package that nothing
@@ -3312,7 +3388,7 @@ impl<'a> ResolveDriver<'a> {
                 {
                     let path_only = self.resolver.peer_hoisting == PeerHoisting::Pnpm10
                         && meta_only_peers.contains(dep_name);
-                    self.deferred_peers.push(RecordedPeer {
+                    self.defer_peer(RecordedPeer {
                         edge,
                         range: range.clone(),
                         binding: if path_only {
@@ -3453,6 +3529,29 @@ impl<'a> ResolveDriver<'a> {
         }
     }
 
+    /// Park a recorded peer until the main tree is resolved. One to bind again may turn
+    /// on what its package declares, so the manifest is on its way before then.
+    fn defer_peer(&mut self, peer: RecordedPeer) {
+        if !peer.binding.is_kept()
+            && self.may_be_own_dependency(&peer.edge)
+            && let Some((name, version)) = self.published_parent(&peer.edge)
+        {
+            self.ensure_manifest_fetch(&name, &version);
+        }
+        self.deferred_peers.push(peer);
+    }
+
+    /// Whether a recorded peer could be a dependency its package declares under the same
+    /// name, which outranks the peer. A lockfile records an optional peer as an optional
+    /// dependency, so only the manifest tells it from one of the package's own, which
+    /// pnpm never replaces. pnpm 11 records any other dependency under its own section
+    /// for as long as no optional peer took its place.
+    fn may_be_own_dependency(&self, edge: &ResolveTask) -> bool {
+        edge.dep_type == DepType::Optional
+            || (self.resolver.peer_hoisting != PeerHoisting::Pnpm10
+                && self.parent_names_optional_peer(edge))
+    }
+
     /// Queue what is left of a recorded peer for the peer pass to bind.
     async fn settle_recorded_peer(&mut self, peer: RecordedPeer) -> Result<(), Error> {
         let RecordedPeer {
@@ -3470,7 +3569,7 @@ impl<'a> ResolveDriver<'a> {
                     .is_some_and(|held| held.iter().any(|v| !version_satisfies(v, &range)));
                 if outranked {
                     let binding = RecordedBinding::Replace(edge.range.clone());
-                    self.deferred_peers.push(RecordedPeer {
+                    self.defer_peer(RecordedPeer {
                         edge,
                         range,
                         binding,
@@ -3483,17 +3582,25 @@ impl<'a> ResolveDriver<'a> {
             // from 11 on only when none it resolved is in range. With no parent, one
             // that nothing hoists is unreachable and goes with the peer pass.
             RecordedBinding::Replace(version) => {
+                if self.may_be_own_dependency(&edge) {
+                    let recorded_as_own = edge.dep_type != DepType::Optional;
+                    match self.own_dependency(&edge).await? {
+                        OwnDependency::Range(dep_type, range)
+                            if recorded_as_own || dep_type == DepType::Optional =>
+                        {
+                            self.queue_own_dependency(edge, dep_type, range);
+                            return Ok(());
+                        }
+                        // The section is all there is to go by.
+                        OwnDependency::Unknown if recorded_as_own => {
+                            self.queue.push_back(edge);
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
+                }
                 if self.resolver.peer_hoisting == PeerHoisting::Pnpm10 {
                     self.queue_detached(edge, version);
-                    return Ok(());
-                }
-                // A dependency the package declares under the same name outranks the
-                // optional peer. An edge recorded as optional is only ever the peer.
-                if edge.dep_type != DepType::Optional
-                    && self.parent_names_optional_peer(&edge)
-                    && self.parent_declares(&edge).await?
-                {
-                    self.queue.push_back(edge);
                     return Ok(());
                 }
                 // Versions queued here don't count, or the order members settle in
@@ -3514,13 +3621,32 @@ impl<'a> ResolveDriver<'a> {
             }
             // Nothing in range can stand in for a dependency the package declares
             // under the same name.
-            RecordedBinding::PathOnly => {
-                if self.parent_declares(&edge).await? {
-                    self.queue.push_back(edge);
+            RecordedBinding::PathOnly => match self.own_dependency(&edge).await? {
+                OwnDependency::Range(dep_type, range) => {
+                    self.queue_own_dependency(edge, dep_type, range);
                 }
-            }
+                OwnDependency::Unknown => self.queue.push_back(edge),
+                OwnDependency::No => {}
+            },
         }
         Ok(())
+    }
+
+    /// Queue `edge` as the dependency its package declares, at the recorded version when
+    /// that is in range. The variant it was read from can hold another package's copy.
+    fn queue_own_dependency(&mut self, mut edge: ResolveTask, dep_type: DepType, range: String) {
+        if dep_type == DepType::Optional
+            && let Some(parent) = edge.parent.as_ref().and_then(|p| self.resolved.get_mut(p))
+        {
+            parent.peer_dependencies.remove(&edge.name);
+            parent.peer_dependencies_meta.remove(&edge.name);
+        }
+        edge.dep_type = dep_type;
+        if !version_satisfies(&edge.range, &range) {
+            edge.range = range;
+            edge.override_decided = false;
+        }
+        self.queue.push_back(edge);
     }
 
     fn queue_detached(&mut self, mut edge: ResolveTask, version: String) {
@@ -3695,24 +3821,34 @@ impl<'a> ResolveDriver<'a> {
         name: &str,
         version: &str,
     ) -> Result<Option<aube_registry::VersionMetadata>, Error> {
-        // The full fetch reads the disk cache first, as `--prefer-offline`
-        // expects; the exact one is for a copy that lacks this version.
-        let full = FetchKey::Full(name.to_string());
-        while !self.resolver.cache.contains_key(name) && !self.failed_fetches.contains_key(&full) {
-            self.ensure_fetch(name);
+        let id = (name.to_string(), version.to_string());
+        while self.ensure_manifest_fetch(name, version) {
             self.record_next_fetch(name).await?;
         }
-        let key = FetchKey::Exact(name.to_string(), version.to_string());
-        while !self.cache_satisfies(name, Some(version)) && !self.failed_fetches.contains_key(&key)
-        {
-            self.ensure_exact_optional_fetch(name, version);
-            self.record_next_fetch(name).await?;
+        // The full fetch reads the disk cache first, as `--prefer-offline` expects; the
+        // exact one is for a copy that lacks this version.
+        if self.resolver.client.network_mode() != NetworkMode::Online {
+            let full = FetchKey::Full(name.to_string());
+            while !self.resolver.cache.contains_key(name)
+                && !self.failed_fetches.contains_key(&full)
+            {
+                self.ensure_fetch(name);
+                self.record_next_fetch(name).await?;
+            }
+            let key = FetchKey::Exact(name.to_string(), version.to_string());
+            while !self.cache_satisfies(name, Some(version))
+                && !self.failed_fetches.contains_key(&key)
+            {
+                self.ensure_exact_optional_fetch(name, version);
+                self.record_next_fetch(name).await?;
+            }
         }
         let Some(mut meta) = self
             .resolver
             .cache
             .get(name)
             .and_then(|packument| packument.versions.get(version))
+            .or_else(|| self.manifests.get(&id))
             .cloned()
         else {
             return Ok(None);
@@ -3924,6 +4060,15 @@ struct RecordedPeer {
     /// What the package declares for it.
     range: String,
     binding: RecordedBinding,
+}
+
+/// See [`ResolveDriver::own_dependency`].
+#[derive(PartialEq)]
+enum OwnDependency {
+    Range(DepType, String),
+    No,
+    /// The package's manifest cannot be read.
+    Unknown,
 }
 
 /// See [`ResolveDriver::recorded_binding`].
