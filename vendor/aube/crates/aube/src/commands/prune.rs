@@ -41,7 +41,9 @@ pub async fn run(
     filter: aube_workspace::selector::EffectiveFilter,
 ) -> miette::Result<()> {
     if filter.is_empty() {
-        return prune(&crate::dirs::project_root()?, &args, None);
+        // In a project of a shared lockfile, every project, as pnpm does.
+        let project_dir = crate::dirs::project_root()?;
+        return prune(&super::lockfile_project_dir(&project_dir), &args, None);
     }
     let cwd = crate::dirs::cwd()?;
     // `-r` alone names every project, which the root's lockfile holds.

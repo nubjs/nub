@@ -34,7 +34,7 @@ pub(crate) fn load_graph(
 
 /// The folder whose lockfile covers the project at `project_dir`: the root of its
 /// workspace, unless the project has a lockfile of its own.
-pub(crate) fn lockfile_project_dir(project_dir: &Path) -> PathBuf {
+pub fn lockfile_project_dir(project_dir: &Path) -> PathBuf {
     let own = aube_lockfile::lockfile_to_read(project_dir).is_some()
         || super::install::unshared_lockfile_workspace_root(project_dir).is_some();
     crate::dirs::find_workspace_root(project_dir)

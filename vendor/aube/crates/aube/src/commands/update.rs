@@ -2006,15 +2006,6 @@ fn resolve_update_settings(
     })
 }
 
-pub(super) fn ignored_update_dependencies(
-    cwd: &std::path::Path,
-    manifest: &aube_manifest::PackageJson,
-) -> miette::Result<BTreeSet<String>> {
-    with_update_settings_ctx(cwd, |ctx| {
-        ignored_update_dependencies_from_ctx(ctx, manifest)
-    })
-}
-
 pub(super) fn ignored_update_dependencies_from_ctx(
     ctx: &aube_settings::ResolveCtx<'_>,
     manifest: &aube_manifest::PackageJson,
@@ -2035,7 +2026,7 @@ pub(super) fn ignored_update_dependencies_from_ctx(
     ignored
 }
 
-fn with_update_settings_ctx<T>(
+pub(super) fn with_update_settings_ctx<T>(
     cwd: &std::path::Path,
     f: impl FnOnce(&aube_settings::ResolveCtx<'_>) -> T,
 ) -> miette::Result<T> {
@@ -2900,6 +2891,15 @@ fn picker_range_basis(spec: &str, widen: bool) -> (String, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ignored_update_dependencies(
+        cwd: &std::path::Path,
+        manifest: &aube_manifest::PackageJson,
+    ) -> miette::Result<BTreeSet<String>> {
+        with_update_settings_ctx(cwd, |ctx| {
+            ignored_update_dependencies_from_ctx(ctx, manifest)
+        })
+    }
 
     #[test]
     fn picker_range_basis_widens_pins_and_strips_aliases() {

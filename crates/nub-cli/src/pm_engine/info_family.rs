@@ -608,8 +608,8 @@ const MSG_FIRST: &str = "No lockfile found. Run `aube install` first.";
 /// (vendor/aube/crates/aube/src/dirs.rs), which this file replicates because
 /// `aube::dirs` is crate-private at the pinned API.
 enum EngineRoot {
-    /// Nearest ancestor with a `package.json` (licenses, deprecations,
-    /// unfiltered outdated).
+    /// The folder whose lockfile covers the nearest ancestor with a
+    /// `package.json` (licenses, deprecations, unfiltered outdated).
     Project,
     /// Workspace root when one exists, else the project root (list, why,
     /// query; outdated under `--filter`/`-w`).
@@ -643,7 +643,9 @@ enum EmptyState<'a> {
 fn no_lockfile_short_circuit(root: EngineRoot, empty: EmptyState<'_>) -> Result<Option<i32>> {
     let cwd = std::env::current_dir()?;
     let dir = match root {
-        EngineRoot::Project => find_project_root(&cwd),
+        EngineRoot::Project => {
+            find_project_root(&cwd).map(|dir| aube::commands::lockfile_project_dir(&dir))
+        }
         EngineRoot::WorkspaceOrProject => {
             find_workspace_root(&cwd).or_else(|| find_project_root(&cwd))
         }

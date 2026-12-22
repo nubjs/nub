@@ -3503,6 +3503,9 @@ fn commands_write_each_projects_own_lockfile() {
     let before = locked(&project);
     links(&before, "install");
     assert!(before[1].contains("dep@1.1.0"), "{}", before[1]);
+    let outdated = project.run(&["outdated", "-r"]);
+    let table = String::from_utf8_lossy(&outdated.stdout);
+    assert!(table.contains("dep      1.0.0    1.0.0   1.1.0"), "{table}");
 
     // Only `a` has a duplicate, and `b` keeps the version that `a` drops.
     let report = project.nub_fails(&["dedupe", "--check"]);
@@ -3551,6 +3554,141 @@ fn commands_write_each_projects_own_lockfile() {
     }
     let after = locked(&project);
     assert!(after[1].contains("flawed@1.1.0"), "{}", after[1]);
+}
+
+#[test]
+fn a_project_reads_the_lockfile_it_shares() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "needs-peer@1.0.0",
+            peers: &["peer@2.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "peer@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "tool@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "tool@1.1.0",
+            ..Default::default()
+        },
+    ]);
+    let project = registry.project();
+    let write = |dir: &str, manifest: Value| {
+        std::fs::create_dir_all(project.dir.join(dir)).unwrap();
+        project.write(&format!("{dir}/package.json"), &manifest.to_string());
+    };
+    write(
+        ".",
+        json!({ "name": "root", "version": "1.0.0", "workspaces": ["packages/*"] }),
+    );
+    write(
+        "packages/a",
+        json!({ "name": "a", "version": "1.0.0", "devDependencies": { "tool": "1.0.0" } }),
+    );
+    write(
+        "packages/b",
+        json!({ "name": "b", "version": "1.0.0",
+            "dependencies": { "needs-peer": "1.0.0", "peer": "1.0.0" } }),
+    );
+    project.nub(&["install"]);
+    let member = Project {
+        dir: project.dir.join("packages/a"),
+        home: project.home.clone(),
+    };
+    for project in [&project, &member] {
+        let out = project.run(&["peers", "check"]);
+        let issues = String::from_utf8_lossy(&out.stdout);
+        assert!(issues.contains("unmet peer peer@2.0.0"), "{issues}");
+        let out = project.run(&["fetch", "--prod"]);
+        let fetched = String::from_utf8_lossy(&out.stderr);
+        assert!(fetched.contains("Fetching 2 of 3 packages"), "{fetched}");
+        let out = project.run(&["deprecations"]);
+        let checked = String::from_utf8_lossy(&out.stderr);
+        assert!(checked.contains("No deprecated"), "{checked}");
+    }
+    let licenses = member.nub(&["licenses"]);
+    assert!(
+        licenses.contains("tool@1.0.0") && !licenses.contains("peer"),
+        "{licenses}"
+    );
+    let outdated = member.run(&["outdated"]);
+    let table = String::from_utf8_lossy(&outdated.stdout);
+    let row = "tool     1.0.0    1.0.0   1.1.0";
+    assert!(table.contains(row) && !table.contains("peer"), "{table}");
+    assert_eq!(outdated.status.code(), Some(1), "{table}");
+
+    // Pruning in a project prunes the install it is part of.
+    let installed = |dir: &str| project.dir.join(dir).exists();
+    member.nub(&["prune", "--prod"]);
+    assert!(!installed("packages/a/node_modules/tool"));
+    assert!(installed("packages/b/node_modules/peer"));
+}
+
+#[test]
+fn a_project_reviews_and_reruns_the_builds_of_its_lockfile() {
+    let registry = Registry::start(&["native-a@1.0.0", "native-b@1.0.0"].map(|spec| Package {
+        spec,
+        builds: true,
+        ..Default::default()
+    }));
+    for shared in [true, false] {
+        let project = registry.project();
+        let settings = format!(
+            "packages: [packages/*]\nstrictDepBuilds: false\nsharedWorkspaceLockfile: {shared}\n"
+        );
+        project.write("pnpm-workspace.yaml", &settings);
+        project.write(
+            "package.json",
+            r#"{ "name": "root", "version": "1.0.0", "packageManager": "pnpm@11.0.0" }"#,
+        );
+        for name in ["a", "b"] {
+            std::fs::create_dir_all(project.dir.join("packages").join(name)).unwrap();
+            let native = format!("native-{name}");
+            let manifest =
+                json!({ "name": name, "version": "1.0.0", "dependencies": { native: "1.0.0" } });
+            project.write(
+                &format!("packages/{name}/package.json"),
+                &manifest.to_string(),
+            );
+        }
+        project.nub(&["install"]);
+        let member = Project {
+            dir: project.dir.join("packages/a"),
+            home: project.home.clone(),
+        };
+        let built = |name: &str| {
+            let dir = project.dir.join("packages").join(name);
+            dir.join(format!("node_modules/native-{name}/built"))
+        };
+
+        let ignored = member.run(&["ignored-builds"]);
+        let ignored = String::from_utf8_lossy(&ignored.stdout);
+        let listed = ["a", "b"].map(|name| ignored.contains(&format!("native-{name}@1.0.0")));
+        assert_eq!(listed, [true, shared], "{ignored}");
+
+        let read = |file: &str| std::fs::read_to_string(project.dir.join(file)).unwrap();
+        let manifest = read("packages/a/package.json");
+        member.nub(&["approve-builds", "--all"]);
+        assert_eq!(read("packages/a/package.json"), manifest);
+        let settings = read("pnpm-workspace.yaml");
+        let approved = ["a", "b"].map(|name| settings.contains(&format!("native-{name}: true")));
+        assert_eq!(approved, [true, shared], "{settings}");
+        assert_eq!(["a", "b"].map(|name| built(name).exists()), [true, shared]);
+        let ignored = member.run(&["ignored-builds"]);
+        let ignored = String::from_utf8_lossy(&ignored.stdout);
+        assert_eq!(ignored.trim(), "No ignored builds.", "shared={shared}");
+
+        for name in ["a", "b"] {
+            let _ = std::fs::remove_file(built(name));
+        }
+        member.nub(&["rebuild"]);
+        assert_eq!(["a", "b"].map(|name| built(name).exists()), [true, false]);
+    }
 }
 
 /// `nub audit --fix=update` changes the lockfile that every project shares for the
