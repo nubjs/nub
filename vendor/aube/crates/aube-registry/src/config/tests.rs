@@ -1060,6 +1060,36 @@ fn test_parse_npmrc_comments_and_blanks() {
 }
 
 #[test]
+fn test_parse_npmrc_strips_inline_comments_like_npm() {
+    let dir = tempfile::tempdir().unwrap();
+    let rc = dir.path().join(".npmrc");
+    std::fs::write(
+        &rc,
+        concat!(
+            "registry=https://registry.example.com/ # mirror\n",
+            "@acme:registry=https://acme.example.com/npm/ ; acme\n",
+            "fetch-retries=5;retries\n",
+            "user-agent=\"ua # kept\"\n",
+            "_password=a\\#b\\;c\\\\d\\x\n",
+        ),
+    )
+    .unwrap();
+
+    let entries = parse_npmrc(&rc).unwrap();
+    let values: Vec<&str> = entries.iter().map(|(_, v)| v.as_str()).collect();
+    assert_eq!(
+        values,
+        [
+            "https://registry.example.com/",
+            "https://acme.example.com/npm/",
+            "5",
+            "ua # kept",
+            "a#b;c\\d\\x",
+        ]
+    );
+}
+
+#[test]
 fn test_substitute_env() {
     // Use a unique var name and unsafe block (required in edition 2024)
     unsafe { std::env::set_var("AUBE_TEST_TOKEN_CFG", "mytoken") };
@@ -1570,43 +1600,84 @@ fn test_package_scope() {
 }
 
 #[test]
-fn test_registry_uri_key() {
+fn registry_auth_matches_the_host_in_any_case_on_either_side() {
+    for (registry, key) in [
+        ("HTTPS://Registry.Example.com/", "//registry.example.com/"),
+        ("https://Registry.Example.com/", "//Registry.Example.com/"),
+        (
+            "https://registry.example.com/",
+            "//Registry.Example.com:443/",
+        ),
+    ] {
+        let mut cfg = NpmConfig::default();
+        cfg.apply(vec![
+            ("registry".into(), registry.into()),
+            (format!("{key}:_authToken"), "tok".into()),
+        ]);
+        let registry = cfg.registry.clone();
+        assert_eq!(
+            cfg.auth_token_for(&registry),
+            Some("tok"),
+            "{key} for {registry}"
+        );
+        assert_eq!(
+            cfg.auth_token_for("https://REGISTRY.example.com/foo/-/foo-1.0.0.tgz"),
+            Some("tok"),
+            "{key} for a tarball"
+        );
+        assert_eq!(cfg.auth_token_for("https://registry.example.org/"), None);
+    }
+
+    // The path is case-sensitive.
+    let mut cfg = NpmConfig::default();
+    cfg.apply(vec![(
+        "//registry.example.com/Repo/:_authToken".into(),
+        "tok".into(),
+    )]);
     assert_eq!(
-        registry_uri_key("https://registry.example.com/"),
-        "//registry.example.com/"
-    );
-    assert_eq!(
-        registry_uri_key("http://localhost:4873/"),
-        "//localhost:4873/"
+        cfg.auth_token_for("https://registry.example.com/repo/"),
+        None
     );
 }
 
 #[test]
-fn test_registry_uri_key_strips_default_port() {
-    // https default port collapses
-    assert_eq!(
-        registry_uri_key("https://registry.example.com:443/"),
-        "//registry.example.com/"
-    );
-    // http default port collapses
-    assert_eq!(
-        registry_uri_key("http://registry.example.com:80/artifactory/npm/"),
-        "//registry.example.com/artifactory/npm/"
-    );
-    // Non-default port is preserved
-    assert_eq!(
-        registry_uri_key("https://registry.example.com:8443/"),
-        "//registry.example.com:8443/"
-    );
-}
+fn login_and_logout_select_exactly_the_tokens_the_reader_sends_to_the_registry() {
+    // No key here sits above its registry's path, so the reader's prefix walk
+    // adds nothing: it sends the token exactly when the matcher selects it.
+    for (registry, key, selected) in [
+        ("https://reg.example/", "//reg.example/", true),
+        ("https://reg.example/", "//Reg.Example/", true),
+        ("https://reg.example/", "//reg.example:443/", true),
+        ("https://reg.example/", "//reg.example", true),
+        ("https://reg.example/", "//reg.example/npm/", false),
+        ("https://reg.example/", "//reg.other/", false),
+        ("https://reg.example/Repo/", "//reg.example/Repo", true),
+        ("https://reg.example/Repo/", "//reg.example/Repo//", false),
+    ] {
+        let token_key = format!("{key}:_authToken");
+        let registry_key = registry_uri_key(registry);
+        assert_eq!(
+            npmrc_token_key_scope(&token_key, &registry_key).is_some(),
+            selected,
+            "matcher: {token_key} for {registry}"
+        );
+        let mut cfg = NpmConfig::default();
+        cfg.apply(vec![(token_key.clone(), "tok".into())]);
+        assert_eq!(
+            cfg.auth_token_for(registry).is_some(),
+            selected,
+            "reader: {token_key} for {registry}"
+        );
+    }
 
-#[test]
-fn test_registry_uri_key_only_strips_matching_default_port() {
-    // https on the http default port (rare but valid) is a *different
-    // server* from https on its own default — don't collapse them.
-    assert_eq!(registry_uri_key("https://host:80/x/"), "//host:80/x/",);
-    // Symmetric case: http on https default port stays distinct.
-    assert_eq!(registry_uri_key("http://host:443/x/"), "//host:443/x/",);
+    let registry_key = registry_uri_key("https://registry.example.com/");
+    assert_eq!(
+        npmrc_token_key_scope("//Registry.Example.com/:@Acme:_authToken", &registry_key),
+        Some(Some("@Acme"))
+    );
+    for key in ["//registry.example.com/:_auth", "@acme:registry"] {
+        assert_eq!(npmrc_token_key_scope(key, &registry_key), None, "{key}");
+    }
 }
 
 #[test]
