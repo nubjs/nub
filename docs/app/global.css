@@ -106,11 +106,11 @@
    ("Package meta-manager" + `nub pm`, "Package manager" + `nub install`)
    sit comfortably on one line without wrapping. The gutter keeps the list and the table of
    contents off the window's edges where the columns fill it (64–82rem); the text column gives up
-   the width. 280px is the least that holds "Package meta-manager", its chip and its chevron on one
-   line; the list takes 16px more only from 90rem, where the grid's own margins cover it. */
+   the width. 284px holds "Package meta-manager", its chip and its chevron on one line with 3px to
+   spare; the list takes 12px more only from 90rem, where the grid's own margins cover it. */
 @media (min-width: 64rem) {
   #nd-docs-layout[data-dk-pages] {
-    --fd-sidebar-width: 280px !important;
+    --fd-sidebar-width: 284px !important;
     padding-inline: 2rem;
   }
 }
@@ -293,8 +293,15 @@
 /* Optical alignment for Encode Sans and Geist Mono, measured from the rendered ink (Darjeeling's
    default offsets target a higher cap band). Each pair is within 0.25px of level; re-measure after
    a Darjeeling sync. */
-.dk-search-field > svg {
+.dk-search-field > svg,
+.dk-search-head > svg {
   translate: 0 0;
+}
+.dk-search-row > svg {
+  translate: 0 0.5px;
+}
+[data-toc-popover-trigger] svg {
+  translate: 0 -0.25px;
 }
 .dk-search-field kbd > span {
   padding-top: 2px;

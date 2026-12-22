@@ -217,11 +217,11 @@ export function AIActions({
                 href={item.href}
                 target="_blank"
                 rel="noreferrer noopener"
-                className="inline-flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-[0.82rem] text-fd-foreground no-underline transition hover:bg-fd-accent hover:text-fd-accent-foreground"
+                className="inline-flex items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-[0.82rem] leading-5 text-fd-foreground no-underline transition hover:bg-fd-accent hover:text-fd-accent-foreground"
               >
-                <span className="text-fd-muted-foreground">{item.icon}</span>
+                <span className="-translate-y-[0.5px] text-fd-muted-foreground">{item.icon}</span>
                 <span>{item.title}</span>
-                <span className="ms-auto text-fd-muted-foreground">
+                <span className="ms-auto -translate-y-[0.5px] text-fd-muted-foreground">
                   <ExternalIcon />
                 </span>
               </a>
