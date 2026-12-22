@@ -121,7 +121,7 @@ runs:
           while :; do
             if [ -f "$dir/package.json" ]; then
               manifest="${manifest:-$dir/package.json}"
-              if grep -q '"workspaces"' "$dir/package.json" || { [ -f "$dir/pnpm-workspace.yaml" ] && [ -f "$dir/pnpm-lock.yaml" ]; }; then
+              if grep -Eq '"workspaces"[[:space:]]*:[[:space:]]*[[{]' "$dir/package.json" || { [ -f "$dir/pnpm-workspace.yaml" ] && [ -f "$dir/pnpm-lock.yaml" ]; }; then
                 manifest="$dir/package.json"
                 break
               fi
