@@ -129,7 +129,7 @@ aube generates this page from [`settings.toml`](https://github.com/aubepkg/aube/
 | [`runtimeInstaller`](#setting-runtimeinstaller) | `"auto" \| "mise" \| "aube"` | Who installs a missing runtime: Node.js versions and, with `managePackageManagerVersions`, pinned aube versions. |
 | [`runtimeOnFail`](#setting-runtimeonfail) | `"download" \| "error" \| "warn" \| "ignore"` | Override the `onFail` policy applied when the active Node.js doesn't satisfy the project's runtime requirement. |
 | [`savePrefix`](#setting-saveprefix) | `"^" \| "~" \| ""` | Version prefix used when installing a package. |
-| [`linkWorkspacePackages`](#setting-linkworkspacepackages) | `"false" \| "true" \| "deep"` | Resolve `aube add &lt;name&gt;` against local workspace siblings before falling back to the registry. |
+| [`linkWorkspacePackages`](#setting-linkworkspacepackages) | `"false" \| "true" \| "deep"` | Link workspace siblings to plain version ranges, and to `aube add &lt;name&gt;`. |
 | [`saveTypes`](#setting-savetypes) | `bool` | Also save the matching `@types/*` package when adding a dependency. |
 | [`saveWorkspaceProtocol`](#setting-saveworkspaceprotocol) | `"true" \| "false" \| "rolling"` | Spec form written to `package.json` when `aube add` resolves against a workspace sibling. |
 | [`tag`](#setting-tag) | `string` | Default dist-tag used by `aube add` without a version. |
@@ -2665,7 +2665,7 @@ Resolved from `.npmrc`. `--save-exact` overrides it to an empty prefix.
 
 ### `linkWorkspacePackages` {#setting-linkworkspacepackages}
 
-Resolve `aube add <name>` against local workspace siblings before falling back to the registry.
+Link workspace siblings to plain version ranges, and to `aube add <name>`.
 
 - Type: `"false" | "true" | "deep"`
 - Default: `"false"`
@@ -2685,9 +2685,13 @@ linked.
 
 Off by default to match pnpm 8+ — opt in via `pnpm-workspace.yaml`
 when you want every `aube add` to prefer the local copy of a sibling.
-aube's resolver already prefers workspace siblings on bare semver
-ranges at install time, including transitives, so pnpm's `"deep"`
-mode is accepted as an alias for the add-time manifest behavior.
+
+An install links the sibling a project's plain range (`^1.2.0`) meets both
+when this is on and when it isn't set, as npm, Yarn 1 and Bun do. Set it to
+`false` to take the registry's copy there, so that only `workspace:` links.
+With `"deep"`, the dependencies of installed packages link siblings too.
+A sibling that meets the range links even when the registry has a newer
+version, as with pnpm's `preferWorkspacePackages`.
 
 ### `saveTypes` {#setting-savetypes}
 

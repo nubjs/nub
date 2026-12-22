@@ -100,6 +100,9 @@ const graph = {
   ),
   '"ui": "^1.0.0" by default': linked("^1.0.0", ""),
   '"ui": "workspace:*" by default': linked("workspace:*", ""),
+  '"ui": "^1.0.0", linkWorkspacePackages: false': linked("^1.0.0", "linkWorkspacePackages: false\n"),
+  '"ui": "workspace:*", linkWorkspacePackages: false': linked("workspace:*", "linkWorkspacePackages: false\n"),
+  '"ui": "^1.0.0", linkWorkspacePackages: deep': linked("^1.0.0", "linkWorkspacePackages: deep\n"),
   // The section it is declared in.
   ...Object.fromEntries(
     ["devDependencies", "optionalDependencies", "peerDependencies"].map((section) => [

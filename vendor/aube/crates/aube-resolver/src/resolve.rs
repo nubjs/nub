@@ -125,7 +125,7 @@ impl Resolver {
         range: &str,
         workspace_packages: &HashMap<String, String>,
     ) -> bool {
-        let workspace_hit = self.unlinked_workspace_root.as_deref() != Some(name)
+        let workspace_hit = self.links_plain_range(name)
             && workspace_packages
                 .get(name)
                 .is_some_and(|ws_v| version_satisfies(ws_v, range));
@@ -136,6 +136,12 @@ impl Resolver {
             && !is_non_registry_specifier(range)
             && !self.overrides.contains_key(name)
             && !workspace_hit
+    }
+
+    /// Whether a plain range that the project `name` meets links it.
+    pub(crate) fn links_plain_range(&self, name: &str) -> bool {
+        let root = self.workspace_root_name.as_deref() == Some(name);
+        self.plain_ranges.link(root)
     }
 
     /// Whether an override decides `name`, for which the project at `path` asks

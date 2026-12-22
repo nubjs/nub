@@ -143,13 +143,13 @@ use materialize::{
     plan_virtual_store, spawn_gvs_prewarm_unless_reset_pending,
 };
 pub(crate) use settings::PeerDependencyRules;
+pub(crate) use settings::declared_overrides;
 pub(crate) use settings::resolve_catalog_prune;
 pub(crate) use settings::resolve_minimum_release_age;
 pub(crate) use settings::{
     ResolverConfigInputs, configure_resolver, finalize_lockfile_graph, links_bare_directories,
     resolve_dependency_policy,
 };
-pub(crate) use settings::{declared_overrides, root_is_unlinked};
 pub(crate) use side_effects_cache::{
     SideEffectsCacheConfig, SideEffectsCacheLocation, build_ended, cached_builds,
     remove_cached_builds, side_effects_cache_root, unused_for,
@@ -899,7 +899,7 @@ async fn run_inner(
     let strict_store_integrity_setting = settings::resolve_strict_store_integrity(&settings_ctx);
     let lockfile_parse_options = aube_lockfile::ParseOptions {
         strict_store_integrity: strict_store_integrity_setting,
-        plain_range_links: settings::plain_range_links(&settings_ctx),
+        plain_ranges: super::plain_ranges(&settings_ctx),
     };
     // An embedding host (mise, or a wrapper) can describe how Node is
     // invoked for lifecycle scripts. Seed it into the scoped runtime slot

@@ -2794,11 +2794,11 @@ sources.workspaceYaml = ["saveExact"]
 examples = []
 
 [linkWorkspacePackages]
-description = "Resolve `aube add <name>` against local workspace siblings before falling back to the registry."
+description = "Link workspace siblings to plain version ranges, and to `aube add <name>`."
 type = '"false" | "true" | "deep"'
 default = "\"false\""
-# Unset, an install links a project to a plain range that its version meets. An
-# explicit `false` has to be told from that.
+# An install links siblings when nothing is set, so it has to tell that from
+# an explicit `false`.
 explicitAccessor = true
 docs = """
 When `true` or `"deep"`, `aube add <name>` checks the workspace for
@@ -2813,9 +2813,13 @@ linked.
 
 Off by default to match pnpm 8+ — opt in via `pnpm-workspace.yaml`
 when you want every `aube add` to prefer the local copy of a sibling.
-aube's resolver already prefers workspace siblings on bare semver
-ranges at install time, including transitives, so pnpm's `"deep"`
-mode is accepted as an alias for the add-time manifest behavior.
+
+An install links the sibling a project's plain range (`^1.2.0`) meets both
+when this is on and when it isn't set, as npm, Yarn 1 and Bun do. Set it to
+`false` to take the registry's copy there, so that only `workspace:` links.
+With `"deep"`, the dependencies of installed packages link siblings too.
+A sibling that meets the range links even when the registry has a newer
+version, as with pnpm's `preferWorkspacePackages`.
 """
 sources.cli = []
 sources.env = [

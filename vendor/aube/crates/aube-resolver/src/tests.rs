@@ -7064,13 +7064,15 @@ async fn a_registry_packages_dependency_named_like_a_member_comes_from_the_regis
 // npm, Yarn and Bun link the members to one another and the root to nobody. A
 // published copy at the root's own version stays apart from the root.
 #[tokio::test]
-async fn a_plain_range_never_links_the_unlinked_root() {
-    let resolve = async |unlinked: Option<&str>| {
+async fn a_plain_range_links_the_projects_its_setting_names() {
+    use aube_util::pkg::PlainRanges;
+    let resolve = async |plain_ranges| {
         let client = Arc::new(aube_registry::client::RegistryClient::new(
             "http://127.0.0.1:0",
         ));
-        let mut resolver =
-            Resolver::new(client).with_unlinked_workspace_root(unlinked.map(str::to_string));
+        let mut resolver = Resolver::new(client)
+            .with_plain_ranges(plain_ranges)
+            .with_workspace_root_name(Some("top".to_string()));
         for name in ["top", "member"] {
             let packument = make_packument(name, &["2.0.0", "2.1.0"], "2.1.0");
             resolver.cache.insert(name.to_string(), packument);
@@ -7106,10 +7108,14 @@ async fn a_plain_range_never_links_the_unlinked_root() {
     };
 
     assert_eq!(
-        resolve(Some("top")).await,
+        resolve(PlainRanges::Registry).await,
+        ["registry", "registry", "link", "registry"]
+    );
+    assert_eq!(
+        resolve(PlainRanges::Members).await,
         ["registry", "registry", "link", "link"]
     );
-    assert_eq!(resolve(None).await, ["link"; 4]);
+    assert_eq!(resolve(PlainRanges::Projects).await, ["link"; 4]);
 }
 
 // A local package is first-party code: its dependency on a member links, and

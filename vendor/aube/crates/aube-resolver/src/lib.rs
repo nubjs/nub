@@ -164,6 +164,8 @@ pub struct Resolver {
     /// dropped before enqueueing — the resolver never fetches or locks it.
     /// Mirrors pnpm's `createOptionalDependenciesRemover` read-package hook.
     ignored_optional_dependencies: BTreeSet<String>,
+    /// See [`Resolver::with_plain_ranges`].
+    plain_ranges: aube_util::pkg::PlainRanges,
     /// pnpm's `resolution-mode`.
     resolution_mode: ResolutionMode,
     /// Project root used to resolve `file:` / `link:` paths to the
@@ -180,8 +182,8 @@ pub struct Resolver {
     /// are overlaid on top, so a caller passing the full set is
     /// unaffected.
     workspace_member_importers: BTreeMap<String, String>,
-    /// See [`Resolver::with_unlinked_workspace_root`].
-    unlinked_workspace_root: Option<String>,
+    /// See [`Resolver::with_workspace_root_name`].
+    workspace_root_name: Option<String>,
     /// When true, resolver-time `exec:` generators are blocked the
     /// same way fetch-time execution is blocked.
     ignore_scripts: bool,

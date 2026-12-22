@@ -427,20 +427,32 @@ pub(crate) fn workspace_linking(
 ) -> miette::Result<aube_workspace::graph::Linking> {
     let manifest = aube_manifest::PackageJson::from_path(&workspace_root.join("package.json"))
         .unwrap_or_default();
-    let (mut overrides, unlinked_root) = super::with_settings_ctx(workspace_root, |ctx| {
+    let (mut overrides, plain_ranges) = super::with_settings_ctx(workspace_root, |ctx| {
         let overrides = super::install::declared_overrides(ctx, &manifest);
-        (overrides, super::install::root_is_unlinked(ctx))
+        (overrides, plain_ranges(ctx))
     });
     manifest.resolve_override_refs(&mut overrides);
     Ok(aube_workspace::graph::Linking {
         catalogs: super::discover_catalogs(workspace_root)?,
-        unlinked_root,
+        plain_ranges,
         overrides: aube_workspace::graph::Overrides {
             rules: aube_util::overrides::compile(&overrides),
             selection: aube_util::engine_context().override_selections[0],
             root: base.to_path_buf(),
         },
     })
+}
+
+/// `linkWorkspacePackages` as an install follows it.
+pub(crate) fn plain_ranges(ctx: &aube_settings::ResolveCtx<'_>) -> aube_util::pkg::PlainRanges {
+    use aube_settings::resolved::LinkWorkspacePackages as Setting;
+    use aube_util::pkg::PlainRanges;
+    match aube_settings::resolved::link_workspace_packages_explicit(ctx) {
+        Some(Setting::False) => PlainRanges::Registry,
+        Some(Setting::True) => PlainRanges::Projects,
+        Some(Setting::Deep) => PlainRanges::ProjectsDeep,
+        None => PlainRanges::Members,
+    }
 }
 
 /// [`select_projects`] with the graph that orders what it selected.

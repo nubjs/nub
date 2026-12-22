@@ -462,7 +462,9 @@ struct Project {
 
 impl Project {
     fn write(&self, file: &str, text: &str) {
-        std::fs::write(self.dir.join(file), text).unwrap();
+        let path = self.dir.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
     }
 
     fn nub(&self, args: &[&str]) -> String {
@@ -6255,6 +6257,75 @@ fn an_audit_fix_stays_in_the_line_it_replaces() {
         project.nub(&["install", "--no-frozen-lockfile"]);
         for (name, version) in loads {
             assert_eq!(project.load(name), *version, "{manager} {loads:?}");
+        }
+    }
+}
+
+/// `false` leaves a plain range to the registry, and `deep` links the member
+/// for an installed package too. Unset, Nub links what the projects declare.
+#[test]
+fn link_workspace_packages_decides_what_a_plain_range_gets() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "ui@1.2.3",
+            source: "module.exports = 'registry';",
+            ..Default::default()
+        },
+        Package {
+            spec: "tool@1.0.0",
+            dependencies: &["ui@^1.0.0"],
+            source: "module.exports = require('ui');",
+            ..Default::default()
+        },
+    ]);
+    for (setting, app, tool, pinned) in [
+        ("", "member", "registry", "member"),
+        (
+            "linkWorkspacePackages: true",
+            "member",
+            "registry",
+            "member",
+        ),
+        ("linkWorkspacePackages: deep", "member", "member", "member"),
+        (
+            "linkWorkspacePackages: false",
+            "registry",
+            "registry",
+            "member",
+        ),
+    ] {
+        let project = registry.project();
+        project.write(
+            "package.json",
+            r#"{ "name": "root", "private": true, "packageManager": "pnpm@10.34.10" }"#,
+        );
+        let yaml = format!("packages: [\"packages/*\"]\n{setting}\n");
+        project.write("pnpm-workspace.yaml", &yaml);
+        project.write(
+            "packages/ui/package.json",
+            r#"{ "name": "ui", "version": "1.2.3" }"#,
+        );
+        project.write("packages/ui/index.js", "module.exports = 'member';");
+        for (dir, name, spec) in [
+            ("app", "ui", "^1.0.0"),
+            ("cli", "tool", "1.0.0"),
+            ("pinned", "ui", "workspace:^1.0.0"),
+        ] {
+            let manifest =
+                json!({ "name": dir, "version": "1.0.0", "dependencies": { name: spec } });
+            project.write(
+                &format!("packages/{dir}/package.json"),
+                &manifest.to_string(),
+            );
+            let source = format!("module.exports = require({name:?});");
+            project.write(&format!("packages/{dir}/index.js"), &source);
+        }
+        for args in [&["install"][..], &["install", "--frozen-lockfile"]] {
+            project.nub(args);
+            for (dir, gets) in [("app", app), ("cli", tool), ("pinned", pinned)] {
+                let got = project.load(&format!("./packages/{dir}"));
+                assert_eq!(got, gets, "{setting:?}, {dir}, {args:?}");
+            }
         }
     }
 }

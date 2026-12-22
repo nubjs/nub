@@ -152,6 +152,33 @@ pub fn parse_workspace_spec(spec: &str) -> Option<WorkspaceSpec<'_>> {
     Some(WorkspaceSpec::Range(tail))
 }
 
+/// Which project of its workspace a plain range (`^1.0.0`, not `workspace:`) links
+/// when the project's version meets it: `linkWorkspacePackages`, or what an install
+/// does without it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PlainRanges {
+    /// None. The range asks for the registry's package (`false`).
+    Registry,
+    /// Every one but the root, as in npm, Yarn 1 and Bun.
+    #[default]
+    Members,
+    /// Every one (`true`).
+    Projects,
+    /// Every one, for the dependencies of installed packages too (`deep`).
+    ProjectsDeep,
+}
+
+impl PlainRanges {
+    /// Whether a project gets the link. `root` says it is the workspace's root.
+    pub fn link(self, root: bool) -> bool {
+        match self {
+            Self::Registry => false,
+            Self::Members => !root,
+            Self::Projects | Self::ProjectsDeep => true,
+        }
+    }
+}
+
 /// Whether an importer's dependency on a workspace member's name gets the
 /// member, rather than the registry's package. `workspace` says the range
 /// followed the `workspace:` protocol, and `satisfies` whether the member's

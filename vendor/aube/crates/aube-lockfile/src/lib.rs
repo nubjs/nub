@@ -19,7 +19,7 @@ pub use detect::{
 };
 pub use drift::DriftStatus;
 pub use io::{
-    Error, LockfileKind, ParseOptions, PlainRangeLinks, active_lockfile_has_conflict_markers,
+    Error, LockfileKind, ParseOptions, active_lockfile_has_conflict_markers,
     aube_lock_filename, build_canonical_map, detect_existing_lockfile_kind, lockfile_to_read,
     parse_for_import, parse_json, parse_lockfile, parse_lockfile_with_kind,
     parse_lockfile_with_kind_and_options, pnpm_lock_filename, read_lockfile,

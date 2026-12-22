@@ -45,7 +45,7 @@ use aube_registry::NetworkMode;
 use aube_util::PeerHoisting;
 use aube_util::adaptive::{AdaptiveLimit, PersistentState};
 use aube_util::overrides::{Above, Blocks};
-use aube_util::pkg::{WorkspaceSpec, parse_workspace_spec, strip_alias_prefix};
+use aube_util::pkg::{PlainRanges, WorkspaceSpec, parse_workspace_spec, strip_alias_prefix};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -998,16 +998,17 @@ impl<'a> ResolveDriver<'a> {
             return self.handle_local_source_task(task).await;
         }
 
-        // A member stands in only for what an importer declares: a package's own
-        // semver dependency on that name comes from the registry, as with pnpm's
-        // default `linkWorkspacePackagesDepth`. A local package is first-party
-        // code, so its dependency still links.
+        // A member stands in only for what an importer declares, unless
+        // `linkWorkspacePackages` is `deep`: a package's own semver dependency on
+        // that name comes from the registry. A local package is first-party code,
+        // so its dependency still links.
         let parent_is_local = task
             .parent
             .as_ref()
             .and_then(|parent| self.resolved.get(parent))
             .is_some_and(|parent| parent.local_source.is_some());
-        if (task.is_root || task.range.starts_with("workspace:") || parent_is_local)
+        let deep = self.resolver.plain_ranges == PlainRanges::ProjectsDeep;
+        if (task.is_root || task.range.starts_with("workspace:") || parent_is_local || deep)
             && self.try_workspace_link(&task)
         {
             return Ok(());
@@ -3135,10 +3136,9 @@ impl<'a> ResolveDriver<'a> {
     /// workspace peer — e.g. `@vitejs/plugin-vue`'s `vue` peer recorded
     /// as `vue@link:packages/vue` when the importer declares `vue` as a
     /// workspace dep); and a bare semver range whose name matches a
-    /// workspace package whose version satisfies the range (yarn-v1 /
-    /// npm / bun default), except the root's (see
-    /// [`Resolver::with_unlinked_workspace_root`](crate::Resolver::with_unlinked_workspace_root)).
-    /// Returns true when the task was wired to the local workspace copy.
+    /// workspace package whose version satisfies the range, where
+    /// [`PlainRanges`] links that one. Returns true when the task was wired to the
+    /// local workspace copy.
     fn try_workspace_link(&mut self, task: &ResolveTask) -> bool {
         // `"ui": "npm:other@1"` asks for `other`, whichever member its key names.
         if task
@@ -3167,8 +3167,10 @@ impl<'a> ResolveDriver<'a> {
             // NON-member out of this branch — those still flow to
             // `handle_local_source_task` and the exotic-subdep guard.
             None if task.range.starts_with("link:") || task.range.starts_with("portal:") => true,
-            None if self.resolver.unlinked_workspace_root.as_ref() == Some(&task.name) => false,
-            None => range_binds_member(ws_version, &task.range, false),
+            None => {
+                self.resolver.links_plain_range(&task.name)
+                    && range_binds_member(ws_version, &task.range, false)
+            }
         };
         if !matches {
             return false;

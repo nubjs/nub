@@ -2,12 +2,13 @@
 //! gets them back.
 
 use crate::{
-    DirectDep, LocalSource, LockedPackage, LockfileGraph, PlainRangeLinks, Projects,
+    DirectDep, LocalSource, LockedPackage, LockfileGraph, Projects,
     SectionPrecedence,
 };
 use aube_manifest::PackageJson;
 use aube_util::overrides::{Above, Blocks};
 use aube_util::path::normalize_lexical;
+use aube_util::pkg::PlainRanges;
 use std::path::{Path, PathBuf};
 
 /// Whether pnpm records a linked dependency declared as `specifier`
@@ -23,7 +24,7 @@ pub(super) fn is_recorded(specifier: &str) -> bool {
 pub(super) fn restore(
     graph: &mut LockfileGraph,
     lockfile_dir: &Path,
-    plain_range_links: PlainRangeLinks,
+    plain_ranges: PlainRanges,
 ) {
     if !graph.settings.exclude_links_from_lockfile {
         return;
@@ -49,12 +50,7 @@ pub(super) fn restore(
     // The project a plain range was linked to: a published package has a row.
     let linked = |name: &str, range: &str| {
         let (dir, project) = manifests.iter().find(|(dir, it)| {
-            let links = match plain_range_links {
-                PlainRangeLinks::Never => false,
-                PlainRangeLinks::Members => dir != ".",
-                PlainRangeLinks::Every => true,
-            };
-            links && it.name.as_deref() == Some(name)
+            plain_ranges.link(dir == ".") && it.name.as_deref() == Some(name)
         })?;
         let version = project.version.as_deref().unwrap_or("0.0.0");
         (range.is_empty() || range == "*" || crate::yarn::version_satisfies(version, range))
