@@ -597,8 +597,8 @@ pub struct WorkspaceConfig {
     #[serde(default)]
     pub dedupe_peer_dependents: Option<bool>,
 
-    /// Emit peer suffixes as `(version)` instead of `(name@version)`
-    /// in the lockfile. Default: false.
+    /// Leave the peers of peers out of the peer suffixes in the lockfile.
+    /// Default: false.
     #[serde(default)]
     pub dedupe_peers: Option<bool>,
 

@@ -101,7 +101,6 @@ const NOT_READ: &[(&str, &[&str])] = &[
             "initAuthorUrl",
             "initLicense",
             "initVersion",
-            "injectWorkspacePackages",
             "legacyDirFiltering",
             "maxTarballUnpackedSize",
             "mergeGitBranchLockfiles",

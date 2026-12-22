@@ -117,8 +117,16 @@ pub fn empty_lockfile_object(importer_ids: &[String], settings: &LockfileSetting
         "peersSuffixMaxLength".to_string(),
         Value::Number(settings.peers_suffix_max_length.into()),
     );
-    if settings.dedupe_peers {
-        settings_map.insert("dedupePeers".to_string(), Value::Bool(true));
+    for (name, set) in [
+        ("dedupePeers", settings.dedupe_peers),
+        (
+            "injectWorkspacePackages",
+            settings.inject_workspace_packages,
+        ),
+    ] {
+        if set {
+            settings_map.insert(name.to_string(), Value::Bool(true));
+        }
     }
     Value::Object(Map::from_iter([
         (

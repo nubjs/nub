@@ -65,6 +65,7 @@ impl Resolver {
             peers_suffix_max_length: 1000,
             dedupe_peer_dependents: true,
             dedupe_peers: false,
+            recorded_settings: Default::default(),
             peer_hoisting: aube_util::engine_context().peer_hoisting,
             resolve_peers_from_workspace_root: true,
             lockfile_per_project: false,
@@ -128,6 +129,7 @@ impl Resolver {
                 peers_suffix_max_length: 1000,
                 dedupe_peer_dependents: true,
                 dedupe_peers: false,
+                recorded_settings: Default::default(),
                 peer_hoisting: aube_util::engine_context().peer_hoisting,
                 resolve_peers_from_workspace_root: true,
                 lockfile_per_project: false,
@@ -243,6 +245,13 @@ impl Resolver {
     /// command.
     pub fn with_dedupe_peers(mut self, value: bool) -> Self {
         self.dedupe_peers = value;
+        self
+    }
+
+    /// The lockfile's header as the project's settings make it, for the lines that
+    /// change nothing about a resolve here.
+    pub fn with_recorded_settings(mut self, value: aube_lockfile::LockfileSettings) -> Self {
+        self.recorded_settings = value;
         self
     }
 

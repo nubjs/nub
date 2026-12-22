@@ -602,7 +602,9 @@ fn peers_drift(
             settings.peers_suffix_max_length,
         )
     };
-    if recorded(&graph.settings) != recorded(settings) {
+    // A setting switched on asks for copies, which this engine can't add.
+    let dropped = graph.settings.inject_workspace_packages && !settings.inject_workspace_packages;
+    if dropped || recorded(&graph.settings) != recorded(settings) {
         return Some("the settings in the lockfile's header changed".to_string());
     }
     // A removal, a hook or a link that isn't written can each account for a

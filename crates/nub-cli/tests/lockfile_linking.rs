@@ -5498,3 +5498,74 @@ fn a_pnpm_lockfile_records_peers_as_pnpm_does() {
     project.nub(&["install", "--frozen-lockfile"]);
     assert_eq!(lockfile(), older);
 }
+
+/// pnpm records `injectWorkspacePackages`, and its frozen install refuses a
+/// lockfile without the line. The line also says that each project has the copies
+/// it needs, so it goes where Nub writes a link in place of one.
+#[test]
+fn a_pnpm_lockfile_keeps_the_line_for_injected_projects_until_a_copy_is_lost() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "lib@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "extra@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    let project = registry.project();
+    let root = json!({
+        "name": "root", "version": "1.0.0", "private": true, "packageManager": "pnpm@11.29.1",
+        "dependencies": ranges(&["lib@1.0.0"]),
+    });
+    let root = root.to_string();
+    project.write("package.json", &root);
+    project.write(
+        "pnpm-workspace.yaml",
+        "packages: [app, ui]\ninjectWorkspacePackages: true\n",
+    );
+    for (name, manifest) in [
+        ("ui", json!({ "name": "ui", "version": "1.0.0" })),
+        (
+            "app",
+            json!({ "name": "app", "dependencies": { "ui": "workspace:*" } }),
+        ),
+    ] {
+        std::fs::create_dir(project.dir.join(name)).unwrap();
+        project.write(&format!("{name}/package.json"), &manifest.to_string());
+    }
+    let lockfile = || std::fs::read_to_string(project.dir.join("pnpm-lock.yaml")).unwrap();
+    let above = "\n  excludeLinksFromLockfile: false\n";
+    let with_line = format!("{above}  injectWorkspacePackages: true\n");
+
+    project.nub(&["install", "--no-frozen-lockfile"]);
+    let fresh = lockfile();
+    assert!(!fresh.contains(&with_line), "{fresh}");
+    let linked = fresh.replace(above, &with_line);
+    let copied = linked
+        .replace("version: link:../ui\n", "version: file:ui\n")
+        .replace(
+            "\npackages:\n",
+            "\npackages:\n\n  ui@file:ui:\n    resolution: {directory: ui, type: directory}\n",
+        )
+        .replace("\nsnapshots:\n", "\nsnapshots:\n\n  ui@file:ui: {}\n");
+    assert_eq!(copied.matches("file:ui").count(), 3, "{copied}");
+
+    for (recorded, keeps) in [(&linked, true), (&copied, false)] {
+        project.write("package.json", &root);
+        project.write("pnpm-lock.yaml", recorded);
+        project.nub(&["install", "--frozen-lockfile"]);
+        project.nub_shared_store(&["add", "-w", "extra@1.0.0"]);
+        let added = lockfile();
+        assert!(added.contains("  extra@1.0.0:"), "{added}");
+        assert!(added.contains("version: link:../ui\n"), "{added}");
+        assert_eq!(added.contains(&with_line), keeps, "{added}");
+    }
+
+    project.write("package.json", &root);
+    project.write("pnpm-lock.yaml", &linked);
+    project.write("pnpm-workspace.yaml", "packages: [app, ui]\n");
+    project.nub_shared_store(&["install"]);
+    assert_eq!(lockfile(), fresh);
+}

@@ -547,6 +547,7 @@ pub(crate) fn recorded_settings(
         exclude_links_from_lockfile: resolve_exclude_links_from_lockfile(ctx),
         dedupe_peers: resolve_dedupe_peers(ctx),
         peers_suffix_max_length: aube_settings::resolved::peers_suffix_max_length(ctx),
+        inject_workspace_packages: aube_settings::resolved::inject_workspace_packages(ctx),
         ..Default::default()
     }
 }
@@ -1488,6 +1489,7 @@ pub(crate) fn configure_resolver(
         .with_exclude_links_from_lockfile(exclude_links_from_lockfile)
         .with_dedupe_peer_dependents(dedupe_peer_dependents)
         .with_dedupe_peers(dedupe_peers)
+        .with_recorded_settings(recorded_settings(settings_ctx))
         .with_resolve_peers_from_workspace_root(resolve_peers_from_workspace_root_opt)
         .with_lockfile_per_project(resolve_lockfile_per_project(settings_ctx))
         .with_registry_supports_time_field(registry_supports_time_field)

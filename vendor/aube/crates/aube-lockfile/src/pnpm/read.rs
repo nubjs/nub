@@ -1381,6 +1381,7 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
             exclude_links_from_lockfile: s.exclude_links_from_lockfile.unwrap_or(false),
             dedupe_peers: s.dedupe_peers.unwrap_or(false),
             peers_suffix_max_length: s.peers_suffix_max_length.unwrap_or(1000),
+            inject_workspace_packages: s.inject_workspace_packages.unwrap_or(false),
             lockfile_include_tarball_url: s.lockfile_include_tarball_url.unwrap_or(false),
         })
         .unwrap_or_default();

@@ -3,7 +3,9 @@ use super::dep_path::{
     version_to_dep_path,
 };
 use super::format::to_pnpm_yaml;
-use crate::{DepType, Error, LocalSource, LockfileGraph, LockfileSettings, link_from_importer};
+use crate::{
+    DepType, Error, LocalSource, LockedPackage, LockfileGraph, LockfileSettings, link_from_importer,
+};
 use aube_manifest::PackageJson;
 use aube_util::overrides::OverrideMap;
 use serde::Serialize;
@@ -48,6 +50,19 @@ fn with_patch_hash(value: &str, hash: Option<&str>) -> String {
         &bare[..suffix_at],
         &bare[suffix_at..]
     )
+}
+
+/// The version of a catalog entry is the one the project that uses it has, and
+/// pnpm refuses a lockfile where the two differ. A path has none: it starts at the
+/// project, so the entry repeats its own specifier.
+fn version_in_catalog(pkg: &LockedPackage) -> Option<String> {
+    match &pkg.local_source {
+        None => Some(pkg.version.clone()),
+        Some(remote @ (LocalSource::Git(_) | LocalSource::RemoteTarball(_))) => {
+            Some(remote.pnpm_specifier())
+        }
+        Some(_) => None,
+    }
 }
 
 #[cfg(test)]
@@ -254,6 +269,7 @@ pub(super) fn build(
         _ => local.pnpm_specifier(),
     };
     let mut importers = BTreeMap::new();
+    let mut catalog_versions = BTreeMap::new();
     let exclude_links = graph.settings.exclude_links_from_lockfile;
     for (importer_path, deps) in &graph.importers {
         let mut importer = WritableImporter::default();
@@ -322,6 +338,18 @@ pub(super) fn build(
                 .as_deref()
                 .or(manifest_specifier)
                 .unwrap_or("*");
+            if let Some(catalog) = specifier.strip_prefix("catalog:") {
+                let catalog = if catalog.is_empty() {
+                    "default"
+                } else {
+                    catalog
+                };
+                let version = graph
+                    .packages
+                    .get(&dep.dep_path)
+                    .and_then(version_in_catalog);
+                catalog_versions.insert((catalog, dep.name.as_str()), version);
+            }
             if exclude_links
                 && !super::excluded_links::is_recorded(specifier)
                 && (workspace_link_dir.is_some()
@@ -913,11 +941,16 @@ pub(super) fn build(
                     let inner: BTreeMap<String, WritableCatalogEntry> = entries
                         .iter()
                         .map(|(pkg, e)| {
+                            let version = match catalog_versions.get(&(name.as_str(), pkg.as_str()))
+                            {
+                                Some(version) => version.as_ref().unwrap_or(&e.specifier),
+                                None => &e.version,
+                            };
                             (
                                 pkg.clone(),
                                 WritableCatalogEntry {
                                     specifier: e.specifier.clone(),
-                                    version: e.version.clone(),
+                                    version: version.clone(),
                                 },
                             )
                         })
@@ -933,6 +966,7 @@ pub(super) fn build(
         settings: WritableSettings {
             auto_install_peers: graph.settings.auto_install_peers,
             exclude_links_from_lockfile: graph.settings.exclude_links_from_lockfile,
+            inject_workspace_packages: graph.settings.inject_workspace_packages,
             dedupe_peers: graph.settings.dedupe_peers,
             peers_suffix_max_length: Some(graph.settings.peers_suffix_max_length)
                 .filter(|max| *max != LockfileSettings::default().peers_suffix_max_length),
@@ -1167,6 +1201,8 @@ struct WritableSettings {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     dedupe_peers: bool,
     exclude_links_from_lockfile: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    inject_workspace_packages: bool,
     /// Written only when it isn't pnpm's default.
     #[serde(skip_serializing_if = "Option::is_none")]
     peers_suffix_max_length: Option<u64>,

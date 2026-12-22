@@ -277,6 +277,8 @@ pub struct Resolver {
     /// pnpm's `dedupe-peers`. When true, a peer suffix names each peer
     /// without the peers that peer resolved itself. Defaults to false.
     dedupe_peers: bool,
+    /// See [`Self::with_recorded_settings`].
+    recorded_settings: aube_lockfile::LockfileSettings,
     /// See [`PeerContextOptions::hoisting`]. Under [`PeerHoisting::Pnpm10`], a
     /// lockfile package that may hold a peer named only in `peerDependenciesMeta`
     /// also goes back to its packument, since a lockfile records one like a

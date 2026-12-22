@@ -96,6 +96,7 @@ aube generates this page from [`settings.toml`](https://github.com/aubepkg/aube/
 | [`autoInstallPeers`](#setting-autoinstallpeers) | `bool` | Automatically install missing peer dependencies. |
 | [`dedupePeerDependents`](#setting-dedupepeerdependents) | `bool` | Deduplicate packages that have peer dependencies. |
 | [`dedupePeers`](#setting-dedupepeers) | `bool` | Leave the peers of peers out of the peer suffixes in the lockfile. |
+| [`injectWorkspacePackages`](#setting-injectworkspacepackages) | `bool` | Keep pnpm's record of this setting in the lockfile's header. |
 | [`strictPeerDependencies`](#setting-strictpeerdependencies) | `bool` | Fail if peer dependencies are missing or invalid. |
 | [`resolvePeersFromWorkspaceRoot`](#setting-resolvepeersfromworkspaceroot) | `bool` | Use root workspace dependencies for peer resolution. |
 | [`peerDependencyRules.ignoreMissing`](#setting-peerdependencyrules-ignoremissing) | `list<string>` | Suppress warnings for specific missing peer dependencies. |
@@ -2061,6 +2062,23 @@ When true, a peer suffix names each peer without the peers that peer
 resolved itself: `(react-dom@18.2.0)(react@18.2.0)` instead of
 `(react-dom@18.2.0(react@18.2.0))(react@18.2.0)`. Copies of a package
 that differ in nothing else become one.
+
+### `injectWorkspacePackages` {#setting-injectworkspacepackages}
+
+Keep pnpm's record of this setting in the lockfile's header.
+
+- Type: `bool`
+- Default: `false`
+- Environment: `npm_config_inject_workspace_packages`, `NPM_CONFIG_INJECT_WORKSPACE_PACKAGES`, `AUBE_INJECT_WORKSPACE_PACKAGES`
+- .npmrc keys: `inject-workspace-packages`, `injectWorkspacePackages`
+- Workspace YAML keys: `injectWorkspacePackages`
+
+pnpm gives a project a copy of another workspace project it depends on,
+where the two resolve their peers differently, and records the setting
+in the lockfile's header. aube always links workspace projects. It
+keeps the line when the lockfile holds no such copy, so that pnpm
+accepts the file, and otherwise drops it, so that pnpm adds its copies
+on the next install.
 
 ### `strictPeerDependencies` {#setting-strictpeerdependencies}
 

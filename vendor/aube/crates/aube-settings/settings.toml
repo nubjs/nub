@@ -2132,6 +2132,24 @@ sources.npmrc = ["dedupePeers"]
 sources.workspaceYaml = ["dedupePeers"]
 examples = []
 
+[injectWorkspacePackages]
+description = "Keep pnpm's record of this setting in the lockfile's header."
+type = "bool"
+default = "false"
+docs = """
+pnpm gives a project a copy of another workspace project it depends on,
+where the two resolve their peers differently, and records the setting
+in the lockfile's header. aube always links workspace projects. It
+keeps the line when the lockfile holds no such copy, so that pnpm
+accepts the file, and otherwise drops it, so that pnpm adds its copies
+on the next install.
+"""
+sources.cli = []
+sources.env = ["npm_config_inject_workspace_packages", "NPM_CONFIG_INJECT_WORKSPACE_PACKAGES", "AUBE_INJECT_WORKSPACE_PACKAGES"]
+sources.npmrc = ["inject-workspace-packages", "injectWorkspacePackages"]
+sources.workspaceYaml = ["injectWorkspacePackages"]
+examples = []
+
 [strictPeerDependencies]
 description = "Fail if peer dependencies are missing or invalid."
 type = "bool"
