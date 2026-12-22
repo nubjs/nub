@@ -6,7 +6,8 @@ use super::source::{
     resolve_nested_bun, split_ident,
 };
 use crate::{
-    DepType, DirectDep, Error, LockedPackage, LockfileGraph, PeerDepMeta, version_protocol,
+    DepType, DirectDep, Error, LocalSource, LockedPackage, LockfileGraph, PeerDepMeta,
+    version_protocol,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -79,7 +80,7 @@ pub fn parse(path: &Path) -> Result<LockfileGraph, Error> {
         .map(String::as_str)
         .collect();
 
-    // First pass: parse (name, version) for each entry. bun.lock keys look
+    // First pass: parse (name, graph key) for each entry. bun.lock keys look
     // like the package name ("foo") for the hoisted version, or a nested
     // path ("parent/foo") when multiple versions exist.
     let mut key_info: BTreeMap<String, (String, String)> = BTreeMap::new();
@@ -158,9 +159,14 @@ pub fn parse(path: &Path) -> Result<LockfileGraph, Error> {
             }
             None => (version, None),
         };
-        key_info.insert(key.clone(), (name.clone(), version.clone()));
-
-        let dep_path = format!("{name}@{version}");
+        // A package with files of its own is keyed by its source, as the
+        // resolver keys it. A workspace member keeps bun's spelling: it is
+        // linked where it is, under no key.
+        let dep_path = match &local_source {
+            None | Some(LocalSource::Link(_)) => format!("{name}@{version}"),
+            Some(local) => local.dep_path(&name),
+        };
+        key_info.insert(key.clone(), (name.clone(), dep_path.clone()));
 
         // Skip duplicate entries pointing at the same resolved package.
         if packages.contains_key(&dep_path) {
@@ -264,11 +270,10 @@ pub fn parse(path: &Path) -> Result<LockfileGraph, Error> {
     // "parent/foo/bar" → "parent/bar" → "bar".
     let mut resolved_by_dep_path: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     for (key, entry) in &entries {
-        let Some((name, version)) = key_info.get(key) else {
+        let Some((_, dep_path)) = key_info.get(key) else {
             continue;
         };
-        let dep_path = format!("{name}@{version}");
-        if resolved_by_dep_path.contains_key(&dep_path) {
+        if resolved_by_dep_path.contains_key(dep_path) {
             continue;
         }
 
@@ -289,11 +294,10 @@ pub fn parse(path: &Path) -> Result<LockfileGraph, Error> {
             if let Some(target_key) = resolve_nested_bun(key, dep_name, |k| {
                 key_info.contains_key(k) || unsupported.contains_key(k)
             }) {
-                if let Some((dname, dver)) = key_info.get(&target_key) {
-                    let target_dep_path = format!("{dname}@{dver}");
+                if let Some((dname, target_dep_path)) = key_info.get(&target_key) {
                     resolved.insert(
                         dep_name.clone(),
-                        crate::npm::dep_path_tail(dname, &target_dep_path).to_string(),
+                        crate::npm::dep_path_tail(dname, target_dep_path).to_string(),
                     );
                 } else if let Some(u) = unsupported.get(&target_key) {
                     // Fatal for a required edge, warn+skip for an optional
@@ -321,16 +325,15 @@ pub fn parse(path: &Path) -> Result<LockfileGraph, Error> {
             }
             if let Some(target_key) = resolve_nested_bun(key, peer, |k| key_info.contains_key(k))
                 && target_key != *key
-                && let Some((pname, pver)) = key_info.get(&target_key)
+                && let Some((pname, target_dep_path)) = key_info.get(&target_key)
             {
-                let target_dep_path = format!("{pname}@{pver}");
                 resolved.insert(
                     peer.clone(),
-                    crate::npm::dep_path_tail(pname, &target_dep_path).to_string(),
+                    crate::npm::dep_path_tail(pname, target_dep_path).to_string(),
                 );
             }
         }
-        resolved_by_dep_path.insert(dep_path, resolved);
+        resolved_by_dep_path.insert(dep_path.clone(), resolved);
     }
     for (dep_path, deps) in resolved_by_dep_path {
         if let Some(pkg) = packages.get_mut(&dep_path) {
@@ -395,10 +398,10 @@ pub fn parse(path: &Path) -> Result<LockfileGraph, Error> {
                 .chain([name.to_string()])
                 .find(|key| key_info.contains_key(key) || unsupported.contains_key(key));
             if let Some(target_key) = target_key {
-                if let Some((dname, dver)) = key_info.get(&target_key) {
+                if let Some((dname, dep_path)) = key_info.get(&target_key) {
                     direct.push(DirectDep {
                         name: dname.clone(),
-                        dep_path: format!("{dname}@{dver}"),
+                        dep_path: dep_path.clone(),
                         dep_type,
                         specifier: Some(specifier.to_string()),
                     });

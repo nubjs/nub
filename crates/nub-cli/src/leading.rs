@@ -144,6 +144,10 @@ fn lead_with(args: &[String], at: usize) -> Option<Reading> {
             Some((name, value)) => (name, Some(value)),
             None => (word, None),
         };
+        // Code for Node, as behind `-e`, in the spellings `OwnOption` leaves out.
+        if matches!(name, "--eval" | "--print" | "--no-print") {
+            return None;
+        }
         if matches!(name, "-C" | "--dir") {
             let dir = value.unwrap_or(&args[i + 1]);
             ahead.extend(["--cwd".to_string(), dir.to_string()]);
@@ -397,6 +401,9 @@ mod tests {
             ("-i update", None),
             ("-e run", None),
             ("-e 1 install", None),
+            ("--eval=1 install", None),
+            ("--print=1 1 install", None),
+            ("--no-print 1 install", None),
             ("-c dlx cowsay", Some("dlx -c cowsay")),
             ("-C run install", Some("--cwd run install")),
             ("-r install", Some("install -r")),

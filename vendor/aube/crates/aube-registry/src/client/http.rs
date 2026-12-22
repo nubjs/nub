@@ -335,10 +335,15 @@ fn build_http_client_inner(
         if let (Some(cert), Some(key)) = (&registry_config.tls.cert, &registry_config.tls.key) {
             match client_identity(cert, key) {
                 Ok(identity) => builder = builder.identity(identity),
-                Err(e) => tracing::warn!(
-                    code = aube_codes::warnings::WARN_AUBE_INVALID_CLIENT_CERT,
-                    "ignoring invalid per-registry client cert/key: {e}"
-                ),
+                Err(e) => {
+                    // reqwest's own message is only "builder error".
+                    let reason = std::error::Error::source(&e).map(ToString::to_string);
+                    tracing::warn!(
+                        code = aube_codes::warnings::WARN_AUBE_INVALID_CLIENT_CERT,
+                        "ignoring invalid per-registry client cert/key: {}",
+                        reason.unwrap_or_else(|| e.to_string())
+                    );
+                }
             }
         }
     }
@@ -350,6 +355,10 @@ fn build_http_client_inner(
 /// rustls' `Identity::from_pem` takes cert and key concatenated in a single
 /// PEM buffer and accepts both PKCS#8 (`BEGIN PRIVATE KEY`) and PKCS#1
 /// (`BEGIN RSA PRIVATE KEY`) keys.
+///
+/// It does not check that the two belong together. Building a client does, so a
+/// throwaway one is built here: a pair caught half way through a rotation is
+/// ignored with the rest, rather than failing the real client.
 fn client_identity(cert: &str, key: &str) -> reqwest::Result<reqwest::Identity> {
     let mut pem = Vec::with_capacity(cert.len() + key.len() + 1);
     pem.extend_from_slice(cert.as_bytes());
@@ -357,7 +366,12 @@ fn client_identity(cert: &str, key: &str) -> reqwest::Result<reqwest::Identity> 
         pem.push(b'\n');
     }
     pem.extend_from_slice(key.as_bytes());
-    reqwest::Identity::from_pem(&pem)
+    let identity = reqwest::Identity::from_pem(&pem)?;
+    reqwest::Client::builder()
+        .use_rustls_tls()
+        .identity(identity.clone())
+        .build()?;
+    Ok(identity)
 }
 
 /// BATS-fixture escape hatch: ask the registry for the unabbreviated
@@ -382,8 +396,8 @@ pub(super) fn force_full_packument() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_http_client, load_node_extra_ca_certs};
-    use crate::config::{FetchPolicy, NpmConfig};
+    use super::{build_http_client, client_identity, load_node_extra_ca_certs};
+    use crate::config::{AuthConfig, FetchPolicy, NpmConfig, TlsConfig};
     use rcgen::{
         BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose,
         IsCa, KeyPair, KeyUsagePurpose,
@@ -492,6 +506,43 @@ mod tests {
         // `env` restores NODE_EXTRA_CA_CERTS on drop, even on panic.
     }
 
+    /// A certificate and key from different pairs parse, and only building a
+    /// client finds out. The install goes on without the identity.
+    #[test]
+    fn a_client_certificate_that_does_not_match_its_key_is_ignored() {
+        let pair = || {
+            let key = KeyPair::generate().expect("key");
+            let cert = CertificateParams::new(vec!["client".to_string()])
+                .expect("params")
+                .self_signed(&key)
+                .expect("certificate");
+            let key = PrivateKeyDer::Pkcs8(key.serialize_der().into());
+            (
+                pem_block("CERTIFICATE", cert.der()),
+                pem_block("PRIVATE KEY", key.secret_der()),
+            )
+        };
+        let (cert, key) = pair();
+        let (_, other_key) = pair();
+
+        assert!(client_identity(&cert, &key).is_ok());
+        assert!(client_identity(&cert, &other_key).is_err());
+        let registry = AuthConfig {
+            tls: TlsConfig {
+                cert: Some(cert),
+                key: Some(other_key),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        drop(build_http_client(
+            &NpmConfig::default(),
+            Some(&registry),
+            &FetchPolicy::default(),
+            &[],
+        ));
+    }
+
     /// Smallest valid HTTP/1.1 reply. The trust test only cares that the
     /// handshake completed, so the response carries no body.
     const HTTP_OK: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
@@ -587,24 +638,24 @@ mod tests {
         let leaf = leaf_params.signed_by(&leaf_key, &ca).expect("leaf cert");
 
         (
-            pem_block(ca.der()),
+            pem_block("CERTIFICATE", ca.der()),
             vec![leaf.der().clone()],
             PrivateKeyDer::Pkcs8(leaf_key.serialize_der().into()),
         )
     }
 
-    /// PEM-wrap a DER certificate. rcgen's `pem` feature does this, but
+    /// PEM-wrap a DER certificate or key. rcgen's `pem` feature does this, but
     /// it costs a dependency for six lines and `base64` is already one.
-    fn pem_block(der: &CertificateDer<'_>) -> String {
+    fn pem_block(label: &str, der: &[u8]) -> String {
         use base64::Engine as _;
 
         let body = base64::engine::general_purpose::STANDARD.encode(der);
-        let mut pem = String::from("-----BEGIN CERTIFICATE-----\n");
+        let mut pem = format!("-----BEGIN {label}-----\n");
         for line in body.as_bytes().chunks(64) {
             pem.push_str(&String::from_utf8_lossy(line));
             pem.push('\n');
         }
-        pem.push_str("-----END CERTIFICATE-----\n");
+        pem.push_str(&format!("-----END {label}-----\n"));
         pem
     }
 

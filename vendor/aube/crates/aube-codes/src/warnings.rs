@@ -594,7 +594,7 @@ pub const ALL: &[CodeMeta] = &[
     CodeMeta {
         name: WARN_AUBE_INVALID_CLIENT_CERT,
         category: category::REGISTRY_TLS,
-        description: "Per-registry client `cert`/`key` PEM pair didn't parse.",
+        description: "Per-registry client `cert`/`key` PEM pair didn't parse, or its file couldn't be read.",
         exit_code: None,
     },
     // Resolver
@@ -782,7 +782,7 @@ pub const ALL: &[CodeMeta] = &[
     CodeMeta {
         name: WARN_AUBE_RUNTIME_PIN_NOT_RECORDED,
         category: category::NODE_RUNTIME,
-        description: "`devEngines.runtime` resolved to an exact Node.js version but the project's lockfile format (npm/yarn/bun) has no runtime entry shape, so the pin wasn't recorded. Subsequent runs re-resolve the range.",
+        description: "`devEngines.runtime` resolved to an exact Node.js version but the project's lockfile format (npm/yarn/bun) has no runtime entry shape, so the pin wasn't recorded. Subsequent runs re-resolve the range. Also printed when a runtime recorded in the lockfile is dropped, because the project now asks for a range that excludes it.",
         exit_code: None,
     },
     // Pack / publish

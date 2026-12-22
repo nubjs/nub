@@ -297,7 +297,11 @@ fn run_list(typed: &str, args: &[String], force_long: bool) -> Result<i32> {
         // `long = true` and dispatches to list).
         cli.args.long = true;
     }
-    let session = super::engine_session_quiet(cli.dir.as_deref())?;
+    let session = if cli.args.global {
+        super::engine_session_global_install(cli.dir.as_deref())?
+    } else {
+        super::engine_session_quiet(cli.dir.as_deref())?
+    };
     // `--json` (or `--format json`) must emit a parseable empty array on
     // stdout in the never-installed state, not empty-stdout + a prose note.
     let want_json = cli.args.json || cli.args.format == aube::commands::list::ListFormat::Json;
@@ -343,7 +347,11 @@ fn run_outdated(typed: &str, args: &[String]) -> Result<i32> {
         Parsed::Ok(c) => c,
         Parsed::Exit(code) => return Ok(code),
     };
-    let session = super::engine_session_quiet(cli.dir.as_deref())?;
+    let session = if cli.args.global {
+        super::engine_session_global_install(cli.dir.as_deref())?
+    } else {
+        super::engine_session_quiet(cli.dir.as_deref())?
+    };
     let filter = effective_filter(&cli.filter);
     // The engine reads at the project root, except: a `--filter` run
     // re-roots at the workspace root (`select_workspace_packages`), and `-w`
@@ -360,7 +368,9 @@ fn run_outdated(typed: &str, args: &[String]) -> Result<i32> {
     } else {
         EmptyState::Prose(MSG_FIRST)
     };
-    if let Some(code) = no_lockfile_short_circuit(root, empty)? {
+    if !cli.args.global
+        && let Some(code) = no_lockfile_short_circuit(root, empty)?
+    {
         return Ok(code);
     }
     finish_code(
@@ -553,8 +563,13 @@ fn run_bin(typed: &str, args: &[String]) -> Result<i32> {
     };
     // Pure path print (`<modulesDir>/.bin`, or the global bin dir under
     // `-g`); the directory need not exist and no lockfile is read, so identity
-    // resolution is lenient (see `engine_session_global`).
-    let session = super::engine_session_global(cli.dir.as_deref())?;
+    // resolution is lenient (see `engine_session_global`). The global bin dir
+    // is a global install's, so `-g` reads it the way `add -g` writes it.
+    let session = if cli.args.global {
+        super::engine_session_global_install(cli.dir.as_deref())?
+    } else {
+        super::engine_session_global(cli.dir.as_deref())?
+    };
     finish(session.runtime.block_on(aube::commands::bin::run(cli.args)))
 }
 
@@ -565,8 +580,13 @@ fn run_root(typed: &str, args: &[String]) -> Result<i32> {
     };
     // Pure path print (`<modulesDir>`, or the global package dir under `-g`);
     // no lockfile is read, so identity resolution is lenient (see
-    // `engine_session_global`).
-    let session = super::engine_session_global(cli.dir.as_deref())?;
+    // `engine_session_global`), and `-g` reads the global package dir the
+    // way `add -g` writes it.
+    let session = if cli.args.global {
+        super::engine_session_global_install(cli.dir.as_deref())?
+    } else {
+        super::engine_session_global(cli.dir.as_deref())?
+    };
     finish(
         session
             .runtime
@@ -676,19 +696,11 @@ fn empty_list_json(dir: &Path) -> String {
 }
 
 /// Replica of the engine's `dirs::find_project_root`: nearest ancestor with
-/// a `package.json`, walking no further up than the engine's own home
-/// boundary (so a scratch dir can't attach to a stray home-level project).
+/// a `package.json`, over the same bounded walk.
 fn find_project_root(start: &Path) -> Option<PathBuf> {
-    let stop = aube_util::env::home_dir();
-    for dir in start.ancestors() {
-        if dir.join("package.json").is_file() {
-            return Some(dir.to_path_buf());
-        }
-        if stop.as_deref() == Some(dir) {
-            return None;
-        }
-    }
-    None
+    aube_util::path::project_ancestors(start)
+        .find(|dir| dir.join("package.json").is_file())
+        .map(Path::to_path_buf)
 }
 
 /// The engine's `dirs::find_workspace_root` minus its process cache: nearest

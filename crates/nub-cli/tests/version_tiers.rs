@@ -31,7 +31,7 @@ fn fixtures_dir() -> PathBuf {
 
 /// Locate a `bin/` directory containing a `node` binary that reports the
 /// requested version. Looks first in `$TEST_NODE_BIN_<MAJOR>_<MINOR>_<PATCH>`
-/// (set by CI to point at the `actions/setup-node`-installed binary) and
+/// (set by `tests/lib/side-nodes.sh`, on CI and the builder) and
 /// then falls back to the standard nvm layout under `$NVM_DIR` /
 /// `$HOME/.nvm`. Returns `None` when the version isn't installed — the
 /// caller skips the test in that case, except under `TEST_NODE_BIN_REQUIRED`,
@@ -62,13 +62,13 @@ fn find_node_bin_dir(want: (u32, u32, u32)) -> Option<PathBuf> {
     if verify_node_version(&candidate, want) {
         Some(candidate)
     } else {
-        // CI's side-install step sets this once it has installed every version this
-        // file asks for. A version it lacks then fails there instead of skipping
-        // green, which is how four tests went unexercised on CI.
+        // tests/lib/side-nodes.sh sets this once it has installed every version this
+        // file asks for. A version it lacks then fails instead of skipping green,
+        // which is how four tests went unexercised on CI.
         assert!(
             std::env::var_os("TEST_NODE_BIN_REQUIRED").is_none(),
             "Node {maj}.{min}.{pat} is not installed but TEST_NODE_BIN_REQUIRED is set: \
-             add it to the side-install step in .github/workflows/ci.yml"
+             add it to tests/lib/side-nodes.sh"
         );
         None
     }

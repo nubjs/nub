@@ -398,9 +398,7 @@ fn test_parse_github_dep() {
 
     // The vfs package parsed with its github: version and picked up
     // the transitive dep declared in the metadata slot.
-    let vfs_key = "vfs@github:collinstevens/vfs#0b6ea53abcdef";
-    assert!(graph.packages.contains_key(vfs_key));
-    let vfs = &graph.packages[vfs_key];
+    let vfs = graph.packages.values().find(|p| p.name == "vfs").unwrap();
     assert_eq!(
         vfs.dependencies.get("dep").map(String::as_str),
         Some("1.0.0")
@@ -437,7 +435,7 @@ fn test_parse_prefixless_local_tarball() {
     std::fs::write(tmp.path(), &content).unwrap();
 
     let graph = parse(tmp.path()).unwrap();
-    let pkg = &graph.packages["local-helper@tarballs/local-helper-1.0.0.tgz"];
+    let pkg = graph.packages.values().next().unwrap();
     assert!(
         matches!(pkg.local_source, Some(LocalSource::Tarball(_))),
         "prefixless bun tarball ident must be LocalSource::Tarball, got {:?}",
@@ -564,12 +562,7 @@ fn test_write_byte_identical_to_native_bun() {
 /// one depends on.
 #[test]
 fn test_write_byte_identical_for_a_workspace() {
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    let original = std::fs::read_to_string(fixture.join("bun-native-workspace.lock"))
-        .unwrap()
-        .replace("\r\n", "\n")
-        // Nub writes the first version that has the format.
-        .replace("\"lockfileVersion\": 2", "\"lockfileVersion\": 1");
+    let original = written_by_bun("bun-native-workspace.lock");
 
     // The lockfile records what each `package.json` declares.
     let project = tempfile::tempdir().unwrap();
@@ -597,15 +590,86 @@ fn test_write_byte_identical_for_a_workspace() {
     ] {
         assert_eq!(version(project, "semver"), semver, "{project}");
     }
+    assert_writes_back(project.path(), &graph, &original);
+}
 
-    let manifest =
-        aube_manifest::PackageJson::from_path(&project.path().join("package.json")).unwrap();
-    write(&lock_path, &graph, &manifest).unwrap();
+fn written_by_bun(fixture: &str) -> String {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    std::fs::read_to_string(fixtures.join(fixture))
+        .unwrap()
+        .replace("\r\n", "\n")
+        // Nub writes the first version that has the format.
+        .replace("\"lockfileVersion\": 2", "\"lockfileVersion\": 1")
+}
+
+fn assert_writes_back(project: &Path, graph: &LockfileGraph, original: &str) {
+    let lock_path = project.join("bun.lock");
+    let manifest = aube_manifest::PackageJson::from_path(&project.join("package.json")).unwrap();
+    write(&lock_path, graph, &manifest).unwrap();
     let written = std::fs::read_to_string(&lock_path).unwrap();
     assert!(
         written == original,
         "--- expected ---\n{original}\n--- got ---\n{written}"
     );
+}
+
+/// Bun 1.5.0's lockfile for a root and a member with the same declarations, at
+/// another version in each section. An optional declaration replaces one of the
+/// others in the root alone. The member shares the version of the range that
+/// counts with the root, and has an entry of its own for the version of another of
+/// its sections. That one is what Bun's frozen install gives it.
+#[test]
+fn a_name_in_several_sections_is_read_and_written_as_bun_does() {
+    let original = written_by_bun("bun-native-repeated-names.lock");
+    let project = tempfile::tempdir().unwrap();
+    let mut manifests = Vec::new();
+    for (importer, head) in [
+        (".", r#""name":"x","workspaces":["packages/*"]"#),
+        ("packages/a", r#""name":"a","version":"1.0.0""#),
+    ] {
+        let manifest = format!(
+            r#"{{{head},
+            "dependencies": {{"is-number": "5.0.0", "ms": "2.0.0", "picocolors": "1.0.0"}},
+            "devDependencies": {{"is-number": "6.0.0", "isarray": "1.0.0", "ms": "2.1.2"}},
+            "optionalDependencies": {{"is-number": "7.0.0", "isarray": "2.0.5", "picocolors": "1.1.1"}}}}"#
+        );
+        let dir = project.path().join(importer);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("package.json"), &manifest).unwrap();
+        manifests.push((
+            importer.to_string(),
+            serde_json::from_str::<aube_manifest::PackageJson>(&manifest).unwrap(),
+        ));
+    }
+    let lock_path = project.path().join("bun.lock");
+    std::fs::write(&lock_path, &original).unwrap();
+
+    let graph = parse(&lock_path).unwrap();
+    for (importer, expected) in [
+        (".", ["6.0.0", "2.0.5", "2.1.2", "1.1.1"]),
+        ("packages/a", ["7.0.0", "1.0.0", "2.0.0", "1.0.0"]),
+    ] {
+        let installed: BTreeMap<&str, &str> = graph.importers[importer]
+            .iter()
+            .map(|dep| {
+                let version = graph.packages[&dep.dep_path].version.as_str();
+                (dep.name.as_str(), version)
+            })
+            .collect();
+        let names = ["is-number", "isarray", "ms", "picocolors"];
+        let expected = BTreeMap::from_iter(names.into_iter().zip(expected));
+        assert_eq!(installed, expected, "{importer}");
+    }
+    let drift = graph.check_drift_workspace_for_kind(
+        &manifests,
+        &Default::default(),
+        &[],
+        &BTreeMap::new(),
+        true,
+        crate::LockfileKind::Bun,
+    );
+    assert_eq!(drift, crate::DriftStatus::Fresh);
+    assert_writes_back(project.path(), &graph, &original);
 }
 
 /// RT-1: the top-level metadata blocks must round-trip
@@ -639,7 +703,10 @@ fn test_write_byte_identical_top_level_block_order() {
       }},
     }},
   }},
-  "trustedDependencies": ["esbuild", "sharp"],
+  "trustedDependencies": [
+    "esbuild",
+    "sharp",
+  ],
   "patchedDependencies": {{
     "lodash@4.17.21": "patches/lodash@4.17.21.patch",
   }},
@@ -931,6 +998,14 @@ fn test_write_roundtrips_config_version() {
         written.contains("\"configVersion\": 42,"),
         "configVersion must round-trip verbatim, got:\n{written}"
     );
+
+    // Bun reads and writes a lockfile from before the field as 0.
+    let older = written.replace("  \"configVersion\": 42,\n", "");
+    std::fs::write(&lock_path, older).unwrap();
+    let graph = parse(&lock_path).unwrap();
+    write(&lock_path, &graph, &manifest).unwrap();
+    let written = std::fs::read_to_string(&lock_path).unwrap();
+    assert!(written.contains("\"configVersion\": 0,"), "{written}");
 }
 
 /// Hand-authored bun.lock with two workspace entries (root and
@@ -1921,6 +1996,61 @@ fn test_write_renders_a_fresh_local_package_in_buns_form() {
     );
 }
 
+/// A tarball URL is written as bun writes it, after a read of bun's own entry
+/// and after a fresh resolve, which has the real version and not the name the
+/// package gives itself.
+#[test]
+fn test_write_renders_a_tarball_url_in_buns_form() {
+    let sri = fake_sri('u');
+    let entry =
+        |name: &str| format!(r#""packed": ["{name}@https://example.com/real.tgz", {{}}, "{sri}"]"#);
+    let content = format!(
+        r#"{{
+  "lockfileVersion": 1,
+  "workspaces": {{
+    "": {{
+      "name": "root",
+      "dependencies": {{ "packed": "https://example.com/real.tgz" }},
+    }},
+  }},
+  "packages": {{
+    {},
+  }}
+}}"#,
+        entry("real")
+    );
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(tmp.path(), content).unwrap();
+    let manifest = aube_manifest::PackageJson {
+        name: Some("root".to_string()),
+        dependencies: BTreeMap::from([(
+            "packed".to_string(),
+            "https://example.com/real.tgz".to_string(),
+        )]),
+        ..Default::default()
+    };
+    let mut graph = parse(tmp.path()).unwrap();
+    let source = graph.packages.values().next().unwrap().local_source.clone();
+    let rewrite = |graph: &LockfileGraph| {
+        write(tmp.path(), graph, &manifest).unwrap();
+        std::fs::read_to_string(tmp.path()).unwrap()
+    };
+
+    let written = rewrite(&graph);
+    assert!(written.contains(&entry("real")), "{written}");
+
+    let pkg = graph.packages.values_mut().next().unwrap();
+    pkg.version = "1.2.3".to_string();
+    pkg.alias_of = None;
+    let written = rewrite(&graph);
+    assert!(written.contains(&entry("packed")), "{written}");
+    let reread = parse(tmp.path()).unwrap();
+    assert_eq!(
+        reread.packages.values().next().unwrap().local_source,
+        source
+    );
+}
+
 /// Top-level `overrides` / `patchedDependencies` / `trustedDependencies`
 /// and the unnamed `catalog` / named `catalogs` blocks must round-trip
 /// verbatim — bun preserves all five on re-emit, so aube dropping any
@@ -2137,6 +2267,13 @@ fn test_parse_routes_non_registry_specs_to_localsource() {
         "https://*.tgz must be LocalSource::RemoteTarball, got {:?}",
         remote.local_source
     );
+
+    // Each has the key a fresh resolve gives it, so the two graphs of one
+    // project name one store entry.
+    for pkg in [vfs, localdir, localtgz, remote] {
+        let source = pkg.local_source.as_ref().unwrap();
+        assert_eq!(pkg.dep_path, source.dep_path(&pkg.name));
+    }
 }
 
 #[test]

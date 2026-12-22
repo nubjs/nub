@@ -160,15 +160,16 @@ fn an_install_and_the_frozen_check_take_the_override_the_pinned_pnpm_selects() {
     let ranged = ("dep@^1", "file:./ranged");
     // Every pnpm takes the range-keyed override, but for pnpm through 11.28.12
     // when the bare one is declared last.
-    for (pin, bare_last_wins) in [("pnpm@11.28.12", true), ("pnpm@11.28.13", false)] {
+    let pins = ["pnpm@11.28.12", "pnpm@11.28.13"];
+    for (pin, next, bare_last_wins) in [(pins[0], pins[1], true), (pins[1], pins[0], false)] {
         for [first, last] in [[bare, ranged], [ranged, bare]] {
             let fixture = Fixture::new();
-            fixture.write(
-                "app/package.json",
-                &format!(
+            let pinned = |pin: &str| {
+                format!(
                     r#"{{"name":"app","version":"1.0.0","packageManager":"{pin}","dependencies":{{"dep":"^1.0.0"}}}}"#
-                ),
-            );
+                )
+            };
+            fixture.write("app/package.json", &pinned(pin));
             let overrides = [first, last]
                 .map(|(key, value)| format!("  {key}: {value}\n"))
                 .concat();
@@ -195,6 +196,12 @@ fn an_install_and_the_frozen_check_take_the_override_the_pinned_pnpm_selects() {
             fixture.succeeds("app", &["install", "--frozen-lockfile"]);
             fixture.write("app/pnpm-lock.yaml", &lock.replace(&picked, &other));
             fixture.frozen_refuses();
+
+            // A plain install follows a new pin, though nothing else changed.
+            fixture.write("app/pnpm-lock.yaml", &lock);
+            fixture.write("app/package.json", &pinned(next));
+            fixture.succeeds("app", &["install"]);
+            fixture.succeeds("app", &["install", "--frozen-lockfile"]);
         }
     }
 }
@@ -299,6 +306,149 @@ fn a_frozen_install_accepts_a_lockfile_without_the_dependency_an_override_remove
         r#"{"name":"app","version":"1.0.0","dependencies":{"dep":"^1.0.0"},"overrides":{"app>dep":"-"}}"#,
     );
     fixture.succeeds("app", &["install"]);
+    fixture.succeeds("app", &["install", "--frozen-lockfile"]);
+}
+
+// A plain install puts a refused lockfile right, though every package stays.
+#[test]
+fn an_override_that_moves_no_package_is_recorded_and_forgotten() {
+    let fixture = Fixture::new();
+    let plain = local_package("app", r#""dep":"file:./dep""#);
+    let overrides = r#"{"overrides":{"absent":"1.0.0"},"#;
+    let overriding = plain.replacen('{', overrides, 1);
+    fixture.write("app/dep/package.json", &local_package("dep", ""));
+    fixture.write("app/package.json", &plain);
+    fixture.succeeds("app", &["install"]);
+    for manifest in [&overriding, &plain] {
+        fixture.write("app/package.json", manifest);
+        fixture.frozen_refuses();
+        fixture.succeeds("app", &["install"]);
+        fixture.succeeds("app", &["install", "--frozen-lockfile"]);
+    }
+}
+
+/// As pnpm writes it, with NODE for a version: the root pins a runtime in
+/// `devEngines`, its project `a` in `engines`.
+const LOCK_WITH_RUNTIMES: &str = "\
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .:
+    dependencies:
+      dep:
+        specifier: file:dep
+        version: file:dep
+    devDependencies:
+      node:
+        specifier: runtime:NODE
+        version: runtime:NODE
+
+  packages/a:
+    dependencies:
+      node:
+        specifier: runtime:^NODE
+        version: runtime:NODE
+
+packages:
+
+  dep@file:dep:
+    resolution: {directory: dep, type: directory}
+
+  node@runtime:NODE:
+    resolution:
+      type: variations
+      variants:
+        - resolution:
+            archive: tarball
+            bin: bin/node
+            integrity: sha256-aGVsbG8gd29ybGQgdGhpcyBpcyBub3QgcmVhbA==
+            type: binary
+            url: https://nodejs.org/download/release/vNODE/node-vNODE-darwin-arm64.tar.gz
+          targets:
+            - cpu: arm64
+              os: darwin
+    version: NODE
+    hasBin: true
+
+snapshots:
+
+  dep@file:dep: {}
+
+  node@runtime:NODE: {}
+";
+
+// Only pnpm looks a runtime up, so a command that resolves afresh finds none, and
+// pnpm's frozen install refuses a lockfile that lost one. The version is that of
+// the Node running this, so nothing is downloaded.
+#[test]
+fn a_runtime_pnpm_recorded_stays_until_its_project_changes_it() {
+    let mut node = Command::new("node");
+    let node = node.args(["-p", "process.versions.node"]).output().unwrap();
+    let node = String::from_utf8(node.stdout).unwrap();
+    let with_node = |text: &str| text.replace("NODE", node.trim());
+    let fixture = Fixture::new();
+    let root = with_node(
+        r#"{"name":"app","version":"1.0.0","packageManager":"pnpm@11.29.1","dependencies":{"dep":"file:dep"},"devEngines":{"runtime":{"name":"node","version":"NODE","onFail":"download"}}}"#,
+    );
+    let project = r#"{"name":"a","version":"1.0.0","engines":{"runtime":{"name":"node","version":"^NODE","onFail":"download"}}}"#;
+    let lock = with_node(LOCK_WITH_RUNTIMES);
+    fixture.write("app/package.json", &root);
+    fixture.write("app/packages/a/package.json", &with_node(project));
+    fixture.write("app/pnpm-workspace.yaml", "packages:\n  - packages/*\n");
+    fixture.write("app/dep/package.json", &local_package("dep", ""));
+    fixture.write("app/other/package.json", &local_package("other", ""));
+    fixture.write("app/pnpm-lock.yaml", &lock);
+
+    for unchanged in [
+        &["install", "--frozen-lockfile"][..],
+        &["install"],
+        &["install", "--no-frozen-lockfile"],
+        &["install", "--lockfile-only", "--no-frozen-lockfile"],
+        &["install", "--filter", "a", "--no-frozen-lockfile"],
+        &["update"],
+        &["update", "-r"],
+        &["dedupe"],
+    ] {
+        fixture.succeeds("app", unchanged);
+        assert_eq!(fixture.read("app/pnpm-lock.yaml"), lock, "{unchanged:?}");
+    }
+
+    let recorded = || -> Vec<String> {
+        let lock = fixture.read("app/pnpm-lock.yaml");
+        let ranges = lock
+            .lines()
+            .filter_map(|line| line.split_once("specifier: runtime:"));
+        ranges.map(|(_, range)| range.to_string()).collect()
+    };
+    let both = [with_node("NODE"), with_node("^NODE")];
+    for changed in [["add", "-w", "./other"], ["remove", "-w", "other"]] {
+        fixture.succeeds("app", &changed);
+        assert_eq!(recorded(), both, "{changed:?}");
+    }
+
+    // The same version under the range the root names now, then none for `a`.
+    let range = with_node(">=NODE");
+    let version = with_node(r#""version":"NODE""#);
+    let next = root.replace(&version, &format!(r#""version":"{range}""#));
+    let without = local_package("a", "");
+    for (file, manifest, left) in [
+        (
+            "app/package.json",
+            next,
+            vec![range.clone(), with_node("^NODE")],
+        ),
+        ("app/packages/a/package.json", without, vec![range]),
+    ] {
+        fixture.write(file, &manifest);
+        fixture.frozen_refuses();
+        fixture.succeeds("app", &["install"]);
+        assert_eq!(recorded(), left, "{file}");
+    }
     fixture.succeeds("app", &["install", "--frozen-lockfile"]);
 }
 

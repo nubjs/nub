@@ -768,6 +768,34 @@ fn disk_materialize_keeps_store_copy_so_store_resident_dependents_dont_orphan() 
     );
 }
 
+/// One run seldom hits the race, so the workspace is linked many times over.
+#[test]
+fn a_name_in_several_sections_of_a_member_gets_one_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, indices) = setup_store_with_files(dir.path());
+    let linker = Linker::new(&store, LinkStrategy::Copy);
+    let mut graph = make_graph();
+    let row = graph.root_deps()[0].clone();
+    let rows = [DepType::Production, DepType::Dev, DepType::Optional].map(|dep_type| DirectDep {
+        dep_type,
+        ..row.clone()
+    });
+    graph
+        .importers
+        .insert("packages/a".to_string(), rows.to_vec());
+
+    for run in 0..100 {
+        let root_dir = dir.path().join(run.to_string());
+        std::fs::create_dir_all(root_dir.join("packages/a")).unwrap();
+        let stats = linker
+            .link_workspace(&root_dir, &graph, &indices, &BTreeMap::new())
+            .unwrap_or_else(|e| panic!("run {run}: {e}"));
+
+        assert_eq!(stats.top_level_linked, 2, "run {run}: the root's and a's");
+        assert!(root_dir.join("packages/a/node_modules/foo").exists());
+    }
+}
+
 /// Graph where the root declares `foo` and `bar` as siblings and `foo` declares
 /// NOTHING — so `bar` is a pure phantom target of `foo` (foo imports it without
 /// declaring it). Reuses the foo@1.0.0 / bar@2.0.0 store indices from
@@ -1773,6 +1801,36 @@ fn warm_link_repairs_stale_global_virtual_store_dependency_link() {
     );
 }
 
+/// The repair follows an edge to the package the graph holds, however its
+/// reader spelled the key, as the first link did.
+#[test]
+fn warm_link_keeps_a_git_dependency_under_the_key_the_graph_gives_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let project_dir = dir.path().join("project");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let (store, mut indices) = setup_store_with_files(dir.path());
+    let linker = Linker::new_with_gvs(&store, LinkStrategy::Copy, true).with_hoist(false);
+
+    let spec = "github:acme/bar#0123456789abcdef0123456789abcdef01234567";
+    let key = format!("bar@{spec}");
+    let mut graph = make_graph();
+    let mut bar = graph.packages.remove("bar@2.0.0").unwrap();
+    bar.dep_path = key.clone();
+    graph.packages.insert(key.clone(), bar);
+    let foo = graph.packages.get_mut("foo@1.0.0").unwrap();
+    foo.dependencies.insert("bar".to_string(), spec.to_string());
+    let bar_index = indices.remove("bar@2.0.0").unwrap();
+    indices.insert(key, bar_index);
+
+    let nested_bar = store
+        .virtual_store_dir()
+        .join("foo@1.0.0/node_modules/bar/index.js");
+    for pass in ["first", "second"] {
+        linker.link_all(&project_dir, &graph, &indices).unwrap();
+        assert!(nested_bar.exists(), "bar is gone after the {pass} link");
+    }
+}
+
 #[test]
 fn cached_entry_repair_rejects_dependency_path_escape() {
     let dir = tempfile::tempdir().unwrap();
@@ -1788,7 +1846,7 @@ fn cached_entry_repair_rejects_dependency_path_escape() {
 
     assert!(
         linker
-            .reconcile_virtual_store_entry("foo@1.0.0", &pkg, None)
+            .reconcile_virtual_store_entry("foo@1.0.0", &make_graph(), &pkg, None)
             .is_err()
     );
     assert_eq!(std::fs::read_to_string(sentinel).unwrap(), "keep");
