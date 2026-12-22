@@ -392,17 +392,8 @@ pub fn classify(
             })
     };
 
-    if any_chunk_reaches(is_cluster) {
+    if mode == Mode::Inline && any_chunk_reaches(is_cluster) {
         return Ok(Err(Decline::ClusterReentry));
-    }
-
-    // A computed specifier is checked FIRST because it is the case the scan cannot
-    // answer: a module that builds its specifier resolves something this pass
-    // never sees, so the only safe reading is that it might be `child_process`.
-    if mode == Mode::Sea
-        && (inputs.computes_module_specifier || any_chunk_reaches(is_child_process))
-    {
-        return Ok(Err(Decline::ChildProcessReentry));
     }
 
     // The chunk graph, read the way the loader will read it: a chunk depends on

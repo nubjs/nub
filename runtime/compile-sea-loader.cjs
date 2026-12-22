@@ -62,6 +62,23 @@
   // for why it carries a drive letter.
   const ROOT = "file:///N:/$nub/";
 
+  // A child this artifact forked. Node drops the entry path of a single executable
+  // and repeats `argv[0]` in its place, so the child's `argv` is [exe, exe, module,
+  // ...args]; without the marker it would run the application again instead of
+  // `module`. See `installFork`.
+  const fork = process.env.__NUB_COMPILED_FORK;
+  if (fork !== undefined) {
+    delete process.env.__NUB_COMPILED_FORK;
+    process.argv.splice(1, 1);
+    process.argv[1] = boot.getBuiltin("node:path").resolve(process.argv[1]);
+    const given = JSON.parse(fork);
+    if (given !== null) {
+      process.execArgv = given.execArgv;
+      if (given.nodeOptions === undefined) delete process.env.NODE_OPTIONS;
+      else process.env.NODE_OPTIONS = given.nodeOptions;
+    }
+  }
+
   // Release CI's embedded-notice gate, on the same private environment channel the
   // launcher uses. It rides an environment variable rather than a reserved
   // argument spelling so a compiled app keeps its whole argv surface — no flag a
@@ -184,8 +201,61 @@
     // here in a way it would not be for arbitrary user files.
     const formatOf = (name) => (name.endsWith(".cjs") ? "commonjs" : "module");
 
+    // `child_process.fork` starts `process.execPath`, which here is the artifact, so
+    // the child is told through its environment which module to run and the loader's
+    // top reads it back. Flags the caller asked for travel in `NODE_OPTIONS`: Node
+    // reads no flags from a single executable's own command line.
+    //
+    // Installed the first time either builtin is resolved, by any route a program
+    // has, because loading `child_process` costs a program that never asks for it.
+    // `cluster` binds `fork` when it loads, so it has to be patched ahead of that.
+    const FORKING = new Set([
+      "child_process",
+      "node:child_process",
+      "cluster",
+      "node:cluster",
+    ]);
+    const getBuiltinModule = process.getBuiltinModule;
+    let forkInstalled = false;
+    const installFork = () => {
+      if (forkInstalled) return;
+      forkInstalled = true;
+      const childProcess = getBuiltinModule.call(process, "node:child_process");
+      const originalFork = childProcess.fork;
+      childProcess.fork = function fork(modulePath, ...rest) {
+        const at = Array.isArray(rest[0]) || (rest.length > 1 && rest[0] == null) ? 1 : 0;
+        const options = rest[at];
+        if (options != null && typeof options !== "object") {
+          return originalFork.call(this, modulePath, ...rest);
+        }
+        if (options?.execPath && options.execPath !== process.execPath) {
+          return originalFork.call(this, modulePath, ...rest);
+        }
+        const env = { ...(options?.env ?? process.env) };
+        let marker = null;
+        if (Array.isArray(options?.execArgv)) {
+          marker = { execArgv: options.execArgv, nodeOptions: env.NODE_OPTIONS };
+          const extra = options.execArgv
+            .filter((flag) => !process.execArgv.includes(flag))
+            .map((flag) => (/[\s"\\]/.test(flag) ? JSON.stringify(flag) : flag));
+          if (extra.length > 0) {
+            env.NODE_OPTIONS = [env.NODE_OPTIONS, ...extra].filter(Boolean).join(" ");
+          }
+        }
+        env.__NUB_COMPILED_FORK = JSON.stringify(marker);
+        rest[at] = { ...options, execArgv: [], env };
+        if (at === 1 && rest[0] == null) rest[0] = [];
+        return originalFork.call(this, modulePath, ...rest);
+      };
+    };
+    process.getBuiltinModule = function getBuiltinModule_(id) {
+      if (FORKING.has(id)) installFork();
+      return getBuiltinModule.call(process, id);
+    };
+
     Module.registerHooks({
       resolve(specifier, context, next) {
+        if (FORKING.has(specifier)) installFork();
         const name = nameOf(specifier, context.parentURL);
         if (name !== null && files.has(name)) {
           return { url: root + name, format: formatOf(name), shortCircuit: true };
@@ -374,75 +444,6 @@
 
   installPayloadContainer(ROOT, FILES, WORKERS, WORKER_SCOPE);
 
-  // The backstop for the one thing the build-time scan cannot promise.
-  //
-  // Which payloads reach `child_process`/`cluster` is decided by reading the
-  // emitted chunks for what they RESOLVE, and that decision keeps such a payload
-  // on the launcher, which has a real Node to hand a fork. The scan is syntactic,
-  // so it is a heuristic and not a proof: it follows a require through a rename
-  // and through an alias binding, and it cannot follow one passed as an argument,
-  // stored on an object, or picked out of an array. Completing it would take
-  // interprocedural dataflow over the whole bundle.
-  //
-  // What matters is therefore not that the scan is complete but what happens when
-  // it is wrong, and without this the answer was the worst available. A fork here
-  // spawns `process.execPath`, which is the artifact; Node discards a
-  // single-executable's `argv[1]` (`FixupArgsForSEA`), so the child re-runs the
-  // whole application and forks again. Measured: a two-line fixture printed its
-  // first line until it was killed. One line of guard turns that into an error
-  // naming the cause, at the call, with a stack.
-  //
-  // Installed HERE rather than in the bootstrap because it is true of this
-  // container alone, and before the entry because Node's own
-  // `internal/cluster/primary` destructures `fork` into a module-local const the
-  // first time cluster is required — which is inside the application's graph, so
-  // a patch applied later would never reach it.
-  //
-  // It is a runtime patch and therefore revocable, which bounds what it can be:
-  // a `NODE_OPTIONS` preload runs BEFORE this main and can keep the original
-  // function or hand it back afterwards. That limit is not closable — it is true
-  // of every runtime patch in every JavaScript program — and the alternative of
-  // keeping any payload that MIGHT fork on the launcher is the same undecidable
-  // question the scan already answers as well as it can. What is closable is the
-  // one route a preload takes without meaning to, and the branch below takes it.
-  {
-    const childProcess = boot.getBuiltin("node:child_process");
-    // Reaching either of these means the build's scan missed this payload, which
-    // is the part the reader can act on and the part they cannot infer.
-    const REPORT =
-      " The build is meant to detect a program that forks and produce a different kind of " +
-      "executable, so this is a bug worth reporting.";
-    childProcess.fork = (modulePath) => {
-      throw new Error(
-        `child_process.fork(${JSON.stringify(String(modulePath))}) cannot run in this ` +
-          "executable: the child would re-run the whole application instead of that module." +
-          REPORT,
-      );
-    };
-
-    // The one case where replacing `child_process.fork` is already too late. A
-    // preload that loaded `node:cluster` gave `internal/cluster/primary` its
-    // module-local `fork` before this ran, and nothing reaches that const —
-    // but every use of it goes through `cluster.fork`, which is still ours to
-    // take. Conditional because reading the module would otherwise LOAD it,
-    // which costs every artifact a builtin it does not use and would capture
-    // the original itself.
-    //
-    // Its own message rather than the one above: `cluster.fork` takes an
-    // environment, not a module path, so rendering the argument prints
-    // `[object Object]` and "instead of that module" names nothing the caller
-    // wrote.
-    if (process.moduleLoadList.some((entry) => entry.endsWith("internal/cluster/primary"))) {
-      boot.getBuiltin("node:cluster").fork = () => {
-        throw new Error(
-          "cluster.fork() cannot run in this executable: the worker would re-run the whole " +
-            "application rather than starting a worker." +
-            REPORT,
-        );
-      };
-    }
-  }
-
   // `nub compile`'s build-time self-check, the counterpart to the launcher's
   // probe mode and deliberately the LAST thing before the app would start: every
   // line above has already run, so reaching here proves Node accepted the blob,
@@ -459,6 +460,22 @@
     return;
   }
 
+  // The module a fork named: a payload file, the artifact itself (which is the
+  // application again, as `cluster` asks for), or a file on disk, which starts the
+  // way `node <file>` starts it.
+  let entry = ENTRY;
+  if (fork !== undefined && process.argv[1] !== process.execPath) {
+    const rootPath = boot.getBuiltin("node:url").fileURLToPath(ROOT);
+    const name = process.argv[1].startsWith(rootPath)
+      ? process.argv[1].slice(rootPath.length).split("\\").join("/")
+      : null;
+    if (name === null || !FILES.includes(name)) {
+      Module.runMain();
+      return;
+    }
+    entry = name;
+  }
+
   // The one line a SEA needs that no other shape does. `import()` from here is the
   // embedder's and throws ERR_UNKNOWN_BUILTIN_MODULE for anything that is not a
   // builtin — the hooks above are irrelevant to it, because the rejection happens
@@ -467,7 +484,7 @@
   const shim = new Module(ROOT + "__nub_sea_entry", null);
   shim.filename = ROOT + "__nub_sea_entry";
   shim.paths = [];
-  shim._compile(`module.exports = import(${JSON.stringify(ROOT + ENTRY)});`, shim.filename);
+  shim._compile(`module.exports = import(${JSON.stringify(ROOT + entry)});`, shim.filename);
 
   // The promise has to be OBSERVED, because Node decides two things by watching
   // its own entry module's evaluation and this import is not that. Measured
@@ -504,7 +521,7 @@
     if (settled || process.exitCode !== undefined) return;
     process.exitCode = 13;
     if (warningsEnabled) {
-      fs.writeSync(2, `Warning: Detected unsettled top-level await at ${ROOT}${ENTRY}\n`);
+      fs.writeSync(2, `Warning: Detected unsettled top-level await at ${ROOT}${entry}\n`);
     }
   };
   const done = () => {
