@@ -70,6 +70,26 @@ impl<'a> Projects<'a> {
             read: &|_| None,
         }
     }
+
+    /// What `project` declares, a name in several sections once. npm's root links
+    /// every member under its name, whatever it declares for that name.
+    fn declared_by<'m>(
+        self,
+        project: &str,
+        manifest: &'m PackageJson,
+        precedence: SectionPrecedence,
+    ) -> impl Iterator<Item = (&'m String, &'m String)> {
+        static IGNORED: BTreeSet<String> = BTreeSet::new();
+        let links_members = project == "." && precedence == SectionPrecedence::Npm;
+        let members = self.manifests.iter().filter(move |_| links_members);
+        let members: BTreeSet<&str> = members
+            .filter(|(path, _)| path != ".")
+            .filter_map(|(_, member)| member.name.as_deref())
+            .collect();
+        declared_dependencies(manifest, &IGNORED, precedence, |_| false)
+            .filter(move |(name, ..)| !members.contains(name.as_str()))
+            .map(|(name, spec, _)| (name, spec))
+    }
 }
 
 /// The nested overrides in force in each of `projects`, by importer path. Every
@@ -86,9 +106,10 @@ pub fn project_blocks(
         return BTreeMap::new();
     }
     let linked = linked_directories(projects, precedence);
+    let workspace = projects;
     let Projects {
         root, manifests, ..
-    } = projects;
+    } = workspace;
     let members: BTreeMap<&str, (&str, &PackageJson)> = manifests
         .iter()
         .filter(|(path, _)| path != ".")
@@ -115,7 +136,7 @@ pub fn project_blocks(
     while let Some(project) = changed.pop() {
         let above = blocks.get(project).cloned().unwrap_or_default();
         let manifest = projects[project];
-        for (name, declared) in dependencies(manifest, precedence) {
+        for (name, declared) in workspace.declared_by(project, manifest, precedence) {
             let dir = directory(root, project, declared);
             let target = match (dir, parse_workspace_spec(declared)) {
                 (Some(dir), _) => projects
@@ -162,7 +183,8 @@ fn linked_directories(
         read,
     } = projects;
     let links = |project: &str, manifest: &PackageJson| -> Vec<String> {
-        dependencies(manifest, precedence)
+        projects
+            .declared_by(project, manifest, precedence)
             .filter_map(|(_, spec)| directory(root, project, spec))
             .collect()
     };
@@ -183,16 +205,6 @@ fn linked_directories(
         }
     }
     linked
-}
-
-/// What `manifest` declares, a name in several sections once.
-fn dependencies(
-    manifest: &PackageJson,
-    precedence: SectionPrecedence,
-) -> impl Iterator<Item = (&String, &String)> {
-    static IGNORED: BTreeSet<String> = BTreeSet::new();
-    declared_dependencies(manifest, &IGNORED, precedence, |_| false)
-        .map(|(name, spec, _)| (name, spec))
 }
 
 /// The directory `spec` names in place of a package: from the workspace root, or
@@ -258,7 +270,10 @@ mod tests {
         let (path, mut twice) = project("twice", &[("inner", "file:../inner")]);
         let optional = ("inner".to_string(), "file:../gone".to_string());
         twice.optional_dependencies.extend([optional]);
+        let mut root = project("rootp", &[("outer", "file:./apart")]);
+        root.0 = ".".to_string();
         let manifests = [
+            root,
             (path, twice),
             project("outer", &[("middle", "workspace:*")]),
             project("middle", &[("inner", "^1.0.0"), ("released", "^2.0.0")]),
@@ -299,8 +314,8 @@ mod tests {
                 let picked = OverrideSelection::NPM.pick(&rules, "leaf", "^1", "^1", above);
                 picked.is_some()
             };
-            let paths = manifests.iter().map(|(path, _)| path.as_str());
-            paths.filter(|path| applies(path)).collect()
+            let members = manifests.iter().skip(1).map(|(path, _)| path.as_str());
+            members.filter(|path| applies(path)).collect()
         };
         let linked = ["outer", "middle", "inner"];
         assert_eq!(holds_in(&[("outer>**>leaf", "2")]), linked);
