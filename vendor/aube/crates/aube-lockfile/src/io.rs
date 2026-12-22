@@ -185,18 +185,6 @@ impl LockfileKind {
             | LockfileKind::Bun => true,
         }
     }
-
-    /// Whether the format changes with a patch's contents. `bun.lock` names the
-    /// patch file, and npm's and Yarn 1's lockfiles know nothing of patches.
-    fn records_patch_contents(self) -> bool {
-        match self {
-            LockfileKind::Aube | LockfileKind::Pnpm | LockfileKind::YarnBerry => true,
-            LockfileKind::Npm
-            | LockfileKind::NpmShrinkwrap
-            | LockfileKind::Yarn
-            | LockfileKind::Bun => false,
-        }
-    }
 }
 
 /// Atomic lockfile write. Tempfile in the same dir, rename over the
@@ -492,51 +480,8 @@ fn lockfile_write_is_noop(
     // (the engine taint it would gate is computed with `engine: None`),
     // so a trivial policy is correct here.
     let no_build = |_: &LockedPackage| false;
-    // Fold each graph's OWN patch config into its identity so a newly
-    // patched graph never hashes equal to the unpatched lockfile already
-    // on disk. Without this the guard suppresses the very write that
-    // would record `patchedDependencies` + `(patch_hash=…)`, leaving
-    // real pnpm to reject the frozen install (ERR_PNPM_LOCKFILE_CONFIG_MISMATCH)
-    // and aube itself to frozen-fail its own lock (patch drift). Each
-    // closure reads from its source graph's `patched_dependency_hashes`
-    // (selector `name@version` → sha256 hex), matching how the link /
-    // materialize paths derive their patch fingerprints.
-    // The declared keys carried into `patched_dependency_hashes` may be
-    // ranges / `*` / bare names (and an npm-aliased package matches under
-    // the registry name it shadows), so each graph is folded through
-    // `resolve_patched_by_version` — the one rule the linker, writer, and
-    // drift check share — rather than a direct `name@version` lookup or a
-    // second copy of the matching logic here. The result is keyed by
-    // `spec_key()`, which is exactly what the hasher hands the closure.
-    // An unresolvable set (invalid range, or a per-package conflict)
-    // means the graph is unwritable as-is — return `false` (treat as NOT
-    // equivalent) so the caller proceeds to the real write, which
-    // surfaces the branded error rather than silently suppressing it.
-    // A format that keeps no hash compares without one: the lockfile read back
-    // never has it, so every patched project would look changed.
-    let Ok(graph_patches) = crate::patch_groups::resolve_patched_by_version(
-        &graph.patched_dependency_hashes,
-        &graph.packages,
-    ) else {
-        return false;
-    };
-    let Ok(existing_patches) = crate::patch_groups::resolve_patched_by_version(
-        &existing.patched_dependency_hashes,
-        &existing.packages,
-    ) else {
-        return false;
-    };
-    let hashed = kind.records_patch_contents();
-    let graph_patch = |name: &str, version: &str| -> Option<String> {
-        let hash = graph_patches.get(&format!("{name}@{version}"));
-        hash.filter(|_| hashed).cloned()
-    };
-    let existing_patch = |name: &str, version: &str| -> Option<String> {
-        let hash = existing_patches.get(&format!("{name}@{version}"));
-        hash.filter(|_| hashed).cloned()
-    };
-    crate::graph_hash::graph_identity_hash_with_patches(graph, &no_build, &graph_patch)
-        == crate::graph_hash::graph_identity_hash_with_patches(existing, &no_build, &existing_patch)
+    crate::graph_hash::graph_identity_hash(graph, &no_build)
+        == crate::graph_hash::graph_identity_hash(existing, &no_build)
 }
 
 /// Whether `a` and `b` record the same config in a `kind` lockfile.
@@ -1357,7 +1302,8 @@ mod tests {
             specifier: Some("^1.0.0".into()),
         });
         patch_file(&mut patched);
-        patch(&mut patched);
+        let hashes = &mut patched.patched_dependency_hashes;
+        hashes.insert("foo@1.0.0".into(), "a".repeat(64));
         let depends = serde_json::json!({"name": "p", "dependencies": {"foo": "^1.0.0"}});
         let depends: aube_manifest::PackageJson = serde_json::from_value(depends).unwrap();
         for (kind, same) in [(LockfileKind::Bun, true), (LockfileKind::Pnpm, false)] {
@@ -1367,7 +1313,7 @@ mod tests {
             assert!(super::lockfile_write_is_noop(&existing, kind, &patched));
             let mut edited = patched.clone();
             let hashes = &mut edited.patched_dependency_hashes;
-            hashes.insert("foo@^1".into(), "b".repeat(64));
+            hashes.insert("foo@1.0.0".into(), "b".repeat(64));
             let noop = super::lockfile_write_is_noop(&existing, kind, &edited);
             assert_eq!(noop, same, "{kind:?} with another patch in the same file");
         }
