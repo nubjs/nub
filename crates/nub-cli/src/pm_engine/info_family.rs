@@ -696,19 +696,11 @@ fn empty_list_json(dir: &Path) -> String {
 }
 
 /// Replica of the engine's `dirs::find_project_root`: nearest ancestor with
-/// a `package.json`, walking no further up than the engine's own home
-/// boundary (so a scratch dir can't attach to a stray home-level project).
+/// a `package.json`, over the same bounded walk.
 fn find_project_root(start: &Path) -> Option<PathBuf> {
-    let stop = aube_util::env::home_dir();
-    for dir in start.ancestors() {
-        if dir.join("package.json").is_file() {
-            return Some(dir.to_path_buf());
-        }
-        if stop.as_deref() == Some(dir) {
-            return None;
-        }
-    }
-    None
+    aube_util::path::project_ancestors(start)
+        .find(|dir| dir.join("package.json").is_file())
+        .map(Path::to_path_buf)
 }
 
 /// The engine's `dirs::find_workspace_root` minus its process cache: nearest

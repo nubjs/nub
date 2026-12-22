@@ -373,6 +373,7 @@ pub fn create_install_dir(pkg_dir: &Path) -> miette::Result<PathBuf> {
     std::fs::create_dir_all(&dir)
         .into_diagnostic()
         .wrap_err_with(|| format!("failed to create install dir {}", dir.display()))?;
+    aube_util::path::mark_standalone_root(&dir);
     Ok(dir)
 }
 
@@ -440,6 +441,7 @@ pub fn scan_packages(pkg_dir: &Path) -> Vec<GlobalPackageInfo> {
             continue;
         }
         let aliases: Vec<String> = deps.keys().cloned().collect();
+        aube_util::path::mark_standalone_root(&install_dir);
         out.push(GlobalPackageInfo {
             hash: entry.file_name().to_string_lossy().into_owned(),
             install_dir,

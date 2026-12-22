@@ -185,7 +185,14 @@ fn tmpdir() -> PathBuf {
 /// Every root a global command writes under (data, bins, profiles, user
 /// config) points into `home`, so nothing reaches the real user environment.
 fn nub(project: &Path, home: &Path, args: &[&str]) -> Output {
-    Command::new(nub_binary())
+    nub_command(project, home, args)
+        .output()
+        .expect("spawn nub")
+}
+
+fn nub_command(project: &Path, home: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(nub_binary());
+    command
         .args(args)
         .current_dir(project)
         .env_remove("CI")
@@ -203,9 +210,8 @@ fn nub(project: &Path, home: &Path, args: &[&str]) -> Output {
         .env("XDG_CACHE_HOME", home.join("cache"))
         .env("XDG_STATE_HOME", home.join("state"))
         .env("XDG_BIN_HOME", home.join("bin"))
-        .env("NUB_SELF_SHIM", "0")
-        .output()
-        .expect("spawn nub")
+        .env("NUB_SELF_SHIM", "0");
+    command
 }
 
 /// A home whose user `.npmrc` points at `registry`.
@@ -614,6 +620,97 @@ fn unlink_removes_a_linked_directory_and_leaves_its_target() {
             "unlink must leave the linked directory alone"
         );
     }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The global directory is wherever the user's data or `globalDir` is, which
+/// can be inside a workspace.
+#[test]
+fn a_workspace_around_the_global_directory_does_not_take_in_its_installs() {
+    let registry = Registry::start();
+    let root = tmpdir();
+    let cwd = root.join("cwd");
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    for (at, workspace, global, npmrc) in [
+        ("default", "home", "home/data", ""),
+        (
+            "custom",
+            "monorepo",
+            "monorepo/global",
+            "globalDir=../monorepo/global\n",
+        ),
+    ] {
+        let root = root.join(at);
+        let home = user_home(&root, &registry);
+        let user_npmrc = std::fs::read_to_string(home.join(".npmrc")).unwrap();
+        std::fs::write(home.join(".npmrc"), user_npmrc + npmrc).unwrap();
+        let workspace = root.join(workspace);
+        std::fs::create_dir_all(&workspace).unwrap();
+        let manifest = r#"{"name":"ws","private":true,"workspaces":["packages/*"],"overrides":{"dep":"1.0.0"}}"#;
+        std::fs::write(workspace.join("package.json"), manifest).unwrap();
+
+        for args in [
+            &["add", "-g", "tool"][..],
+            &["update", "-g"],
+            &["remove", "-g", "tool"],
+            &["add", "-g", "tool"],
+        ] {
+            assert_ok(
+                &nub(&cwd, &home, args),
+                &format!("{at}: {}", args.join(" ")),
+            );
+        }
+
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("package.json")).unwrap(),
+            manifest
+        );
+        for made in ["nub.lock", "node_modules"] {
+            assert!(
+                !workspace.join(made).exists(),
+                "{at}: a global install must not create {made} in the workspace"
+            );
+        }
+        let locks = lockfiles_under(&root.join(global));
+        assert!(
+            locks.contains("dep@1.1.0") && !locks.contains("dep@1.0.0"),
+            "{at}: a global install resolves on its own, not under the workspace's overrides: {locks}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A temp directory inside a workspace puts the scratch project there too, and
+/// the workspace's own config is not the project's `dlx` was run from.
+#[test]
+fn a_workspace_around_the_temp_directory_does_not_configure_a_scratch_install() {
+    let registry = Registry::start();
+    let root = tmpdir();
+    let home = user_home(&root, &registry);
+    let cwd = root.join("cwd");
+    let temp = root.join("workspace/tmp");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(&temp).unwrap();
+    std::fs::write(
+        root.join("workspace/package.json"),
+        r#"{"name":"ws","private":true,"workspaces":["packages/*"]}"#,
+    )
+    .unwrap();
+    // A registry nothing serves.
+    std::fs::write(
+        root.join("workspace/.npmrc"),
+        "registry=http://127.0.0.1:9/\n",
+    )
+    .unwrap();
+
+    let out = nub_command(&cwd, &home, &["dlx", "tool"])
+        .envs(["TMPDIR", "TEMP", "TMP"].map(|name| (name, &temp)))
+        .output()
+        .expect("spawn nub");
+    assert_ok(&out, "dlx tool");
 
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -200,6 +200,7 @@ pub async fn run_in(
         .into_diagnostic()
         .wrap_err("failed to create dlx scratch dir")?;
     let project_dir = tmp.path().to_path_buf();
+    aube_util::path::mark_standalone_root(&project_dir);
 
     let manifest = dlx_manifest(&install_specs, &allow_build);
     let manifest_bytes = serde_json::to_vec_pretty(&manifest).into_diagnostic()?;
