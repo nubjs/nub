@@ -4,6 +4,7 @@ use crate::{
     ResolvedPackage, Resolver, SupportedArchitectures, override_rule,
 };
 use aube_registry::client::RegistryClient;
+use aube_util::PeerHoisting;
 use aube_util::overrides::OverrideMap;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -62,7 +63,7 @@ impl Resolver {
             peers_suffix_max_length: 1000,
             dedupe_peer_dependents: true,
             dedupe_peers: false,
-            hoist_meta_only_peers: aube_util::engine_context().hoist_meta_only_peers,
+            peer_hoisting: aube_util::engine_context().peer_hoisting,
             resolve_peers_from_workspace_root: true,
             registry_supports_time_field: false,
             force_metadata_primer: false,
@@ -122,7 +123,7 @@ impl Resolver {
                 peers_suffix_max_length: 1000,
                 dedupe_peer_dependents: true,
                 dedupe_peers: false,
-                hoist_meta_only_peers: aube_util::engine_context().hoist_meta_only_peers,
+                peer_hoisting: aube_util::engine_context().peer_hoisting,
                 resolve_peers_from_workspace_root: true,
                 registry_supports_time_field: false,
                 force_metadata_primer: false,
@@ -232,11 +233,10 @@ impl Resolver {
         self
     }
 
-    /// Whether a fresh resolve supplies a peer a package names only in
-    /// `peerDependenciesMeta`, as pnpm 11 does. Defaults to the engine
-    /// context, which an embedder mirroring pnpm 9 or 10 sets `false`.
-    pub fn with_hoist_meta_only_peers(mut self, value: bool) -> Self {
-        self.hoist_meta_only_peers = value;
+    /// Whose rules a resolve hoists missing peers by. Defaults to the engine
+    /// context's, which an embedder mirroring another package manager sets.
+    pub fn with_peer_hoisting(mut self, value: PeerHoisting) -> Self {
+        self.peer_hoisting = value;
         self
     }
 
