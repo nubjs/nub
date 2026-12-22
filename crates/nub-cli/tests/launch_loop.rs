@@ -137,9 +137,14 @@ impl Fixture {
                 .chain([self.tools.clone()]),
         )
         .unwrap();
-        let host_guard = ["TMPDIR", "GITHUB_ACTIONS", "__NUB_DISPOSABLE_HOST"]
-            .into_iter()
-            .filter_map(|name| Some((name, std::env::var_os(name)?)));
+        let host_guard = [
+            "TMPDIR",
+            "GITHUB_ACTIONS",
+            "__NUB_DISPOSABLE_HOST",
+            "__NUB_HOST_GUARD",
+        ]
+        .into_iter()
+        .filter_map(|name| Some((name, std::env::var_os(name)?)));
         Command::new(nub_binary())
             .args(args)
             .current_dir(&self.root)
