@@ -501,10 +501,14 @@ pub(crate) fn git_shallow_clone_at(
                 // A tag on a commit no branch reaches, where release tags
                 // often sit, arrives only with `--tags`, which also brings
                 // every other tag's history, so it is fetched only when the
-                // branches lacked `commit`.
+                // branches lacked `commit`. Forced, because an earlier remote
+                // may have left its own tag of the same name.
                 let wanted = format!("{commit}^{{commit}}");
                 if run_in(&scratch, &["cat-file", "-e", &wanted]).is_err() {
-                    run_in(&scratch, &["fetch", "-q", "--tags", "--", "origin"])?;
+                    run_in(
+                        &scratch,
+                        &["fetch", "-q", "--tags", "--force", "--", "origin"],
+                    )?;
                 }
             }
             // Checked out per remote: a full fetch can succeed from a
@@ -1017,11 +1021,11 @@ pub(crate) fn extract_codeload_tarball_at(
 /// commit itself, an abbreviation of it, or, for a full object id, an
 /// annotated tag object pointing at it. Yarn Berry pins a git dependency on an
 /// annotated tag by the tag object's id, and checking that id out lands on the
-/// tagged commit. An abbreviation is held to a prefix match: `rev-parse` reads
-/// a short hex string as a ref name before an object prefix.
+/// tagged commit. Anything but a full id, which is as long as `head`, is held
+/// to a prefix match: `rev-parse` reads other hex strings as ref names first.
 pub(crate) fn names_commit(dir: &Path, requested: &str, head: &str) -> bool {
     git_commit_matches(head, requested)
-        || (matches!(requested.len(), 40 | 64)
+        || (requested.len() == head.len()
             && requested.bytes().all(|b| b.is_ascii_hexdigit())
             && git_command()
                 .args(["rev-parse", "--verify", "--quiet"])
