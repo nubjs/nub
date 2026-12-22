@@ -246,7 +246,7 @@ pub async fn run(args: AuditArgs) -> miette::Result<Option<i32>> {
         }
     };
 
-    let ignored_ids = configured_audit_ignores(&cwd, &manifest, &args.ignore)?;
+    let ignored_ids = configured_audit_ignores(&cwd, &manifest, &args.ignore);
 
     // `--ignore` / auditConfig ignores are cheap JSON filters. Run
     // them first so we don't bother fetching packuments for advisories
@@ -434,9 +434,9 @@ fn configured_audit_ignores(
     cwd: &std::path::Path,
     manifest: &aube_manifest::PackageJson,
     cli: &[String],
-) -> miette::Result<Vec<String>> {
+) -> Vec<String> {
     let mut out = cli.to_vec();
-    let canonical = with_audit_settings_ctx(cwd, aube_settings::resolved::audit_ignore)?;
+    let canonical = super::with_settings_ctx(cwd, aube_settings::resolved::audit_ignore);
     if let Some(canonical) = canonical {
         out.extend(canonical);
     } else {
@@ -460,24 +460,22 @@ fn configured_audit_ignores(
                 }
             }
         }
-        with_audit_settings_ctx(cwd, |ctx| {
+        super::with_settings_ctx(cwd, |ctx| {
             out.extend(aube_settings::resolved::audit_config_ignore_ghsas(ctx).unwrap_or_default());
             out.extend(aube_settings::resolved::audit_config_ignore_cves(ctx).unwrap_or_default());
-        })?;
+        });
     }
-    Ok(out)
+    out
 }
 
 fn resolve_audit_level(cwd: &std::path::Path, cli: Option<Severity>) -> miette::Result<Severity> {
     if let Some(level) = cli {
         return Ok(level);
     }
-    let configured = with_audit_settings_ctx(cwd, aube_settings::resolved::audit_level)?
+    let configured = super::with_settings_ctx(cwd, aube_settings::resolved::audit_level)
         .map(|value| ("audit.level", value))
         .or_else(|| {
-            let yaml_root =
-                crate::dirs::find_workspace_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
-            let raw = aube_manifest::workspace::load_raw(&yaml_root).ok()?;
+            let raw = super::workspace_yaml_settings(cwd);
             aube_settings::workspace_yaml_value(&raw, "auditLevel")
                 .and_then(yaml_serde::Value::as_str)
                 .map(|value| ("auditLevel", value.to_string()))
@@ -487,25 +485,6 @@ fn resolve_audit_level(cwd: &std::path::Path, cli: Option<Severity>) -> miette::
             miette!("invalid {key} {raw:?}; expected one of: info, low, moderate, high, critical")
         })
     })
-}
-
-fn with_audit_settings_ctx<T>(
-    cwd: &std::path::Path,
-    f: impl FnOnce(&aube_settings::ResolveCtx<'_>) -> T,
-) -> miette::Result<T> {
-    let yaml_root = crate::dirs::find_workspace_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
-    let files = crate::commands::FileSources::load(&yaml_root);
-    let raw_workspace = aube_manifest::workspace::load_raw(&yaml_root).unwrap_or_else(|error| {
-        tracing::debug!(
-            %error,
-            workspace_root = %yaml_root.display(),
-            "ignoring invalid workspace config while resolving audit settings"
-        );
-        BTreeMap::new()
-    });
-    let env = aube_settings::values::process_env();
-    let ctx = files.ctx(&raw_workspace, env, &[]);
-    Ok(f(&ctx))
 }
 
 fn filter_ignored_ids(v: &serde_json::Value, ignore: &[String]) -> serde_json::Value {
@@ -1594,8 +1573,7 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let ignores =
-            configured_audit_ignores(dir.path(), &manifest, &["1404".to_string()]).unwrap();
+        let ignores = configured_audit_ignores(dir.path(), &manifest, &["1404".to_string()]);
         assert_eq!(
             ignores,
             vec![
@@ -1617,7 +1595,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            configured_audit_ignores(dir.path(), &manifest, &[]).unwrap(),
+            configured_audit_ignores(dir.path(), &manifest, &[]),
             vec!["GHSA-legacy".to_string()]
         );
     }
@@ -1637,7 +1615,7 @@ mod tests {
             Severity::Critical
         );
         assert_eq!(
-            configured_audit_ignores(dir.path(), &manifest, &[]).unwrap(),
+            configured_audit_ignores(dir.path(), &manifest, &[]),
             vec!["GHSA-aaaa-bbbb-cccc".to_string()]
         );
     }
@@ -1657,7 +1635,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            configured_audit_ignores(dir.path(), &manifest, &["CLI-IGNORE".to_string()]).unwrap(),
+            configured_audit_ignores(dir.path(), &manifest, &["CLI-IGNORE".to_string()]),
             vec!["CLI-IGNORE".to_string(), "GHSA-canonical".to_string()]
         );
     }

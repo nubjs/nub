@@ -4317,16 +4317,17 @@ fn resolve_bare_preload(resolver: &oxc_resolver::Resolver, spec: &str) -> String
 ///   rule. The generic `.npmrc` surface should not override nub's own config.
 ///
 /// The env form is npm's own `npm_config_node_options` and takes precedence over
-/// the file, matching npm's config precedence. Skipped in compat mode by the caller,
+/// the files, matching npm's config precedence. Skipped in compat mode by the caller,
 /// consistent with nub.jsonc `nodeOptions` being skipped there.
-fn npmrc_script_node_options(project_root: &Path) -> Vec<String> {
+fn npmrc_script_node_options(project: &nub_core::workspace::detect::Project) -> Vec<String> {
     env::var("NPM_CONFIG_NODE_OPTIONS")
         .or_else(|_| env::var("npm_config_node_options"))
         .ok()
         .filter(|value| !value.trim().is_empty())
+        .or_else(|| pnpm_workspace_text(project, "nodeOptions"))
         .or_else(|| {
             crate::pm_engine::unsupported_config::npmrc_scalar_value(
-                project_root,
+                &project.root,
                 "node-options",
                 true,
             )
@@ -4334,6 +4335,18 @@ fn npmrc_script_node_options(project_root: &Path) -> Vec<String> {
         })
         .map(|value| nub_core::node::spawn::split_node_options(&value))
         .unwrap_or_default()
+}
+
+/// What a pnpm project's `pnpm-workspace.yaml` says for a script run, which
+/// outranks `.npmrc` in every pnpm major.
+fn pnpm_workspace_text(
+    project: &nub_core::workspace::detect::Project,
+    key: &str,
+) -> Option<String> {
+    let root = project.workspace_root.as_deref().unwrap_or(&project.root);
+    let value = crate::pm_engine::unsupported_config::pnpm_workspace_setting(root, key)?;
+    let text = value.as_str()?;
+    (!text.trim().is_empty()).then(|| text.to_string())
 }
 
 /// The tsconfig warnings this process already wrote, ready to hand to the child.
@@ -5608,6 +5621,29 @@ fn run_workspace_target(
 
     let members = read_members(selection.projects(), &chunks, ws_root)?;
 
+    if let WorkspaceTarget::Script(script, _) = &target
+        && aube::commands::required_scripts(ws_root)
+            .iter()
+            .any(|required| required == script)
+    {
+        let missing: Vec<String> = chunks
+            .iter()
+            .flatten()
+            .map(|idx| &members[idx])
+            .filter(|m| m.manifest["scripts"][*script].is_null())
+            .map(|m| match m.name.as_str() {
+                "" => m.dir.display().to_string(),
+                name => name.to_string(),
+            })
+            .collect();
+        if !missing.is_empty() {
+            bail!(
+                "Missing script \"{script}\" in packages: {}",
+                missing.join(", ")
+            );
+        }
+    }
+
     // After the zero-match return and `--resume-from`: a run of nothing leaves a
     // stale tree alone, as pnpm's does, where the freshness gate could reinstall
     // it. The members walked are the ones that will execute — a member without
@@ -6274,7 +6310,7 @@ fn build_script_command(
     } else {
         // npmrc first so nub.jsonc `nodeOptions` wins a conflicting flag under
         // Node's last-wins rule. See npmrc_script_node_options.
-        let mut options = npmrc_script_node_options(&project.root);
+        let mut options = npmrc_script_node_options(project);
         runtime.content_mapper_anchor = Some(project.root.clone());
         // The shell line is not the program: each `node` in it re-enters through the
         // shim and answers for its own entry.
@@ -6307,8 +6343,9 @@ fn build_script_command(
         &ua_product,
     );
 
-    // Shell precedence: an explicit `--script-shell <path>` flag wins, then a
-    // `.npmrc` `script-shell=` setting, then the platform default. The default is
+    // Shell precedence: an explicit `--script-shell <path>` flag wins, then
+    // `scriptShell` in a pnpm project's workspace yaml, then a `.npmrc`
+    // `script-shell=` setting, then the platform default. The default is
     // the system `/bin/sh` on Unix and, on Windows, a bundled busybox-w32 POSIX
     // `sh` resolved next to nub.exe — a real spawnable child process, so one POSIX
     // script body runs identically on macOS/Linux/Windows and a future OS sandbox
@@ -6320,6 +6357,7 @@ fn build_script_command(
     // behaves identically whether `nub run` or a `postinstall` runs it.
     let custom_shell = script_shell_override
         .map(str::to_string)
+        .or_else(|| pnpm_workspace_text(project, "scriptShell"))
         .or_else(|| nub_core::workspace::scripts::script_shell(&project.root));
     let (shell, shell_args): (String, Vec<&str>) = match custom_shell {
         Some(ref s) => (s.clone(), vec!["-c"]),

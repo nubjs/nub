@@ -23,7 +23,6 @@ mod tui;
 use crate::commands::npmrc::{NpmrcEdit, user_npmrc_path};
 use aube_settings::meta as settings_meta;
 use miette::miette;
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, usage_rs::Args)]
@@ -393,7 +392,7 @@ fn search_text_matches(haystack: &str, term: &str) -> bool {
 /// `undefined` (#654). npm and pnpm both surface env-set values.
 pub(super) fn read_merged(cwd: &Path) -> miette::Result<Vec<(String, String)>> {
     let files = crate::commands::FileSources::load(cwd);
-    let workspace_yaml = read_workspace_yaml_raw(cwd);
+    let workspace_yaml = crate::commands::workspace_yaml_settings(cwd);
     let mut out = Vec::new();
     out.extend(aube_settings::embedder_defaults().iter().cloned());
     out.extend(aube_settings::values::unbracket_npmrc_lists(
@@ -475,7 +474,7 @@ pub(super) fn read_user_entries(cwd: &Path) -> miette::Result<Vec<(String, Strin
 }
 
 pub(super) fn read_project_entries(cwd: &Path) -> miette::Result<Vec<(String, String)>> {
-    let workspace_yaml = read_workspace_yaml_raw(cwd);
+    let workspace_yaml = crate::commands::workspace_yaml_settings(cwd);
     let mut out = Vec::new();
     out.extend(aube_settings::values::unbracket_npmrc_lists(
         aube_registry::config::load_project_npmrc_entries(cwd),
@@ -483,13 +482,6 @@ pub(super) fn read_project_entries(cwd: &Path) -> miette::Result<Vec<(String, St
     out.extend(aube_config::load_project_entries(cwd));
     out.extend(read_yaml_flat(&workspace_yaml));
     Ok(out)
-}
-
-fn read_workspace_yaml_raw(cwd: &Path) -> BTreeMap<String, yaml_serde::Value> {
-    let Ok(map) = aube_manifest::workspace::load_raw(cwd) else {
-        return BTreeMap::new();
-    };
-    map
 }
 
 fn read_yaml_flat(

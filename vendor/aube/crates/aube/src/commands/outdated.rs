@@ -130,7 +130,7 @@ struct Row {
 /// window is in effect and every pick below stays on today's ungated path.
 pub(super) fn age_gate_for(cwd: &Path) -> Option<aube_resolver::MinimumReleaseAge> {
     let files = super::FileSources::load(cwd);
-    let raw_workspace = aube_manifest::workspace::load_raw(cwd).unwrap_or_default();
+    let raw_workspace = super::workspace_yaml_settings(cwd);
     let ctx = files.ctx(&raw_workspace, aube_settings::values::process_env(), &[]);
     super::install::resolve_minimum_release_age(&ctx, None)
 }
@@ -495,12 +495,12 @@ async fn run_project(
         }
     };
     // The project's own settings over those of its workspace.
-    let (ignored, gate) = super::update::with_update_settings_ctx(dir, |ctx| {
+    let (ignored, gate) = super::with_settings_ctx(dir, |ctx| {
         (
             super::update::ignored_update_dependencies_from_ctx(ctx, manifest),
             super::install::resolve_minimum_release_age(ctx, None),
         )
-    })?;
+    });
     let path = super::workspace_importer_path(&root, dir)?;
     let deps = graph.importers.get(&path).map_or(&[][..], Vec::as_slice);
     let deps: Vec<DirectDep> = direct_manifest_deps(deps, manifest)

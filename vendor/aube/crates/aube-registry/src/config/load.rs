@@ -149,6 +149,11 @@ impl NpmConfig {
             &global_paths,
         );
         let mut tagged = merge_yarnrc_tagged_entries(tagged, home.as_deref(), project_dir);
+        tagged.extend(
+            workspace_yaml_entries(project_dir)
+                .into_iter()
+                .map(|(k, v)| (NpmrcSource::WorkspaceYaml, k, v)),
+        );
         if aube_util::engine_context().read_yarn_config {
             tagged.extend(
                 yarnrc::yarn_env_entries_from(env)
@@ -181,6 +186,64 @@ impl NpmConfig {
         config.apply_builtin_scoped_defaults();
         config
     }
+}
+
+/// What the workspace yaml says to the registry client, spelled as `.npmrc`
+/// spells it. The yaml ranks above every `.npmrc`, as in [`aube_settings`]. As
+/// in a committed `.npmrc`, `${VAR}` is not expanded, so a request to such a
+/// registry fails instead of going to another one.
+fn workspace_yaml_entries(project_dir: &Path) -> Vec<(String, String)> {
+    let root = aube_manifest::workspace::find_workspace_yaml_root(project_dir);
+    let raw = aube_manifest::workspace::load_raw(root.as_deref().unwrap_or(project_dir))
+        .unwrap_or_default();
+    let mut entries = Vec::new();
+    for key in [
+        "registry",
+        "httpsProxy",
+        "httpProxy",
+        "proxy",
+        "noProxy",
+        "noproxy",
+        "strictSsl",
+        "localAddress",
+        "maxSockets",
+        "maxsockets",
+    ] {
+        // pnpm 10 takes the default registry from `registries` alone.
+        if key == "registry" && !aube_util::engine_context().npmrc_settings_allowlist {
+            continue;
+        }
+        let value = match raw.get(key) {
+            Some(yaml_serde::Value::String(value)) => value.clone(),
+            Some(yaml_serde::Value::Number(value)) => value.to_string(),
+            Some(yaml_serde::Value::Bool(value)) => value.to_string(),
+            _ => continue,
+        };
+        let key = if key == "maxSockets" {
+            "maxsockets"
+        } else {
+            key
+        };
+        entries.push((key.to_string(), value));
+    }
+    // `<scope>: <url>`, or pnpm 12's `<url>: { scopes: [<scope>] }`.
+    if let Some(yaml_serde::Value::Mapping(registries)) = raw.get("registries") {
+        let registry_key = |scope: &str| match scope {
+            "default" | "@" => "registry".to_string(),
+            scope => format!("{scope}:registry"),
+        };
+        for (key, value) in registries {
+            let Some(key) = key.as_str() else { continue };
+            if let Some(url) = value.as_str() {
+                entries.push((registry_key(key), url.to_string()));
+            }
+            let scopes = value.get("scopes").and_then(|scopes| scopes.as_sequence());
+            for scope in scopes.into_iter().flatten().filter_map(|s| s.as_str()) {
+                entries.push((registry_key(scope), key.to_string()));
+            }
+        }
+    }
+    entries
 }
 
 /// Scope-split view of [`load_npmrc_entries`]. Returns user-scope
@@ -252,9 +315,9 @@ pub fn load_npmrc_entries_split(project_dir: &Path) -> SplitNpmrcEntries {
             NpmrcSource::Project
             | NpmrcSource::ProjectSynthetic
             | NpmrcSource::ProjectNpmrcAuthFile => split.project.push((k, v)),
-            // Env-derived entries (npm_config_*) aren't loaded by the
-            // tagged file walker, so this arm is unreachable here.
-            NpmrcSource::Env => continue,
+            // Entries from the environment and the workspace yaml aren't loaded
+            // by the tagged file walker, so this arm is unreachable here.
+            NpmrcSource::Env | NpmrcSource::WorkspaceYaml => continue,
         }
     }
     split.project.extend(yarn_env);

@@ -763,7 +763,8 @@ type = "object"
 default = "{ default = \"https://registry.npmjs.org/\" }"
 docs = """
 Maps `default` and `@scope` keys to registry URLs. aube reads these from
-`.npmrc`. Bearer tokens and basic auth per
+`.npmrc` and from `registries` in `pnpm-workspace.yaml`, which wins and may also
+map a URL to its `scopes`. Bearer tokens and basic auth per
 registry are parsed from `.npmrc` and URL-scoped `npm_config_//...` /
 `pnpm_config_//...` environment variables. `tokenHelper` is only accepted
 from trusted user-level config, not from URL-scoped environment variables.
@@ -771,7 +772,9 @@ from trusted user-level config, not from URL-scoped environment variables.
 sources.cli = []
 sources.env = []
 sources.npmrc = ["registry", "@scope:registry", "//host/:_authToken", "//host/:_auth"]
+sources.workspaceYaml = ["registry", "registries"]
 readBy.npmrc = { file = "aube-registry/src/config/apply.rs", code = 'if key == "registry"' }
+readBy.workspaceYaml = { file = "aube-registry/src/config/load.rs", code = 'raw.get("registries")' }
 examples = [
   "registry=https://registry.npmmirror.com/",
   "@mycorp:registry=https://npm.mycorp.internal/",
@@ -1151,6 +1154,7 @@ prune`.
 sources.cli = []
 sources.env = ["npm_config_modules_cache_max_age", "NPM_CONFIG_MODULES_CACHE_MAX_AGE", "AUBE_MODULES_CACHE_MAX_AGE"]
 sources.npmrc = ["modulesCacheMaxAge"]
+sources.workspaceYaml = ["modulesCacheMaxAge"]
 examples = []
 
 [dlxCacheMaxAge]
@@ -1168,6 +1172,7 @@ config-surface change.
 sources.cli = []
 sources.env = ["npm_config_dlx_cache_max_age", "NPM_CONFIG_DLX_CACHE_MAX_AGE", "AUBE_DLX_CACHE_MAX_AGE"]
 sources.npmrc = ["dlx-cache-max-age", "dlxCacheMaxAge"]
+sources.workspaceYaml = ["dlxCacheMaxAge"]
 examples = []
 
 [enableGlobalVirtualStore]
@@ -1442,6 +1447,7 @@ against.
 sources.cli = []
 sources.env = ["npm_config_strict_store_pkg_content_check", "NPM_CONFIG_STRICT_STORE_PKG_CONTENT_CHECK", "AUBE_STRICT_STORE_PKG_CONTENT_CHECK"]
 sources.npmrc = ["strict-store-pkg-content-check", "strictStorePkgContentCheck"]
+sources.workspaceYaml = ["strictStorePkgContentCheck"]
 managedPolicy = "trueWins"
 examples = [
     "echo 'strict-store-pkg-content-check=false' >> .npmrc",
@@ -1524,8 +1530,10 @@ dropped at load time with a warning.
 sources.cli = []
 sources.env = ["npm_config_local_address", "NPM_CONFIG_LOCAL_ADDRESS", "AUBE_LOCAL_ADDRESS"]
 sources.npmrc = ["local-address", "localAddress"]
+sources.workspaceYaml = ["localAddress"]
 readBy.env = { file = "aube-registry/src/config/env.rs", code = '"local_address" => "local-address"' }
 readBy.npmrc = { file = "aube-registry/src/config/apply.rs", code = '"local-address" | "localAddress"' }
+readBy.workspaceYaml = { file = "aube-registry/src/config/load.rs", code = '"localAddress",' }
 examples = []
 npmShared = true
 
@@ -1542,8 +1550,10 @@ steady state bounded.
 sources.cli = []
 sources.env = ["npm_config_maxsockets", "NPM_CONFIG_MAXSOCKETS", "AUBE_MAXSOCKETS"]
 sources.npmrc = ["maxsockets"]
+sources.workspaceYaml = ["maxSockets", "maxsockets"]
 readBy.env = { file = "aube-registry/src/config/env.rs", code = '"maxsockets" => "maxsockets"' }
 readBy.npmrc = { file = "aube-registry/src/config/apply.rs", code = 'key == "maxsockets"' }
+readBy.workspaceYaml = { file = "aube-registry/src/config/load.rs", code = '"maxSockets",' }
 examples = []
 npmShared = true
 
@@ -1859,6 +1869,7 @@ regardless of which strategy produced it.
 sources.cli = []
 sources.env = ["npm_config_git_shallow_hosts", "NPM_CONFIG_GIT_SHALLOW_HOSTS", "AUBE_GIT_SHALLOW_HOSTS"]
 sources.npmrc = ["git-shallow-hosts", "gitShallowHosts"]
+sources.workspaceYaml = ["gitShallowHosts"]
 examples = []
 
 [networkConcurrency]
@@ -1903,6 +1914,7 @@ Backoff is governed by `fetchRetryFactor`, `fetchRetryMintimeout`,
 sources.cli = ["fetch-retries"]
 sources.env = ["npm_config_fetch_retries", "NPM_CONFIG_FETCH_RETRIES", "AUBE_FETCH_RETRIES"]
 sources.npmrc = ["fetch-retries", "fetchRetries"]
+sources.workspaceYaml = ["fetchRetries"]
 examples = ["aube install --fetch-retries=5"]
 npmShared = true
 
@@ -1919,6 +1931,7 @@ min=10000ms, max=60000ms), the sequence is 10s → 60s → 60s.
 sources.cli = ["fetch-retry-factor"]
 sources.env = ["npm_config_fetch_retry_factor", "NPM_CONFIG_FETCH_RETRY_FACTOR", "AUBE_FETCH_RETRY_FACTOR"]
 sources.npmrc = ["fetch-retry-factor", "fetchRetryFactor"]
+sources.workspaceYaml = ["fetchRetryFactor"]
 examples = []
 npmShared = true
 
@@ -1930,6 +1943,7 @@ docs = "Lower bound on the computed retry backoff. See `fetchRetryFactor`."
 sources.cli = ["fetch-retry-mintimeout"]
 sources.env = ["npm_config_fetch_retry_mintimeout", "NPM_CONFIG_FETCH_RETRY_MINTIMEOUT", "AUBE_FETCH_RETRY_MINTIMEOUT"]
 sources.npmrc = ["fetch-retry-mintimeout", "fetchRetryMintimeout"]
+sources.workspaceYaml = ["fetchRetryMintimeout"]
 examples = []
 npmShared = true
 
@@ -1941,6 +1955,7 @@ docs = "Upper bound on the computed retry backoff. See `fetchRetryFactor`."
 sources.cli = ["fetch-retry-maxtimeout"]
 sources.env = ["npm_config_fetch_retry_maxtimeout", "NPM_CONFIG_FETCH_RETRY_MAXTIMEOUT", "AUBE_FETCH_RETRY_MAXTIMEOUT"]
 sources.npmrc = ["fetch-retry-maxtimeout", "fetchRetryMaxtimeout"]
+sources.workspaceYaml = ["fetchRetryMaxtimeout"]
 examples = []
 npmShared = true
 
@@ -1957,6 +1972,7 @@ retriable (see `fetchRetries`). Default matches npm's 5 minutes.
 sources.cli = ["fetch-timeout"]
 sources.env = ["npm_config_fetch_timeout", "NPM_CONFIG_FETCH_TIMEOUT", "AUBE_FETCH_TIMEOUT"]
 sources.npmrc = ["fetch-timeout", "fetchTimeout"]
+sources.workspaceYaml = ["fetchTimeout"]
 examples = ["aube add lodash --fetch-timeout=60000"]
 npmShared = true
 
@@ -1999,6 +2015,7 @@ of scope: `fetchMinSpeedKiBps` is the tarball-side analogue.
 sources.cli = []
 sources.env = ["npm_config_fetch_warn_timeout_ms", "NPM_CONFIG_FETCH_WARN_TIMEOUT_MS", "AUBE_FETCH_WARN_TIMEOUT_MS"]
 sources.npmrc = ["fetchWarnTimeoutMs"]
+sources.workspaceYaml = ["fetchWarnTimeoutMs"]
 examples = []
 
 [fetchMinSpeedKiBps]
@@ -2012,6 +2029,7 @@ many KiB/s. Set to `0` to disable.
 sources.cli = []
 sources.env = ["npm_config_fetch_min_speed_ki_bps", "NPM_CONFIG_FETCH_MIN_SPEED_KI_BPS", "AUBE_FETCH_MIN_SPEED_KI_BPS"]
 sources.npmrc = ["fetchMinSpeedKiBps"]
+sources.workspaceYaml = ["fetchMinSpeedKiBps"]
 examples = []
 
 [packumentMaxBytes]
@@ -2421,6 +2439,7 @@ pnpm 12 also spells it `sideEffectsCache: { write: false }` in
 sources.cli = []
 sources.env = ["npm_config_side_effects_cache_readonly", "NPM_CONFIG_SIDE_EFFECTS_CACHE_READONLY", "AUBE_SIDE_EFFECTS_CACHE_READONLY"]
 sources.npmrc = ["sideEffectsCacheReadonly"]
+sources.workspaceYaml = ["sideEffectsCacheReadonly"]
 examples = []
 
 [jailBuilds]
@@ -2507,6 +2526,7 @@ script tooling expects. aube does not currently switch users itself.
 sources.cli = []
 sources.env = ["npm_config_unsafe_perm", "NPM_CONFIG_UNSAFE_PERM", "AUBE_UNSAFE_PERM"]
 sources.npmrc = ["unsafePerm"]
+sources.workspaceYaml = ["unsafePerm"]
 examples = []
 
 [nodeOptions]
@@ -2514,13 +2534,14 @@ description = "Options passed to Node.js via `NODE_OPTIONS`."
 type = "string"
 default = "null"
 docs = """
-When set in `.npmrc`, aube exports the value as `NODE_OPTIONS` for
+When set in `.npmrc` or `pnpm-workspace.yaml`, aube exports the value as `NODE_OPTIONS` for
 lifecycle scripts and `aube run` scripts. An existing `NODE_OPTIONS`
 environment variable is also honored through the same setting path.
 """
 sources.cli = []
 sources.env = ["npm_config_node_options", "NPM_CONFIG_NODE_OPTIONS", "AUBE_NODE_OPTIONS", "NODE_OPTIONS"]
 sources.npmrc = ["nodeOptions"]
+sources.workspaceYaml = ["nodeOptions"]
 examples = []
 npmShared = true
 
@@ -2537,6 +2558,7 @@ dependencies without installing, `error` fails, `false` skips the check, and
 sources.cli = []
 sources.env = ["npm_config_verify_deps_before_run", "NPM_CONFIG_VERIFY_DEPS_BEFORE_RUN", "AUBE_VERIFY_DEPS_BEFORE_RUN"]
 sources.npmrc = ["verifyDepsBeforeRun"]
+sources.workspaceYaml = ["verifyDepsBeforeRun"]
 examples = []
 
 [strictDepBuilds]
@@ -2745,13 +2767,12 @@ default = "false"
 docs = """
 The npm/pnpm-compatible `save-exact` knob: when set, `add` pins the saved
 specifier to the exact resolved version (empty save-prefix). Equivalent to the
-`--save-exact` flag, and overrides `save-prefix` when both are set. Read from
-`.npmrc` so an existing `save-exact=true` is honored on `add`.
+`--save-exact` flag, and overrides `save-prefix` when both are set.
 """
 sources.cli = []
 sources.env = ["npm_config_save_exact", "NPM_CONFIG_SAVE_EXACT", "AUBE_SAVE_EXACT"]
 sources.npmrc = ["save-exact", "saveExact"]
-sources.workspaceYaml = []
+sources.workspaceYaml = ["saveExact"]
 examples = []
 
 [linkWorkspacePackages]
@@ -2837,10 +2858,11 @@ examples = []
 description = "Default dist-tag used by `aube add` without a version."
 type = "string"
 default = "\"latest\""
-docs = "Resolved from `.npmrc`. Used by `aube add` when no version or dist-tag is specified."
+docs = "Used by `aube add` when no version or dist-tag is specified."
 sources.cli = []
 sources.env = ["npm_config_tag", "NPM_CONFIG_TAG", "AUBE_TAG"]
 sources.npmrc = ["tag"]
+sources.workspaceYaml = ["tag"]
 examples = []
 npmShared = true
 
@@ -2955,6 +2977,7 @@ the metadata caches where they are.
 sources.cli = []
 sources.env = ["npm_config_cache_dir", "NPM_CONFIG_CACHE_DIR", "AUBE_CACHE_DIR"]
 sources.npmrc = ["cache-dir", "cacheDir"]
+sources.workspaceYaml = ["cacheDir"]
 examples = [
     "AUBE_CACHE_DIR=/mnt/dev/cache/aube AUBE_STORE_DIR=/mnt/dev/stores/aube aube install",
 ]
@@ -3029,6 +3052,7 @@ symlinks require Developer Mode / admin rights.
 sources.cli = []
 sources.env = ["npm_config_prefer_symlinked_executables", "NPM_CONFIG_PREFER_SYMLINKED_EXECUTABLES", "AUBE_PREFER_SYMLINKED_EXECUTABLES"]
 sources.npmrc = ["preferSymlinkedExecutables"]
+sources.workspaceYaml = ["preferSymlinkedExecutables"]
 examples = []
 
 [ignoreCompatibilityDb]
@@ -3043,6 +3067,7 @@ still apply.
 sources.cli = []
 sources.env = ["npm_config_ignore_compatibility_db", "NPM_CONFIG_IGNORE_COMPATIBILITY_DB", "AUBE_IGNORE_COMPATIBILITY_DB"]
 sources.npmrc = ["ignoreCompatibilityDb"]
+sources.workspaceYaml = ["ignoreCompatibilityDb"]
 examples = []
 
 [resolutionMode]
@@ -3060,6 +3085,7 @@ version.
 sources.cli = ["resolution-mode"]
 sources.env = ["npm_config_resolution_mode", "NPM_CONFIG_RESOLUTION_MODE", "AUBE_RESOLUTION_MODE"]
 sources.npmrc = ["resolution-mode", "resolutionMode"]
+sources.workspaceYaml = ["resolutionMode"]
 examples = []
 
 [registrySupportsTimeField]
@@ -3134,6 +3160,7 @@ honor this setting.
 sources.cli = []
 sources.env = ["npm_config_extend_node_path", "NPM_CONFIG_EXTEND_NODE_PATH", "AUBE_EXTEND_NODE_PATH"]
 sources.npmrc = ["extendNodePath"]
+sources.workspaceYaml = ["extendNodePath"]
 examples = []
 
 [deployAllFiles]
@@ -3198,16 +3225,18 @@ sources.npmrc = ["optimisticRepeatInstall"]
 examples = []
 
 [requiredScripts]
-description = "Scripts that must be present in every workspace project."
+description = "Scripts a recursive run may start only when every selected project has them."
 type = "list<string>"
 default = "undefined"
 docs = """
-During install, aube verifies that the root package and every discovered
-workspace package define each required script in `package.json`.
+`aube run -r build` with `build` listed here fails before any script starts
+when a selected project has no `build` script, and names each such project. A
+script that isn't listed is skipped where it is missing.
 """
 sources.cli = []
 sources.env = ["npm_config_required_scripts", "NPM_CONFIG_REQUIRED_SCRIPTS", "AUBE_REQUIRED_SCRIPTS"]
 sources.npmrc = ["requiredScripts"]
+sources.workspaceYaml = ["requiredScripts"]
 examples = []
 
 [enablePrePostScripts]
@@ -3234,6 +3263,7 @@ scripts. On Unix, aube invokes the configured shell with `-c`.
 sources.cli = []
 sources.env = ["npm_config_script_shell", "NPM_CONFIG_SCRIPT_SHELL", "AUBE_SCRIPT_SHELL"]
 sources.npmrc = ["scriptShell"]
+sources.workspaceYaml = ["scriptShell"]
 examples = []
 
 [shellEmulator]
@@ -3248,6 +3278,7 @@ scripts when the setting is enabled.
 sources.cli = []
 sources.env = ["npm_config_shell_emulator", "NPM_CONFIG_SHELL_EMULATOR", "AUBE_SHELL_EMULATOR"]
 sources.npmrc = ["shellEmulator"]
+sources.workspaceYaml = ["shellEmulator"]
 examples = []
 
 [catalogMode]

@@ -1428,6 +1428,64 @@ fn a_command_line_only_v8_flag_is_refused_by_naming_the_field_that_takes_it() {
     );
 }
 
+/// `nodeOptions` and `scriptShell` in a pnpm project's workspace yaml reach a
+/// member's scripts, above `.npmrc`; in any other project the file isn't read.
+#[cfg(unix)]
+#[test]
+fn a_pnpm_project_takes_script_settings_from_its_workspace_yaml() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let member = root.join("packages/app");
+    std::fs::create_dir_all(&member).unwrap();
+    let shell = root.join("shell.sh");
+    std::fs::write(&shell, "#!/bin/sh\nSHELL_USED=yaml exec /bin/sh \"$@\"\n").unwrap();
+    std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        root.join("pnpm-workspace.yaml"),
+        format!(
+            "packages: [packages/*]\nnodeOptions: --max-old-space-size=8192\nscriptShell: {}\n",
+            shell.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(root.join(".npmrc"), "node-options=--stack-size=1000\n").unwrap();
+    std::fs::write(
+        member.join("package.json"),
+        r#"{"name":"app","version":"1.0.0","scripts":{"show":"echo \"[$SHELL_USED] $NODE_OPTIONS\""}}"#,
+    )
+    .unwrap();
+    let show = |manager: &str| {
+        std::fs::write(
+            root.join("package.json"),
+            format!(r#"{{"name":"root","version":"1.0.0","packageManager":"{manager}","workspaces":["packages/*"]}}"#),
+        )
+        .unwrap();
+        let output = Command::new(nub_binary())
+            .current_dir(&member)
+            .args(["run", "show"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .last()
+            .unwrap_or_default()
+            .to_string()
+    };
+
+    let shown = show("pnpm@11.29.1");
+    assert!(shown.starts_with("[yaml]"), "{shown}");
+    assert!(shown.contains("--max-old-space-size=8192"), "{shown}");
+    assert!(!shown.contains("--stack-size"), "{shown}");
+
+    let shown = show("npm@11.0.0");
+    assert!(shown.starts_with("[]"), "{shown}");
+    assert!(!shown.contains("--max-old-space-size"), "{shown}");
+}
+
 /// npm/pnpm parity for the `node-options` npmrc field on `nub run`, plus the two
 /// places it is easy to get wrong. npm and pnpm ASSIGN `NODE_OPTIONS` from this
 /// field and destroy the ambient value; nub appends, so its own augmentation

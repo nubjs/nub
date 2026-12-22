@@ -167,6 +167,22 @@ function envAnswers() {
   write("env", { recorded: `node ${process.versions.node}` }, { files: cases.env.map((text) => [text, parseEnv(text)]) });
 }
 
+/** Every name pnpm reads from pnpm-workspace.yaml: the fields of the struct it parses the file into. */
+async function settingAnswers() {
+  const { version } = installed("pnpm12");
+  const url = `https://raw.githubusercontent.com/pnpm/pnpm/v${version}/pnpm/crates/config/src/workspace_yaml/settings.rs`;
+  const source = await (await fetch(url)).text();
+  const [, struct] = /pub struct WorkspaceSettings \{\n(.*?)\n\}/s.exec(source);
+  const fields = struct.matchAll(/^(?<attributes>(?: *(?:\/\/|#).*\n)*) *pub (?:r#)?(?<field>\w+):/gm);
+  const settings = [];
+  for (const { groups: { attributes, field } } of fields) {
+    if (attributes.includes("serde(skip)")) continue;
+    settings.push(/rename = "(\w+)"/.exec(attributes)?.[1] ?? field.replace(/_(\w)/g, (_, letter) => letter.toUpperCase()));
+  }
+  if (settings.length < 200) throw new Error(`only ${settings.length} settings in ${url}`);
+  write("settings", { recorded: `pnpm ${version}` }, { settings: settings.sort() });
+}
+
 const versions = () => ["@npmcli/map-workspaces", ...PNPM].map((name) => `${installed(name).name} ${installed(name).version}`);
 
 try {
@@ -174,6 +190,7 @@ try {
   envAnswers();
   await memberAnswers();
   await graphAnswers();
+  await settingAnswers();
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
 }

@@ -5263,3 +5263,61 @@ fn a_side_effects_cache_that_is_not_written_saves_no_build() {
         assert_eq!(std::fs::read_to_string(&log).unwrap(), builds, "{yaml}");
     }
 }
+
+/// `pnpm-workspace.yaml` sits at the workspace root alone, and what it says
+/// holds for a command in a member too.
+#[test]
+fn a_command_in_a_member_follows_the_workspace_yaml() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "leaf@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "other@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    let project = registry.project();
+    project.write(
+        "package.json",
+        r#"{"name":"root","version":"1.0.0","private":true,"packageManager":"pnpm@11.29.1"}"#,
+    );
+    project.write(
+        "pnpm-workspace.yaml",
+        "packages: [packages/*]\nsaveExact: true\n",
+    );
+    let member = project.dir.join("packages/app");
+    std::fs::create_dir_all(&member).unwrap();
+    std::fs::write(
+        member.join("package.json"),
+        r#"{"name":"app","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    let add = |name: &str| {
+        project
+            .command(&["add", name])
+            .current_dir(&member)
+            .env("CI", "true")
+            .output()
+            .expect("spawn nub")
+    };
+    let added = add("leaf");
+    let stderr = String::from_utf8_lossy(&added.stderr);
+    assert!(added.status.success(), "{stderr}");
+    let saved = || -> Value {
+        serde_json::from_str(&std::fs::read_to_string(member.join("package.json")).unwrap())
+            .unwrap()
+    };
+    assert_eq!(saved()["dependencies"], json!({ "leaf": "1.0.0" }));
+
+    // The registry's releases are from 2020, so only a window that long, read
+    // from the root, turns one down.
+    project.write(
+        "pnpm-workspace.yaml",
+        "packages: [packages/*]\nminimumReleaseAge: 52560000\nminimumReleaseAgeStrict: true\n",
+    );
+    let added = add("other");
+    assert!(!added.status.success(), "a release too new was added");
+    assert_eq!(saved()["dependencies"], json!({ "leaf": "1.0.0" }));
+}

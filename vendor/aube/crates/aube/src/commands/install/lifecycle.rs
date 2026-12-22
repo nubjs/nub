@@ -341,6 +341,8 @@ pub(super) async fn run_root_lifecycle_script(
 /// - `package.json` `dependenciesMeta.<pkg>.built: false` (yarn/pnpm's
 ///   per-package "do not build this dependency" directive — folded into
 ///   the same denylist; `true`/absent is the default, only `false` denies)
+/// - `package.json` / `pnpm-workspace.yaml` `pnpm.ignoredBuiltDependencies`
+///   flat list (pnpm 10's record of refused builds, which any approval outranks)
 /// - the `--dangerously-allow-all-builds` escape hatch
 ///
 /// Workspace and manifest entries in the `allowBuilds` map merge for the same
@@ -364,7 +366,9 @@ pub(crate) fn build_policy_from_manifest_sources<'a>(
     // floor, skipping those gates and the disclosure.
     let mut only_built = Vec::new();
     let mut never_built = Vec::new();
+    let mut refused = workspace.ignored_built_dependencies.clone();
     for manifest in manifests {
+        refused.extend(manifest.pnpm_ignored_built_dependencies());
         for (pattern, allow) in manifest.pnpm_allow_builds() {
             merged
                 .entry(pattern)
@@ -388,12 +392,13 @@ pub(crate) fn build_policy_from_manifest_sources<'a>(
     }
     only_built.extend(workspace.only_built_dependencies.iter().cloned());
     never_built.extend(workspace.never_built_dependencies.iter().cloned());
-    aube_scripts::BuildPolicy::from_config(
+    let (policy, warnings) = aube_scripts::BuildPolicy::from_config(
         &merged,
         &only_built,
         &never_built,
         dangerously_allow_all_builds,
-    )
+    );
+    (policy.refusing(refused), warnings)
 }
 
 fn merge_allow_build(
@@ -1881,63 +1886,6 @@ pub(super) async fn fetch_and_import_tarball_streaming(
     Ok((index, total, computed_integrity))
 }
 
-pub(super) fn validate_required_scripts(
-    project_dir: &std::path::Path,
-    manifest: &aube_manifest::PackageJson,
-    required: &[String],
-) -> miette::Result<()> {
-    if required.is_empty() {
-        return Ok(());
-    }
-    let mut missing = Vec::new();
-    collect_missing_required_scripts(".", manifest, required, &mut missing);
-    for pkg_dir in aube_workspace::find_workspace_packages(project_dir)
-        .map_err(|e| miette!("failed to discover workspace packages: {e}"))?
-    {
-        let manifest_path = pkg_dir.join("package.json");
-        let pkg_manifest = aube_manifest::PackageJson::from_path(&manifest_path)
-            .map_err(miette::Report::new)
-            .wrap_err_with(|| format!("failed to read {}", manifest_path.display()))?;
-        let label = pkg_manifest
-            .name
-            .as_deref()
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                pkg_dir
-                    .strip_prefix(project_dir)
-                    .unwrap_or(&pkg_dir)
-                    .display()
-                    .to_string()
-            });
-        collect_missing_required_scripts(&label, &pkg_manifest, required, &mut missing);
-    }
-    if missing.is_empty() {
-        Ok(())
-    } else {
-        Err(miette!(
-            "requiredScripts check failed:\n{}",
-            missing
-                .into_iter()
-                .map(|(pkg, script)| format!("  - {pkg} is missing `{script}`"))
-                .collect::<Vec<_>>()
-                .join("\n")
-        ))
-    }
-}
-
-fn collect_missing_required_scripts(
-    label: &str,
-    manifest: &aube_manifest::PackageJson,
-    required: &[String],
-    missing: &mut Vec<(String, String)>,
-) {
-    for script in required {
-        if !manifest.scripts.contains_key(script) {
-            missing.push((label.to_string(), script.clone()));
-        }
-    }
-}
-
 /// One dependency whose build scripts were skipped because it's not
 /// on the `allowBuilds` allowlist. `suspicions` is the result of
 /// running the content sniff against the dep's lifecycle script
@@ -2269,6 +2217,23 @@ mod tests {
             policy.decide("native-dep", "1.0.0"),
             aube_scripts::AllowDecision::Deny
         );
+    }
+
+    #[test]
+    fn refused_builds_are_read_from_both_files() {
+        let manifest: aube_manifest::PackageJson =
+            serde_json::from_str(r#"{"pnpm":{"ignoredBuiltDependencies":["esbuild"]}}"#).unwrap();
+        let workspace: aube_manifest::WorkspaceConfig =
+            yaml_serde::from_str("ignoredBuiltDependencies: [sharp]").unwrap();
+        let (policy, warnings) = build_policy_from_manifest_sources([&manifest], &workspace, false);
+        assert!(warnings.is_empty());
+        for name in ["esbuild", "sharp"] {
+            assert_eq!(
+                policy.decide(name, "1.0.0"),
+                aube_scripts::AllowDecision::Deny,
+                "{name}"
+            );
+        }
     }
 
     #[test]

@@ -443,6 +443,11 @@ pub struct WorkspaceConfig {
     #[serde(default, rename = "neverBuiltDependencies")]
     pub never_built_dependencies: Vec<String>,
 
+    /// The builds the user turned down in pnpm 10's `approve-builds`. An
+    /// approval anywhere outranks an entry here.
+    #[serde(default, rename = "ignoredBuiltDependencies")]
+    pub ignored_built_dependencies: Vec<String>,
+
     /// Maximum number of dep lifecycle scripts running in parallel
     /// during the post-link `allowBuilds` phase. Defaults to 5 when
     /// unset. Mirrors pnpm's `childConcurrency` setting.

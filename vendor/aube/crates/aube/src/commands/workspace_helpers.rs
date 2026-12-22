@@ -177,14 +177,9 @@ pub(crate) fn prepare_resolved_graph_for_lockfile_write(graph: &mut aube_lockfil
 /// `resolution-mode=time-based`. Best-effort: a config-read failure
 /// degrades to the default (`Highest`).
 pub(crate) fn resolution_mode_for_cwd(cwd: &Path) -> aube_resolver::ResolutionMode {
-    let files = crate::commands::FileSources::load(cwd);
-    let yaml_root = crate::dirs::find_workspace_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
-    let raw_workspace = aube_manifest::workspace::load_both(&yaml_root)
-        .map(|(_, raw)| raw)
-        .unwrap_or_default();
-    let env = aube_settings::values::process_env();
-    let ctx = files.ctx(&raw_workspace, env, &[]);
-    crate::commands::install::settings::resolve_resolution_mode(&ctx)
+    crate::commands::with_settings_ctx(cwd, |ctx| {
+        crate::commands::install::settings::resolve_resolution_mode(ctx)
+    })
 }
 
 /// Give every registry package its tarball URL, for the lockfile to record under

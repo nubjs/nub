@@ -709,6 +709,21 @@ impl PackageJson {
         out
     }
 
+    /// `pnpm.ignoredBuiltDependencies`: the builds the user turned down in
+    /// pnpm 10's `approve-builds`.
+    pub fn pnpm_ignored_built_dependencies(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for ns in self.pnpm_aube_objects() {
+            if let Some(arr) = ns
+                .get("ignoredBuiltDependencies")
+                .and_then(|v| v.as_array())
+            {
+                push_unique_strs(&mut out, arr);
+            }
+        }
+        out
+    }
+
     /// Extract the top-level `trustedDependencies` array — Bun's
     /// allowlist for lifecycle scripts. Treated as an additional
     /// allow-source alongside `pnpm.onlyBuiltDependencies`, so bun

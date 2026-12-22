@@ -56,6 +56,15 @@ pub fn find_workspace_root(start: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
+/// The nearest ancestor of `start`, or `start` itself, that holds a workspace
+/// yaml. Unlike [`find_workspace_root`], this ignores `package.json#workspaces`:
+/// it is for callers that want what the file says.
+pub fn find_workspace_yaml_root(start: &Path) -> Option<PathBuf> {
+    aube_util::path::project_ancestors(start)
+        .find(|dir| workspace_yaml_existing(dir).is_some())
+        .map(Path::to_path_buf)
+}
+
 /// Shape-only check for a `package.json`'s `workspaces` field, skipping the
 /// full `PackageJson` parse for every ancestor in the walk. An object without
 /// `packages` (a Yarn 1 member setting only `nohoist`) names no workspace, and
