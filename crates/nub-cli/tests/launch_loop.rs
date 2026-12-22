@@ -126,7 +126,9 @@ impl Fixture {
     }
 
     /// Runs nub in the fixture with `bin/` first on PATH, then `later` dirs,
-    /// so the only other Node it can reach is one `later` names.
+    /// so the only other Node it can reach is one `later` names. The caller's
+    /// environment can name one too (`NVM_DIR`), so nub inherits only what its
+    /// host guard decides by.
     fn run(&self, later: &[PathBuf], args: &[&str], manifest: &str) -> Output {
         std::fs::write(self.root.join("package.json"), manifest).unwrap();
         let path = std::env::join_paths(
@@ -135,17 +137,18 @@ impl Fixture {
                 .chain([self.tools.clone()]),
         )
         .unwrap();
+        let host_guard = ["TMPDIR", "GITHUB_ACTIONS", "__NUB_DISPOSABLE_HOST"]
+            .into_iter()
+            .filter_map(|name| Some((name, std::env::var_os(name)?)));
         Command::new(nub_binary())
             .args(args)
             .current_dir(&self.root)
+            .env_clear()
+            .envs(host_guard)
             .env("PATH", path)
             // A fresh version cache, so every probe through the wrapper runs.
             .env("XDG_CACHE_HOME", self.root.join("cache"))
             .env("HOME", self.root.join("home"))
-            .env_remove("NODE_COMPAT")
-            .env_remove("NODE_OPTIONS")
-            .env_remove("NODE_EXECUTABLE")
-            .env_remove("__NUB_NESTING")
             .output()
             .expect("spawn nub")
     }
