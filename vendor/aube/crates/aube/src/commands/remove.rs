@@ -405,8 +405,7 @@ async fn run_uninstall_hooks(
     if super::with_settings_ctx(&root, aube_settings::resolved::virtual_store_only) {
         return Ok(());
     }
-    crate::runtime::ensure_for_cwd(&root).await?;
-    super::configure_script_settings_for_cwd(&root, Some("remove"))?;
+    super::ready_project_scripts(&root, "remove").await?;
     let modules_dir_name = super::resolve_modules_dir_name_for_cwd(&root);
     for (dir, manifest) in projects {
         let importer = super::workspace_importer_path(&root, dir)?;
