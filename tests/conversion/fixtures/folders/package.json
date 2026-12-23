@@ -1,0 +1,10 @@
+{
+  "name": "conversion-folders",
+  "version": "1.0.0",
+  "private": true,
+  "description": "A folder of the project as a dependency. npm links it and installs what it needs in it, the others copy it, and it must load its own major of is-number.",
+  "dependencies": {
+    "is-number": "^7.0.0",
+    "tool": "file:./tool"
+  }
+}

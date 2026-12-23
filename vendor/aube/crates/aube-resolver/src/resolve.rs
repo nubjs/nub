@@ -3,22 +3,37 @@ mod fetch;
 mod seed;
 pub(crate) mod vulnerable;
 
-pub use driver::{is_registry_alias, parse_named_registry_spec};
-
-use crate::local_source::is_non_registry_specifier;
+use crate::local_source::{importer_specifier, is_non_registry_specifier};
 use crate::semver_util::version_satisfies;
 use crate::{
-    Error, FxHashMap, PeerContextOptions, ReadPackageHook, Resolver, apply_peer_contexts, catalog,
+    Error, FxHashMap, PeerContextOptions, ReadPackageHook, Resolver, catalog,
     hoist_auto_installed_peers,
 };
-use aube_lockfile::{DirectDep, LocalSource, LockedPackage, LockfileGraph};
+use aube_lockfile::{
+    DirectDep, LocalSource, LockedPackage, LockfileGraph, ProjectFold, SectionPrecedence,
+};
 use aube_manifest::PackageJson;
 use aube_registry::VersionMetadata;
+use aube_util::PeerHoisting;
 use aube_util::overrides::{Above, Blocks, OverrideMap};
+use aube_util::pkg::MemberPick;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 impl Resolver {
+    /// Whether pnpm leaves a dependency that its package also declares as an optional peer
+    /// to the peer, provided or not. 11.28 and 12.7 stopped that.
+    fn optional_peer_replaces_dependency(&self) -> bool {
+        self.peer_hoisting == PeerHoisting::Pnpm10
+            || aube_util::engine_context().optional_peer_replaces_dependency()
+    }
+
+    /// Whether pnpm goes back to a dependency that a peer of its package has replaced once
+    /// nothing provides the peer.
+    pub(crate) fn restores_dependency(&self, optional: bool) -> bool {
+        !self.auto_install_peers || (optional && !self.optional_peer_replaces_dependency())
+    }
+
     /// Resolve all dependencies from a package.json.
     ///
     /// Uses batch-parallel BFS: each "wave" drains the queue, identifies
@@ -41,10 +56,8 @@ impl Resolver {
     ///
     /// `manifests` is a list of (importer_path, PackageJson) — e.g. (".", root), ("packages/app", app).
     /// `workspace_packages` maps package name → version. Used both for
-    /// explicit `workspace:` protocol resolution and for yarn/npm/bun
-    /// style linkage where a bare semver range on a workspace-package
-    /// name resolves to the local copy when its version satisfies the
-    /// range.
+    /// explicit `workspace:` protocol resolution and for a bare semver range
+    /// that a member meets, where [`Self::with_plain_ranges`] links those.
     pub async fn resolve_workspace(
         &mut self,
         manifests: &[(String, PackageJson)],
@@ -99,38 +112,95 @@ impl Resolver {
             None
         };
         let manifests = hooked_manifests.as_deref().unwrap_or(manifests);
-        driver::ResolveDriver::new(self, manifests, existing, workspace_packages)
+        let respelled = existing.and_then(|it| crate::named_registry::by_address(it, &self.client));
+        let existing = respelled.as_ref().or(existing);
+        if let Some(locked) = existing
+            && self.lockfile_per_project
+            && locked.projects_disagree()
+        {
+            let workspace = driver::Workspace {
+                manifests,
+                locked: existing,
+                packages: workspace_packages,
+            };
+            return self.resolve_projects_alone(locked, workspace).await;
+        }
+        let workspace = driver::Workspace {
+            manifests,
+            locked: existing,
+            packages: workspace_packages,
+        };
+        let mut graph = driver::ResolveDriver::new(self, manifests, existing, workspace)
             .run()
-            .await
+            .await?;
+        if self.section_precedence == SectionPrecedence::Bun {
+            graph.required_peers = aube_lockfile::required_peers(manifests);
+        }
+        Ok(graph)
+    }
+
+    /// `spec`, with `link:` or `file:` in front when it is a bare path.
+    pub(crate) fn with_path_protocol(&self, spec: String) -> String {
+        if !aube_util::pkg::is_path_spec(&spec) || aube_lockfile::parse_git_spec(&spec).is_some() {
+            return spec;
+        }
+        aube_util::pkg::path_protocol(&spec, self.linked_paths).to_string() + &spec
+    }
+
+    /// Resolve each project against its own lockfile, where `locked`, all of them in one
+    /// graph, has a package version with different dependencies in two. One resolution
+    /// holds one set for a version, so it would move a project to what another one locked.
+    async fn resolve_projects_alone(
+        &mut self,
+        locked: &LockfileGraph,
+        workspace: driver::Workspace<'_>,
+    ) -> Result<LockfileGraph, Error> {
+        let mut together: Option<ProjectFold> = None;
+        for project in workspace.manifests {
+            let own = locked.project(&project.0);
+            let project = std::slice::from_ref(project);
+            let graph = driver::ResolveDriver::new(self, project, own.as_ref(), workspace)
+                .run()
+                .await?;
+            match &mut together {
+                None => together = Some(ProjectFold::onto(graph)),
+                Some(together) => together.add(graph),
+            }
+        }
+        Ok(together.map(ProjectFold::finish).unwrap_or_default())
     }
 
     /// Is `(name, range)` safe to speculatively prefetch against the
     /// registry?
     ///
-    /// Returns false for any spec that won't go through the registry
-    /// resolver at all — workspace/catalog/npm-alias/jsr ranges, local
-    /// (`file:`/`link:`/`git:`) specifiers, and bare ranges that match
-    /// a workspace package. Also false for any name listed in
-    /// `pnpm.overrides`, since the override may rewrite the spec into
-    /// one of the above and we can't cheaply tell ahead of time.
+    /// Returns false for any spec that won't go through the configured
+    /// registry at all — workspace/catalog/npm-alias/jsr ranges, one that
+    /// names another registry, local (`file:`/`link:`/`git:`) specifiers,
+    /// and bare ranges that match a workspace package. Also false for any
+    /// name that `pnpm.overrides` targets, wherever, since the override may
+    /// rewrite the spec into one of the above and we can't cheaply tell
+    /// ahead of time.
     fn is_prefetchable(
         &self,
         name: &str,
         range: &str,
         workspace_packages: &HashMap<String, String>,
     ) -> bool {
-        let workspace_hit = self.unlinked_workspace_root.as_deref() != Some(name)
+        let workspace_hit = (self.member_pick == MemberPick::Member || self.prefer_members)
+            && self.links_plain_range(name)
             && workspace_packages
                 .get(name)
                 .is_some_and(|ws_v| version_satisfies(ws_v, range));
-        !aube_util::pkg::is_workspace_spec(range)
-            && !aube_util::pkg::is_catalog_spec(range)
-            && !aube_util::pkg::is_npm_spec(range)
-            && !aube_util::pkg::is_jsr_spec(range)
+        !range.contains(':')
             && !is_non_registry_specifier(range)
-            && parse_named_registry_spec(range, name, &self.named_registries).is_none()
-            && !self.overrides.contains_key(name)
+            && !self.override_rules.iter().any(|it| it.target.name == name)
             && !workspace_hit
+    }
+
+    /// Whether a plain range that the project `name` meets links it.
+    pub(crate) fn links_plain_range(&self, name: &str) -> bool {
+        let root = self.workspace_root_name.as_deref() == Some(name);
+        self.plain_ranges.link(root)
     }
 
     /// Whether an override decides `name`, for which the project at `path` asks
@@ -142,17 +212,37 @@ impl Resolver {
         name: &str,
         spec: &str,
     ) -> bool {
+        let mut blocks = self.project_blocks(&[(path.to_string(), manifest.clone())]);
+        let blocks = blocks.remove(path).unwrap_or_default();
+        self.override_of((path, manifest), &blocks, name, spec)
+            .is_some()
+    }
+
+    /// The override that decides `name`, for which `project` asks for `spec` with
+    /// `blocks` in force there.
+    pub(crate) fn override_of(
+        &self,
+        (path, manifest): (&str, &PackageJson),
+        blocks: &Blocks,
+        name: &str,
+        spec: &str,
+    ) -> Option<&str> {
         let catalog = self.resolve_catalog_spec(name, spec).ok().flatten();
         let range = catalog.as_ref().map_or(spec, |(_, range)| range);
         let importer = aube_lockfile::project_ident(path, manifest, self.override_selection);
-        let mut blocks = self.project_blocks(&[(path.to_string(), manifest.clone())]);
-        let above = Above {
-            parents: importer.as_slice(),
-            blocks: &blocks.remove(path).unwrap_or_default(),
-        };
+        let parents = importer.as_slice();
+        let above = Above { parents, blocks };
         self.override_selection
             .pick(&self.override_rules, name, spec, range, above)
-            .is_some()
+    }
+
+    /// What pnpm records as the specifier of a dependency of the project at
+    /// `importer` that an override gave `range`.
+    pub(crate) fn override_specifier(&self, range: &str, importer: &str) -> String {
+        match self.override_selection.starts_at_root(range) {
+            true => importer_specifier(range, importer),
+            false => range.to_string(),
+        }
     }
 
     fn linked_manifest_reader(&self) -> &(dyn Fn(&Path) -> Option<PackageJson> + Sync) {
@@ -164,7 +254,10 @@ impl Resolver {
     /// The nested overrides in force in each of `projects`, a linked directory
     /// among them. An update hands over the projects it resolves, so the rest of
     /// the workspace is read.
-    fn project_blocks(&self, projects: &[(String, PackageJson)]) -> BTreeMap<String, Blocks> {
+    pub(crate) fn project_blocks(
+        &self,
+        projects: &[(String, PackageJson)],
+    ) -> BTreeMap<String, Blocks> {
         if self.override_rules.iter().all(|rule| rule.block.is_empty()) {
             return BTreeMap::new();
         }
@@ -203,7 +296,7 @@ impl Resolver {
     /// serialized in the same canonical form. Invalid or missing catalog
     /// references stay raw; a matching task reports the catalog diagnostic
     /// during resolve.
-    fn recorded_overrides(&self) -> OverrideMap {
+    pub(crate) fn recorded_overrides(&self) -> OverrideMap {
         let mut recorded = self.overrides.clone();
         for rule in &self.override_rules {
             let Some(catalog_name) = rule
@@ -244,20 +337,29 @@ impl Resolver {
         skipped_optional_dependencies: BTreeMap<String, BTreeMap<String, String>>,
         catalog_picks: BTreeMap<String, BTreeMap<String, String>>,
         importer_member_links: &ImporterMemberLinks,
+        registries_in_keys: bool,
     ) -> Result<LockfileGraph, Error> {
+        let registries = self.client.named_registries();
+        let by_address = aube_lockfile::keys_go_by_address(registries_in_keys);
         let resolved_catalogs =
-            catalog::materialize_catalog_picks(catalog_picks, resolved_versions);
-        let canonical = LockfileGraph {
+            catalog::materialize_catalog_picks(catalog_picks, resolved_versions, |name, spec| {
+                let named = self.named_request(name, spec, by_address);
+                named.unwrap_or_else(|| (self.plain_package(name, by_address), spec.to_string()))
+            });
+        let mut canonical = LockfileGraph {
             importers,
             packages: resolved,
             unlinked_members: Default::default(),
             settings: aube_lockfile::LockfileSettings {
                 auto_install_peers: self.auto_install_peers,
                 exclude_links_from_lockfile: self.exclude_links_from_lockfile,
+                dedupe_peers: self.dedupe_peers,
+                peers_suffix_max_length: self.peers_suffix_max_length as u64,
                 // Tarball-URL recording is a lockfile-writer concern; the
                 // resolver never populates URLs itself. Install flips this
                 // on after the graph is built when the setting is active.
                 lockfile_include_tarball_url: false,
+                ..self.recorded_settings.clone()
             },
             // Stamp the pnpm-canonical override values into the output graph so
             // the writer and the next install's drift check see the same shape.
@@ -275,17 +377,24 @@ impl Resolver {
             // install-side merge (`overlay_metadata_from`) copies
             // them back from the prior lockfile when round-tripping.
             patched_dependencies: BTreeMap::new(),
-            patched_dependency_hashes: BTreeMap::new(),
+            patched_dependency_hashes: self.patch_hashes.clone(),
             trusted_dependencies: None,
             runtimes: BTreeMap::new(),
             extra_fields: BTreeMap::new(),
             workspace_extra_fields: BTreeMap::new(),
+            // `resolve_workspace` fills it in from the manifests.
+            required_peers: BTreeMap::new(),
             // pnpm config checksums are an install-flow concern, stamped
             // onto the graph just before a pnpm-lock.yaml is written.
             // A fresh resolve leaves them unset.
             package_extensions_checksum: None,
             pnpmfile_checksum: None,
+            registries_in_keys,
         };
+        // Before the peers bind, so that the tree is what the lockfile can say.
+        if !canonical.names_registries() {
+            canonical.merge_registries();
+        }
 
         let peer_options = PeerContextOptions {
             dedupe_peer_dependents: self.dedupe_peer_dependents,
@@ -293,7 +402,9 @@ impl Resolver {
             resolve_from_workspace_root: self.resolve_peers_from_workspace_root,
             peers_suffix_max_length: self.peers_suffix_max_length,
             hoisting: self.peer_hoisting,
-            lockfile_per_project: self.lockfile_per_project,
+            auto_install_peers: self.auto_install_peers,
+            optional_peer_replaces_dependency: self.optional_peer_replaces_dependency(),
+            parent_replaces_dependency: false,
         };
 
         // Second pass: temporarily hoist every auto-installed peer to its
@@ -306,7 +417,11 @@ impl Resolver {
         // level of `node_modules/`. Skipped entirely when the setting is
         // off — matches pnpm, which leaves the importer's `dependencies`
         // untouched in that mode.
-        let (hoisted, mut auto_installed_peers) = if self.auto_install_peers {
+        //
+        // Over the whole workspace even with a lockfile per project: a peer is
+        // installed for the first project that misses it, and the rest take it
+        // from the graph.
+        let (hoisted, auto_installed_peers) = if self.auto_install_peers {
             hoist_auto_installed_peers(canonical, &peer_options)
         } else {
             (canonical, crate::AutoInstalledPeers::new())
@@ -316,30 +431,35 @@ impl Resolver {
         // package. See `apply_peer_contexts` for the details.
         let _diag_peer =
             aube_util::diag::Span::new(aube_util::diag::Category::Resolver, "peer_context_apply");
-        let database_peers = crate::peer_context::database_peer_targets(
-            &hoisted,
-            &self.dependency_policy.package_extensions,
-            &peer_options,
-            |graph| {
-                link_workspace_members(graph, importer_member_links);
-            },
-        );
-        // Gated as pnpm gates it (`hoistPeers`): either setting asks for it.
-        let mut hoisted = if self.auto_install_peers || self.dedupe_peer_dependents {
-            crate::hoist_missing_peers(
-                hoisted,
-                &mut auto_installed_peers,
+        let mut member_links = BTreeMap::new();
+        let mut bind_peers = |mut graph: LockfileGraph| {
+            let mut auto_installed_peers = auto_installed_peers.clone();
+            let own_peers = crate::peer_context::take_own_peers(
+                &mut graph,
+                &auto_installed_peers,
                 &peer_options,
-                self.auto_install_peers,
-            )
-        } else {
-            hoisted
+            );
+            // Gated as pnpm gates it (`hoistPeers`): either setting asks for it.
+            let mut hoisted = if self.auto_install_peers || self.dedupe_peer_dependents {
+                crate::hoist_missing_peers(graph, &mut auto_installed_peers, &peer_options)
+            } else {
+                graph
+            };
+            member_links.extend(link_workspace_members(&mut hoisted, importer_member_links));
+            let mut contextualized = crate::peer_context::apply_hoisted_peer_contexts(
+                hoisted,
+                &auto_installed_peers,
+                &peer_options,
+            );
+            crate::remove_auto_installed_peers(&mut contextualized, &auto_installed_peers);
+            crate::peer_context::restore_own_peers(&mut contextualized, &own_peers);
+            contextualized
         };
-        let member_links = link_workspace_members(&mut hoisted, importer_member_links);
-        let mut contextualized = apply_peer_contexts(hoisted, &peer_options)?;
-        crate::remove_auto_installed_peers(&mut contextualized, &auto_installed_peers);
-        crate::peer_context::bind_database_peers(&mut contextualized, &database_peers);
-        // After the repairs, which may be all that still reaches a linked member.
+        let mut contextualized = if self.lockfile_per_project {
+            hoisted.map_projects(bind_peers)
+        } else {
+            bind_peers(hoisted)
+        };
         unlink_workspace_members(&mut contextualized, &member_links);
         drop(_diag_peer);
         tracing::debug!(
@@ -347,31 +467,25 @@ impl Resolver {
             contextualized.packages.len()
         );
 
-        // Named-registry tarball persistence (pnpm-compat). Frozen installs
-        // skip preprocess, so they'd reconstruct a tarball URL from the DEFAULT
-        // registry — which 404s for a package a `namedRegistries` alias routed
-        // elsewhere. Mark every registry package whose resolved tarball host
-        // differs from its config-derived registry host so the writer always
-        // emits `resolution.tarball`. Comparing against the config-derived host
-        // (not the named route) makes this robust across lockfile REUSE (the
-        // reused pkg's tarball_url round-trips through parse) and correctly
-        // leaves scoped/default-registry packages — whose tarball host already
-        // matches config — untouched. Gated on a populated alias map so
-        // standalone aube (empty map) is byte-identical.
-        if !self.named_registries.is_empty() {
+        // A package keeps the address of its archive where the lockfile can't tell
+        // by its key which registry has it: from a named registry in the lockfile of
+        // an older pnpm, and from outside the configured registry in any.
+        if !registries.is_empty() {
             for pkg in contextualized.packages.values_mut() {
-                let name = pkg.registry_name();
-                // A named registry can hand out the configured one's addresses, so
-                // its own packages always keep theirs: one without is taken for
-                // the configured registry's (`misplaced_packages`).
-                if pkg.local_source.is_none()
-                    && (self.client.has_named_route(name)
-                        || self
-                            .client
-                            .is_pinned_elsewhere(name, pkg.tarball_url.as_deref()))
-                {
-                    pkg.force_tarball_url = true;
+                if pkg.local_source.is_some() {
+                    continue;
                 }
+                let named = pkg.named_registry().and_then(|it| registries.get(it));
+                if let Some(registry) = named
+                    && pkg.tarball_url.is_none()
+                {
+                    let address = registry.address_of(pkg.registry_name(), &pkg.version);
+                    pkg.tarball_url = Some(address);
+                }
+                pkg.force_tarball_url |= named.is_some()
+                    || self
+                        .client
+                        .is_pinned_elsewhere(pkg.registry_name(), pkg.tarball_url.as_deref());
             }
         }
 
@@ -381,7 +495,7 @@ impl Resolver {
 
 /// Importer -> dependency name -> (member directory, member version), for each
 /// importer dependency the resolver bound to a workspace member.
-type ImporterMemberLinks = BTreeMap<String, BTreeMap<String, (String, String)>>;
+pub(crate) type ImporterMemberLinks = BTreeMap<String, BTreeMap<String, (String, String)>>;
 
 /// A workspace member is an importer, not a package, so an importer's
 /// dependency on one (`name@version`) has no graph entry. The peer pass then
@@ -389,7 +503,7 @@ type ImporterMemberLinks = BTreeMap<String, BTreeMap<String, (String, String)>>;
 /// satisfies, and that package could not load it. pnpm links it
 /// (`react: link:packages/react`). For the pass, each such dependency points at
 /// the linked package the member is. Returns `link key -> name@version`.
-fn link_workspace_members(
+pub(crate) fn link_workspace_members(
     graph: &mut LockfileGraph,
     importer_member_links: &ImporterMemberLinks,
 ) -> BTreeMap<String, String> {
@@ -429,14 +543,18 @@ fn link_workspace_members(
     links
 }
 
-/// [`link_workspace_members`] for a graph read from a lockfile whose reader
-/// leaves an importer's dependency on a member without a package (yarn's). The
-/// members are the graph's own importers, under `project_dir`.
-pub fn link_lockfile_members(graph: &mut LockfileGraph, project_dir: &Path) -> MemberLinks {
+/// What [`link_workspace_members`] links in a graph read from a lockfile whose
+/// reader leaves an importer's dependency on a member without a package (yarn's).
+/// The members are the graph's own importers, under `project_dir`.
+pub(crate) fn lockfile_member_links(
+    graph: &LockfileGraph,
+    project_dir: &Path,
+    wanted: impl Fn(&str) -> bool,
+) -> ImporterMemberLinks {
     let mut members: Option<BTreeMap<String, String>> = None;
     let mut importer_member_links = ImporterMemberLinks::new();
     for (importer, deps) in &graph.importers {
-        for dep in deps {
+        for dep in deps.iter().filter(|dep| wanted(&dep.name)) {
             let Some(version) = dep
                 .dep_path
                 .strip_prefix(dep.name.as_str())
@@ -462,17 +580,7 @@ pub fn link_lockfile_members(graph: &mut LockfileGraph, project_dir: &Path) -> M
             }
         }
     }
-    MemberLinks(link_workspace_members(graph, &importer_member_links))
-}
-
-/// What [`link_lockfile_members`] linked.
-pub struct MemberLinks(BTreeMap<String, String>);
-
-impl MemberLinks {
-    /// Undo the links, after the peer-context pass.
-    pub fn unlink(&self, graph: &mut LockfileGraph) {
-        unlink_workspace_members(graph, &self.0);
-    }
+    importer_member_links
 }
 
 /// Undoes [`link_workspace_members`] for the importers, which the workspace
@@ -482,7 +590,10 @@ impl MemberLinks {
 /// package holds that key. When a registry package does, because something else
 /// depends on the registry copy at the member's own version, the importer keeps
 /// its link, or it would load the registry copy.
-fn unlink_workspace_members(graph: &mut LockfileGraph, links: &BTreeMap<String, String>) {
+pub(crate) fn unlink_workspace_members(
+    graph: &mut LockfileGraph,
+    links: &BTreeMap<String, String>,
+) {
     if links.is_empty() {
         return;
     }
@@ -520,7 +631,7 @@ fn unlink_workspace_members(graph: &mut LockfileGraph, links: &BTreeMap<String, 
 /// registry-package path in the BFS loop, an identity rewrite emits a
 /// `WARN_AUBE_HOOK_IDENTITY_REWRITTEN` warning so the discarded edit isn't
 /// silent.
-async fn apply_read_package_to_importers(
+pub async fn apply_read_package_to_importers(
     hook: &mut dyn ReadPackageHook,
     manifests: &mut [(String, PackageJson)],
 ) -> Result<(), Error> {

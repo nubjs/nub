@@ -10,8 +10,8 @@
 //! project manifest names, as pnpm's does.
 
 use super::{install, member_manifests};
-use aube_lockfile::LocalSource;
-use miette::{Context, IntoDiagnostic, miette};
+use aube_lockfile::{LocalSource, LockfileKind};
+use miette::{Context, miette};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, usage_rs::Args)]
@@ -22,6 +22,8 @@ pub struct DedupeArgs {
     #[usage(long)]
     pub check: bool,
     #[usage(flatten)]
+    pub cache: crate::cli_args::OfflineArgs,
+    #[usage(flatten)]
     pub lockfile: crate::cli_args::LockfileArgs,
     #[usage(flatten)]
     pub network: crate::cli_args::NetworkArgs,
@@ -30,6 +32,7 @@ pub struct DedupeArgs {
 }
 
 pub async fn run(args: DedupeArgs) -> miette::Result<()> {
+    args.cache.install_overrides();
     args.network.install_overrides();
     args.lockfile.install_overrides();
     args.virtual_store.install_overrides();
@@ -43,7 +46,7 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
     // missing workspace importers, diff would be wrong, and the subsequent
     // `install::run` would see drift and silently re-resolve on top.
     let workspace_packages = aube_workspace::find_workspace_packages(&cwd)
-        .into_diagnostic()
+        .map_err(miette::Report::new)
         .wrap_err("failed to discover workspace packages")?;
 
     let mut manifests: Vec<(String, aube_manifest::PackageJson)> =
@@ -75,18 +78,20 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
         // Read the existing lockfile for the diff and the versions it holds. We do
         // NOT pass it to the resolver as existing — that is what makes this
         // "dedupe" instead of "install": the resolver won't reuse stale pins.
-        let existing = if per_project {
-            install::parse_member_lockfile_with_kind(&cwd, importer, project).map(
-                |(mut graph, kind)| {
+        let mut existing = if per_project {
+            install::parse_member_lockfile_with_kind(&cwd, importer, project, Default::default())
+                .map(|(mut graph, kind)| {
                     let deps = graph.importers.remove(".").unwrap_or_default();
                     graph.importers.insert(importer.clone(), deps);
                     (graph, kind)
-                },
-            )
+                })
         } else {
             aube_lockfile::parse_lockfile_with_kind(&cwd, &manifest)
         }
         .ok();
+        if let Some((locked, _)) = &mut existing {
+            super::ignored_builds::complete_approved_commits(&cwd, locked)?;
+        }
 
         let dir = match per_project {
             true => install::importer_project_dir(&cwd, importer),
@@ -105,15 +110,31 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
             resolver = resolver
                 .with_preferred_versions(locked)
                 .with_highest_preferred_version(kind.dedupes_to_highest_version());
+            // pnpm's dedupe resolves git dependencies again. npm's leaves them alone,
+            // and Bun has none.
+            if matches!(
+                kind,
+                LockfileKind::Npm | LockfileKind::NpmShrinkwrap | LockfileKind::Bun
+            ) {
+                resolver = resolver.with_locked_commits(locked);
+            }
+            if aube_util::engine_context().npm_release_age {
+                resolver = resolver.with_kept_versions(locked);
+            }
             if !kind.dedupes_to_highest_version() {
                 resolver = resolver.with_manifest_preferences(projects.iter().map(|(_, m)| m));
             }
         }
-        let graph = resolver
+        let locked = existing.as_ref().map(|(graph, _)| graph);
+        let (mut resolver, hooks) =
+            super::ResolveHooks::attach(resolver, &cwd, &Default::default(), locked, project)
+                .await?;
+        let mut graph = resolver
             .resolve_workspace(projects, None, &ws_package_versions)
             .await
             .map_err(miette::Report::new)
             .wrap_err("failed to resolve dependencies")?;
+        hooks.finish(resolver, &cwd, project, &mut graph).await?;
 
         total += graph.packages.len();
         let existing_graph = existing.as_ref().map(|(g, kind)| (g, *kind));
@@ -134,6 +155,10 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
         return Err(miette!("dedupe --check: lockfile is not deduped"));
     }
 
+    // The install below checks them too, but by then the lockfile is written.
+    for (_, _, graph) in &changed {
+        super::locked_versions::check_locked_versions(&cwd, graph).await?;
+    }
     for (importer, project, mut graph) in changed {
         install::finalize_lockfile_graph(&cwd, &mut graph, &manifest, &Default::default()).await?;
         if !per_project {

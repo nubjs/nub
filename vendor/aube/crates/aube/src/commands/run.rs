@@ -511,12 +511,9 @@ fn completion_line(name: &str, cmd: &str) -> String {
 /// but we don't want to choke on them here) are skipped.
 fn read_scripts_in_order(cwd: &Path) -> miette::Result<Vec<(String, String)>> {
     let path = cwd.join("package.json");
-    let bytes = std::fs::read(&path)
+    let value: serde_json::Value = aube_util::package_json::load(&path)
         .into_diagnostic()
         .wrap_err_with(|| format!("failed to read {}", path.display()))?;
-    let value: serde_json::Value = serde_json::from_slice(&bytes)
-        .into_diagnostic()
-        .wrap_err_with(|| format!("failed to parse {}", path.display()))?;
     let Some(serde_json::Value::Object(obj)) = value.get("scripts") else {
         return Ok(Vec::new());
     };
@@ -1090,7 +1087,7 @@ pub(crate) fn load_manifest(cwd: &Path) -> miette::Result<PackageJson> {
 fn configure_script_settings_for_project(cwd: &Path) -> miette::Result<bool> {
     let files = crate::commands::FileSources::load(cwd);
     let (_, raw_workspace) = aube_manifest::workspace::load_both(cwd)
-        .into_diagnostic()
+        .map_err(miette::Report::new)
         .wrap_err("failed to load workspace config")?;
     let env_snapshot = aube_settings::values::capture_env();
     let ctx = files.ctx(&raw_workspace, &env_snapshot, &[]);

@@ -1,11 +1,13 @@
-use crate::FxHashMap;
 use crate::{
-    DependencyPolicy, LinkedManifestReader, MinimumReleaseAge, ReadPackageHook, ResolutionMode,
-    ResolvedPackage, Resolver, SupportedArchitectures, override_rule,
+    DependencyPolicy, LinkedManifestReader, MinimumReleaseAge, Picks, ReadPackageHook,
+    ResolutionMode, ResolvedPackage, Resolver, SupportedArchitectures, Unlocked, locked_commits,
+    override_rule,
 };
+use crate::{FxHashMap, FxHashSet};
 use aube_registry::client::RegistryClient;
 use aube_util::PeerHoisting;
 use aube_util::overrides::OverrideMap;
+use aube_util::pkg::{NpmSpec, parse_npm_spec};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -30,6 +32,7 @@ impl Resolver {
             // 1024 covers typical monorepo without rehash. 5000-pkg tail pays one grow.
             cache: FxHashMap::with_capacity_and_hasher(1024, Default::default()),
             resolved_tx: None,
+            streamed: FxHashSet::default(),
             packument_cache_dir: None,
             packument_full_cache_dir: None,
             auto_install_peers: true,
@@ -39,31 +42,43 @@ impl Resolver {
             override_rules: Vec::new(),
             override_selection: override_rule::OverrideSelection::CURRENT,
             ignored_optional_dependencies: BTreeSet::new(),
+            plain_ranges: Default::default(),
+            member_pick: Default::default(),
+            prefer_members: false,
             resolution_mode: ResolutionMode::Highest,
             project_root: PathBuf::from("."),
             workspace_member_importers: BTreeMap::new(),
-            unlinked_workspace_root: None,
+            workspace_root_name: None,
             ignore_scripts: false,
             minimum_release_age: None,
             catalogs: BTreeMap::new(),
-            named_registries: BTreeMap::new(),
             read_package_hook: None,
             dependency_policy: DependencyPolicy::default(),
             highest_locked_version: false,
+            missing_integrity_read: false,
             preferred_versions: BTreeMap::new(),
+            registries_in_keys: false,
+            kept_versions: BTreeMap::new(),
             manifest_specifiers: BTreeMap::new(),
             highest_preferred_version: false,
+            locked_commits: Default::default(),
             npm_links: false,
+            linked_paths: false,
             section_precedence: aube_lockfile::SectionPrecedence::default(),
             linked_directories: BTreeSet::new(),
             linked_manifest_reader: None,
+            unlocked: BTreeMap::new(),
             workspace_members: BTreeMap::new(),
             vulnerable_ranges: BTreeMap::new(),
+            picks: Picks::default(),
             git_shallow_hosts: Vec::new(),
             store: None,
+            optional_importer_peers: false,
             peers_suffix_max_length: 1000,
+            patch_hashes: Default::default(),
             dedupe_peer_dependents: true,
             dedupe_peers: false,
+            recorded_settings: Default::default(),
             peer_hoisting: aube_util::engine_context().peer_hoisting,
             resolve_peers_from_workspace_root: true,
             lockfile_per_project: false,
@@ -92,6 +107,7 @@ impl Resolver {
                 // 1024 covers typical monorepo without rehash. 5000-pkg tail pays one grow.
                 cache: FxHashMap::with_capacity_and_hasher(1024, Default::default()),
                 resolved_tx: Some(tx),
+                streamed: FxHashSet::default(),
                 packument_cache_dir: None,
                 packument_full_cache_dir: None,
                 auto_install_peers: true,
@@ -101,31 +117,43 @@ impl Resolver {
                 override_rules: Vec::new(),
                 override_selection: override_rule::OverrideSelection::CURRENT,
                 ignored_optional_dependencies: BTreeSet::new(),
+                plain_ranges: Default::default(),
+                member_pick: Default::default(),
+                prefer_members: false,
                 resolution_mode: ResolutionMode::Highest,
                 project_root: PathBuf::from("."),
                 workspace_member_importers: BTreeMap::new(),
-                unlinked_workspace_root: None,
+                workspace_root_name: None,
                 ignore_scripts: false,
                 minimum_release_age: None,
                 catalogs: BTreeMap::new(),
-                named_registries: BTreeMap::new(),
                 read_package_hook: None,
                 dependency_policy: DependencyPolicy::default(),
                 highest_locked_version: false,
+                missing_integrity_read: false,
                 preferred_versions: BTreeMap::new(),
+                registries_in_keys: false,
+                kept_versions: BTreeMap::new(),
                 manifest_specifiers: BTreeMap::new(),
                 highest_preferred_version: false,
+                locked_commits: Default::default(),
                 npm_links: false,
+                linked_paths: false,
                 section_precedence: aube_lockfile::SectionPrecedence::default(),
                 linked_directories: BTreeSet::new(),
                 linked_manifest_reader: None,
+                unlocked: BTreeMap::new(),
                 workspace_members: BTreeMap::new(),
                 vulnerable_ranges: BTreeMap::new(),
+                picks: Picks::default(),
                 git_shallow_hosts: Vec::new(),
                 store: None,
+                optional_importer_peers: false,
                 peers_suffix_max_length: 1000,
+                patch_hashes: Default::default(),
                 dedupe_peer_dependents: true,
                 dedupe_peers: false,
+                recorded_settings: Default::default(),
                 peer_hoisting: aube_util::engine_context().peer_hoisting,
                 resolve_peers_from_workspace_root: true,
                 lockfile_per_project: false,
@@ -165,9 +193,18 @@ impl Resolver {
     }
 
     /// Configure pnpm v11's `minimumReleaseAge` family of settings.
-    /// Pass `None` (or a config with `minutes == 0`) to disable.
+    /// Pass `None` (or a config whose limit is off) to disable.
     pub fn with_minimum_release_age(mut self, mra: Option<MinimumReleaseAge>) -> Self {
-        self.minimum_release_age = mra.filter(|m| m.minutes > 0);
+        self.minimum_release_age = mra.filter(|m| !m.limit.is_off());
+        self
+    }
+
+    /// Let the versions `graph` holds pass the release-age limit, for a resolve that may
+    /// leave them. npm moves a locked package up or not at all, so there a limit set later
+    /// brings none down.
+    pub fn with_kept_versions(mut self, graph: &aube_lockfile::LockfileGraph) -> Self {
+        self.registries_in_keys |= graph.registries_in_keys;
+        add_registry_versions(&mut self.kept_versions, graph, &self.client);
         self
     }
 
@@ -196,7 +233,7 @@ impl Resolver {
     pub(crate) fn should_keep_in_memory_times(&self) -> bool {
         self.resolution_mode == ResolutionMode::TimeBased
             || self.minimum_release_age.is_some()
-            || self.dependency_policy.trust_policy == crate::TrustPolicy::NoDowngrade
+            || self.dependency_policy.trust_check.is_some()
     }
 
     /// Override the default `auto-install-peers=true` behavior. pnpm reads
@@ -204,6 +241,13 @@ impl Resolver {
     /// plumbs the resolved value through here before running resolution.
     pub fn with_auto_install_peers(mut self, auto_install_peers: bool) -> Self {
         self.auto_install_peers = auto_install_peers;
+        self
+    }
+
+    /// Whether `auto-install-peers` also covers the peers a project declares
+    /// optional, as pnpm's does. Off by default.
+    pub fn with_optional_importer_peers(mut self, value: bool) -> Self {
+        self.optional_importer_peers = value;
         self
     }
 
@@ -217,6 +261,13 @@ impl Resolver {
         self
     }
 
+    /// The hash of each patch the project declares, by its selector. pnpm's
+    /// `peersSuffixMaxLength` counts them.
+    pub fn with_patch_hashes(mut self, hashes: BTreeMap<String, String>) -> Self {
+        self.patch_hashes = hashes;
+        self
+    }
+
     /// Override the default `dedupe-peer-dependents=true` behavior. When
     /// false, the peer-context pass keeps every distinct ancestor-scope
     /// variant of a package instead of collapsing peer-equivalent ones
@@ -227,13 +278,20 @@ impl Resolver {
         self
     }
 
-    /// Override the default `dedupe-peers=false` behavior. When true,
-    /// peer suffixes in the lockfile drop the peer name and emit only
-    /// the resolved version — `(18.2.0)` instead of `(react@18.2.0)`.
+    /// Override the default `dedupe-peers=false` behavior. When true, a
+    /// peer suffix names each peer without the peers that peer resolved
+    /// itself: `(react-dom@18.2.0)`, not `(react-dom@18.2.0(react@18.2.0))`.
     /// Plumbed from `.npmrc` / `pnpm-workspace.yaml` via the install
     /// command.
     pub fn with_dedupe_peers(mut self, value: bool) -> Self {
         self.dedupe_peers = value;
+        self
+    }
+
+    /// The lockfile's header as the project's settings make it, for the lines that
+    /// change nothing about a resolve here.
+    pub fn with_recorded_settings(mut self, value: aube_lockfile::LockfileSettings) -> Self {
+        self.recorded_settings = value;
         self
     }
 
@@ -331,15 +389,6 @@ impl Resolver {
         self
     }
 
-    /// Provide the `namedRegistries` alias→URL map (pnpm-compat). Empty (the
-    /// default) leaves the named-registry branch inert — a `<alias>:<spec>`
-    /// task is rewritten and its registry route recorded only when its prefix
-    /// is a key here.
-    pub fn with_named_registries(mut self, named_registries: BTreeMap<String, String>) -> Self {
-        self.named_registries = named_registries;
-        self
-    }
-
     /// Set the project root used to resolve `file:` / `link:` paths.
     /// `file:./vendor/foo` resolves against this directory, and a
     /// matching directory / tarball is read to drive resolution of the
@@ -362,11 +411,10 @@ impl Resolver {
         self
     }
 
-    /// The name of the workspace root when a plain range on it asks for the
-    /// published package. npm, Yarn and Bun link the members to one another and the
-    /// root to nobody, so only `workspace:` reaches it.
-    pub fn with_unlinked_workspace_root(mut self, name: Option<String>) -> Self {
-        self.unlinked_workspace_root = name;
+    /// The name of the workspace root, which [`PlainRanges`](aube_util::pkg::PlainRanges)
+    /// can tell from the other projects.
+    pub fn with_workspace_root_name(mut self, name: Option<String>) -> Self {
+        self.workspace_root_name = name;
         self
     }
 
@@ -380,6 +428,26 @@ impl Resolver {
     /// to both root and transitive optional deps. Empty by default.
     pub fn with_ignored_optional_dependencies(mut self, ignored: BTreeSet<String>) -> Self {
         self.ignored_optional_dependencies = ignored;
+        self
+    }
+
+    /// What a plain range gets when a workspace member meets it: the project's
+    /// `linkWorkspacePackages`.
+    pub fn with_plain_ranges(mut self, value: aube_util::pkg::PlainRanges) -> Self {
+        self.plain_ranges = value;
+        self
+    }
+
+    /// Whose rule decides between a workspace member that a plain range links
+    /// and a newer version in the registry. By default the member wins.
+    pub fn with_member_pick(mut self, value: aube_util::pkg::MemberPick) -> Self {
+        self.member_pick = value;
+        self
+    }
+
+    /// Link the member whatever the registry has: `preferWorkspacePackages`.
+    pub fn with_preferred_members(mut self, value: bool) -> Self {
+        self.prefer_members = value;
         self
     }
 
@@ -408,22 +476,21 @@ impl Resolver {
         self
     }
 
+    /// Read the metadata of a locked registry package that records no
+    /// integrity, instead of reusing its entry, so the lockfile gets one. The
+    /// package keeps its version.
+    pub fn with_missing_integrity_read(mut self, value: bool) -> Self {
+        self.missing_integrity_read = value;
+        self
+    }
+
     /// Pick, for a range, the highest of `graph`'s versions that satisfies it,
     /// as pnpm's and Yarn's dedupe prefer the versions their lockfile holds.
     /// Unlike an existing lockfile, the graph is reused for nothing else: each
     /// package comes from its packument, with the dependencies it declares.
     pub fn with_preferred_versions(mut self, graph: &aube_lockfile::LockfileGraph) -> Self {
-        for pkg in graph.packages.values() {
-            if pkg.local_source.is_none() && !pkg.in_bundle {
-                let versions = self
-                    .preferred_versions
-                    .entry(pkg.registry_name().to_string())
-                    .or_default();
-                if !versions.contains(&pkg.version) {
-                    versions.push(pkg.version.clone());
-                }
-            }
-        }
+        self.registries_in_keys |= graph.registries_in_keys;
+        add_registry_versions(&mut self.preferred_versions, graph, &self.client);
         self
     }
 
@@ -453,11 +520,11 @@ impl Resolver {
                 .chain(&manifest.dev_dependencies)
                 .chain(&manifest.optional_dependencies);
             for (name, spec) in specs {
-                let (name, spec) = spec
-                    .strip_prefix("npm:")
-                    .and_then(|aliased| aliased.rsplit_once('@'))
-                    .filter(|(real, _)| !real.is_empty())
-                    .unwrap_or((name.as_str(), spec.as_str()));
+                let (name, spec) = match parse_npm_spec(spec) {
+                    Some(NpmSpec::Alias { name, range }) => (name, range.unwrap_or_default()),
+                    Some(NpmSpec::Range(range)) => (name.as_str(), range),
+                    None => (name.as_str(), spec.as_str()),
+                };
                 if crate::semver_util::is_semver_range(spec) {
                     self.manifest_specifiers
                         .entry(name.to_string())
@@ -469,49 +536,58 @@ impl Resolver {
         self
     }
 
-    /// The preferred version of `registry_name` within `range`, weighed as pnpm's
-    /// resolver does: each manifest specifier other than `range` itself adds a million
-    /// to every version it admits, a version the lockfile holds adds one, and the
-    /// heaviest wins, the higher on a tie. Without manifest preferences that is the
-    /// highest version the lockfile holds.
-    pub(crate) fn preferred_version(&self, registry_name: &str, range: &str) -> Option<String> {
+    /// The preferred version for `task`, weighed as pnpm's resolver does: each
+    /// manifest specifier other than its range itself adds a million to every version
+    /// it admits, a version the lockfile holds adds one, and the heaviest wins, the
+    /// higher on a tie. Without manifest preferences that is the highest version the
+    /// lockfile holds. A plain specifier says nothing of a named registry's versions.
+    pub(crate) fn preferred_version(&self, task: &crate::ResolveTask) -> Option<String> {
         use crate::semver_util::version_satisfies;
-        let locked = self
-            .preferred_versions
-            .get(registry_name)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
+        let (name, range) = (task.registry_name(), task.range.as_str());
+        let locked = self.preferred_versions.get(name).into_iter().flatten();
+        let locked: Vec<&str> = locked.filter_map(|it| task.version_of(it)).collect();
         let specifiers = self
             .manifest_specifiers
-            .get(registry_name)
+            .get(name)
+            .filter(|_| !task.names_registry)
             .map(Vec::as_slice)
             .unwrap_or_default();
         let named = specifiers
             .iter()
-            .filter(|spec| node_semver::Version::parse(spec.as_str()).is_ok());
-        let weight = |version: &String| {
+            .map(String::as_str)
+            .filter(|spec| node_semver::Version::parse(spec).is_ok());
+        let weight = |version: &str| {
             let admitting = specifiers
                 .iter()
                 .filter(|spec| spec.as_str() != range && version_satisfies(version, spec))
                 .count() as u64;
-            admitting * 1_000_000 + u64::from(locked.contains(version))
+            admitting * 1_000_000 + u64::from(locked.contains(&version))
         };
         locked
             .iter()
+            .copied()
             .chain(named)
             .filter(|version| version_satisfies(version, range))
             .max_by(|a, b| {
                 weight(a).cmp(&weight(b)).then_with(|| {
                     match (
-                        node_semver::Version::parse(a.as_str()),
-                        node_semver::Version::parse(b.as_str()),
+                        node_semver::Version::parse(a),
+                        node_semver::Version::parse(b),
                     ) {
                         (Ok(a), Ok(b)) => a.cmp(&b),
                         _ => a.cmp(b),
                     }
                 })
             })
-            .cloned()
+            .map(str::to_string)
+    }
+
+    /// Keep the git dependencies of `graph` at their commits, in a resolve without an
+    /// existing lockfile. One with it keeps them anyway. Call after
+    /// [`Self::with_npm_links`].
+    pub fn with_locked_commits(mut self, graph: &aube_lockfile::LockfileGraph) -> Self {
+        self.locked_commits = locked_commits::LockedCommits::new(graph, !self.npm_links);
+        self
     }
 
     /// Link `file:` directories instead of copying them, and resolve each
@@ -522,10 +598,25 @@ impl Resolver {
         self
     }
 
+    /// Read a directory given as a bare path (`"lib": "./lib"`) as `link:`, as
+    /// pnpm does, not as `file:`, as npm, Yarn and Bun do.
+    pub fn with_linked_paths(mut self, value: bool) -> Self {
+        self.linked_paths = value;
+        self
+    }
+
     /// Read each linked directory's `package.json` with `read`, so the caller
     /// can record the manifests the resolve was made from.
     pub fn with_linked_manifest_reader(mut self, read: LinkedManifestReader) -> Self {
         self.linked_manifest_reader = Some(read);
+        self
+    }
+
+    /// Let the dependencies `unlocked` accepts leave their locked version, in the
+    /// tree of `importer` alone. Each then resolves from the range its dependent
+    /// declares, as if the existing lockfile did not hold it.
+    pub fn with_unlocked(mut self, importer: String, unlocked: Unlocked) -> Self {
+        self.unlocked.insert(importer, unlocked);
         self
     }
 
@@ -545,6 +636,14 @@ impl Resolver {
         self
     }
 
+    /// Install these picks of direct dependencies. For a command that picked one and
+    /// saved a range that may admit others. An override of the dependency, or a range
+    /// that doesn't admit the version, has the last word.
+    pub fn with_picks(mut self, picks: Picks) -> Self {
+        self.picks = picks;
+        self
+    }
+
     /// Set the `git-shallow-hosts` list used when cloning git deps.
     /// When a git URL's host matches an entry here (exact match,
     /// same as pnpm), aube attempts a shallow fetch by SHA; other
@@ -560,5 +659,23 @@ impl Resolver {
     pub fn with_store(mut self, store: aube_store::Store) -> Self {
         self.store = Some(store);
         self
+    }
+}
+
+/// Adds the versions of the registry packages in `graph` to `versions`, by name.
+fn add_registry_versions(
+    versions: &mut BTreeMap<String, Vec<String>>,
+    graph: &aube_lockfile::LockfileGraph,
+    client: &RegistryClient,
+) {
+    let respelled = crate::named_registry::by_address(graph, client);
+    for pkg in respelled.as_ref().unwrap_or(graph).packages.values() {
+        if pkg.local_source.is_none() && !pkg.in_bundle {
+            let versions = versions.entry(pkg.registry_name().to_string()).or_default();
+            let version = pkg.version_in_key();
+            if !versions.iter().any(|it| *it == version) {
+                versions.push(version.into_owned());
+            }
+        }
     }
 }

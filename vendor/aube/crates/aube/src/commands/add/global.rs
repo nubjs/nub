@@ -10,6 +10,7 @@ pub(super) struct GlobalAddOptions {
     pub(super) allow_low_downloads: bool,
     pub(super) dangerously_allow_all_builds: Option<bool>,
     pub(super) deny_build: Vec<String>,
+    pub(super) cache: crate::cli_args::OfflineArgs,
     /// An explicitly named pnpmfile survives the hop into the throwaway
     /// global install dir. Only the cwd-DEFAULT discovery is meaningless
     /// there — a path the user named is a path the user meant, and pnpm
@@ -158,6 +159,7 @@ async fn run_global_inner(
         allow_similar_name,
         allow_new_name,
         allow_low_downloads,
+        cache,
         dangerously_allow_all_builds,
         deny_build,
         pnpmfile,
@@ -202,10 +204,9 @@ async fn run_global_inner(
         registries.insert(scope.clone(), url.clone());
     }
 
-    // Re-enter the local add path inside the throwaway project. Global
-    // installs pin the exact resolved version — matches pnpm's
-    // `pnpm add -g` behavior (no `^` in the synthetic manifest) and
-    // keeps the cache key stable across re-adds.
+    // Re-enter the local add path inside the throwaway project. As with
+    // `pnpm add -g`, the resolved version is saved without the save prefix,
+    // so the synthetic manifest has a `^` only if the command had one.
     let inner = AddArgs {
         packages: packages.to_vec(),
         save_dev: false,
@@ -213,6 +214,7 @@ async fn run_global_inner(
         no_save_exact: false,
         global: false,
         save_optional: false,
+        save_prod: false,
         ignore_scripts,
         no_save: false,
         save_peer: false,
@@ -271,6 +273,7 @@ async fn run_global_inner(
         // same values rather than wiping them — `set_registry_override`
         // backs an RwLock that always overwrites, unlike the OnceLock
         // siblings, so a `Default` here would silently drop `--registry`.
+        cache,
         lockfile,
         network,
         virtual_store,
@@ -284,12 +287,10 @@ async fn run_global_inner(
     // Re-read the install dir's package.json to get the resolved alias
     // list. Anything in `dependencies` at this point was added by the
     // inner run; we stamp a hash pointer on that set.
-    let manifest_raw = std::fs::read_to_string(install_dir.join("package.json"))
-        .into_diagnostic()
-        .wrap_err("failed to re-read install dir package.json")?;
-    let manifest_json: serde_json::Value = serde_json::from_str(&manifest_raw)
-        .into_diagnostic()
-        .wrap_err("failed to parse install dir package.json")?;
+    let manifest_json: serde_json::Value =
+        aube_util::package_json::load(install_dir.join("package.json"))
+            .into_diagnostic()
+            .wrap_err("failed to re-read install dir package.json")?;
     let aliases: Vec<String> = manifest_json
         .get("dependencies")
         .and_then(|d| d.as_object())

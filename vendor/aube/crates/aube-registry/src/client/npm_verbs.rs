@@ -8,8 +8,12 @@
 //! operations, not metadata reads.
 
 use super::RegistryClient;
+use super::access::encode_access_component;
 use super::dist_tags::encoded_name;
-use crate::Error;
+use crate::{Error, RegistryPackage};
+
+/// Before the key of a token, or the token itself, in an address.
+pub(super) const TOKEN_PATH: &str = "/-/npm/v1/tokens/token/";
 
 /// One package owner / maintainer (npm `-/package/<pkg>/collaborators`
 /// and the packument `maintainers` array use this shape).
@@ -19,6 +23,14 @@ pub struct Owner {
     pub name: String,
     #[serde(default)]
     pub email: Option<String>,
+}
+
+/// The page a list names as its next one, a path or a whole URL. The request
+/// carries the registry's credentials, so another host's page is not read.
+fn next_page(page: &str, next: &str) -> Option<String> {
+    let page = reqwest::Url::parse(page).ok()?;
+    let next = page.join(next).ok()?;
+    (next.origin() == page.origin()).then(|| next.into())
 }
 
 /// One npm auth token, as returned by `GET /-/npm/v1/tokens`.
@@ -46,11 +58,10 @@ impl RegistryClient {
     pub async fn fetch_whoami(&self) -> Result<String, Error> {
         let registry_url = self.config.registry.clone();
         let url = format!("{}/-/whoami", registry_url.trim_end_matches('/'));
-        let resp = self
+        let request = self
             .authed_request(reqwest::Method::GET, &url, &registry_url)
-            .header("Accept", "application/json")
-            .send()
-            .await?;
+            .header("Accept", "application/json");
+        let resp = self.send_retried(request).await?;
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
             return Err(Error::Unauthorized);
         }
@@ -78,12 +89,10 @@ impl RegistryClient {
             .append_pair("text", query)
             .append_pair("size", &limit.to_string());
 
-        let resp = self
+        let request = self
             .authed_request(reqwest::Method::GET, url.as_str(), &registry_url)
-            .header("Accept", "application/json")
-            .send()
-            .await?
-            .error_for_status()?;
+            .header("Accept", "application/json");
+        let resp = self.send_retried(request).await?.error_for_status()?;
 
         #[derive(serde::Deserialize)]
         struct SearchResults {
@@ -104,17 +113,16 @@ impl RegistryClient {
     /// `maintainers` array when the collaborators endpoint 404s (older /
     /// non-npm registries).
     pub async fn fetch_owners(&self, name: &str) -> Result<Vec<Owner>, Error> {
-        let registry_url = self.registry_url_for(name);
+        let registry_url = self.config_registry_for(name);
         let url = format!(
             "{}/-/package/{}/collaborators",
             registry_url.trim_end_matches('/'),
             encoded_name(name),
         );
-        let resp = self
-            .authed_get_for_package(&url, &registry_url, name)
-            .header("Accept", "application/json")
-            .send()
-            .await?;
+        let request = self
+            .authed_get_for_package(&url, registry_url, name)
+            .header("Accept", "application/json");
+        let resp = self.send_retried(request).await?;
 
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             // Fall back to the packument's maintainers list.
@@ -133,7 +141,9 @@ impl RegistryClient {
     }
 
     async fn owners_from_packument(&self, name: &str) -> Result<Vec<Owner>, Error> {
-        let packument = self.fetch_packument_json_fresh(name).await?;
+        let packument = self
+            .fetch_packument_json_fresh(&RegistryPackage::configured(name))
+            .await?;
         let maintainers = packument
             .get("maintainers")
             .and_then(|m| m.as_array())
@@ -156,7 +166,9 @@ impl RegistryClient {
         add: bool,
         otp: Option<&str>,
     ) -> Result<(), Error> {
-        let mut packument = self.fetch_packument_json_fresh(name).await?;
+        let mut packument = self
+            .fetch_packument_json_fresh(&RegistryPackage::configured(name))
+            .await?;
         let obj = packument
             .as_object_mut()
             .ok_or_else(|| Error::RegistryWrite {
@@ -193,23 +205,36 @@ impl RegistryClient {
     /// auth tokens. Requires auth.
     pub async fn list_tokens(&self) -> Result<Vec<TokenInfo>, Error> {
         let registry_url = self.config.registry.clone();
-        let url = format!("{}/-/npm/v1/tokens", registry_url.trim_end_matches('/'));
-        let resp = self
-            .authed_request(reqwest::Method::GET, &url, &registry_url)
-            .header("Accept", "application/json")
-            .send()
-            .await?;
-        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-            return Err(Error::Unauthorized);
-        }
-        let resp = resp.error_for_status()?;
         #[derive(serde::Deserialize)]
         struct TokenList {
             #[serde(default)]
             objects: Vec<TokenInfo>,
+            urls: Option<PageUrls>,
         }
-        let list: TokenList = resp.json().await?;
-        Ok(list.objects)
+        #[derive(serde::Deserialize)]
+        struct PageUrls {
+            next: Option<String>,
+        }
+        let first = format!("{}/-/npm/v1/tokens", registry_url.trim_end_matches('/'));
+        let mut tokens = Vec::new();
+        let mut page = Some(first);
+        while let Some(url) = page {
+            let request = self
+                .authed_request(reqwest::Method::GET, &url, &registry_url)
+                .header("Accept", "application/json");
+            let resp = self.send_retried(request).await?;
+            if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+                return Err(Error::Unauthorized);
+            }
+            let list: TokenList = resp.error_for_status()?.json().await?;
+            page = list
+                .urls
+                .and_then(|urls| urls.next)
+                .and_then(|next| next_page(&url, &next))
+                .filter(|next| *next != url && !list.objects.is_empty());
+            tokens.extend(list.objects);
+        }
+        Ok(tokens)
     }
 
     /// `POST {registry}/-/npm/v1/tokens` — create a new auth token.
@@ -248,21 +273,20 @@ impl RegistryClient {
     }
 
     /// `DELETE {registry}/-/npm/v1/tokens/token/<key>` — revoke a token by
-    /// its key (or a token-value prefix, which npm also accepts). Requires
-    /// auth.
+    /// its key, or by the token itself. Requires auth. The address can hold a
+    /// token, so no error and no warning about a retry prints it.
     pub async fn revoke_token(&self, key: &str) -> Result<(), Error> {
         let registry_url = self.config.registry.clone();
         let url = format!(
-            "{}/-/npm/v1/tokens/token/{}",
+            "{}{TOKEN_PATH}{}",
             registry_url.trim_end_matches('/'),
-            key,
+            encode_access_component(key),
         );
-        let resp = self
-            .authed_request(reqwest::Method::DELETE, &url, &registry_url)
-            .send()
-            .await?;
+        let request = self.authed_request(reqwest::Method::DELETE, &url, &registry_url);
+        let resp = self.send_retried(request).await;
+        let resp = resp.map_err(|e| e.without_url())?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
-            return Err(Error::NotFound(format!("token {key}")));
+            return Err(Error::NotFound("token".to_string()));
         }
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
             return Err(Error::Unauthorized);
@@ -282,7 +306,7 @@ impl RegistryClient {
 #[cfg(test)]
 mod tests {
     use crate::client::RegistryClient;
-    use crate::config::NpmConfig;
+    use crate::config::{FetchPolicy, NpmConfig};
     use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -292,6 +316,57 @@ mod tests {
             ..Default::default()
         };
         RegistryClient::from_config(config)
+    }
+
+    #[tokio::test]
+    async fn an_error_does_not_print_the_token_it_is_about() {
+        let without_tokens = MockServer::start().await;
+        // The last two are no addresses.
+        let uri = without_tokens.uri();
+        for registry in [uri.as_str(), "http://127.0.0.1:1/", "localhost:4873/", "/"] {
+            let config = NpmConfig {
+                registry: registry.to_string(),
+                ..Default::default()
+            };
+            let once = FetchPolicy {
+                retries: 0,
+                ..Default::default()
+            };
+            let client = RegistryClient::from_config_with_policy(config, once);
+            let error = client.revoke_token("npm_secret").await.unwrap_err();
+            assert!(!error.to_string().contains("npm_secret"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn tokens_are_listed_from_every_page_of_the_registry() {
+        let server = MockServer::start().await;
+        let page = |key: &str, next: &str| {
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "objects": [{ "key": key, "token": "npm_x" }],
+                "urls": { "next": next },
+            }))
+        };
+        let tokens = "/-/npm/v1/tokens";
+        for (from, answer) in [
+            (
+                "1",
+                page("second", "https://elsewhere.invalid/-/npm/v1/tokens?page=2"),
+            ),
+            ("", page("first", "/-/npm/v1/tokens?page=1")),
+        ] {
+            let mock = Mock::given(method("GET")).and(path(tokens));
+            match from {
+                "" => mock.respond_with(answer).mount(&server).await,
+                page => {
+                    let mock = mock.and(query_param("page", page));
+                    mock.respond_with(answer).mount(&server).await;
+                }
+            }
+        }
+        let listed = client_for(&server).list_tokens().await.unwrap();
+        let keys: Vec<_> = listed.iter().map(|t| t.key.as_str()).collect();
+        assert_eq!(keys, ["first", "second"]);
     }
 
     #[tokio::test]

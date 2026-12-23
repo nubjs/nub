@@ -16,12 +16,14 @@ _cache_dir() {
 }
 
 # Drop a fake corgi-cache file for `pkg` so list/delete/view have
-# something to chew on without requiring network access.
+# something to chew on without requiring network access. The cache has a
+# directory for each registry.
 _fake_cache_entry() {
 	local pkg="$1"
 	local safe="${pkg//\//__}"
-	mkdir -p "$(_cache_dir)"
-	cat >"$(_cache_dir)/${safe}.json" <<EOF
+	local registry="$(_cache_dir)/origin-0123456789abcdef"
+	mkdir -p "$registry"
+	cat >"$registry/${safe}.json" <<EOF
 {
   "etag": "W/\"abc123\"",
   "last_modified": "Wed, 01 Jan 2025 00:00:00 GMT",
@@ -136,7 +138,7 @@ EOF
 	assert_output --partial "etag:          W/\"abc123\""
 }
 
-@test "aube cache view --json dumps the raw cache file" {
+@test "aube cache view --json prints the cache files by path" {
 	_fake_cache_entry "lodash"
 	run aube cache view --json lodash
 	assert_success

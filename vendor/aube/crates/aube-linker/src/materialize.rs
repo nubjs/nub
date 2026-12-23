@@ -492,7 +492,12 @@ impl Linker {
         )?;
         let mut keep: HashSet<&str> = pkg.dependencies.keys().map(String::as_str).collect();
         keep.insert(&pkg.name);
-        sweep_stale_top_level_entries(&aube_dir.join(entry).join("node_modules"), &keep, None);
+        sweep_stale_top_level_entries(
+            &aube_dir.join(entry).join("node_modules"),
+            &keep,
+            None,
+            &crate::Unlisted::Sweep,
+        );
         Ok(())
     }
 

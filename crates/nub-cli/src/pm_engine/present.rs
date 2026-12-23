@@ -44,6 +44,37 @@ pub(crate) fn emit_report(report: &miette::Report) -> i32 {
     exit_code(report)
 }
 
+/// An engine error in a function that returns `anyhow`. As text it would lose its code,
+/// its help and its exit code, so it goes whole to [`carried`].
+pub(crate) fn carry(error: impl Into<miette::Report>) -> anyhow::Error {
+    Carried(error.into()).into()
+}
+
+#[derive(Debug)]
+struct Carried(miette::Report);
+
+impl std::fmt::Display for Carried {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&rewrite(&format!("{:#}", self.0)))
+    }
+}
+
+impl std::error::Error for Carried {}
+
+/// The engine error that [`carry`] took along, under the context it got on its way. Any
+/// other error comes back.
+pub(crate) fn carried(error: anyhow::Error) -> anyhow::Result<miette::Report> {
+    let context = error.chain().take_while(|it| !it.is::<Carried>());
+    let context: Vec<String> = context.map(ToString::to_string).collect();
+    let Carried(report) = error.downcast()?;
+    Ok(context.into_iter().rfold(report, miette::Report::wrap_err))
+}
+
+/// [`emit_report`] for a [`carried`] error.
+pub(crate) fn emit_error(error: anyhow::Error) -> anyhow::Result<i32> {
+    Ok(emit_report(&carried(error)?))
+}
+
 /// Resolve a report's exit code the way the engine's own `cli_main` does: a
 /// failed lifecycle script exits with the script's own code, anything else
 /// looks its `code()` up in `aube_codes::exit::EXIT_TABLE`, and no code or
@@ -109,12 +140,6 @@ pub(crate) fn rewrite_help(text: impl AsRef<str>) -> String {
             "the global store cache",
         ),
         ("`~/.cache/aube/virtual-store/`", "the global store cache"),
-        // `patch-commit`'s arg help names the engine's on-disk state
-        // sidecar; help describes the mechanism structurally.
-        (
-            "the `.aube_patch_state.json` sidecar",
-            "the patch-state sidecar",
-        ),
         // "Aube-only and pnpm-only settings" — prose, but the `-` welds
         // the brand to the suffix so the word pass must preserve it.
         ("Aube-only", "Engine-only"),
@@ -126,35 +151,11 @@ pub(crate) fn rewrite_help(text: impl AsRef<str>) -> String {
     rewrite(&text)
 }
 
-/// Runtime hint-context corrections nub applies on top of the brand rewrite.
-/// These are NOT brand leaks (the branded workspace/lockfile-name leaks are
-/// fixed at the engine source via the embedder seam — `aube_util::
-/// workspace_markers()` / `lockfile_basename()` — so they never reach this
-/// layer, and would be split mid-token by miette's line-wrapping anyway).
-/// They are messages that are brand-clean but factually misleading for nub:
-///
-/// - The frozen-install / `nub ci` missing-lockfile hint names a single
-///   lockfile to commit (`pnpm-lock.yaml`), but which file a fresh
-///   `nub install` writes is context-dependent (`nub.lock` for a truly-fresh
-///   project, `pnpm-lock.yaml` otherwise), so naming one is misleading.
-///   Neutralized to "a lockfile" — a nub-only correction (standalone aube's
-///   `pnpm-lock.yaml` hint is correct for it, so this stays out of the fork).
-const RUNTIME_HINT_VOCAB: &[(&str, &str)] = &[(
-    "commit pnpm-lock.yaml to your repository",
-    "commit a lockfile to your repository",
-)];
-
-/// The brand rewrite. Order matters: the runtime-hint corrections first (a
-/// plain phrase substitution before any brand pass touches the text), then
-/// codes (so the `AUBE` inside `ERR_AUBE_*` never reaches the word pass), then
-/// per-line URL stripping, then the word-boundary `aube` → `nub` pass.
+/// The brand rewrite. Order matters: codes first (so the `AUBE` inside `ERR_AUBE_*`
+/// never reaches the word pass), then per-line URL stripping, then the word-boundary
+/// `aube` → `nub` pass.
 pub(crate) fn rewrite(text: &str) -> String {
-    let text = redact_credentials(text);
-    let mut text = text;
-    for (from, to) in RUNTIME_HINT_VOCAB {
-        text = text.replace(from, to);
-    }
-    let text = text
+    let text = redact_credentials(text)
         .replace("ERR_AUBE_", "ERR_NUB_")
         .replace("WARN_AUBE_", "WARN_NUB_")
         .replace(
@@ -504,29 +505,6 @@ mod tests {
     }
 
     #[test]
-    fn neutralizes_misleading_frozen_lockfile_name() {
-        // The `nub ci` / `--frozen-lockfile` missing-lockfile hint names a
-        // single lockfile to commit, but a fresh `nub install` may write
-        // `nub.lock` (truly-fresh) rather than `pnpm-lock.yaml` — so the
-        // specific name is misleading. The corrected hint names no specific
-        // file.
-        let msg = "no lockfile found and --frozen-lockfile is set\n\
-                   help: commit pnpm-lock.yaml to your repository, or run \
-                   `aube install --no-frozen-lockfile` to generate one";
-        let out = rewrite(msg);
-        assert!(
-            out.contains("commit a lockfile to your repository"),
-            "the misleading specific lockfile name must be neutralized: {out}"
-        );
-        assert!(
-            !out.contains("commit pnpm-lock.yaml"),
-            "the specific (misleading) lockfile name must not survive: {out}"
-        );
-        // The actionable verb spelling still rebrands and survives.
-        assert!(out.contains("`nub install --no-frozen-lockfile`"), "{out}");
-    }
-
-    #[test]
     fn exit_codes_follow_the_engine_exit_table() {
         // ERR_AUBE_NO_LOCKFILE carries bespoke exit 10 in the engine's
         // EXIT_TABLE (lockfile range); drift upstream should fail here.
@@ -547,5 +525,15 @@ mod tests {
             exit_code(&script.wrap_err("root postinstall script failed")),
             3
         );
+    }
+
+    #[test]
+    fn a_carried_error_keeps_its_code_and_its_context() {
+        let engine = miette::miette!(code = aube_codes::errors::ERR_AUBE_NO_LOCKFILE, "engine");
+        let error = carry(engine).context("inner").context("outer");
+        let report = carried(error).unwrap();
+        assert_eq!(format!("{report:#}"), "outer: inner: engine");
+        assert_eq!(exit_code(&report), 10);
+        assert!(carried(anyhow::anyhow!("nub's own").context("outer")).is_err());
     }
 }

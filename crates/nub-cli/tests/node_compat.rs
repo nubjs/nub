@@ -72,7 +72,7 @@ fn run_with_timeout(
         .stderr(Stdio::piped());
     // Each test runs in a session of its own, so `reap_session` can find what it
     // leaves behind. A process group is not enough: Nub puts Node in a group of
-    // its own (`group_on_spawn`), so the servers, workers and `process.execPath`
+    // its own (`spawn_tracked`), so the servers, workers and `process.execPath`
     // children a test starts sit in Node's group, not Nub's, but they all stay in
     // this session. Killing only the leader orphaned them to PID 1, where they
     // kept running.

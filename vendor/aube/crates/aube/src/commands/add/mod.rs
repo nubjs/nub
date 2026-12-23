@@ -2,6 +2,7 @@ pub(crate) mod build_flags;
 mod filtered;
 mod global;
 mod manifest;
+mod request;
 mod rollback;
 mod spec;
 mod supply_chain;
@@ -11,7 +12,7 @@ use build_flags::{
     apply_allow_build_flags, apply_deny_build_flags, parse_allow_build_value,
     parse_deny_build_value, reject_conflicting_build_flags,
 };
-use manifest::{AddManifestOptions, flag_pair, update_manifest_for_add};
+use manifest::{AddManifestOptions, ProjectPicks, flag_pair, update_manifest_for_add};
 use miette::{Context, IntoDiagnostic, miette};
 
 /// Options for embedders that need npm-style `install(dir, { add })`
@@ -100,6 +101,25 @@ pub(super) fn apply_add_lifecycle(
     Ok(())
 }
 
+/// Have the chained install take what `add` picked for the project at
+/// `project_dir`.
+fn install_picks(
+    opts: &mut install::InstallOptions,
+    project_dir: &std::path::Path,
+    picks: ProjectPicks,
+) -> miette::Result<()> {
+    // Not the lock's directory: Windows spells a canonical path in another way.
+    let root = crate::dirs::find_workspace_root(project_dir);
+    let root = root.as_deref().unwrap_or(project_dir);
+    let importer = super::workspace_importer_path(root, project_dir)?;
+    let all = &mut opts.picks;
+    all.projects.insert(importer, picks.project);
+    for (catalog, picks) in picks.catalogs {
+        all.catalogs.entry(catalog).or_default().extend(picks);
+    }
+    Ok(())
+}
+
 /// Resolve, save, and install packages in an explicitly selected project.
 ///
 /// This is the in-process counterpart to [`run`] for embedders. It holds the
@@ -130,6 +150,11 @@ pub(crate) async fn add_to_project_with_overrides(
     if packages.is_empty() {
         return Ok(());
     }
+    // The lock and the install below name the project by its real path.
+    let project_dir = crate::dirs::canonicalize(project_dir)
+        .into_diagnostic()
+        .wrap_err_with(|| format!("failed to find {}", project_dir.display()))?;
+    let project_dir = project_dir.as_path();
     // Adding to a workspace member mutates that member's manifest, but the
     // subsequent install owns the workspace-root lockfile and virtual store.
     // Serialize on the same root lock as the CLI add path.
@@ -144,12 +169,31 @@ pub(crate) async fn add_to_project_with_overrides(
     let mutation_result = install::control::scope(options.control.clone(), async {
         tokio::select! {
             biased;
-            _ = mutation_control.cancelled() => mutation_control.check_cancelled(),
+            _ = mutation_control.cancelled() => {
+                mutation_control.check_cancelled().map(|()| ProjectPicks::default())
+            }
             result = async {
+                let manifest_options = AddManifestOptions {
+                    save_dev: options.save_dev,
+                    save_exact: options.save_exact.then_some(true),
+                    save_optional: options.save_optional,
+                    save_peer: options.save_peer,
+                    save_prod: false,
+                    save_types: Some(false),
+                    network_mode: if options.offline {
+                        aube_registry::NetworkMode::Offline
+                    } else {
+                        aube_registry::NetworkMode::Online
+                    },
+                    save_catalog: None,
+                    workspace_protocol_override: None,
+                    setting_overrides: setting_overrides.clone(),
+                    convention: aube_util::engine_context().add_convention,
+                };
                 if !options.offline {
                     supply_chain::run_cli_name_gates(
                         lock.project_dir(),
-                        packages,
+                        &request::new_to_some([project_dir], packages, &manifest_options)?,
                         Default::default(),
                         crate::commands::add_supply_chain::LowDownloadPrompt::Host(
                             options.control.clone(),
@@ -158,40 +202,24 @@ pub(crate) async fn add_to_project_with_overrides(
                     )
                     .await?;
                 }
-                update_manifest_for_add(
-                    project_dir,
-                    packages,
-                    AddManifestOptions {
-                        save_dev: options.save_dev,
-                        save_exact: options.save_exact.then_some(true),
-                        save_optional: options.save_optional,
-                        save_peer: options.save_peer,
-                        save_types: Some(false),
-                        network_mode: if options.offline {
-                            aube_registry::NetworkMode::Offline
-                        } else {
-                            aube_registry::NetworkMode::Online
-                        },
-                        save_catalog: None,
-                        workspace_protocol_override: None,
-                        setting_overrides: setting_overrides.clone(),
-                    },
-                    false,
-                )
-                .await
+                update_manifest_for_add(project_dir, packages, manifest_options, false).await
             } => result,
         }
     })
     .await;
-    let operation_result = match mutation_result {
+    let install_options = mutation_result.and_then(|picks| {
+        let mut install_options = install::InstallOptions::with_mode(install::FrozenMode::Fix);
+        install_picks(&mut install_options, project_dir, picks)?;
+        apply_add_lifecycle(&mut install_options, &[project_dir.to_path_buf()])?;
+        Ok(install_options)
+    });
+    let operation_result = match install_options {
         Err(error) => Err(error),
-        Ok(()) => {
-            let mut install_options = install::InstallOptions::with_mode(install::FrozenMode::Fix);
+        Ok(mut install_options) => {
             install_options.project_dir = Some(project_dir.to_path_buf());
             install_options.set_ignore_scripts(options.ignore_scripts.then_some(true));
             install_options.run_dev_preinstall = true;
             install_options.script_command = "add";
-            apply_add_lifecycle(&mut install_options, &[project_dir.to_path_buf()])?;
             install_options.force = options.force;
             install_options.dep_selection = options.dep_selection;
             install_options.osv_transitive_check = options.osv_transitive_check && !options.offline;
@@ -208,7 +236,8 @@ pub(crate) async fn add_to_project_with_overrides(
             install::run_with_project_lock(install_options, &lock).await
         }
     };
-    if let Err(error) = operation_result {
+    let mut ignored_builds = None;
+    if let Err(error) = install::defer_ignored_builds(operation_result, &mut ignored_builds) {
         let cancelled = error
             .code()
             .is_some_and(|code| code.to_string() == aube_codes::errors::ERR_AUBE_INSTALL_CANCELLED);
@@ -222,7 +251,7 @@ pub(crate) async fn add_to_project_with_overrides(
         rollback::warn_restore_failures(&restored.errors);
         return Err(error);
     }
-    Ok(())
+    ignored_builds.map_or(Ok(()), Err)
 }
 
 #[derive(Debug, Clone, usage_rs::Args)]
@@ -244,6 +273,13 @@ pub struct AddArgs {
     /// Add as optional dependency.
     #[usage(short = 'O', long)]
     pub save_optional: bool,
+    /// Add to `dependencies`.
+    ///
+    /// That is where a new package goes anyway. A dependency the project
+    /// already has stays in its section unless a flag names another one, so
+    /// this moves one there from `devDependencies` or `optionalDependencies`.
+    #[usage(short = 'P', long)]
+    pub save_prod: bool,
     /// Pre-approve a dependency's lifecycle scripts as part of the add.
     ///
     /// Writes `allowBuilds: { <pkg>: true }` into the workspace yaml
@@ -395,28 +431,20 @@ pub struct AddArgs {
     pub pnpmfile: Option<std::path::PathBuf>,
     /// Save the new dependency into the workspace's default catalog.
     ///
-    /// Writes `catalog:` into `package.json` and seeds/upserts the
-    /// resolved range under `catalog:` in the workspace yaml. Mirrors
+    /// `package.json` gets `catalog:`, and a package the catalog doesn't
+    /// list yet gets an entry with the range. An entry that has the package
+    /// in another range stays, and the range goes to `package.json`. Mirrors
     /// `pnpm add --save-catalog`.
     ///
-    /// Workspace and aliased specs (`workspace:*`, `npm:`, `jsr:`) are
-    /// never catalogized — the manifest gets the original spec and
-    /// the catalog yaml is left alone. If the package is already in
-    /// the target catalog, the existing entry is preserved (never
-    /// overwritten); the manifest then gets `catalog:` only when the
-    /// existing entry is compatible with the user's range.
+    /// Packages of the workspace and paths stay out of catalogs.
     ///
-    /// Conflicts with `--no-save`: catalog mutations write to the
-    /// workspace yaml, which the `--no-save` restore path doesn't
-    /// snapshot — combining the two would silently leave an orphaned
-    /// catalog entry behind.
+    /// Conflicts with `--no-save`.
     #[usage(long, conflicts("--save-catalog-name", "--no-save"))]
     pub save_catalog: bool,
     /// Save the new dependency into a *named* catalog.
     ///
-    /// Writes the entry to `catalogs.<name>` in the workspace yaml and
-    /// `catalog:<name>` into `package.json`. Same workspace/alias
-    /// exclusions and `--no-save` conflict as `--save-catalog`. Mirrors
+    /// Like `--save-catalog`, for the catalog `catalogs.<name>`:
+    /// `package.json` gets `catalog:<name>`. Mirrors
     /// `pnpm add --save-catalog-name=<name>`.
     #[usage(long, value_name = "NAME", conflicts = "--no-save")]
     pub save_catalog_name: Option<String>,
@@ -469,6 +497,8 @@ pub struct AddArgs {
     #[usage(short = 'W', long)]
     pub ignore_workspace_root_check: bool,
     #[usage(flatten)]
+    pub cache: crate::cli_args::OfflineArgs,
+    #[usage(flatten)]
     pub lockfile: crate::cli_args::LockfileArgs,
     #[usage(flatten)]
     pub network: crate::cli_args::NetworkArgs,
@@ -480,6 +510,7 @@ pub async fn run(
     args: AddArgs,
     filter: aube_workspace::selector::EffectiveFilter,
 ) -> miette::Result<()> {
+    args.cache.install_overrides();
     args.network.install_overrides();
     args.lockfile.install_overrides();
     args.virtual_store.install_overrides();
@@ -492,6 +523,7 @@ pub async fn run(
         global,
         save_dev,
         save_optional,
+        save_prod,
         save_exact,
         no_save_exact,
         save_peer,
@@ -516,6 +548,7 @@ pub async fn run(
         dangerously_allow_all_builds,
         no_dangerously_allow_all_builds,
         deny_build,
+        cache,
         lockfile,
         network,
         virtual_store,
@@ -578,6 +611,7 @@ pub async fn run(
                 allow_similar_name,
                 allow_new_name,
                 allow_low_downloads,
+                cache,
                 dangerously_allow_all_builds,
                 deny_build,
                 pnpmfile: pnpmfile.map(absolutise),
@@ -641,7 +675,7 @@ pub async fn run(
         // YAML) instead of silently letting `add` proceed against what
         // might actually be a workspace root.
         let ws = aube_manifest::WorkspaceConfig::load(&cwd)
-            .into_diagnostic()
+            .map_err(miette::Report::new)
             .wrap_err("failed to read workspace config")?;
         let yaml_has_packages = !ws.packages.is_empty();
         // `package.json` read errors fall through intentionally: the
@@ -692,9 +726,25 @@ pub async fn run(
         // full resolved graph (matching Bun's contract), with
         // concrete versions + transitives the OSV/downloads probes
         // wouldn't see at this stage.
+        let manifest_opts = AddManifestOptions {
+            save_dev,
+            save_exact,
+            save_optional,
+            save_peer,
+            save_prod,
+            save_types: flag_pair(save_types, no_save_types),
+            network_mode: cache.mode(),
+            save_catalog: save_catalog_target,
+            workspace_protocol_override: flag_pair(
+                save_workspace_protocol,
+                no_save_workspace_protocol,
+            ),
+            setting_overrides: Vec::new(),
+            convention: aube_util::engine_context().add_convention,
+        };
         supply_chain::run_cli_name_gates(
             &cwd,
-            packages,
+            &request::new_to_some([cwd.as_path()], packages, &manifest_opts)?,
             crate::commands::add_supply_chain::ReputationOverrides {
                 similar_name: allow_similar_name,
                 new_name: allow_new_name,
@@ -705,26 +755,7 @@ pub async fn run(
         )
         .await?;
 
-        update_manifest_for_add(
-            &cwd,
-            packages,
-            AddManifestOptions {
-                save_dev,
-                save_exact,
-                save_optional,
-                save_peer,
-                save_types: flag_pair(save_types, no_save_types),
-                network_mode: aube_registry::NetworkMode::Online,
-                save_catalog: save_catalog_target,
-                workspace_protocol_override: flag_pair(
-                    save_workspace_protocol,
-                    no_save_workspace_protocol,
-                ),
-                setting_overrides: Vec::new(),
-            },
-            !no_save,
-        )
-        .await?;
+        let picks = update_manifest_for_add(&cwd, packages, manifest_opts, !no_save).await?;
 
         // 4. Run install. It re-reads the mutated package.json, runs the
         // resolver (reusing locked entries for unchanged specs), writes the
@@ -745,6 +776,7 @@ pub async fn run(
         let mut install_opts = install::InstallOptions::with_mode(super::chained_frozen_mode(
             install::FrozenMode::Fix,
         ));
+        install_picks(&mut install_opts, &cwd, picks)?;
         apply_dangerously_allow_all_builds(&mut install_opts, dangerously_allow_all_builds);
         install_opts.set_ignore_scripts(ignore_scripts);
         install_opts.run_dev_preinstall = true;
@@ -762,6 +794,11 @@ pub async fn run(
         install::run_with_project_lock(install_opts, &lock).await
     }
     .await;
+
+    // An unapproved build is reported last and what was added stays, as in pnpm:
+    // `approve-builds` goes on from there.
+    let mut ignored_builds = None;
+    let pipeline_result = install::defer_ignored_builds(pipeline_result, &mut ignored_builds);
 
     // Order matters: surface the pipeline error first when present —
     // it's the root cause and the restore errors are downstream
@@ -782,9 +819,8 @@ pub async fn run(
         if let Some(first) = restored.errors.into_iter().next() {
             return Err(first);
         }
-        return Ok(());
     }
-    pipeline_result
+    ignored_builds.map_or(Ok(()), Err)
 }
 
 /// `None` leaves `dangerouslyAllowAllBuilds` to its setting.

@@ -57,13 +57,19 @@ cp "$REPO_ROOT/crates/nub-launcher/target/release/nub-launcher" \
    "$PKG_DIR/bin/nub-launcher-${PLATFORM}-${ARCH}"
 chmod +x "$PKG_DIR/bin/nub-launcher-${PLATFORM}-${ARCH}"
 
+# 4. The license files, as in release.yml. Node runs TypeScript without the flag from
+#    22.18 on, and CONTRIBUTING.md asks for 22.15.
+mkdir -p "$PKG_DIR/share/licenses/nub"
+cp "$REPO_ROOT/LICENSE" "$REPO_ROOT/npm/nub/THIRD_PARTY_NOTICES.md" "$PKG_DIR/share/licenses/nub/"
+node --experimental-strip-types "$REPO_ROOT/scripts/crate-licenses.mts" "$(rustc -vV | sed -n 's/^host: //p')" "$PKG_DIR/share/licenses/nub/RUST_CRATES.txt"
+
 echo ""
 echo "✓ Platform package ready: $PKG_DIR ($(du -sh "$PKG_DIR" | cut -f1))"
 echo ""
 echo "To publish locally:"
 echo "  cd $PKG_DIR && npm pack"
 echo "  cd $REPO_ROOT/npm/nub && npm pack"
-echo "  npm install -g ./$PKG_DIR/*.tgz ./npm/nub/*.tgz"
+echo "  npm install -g $PKG_DIR/*.tgz $REPO_ROOT/npm/nub/*.tgz"
 echo ""
 echo "To publish to npm:"
 echo "  cd $PKG_DIR && npm publish --access public"

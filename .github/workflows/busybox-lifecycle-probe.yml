@@ -6,7 +6,7 @@
 # reproduces the pre-change cmd.exe behavior exactly.
 #
 # Both published Windows triples run, because they ship DIFFERENT sidecar
-# binaries (busybox64.exe vs busybox64a.exe) and only the x64 one had ever been
+# binaries (busybox64u.exe vs busybox64a.exe) and only the x64 one had ever been
 # executed. release.yml picks the arch-appropriate file against a pinned
 # SHA-256, so a packaging slip cannot reach here — what this covers is whether
 # the arm64 build of busybox-w32 actually runs the script bodies.
@@ -37,7 +37,7 @@ jobs:
         include:
           - arch: x64
             runner: windows-latest
-            busybox: vendor/busybox-w32/busybox64.exe
+            busybox: vendor/busybox-w32/busybox64u.exe
             expect: AMD64
           - arch: arm64
             runner: windows-11-arm

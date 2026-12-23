@@ -1,7 +1,16 @@
 use miette::{Context, IntoDiagnostic, miette};
 
+use super::default_trust::decide_source_build;
 use super::{FrozenMode, InstallOptions, run};
 use crate::commands::LifecycleScripts;
+
+/// What an install hands down to the one that builds a git dependency.
+pub(super) struct OuterInstall {
+    pub(super) scripts: LifecycleScripts,
+    pub(super) network_mode: aube_registry::NetworkMode,
+    pub(super) git_prepare_depth: u32,
+    pub(super) build_policy: Option<std::sync::Arc<aube_scripts::BuildPolicy>>,
+}
 
 /// Unique-per-call scratch directory that `rm -rf`s itself on drop.
 /// Used to run a git dep's `prepare` script without mutating the
@@ -249,46 +258,38 @@ pub(super) fn checkout_needs_build(
 /// Whether the install's build policy lets a git checkout be built.
 ///
 /// pnpm's `resolvePackageBuildPermission`. The policy is asked under the
-/// checkout's own manifest name, never the alias it is installed under,
-/// and under its source (`<name>@<url>#<commit>`, or the hosted archive
-/// URL) in place of a version. So only an exact source key, a
-/// `<name>@git+<repository>` key or allow-all approves it; a bare name
-/// cannot, since it would approve whatever bytes a repository serves. A
-/// deny skips the build and the checkout installs as it is. No rule at all
-/// fails the install, because an unbuilt checkout is usually a package
-/// with nothing in it to run.
+/// checkout's own manifest name and under its source
+/// (`<name>@<url>#<commit>`, or the hosted archive URL) in place of a
+/// version. So only an exact source key, a `<name>@git+<repository>` key or
+/// allow-all approves it; a bare name cannot, since it would approve
+/// whatever bytes a repository serves. A deny skips the build and the
+/// checkout installs as it is; it counts under `installed_as` too, the name
+/// the project gives the dependency, which pnpm never asks about and which
+/// approves nothing here. No rule at all fails the install, because an
+/// unbuilt checkout is usually a package with nothing in it to run.
 pub(super) fn checkout_build_allowed(
     policy: Option<&aube_scripts::BuildPolicy>,
     local: &aube_lockfile::LocalSource,
+    installed_as: &str,
     manifest: &aube_manifest::PackageJson,
 ) -> miette::Result<bool> {
     let deny_all = aube_scripts::BuildPolicy::deny_all();
     let policy = policy.unwrap_or(&deny_all);
     let name = manifest.name.as_deref().unwrap_or("");
     let source = local.specifier();
-    let repository_key = local.git_repository_approval_key(name);
-    let source_keys = local.source_approval_keys(name);
-    let decisions: Vec<_> = source_keys
-        .iter()
-        .map(|key| {
-            policy.decide_package_with_git_repository(
-                name,
-                &source,
-                Some(key),
-                repository_key.as_deref(),
-            )
-        })
-        .collect();
-    if decisions.contains(&aube_scripts::AllowDecision::Deny) {
+    let decided = |name| decide_source_build(policy, local, [name], &source);
+    let decision = decided(name);
+    if [decision, decided(installed_as)].contains(&aube_scripts::AllowDecision::Deny) {
         return Ok(false);
     }
-    if decisions.contains(&aube_scripts::AllowDecision::Allow) {
+    if decision == aube_scripts::AllowDecision::Allow {
         return Ok(true);
     }
     let version = manifest.version.as_deref().unwrap_or("");
     let field = aube_manifest::allow_scripts_field_name();
+    let source_key = local.source_approval_key(name);
     // The keys hold no login; a token in the URL's query stays out of CI logs.
-    let key = aube_util::url::redact_url(source_keys.first().unwrap_or(&source));
+    let key = aube_util::url::redact_url(&source_key);
     let example = if field == aube_manifest::ROOT_ALLOW_SCRIPTS_KEY {
         format!(
             "Add the package to \"{field}\" in your project's package.json to allow it to run scripts. For example:\n\"{field}\": {{ \"{key}\": true }}"
@@ -310,10 +311,44 @@ pub(super) fn checkout_build_allowed(
 /// from wedging install in an infinite clone loop.
 const GIT_PREPARE_MAX_DEPTH: u32 = 4;
 
-/// Run a nested `aube install` inside a git-dep checkout so its
-/// devDependencies are linked and its root `prepare` script runs, then
-/// its `prepublish`/`prepack`/`publish` scripts, before the caller
-/// snapshots the tree via `aube pack`.
+/// A git dependency's checkout to install, build and pack, and all that takes
+/// from the install that needs it. Everything else is the checkout's own or the
+/// user's: pnpm runs `pnpm install` there as a process of its own.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct GitCheckout {
+    pub dir: std::path::PathBuf,
+    /// Where the prepared checkout's tarball goes.
+    tarball: std::path::PathBuf,
+    /// Outranks the checkout's own `ignoreScripts`
+    /// ([`LifecycleScripts::nested_flag`]).
+    ignore_scripts: Option<bool>,
+    /// How many git dependencies led to this one.
+    depth: u32,
+    /// The requesting project's build approvals, which the checkout's own add
+    /// to.
+    build_policy: Option<aube_scripts::BuildPolicy>,
+    /// `--offline` and `--prefer-offline`, which npm and pnpm 10 hand on.
+    network_mode: aube_registry::NetworkMode,
+}
+
+/// Runs [`prepare_checkout`] for an install that found a [`GitCheckout`].
+pub type CheckoutPreparer =
+    fn(
+        GitCheckout,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = miette::Result<()>> + Send>>;
+
+static CHECKOUT_PREPARER: std::sync::OnceLock<CheckoutPreparer> = std::sync::OnceLock::new();
+
+/// Let the embedder prepare checkouts, for one whose view of a project is kept
+/// per process: preparing one in here would install it under the requesting
+/// project's overrides, config files and defaults. The first call wins.
+pub fn set_checkout_preparer(preparer: CheckoutPreparer) {
+    let _ = CHECKOUT_PREPARER.set(preparer);
+}
+
+/// Link a git dependency's devDependencies in its checkout and run its
+/// `prepare`, then its `prepublish`/`prepack`/`publish` scripts, and return the
+/// tarball `aube pack` would make of it.
 ///
 /// Callers skip this entirely when the outer install ignores scripts; the
 /// answer is forwarded all the same, so a nested install reached some other
@@ -324,10 +359,14 @@ const GIT_PREPARE_MAX_DEPTH: u32 = 4;
 pub(super) async fn run_git_dep_prepare(
     clone_dir: &std::path::Path,
     spec: &str,
-    scripts: LifecycleScripts,
-    depth: u32,
-    inherited_build_policy: Option<std::sync::Arc<aube_scripts::BuildPolicy>>,
-) -> miette::Result<()> {
+    outer: OuterInstall,
+) -> miette::Result<tempfile::TempPath> {
+    let OuterInstall {
+        scripts,
+        network_mode,
+        git_prepare_depth: depth,
+        build_policy,
+    } = outer;
     if depth >= GIT_PREPARE_MAX_DEPTH {
         return Err(miette!(
             "git dep {spec}: `prepare` nesting exceeded {GIT_PREPARE_MAX_DEPTH} levels"
@@ -341,11 +380,56 @@ pub(super) async fn run_git_dep_prepare(
         ))
         .map_err(|refusal| miette!("{refusal}"))?;
     }
+    settle_lockfiles(clone_dir)
+        .into_diagnostic()
+        .wrap_err_with(|| format!("git dep {spec}: could not remove a second lockfile"))?;
+    let tarball = tempfile::Builder::new()
+        .suffix(".tgz")
+        .tempfile()
+        .into_diagnostic()
+        .wrap_err_with(|| format!("git dep {spec}: no temporary file for its tarball"))?
+        .into_temp_path();
+    let checkout = GitCheckout {
+        dir: clone_dir.to_path_buf(),
+        tarball: tarball.to_path_buf(),
+        ignore_scripts: scripts.nested_flag(),
+        depth: depth + 1,
+        build_policy: build_policy.map(std::sync::Arc::unwrap_or_clone),
+        network_mode,
+    };
+    match CHECKOUT_PREPARER.get() {
+        Some(prepare) => prepare(checkout).await,
+        None => prepare_checkout_on_own_runtime(checkout, spec).await,
+    }
+    .wrap_err_with(|| format!("git dep {spec}: nested install for `prepare` failed"))?;
+    Ok(tarball)
+}
+
+async fn prepare_checkout_on_own_runtime(checkout: GitCheckout, spec: &str) -> miette::Result<()> {
+    // The outer install waits for these scripts too, on another thread.
+    let outer = aube_scripts::CurrentScope::capture();
+    tokio::task::spawn_blocking(move || -> miette::Result<()> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .into_diagnostic()
+            .wrap_err("failed to build nested git prepare runtime")?
+            .block_on(outer.run(prepare_checkout(checkout)))
+    })
+    .await
+    .into_diagnostic()
+    .wrap_err_with(|| format!("git dep {spec}: nested install task failed"))?
+}
+
+/// Install `checkout` as a root of its own, run what its `prepare` runs, and
+/// pack it. Packing reads the checkout's catalogs, so it belongs here too.
+pub async fn prepare_checkout(checkout: GitCheckout) -> miette::Result<()> {
     let mut opts = InstallOptions::with_mode(super::super::chained_frozen_mode(FrozenMode::Prefer));
-    opts.project_dir = Some(clone_dir.to_path_buf());
-    opts.set_ignore_scripts(scripts.nested_flag());
-    opts.git_prepare_depth = depth + 1;
-    opts.inherited_build_policy = inherited_build_policy;
+    opts.project_dir = Some(checkout.dir.clone());
+    opts.set_ignore_scripts(checkout.ignore_scripts);
+    opts.git_prepare_depth = checkout.depth;
+    opts.inherited_build_policy = checkout.build_policy.map(std::sync::Arc::new);
+    opts.network_mode = checkout.network_mode;
     // Override the chained-call default: this nested install's "root" IS
     // the git dep itself, and running its `prepare` (plus
     // pre/post-install) is the entire point of git-dep preparation.
@@ -358,26 +442,24 @@ pub(super) async fn run_git_dep_prepare(
     // devDependencies is skipped with a warning, not a failed prepare.
     opts.cli_flags
         .push(("strictDepBuilds".to_string(), "false".to_string()));
-    let spec = spec.to_string();
-    let dir = clone_dir.to_path_buf();
-    // The outer install waits for these scripts too, on another thread.
-    let outer = aube_scripts::CurrentScope::capture();
-    tokio::task::spawn_blocking(move || -> miette::Result<()> {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .into_diagnostic()
-            .wrap_err("failed to build nested git prepare runtime")?;
-        runtime.block_on(outer.run(async move {
-            run(opts).await?;
-            // The checkout's own scripts, whatever project's script this run is in.
-            run_prepublish_scripts(scripts.inside_project_script(false), &dir).await
-        }))
-    })
-    .await
-    .into_diagnostic()
-    .wrap_err_with(|| format!("git dep {spec}: nested install task failed"))?
-    .wrap_err_with(|| format!("git dep {spec}: nested install for `prepare` failed"))
+    run(opts).await?;
+    // The install has taken its Node and its script settings with it. They get a scope
+    // of their own here too, since an install that waits for this one keeps its own.
+    let publishing = async {
+        crate::commands::ready_project_scripts(&checkout.dir, "install").await?;
+        // The checkout's own scripts, whatever project's script this run is in.
+        run_prepublish_scripts(
+            LifecycleScripts::from_nested_flag(checkout.ignore_scripts),
+            &checkout.dir,
+        )
+        .await
+    };
+    crate::runtime::scope(aube_scripts::scope(None, publishing)).await?;
+    let archive = crate::commands::pack::build_archive(&checkout.dir)
+        .wrap_err("failed to pack the prepared checkout")?;
+    std::fs::write(&checkout.tarball, archive.tarball)
+        .into_diagnostic()
+        .wrap_err("failed to write the prepared checkout's tarball")
 }
 
 /// Whether `path`, relative to the package root, names a file or a
@@ -441,6 +523,30 @@ fn runs_pre_post_hooks(dir: &std::path::Path, manifest: &aube_manifest::PackageJ
         },
         _ => true,
     }
+}
+
+/// Removes the lockfiles of other package managers from a checkout whose own
+/// is unclear, or isn't the one it declares. An install refuses such a project,
+/// and whoever depends on it can't settle it. pnpm 12 goes by what the checkout
+/// declares, then by [`lockfile_package_manager`].
+fn settle_lockfiles(dir: &std::path::Path) -> std::io::Result<()> {
+    use aube_lockfile::{Error, LockfileKind, lockfile_family};
+    let existing = aube_lockfile::existing_lockfiles(dir);
+    let own = existing.iter().any(|(_, kind)| *kind == LockfileKind::Aube);
+    let keeps = match aube_lockfile::resolve_project_lockfile_kind(dir) {
+        Err(Error::DeclarationMismatch { declared, .. }) => declared,
+        Err(Error::AmbiguousLockfiles { .. }) if own => {
+            lockfile_family(LockfileKind::Aube).to_string()
+        }
+        Err(Error::AmbiguousLockfiles { .. }) => lockfile_package_manager(dir).to_string(),
+        _ => return Ok(()),
+    };
+    for (path, kind) in existing {
+        if lockfile_family(kind) != keeps {
+            std::fs::remove_file(path)?;
+        }
+    }
+    Ok(())
 }
 
 /// pnpm's `detect_preferred_pm`: the package manager a checkout's lockfile
@@ -576,6 +682,28 @@ mod tests {
     }
 
     #[test]
+    fn a_checkout_keeps_the_lockfiles_of_one_package_manager() {
+        fn settled<'a>(manifest: &str, lockfiles: &[&'a str]) -> Vec<&'a str> {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("package.json"), manifest).unwrap();
+            for file in lockfiles {
+                std::fs::write(dir.path().join(file), "").unwrap();
+            }
+            settle_lockfiles(dir.path()).unwrap();
+            let mut lockfiles = lockfiles.to_vec();
+            lockfiles.retain(|file| dir.path().join(file).exists());
+            lockfiles
+        }
+        let both = ["yarn.lock", "package-lock.json"];
+        assert_eq!(settled("{}", &both), ["yarn.lock"]);
+        assert_eq!(settled("{}", &both[1..]), ["package-lock.json"]);
+        let npm = r#"{ "packageManager": "npm@11.0.0" }"#;
+        assert_eq!(settled(npm, &both), both);
+        let pnpm = r#"{ "packageManager": "pnpm@11.0.0" }"#;
+        assert!(settled(pnpm, &both).is_empty());
+    }
+
+    #[test]
     fn scratch_copy_keeps_the_checkout_but_not_its_history() {
         let src = tempfile::tempdir().unwrap();
         let root = src.path();
@@ -701,12 +829,13 @@ mod tests {
                 .collect();
             let (policy, warnings) = aube_scripts::BuildPolicy::from_config(&map, &[], &[], false);
             assert!(warnings.is_empty(), "{warnings:?}");
-            checkout_build_allowed(Some(&policy), &local, &manifest)
+            checkout_build_allowed(Some(&policy), &local, "renamed", &manifest)
         };
 
         let exact = format!("demo@https://github.com/acme/demo.git#{SHA}");
         let pnpm_exact = format!("demo@git+https://github.com/acme/demo.git#{SHA}");
         let repository = "demo@git+https://github.com/acme/demo.git";
+        let renamed = format!("renamed@https://github.com/acme/demo.git#{SHA}");
         for key in [exact.as_str(), &pnpm_exact, repository] {
             assert!(decide(&[(key, true)]).unwrap(), "{key} approves the build");
         }
@@ -714,6 +843,8 @@ mod tests {
             &[("demo", false)][..],
             &[(repository, false)][..],
             &[("demo", false), (exact.as_str(), true)][..],
+            &[("renamed", false), (exact.as_str(), true)][..],
+            &[(renamed.as_str(), false), (exact.as_str(), true)][..],
         ] {
             assert!(!decide(rules).unwrap(), "{rules:?} denies the build");
         }
@@ -721,6 +852,7 @@ mod tests {
             checkout_build_allowed(
                 Some(&aube_scripts::BuildPolicy::allow_all()),
                 &local,
+                "renamed",
                 &manifest
             )
             .unwrap()
@@ -731,6 +863,7 @@ mod tests {
             &[("demo", true)][..],
             &[("demo@1.0.0", true)][..],
             &[("*", true)][..],
+            &[(renamed.as_str(), true)][..],
         ] {
             let err = decide(rules).unwrap_err();
             assert_eq!(
@@ -739,7 +872,10 @@ mod tests {
                 "{rules:?} neither allows nor denies: {err:?}"
             );
             let help = err.help().map(|h| h.to_string()).unwrap_or_default();
-            assert!(help.contains(&exact), "the remedy names the key: {help}");
+            assert!(
+                help.contains(&pnpm_exact),
+                "the remedy names the key: {help}"
+            );
         }
     }
 

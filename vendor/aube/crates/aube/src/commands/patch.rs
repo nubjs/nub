@@ -12,6 +12,10 @@
 //! the package identity so `patch-commit` can locate the source dir given just
 //! the user dir.
 //!
+//! `--edit-dir` names the writable copy itself. It is the user's directory:
+//! `source/` and the sidecar go to the cache folder instead
+//! ([`named_edit_dir_state`]), and no command deletes anything in it.
+//!
 //! Like pnpm, both copies come from the store rather than the linked
 //! tree, so `patch-commit` diffs original → edited and the result
 //! REPLACES the patch file on recommit. A package with no
@@ -68,6 +72,9 @@ pub async fn run(args: PatchArgs) -> Result<()> {
     // `package.json` exists at the resolved root.
     let cwd = crate::dirs::workspace_or_project_root()?;
     let (spec_name, version) = parse_spec(&args.package)?;
+    if let Some(dir) = &args.edit_dir {
+        refuse_used_edit_dir(dir)?;
+    }
 
     // Resolve the spec against the lockfile, as pnpm does. An npm alias
     // is found by its registry name, the key install applies a patch
@@ -114,22 +121,27 @@ pub async fn run(args: PatchArgs) -> Result<()> {
     // Build the edit + source dirs. Defaults live under
     // `<tmp>/aube-patch-<name>-<version>-<token>/` so concurrent
     // `aube patch` runs in different terminals don't collide.
-    let parent = match args.edit_dir {
-        Some(p) => p,
-        None => default_edit_parent(&name, &version)?,
+    let (state_dir, user_dir) = match &args.edit_dir {
+        Some(dir) => {
+            std::fs::create_dir_all(dir)
+                .into_diagnostic()
+                .map_err(|e| miette!("failed to create {}: {e}", dir.display()))?;
+            let dir = std::path::absolute(dir).into_diagnostic()?;
+            (named_edit_dir_state(&dir), dir)
+        }
+        None => {
+            let parent = default_edit_parent(&name, &version)?;
+            let user_dir = parent.join("user");
+            (parent, user_dir)
+        }
     };
-    let source_dir = parent.join("source");
-    let user_dir = parent.join("user");
+    let source_dir = state_dir.join("source");
 
+    // Left by a `patch --edit-dir` that was never committed.
     if source_dir.exists() {
         std::fs::remove_dir_all(&source_dir)
             .into_diagnostic()
             .map_err(|e| miette!("failed to clear {}: {e}", source_dir.display()))?;
-    }
-    if user_dir.exists() {
-        std::fs::remove_dir_all(&user_dir)
-            .into_diagnostic()
-            .map_err(|e| miette!("failed to clear {}: {e}", user_dir.display()))?;
     }
 
     // Both copies start from the package's original files and the
@@ -176,9 +188,10 @@ pub async fn run(args: PatchArgs) -> Result<()> {
         "version": version,
         "project": cwd.display().to_string(),
         "replaces_patch": replaces_patch,
+        "owns_dir": true,
     });
     std::fs::write(
-        parent.join(patch_state_filename()),
+        state_dir.join(patch_state_filename()),
         serde_json::to_string_pretty(&state).unwrap(),
     )
     .into_diagnostic()
@@ -335,8 +348,8 @@ fn find_linked_dir(
 }
 
 fn installed_version(pkg_dir: &Path) -> Option<String> {
-    let manifest = std::fs::read_to_string(pkg_dir.join("package.json")).ok()?;
-    let manifest: serde_json::Value = serde_json::from_str(&manifest).ok()?;
+    let manifest: serde_json::Value =
+        aube_util::package_json::load(pkg_dir.join("package.json")).ok()?;
     manifest.get("version")?.as_str().map(str::to_string)
 }
 
@@ -362,7 +375,7 @@ fn original_files_index(
     Ok(candidates.into_iter().find_map(|pkg| {
         let key = pkg.integrity.as_deref().or_else(|| {
             no_integrity_index
-                .get(&format!("{}@{}", pkg.registry_name(), pkg.version))
+                .get(&pkg.registry_key())
                 .map(String::as_str)
         })?;
         store.load_index_verified(pkg.registry_name(), &pkg.version, Some(key))
@@ -406,10 +419,53 @@ fn parse_spec(input: &str) -> Result<(String, String)> {
     Ok((name.to_string(), ver.to_string()))
 }
 
+/// The package's files are the edit directory's only files, so one that holds
+/// others is refused, as pnpm refuses it.
+fn refuse_used_edit_dir(dir: &Path) -> Result<()> {
+    if !dir.exists() || std::fs::read_dir(dir).is_ok_and(|mut files| files.next().is_none()) {
+        return Ok(());
+    }
+    let has_state = |dir: &Path| dir.join(patch_state_filename()).is_file();
+    let edits = if has_state(&named_edit_dir_state(dir)) {
+        Some(dir.to_path_buf())
+    } else {
+        // From an earlier version, which kept it all in this directory.
+        has_state(dir).then(|| dir.join("user"))
+    };
+    let help = match edits {
+        Some(edits) => format!(
+            "run `{} '{}'` to save the edits in it, or name another directory",
+            aube_util::cmd("patch-commit"),
+            edits.display()
+        ),
+        None => "name a new directory, or an empty one".to_string(),
+    };
+    Err(miette!(
+        code = aube_codes::errors::ERR_AUBE_PATCH_FAILED,
+        help = help,
+        "{} is not an empty directory",
+        dir.display()
+    ))
+}
+
+/// Where `source/` and the sidecar of an `--edit-dir` directory are kept. The
+/// directory alone says where, as `patch-commit` is often run inside it, where the
+/// package's own `package.json` is the nearest one. `node_modules`, where pnpm keeps
+/// them, is also what a clean install between the two commands deletes.
+fn named_edit_dir_state(edit_dir: &Path) -> PathBuf {
+    let real = std::fs::canonicalize(edit_dir).unwrap_or_else(|_| edit_dir.to_path_buf());
+    let key = blake3::hash(real.as_os_str().as_encoded_bytes()).to_hex();
+    aube_store::dirs::cache_dir()
+        .unwrap_or_else(|| std::env::temp_dir().join(aube_util::embedder().name))
+        .join("patches")
+        .join(&key.as_str()[..16])
+}
+
 fn default_edit_parent(name: &str, version: &str) -> Result<PathBuf> {
     let safe_name = name.replace('/', "+");
     let dir = std::env::temp_dir().join(format!(
-        "aube-patch-{safe_name}-{version}-{}",
+        "{}-patch-{safe_name}-{version}-{}",
+        aube_util::embedder().name,
         aube_util::fs_atomic::unique_token()
     ));
     std::fs::create_dir_all(&dir)
@@ -419,14 +475,17 @@ fn default_edit_parent(name: &str, version: &str) -> Result<PathBuf> {
 }
 
 /// Read the `.<name>_patch_state.json` sidecar (standalone aube:
-/// `.aube_patch_state.json`) that `patch` writes next to a user-edit dir.
+/// `.aube_patch_state.json`) that `patch` writes next to its own `user/`, or
+/// to [`named_edit_dir_state`] for an `--edit-dir`.
 /// `patch-commit` calls this to recover the package identity (name, version)
 /// and the matching source dir.
 pub fn read_state(edit_dir: &Path) -> Result<PatchState> {
-    let parent = edit_dir
-        .parent()
-        .ok_or_else(|| miette!("edit dir {} has no parent", edit_dir.display()))?;
-    let state_path = parent.join(patch_state_filename());
+    let edit_dir = std::path::absolute(edit_dir).into_diagnostic()?;
+    let state_dir = match edit_dir.parent() {
+        Some(parent) if parent.join(patch_state_filename()).is_file() => parent.to_path_buf(),
+        _ => named_edit_dir_state(&edit_dir),
+    };
+    let state_path = state_dir.join(patch_state_filename());
     let raw = std::fs::read_to_string(&state_path)
         .into_diagnostic()
         .map_err(|e| {
@@ -450,17 +509,16 @@ pub fn read_state(edit_dir: &Path) -> Result<PatchState> {
         .ok_or_else(|| miette!("patch state missing `version`"))?
         .to_string();
     let project = v.get("project").and_then(|x| x.as_str()).map(PathBuf::from);
-    let replaces_patch = v
-        .get("replaces_patch")
-        .and_then(|x| x.as_bool())
-        .unwrap_or(false);
+    let flag = |name: &str| v.get(name).and_then(|x| x.as_bool()).unwrap_or(false);
     Ok(PatchState {
         name,
         version,
         project,
-        source_dir: parent.join("source"),
-        user_dir: edit_dir.to_path_buf(),
-        replaces_patch,
+        source_dir: state_dir.join("source"),
+        user_dir: edit_dir,
+        state_dir,
+        owns_state_dir: flag("owns_dir"),
+        replaces_patch: flag("replaces_patch"),
     })
 }
 
@@ -471,6 +529,11 @@ pub struct PatchState {
     pub project: Option<PathBuf>,
     pub source_dir: PathBuf,
     pub user_dir: PathBuf,
+    /// Where the sidecar and `source/` are.
+    pub state_dir: PathBuf,
+    /// `patch` made `state_dir`, so it is deleted once the patch is saved. An
+    /// earlier version kept these files in the directory the user named.
+    pub owns_state_dir: bool,
     /// `source/` holds the package without any declared patch, so the
     /// diff is the complete patch and replaces the patch file. False
     /// when it is a snapshot of an already-patched linked tree, and for

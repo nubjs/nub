@@ -116,36 +116,37 @@ enum IssueKind {
     Unparseable { found: String },
 }
 
-/// Resolve a workspace `link:`/`portal:`/`file:` peer tail to the
-/// linked package's version. pnpm records a peer satisfied by a
-/// workspace member as `link:<path>` (e.g. `vue@link:packages/vue`) in
-/// the consumer's lockfile `dependencies`; that path tail is not a
-/// semver version, so it must be resolved to the linked member's
-/// `package.json` version before the satisfaction check. Returns None
-/// when the spec isn't a local link or the target version is
-/// unreadable (caller then falls back to the raw tail → Unparseable).
+/// The version of the package a peer edge leads to, or `None` when neither the
+/// lockfile nor a manifest has one (the caller then falls back to the raw tail
+/// and reports it as unparseable).
 ///
-/// The lockfile reader turns that tail into the hashed key a fresh resolve
-/// stores (`link+<hash>`), so the path comes from the package it names.
-fn link_target_version(
+/// The edge's tail is a version only for a registry package. For a git or
+/// tarball package it is a URL or a hashed key, and the version is on the entry
+/// it names. For a workspace member or a directory it is a path or a hashed key
+/// (`link:packages/vue`, `link+<hash>`), and the version is in the manifest
+/// there.
+fn provider_version(
     name: &str,
     tail: &str,
     graph: &LockfileGraph,
     project_root: &std::path::Path,
 ) -> Option<String> {
-    let rel = match tail
-        .strip_prefix("link:")
-        .or_else(|| tail.strip_prefix("portal:"))
-        .or_else(|| tail.strip_prefix("file:"))
+    use aube_lockfile::LocalSource;
+    let rel = match graph
+        .edge_target(name, tail)
+        .map(|key| &graph.packages[&key])
     {
-        Some(rel) => std::path::PathBuf::from(rel),
-        None => graph
-            .packages
-            .get(&format!("{name}@{tail}"))?
-            .local_source
-            .as_ref()?
-            .path()?
-            .to_path_buf(),
+        Some(provider) => match &provider.local_source {
+            Some(
+                LocalSource::Link(path) | LocalSource::Portal(path) | LocalSource::Directory(path),
+            ) => path.as_path(),
+            _ => return provider.recorded_version().map(str::to_string),
+        },
+        None => tail
+            .strip_prefix("link:")
+            .or_else(|| tail.strip_prefix("portal:"))
+            .or_else(|| tail.strip_prefix("file:"))?
+            .as_ref(),
     };
     let manifest_path = project_root.join(rel).join("package.json");
     let pj = super::load_manifest(&manifest_path).ok()?;
@@ -169,18 +170,13 @@ fn collect_issues(graph: &LockfileGraph, project_root: &std::path::Path) -> Vec<
             let resolved_tail = pkg.dependencies.get(peer_name);
             match resolved_tail {
                 Some(tail) => {
-                    // A workspace `link:`/`portal:`/`file:` tail resolves to
-                    // the linked member's manifest version — a workspace
-                    // peer is satisfied by the local member, not flagged
-                    // unparseable.
-                    let resolved_version =
-                        link_target_version(peer_name, tail, graph, project_root);
+                    let resolved_version = provider_version(peer_name, tail, graph, project_root);
                     let version_str = resolved_version
                         .as_deref()
                         .unwrap_or_else(|| tail.split_once('(').map(|(v, _)| v).unwrap_or(tail));
                     match (
                         node_semver::Version::parse(version_str),
-                        aube_semver::parse_range(peer_range),
+                        aube_semver::parse_range(&aube_resolver::peer_version_range(peer_range)),
                     ) {
                         (Ok(v), Ok(r)) if r.satisfies_node(&v) => {}
                         (Ok(_), Ok(_)) => out.push(Issue {
@@ -509,6 +505,45 @@ mod tests {
         ]);
 
         assert!(collect_issues(&g, tmp.path()).is_empty());
+    }
+
+    /// The edge to a git package is a URL in pnpm's format and a hashed key in
+    /// the others. Its version is on the entry, when the lockfile records one.
+    #[test]
+    fn a_git_peer_is_checked_against_the_version_its_entry_records() {
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let local = aube_lockfile::LocalSource::Git(aube_lockfile::GitSource {
+            url: "https://h.example/acme/react.git".to_string(),
+            committish: None,
+            resolved: commit.to_string(),
+            integrity: None,
+            subpath: None,
+        });
+        let key = local.dep_path("react");
+        let hashed = key.strip_prefix("react@").unwrap().to_string();
+        for tail in [hashed, local.pnpm_specifier()] {
+            let issues = |version: &str| {
+                let provider = LockedPackage {
+                    name: "react".to_string(),
+                    version: version.to_string(),
+                    dep_path: key.clone(),
+                    local_source: Some(local.clone()),
+                    ..Default::default()
+                };
+                let consumer =
+                    pkg_with_peer("styled", "1.0.0", ("react", "^18.0.0"), Some(&tail), false);
+                collect_issues(
+                    &graph_of(vec![consumer, provider]),
+                    std::path::Path::new("."),
+                )
+            };
+            assert!(issues("18.2.0").is_empty(), "{tail}");
+            let unmet = issues("17.0.2");
+            assert!(
+                matches!(&unmet[..], [Issue { kind: IssueKind::Unmet { found }, .. }] if found == "17.0.2"),
+                "{tail}: {unmet:?}"
+            );
+        }
     }
 
     // A workspace-link peer whose member version does NOT satisfy the

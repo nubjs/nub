@@ -69,7 +69,9 @@
 //!       credential keys default to the user `~/.npmrc` so an unqualified set
 //!       cannot put a token in a commonly tracked project file; explicit
 //!       `--local` still selects the project `.npmrc`.
-//! - `config list`/`get` delegate to the engine unchanged, with one carve-out:
+//! - `config list` is the engine's, which is handed the fields of `nub.jsonc` to
+//!   list beside its own settings, in place of the ones they decide.
+//! - `config get` delegates to the engine unchanged, with one carve-out:
 //!   `config get registry` at the default merged view
 //!   substitutes the engine's effective default
 //!   (`https://registry.npmjs.org/`) when no config file sets one — the
@@ -758,16 +760,27 @@ fn dispatch_config(parsed: ConfigArgs) -> Result<i32> {
         // `explain`/`find`/`tui` never reach here: nub's own subcommand enum
         // has no variant that maps onto them, so `ConfigCli::route` refuses
         // them by name before the engine args are assembled.
-        // `get` / `list` / `delete` / bare `config` delegate unchanged.
+        // `get` / `delete` delegate unchanged.
         _ => {}
     }
+    let host = match &parsed.command {
+        None | Some(ConfigCommand::List(_)) => {
+            use crate::config_fields::{Scope, listed};
+            aube::commands::config::HostSettings {
+                user: listed(Scope::Global)?,
+                project: listed(Scope::Project)?,
+                decided: super::project_supplied_settings(&std::env::current_dir()?).0,
+            }
+        }
+        _ => Default::default(),
+    };
     // `config` reads/writes `.npmrc`-class settings; it never reads the project
     // lockfile, so identity resolution is lenient (see `engine_session_global`):
     // a multi-lockfile project must not block a `config get`/`set`/`list`.
     let session = super::engine_session_global(None)?;
     match session
         .runtime
-        .block_on(aube::commands::config::run(parsed))
+        .block_on(aube::commands::config::run_with(parsed, host))
     {
         Ok(()) => Ok(0),
         Err(report) => Ok(present::emit_report(&report)),
@@ -933,6 +946,8 @@ mod help_tests {
         }
     }
 }
+
+pub(crate) use npmrc_first::npmrc_set;
 
 /// The npmrc-first write routing for non-shared keys. See the module doc
 /// for the policy; this module owns the predicate (mirrored from the
@@ -1202,7 +1217,12 @@ mod npmrc_first {
     /// a missing key goes after the other settings. A `[section]` and every
     /// line after it is left alone, since no reader takes a key there. (The engine's `NpmrcEdit` is crate-private
     /// at the pinned API.)
-    fn npmrc_set(path: &Path, sweep: &[String], write_key: &str, value: &str) -> Result<()> {
+    pub(crate) fn npmrc_set(
+        path: &Path,
+        sweep: &[String],
+        write_key: &str,
+        value: &str,
+    ) -> Result<()> {
         // Only a missing file is empty, as in the engine's `NpmrcEdit::load`:
         // reading an unreadable file (UTF-16, say) as empty would replace it.
         let original = match std::fs::read_to_string(path) {

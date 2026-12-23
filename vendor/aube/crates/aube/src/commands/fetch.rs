@@ -7,6 +7,7 @@
 //! case is Docker builds that want to cache dependencies in an early
 //! layer keyed only on the lockfile.
 
+use super::locked_versions::{LockedGate, LockedPolicy};
 use super::{install, make_client};
 use aube_lockfile::LockedPackage;
 use miette::{Context, IntoDiagnostic, miette};
@@ -122,12 +123,25 @@ pub async fn run(args: FetchArgs) -> miette::Result<()> {
     // inside a project pick up that project's configuration without
     // any extra CLI plumbing.
     let files = crate::commands::FileSources::load(&cwd);
-    let raw_workspace = aube_manifest::workspace::load_both(&cwd)
-        .map(|(_, raw)| raw)
-        .unwrap_or_default();
+    let raw_workspace = crate::commands::workspace_yaml_settings(&cwd);
     let env = aube_settings::values::process_env();
     let ctx = files.ctx(&raw_workspace, env, &[]);
     let git_shallow_hosts = aube_settings::resolved::git_shallow_hosts(&ctx);
+    let mut locked_gate = LockedGate::start(
+        &LockedPolicy::resolve(&ctx)?,
+        &cwd,
+        &ctx,
+        aube_registry::NetworkMode::Online,
+        Some(&graph),
+        |_| {
+            let packages = filtered.clone();
+            let fetched = aube_lockfile::LockfileGraph {
+                packages,
+                ..Default::default()
+            };
+            Some((store.clone(), fetched))
+        },
+    );
     let (_indices, cached, fetched) = install::fetch_packages(
         &filtered,
         &store,
@@ -138,6 +152,7 @@ pub async fn run(args: FetchArgs) -> miette::Result<()> {
         git_shallow_hosts,
     )
     .await?;
+    locked_gate.pass(None).await?;
 
     eprintln!(
         "Fetched {} package{} ({cached} cached, {fetched} downloaded) in {:.0?}",

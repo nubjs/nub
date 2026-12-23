@@ -15,9 +15,13 @@
 //! Pure read: no state changes, no `node_modules/` writes, no project lock.
 
 use super::package_query::NamePatterns;
-use super::{DepFilter, make_client_for, packument_cache_dir, packument_full_cache_dir};
-use aube_lockfile::{DepType, DirectDep, dep_type_label};
-use aube_registry::Packument;
+use super::{
+    DepFilter, NamedRequests, locked_package, make_client, packument_cache_dir,
+    packument_full_cache_dir,
+};
+use aube_linker::PackageNameMatcher;
+use aube_lockfile::{DepType, DirectDep, LockfileKind, dep_type_label};
+use aube_registry::{Packument, RegistryPackage};
 use miette::{Context, IntoDiagnostic};
 use serde::Serialize;
 use std::collections::hash_map::Entry;
@@ -124,15 +128,15 @@ struct Row {
 
 /// Resolve the project's effective `minimumReleaseAge` configuration.
 ///
-/// `outdated` is a pure read and builds no resolver, so it goes to the same
-/// settings accessor `install`/`add` use rather than standing up a
+/// `outdated` is a pure read and builds no resolver, so it asks the settings as
+/// `install`/`add` do rather than standing up a
 /// [`aube_resolver::Resolver`] it would never resolve with. `None` means no
 /// window is in effect and every pick below stays on today's ungated path.
-pub(super) fn age_gate_for(cwd: &Path) -> Option<aube_resolver::MinimumReleaseAge> {
+pub(super) fn age_gate_for(cwd: &Path) -> miette::Result<Option<aube_resolver::MinimumReleaseAge>> {
     let files = super::FileSources::load(cwd);
-    let raw_workspace = aube_manifest::workspace::load_raw(cwd).unwrap_or_default();
+    let raw_workspace = super::workspace_yaml_settings(cwd);
     let ctx = files.ctx(&raw_workspace, aube_settings::values::process_env(), &[]);
-    super::install::resolve_minimum_release_age(&ctx, None)
+    super::release_age::resolve(&ctx, None)
 }
 
 /// The `Latest` column: the newest version the window admits, bounded by the
@@ -154,16 +158,16 @@ pub(super) fn latest_pick(
 ) -> Option<String> {
     let tagged = packument.dist_tags.get("latest").cloned();
     tagged.as_ref()?;
-    // Ranged on the tag rather than on `*`: `pick_version` bounds a gated
-    // `latest` at the tagged version (#681), so the fallback can never surface
+    // Ranged on the tag rather than on `*`: what stands for a gated `latest`
+    // is bounded at the tagged version (#681), so the fallback can never surface
     // a higher major the publisher had already untagged.
     // The undeterminable flag is deliberately dropped: it describes the
     // `latest` tag's own candidate set, which no message keys on. See the
     // warning's rationale in `collect_rows`.
     let picked = gated_pick(packument, registry_name, "latest", gate, tagged).0?;
 
-    // Never offer a DOWNGRADE. That same widening walks DOWNWARD looking for a
-    // release old enough to clear the window, so a window wider than the
+    // Never offer a DOWNGRADE. What stands for a gated `latest` is an older
+    // version, so a window wider than the
     // installed version's own age lands below `current` — and the column then
     // advertises an older version as the one to move to, counts as drift, and
     // pins the exit code at 1 with nothing worth installing on offer. That is
@@ -171,7 +175,7 @@ pub(super) fn latest_pick(
     //
     // "worth installing" rather than "installable": the lower release IS
     // reachable — `update --latest` passes the literal `latest` range through
-    // the same widening (`update.rs:634`) and resolves to it.
+    // the same pick and resolves to it.
     //
     // A pick at or below `current` reports `current` instead of dropping to
     // unknown: there genuinely is no upgrade, and saying so is both truer and
@@ -315,7 +319,7 @@ pub async fn run(
     // returned for the binary's single `std::process::exit` rather than
     // exited in place, keeping the command embed-safe.
     let manifest = super::load_manifest_or_default(&cwd)?;
-    require_matches(&args, declared_names(&manifest, &args))?;
+    require_matches(&args, declared_names(&cwd, &manifest, &args))?;
     let json = args.json;
     match run_project(&cwd, &manifest, args, None, &mut HashMap::new()).await? {
         Some(true) => Ok(Some(1)),
@@ -337,8 +341,10 @@ async fn run_filtered(
         super::no_projects_matched(&root, filter, super::NoMatchReport::Quiet)?;
         return Ok(None);
     }
-    let manifests = matched.iter().map(|pkg| &pkg.manifest);
-    require_matches(&args, manifests.flat_map(|it| declared_names(it, &args)))?;
+    let names = matched
+        .iter()
+        .flat_map(|pkg| declared_names(&pkg.dir, &pkg.manifest, &args));
+    require_matches(&args, names)?;
     let mut graphs = HashMap::new();
     let mut any_drift = false;
     let mut printed_table = false;
@@ -425,11 +431,12 @@ async fn run_global(args: OutdatedArgs) -> miette::Result<Option<i32>> {
             }
         };
         parsed_install = true;
-        let gate = age_gate_for(&info.install_dir);
+        let gate = age_gate_for(&info.install_dir)?;
         let (mut package_rows, matched) = collect_rows(
             &info.install_dir,
             args.clone_for_fanout(),
             &graph,
+            ".",
             graph.root_deps(),
             gate.as_ref(),
         )
@@ -495,38 +502,52 @@ async fn run_project(
         }
     };
     // The project's own settings over those of its workspace.
-    let (ignored, gate) = super::update::with_update_settings_ctx(dir, |ctx| {
+    let (ignored, gate) = super::with_settings_ctx(dir, |ctx| {
         (
-            super::update::ignored_update_dependencies_from_ctx(ctx, manifest),
-            super::install::resolve_minimum_release_age(ctx, None),
+            PackageNameMatcher::new(super::update::ignored_update_dependencies_from_ctx(
+                ctx, manifest,
+            )),
+            super::release_age::resolve(ctx, None),
         )
-    })?;
+    });
+    let gate = gate?;
     let path = super::workspace_importer_path(&root, dir)?;
     let deps = graph.importers.get(&path).map_or(&[][..], Vec::as_slice);
     let deps: Vec<DirectDep> = direct_manifest_deps(deps, manifest)
         .into_iter()
-        .filter(|dep| !ignored.contains(&dep.name))
+        .filter(|dep| !ignored.matches(&dep.name))
         .cloned()
         .collect();
-    run_graph(dir, args, graph, &deps, importer, gate.as_ref())
+    run_graph(dir, args, graph, &path, &deps, importer, gate.as_ref())
         .await
         .map(Some)
 }
 
-/// The dependencies of `manifest` that `--prod` and `--dev` leave.
+/// The dependencies of `manifest`, the project at `dir`, that `--prod` and `--dev`
+/// leave.
 fn declared_names<'a>(
+    dir: &Path,
     manifest: &'a aube_manifest::PackageJson,
     args: &OutdatedArgs,
 ) -> Vec<&'a str> {
     let filter = DepFilter::from_flags(args.prod, args.dev);
+    let root = super::lockfile_project_dir(dir);
+    let bun = aube_lockfile::detect_existing_lockfile_kind(&root) == Some(LockfileKind::Bun);
+    // As in the lockfile's graph, which has these in `required_peers`.
+    let ships = |name: &String| {
+        bun && filter.wants(DepType::Production)
+            && manifest.peer_dependencies.contains_key(name)
+            && !manifest.peer_dependency_is_optional(name)
+    };
     [
         (DepType::Production, &manifest.dependencies),
         (DepType::Dev, &manifest.dev_dependencies),
         (DepType::Optional, &manifest.optional_dependencies),
     ]
     .into_iter()
-    .filter(|(dep_type, _)| filter.keeps(*dep_type))
-    .flat_map(|(_, section)| section.keys().map(String::as_str))
+    .flat_map(|(dep_type, section)| section.keys().map(move |name| (dep_type, name)))
+    .filter(|(dep_type, name)| filter.wants(*dep_type) || ships(name))
+    .map(|(_, name)| name.as_str())
     .collect()
 }
 
@@ -574,12 +595,20 @@ async fn run_graph(
     cwd: &Path,
     args: OutdatedArgs,
     graph: &aube_lockfile::LockfileGraph,
+    importer_path: &str,
     roots: &[DirectDep],
     importer: Option<String>,
     gate: Option<&aube_resolver::MinimumReleaseAge>,
 ) -> miette::Result<bool> {
-    let (mut rows, matched_any) =
-        collect_rows(cwd, args.clone_for_fanout(), graph, roots, gate).await?;
+    let (mut rows, matched_any) = collect_rows(
+        cwd,
+        args.clone_for_fanout(),
+        graph,
+        importer_path,
+        roots,
+        gate,
+    )
+    .await?;
     rows.sort_by(|a, b| a.name.cmp(&b.name));
     let has_drift = has_drift(&rows);
     for row in &mut rows {
@@ -606,6 +635,7 @@ async fn collect_rows(
     cwd: &Path,
     args: OutdatedArgs,
     graph: &aube_lockfile::LockfileGraph,
+    importer_path: &str,
     roots: &[DirectDep],
     gate: Option<&aube_resolver::MinimumReleaseAge>,
 ) -> miette::Result<(Vec<Row>, bool)> {
@@ -613,7 +643,7 @@ async fn collect_rows(
     let patterns = NamePatterns::new(&args.packages);
     let roots: Vec<&DirectDep> = roots
         .iter()
-        .filter(|d| filter.keeps(d.dep_type) && patterns.matches(&d.name))
+        .filter(|d| filter.keeps(graph, importer_path, d) && patterns.matches(&d.name))
         .collect();
 
     if roots.is_empty() {
@@ -622,19 +652,25 @@ async fn collect_rows(
     let roots: Vec<&DirectDep> = roots
         .into_iter()
         .filter(|d| {
-            !d.specifier
-                .as_deref()
-                .is_some_and(aube_util::pkg::is_workspace_spec)
+            !d.specifier.as_deref().is_some_and(|spec| {
+                aube_util::pkg::is_workspace_spec(spec)
+                    || aube_resolver::is_non_registry_specifier(spec)
+            })
+        })
+        // A plain range can lead to a folder too, by a workspace link or an override.
+        // Its name may be private, and the registry has no newer version of a folder.
+        .filter(|d| {
+            graph
+                .get_package(&d.dep_path)
+                .and_then(|pkg| pkg.local_source.as_ref()?.path())
+                .is_none()
         })
         .collect();
     if roots.is_empty() {
         return Ok((Vec::new(), false));
     }
 
-    let declared = roots
-        .iter()
-        .filter_map(|dep| Some((dep.name.as_str(), dep.specifier.as_deref()?)));
-    let client = std::sync::Arc::new(make_client_for(cwd, declared));
+    let client = std::sync::Arc::new(make_client(cwd));
     let cache_dir = packument_cache_dir();
     // The age gate needs per-version publish times, and npmjs's abbreviated
     // (corgi) packument carries none — its document-level `modified` only
@@ -664,44 +700,59 @@ async fn collect_rows(
     // "failed to fetch packument for <alias>" warning and then reported
     // the dep as up to date forever. The real name lives on the resolved
     // package, so key every fetch on `registry_name()` while rows keep
-    // displaying the alias the user actually wrote in package.json.
-    let registry_name_for = |dep: &DirectDep| -> String {
-        graph
-            .get_package(&dep.dep_path)
-            .map(|p| p.registry_name().to_string())
-            .unwrap_or_else(|| dep.name.clone())
-    };
+    // displaying the alias the user actually wrote in package.json. A spec that
+    // names a registry has the last word, as in the update this is about.
+    let named = NamedRequests::new(cwd, &client);
+    let mut asked = Vec::with_capacity(roots.len());
+    for dep in roots {
+        let spec = dep.specifier.as_deref();
+        let package = match (
+            spec.and_then(|spec| named.get(&dep.name, spec)),
+            graph.get_package(&dep.dep_path),
+        ) {
+            (Some(package), _) => package,
+            (None, Some(locked)) => match locked_package(&client, locked) {
+                Ok(package) => package,
+                Err(error) => {
+                    eprintln!("warn: {error}");
+                    continue;
+                }
+            },
+            (None, None) => RegistryPackage::configured(&dep.name),
+        };
+        asked.push((dep, package));
+    }
 
     // Fetch every packument in parallel via a JoinSet. Failures are surfaced
     // per-row so a single missing package doesn't sink the whole report.
     // Deduplicated by registry name so two aliases of one package (or an
     // alias alongside the real dep) don't fetch it twice.
     let mut set = tokio::task::JoinSet::new();
-    let mut fetching: HashSet<String> = HashSet::new();
-    for dep in &roots {
-        let name = registry_name_for(dep);
-        if !fetching.insert(name.clone()) {
+    let mut fetching: HashSet<RegistryPackage> = HashSet::new();
+    for (_, package) in &asked {
+        if !fetching.insert(package.clone()) {
             continue;
         }
+        let package = package.clone();
         let client = client.clone();
         let cache_dir = cache_dir.clone();
         let full_cache_dir = full_cache_dir.clone();
         set.spawn(async move {
             let result = if needs_time {
                 client
-                    .fetch_packument_with_time_cached(&name, &full_cache_dir)
+                    .fetch_packument_with_time_cached(&package, &full_cache_dir)
                     .await
             } else {
-                client.fetch_packument_cached(&name, &cache_dir).await
+                client.fetch_packument_cached(&package, &cache_dir).await
             };
-            (name, result)
+            (package, result)
         });
     }
-    let mut packuments: HashMap<String, Result<Packument, aube_registry::Error>> =
-        HashMap::with_capacity(roots.len());
+    let mut packuments: HashMap<RegistryPackage, Result<Packument, aube_registry::Error>> =
+        HashMap::with_capacity(asked.len());
     while let Some(res) = set.join_next().await {
-        let (name, result) = res.into_diagnostic().wrap_err("packument fetch panicked")?;
-        packuments.insert(name, result);
+        let (package, result) = res.into_diagnostic().wrap_err("packument fetch panicked")?;
+        packuments.insert(package, result);
     }
 
     let mut rows: Vec<Row> = Vec::new();
@@ -709,11 +760,11 @@ async fn collect_rows(
     // Several deps can share one registry name, and the lookup below reads
     // the shared entry rather than consuming it, so a failed fetch would
     // otherwise warn once per dep.
-    let mut warned: HashSet<String> = HashSet::new();
-    for dep in &roots {
-        let registry_name = registry_name_for(dep);
+    let mut warned: HashSet<&RegistryPackage> = HashSet::new();
+    for (dep, package) in &asked {
+        let registry_name = package.name();
         // `get`, not `remove`: several deps can share one registry name.
-        let packument = packuments.get(&registry_name);
+        let packument = packuments.get(package);
         // `None` (dep absent from the graph) rather than the `(missing)`
         // sentinel: the sentinel is unparseable as semver, and the
         // never-downgrade clamp below would then pin the column to it.
@@ -721,7 +772,7 @@ async fn collect_rows(
         let packument = match packument {
             Some(Ok(p)) => p,
             Some(Err(e)) => {
-                if warned.insert(registry_name.clone()) {
+                if warned.insert(package) {
                     eprintln!("warn: failed to fetch packument for {registry_name}: {e}");
                 }
                 continue;
@@ -739,7 +790,7 @@ async fn collect_rows(
         // unknown latest the same as "matches current".
         let latest_info = super::policy_version_info(
             packument,
-            &registry_name,
+            registry_name,
             "latest",
             gate,
             current.as_deref(),
@@ -755,7 +806,7 @@ async fn collect_rows(
         // URLs) so we don't lie.
         let spec = dep.specifier.as_deref();
         let wanted_info = spec.map(|spec| {
-            super::policy_version_info(packument, &registry_name, spec, gate, current.as_deref())
+            super::policy_version_info(packument, registry_name, spec, gate, current.as_deref())
         });
         if let Some(blocked) = wanted_info.as_ref().and_then(|info| info.blocked.as_ref()) {
             super::record_age_gated_update(&mut blocked_updates, dep.name.clone(), blocked.clone());
@@ -769,17 +820,17 @@ async fn collect_rows(
         // data.
         //
         // Keyed on the `wanted` column ALONE. The `latest` column answers a
-        // different question: it resolves the literal `latest` range, which a
-        // gated pick widens to `<=dist-tags.latest` — a candidate set bounded
-        // by the tag and disjoint from the manifest range. Plain `update`
+        // different question: it resolves the literal `latest` range, whose
+        // gated pick is bounded by the tag and disjoint from the manifest
+        // range. Plain `update`
         // resolves the manifest range, so a refusal in the `latest` column is
         // no evidence about it. A stale or rolled-back `latest` tag reaches
         // that state routinely, and folding it in here told the user an update
         // would fail on a package where it succeeds.
         if let Some(spec) = spec {
-            let (_, wanted_undated) = gated_pick(packument, &registry_name, spec, gate, None);
-            if wanted_undated && warned.insert(registry_name.clone()) {
-                warn_undatable(&registry_name);
+            let (_, wanted_undated) = gated_pick(packument, registry_name, spec, gate, None);
+            if wanted_undated && warned.insert(package) {
+                warn_undatable(registry_name);
             }
         }
 
@@ -1258,7 +1309,7 @@ mod age_gate_tests {
 
     fn gate(strict: bool) -> aube_resolver::MinimumReleaseAge {
         aube_resolver::MinimumReleaseAge {
-            minutes: 1440,
+            limit: aube_resolver::AgeLimit::Minutes(1440),
             exclude: aube_resolver::PackageVersionPolicy::empty(),
             strict,
         }
@@ -1322,26 +1373,32 @@ mod age_gate_tests {
     fn a_dist_tag_specifier_is_gated_and_the_raw_tag_does_not_come_back() {
         let p: Packument = serde_json::from_value(serde_json::json!({
             "name": "pkg",
-            "dist-tags": { "latest": "2.0.0", "beta": "2.0.1" },
+            "dist-tags": { "latest": "2.0.0", "beta": "3.0.0-beta.1" },
             "versions": {
                 "2.0.0": { "name": "pkg", "version": "2.0.0" },
-                "2.0.1": { "name": "pkg", "version": "2.0.1" },
+                "3.0.0-beta.1": { "name": "pkg", "version": "3.0.0-beta.1" },
             },
             "time": {
                 "2.0.0": "2020-01-01T00:00:00.000Z",
-                "2.0.1": "2099-01-01T00:00:00.000Z",
+                "3.0.0-beta.1": "2099-01-01T00:00:00.000Z",
             },
         }))
         .expect("test packument parses");
-        // Guard the premise: only `latest` widens to `<=<tag>`, so a `beta`
-        // the window blocks refuses outright rather than scanning down to
-        // 2.0.0. Without that this case would be testing the widening.
+        // Guard the premise: no release stands for a prerelease, so a `beta`
+        // the window blocks refuses outright rather than going down to 2.0.0.
         assert!(matches!(
             aube_resolver::pick_version_for_add(&p, "pkg", "beta", Some(&gate(true))),
             aube_resolver::PickResult::AgeGated(_)
         ));
         assert_eq!(
-            gated_pick(&p, "pkg", "beta", Some(&gate(true)), Some("2.0.1".into())).0,
+            gated_pick(
+                &p,
+                "pkg",
+                "beta",
+                Some(&gate(true)),
+                Some("3.0.0-beta.1".into())
+            )
+            .0,
             None,
             "the tag fallback is what the window declined, so it must not survive it"
         );
@@ -1491,9 +1548,8 @@ mod age_gate_tests {
 
     /// The `Latest` column must never point BACKWARDS.
     ///
-    /// A window wider than the installed version's own age sends the widened
-    /// `<=dist-tags.latest` scan down PAST `current` to the newest release old
-    /// enough to clear. Reporting that advertises a DOWNGRADE, counts as drift,
+    /// With a window wider than the installed version's own age, a version below
+    /// `current` stands for `latest`. Reporting that advertises a DOWNGRADE, counts as drift,
     /// and holds the exit code at 1 with nothing installable — #722's dead end
     /// reached by another route.
     #[test]

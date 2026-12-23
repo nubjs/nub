@@ -1,0 +1,15 @@
+{
+  "name": "a",
+  "version": "1.0.0",
+  "license": "MIT",
+  "private": true,
+  "bin": {
+    "a": "a.js"
+  },
+  "dependencies": {
+    "chalk": "^4.1.0"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

@@ -116,7 +116,7 @@ impl Fixture {
             .env("XDG_DATA_HOME", &self.data)
             .env("XDG_CACHE_HOME", &self.cache)
             .env_remove("NODE_COMPAT")
-            .env_remove("CI");
+            .env("CI", "false");
         command
     }
 

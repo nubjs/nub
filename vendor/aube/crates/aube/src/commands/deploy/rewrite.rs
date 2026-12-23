@@ -21,6 +21,7 @@
 use super::filtering::StripFields;
 use super::injection::{Injection, InjectionPlan};
 use crate::commands::CatalogMap;
+use aube_manifest::catalogs::catalog_range;
 use miette::{Context, IntoDiagnostic, miette};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -83,16 +84,13 @@ fn resolve_catalog_for_rewrite(
     spec: &str,
     manifest_path: &Path,
 ) -> miette::Result<String> {
-    let catalog_name = spec
-        .strip_prefix("catalog:")
-        .map(|n| if n.is_empty() { "default" } else { n })
-        .ok_or_else(|| {
-            miette!(
-                "{}: internal error — resolve_catalog_for_rewrite called on non-catalog spec {spec:?}",
-                aube_util::cmd("deploy")
-            )
-        })?;
-    let Some(catalog) = catalogs.get(catalog_name) else {
+    let catalog_name = aube_util::pkg::catalog_name(spec).ok_or_else(|| {
+        miette!(
+            "{}: internal error — resolve_catalog_for_rewrite called on non-catalog spec {spec:?}",
+            aube_util::cmd("deploy")
+        )
+    })?;
+    if !catalogs.contains_key(catalog_name) {
         return Err(miette!(
             code = aube_codes::errors::ERR_AUBE_UNKNOWN_CATALOG,
             help = "define the catalog in `pnpm-workspace.yaml` or under `pnpm.catalog` / `workspaces.catalog` in `package.json`",
@@ -100,8 +98,8 @@ fn resolve_catalog_for_rewrite(
             aube_util::cmd("deploy"),
             manifest_path.display(),
         ));
-    };
-    let Some(value) = catalog.get(pkg_name) else {
+    }
+    let Some(value) = catalog_range(spec, pkg_name, catalogs) else {
         return Err(miette!(
             code = aube_codes::errors::ERR_AUBE_UNKNOWN_CATALOG_ENTRY,
             "{}: {} declares `{pkg_name}: {spec}` but catalog `{catalog_name}` has no entry for {pkg_name:?}",
@@ -116,7 +114,7 @@ fn resolve_catalog_for_rewrite(
             aube_util::cmd("deploy"),
         ));
     }
-    Ok(value.clone())
+    Ok(value.to_string())
 }
 
 /// Rewrite the `dependencies` / `devDependencies` / `optionalDependencies`
@@ -155,10 +153,10 @@ pub(super) fn rewrite_local_refs(
     strip: StripFields,
     root: DeployRoot<'_>,
 ) -> miette::Result<()> {
-    let raw = std::fs::read_to_string(manifest_path)
+    let raw = aube_util::package_json::read(manifest_path)
         .into_diagnostic()
         .wrap_err_with(|| format!("failed to read {}", manifest_path.display()))?;
-    let mut doc: serde_json::Value = serde_json::from_str(&raw)
+    let mut doc: serde_json::Value = aube_util::package_json::parse(&raw)
         .into_diagnostic()
         .wrap_err_with(|| format!("failed to parse {}", manifest_path.display()))?;
 

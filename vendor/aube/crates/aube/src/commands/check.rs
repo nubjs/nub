@@ -9,14 +9,15 @@
 //! `peerDependencies` are out of scope — `aube peers check` validates
 //! those against the lockfile.  `optionalDependencies` that the platform
 //! filter legitimately skipped would look broken here, so we scope the
-//! check to `dependencies` only. `devDependencies` don't ship inside
-//! non-root packages' manifests, so they never appear in cell lookups.
+//! check to `dependencies` only, and leave out those that the filter
+//! skipped as well, in a Bun or Yarn project. `devDependencies` don't ship
+//! inside non-root packages' manifests, so they never appear in cell lookups.
 //!
 //! Exits with status 1 when at least one broken link is found, so it's
 //! CI-friendly as a post-install gate.
 
 use miette::IntoDiagnostic;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 pub const AFTER_LONG_HELP: &str = "\
@@ -153,9 +154,49 @@ pub(crate) fn run_report(cwd: &Path) -> miette::Result<CheckReport> {
         scan_cell(&cell_nm, &mut report)?;
     }
 
+    let is_sibling = |issue: &BrokenLink| matches!(issue.kind, BrokenKind::Sibling);
+    if report.issues.iter().any(is_sibling) {
+        let left_out = left_out_dependencies(&workspace_root);
+        let edge = |it: &BrokenLink| {
+            [&it.consumer_name, &it.consumer_version, &it.dep_name].map(String::clone)
+        };
+        report
+            .issues
+            .retain(|issue| !(is_sibling(issue) && left_out.contains(&edge(issue))));
+    }
     sort_issues(&mut report);
 
     Ok(report)
+}
+
+/// The dependencies of installed packages that the install at `root` left out for
+/// this host although they are required: the package's name and version, and the
+/// dependency's name. None for a lockfile that can't be read.
+fn left_out_dependencies(root: &Path) -> BTreeSet<[String; 3]> {
+    let left_out = || {
+        let kind = aube_lockfile::detect_existing_lockfile_kind(root)?;
+        let manifest = super::load_manifest(&root.join("package.json")).ok()?;
+        let config = aube_manifest::WorkspaceConfig::load(root).ok()?;
+        let filter = super::with_settings_ctx(root, |ctx| {
+            super::install::settings::optional_filter(&manifest, &config, ctx, kind)
+        });
+        if filter.required == aube_lockfile::RequiredElsewhere::Installed {
+            return None;
+        }
+        let all = super::load_graph(root, &manifest, "").ok()?;
+        let mut installed = all.clone();
+        aube_resolver::platform::filter_graph(&mut installed, &filter);
+        let packages = installed.packages.iter();
+        let missing = packages.flat_map(|(key, pkg)| {
+            let names = all.packages[key].dependencies.keys();
+            let names = names.filter(|name| !pkg.dependencies.contains_key(*name));
+            let edge =
+                |name: &String| [pkg.registry_name(), &pkg.version, name].map(str::to_string);
+            names.map(edge).collect::<Vec<_>>()
+        });
+        Some(missing.collect())
+    };
+    left_out().unwrap_or_default()
 }
 
 fn sort_issues(report: &mut CheckReport) {
@@ -309,7 +350,7 @@ fn check_package(
             b.names(&manifest.dependencies)
                 .into_iter()
                 .map(String::from)
-                .collect::<std::collections::BTreeSet<_>>()
+                .collect::<BTreeSet<_>>()
         })
         .unwrap_or_default();
 

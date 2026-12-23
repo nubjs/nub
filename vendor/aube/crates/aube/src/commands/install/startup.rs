@@ -1,4 +1,4 @@
-use super::{FrozenMode, InstallOptions};
+use super::{FrozenMode, InstallOptions, LockedPolicy};
 use crate::state;
 use miette::miette;
 use std::path::{Path, PathBuf};
@@ -57,6 +57,15 @@ pub(super) fn try_install_fast_path(
         tracing::debug!("install warm path skipped: an advisory check is owed");
         return Ok(None);
     }
+    if !snapshot.locked_versions_checked && checks_locked_versions(cwd, opts)? {
+        tracing::debug!("install warm path skipped: the locked versions are unchecked");
+        return Ok(None);
+    }
+    if let Some(copy) = super::super::inject::stale_copy(cwd, &snapshot.injected_copies) {
+        let copy = copy.display();
+        tracing::debug!("install warm path skipped: the project copied to {copy} has changed");
+        return Ok(None);
+    }
     opts.control.check_cancelled()?;
     let total = snapshot
         .package_count
@@ -68,6 +77,13 @@ pub(super) fn try_install_fast_path(
         })
         .unwrap_or_default();
     Ok(Some(total))
+}
+
+fn checks_locked_versions(cwd: &Path, opts: &InstallOptions) -> miette::Result<bool> {
+    let files = super::super::FileSources::load(cwd);
+    let raw_workspace = aube_manifest::workspace::load_raw(cwd).unwrap_or_default();
+    let ctx = files.ctx(&raw_workspace, &opts.env_snapshot, &opts.cli_flags);
+    Ok(LockedPolicy::resolve(&ctx)?.checks())
 }
 
 fn resolve_dangerously_allow_all_builds(cwd: &Path, opts: &InstallOptions) -> bool {

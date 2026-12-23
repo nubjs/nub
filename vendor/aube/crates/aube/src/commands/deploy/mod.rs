@@ -64,7 +64,7 @@ mod staging;
 use crate::commands::install::{self, FrozenMode, InstallOptions};
 use aube_manifest::PackageJson;
 use filtering::{dep_selection_for_args, keep_dep_for_args};
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 use staging::{StagedDeploy, stage_one};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -102,16 +102,8 @@ pub struct DeployArgs {
     /// `--prod` and `--dev`.
     #[usage(long, conflicts("--prod", "--dev"))]
     pub no_prod: bool,
-    /// Fail if any metadata or tarball isn't already in the local cache.
-    ///
-    /// Never hits the network. Useful in multi-stage Dockerfiles where
-    /// an earlier `aube install` already populated the store: deploy
-    /// then reproduces a prod-only tree without re-fetching anything.
-    #[usage(long, conflicts = "--prefer-offline")]
-    pub offline: bool,
-    /// Prefer cached metadata over revalidation; only hit the network on a miss.
-    #[usage(long, conflicts = "--offline")]
-    pub prefer_offline: bool,
+    #[usage(flatten)]
+    pub cache: crate::cli_args::OfflineArgs,
     #[usage(flatten)]
     pub lockfile: crate::cli_args::LockfileArgs,
     #[usage(flatten)]
@@ -124,6 +116,7 @@ pub async fn run(
     args: DeployArgs,
     filter: aube_workspace::selector::EffectiveFilter,
 ) -> miette::Result<()> {
+    args.cache.install_overrides();
     args.network.install_overrides();
     args.lockfile.install_overrides();
     args.virtual_store.install_overrides();
@@ -330,13 +323,6 @@ pub async fn run(
         } else {
             FrozenMode::No
         };
-        let network_mode = if args.offline {
-            aube_registry::NetworkMode::Offline
-        } else if args.prefer_offline {
-            aube_registry::NetworkMode::PreferOffline
-        } else {
-            aube_registry::NetworkMode::Online
-        };
         let opts = InstallOptions {
             rewrite_lockfile: false,
             control: install::InstallControl::default(),
@@ -356,15 +342,17 @@ pub async fn run(
             global_pnpmfile: None,
             // A fresh install into the deploy target, not a stage
             // chained after one — it runs the hook itself.
+            picks: Default::default(),
             pre_resolution_hook_already_ran: false,
             root_preinstall_already_ran: false,
             dry_run: false,
             lockfile_only: false,
             merge_git_branch_lockfiles: false,
             dangerously_allow_all_builds: false,
-            network_mode,
+            network_mode: args.cache.mode(),
             minimum_release_age_override: None,
             revalidate_release_policy: false,
+            locked_versions_checked: false,
             strict_no_lockfile: false,
             force: false,
             cli_flags: vec![(
@@ -569,8 +557,11 @@ fn seed_target_lockfile(
     // timestamps for any package resolved with a peer context.
     // Build the canonical key set from `LockedPackage.name` /
     // `.version` and filter against that.
-    let canonical_keys: std::collections::HashSet<String> =
-        subset.packages.values().map(|pkg| pkg.spec_key()).collect();
+    let canonical_keys: std::collections::HashSet<String> = subset
+        .packages
+        .values()
+        .map(|pkg| pkg.source_key())
+        .collect();
     subset.times.retain(|key, _| canonical_keys.contains(key));
 
     // Re-read the rewritten target manifest. The writer uses `name`
@@ -582,7 +573,7 @@ fn seed_target_lockfile(
         .wrap_err("deploy: failed to re-read rewritten target package.json")?;
 
     aube_lockfile::write_lockfile_as(target, &subset, &target_manifest, kind)
-        .into_diagnostic()
+        .map_err(miette::Report::new)
         .wrap_err("deploy: failed to write subset lockfile into target")?;
     Ok(true)
 }

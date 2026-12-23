@@ -25,10 +25,14 @@
 //! Auth and per-registry TLS follow the same `RegistryClient` path as
 //! `aube publish` / `aube dist-tag`.
 
+use crate::commands::exportable_manifest::{
+    ensure_registry_address, publish_registry, published_name,
+};
 use crate::commands::{encode_package_name, ensure_registry_auth_for_package, split_name_spec};
 use aube_manifest::PackageJson;
 use aube_registry::client::RegistryClient;
 use aube_registry::config::{NpmConfig, normalize_registry_url_pub};
+use aube_util::url::redact_url;
 use miette::{Context, IntoDiagnostic, miette};
 use serde_json::Value;
 
@@ -72,7 +76,8 @@ pub async fn run(args: UnpublishArgs) -> miette::Result<()> {
     } else {
         crate::dirs::project_root()?
     };
-    let target = resolve_target(args.spec.as_deref(), &cwd)?;
+    let published = super::pack::published_manifest(&cwd);
+    let target = resolve_target(args.spec.as_deref(), &cwd, published.as_ref().ok())?;
 
     if target.version.is_none() && !args.force {
         return Err(miette!(
@@ -83,14 +88,21 @@ pub async fn run(args: UnpublishArgs) -> miette::Result<()> {
     }
 
     let config = NpmConfig::load(&cwd);
-    let registry_url = args
-        .network
-        .registry
-        .as_deref()
-        .map(normalize_registry_url_pub)
-        .unwrap_or_else(|| config.registry_for(&target.name).to_string());
+    // Without `--registry`, a project's own package is taken from where it is
+    // published to, as in npm. With it, from the one named even so, which is how
+    // a version that went to a wrong registry is taken back.
+    let registry_url = match args.network.registry.as_deref() {
+        Some(typed) => normalize_registry_url_pub(typed),
+        None => {
+            let own = own_manifest(&cwd, &target.name, published)?;
+            publish_registry(own.as_ref(), &target.name, None, &config).url
+        }
+    };
+
+    ensure_registry_address(&registry_url)?;
 
     if args.dry_run {
+        let registry_url = redact_url(&registry_url);
         match &target.version {
             Some(v) => println!(
                 "- {}@{} (dry run, would unpublish from {registry_url})",
@@ -128,9 +140,43 @@ pub async fn run(args: UnpublishArgs) -> miette::Result<()> {
     Ok(())
 }
 
+/// The `package.json` that the project in `cwd` publishes as `name`, `None` for
+/// another package. `published` is [`published_manifest`]. Where a build has yet to
+/// make it, nothing says which registry has the package, and a guess could remove
+/// the same version from another one.
+///
+/// [`published_manifest`]: super::pack::published_manifest
+fn own_manifest(
+    cwd: &std::path::Path,
+    name: &str,
+    published: miette::Result<PackageJson>,
+) -> miette::Result<Option<PackageJson>> {
+    let is_named = |manifest: &PackageJson| published_name(manifest).is_ok_and(|own| own == name);
+    match published {
+        Ok(manifest) => Ok(is_named(&manifest).then_some(manifest)),
+        Err(error) => {
+            let project = PackageJson::from_path(&cwd.join("package.json")).ok();
+            if !project.as_ref().is_some_and(is_named) {
+                return Ok(None);
+            }
+            Err(error).wrap_err_with(|| {
+                format!(
+                    "can't tell which registry `{name}` was published to: build the folder in `publishConfig.directory`, or pass `--registry`"
+                )
+            })
+        }
+    }
+}
+
 /// Turn the optional CLI spec into a concrete target. The three cases
-/// correspond to the three shapes `npm unpublish` accepts.
-fn resolve_target(spec: Option<&str>, cwd: &std::path::Path) -> miette::Result<Target> {
+/// correspond to the three shapes `npm unpublish` accepts. `published` is the
+/// `package.json` that the project publishes, which can have another name and
+/// version.
+fn resolve_target(
+    spec: Option<&str>,
+    cwd: &std::path::Path,
+    published: Option<&PackageJson>,
+) -> miette::Result<Target> {
     if let Some(spec) = spec {
         let (name, version) = split_name_spec(spec);
         if name.is_empty() {
@@ -144,18 +190,20 @@ fn resolve_target(spec: Option<&str>, cwd: &std::path::Path) -> miette::Result<T
     // No spec: fall back to the current project's manifest. This mirrors
     // `npm unpublish` with no args, which unpublishes the *version*
     // named in `./package.json` rather than the whole package.
-    let manifest = PackageJson::from_path(&cwd.join("package.json"))
-        .map_err(miette::Report::new)
-        .wrap_err("failed to read ./package.json")?;
-    let name = manifest
-        .name
-        .ok_or_else(|| miette!("package.json has no `name` field"))?;
-    let version = manifest
-        .version
-        .ok_or_else(|| miette!("package.json has no `version` field"))?;
+    let project;
+    let manifest = match published {
+        Some(published) => published,
+        None => {
+            project = PackageJson::from_path(&cwd.join("package.json"))
+                .map_err(miette::Report::new)
+                .wrap_err("failed to read ./package.json")?;
+            &project
+        }
+    };
+    let version = manifest.version.clone();
     Ok(Target {
-        name,
-        version: Some(version),
+        name: published_name(manifest)?,
+        version: Some(version.ok_or_else(|| miette!("package.json has no `version` field"))?),
     })
 }
 
@@ -180,11 +228,11 @@ async fn unpublish_package(
     if let Some(otp) = otp {
         req = req.header("npm-otp", otp);
     }
-    let resp = req
-        .send()
+    let resp = client
+        .send_retried(req)
         .await
         .into_diagnostic()
-        .wrap_err_with(|| format!("failed to DELETE {url}"))?;
+        .wrap_err_with(|| format!("failed to DELETE {}", redact_url(&url)))?;
     let status = resp.status();
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
@@ -221,11 +269,11 @@ async fn unpublish_version(
     if let Some(otp) = otp {
         req = req.header("npm-otp", otp);
     }
-    let resp = req
-        .send()
+    let resp = client
+        .send_retried(req)
         .await
         .into_diagnostic()
-        .wrap_err_with(|| format!("failed to PUT {put_url}"))?;
+        .wrap_err_with(|| format!("failed to PUT {}", redact_url(&put_url)))?;
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
@@ -278,11 +326,11 @@ async fn unpublish_version(
     if let Some(otp) = otp {
         req = req.header("npm-otp", otp);
     }
-    let resp = req
-        .send()
+    let resp = client
+        .send_retried(req)
         .await
         .into_diagnostic()
-        .wrap_err_with(|| format!("failed to DELETE {del_url}"))?;
+        .wrap_err_with(|| format!("failed to DELETE {}", redact_url(&del_url)))?;
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(());
     }
@@ -310,12 +358,12 @@ async fn fetch_packument(
         registry_url.trim_end_matches('/'),
         encode_package_name(name)
     );
+    let request = client.authed_request_for_package(reqwest::Method::GET, &url, registry_url, name);
     let resp = client
-        .authed_request_for_package(reqwest::Method::GET, &url, registry_url, name)
-        .send()
+        .send_retried(request)
         .await
         .into_diagnostic()
-        .wrap_err_with(|| format!("failed to GET {url}"))?;
+        .wrap_err_with(|| format!("failed to GET {}", redact_url(&url)))?;
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
         return Err(miette!("package not found: {name}"));
     }
@@ -516,7 +564,7 @@ mod tests {
             r#"{"name":"demo","version":"1.2.3"}"#,
         )
         .unwrap();
-        let t = resolve_target(None, dir.path()).unwrap();
+        let t = resolve_target(None, dir.path(), None).unwrap();
         assert_eq!(t.name, "demo");
         assert_eq!(t.version.as_deref(), Some("1.2.3"));
     }
@@ -524,7 +572,7 @@ mod tests {
     #[test]
     fn resolve_target_name_only() {
         let dir = tempfile::tempdir().unwrap();
-        let t = resolve_target(Some("lodash"), dir.path()).unwrap();
+        let t = resolve_target(Some("lodash"), dir.path(), None).unwrap();
         assert_eq!(t.name, "lodash");
         assert!(t.version.is_none());
     }
@@ -532,7 +580,7 @@ mod tests {
     #[test]
     fn resolve_target_name_version() {
         let dir = tempfile::tempdir().unwrap();
-        let t = resolve_target(Some("lodash@4.17.21"), dir.path()).unwrap();
+        let t = resolve_target(Some("lodash@4.17.21"), dir.path(), None).unwrap();
         assert_eq!(t.name, "lodash");
         assert_eq!(t.version.as_deref(), Some("4.17.21"));
     }
@@ -540,7 +588,7 @@ mod tests {
     #[test]
     fn resolve_target_scoped_name_version() {
         let dir = tempfile::tempdir().unwrap();
-        let t = resolve_target(Some("@scope/pkg@0.1.0"), dir.path()).unwrap();
+        let t = resolve_target(Some("@scope/pkg@0.1.0"), dir.path(), None).unwrap();
         assert_eq!(t.name, "@scope/pkg");
         assert_eq!(t.version.as_deref(), Some("0.1.0"));
     }

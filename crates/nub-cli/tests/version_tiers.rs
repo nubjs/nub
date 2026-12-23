@@ -1529,36 +1529,40 @@ fn esm_preload_awaits_a_macrotask_before_the_entry_on_both_tiers() {
 /// for an announcement that never came, so a finished plain script never exited; and
 /// the pass then imported the entry by its plain file URL, which the hook — keyed on
 /// the entry having no parent — left alone, so the file evaluated a second time as
-/// a different module. The exact stdout is what catches the second one.
+/// a different module. The exact stdout is what catches the second one. `unread.cjs`
+/// stands for the entry that ends before Node delivers the announcement, which Nub then
+/// has to read off the port itself.
 #[test]
 fn a_foreign_hook_rewriting_the_entry_url_does_not_hold_the_process() {
+    let rewrite: &[&str] = &["--import", "./rewrite.mjs", "plain.mjs"];
+    let unread = [&["--require", "./unread.cjs"], rewrite].concat();
     for want in [(22, 13, 0), (20, 11, 0)] {
         let (maj, min, pat) = want;
-        let Some((stdout, stderr, code)) = run_nub_args_against_node(
-            want,
-            "entry-url-rewrite",
-            &["--import", "./rewrite.mjs", "plain.mjs"],
-            Duration::from_secs(60),
-        ) else {
-            eprintln!(
-                "skipping: Node {maj}.{min}.{pat} not installed \
-                 (set TEST_NODE_BIN_{maj}_{min}_{pat} or nvm install)"
-            );
-            continue;
-        };
+        for args in [rewrite, &unread] {
+            let Some((stdout, stderr, code)) =
+                run_nub_args_against_node(want, "entry-url-rewrite", args, Duration::from_secs(60))
+            else {
+                eprintln!(
+                    "skipping: Node {maj}.{min}.{pat} not installed \
+                     (set TEST_NODE_BIN_{maj}_{min}_{pat} or nvm install)"
+                );
+                continue;
+            };
 
-        assert_eq!(
-            code,
-            Some(0),
-            "Node {maj}.{min}.{pat}: a plain script behind a URL-rewriting hook must exit \
-             rather than hang: stdout={stdout:?} stderr={stderr:?}"
-        );
-        // The rewrite has to have taken, or the run proved nothing about it — and it
-        // has to have run the entry exactly once.
-        assert_eq!(
-            stdout, "plain:?v=1\n",
-            "Node {maj}.{min}.{pat}: the hook must have rewritten the entry's URL, and the entry must evaluate once"
-        );
+            assert_eq!(
+                code,
+                Some(0),
+                "Node {maj}.{min}.{pat} {args:?}: a plain script behind a URL-rewriting hook \
+                 must exit rather than hang: stdout={stdout:?} stderr={stderr:?}"
+            );
+            // The rewrite has to have taken, or the run proved nothing about it — and it
+            // has to have run the entry exactly once.
+            assert_eq!(
+                stdout, "plain:?v=1\n",
+                "Node {maj}.{min}.{pat} {args:?}: the hook must have rewritten the entry's URL, \
+                 and the entry must evaluate once"
+            );
+        }
     }
 }
 

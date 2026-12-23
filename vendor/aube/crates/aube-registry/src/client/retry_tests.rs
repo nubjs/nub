@@ -8,7 +8,7 @@
 //! Timeouts use sub-second values so the suite stays fast.
 use super::*;
 use crate::config::FetchPolicy;
-use crate::{Error, Packument};
+use crate::{Error, Packument, RegistryPackage};
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -68,13 +68,91 @@ async fn retries_on_503_then_succeeds() {
     };
     let client = client_with(&server, policy);
     let packument = client
-        .fetch_packument("demo")
+        .fetch_packument(&RegistryPackage::configured("demo"))
         .await
         .expect("retry recovery");
     assert_eq!(packument.name, "demo");
 
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.len(), 3, "expected 3 attempts (2 retries)");
+}
+
+#[tokio::test]
+async fn the_requests_of_the_npm_commands_are_sent_again() {
+    let server = MockServer::start().await;
+    for (verb, at, answer) in [
+        (
+            "GET",
+            "/-/whoami",
+            serde_json::json!({ "username": "octocat" }),
+        ),
+        ("GET", "/-/v1/search", serde_json::json!({ "objects": [] })),
+        (
+            "GET",
+            "/-/package/demo/collaborators",
+            serde_json::json!({ "octocat": "write" }),
+        ),
+        (
+            "GET",
+            "/-/package/demo/access",
+            serde_json::json!({ "public": true }),
+        ),
+        (
+            "GET",
+            "/-/npm/v1/tokens",
+            serde_json::json!({ "objects": [] }),
+        ),
+        (
+            "DELETE",
+            "/-/npm/v1/tokens/token/abc",
+            serde_json::json!({}),
+        ),
+        (
+            "PUT",
+            "/-/package/demo/dist-tags/beta",
+            serde_json::json!({}),
+        ),
+        (
+            "DELETE",
+            "/-/package/demo/dist-tags/beta",
+            serde_json::json!({}),
+        ),
+        ("PUT", "/demo", serde_json::json!({})),
+        (
+            "POST",
+            "/-/npm/v1/security/advisories/bulk",
+            serde_json::json!({}),
+        ),
+    ] {
+        let asked = || Mock::given(method(verb)).and(path(at));
+        let busy = asked().respond_with(ResponseTemplate::new(503));
+        busy.up_to_n_times(1).mount(&server).await;
+        let ready = asked().respond_with(ResponseTemplate::new(200).set_body_json(answer));
+        ready.mount(&server).await;
+    }
+    let policy = FetchPolicy {
+        retries: 1,
+        retry_min_timeout_ms: 1,
+        retry_max_timeout_ms: 1,
+        ..FetchPolicy::default()
+    };
+    let client = client_with(&server, policy);
+    client.fetch_whoami().await.expect("whoami");
+    client.search("demo", 1).await.expect("search");
+    client.fetch_owners("demo").await.expect("owners");
+    client.access_get_status("demo").await.expect("access");
+    client.list_tokens().await.expect("tokens");
+    client.revoke_token("abc").await.expect("token");
+    let tag = client.put_dist_tag("demo", "beta", "1.0.0", None).await;
+    tag.expect("a dist-tag");
+    let tag = client.delete_dist_tag("demo", "beta", None).await;
+    tag.expect("a deleted dist-tag");
+    let packument = make_packument_json();
+    let sent = client.put_packument("demo", &packument, None).await;
+    sent.expect("a packument");
+    let asked = Default::default();
+    let advisories = client.fetch_advisories_bulk(&asked).await;
+    advisories.expect("advisories");
 }
 
 #[tokio::test]
@@ -223,7 +301,7 @@ async fn retry_exhaustion_surfaces_final_5xx() {
     };
     let client = client_with(&server, policy);
     let err = client
-        .fetch_packument("demo")
+        .fetch_packument(&RegistryPackage::configured("demo"))
         .await
         .expect_err("exhausted retries should error");
     // reqwest surfaces non-2xx as `reqwest::Error` via
@@ -258,7 +336,7 @@ async fn non_retriable_4xx_does_not_retry() {
     };
     let client = client_with(&server, policy);
     let err = client
-        .fetch_packument("missing")
+        .fetch_packument(&RegistryPackage::configured("missing"))
         .await
         .expect_err("404 should surface");
     assert!(matches!(err, Error::NotFound(_)));
@@ -301,7 +379,7 @@ async fn fetch_packument_rejects_declared_body_over_cap() {
     };
     let client = RegistryClient::from_config_with_policy(config, policy);
     let err = client
-        .fetch_packument("demo")
+        .fetch_packument(&RegistryPackage::configured("demo"))
         .await
         .expect_err("declared oversized packument should be rejected");
 
@@ -354,7 +432,7 @@ async fn retry_after_header_on_429_overrides_computed_backoff() {
     let client = client_with(&server, policy);
     let packument = tokio::time::timeout(
         std::time::Duration::from_secs(2),
-        client.fetch_packument("demo"),
+        client.fetch_packument(&RegistryPackage::configured("demo")),
     )
     .await
     .expect("Retry-After should be honored, overriding the 60s default backoff")
@@ -386,11 +464,33 @@ async fn retries_on_429_rate_limit() {
         ..FetchPolicy::default()
     };
     let client = client_with(&server, policy);
-    let packument = client.fetch_packument("demo").await.expect("429 retry");
+    let packument = client
+        .fetch_packument(&RegistryPackage::configured("demo"))
+        .await
+        .expect("429 retry");
     assert_eq!(packument.name, "demo");
 
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.len(), 2);
+}
+
+/// A clone brings what the archive of a commit does, so a host that asks for a wait
+/// before it serves the archive is not asked again.
+#[tokio::test]
+async fn a_commits_archive_is_tried_once() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "60"))
+        .mount(&server)
+        .await;
+    let client = client_with(&server, FetchPolicy::default());
+    let url = format!("{}/tool-sha.tar.gz", server.uri());
+    let archive = client.fetch_commit_archive(&url);
+    let fetched = tokio::time::timeout(std::time::Duration::from_secs(20), archive).await;
+    fetched
+        .expect("no wait")
+        .expect_err("the host served nothing");
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -488,7 +588,7 @@ async fn fetch_timeout_triggers_transport_error() {
     };
     let client = client_with(&server, policy);
     let err = client
-        .fetch_packument("demo")
+        .fetch_packument(&RegistryPackage::configured("demo"))
         .await
         .expect_err("timeout should surface");
     match err {
@@ -707,7 +807,7 @@ async fn warn_timeout_is_pure_observability_and_does_not_fail_request() {
     };
     let client = client_with(&server, policy);
     let packument = client
-        .fetch_packument("demo")
+        .fetch_packument(&RegistryPackage::configured("demo"))
         .await
         .expect("warn-threshold is advisory — request must still succeed");
     assert_eq!(packument.name, "demo");
@@ -740,7 +840,7 @@ async fn retries_on_packument_body_decode_error_then_succeeds() {
     };
     let client = client_with(&server, policy);
     let packument = client
-        .fetch_packument("demo")
+        .fetch_packument(&RegistryPackage::configured("demo"))
         .await
         .expect("decode error should be retried");
     assert_eq!(packument.name, "demo");
@@ -780,8 +880,14 @@ async fn concurrent_corgi_fetches_for_same_name_coalesce_to_one_request() {
     let c2 = std::sync::Arc::clone(&client);
     let d1 = dir.clone();
     let d2 = dir.clone();
-    let h1 = tokio::spawn(async move { c1.fetch_packument_cached("demo", &d1).await });
-    let h2 = tokio::spawn(async move { c2.fetch_packument_cached("demo", &d2).await });
+    let h1 = tokio::spawn(async move {
+        c1.fetch_packument_cached(&RegistryPackage::configured("demo"), &d1)
+            .await
+    });
+    let h2 = tokio::spawn(async move {
+        c2.fetch_packument_cached(&RegistryPackage::configured("demo"), &d2)
+            .await
+    });
     let (r1, r2) = tokio::join!(h1, h2);
     let p1 = r1.unwrap().expect("first fetch ok");
     let p2 = r2.unwrap().expect("second fetch ok");
@@ -831,8 +937,14 @@ async fn concurrent_full_fetches_for_same_name_coalesce_to_one_request() {
     let c2 = std::sync::Arc::clone(&client);
     let d1 = dir.clone();
     let d2 = dir.clone();
-    let h1 = tokio::spawn(async move { c1.fetch_packument_full_cached("demo", &d1).await });
-    let h2 = tokio::spawn(async move { c2.fetch_packument_full_cached("demo", &d2).await });
+    let h1 = tokio::spawn(async move {
+        c1.fetch_packument_full_cached(&RegistryPackage::configured("demo"), &d1)
+            .await
+    });
+    let h2 = tokio::spawn(async move {
+        c2.fetch_packument_full_cached(&RegistryPackage::configured("demo"), &d2)
+            .await
+    });
     let (r1, r2) = tokio::join!(h1, h2);
     let v1 = r1.unwrap().expect("first fetch ok");
     let v2 = r2.unwrap().expect("second fetch ok");
@@ -888,10 +1000,17 @@ async fn concurrent_typed_revalidations_for_same_name_coalesce_to_one_request() 
         dist_tags: BTreeMap::new(),
         time: BTreeMap::new(),
     };
-    client.seed_full_packument_cache("demo", &dir, &seed, None, None, false);
+    client.seed_full_packument_cache(
+        &RegistryPackage::configured("demo"),
+        &dir,
+        &seed,
+        None,
+        None,
+        false,
+    );
 
-    let lookup1 = client.cached_packument_lookup("demo", &dir);
-    let lookup2 = client.cached_packument_lookup("demo", &dir);
+    let lookup1 = client.cached_packument_lookup(&RegistryPackage::configured("demo"), &dir);
+    let lookup2 = client.cached_packument_lookup(&RegistryPackage::configured("demo"), &dir);
     assert!(lookup1.stale, "seed should be reported as stale");
     assert!(lookup2.stale, "seed should be reported as stale");
 
@@ -900,12 +1019,20 @@ async fn concurrent_typed_revalidations_for_same_name_coalesce_to_one_request() 
     let d1 = dir.clone();
     let d2 = dir.clone();
     let h1 = tokio::spawn(async move {
-        c1.fetch_packument_with_time_cached_after_lookup("demo", &d1, lookup1)
-            .await
+        c1.fetch_packument_with_time_cached_after_lookup(
+            &RegistryPackage::configured("demo"),
+            &d1,
+            lookup1,
+        )
+        .await
     });
     let h2 = tokio::spawn(async move {
-        c2.fetch_packument_with_time_cached_after_lookup("demo", &d2, lookup2)
-            .await
+        c2.fetch_packument_with_time_cached_after_lookup(
+            &RegistryPackage::configured("demo"),
+            &d2,
+            lookup2,
+        )
+        .await
     });
     let (r1, r2) = tokio::join!(h1, h2);
     let p1 = r1.unwrap().expect("first revalidate ok");
@@ -954,7 +1081,7 @@ async fn full_packument_cached_retries_on_body_decode_error_then_succeeds() {
     let client = client_with(&server, policy);
     let temp = tempfile::tempdir().unwrap();
     let packument = client
-        .fetch_packument_full_cached("demo", temp.path())
+        .fetch_packument_full_cached(&RegistryPackage::configured("demo"), temp.path())
         .await
         .expect("decode error should be retried on full packument path");
     assert_eq!(packument["name"], "demo");
@@ -990,7 +1117,7 @@ async fn body_decode_retry_does_not_multiply_total_attempt_count() {
     };
     let client = client_with(&server, policy);
     let err = client
-        .fetch_packument("demo")
+        .fetch_packument(&RegistryPackage::configured("demo"))
         .await
         .expect_err("retry budget should be exhausted after two total attempts");
     match err {
@@ -1022,7 +1149,7 @@ async fn scoped_packument_request_is_url_encoded() {
 
     let client = client_with(&server, FetchPolicy::default());
     let packument = client
-        .fetch_packument("@scope/pkg")
+        .fetch_packument(&RegistryPackage::configured("@scope/pkg"))
         .await
         .expect("scoped packument fetch must succeed");
     assert_eq!(packument.name, "@scope/pkg");
@@ -1078,7 +1205,7 @@ async fn packument_timeout_retries_at_most_once_even_with_high_retry_budget() {
     };
     let client = client_with(&server, policy);
     client
-        .fetch_packument("demo")
+        .fetch_packument(&RegistryPackage::configured("demo"))
         .await
         .expect_err("a response that never arrives must surface an error");
 
@@ -1118,7 +1245,7 @@ async fn packument_stall_timeout_trips_well_before_fetch_timeout() {
     let client = client_with(&server, policy);
     let started = std::time::Instant::now();
     client
-        .fetch_packument("demo")
+        .fetch_packument(&RegistryPackage::configured("demo"))
         .await
         .expect_err("a stalled response must fail on the idle bound");
     let elapsed = started.elapsed();
@@ -1162,7 +1289,7 @@ async fn packument_under_the_stall_bound_is_not_aborted() {
     };
     let client = client_with(&server, policy);
     client
-        .fetch_packument("demo")
+        .fetch_packument(&RegistryPackage::configured("demo"))
         .await
         .expect("a slow but progressing response must not be cut off");
 }
@@ -1182,7 +1309,7 @@ async fn offline_uncached_full_packument_fetch_sends_no_request() {
     let client =
         client_with(&server, FetchPolicy::default()).with_network_mode(crate::NetworkMode::Offline);
     let err = client
-        .fetch_packument_with_time("demo")
+        .fetch_packument_with_time(&RegistryPackage::configured("demo"))
         .await
         .expect_err("an offline uncached fetch must fail");
     assert!(

@@ -1,0 +1,109 @@
+# What a frozen install refuses
+
+A frozen install fails when the lockfile no longer fits the project. Each package manager means something else by that, so one edit can pass `npm ci` and fail `pnpm install --frozen-lockfile`. This records the rules, and how Nub follows them.
+
+Measured on made-up workspaces: the package manager locks the project, one thing changes, and its frozen install runs. The versions are npm 11.21 and 12.2, Bun 1.3.14 and 1.5.0, Yarn 1.22 and 4.19, and pnpm 9.15, 10.34, 11.29, and 12.30. The reasons are read from each one's source.
+
+## What each one compares
+
+npm and Bun ask whether the lockfile still gives the same install. pnpm and Yarn 4 ask whether it still says what the manifests say. Yarn 1 looks only at the root project's ranges.
+
+- **npm** builds a tree from the manifests, starting from the lockfile's packages, and looks every package of that tree up in the lockfile (`validateLockfile`). Range text and leftover packages are never looked at. Whether a locked package still fits depends on the kind of specifier, [below](#when-the-source-of-a-dependency-changes).
+- **Bun** resolves again and compares the placed packages with the lockfile's (`Lockfile::eql`). Bun 1.5 also refuses any change to the overrides, the catalog, or `packageExtensions` (`frozen_changed_section`).
+- **Yarn 1** refuses when a range of the root project has no entry (`missingPatterns`). A change in another project of the workspace passes and is installed.
+- **Yarn 4** writes the new lockfile in memory and refuses if a byte differs.
+- **pnpm** compares each project's ranges, as text, with the `specifiers` the lockfile holds for it, and its `dependenciesMeta` and `publishDirectory` (`satisfiesPackageManifest`), and then the settings the lockfile records (`getOutdatedLockfileSetting`).
+
+| Changed since the lockfile was written | npm | Bun | Yarn 1 | Yarn 4 | pnpm |
+| --- | --- | --- | --- | --- | --- |
+| A dependency on a package that isn't locked | refuses | refuses | refuses | refuses | refuses |
+| A dependency on a package another project locks | installs | installs | installs | refuses | refuses |
+| A dependency removed that nothing else needs | installs | refuses | installs | refuses | refuses |
+| A dependency removed that only an optional peer still names | installs | refuses (1.3 installs) | installs | refuses | refuses |
+| A range the locked version still satisfies | installs | installs | refuses at the root | refuses | refuses |
+| A range it doesn't satisfy | refuses | refuses | refuses at the root | refuses | refuses |
+| A range replaced by a dist-tag | installs | refuses | refuses at the root | refuses | refuses |
+| A range replaced by an address, a git repository, or an archive of the same version | installs | refuses | refuses at the root | refuses | refuses |
+| One of those replaced by a range its version satisfies | installs | refuses | refuses at the root | refuses | refuses |
+| A git branch replaced by the commit it is locked at | installs | installs | refuses at the root | refuses | refuses |
+| A dependency moved to `devDependencies` | installs | installs | installs | installs | refuses |
+| A project without dependencies added | refuses | refuses | installs | refuses | installs |
+| A project removed that nothing depends on | installs | installs (1.3 refuses) | installs | refuses | installs |
+| An override added that applies | refuses | refuses | installs | refuses | refuses |
+| An override added that matches nothing | installs | refuses (1.3 installs) | refuses | installs | refuses |
+| A catalog entry changed that nothing uses | | refuses (1.3 installs) | | installs | installs |
+| A patch added | | installs | | | refuses |
+| A `file:` archive rebuilt | refuses | refuses | refuses | refuses | refuses |
+| No lockfile | refuses | installs | installs | refuses | refuses |
+
+With nothing to lock, because no project declares a dependency, pnpm 9 to 11 install without a lockfile too.
+
+npm, and Bun since 1.4, leave a package out when only an optional peer still names it, whichever dependency brought it in. Older Bun keeps it.
+
+npm looks for the recorded archive in its cache before it reads the file, so where the cache still has it, `npm ci` installs that one.
+
+## When the source of a dependency changes
+
+npm keeps a locked package or looks its new source up, by the kind of specifier the manifest has now (`depValid` in Arborist). Every other package manager compares the source too.
+
+| Specifier | The locked package is kept when |
+| --- | --- |
+| A version or a range | its version satisfies it, wherever the package came from |
+| A dist-tag, which is any text without characters a URL would escape | it came from a registry or from an address |
+| An address | it was fetched from that address |
+| A git repository | it is locked at that commit, or the lockfile records the same branch or tag |
+| `file:` | it is that folder or archive |
+| `npm:` alias | its version satisfies the range. The name isn't compared |
+
+Where it isn't kept, `npm ci` fetches the new source, and fails if the version differs from the locked one. A folder always fails, since the lockfile has no entry for it. npm 12 fetches no address and no git repository unless `allow-remote` and `allow-git` permit it.
+
+Nub refuses whatever npm would have to fetch first, because the lockfile has no checksum for what it would find. It also refuses an alias that names another package, where npm installs the one that is locked.
+
+A mistyped version such as `1.1.O` counts as a tag, so npm installs what is locked. `^1.1.O` is no valid tag and fails.
+
+Bun looks the new source up as well and compares the whole entry, so only a git specifier that leads to the locked commit passes. Nub accepts the one that names that commit.
+
+## Dependencies a lockfile leaves out
+
+A package manager can leave a declared dependency out of its lockfile, and its own frozen install has to accept the result.
+
+- An optional dependency Bun could not resolve stays in the project's block of `bun.lock` without a row under `packages`. Bun accepts that.
+- pnpm leaves an unresolved optional dependency out altogether. Its frozen install refuses the result, except from 11.28.0 in pnpm 11 and from 12.6 to 12.29. Since 12.30.0 the resolve fails in the first place. Nub takes a range such as `~12.6.0` for the newest release it can mean.
+- A patch that matches no installed package is left out of `bun.lock` with a warning. pnpm fails the install instead.
+
+## Settings `pnpm-lock.yaml` records
+
+pnpm records its overrides, `packageExtensions`, patches, ignored optional dependencies, and the pnpmfile's checksum. A frozen install compares them, so reading the wrong copy of a setting refuses a good lockfile.
+
+`package.json` and `pnpm-workspace.yaml` can both hold the first four, and pnpm never merges them:
+
+| pnpm | Reads |
+| --- | --- |
+| 9 | `package.json` |
+| 10 | `package.json` if it has the setting, else `pnpm-workspace.yaml`. `resolutions` counts as part of `overrides` |
+| 11 and later | `pnpm-workspace.yaml`. `resolutions` and the `pnpm` object are ignored |
+
+Two more steps come before the comparison. The pnpmfile's `readPackage` hook runs on every project's manifest, and overrides apply to a project's own `peerDependencies`, so the lockfile holds the range that results. With `excludeLinksFromLockfile`, pnpm leaves `link:` dependencies out of the lockfile and takes them from the manifests that come out of the hook.
+
+Since 11.28.7 pnpm also compares the manifest of a `file:` folder with what the lockfile records for it, after its own changes to that manifest: the hook, the overrides, `packageExtensions`, and in pnpm 12 the `@types` peers that `addMissingPeerTypes` adds. So a lockfile can hold peers and optional dependencies that the folder's `package.json` doesn't have, and [[vendor/aube/crates/aube-resolver/src/local_drift.rs#local_dependency_drift]] doesn't count those as a change.
+
+## How Nub checks
+
+Nub applies the rule of the package manager a project uses, at the major it declares, and compares text first since that settles most installs.
+
+[[vendor/aube/crates/aube/src/commands/install/resolve.rs#accept_frozen_lockfile]] is where a frozen install takes or refuses a lockfile.
+
+- **`package-lock.json` and `bun.lock`** are read a second time when the text differs, with each project's manifest in place of the copy the lockfile holds. The readers bind every dependency to the package the lockfile places for it, and [[vendor/aube/crates/aube-lockfile/src/declared.rs#LockfileGraph#check_declared]] refuses one that has none, or one whose version or source doesn't fit. Every locked package keeps its own dependencies as they were, except for an optional peer whose package a removed dependency brought in. So an accepted lockfile installs what it holds.
+- **`pnpm-lock.yaml` and `nub.lock`** are compared as text, project by project. A project that left the workspace doesn't count. [[vendor/aube/crates/aube-util/src/engine_context.rs#PnpmSettings]] carries where each of pnpm's majors reads its settings.
+- **`yarn.lock`** is read with the catalogs and `packageExtensions` of `.yarnrc.yml`, because Yarn 4 records the ranges that result from them. Every range must then have an entry. The file says nothing about the extensions themselves, so an install that finds everything up to date also compares every `.yarnrc.yml` with what the last install read.
+- **A `file:` archive** the install links has to match the checksum the lockfile holds for it, in every format but Yarn 4's, which keeps six digits of it. One that `--prod`, `--filter`, or the platform leaves out isn't compared.
+
+A plain install keeps comparing text for every format, because npm and Bun rewrite the recorded ranges there as well. After a frozen install that accepted a difference, the next plain install doesn't count as up to date and updates the lockfile.
+
+Which folders are projects is decided in one place, [[vendor/aube/crates/aube-workspace/src/lib.rs#find_workspace_packages]]. A reader that found a folder the install doesn't count would report it as missing from the lockfile.
+
+## Changelog
+
+Revision history.
+
+- 2026-12-22 — Initial publication.

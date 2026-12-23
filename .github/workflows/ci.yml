@@ -1291,12 +1291,13 @@ jobs:
       # release.yml stages next to nub.exe — absent from cargo's target dir, so the
       # many `nub run` integration tests would have no shell here. Point the
       # internal resolver override (crates/nub-cli/src/cli.rs resolve_bundled_busybox)
-      # at the vendored binary (windows-latest is x64) so those tests exercise the
-      # real busybox script path. Unix uses the system /bin/sh and ignores this var.
+      # at the vendored binary windows-latest gets (x64, Unicode) so those tests exercise
+      # the real busybox script path; `windows_script_env` runs the other x64 build too.
+      # Unix uses the system /bin/sh and ignores this var.
       - name: Point nub run at the vendored busybox (Windows script shell)
         if: runner.os == 'Windows'
         shell: bash
-        run: echo "__NUB_BUSYBOX_EXE=$GITHUB_WORKSPACE/vendor/busybox-w32/busybox64.exe" >> "$GITHUB_ENV"
+        run: echo "__NUB_BUSYBOX_EXE=$GITHUB_WORKSPACE/vendor/busybox-w32/busybox64u.exe" >> "$GITHUB_ENV"
       - name: Standalone runner package fixtures
         if: matrix.os == 'ubuntu-latest' && matrix.node == '22.15'
         run: tests/runner/run-matrix.sh
@@ -1459,6 +1460,14 @@ jobs:
           cargo build -p nub-cli
           tests/brand-sweep/run.sh target/debug/nub
 
+      # What a store prune removes and keeps, over real installs in a sandboxed HOME.
+      # One leg is enough: the rules are OS- and Node-version-independent.
+      - name: Store prune sweep
+        if: matrix.part != 'compile' && matrix.os == 'ubuntu-latest' && matrix.node == '24'
+        run: |
+          cargo build -p nub-cli
+          tests/store-prune/run-prune-sweep.sh target/debug/nub
+
       # globalThis brand-boundary sweep for the RUNTIME: `nub <file>` must never put
       # a nub-named key on the user's globalThis, in the main realm OR a worker realm,
       # by enumerable OR own-property predicate. Regression guard for the floor-tier
@@ -1533,6 +1542,7 @@ jobs:
             # nub.exe exactly as the win32 package does, exercising the REAL
             # current_exe() sidecar resolution (no test-only env override here).
             cp vendor/busybox-w32/busybox64.exe target/debug/busybox.exe
+            cp vendor/busybox-w32/busybox64u.exe target/debug/busybox-unicode.exe
           elif [[ "$RUNNER_OS" == "macOS" ]]; then
             cp target/debug/libnub_native.dylib runtime/addons/nub-native.node
           else

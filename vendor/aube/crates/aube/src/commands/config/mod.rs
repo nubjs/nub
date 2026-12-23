@@ -23,7 +23,7 @@ mod tui;
 use crate::commands::npmrc::{NpmrcEdit, user_npmrc_path};
 use aube_settings::meta as settings_meta;
 use miette::miette;
-use std::collections::BTreeMap;
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, usage_rs::Args)]
@@ -117,7 +117,20 @@ impl Location {
     }
 }
 
+/// Settings that a host keeps in files of its own, for `list` to print too.
+#[derive(Debug, Default)]
+pub struct HostSettings {
+    pub user: Vec<(String, String)>,
+    pub project: Vec<(String, String)>,
+    /// The engine's settings that these decide, whatever its own files say.
+    pub decided: Vec<String>,
+}
+
 pub async fn run(args: ConfigArgs) -> miette::Result<()> {
+    run_with(args, HostSettings::default()).await
+}
+
+pub async fn run_with(args: ConfigArgs, host: HostSettings) -> miette::Result<()> {
     match args.command {
         Some(ConfigCommand::Get(a)) => {
             reject_parent_list_args(&args.list, "get")?;
@@ -141,13 +154,13 @@ pub async fn run(args: ConfigArgs) -> miette::Result<()> {
         }
         Some(ConfigCommand::List(mut a)) => {
             a.apply_parent(args.list);
-            list::run(a)
+            list::run(a, host)
         }
         Some(ConfigCommand::Tui) => {
             reject_parent_list_args(&args.list, "tui")?;
             tui::run()
         }
-        None => list::run(args.list),
+        None => list::run(args.list, host),
     }
 }
 
@@ -278,6 +291,15 @@ pub fn is_protected_key(key: &str) -> bool {
     PROTECTED_NAMES.contains(&key)
 }
 
+/// `value`, what `key` is set to, as `config` prints it: like pnpm, without the login in
+/// the address of a proxy.
+pub fn printed<'v>(key: &str, value: &'v str) -> Cow<'v, str> {
+    match setting_for_key(key).map(|setting| setting.name) {
+        Some("httpProxy" | "httpsProxy") => aube_util::url::proxy_without_login(value),
+        _ => Cow::Borrowed(value),
+    }
+}
+
 pub(super) fn setting_for_key(key: &str) -> Option<&'static settings_meta::SettingMeta> {
     settings_meta::find(key).or_else(|| {
         settings_meta::all().find(|meta| {
@@ -393,7 +415,6 @@ fn search_text_matches(haystack: &str, term: &str) -> bool {
 /// `undefined` (#654). npm and pnpm both surface env-set values.
 pub(super) fn read_merged(cwd: &Path) -> miette::Result<Vec<(String, String)>> {
     let files = crate::commands::FileSources::load(cwd);
-    let workspace_yaml = read_workspace_yaml_raw(cwd);
     let mut out = Vec::new();
     out.extend(aube_settings::embedder_defaults().iter().cloned());
     out.extend(aube_settings::values::unbracket_npmrc_lists(
@@ -404,9 +425,14 @@ pub(super) fn read_merged(cwd: &Path) -> miette::Result<Vec<(String, String)>> {
         files.project_npmrc,
     ));
     out.extend(files.project_aube_config);
-    out.extend(read_yaml_flat(&files.global_config_yaml));
-    out.extend(read_yaml_flat(&workspace_yaml));
+    out.extend(read_global_yaml(&files.global_config_yaml));
+    out.extend(read_workspace_yaml(cwd));
     out.extend(read_env_entries());
+    out.extend(
+        aube_registry::config::env_config_entries()
+            .into_iter()
+            .filter(|(key, _)| key == "registry" || key.ends_with(":registry")),
+    );
     Ok(out)
 }
 
@@ -470,26 +496,43 @@ pub(super) fn read_user_entries(cwd: &Path) -> miette::Result<Vec<(String, Strin
         aube_registry::config::load_user_npmrc_entries(cwd),
     ));
     out.extend(aube_config::load_user_entries());
-    out.extend(read_yaml_flat(&crate::commands::load_global_config_yaml()));
+    out.extend(read_global_yaml(&crate::commands::load_global_config_yaml()));
     Ok(out)
 }
 
 pub(super) fn read_project_entries(cwd: &Path) -> miette::Result<Vec<(String, String)>> {
-    let workspace_yaml = read_workspace_yaml_raw(cwd);
     let mut out = Vec::new();
     out.extend(aube_settings::values::unbracket_npmrc_lists(
         aube_registry::config::load_project_npmrc_entries(cwd),
     ));
     out.extend(aube_config::load_project_entries(cwd));
-    out.extend(read_yaml_flat(&workspace_yaml));
+    out.extend(read_workspace_yaml(cwd));
     Ok(out)
 }
 
-fn read_workspace_yaml_raw(cwd: &Path) -> BTreeMap<String, yaml_serde::Value> {
-    let Ok(map) = aube_manifest::workspace::load_raw(cwd) else {
-        return BTreeMap::new();
-    };
-    map
+/// The settings of the workspace yaml that answers for the project at `cwd`.
+fn read_workspace_yaml(cwd: &Path) -> Vec<(String, String)> {
+    let registries = aube_registry::config::workspace_yaml_registries(cwd);
+    read_yaml(&crate::commands::workspace_yaml_settings(cwd), registries)
+}
+
+/// The settings of pnpm's global `config.yaml`.
+fn read_global_yaml(
+    map: &std::collections::BTreeMap<String, yaml_serde::Value>,
+) -> Vec<(String, String)> {
+    read_yaml(map, aube_registry::config::yaml_registries(map))
+}
+
+/// The settings in `map`, with the `registries` that the registry client reads from
+/// it: which spelling counts depends on the pnpm major.
+fn read_yaml(
+    map: &std::collections::BTreeMap<String, yaml_serde::Value>,
+    registries: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    let mut out = read_yaml_flat(map);
+    out.retain(|(key, _)| key != "registry" && key != "registries");
+    out.extend(registries);
+    out
 }
 
 fn read_yaml_flat(
@@ -900,14 +943,25 @@ mod tests {
         let _gate = PnpmReadGateGuard::set(true);
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path();
-        fs::write(project.join(".npmrc"), "auto-install-peers=true\n").unwrap();
+        fs::write(
+            project.join(".npmrc"),
+            "auto-install-peers=true\nregistry=https://rc.example/\n@s:registry=https://rc.example/\n",
+        )
+        .unwrap();
         fs::write(
             project.join("pnpm-workspace.yaml"),
-            "autoInstallPeers: false\n",
+            "autoInstallPeers: false\nregistries: { default: https://yaml.example/, '@s': https://s.example/ }\n",
         )
         .unwrap();
 
         let entries = read_merged(project).unwrap();
+        for (key, want) in [
+            ("registry", "https://yaml.example/"),
+            ("@s:registry", "https://s.example/"),
+        ] {
+            let found = get_cmd::find_value(&entries, &resolve_aliases(key));
+            assert_eq!(found.as_deref(), Some(want), "{key}");
+        }
         let aliases = resolve_aliases("autoInstallPeers");
 
         assert_eq!(
@@ -922,6 +976,7 @@ mod tests {
             Some("false"),
             "config list must dedupe to the workspace-yaml value"
         );
+        assert_eq!(seen["registry"], "https://yaml.example/");
     }
 
     #[test]

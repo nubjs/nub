@@ -1,7 +1,7 @@
 use super::*;
 use crate::config::types::NpmrcSource;
 use base64::Engine as _;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// The registry-client env mapping with the pnpm-v11 bare-key track OFF — the
@@ -84,6 +84,47 @@ fn scoped_registry_lookup_is_case_insensitive() {
     .unwrap();
     let cfg = NpmConfig::load_isolated(dir.path());
     assert_eq!(cfg.registry_for("@myorg/pkg"), "https://myorg.example.com/");
+}
+
+/// The one of JSR is always configured, but only a package of its scope needs it.
+#[test]
+fn packages_come_from_the_default_registry_and_those_of_their_scopes() {
+    let mut cfg = NpmConfig {
+        registry: "https://r.example.com/".into(),
+        ..NpmConfig::default()
+    };
+    for scope in ["acme", "octocat"] {
+        let url = format!("https://{scope}.example.com/");
+        cfg.scoped_registries.insert(format!("@{scope}"), url);
+    }
+    cfg.apply_builtin_scoped_defaults();
+    for (packages, scoped) in [
+        (&["ui"][..], &[][..]),
+        (
+            &["@types/ui", "@acme/ui", "@acme/kit"],
+            &["https://acme.example.com/"],
+        ),
+        (&["@jsr/std__path"], &["https://npm.jsr.io/"]),
+    ] {
+        let mut expected = BTreeSet::from(["https://r.example.com/"]);
+        expected.extend(scoped);
+        let registries = cfg.registries_of(packages.iter().copied());
+        assert_eq!(registries, expected, "{packages:?}");
+    }
+}
+
+#[test]
+fn an_empty_registry_is_kept_and_one_of_a_scope_is_none() {
+    let mut cfg = NpmConfig::default();
+    let entry = |key: &str, value: &str| (key.to_string(), value.to_string());
+    cfg.apply(vec![
+        entry("registry", "https://r.example.com"),
+        entry("@acme:registry", "https://acme.example.com"),
+        entry("registry", ""),
+        entry("@acme:registry", " "),
+    ]);
+    assert_eq!(cfg.registry_for("ui"), "/");
+    assert_eq!(cfg.registry_for("@acme/ui"), "/");
 }
 
 #[test]
@@ -1460,7 +1501,6 @@ fn npmrc_cascade_orders_builtin_global_user_project() {
     let tagged = load_npmrc_entries_tagged_with_globals(
         Some(home.path()),
         None,
-        Some(&test_local_app_data(home.path())),
         project.path(),
         None,
         &globals,
@@ -1540,7 +1580,6 @@ fn global_npmrc_may_set_token_helper_project_may_not() {
     config.apply_tagged(load_npmrc_entries_tagged_with_globals(
         Some(home.path()),
         None,
-        Some(&test_local_app_data(home.path())),
         project.path(),
         None,
         &globals,
@@ -2769,16 +2808,6 @@ fn pnpm_auth_ini_path_stays_inside_the_injected_home() {
         auth_ini.display(),
         home_dir.path().display()
     );
-    if cfg!(windows) {
-        assert_eq!(
-            auth_ini,
-            test_local_app_data(home_dir.path())
-                .join("pnpm")
-                .join("config")
-                .join("auth.ini"),
-            "the Windows branch must resolve against the injected local-app-data root"
-        );
-    }
 }
 
 // These three exercise pnpm's per-OS config-dir branch (no XDG override), so
@@ -2944,7 +2973,7 @@ fn pnpm_global_auth_ini_not_read_when_gate_disabled() {
     )
     .unwrap();
     // Per-OS config dir (no XDG override), so the fixture matches where
-    // `pnpm_global_auth_ini_path` looks on the test host.
+    // `pnpm_auth_ini` looks on the test host.
     let auth_ini = test_pnpm_global_auth_ini_path(home_dir.path());
     std::fs::create_dir_all(auth_ini.parent().unwrap()).unwrap();
     std::fs::write(
@@ -3405,6 +3434,7 @@ fn translate_npm_config_env_maps_proxy_and_tls_knobs() {
         ("NPM_CONFIG_PROXY", "http://p:0", "proxy"),
         ("NPM_CONFIG_NOPROXY", "localhost,.internal", "noproxy"),
         ("NPM_CONFIG_STRICT_SSL", "false", "strict-ssl"),
+        ("npm_config_cafile", "/etc/ca.pem", "cafile"),
         ("NPM_CONFIG_LOCAL_ADDRESS", "127.0.0.1", "local-address"),
         ("NPM_CONFIG_MAXSOCKETS", "16", "maxsockets"),
     ];
@@ -4195,4 +4225,56 @@ fn workspace_member_reads_the_workspace_root_npmrc() {
         );
     }
     aube_util::set_engine_context(saved);
+}
+
+/// The workspace yaml names registries for every member, above `.npmrc`. It is
+/// committed, so like a project `.npmrc` it neither sets a proxy, nor turns TLS
+/// checks off, nor expands a variable into a registry's address.
+#[test]
+fn the_workspace_yaml_names_registries_but_no_proxy() {
+    let _gate = AUTH_INI_GATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let member = dir.path().join("packages/app");
+    std::fs::create_dir_all(&member).unwrap();
+    std::fs::write(
+        dir.path().join("pnpm-workspace.yaml"),
+        "packages: [packages/*]
+registries:
+  default: https://yaml.example/
+  '@a': https://a.example/
+  https://b.example/: { scopes: ['@b'] }
+  '@v': https://${NPM_TOKEN}.example/
+httpsProxy: http://proxy.example:8080
+strictSsl: false
+localAddress: 127.0.0.1
+maxSockets: 7
+",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join(".npmrc"),
+        "registry=https://rc.example/\n@a:registry=https://rc.example/\n@c:registry=https://c.example/\n",
+    )
+    .unwrap();
+    let mut env = isolated_npmrc_env(dir.path());
+    env.push(("NPM_TOKEN".to_string(), "secret".to_string()));
+
+    let config = NpmConfig::load_with_env(&member, &env);
+    assert_eq!(config.registry, "https://yaml.example/");
+    let scoped = |scope: &str| config.scoped_registries[scope].as_str();
+    assert_eq!(scoped("@a"), "https://a.example/");
+    assert_eq!(scoped("@b"), "https://b.example/");
+    assert_eq!(scoped("@c"), "https://c.example/");
+    assert_eq!(scoped("@v"), "https://${NPM_TOKEN}.example/");
+    assert_eq!(config.https_proxy, None);
+    assert!(config.strict_ssl);
+    assert_eq!(config.local_address, Some([127, 0, 0, 1].into()));
+    assert_eq!(config.max_sockets, Some(7));
+
+    env.push((
+        "npm_config_registry".to_string(),
+        "https://env.example/".to_string(),
+    ));
+    let config = NpmConfig::load_with_env(&member, &env);
+    assert_eq!(config.registry, "https://env.example/");
 }

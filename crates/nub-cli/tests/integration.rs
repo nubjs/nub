@@ -6334,6 +6334,49 @@ fn workspace_root_flag_runs_root_script_from_member() {
     );
 }
 
+/// `-w` on `exec` runs the root's own binary, in the root.
+#[cfg(unix)]
+#[test]
+fn workspace_root_flag_runs_the_roots_binary_from_a_member() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("nub-wroot-bin-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let foo = dir.join("packages/foo");
+    for (package, manifest, says) in [
+        (
+            &dir,
+            r#"{"name":"root","workspaces":["packages/*"]}"#,
+            "ROOT",
+        ),
+        (&foo, r#"{"name":"foo"}"#, "FOO"),
+    ] {
+        let bin = package.join("node_modules/.bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(package.join("package.json"), manifest).unwrap();
+        std::fs::write(bin.join("who"), format!("#!/bin/sh\necho {says} in $PWD\n")).unwrap();
+        std::fs::set_permissions(bin.join("who"), PermissionsExt::from_mode(0o755)).unwrap();
+    }
+    let who = |args: &[&str]| {
+        let output = Command::new(nub_binary())
+            .args(args)
+            .env("NUB_SELF_SHIM", "0")
+            .current_dir(&foo)
+            .output()
+            .expect("failed to spawn nub");
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    };
+    let of_member = who(&["exec", "who"]);
+    let of_root = [who(&["exec", "-w", "who"]), who(&["-w", "exec", "who"])];
+    let real = std::fs::canonicalize(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let foo = real.join("packages/foo");
+    assert_eq!(of_member, format!("FOO in {}", foo.display()));
+    for said in of_root {
+        assert_eq!(said, format!("ROOT in {}", real.display()));
+    }
+}
+
 /// `npm_config_reporter=silent` must suppress the `$ <cmd>` run preamble, matching
 /// pnpm (which honors `npm_config_reporter=silent` for the same banner). Only
 /// `reporter` keys it — `npm_config_loglevel=silent` does NOT suppress in pnpm,
@@ -11901,6 +11944,103 @@ fn env_file_if_exists_skips_absent_file_and_loads_present_one() {
     );
 }
 
+/// As on Node, a file named with `--env-file` has to be there: nothing runs
+/// without the values it was asked for.
+#[test]
+fn an_env_file_that_cannot_be_read_stops_every_command() {
+    let dir = unique_test_cache();
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("folder")).unwrap();
+    std::fs::write(
+        dir.join("package.json"),
+        r#"{ "name": "app", "scripts": { "app": "node app.js" } }"#,
+    )
+    .unwrap();
+    std::fs::write(dir.join("app.js"), "console.log('ran');\n").unwrap();
+    let nub = |args: &[&str]| {
+        let mut command = Command::new(nub_binary());
+        command
+            .args(args)
+            .current_dir(&dir)
+            .env("XDG_CACHE_HOME", dir.join("cache"))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        remove_ambient_watch_control_vars(&mut command);
+        // A `watch` that starts never ends by itself.
+        let mut child = spawn_watch_probe(&mut command);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let mut code = None;
+        while code.is_none() && std::time::Instant::now() < deadline {
+            code = child.try_wait().unwrap().and_then(|status| status.code());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if code.is_none() {
+            finish_watch_probe(&mut child);
+        }
+        let out = child.wait_with_output().unwrap();
+        let [stdout, stderr] = [out.stdout, out.stderr].map(|s| String::from_utf8(s).unwrap());
+        (code, stdout, stderr)
+    };
+
+    for command in [
+        &["app.js"][..],
+        &["--node", "app.js"],
+        &["run", "app"],
+        &["exec", "app"],
+        &["watch", "app.js"],
+        &["--watch", "app.js"],
+    ] {
+        for (option, said) in [
+            ("--env-file=none.env", ["none.env", "--env-file-if-exists"]),
+            ("--env-file=folder", ["folder", "cannot read"]),
+            ("--env-file-if-exists=folder", ["folder", "cannot read"]),
+            ("--env-file=", ["--env-file", "needs the path"]),
+        ] {
+            let (code, stdout, stderr) = nub(&[&[option], command].concat());
+            assert_eq!(code, Some(9), "{option} {command:?}: {stdout}{stderr}");
+            assert_eq!(stdout, "", "{option} {command:?}");
+            for said in said {
+                assert!(stderr.contains(said), "{option} {command:?}: {stderr}");
+            }
+        }
+    }
+    for args in [
+        ["--no-env-file", "--env-file=none.env", "app.js"],
+        ["--env-file=none.env", "--no-env-file", "app.js"],
+    ] {
+        let (code, stdout, stderr) = nub(&args);
+        assert_eq!(code, Some(0), "{args:?}: {stderr}");
+        assert_eq!(stdout, "ran\n", "{args:?}");
+        assert!(!stderr.contains("none.env"), "{args:?}: {stderr}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Node reads a pipe, so a secret can come from a command and never be a file.
+#[cfg(unix)]
+#[test]
+fn an_env_file_can_be_a_pipe() {
+    let dir = unique_test_cache();
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("package.json"), "{}\n").unwrap();
+    let app = "console.log(process.env.FROM_PIPE);\n";
+    std::fs::write(dir.join("app.js"), app).unwrap();
+    let nub = nub_binary();
+    let nub = nub.display();
+    let line = format!("echo FROM_PIPE=piped | '{nub}' --env-file=/dev/stdin app.js");
+    let out = Command::new("sh")
+        .args(["-c", &line])
+        .current_dir(&dir)
+        .env("XDG_CACHE_HOME", dir.join("cache"))
+        .output()
+        .expect("failed to spawn sh");
+    let _ = std::fs::remove_dir_all(&dir);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "piped\n", "{stderr}");
+}
+
 #[test]
 fn transpile_cache_eviction_evicts_oldest_over_cap() {
     // A16: exercises the eviction logic directly (the fixture imports
@@ -13519,7 +13659,7 @@ fn store_status_reports_a_dependency_link_missing_from_a_store_entry() {
             .env_remove("NUB_CACHE_DIR")
             .env("NUB_SELF_SHIM", "0")
             // CI turns the shared store off, and it is the store under test.
-            .env_remove("CI");
+            .env("CI", "false");
         for (name, _) in std::env::vars_os() {
             let lower = name.to_string_lossy().to_ascii_lowercase();
             if lower.starts_with("npm_config_") || lower.starts_with("pnpm_config_") {

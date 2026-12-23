@@ -5,10 +5,13 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[allow(dead_code)]
-mod primer_schema {
-    include!("src/primer_schema.rs");
-}
+#[path = "src/primer_pack.rs"]
+mod primer_pack;
+#[allow(dead_code)]
+#[path = "src/primer_schema.rs"]
+mod primer_schema;
 
+use primer_pack::NameIndex;
 use primer_schema::Seed;
 
 const DEV_TOP: usize = 100;
@@ -33,15 +36,17 @@ const RELEASE_TOP: usize = 2000;
 // fetches. The per-version SHA-512 is the primer's dominant byte cost and does
 // not compress, so version count, not compression level, is the size lever.
 const DEFAULT_VERSION_CAP: usize = 100;
-const FAST_COMPRESSION_LEVEL: i32 = 10;
-const RELEASE_CI_COMPRESSION_LEVEL: i32 = 19;
+const COMPRESSION_LEVEL: i32 = 19;
 const POPULAR_NAMES_TOP: usize = 100_000;
 const POPULAR_NAMES_FORMAT: u32 = 1;
-// Bump when the on-disk rkyv schema (`src/primer_schema.rs`) changes
-// in a layout-breaking way. The on-disk `primer-topN-vM-sK.rkyv.zst`
-// artifact is gitignored, so older `sK` files orphan harmlessly and
-// the new `sK+1` is regenerated on the next build.
-const PRIMER_DATA_SCHEMA: u32 = 4;
+// Part of the name of the on-disk `primer-topN-vM-sK.json`, so bump it when
+// `generate-primer.mjs` writes something the previous build script would read
+// wrong. The file is gitignored: an older `sK` one is left alone, and the next
+// build generates the new one.
+const PRIMER_DATA_SCHEMA: u32 = 9;
+/// zstd's own default. Twice the size saves nothing on the release primer once
+/// the dictionary is counted, half the size costs it 2%.
+const DICTIONARY_LEN: usize = 112_640;
 
 fn main() {
     let manifest_dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
@@ -52,7 +57,7 @@ fn main() {
             let top = primer_top();
             let version_cap = version_cap();
             manifest_dir.join("data").join(format!(
-                "primer-top{top}-v{version_cap}-s{PRIMER_DATA_SCHEMA}.rkyv.zst"
+                "primer-top{top}-v{version_cap}-s{PRIMER_DATA_SCHEMA}.json"
             ))
         });
     let popular_names_source = std::env::var_os("AUBE_POPULAR_NAMES_PATH")
@@ -69,10 +74,6 @@ fn main() {
     println!("cargo:rerun-if-env-changed=AUBE_PRIMER_VERSION_CAP");
     println!("cargo:rerun-if-env-changed=AUBE_REQUIRE_PRIMER");
     println!("cargo:rerun-if-changed={}", source.display());
-    // Not watched: it is read only while `source` is missing, which reruns the script by itself, and
-    // deleted once read. Cargo reruns a script for a watched file that does not exist, so watching it
-    // recompiled this crate and everything above it on every build.
-    let json = source.with_extension("json");
 
     if !source.is_file() {
         if std::env::var_os("AUBE_PRIMER_PATH").is_some() {
@@ -81,18 +82,12 @@ fn main() {
                 source.display()
             );
         }
-        let generated = if json.is_file() {
-            compress_json_primer(&json, &source);
-            let _ = std::fs::remove_file(&json);
-            true
-        } else {
-            let script = manifest_dir
-                .parent()
-                .and_then(Path::parent)
-                .map(|w| w.join("scripts/generate-primer.mjs"));
-            matches!(&script, Some(s) if s.is_file())
-                && generate(&manifest_dir, &source, primer_top())
-        };
+        let script = manifest_dir
+            .parent()
+            .and_then(Path::parent)
+            .map(|w| w.join("scripts/generate-primer.mjs"));
+        let generated = matches!(&script, Some(s) if s.is_file())
+            && generate(&manifest_dir, &source, primer_top());
         if !generated {
             if primer_required() {
                 panic!(
@@ -108,7 +103,7 @@ fn main() {
             //      tarball, but no `node`).
             // Ship an empty primer; runtime falls back to network packument
             // fetches.
-            let fallback_names = write_package_blob(&out_dir, &[]);
+            let fallback_names = write_package_blob(&out_dir, &BTreeMap::new());
             write_popular_names_blob(&out_dir, &popular_names_source, &fallback_names);
             return;
         }
@@ -128,7 +123,9 @@ fn main() {
 
     let bytes = std::fs::read(&source)
         .unwrap_or_else(|e| panic!("failed to read primer {}: {e}", source.display()));
-    let fallback_names = write_package_blob(&out_dir, &bytes);
+    let primer: BTreeMap<String, Seed> = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|e| panic!("failed to parse primer {}: {e}", source.display()));
+    let fallback_names = write_package_blob(&out_dir, &primer);
     write_popular_names_blob(&out_dir, &popular_names_source, &fallback_names);
 }
 
@@ -160,8 +157,9 @@ fn generate(manifest_dir: &Path, source: &Path, top: usize) -> bool {
         .parent()
         .and_then(Path::parent)
         .expect("resolver crate lives under crates/aube-resolver");
-    let json = source.with_extension("json");
     std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    // Renamed once complete, for the reason `generate_popular_names` gives.
+    let tmp = source.with_extension("partial.json");
 
     let status = match Command::new("node")
         .arg(workspace.join("scripts/generate-primer.mjs"))
@@ -170,7 +168,7 @@ fn generate(manifest_dir: &Path, source: &Path, top: usize) -> bool {
         .arg("--versions")
         .arg(version_cap().to_string())
         .arg("--out")
-        .arg(&json)
+        .arg(&tmp)
         .status()
     {
         Ok(s) => s,
@@ -200,14 +198,14 @@ fn generate(manifest_dir: &Path, source: &Path, top: usize) -> bool {
             "cargo:warning=scripts/generate-primer.mjs failed; shipping empty primer \
              (runtime falls back to network packument fetches)"
         );
-        let _ = std::fs::remove_file(&json);
+        let _ = std::fs::remove_file(&tmp);
         return false;
     }
 
     generate_popular_names(workspace, manifest_dir);
 
-    compress_json_primer(&json, source);
-    let _ = std::fs::remove_file(json);
+    std::fs::rename(&tmp, source)
+        .unwrap_or_else(|e| panic!("failed to write primer {}: {e}", source.display()));
     true
 }
 
@@ -278,51 +276,55 @@ fn generate_popular_names(workspace: &Path, manifest_dir: &Path) {
     }
 }
 
-fn compress_json_primer(json: &Path, source: &Path) {
-    let input = std::fs::read(json)
-        .unwrap_or_else(|e| panic!("failed to read primer JSON {}: {e}", json.display()));
-    let primer: BTreeMap<String, Seed> = serde_json::from_slice(&input).unwrap();
-    let archived = rkyv::to_bytes::<rkyv::rancor::Error>(&primer).unwrap();
-    let compressed =
-        zstd::stream::encode_all(Cursor::new(archived), primer_compression_level()).unwrap();
-    std::fs::write(source, compressed).unwrap();
-}
-
-fn write_package_blob(out_dir: &Path, compressed: &[u8]) -> Vec<String> {
-    let mut blob = Vec::new();
-    let mut index = Vec::new();
-    if !compressed.is_empty() {
-        let archived = zstd::stream::decode_all(Cursor::new(compressed)).unwrap();
-        let primer =
-            rkyv::from_bytes::<BTreeMap<String, Seed>, rkyv::rancor::Error>(&archived).unwrap();
-        for (name, seed) in primer {
-            let archived = rkyv::to_bytes::<rkyv::rancor::Error>(&seed).unwrap();
-            let compressed =
-                zstd::stream::encode_all(Cursor::new(archived), primer_compression_level())
-                    .unwrap();
-            let offset = blob.len();
-            let len = compressed.len();
-            blob.extend_from_slice(&compressed);
-            index.push((name, offset, len));
+fn write_package_blob(out_dir: &Path, primer: &BTreeMap<String, Seed>) -> Vec<String> {
+    let mut packages = Vec::new();
+    for (name, seed) in primer {
+        let packed = primer_pack::pack(seed);
+        if primer_pack::unpack(name, &packed.body, &packed.fixed).as_ref() == Some(seed) {
+            packages.push((name, packed));
+        } else {
+            println!("cargo:warning=the metadata primer cannot store {name:?}; leaving it out");
         }
     }
-    if primer_required() && index.is_empty() {
+    // One odd package is the registry's data. More than that is a bug here.
+    assert!(
+        packages.len() * 100 >= primer.len() * 99,
+        "the metadata primer can store only {} of {} packages",
+        packages.len(),
+        primer.len()
+    );
+    if primer_required() && packages.is_empty() {
         panic!("metadata primer is required, but the embedded primer is empty");
     }
-    std::fs::write(out_dir.join("primer-packages.bin"), blob).unwrap();
 
-    let mut generated =
-        "static PRIMER_BLOB: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/primer-packages.bin\"));\nstatic PRIMER_INDEX: &[(&str, usize, usize)] = &[\n"
-            .to_string();
-    let fallback_names = index.iter().map(|(name, _, _)| name.clone()).collect();
-    for (name, offset, len) in index {
-        generated.push_str(&format!("    ({name:?}, {offset}, {len}),\n"));
+    // Training fails on too few samples. No dictionary is an empty one.
+    let bodies: Vec<&[u8]> = packages.iter().map(|(_, p)| &p.body[..]).collect();
+    let dictionary = zstd::dict::from_samples(&bodies, DICTIONARY_LEN).unwrap_or_default();
+    let mut compressor =
+        zstd::bulk::Compressor::with_dictionary(COMPRESSION_LEVEL, &dictionary).unwrap();
+    // There is one dictionary, so a frame need not say which.
+    compressor.include_dictid(false).unwrap();
+    let mut blob = Vec::new();
+    let mut entries = Vec::new();
+    for (name, packed) in &packages {
+        let start = blob.len();
+        primer_pack::put_entry(&mut blob, packed, &mut compressor).unwrap();
+        entries.push((name.as_str(), blob.len() - start));
     }
-    generated.push_str(
-        "];\nstatic POPULAR_NAMES_BLOB: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/popular-names.bin\"));\n",
-    );
-    std::fs::write(out_dir.join("primer_index.rs"), generated).unwrap();
-    fallback_names
+    let index = NameIndex::new(entries.iter().copied());
+    let dictionary = zstd::bulk::compress(&dictionary, COMPRESSION_LEVEL).unwrap();
+    std::fs::write(out_dir.join("primer-packages.bin"), blob).unwrap();
+    std::fs::write(out_dir.join("primer-names.bin"), index.names).unwrap();
+    std::fs::write(out_dir.join("primer-dictionary.bin"), dictionary).unwrap();
+    std::fs::write(
+        out_dir.join("primer_index.rs"),
+        format!(
+            "static PRIMER_BLOCKS: &[(u32, u32)] = &{:?};\n",
+            index.blocks
+        ),
+    )
+    .unwrap();
+    packages.into_iter().map(|(name, _)| name.clone()).collect()
 }
 
 /// Emit the popularity corpus, and tell the crate whether what it got is a real
@@ -385,8 +387,7 @@ fn write_popular_names_blob(out_dir: &Path, source: &Path, fallback_names: &[Str
     }
     let joined = names.join("\n");
     let compressed =
-        zstd::stream::encode_all(Cursor::new(joined.as_bytes()), primer_compression_level())
-            .unwrap();
+        zstd::stream::encode_all(Cursor::new(joined.as_bytes()), COMPRESSION_LEVEL).unwrap();
     std::fs::write(out_dir.join("popular-names.bin"), compressed).unwrap();
 }
 
@@ -395,15 +396,4 @@ fn primer_required() -> bool {
         std::env::var("AUBE_REQUIRE_PRIMER").as_deref(),
         Ok("1" | "true" | "TRUE" | "yes" | "YES")
     )
-}
-
-fn primer_compression_level() -> i32 {
-    match std::env::var("PROFILE").as_deref() {
-        Ok("release" | "release-native" | "release-pgo")
-            if std::env::var_os("GITHUB_ACTIONS").is_some() =>
-        {
-            RELEASE_CI_COMPRESSION_LEVEL
-        }
-        _ => FAST_COMPRESSION_LEVEL,
-    }
 }

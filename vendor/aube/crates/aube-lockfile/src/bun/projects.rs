@@ -11,6 +11,9 @@ use aube_util::path::normalize_dep_path;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+/// What bun has for the version of the workspace's root, where a member depends on it.
+pub(super) const ROOT: &str = "root:";
+
 /// What the entries of the project `name` at `path` are listed under: its name, or
 /// `./<name>` when the root's entry of that name is another package. bun refuses a
 /// project without a name, which goes by its path here.
@@ -105,6 +108,7 @@ impl<'a> Projects<'a> {
             .collect();
         members.sort_by(|a, b| a.node.name.cmp(&b.node.name));
 
+        let root = root_manifest.name.as_deref();
         let edges: Vec<BTreeMap<String, String>> = {
             let mut hoisted: BTreeMap<&str, &DirectDep> = BTreeMap::new();
             let placed = |member: &Project<'a>| {
@@ -114,12 +118,12 @@ impl<'a> Projects<'a> {
                 let mut edges = BTreeMap::new();
                 for dep in own {
                     hoisted.entry(&dep.name).or_insert(dep);
-                    edges.extend(edge(graph, &members, dep));
+                    edges.extend(edge(graph, &members, root, dep));
                 }
                 for peer in peers {
                     if !is_served(graph, &hoisted, peer) {
                         hoisted.entry(&peer.name).or_insert(peer);
-                        edges.extend(edge(graph, &members, peer));
+                        edges.extend(edge(graph, &members, root, peer));
                     }
                 }
                 edges
@@ -154,7 +158,7 @@ impl<'a> Projects<'a> {
         });
         let declared: Vec<(String, String)> = declared
             .into_iter()
-            .filter_map(|dep| edge(graph, &members, dep))
+            .filter_map(|dep| edge(graph, &members, root, dep))
             .collect();
         for ((member, scope), edges) in members.iter_mut().zip(scopes).zip(edges) {
             member.scope = scope;
@@ -215,19 +219,22 @@ fn linked_member<'m, 'a>(
     members.iter().find(by_name)
 }
 
-/// `dep` as an edge of the tree: its name and what it resolves to. A link to anything
-/// but a member is written apart.
+/// `dep` as an edge of the tree: its name and what it resolves to. A fresh resolve
+/// leaves one on the root, called `root`, without a package too.
 fn edge(
     graph: &LockfileGraph,
     members: &[Project<'_>],
+    root: Option<&str>,
     dep: &DirectDep,
 ) -> Option<(String, String)> {
-    let target = match linked_member(graph, members, dep) {
-        Some(member) => format!("{}@{}", dep.name, member.node.version),
-        None => match graph.packages.get(&dep.dep_path)?.local_source {
-            Some(LocalSource::Link(_)) => return None,
-            _ => dep.dep_path.clone(),
-        },
+    let target = match (
+        linked_member(graph, members, dep),
+        graph.packages.get(&dep.dep_path),
+    ) {
+        (Some(member), _) => format!("{}@{}", dep.name, member.node.version),
+        (None, Some(package)) => package.dep_path.clone(),
+        (None, None) if root == Some(dep.name.as_str()) => format!("{}@{ROOT}", dep.name),
+        (None, None) => return None,
     };
     Some((dep.name.clone(), target))
 }
@@ -253,7 +260,7 @@ fn is_served(
 
 /// Whether `name` is in `manifest`'s peers and in no other section.
 fn is_only_a_peer(manifest: &PackageJson, name: &str) -> bool {
-    manifest.peer_dependencies.contains_key(name)
+    (manifest.peer_dependencies.contains_key(name) || manifest.peer_dependency_is_optional(name))
         && !manifest.dependencies.contains_key(name)
         && !manifest.dev_dependencies.contains_key(name)
         && !manifest.optional_dependencies.contains_key(name)

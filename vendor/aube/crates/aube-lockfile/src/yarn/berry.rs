@@ -138,22 +138,23 @@ pub(super) fn parse_berry_str(
     // resolution path as the root importer. `member_versions` (name → on-disk
     // version) keys every member's dep_path.
     let project_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let extensions = aube_manifest::yarn_package_extensions(project_dir);
     let mut member_versions: BTreeMap<String, String> = BTreeMap::new();
     let mut member_manifests: Vec<(String, aube_manifest::PackageJson)> = Vec::new();
-    if let Some(workspaces) = &manifest.workspaces {
-        for member_dir in super::discover_workspace_members(project_dir, workspaces.patterns()) {
-            let member_pj_path = project_dir.join(&member_dir).join("package.json");
-            let Ok(member_pj) = aube_manifest::PackageJson::from_path(&member_pj_path) else {
-                continue;
-            };
-            if let Some(name) = &member_pj.name {
-                member_versions.insert(
-                    name.clone(),
-                    member_pj.version.clone().unwrap_or_else(|| "0.0.0".into()),
-                );
-            }
-            member_manifests.push((member_dir, member_pj));
+    let workspaces = manifest.workspaces.as_ref();
+    let patterns = workspaces.map(|it| it.patterns().to_vec());
+    for member_dir in super::discover_workspace_members(project_dir, patterns) {
+        let member_pj_path = project_dir.join(&member_dir).join("package.json");
+        let Ok(member_pj) = aube_manifest::PackageJson::from_path(&member_pj_path) else {
+            continue;
+        };
+        if let Some(name) = &member_pj.name {
+            member_versions.insert(
+                name.clone(),
+                member_pj.version.clone().unwrap_or_else(|| "0.0.0".into()),
+            );
         }
+        member_manifests.push((member_dir, member_pj));
     }
 
     for (key, block) in blocks {
@@ -182,6 +183,18 @@ pub(super) fn parse_berry_str(
                 format!("yarn berry block '{key_str}' has malformed resolution '{resolution}'"),
             )
         })?;
+
+        // Yarn reads a local path relative to the workspace or package that declared
+        // it; aube reads it from the project root, so rebase it.
+        let base_dir = specs
+            .iter()
+            .find_map(|spec| spec_locator(spec))
+            .and_then(|locator| locator_dir(&locator));
+        let local_path = || {
+            let path = strip_hash_fragment(res_body);
+            let path = Path::new(path.split_once("::").map_or(path, |(path, _)| path));
+            rebase_on_workspace(base_dir.as_deref().unwrap_or("."), path)
+        };
 
         // Map the resolution protocol onto aube's data model. `npm:` is
         // the default and the only thing with a conventional
@@ -212,8 +225,13 @@ pub(super) fn parse_berry_str(
                 continue;
             }
             "patch" => match patch_protocol_path(res_body) {
-                PatchSelector::Single(patch_path) => {
-                    patched_dependencies.insert(format!("{res_name}@{version}"), patch_path);
+                PatchSelector::Single { path, in_project } => {
+                    let dir = base_dir.as_deref().filter(|_| !in_project).unwrap_or(".");
+                    let path = rebase_on_workspace(dir, Path::new(&path));
+                    patched_dependencies.insert(
+                        format!("{res_name}@{version}"),
+                        path.to_string_lossy().replace('\\', "/"),
+                    );
                     None
                 }
                 PatchSelector::Skip => {
@@ -242,16 +260,10 @@ pub(super) fn parse_berry_str(
                     ));
                 }
             },
-            "portal" => Some(LocalSource::Portal(PathBuf::from(strip_hash_fragment(
-                res_body,
-            )))),
-            "exec" => Some(LocalSource::Exec(PathBuf::from(strip_hash_fragment(
-                res_body,
-            )))),
+            "portal" => Some(LocalSource::Portal(local_path())),
+            "exec" => Some(LocalSource::Exec(local_path())),
             "file" => Some(file_protocol_source(res_body)),
-            "link" => Some(LocalSource::Link(PathBuf::from(strip_hash_fragment(
-                res_body,
-            )))),
+            "link" => Some(LocalSource::Link(local_path())),
             // Plain HTTP(S) tarball or git-over-HTTPS: berry records
             // the full URL in the spec, which `parse_berry_spec` split
             // into `res_protocol = "https"` and `res_body =
@@ -304,12 +316,6 @@ pub(super) fn parse_berry_str(
         // Berry always pairs registry and local deps by `name@version`
         // at the graph layer, so duplicate names with the same version
         // but different protocols collapse — same as the classic writer.
-        // Yarn reads a `file:` path relative to the workspace or package that
-        // declared it; aube reads it from the project root, so rebase it.
-        let base_dir = specs
-            .iter()
-            .find_map(|spec| spec_locator(spec))
-            .and_then(|locator| locator_dir(&locator));
         let local_source = match (local_source, base_dir.as_deref()) {
             (Some(LocalSource::Tarball(p)), Some(dir)) if res_protocol == "file" => {
                 Some(LocalSource::Tarball(rebase_on_workspace(dir, &p)))
@@ -374,23 +380,50 @@ pub(super) fn parse_berry_str(
                 optional_deps.insert(name, range);
             }
         }
-        let peer_deps_meta = block
+        let mut peer_deps = block.peer_dependencies;
+        let mut peer_deps_meta: BTreeMap<String, crate::PeerDepMeta> = block
             .peer_dependencies_meta
             .into_iter()
             .map(|(name, DepMeta { optional })| (name, crate::PeerDepMeta { optional }))
             .collect();
+        // Yarn locks each package as it was published and applies the project's
+        // `packageExtensions` when it reads the block back. A dependency one adds
+        // is locked under its own descriptor, or the lockfile is out of date.
+        for (_, extension) in extensions
+            .iter()
+            .filter(|(selector, _)| selects(selector, res_name, &version))
+        {
+            for (name, range) in &extension.dependencies {
+                if !raw_deps.contains_key(name) && !optional_deps.contains_key(name) {
+                    raw_deps.insert(name.clone(), range.clone());
+                }
+            }
+            for (name, range) in &extension.peer_dependencies {
+                peer_deps
+                    .entry(name.clone())
+                    .or_insert_with(|| range.clone());
+            }
+            for (name, aube_manifest::YarnPeerMeta { optional }) in
+                &extension.peer_dependencies_meta
+            {
+                let optional = *optional;
+                peer_deps_meta.insert(name.clone(), crate::PeerDepMeta { optional });
+            }
+        }
         let (os, cpu, libc) = block
             .conditions
             .as_deref()
             .map(parse_conditions)
             .unwrap_or_default();
 
-        // Declared ranges — same source as `raw_deps` / `optional_deps`
-        // but kept as the bare range string (no `name@` prefix) so
-        // writers can slot them straight back into the output.
+        // The ranges as the package declares them. Yarn 4 puts its default
+        // protocol before each (`npm:^1.0.0`), which only yarn tells from an
+        // alias (`npm:other@^1.0.0`).
         let mut declared: BTreeMap<String, String> = BTreeMap::new();
         for (n, v) in raw_deps.iter().chain(optional_deps.iter()) {
-            declared.insert(n.clone(), v.clone());
+            let range = v.strip_prefix("npm:");
+            let range = range.filter(|it| aube_util::pkg::split_name_spec(it).1.is_none());
+            declared.insert(n.clone(), range.unwrap_or(v).to_string());
         }
 
         let raw_deps_specs: BTreeMap<String, String> = raw_deps
@@ -408,6 +441,10 @@ pub(super) fn parse_berry_str(
                 LockedPackage {
                     name: res_name.to_string(),
                     version: version.clone(),
+                    version_unrecorded: super::stands_in_for_a_version(
+                        local_source.as_ref(),
+                        &version,
+                    ),
                     integrity: None,
                     yarn_checksum: block.checksum,
                     dependencies: raw_deps_specs,
@@ -415,7 +452,7 @@ pub(super) fn parse_berry_str(
                     os,
                     cpu,
                     libc,
-                    peer_dependencies: block.peer_dependencies,
+                    peer_dependencies: peer_deps,
                     peer_dependencies_meta: peer_deps_meta,
                     dep_path: dep_path.clone(),
                     local_source,
@@ -452,6 +489,9 @@ pub(super) fn parse_berry_str(
             .collect(),
         _ => Vec::new(),
     };
+    // Yarn keys a package by the range its `catalog:` reference names and records
+    // the reference only in the project's own block.
+    let catalogs = aube_manifest::workspace::YarnCatalogs::load(project_dir);
     // The ranges to look an edge up under, likeliest first. Every edge, a
     // manifest's or a package's, goes through this.
     let ranges = |from: Option<(&str, &str)>, name: &str, range: &str| -> Vec<String> {
@@ -462,6 +502,8 @@ pub(super) fn parse_berry_str(
             .into_iter()
             .chain([range.to_string()])
             .chain(other_override.map(str::to_string))
+            .flat_map(|range| [catalogs.range(&range, name).cloned(), Some(range)])
+            .flatten()
             .collect()
     };
     for (spec, dep_path) in unqualified_local {
@@ -763,9 +805,47 @@ pub(super) fn parse_berry_str(
         }
     }
 
+    // Other formats record the entries the projects use. Yarn's doesn't, so a
+    // conversion takes them from here.
+    let mut used_catalogs: BTreeMap<String, BTreeMap<String, crate::CatalogEntry>> =
+        BTreeMap::new();
+    let manifests = std::iter::once((".", manifest))
+        .chain(member_manifests.iter().map(|(dir, pj)| (dir.as_str(), pj)));
+    for (dir, pj) in manifests {
+        let declared = crate::declared_dependencies(
+            pj,
+            &no_ignored,
+            crate::SectionPrecedence::YarnBerry,
+            |_| false,
+        );
+        for (name, range, _) in declared {
+            let Some(catalog) = aube_util::pkg::catalog_name(range) else {
+                continue;
+            };
+            let Some(specifier) = catalogs.range(range, name) else {
+                continue;
+            };
+            // The graph has one default catalog, which can't hold both ranges.
+            if catalogs.split_defaults().any(|(split, ..)| split == name) {
+                continue;
+            }
+            let mut direct = importers[dir].iter().filter(|dep| dep.name == *name);
+            let Some(locked) = direct.next().and_then(|dep| packages.get(&dep.dep_path)) else {
+                continue;
+            };
+            let entry = crate::CatalogEntry {
+                specifier: specifier.clone(),
+                version: locked.version.clone(),
+            };
+            let entries = used_catalogs.entry(catalog.to_string()).or_default();
+            entries.entry(name.clone()).or_insert(entry);
+        }
+    }
+
     Ok(LockfileGraph {
         importers,
         packages,
+        catalogs: used_catalogs,
         patched_dependencies,
         skipped_optional_dependencies: skipped_optional,
         ..Default::default()
@@ -1026,6 +1106,13 @@ pub(super) fn yarn_resolution(
     })
 }
 
+/// Whether a `packageExtensions` key, `name@range`, selects a package.
+fn selects(selector: &str, name: &str, version: &str) -> bool {
+    selector.rsplit_once('@').is_some_and(|(selected, range)| {
+        selected == name && (range == "*" || super::version_satisfies(version, range))
+    })
+}
+
 /// The descriptor yarn binds a range to: a bare path (`./child`) is a
 /// `file:` one, as yarn's file resolver reads it.
 fn local_descriptor(name: &str, range: &str) -> String {
@@ -1045,15 +1132,18 @@ fn workspace_dir(locator: &str) -> Option<String> {
 }
 
 /// The directory a locator names, relative to the project root: a
-/// workspace's own, or a local `file:` directory package's, resolved
-/// through the locator that declared it in turn. `None` for anything else,
+/// workspace's own, or a local `file:` or `portal:` directory package's,
+/// resolved through the locator that declared it in turn. `None` for anything else,
 /// a tarball included.
 fn locator_dir(locator: &str) -> Option<String> {
     if let Some(dir) = workspace_dir(locator) {
         return Some(dir);
     }
     let at = locator.get(1..)?.find('@')? + 1;
-    let body = locator[at + 1..].strip_prefix("file:")?;
+    let reference = &locator[at + 1..];
+    let body = reference
+        .strip_prefix("file:")
+        .or_else(|| reference.strip_prefix("portal:"))?;
     let path = body.split(['#', ':']).next()?;
     if !matches!(file_protocol_source(path), LocalSource::Directory(_)) {
         return None;
@@ -1124,8 +1214,10 @@ pub(super) fn file_protocol_source(body: &str) -> LocalSource {
 
 /// Classification of a Yarn `patch:` selector's real-file list.
 pub(super) enum PatchSelector {
-    /// Exactly one real project patch file to apply.
-    Single(String),
+    /// Exactly one real patch file to apply. Its path starts at the project root
+    /// when written `~/…` (`in_project`), else at the folder of the workspace that
+    /// declares it.
+    Single { path: String, in_project: bool },
     /// No real patch — all `builtin<…>` compat shims, or empty. Skip the entry.
     Skip,
     /// Two or more real patch files in one selector. aube stores one patch
@@ -1160,6 +1252,7 @@ pub(super) fn patch_protocol_path(body: &str) -> PatchSelector {
     let mut reals = selector.split('&').filter_map(|path| {
         // Strip `!`-delimited flags up to the last `!` (Yarn 4.0+).
         let path = path.rsplit_once('!').map_or(path, |(_, p)| p);
+        let in_project = path.starts_with("~/");
         // Strip the `~/` project-root prefix (Yarn 4.0+ `onProject`), or the
         // legacy bare-`~` optional flag (Yarn 3.x, `~builtin<…>`). They never
         // collide: a project path is `~/…` (slash), the flag is `~`+non-slash.
@@ -1171,15 +1264,15 @@ pub(super) fn patch_protocol_path(body: &str) -> PatchSelector {
             path
         };
         let is_builtin = path.starts_with("builtin<") && path.ends_with('>');
-        (!path.is_empty() && !is_builtin).then_some(path)
+        (!path.is_empty() && !is_builtin).then(|| (path.to_string(), in_project))
     });
-    let Some(first) = reals.next() else {
+    let Some((path, in_project)) = reals.next() else {
         return PatchSelector::Skip;
     };
     if reals.next().is_some() {
         return PatchSelector::Multiple;
     }
-    PatchSelector::Single(first.to_string())
+    PatchSelector::Single { path, in_project }
 }
 
 fn patch_spec_path(spec: &str) -> Option<String> {
@@ -1188,7 +1281,7 @@ fn patch_spec_path(spec: &str) -> Option<String> {
         return None;
     }
     match patch_protocol_path(body) {
-        PatchSelector::Single(p) => Some(p),
+        PatchSelector::Single { path, .. } => Some(path),
         PatchSelector::Skip | PatchSelector::Multiple => None,
     }
 }
@@ -1216,7 +1309,8 @@ pub(super) fn strip_hash_fragment(s: &str) -> &str {
 /// carries the subpath its specifier records.
 fn git_source_from_url(url: &str) -> LocalSource {
     let (resolved, subpath) = url.split_once('#').map_or((None, None), |(_, fragment)| {
-        crate::source::parse_git_fragment(fragment)
+        let fragment = crate::source::parse_git_fragment(fragment);
+        (fragment.committish, fragment.subpath)
     });
     LocalSource::Git(GitSource {
         url: strip_commit_hash(url),
@@ -1281,11 +1375,17 @@ pub fn write_berry(
     graph: &LockfileGraph,
     manifest: &aube_manifest::PackageJson,
 ) -> Result<(), Error> {
-    // Collapse peer-context variants to one entry per canonical
-    // `(name, version)` — same as the classic writer. The canonical
-    // key is `name@version`; we need it to look up a package's extra
-    // specifiers in the same map.
-    let canonical = crate::build_canonical_map(graph);
+    let text = render_berry(path, graph, manifest)?;
+    crate::atomic_write_lockfile(path, text.as_bytes(), crate::LockfileKind::YarnBerry)
+}
+
+/// The text [`write_berry`] puts in the file.
+pub(crate) fn render_berry(
+    path: &Path,
+    graph: &LockfileGraph,
+    manifest: &aube_manifest::PackageJson,
+) -> Result<String, Error> {
+    let canonical = super::canonical_packages(path, graph)?;
 
     // Berry's `patch:` protocol keys resolutions by the concrete
     // `name@version`, but the declared patch keys may be ranges / `*` /
@@ -1339,6 +1439,9 @@ pub fn write_berry(
         if !canonical.contains_key(&canonical_key) {
             continue;
         }
+        let entry = aube_util::pkg::catalog_name(range)
+            .and_then(|catalog| graph.catalogs.get(catalog)?.get(&dep.name));
+        let range = entry.map_or(range, |entry| entry.specifier.as_str());
         let manifest_spec = format_berry_spec(&dep.name, range);
         let pkg = canonical.get(&canonical_key).copied().unwrap();
         if patch_spec_matches(&manifest_spec, pkg, &resolved_patched) {
@@ -1357,10 +1460,11 @@ pub fn write_berry(
             let Some(resolved_value) = pkg.dependencies.get(dep_name) else {
                 continue;
             };
-            let target = block_key(crate::npm::child_canonical_key(dep_name, resolved_value));
-            let Some(target_pkg) = canonical.get(&target) else {
+            let target = crate::npm::canonical_child(&canonical, dep_name, resolved_value);
+            let Some(target) = target.map(block_key) else {
                 continue;
             };
+            let target_pkg = canonical[&target];
             let manifest_spec = format_berry_spec(dep_name, range);
             if patch_spec_matches(&manifest_spec, target_pkg, &resolved_patched) {
                 patch_specs.insert(target.clone(), manifest_spec.clone());
@@ -1515,8 +1619,7 @@ pub fn write_berry(
         out.push_str(block);
     }
 
-    crate::atomic_write_lockfile(path, out.as_bytes(), crate::LockfileKind::YarnBerry)?;
-    Ok(())
+    Ok(out)
 }
 
 /// The canonical header-spec used for a berry block's first
@@ -1564,8 +1667,7 @@ fn write_berry_dep_map(
     let resolved: Vec<(&str, String)> = deps
         .iter()
         .filter_map(|(n, v)| {
-            let key = crate::npm::child_canonical_key(n, v);
-            let target = canonical.get(&key)?;
+            let target = canonical[&crate::npm::canonical_child(canonical, n, v)?];
             let spec_body = match &target.local_source {
                 None => {
                     let body = declared.get(n).cloned().unwrap_or_else(|| {
@@ -1639,7 +1741,7 @@ fn write_berry_optional_meta(
 ) {
     let names: Vec<&str> = optional
         .iter()
-        .filter(|(n, v)| canonical.contains_key(&crate::npm::child_canonical_key(n, v)))
+        .filter(|(n, v)| crate::npm::canonical_child(canonical, n, v).is_some())
         .map(|(n, _)| n.as_str())
         .collect();
     if names.is_empty() {

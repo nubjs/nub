@@ -1,5 +1,8 @@
 use crate::semver_util::version_satisfies;
 use crate::{CatalogDetails, Error, Resolver};
+use aube_manifest::catalogs::catalog_range;
+use aube_registry::RegistryPackage;
+use aube_util::named_registry::{plain_version, split_registry_version};
 use std::collections::BTreeMap;
 
 impl Resolver {
@@ -17,17 +20,11 @@ impl Resolver {
         task_name: &str,
         spec: &str,
     ) -> Result<Option<(String, String)>, Error> {
-        let Some(catalog_name) = spec.strip_prefix("catalog:").map(|n| {
-            if n.is_empty() {
-                "default".to_string()
-            } else {
-                n.to_string()
-            }
-        }) else {
+        let Some(catalog_name) = aube_util::pkg::catalog_name(spec).map(str::to_string) else {
             return Ok(None);
         };
         match self.catalogs.get(&catalog_name) {
-            Some(catalog) => match catalog.get(task_name) {
+            Some(catalog) => match catalog_range(spec, task_name, &self.catalogs) {
                 Some(real_range) => {
                     // Catch `catalog:` pointing at another `catalog:`
                     // value. Before this guard, the rewrite ran once
@@ -54,10 +51,10 @@ impl Resolver {
                                  reference, catalogs cannot chain)"
                             ),
                             available: Vec::new(),
-                            chained_value: Some(real_range.clone()),
+                            chained_value: Some(real_range.to_string()),
                         })));
                     }
-                    Ok(Some((catalog_name, real_range.clone())))
+                    Ok(Some((catalog_name, real_range.to_string())))
                 }
                 None => Err(Error::UnknownCatalogEntry(Box::new(CatalogDetails {
                     name: task_name.to_string(),
@@ -84,10 +81,12 @@ impl Resolver {
 /// comes from `resolved_versions` — prefer the entry that satisfies the
 /// catalog range, fall back to any locked version when an override
 /// pushed the only resolution out of range, and fall back to the raw
-/// spec string as a last resort when nothing locked at all.
+/// spec string as a last resort when nothing locked at all. A pnpm lockfile takes
+/// the version from the project that uses the entry, where one does.
 pub(crate) fn materialize_catalog_picks(
     catalog_picks: BTreeMap<String, BTreeMap<String, String>>,
     resolved_versions: &crate::FxHashMap<String, Vec<String>>,
+    asked_package: impl Fn(&str, &str) -> (RegistryPackage, String),
 ) -> BTreeMap<String, BTreeMap<String, aube_lockfile::CatalogEntry>> {
     let mut resolved_catalogs: BTreeMap<String, BTreeMap<String, aube_lockfile::CatalogEntry>> =
         BTreeMap::new();
@@ -95,10 +94,18 @@ pub(crate) fn materialize_catalog_picks(
         let mut out: BTreeMap<String, aube_lockfile::CatalogEntry> = BTreeMap::new();
         for (pkg, spec) in entries {
             let resolved_for_pkg = resolved_versions.get(&pkg);
+            let (package, range) = asked_package(&pkg, &spec);
+            let alias = package.registry().map(|it| it.alias.as_str());
+            let meets = |version: &&String| {
+                let (from, version) = match split_registry_version(version) {
+                    Some((from, version)) => (Some(from), version),
+                    None => (None, version.as_str()),
+                };
+                from == alias && version_satisfies(version, &range)
+            };
             let version = resolved_for_pkg
-                .and_then(|vs| vs.iter().find(|v| version_satisfies(v, &spec)).cloned())
-                .or_else(|| resolved_for_pkg.and_then(|vs| vs.first().cloned()))
-                .unwrap_or_else(|| spec.clone());
+                .and_then(|vs| vs.iter().find(meets).or_else(|| vs.first()))
+                .map_or_else(|| spec.clone(), |it| plain_version(it).to_string());
             out.insert(
                 pkg,
                 aube_lockfile::CatalogEntry {

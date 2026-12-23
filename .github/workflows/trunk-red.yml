@@ -30,6 +30,7 @@ on:  # zizmor: ignore[dangerous-triggers] trunk-only notifier; reads CI conclusi
       - Daily-driver smoke
       - WPT Worker
       - Action smoke
+      - Advisories
       - Compile native package islands
       - Docker image
       - Launcher heal

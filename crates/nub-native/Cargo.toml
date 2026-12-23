@@ -15,9 +15,9 @@
 # must move in BOTH workspaces together.
 #
 # It depends on `crates/nub-cache-key`, `crates/nub-data-formats`,
-# `crates/nub-phantom-core` and `crates/nub-tsconfig` (all of which stay members of
-# the MAIN workspace) via the `../…` path deps below — path deps crossing the
-# workspace boundary. Their manifests inherit nothing from a workspace
+# `crates/nub-package-json`, `crates/nub-phantom-core` and `crates/nub-tsconfig`
+# (all of which stay members of the MAIN workspace) via the `../…` path deps
+# below — path deps crossing the workspace boundary. Their manifests inherit nothing from a workspace
 # (`scripts/cross-manifests.test.mts`), so they parse standalone wherever this
 # workspace is built; here they are just path dependencies that this workspace
 # recompiles under its own unwind profile.
@@ -151,6 +151,8 @@ nub-cache-key = { path = "../nub-cache-key" }
 # The YAML/TOML/JSON5/JSONC parsers, shared with nub-cli so a data import cannot
 # mean one thing at run time and another when compiled.
 nub-data-formats = { path = "../nub-data-formats" }
+# The one reader of every `package.json`, shared with the CLI.
+nub-package-json = { path = "../nub-package-json" }
 # What syntax makes a file an ES module. Its oxc crates are the ones the umbrella pulls in.
 nub-phantom-core = { path = "../nub-phantom-core" }
 # tsconfig discovery / parse / `extends` / `paths` (the get-tsconfig@4.14.0 port),

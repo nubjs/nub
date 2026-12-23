@@ -248,11 +248,14 @@ function stageWindowsLink(srcPath, srcStat, dest) {
 // NUB_SHELL_SUBDIR in crates/nub-cli/src/cli.rs (resolve_bundled_busybox).
 const SHELL_SUBDIR = "nub-sh";
 
+// The builds of that shell a win32 package carries. Must match BUNDLED_SHELLS there.
+const SHELLS = ["busybox-unicode.exe", "busybox.exe"];
+
 // Carry the bundled POSIX shell along with the .exe we just linked.
 //
 // `nub run` executes script bodies through the bundled busybox-w32 `sh`, and the
 // binary resolves it RELATIVE TO ITSELF (cli.rs resolve_bundled_busybox). The win32
-// package lays `busybox.exe` beside `bin/nub.exe`, so that holds — until the .exe is
+// package lays it beside `bin/nub.exe`, so that holds — until the .exe is
 // hardlinked into npm's global bin dir, whose parent has no sidecar, and every
 // `nub run` then dies "bundled POSIX shell (busybox.exe) was not found" (#687).
 //
@@ -263,13 +266,16 @@ const SHELL_SUBDIR = "nub-sh";
 // is not searched by PATH, so it is invisible to command resolution.
 //
 // A missing source is not an error: a NEWER launcher can run against an OLDER platform
-// package that predates the bundled shell (<0.6.0), and those installs never had one.
+// package that predates the bundled shell (<0.6.0) or its Unicode build, and the arm64
+// package has only `busybox.exe`.
 function stageWindowsShell(pkgBinDir, dir) {
-  const from = path.join(pkgBinDir, "busybox.exe");
-  let st; try { st = fs.statSync(from); } catch { return; }
   const into = path.join(dir, SHELL_SUBDIR);
-  try { fs.mkdirSync(into, { recursive: true }); } catch { return; }
-  stageWindowsLink(from, st, path.join(into, "busybox.exe"));
+  for (const shell of SHELLS) {
+    const from = path.join(pkgBinDir, shell);
+    let st; try { st = fs.statSync(from); } catch { continue; }
+    try { fs.mkdirSync(into, { recursive: true }); } catch { return; }
+    stageWindowsLink(from, st, path.join(into, shell));
+  }
 }
 
 // WINDOWS: put a real `<verb>.exe` next to npm's shims, plus the shell it needs.

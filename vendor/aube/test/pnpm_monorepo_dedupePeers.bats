@@ -315,8 +315,8 @@ _require_registry() {
 	# row uniquely identifies the peer context resolved at install
 	# time, matching pnpm-lock.yaml byte shape.
 	#
-	# Aube wires the propagation in `propagate_peer_suffixes_to_ancestors`
-	# (a post-pass after the peer-context fixed-point loop converges).
+	# Aube names a package after its own peers and those of what it depends
+	# on, in `peer_context/name.rs`.
 	# This test guards both the pnpm-parity shape on the importer row
 	# AND the original #6154 bug: dedupe must not strip peer suffixes
 	# from the snapshot key or the dep edge.

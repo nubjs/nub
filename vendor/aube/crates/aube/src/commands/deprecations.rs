@@ -8,10 +8,10 @@
 //! in `package.json` (plus its `pnpm.` / `aube.` nested variants) mutes
 //! matching ranges.
 
-use super::{make_client_for, packument_cache_dir};
+use super::{locked_package, make_client, packument_cache_dir};
 use crate::deprecations::{DeprecationRecord, classify};
-use aube_lockfile::{LockfileGraph, dep_type_label};
-use aube_registry::Packument;
+use aube_lockfile::{LockedPackage, LockfileGraph, dep_type_label};
+use aube_registry::{Packument, RegistryPackage};
 use aube_resolver::is_deprecation_allowed;
 use clx::style;
 use miette::{Context, IntoDiagnostic};
@@ -66,60 +66,60 @@ pub async fn run(args: DeprecationsArgs) -> miette::Result<Option<i32>> {
 
     let allowed = manifest.allowed_deprecated_versions();
 
-    // Packages we need packuments for. Keyed by *registry name* — the
+    // Packages we need packuments for. By the *registry name* — the
     // real name behind an npm-alias, since `"my-lodash": "npm:lodash@^4"`
     // would 404 a packument fetch under `my-lodash`. In direct-only
     // mode we narrow to the names actually listed by importers (via
     // their dep_path → LockedPackage lookup), which already correctly
     // picks up aliased direct deps.
-    let target_registry_names: BTreeSet<String> = if args.transitive {
-        graph
-            .packages
-            .values()
-            .filter(|p| p.local_source.is_none())
-            .map(|p| p.registry_name().to_string())
-            .collect()
+    let locked: Vec<&LockedPackage> = if args.transitive {
+        graph.packages.values().collect()
     } else {
-        graph
-            .importers
-            .values()
-            .flat_map(|deps| deps.iter())
+        let direct = graph.importers.values().flatten();
+        direct
             .filter_map(|d| graph.packages.get(&d.dep_path))
-            .filter(|p| p.local_source.is_none())
-            .map(|p| p.registry_name().to_string())
             .collect()
     };
+    let client = Arc::new(make_client(&cwd));
+    let mut targets: BTreeSet<RegistryPackage> = BTreeSet::new();
+    for pkg in locked.into_iter().filter(|p| p.local_source.is_none()) {
+        match locked_package(&client, pkg) {
+            Ok(package) => {
+                targets.insert(package);
+            }
+            Err(e) => eprintln!("warn: {e}"),
+        }
+    }
 
-    if target_registry_names.is_empty() {
+    if targets.is_empty() {
         return emit_empty(args.json, args.exit_code, args.transitive);
     }
 
-    let declared = graph.importers.values().flatten();
-    let declared = declared.filter_map(|dep| Some((dep.name.as_str(), dep.specifier.as_deref()?)));
-    let client = Arc::new(make_client_for(&cwd, declared));
     let cache_dir = packument_cache_dir();
 
     // Parallel packument fetch. Failures are per-name — one unreachable
     // package shouldn't sink the whole report.
     let mut set = tokio::task::JoinSet::new();
-    for name in &target_registry_names {
+    for package in &targets {
         let client = client.clone();
         let cache_dir = cache_dir.clone();
-        let name = name.clone();
+        let package = package.clone();
         set.spawn(async move {
-            let result = client.fetch_packument_cached(&name, &cache_dir).await;
-            (name, result)
+            let result = client.fetch_packument_cached(&package, &cache_dir).await;
+            (package, result)
         });
     }
-    let mut packuments: HashMap<String, Packument> =
-        HashMap::with_capacity(target_registry_names.len());
+    let mut packuments: HashMap<RegistryPackage, Packument> = HashMap::with_capacity(targets.len());
     while let Some(res) = set.join_next().await {
-        let (name, result) = res.into_diagnostic().wrap_err("packument fetch panicked")?;
+        let (package, result) = res.into_diagnostic().wrap_err("packument fetch panicked")?;
         match result {
             Ok(p) => {
-                packuments.insert(name, p);
+                packuments.insert(package, p);
             }
-            Err(e) => eprintln!("warn: failed to fetch packument for {name}: {e}"),
+            Err(e) => {
+                let name = package.name();
+                eprintln!("warn: failed to fetch packument for {name}: {e}");
+            }
         }
     }
 
@@ -127,16 +127,17 @@ pub async fn run(args: DeprecationsArgs) -> miette::Result<Option<i32>> {
     // preserves lockfile order and honors dedupe on (name, version).
     // `registry_name()` is what keys the packument map; `pkg.name` is
     // what the user sees and what `allowedDeprecatedVersions` matches.
-    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut records: Vec<DeprecationRecord> = Vec::new();
     for pkg in graph.packages.values() {
         if pkg.local_source.is_some() {
             continue;
         }
-        if !seen.insert((pkg.name.clone(), pkg.version.clone())) {
+        if !seen.insert(pkg.source_key()) {
             continue;
         }
-        let Some(packument) = packuments.get(pkg.registry_name()) else {
+        let package = locked_package(&client, pkg).ok();
+        let Some(packument) = package.and_then(|package| packuments.get(&package)) else {
             continue;
         };
         let Some(version_meta) = packument.versions.get(&pkg.version) else {

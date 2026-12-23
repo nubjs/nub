@@ -1,4 +1,4 @@
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
@@ -56,6 +56,16 @@ pub(super) async fn rebuild_project(
     packages: &[String],
     importers: Option<&[String]>,
 ) -> miette::Result<()> {
+    rebuild_with(project_dir, packages, importers, &BTreeSet::new()).await
+}
+
+/// [`rebuild_project`], and what is at the dep paths `moved` as well.
+async fn rebuild_with(
+    project_dir: &Path,
+    packages: &[String],
+    importers: Option<&[String]>,
+    moved: &BTreeSet<String>,
+) -> miette::Result<()> {
     let selected = if packages.is_empty() {
         None
     } else {
@@ -78,7 +88,7 @@ pub(super) async fn rebuild_project(
     };
     let files = crate::commands::FileSources::load(&cwd);
     let (workspace, raw_workspace) = aube_manifest::workspace::load_both(&cwd)
-        .into_diagnostic()
+        .map_err(miette::Report::new)
         .wrap_err("failed to load workspace config")?;
     let env_snapshot = aube_settings::values::capture_env();
     let settings_ctx = files.ctx(&raw_workspace, &env_snapshot, &[]);
@@ -127,7 +137,7 @@ pub(super) async fn rebuild_project(
         // installed only for an unselected project stays out.
         let closure = importers.map(|importers| {
             let selection = crate::state::read_dep_selection(&cwd);
-            let installed = graph.filter_deps(|dep| selection.keeps(dep));
+            let installed = selection.select(&graph);
             importers_dep_closure(&installed, importers)
         });
         // What to build, by dep path. A name is the in-tree one (the alias when
@@ -137,10 +147,11 @@ pub(super) async fn rebuild_project(
             .packages
             .iter()
             .filter(|(dep_path, pkg)| {
-                selected
-                    .as_ref()
-                    .is_none_or(|names| names.contains(&pkg.name))
-                    && closure.as_ref().is_none_or(|only| only.contains(*dep_path))
+                moved.contains(*dep_path)
+                    || selected
+                        .as_ref()
+                        .is_none_or(|names| names.contains(&pkg.name))
+                        && closure.as_ref().is_none_or(|only| only.contains(*dep_path))
             })
             .map(|(dep_path, _)| dep_path.clone())
             .collect();
@@ -153,6 +164,9 @@ pub(super) async fn rebuild_project(
             aube_settings::resolved::dangerously_allow_all_builds(&settings_ctx),
         );
         for warning in warnings {
+            eprintln!("warn: {warning}");
+        }
+        for warning in aube_manifest::workspace::unenforced_settings(settings_ctx.workspace_yaml) {
             eprintln!("warn: {warning}");
         }
 
@@ -202,7 +216,9 @@ pub(super) async fn rebuild_project(
                 == aube_scripts::AllowDecision::Allow
         };
         // The packages this project builds, by whether they are built.
-        let builds = |built: bool| -> miette::Result<BTreeSet<String>> {
+        let builds = |graph: &aube_lockfile::LockfileGraph,
+                      built: bool|
+         -> miette::Result<BTreeSet<String>> {
             let mut found = BTreeSet::new();
             for (dep_path, pkg) in &graph.packages {
                 let dir = dir_of(dep_path, pkg);
@@ -215,7 +231,7 @@ pub(super) async fn rebuild_project(
             }
             Ok(found)
         };
-        let built_before = builds(true)?;
+        let built_before = builds(&graph, true)?;
 
         if policy.has_any_allow_rule() || default_trust_floor.may_allow_any() {
             let child_concurrency =
@@ -266,6 +282,26 @@ pub(super) async fn rebuild_project(
                 if misplaced(&targets).is_some() {
                     let scripts = super::LifecycleScripts::resolve(&settings_ctx);
                     relink_to_build(&cwd, &manifest, &modules_dir_name, scripts).await?;
+                    // The install before this one can have linked a git package under
+                    // another key than its lockfile gives it, and the build runs where
+                    // the package is now.
+                    let relinked =
+                        super::install::parse_installed_graph(project_dir, &project_manifest, true)
+                            .map_err(miette::Report::new)
+                            .wrap_err("failed to parse lockfile")?;
+                    if !relinked.packages.keys().eq(graph.packages.keys()) {
+                        // As below, what was built and moved along with a target.
+                        let was_built: HashSet<&str> = built_before
+                            .iter()
+                            .map(|dep_path| graph.packages[dep_path].name.as_str())
+                            .collect();
+                        let mut moved = builds(&relinked, false)?;
+                        moved.retain(|dep_path| {
+                            was_built.contains(relinked.packages[dep_path].name.as_str())
+                        });
+                        return Box::pin(rebuild_with(project_dir, packages, importers, &moved))
+                            .await;
+                    }
                     if let Some(pkg) = misplaced(&targets) {
                         return Err(miette!(
                             code = aube_codes::errors::ERR_AUBE_REBUILD_NEEDS_INSTALL,
@@ -278,7 +314,7 @@ pub(super) async fn rebuild_project(
                     // The path of a package names what it depends on, so one
                     // that was built can have moved along with a target, and
                     // left its build behind.
-                    targets.extend(&builds(false)? & &built_before);
+                    targets.extend(&builds(&graph, false)? & &built_before);
                 }
             }
             let prefer_symlinked_executables =
@@ -320,7 +356,9 @@ pub(super) async fn rebuild_project(
                         // `rebuild` means "run scripts again"; readonly
                         // cache may not write, but it must not restore and
                         // skip the script work either.
-                        if aube_settings::resolved::side_effects_cache_readonly(&settings_ctx) {
+                        if super::install::settings::resolve_side_effects_cache_readonly(
+                            &settings_ctx,
+                        ) {
                             super::install::SideEffectsCacheConfig::RunAgain {
                                 node_version: node_version.as_deref(),
                             }

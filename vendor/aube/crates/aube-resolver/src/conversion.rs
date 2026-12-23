@@ -1,0 +1,264 @@
+//! What a lockfile converted from another package manager's records of the project's
+//! overrides.
+
+use crate::Resolver;
+use crate::local_source::{is_non_registry_specifier, source_matches_declaration};
+use crate::semver_util::version_satisfies;
+use aube_lockfile::{LockedPackage, LockfileGraph, LockfileKind, SectionPrecedence};
+use aube_manifest::PackageJson;
+use aube_util::overrides::{OverrideRule, OverrideSelection, Segment, compile};
+use std::collections::BTreeMap;
+
+/// A dependency in a lockfile: who asks for it, with what range, and what it got.
+struct Edge<'a> {
+    asker: (&'a str, &'a str),
+    range: Option<&'a str>,
+    locked: &'a LockedPackage,
+}
+
+/// The dependencies on `name` of the packages in `graph` and of `projects`.
+fn edges_to<'a>(
+    graph: &'a LockfileGraph,
+    projects: &'a [(String, PackageJson)],
+    name: &str,
+) -> Vec<Edge<'a>> {
+    let packages = graph.packages.values().filter_map(|asker| {
+        Some(Edge {
+            asker: (&asker.name, &asker.version),
+            range: asker.declared_dependencies.get(name).map(String::as_str),
+            locked: graph.dependency(asker, name)?,
+        })
+    });
+    let direct = projects.iter().flat_map(|(path, manifest)| {
+        let asker = [&manifest.name, &manifest.version];
+        let [project, version] = asker.map(|it| it.as_deref().unwrap_or_default());
+        let deps = graph.importers.get(path).into_iter().flatten();
+        deps.filter(|dep| dep.name == name).filter_map(move |dep| {
+            Some(Edge {
+                asker: (project, version),
+                range: dep.specifier.as_deref(),
+                locked: graph.packages.get(&dep.dep_path)?,
+            })
+        })
+    });
+    packages.chain(direct).collect()
+}
+
+impl Resolver {
+    /// Whether `locked` is what the override value `value` asks for. `-` asks for nothing.
+    fn answers(&self, graph: &LockfileGraph, locked: &LockedPackage, value: &str) -> bool {
+        if value == "-" {
+            return false;
+        }
+        let value = &self.with_path_protocol(value.to_string());
+        if is_non_registry_specifier(value) {
+            let held = locked.local_source.as_ref();
+            return held.is_some_and(|held| source_matches_declaration(held, value));
+        }
+        graph.may_be_pick(locked, value)
+    }
+
+    /// Whether `graph` locks what `rules`, the overrides of one package, pick.
+    fn follows(
+        &self,
+        graph: &LockfileGraph,
+        projects: &[(String, PackageJson)],
+        rules: &[&OverrideRule],
+    ) -> bool {
+        let Some(rule) = rules.first() else {
+            return true;
+        };
+        let edges = edges_to(graph, projects, &rule.target.name);
+        let within = |segment: &Segment, version: &str| {
+            let range = segment.version_req.as_deref();
+            range.is_none_or(|range| version_satisfies(version, range))
+        };
+        // Which dependencies are further below a package takes a walk from every project.
+        // So what such a rule asks for may be what any of them got, and will do for each.
+        let (near, far): (Vec<&OverrideRule>, Vec<_>) = rules
+            .iter()
+            .copied()
+            .filter(|rule| rule.replacement.is_some())
+            .partition(|rule| rule.block.is_empty() && rule.parents.len() < 2);
+        fn parent(rule: &OverrideRule) -> Option<&Segment> {
+            rule.parents.first().filter(|it| !it.is_wildcard())
+        }
+        let claims = |rule: &OverrideRule, edge: &Edge| {
+            parent(rule).is_none_or(|it| it.name == edge.asker.0 && within(it, edge.asker.1))
+                && match edge.range {
+                    Some(range) => self.override_selection.claims(rule, range),
+                    None => within(&rule.target, &edge.locked.version),
+                }
+        };
+        let gives = |rule: &&OverrideRule, edge: &Edge| {
+            let value = rule.replacement.as_deref();
+            value.is_some_and(|value| self.answers(graph, edge.locked, value))
+        };
+        let answered = |edge: &Edge| {
+            let mut deciding: Vec<_> = near.iter().filter(|rule| claims(rule, edge)).collect();
+            // One for a parent goes before one for every dependent.
+            if deciding.iter().any(|rule| parent(rule).is_some()) {
+                deciding.retain(|rule| parent(rule).is_some());
+            }
+            deciding.is_empty()
+                || deciding
+                    .into_iter()
+                    .chain(&far)
+                    .any(|rule| gives(rule, edge))
+        };
+        let given = |edge: &Edge| near.iter().chain(&far).any(|rule| gives(rule, edge));
+        let reached = far.is_empty() || edges.is_empty() || edges.iter().any(given);
+        reached && edges.iter().all(answered)
+    }
+
+    /// Record in `graph`, read from another format for one of `kind`, the overrides in
+    /// force now, those of `projects`' new package manager.
+    ///
+    /// The locked versions don't follow one that the package manager before didn't
+    /// read. It stays out, so that a frozen install refuses the lockfile rather than
+    /// taking it for up to date. Returns the keys of those. What `graph` has recorded
+    /// itself, it follows.
+    ///
+    /// pnpm's format has an override's value as the specifier of a direct dependency it
+    /// decides, every other what the project declares. One that is neither shows that
+    /// the lockfile was out of date before, and stays.
+    pub fn record_overrides(
+        &self,
+        graph: &mut LockfileGraph,
+        kind: LockfileKind,
+        projects: &[(String, PackageJson)],
+    ) -> Vec<String> {
+        let mut recorded = self.recorded_overrides();
+        let rules = compile(&recorded);
+        let mut by_target: BTreeMap<&str, Vec<&OverrideRule>> = BTreeMap::new();
+        for rule in &rules {
+            by_target.entry(&rule.target.name).or_default().push(rule);
+        }
+        let before = compile(&graph.overrides);
+        by_target.retain(|name, rules| {
+            let had = before.iter().filter(|rule| rule.target.name == *name);
+            !had.eq(rules.iter().copied()) && !self.follows(graph, projects, rules)
+        });
+        let unmet: Vec<String> = rules
+            .iter()
+            .filter(|rule| by_target.contains_key(rule.target.name.as_str()))
+            .map(|rule| rule.raw_key.clone())
+            .filter(|key| !key.is_empty())
+            .collect();
+        recorded.retain(|key, _| !unmet.contains(key));
+        graph.overrides = recorded;
+
+        let keeps_values = matches!(kind, LockfileKind::Aube | LockfileKind::Pnpm);
+        let precedence = SectionPrecedence::of(kind);
+        let blocks = self.project_blocks(projects);
+        for (path, manifest) in projects {
+            let (none, ignored) = Default::default();
+            let blocks = blocks.get(path).unwrap_or(&none);
+            let precedence = precedence.for_importer(path);
+            let declared: BTreeMap<_, _> =
+                aube_lockfile::declared_dependencies(manifest, &ignored, precedence, |_| false)
+                    .map(|(name, range, _)| (name, range))
+                    .collect();
+            let mut deps = graph.importers.remove(path).unwrap_or_default();
+            for dep in &mut deps {
+                let declared = declared.get(&dep.name).copied();
+                if let Some(range) = declared {
+                    // A lockfile of Yarn 2 and later is read without one.
+                    dep.specifier.get_or_insert_with(|| range.clone());
+                }
+                let declared = declared.or_else(|| manifest.peer_dependencies.get(&dep.name));
+                let Some((declared, specifier)) = declared.zip(dep.specifier.as_mut()) else {
+                    continue;
+                };
+                // Whichever pnpm wrote it.
+                let records = |value: &str| {
+                    let mut all = OverrideSelection::ALL.iter();
+                    all.any(|pnpm| pnpm.records(specifier, value, path))
+                };
+                let is_value = |rule: &OverrideRule| {
+                    let value = rule.replacement.as_deref();
+                    rule.target.name == dep.name && value.is_some_and(records)
+                };
+                if before.iter().any(is_value) {
+                    specifier.clone_from(declared);
+                }
+                if keeps_values
+                    && specifier == declared
+                    && let Some(value) =
+                        self.override_of((path, manifest), blocks, &dep.name, declared)
+                {
+                    let catalog = self.resolve_catalog_spec(&dep.name, value).ok().flatten();
+                    let range = catalog.as_ref().map_or(value, |(_, range)| range);
+                    let locked = graph.packages.get(&dep.dep_path);
+                    if locked.is_some_and(|locked| self.answers(graph, locked, range)) {
+                        *specifier = self.override_specifier(range, path);
+                    }
+                }
+            }
+            graph.importers.insert(path.clone(), deps);
+        }
+        unmet
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lockfile_follows_an_override_where_every_dependency_it_claims_got_its_value() {
+        let package = |name: &str, version: &str, leaf: Option<(&str, &str)>| {
+            let (declared, locked) = leaf.unzip();
+            let edge = |to: Option<&str>| to.map(|to| ("leaf".to_string(), to.to_string()));
+            let package = LockedPackage {
+                name: name.into(),
+                version: version.into(),
+                dependencies: edge(locked).into_iter().collect(),
+                declared_dependencies: edge(declared).into_iter().collect(),
+                ..Default::default()
+            };
+            (format!("{name}@{version}"), package)
+        };
+        let graph = LockfileGraph {
+            packages: BTreeMap::from([
+                package("one", "1.0.0", Some(("^1.0.0", "2.0.0"))),
+                package("two", "1.0.0", Some(("^3.0.0", "3.0.0"))),
+                package("three", "1.0.0", None),
+                package("leaf", "2.0.0", None),
+                package("leaf", "3.0.0", None),
+            ]),
+            ..Default::default()
+        };
+        let registry = aube_registry::client::RegistryClient::new("http://127.0.0.1:1/");
+        let resolver = Resolver::new(std::sync::Arc::new(registry));
+        for (overrides, expected) in [
+            (&[("leaf", "2.0.0")][..], false),
+            (&[("leaf", ">=2.0.0")], true),
+            (&[("leaf", "latest")], true),
+            (&[("leaf", "file:../leaf")], false),
+            (&[("leaf", "npm:other@2.0.0")], false),
+            (&[("leaf", "-")], false),
+            (&[("three>leaf", "-")], true),
+            (&[("one>leaf", "2.0.0")], true),
+            (&[("two>leaf", "2.0.0")], false),
+            (&[("two@^2>leaf", "2.0.0")], true),
+            (&[("leaf@^1", "2.0.0")], true),
+            (&[("leaf@^3", "2.0.0")], false),
+            (&[("two>**>leaf", "3.0.0")], true),
+            (&[("two>**>leaf", "1.0.0")], false),
+            (&[("three>**>gone", "1.0.0")], true),
+            (&[("one>leaf", "2.0.0"), ("two>leaf", "3.0.0")], true),
+            (&[("one>leaf", "3.0.0"), ("two>leaf", "2.0.0")], false),
+            (&[("leaf", "3.0.0"), ("one>leaf", "2.0.0")], true),
+            (&[("leaf", ">=2.0.0"), ("two>leaf", "2.0.0")], false),
+            (&[("leaf", "2.0.0"), ("two>**>leaf", "3.0.0")], true),
+        ] {
+            let raw = overrides.iter();
+            let raw = raw.map(|(selector, value)| (selector.to_string(), value.to_string()));
+            let rules = compile(&raw.collect());
+            let of_target: Vec<_> = rules.iter().filter(|it| !it.raw_key.is_empty()).collect();
+            let got = resolver.follows(&graph, &[], &of_target);
+            assert_eq!(got, expected, "{overrides:?}");
+        }
+    }
+}

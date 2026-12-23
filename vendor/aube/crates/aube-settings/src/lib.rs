@@ -19,9 +19,11 @@
 //! hand-maintain a getter whose spelling can drift from
 //! `settings.toml`.
 
+pub mod inherit;
 pub mod meta;
 pub mod values;
 
+pub use inherit::Heir;
 pub use meta::{
     SettingMeta, all, find, is_layout_npmrc_key, is_supported, npmrc_base_key, unsupported_advice,
     unsupported_for_key,

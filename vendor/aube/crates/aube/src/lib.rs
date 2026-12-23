@@ -387,6 +387,15 @@ pub fn silence_own_output() -> OwnOutputSilencer {
     OwnOutputSilencer { _stderr: stderr }
 }
 
+/// `--color` / `--no-color` for a host that decides on color itself: `console`
+/// and `miette` otherwise ask the terminal and the environment.
+pub fn set_color(on: bool) {
+    console::set_colors_enabled(on);
+    console::set_colors_enabled_stderr(on);
+    let handler = move || Box::new(miette::MietteHandlerOpts::new().color(on).build());
+    let _ = miette::set_hook(Box::new(move |_| handler()));
+}
+
 // Commands are listed in alphabetical order; validated by
 // `cli_ordering_tests::test_cli_ordering`. Per-command arg fields are
 // similarly sorted: positional first, then short flags by short option,
@@ -1513,6 +1522,7 @@ async fn run_install_command(
         }
         crate::dirs::set_cwd(&root)?;
     }
+    args.cache.install_overrides();
     args.network.install_overrides();
     args.lockfile.install_overrides();
     args.virtual_store.install_overrides();
@@ -1526,13 +1536,13 @@ async fn run_install_command(
     let cwd = crate::dirs::workspace_or_project_root()?;
     let files = commands::FileSources::load(&cwd);
     let raw_ws = aube_manifest::workspace::load_raw(&cwd)
-        .into_diagnostic()
+        .map_err(miette::Report::new)
         .wrap_err("failed to load workspace config")?;
     let env = aube_settings::values::capture_env();
     let cli_flags = args.to_cli_flag_bag(global_frozen, global_gvs);
     let ctx = files.ctx(&raw_ws, &env, &cli_flags);
-    let yaml_prefer_frozen = aube_settings::resolved::prefer_frozen_lockfile(&ctx);
-    let mut opts = args.into_options(global_frozen, yaml_prefer_frozen, cli_flags, env);
+    let configured = commands::install::FrozenOverride::configured(&ctx);
+    let mut opts = args.into_options(global_frozen, configured, cli_flags, env);
     opts.workspace_filter = filter;
     commands::install::run(opts).await?;
     Ok(())

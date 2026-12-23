@@ -18,7 +18,12 @@
 //!
 //! This module stays intentionally small: no reading of config, no
 //! serde, just the matcher and host detection. Configuration lives on
-//! the `Resolver`, which calls [`is_supported`] during filtering.
+//! the `Resolver`, which calls [`is_supported`] during filtering, and on
+//! [`OptionalFilter`], which trims a finished graph to what this host installs.
+
+use crate::FxHashSet;
+use aube_lockfile::{DepType, LockedPackage, LockfileGraph, RequiredElsewhere, resolve_dep_edge};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// User-declared override for the host triple used when filtering
 /// optional dependencies. Missing arrays fall back to the host; the
@@ -229,107 +234,169 @@ pub fn is_supported(
     false
 }
 
-/// Remove optional dependencies that fail the platform check or appear in the
-/// ignore list from a parsed `LockfileGraph`, then garbage-collect any packages
-/// that become unreachable from the surviving importers.
+/// Which dependencies an install leaves out of `node_modules`: optional ones,
+/// and in a Bun or Yarn project required ones too. The lockfile records them all
+/// the same, for the hosts that can run them.
 ///
-/// Used by the install-from-lockfile path, where the resolver's inline
-/// filter never runs: the lockfile carries os/cpu/libc per package so
-/// aube can re-check on every platform without reparsing packuments.
-///
-/// Root and transitive optional edges are inspected directly. Any package that
-/// becomes unreachable after optional-edge pruning is removed by the GC pass.
-pub fn filter_graph(
-    graph: &mut aube_lockfile::LockfileGraph,
-    supported: &SupportedArchitectures,
-    ignored: &std::collections::BTreeSet<String>,
-) {
-    use crate::FxHashSet;
-    use aube_lockfile::DepType;
+/// Every pass over one install's graph takes the same filter: a shared-store
+/// entry is named for the packages under it, so two passes that disagree on
+/// one package would store its dependents twice.
+#[derive(Debug, Clone, Default)]
+pub struct OptionalFilter {
+    pub supported: SupportedArchitectures,
+    pub required: RequiredElsewhere,
+    /// `ignoredOptionalDependencies`.
+    pub ignored: BTreeSet<String>,
+    /// The Node a package's `engines.node` has to admit, or `None` not to ask.
+    pub node_version: Option<String>,
+}
 
-    let is_mismatched =
-        |pkg: &aube_lockfile::LockedPackage| !is_supported(&pkg.os, &pkg.cpu, &pkg.libc, supported);
+impl OptionalFilter {
+    /// Whether a package can run here, by its own manifest.
+    pub fn fits(
+        &self,
+        os: &[String],
+        cpu: &[String],
+        libc: &[String],
+        engines: &BTreeMap<String, String>,
+    ) -> bool {
+        is_supported(os, cpu, libc, &self.supported)
+            && self.node_answer(engines).is_none_or(|(_, met)| met)
+    }
 
-    // 1. Drop root optional deps by name or by platform.
-    for deps in graph.importers.values_mut() {
-        deps.retain(|dep| {
-            if dep.dep_type != DepType::Optional {
+    /// Whether a dependency on `pkg` brings it into `node_modules`.
+    fn installs(&self, pkg: &LockedPackage, optional: bool) -> bool {
+        if optional {
+            return self.fits(&pkg.os, &pkg.cpu, &pkg.libc, &pkg.engines);
+        }
+        let libc: &[String] = match (self.required, &pkg.local_source) {
+            (RequiredElsewhere::Installed, _) | (RequiredElsewhere::LeftOutAsInBun, Some(_)) => {
                 return true;
             }
-            if ignored.contains(&dep.name) {
-                return false;
-            }
-            !matches!(graph.packages.get(&dep.dep_path), Some(pkg) if is_mismatched(pkg))
-        });
+            (RequiredElsewhere::LeftOut, _) => &pkg.libc,
+            (RequiredElsewhere::LeftOutAsInBun, None) => &[],
+        };
+        is_supported(&pkg.os, &pkg.cpu, libc, &self.supported)
     }
 
-    // 2. Drop transitive optional deps by name or platform. The pnpm parser
-    // mirrors active optional edges into `dependencies`, so remove that edge
-    // whenever the optional edge is filtered.
-    let package_keys: FxHashSet<String> = graph.packages.keys().cloned().collect();
-    let mismatched_packages: FxHashSet<String> = graph
-        .packages
-        .iter()
-        .filter(|(_, pkg)| is_mismatched(pkg))
-        .map(|(dep_path, _)| dep_path.clone())
-        .collect();
-    for pkg in graph.packages.values_mut() {
-        let mut removed = Vec::new();
-        pkg.optional_dependencies.retain(|name, tail| {
-            // Resolve through every reader convention (incl. the
-            // git/remote-tarball `name@url+<hash>` form) so a
-            // platform-mismatched optional git/tarball child is actually
-            // pruned here rather than surviving until the GC pass below.
-            let child_is_mismatched =
-                match aube_lockfile::resolve_dep_edge(name, tail, |k| package_keys.contains(k)) {
-                    Some(child_key) => mismatched_packages.contains(&child_key),
-                    None => false,
-                };
-            let keep = !ignored.contains(name) && !child_is_mismatched;
-            if !keep {
-                removed.push(name.clone());
-            }
-            keep
-        });
-        for name in removed {
-            pkg.dependencies.remove(&name);
-        }
+    /// The Node range a package asks for, and whether the Node here meets it.
+    fn node_answer<'a>(&self, engines: &'a BTreeMap<String, String>) -> Option<(&'a str, bool)> {
+        let range = engines.get("node")?;
+        let node = self.node_version.as_deref()?;
+        Some((range, aube_semver::meets_engine(node, range)))
     }
+}
 
-    // 2b. Sever `bundleDependencies` edges. A bundled dep ships *inside*
-    //     its parent's tarball along with that dep's entire closure, so
-    //     it is materialized from the parent's extracted tree — never
-    //     fetched or linked as a standalone node (this is exactly what
-    //     npm records `inBundle` for). But npm's lockfile still
-    //     enumerates the bundled subtree with live `dependencies` edges,
-    //     so without cutting the parent→bundle edge the GC walk below
-    //     keeps the whole closure and the fetch/link path promotes it to
-    //     first-class nodes: redundant standalone copies online, and a
-    //     fatal `--offline` miss on any bundled child not in cache.
-    //     Cutting the edge per the parent's own `bundled_dependencies`
-    //     is context-correct (a legitimate non-bundled consumer of the
-    //     same name keeps its edge) and lets the GC prune the now-
-    //     unreachable closure — the same shape as the optional-edge
-    //     pruning above. The fresh-resolve path already skips these via
-    //     the packument's `bundledDependencies`; this is its frozen-
-    //     restore counterpart. (v1 lockfiles carry no parent-level
-    //     `bundleDependencies`; the npm reader reconstructs it from the
-    //     nested `bundled:true` children so this edge cut fires there
-    //     too.)
+/// Drop the dependencies `filter` leaves out, and everything only they needed.
+///
+/// Under [`RequiredElsewhere::Installed`] a package that doesn't fit is installed
+/// anyway once an installed package requires it, and every link to it then stays,
+/// as in pnpm 11 and 12. npm would sooner drop the whole optional branch the
+/// requirement sits in.
+///
+/// Returns every `engines.node` range an optional dependency was checked
+/// against, and whether the Node met it. A Node that answers one of them
+/// differently installs another tree.
+pub fn filter_graph(graph: &mut LockfileGraph, filter: &OptionalFilter) -> BTreeMap<String, bool> {
+    // A bundled dependency ships inside its parent's tarball with its whole
+    // closure, so it is never fetched or linked on its own. npm's lockfile
+    // lists that closure with live edges all the same, and following them
+    // would install a second copy, or fail offline for want of one. Cutting
+    // the edge at the parent that bundles it leaves another package's own
+    // dependency on the same name alone. (A v1 lockfile has no
+    // `bundleDependencies`; the npm reader rebuilds it from the nested
+    // `bundled: true` entries.)
     for pkg in graph.packages.values_mut() {
-        if pkg.bundled_dependencies.is_empty() {
-            continue;
-        }
-        let bundled = pkg.bundled_dependencies.clone();
-        for name in &bundled {
+        for name in &pkg.bundled_dependencies {
             pkg.dependencies.remove(name);
             pkg.optional_dependencies.remove(name);
         }
     }
 
-    // 3. Garbage-collect unreachable packages by walking from the
-    //    surviving roots.
+    let installed = installed_packages(graph, filter);
+    let mut answers = BTreeMap::new();
+    let mut leaves_out = |name: &str, key: &str, optional: bool| {
+        if optional && filter.ignored.contains(name) {
+            return true;
+        }
+        let Some(pkg) = graph.packages.get(key) else {
+            return false;
+        };
+        if optional
+            && is_supported(&pkg.os, &pkg.cpu, &pkg.libc, &filter.supported)
+            && let Some((range, met)) = filter.node_answer(&pkg.engines)
+        {
+            answers.insert(range.to_string(), met);
+        }
+        !installed.contains(key)
+    };
+    for deps in graph.importers.values_mut() {
+        deps.retain(|dep| !leaves_out(&dep.name, &dep.dep_path, dep.dep_type == DepType::Optional));
+    }
+    let mut dropped: Vec<(String, String)> = Vec::new();
+    for key in &installed {
+        for (name, tail, optional) in edges(&graph.packages[key]) {
+            // Then every required one stays, and most are required.
+            if !optional && filter.required == RequiredElsewhere::Installed {
+                continue;
+            }
+            let child = resolve_dep_edge(name, tail, |k| graph.packages.contains_key(k));
+            if leaves_out(name, child.as_deref().unwrap_or_default(), optional) {
+                dropped.push((key.clone(), name.clone()));
+            }
+        }
+    }
+    // The readers mirror an optional edge into `dependencies`.
+    for (key, name) in dropped {
+        if let Some(pkg) = graph.packages.get_mut(&key) {
+            pkg.optional_dependencies.remove(&name);
+            pkg.dependencies.remove(&name);
+        }
+    }
+
     graph.retain_reached();
+    answers
+}
+
+/// What a package depends on, and whether each is optional.
+fn edges(pkg: &LockedPackage) -> impl Iterator<Item = (&String, &String, bool)> {
+    let required = pkg
+        .dependencies
+        .iter()
+        .filter(|(name, _)| !pkg.optional_dependencies.contains_key(*name))
+        .map(|(name, tail)| (name, tail, false));
+    let optional = pkg.optional_dependencies.iter();
+    required.chain(optional.map(|(name, tail)| (name, tail, true)))
+}
+
+/// Every package reached from an importer over the edges that `filter` follows.
+fn installed_packages(graph: &LockfileGraph, filter: &OptionalFilter) -> FxHashSet<String> {
+    let mut installed = FxHashSet::default();
+    let mut reached: Vec<(String, bool)> = graph
+        .importers
+        .values()
+        .flatten()
+        .filter(|dep| dep.dep_type != DepType::Optional || !filter.ignored.contains(&dep.name))
+        .map(|dep| (dep.dep_path.clone(), dep.dep_type == DepType::Optional))
+        .collect();
+    while let Some((key, optional)) = reached.pop() {
+        let Some(pkg) = graph.packages.get(&key) else {
+            continue;
+        };
+        if installed.contains(&key) || !filter.installs(pkg, optional) {
+            continue;
+        }
+        for (name, tail, optional) in edges(pkg) {
+            if optional && filter.ignored.contains(name) {
+                continue;
+            }
+            if let Some(child) = resolve_dep_edge(name, tail, |k| graph.packages.contains_key(k)) {
+                reached.push((child, optional));
+            }
+        }
+        installed.insert(key);
+    }
+    installed
 }
 
 /// Set each package's `optional` flag the way pnpm marks the
@@ -368,9 +435,6 @@ pub fn mark_optional_packages(graph: &mut aube_lockfile::LockfileGraph) {
 pub fn optional_only_packages(
     graph: &aube_lockfile::LockfileGraph,
 ) -> aube_util::collections::FxSet<String> {
-    use crate::FxHashSet;
-    use aube_lockfile::DepType;
-
     let mut required: FxHashSet<String> = FxHashSet::default();
     let mut stack: Vec<String> = Vec::new();
     for deps in graph.importers.values() {
@@ -412,109 +476,79 @@ pub fn optional_only_packages(
         .collect()
 }
 
-/// Populate each package's `transitive_peer_dependencies` the way pnpm
-/// does: a snapshot lists every peer name that some package in its
-/// dependency subtree declares but leaves unresolved (the peers that
-/// "bubble up" to be provided by a consumer). A peer that *was* resolved
-/// is mirrored into the declaring package's `dependencies` (pnpm and aube
-/// both do this — e.g. `@babel/core` lands in
-/// `@babel/helper-module-transforms`'s deps), so `peer_dependencies` minus
-/// `dependencies` is exactly the unresolved set. Those unresolved names are
-/// propagated to every ancestor; a package never lists its own peers.
+/// Populate each package's `transitive_peer_dependencies` as pnpm does: the
+/// peers that packages below it declare and that the package doesn't provide,
+/// whether something above provides them (they are in the package's peer suffix
+/// too) or nothing does. A package never lists a peer of its own.
 ///
 /// Runs on the final, peer-contextualized graph (after `apply_peer_contexts`
-/// and the dedupe passes) so dep-path tails carry their peer suffixes.
+/// and the dedupe passes), where a package's `dependencies` hold the peers it
+/// found beside the dependencies it owns. Only an owned dependency passes its
+/// peers up: pnpm satisfies the peer of an eslint plugin from the consumer, so
+/// the plugin takes on nothing from below `eslint`. A peer that a package has a
+/// copy of its own for is a dependency like any other.
 pub fn mark_transitive_peer_dependencies(graph: &mut aube_lockfile::LockfileGraph) {
-    use crate::{FxHashMap, FxHashSet};
-    use std::collections::BTreeSet;
+    use crate::FxHashMap;
 
-    // Reverse edges (child dep_path -> the parents that depend on it) plus
-    // each package's unresolved declared peers.
-    let mut parents: FxHashMap<String, Vec<String>> = FxHashMap::default();
-    let mut unresolved: FxHashMap<String, Vec<String>> = FxHashMap::default();
+    let own_peers: FxHashMap<&str, BTreeMap<String, String>> = graph
+        .packages
+        .iter()
+        .map(|(key, pkg)| {
+            let mut peers = pkg.peer_dependencies_with_meta_defaults();
+            peers.retain(|name, _| !graph.satisfies_own_peer(pkg, name));
+            (key.as_str(), peers)
+        })
+        .collect();
+    let owned = |pkg: &'_ aube_lockfile::LockedPackage, key: &str, name: &str| {
+        !own_peers[key].contains_key(name)
+            && (pkg.dependencies.contains_key(name) || pkg.optional_dependencies.contains_key(name))
+    };
 
-    for (dep_path, pkg) in &graph.packages {
-        for (name, tail) in pkg
-            .dependencies
-            .iter()
-            .chain(pkg.optional_dependencies.iter())
-        {
-            // Skip resolved-peer edges. A dependency the package also
-            // declares as a peer (e.g. `eslint` inside an eslint plugin) is
-            // an injected peer, not an owned dependency — pnpm satisfies it
-            // from the consumer's context and does not bubble that peer's
-            // own transitive peers through the edge. Mirroring that keeps a
-            // plugin from inheriting `supports-color`/`typescript` purely
-            // because its injected `eslint`/`typescript` peer transitively
-            // depends on them.
-            if pkg.peer_dependencies.contains_key(name)
-                || pkg.peer_dependencies_meta.contains_key(name)
-            {
+    // Child -> the packages that own a dependency on it.
+    let mut parents: FxHashMap<String, Vec<&str>> = FxHashMap::default();
+    for (key, pkg) in &graph.packages {
+        for (name, tail) in pkg.dependencies.iter().chain(&pkg.optional_dependencies) {
+            if !owned(pkg, key, name) {
                 continue;
             }
-            // Match `filter_graph`'s child-key convention (incl. the
-            // git/remote-tarball `name@url+<hash>` form) so peers bubble
-            // through git/tarball edges too.
+            // An edge out of the graph (a workspace `link:`, a child this
+            // platform leaves out) has no peers to pass on.
             if let Some(child) =
                 aube_lockfile::resolve_dep_edge(name, tail, |k| graph.packages.contains_key(k))
             {
-                parents.entry(child).or_default().push(dep_path.clone());
-            } else {
-                // Edge points outside the resolved graph (workspace
-                // `link:`/`file:` deps, or a child pruned by platform
-                // filtering). It has no snapshot to bubble peers through,
-                // so dropping it is correct — log at debug for anyone
-                // chasing a missing `transitivePeerDependencies` entry.
-                tracing::debug!(
-                    parent = %dep_path,
-                    dep = %name,
-                    tail = %tail,
-                    "transitive-peer pass: dependency edge has no graph node, skipping"
-                );
+                parents.entry(child).or_default().push(key);
             }
-        }
-        // Declared peers plus pnpm's meta-only peers (the optional
-        // `peerDependenciesMeta` keys, folded in as `*` by the helper —
-        // e.g. debug's `supports-color`). A resolved peer is mirrored into
-        // `dependencies` (pnpm does the same for active optionals too, so
-        // only `dependencies` needs checking — never `optional_dependencies`),
-        // so subtracting `dependencies` keys leaves exactly the unresolved
-        // set that bubbles up.
-        let own: BTreeSet<String> = pkg
-            .peer_dependencies_with_meta_defaults()
-            .into_keys()
-            .filter(|p| !pkg.dependencies.contains_key(p))
-            .collect();
-        if !own.is_empty() {
-            unresolved.insert(dep_path.clone(), own.into_iter().collect());
         }
     }
 
-    // Bubble each package's unresolved peers up to every ancestor. The
-    // originating package is pre-marked visited, so it never collects its
-    // own peers even inside a dependency cycle.
-    let mut acc: FxHashMap<String, BTreeSet<String>> = FxHashMap::default();
-    for (origin, peers) in &unresolved {
-        let mut visited: FxHashSet<String> = FxHashSet::default();
-        visited.insert(origin.clone());
-        let mut stack: Vec<String> = parents.get(origin).cloned().unwrap_or_default();
-        while let Some(node) = stack.pop() {
-            if !visited.insert(node.clone()) {
+    // Pass each peer up from the package that declares it. It stops at one that
+    // owns a dependency of that name, or that is the peer itself.
+    let mut listed: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut seen: FxHashSet<(&str, &str)> = FxHashSet::default();
+    let mut queue: Vec<(&str, &str)> = Vec::new();
+    for (key, peers) in &own_peers {
+        queue.extend(peers.keys().map(|peer| (*key, peer.as_str())));
+    }
+    while let Some((key, peer)) = queue.pop() {
+        if !seen.insert((key, peer)) {
+            continue;
+        }
+        for parent in parents.get(key).into_iter().flatten() {
+            let pkg = &graph.packages[*parent];
+            if owned(pkg, parent, peer) || pkg.registry_name() == peer {
                 continue;
             }
-            let entry = acc.entry(node.clone()).or_default();
-            entry.extend(peers.iter().cloned());
-            if let Some(ps) = parents.get(&node) {
-                stack.extend(ps.iter().cloned());
+            if !own_peers[parent].contains_key(peer) {
+                let list = listed.entry((*parent).to_string()).or_default();
+                list.insert(peer.to_string());
             }
+            queue.push((parent, peer));
         }
     }
 
-    for (dep_path, pkg) in graph.packages.iter_mut() {
-        pkg.transitive_peer_dependencies = acc
-            .get(dep_path)
-            .map(|s| s.iter().cloned().collect())
-            .unwrap_or_default();
+    for (key, pkg) in graph.packages.iter_mut() {
+        let list = listed.remove(key).unwrap_or_default();
+        pkg.transitive_peer_dependencies = list.into_iter().collect();
     }
 }
 
@@ -524,6 +558,13 @@ mod tests {
 
     fn s(xs: &[&str]) -> Vec<String> {
         xs.iter().map(|x| (*x).to_string()).collect()
+    }
+
+    fn on(supported: SupportedArchitectures) -> OptionalFilter {
+        OptionalFilter {
+            supported,
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -662,7 +703,7 @@ mod tests {
             },
         );
 
-        filter_graph(&mut graph, &supported, &Default::default());
+        filter_graph(&mut graph, &on(supported));
 
         let host = graph.packages.get("host@1.0.0").unwrap();
         assert!(host.dependencies.contains_key("native-darwin"));
@@ -712,7 +753,7 @@ mod tests {
             },
         );
 
-        filter_graph(&mut graph, &supported, &Default::default());
+        filter_graph(&mut graph, &on(supported));
 
         assert!(graph.packages.contains_key("native-darwin@1.0.0"));
     }
@@ -835,12 +876,16 @@ mod tests {
         assert!(!optional.contains("also-required@1.0.0"));
     }
 
+    /// `deps` include what provides one of the `peers`, which the package's key names.
     fn pkg_with_peers(
         name: &str,
         deps: &[&str],
         peers: &[&str],
     ) -> (String, aube_lockfile::LockedPackage) {
         let (key, mut p) = pkg(name, deps, &[]);
+        for bound in deps.iter().filter(|dep| peers.contains(dep)) {
+            p.dep_path.push_str(&format!("({bound}@1.0.0)"));
+        }
         p.peer_dependencies = peers
             .iter()
             .map(|d| ((*d).to_string(), "*".to_string()))
@@ -848,57 +893,84 @@ mod tests {
         (key, p)
     }
 
-    #[test]
-    fn transitive_peer_dependencies_bubble_unresolved_peers() {
+    fn transitive_peers(
+        packages: impl IntoIterator<Item = (String, aube_lockfile::LockedPackage)>,
+    ) -> std::collections::BTreeMap<String, String> {
         let mut graph = aube_lockfile::LockfileGraph::default();
-        graph.packages.extend([
-            pkg("app", &["host", "mid"], &[]),
-            // `host` declares `core` as a peer AND resolves it (core is in
-            // deps, mirrored like pnpm), so nothing bubbles from host.
-            pkg_with_peers("host", &["core"], &["core"]),
-            pkg("core", &[], &[]),
-            // `mid` -> `leaf`, and `leaf` peers on an unresolved
-            // `supports-color` (not in its deps): it must bubble to ancestors.
+        graph.packages.extend(packages);
+        mark_transitive_peer_dependencies(&mut graph);
+        let list = |pkg: aube_lockfile::LockedPackage| pkg.transitive_peer_dependencies.join(" ");
+        let packages = graph.packages.into_iter();
+        packages.map(|(key, pkg)| (key, list(pkg))).collect()
+    }
+
+    #[test]
+    fn transitive_peer_dependencies_reach_the_package_that_provides_them() {
+        let listed = transitive_peers([
+            pkg("app", &["core", "mid", "plugin"], &[]),
             pkg("mid", &["leaf"], &[]),
-            pkg_with_peers("leaf", &["ms"], &["supports-color"]),
-            pkg("ms", &[], &[]),
+            // Its own peers are `core`, which it found, and `color`, which nothing has.
+            pkg_with_peers("leaf", &["core", "ms"], &["core", "color"]),
+            pkg_with_peers("ms", &["host"], &["host"]),
+            // Takes nothing from below `mid`, which it has as a peer.
+            pkg_with_peers("plugin", &["mid"], &["mid"]),
+            pkg("core", &[], &[]),
+            pkg("host", &[], &[]),
         ]);
 
-        mark_transitive_peer_dependencies(&mut graph);
+        assert_eq!(listed["leaf@1.0.0"], "host");
+        assert_eq!(listed["mid@1.0.0"], "color core host");
+        // `app` provides `core` itself.
+        assert_eq!(listed["app@1.0.0"], "color host");
+        for none in ["core", "host", "ms", "plugin"] {
+            assert_eq!(listed[&format!("{none}@1.0.0")], "", "{none}");
+        }
+    }
 
-        let tp = |k: &str| graph.packages[k].transitive_peer_dependencies.clone();
-        // Unresolved peer bubbles to every ancestor of `leaf`.
-        assert_eq!(tp("app@1.0.0"), vec!["supports-color".to_string()]);
-        assert_eq!(tp("mid@1.0.0"), vec!["supports-color".to_string()]);
-        // `leaf` declares the peer itself → not in its OWN transitive list.
-        assert!(tp("leaf@1.0.0").is_empty());
-        assert!(tp("ms@1.0.0").is_empty());
-        // `host` resolves its `core` peer → nothing unresolved to bubble.
-        assert!(tp("host@1.0.0").is_empty());
-        assert!(tp("core@1.0.0").is_empty());
+    #[test]
+    fn a_peer_with_a_copy_of_the_packages_own_is_no_transitive_one() {
+        // `lib` has a copy of its own for its peer `core`, and `core` peers on `host`.
+        let (key, mut lib) = pkg_with_peers("lib", &["core"], &["core"]);
+        lib.dep_path = format!("{key}(host@1.0.0)");
+        let listed = transitive_peers([
+            pkg("app", &["lib"], &[]),
+            (key, lib),
+            pkg_with_peers("core", &["host"], &["host"]),
+            pkg("host", &[], &[]),
+        ]);
+        assert_eq!(listed["app@1.0.0"], "host");
+        assert_eq!(listed["lib@1.0.0"], "host");
+    }
+
+    #[test]
+    fn an_alias_that_provides_a_peer_is_named_by_its_package() {
+        let (key, mut lib) = pkg_with_peers("lib", &["core"], &["core"]);
+        lib.dep_path = format!("{key}(preact@1.0.0)");
+        let (alias, mut core) = pkg("core", &[], &[]);
+        core.alias_of = Some("preact".to_string());
+        let listed = transitive_peers([pkg("app", &["lib"], &[]), (key, lib), (alias, core)]);
+        assert_eq!(listed["app@1.0.0"], "core");
     }
 
     #[test]
     fn transitive_peer_dependencies_handle_cycles_without_self() {
-        let mut graph = aube_lockfile::LockfileGraph::default();
-        // a <-> b dependency cycle, each with a distinct unresolved peer.
-        graph.packages.extend([
-            pkg_with_peers("a", &["b"], &["pa"]),
-            pkg_with_peers("b", &["a"], &["pb"]),
+        // `a` and `b` depend on each other, and each declares `both` and a peer
+        // of its own, which only the other one lists.
+        let listed = transitive_peers([
+            pkg_with_peers("a", &["b"], &["pa", "both"]),
+            pkg_with_peers("b", &["a"], &["pb", "both"]),
         ]);
+        assert_eq!(listed["a@1.0.0"], "pb");
+        assert_eq!(listed["b@1.0.0"], "pa");
 
-        mark_transitive_peer_dependencies(&mut graph);
-
-        // Each node collects the other's peer through the cycle but never its
-        // own — `a` doesn't list `pa`, `b` doesn't list `pb`.
-        assert_eq!(
-            graph.packages["a@1.0.0"].transitive_peer_dependencies,
-            vec!["pb".to_string()]
-        );
-        assert_eq!(
-            graph.packages["b@1.0.0"].transitive_peer_dependencies,
-            vec!["pa".to_string()]
-        );
+        // A peer on the package that brings it in.
+        let listed = transitive_peers([
+            pkg("host", &["mid"], &[]),
+            pkg("mid", &["plugin"], &[]),
+            pkg_with_peers("plugin", &["host"], &["host"]),
+        ]);
+        assert_eq!(listed["mid@1.0.0"], "host");
+        assert_eq!(listed["host@1.0.0"], "");
     }
 
     #[test]
@@ -957,7 +1029,7 @@ mod tests {
             libc: s(&["glibc"]),
             ..Default::default()
         };
-        filter_graph(&mut graph, &supported, &Default::default());
+        filter_graph(&mut graph, &on(supported));
 
         assert!(graph.packages.contains_key(&host_dep_path));
         assert!(!graph.packages.contains_key("native-win@1.0.0"));
@@ -995,7 +1067,7 @@ mod tests {
             cpu: s(&["x64"]),
             ..Default::default()
         };
-        filter_graph(&mut graph, &linux, &Default::default());
+        filter_graph(&mut graph, &on(linux));
         assert!(!graph.packages.contains_key("fsevents@2.3.3"));
         assert!(
             !graph.packages[consumer_key]
@@ -1048,7 +1120,7 @@ mod tests {
             graph.packages.insert(pkg.dep_path.clone(), pkg);
         }
 
-        let graph = crate::apply_peer_contexts(graph, &Default::default()).expect("peer pass");
+        let graph = crate::apply_peer_contexts(graph, &Default::default());
         assert_darwin_only_optional_peer_is_dropped_on_linux(
             graph,
             "consumer@1.0.0(fsevents@2.3.3)",
@@ -1102,6 +1174,171 @@ snapshots:
         );
     }
 
+    /// What pnpm 11.29.1 and 12.30.1 linked for each project, on a Node outside
+    /// `old`'s range and a host outside `foreign`'s `os`.
+    #[test]
+    fn an_optional_dependency_that_does_not_fit_is_left_out_unless_required() {
+        let cases: [(&[&str], &[&str], &[&str]); 9] = [
+            (&["old"], &[], &[]),
+            (&["old"], &["leaf"], &["leaf"]),
+            (&["garbage"], &[], &[]),
+            (&["foreign"], &[], &[]),
+            (&[], &["hasopt"], &["hasopt"]),
+            // Required by a package that is installed, optional itself or not.
+            (&["hasreq"], &[], &["hasreq", "leaf", "old"]),
+            (&["old"], &["hasreq"], &["hasreq", "leaf", "old"]),
+            (
+                &[],
+                &["hasopt", "hasreq"],
+                &["hasopt", "hasreq", "leaf", "old"],
+            ),
+            (
+                &["foreign"],
+                &["needsforeign"],
+                &["foreign", "leaf", "needsforeign"],
+            ),
+        ];
+        for (optional, required, installed) in cases {
+            let mut graph = LockfileGraph::default();
+            let roots = [
+                (optional, DepType::Optional),
+                (required, DepType::Production),
+            ];
+            let roots = roots
+                .iter()
+                .flat_map(|(names, kind)| names.iter().map(|name| dep(name, *kind)));
+            graph.importers.insert(".".to_string(), roots.collect());
+            graph.packages.extend([
+                pkg("leaf", &[], &[]),
+                pkg("old", &["leaf"], &[]),
+                pkg("garbage", &[], &[]),
+                pkg("foreign", &["leaf"], &[]),
+                pkg("hasopt", &["old"], &["old"]),
+                pkg("hasreq", &["old"], &[]),
+                pkg("needsforeign", &["foreign"], &[]),
+            ]);
+            for (name, range) in [("old", "<10"), ("garbage", "not a range")] {
+                let pkg = graph.packages.get_mut(&format!("{name}@1.0.0")).unwrap();
+                pkg.engines.insert("node".to_string(), range.to_string());
+            }
+            graph.packages.get_mut("foreign@1.0.0").unwrap().os = s(&["none"]).into();
+            graph.retain_reached();
+
+            let everything = graph.clone();
+            let filter = OptionalFilter {
+                node_version: Some("26.8.1".to_string()),
+                ..Default::default()
+            };
+            let answers = filter_graph(&mut graph, &filter);
+            let names: Vec<&str> = graph.packages.values().map(|p| p.name.as_str()).collect();
+            assert_eq!(
+                names, installed,
+                "optional {optional:?}, required {required:?}"
+            );
+            // Every link to a package that stays, stays.
+            for name in optional {
+                assert_eq!(
+                    graph.importers["."].iter().any(|dep| dep.name == *name),
+                    installed.contains(name),
+                    "the project's own link to {name}"
+                );
+            }
+            if let Some(hasopt) = graph.packages.get("hasopt@1.0.0") {
+                assert_eq!(
+                    hasopt.dependencies.contains_key("old"),
+                    installed.contains(&"old")
+                );
+            }
+            let left_out = |name: &str| {
+                everything.packages.contains_key(&format!("{name}@1.0.0"))
+                    && !installed.contains(&name)
+            };
+            for (name, range) in [("old", "<10"), ("garbage", "not a range")] {
+                if left_out(name) {
+                    assert_eq!(answers.get(range), Some(&false), "{name} was left out");
+                }
+            }
+
+            // Without a Node to check against, only the platform decides.
+            let mut unchecked = everything.clone();
+            assert!(filter_graph(&mut unchecked, &OptionalFilter::default()).is_empty());
+            assert!(!left_out("old") || unchecked.packages.contains_key("old@1.0.0"));
+        }
+    }
+
+    /// What Bun 1.3.14 and 1.5.0 and Yarn 3.8.7 and 4.19.0 install where pnpm installs
+    /// everything, on a glibc host.
+    #[test]
+    fn a_required_package_for_another_host_goes_by_the_kind_of_project() {
+        let everything = [
+            "arm", "folder", "foreign", "holder", "musl", "newer", "plain", "under",
+        ];
+        let cases: [(RequiredElsewhere, &[&str]); 3] = [
+            (RequiredElsewhere::Installed, &everything),
+            (RequiredElsewhere::LeftOut, &["holder", "newer", "plain"]),
+            (
+                RequiredElsewhere::LeftOutAsInBun,
+                &["folder", "holder", "musl", "newer", "plain"],
+            ),
+        ];
+        for (required, installed) in cases {
+            let direct = ["arm", "folder", "foreign", "holder", "musl", "newer"];
+            let mut graph = LockfileGraph::default();
+            for (importer, kind) in [(".", DepType::Production), ("a", DepType::Dev)] {
+                let rows = direct.map(|name| dep(name, kind));
+                graph.importers.insert(importer.to_string(), rows.into());
+            }
+            graph.packages.extend([
+                pkg("arm", &[], &[]),
+                pkg("folder", &[], &[]),
+                pkg("foreign", &["under"], &[]),
+                pkg("holder", &["foreign", "musl", "plain"], &[]),
+                pkg("musl", &[], &[]),
+                pkg("newer", &[], &[]),
+                pkg("plain", &[], &[]),
+                pkg("under", &[], &[]),
+            ]);
+            let mut limit = |name: &str, os: &[&str], cpu: &[&str], libc: &[&str]| {
+                let pkg = graph.packages.get_mut(&format!("{name}@1.0.0")).unwrap();
+                (pkg.os, pkg.cpu, pkg.libc) = (s(os).into(), s(cpu).into(), s(libc).into());
+            };
+            limit("folder", &["!linux"], &[], &[]);
+            limit("foreign", &["!linux"], &[], &[]);
+            limit("arm", &[], &["arm"], &[]);
+            limit("musl", &["linux"], &[], &["musl"]);
+            let folder = graph.packages.get_mut("folder@1.0.0").unwrap();
+            folder.local_source = Some(aube_lockfile::LocalSource::Directory("folder".into()));
+            let newer = graph.packages.get_mut("newer@1.0.0").unwrap();
+            newer.engines.insert("node".into(), ">=99".into());
+
+            let supported = SupportedArchitectures {
+                os: s(&["linux"]),
+                cpu: s(&["x64"]),
+                libc: s(&["glibc"]),
+                ..Default::default()
+            };
+            let filter = OptionalFilter {
+                required,
+                // Leaves an optional dependency out, never a required one.
+                ignored: ["plain".to_string()].into(),
+                ..on(supported)
+            };
+            filter_graph(&mut graph, &filter);
+            let names: Vec<&str> = graph.packages.values().map(|p| p.name.as_str()).collect();
+            assert_eq!(names, installed, "{required:?}");
+            for (importer, rows) in &graph.importers {
+                let rows: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
+                let kept = direct.into_iter().filter(|name| installed.contains(name));
+                assert_eq!(rows, kept.collect::<Vec<_>>(), "{required:?}, {importer}");
+            }
+            let below = &graph.packages["holder@1.0.0"].dependencies;
+            for name in ["foreign", "musl", "plain"] {
+                let linked = below.contains_key(name);
+                assert_eq!(linked, installed.contains(&name), "{required:?}, {name}");
+            }
+        }
+    }
+
     /// `bundleDependencies` are transitive: the parent's tarball ships
     /// the bundled dep AND its whole closure, so on the frozen-restore
     /// path the parent→bundle edge must be cut and the now-unreachable
@@ -1125,11 +1362,7 @@ snapshots:
             pkg("plain", &[], &[]),
         ]);
 
-        filter_graph(
-            &mut graph,
-            &SupportedArchitectures::default(),
-            &Default::default(),
-        );
+        filter_graph(&mut graph, &OptionalFilter::default());
 
         let host = &graph.packages[&host_key];
         assert!(
@@ -1174,11 +1407,7 @@ snapshots:
             pkg("gyp", &[], &[]),
         ]);
 
-        filter_graph(
-            &mut graph,
-            &SupportedArchitectures::default(),
-            &Default::default(),
-        );
+        filter_graph(&mut graph, &OptionalFilter::default());
 
         assert!(
             !graph.packages[&host_key].dependencies.contains_key("gyp"),
@@ -1338,7 +1567,7 @@ snapshots:
 
         let prewarm_widened = compute_graph_hashes(&widened, &|_| false, None);
         let mut filtered = widened.clone();
-        filter_graph(&mut filtered, &host, &Default::default());
+        filter_graph(&mut filtered, &on(host.clone()));
         let link = compute_graph_hashes(&filtered, &|_| false, None);
 
         assert!(

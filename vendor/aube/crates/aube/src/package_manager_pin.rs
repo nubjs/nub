@@ -172,8 +172,7 @@ enum Plan {
 }
 
 fn read_manifest(dir: &Path) -> Option<Value> {
-    let raw = std::fs::read_to_string(dir.join("package.json")).ok()?;
-    serde_json::from_str(&raw).ok()
+    aube_util::package_json::load(dir.join("package.json")).ok()
 }
 
 fn plan(manifest: &Value, existing: Option<&EnvLockfile>, target: Option<&str>) -> Plan {
@@ -354,7 +353,7 @@ pub async fn record_pnpm_env_lockfile(
         &closure,
         &closure_manifest,
     )
-    .into_diagnostic()?;
+    .map_err(miette::Report::new)?;
     let main = aube_lockfile::pnpm::split_env_document(&content).1;
     let combined = aube_lockfile::pnpm::compose_with_env_document(&env, main);
     // As pnpm writes its lockfile: all of it or, when the rename is refused,
@@ -432,9 +431,10 @@ async fn resolve(
     let minimum_release_age = honor_release_age
         .then(|| {
             crate::commands::with_settings_ctx(lockfile_dir, |ctx| {
-                crate::commands::install::settings::resolve_minimum_release_age(ctx, None)
+                crate::commands::release_age::resolve(ctx, None)
             })
         })
+        .transpose()?
         .flatten();
     let mut resolver = aube_resolver::Resolver::new(client)
         .with_packument_cache(crate::commands::packument_cache_dir_for_cwd(lockfile_dir))
@@ -450,7 +450,10 @@ async fn resolve(
             accept_all: true,
             ..Default::default()
         });
-    let mut graph = resolver.resolve(manifest, None).await.into_diagnostic()?;
+    let mut graph = resolver
+        .resolve(manifest, None)
+        .await
+        .map_err(miette::Report::new)?;
     crate::commands::prepare_resolved_graph_for_lockfile_write(&mut graph);
     Ok(graph)
 }
@@ -521,7 +524,7 @@ mod tests {
         };
         let snapshot = |name: &str| format!("  '{name}@11.20.0': {{}}\n\n");
         let env = format!(
-            "---\nlockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    packageManagerDependencies:\n{}{}\npackages:\n\n{}{}snapshots:\n\n{}{}---\n",
+            "---\nlockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    configDependencies: {{}}\n    packageManagerDependencies:\n{}{}\npackages:\n\n{}{}snapshots:\n\n{}{}---\n",
             entry("@pnpm/exe"),
             entry("pnpm"),
             record("@pnpm/exe"),

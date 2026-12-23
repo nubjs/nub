@@ -171,7 +171,7 @@ PROJ2="$SANDBOX/proj2"
 mkdir -p "$PROJ2"
 cp "$PROJ/package.json" "$PROJ2/"
 cd "$PROJ2"
-if [ -n "${CI:-}" ]; then other_mode_env=(env -u CI); other_mode="CI unset"; else other_mode_env=(env CI=1); other_mode="CI=1"; fi
+if [ -n "${CI:-}" ]; then other_mode_env=(env CI=false); other_mode="CI=false"; else other_mode_env=(env CI=1); other_mode="CI=1"; fi
 if ! "${other_mode_env[@]}" "$NUB" install >"$SANDBOX/install-output2.txt" 2>&1; then
   cat "$SANDBOX/install-output2.txt"
   fail "nub install ($other_mode) exited non-zero"

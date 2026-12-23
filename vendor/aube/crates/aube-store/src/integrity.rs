@@ -333,31 +333,13 @@ pub fn validate_pkg_content(
     let stored = index
         .get("package.json")
         .ok_or_else(|| Error::Tar("package.json missing from tarball".to_string()))?;
-    let bytes =
-        std::fs::read(&stored.store_path).map_err(|e| Error::Io(stored.store_path.clone(), e))?;
-    let v: serde_json::Value = sonic_rs::from_slice(&bytes)
-        .or_else(|_| serde_json::from_slice(&bytes))
+    let text = aube_util::package_json::read(&stored.store_path)
+        .map_err(|e| Error::Io(stored.store_path.clone(), e))?;
+    let v: serde_json::Value = sonic_rs::from_str(&text)
+        .or_else(|_| serde_json::from_str(&text))
         .map_err(|e| Error::Tar(format!("invalid package.json: {e}")))?;
     let actual_name = v.get("name").and_then(|n| n.as_str()).unwrap_or("");
     let actual_version = v.get("version").and_then(|v| v.as_str()).unwrap_or("");
-    // Tolerate a leading `v` on the tarball's version (e.g. "v2.0.8").
-    // Some publishers ship this shape; npm and bun normalize it on
-    // install, so aube does too rather than rejecting a package the
-    // other managers accept. The registry-side coordinate is the
-    // source of truth, so we only normalize the tarball side.
-    let actual_version_normalized = actual_version
-        .strip_prefix('v')
-        .filter(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
-        .unwrap_or(actual_version);
-    // npm registry metadata may omit semver build metadata that is
-    // still present in the tarball's own package.json. Treat that as
-    // the same version for the tarball-side normalization path: build
-    // metadata does not affect semver precedence, and pnpm accepts
-    // packages such as @trpc/react-query@11.0.0-rc.747 whose manifest
-    // declares 11.0.0-rc.747+64714681c.
-    let actual_version_without_build = actual_version_normalized
-        .split_once('+')
-        .map(|(base, _)| base);
     // pnpm v9 lockfiles key git-hosted deps by the codeload tarball URL
     // (or a `git+<url>#<commit>` form) in the `version` slot of the
     // dep_path — that URL is what the resolver hands us as
@@ -369,9 +351,14 @@ pub fn validate_pkg_content(
     let expected_is_url_or_ref = expected_version.contains("://")
         || expected_version.starts_with("git+")
         || expected_version.starts_with("file:");
+    // The registry normalizes a version the tarball keeps as it was published:
+    // `v2.0.8`, `1.4.01`, `11.0.0-rc.747+64714681c`. pnpm's check compares both sides
+    // as loose semver too.
     let version_matches = expected_is_url_or_ref
-        || actual_version_normalized == expected_version
-        || actual_version_without_build == Some(expected_version);
+        || actual_version == expected_version
+        || aube_semver::Version::parse_loose(actual_version).is_some_and(|actual| {
+            Some(actual) == aube_semver::Version::parse_loose(expected_version)
+        });
     if actual_name != expected_name || !version_matches {
         // Only carry the *actual* coordinate the tarball declared.
         // Every caller wraps the error with the expected
@@ -386,11 +373,9 @@ pub fn validate_pkg_content(
 }
 
 /// Decode a pnpm-style SRI integrity string (`sha512-` / `sha384-` /
-/// `sha256-` / `sha1-` + base64) into its raw hex digest. Used by
-/// introspection commands that accept the registry integrity format
-/// as an ergonomic input, and by `index_path` to shard the cache
-/// directory by integrity prefix. Returns `None` if the input isn't a
-/// well-formed SRI integrity string.
+/// `sha256-` / `sha1-` + base64) into its raw hex digest, by which
+/// `index_path` shards the cache directory. Returns `None` if the input
+/// isn't a well-formed SRI integrity string.
 pub fn integrity_to_hex(integrity: &str) -> Option<String> {
     // The first digest of the strongest algorithm names the entry; the
     // verifiers accept any of them, but a cache path needs one answer.

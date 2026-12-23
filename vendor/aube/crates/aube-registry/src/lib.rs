@@ -3,6 +3,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 
+pub use aube_util::NetworkMode;
+
 // The registry client is https-only; without a TLS backend every request
 // would fail at runtime with an opaque scheme error. Fail at compile time
 // instead so embedders disabling default features re-enable `rustls`
@@ -156,6 +158,7 @@ pub mod config;
 pub mod jsr;
 pub mod osv_bloom_client;
 pub mod osv_mirror;
+mod package;
 pub mod slow_metadata;
 pub mod supply_chain;
 
@@ -164,6 +167,9 @@ pub mod supply_chain;
 // rather than defining its own copy. Re-exported for resolver callers
 // that already import this crate.
 pub use aube_manifest::BundledDependencies;
+pub use aube_util::NamedRegistry;
+pub use aube_util::url::{registry_host_key, registry_share};
+pub use package::RegistryPackage;
 
 /// Drop from `dependencies` every name `optional_dependencies` also declares.
 ///
@@ -182,61 +188,6 @@ pub fn drop_optional_overlap(
     if !optional_dependencies.is_empty() {
         dependencies.retain(|name, _| !optional_dependencies.contains_key(name));
     }
-}
-
-/// The lowercased `host[:port]` key of a registry or tarball URL, or `None`
-/// when the string can't be parsed as a URL with a host. Userinfo
-/// (`user:pass@`) is dropped.
-///
-/// This is the ONE host-comparison key the resolver's tarball-URL persistence
-/// gate and the frozen-install verify-skip gate must share, through
-/// [`client::RegistryClient::is_pinned_elsewhere`]. They decide the
-/// same question at different phases — "does this package's tarball host match
-/// its config-derived registry host?" — and if they extracted the host
-/// differently (case, userinfo, port) a mixed-case named-registry host
-/// (`NPM.Work.net` vs `npm.work.net`) would make the writer persist the URL
-/// while the frozen side re-verified against the default registry and 404'd.
-pub fn registry_host_key(url: &str) -> Option<String> {
-    let parsed = reqwest::Url::parse(url).ok()?;
-    let host = parsed.host_str()?.to_ascii_lowercase();
-    Some(match parsed.port() {
-        Some(port) => format!("{host}:{port}"),
-        None => host,
-    })
-}
-
-/// How much of `url` is the address of `registry`, or `None` outside it. Where
-/// registries share a host, each under its own path, `url` belongs to the one
-/// that has the most of it.
-pub fn registry_share(url: &str, registry: &str) -> Option<usize> {
-    if registry_host_key(url)? != registry_host_key(registry)? {
-        return None;
-    }
-    let (url, registry) = (
-        reqwest::Url::parse(url).ok()?,
-        reqwest::Url::parse(registry).ok()?,
-    );
-    let root = registry.path().trim_end_matches('/');
-    let rest = url.path().strip_prefix(root)?;
-    (rest.is_empty() || rest.starts_with('/')).then_some(root.len())
-}
-
-/// Controls whether the registry client is allowed to hit the network.
-///
-/// Mirrors pnpm's `--offline` / `--prefer-offline`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum NetworkMode {
-    /// Normal behavior: honor the packument TTL, revalidate with the
-    /// registry when the cache is stale, fetch tarballs over the network.
-    #[default]
-    Online,
-    /// Use the packument cache regardless of age; only hit the network on a
-    /// cache miss. Tarballs fall back to the network when the store doesn't
-    /// already have them.
-    PreferOffline,
-    /// Never hit the network. Packument and tarball fetches fail with
-    /// `Error::Offline` if the requested data isn't already on disk.
-    Offline,
 }
 
 /// A packument (package document) from the npm registry.
@@ -266,12 +217,30 @@ pub struct Packument {
     pub time: BTreeMap<String, String>,
 }
 
+/// Whether a packument's `time` map dates any version. A full packument always
+/// has the `created` and `modified` keys, also from a registry that keeps no
+/// publish times.
+pub fn dates_versions(time: &BTreeMap<String, String>) -> bool {
+    time.keys().any(|key| key != "created" && key != "modified")
+}
+
+/// Whether it dates each of `versions`, which are all the packument has. Some
+/// registries date only what they published themselves, and pnpm 11 takes one of
+/// those for a registry that keeps no publish times.
+pub fn dates_all_versions<'a>(
+    time: &BTreeMap<String, String>,
+    versions: impl IntoIterator<Item = &'a String>,
+) -> bool {
+    let has_time = |version| time.get(version).is_some_and(|time| !time.is_empty());
+    dates_versions(time) && versions.into_iter().all(has_time)
+}
+
 /// The subset of a full packument needed to enforce publish-time and
 /// trust-downgrade policies for an exact version. Deserializing this shape
 /// skips dependency maps and distribution metadata for every historical
 /// release, avoiding the large retained heap of a full [`Packument`].
 /// Serializable so the lockfile trust-policy validator can persist it in
-/// its compact on-disk cache (`trust-history-v1/`).
+/// its compact on-disk cache (`trust-history-v2/`).
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PackumentTrustHistory {
     #[serde(default, deserialize_with = "non_string_tolerant_map")]
@@ -682,6 +651,9 @@ pub struct NpmUser {
     /// trust-policy check requires an object with a non-empty `id`.
     #[serde(default, rename = "trustedPublisher")]
     pub trusted_publisher: Option<serde_json::Value>,
+    /// Who approved a staged publish.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approver: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -987,10 +959,10 @@ fn extract_url_from_map<'de, A: MapAccess<'de>>(mut access: A) -> Result<Option<
 
 /// Accept the packument's `_npmUser:` field in its documented shapes
 /// and degrade to `None` for anything else. Modern packuments emit an
-/// object (`{name, email, trustedPublisher?}`); pre-2010 publishes
-/// emit `"name <email>"` strings. We only care about
-/// `trustedPublisher`, so unparseable shapes don't fail the packument
-/// — they just lose the trusted-publisher signal for that version.
+/// object (`{name, email, trustedPublisher?, approver?}`); pre-2010
+/// publishes emit `"name <email>"` strings. We only care about the two
+/// optional fields, so unparseable shapes don't fail the packument
+/// — they just lose the trust signal for that version.
 fn npm_user_tolerant<'de, D>(de: D) -> Result<Option<NpmUser>, D::Error>
 where
     D: Deserializer<'de>,
@@ -1004,23 +976,31 @@ where
         }
 
         // Object case: walk the map manually and pluck `trustedPublisher`
-        // — the only `NpmUser` field anyone reads (see `aube-resolver`'s
-        // trust-policy check). Deferring to `NpmUser::deserialize` on the
+        // and `approver` — the only `NpmUser` fields anyone reads (see
+        // `aube-resolver`'s trust-policy check). Deferring to `NpmUser::deserialize` on the
         // live `MapAccess` would propagate any deserialize error up and
         // fail the whole packument parse, which silently breaks the
         // tolerant contract the moment `NpmUser` gains a non-defaulted
         // field. New fields that need reading from the packument get
         // their extraction added here.
         fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
-            let mut trusted_publisher: Option<serde_json::Value> = None;
+            let mut user = NpmUser::default();
             while let Some(key) = access.next_key::<String>()? {
-                if key == "trustedPublisher" && trusted_publisher.is_none() {
-                    trusted_publisher = access.next_value::<Option<serde_json::Value>>()?;
+                let field = match key.as_str() {
+                    "trustedPublisher" => &mut user.trusted_publisher,
+                    "approver" => &mut user.approver,
+                    _ => {
+                        let _: IgnoredAny = access.next_value()?;
+                        continue;
+                    }
+                };
+                if field.is_none() {
+                    *field = access.next_value()?;
                 } else {
                     let _: IgnoredAny = access.next_value()?;
                 }
             }
-            Ok(Some(NpmUser { trusted_publisher }))
+            Ok(Some(user))
         }
 
         visit_primitives_to!('de, None);
@@ -1159,6 +1139,15 @@ impl<'de> Deserialize<'de> for FundingArrayEntry {
     }
 }
 
+/// How a project gives a registry the name `alias`. Only pnpm projects can.
+fn name_registry(alias: &str) -> String {
+    match aube_util::engine_context().read_branded_pnpm_config {
+        true => format!("add `{alias}` to `namedRegistries` in `pnpm-workspace.yaml`"),
+        false => "only a pnpm project can name a registry, so depend on the URL of its archive"
+            .to_string(),
+    }
+}
+
 #[derive(Debug, thiserror::Error, miette::Diagnostic)]
 pub enum Error {
     // reqwest's own Display appends ` for url (<url>)` rendered via
@@ -1186,6 +1175,13 @@ pub enum Error {
     #[error("registry identity endpoint is unavailable")]
     #[diagnostic(code(ERR_AUBE_REGISTRY_ERROR))]
     AccessIdentityUnavailable,
+    /// See [`RegistryClient::package`].
+    #[error(
+        "`{package}` is from the registry `{alias}`, and the project gives no address for it: {}",
+        name_registry(.alias)
+    )]
+    #[diagnostic(code(ERR_AUBE_MISSING_NAMED_REGISTRY))]
+    MissingNamedRegistry { package: String, alias: String },
     #[error("version not found: {0}@{1}")]
     #[diagnostic(code(ERR_AUBE_VERSION_NOT_FOUND))]
     VersionNotFound(String, String),

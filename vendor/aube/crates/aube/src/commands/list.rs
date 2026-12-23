@@ -8,8 +8,10 @@
 //! No state changes — this is a pure read. Doesn't touch `node_modules/`,
 //! doesn't hit the network, doesn't take the project lock.
 
-use aube_lockfile::{DepType, DirectDep, LocalSource, LockedPackage, LockfileGraph};
+use aube_lockfile::{DepType, DirectDep, LockedPackage, LockfileGraph};
+use aube_util::named_registry::plain_version;
 use miette::{Context, IntoDiagnostic, miette};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::package_query::{NamePatterns, PackageQuery, Search};
@@ -473,9 +475,8 @@ fn run_global(args: &ListArgs) -> miette::Result<()> {
             let manifest = super::project_modules_dir(&pkg.install_dir)
                 .join(alias)
                 .join("package.json");
-            let version = std::fs::read_to_string(&manifest)
+            let version = aube_util::package_json::load::<serde_json::Value>(&manifest)
                 .ok()
-                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
                 .and_then(|v| {
                     v.get("version")
                         .and_then(|x| x.as_str())
@@ -636,6 +637,7 @@ fn render_default_for_importer(
             search,
             &grouped.prod,
             args,
+            importer,
             vstore_max_len,
             vstore_prefix,
             sanitize_tree,
@@ -651,6 +653,7 @@ fn render_default_for_importer(
             search,
             &grouped.optional,
             args,
+            importer,
             vstore_max_len,
             vstore_prefix,
             sanitize_tree,
@@ -666,6 +669,7 @@ fn render_default_for_importer(
             search,
             &grouped.dev,
             args,
+            importer,
             vstore_max_len,
             vstore_prefix,
             sanitize_tree,
@@ -696,7 +700,7 @@ fn group_roots<'g>(
         .map(|v| v.as_slice())
         .unwrap_or(&[])
     {
-        if !filter.keeps(dep.dep_type) {
+        if !filter.keeps(graph, importer, dep) {
             continue;
         }
         if !search.shows(&dep.name, &dep.dep_path, 0, &mut BTreeSet::new()) {
@@ -720,11 +724,13 @@ fn group_roots<'g>(
 
 /// Print one section (dependencies / devDependencies / optionalDependencies)
 /// as a tree, honoring `--depth` for transitive expansion.
+#[allow(clippy::too_many_arguments)]
 fn render_section(
     graph: &LockfileGraph,
     search: &Search,
     roots: &[&DirectDep],
     args: &ListArgs,
+    importer: &str,
     vstore_max_len: usize,
     vstore_prefix: &str,
     sanitize_tree: bool,
@@ -734,16 +740,16 @@ fn render_section(
         let is_last = i == last_idx;
         let connector = if is_last { "└── " } else { "├── " };
         let pkg = graph.get_package(&dep.dep_path);
-        let version = pkg.map(|p| p.version.as_str()).unwrap_or("?");
+        let version = pkg.map_or(Cow::Borrowed("?"), |p| p.version_label(importer));
         let name = if sanitize_tree {
             aube_util::terminal::sanitize_inline(&dep.name)
         } else {
-            std::borrow::Cow::Borrowed(dep.name.as_str())
+            Cow::Borrowed(dep.name.as_str())
         };
         let version = if sanitize_tree {
-            aube_util::terminal::sanitize_inline(version)
+            aube_util::terminal::sanitize_inline(&version)
         } else {
-            std::borrow::Cow::Borrowed(version)
+            version
         };
         let extra = if args.long {
             let filename = aube_lockfile::dep_path_filename::dep_path_to_filename(
@@ -753,7 +759,7 @@ fn render_section(
             let filename = if sanitize_tree {
                 aube_util::terminal::sanitize_inline(&filename)
             } else {
-                std::borrow::Cow::Borrowed(filename.as_str())
+                Cow::Borrowed(filename.as_str())
             };
             format!("  ({vstore_prefix}{filename})")
         } else {
@@ -775,6 +781,7 @@ fn render_section(
                 pkg,
                 child_prefix,
                 args,
+                importer,
                 1,
                 &mut visited,
                 vstore_max_len,
@@ -793,6 +800,7 @@ fn render_subtree(
     pkg: &LockedPackage,
     prefix: &str,
     args: &ListArgs,
+    importer: &str,
     current_depth: usize,
     visited: &mut BTreeSet<String>,
     vstore_max_len: usize,
@@ -807,17 +815,14 @@ fn render_subtree(
     for (i, (name, version, dep_path)) in children.into_iter().enumerate() {
         let is_last = i == last;
         let connector = if is_last { "└── " } else { "├── " };
-        let label = edge_label(graph, &dep_path, version);
+        let label = edge_label(graph, importer, &dep_path, version);
         let (display_name, display_version) = if sanitize_tree {
             (
                 aube_util::terminal::sanitize_inline(name),
                 aube_util::terminal::sanitize_inline(&label),
             )
         } else {
-            (
-                std::borrow::Cow::Borrowed(name.as_str()),
-                std::borrow::Cow::Borrowed(label.as_str()),
-            )
+            (Cow::Borrowed(name.as_str()), Cow::Borrowed(&*label))
         };
         let extra = if args.long {
             let filename =
@@ -825,7 +830,7 @@ fn render_subtree(
             let filename = if sanitize_tree {
                 aube_util::terminal::sanitize_inline(&filename)
             } else {
-                std::borrow::Cow::Borrowed(filename.as_str())
+                Cow::Borrowed(filename.as_str())
             };
             format!("  ({vstore_prefix}{filename})")
         } else {
@@ -850,6 +855,7 @@ fn render_subtree(
                     child,
                     &nested_prefix,
                     args,
+                    importer,
                     current_depth + 1,
                     visited,
                     vstore_max_len,
@@ -877,15 +883,22 @@ fn shown_children<'p>(
         .collect()
 }
 
-/// What a dependency edge prints as: its version, or for a local package the
-/// specifier it came from (`link:packages/react`), as pnpm prints it. The edge
-/// holds the package's key, a hash (`link+<16 hex>`) no reader recognizes.
-fn edge_label(graph: &LockfileGraph, dep_path: &str, tail: &str) -> String {
+/// What a dependency edge prints as: the label of a package from outside the
+/// registry, whose key the edge holds, a hash (`link+<16 hex>`) no reader
+/// recognizes. Any other edge says its version itself.
+fn edge_label<'a>(
+    graph: &'a LockfileGraph,
+    importer: &str,
+    dep_path: &str,
+    tail: &'a str,
+) -> Cow<'a, str> {
     graph
         .get_package(dep_path)
-        .and_then(|pkg| pkg.local_source.as_ref())
-        .map(LocalSource::pnpm_specifier)
-        .unwrap_or_else(|| tail.to_string())
+        .filter(|pkg| pkg.local_source.is_some())
+        .map_or_else(
+            || Cow::Borrowed(plain_version(aube_lockfile::locked_key(tail))),
+            |pkg| pkg.version_label(importer),
+        )
 }
 
 fn graph_needs_terminal_sanitization(graph: &LockfileGraph) -> bool {
@@ -894,9 +907,7 @@ fn graph_needs_terminal_sanitization(graph: &LockfileGraph) -> bool {
             || aube_util::terminal::needs_inline_sanitization(&dep.dep_path)
     }) || graph.packages.values().any(|pkg| {
         aube_util::terminal::needs_inline_sanitization(&pkg.version)
-            || pkg.local_source.as_ref().is_some_and(|local| {
-                aube_util::terminal::needs_inline_sanitization(&local.pnpm_specifier())
-            })
+            || aube_util::terminal::needs_inline_sanitization(&pkg.version_label("."))
             || pkg.dependencies.iter().any(|(name, version)| {
                 aube_util::terminal::needs_inline_sanitization(name)
                     || aube_util::terminal::needs_inline_sanitization(version)
@@ -966,19 +977,37 @@ fn json_importer_value(
     if !grouped.prod.is_empty() {
         importer.insert(
             "dependencies".to_string(),
-            serde_json::Value::Object(build_json_deps(graph, search, &grouped.prod, args)),
+            serde_json::Value::Object(build_json_deps(
+                graph,
+                search,
+                &grouped.prod,
+                args,
+                importer_path,
+            )),
         );
     }
     if !grouped.dev.is_empty() {
         importer.insert(
             "devDependencies".to_string(),
-            serde_json::Value::Object(build_json_deps(graph, search, &grouped.dev, args)),
+            serde_json::Value::Object(build_json_deps(
+                graph,
+                search,
+                &grouped.dev,
+                args,
+                importer_path,
+            )),
         );
     }
     if !grouped.optional.is_empty() {
         importer.insert(
             "optionalDependencies".to_string(),
-            serde_json::Value::Object(build_json_deps(graph, search, &grouped.optional, args)),
+            serde_json::Value::Object(build_json_deps(
+                graph,
+                search,
+                &grouped.optional,
+                args,
+                importer_path,
+            )),
         );
     }
 
@@ -990,6 +1019,7 @@ fn build_json_deps(
     search: &Search,
     roots: &[&DirectDep],
     args: &ListArgs,
+    importer: &str,
 ) -> serde_json::Map<String, serde_json::Value> {
     let mut out = serde_json::Map::new();
     for dep in roots {
@@ -998,7 +1028,7 @@ fn build_json_deps(
         if let Some(pkg) = pkg {
             entry.insert(
                 "version".to_string(),
-                serde_json::Value::String(pkg.version.clone()),
+                serde_json::Value::String(pkg.version_label(importer).into_owned()),
             );
         }
         if args.depth.includes_transitive()
@@ -1006,7 +1036,7 @@ fn build_json_deps(
         {
             let mut visited: BTreeSet<String> = BTreeSet::new();
             visited.insert(dep.dep_path.clone());
-            let children = build_json_subtree(graph, search, pkg, args, 1, &mut visited);
+            let children = build_json_subtree(graph, search, pkg, args, importer, 1, &mut visited);
             if !children.is_empty() {
                 entry.insert(
                     "dependencies".to_string(),
@@ -1024,6 +1054,7 @@ fn build_json_subtree(
     search: &Search,
     pkg: &LockedPackage,
     args: &ListArgs,
+    importer: &str,
     current_depth: usize,
     visited: &mut BTreeSet<String>,
 ) -> serde_json::Map<String, serde_json::Value> {
@@ -1035,7 +1066,7 @@ fn build_json_subtree(
         let mut entry = serde_json::Map::new();
         entry.insert(
             "version".to_string(),
-            serde_json::Value::String(edge_label(graph, &dep_path, version)),
+            serde_json::Value::String(edge_label(graph, importer, &dep_path, version).into_owned()),
         );
 
         if visited.contains(&dep_path) {
@@ -1043,8 +1074,15 @@ fn build_json_subtree(
         } else {
             visited.insert(dep_path.clone());
             if let Some(child) = graph.get_package(&dep_path) {
-                let children =
-                    build_json_subtree(graph, search, child, args, current_depth + 1, visited);
+                let children = build_json_subtree(
+                    graph,
+                    search,
+                    child,
+                    args,
+                    importer,
+                    current_depth + 1,
+                    visited,
+                );
                 if !children.is_empty() {
                     entry.insert(
                         "dependencies".to_string(),
@@ -1121,7 +1159,8 @@ fn render_parseable_for_importer(
     }
 
     for (dep_path, pkg) in &out {
-        println!("{dep_path}\t{}\t{}", pkg.name, pkg.version);
+        let dep_path = aube_lockfile::locked_key(dep_path);
+        println!("{dep_path}\t{}\t{}", pkg.name, pkg.version_label(importer));
     }
     Ok(())
 }
@@ -1129,7 +1168,7 @@ fn render_parseable_for_importer(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aube_lockfile::{LockedPackage, LockfileGraph};
+    use aube_lockfile::{LocalSource, LockedPackage, LockfileGraph};
 
     fn mk_pkg(name: &str, version: &str, deps: &[(&str, &str)]) -> LockedPackage {
         let mut dependencies = BTreeMap::new();
@@ -1182,7 +1221,7 @@ mod tests {
         let mut visited: BTreeSet<String> = BTreeSet::new();
         visited.insert("a@1.0.0".to_string());
         let everything = Search::new(&graph, Vec::new(), usize::MAX);
-        let children = build_json_subtree(&graph, &everything, &a, &args, 1, &mut visited);
+        let children = build_json_subtree(&graph, &everything, &a, &args, ".", 1, &mut visited);
 
         let b_entry = children.get("b").expect("b missing");
         let b_obj = b_entry.as_object().unwrap();
@@ -1206,9 +1245,7 @@ mod tests {
         let key = local.dep_path("react");
         let tail = key.strip_prefix("react@").unwrap().to_string();
         let store = mk_pkg("store", "1.2.0", &[("react", tail.as_str())]);
-        let mut react = mk_pkg("react", "18.2.0", &[]);
-        react.dep_path = key.clone();
-        react.local_source = Some(local);
+        let react = LockedPackage::without_version("react", local);
         let graph = LockfileGraph {
             packages: BTreeMap::from([("store@1.2.0".to_string(), store.clone()), (key, react)]),
             ..Default::default()
@@ -1229,8 +1266,15 @@ mod tests {
             parseable: false,
         };
         let everything = Search::new(&graph, Vec::new(), usize::MAX);
-        let children =
-            build_json_subtree(&graph, &everything, &store, &args, 1, &mut BTreeSet::new());
+        let children = build_json_subtree(
+            &graph,
+            &everything,
+            &store,
+            &args,
+            ".",
+            1,
+            &mut BTreeSet::new(),
+        );
         assert_eq!(
             children["react"]["version"],
             serde_json::Value::String("link:packages/react".to_string())

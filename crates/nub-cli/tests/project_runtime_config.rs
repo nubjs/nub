@@ -1428,6 +1428,189 @@ fn a_command_line_only_v8_flag_is_refused_by_naming_the_field_that_takes_it() {
     );
 }
 
+/// `nodeOptions` and `scriptShell` in a pnpm project's workspace yaml reach a
+/// member's scripts, above `.npmrc`; in any other project the file isn't read.
+/// What it leaves out pnpm 11 takes from the user's `config.yaml`, and pnpm 10
+/// from `.npmrc`. A shell given as a path starts at the workspace yaml, wherever
+/// the script runs.
+#[cfg(unix)]
+#[test]
+fn a_pnpm_project_takes_script_settings_from_its_workspace_yaml() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let member = root.join("packages/app");
+    std::fs::create_dir_all(&member).unwrap();
+    let shell = root.join("shell.sh");
+    std::fs::write(&shell, "#!/bin/sh\nSHELL_USED=custom exec /bin/sh \"$@\"\n").unwrap();
+    std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let yaml = root.join("pnpm-workspace.yaml");
+    std::fs::write(
+        &yaml,
+        "packages: [packages/*]\nnodeOptions: --max-old-space-size=8192\nscriptShell: ./shell.sh\n",
+    )
+    .unwrap();
+    std::fs::write(root.join(".npmrc"), "node-options=--stack-size=1000\n").unwrap();
+    std::fs::write(
+        member.join("package.json"),
+        r#"{"name":"app","version":"1.0.0","scripts":{"show":"echo \"[$SHELL_USED] $NODE_OPTIONS\"","postinstall":"echo \"[$SHELL_USED]\" > installed"}}"#,
+    )
+    .unwrap();
+    let show_with = |fields: &str, script_shell: &str| {
+        std::fs::write(
+            root.join("package.json"),
+            format!(r#"{{"name":"root","version":"1.0.0"{fields}}}"#),
+        )
+        .unwrap();
+        let output = Command::new(nub_binary())
+            .current_dir(&member)
+            .args(["run", "show"])
+            .env("npm_config_script_shell", script_shell)
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .last()
+            .unwrap_or_default()
+            .to_string()
+    };
+
+    let show = |fields: &str| show_with(fields, "");
+
+    // The environment outranks the file, as it does for an install's scripts.
+    let shown = show_with(r#","packageManager":"pnpm@11.29.1""#, "/bin/sh");
+    assert!(shown.starts_with("[]"), "{shown}");
+
+    // The file alone makes it pnpm's, before a pin or a lockfile does.
+    for fields in [r#","packageManager":"pnpm@11.29.1""#, ""] {
+        let shown = show(fields);
+        assert!(shown.starts_with("[custom]"), "{fields}: {shown}");
+        assert!(shown.contains("--max-old-space-size=8192"), "{shown}");
+        assert!(!shown.contains("--stack-size"), "{shown}");
+    }
+
+    show(r#","packageManager":"pnpm@11.29.1""#);
+    let installed = Command::new(nub_binary())
+        .current_dir(root)
+        .args(["install", "--no-frozen-lockfile"])
+        .env("HOME", root.join("home"))
+        .env("XDG_CONFIG_HOME", root.join("home/config"))
+        .env("XDG_CACHE_HOME", root.join("home/cache"))
+        .env("XDG_DATA_HOME", root.join("home/data"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(installed.status.success(), "{installed:?}");
+    let ran = std::fs::read_to_string(member.join("installed")).unwrap();
+    assert_eq!(ran, "[custom]\n", "a member's own install script");
+    // Its lockfile would make every later project pnpm's.
+    std::fs::remove_file(root.join("pnpm-lock.yaml")).unwrap();
+
+    let shown = show(r#","packageManager":"npm@11.0.0","workspaces":["packages/*"]"#);
+    assert!(shown.starts_with("[]"), "{shown}");
+    assert!(!shown.contains("--max-old-space-size"), "{shown}");
+
+    std::fs::write(&yaml, "packages: [packages/*]\n").unwrap();
+    std::fs::write(
+        root.join(".npmrc"),
+        format!(
+            "node-options=--stack-size=1000\nscript-shell={}\n",
+            shell.display()
+        ),
+    )
+    .unwrap();
+    for (pin, read) in [("pnpm@10.34.10", true), ("pnpm@11.29.1", false)] {
+        let shown = show(&format!(r#","packageManager":"{pin}""#));
+        assert_eq!(shown.starts_with("[custom]"), read, "{pin}: {shown}");
+        assert_eq!(shown.contains("--stack-size=1000"), read, "{pin}: {shown}");
+    }
+
+    std::fs::remove_file(root.join(".npmrc")).unwrap();
+    std::fs::create_dir_all(root.join("config/pnpm")).unwrap();
+    let user = format!(
+        "nodeOptions: --stack-size=900\nscriptShell: {}\n",
+        shell.display()
+    );
+    std::fs::write(root.join("config/pnpm/config.yaml"), user).unwrap();
+    for (pin, read) in [
+        ("pnpm@11.29.1", true),
+        ("pnpm@10.34.10", false),
+        ("npm@11.0.0", false),
+    ] {
+        let shown = show(&format!(r#","packageManager":"{pin}""#));
+        assert_eq!(shown.starts_with("[custom]"), read, "{pin}: {shown}");
+        assert_eq!(shown.contains("--stack-size=900"), read, "{pin}: {shown}");
+    }
+    std::fs::write(&yaml, "packages: [packages/*]\nscriptShell: /bin/sh\n").unwrap();
+    let shown = show(r#","packageManager":"pnpm@11.29.1""#);
+    assert!(
+        shown.starts_with("[]"),
+        "the project's own file wins: {shown}"
+    );
+}
+
+/// A script gets the registry an install of its own project uses, so a file that
+/// belongs to pnpm counts only where pnpm reads it. `config get` names the same.
+#[test]
+fn a_script_gets_the_registry_its_package_manager_reads() {
+    let temp = tempfile::tempdir().unwrap();
+    let (config, app) = (temp.path().join("config"), temp.path().join("app"));
+    std::fs::create_dir_all(config.join("pnpm")).unwrap();
+    std::fs::create_dir_all(&app).unwrap();
+    std::fs::write(
+        config.join("pnpm/auth.ini"),
+        "registry=https://auth-ini.test/\n",
+    )
+    .unwrap();
+    let registry = |manager: &str, yaml: &str| {
+        std::fs::write(
+            app.join("package.json"),
+            format!(
+                r#"{{"name":"app","version":"1.0.0","packageManager":"{manager}","scripts":{{"show":"node -p process.env.npm_config_registry"}}}}"#
+            ),
+        )
+        .unwrap();
+        std::fs::write(app.join("pnpm-workspace.yaml"), yaml).unwrap();
+        [&["run", "show"][..], &["config", "get", "registry"]].map(|args| {
+            let output = Command::new(nub_binary())
+                .current_dir(&app)
+                .args(args)
+                .env("HOME", temp.path())
+                .env("USERPROFILE", temp.path())
+                .env("XDG_CONFIG_HOME", &config)
+                .env_remove("npm_config_registry")
+                .env_remove("NPM_CONFIG_REGISTRY")
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            stdout.lines().last().unwrap_or_default().to_string()
+        })
+    };
+
+    let (npm, yaml) = ("https://registry.npmjs.org/", "https://yaml.test/");
+    let (one, map) = (
+        "registry: https://yaml.test/\n",
+        "registries:\n  default: https://yaml.test/\n",
+    );
+    for (manager, text, expected) in [
+        ("npm@11.0.0", map, npm),
+        ("bun@1.5.0", map, npm),
+        ("nub@0.11.5", map, npm),
+        ("pnpm@10.34.10", map, yaml),
+        ("pnpm@10.34.10", one, npm),
+        ("pnpm@11.29.1", one, yaml),
+        ("pnpm@11.29.1", "{}\n", "https://auth-ini.test/"),
+    ] {
+        assert_eq!(registry(manager, text), [expected; 2], "{manager}: {text}");
+    }
+}
+
 /// npm/pnpm parity for the `node-options` npmrc field on `nub run`, plus the two
 /// places it is easy to get wrong. npm and pnpm ASSIGN `NODE_OPTIONS` from this
 /// field and destroy the ambient value; nub appends, so its own augmentation
@@ -1988,6 +2171,32 @@ impl NodeExecutableFixture {
             format!("$(printf %s '{text}')")
         }
     }
+}
+
+/// A tool's folder can have a space in its name, so `cmd` has to get the quotes in the
+/// command as they are written.
+#[cfg(windows)]
+#[test]
+fn node_executable_command_can_quote_a_program_and_an_argument() {
+    let fixture = NodeExecutableFixture::new();
+    let tool = fixture.project.join("my tools").join("which.cmd");
+    std::fs::create_dir_all(tool.parent().unwrap()).unwrap();
+    // `%~1` is the first argument without its quotes.
+    std::fs::write(
+        &tool,
+        format!("@if \"%~1\"==\"a b\" echo {}\r\n", fixture.node),
+    )
+    .unwrap();
+
+    fixture.write_config(&format!("$(\"{}\" \"a b\")", tool.display()));
+    let output = fixture.which();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        fixture.node,
+        "{stderr}"
+    );
 }
 
 /// Both spellings of the field select the binary, and the resolution is reported

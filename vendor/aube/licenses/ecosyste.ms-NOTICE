@@ -1,0 +1,10 @@
+Nub's binary contains a list of the 100,000 most-downloaded package names on
+npm. `nub add` compares a name with it to catch misspellings and lookalikes.
+
+Source:  ecosyste.ms Packages, https://packages.ecosyste.ms
+License: Creative Commons Attribution-ShareAlike 4.0 International
+         (CC BY-SA 4.0), https://creativecommons.org/licenses/by-sa/4.0/
+Changes: cut to the first 100,000 distinct names, and compressed.
+
+This license covers the list, and nothing else in Nub. The list comes without
+warranty of any kind.

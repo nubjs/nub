@@ -111,18 +111,18 @@ struct SideEffectsMarker {
     output_hash: String,
 }
 
-use aube_scripts::PLATFORM_DEFAULT_SHELL_ID;
+use aube_scripts::UNKEYED_SHELL_ID;
 
 /// Add the lifecycle shell to the engine key. A build run under a different
 /// shell can be WRONG, not merely stale: `cmd.exe` exits 0 while writing an
 /// unexpanded `${VAR:-default}` literally, so a Windows tree cached under
 /// `cmd.exe` must be rebuilt, not restored, once scripts run under POSIX `sh`.
 ///
-/// The platform default adds no segment. Every entry written before the shell
-/// was keyed was built by that default, so those entries stay valid, and an
-/// upgrade does not rebuild every cached native addon on macOS and Linux.
+/// `sh` adds no segment on macOS and Linux. Every entry written before the shell
+/// was keyed was built by it, so those entries stay valid, and an upgrade does
+/// not rebuild every cached native addon there.
 fn keyed_on_shell(engine: String, shell_id: &str) -> String {
-    if shell_id == PLATFORM_DEFAULT_SHELL_ID {
+    if shell_id == UNKEYED_SHELL_ID {
         engine
     } else {
         format!("{engine}-{shell_id}")
@@ -933,9 +933,9 @@ mod tests {
     fn a_non_default_lifecycle_shell_gets_its_own_cache_key() {
         let engine = "win32-x64-node26".to_string();
         assert_eq!(
-            keyed_on_shell(engine.clone(), PLATFORM_DEFAULT_SHELL_ID),
+            keyed_on_shell(engine.clone(), UNKEYED_SHELL_ID),
             engine,
-            "entries built under the platform default shell must keep their existing key"
+            "entries from before the shell was keyed must keep their existing key"
         );
         let other = if cfg!(windows) { "sh" } else { "bash" };
         assert_eq!(

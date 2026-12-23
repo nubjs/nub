@@ -13,6 +13,8 @@
 //! The npm algorithm is stable (identical across the npm in `.repos/node` and
 //! npm 11.9.0). Do not "improve" it — divergence is the bug.
 
+use std::ffi::OsStr;
+
 /// POSIX `sh -c` single-argument escape. An argument with no shell-special
 /// character is returned unchanged (so plain words and `--flags` are untouched);
 /// otherwise it is wrapped in single quotes with embedded `'` rendered as
@@ -150,20 +152,21 @@ fn caret_escape(s: &str) -> String {
 }
 
 /// Splice the user's forwarded args onto an unescaped script `body`, escaping
-/// each arg for the target `shell` exactly as npm's `@npmcli/promise-spawn`
-/// does. The result is both the string `nub run` executes and the command it
-/// echoes in the `$ <cmd>` preamble, so the displayed command always matches the
-/// effective one (issue #146). With no args the body is returned unchanged.
-pub fn splice_args(body: &str, args: &[String], shell: &str) -> String {
+/// each arg for the shell exactly as npm's `@npmcli/promise-spawn` does. The
+/// result is both the string `nub run` executes and the command it echoes in the
+/// `$ <cmd>` preamble, so the displayed command always matches the effective one
+/// (issue #146). With no args the body is returned unchanged.
+///
+/// `is_cmd` says that the shell is Windows' `cmd`, and `path` is the script's `PATH`.
+pub fn splice_args(body: &str, args: &[String], is_cmd: bool, path: &OsStr) -> String {
     if args.is_empty() {
         return body.to_string();
     }
-    let use_cmd = is_cmd(shell);
-    let double_escape = use_cmd && body_targets_batch_file(body);
+    let double_escape = is_cmd && starts_batch_file(body, path);
     let mut full = body.to_string();
     for arg in args {
         full.push(' ');
-        if use_cmd {
+        if is_cmd {
             full.push_str(&cmd(arg, double_escape));
         } else {
             full.push_str(&sh(arg));
@@ -172,28 +175,19 @@ pub fn splice_args(body: &str, args: &[String], shell: &str) -> String {
     full
 }
 
-/// Does `shell` invoke `cmd.exe`? Mirrors npm's `/(?:^|\\)cmd(?:\.exe)?$/i`, so a
-/// custom `script-shell` of `bash`/`zsh` selects POSIX escaping while the Windows
-/// default (`cmd`) selects cmd escaping.
-fn is_cmd(shell: &str) -> bool {
-    let lower = shell.to_ascii_lowercase();
-    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
-    stem == "cmd" || stem.ends_with("\\cmd")
-}
-
-/// Best-effort detection of whether a script body's command is a `.cmd`/`.bat`
-/// batch file, used to choose `double_escape` for the cmd path. Checks the first
-/// whitespace-delimited token's literal extension.
-///
-/// LIMITATION: unlike npm — which resolves the token through `PATH`/`PATHEXT`
-/// (`which.sync`) — this does not resolve PATHEXT, so a body like `eslint .`
-/// whose `eslint` resolves to `eslint.cmd` is treated as non-batch and
-/// single-escaped. Closing that needs Windows PATHEXT resolution and Windows
-/// validation; tracked as the residual Windows gap on A42.
-fn body_targets_batch_file(script_body: &str) -> bool {
-    let first = script_body.split_whitespace().next().unwrap_or("");
-    let lower = first.to_ascii_lowercase();
-    lower.ends_with(".cmd") || lower.ends_with(".bat")
+/// Does a script body start a `.cmd` or `.bat` file, as every program in
+/// `node_modules/.bin` is? The first word decides, looked up on `path` as npm
+/// does it.
+fn starts_batch_file(body: &str, path: &OsStr) -> bool {
+    let program = match body.trim_start().strip_prefix('"') {
+        Some(quoted) => quoted.split('"').next(),
+        None => body.split_whitespace().next(),
+    }
+    .unwrap_or_default();
+    crate::find_on_path_in(Some(path), &[program])
+        .unwrap_or_else(|| program.into())
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
 }
 
 #[cfg(test)]
@@ -261,22 +255,21 @@ mod tests {
     }
 
     #[test]
-    fn is_cmd_matches_npm_regex() {
-        assert!(is_cmd("cmd"));
-        assert!(is_cmd("cmd.exe"));
-        assert!(is_cmd("C:\\Windows\\System32\\cmd.exe"));
-        assert!(is_cmd("\\cmd"));
-        assert!(!is_cmd("bash"));
-        assert!(!is_cmd("/bin/sh"));
-        assert!(!is_cmd("mycmd")); // no boundary before "cmd"
-    }
+    fn a_batch_file_is_told_by_its_name_or_its_file_on_the_path() {
+        let starts = |body: &str| starts_batch_file(body, OsStr::new(""));
+        assert!(starts("foo.cmd --flag"));
+        assert!(starts("build.BAT"));
+        assert!(starts(r#""C:\my tools\foo.cmd" --flag"#));
+        assert!(!starts("node script.js"));
 
-    #[test]
-    fn body_targets_batch_file_checks_first_token_extension() {
-        assert!(body_targets_batch_file("foo.cmd --flag"));
-        assert!(body_targets_batch_file("build.bat"));
-        assert!(!body_targets_batch_file("eslint .")); // PATHEXT gap (documented)
-        assert!(!body_targets_batch_file("node script.js"));
+        #[cfg(windows)]
+        {
+            let dir = std::env::temp_dir().join(format!("nub-batch-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("eslint.cmd"), "").unwrap();
+            assert!(starts_batch_file("eslint .", dir.as_os_str()));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     // ── splice_args (the body+args display/exec string) ───────────────────
@@ -284,17 +277,19 @@ mod tests {
     #[test]
     fn splice_args_matches_the_executed_command() {
         // No args → the body is returned verbatim (the common `nub run build` case).
-        assert_eq!(splice_args("jest --ci", &[], "/bin/sh"), "jest --ci");
+        let splice = |body: &str, args: &[&str], is_cmd| {
+            let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+            splice_args(body, &args, is_cmd, OsStr::new(""))
+        };
+        assert_eq!(splice("jest --ci", &[], false), "jest --ci");
         // A plain flag appends unquoted; a metachar arg is sh-quoted as one token,
         // so the displayed preamble equals what `sh -c` actually runs (#146).
         assert_eq!(
-            splice_args("jest", &["-u".into(), "two words".into()], "/bin/sh"),
+            splice("jest", &["-u", "two words"], false),
             "jest -u 'two words'",
         );
         // A cmd.exe shell selects caret/quote escaping instead.
-        assert_eq!(
-            splice_args("jest", &["a b".into()], "cmd.exe"),
-            "jest ^\"a^ b^\"",
-        );
+        assert_eq!(splice("jest", &["a b"], true), "jest ^\"a^ b^\"");
+        assert_eq!(splice("jest.cmd", &["a&b"], true), "jest.cmd a^^^&b");
     }
 }

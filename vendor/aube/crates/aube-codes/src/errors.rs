@@ -21,13 +21,17 @@ pub const ERR_AUBE_OUTDATED_LOCKFILE: &str = "ERR_AUBE_OUTDATED_LOCKFILE";
 #[rustfmt::skip] pub const ERR_AUBE_LOCKFILE_DECLARATION_MISMATCH: &str = "ERR_AUBE_LOCKFILE_DECLARATION_MISMATCH";
 pub const ERR_AUBE_LOCKFILE_AMBIGUOUS: &str = "ERR_AUBE_LOCKFILE_AMBIGUOUS";
 pub const ERR_AUBE_LOCKFILE_CONFIG_MISMATCH: &str = "ERR_AUBE_LOCKFILE_CONFIG_MISMATCH";
-pub const ERR_AUBE_UNSUPPORTED_NAMED_REGISTRY: &str = "ERR_AUBE_UNSUPPORTED_NAMED_REGISTRY";
+pub const ERR_AUBE_MISSING_NAMED_REGISTRY: &str = "ERR_AUBE_MISSING_NAMED_REGISTRY";
+#[rustfmt::skip] pub const ERR_AUBE_LOCKFILE_MISSING_DEPENDENCY: &str = "ERR_AUBE_LOCKFILE_MISSING_DEPENDENCY";
+pub const ERR_AUBE_LOCKFILE_DEPENDENCY_CYCLE: &str = "ERR_AUBE_LOCKFILE_DEPENDENCY_CYCLE";
 #[rustfmt::skip] pub const ERR_AUBE_UNSUPPORTED_PNPM_LOCKFILE_VERSION: &str = "ERR_AUBE_UNSUPPORTED_PNPM_LOCKFILE_VERSION";
 
 // ── resolver ─────────────────────────────────────────────────────────
 pub const ERR_AUBE_NO_MATCHING_VERSION: &str = "ERR_AUBE_NO_MATCHING_VERSION";
 pub const ERR_AUBE_NO_MATURE_MATCHING_VERSION: &str = "ERR_AUBE_NO_MATURE_MATCHING_VERSION";
 pub const ERR_AUBE_RELEASE_AGE_MISSING_TIME: &str = "ERR_AUBE_RELEASE_AGE_MISSING_TIME";
+pub const ERR_AUBE_MINIMUM_RELEASE_AGE_VIOLATION: &str = "ERR_AUBE_MINIMUM_RELEASE_AGE_VIOLATION";
+pub const ERR_AUBE_INVALID_RELEASE_AGE: &str = "ERR_AUBE_INVALID_RELEASE_AGE";
 pub const ERR_AUBE_REGISTRY_ERROR: &str = "ERR_AUBE_REGISTRY_ERROR";
 pub const ERR_AUBE_UNKNOWN_CATALOG: &str = "ERR_AUBE_UNKNOWN_CATALOG";
 pub const ERR_AUBE_UNKNOWN_CATALOG_ENTRY: &str = "ERR_AUBE_UNKNOWN_CATALOG_ENTRY";
@@ -39,6 +43,7 @@ pub const ERR_AUBE_TRUST_MISSING_TIME: &str = "ERR_AUBE_TRUST_MISSING_TIME";
 // to a `name: &str =\n    "name";` two-liner for any const past col 100.
 #[rustfmt::skip] pub const ERR_AUBE_TRUST_EXCLUDE_INVALID_VERSION_UNION: &str = "ERR_AUBE_TRUST_EXCLUDE_INVALID_VERSION_UNION";
 #[rustfmt::skip] pub const ERR_AUBE_TRUST_EXCLUDE_NAME_GLOB_WITH_VERSIONS: &str = "ERR_AUBE_TRUST_EXCLUDE_NAME_GLOB_WITH_VERSIONS";
+pub const ERR_AUBE_GIT_WORKSPACE_NAME: &str = "ERR_AUBE_GIT_WORKSPACE_NAME";
 pub const ERR_AUBE_PEER_CONTEXT_NOT_CONVERGED: &str = "ERR_AUBE_PEER_CONTEXT_NOT_CONVERGED";
 
 // ── registry / network ──────────────────────────────────────────────
@@ -123,6 +128,7 @@ pub const ERR_AUBE_CONFLICTING_BUILD_FLAGS: &str = "ERR_AUBE_CONFLICTING_BUILD_F
 #[rustfmt::skip] pub const ERR_AUBE_OVERRIDING_IGNORED_BUILT_DEPENDENCIES: &str = "ERR_AUBE_OVERRIDING_IGNORED_BUILT_DEPENDENCIES";
 pub const ERR_AUBE_ACCESS_INVALID_ARGUMENT: &str = "ERR_AUBE_ACCESS_INVALID_ARGUMENT";
 pub const ERR_AUBE_PUBLISH_SOURCE_NOT_FOUND: &str = "ERR_AUBE_PUBLISH_SOURCE_NOT_FOUND";
+pub const ERR_AUBE_INVALID_PUBLISH_DIRECTORY: &str = "ERR_AUBE_INVALID_PUBLISH_DIRECTORY";
 pub const ERR_AUBE_SHIM_CREATE_FAILED: &str = "ERR_AUBE_SHIM_CREATE_FAILED";
 pub const ERR_AUBE_SHIM_EXEC_FAILED: &str = "ERR_AUBE_SHIM_EXEC_FAILED";
 
@@ -232,10 +238,22 @@ pub const ALL: &[CodeMeta] = &[
         exit_code: Some(19),
     },
     CodeMeta {
-        name: ERR_AUBE_UNSUPPORTED_NAMED_REGISTRY,
+        name: ERR_AUBE_MISSING_NAMED_REGISTRY,
         category: category::LOCKFILE,
-        description: "A pnpm lockfile contains registry-qualified package identities that aube cannot safely resolve yet.",
+        description: "A dependency or a locked package is from a registry that the project gives no address for (`namedRegistries`).",
         exit_code: Some(15),
+    },
+    CodeMeta {
+        name: ERR_AUBE_LOCKFILE_MISSING_DEPENDENCY,
+        category: category::LOCKFILE,
+        description: "A lockfile was not written: a package in it depends on one that the resolved graph does not hold.",
+        exit_code: Some(94),
+    },
+    CodeMeta {
+        name: ERR_AUBE_LOCKFILE_DEPENDENCY_CYCLE,
+        category: category::LOCKFILE,
+        description: "A bun.lock was not written: packages in it each need a nested copy of the next, without an end.",
+        exit_code: Some(95),
     },
     CodeMeta {
         name: ERR_AUBE_UNSUPPORTED_PNPM_LOCKFILE_VERSION,
@@ -261,6 +279,18 @@ pub const ALL: &[CodeMeta] = &[
         category: category::RESOLVER,
         description: "The registry served no publish time for any version satisfying the range, so `minimumReleaseAge` could not be evaluated (`minimumReleaseAgeStrict=true`). Distinct from `ERR_AUBE_NO_MATURE_MATCHING_VERSION` so CI tooling can tell a registry serving no `time` metadata from a genuinely too-new release.",
         exit_code: Some(28),
+    },
+    CodeMeta {
+        name: ERR_AUBE_MINIMUM_RELEASE_AGE_VIOLATION,
+        category: category::RESOLVER,
+        description: "The lockfile holds a version that is younger than `minimumReleaseAge`, or whose publish time can't be found. `minimumReleaseAgeExclude` lets a package in, and `trustLockfile` skips the check.",
+        exit_code: Some(29),
+    },
+    CodeMeta {
+        name: ERR_AUBE_INVALID_RELEASE_AGE,
+        category: category::RESOLVER,
+        description: "In an npm project, `min-release-age` isn't a number or `before` isn't a date.",
+        exit_code: None,
     },
     CodeMeta {
         name: ERR_AUBE_BLOCKED_EXOTIC_SUBDEP,
@@ -293,9 +323,15 @@ pub const ALL: &[CodeMeta] = &[
         exit_code: Some(26),
     },
     CodeMeta {
+        name: ERR_AUBE_GIT_WORKSPACE_NAME,
+        category: category::RESOLVER,
+        description: "A git dependency asks for a package by its name in the repository's workspace (Yarn's `workspace=<name>`), and only a directory can be installed from a repository.",
+        exit_code: None,
+    },
+    CodeMeta {
         name: ERR_AUBE_PEER_CONTEXT_NOT_CONVERGED,
         category: category::RESOLVER,
-        description: "Peer-context resolution repeated a graph state or exhausted its graph-sized convergence bound.",
+        description: "No longer emitted. Peer-context resolution used to run in passes and could fail to settle.",
         exit_code: Some(27),
     },
     CodeMeta {
@@ -726,6 +762,12 @@ pub const ALL: &[CodeMeta] = &[
         name: ERR_AUBE_PUBLISH_SOURCE_NOT_FOUND,
         category: category::ENGINE_CLI,
         description: "`aube publish` was given a package directory or tarball path that doesn't exist.",
+        exit_code: None,
+    },
+    CodeMeta {
+        name: ERR_AUBE_INVALID_PUBLISH_DIRECTORY,
+        category: category::ENGINE_CLI,
+        description: "`publishConfig.directory` is an absolute path. It is read from the project's own directory.",
         exit_code: None,
     },
     CodeMeta {

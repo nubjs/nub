@@ -186,13 +186,12 @@ setup_workdir() {
 # and reported SEPARATELY below so it stays transparent.
 #
 # GVS STATE IS PINNED, NOT INHERITED. aube's global virtual store defaults to ON
-# outside CI and OFF inside CI (`!aube_util::env::is_ci()`, and is_ci() is just
-# `CI` being set in the env). An ambient `CI` var would silently flip nub from the
-# symlink-farm path to the materialized path — a different scenario wearing the
+# outside CI and OFF inside CI (`!aube_util::env::is_ci()`: `CI`, and in a pnpm
+# project the variables its pnpm goes by). An ambient one would silently flip nub from
+# the symlink-farm path to the materialized path — a different scenario wearing the
 # same "warm" label. We therefore pin it explicitly:
-#   warm (default):  env -u CI   → GVS on  → symlink farm (the headline number)
+#   warm (default):  CI=false    → GVS on  → symlink farm (the headline number)
 #   --materialized:  CI=1        → GVS off → real files (matches CI-leg behavior)
-# NOTE: `CI=` (empty but set) still counts as CI; only `env -u CI` turns GVS on.
 # We do NOT clear the CAS store or the GVS itself — clearing those would make the
 # run COLD, not warm.
 
@@ -202,7 +201,7 @@ nub_install() {
   if [[ $MATERIALIZED -eq 1 ]]; then
     CI=1 "$NUB" --cwd "$wd" install --frozen-lockfile "$@"
   else
-    env -u CI "$NUB" --cwd "$wd" install --frozen-lockfile "$@"
+    env CI=false "$NUB" --cwd "$wd" install --frozen-lockfile "$@"
   fi
 }
 
@@ -269,7 +268,7 @@ run_warm() {
   if [[ $MATERIALIZED -eq 1 ]]; then
     nub_cmd="CI=1 '$NUB' --cwd '$WD_NUB' install --frozen-lockfile -s"
   else
-    nub_cmd="env -u CI '$NUB' --cwd '$WD_NUB' install --frozen-lockfile -s"
+    nub_cmd="env CI=false '$NUB' --cwd '$WD_NUB' install --frozen-lockfile -s"
   fi
 
   # Run nub and pnpm together for direct comparison. Per-command --prepare so

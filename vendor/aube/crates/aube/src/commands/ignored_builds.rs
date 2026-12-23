@@ -14,7 +14,7 @@
 //! project lock (the install-state read may lazily migrate its own
 //! on-disk format, an internal, idempotent housekeeping write).
 
-use miette::{Context, IntoDiagnostic};
+use miette::Context;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const AFTER_LONG_HELP: &str = "\
@@ -110,8 +110,8 @@ fn run_global() -> miette::Result<()> {
 /// `version` is the resolved version from the lockfile. `approval_key` is
 /// the `allowBuilds` entry that authorizes the build: the bare package
 /// name for registry packages, but the source key (`name@file:…`,
-/// `name@<git-url>#<sha>`, …) for source-backed packages, which a bare
-/// name must never approve. `suspicions` is the result of running the
+/// `name@<git-url>#<sha>`, …) for the ones a bare name must never approve
+/// ([`aube_lockfile::LockedPackage::source_approval_key`]). `suspicions` is the result of running the
 /// content-sniff against the stored manifest's lifecycle script bodies —
 /// empty when the scripts look clean, populated when one or more
 /// dangerous-shape heuristics fired. Used by the `approve-builds` picker
@@ -120,11 +120,7 @@ fn run_global() -> miette::Result<()> {
 ///
 /// Field order matters: derived `Ord` compares by declaration
 /// order, so `(name, version)` orders identically to the prior
-/// manual impl. `collect_ignored` already deduplicates on
-/// `(name, version)`, so the tiebreak fields are unreachable
-/// in practice — keeping the derived shape avoids the
-/// `Eq`/`Ord` inconsistency that an explicit Ord-on-prefix impl
-/// would introduce.
+/// manual impl.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct IgnoredEntry {
     pub name: String,
@@ -143,8 +139,8 @@ pub(super) struct IgnoredEntry {
 
 impl IgnoredEntry {
     /// Whether this entry must be approved by its source key rather than
-    /// its bare name — true for `file:`/tarball/git/… packages, where
-    /// `approval_key` carries the source identity instead of the name.
+    /// its bare name, so that `approval_key` carries the source identity
+    /// instead of the name.
     pub(super) fn is_source_backed(&self) -> bool {
         self.approval_key != self.name
     }
@@ -169,6 +165,41 @@ pub(super) fn approvals_dir(project_dir: &std::path::Path) -> std::path::PathBuf
         .unwrap_or_else(|| project_dir.to_path_buf())
 }
 
+/// What the settings in `approvals_dir` say about builds. These are the install's own
+/// policy inputs, member manifests and the allow-all setting included.
+fn build_policy(approvals_dir: &std::path::Path) -> miette::Result<aube_scripts::BuildPolicy> {
+    let manifest = super::load_manifest_or_default(approvals_dir)?;
+    let workspace = aube_manifest::WorkspaceConfig::load(approvals_dir)
+        .map_err(miette::Report::new)
+        .wrap_err("failed to load workspace config")?;
+    let (manifests, allow_all) = super::with_settings_ctx(approvals_dir, |ctx| {
+        Ok::<_, miette::Report>((
+            super::install::build_policy_manifests(approvals_dir, &manifest, ctx)?,
+            aube_settings::resolved::dangerously_allow_all_builds(ctx),
+        ))
+    })?;
+    let (policy, _warnings) =
+        super::install::build_policy_from_manifest_sources(manifests.iter(), &workspace, allow_all);
+    Ok(policy)
+}
+
+/// [`super::install::complete_commits`] of the lockfile that a command outside an install
+/// resolves `project_dir` from.
+pub(super) fn complete_approved_commits(
+    project_dir: &std::path::Path,
+    graph: &mut aube_lockfile::LockfileGraph,
+) -> miette::Result<()> {
+    let cut_short = |pkg: &aube_lockfile::LockedPackage| {
+        matches!(&pkg.local_source, Some(aube_lockfile::LocalSource::Git(git))
+            if git.resolved.len() < 40)
+    };
+    if graph.packages.values().any(cut_short) {
+        let policy = build_policy(&approvals_dir(project_dir))?;
+        super::install::complete_commits(&policy, graph);
+    }
+    Ok(())
+}
+
 /// Load the lockfile and build policy for `project_dir`, then return the
 /// sorted, deduplicated list of `(name, version)` pairs that declare a
 /// dep-lifecycle hook and are not allowed by the policy.
@@ -178,7 +209,7 @@ pub(super) fn approvals_dir(project_dir: &std::path::Path) -> std::path::PathBuf
 pub(super) fn collect_ignored(project_dir: &std::path::Path) -> miette::Result<Vec<IgnoredEntry>> {
     let manifest = super::load_manifest_or_default(project_dir)?;
 
-    let graph = match super::install::parse_project_lockfile(project_dir, &manifest) {
+    let mut graph = match super::install::parse_project_lockfile(project_dir, &manifest) {
         Ok(g) => g,
         Err(aube_lockfile::Error::NotFound(_)) => return Ok(Vec::new()),
         Err(e) => return Err(miette::Report::new(e)).wrap_err("failed to parse lockfile"),
@@ -188,23 +219,7 @@ pub(super) fn collect_ignored(project_dir: &std::path::Path) -> miette::Result<V
     // which has the settings, the approvals and the install state.
     let root = approvals_dir(project_dir);
     let project_dir = root.as_path();
-    let manifest = super::load_manifest_or_default(project_dir)?;
-    let workspace = aube_manifest::WorkspaceConfig::load(project_dir)
-        .into_diagnostic()
-        .wrap_err("failed to load workspace config")?;
-    // The install's own policy inputs: member manifests and the allow-all
-    // setting included, so this lists exactly what an install skipped.
-    let (policy_manifests, allow_all) = super::with_settings_ctx(project_dir, |ctx| {
-        Ok::<_, miette::Report>((
-            super::install::build_policy_manifests(project_dir, &manifest, ctx)?,
-            aube_settings::resolved::dangerously_allow_all_builds(ctx),
-        ))
-    })?;
-    let (policy, _warnings) = super::install::build_policy_from_manifest_sources(
-        policy_manifests.iter(),
-        &workspace,
-        allow_all,
-    );
+    let policy = build_policy(project_dir)?;
 
     let store = super::open_store(project_dir)?;
     // Resolve a no-integrity package's index by its URL-keyed
@@ -224,17 +239,24 @@ pub(super) fn collect_ignored(project_dir: &std::path::Path) -> miette::Result<V
     // state; this is the same set the `WARN_..._IGNORED_BUILD_SCRIPTS`
     // warning enumerates via `unreviewed_dep_builds`, so keying off it here
     // makes the warning and this command agree by construction.
-    let recorded_source_builds: BTreeSet<String> =
-        crate::state::read_state_unreviewed_builds(project_dir)
-            .into_iter()
-            .collect();
+    let unreviewed = crate::state::read_state_unreviewed_builds(project_dir);
+    let recorded_source_builds: BTreeSet<String> = unreviewed
+        .iter()
+        .map(|key| aube_scripts::normalize_source_key(key).into_owned())
+        .collect();
+    // They name the whole commit where `bun.lock` has seven digits of it, and that is
+    // what gets approved.
+    let (installed, _) =
+        aube_scripts::BuildPolicy::from_config(&BTreeMap::new(), &unreviewed, &[], false);
+    for named in [&installed, &policy] {
+        super::install::complete_commits(named, &mut graph);
+    }
 
-    // `(registry_name, version)` → the `out` index that reported it, or
-    // `None` when that pair was examined and deliberately skipped. Both
-    // states must be remembered: a later package sharing the pair has
-    // already been decided for, and a collapsed one still contributes its
-    // own graph node to `graph_names`.
-    let mut seen: BTreeMap<(String, String), Option<usize>> = BTreeMap::new();
+    // A build → the `out` index that reported it, or `None` when it was
+    // examined and deliberately skipped. Both states must be remembered: a
+    // later package sharing the build has already been decided for, and a
+    // collapsed one still contributes its own graph node to `graph_names`.
+    let mut seen: BTreeMap<String, Option<usize>> = BTreeMap::new();
     let mut out: Vec<IgnoredEntry> = Vec::new();
 
     for pkg in graph.packages.values() {
@@ -253,7 +275,8 @@ pub(super) fn collect_ignored(project_dir: &std::path::Path) -> miette::Result<V
         // would misclassify every aliased registry package. Deduping here also
         // collapses an alias and the real package into the one build they are.
         let report_name = pkg.registry_name();
-        let key = (report_name.to_string(), pkg.version.clone());
+        let source_key = pkg.source_approval_key();
+        let key = source_key.clone().unwrap_or_else(|| pkg.registry_key());
         if let Some(slot) = seen.get(&key) {
             // Already decided. If it produced an entry, this package is a
             // second graph node behind the same build (two aliases of one
@@ -274,18 +297,20 @@ pub(super) fn collect_ignored(project_dir: &std::path::Path) -> miette::Result<V
         // dep's materialized manifest, which this pure lockfile read avoids.
         // A stale recorded set is self-correcting — the policy check above
         // drops an already-approved dep before it reaches here.
-        let (approval_key, suspicions) = match pkg.source_approval_key() {
-            Some(source_key) if recorded_source_builds.contains(&source_key) => {
-                (source_key, Vec::new())
-            }
-            Some(_) => {
+        // Compared as the policy compares: state an earlier release saved names a
+        // git clone without pnpm's `git+`.
+        let recorded =
+            |key: &str| recorded_source_builds.contains(&*aube_scripts::normalize_source_key(key));
+        let (approval_key, suspicions) = match (&pkg.local_source, source_key) {
+            (Some(_), Some(source_key)) if recorded(&source_key) => (source_key, Vec::new()),
+            (Some(_), _) => {
                 seen.insert(key, None);
                 continue;
             }
-            None => {
+            (None, source_key) => {
                 let read_key = pkg.integrity.as_deref().or_else(|| {
                     no_integrity_index
-                        .get(&format!("{}@{}", pkg.registry_name(), pkg.version))
+                        .get(&pkg.registry_key())
                         .map(String::as_str)
                 });
                 let Some(suspicions) =
@@ -294,7 +319,8 @@ pub(super) fn collect_ignored(project_dir: &std::path::Path) -> miette::Result<V
                     seen.insert(key, None);
                     continue;
                 };
-                (report_name.to_string(), suspicions)
+                let approval_key = source_key.unwrap_or_else(|| report_name.to_string());
+                (approval_key, suspicions)
             }
         };
         seen.insert(key, Some(out.len()));
@@ -336,8 +362,7 @@ fn lifecycle_scripts_with_suspicions(
     // no binding yet simply isn't classified (conservative miss).
     let index = store.load_index(name, version, integrity)?;
     let stored = index.get("package.json")?;
-    let content = std::fs::read_to_string(&stored.store_path).ok()?;
-    let manifest = aube_manifest::PackageJson::from_slice(content.as_bytes()).ok()?;
+    let manifest = aube_manifest::PackageJson::from_path(&stored.store_path).ok()?;
     let has_declared = aube_scripts::DEP_LIFECYCLE_HOOKS
         .iter()
         .any(|h| manifest.scripts.contains_key(h.script_name()));

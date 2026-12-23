@@ -166,7 +166,7 @@ fn install_with(project: &Path, home: &Path, flags: &[&str]) {
         .args(flags)
         .current_dir(project)
         // `CI` is what turns the shared store off.
-        .env_remove("CI")
+        .env("CI", "false")
         .env_remove("NODE_COMPAT")
         .env("HOME", home)
         .env("USERPROFILE", home)

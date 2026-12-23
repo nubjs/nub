@@ -1,0 +1,44 @@
+name: Advisories
+
+# Fails when something Nub is built from has a published security advisory nobody has looked at
+# yet, and trunk-red.yml turns that into an issue. scripts/advisories.mts says what is checked and
+# how to record that an advisory doesn't affect Nub. An advisory appears without anybody pushing,
+# so the daily run is the one that finds it; the run on a push clears the red once the fix lands.
+#
+# Never a pull-request check: a new advisory would fail pull requests that have nothing to do
+# with it.
+
+on:
+  schedule:
+    - cron: "10 6 * * *"
+  push:
+    branches: [main]
+    paths:
+      - "**/Cargo.lock"
+      - nub.lock
+      - scripts/advisories.mts
+      - scripts/vendored-runtime.mts
+      - scripts/advisories-acknowledged.json
+      - .github/workflows/advisories.yml
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: advisories
+  cancel-in-progress: true
+
+jobs:
+  advisories:
+    name: Known advisories
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd  # v5.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444  # v5
+        with:
+          node-version: "24"
+      - run: node scripts/advisories.mts

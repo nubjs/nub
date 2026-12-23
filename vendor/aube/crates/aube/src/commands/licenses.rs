@@ -71,6 +71,9 @@ struct Row {
     name: String,
     version: String,
     license: String,
+    /// The one of the project's `namedRegistries` it is from, under pnpm's name for it.
+    #[serde(rename = "registryName", skip_serializing_if = "Option::is_none")]
+    registry: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     path: Option<String>,
 }
@@ -103,14 +106,13 @@ pub async fn run(args: LicensesArgs) -> miette::Result<()> {
     };
 
     let filter = DepFilter::from_flags(args.prod, args.dev);
-    let keep = |d: &aube_lockfile::DirectDep| filter.keeps(d.dep_type);
     // A project of a workspace lists its own packages, from the shared lockfile.
     let filtered = if cwd == project {
-        graph.filter_deps(keep)
+        filter.select(&graph)
     } else {
         let importer = super::workspace_importer_path(&cwd, &project)?;
         graph
-            .subset_to_importer(&importer, keep)
+            .subset_to_importer(&importer, |dep| filter.keeps(&graph, &importer, dep))
             .unwrap_or_default()
     };
     // A member of a workspace with per-project lockfiles was installed from
@@ -356,19 +358,20 @@ fn collect_rows(
     installed_metadata: &BTreeMap<String, InstalledPackageMetadata>,
     long: bool,
 ) -> Vec<Row> {
-    // Deduplicate by (name, version) so peer-context duplicates
-    // (`react@18.2.0` vs `react@18.2.0(prop-types@15.8.1)`) only show once.
-    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+    // So that peer-context duplicates (`react@18.2.0` vs
+    // `react@18.2.0(prop-types@15.8.1)`) only show once.
+    let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut rows: Vec<Row> = Vec::new();
 
     for pkg in graph.packages.values() {
-        if !seen.insert((pkg.name.clone(), pkg.version.clone())) {
+        if !seen.insert(pkg.source_key()) {
             continue;
         }
         let metadata = installed_metadata.get(&pkg.dep_path);
         rows.push(Row {
             name: pkg.name.clone(),
             version: pkg.version.clone(),
+            registry: pkg.named_registry().map(str::to_string),
             license: metadata
                 .and_then(|metadata| metadata.license.clone())
                 .unwrap_or_else(|| "UNKNOWN".to_string()),
@@ -424,8 +427,12 @@ fn virtual_store_pkg_dir(
 ///
 /// Returns `None` when the manifest is unreadable or the field is missing.
 pub(crate) fn read_license(pkg_dir: &Path) -> Option<String> {
-    let bytes = std::fs::read(pkg_dir.join("package.json")).ok()?;
-    let manifest: ManifestLicenseFields = serde_json::from_slice(&bytes).ok()?;
+    let load = |dir: &Path| {
+        let manifest = aube_util::package_json::load(dir.join("package.json"));
+        manifest.ok()
+    };
+    let unbuilt = || load(&super::install::project_published_from(pkg_dir)?);
+    let manifest: ManifestLicenseFields = load(pkg_dir).or_else(unbuilt)?;
     license_from_values(manifest.license.as_ref(), manifest.licenses.as_ref())
 }
 
@@ -483,8 +490,10 @@ fn render_grouped(rows: &[Row], long: bool) {
         let last_entry = entries.len().saturating_sub(1);
         for (j, row) in entries.iter().enumerate() {
             let entry_connector = if j == last_entry { "└─" } else { "├─" };
+            let registry = row.registry.as_ref();
+            let registry = registry.map_or(String::new(), |alias| format!("{alias}:"));
             println!(
-                "{inner_prefix}{entry_connector} {}@{}",
+                "{inner_prefix}{entry_connector} {}@{registry}{}",
                 row.name, row.version
             );
             if long && let Some(path) = &row.path {

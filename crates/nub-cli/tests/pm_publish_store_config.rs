@@ -7,8 +7,11 @@
 //! Every run asserts the brand boundary: no `aube`/`AUBE` token and no
 //! engine doc URL may appear in stdout or stderr.
 
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 
 fn nub_binary() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_nub"))
@@ -226,6 +229,58 @@ fn an_injected_workspace_member_is_bundled_like_a_linked_one() {
     assert_eq!(packed(true), expected);
 }
 
+/// What serves only a project's own checkout stays out of the package where pnpm
+/// takes it out, which is in no other project.
+#[test]
+fn a_pnpm_project_is_packed_without_its_own_scripts_and_settings() {
+    let source = serde_json::json!({
+        "name": "acme-lib",
+        "version": "1.0.0",
+        "packageManager": "",
+        "scripts": {
+            "prepublish": "node 1", "prepublishOnly": "node 1", "prepack": "node -v",
+            "prepare": "node -v", "postpack": "node -v", "publish": "node 1",
+            "postpublish": "node 1", "postinstall": "node -v", "build": "node 1",
+        },
+        "pnpm": { "overrides": {} },
+    });
+    let packed = |manager: &str, yaml: &str| {
+        let mut manifest = source.clone();
+        manifest["packageManager"] = manager.into();
+        let ctx = Ctx::new("pack-own", &manifest.to_string());
+        if !yaml.is_empty() {
+            std::fs::write(ctx.project.join("pnpm-workspace.yaml"), yaml).unwrap();
+        }
+        let (stdout, stderr, code) = ctx.run(&["pack"]);
+        assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+        let sent = Command::new("tar")
+            .args(["-xzOf", "acme-lib-1.0.0.tgz", "package/package.json"])
+            .current_dir(&ctx.project)
+            .output()
+            .unwrap();
+        let sent: serde_json::Value = serde_json::from_slice(&sent.stdout).unwrap();
+        (manifest, sent)
+    };
+
+    for manager in ["pnpm@10.34.4", "pnpm@11.29.1", "pnpm@12.30.1"] {
+        let (mut expected, sent) = packed(manager, "");
+        let fields = expected.as_object_mut().unwrap();
+        fields.remove("packageManager");
+        fields.remove("pnpm");
+        fields["scripts"] = serde_json::json!({
+            "prepublish": "node 1", "postinstall": "node -v", "build": "node 1",
+        });
+        assert_eq!(sent, expected, "{manager}");
+    }
+
+    let (mut expected, sent) = packed("pnpm@11.29.1", "skipManifestObfuscation: true\n");
+    expected.as_object_mut().unwrap().remove("pnpm");
+    assert_eq!(sent, expected, "with skipManifestObfuscation");
+
+    let (expected, sent) = packed("npm@12.2.3", "");
+    assert_eq!(sent, expected, "npm");
+}
+
 /// `nub publish --dry-run` runs the full pre-publish chain (archive build
 /// included) without any network and exits 0; nothing is uploaded, no
 /// tarball is left behind.
@@ -242,6 +297,519 @@ fn publish_dry_run_stays_offline_and_exits_clean() {
         .unwrap_or_else(|e| panic!("publish --json stdout must be JSON ({e}): {stdout}"));
     assert_eq!(json["name"].as_str(), Some("pmfam-fixture"), "{stdout}");
     assert_eq!(json["version"].as_str(), Some("1.2.3"), "{stdout}");
+}
+
+/// A registry that has no package and takes every one: its url, and the method,
+/// path, token and dist-tag of each request.
+fn registry() -> (String, Arc<Mutex<Vec<String>>>) {
+    registry_with(None)
+}
+
+/// [`registry`], with this answer to every read. The first request for `cut-off` gets
+/// none.
+fn registry_with(packument: Option<serde_json::Value>) -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        let mut cut_off = false;
+        for stream in listener.incoming() {
+            let mut stream = BufReader::new(stream.unwrap());
+            let mut line = String::new();
+            stream.read_line(&mut line).unwrap();
+            let request = line.trim_end_matches(" HTTP/1.1\r\n").to_string();
+            if request.ends_with("cut-off") && !std::mem::replace(&mut cut_off, true) {
+                continue;
+            }
+            let (mut token, mut length) = (String::new(), 0);
+            loop {
+                line.clear();
+                stream.read_line(&mut line).unwrap();
+                match line.trim_end().split_once(": ") {
+                    None => break,
+                    Some((name, value)) => match name.to_ascii_lowercase().as_str() {
+                        "authorization" => token = value.replace("Bearer ", " with "),
+                        "content-length" => length = value.parse().unwrap(),
+                        _ => {}
+                    },
+                }
+            }
+            let mut body = vec![0; length];
+            stream.read_exact(&mut body).unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let tags = body["dist-tags"].as_object().into_iter().flatten();
+            let tag: String = tags.map(|(tag, _)| format!(" as {tag}")).collect();
+            let (status, answer) = match (request.starts_with("GET"), &packument) {
+                (true, Some(packument)) => ("200 OK", packument.to_string()),
+                (true, None) => ("404 Not Found", "{}".to_string()),
+                (false, _) => ("201 Created", "{}".to_string()),
+            };
+            log.lock().unwrap().push(format!("{request}{token}{tag}"));
+            let head = format!(
+                "content-type: application/json\r\ncontent-length: {}\r\nconnection: close",
+                answer.len()
+            );
+            let _ = write!(
+                stream.get_mut(),
+                "HTTP/1.1 {status}\r\n{head}\r\n\r\n{answer}"
+            );
+        }
+    });
+    (url, seen)
+}
+
+/// `registry=${VAR}` with a variable that is empty sends a package nowhere, neither to
+/// npm's registry nor to the one of another file. `--registry` still names one.
+#[test]
+fn a_registry_that_is_no_address_gets_no_package() {
+    let (url, seen) = registry();
+    let ctx = Ctx::new("publish-blank", MANIFEST);
+    std::fs::write(ctx.project.join("index.js"), "").unwrap();
+    let blank = "the `registry` setting is empty";
+    let own = format!("registry={url}");
+    for (user, project, error) in [
+        ("registry=${NPM_REGISTRY}", "", blank),
+        (own.as_str(), "registry=", blank),
+        (
+            own.as_str(),
+            "registry=nowhere",
+            "`nowhere/` is not the address",
+        ),
+    ] {
+        let login = format!("{user}\n{}:_authToken=t\n", &url["http:".len()..]);
+        std::fs::write(ctx.home.join(".npmrc"), login).unwrap();
+        std::fs::write(ctx.project.join(".npmrc"), project).unwrap();
+        let empty = [("NPM_REGISTRY", "")];
+        let publish = ["publish", "--no-git-checks"];
+        for args in [
+            &publish[..],
+            &[&publish[..], &["--dry-run"]].concat()[..],
+            &["unpublish", "pmfam-fixture@1.2.3"],
+        ] {
+            let (stdout, stderr, code) = ctx.run_env(args, &empty);
+            assert_eq!(code, 1, "{user} {project} {args:?}\n{stdout}\n{stderr}");
+            assert!(
+                stderr.contains(error),
+                "{user} {project} {args:?}\n{stderr}"
+            );
+        }
+        assert_eq!(std::mem::take(&mut *seen.lock().unwrap()), [""; 0]);
+        let typed = [&publish[..], &["--registry", &url]].concat();
+        let (stdout, stderr, code) = ctx.run_env(&typed, &empty);
+        assert_eq!(code, 0, "{user} {project}\n{stdout}\n{stderr}");
+        let sent = std::mem::take(&mut *seen.lock().unwrap());
+        let sent = sent.last().map(String::as_str);
+        assert_eq!(sent, Some("PUT /pmfam-fixture with t as latest"));
+    }
+}
+
+/// What reads from a blank `registry` does what the project's package manager does: Bun
+/// and Yarn 1 ask npm's registry, the others none.
+#[test]
+fn a_blank_registry_is_not_read_from_or_stands_for_npms() {
+    let install = &["install", "--no-frozen-lockfile"][..];
+    let view = &["view", "dep"][..];
+    for (manager, commands, asks) in [
+        (
+            concat!("nub@", env!("CARGO_PKG_VERSION")),
+            &[install, view][..],
+            false,
+        ),
+        ("npm@11.6.0", &[install, view], false),
+        ("pnpm@11.29.1", &[install, view], false),
+        ("bun@1.3.14", &[install, view], true),
+        // It has no `yarn.lock`, and Nub writes none.
+        ("yarn@1.22.22", &[view], true),
+    ] {
+        let manifest = serde_json::json!({
+            "name": "app", "packageManager": manager, "dependencies": { "dep": "1.0.0" },
+        });
+        let ctx = Ctx::new("registry-blank", &manifest.to_string());
+        // No package is in this scope, so its registry isn't asked either.
+        let user = "registry=https://registry.example.com/\n\
+                    @acme:registry=https://acme.example.com/\n";
+        std::fs::write(ctx.home.join(".npmrc"), user).unwrap();
+        std::fs::write(ctx.project.join(".npmrc"), "registry=\n").unwrap();
+        for command in commands {
+            // It hears which hosts are asked, and gives no answer of theirs.
+            let (proxy, seen) = registry();
+            let env = [("HTTPS_PROXY", &*proxy), ("npm_config_fetch_retries", "0")];
+            let (_, stderr, code) = ctx.run_env(command, &env);
+            assert_ne!(code, 0, "{manager} {command:?}\n{stderr}");
+            let no_address = stderr.contains("HTTP error: builder error");
+            assert_eq!(no_address, !asks, "{manager} {command:?}\n{stderr}");
+            let seen = seen.lock().unwrap();
+            let npm = |request: &String| request == "CONNECT registry.npmjs.org:443";
+            let as_expected = seen.is_empty() != asks && seen.iter().all(npm);
+            assert!(as_expected, "{manager} {command:?}: {seen:?}\n{stderr}");
+        }
+    }
+}
+
+/// A registry set for a scope, by the package or by the configuration, says where
+/// the scope's packages go. No other registry hears of one, whatever the options say.
+#[test]
+fn a_scoped_package_goes_to_the_registry_of_its_scope() {
+    let (default, own) = (registry(), registry());
+    for (publish_config, scope, place) in [
+        (
+            serde_json::json!({ "@acme:registry": own.0, "registry": default.0 }),
+            String::new(),
+            "`publishConfig`",
+        ),
+        (
+            serde_json::json!({ "access": "public" }),
+            format!("@acme:registry={}\n", own.0),
+            "the configuration",
+        ),
+    ] {
+        let member = serde_json::json!({
+            "name": "@acme/ui", "version": "1.0.0", "publishConfig": publish_config,
+        });
+        let root = r#"{"name":"root","private":true,"workspaces":["ui"]}"#;
+        let ctx = Ctx::new("publish-scope", root);
+        let ui = ctx.project.join("ui");
+        std::fs::create_dir_all(&ui).unwrap();
+        std::fs::write(ui.join("package.json"), member.to_string()).unwrap();
+        let token = |url: &str, token| format!("{}:_authToken={token}\n", &url["http:".len()..]);
+        let tokens = token(&default.0, "default") + &token(&own.0, "own");
+        let npmrc = format!("registry={}\n{scope}{tokens}", default.0);
+        std::fs::write(ctx.project.join(".npmrc"), npmrc).unwrap();
+
+        let typed = ["--registry", default.0.as_str()];
+        let commands: [(&Path, &[&str], bool); 4] = [
+            (&ui, &[], false),
+            (&ui, &typed, true),
+            (&ctx.project, &["-r"], false),
+            (&ctx.project, &["-r", typed[0], typed[1]], true),
+        ];
+        for (dir, options, overruled) in commands {
+            let args = [&["publish", "--no-git-checks"], options].concat();
+            let (stdout, stderr, code) = ctx.run_in(dir, &[&args[..], &["--dry-run"]].concat());
+            assert_eq!(code, 0, "{place}, {args:?}\n{stderr}");
+            assert!(
+                stdout.contains(&format!("would PUT to {}@acme%2Fui", own.0)),
+                "{place}, {args:?}\n{stdout}"
+            );
+            own.1.lock().unwrap().clear();
+            let (_, stderr, code) = ctx.run_in(dir, &args);
+            assert_eq!(code, 0, "{place}, {args:?}\n{stderr}");
+            let sent = own.1.lock().unwrap().clone();
+            assert!(
+                sent.contains(&"PUT /@acme%2Fui with own as latest".to_string()),
+                "{place}, {args:?}: {sent:?}\n{stderr}"
+            );
+            let reason = format!("not to `--registry`, because `@acme:registry` is set in {place}");
+            assert_eq!(stderr.contains(&reason), overruled, "{args:?}\n{stderr}");
+            let code = "WARN_NUB_PUBLISH_REGISTRY_OVERRULED";
+            assert_eq!(stderr.contains(code), overruled, "{args:?}\n{stderr}");
+        }
+        // `unpublish` takes it from there, unless told otherwise. A package of
+        // another name isn't this one.
+        let other = if scope.is_empty() { &default.0 } else { &own.0 };
+        for (package, from) in [
+            (&[][..], &own.0),
+            (&["@acme/ui@1.0.0"], &own.0),
+            (&["@acme/ui@1.0.0", typed[0], typed[1]], &default.0),
+            (&["@acme/other@1.0.0"], other),
+        ] {
+            let args = [&["unpublish", "--dry-run"], package].concat();
+            let (stdout, stderr, code) = ctx.run_in(&ui, &args);
+            assert_eq!(code, 0, "{place}, {args:?}\n{stderr}");
+            assert!(
+                stdout.contains(&format!("would unpublish from {from})")),
+                "{place}, {args:?}\n{stdout}"
+            );
+        }
+    }
+    assert_eq!(*default.1.lock().unwrap(), Vec::<String>::new());
+}
+
+/// `publish` and `unpublish` agree on the registry. `--registry` with the address
+/// that `publishConfig` has changes nothing, and it counts where the scope's own is
+/// empty or the one that installs from JSR use.
+#[test]
+fn a_typed_registry_that_changes_nothing_or_has_no_rival() {
+    let (own, typed) = ("https://own.example.com/", "https://typed.example.com/");
+    let scoped = "@acme:registry=https://scope.example.com/\n";
+    for (name, publish_config, npmrc, option, expected) in [
+        (
+            "@acme/ui",
+            serde_json::json!({ "registry": own }),
+            scoped,
+            "",
+            own,
+        ),
+        (
+            "@acme/ui",
+            serde_json::json!({ "registry": own }),
+            scoped,
+            own,
+            own,
+        ),
+        (
+            "@acme/ui",
+            serde_json::json!({}),
+            "@acme:registry=\n",
+            typed,
+            typed,
+        ),
+        ("@jsr/acme__ui", serde_json::json!({}), "", typed, typed),
+    ] {
+        let manifest = serde_json::json!({
+            "name": name, "version": "1.0.0", "publishConfig": publish_config,
+        });
+        let ctx = Ctx::new("publish-typed", &manifest.to_string());
+        std::fs::write(ctx.project.join(".npmrc"), npmrc).unwrap();
+        for command in ["publish", "unpublish"] {
+            let mut args = vec![command, "--dry-run"];
+            if command == "publish" {
+                args.push("--no-git-checks");
+            }
+            if !option.is_empty() {
+                args.extend(["--registry", option]);
+            }
+            let (stdout, stderr, code) = ctx.run(&args);
+            assert_eq!(code, 0, "{name}, {npmrc:?}, {args:?}\n{stderr}");
+            assert!(
+                stdout.contains(expected),
+                "{name}, {npmrc:?}, {args:?}\n{stdout}"
+            );
+        }
+    }
+}
+
+/// The `package.json` that is published says where a package is, and not the
+/// project's own: the other registry can have the same version of the same name.
+#[test]
+fn a_packed_folder_says_where_its_package_is() {
+    let default = registry_with(Some(serde_json::json!({
+        "name": "@acme/ui", "_rev": "1", "versions": { "1.0.0": {} },
+    })));
+    let own = registry();
+    let root = r#"{"name":"root","private":true,"packageManager":"pnpm@10.34.4"}"#;
+    let ctx = Ctx::new("publish-folder", root);
+    std::fs::write(ctx.project.join("pnpm-workspace.yaml"), "packages: [ui]\n").unwrap();
+    let ui = ctx.project.join("ui");
+    std::fs::create_dir_all(ui.join("dist")).unwrap();
+    let project = serde_json::json!({
+        "name": "@acme/ui", "version": "0.0.0", "publishConfig": { "directory": "dist" },
+    });
+    std::fs::write(ui.join("package.json"), project.to_string()).unwrap();
+    let packed = |registry: &str| {
+        let packed = serde_json::json!({
+            "name": "@acme/ui", "version": "1.0.0", "publishConfig": { "@acme:registry": registry },
+        });
+        std::fs::write(ui.join("dist/package.json"), packed.to_string()).unwrap();
+    };
+    let token = |url: &str| format!("{}:_authToken=t\n", &url["http:".len()..]);
+    let npmrc = format!(
+        "registry={}\n{}{}",
+        default.0,
+        token(&default.0),
+        token(&own.0)
+    );
+    std::fs::write(ctx.project.join(".npmrc"), &npmrc).unwrap();
+
+    packed(&own.0);
+    let (stdout, stderr, code) = ctx.run(&["publish", "-r", "--no-git-checks"]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    let sent = own.1.lock().unwrap().clone();
+    let put = "PUT /@acme%2Fui with t as latest";
+    assert!(
+        sent.iter().any(|request| request == put),
+        "{sent:?}\n{stdout}"
+    );
+
+    let unpublish = |options: &[&str]| ctx.run_in(&ui, &[&["unpublish"], options].concat());
+    for package in [&["--dry-run"][..], &["--dry-run", "@acme/ui@1.0.0"]] {
+        let (stdout, stderr, code) = unpublish(package);
+        assert_eq!(code, 0, "{package:?}\n{stderr}");
+        let from = format!("@acme/ui@1.0.0 (dry run, would unpublish from {})", own.0);
+        assert!(stdout.contains(&from), "{package:?}\n{stdout}");
+    }
+
+    // One that names no registry goes where the project's own says.
+    for key in ["registry", "@acme:registry"] {
+        let mut project = project.clone();
+        project["publishConfig"][key] = own.0.as_str().into();
+        std::fs::write(ui.join("package.json"), project.to_string()).unwrap();
+        let built = r#"{ "name": "@acme/ui", "version": "1.0.0" }"#;
+        std::fs::write(ui.join("dist/package.json"), built).unwrap();
+        for args in [&["publish", "--no-git-checks"][..], &["unpublish"]] {
+            let (stdout, stderr, code) = ctx.run_in(&ui, &[args, &["--dry-run"]].concat());
+            assert_eq!(code, 0, "{key}, {args:?}\n{stderr}");
+            assert!(stdout.contains(&own.0), "{key}, {args:?}\n{stdout}");
+        }
+    }
+    std::fs::write(ui.join("package.json"), project.to_string()).unwrap();
+
+    // A login in the address is printed nowhere, and a refused connection names it.
+    let refused = "http://user:secret@127.0.0.1:1/";
+    packed(refused);
+    let refusing = format!("{npmrc}fetch-retries=0\n{}", token(refused));
+    std::fs::write(ctx.project.join(".npmrc"), refusing).unwrap();
+    let publish = ["publish", "--no-git-checks", "--dry-run"];
+    let runs = [
+        unpublish(&["--dry-run"]),
+        unpublish(&[]),
+        ctx.run_in(&ui, &publish),
+        ctx.run_in(&ui, &publish[..2]),
+    ];
+    for (stdout, stderr, _) in runs {
+        assert!(
+            stderr.contains("127.0.0.1:1/") || stdout.contains("127.0.0.1:1/"),
+            "{stderr}"
+        );
+        assert!(
+            !format!("{stdout}{stderr}").contains("secret"),
+            "{stdout}\n{stderr}"
+        );
+    }
+
+    std::fs::remove_dir_all(ui.join("dist")).unwrap();
+    for package in [&[][..], &["@acme/ui@1.0.0"]] {
+        let (stdout, stderr, code) = unpublish(package);
+        assert_ne!(code, 0, "{package:?}\n{stdout}");
+        assert!(stderr.contains("--registry"), "{package:?}\n{stderr}");
+    }
+    let (stdout, stderr, code) = unpublish(&["--dry-run", "--registry", &own.0]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains(&own.0), "{stdout}");
+    let deleted = |request: &String| request.starts_with("DELETE") || request.contains("-rev");
+    assert!(
+        !default.1.lock().unwrap().iter().any(deleted),
+        "the other registry lost a version"
+    );
+}
+
+/// A folder is published as its project is configured, like a build output that has
+/// nothing but a `package.json`, unless it has an `.npmrc` or is another project's.
+#[test]
+fn a_published_folder_goes_to_the_registry_of_its_project() {
+    let (project, own) = (registry(), registry());
+    let npmrc = |registry: &str, token: &str| {
+        format!(
+            "registry={registry}\n{}:_authToken={token}\n",
+            &registry["http:".len()..]
+        )
+    };
+    let ctx = Ctx::new("publish-build-output", MANIFEST);
+    std::fs::write(ctx.project.join(".npmrc"), npmrc(&project.0, "project")).unwrap();
+    for (folder, configured) in [("dist", false), ("other", true)] {
+        let dir = ctx.project.join(folder);
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = format!(r#"{{"name":"{folder}","version":"1.0.0"}}"#);
+        std::fs::write(dir.join("package.json"), manifest).unwrap();
+        if configured {
+            std::fs::write(dir.join(".npmrc"), npmrc(&own.0, "own")).unwrap();
+        }
+    }
+    let elsewhere = pm_tmpdir("publish-elsewhere");
+    let whole = ctx.project.to_str().unwrap();
+    for (from, folder, to, sent) in [
+        (
+            &ctx.project,
+            "./dist",
+            &project.1,
+            "PUT /dist with project as latest",
+        ),
+        (
+            &ctx.project,
+            "other",
+            &own.1,
+            "PUT /other with own as latest",
+        ),
+        (
+            &elsewhere,
+            whole,
+            &project.1,
+            "PUT /pmfam-fixture with project as latest",
+        ),
+    ] {
+        let (_, stderr, code) = ctx.run_in(from, &["publish", "--no-git-checks", folder]);
+        assert_eq!(code, 0, "{folder}\n{stderr}");
+        let requests = to.lock().unwrap().clone();
+        assert!(
+            requests.contains(&sent.to_string()),
+            "{folder}: {requests:?}"
+        );
+    }
+}
+
+/// `--tag`, then the package's own, then the project's setting, which each
+/// package manager keeps in its own file. An unwanted `latest` reaches everybody.
+#[test]
+fn a_publish_takes_its_dist_tag_from_the_nearest_place_that_names_one() {
+    let (url, seen) = registry();
+    let (npm, p10, p11) = ("npm@12.2.3", "pnpm@10.34.4", "pnpm@11.29.1");
+    for (manager, own, npmrc, yaml, typed, expected) in [
+        (npm, None, "", "", None, "latest"),
+        (npm, None, "tag=beta", "", None, "beta"),
+        (npm, Some("next"), "tag=beta", "", None, "next"),
+        (npm, Some("next"), "tag=beta", "", Some("rc"), "rc"),
+        (p10, None, "tag=beta", "", None, "beta"),
+        (p11, None, "tag=beta", "", None, "latest"),
+        (p11, None, "", "tag: beta\n", None, "beta"),
+        (p11, Some("next"), "", "tag: beta\n", None, "next"),
+    ] {
+        let mut manifest = serde_json::json!({
+            "name": "acme-lib", "version": "1.0.0", "packageManager": manager,
+        });
+        if let Some(own) = own {
+            manifest["publishConfig"] = serde_json::json!({ "tag": own });
+        }
+        let ctx = Ctx::new("publish-tag", &manifest.to_string());
+        let token = format!("{}:_authToken=t", &url["http:".len()..]);
+        let npmrc = format!("registry={url}\n{token}\n{npmrc}\n");
+        std::fs::write(ctx.project.join(".npmrc"), &npmrc).unwrap();
+        if !yaml.is_empty() {
+            std::fs::write(ctx.project.join("pnpm-workspace.yaml"), yaml).unwrap();
+        }
+        let mut args = vec!["publish", "--no-git-checks"];
+        args.extend(typed.iter().flat_map(|tag| ["--tag", tag]));
+        seen.lock().unwrap().clear();
+        let (_, stderr, code) = ctx.run(&args);
+        let case = format!("{manager}, {own:?}, {npmrc:?}, {yaml:?}, {typed:?}");
+        assert_eq!(code, 0, "{case}\n{stderr}");
+        let sent = seen.lock().unwrap().clone();
+        assert_eq!(
+            sent.last().map(String::as_str),
+            Some(format!("PUT /acme-lib with t as {expected}").as_str()),
+            "{case}: {sent:?}"
+        );
+    }
+}
+
+/// A recursive publish takes a package's own siblings first, so the registry
+/// never offers one whose dependency is not there yet.
+#[test]
+fn a_recursive_publish_takes_dependencies_first() {
+    let root = r#"{"name":"root","version":"1.0.0","private":true,"workspaces":["packages/*"]}"#;
+    let ctx = Ctx::new("publish-order", root);
+    for (name, fields) in [
+        ("a", r#","dependencies":{"c":"workspace:^"}"#),
+        ("b", ""),
+        ("c", r#","peerDependencies":{"b":"^1.0.0"}"#),
+    ] {
+        let dir = ctx.project.join("packages").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = format!(r#"{{"name":"{name}","version":"1.0.0"{fields}}}"#);
+        std::fs::write(dir.join("package.json"), manifest).unwrap();
+    }
+    let args = ["publish", "-r", "--dry-run", "--no-git-checks", "--json"];
+    let (stdout, stderr, code) = ctx.run(&args);
+    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    let json: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("publish --json stdout must be JSON ({e}): {stdout}"));
+    let names: Vec<_> = json
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str())
+        .collect();
+    assert_eq!(names, [Some("b"), Some("c"), Some("a")], "{stdout}");
 }
 
 /// `nub store path` prints the resolved store-version dir — under nub's
@@ -999,50 +1567,57 @@ fn config_set_under_unknown_pm_name_at_high_major_does_not_leak_yaml() {
     );
 }
 
-/// Pnpm 11's global `config.yaml` is still a pnpm-named, per-major source. Nub
-/// reads it under a v11+ incumbent, not under pnpm 10's rc model and never in a
-/// Nub-identity project.
+/// pnpm's global `config.yaml` and `auth.ini` are pnpm-named, per-major sources. Nub
+/// reads them under a v11+ incumbent, in the folder where that release of pnpm looks:
+/// `PNPM_CONFIG_HOME` came with 12.23.0. It doesn't under pnpm 10's rc model, and never
+/// in a Nub-identity project.
 #[cfg(unix)]
 #[test]
-fn global_pnpm_config_is_read_only_under_pnpm_v11_incumbency() {
-    // One shared fake HOME carrying a pnpm GLOBAL config.yaml.
+fn global_pnpm_config_is_read_as_the_projects_pnpm_does() {
     let home = pm_tmpdir("global-read-home");
-    let pnpm_cfg = home.join("xdg-config").join("pnpm");
-    std::fs::create_dir_all(&pnpm_cfg).unwrap();
-    // A global scalar pnpm resolves from config.yaml.
-    std::fs::write(pnpm_cfg.join("config.yaml"), "networkConcurrency: 7\n").unwrap();
-
-    let run = |project: &Path, args: &[&str]| -> (String, i32) {
-        let out = Command::new(nub_binary())
-            .args(args)
-            .current_dir(project)
-            .env("NUB_SELF_SHIM", "0")
-            .env("HOME", &home)
-            .env("XDG_DATA_HOME", home.join("xdg-data"))
-            .env("XDG_CACHE_HOME", home.join("xdg-cache"))
-            .env("XDG_CONFIG_HOME", home.join("xdg-config"))
-            .output()
-            .expect("failed to spawn nub");
-        (
-            String::from_utf8_lossy(&out.stdout).to_string(),
-            out.status.code().unwrap_or(-1),
-        )
-    };
-
-    for (tag, manifest, expected) in [
-        ("gread-pnpm11", PNPM11_MANIFEST, "7"),
-        ("gread-pnpm10", PNPM10_MANIFEST, "undefined"),
-        ("gread-nub", NUB_MANIFEST, "undefined"),
+    let (xdg, own) = (home.join("xdg-config"), home.join("own"));
+    for (folder, name, concurrency) in [(xdg.join("pnpm"), "xdg", 7), (own.clone(), "own", 9)] {
+        std::fs::create_dir_all(&folder).unwrap();
+        let yaml = format!("networkConcurrency: {concurrency}\n");
+        std::fs::write(folder.join("config.yaml"), yaml).unwrap();
+        let ini = format!("registry=https://{name}.example.test/\n");
+        std::fs::write(folder.join("auth.ini"), ini).unwrap();
+    }
+    let own = own.to_str().unwrap();
+    for (pin, config_home, from) in [
+        ("pnpm@11.29.1", own, Some("xdg")),
+        ("pnpm@12.22.0", own, Some("xdg")),
+        ("pnpm@12.23.0", own, Some("own")),
+        ("pnpm@12.23.0", "", Some("xdg")),
+        ("pnpm@10.34.10", own, None),
+        ("nub@0.11.0", own, None),
     ] {
-        let project = pm_tmpdir(tag);
+        let project = pm_tmpdir("global-read");
+        let manifest = format!(r#"{{"name":"app","version":"1.0.0","packageManager":"{pin}"}}"#);
         std::fs::write(project.join("package.json"), manifest).unwrap();
-        let (stdout, code) = run(&project, &["config", "get", "networkConcurrency"]);
-        assert_eq!(code, 0, "[{tag}] get exited non-zero: {stdout}");
-        assert_eq!(
-            stdout.trim(),
-            expected,
-            "[{tag}] pnpm global config must follow incumbent identity and major"
-        );
+        let get = |key: &str| {
+            let out = Command::new(nub_binary())
+                .args(["config", "get", key])
+                .current_dir(&project)
+                .env("NUB_SELF_SHIM", "0")
+                .env("HOME", &home)
+                .env("XDG_DATA_HOME", home.join("xdg-data"))
+                .env("XDG_CACHE_HOME", home.join("xdg-cache"))
+                .env("XDG_CONFIG_HOME", &xdg)
+                .env("PNPM_CONFIG_HOME", config_home)
+                .output()
+                .expect("failed to spawn nub");
+            assert!(out.status.success(), "{pin}, {key}: {out:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let (concurrency, registry) = match from {
+            Some("own") => ("9", "https://own.example.test/"),
+            Some(_) => ("7", "https://xdg.example.test/"),
+            None => ("undefined", "https://registry.npmjs.org/"),
+        };
+        let read = (get("networkConcurrency"), get("registry"));
+        let expected = (concurrency.to_string(), registry.to_string());
+        assert_eq!(read, expected, "{pin}, PNPM_CONFIG_HOME={config_home:?}");
     }
 }
 
@@ -1281,6 +1856,134 @@ fn registry_verbs_are_native_not_npm_only_fallbacks() {
     }
 }
 
+/// A whole token goes to the registry as it is, so one that has leaked can be revoked
+/// with nothing else at hand. The list shows tokens shortened, if there is one. Only a
+/// key is printed.
+#[test]
+fn a_whole_token_is_revoked_by_itself() {
+    let listed = serde_json::json!({ "key": "abc123", "token": "npm_aBcD...7890" });
+    let list = serde_json::json!({ "objects": [listed] });
+    let whole = "npm_aBcDXXXXXXXX7890";
+    let ctx = Ctx::new("token-revoke", MANIFEST);
+    for (list, typed, sent) in [
+        (Some(&list), whole, whole),
+        (None, whole, whole),
+        (None, "npm_cut-off", "npm_cut-off"),
+        (Some(&list), "npm_aBcD...7890", "abc123"),
+        (Some(&list), "abc", "abc123"),
+        (Some(&list), "", ""),
+    ] {
+        let (url, seen) = registry_with(list.cloned());
+        let npmrc = format!("registry={url}\n{}:_authToken=t\n", &url["http:".len()..]);
+        std::fs::write(ctx.project.join(".npmrc"), npmrc).unwrap();
+        let soon = [("npm_config_fetch_retry_mintimeout", "1")];
+        let (stdout, stderr, code) = ctx.run_env(&["token", "revoke", typed], &soon);
+        assert_eq!(code == 0, !typed.is_empty(), "{typed}\n{stdout}\n{stderr}");
+        for token in [whole, "cut-off"] {
+            let printed = format!("{stdout}{stderr}").contains(token);
+            assert!(!printed, "{stdout}{stderr}");
+        }
+        let again = stderr.contains("retrying HTTP request after transport error");
+        assert_eq!(again, typed.ends_with("cut-off"), "{stderr}");
+        let seen = seen.lock().unwrap();
+        let deleted = seen.iter().filter(|request| request.starts_with("DELETE"));
+        let expected = format!("DELETE /-/npm/v1/tokens/token/{sent} with t");
+        let expected = [expected].into_iter().filter(|_| !sent.is_empty());
+        assert!(
+            deleted.eq(expected.collect::<Vec<_>>().iter()),
+            "{typed}: {seen:?}"
+        );
+    }
+}
+
+/// `logout` edits the user's `.npmrc` and nothing else. It says where a login for the same
+/// registry is left that the next request would send.
+#[test]
+fn logout_names_the_logins_it_leaves() {
+    let user = "registry=https://npm.example.com/\n//npm.example.com/:_authToken=secret\n";
+    let token = "//npm.example.com/:_authToken=secret\n";
+    let scoped = "//npm.example.com/:@acme:_authToken=secret\n";
+    let yaml = "npmRegistries:\n  //npm.example.com:\n    npmAuthToken: secret\n";
+    let toml = "[install.registry]\nurl = \"https://npm.example.com/\"\ntoken = \"secret\"\n";
+    let auth_ini = "home/xdg-config/pnpm/auth.ini";
+    let (npmrc, own) = ("project/.npmrc", "home/.npmrc");
+    let basic = &*format!("{user}_auth=c2VjcmV0\n");
+    let [all, acme]: [&[&str]; 2] = [&["logout"], &["logout", "--scope=@acme"]];
+    // The file, what it says, and what `logout` calls it if it is to name it.
+    for (pm, args, file, content, named) in [
+        ("pnpm@11.29.1", all, auth_ini, token, Some(auth_ini)),
+        ("pnpm@11.29.1", all, auth_ini, scoped, Some(auth_ini)),
+        ("pnpm@10.34.10", all, auth_ini, token, None),
+        ("npm@11.21.3", all, npmrc, token, Some(npmrc)),
+        (
+            "npm@11.21.3",
+            all,
+            npmrc,
+            "//npm.example.org/:_authToken=secret\n",
+            None,
+        ),
+        ("npm@11.21.3", all, own, basic, Some(own)),
+        ("npm@11.21.3", acme, npmrc, scoped, Some(npmrc)),
+        ("npm@11.21.3", acme, npmrc, token, None),
+        (
+            "yarn@4.18.0",
+            all,
+            "home/.yarnrc.yml",
+            yaml,
+            Some("home/.yarnrc.yml"),
+        ),
+        ("npm@11.21.3", all, "home/.yarnrc.yml", yaml, None),
+        (
+            "bun@1.5.0",
+            all,
+            "project/bunfig.toml",
+            toml,
+            Some("bunfig.toml"),
+        ),
+    ] {
+        let manifest = format!(r#"{{ "name": "app", "packageManager": "{pm}" }}"#);
+        let ctx = Ctx::new("logout", &manifest);
+        let path = |name: &str| {
+            let parts = |name: &str| name.split('/').collect::<PathBuf>();
+            match name.split_once('/') {
+                Some(("home", name)) => ctx.home.join(parts(name)),
+                Some((_, name)) => ctx.project.join(parts(name)),
+                None => name.into(),
+            }
+        };
+        std::fs::write(ctx.home.join(".npmrc"), format!("{user}{scoped}")).unwrap();
+        std::fs::create_dir_all(path(file).parent().unwrap()).unwrap();
+        std::fs::write(path(file), content).unwrap();
+        let registry = "--registry=https://npm.example.com/";
+        let (_, stderr, code) = ctx.run(&[args, &[registry]].concat());
+        let row = format!("{pm} {args:?} {file}: {stderr}");
+        assert_eq!(code, 0, "{row}");
+        assert!(!stderr.contains("secret"), "{row}");
+        let left: Vec<&str> = stderr.lines().filter(|it| it.contains("still")).collect();
+        let place = named.map(|name| path(name).display().to_string());
+        let says = place.map(|place| {
+            format!(
+                "There is still a login for https://npm.example.com/ in {place}. \
+                 Remove it there to log out."
+            )
+        });
+        assert_eq!(left, says.iter().collect::<Vec<_>>(), "{row}");
+        assert_eq!(stderr.contains("Logged out of"), named.is_none(), "{row}");
+        let kept = read(&ctx.home.join(".npmrc"));
+        assert!(
+            !kept.contains(if args == all { ":_authToken" } else { "@acme" }),
+            "{row}"
+        );
+    }
+
+    let ctx = Ctx::new("logout-env", MANIFEST);
+    let env = [("npm_config_//npm.example.com/:_authToken", "secret")];
+    let args = ["logout", "--registry=https://npm.example.com/"];
+    let (_, stderr, code) = ctx.run_env(&args, &env);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stderr.contains(" in the environment. "), "{stderr}");
+}
+
 /// A `nub.jsonc` field round-trips through `set` and `get`, lands typed (not as
 /// the shell's string), and stays out of `.npmrc`. The reverse direction is the
 /// other half of the boundary: a setting key that is not a field must not
@@ -1329,6 +2032,39 @@ fn nub_jsonc_fields_round_trip_and_stay_out_of_npmrc() {
         "an .npmrc key must not leak into nub.jsonc: {}",
         read(&file)
     );
+}
+
+/// `config list` has the fields of `nub.jsonc`, and not the `.npmrc` settings that
+/// they decide.
+#[test]
+fn config_list_has_the_fields_of_both_nub_jsonc_files() {
+    let ctx = Ctx::new("field-list", MANIFEST);
+    let npmrc = "node-linker=isolated\nauto-install-peers=false\n";
+    std::fs::write(ctx.project.join(".npmrc"), npmrc).unwrap();
+    std::fs::write(
+        ctx.project.join("nub.jsonc"),
+        r#"{ "install": { "linker": "hoisted" } }"#,
+    )
+    .unwrap();
+    let (_, stderr, code) = ctx.run(&["global", "config", "set", "dlx.consent", "never"]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+
+    for (args, expected) in [
+        (&["config", "list"][..], [false, true, true, true]),
+        (&["config", "list", "--local"], [true, true, true, false]),
+        (&["config", "list", "--global"], [false, false, false, true]),
+    ] {
+        let (list, stderr, code) = ctx.run(args);
+        assert_eq!(code, 0, "{args:?}: {stderr}");
+        let has = [
+            "nodeLinker=isolated",
+            "auto-install-peers=false",
+            "install.linker=hoisted",
+            "dlx.consent=never",
+        ]
+        .map(|line| list.lines().any(|l| l == line));
+        assert_eq!(has, expected, "{args:?}:\n{list}");
+    }
 }
 
 /// `nodeOptions` is a pnpm-compatible engine key, so the bare spelling must

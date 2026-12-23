@@ -213,7 +213,7 @@ fn nub_command(project: &Path, home: &Path, args: &[&str]) -> Command {
     command
         .args(args)
         .current_dir(project)
-        .env_remove("CI")
+        .env("CI", "false")
         .env_remove("NODE_COMPAT")
         .env("HOME", home)
         .env("USERPROFILE", home)

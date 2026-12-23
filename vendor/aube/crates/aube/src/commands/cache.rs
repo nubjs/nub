@@ -8,10 +8,11 @@
 //! - `~/.cache/aube/packuments-full-v1/` — full packuments used by
 //!   `aube view`
 //!
-//! Files are named `<safe_name>.json` where `/` in scoped names is
-//! replaced by `__`. The on-disk shape is `{ etag, last_modified,
-//! fetched_at, packument }` where `packument` is either a parsed
-//! `Packument` (corgi cache) or raw JSON (full cache).
+//! Each holds one directory per registry (`origin-<hash>`), with a file per
+//! package: `<safe_name>.json`, where `/` in scoped names is replaced by
+//! `__`. Its shape is `{ etag, last_modified, fetched_at, packument }`, where
+//! `packument` is either a parsed `Packument` (corgi cache) or raw JSON (full
+//! cache).
 //!
 //! This is a read-only / file-deletion command — no project lock,
 //! no lockfile, no node_modules.
@@ -41,10 +42,8 @@ pub enum CacheCommand {
     List(ListArgs),
     /// List configured registries from the project + user `.npmrc`.
     ///
-    /// aube stores all packuments in a single flat directory (unlike
-    /// pnpm's per-host layout), so this prints the registries you're
-    /// currently configured to talk to rather than the registries that
-    /// happen to be in the cache.
+    /// These are the registries that are configured now, not the ones whose
+    /// metadata is in the cache.
     ListRegistries,
     /// Print the directory used for metadata and policy caches.
     Path,
@@ -53,7 +52,7 @@ pub enum CacheCommand {
     /// View the cached metadata for a single package.
     ///
     /// Prints a summary (versions, dist-tags, ETag, fetched-at) by
-    /// default; `--json` dumps the raw cache file.
+    /// default; `--json` prints everything the cache holds.
     View(ViewArgs),
 }
 
@@ -78,7 +77,7 @@ pub struct ListArgs {
 pub struct ViewArgs {
     /// Package name (scoped names like `@babel/core` are accepted).
     pub name: String,
-    /// Dump the raw on-disk cache JSON instead of a summary.
+    /// Print the package's cache files as one JSON object, by path.
     #[usage(long)]
     pub json: bool,
 }
@@ -133,37 +132,36 @@ fn decode_safe_name(stem: &str) -> String {
     stem.to_string()
 }
 
-/// Forward of the same encoding — used by `view` to find a specific
-/// package's cache file by name.
-fn encode_safe_name(name: &str) -> String {
-    name.replace('/', "__")
+/// Every cached package in `dir`, by name, with its file: one for each registry
+/// that answered for it. A missing dir is an unprimed cache.
+fn cached_files(dir: &Path) -> miette::Result<Vec<(String, PathBuf)>> {
+    let mut files = Vec::new();
+    for path in dir_entries(dir)? {
+        if path.is_dir() {
+            files.extend(dir_entries(&path)?);
+        } else {
+            files.push(path);
+        }
+    }
+    let mut named: Vec<_> = files
+        .into_iter()
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .filter_map(|path| Some((decode_safe_name(path.file_stem()?.to_str()?), path)))
+        .collect();
+    named.sort();
+    Ok(named)
 }
 
-/// Walk the cache dir and collect every cached package name, after
-/// decoding the on-disk filename. Missing dirs are silently treated as
-/// empty so an unprimed cache doesn't error.
-fn collect_names(dir: &Path) -> miette::Result<BTreeSet<String>> {
-    let mut names = BTreeSet::new();
-    if !dir.exists() {
-        return Ok(names);
-    }
-    let entries = std::fs::read_dir(dir)
-        .into_diagnostic()
-        .map_err(|e| miette!("failed to read {}: {e}", dir.display()))?;
-    for entry in entries {
-        let entry = entry
-            .into_diagnostic()
-            .map_err(|e| miette!("failed to read directory entry: {e}"))?;
-        let path = entry.path();
-        if path.extension().and_then(|s| s.to_str()) != Some("json") {
-            continue;
-        }
-        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        names.insert(decode_safe_name(stem));
-    }
-    Ok(names)
+fn dir_entries(dir: &Path) -> miette::Result<Vec<PathBuf>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(miette!("failed to read {}: {e}", dir.display())),
+    };
+    entries
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<Result<_, _>>()
+        .map_err(|e| miette!("failed to read {}: {e}", dir.display()))
 }
 
 fn compile_patterns(raw: &[String]) -> miette::Result<Vec<Pattern>> {
@@ -184,7 +182,7 @@ fn list(args: ListArgs) -> miette::Result<()> {
     let patterns = compile_patterns(&args.patterns)?;
     let mut all = BTreeSet::new();
     for (_, dir) in cache_dirs() {
-        all.extend(collect_names(&dir)?);
+        all.extend(cached_files(&dir)?.into_iter().map(|(name, _)| name));
     }
     for name in all.iter().filter(|n| matches_any(n, &patterns)) {
         println!("{name}");
@@ -196,14 +194,10 @@ fn delete(args: DeleteArgs) -> miette::Result<()> {
     let patterns = compile_patterns(&args.patterns)?;
     let mut deleted = 0usize;
     for (_, dir) in cache_dirs() {
-        if !dir.exists() {
-            continue;
-        }
-        for name in collect_names(&dir)? {
+        for (name, path) in cached_files(&dir)? {
             if !matches_any(&name, &patterns) {
                 continue;
             }
-            let path = dir.join(format!("{}.json", encode_safe_name(&name)));
             match std::fs::remove_file(&path) {
                 Ok(()) => {
                     println!("removed {}", path.display());
@@ -240,42 +234,13 @@ fn prune(args: PruneArgs) -> miette::Result<()> {
 }
 
 fn view(args: ViewArgs) -> miette::Result<()> {
-    // Validate the user-supplied name against the npm grammar before
-    // it becomes a path component. `encode_safe_name` alone would let
-    // `aube cache view ../../evil` escape the cache directory.
-    let safe = aube_store::validate_and_encode_name(&args.name)
-        .ok_or_else(|| miette!("invalid package name: {:?}", args.name))?;
-    let filename = format!("{safe}.json");
-
-    // Probe both directories. The corgi cache has a richer schema we can
-    // pretty-print; the full cache is opaque JSON we just dump.
-    let mut found = false;
+    let mut files = Vec::new();
     for (kind, dir) in cache_dirs() {
-        let path = dir.join(&filename);
-        if !path.exists() {
-            continue;
-        }
-        found = true;
-        let bytes = std::fs::read(&path)
-            .into_diagnostic()
-            .map_err(|e| miette!("failed to read {}: {e}", path.display()))?;
-
-        if args.json {
-            // Dump verbatim. We've already read the bytes; printing them
-            // as a string keeps formatting whatever the cache writer chose.
-            let s = String::from_utf8_lossy(&bytes);
-            println!("# {} ({kind})", path.display());
-            println!("{s}");
-            continue;
-        }
-
-        let value: serde_json::Value = serde_json::from_slice(&bytes)
-            .into_diagnostic()
-            .map_err(|e| miette!("failed to parse {}: {e}", path.display()))?;
-        print_summary(&args.name, kind, &path, &value);
+        let cached = cached_files(&dir)?.into_iter();
+        let named = cached.filter(|(name, _)| *name == args.name);
+        files.extend(named.map(|(_, path)| (kind, path)));
     }
-
-    if !found {
+    if files.is_empty() {
         return Err(miette!(
             "no cached metadata for `{}`\nhelp: run `{} {}` or `{}` first to populate the cache",
             args.name,
@@ -283,6 +248,27 @@ fn view(args: ViewArgs) -> miette::Result<()> {
             args.name,
             aube_util::cmd("install"),
         ));
+    }
+
+    let mut entries = serde_json::Map::new();
+    for (kind, path) in &files {
+        let bytes = std::fs::read(path)
+            .into_diagnostic()
+            .map_err(|e| miette!("failed to read {}: {e}", path.display()))?;
+        let value: serde_json::Value = serde_json::from_slice(&bytes)
+            .into_diagnostic()
+            .map_err(|e| miette!("failed to parse {}: {e}", path.display()))?;
+        if args.json {
+            entries.insert(path.display().to_string(), value);
+        } else {
+            print_summary(&args.name, kind, path, &value);
+        }
+    }
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&entries).into_diagnostic()?
+        );
     }
     Ok(())
 }
@@ -357,15 +343,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn safe_name_round_trip_unscoped() {
-        assert_eq!(decode_safe_name("lodash"), "lodash");
-        assert_eq!(encode_safe_name("lodash"), "lodash");
-    }
-
-    #[test]
-    fn safe_name_round_trip_scoped() {
-        assert_eq!(decode_safe_name("@babel__core"), "@babel/core");
-        assert_eq!(encode_safe_name("@babel/core"), "@babel__core");
+    fn a_cached_file_is_named_after_its_package() {
+        for name in ["lodash", "@babel/core"] {
+            let encoded = aube_store::validate_and_encode_name(name).unwrap();
+            assert_eq!(decode_safe_name(&encoded), name);
+        }
     }
 
     #[test]
@@ -374,25 +356,6 @@ mod tests {
         // only collides for scoped names, where the first `__` is the
         // scope/pkg separator.
         assert_eq!(decode_safe_name("foo__bar"), "foo__bar");
-    }
-
-    #[test]
-    fn collect_names_handles_missing_dir() {
-        let tmp = tempfile::tempdir().unwrap();
-        let names = collect_names(&tmp.path().join("does-not-exist")).unwrap();
-        assert!(names.is_empty());
-    }
-
-    #[test]
-    fn collect_names_decodes_filenames() {
-        let tmp = tempfile::tempdir().unwrap();
-        std::fs::write(tmp.path().join("lodash.json"), "{}").unwrap();
-        std::fs::write(tmp.path().join("@babel__core.json"), "{}").unwrap();
-        std::fs::write(tmp.path().join("README"), "ignored").unwrap();
-        let names = collect_names(tmp.path()).unwrap();
-        assert!(names.contains("lodash"));
-        assert!(names.contains("@babel/core"));
-        assert_eq!(names.len(), 2);
     }
 
     #[test]

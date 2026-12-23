@@ -1,3 +1,5 @@
+use aube_lockfile::{DepType, DirectDep, LockfileGraph};
+
 /// Which dependency sections to include in the materialized
 /// `node_modules` tree. Collapses the `--prod` / `--dev` /
 /// `--no-optional` CLI flags into a single, total enum — no invalid combos.
@@ -45,11 +47,20 @@ impl DepSelection {
         matches!(self, Self::Prod | Self::ProdNoOptional)
     }
 
-    /// Whether an importer's direct dependency `dep` is in the selection.
-    pub fn keeps(self, dep: &aube_lockfile::DirectDep) -> bool {
-        match dep.dep_type {
-            aube_lockfile::DepType::Dev => !self.prod_only(),
-            aube_lockfile::DepType::Optional if self.skip_optional() => false,
+    /// Whether `dep`, a direct dependency of `importer`, is in the selection.
+    pub fn keeps(self, graph: &LockfileGraph, importer: &str, dep: &DirectDep) -> bool {
+        graph.is_in_sections(importer, dep, |section| self.wants(section))
+    }
+
+    /// `graph` with only the direct dependencies in the selection.
+    pub fn select(self, graph: &LockfileGraph) -> LockfileGraph {
+        graph.filter_sections(|section| self.wants(section))
+    }
+
+    fn wants(self, section: DepType) -> bool {
+        match section {
+            DepType::Dev => !self.prod_only(),
+            DepType::Optional if self.skip_optional() => false,
             _ => !self.dev_only(),
         }
     }

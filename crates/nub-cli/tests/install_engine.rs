@@ -362,7 +362,7 @@ fn release_age_policy_drift_bare_install_matches_force_validation() {
             .env("XDG_CONFIG_HOME", home.join(".config"))
             .env("XDG_DATA_HOME", &data)
             .env("XDG_CACHE_HOME", &cache)
-            .env_remove("CI");
+            .env("CI", "false");
         apply_test_registry(&mut cmd, &dir);
         cmd.output().expect("run release-age install")
     };
@@ -2891,7 +2891,7 @@ fn an_add_in_a_hoisted_project_keeps_the_tree() {
             .current_dir(&dir)
             .env("XDG_DATA_HOME", dir.join("xdg-data"))
             .env("XDG_CACHE_HOME", dir.join("xdg-cache"))
-            .env_remove("CI")
+            .env("CI", "false")
             .output()
             .expect("failed to spawn nub");
         let output = format!(

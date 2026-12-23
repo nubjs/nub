@@ -12,6 +12,8 @@ pub mod env;
 /// The host guard every persistent-environment write and third-party download
 /// in the engine passes through; shared with nub-core so both enforce one rule.
 pub use nub_host_guard as host_guard;
+/// The one reader of every `package.json`; shared with nub-core.
+pub use nub_package_json as package_json;
 
 // Convenience re-exports of the diagnostics public API so binaries can
 // reference `aube_util::DiagConfig` instead of `aube_util::diag::DiagConfig`.
@@ -20,9 +22,9 @@ pub use diag::{DiagConfig, Slot, Span, jstr};
 // Convenience re-exports for the age-gate sinks (the embedder seam the resolver
 // records immature loose-mode picks, and gate-steered `latest` downgrades, into).
 pub use age_gate::{
-    AgeGateDowngrade, arm_age_gate_downgrade_collection, arm_age_gated_fallback_pick_collection,
-    record_age_gate_downgrade, record_age_gated_fallback_pick, take_age_gate_downgrades,
-    take_age_gated_fallback_picks,
+    AgeGateDowngrade, age_gated_fallback_picks, arm_age_gate_downgrade_collection,
+    arm_age_gated_fallback_pick_collection, record_age_gate_downgrade,
+    record_age_gated_fallback_pick, take_age_gate_downgrades, take_age_gated_fallback_picks,
 };
 pub mod fs;
 pub mod fs_atomic;
@@ -40,16 +42,23 @@ pub use identity::{
 // Convenience re-exports for the runtime embedder seam (the per-invocation
 // counterpart to `Embedder`).
 pub use engine_context::{
-    CliSupportedArchitectures, EngineContext, PeerHoisting, ScriptShell, WorkspaceNpmrc,
-    engine_context, set_engine_context, update_engine_context,
+    AddConvention, BundledPackageExtensions, CheckoutSettings, CliSupportedArchitectures,
+    EngineContext, OverridesHome, PeerHoisting, PendingNode, PnpmSettings, ScriptShell, TagStandIn,
+    WorkspaceMembership, WorkspaceNpmrc, engine_context, set_engine_context, update_engine_context,
 };
+pub use named_registry::{NamedRegistries, NamedRegistry};
+pub mod named_registry;
+mod network;
 pub mod overrides;
 pub mod path;
+pub mod path_glob;
 pub mod pkg;
 pub mod snapshot;
 pub mod terminal;
 pub mod tree_lock;
 pub mod url;
+
+pub use network::NetworkMode;
 
 use serde::{Deserialize, Deserializer};
 

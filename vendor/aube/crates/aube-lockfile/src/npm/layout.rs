@@ -1,5 +1,6 @@
-use crate::{DirectDep, LockedPackage};
+use crate::{DirectDep, Error, LocalSource, LockedPackage, LockfileGraph};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::Path;
 
 /// Resolve a transitive dep name from the perspective of a package at
 /// `pkg_install_path` using npm's nested-resolution walk: look first inside
@@ -138,22 +139,40 @@ pub(crate) fn segments_to_install_path(segs: &[String]) -> String {
 ///      `[...parent, child]`.
 ///   3. Cycles terminate because each segment-list is placed at most once.
 pub(crate) fn build_hoist_tree(
+    path: &Path,
     canonical: &BTreeMap<String, &LockedPackage>,
     roots: &[DirectDep],
     preferred_roots: Option<&BTreeMap<String, String>>,
-) -> BTreeMap<Vec<String>, String> {
-    build_hoist_tree_reserving(canonical, roots, preferred_roots, &BTreeSet::new())
+) -> Result<BTreeMap<Vec<String>, String>, Error> {
+    build_linked_hoist_tree(path, canonical, roots, preferred_roots, None)
 }
 
-/// [`build_hoist_tree`] with the root slots of `reserved` held: the names of
-/// the root's own links, which the tree does not place but which nothing else
-/// may take, so a package of the same name nests under its dependent instead.
-pub(crate) fn build_hoist_tree_reserving(
+/// The folders of a tree that links them, as npm's does, where others copy them.
+#[derive(Default)]
+pub(crate) struct LinkedFolders {
+    /// The root's own links, by name, with the key each leads to. The tree does not
+    /// place them, but nothing else may take their names at the root: a package of
+    /// the same name nests under its dependent instead.
+    pub(crate) held: BTreeMap<String, String>,
+    /// The folders whose dependencies the tree places, by key, with their paths. Node
+    /// looks for these from the folder itself, so what can't go to the root goes to the
+    /// folder's `node_modules`, under a first segment of `./<path>`.
+    pub(crate) with_dependencies: BTreeMap<String, String>,
+}
+
+/// [`build_hoist_tree`] for a tree that links its folders, for the file at `path`.
+///
+/// Two versions that depend on each other in turn (`a@1` on `b@1`, that on `a@2`, on
+/// `b@2`, on `a@1`) would nest forever. A tree with links ends where a package comes up
+/// again below itself: that slot leads back to the one above ([`earlier_copy`]). One
+/// without them can't hold such packages.
+pub(crate) fn build_linked_hoist_tree(
+    path: &Path,
     canonical: &BTreeMap<String, &LockedPackage>,
     roots: &[DirectDep],
     preferred_roots: Option<&BTreeMap<String, String>>,
-    reserved: &BTreeSet<String>,
-) -> BTreeMap<Vec<String>, String> {
+    folders: Option<&LinkedFolders>,
+) -> Result<BTreeMap<Vec<String>, String>, Error> {
     let mut placed: BTreeMap<Vec<String>, String> = BTreeMap::new();
     let mut queue: VecDeque<(Vec<String>, String)> = VecDeque::new();
 
@@ -167,11 +186,26 @@ pub(crate) fn build_hoist_tree_reserving(
             queue.push_back((segs, key));
         }
     }
-    // An empty key matches no package, so a child of that name is shadowed
-    // at the root and nests; the holds are dropped from the result.
-    for name in reserved {
-        placed.entry(vec![name.clone()]).or_default();
+    let mut held = Vec::new();
+    for (name, key) in folders.into_iter().flat_map(|folders| &folders.held) {
+        let root_slot = vec![name.clone()];
+        if !placed.contains_key(&root_slot) {
+            placed.insert(root_slot.clone(), key.clone());
+            held.push(root_slot);
+        }
     }
+    for (key, path) in folders
+        .into_iter()
+        .flat_map(|folders| &folders.with_dependencies)
+    {
+        queue.push_back((vec![format!("./{path}")], key.clone()));
+    }
+    let is_link = |key: &str| {
+        folders.is_some()
+            && canonical
+                .get(key)
+                .is_some_and(|pkg| is_folder(&pkg.local_source))
+    };
 
     // npm preserves an existing valid top-level placement when an install
     // changes an unrelated dependency. Seed those choices before traversing
@@ -180,7 +214,8 @@ pub(crate) fn build_hoist_tree_reserving(
     // above remain authoritative, and the reachability gate prevents stale
     // lockfile entries from surviving after their last edge is removed.
     if let Some(preferred_roots) = preferred_roots {
-        let reachable = reachable_canonical_keys(canonical, roots);
+        let from_folders = queue.iter().map(|(_, key)| key.clone()).collect();
+        let reachable = reachable_canonical_keys(canonical, from_folders, is_link);
         for (name, key) in preferred_roots {
             if !reachable.contains(key) {
                 continue;
@@ -198,13 +233,23 @@ pub(crate) fn build_hoist_tree_reserving(
         let Some(pkg) = canonical.get(&parent_key).copied() else {
             continue;
         };
-        let mut child_entries: Vec<(String, String)> = Vec::new();
-        for (child_name, child_value) in &pkg.dependencies {
-            let child_key = child_canonical_key(child_name, child_value);
-            if !canonical.contains_key(&child_key) {
+        let above = (1..=parent_segs.len()).filter_map(|depth| placed.get(&parent_segs[..depth]));
+        let above: Vec<&str> = above.map(String::as_str).collect();
+        if folders.is_some() {
+            if above[..above.len().saturating_sub(1)].contains(&parent_key.as_str()) {
                 continue;
             }
-            child_entries.push((child_name.clone(), child_key));
+        } else if let Some(cycle) = repeated_round(&above) {
+            return Err(Error::DependencyCycle {
+                path: path.to_path_buf(),
+                cycle: [cycle, &cycle[..1]].concat().join(" > "),
+            });
+        }
+        let mut child_entries: Vec<(String, String)> = Vec::new();
+        for (child_name, child_value) in &pkg.dependencies {
+            if let Some(child_key) = canonical_child(canonical, child_name, child_value) {
+                child_entries.push((child_name.clone(), child_key));
+            }
         }
 
         for (child_name, child_key) in child_entries {
@@ -222,7 +267,9 @@ pub(crate) fn build_hoist_tree_reserving(
                     // carry the right version.
                     let mut nested = parent_segs.clone();
                     nested.push(child_name.clone());
-                    if placed.insert(nested.clone(), child_key.clone()).is_none() {
+                    if placed.insert(nested.clone(), child_key.clone()).is_none()
+                        && !is_link(&child_key)
+                    {
                         queue.push_back((nested, child_key));
                     }
                 }
@@ -238,6 +285,7 @@ pub(crate) fn build_hoist_tree_reserving(
                     if placed
                         .insert(root_slot.clone(), child_key.clone())
                         .is_none()
+                        && !is_link(&child_key)
                     {
                         queue.push_back((root_slot, child_key));
                     }
@@ -246,29 +294,62 @@ pub(crate) fn build_hoist_tree_reserving(
         }
     }
 
-    placed.retain(|_, key| !key.is_empty());
-    placed
+    for root_slot in &held {
+        placed.remove(root_slot);
+    }
+    Ok(placed)
+}
+
+/// The packages at the end of `above`, each nested in the one before, that are there
+/// twice in a row. What each of them sees of the others is settled after one round, so
+/// the third would be the same, and every other after it.
+fn repeated_round<'a, 'k>(above: &'a [&'k str]) -> Option<&'a [&'k str]> {
+    (1..=above.len() / 2).find_map(|length| {
+        let (rest, last) = above.split_at(above.len() - length);
+        rest.ends_with(last).then_some(last)
+    })
+}
+
+/// The install path above `install_path` that holds the same package, `key`: npm writes
+/// a link to it instead of a further copy.
+pub(super) fn earlier_copy<'p>(
+    placed: &BTreeMap<String, String>,
+    install_path: &'p str,
+    key: &str,
+) -> Option<&'p str> {
+    let mut path = install_path;
+    while let Some((above, _)) = path.rsplit_once("/node_modules/") {
+        if placed.get(above).is_some_and(|held| held == key) {
+            return Some(above);
+        }
+        path = above;
+    }
+    None
+}
+
+/// Whether a package is a folder rather than something to fetch.
+pub(super) fn is_folder(source: &Option<LocalSource>) -> bool {
+    matches!(
+        source,
+        Some(LocalSource::Link(_) | LocalSource::Directory(_))
+    )
 }
 
 fn reachable_canonical_keys(
     canonical: &BTreeMap<String, &LockedPackage>,
-    roots: &[DirectDep],
+    mut queue: VecDeque<String>,
+    is_link: impl Fn(&str) -> bool,
 ) -> BTreeSet<String> {
-    let mut reachable = BTreeSet::new();
-    let mut queue = VecDeque::new();
-    for dep in roots {
-        let key = canonical_key_from_dep_path(&dep.dep_path);
-        if canonical.contains_key(&key) && reachable.insert(key.clone()) {
-            queue.push_back(key);
-        }
-    }
+    let mut reachable: BTreeSet<String> = queue.iter().cloned().collect();
     while let Some(key) = queue.pop_front() {
         let Some(pkg) = canonical.get(&key).copied() else {
             continue;
         };
         for (child_name, child_value) in &pkg.dependencies {
-            let child_key = child_canonical_key(child_name, child_value);
-            if canonical.contains_key(&child_key) && reachable.insert(child_key.clone()) {
+            if let Some(child_key) = canonical_child(canonical, child_name, child_value)
+                && reachable.insert(child_key.clone())
+                && !is_link(&child_key)
+            {
                 queue.push_back(child_key);
             }
         }
@@ -327,20 +408,42 @@ fn version_from_tail(tail: &str) -> &str {
     tail.split_once('(').map(|(v, _)| v).unwrap_or(tail)
 }
 
-/// Compute the canonical `name@version` key for a child declared in
-/// [`LockedPackage::dependencies`]. Tolerates both encodings seen in
-/// practice: the documented "tail only" form (`"1.0.0"`) used by
-/// `pnpm::parse` *and* the "full dep_path" form (`"bar@1.0.0"`)
-/// currently emitted by [`parse`] above. Peer context suffixes are
-/// stripped in both branches.
-pub(crate) fn child_canonical_key(child_name: &str, value: &str) -> String {
-    let no_peer = version_from_tail(value);
-    let prefix = format!("{child_name}@");
-    if no_peer.starts_with(&prefix) {
-        no_peer.to_string()
-    } else {
-        format!("{prefix}{no_peer}")
-    }
+/// The key in `canonical` of the package a dependency edge leads to, or `None`
+/// when it holds no such package. Every writer of a format without peer contexts
+/// follows its edges through here, so the ways a reader can spell one are known in
+/// [`crate::resolve_dep_edge`] alone.
+pub(crate) fn canonical_child<V>(
+    canonical: &BTreeMap<String, V>,
+    child_name: &str,
+    value: &str,
+) -> Option<String> {
+    crate::resolve_dep_edge(child_name, version_from_tail(value), |key| {
+        canonical.contains_key(key)
+    })
+}
+
+/// Stop at a dependency the file would leave out because the writer finds no package
+/// for it in `canonical`: an install would miss the package without a word. So it would
+/// one that only a workspace member leads to, which npm's own lockfiles may lack.
+pub(crate) fn check_edges(
+    path: &Path,
+    graph: &LockfileGraph,
+    canonical: &BTreeMap<String, &LockedPackage>,
+) -> Result<(), Error> {
+    let has_entry = |name: &str, tail: &str| canonical_child(canonical, name, tail).is_some();
+    let missing = graph.required_edges_without_entry(false, has_entry);
+    let Some((dep_path, name, tail)) = missing.first() else {
+        return Ok(());
+    };
+    let locked = graph.edge_target(name, tail);
+    let source = locked.and_then(|key| graph.packages[&key].local_source.as_ref());
+    let locked_to = source.map_or_else(|| tail.clone(), LocalSource::specifier);
+    Err(Error::MissingDependency {
+        path: path.to_path_buf(),
+        package: graph.packages[dep_path].spec_key(),
+        dependency: name.clone(),
+        locked_to: aube_util::url::redact_url(&locked_to),
+    })
 }
 
 /// Render a child dep value back as a bare version string, regardless

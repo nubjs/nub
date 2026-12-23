@@ -10,7 +10,60 @@ A peer binds to the nearest provider above the package: an ancestor, the importe
 
 Which provider a package sees depends on how it was reached, so one package can bind differently on different paths. Each distinct result is a separate entry in the lockfile, written `name@version(peer@version)`. `resolvePeersFromParents.ts` does the binding, and an out-of-range provider still binds, with a warning.
 
-A name that is also in the package's own `optionalDependencies` is no peer, unless the project ignores that dependency. The package keeps its own version whatever sits above it, and the lockfile lists no peer of that name.
+Nub shares one package among all projects, and the resolver installs a missing peer as a dependency of the package that needs it. `provider` on [[vendor/aube/crates/aube-resolver/src/peer_context/bind.rs#Binding]] therefore tells a dependency from a copy that is only there for a peer. A dependency above the package wins whatever its version. A copy hoisted for another package's peer gives way when it is out of range, to the package's own and under pnpm 11 to a version in range from elsewhere in the graph, because pnpm installs neither when the ranges exclude each other.
+
+A name that is also in the package's own `optionalDependencies` is no peer, unless the project ignores that dependency. The package keeps its own version whatever sits above it, and the lockfile lists no peer of that name. One in its `dependencies` is less simple.
+
+## A dependency that is also a peer
+
+A package can depend on a name that it declares as a peer too, as `ajv-formats` does with `ajv`. npm, Bun and Yarn 1 always install the dependency. pnpm and Yarn 2 and later let the peer take its place in some cases.
+
+In pnpm it turns on whether the peer is required, on `auto-install-peers`, and on the release (`getPeerShadowedDependencies`):
+
+| The peer | `auto-install-peers` | The peer takes the dependency's place |
+| --- | --- | --- |
+| Required | On | Always. pnpm installs what the peer's range asks for, so a peer on `*` brings the highest version there is |
+| Optional, pnpm 11.28 and later, 12.7 and later | On | When the name is in scope |
+| Optional, pnpm 10, up to 11.27, and 12.0 to 12.6 | On | Always. Where nothing provides the peer, pnpm installs neither |
+| Either | Off | When the name is in scope |
+
+A name is in scope when the project depends on it, or a package above the parent of this one does. A dependency of the parent itself is not enough, nor is a version that is only installed for another package's peer, or, in another project, one that the workspace root has.
+
+pnpm answers this once for the whole workspace, since it resolves the dependencies of a package once (`compareChildrenResolutionOwners`). The shallowest path to the package decides, then the first project, then the names on the way. Once the peer has the dependency's place, it binds to the nearest provider like any other, and that can be the parent's.
+
+The lockfile tells the two apart. A dependency that stays is among the `dependencies`, and the package's key does not name it. An optional peer that took its place is among the `optionalDependencies` and in the key.
+
+What provided the peer can go again, while the lockfile still has the peer's version for the package:
+
+| The peer | `auto-install-peers` | The package has a dependency of that name too | The package has the peer alone |
+| --- | --- | --- | --- |
+| Required | On | The peer's version stays | The peer's version stays |
+| Optional, pnpm 11.28 and later, 12.7 and later | On | The dependency is back, at a version the lockfile has in its range | The version stays, in pnpm 12.30 as long as something else needs it |
+| Optional, earlier pnpm | On | The peer's version stays | The peer's version stays |
+| Either, except 12.0 to 12.6 | Off | The dependency is back | The version goes, unless something else needs it |
+
+To see a dependency in a peer of the lockfile, pnpm reads the package's manifest. [[vendor/aube/crates/aube-resolver/src/resolve/driver.rs#ResolveDriver]] does so once a project or a package that depended on the name no longer does (`lost_provider`). The dependency is then resolved like any other, and the rules above decide between it and the peer.
+
+[[vendor/aube/crates/aube-resolver/src/peer_context/own.rs#take_own_peers]] follows these rules, and leaves the peers that a dependency stands for out of the graph while the others are bound. It differs in one case. Where early pnpm installs neither, Nub keeps the dependency, because the package loads it at run time.
+
+Yarn 2 and later goes by the parent alone. What the parent has replaces the dependency, in range or not. A version that only the project has does not reach a package one level further down.
+
+## An override of a peer
+
+pnpm applies an override to a package's `peerDependencies` as it does to its `dependencies`, and its lockfile lists the range that comes out. The package then accepts what the override installs.
+
+| The override's value | What the lockfile lists for the peer |
+| --- | --- |
+| A version, a range or `workspace:` | That value |
+| `catalog:` | The range the catalog has |
+| A tag, an alias or another source | The range the package declares |
+| `-` | Nothing |
+
+A value of the third kind gives the peer no range (`isValidPeerRange`). It still decides what is installed for a required peer that nothing provides, though before 11.18 pnpm installed such a peer by its declared range.
+
+Two cases depend on the release. A removed peer that is optional stayed as one of any version before 11.28 and 12.7. A peer that a package names only in `peerDependenciesMeta` is always listed as `*`, and an override can remove it since 11.28.6 and 12.11.
+
+`listed_peers` on [[vendor/aube/crates/aube-resolver/src/resolve/driver.rs#ResolveDriver]] does this for packages from the registry and from elsewhere. A lockfile keeps the result and not the manifest's range, so a package with a peer whose override has changed is read from its manifest again. The lockfiles of npm and Bun list what the manifest does.
 
 ## Hoisting a missing peer
 
@@ -22,9 +75,13 @@ A peer no parent provides is hoisted to the importer from the versions the graph
 2. `addResolvedPeerProviders`: the provider of a peer that a package bound from a parent becomes a provider for the rest of the importer. When the optional step below hoists another version of the same name, this one stays.
 3. One round of `getHoistableOptionalPeers` from `hoistPeers.ts`, again the highest version that satisfies every range. A candidate is passed over when the importer provides one of its own peers at a version outside the range (`peersAcceptProvidedVersions`).
 
+A package behind an alias is no candidate in steps 1 and 3, since it is another one than the peer names. In step 2 it is one, because a package bound it under that name. [[package-aliases]] has the rest.
+
 The workspace root comes first for a required peer. A member whose package requires one gets the version the root itself depends on, in range or not (`workspaceRootDeps` in pnpm 10, `pickHoistedPeerSpec` in 11), and step 1 looks at the graph only when the root has none. The root's version is hoisted into the member like any other, so an optional peer of the same name there binds it too.
 
 pnpm 9 and 10 ignore the range in step 1 and take the highest version there is. For the packages a member depends on itself, Nub follows whichever major the project pins, and 11 when it pins none. Below them it always stays in range.
+
+A required peer is missing when some path from a project leads to the package with nothing above it that has the name. One project can lack what the next one has, so `take_missing_peers` on [[vendor/aube/crates/aube-resolver/src/resolve/driver.rs#ResolveDriver]] decides it on the finished tree, for every project. In npm and Bun projects the first path to the package decides.
 
 The root does not count as a provider while an optional peer is hoisted. In pnpm 11 the root's version is the one chosen when it satisfies every range (`getRootRange`), and pnpm 10 takes the highest in range whatever the root has. A root version out of range is bound only if nothing in the graph can be hoisted. A member with `vite` 8, which peers on `esbuild` 0.27 or 0.28, therefore binds the 0.28 that `tsx` brings, beside a root that depends on 0.25.
 
@@ -65,11 +122,23 @@ With `dedupe-peer-dependents`, a variant whose dependencies and resolved peers a
 
 ## What still splits
 
-A peer the package itself declares splits it across consumers on different versions, and this is correct: each consumer needs its own version beside the package.
+A package needs one copy for each set of peer providers that it, or anything below it, takes from above. Two consumers on different versions of such a peer need their own copies, and this is correct.
 
 Two members on `react` 18 and 19 get two copies of `@tanstack/react-query`, and two members on `vite` 6 and 7 get two copies of `my-bad`, under pnpm and under Nub alike.
 
 A peer's own peer splits a package the same way. Two members on `terser` 5.30 and 5.31 beside `vite` get two copies of `@vitejs/plugin-basic-ssl`, one bound to each `vite`, since a single copy would hand one member's plugin the other member's `vite`.
+
+A package that declares no peers splits for what is below it. When `wrap` depends on `lib`, and `lib` peers on `react`, two members on `react` 18 and 19 get two copies of `wrap` as well as of `lib`. One `wrap` would lead both members to the same `lib`, and one of them would render through the other's `react`. The same goes for two dependencies of one project that each bring their own `react`.
+
+A key names each peer once. When `wrap` peers on `react` 19 and the `lib` below it on 18, a project that has no `react` gets a version for each. Its `wrap` then has the same key as the one in a project on `react` 19, where both packages use 19. The copy that uses the version its key names stands for both. pnpm 10 to 12 end up there as well: they bind neither peer in the first project, which then takes the second project's copy.
+
+Packages that peer on each other keep a copy for each set of providers as well. A key names such a peer without its own peers, so before 12.19 pnpm gave the copies one key and kept one of them. Since then `propagate_cyclic_external_peers` adds the peers that differ to the key, and so does Nub, whichever major the project pins. Under `dedupe-peers` pnpm still merges such copies, which leaves one project on the other's provider; Nub keeps them apart there too.
+
+[[vendor/aube/crates/aube-resolver/src/peer_context/bind.rs#Binding]] works this out before it makes any copy: a peer escapes a package when the package or something below it declares the peer and nothing in between depends on it by name. A copy is then keyed by the package and the provider in scope for each peer that escapes it. Copies that turn out to lead to the same packages are merged, so the key can be finer than the result.
+
+pnpm names every copy before `dedupe-peer-dependents` merges any, and so does Nub in [[vendor/aube/crates/aube-resolver/src/peer_context/name.rs#contextualize]]. A package whose `debug` had no `supports-color` keeps a plain name, though its edge then leads to the `debug@4.4.1(supports-color@7.2.0)` that replaced it.
+
+npm, Bun and Yarn place one copy of `wrap` for the whole project, so a lockfile of theirs, and a fresh resolve in an npm or Bun project, splits a package only for the peers it declares itself.
 
 ## Resolving again from a lockfile
 
@@ -83,12 +152,26 @@ Nub reuses one copy of a package for every importer, so keeping its peers would 
 | --- | --- |
 | The same in every copy, and in range | Keeps it, unless an importer now depends on a version out of range, which it then binds |
 | Differs between copies, or out of range, and the lockfile holds a version in range | Binds it from the path. The highest such version is there to hoist, under pnpm 11 only when the tree has none in range. A version taken this way for one peer doesn't count as in the tree for the next, so the order of the members doesn't matter |
-| Out of range, and the lockfile holds nothing in range | Keeps a required peer. Binds an optional one from the path when the copies differ |
+| Out of range, and the lockfile holds nothing in range | Keeps a required peer. Binds an optional one from the path |
 | For a peer named only in `peerDependenciesMeta`, under pnpm 9 and 10 | Binds it from the path, since those majors never hoist one |
 
 Keeping what every copy agrees on matters because the two tools do not always bind alike from nothing. pnpm 10 binds a missing required peer to the highest version in the graph, even one out of range, where Nub installs one in range. Binding everything again would then move peers and add packages on an unrelated edit.
 
-A pnpm lockfile writes a resolved peer among the dependencies, so an edge can also be a dependency the package declares under the same name. The package's manifest is read for an edge that would go with nothing in range to replace it, and for an optional peer about to be replaced. The package's own optional dependency stays. Another dependency stays under pnpm 11 while the lockfile records it as one: an optional peer that took its place is recorded as an optional dependency and bound again, which pnpm 10 does either way. What stays is held to the range the manifest gives it, since the recorded copy can be one another package provided. That takes the manifest of one version, from the bundled metadata or one small request, and not the package's history. Where it cannot be read, the section the lockfile records decides. The manifest is also read to tell a peer named only in `peerDependenciesMeta`, and for a package Nub's compatibility database names a peer of. Releases before 0.11 recorded those as the package's own optional peers, and one the manifest does not declare is dropped.
+A pnpm lockfile writes a resolved peer among the dependencies, so an edge can also be a dependency the package declares under the same name. The package's manifest is read for an edge that would go with nothing in range to replace it, and for an optional peer about to be replaced. The package's own optional dependency stays. Another dependency stays while the lockfile records it as one, under the rules for [[pnpm-peer-copies#A dependency that is also a peer]]: an optional peer that took its place is recorded as an optional dependency and bound again, and gives way to the dependency when nothing provides it any more. The key settles it for a required peer, which has the same section either way. What stays is held to the range the manifest gives it, since the recorded copy can be one another package provided. That takes the manifest of one version, from the bundled metadata or one small request, and not the package's history. Where it cannot be read, the section the lockfile records decides. The manifest is also read to tell a peer named only in `peerDependenciesMeta`, and for a package Nub's compatibility database names a peer of. Releases before 0.11 recorded those as the package's own optional peers, and one the manifest does not declare is dropped.
+
+## Injected projects
+
+With `dependenciesMeta.<name>.injected` a project gets a copy of another project of the workspace instead of a link, so that the copy sees the peers of whoever asked for it.
+
+pnpm resolves such a copy like a package with peers. The lockfile has it as `file:ui(react@18.3.1)`, one for each set of peers, and as `link:../ui` where its peers come out the same as in the project itself (`dedupeInjectedDeps`). Nub locks a link in either case and makes the copy when it links `node_modules`.
+
+A frozen install in pnpm compares the `dependenciesMeta` of each project with the lockfile, and a plain one resolves again only for a difference. With the field on record next to Nub's link, pnpm would therefore keep that link for good. [[vendor/aube/crates/aube-lockfile/src/pnpm/project_fields.rs]] leaves the field out where the linked project has peers of its own or is published from another directory, which pnpm always copies, and pnpm's next plain install adds the copy. It stays where pnpm chose the link itself.
+
+A copy made before a project's own scripts ran lacks what `prepare` builds. pnpm 10, 11 and 12 fill it again right after the scripts of the project it was copied from, before the scripts of the projects that depend on it. [[vendor/aube/crates/aube/src/commands/inject.rs#apply_injected]] does the same, and then also makes the copy of a published directory that `prepare` has just created. The files of a copy are hard links to the project's own, in pnpm and in Nub, so a later build that writes to the same files reaches it at once. Files that a script adds or replaces reach it with the next install, or under pnpm's `syncInjectedDepsAfterScripts`, which Nub doesn't read.
+
+The same file handles `publishConfig.directory`. A link to such a project leads to that directory, and pnpm 10, 11 and 12 record it as `publishDirectory`. pnpm 11 and 12 also record `linkDirectory: false`, which turns it off.
+
+The directory is a build's output as a rule, so the first install often links one that isn't there. Its `package.json` names its commands. pnpm 10 links them on the first install after the build, pnpm 11 also before it from the project's own `package.json`, and pnpm 12 not at all. Nub does what pnpm 11 does. It links them again when a script of the install makes the directory, and on the next install when something else did.
 
 ## Projects npm, Bun and Yarn manage
 
@@ -99,8 +182,10 @@ A lockfile that npm, Bun or Yarn wrote says where its packages go, so none of pn
 | Lockfile | A required peer | An optional peer |
 | --- | --- | --- |
 | npm | The copy the package sees from where it is placed | The same |
-| Bun | The copy the package sees | Nothing |
+| Bun | The copy the package sees | The same, for a copy nothing else in the lockfile leads to |
 | Yarn 1, Yarn 2 and later | Nothing | Nothing |
+
+Bun before 1.4 kept an optional peer when the dependency that brought it went away, for as long as a package could use it. Bun 1.4 and 1.5 drop it at that moment, but keep such an entry where a lockfile already has one. Of 944 `bun.lock` files in public repositories, 75 do, `jiti` and `rollup` most often. Without an edge an install leaves such a package out, and the next write drops its entry. The same goes for a project's own optional peer: Bun 1.3 and 1.5 install one the lockfile holds, and keep it through an `add`, at the locked version whatever range the project has for it. One that only `peerDependenciesMeta` names counts too, and one that doesn't run on the machine is left out. So its entry counts as an optional dependency of the project that declares the peer. Of the others only pnpm installs a project's optional peer, and only one with a range, so a conversion to any other lockfile leaves it out.
 
 The tools disagree most when the root has a version out of range. With `react` 17 in the root and a member whose package peers on `react` 18, where the graph also holds 18, that package loads:
 
@@ -115,15 +200,17 @@ pnpm's rule for optional peers would therefore move them in a project Bun or Yar
 
 ## A repair pnpm does not know about
 
-An optional peer from Nub's compatibility database repairs an undeclared import, and pnpm has no such entry, so it must not add a copy pnpm would not install.
+An optional peer from Nub's compatibility database repairs an undeclared import, and pnpm has no such entry. So it adds no copy that pnpm would not install, and no lockfile holds it.
 
-Applied as a peer it would: two members on `typescript` 5.8.3 and 5.9.3 would split `@typescript-eslint/types` in two, and neither hoisting nor collapsing helps, because the versions genuinely differ. So [[vendor/aube/crates/aube-resolver/src/peer_context.rs#database_peer_targets]] takes these entries out of the peer set. It runs the path binding once to see which targets each context of the package holds, and the highest of them becomes an optional edge. The package keeps one identity, and the target is a sibling exactly where a peer would have made it one.
+Applied as a peer it would split packages: two members on `typescript` 5.8.3 and 5.9.3 would get two copies of `@typescript-eslint/types`, and neither hoisting nor collapsing helps, because the versions genuinely differ. So these entries are no part of a resolve. [[vendor/aube/crates/aube-resolver/src/peer_context/database.rs#DatabasePeers]] adds them to the graph an install is about to link, as an optional edge that no one writes down. The package keeps one identity, and the target is a sibling exactly where a peer would have made it one.
 
-The edge is added after the peer pass. In the pass it would be a path pnpm does not have: `nx` holds `supports-color` 7 and has an entry for `@nx/js`, so `debug` under `@nx/js` would bind 7 while every other `debug` binds the 8 the hoist chose.
+Every install takes this step, on a graph it resolved and on one from a lockfile, whichever package manager wrote that. `loglevel-plugin-prefix` finds `loglevel` after a frozen install from a `package-lock.json` as it does after a fresh one. The database belongs to the running Nub and not to the project, so the install state holds its hash: a Nub with other entries links again.
 
-Binding from the path rather than from anywhere in the graph is deliberate. An edge to a target that only sits on a cousin's path stops the package's phantom eject, which takes the target's `@types` package out of reach: `gradient-string` importing `tinycolor2` goes from resolved to TS7016. It also revives packages platform filtering would drop, such as `@img/sharp-wasm32` under `next`. Removing the database's type-only entries does not reach copies split by a package's own optional peers, and it grows the set of ejected packages.
+The target is what the paths to the package provide, and the highest version of those. Binding from the path rather than from anywhere in the graph is deliberate. An edge to a target that only sits on a cousin's path stops the package's phantom eject, which takes the target's `@types` package out of reach: `gradient-string` importing `tinycolor2` goes from resolved to TS7016.
 
-A lockfile cannot say whether an optional edge is this repair or a dependency the package declares, since both are written the same way. When an entry names the edge's target, the edge stays while the target stays in the graph. Otherwise the package's manifest decides: an undeclared edge is the repair going stale, and it is bound again from the path.
+The step comes after the peer pass. In the pass the edge would be a path pnpm does not have: `nx` holds `supports-color` 7 and has an entry for `@nx/js`, so `debug` under `@nx/js` would bind 7 while every other `debug` binds the 8 the hoist chose. It also comes after the platform and `--prod` filters, since an edge would revive what they drop, such as `@img/sharp-wasm32` under `next`. A hoisted tree gets no edges: there the import finds what npm's layout gives it.
+
+Older Nubs wrote the edge into the lockfile, and a lockfile cannot say whether an optional edge is this repair or a dependency the package declares, since both are written the same way. When an entry names the edge's target, the edge stays while the target stays in the graph. Otherwise the package's manifest decides, and an edge it does not declare goes.
 
 An edge like this moves without changing the package's key, so a store directory an earlier install left is not current just because it exists. The linker brings its dependency links in line with the graph when it reuses the directory.
 
@@ -134,3 +221,18 @@ Revision history.
 - 2026-11-05 — Initial publication.
 - 2026-12-22 — Added what a resolve from an existing lockfile does with the peers it records, the rules by package manager, and what npm, Bun and Yarn load.
 - 2026-12-22 — Added what happens to a name that is a package's own dependency and its peer.
+- 2026-12-22 — Added injected projects, and links to the directory a project is published from.
+- 2026-12-22 — Added the optional peers that only a `bun.lock` leads to.
+- 2026-12-23 — Added that pnpm never links an injected project that is published from another directory.
+- 2026-12-22 — Added the split of a package that only passes a peer on, and the order of naming and merging.
+- 2026-12-22 — Added when a package's own dependency provides its peer, when a required peer counts as missing, and copies on a peer cycle.
+- 2026-12-22 — Added the commands of a published directory that is built after it was linked.
+- 2026-12-23 — Added when an injected copy is filled again.
+- 2026-12-23 — Added what stands for a key that two different copies share.
+- 2026-12-23 — Added a project's own optional peer that only a `bun.lock` leads to.
+- 2026-12-23 — Added when a peer takes the place of a package's own dependency, by package manager and release. The page had said that the project's version always wins, and that pnpm 11 and 10 differ only on a relock.
+- 2026-12-23 — Added what a pnpm lockfile lists for a peer that an override reaches.
+- 2026-12-23 — Added when a package behind an alias is a candidate for a missing peer.
+- 2026-12-23 — Added what happens to a peer in the lockfile when what provided it goes.
+- 2026-12-23 — Added which version and which optional peers Bun keeps, and what a conversion does with them.
+- 2026-12-23 — The compatibility database's edges are added to the tree of every install and to no lockfile. The page had them added to the resolved graph, and so written into the lockfile.
