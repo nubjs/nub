@@ -8,7 +8,7 @@
 use crate::local_source::{
     git_source, same_git_request, same_repository, source_matches_declaration,
 };
-use crate::override_rule::{self, OverrideRule};
+use crate::override_rule::{self, Above, OverrideRule};
 use aube_lockfile::{LocalSource, LockedPackage, LockfileGraph, git_commits_match, without_peers};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -67,6 +67,7 @@ pub(crate) struct GitDependency<'a> {
     pub overridden: bool,
     /// The overrides now in force.
     pub overrides: &'a [OverrideRule],
+    pub above: Above<'a>,
 }
 
 impl LockedCommits {
@@ -148,7 +149,8 @@ impl LockedCommits {
             }
         };
         let same_request = |asked: &String| same_git_request(asked, now.range);
-        let claims = |rule: &&OverrideRule| rule.target.name == now.name;
+        let frames = override_rule::ancestor_frames(now.above.parents);
+        let claims = |rule: &&OverrideRule| rule.claims(now.name, &frames, now.above.blocks);
         let same = match &self.overrides {
             Some(then)
                 if !then
@@ -181,9 +183,13 @@ impl LockedCommits {
 mod tests {
     use super::*;
     use aube_lockfile::{CatalogEntry, DepType, DirectDep, GitSource, RemoteTarballSource};
-    use aube_util::overrides::OverrideMap;
+    use aube_util::overrides::{Blocks, OverrideMap};
 
     const COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const PROJECT: Above<'static> = Above {
+        parents: &[],
+        blocks: &Blocks::NONE,
+    };
 
     fn from_github(name: &str) -> LockedPackage {
         let source = LocalSource::RemoteTarball(RemoteTarballSource {
@@ -251,6 +257,7 @@ mod tests {
                 range,
                 overridden: false,
                 overrides: &[],
+                above: PROJECT,
             };
             commits.find(&now) == Some(COMMIT)
         };
@@ -306,6 +313,7 @@ mod tests {
                 range: "acme/child#main",
                 overridden: false,
                 overrides: &[],
+                above: PROJECT,
             };
             assert_eq!(
                 commits.find(&now).is_some(),
@@ -335,6 +343,10 @@ mod tests {
                 range: range.map_or("acme/child#main", |(_, to)| to),
                 overridden: range.is_some(),
                 overrides: &overrides,
+                above: Above {
+                    parents: &[("parent".into(), "1.0.0".into())],
+                    ..PROJECT
+                },
             };
             LockedCommits::new(&graph, records).find(&now) == Some(COMMIT)
         };
@@ -342,7 +354,11 @@ mod tests {
         let git = Some("acme/child#main");
         assert!(keeps(git, true, &[], &[]));
         assert!(keeps(None, true, &[], &[]), "pnpm's lockfile");
-        assert!(keeps(git, true, &[], &[("tool", "1.0.0")]));
+        for elsewhere in ["tool", "other>child", "parent@2>child"] {
+            assert!(keeps(git, true, &[], &[(elsewhere, "acme/child#dev")]));
+            assert!(keeps(git, true, &[(elsewhere, "acme/child#dev")], &[]));
+        }
+        assert!(!keeps(git, true, &[], &[("parent>child", "1.0.0")]));
         for declared in [git, Some("^1.0.0"), None] {
             assert!(keeps(declared, true, &[main], &[main]), "{declared:?}");
             assert!(!keeps(declared, true, &[main], &[dev]), "{declared:?}");

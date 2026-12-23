@@ -77,12 +77,15 @@ impl RegistryClient {
 
     /// Download the archive of a commit that a clone brings as well: one try, no
     /// waiting. GitLab limits these requests per address and asks for a minute's wait.
-    /// Without git there is no clone, and the ordinary retries follow.
+    /// Without git there is no clone, and this is a download like any other.
     pub async fn fetch_commit_archive(&self, url: &str) -> Result<bytes::Bytes, Error> {
-        match self.fetch_tarball(url, 0).await {
-            Err(_) if !aube_store::git_is_installed() => self.fetch_tarball_bytes(url).await,
-            fetched => fetched,
-        }
+        let clone_follows = aube_store::git_is_installed();
+        let retries = if clone_follows {
+            0
+        } else {
+            self.fetch_policy.retries
+        };
+        self.fetch_tarball(url, retries).await
     }
 
     async fn fetch_tarball(&self, url: &str, retries: u32) -> Result<bytes::Bytes, Error> {

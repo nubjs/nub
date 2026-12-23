@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use super::apply::inherited_npmrc_value;
 use super::env::{bun_env_entries_from, bun_env_entries_from_std, npm_config_env_entries_from};
-use super::npmrc::{parse_npmrc, parse_npmrc_untrusted, substitute_env};
+use super::npmrc::{parse_npmrc, parse_npmrc_untrusted};
 use super::types::{NpmConfig, NpmrcSource};
 use super::yarnrc;
 use aube_settings::Heir;
@@ -144,11 +144,9 @@ impl NpmConfig {
         );
         let mut tagged = merge_yarnrc_tagged_entries(tagged, home.as_deref(), project_dir);
         // In pnpm both yamls beat every `.npmrc`. Only the user's own one expands
-        // `${VAR}`: the other is committed, and as with a committed `.npmrc` a
-        // request to such a registry fails instead of going to another one.
+        // `${VAR}`: the other is committed, as a project's `.npmrc` is.
         let global_yaml = yaml_entries(&load_global_config_yaml()).into_iter();
-        tagged
-            .extend(global_yaml.map(|(k, v)| (NpmrcSource::PnpmConfigYaml, k, substitute_env(&v))));
+        tagged.extend(global_yaml.map(|(k, v)| (NpmrcSource::PnpmConfigYaml, k, v)));
         let workspace_yaml = yaml_entries(&workspace_yaml_at_root(project_dir));
         let workspace_yaml = nearest_wins(workspace_yaml, project_dir).into_iter();
         tagged.extend(workspace_yaml.map(|(k, v)| (NpmrcSource::WorkspaceYaml, k, v)));
@@ -224,9 +222,9 @@ pub fn workspace_yaml_registries(project_dir: &Path) -> Vec<(String, String)> {
     nearest_wins(entries, project_dir)
 }
 
-/// pnpm's global `config.yaml`, which has the keys of a `pnpm-workspace.yaml`. Empty
-/// where the engine context leaves pnpm's global files alone, and where the file
-/// can't be read: it must never fail a command.
+/// pnpm's global `config.yaml`, which has the keys of a `pnpm-workspace.yaml`, with its
+/// `${VAR}`s expanded. Empty where the engine context leaves pnpm's global files alone,
+/// and where the file can't be read: it must never fail a command.
 pub fn load_global_config_yaml() -> BTreeMap<String, yaml_serde::Value> {
     let read = || {
         let dir = PnpmConfigRoots::from_env().dir()?;
@@ -235,9 +233,38 @@ pub fn load_global_config_yaml() -> BTreeMap<String, yaml_serde::Value> {
         aube_manifest::parse_yaml(&path, content).ok()
     };
     match reads_pnpm_global_config() {
-        true => read().unwrap_or_default(),
+        true => expand_yaml(read().unwrap_or_default()),
         false => BTreeMap::new(),
     }
+}
+
+/// `settings` with `${VAR}` expanded where pnpm does it: in each setting that is a
+/// string and in the URLs of the registries, which pnpm 12's `<url>: { scopes: [] }`
+/// has as keys. pnpm stops at an unset variable. It stays as written here, so a request
+/// to such a registry fails instead of going to another one.
+fn expand_yaml(
+    settings: BTreeMap<String, yaml_serde::Value>,
+) -> BTreeMap<String, yaml_serde::Value> {
+    use yaml_serde::Value;
+    let expand = |value: Value| match value {
+        Value::String(text) => Value::String(aube_npmrc::expand(
+            &text,
+            aube_npmrc::Env::Pnpm11Yaml,
+            |name| std::env::var(name).ok(),
+        )),
+        value => value,
+    };
+    let settings = settings.into_iter().map(|(key, value)| match value {
+        Value::Mapping(urls) if matches!(key.as_str(), "registries" | "namedRegistries") => {
+            let urls = urls.into_iter().map(|(key, value)| match value {
+                Value::String(_) => (key, expand(value)),
+                declaration => (expand(key), declaration),
+            });
+            (key, Value::Mapping(urls.collect()))
+        }
+        value => (key, expand(value)),
+    });
+    settings.collect()
 }
 
 fn workspace_yaml_at_root(project_dir: &Path) -> BTreeMap<String, yaml_serde::Value> {

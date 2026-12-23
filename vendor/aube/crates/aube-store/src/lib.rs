@@ -2450,6 +2450,28 @@ mod tests {
         assert_eq!(git_expand_commit(&unreachable, &sha[..7], Online), sha[..7]);
     }
 
+    /// Bun pins an annotated tag by its own id, however few digits of it a project asks
+    /// for. Elsewhere those digits lead to the commit, which only a clone tells.
+    #[test]
+    fn a_tags_shortened_id_is_completed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, sha) = fixture_repo(tmp.path(), "repo", None);
+        let git = |args: &[&str]| {
+            let git = git_command().args(args).current_dir(&repo).output();
+            String::from_utf8(git.unwrap().stdout).unwrap()
+        };
+        let user = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+        git(&[&user[..], &["tag", "-am", "a release", "v1.0.0"]].concat());
+        let tag = git(&["rev-parse", "v1.0.0"]).trim().to_string();
+        assert_ne!(tag, sha);
+        let resolve = |digits: &str, tag_id| {
+            git_resolve_ref(std::slice::from_ref(&repo), Some(digits), tag_id, Online).unwrap()
+        };
+        assert_eq!(resolve(&tag[..7], TagId::Own), tag);
+        assert_eq!(resolve(&sha[..7].to_uppercase(), TagId::Own), sha);
+        assert_eq!(resolve(&tag[..7], TagId::Commit), tag[..7]);
+    }
+
     /// The remotes share one scratch clone, so a tag an earlier one left there
     /// must not stop the next from bringing its own of the same name.
     #[test]
@@ -2658,6 +2680,48 @@ mod tests {
         std::fs::remove_dir_all(&local).unwrap();
         assert_eq!(clone(&cloned[..7], Offline).unwrap().0, dir);
         assert_eq!(clone(&cloned, Offline).unwrap().0, dir);
+    }
+
+    /// Nub 0.11.7 and earlier wrote no notes beside what they unpacked and cloned: a
+    /// lockfile without a hash leads to those entries too, and to no other's.
+    #[test]
+    fn a_commit_is_found_in_the_cache_of_an_older_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cache");
+        let find = |url: &str, commit: &str| {
+            // The first look leaves a note.
+            for entry in std::fs::read_dir(&cache).unwrap() {
+                let path = entry.unwrap().path();
+                if path.to_string_lossy().contains("-commit-") {
+                    std::fs::remove_file(path).unwrap();
+                }
+            }
+            let found = crate::git::cached_checkout_at(&cache, url, commit, None);
+            found.map(|found| (found.dir, found.commit, found.integrity))
+        };
+        let hosted = "https://github.com/owner/repo.git";
+        let bytes = build_codeload_tarball("wrapper", &[("package.json", b"{}")]);
+        let hash = sha512_integrity(&bytes);
+        for (digit, key) in [("a", Some(&hash)), ("b", None)] {
+            let commit = digit.repeat(40);
+            let key = key.map(String::as_str);
+            let (dir, _) =
+                extract_codeload_tarball_at(&cache, &bytes, hosted, &commit, key).unwrap();
+            let archive = (dir, commit.clone(), Some(hash.clone()));
+            assert_eq!(find(hosted, &commit), Some(archive), "{key:?}");
+            let same_start = format!("{}{}", &commit[..12], "0".repeat(28));
+            assert_eq!(find(hosted, &same_start), None);
+            assert_eq!(find("https://github.com/owner/other.git", &commit), None);
+        }
+
+        let (local, cloned) = fixture_repo(tmp.path(), "repo", None);
+        let remotes = std::slice::from_ref(&local);
+        let clone = crate::git::git_shallow_clone_at(&cache, remotes, &cloned, false, Online);
+        let clone = Some((clone.unwrap().0, cloned.clone(), None));
+        for id in [&cloned[..], &cloned[..7]] {
+            assert_eq!(find(&local, id), clone, "{id}");
+        }
+        assert_eq!(find(hosted, &cloned), None);
     }
 
     #[test]

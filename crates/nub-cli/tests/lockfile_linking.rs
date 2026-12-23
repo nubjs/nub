@@ -1357,12 +1357,20 @@ fn add_treats_a_dependency_the_project_has_as_its_package_manager_does() {
     assert_eq!(installed(&project.dir), "1.1.0", "--lockfile-only");
 
     // Named alone, a package takes the range that the rest of its workspace declares.
-    // pnpm 10 and 11 save it as if it had been typed.
+    // pnpm 10 and 11 save it as if it had been typed, pnpm 12 ignores it until 12.18.
     for (package_manager, shared, saved) in [
         ("pnpm@11.29.1", "1.1.0", "1.1.0"),
+        ("pnpm@12.17.0", "1.1.0", "^2.0.0"),
+        ("pnpm@12.18.0", "1.1.0", "^1.1.0"),
         ("pnpm@12.30.1", "1.1.0", "^1.1.0"),
         ("pnpm@11.29.1", ">=1", "^2.0.0"),
         ("pnpm@12.30.1", ">=1", ">=1"),
+        ("pnpm@10.34.10", "=1.1.0", "^1.1.0"),
+        ("pnpm@11.13.1", "=1.1.0", "^1.1.0"),
+        ("pnpm@11.14.0", "=1.1.0", "1.1.0"),
+        ("pnpm@11.18.0", "=1.1.0", "1.1.0"),
+        ("pnpm@11.19.0", "=1.1.0", "=1.1.0"),
+        ("pnpm@12.30.1", "=1.1.0", "^1.1.0"),
     ] {
         let project = registry.project();
         let root = json!({ "name": "root", "private": true, "packageManager": package_manager });
@@ -2307,7 +2315,8 @@ fn a_bun_project_asks_the_registry_its_bun_asks() {
 }
 
 /// pnpm's global `config.yaml` outranks every `.npmrc` from pnpm 11 on, for a scope
-/// too, and the `pnpm-workspace.yaml` outranks it. pnpm 10 has no such file.
+/// too, and the `pnpm-workspace.yaml` outranks it. pnpm 10 has no such file. A variable
+/// in it is expanded. pnpm refuses an unset one, and no other registry is asked for it.
 #[test]
 fn a_pnpm_project_asks_the_registry_its_config_yaml_names() {
     let leaf = |spec| Package {
@@ -2322,15 +2331,24 @@ fn a_pnpm_project_asks_the_registry_its_config_yaml_names() {
     std::fs::create_dir_all(config.parent().unwrap()).unwrap();
     let default = format!("registry: {}\n", globals.url);
     let scope = format!("registries: {{ '@acme': '{}' }}\n", globals.url);
-    let variable = format!("registry: '{}${{EMPTY}}'\n", globals.url);
+    let variable = "registry: '${REGISTRY}'\n".to_string();
+    let empty = format!("registry: '{}${{EMPTY}}'\n", globals.url);
+    let unset = format!("registry: '{}${{UNSET}}'\n", globals.url);
     let workspace = format!("registry: {}\n", npmrcs.url);
     for (pnpm, yaml, workspace, loaded) in [
-        ("pnpm@11.29.1", &default, "", ["2.0.0", "2.0.0"]),
-        ("pnpm@12.30.1", &default, "", ["2.0.0", "2.0.0"]),
-        ("pnpm@12.30.1", &scope, "", ["1.0.0", "2.0.0"]),
-        ("pnpm@12.30.1", &variable, "", ["2.0.0", "2.0.0"]),
-        ("pnpm@12.30.1", &default, &workspace, ["1.0.0", "1.0.0"]),
-        ("pnpm@10.34.10", &default, "", ["1.0.0", "1.0.0"]),
+        ("pnpm@11.29.1", &default, "", Some(["2.0.0", "2.0.0"])),
+        ("pnpm@12.30.1", &default, "", Some(["2.0.0", "2.0.0"])),
+        ("pnpm@12.30.1", &scope, "", Some(["1.0.0", "2.0.0"])),
+        ("pnpm@12.30.1", &variable, "", Some(["2.0.0", "2.0.0"])),
+        ("pnpm@11.29.1", &empty, "", Some(["2.0.0", "2.0.0"])),
+        ("pnpm@11.29.1", &unset, "", None),
+        (
+            "pnpm@12.30.1",
+            &default,
+            &workspace,
+            Some(["1.0.0", "1.0.0"]),
+        ),
+        ("pnpm@10.34.10", &default, "", Some(["1.0.0", "1.0.0"])),
     ] {
         let project = npmrcs.project();
         let manifest = json!({
@@ -2342,12 +2360,29 @@ fn a_pnpm_project_asks_the_registry_its_config_yaml_names() {
             project.write("pnpm-workspace.yaml", workspace);
         }
         std::fs::write(&config, yaml).unwrap();
-        let out = project.command(&["install"]).env("EMPTY", "").output();
-        let out = out.expect("spawn nub");
+        npmrcs.asked();
+        let nub = |args: &[&str]| {
+            let mut command = project.command(args);
+            command.env("EMPTY", "").env("REGISTRY", &globals.url);
+            command.output().expect("spawn nub")
+        };
+        let out = nub(&["install"]);
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(out.status.success(), "{pnpm}, {yaml}{stderr}");
+        assert_eq!(
+            out.status.success(),
+            loaded.is_some(),
+            "{pnpm}, {yaml}{stderr}"
+        );
+        let Some(loaded) = loaded else {
+            assert_eq!(npmrcs.asked(), [""; 0], "{pnpm}, {yaml}");
+            continue;
+        };
         let read = ["leaf", "@acme/leaf"].map(|name| project.load(name));
         assert_eq!(read, loaded, "{pnpm}, {yaml}{workspace}");
+        let shown = nub(&["config", "get", "registry"]).stdout;
+        let shown = String::from_utf8_lossy(&shown);
+        let asked = [&npmrcs.url, &globals.url][usize::from(loaded[0] == "2.0.0")];
+        assert_eq!(shown.trim(), asked, "{pnpm}, {yaml}{workspace}");
     }
 }
 
@@ -5148,6 +5183,72 @@ fn a_frozen_install_goes_by_the_peers_in_the_package_json_of_a_bun_project() {
     }
 }
 
+/// Bun keeps a project's own optional peer in `bun.lock` once the dependency that
+/// brought it is gone, and goes on installing it, for a member as for the root. So do an
+/// install, `--prod` included, and an `add` that resolves the project again.
+#[test]
+fn a_bun_project_keeps_the_optional_peer_its_lockfile_has() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "bringer@1.0.0",
+            dependencies: &["peer@1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "peer@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "other@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    for importer in ["", "a/"] {
+        let project = registry.project();
+        let member = project.dir.join(importer);
+        std::fs::create_dir_all(&member).unwrap();
+        if !importer.is_empty() {
+            let root = r#"{ "name": "root", "workspaces": ["a"], "packageManager": "bun@1.5.0" }"#;
+            project.write("package.json", root);
+        }
+        let manifest = |dependencies: &str| {
+            format!(
+                r#"{{ "name": "app", "packageManager": "bun@1.5.0", "dependencies": {{{dependencies}}},
+                "peerDependencies": {{ "peer": "^1.0.0" }},
+                "peerDependenciesMeta": {{ "peer": {{ "optional": true }} }} }}"#
+            )
+        };
+        let declared = format!("{importer}package.json");
+        project.write(&declared, &manifest(r#""bringer": "1.0.0""#));
+        project.nub(&["install"]);
+        let lock = project.read("bun.lock");
+        let without = lock.lines().filter(|line| !line.contains(r#""bringer":"#));
+        let without = without.collect::<Vec<_>>().join("\n") + "\n";
+        project.write("bun.lock", &without);
+        project.write(&declared, &manifest(""));
+
+        let peer = member.join("node_modules/peer/package.json");
+        for prod in [&[][..], &["--prod"]] {
+            let _ = std::fs::remove_dir_all(project.dir.join("node_modules"));
+            let _ = std::fs::remove_dir_all(member.join("node_modules"));
+            project.nub(&[&["install", "--frozen-lockfile"], prod].concat());
+            assert!(peer.exists(), "{importer}, {prod:?}");
+            assert_eq!(project.read("bun.lock"), without, "{importer}, {prod:?}");
+        }
+        let dir = member.to_str().unwrap();
+        project.nub(&["-C", dir, "add", "other"]);
+        let lock = project.read("bun.lock");
+        let entry = without
+            .lines()
+            .find(|line| line.contains(r#"["peer@1.0.0""#));
+        assert!(lock.contains(entry.unwrap()), "{importer}:\n{lock}");
+        assert!(
+            peer.exists() && lock.contains(r#"["other@1.0.0""#),
+            "{lock}"
+        );
+    }
+}
+
 /// Yarn 1 records a dependency that `resolutions` sends to a local folder
 /// under the dependency's own pattern, with no tarball. The install links the
 /// folder instead of fetching version 0.0.0 from the registry.
@@ -7756,6 +7857,15 @@ fn a_locked_git_dependency_by_workspace_name_is_refused() {
             refuses_the_workspace_name(&project, &["pm", "use", "pnpm@10.34.9"]);
             refuses_the_workspace_name(&project, &["import"]);
         }
+        if lockfile == "yarn.lock" {
+            // Yarn 2+ installs a name in two sections under its development range.
+            let one = project.read("package.json");
+            let two = one.replace(r#""lib":"1.0.0""#, r#""lib":"1.0.0","ui":"^1.0.0""#);
+            assert_ne!(one, two);
+            project.write("package.json", &two);
+            refuses_the_workspace_name(&project, &["install", "--frozen-lockfile"]);
+            project.write("package.json", &one);
+        }
         // Without the section that asks for it, there is nothing to refuse.
         project.nub(&["install", "--frozen-lockfile", "--prod"]);
         assert_eq!(project.load("lib"), "lib", "{pm}");
@@ -8489,9 +8599,9 @@ fn a_yarn_lockfile_keeps_the_versions_of_its_catalogs() {
     }
 }
 
-/// Yarn keeps `catalog:` and `catalog:default` apart, and an install takes each
-/// range from its own. Everywhere else the two are one catalog, so with two ranges
-/// for a package nothing is packed or moved to another package manager.
+/// Yarn keeps `catalog:` and `catalog:default` apart, and Nub takes each range from
+/// its own. Everywhere else the two are one catalog, so with two ranges for a
+/// package the project can't move to another package manager or its lockfile.
 #[test]
 fn a_yarn_project_keeps_its_two_default_catalogs_apart() {
     let specs = ["lib@1.0.0", "lib@2.0.0"];
@@ -8532,20 +8642,57 @@ fn a_yarn_project_keeps_its_two_default_catalogs_apart() {
         assert_eq!(project.load("lib"), "2.0.0", "{args:?}");
         assert_eq!(project.member("a").load("lib"), "1.0.0", "{args:?}");
     }
-    let shown = project.nub(&["run", "-r", "show"]);
-    assert!(shown.contains("ran"), "{shown}");
+    for (packed, name, range) in [
+        (&project, "app", "^2.0.0"),
+        (&project.member("a"), "a", "^1.0.0"),
+    ] {
+        packed.nub(&["pack"]);
+        let out = Command::new("tar")
+            .args([
+                "-xzOf",
+                &format!("{name}-1.0.0.tgz"),
+                "package/package.json",
+            ])
+            .current_dir(&packed.dir)
+            .output()
+            .expect("spawn tar");
+        let manifest: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(manifest["dependencies"], json!({ "lib": range }), "{name}");
+    }
 
-    let refused = |project: &Project, args: &[&str]| {
+    project.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
+    for args in [
+        &["pm", "use", "nub"][..],
+        &["pm", "use", "bun"],
+        &["pm", "use", "pnpm"],
+        &["import", "--force"],
+    ] {
         let told = project.nub_fails(args);
         assert!(told.contains("gives lib two ranges"), "{args:?}: {told}");
-    };
-    refused(&project.member("a"), &["pack"]);
-    for manager in ["nub", "bun", "pnpm"] {
-        refused(&project, &["pm", "use", manager]);
     }
+    assert_eq!(project.read("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n");
     for (name, text) in &files {
-        let now = std::fs::read_to_string(project.dir.join(name)).unwrap();
-        assert_eq!(now, *text, "{name}");
+        assert_eq!(project.read(name), *text, "{name}");
+    }
+
+    // One of the two can name a project of the workspace.
+    let yarnrc = "catalog:\n  lib: workspace:*\ncatalogs:\n  default:\n    lib: ^2.0.0\n";
+    project.write(".yarnrc.yml", yarnrc);
+    for (name, dependencies) in [
+        ("lib", json!({})),
+        ("a", json!({ "lib": "catalog:default" })),
+        ("b", json!({ "lib": "catalog:" })),
+    ] {
+        let manifest = json!({ "name": name, "version": "1.0.0", "dependencies": dependencies,
+            "scripts": { "show": format!("echo ran-{name}") } });
+        project.write(
+            &format!("packages/{name}/package.json"),
+            &manifest.to_string(),
+        );
+    }
+    for (filter, also_lib) in [("a...", false), ("b...", true)] {
+        let shown = project.nub(&["run", "--filter", filter, "show"]);
+        assert_eq!(shown.contains("ran-lib"), also_lib, "{filter}: {shown}");
     }
 }
 
