@@ -11,9 +11,9 @@ mod phantom_hook;
 mod tarball;
 
 pub use git::{
-    codeload_cache_integrity, codeload_cache_lookup, extract_codeload_tarball, git_clone_remote,
-    git_expand_commit, git_host_in_list, git_ls_first_remote, git_ls_remote, git_resolve_ref,
-    git_shallow_clone, git_url_host,
+    CachedCheckout, cached_checkout, extract_codeload_tarball, extract_codeload_tarball_at,
+    git_clone_remote, git_expand_commit, git_host_in_list, git_is_installed, git_ls_first_remote,
+    git_ls_remote, git_resolve_ref, git_shallow_clone, git_url_host,
 };
 
 #[cfg(test)]
@@ -23,10 +23,7 @@ use cas::copy_dir_recursive;
 #[cfg(test)]
 pub(crate) use cas::parse_compress_store_gate;
 #[cfg(test)]
-use git::{
-    codeload_cache_paths, extract_codeload_tarball_at, git_command, git_commit_matches,
-    validate_git_positional,
-};
+use git::{codeload_cache_paths, git_command, git_commit_matches, validate_git_positional};
 pub use index::{PackageIndex, StoredFile, index_content_fingerprint};
 pub use integrity::{
     SHA512_INTEGRITY_PREFIX, integrity_to_hex, local_archive_matches, sha512_integrity,
@@ -735,12 +732,16 @@ pub enum Error {
     #[error("git error: {url} has no commit {commit}")]
     #[diagnostic(code(ERR_AUBE_GIT_ERROR))]
     GitCommitMissing { url: String, commit: String },
+    #[error("offline: {0} is not available in the local cache")]
+    #[diagnostic(code(ERR_AUBE_OFFLINE))]
+    Offline(String),
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::git::read_codeload_integrity;
+    use aube_util::NetworkMode::{Offline, Online};
 
     #[test]
     fn git_ref_is_found_in_pnpm_order() {
@@ -2292,7 +2293,8 @@ mod tests {
     fn test_git_resolve_ref_rejects_dash_prefixed_url() {
         // Must refuse before ever spawning `git ls-remote`. Confirms
         // the validation runs at the public entry point.
-        let err = git_resolve_ref(&["--upload-pack=/tmp/evil".to_string()], None).unwrap_err();
+        let err =
+            git_resolve_ref(&["--upload-pack=/tmp/evil".to_string()], None, Online).unwrap_err();
         assert!(matches!(err, Error::Git(_)));
     }
 
@@ -2339,14 +2341,15 @@ mod tests {
         let (untagged, _) = fixture_repo(tmp.path(), "untagged", None);
         let missing = tmp.path().join("missing").display().to_string();
 
-        let resolved = git_resolve_ref(&[missing.clone(), tagged.clone()], Some("v1.0.0")).unwrap();
+        let resolved =
+            git_resolve_ref(&[missing.clone(), tagged.clone()], Some("v1.0.0"), Online).unwrap();
         assert_eq!(resolved, sha);
-        let err = git_resolve_ref(&[untagged, tagged], Some("v1.0.0")).unwrap_err();
+        let err = git_resolve_ref(&[untagged, tagged], Some("v1.0.0"), Online).unwrap_err();
         assert!(
             matches!(err, Error::Git(ref m) if m.contains("no ref matched")),
             "{err}"
         );
-        let err = git_resolve_ref(&[missing], Some("v1.0.0")).unwrap_err();
+        let err = git_resolve_ref(&[missing], Some("v1.0.0"), Online).unwrap_err();
         assert!(
             matches!(err, Error::Git(ref m) if m.contains("ls-remote")),
             "{err}"
@@ -2363,7 +2366,8 @@ mod tests {
         let (good, sha) = fixture_repo(tmp.path(), "good", None);
         let cache = tmp.path().join("cache");
         let (dir, head) =
-            crate::git::git_shallow_clone_at(&cache, &[stale, good.clone()], &sha, false).unwrap();
+            crate::git::git_shallow_clone_at(&cache, &[stale, good.clone()], &sha, false, Online)
+                .unwrap();
         assert_eq!(head, sha);
         assert_eq!(git_clone_remote(&dir), Some(good));
         assert!(dir.starts_with(&cache), "{}", dir.display());
@@ -2379,12 +2383,41 @@ mod tests {
         let cache = tmp.path().join("cache");
         let lost = "a".repeat(40);
         let clone = |remotes: &[String]| {
-            crate::git::git_shallow_clone_at(&cache, remotes, &lost, false).unwrap_err()
+            crate::git::git_shallow_clone_at(&cache, remotes, &lost, false, Online).unwrap_err()
         };
         let err = clone(&[repo, unreachable.clone()]);
         assert!(matches!(err, Error::GitCommitMissing { .. }), "{err}");
         let err = clone(&[unreachable]);
         assert!(matches!(err, Error::Git(_)), "{err}");
+    }
+
+    /// An offline command starts no git that connects. It gets a checkout an earlier one
+    /// left, and a repository on this machine, which needs no network.
+    #[test]
+    fn test_git_stays_off_the_network_offline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (local, sha) = fixture_repo(tmp.path(), "repo", Some("v1.0.0"));
+        let cache = tmp.path().join("cache");
+        let remotes = ["https://git.invalid/acme/tool.git".to_string()];
+        let clone = |remotes: &[String]| {
+            crate::git::git_shallow_clone_at(&cache, remotes, &sha, false, Offline)
+        };
+        for missing in [
+            clone(&remotes).map(|_| ()),
+            git_resolve_ref(&remotes, Some("v1.0.0"), Offline).map(|_| ()),
+            git_ls_first_remote(&remotes, Offline).map(|_| ()),
+        ] {
+            let err = missing.unwrap_err();
+            assert!(matches!(err, Error::Offline(_)), "{err}");
+        }
+        assert_eq!(git_expand_commit(&remotes, &sha[..7], Offline), sha[..7]);
+
+        let local = [local];
+        let tagged = git_resolve_ref(&local, Some("v1.0.0"), Offline).unwrap();
+        assert_eq!(tagged, sha);
+        let (checkout, _) = clone(&local).unwrap();
+        std::fs::remove_dir_all(&local[0]).unwrap();
+        assert_eq!(clone(&local).unwrap().0, checkout);
     }
 
     #[test]
@@ -2397,10 +2430,10 @@ mod tests {
             "aaaaaaa"
         };
         let repo = [repo];
-        assert_eq!(git_expand_commit(&repo, &sha[..7]), sha);
-        assert_eq!(git_expand_commit(&repo, other), other);
+        assert_eq!(git_expand_commit(&repo, &sha[..7], Online), sha);
+        assert_eq!(git_expand_commit(&repo, other, Online), other);
         let unreachable = [tmp.path().join("missing").display().to_string()];
-        assert_eq!(git_expand_commit(&unreachable, &sha[..7]), sha[..7]);
+        assert_eq!(git_expand_commit(&unreachable, &sha[..7], Online), sha[..7]);
     }
 
     /// The remotes share one scratch clone, so a tag an earlier one left there
@@ -2420,7 +2453,7 @@ mod tests {
         assert!(amended.success());
         let cache = tmp.path().join("cache");
         let (_, head) =
-            crate::git::git_shallow_clone_at(&cache, &[stale, good], &sha, false).unwrap();
+            crate::git::git_shallow_clone_at(&cache, &[stale, good], &sha, false, Online).unwrap();
         assert_eq!(head, sha);
     }
 
@@ -2481,6 +2514,7 @@ mod tests {
         let resolved = git_resolve_ref(
             &["https://example.invalid/missing.git".to_string()],
             Some(sha),
+            Online,
         )
         .unwrap();
         assert_eq!(resolved, "0123456789abcdef0123456789abcdef01234567");
@@ -2562,40 +2596,95 @@ mod tests {
         );
     }
 
+    /// npm's lockfile records a commit without its archive's hash, Bun's
+    /// seven digits of it, and pnpm's the hash.
     #[test]
-    fn codeload_cache_lookup_returns_target_only_after_extract() {
-        // Lookup must only report `Some` once the cache directory
-        // exists, so callers can use it to skip the HTTPS round-trip
-        // on resolver→installer reuse without falsely short-circuiting
-        // before the bytes have ever been fetched.
+    fn a_commit_is_found_in_the_cache_by_what_a_lockfile_records() {
         let tmp = tempfile::tempdir().unwrap();
-        let sha = "fedcba9876543210fedcba9876543210fedcba98";
-        let wrapper = format!("owner-repo-{}", &sha[..7]);
-        let url = "https://github.com/owner/repo.git";
-        let bytes = build_codeload_tarball(
-            &wrapper,
-            &[("package.json", br#"{"name":"x","version":"0.0.1"}"#)],
+        let cache = tmp.path().join("cache");
+        let archived = "fedcba9876543210fedcba9876543210fedcba98";
+        let bytes = build_codeload_tarball("wrapper", &[("package.json", b"{}")]);
+        let hash = sha512_integrity(&bytes);
+        let hosted = "https://github.com/owner/repo.git";
+        let (local, cloned) = fixture_repo(tmp.path(), "repo", None);
+        let find = |url: &str, commit: &str, hash: Option<&str>| {
+            crate::git::cached_checkout_at(&cache, url, commit, hash)
+                .map(|found| (found.dir, found.commit, found.integrity))
+        };
+        assert_eq!(find(hosted, archived, None), None);
+
+        let (dir, _) =
+            extract_codeload_tarball_at(&cache, &bytes, hosted, archived, Some(&hash)).unwrap();
+        let archive = Some((dir, archived.to_string(), Some(hash.clone())));
+        assert_eq!(find(hosted, archived, None), archive);
+        assert_eq!(find(hosted, &archived[..7], None), archive);
+        assert_eq!(find(hosted, archived, Some(&hash)), archive);
+        assert_eq!(find(hosted, archived, Some("sha512-b3RoZXI=")), None);
+        assert_eq!(
+            find("https://github.com/owner/other.git", archived, None),
+            None
         );
 
-        // Pre-extract miss.
-        let (expected_target, expected_sha) =
-            codeload_cache_paths(tmp.path(), url, sha, None).unwrap();
-        assert!(!expected_target.exists());
-        // The public lookup uses the real `dirs::cache_dir()` so the
-        // test path can't drive it directly. Instead, drive the inner
-        // helper through the cache_paths function and verify the
-        // exists check parallels the `is_dir` filter `codeload_cache_lookup`
-        // applies. After extract, the lookup-equivalent must succeed.
-        let (target, head) =
-            extract_codeload_tarball_at(tmp.path(), &bytes, url, sha, None).unwrap();
-        assert_eq!(target, expected_target);
-        assert_eq!(head, expected_sha);
-        assert!(target.is_dir(), "extract must populate the cache target");
-        // A second `extract_codeload_tarball_at` (the equivalent of a
-        // post-resolver install-time call) reuses the same dir without
-        // re-extracting — same cache path comes back.
-        let (target2, _) = extract_codeload_tarball_at(tmp.path(), &bytes, url, sha, None).unwrap();
-        assert_eq!(target, target2);
+        let clone = |commit: &str, network| {
+            crate::git::git_shallow_clone_at(
+                &cache,
+                std::slice::from_ref(&local),
+                commit,
+                false,
+                network,
+            )
+        };
+        let (dir, head) = clone(&cloned[..7], Online).unwrap();
+        assert_eq!(head, cloned);
+        assert_eq!(
+            find(&local, &cloned[..7], None),
+            Some((dir.clone(), head, None))
+        );
+        std::fs::remove_dir_all(&local).unwrap();
+        assert_eq!(clone(&cloned[..7], Offline).unwrap().0, dir);
+        assert_eq!(clone(&cloned, Offline).unwrap().0, dir);
+    }
+
+    /// Nub 0.11.7 and earlier wrote no notes beside what they unpacked and cloned: a
+    /// lockfile without a hash leads to those entries too, and to no other's.
+    #[test]
+    fn a_commit_is_found_in_the_cache_of_an_older_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cache");
+        let find = |url: &str, commit: &str| {
+            // The first look leaves a note.
+            for entry in std::fs::read_dir(&cache).unwrap() {
+                let path = entry.unwrap().path();
+                if path.to_string_lossy().contains("-commit-") {
+                    std::fs::remove_file(path).unwrap();
+                }
+            }
+            let found = crate::git::cached_checkout_at(&cache, url, commit, None);
+            found.map(|found| (found.dir, found.commit, found.integrity))
+        };
+        let hosted = "https://github.com/owner/repo.git";
+        let bytes = build_codeload_tarball("wrapper", &[("package.json", b"{}")]);
+        let hash = sha512_integrity(&bytes);
+        for (digit, key) in [("a", Some(&hash)), ("b", None)] {
+            let commit = digit.repeat(40);
+            let key = key.map(String::as_str);
+            let (dir, _) =
+                extract_codeload_tarball_at(&cache, &bytes, hosted, &commit, key).unwrap();
+            let archive = (dir, commit.clone(), Some(hash.clone()));
+            assert_eq!(find(hosted, &commit), Some(archive), "{key:?}");
+            let same_start = format!("{}{}", &commit[..12], "0".repeat(28));
+            assert_eq!(find(hosted, &same_start), None);
+            assert_eq!(find("https://github.com/owner/other.git", &commit), None);
+        }
+
+        let (local, cloned) = fixture_repo(tmp.path(), "repo", None);
+        let remotes = std::slice::from_ref(&local);
+        let clone = crate::git::git_shallow_clone_at(&cache, remotes, &cloned, false, Online);
+        let clone = Some((clone.unwrap().0, cloned.clone(), None));
+        for id in [&cloned[..], &cloned[..7]] {
+            assert_eq!(find(&local, id), clone, "{id}");
+        }
+        assert_eq!(find(hosted, &cloned), None);
     }
 
     #[test]
@@ -2740,8 +2829,13 @@ mod tests {
 
     #[test]
     fn test_git_shallow_clone_rejects_dash_prefixed_url() {
-        let err =
-            git_shallow_clone(&["--upload-pack=/tmp/evil".to_string()], "main", false).unwrap_err();
+        let err = git_shallow_clone(
+            &["--upload-pack=/tmp/evil".to_string()],
+            "main",
+            false,
+            Online,
+        )
+        .unwrap_err();
         assert!(matches!(err, Error::Git(_)));
     }
 
@@ -2754,6 +2848,7 @@ mod tests {
             &["https://github.com/u/r.git".to_string()],
             "-X-evil",
             false,
+            Online,
         )
         .unwrap_err();
         assert!(matches!(err, Error::Git(_)));

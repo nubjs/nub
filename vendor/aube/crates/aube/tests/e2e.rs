@@ -1373,6 +1373,114 @@ fn git_dep_prepare_runs_with_no_cp_on_path() {
     );
 }
 
+/// Offline, a git dependency comes from the cache or stops the install by its name,
+/// whichever lockfile holds it: npm's records the commit alone, Bun's seven digits of
+/// it, pnpm 10's the archive without its hash. The install that builds one is offline too.
+#[test]
+fn an_offline_install_has_only_the_cache_for_a_git_dependency() {
+    let _guard = e2e_lock();
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    let short = &commit[..7];
+    let tool = r#""tool": "github:acme/tool""#;
+    let npm = format!(
+        r#"{{ "name": "consumer", "version": "0.0.0", "lockfileVersion": 3, "packages": {{
+             "": {{ "name": "consumer", "version": "0.0.0", "dependencies": {{ {tool} }} }},
+             "node_modules/tool": {{ "version": "1.0.0",
+               "resolved": "git+ssh://git@github.com/acme/tool.git#{commit}" }} }} }}"#
+    );
+    let bun = format!(
+        r#"{{ "lockfileVersion": 1, "workspaces": {{ "": {{ "name": "consumer",
+             "dependencies": {{ {tool} }} }} }},
+             "packages": {{ "tool": ["tool@github:acme/tool#{short}", {{}}, "acme-tool-{short}"] }} }}"#
+    );
+    let archive = format!("https://codeload.github.com/acme/tool/tar.gz/{commit}");
+    let pnpm = format!(
+        "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      tool:\n        \
+         specifier: github:acme/tool\n        version: {archive}\n\npackages:\n\n  \
+         tool@{archive}:\n    resolution: {{tarball: {archive}}}\n    version: 1.0.0\n\n\
+         snapshots:\n\n  tool@{archive}: {{}}\n"
+    );
+    let lockfiles = [
+        ("package-lock.json", &npm),
+        ("bun.lock", &bun),
+        ("pnpm-lock.yaml", &pnpm),
+    ];
+    let depends_on = |dependencies: &str| {
+        format!(
+            r#"{{ "name": "consumer", "version": "0.0.0", "dependencies": {{ {dependencies} }} }}"#
+        )
+    };
+    let sbx = Sandbox::new();
+    let offline = |lockfile: Option<(&str, &String)>, manifest: &str| {
+        sbx.write_manifest(manifest);
+        let _ = fs::remove_dir_all(sbx.project.join("node_modules"));
+        for (name, _) in lockfiles {
+            let _ = fs::remove_file(sbx.project.join(name));
+        }
+        if let Some((name, text)) = lockfile {
+            fs::write(sbx.project.join(name), text).unwrap();
+        }
+        sbx.cmd().args(["install", "--offline"]).assert()
+    };
+
+    let nested = git_repo(
+        &sbx,
+        &[(
+            "package.json",
+            r#"{ "name": "prep-demo", "version": "1.0.0", "scripts": { "prepare": "exit 0" },
+                 "devDependencies": { "builder": "^1.0.0" } }"#,
+        )],
+    );
+    let nested = format!(
+        r#"{{ "name": "consumer", "version": "0.0.0", "dependencies": {{ "prep-demo": "{nested}" }},
+             "pnpm": {{ "allowBuilds": {{ "prep-demo@{nested}": true }} }} }}"#
+    );
+    let locked = depends_on(tool);
+    let held = lockfiles.map(|lockfile| (Some(lockfile), &locked, "tool"));
+    for (lockfile, manifest, lacks) in
+        (held.into_iter()).chain([(None, &locked, "tool"), (None, &nested, "builder")])
+    {
+        let said = reported(&offline(lockfile, manifest).failure());
+        assert!(
+            said.contains(lacks) && said.contains("offline: ") && !said.contains("ls-remote"),
+            "{:?}, {lacks}: {said}",
+            lockfile.map(|(name, _)| name)
+        );
+        // The error of a resolve goes by the package it is about.
+        assert_eq!(
+            said.contains("ERR_AUBE_OFFLINE"),
+            lockfile.is_some(),
+            "{said}"
+        );
+    }
+
+    // Git replaces the start of a URL as its user has configured it.
+    let (server, asked) = serve_through_proxy(Vec::new());
+    let elsewhere = format!("[url \"http://{server}/\"]\n\tinsteadOf = file://\n");
+    fs::write(sbx.home.join(".gitconfig"), elsewhere).unwrap();
+    offline(None, &nested).failure();
+    assert_eq!(*asked.lock().unwrap(), [""; 0]);
+
+    let files = [("package.json", r#"{"name":"tool","version":"1.0.0"}"#)];
+    let bytes = codeload_tarball(&format!("acme-tool-{short}"), &files, &[]);
+    let hash = aube_store::sha512_integrity(&bytes);
+    let cache = sbx.cache.join("aube/git");
+    let repo = "https://github.com/acme/tool.git";
+    aube_store::extract_codeload_tarball_at(&cache, &bytes, repo, commit, Some(&hash)).unwrap();
+    sbx.write_file(
+        "local/package.json",
+        r#"{"name":"local","version":"1.0.0"}"#,
+    );
+    let edited = depends_on(&format!(r#"{tool}, "local": "file:./local""#));
+    for lockfile in lockfiles {
+        for manifest in [&locked, &edited] {
+            offline(Some(lockfile), manifest).success();
+            let installed = sbx.project.join("node_modules/tool/package.json");
+            assert!(installed.exists(), "{}: {manifest}", lockfile.0);
+        }
+    }
+}
+
 /// A git dependency that has to be built runs its build only when the
 /// allowlist names its source or repository, as pnpm's
 /// `ERR_PNPM_GIT_DEP_PREPARE_NOT_ALLOWED` gate does. A bare package name

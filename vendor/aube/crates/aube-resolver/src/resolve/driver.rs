@@ -4133,7 +4133,7 @@ impl<'a> ResolveDriver<'a> {
             git,
             locked_commit,
             shallow,
-            Some(self.resolver.client.as_ref()),
+            &self.resolver.client,
             locked_tarball,
         )
         .await

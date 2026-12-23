@@ -3,6 +3,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 
+pub use aube_util::NetworkMode;
+
 // The registry client is https-only; without a TLS backend every request
 // would fail at runtime with an opaque scheme error. Fail at compile time
 // instead so embedders disabling default features re-enable `rustls`
@@ -219,24 +221,6 @@ pub fn registry_share(url: &str, registry: &str) -> Option<usize> {
     let root = registry.path().trim_end_matches('/');
     let rest = url.path().strip_prefix(root)?;
     (rest.is_empty() || rest.starts_with('/')).then_some(root.len())
-}
-
-/// Controls whether the registry client is allowed to hit the network.
-///
-/// Mirrors pnpm's `--offline` / `--prefer-offline`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum NetworkMode {
-    /// Normal behavior: honor the packument TTL, revalidate with the
-    /// registry when the cache is stale, fetch tarballs over the network.
-    #[default]
-    Online,
-    /// Use the packument cache regardless of age; only hit the network when the
-    /// package or a version in the wanted range isn't in it. Tarballs fall back
-    /// to the network when the store doesn't already have them.
-    PreferOffline,
-    /// Never hit the network. Packument and tarball fetches fail with
-    /// `Error::Offline` if the requested data isn't already on disk.
-    Offline,
 }
 
 /// A packument (package document) from the npm registry.

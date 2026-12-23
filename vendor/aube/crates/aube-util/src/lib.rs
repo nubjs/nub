@@ -44,6 +44,7 @@ pub use engine_context::{
     PendingNode, PnpmSettings, ScriptShell, WorkspaceMembership, WorkspaceNpmrc, engine_context,
     set_engine_context, update_engine_context,
 };
+mod network;
 pub mod overrides;
 pub mod path;
 pub mod path_glob;
@@ -52,6 +53,8 @@ pub mod snapshot;
 pub mod terminal;
 pub mod tree_lock;
 pub mod url;
+
+pub use network::NetworkMode;
 
 use serde::{Deserialize, Deserializer};
 

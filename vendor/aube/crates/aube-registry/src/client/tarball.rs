@@ -72,6 +72,23 @@ impl RegistryClient {
     /// per its pnpm documentation, and the tarball-specific analogue
     /// is the min-speed warning.
     pub async fn fetch_tarball_bytes(&self, url: &str) -> Result<bytes::Bytes, Error> {
+        self.fetch_tarball(url, self.fetch_policy.retries).await
+    }
+
+    /// Download the archive of a commit that a clone brings as well: one try, no
+    /// waiting. GitLab limits these requests per address and asks for a minute's wait.
+    /// Without git there is no clone, and this is a download like any other.
+    pub async fn fetch_commit_archive(&self, url: &str) -> Result<bytes::Bytes, Error> {
+        let clone_follows = aube_store::git_is_installed();
+        let retries = if clone_follows {
+            0
+        } else {
+            self.fetch_policy.retries
+        };
+        self.fetch_tarball(url, retries).await
+    }
+
+    async fn fetch_tarball(&self, url: &str, retries: u32) -> Result<bytes::Bytes, Error> {
         validate_tarball_url(self, url)?;
         // Tarball URLs may point to any registry, try to match auth.
         // Pass the full tarball URL through so longest-prefix matching
@@ -82,7 +99,7 @@ impl RegistryClient {
         // Retries cover transient 5xx / 429 / connection errors; see
         // [`Self::send_with_retry`].
         let (bytes, body_elapsed) = self
-            .retry_bytes_body_read(url, self.fetch_policy.tarball_max_bytes, || {
+            .retry_bytes_body_read(url, self.fetch_policy.tarball_max_bytes, retries, || {
                 self.authed_tarball_get(url, url)
                     .header(reqwest::header::ACCEPT_ENCODING, "identity")
             })
