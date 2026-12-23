@@ -1387,7 +1387,7 @@ mod locked_package_tests {
     fn an_address_in_place_of_a_version_has_no_credentials() {
         let commit = "0123456789abcdef0123456789abcdef01234567";
         let git = format!("git+https://ci:secret@github.com/acme/dep#{commit}");
-        let tarball = "https://ci:secret@h.example/dep.tgz?token=secret";
+        let tarball = "https://ci:secret@h.example/dep.tgz?X-Amz-Signature=secret";
         let bun = |address: &str, tag: &str| {
             format!(
                 r#"{{ "lockfileVersion": 1, "workspaces": {{ "": {{ "dependencies": {{ "dep": "{address}" }} }} }},
@@ -1403,7 +1403,7 @@ mod locked_package_tests {
              resolution: {{integrity: sha512-parent}}\n\nsnapshots:\n\n  dep@{tarball}: {{}}\n\n  \
              parent@1.0.0:\n    dependencies:\n      dep: {tarball}\n"
         );
-        let read_as = "https://h.example/dep.tgz?token=***".to_string();
+        let read_as = "https://h.example/dep.tgz?X-Amz-Signature=***".to_string();
         for (kind, text, address, version) in [
             (
                 LockfileKind::Bun,

@@ -499,6 +499,20 @@ fn a_blank_registry_is_not_written_to_as_npms() {
     }
 }
 
+/// One without a scheme has the login first, where nothing else takes it out.
+#[test]
+fn a_proxy_that_is_no_address_is_named_without_its_login() {
+    let ctx = Ctx::new("proxy-no-address", MANIFEST);
+    let npmrc = format!(
+        "registry={}\nhttps-proxy=octocat:hunter2@proxy.example.com:port\n",
+        registry().0
+    );
+    std::fs::write(ctx.home.join(".npmrc"), npmrc).unwrap();
+    let (_, stderr, _) = ctx.run(&["view", "dep"]);
+    let named = stderr.contains("ignoring https-proxy \"proxy.example.com:port\"");
+    assert!(named && !stderr.contains("hunter2"), "{stderr}");
+}
+
 /// A registry set for a scope, by the package or by the configuration, says where
 /// the scope's packages go. No other registry hears of one, whatever the options say.
 #[test]

@@ -296,7 +296,8 @@ fn build_http_client_inner(
             }
             Err(e) => tracing::warn!(
                 code = aube_codes::warnings::WARN_AUBE_INVALID_HTTPS_PROXY,
-                "ignoring https-proxy {url:?}: {e}"
+                "ignoring https-proxy {:?}: {e}",
+                aube_util::url::proxy_without_login(url)
             ),
         }
     }
@@ -310,7 +311,8 @@ fn build_http_client_inner(
             }
             Err(e) => tracing::warn!(
                 code = aube_codes::warnings::WARN_AUBE_INVALID_HTTP_PROXY,
-                "ignoring http-proxy {url:?}: {e}"
+                "ignoring http-proxy {:?}: {e}",
+                aube_util::url::proxy_without_login(url)
             ),
         }
     }
