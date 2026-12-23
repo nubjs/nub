@@ -7,7 +7,6 @@
 
 use aube_lockfile::{LocalSource, SectionPrecedence};
 use aube_manifest::PackageJson;
-use aube_util::path::normalize_lexical;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 
@@ -91,11 +90,8 @@ pub(crate) fn linked_directory_path(
     importer_root: &Path,
     project_root: &Path,
 ) -> Option<String> {
-    let path = normalize_lexical(&importer_root.join(local.path()?));
-    let path = pathdiff::diff_paths(&path, normalize_lexical(project_root)).unwrap_or(path);
-    Some(aube_util::path::normalize_dep_path(
-        &LocalSource::Link(path).path_posix(),
-    ))
+    let path = local.rebase(importer_root, project_root).path()?.to_owned();
+    Some(LocalSource::Link(path).pnpm_path())
 }
 
 #[cfg(test)]

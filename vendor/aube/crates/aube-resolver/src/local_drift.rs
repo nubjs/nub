@@ -8,7 +8,7 @@
 //! an overridden name) counts as up to date.
 
 use crate::PackageExtension;
-use crate::local_source::{LocalManifest, read_local_manifest, rebase_local};
+use crate::local_source::{LocalManifest, read_local_manifest};
 use crate::package_ext::apply_package_extensions_to_deps;
 use crate::semver_util::{is_semver_range, strip_alias_prefix, version_satisfies};
 use aube_lockfile::{LocalSource, LockedPackage, LockfileGraph};
@@ -323,7 +323,7 @@ fn path_moved(
         return false;
     }
     let declared = LocalSource::parse(spec, directory)
-        .map(|declared| rebase_local(&declared, directory, project_root));
+        .map(|declared| declared.rebase(directory, project_root));
     match (
         declared.as_ref().and_then(LocalSource::path),
         child.and_then(LocalSource::path),

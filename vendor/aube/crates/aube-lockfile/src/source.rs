@@ -1,3 +1,4 @@
+use aube_util::path::normalize_lexical;
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
@@ -295,6 +296,35 @@ impl LocalSource {
         }
     }
 
+    /// This source with the path it has from `project_root`, where `declared_from` is the
+    /// directory of the project that declares it. The graph and the lockfiles keep paths so,
+    /// whichever project of a workspace declares one, and one `project_root.join` finds it.
+    ///
+    /// An absolute path becomes relative too, as in npm, pnpm and Bun. Only one on another
+    /// Windows drive can't, and stays. The path is normalized, since every spelling of it has
+    /// to hash to one [`Self::dep_path`], but the root project's own relative path keeps its
+    /// spelling for the lockfile.
+    pub fn rebase(&self, declared_from: &Path, project_root: &Path) -> Self {
+        let Some(path) = self.path() else {
+            return self.clone();
+        };
+        let is_exec = matches!(self, LocalSource::Exec(_));
+        if declared_from == project_root && !path.has_root() && !is_exec {
+            return self.clone();
+        }
+        let path = normalize_lexical(&declared_from.join(path));
+        let path = pathdiff::diff_paths(&path, normalize_lexical(project_root)).unwrap_or(path);
+        let path = normalize_lexical(&path);
+        match self {
+            LocalSource::Directory(_) => LocalSource::Directory(path),
+            LocalSource::Tarball(_) => LocalSource::Tarball(path),
+            LocalSource::Link(_) => LocalSource::Link(path),
+            LocalSource::Portal(_) => LocalSource::Portal(path),
+            LocalSource::Exec(_) => LocalSource::Exec(path),
+            LocalSource::Git(_) | LocalSource::RemoteTarball(_) => self.clone(),
+        }
+    }
+
     /// Internal FS-safe dep_path used as the key in
     /// `LockfileGraph.packages` and as the `.aube/` subdir name.
     ///
@@ -334,7 +364,7 @@ impl LocalSource {
             | LocalSource::Link(path)
             | LocalSource::Portal(path)
             | LocalSource::Exec(path) => {
-                let normalized = aube_util::path::normalize_lexical(path);
+                let normalized = normalize_lexical(path);
                 let posix = normalized.to_string_lossy().replace('\\', "/");
                 hasher.update(posix.as_bytes());
             }
@@ -390,11 +420,7 @@ impl LocalSource {
             let r = spec.strip_prefix("exec:")?;
             return Some(LocalSource::Exec(PathBuf::from(r)));
         };
-        let mut rel = aube_util::path::expand_home(rest)?;
-        // npm and pnpm record a path under the home directory from the project.
-        if rest.starts_with('~') && rel.is_absolute() && project_root.is_absolute() {
-            rel = pathdiff::diff_paths(&rel, project_root).unwrap_or(rel);
-        }
+        let rel = aube_util::path::expand_home(rest)?;
         let abs = project_root.join(&rel);
         if kind == "link" {
             return Some(LocalSource::Link(rel));
@@ -1416,6 +1442,15 @@ pub fn names_git_subpath(lockfile: &str) -> bool {
     })
 }
 
+/// Whether the `lockfile` text holds a package at an absolute path.
+pub fn names_absolute_path(lockfile: &str) -> bool {
+    ["file:", "link:"].iter().any(|protocol| {
+        lockfile
+            .match_indices(protocol)
+            .any(|(at, _)| Path::new(&lockfile[at + protocol.len()..]).has_root())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1503,6 +1538,43 @@ mod tests {
         use std::path::Path;
         let parsed = LocalSource::parse("https://github.com/user/repo.git", Path::new(""));
         assert!(matches!(parsed, Some(LocalSource::Git(_))));
+    }
+
+    #[test]
+    fn a_path_starts_at_the_project_that_has_the_lockfile() {
+        let project = "/work/app";
+        for (path, declared_from, want) in [
+            ("./lib", project, "./lib"),
+            ("../lib", "/work/app/packages/a", "packages/lib"),
+            ("../../../lib", "/work/app/packages/a", "../lib"),
+            ("/work/lib", project, "../lib"),
+            ("/work/lib", "/work/app/packages/a", "../lib"),
+            ("/work/other/../app/lib", project, "lib"),
+        ] {
+            let directory = LocalSource::Directory(path.into());
+            let rebased = directory.rebase(Path::new(declared_from), Path::new(project));
+            let want = LocalSource::Directory(want.into());
+            assert_eq!(rebased, want, "{path} in {declared_from}");
+        }
+        let script = |path: &str, declared_from: &str| {
+            let exec = LocalSource::Exec(path.into());
+            let rebased = exec.rebase(Path::new(declared_from), Path::new(project));
+            rebased.dep_path("generated")
+        };
+        assert_eq!(
+            script("./generate.js", project),
+            script("../../generate.js", "/work/app/packages/a")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_path_on_another_drive_stays_absolute() {
+        let project = Path::new(r"C:\work\app");
+        for (path, want) in [("D:/lib", "file:D:/lib"), (r"C:\work\lib", "file:../lib")] {
+            let rebased = LocalSource::Directory(path.into()).rebase(project, project);
+            assert_eq!(rebased.pnpm_specifier(), want, "{path}");
+        }
     }
 
     #[test]

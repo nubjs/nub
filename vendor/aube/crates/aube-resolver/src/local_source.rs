@@ -172,51 +172,6 @@ pub(crate) fn importer_specifier(value: &str, importer_path: &str) -> String {
         .unwrap_or_else(|| value.to_string())
 }
 
-/// Rewrite a `LocalSource` whose path is relative to `importer_root`
-/// into one whose path is relative to `project_root`, so downstream
-/// code (install.rs, linker) can resolve the target with a single
-/// `project_root.join(rel)` regardless of which workspace importer
-/// declared it.
-///
-/// Both the join-then-diff intermediate and the returned path are
-/// lexically normalized — `Path::join` and `pathdiff::diff_paths`
-/// leave `..` components in place, which means `packages/app` +
-/// `../../vendor-dir` would otherwise produce
-/// `packages/app/../../vendor-dir`. That non-canonical form fed into
-/// `dep_path`'s hash would produce a different key for every
-/// importer declaring the same target, and would also leak into the
-/// lockfile's `version:` string.
-pub(crate) fn rebase_local(
-    local: &LocalSource,
-    importer_root: &Path,
-    project_root: &Path,
-) -> LocalSource {
-    // The fast path: importer_root == project_root. Root-importer
-    // installs take this branch, which is also the single-project
-    // case — no rewrite needed and we preserve the raw specifier
-    // bytes for a byte-identical lockfile round-trip.
-    if importer_root == project_root {
-        if let LocalSource::Exec(path) = local {
-            return LocalSource::Exec(normalize_lexical(path));
-        }
-        return local.clone();
-    }
-    let Some(local_path) = local.path() else {
-        // Non-path sources (git) have nothing to rebase.
-        return local.clone();
-    };
-    let abs = normalize_lexical(&importer_root.join(local_path));
-    let rebased = pathdiff::diff_paths(&abs, project_root).map_or(abs, |p| normalize_lexical(&p));
-    match local {
-        LocalSource::Directory(_) => LocalSource::Directory(rebased),
-        LocalSource::Tarball(_) => LocalSource::Tarball(rebased),
-        LocalSource::Link(_) => LocalSource::Link(rebased),
-        LocalSource::Portal(_) => LocalSource::Portal(rebased),
-        LocalSource::Exec(_) => LocalSource::Exec(rebased),
-        LocalSource::Git(_) | LocalSource::RemoteTarball(_) => local.clone(),
-    }
-}
-
 /// Resolve an `exec:` generator path and reject scripts outside the project root.
 pub fn resolve_exec_script_path(
     local: &LocalSource,
@@ -1307,56 +1262,9 @@ mod source_match_tests {
 }
 
 #[cfg(test)]
-mod rebase_local_tests {
+mod local_path_tests {
     use super::*;
     use std::path::{Path, PathBuf};
-
-    #[test]
-    fn workspace_file_climbs_out_of_importer_to_root_sibling() {
-        // packages/app importer declares `file:../../vendor-dir`.
-        // Expected result: `vendor-dir` (workspace-root relative),
-        // collapsed down from the intermediate
-        // `packages/app/../../vendor-dir` form.
-        let local = LocalSource::Directory(PathBuf::from("../../vendor-dir"));
-        let rebased = rebase_local(&local, Path::new("packages/app"), Path::new(""));
-        match rebased {
-            LocalSource::Directory(p) => assert_eq!(p, PathBuf::from("vendor-dir")),
-            other => panic!("expected Directory, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn two_importers_referencing_same_target_collide_on_dep_path() {
-        // Both importers end up pointing at the same on-disk path —
-        // the encoded dep_path must match so they de-dupe in the
-        // lockfile.
-        let a = rebase_local(
-            &LocalSource::Directory(PathBuf::from("../../vendor-dir")),
-            Path::new("packages/app"),
-            Path::new(""),
-        );
-        let b = rebase_local(
-            &LocalSource::Directory(PathBuf::from("../vendor-dir")),
-            Path::new("packages"),
-            Path::new(""),
-        );
-        assert_eq!(a.dep_path("vendor-dir"), b.dep_path("vendor-dir"));
-    }
-
-    #[test]
-    fn root_and_transitive_exec_paths_collide_on_dep_path() {
-        let root = rebase_local(
-            &LocalSource::Exec(PathBuf::from("./scripts/generate-exec.js")),
-            Path::new(""),
-            Path::new(""),
-        );
-        let transitive = rebase_local(
-            &LocalSource::Exec(PathBuf::from("../../scripts/generate-exec.js")),
-            Path::new("packages/portal"),
-            Path::new(""),
-        );
-        assert_eq!(root.dep_path("exec-pkg"), transitive.dep_path("exec-pkg"));
-    }
 
     #[test]
     fn normalize_preserves_unresolvable_leading_parent() {

@@ -608,8 +608,12 @@ fn links_outdated(
     }
     // 7: a git dependency in a directory of its repository was read from some
     // lockfiles as the repository's root, and one asked for by its workspace name
-    // always was the root.
-    revision < 7 && locks_git_subpath(project_dir, member_lockfiles)
+    // always was the root. A package at an absolute path was recorded there, which
+    // the next install corrects in the lockfile.
+    revision < 7
+        && some_lockfile(project_dir, member_lockfiles, |text| {
+            aube_lockfile::names_git_subpath(text) || aube_lockfile::names_absolute_path(text)
+        })
 }
 
 /// Whether the project's lockfile [`names_a_registry`]. Taken for granted where
@@ -632,15 +636,17 @@ fn names_a_registry(lockfile: &str, registries: &BTreeMap<String, String>) -> bo
     })
 }
 
-/// Whether the project's lockfile, or one a member has of its own, names a
-/// package inside a git repository.
-fn locks_git_subpath(project_dir: &Path, member_lockfiles: &BTreeMap<String, String>) -> bool {
+/// Whether `holds` is true of the text of the project's lockfile, or of one a
+/// member has of its own.
+fn some_lockfile(
+    project_dir: &Path,
+    member_lockfiles: &BTreeMap<String, String>,
+    holds: impl Fn(&str) -> bool,
+) -> bool {
     std::iter::once(project_dir.to_path_buf())
         .chain(member_lockfiles.keys().map(|dir| project_dir.join(dir)))
         .filter_map(|dir| aube_lockfile::lockfile_to_read(&dir))
-        .any(|(path, _)| {
-            std::fs::read_to_string(path).is_ok_and(|text| aube_lockfile::names_git_subpath(&text))
-        })
+        .any(|(path, _)| std::fs::read_to_string(path).is_ok_and(|text| holds(&text)))
 }
 
 /// The members of an npm workspace for which a tree linked before revision 5
@@ -3729,7 +3735,8 @@ mod tests {
         assert!(!outdated(None, &layout));
 
         // Revision 7 changed only what is read for a package inside a git
-        // repository, which the project's lockfile or a member's own says.
+        // repository and recorded for one at an absolute path, which the
+        // project's lockfile or a member's own says.
         layout.links_revision = 6;
         let own_lockfiles = ["packages/a/pnpm-lock.yaml", "pnpm-lock.yaml"];
         std::fs::create_dir_all(project_dir.join("packages/a")).expect("member should write");
@@ -3738,13 +3745,19 @@ mod tests {
                 .expect("lockfile should write");
         };
         for path in own_lockfiles {
-            lock(path, "github:org/mono#main");
+            for specifier in ["github:org/mono#main", "file:../lib"] {
+                lock(path, specifier);
+                assert!(!outdated(None, &layout), "{path}: {specifier}");
+            }
         }
-        assert!(!outdated(None, &layout));
         for path in own_lockfiles {
-            for fragment in ["main&path:/packages/ui", "workspace=ui"] {
-                lock(path, &format!("github:org/mono#{fragment}"));
-                assert!(outdated(None, &layout), "{path}: {fragment}");
+            for specifier in [
+                "github:org/mono#main&path:/packages/ui",
+                "github:org/mono#workspace=ui",
+                "file:/work/lib",
+            ] {
+                lock(path, specifier);
+                assert!(outdated(None, &layout), "{path}: {specifier}");
             }
             std::fs::remove_file(project_dir.join(path)).expect("lockfile should remove");
         }
