@@ -23,11 +23,12 @@ use super::vulnerable::{is_vulnerable, prefer_non_vulnerable_pick};
 use crate::git_workspace::GitWorkspaceDetails;
 use crate::local_drift::apply_local_manifest_rules;
 use crate::local_source::{
-    LocalManifest, cached_remote_tarball, dep_path_for, edge_names_a_source,
+    LocalManifest, cached_remote_tarball, dep_path_for, edge_names_a_source, git_source,
     is_non_registry_specifier, probe_remote_tarball_manifest, read_local_manifest, rebase_local,
     resolve_exec_manifest, resolve_git_source, resolve_remote_tarball, should_block_exotic_subdep,
     source_matches_declaration,
 };
+use crate::locked_commits::{GitDependency, LockedCommits};
 use crate::locked_index::LockedIndex;
 use crate::named_registry::{MisplacedPackage, is_misplaced, misplaced_packages};
 use crate::package_ext::apply_package_extensions;
@@ -37,12 +38,12 @@ use crate::semver_util::{
 };
 use crate::workspace_spec::range_binds_member;
 use crate::{
-    Error, ExoticSubdepDetails, FxHashMap, FxHashSet, ResolutionMode, ResolveTask, ResolvedPackage,
-    Resolver, WorkspacePkgNotFoundDetails, WorkspaceVersionMismatchDetails, error,
+    Error, ExoticSubdepDetails, FxHashMap, FxHashSet, Pick, ResolutionMode, ResolveTask,
+    ResolvedPackage, Resolver, WorkspacePkgNotFoundDetails, WorkspaceVersionMismatchDetails, error,
     is_deprecation_allowed, is_supported, override_rule,
 };
 use aube_lockfile::pnpm::linked_dir;
-use aube_lockfile::{DepType, DirectDep, LocalSource, LockedPackage, LockfileGraph};
+use aube_lockfile::{DepType, DirectDep, GitSource, LocalSource, LockedPackage, LockfileGraph};
 use aube_manifest::PackageJson;
 use aube_registry::NetworkMode;
 use aube_util::PeerHoisting;
@@ -264,6 +265,7 @@ pub(crate) struct ResolveDriver<'a> {
     /// `BTreeMap::values()` order so the first match is identical to
     /// what a linear scan returns. Empty when `existing` is `None`.
     locked_index: LockedIndex<'a>,
+    locked_commits: LockedCommits,
     /// Per-importer set of declared dep names (`dependencies` ∪
     /// `devDependencies` ∪ `optionalDependencies` ∪ synthesized
     /// non-optional `peerDependencies`). Consulted by the peer-dep
@@ -536,6 +538,10 @@ impl<'a> ResolveDriver<'a> {
             .map(|g| g.packages.values().map(|p| p.name.as_str()).collect())
             .unwrap_or_default();
         let locked_index = LockedIndex::new(existing);
+        let locked_commits = match existing {
+            Some(graph) => LockedCommits::new(graph, !resolver.npm_links),
+            None => std::mem::take(&mut resolver.locked_commits),
+        };
         let recorded_override_rules = override_rule::compile(&resolver.recorded_overrides());
         let previous_override_rules = workspace
             .locked
@@ -576,6 +582,7 @@ impl<'a> ResolveDriver<'a> {
             existing_names,
             first_ranges: FxHashMap::default(),
             locked_index,
+            locked_commits,
             importer_declared_dep_names,
             resolved: BTreeMap::new(),
             resolved_versions: FxHashMap::with_capacity_and_hasher(1024, Default::default()),
@@ -1278,11 +1285,7 @@ impl<'a> ResolveDriver<'a> {
         // the range here makes every way to settle it agree on the version.
         if task.is_root
             && task.lockfile_override_specifier.is_none()
-            && let Some(picked) = self
-                .resolver
-                .picked_versions
-                .get(&task.importer)
-                .and_then(|picked| picked.get(&task.name))
+            && let Some(Pick::Version(picked)) = self.pick(&task)
             && version_satisfies(picked, &task.range)
         {
             task.range = picked.clone();
@@ -2704,21 +2707,12 @@ impl<'a> ResolveDriver<'a> {
             return Ok(());
         }
         let (mut local, manifest, integrity) = if let LocalSource::Git(ref g) = raw_local {
-            let shallow = aube_store::git_host_in_list(&g.url, &self.resolver.git_shallow_hosts);
-            let (resolved_local, manifest, integrity) = resolve_git_source(
-                &task.name,
-                g,
-                shallow,
-                Some(self.resolver.client.as_ref()),
-                |codeload| {
-                    let store = self.resolver.store.as_ref()?;
-                    let (locked, tarball) =
-                        self.locked_index.remote_tarball(&task.name, codeload)?;
-                    cached_remote_tarball(store, locked, tarball)
-                },
-            )
-            .await
-            .map_err(|e| {
+            let locked = self.locked_commit(&task);
+            let mut resolved = self.resolve_git(&task, g, locked.as_deref()).await;
+            if let (Some(commit), Err(Error::GitCommitMissing(..))) = (&locked, &resolved) {
+                resolved = self.replace_lost_commit(&task, g, commit).await;
+            }
+            let (resolved_local, manifest, integrity) = resolved.map_err(|e| {
                 Error::Registry(
                     task.name.clone(),
                     format!(
@@ -4029,6 +4023,11 @@ impl<'a> ResolveDriver<'a> {
         }
     }
 
+    /// What the command behind this resolve picked for a direct dependency.
+    fn pick(&self, task: &ResolveTask) -> Option<&Pick> {
+        self.resolver.picks.get(&task.importer)?.get(&task.name)
+    }
+
     /// Whether an update lets `name`, below `ancestors` in `importer`'s tree,
     /// leave its locked version. See [`Resolver::with_unlocked`](crate::Resolver::with_unlocked).
     fn is_unlocked(&self, importer: &str, name: &str, ancestors: &[(String, String)]) -> bool {
@@ -4036,6 +4035,86 @@ impl<'a> ResolveDriver<'a> {
             .unlocked
             .get(importer)
             .is_some_and(|unlocked| unlocked(name, ancestors))
+    }
+
+    /// The commit the lockfile holds for a git dependency that stays there. One a git
+    /// package brings leaves with it, except from npm's lockfile, as in pnpm, Bun and
+    /// npm.
+    fn locked_commit(&self, task: &ResolveTask) -> Option<String> {
+        let parent = match &task.parent {
+            Some(parent) => Some(self.resolved.get(parent)?),
+            None => None,
+        };
+        let brought_by_git = parent
+            .and_then(|pkg| pkg.local_source.as_ref())
+            .is_some_and(|source| git_source(source).is_some());
+        let leaves = task.is_root && self.pick(task) == Some(&Pick::NewestCommit)
+            || self.is_unlocked(&task.importer, &task.name, &task.ancestors)
+            || !self.resolver.npm_links
+                && brought_by_git
+                && task
+                    .ancestors
+                    .split_last()
+                    .is_some_and(|((parent, _), above)| {
+                        self.is_unlocked(&task.importer, parent, above)
+                    });
+        if leaves {
+            return None;
+        }
+        let commit = self.locked_commits.find(&GitDependency {
+            importer: &task.importer,
+            parent,
+            name: &task.name,
+            range: &task.range,
+            overridden: task.range_from_override,
+            overrides: &self.recorded_override_rules,
+        });
+        commit.map(str::to_string)
+    }
+
+    /// Fetches a git dependency at `locked_commit`, or at what it asks for by now.
+    async fn resolve_git(
+        &mut self,
+        task: &ResolveTask,
+        git: &GitSource,
+        locked_commit: Option<&str>,
+    ) -> Result<(LocalSource, LocalManifest, Option<String>), Error> {
+        let shallow = aube_store::git_host_in_list(&git.url, &self.resolver.git_shallow_hosts);
+        let locked_tarball = |codeload: &str| {
+            let store = self.resolver.store.as_ref()?;
+            let (locked, tarball) = self.locked_index.remote_tarball(&task.name, codeload)?;
+            cached_remote_tarball(store, locked, tarball)
+        };
+        resolve_git_source(
+            &task.name,
+            git,
+            locked_commit,
+            shallow,
+            Some(self.resolver.client.as_ref()),
+            locked_tarball,
+        )
+        .await
+    }
+
+    /// What a git dependency leads to once its repository has dropped `commit`, which
+    /// the lockfile holds for it, as after a force-push.
+    async fn replace_lost_commit(
+        &mut self,
+        task: &ResolveTask,
+        git: &GitSource,
+        commit: &str,
+    ) -> Result<(LocalSource, LocalManifest, Option<String>), Error> {
+        let found = self.resolve_git(task, git, None).await?;
+        if let Some(now) = git_source(&found.0) {
+            tracing::warn!(
+                code = aube_codes::warnings::WARN_AUBE_GIT_COMMIT_GONE,
+                "{} moved from commit {commit} to {}: {} no longer has the commit the lockfile holds",
+                task.name,
+                now.resolved,
+                aube_util::url::redact_url(&git.url),
+            );
+        }
+        Ok(found)
     }
 
     fn keep_by_update(&mut self, name: &str, version: &str, pinned: bool) {

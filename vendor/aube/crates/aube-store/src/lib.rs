@@ -12,8 +12,8 @@ mod tarball;
 
 pub use git::{
     codeload_cache_integrity, codeload_cache_lookup, extract_codeload_tarball, git_clone_remote,
-    git_host_in_list, git_ls_first_remote, git_ls_remote, git_resolve_ref, git_shallow_clone,
-    git_url_host,
+    git_expand_commit, git_host_in_list, git_ls_first_remote, git_ls_remote, git_resolve_ref,
+    git_shallow_clone, git_url_host,
 };
 
 #[cfg(test)]
@@ -731,6 +731,10 @@ pub enum Error {
     #[error("git error: {0}")]
     #[diagnostic(code(ERR_AUBE_GIT_ERROR))]
     Git(String),
+    /// The repository answered, and none of its branches and tags lead to the commit.
+    #[error("git error: {url} has no commit {commit}")]
+    #[diagnostic(code(ERR_AUBE_GIT_ERROR))]
+    GitCommitMissing { url: String, commit: String },
 }
 
 #[cfg(test)]
@@ -2363,6 +2367,40 @@ mod tests {
         assert_eq!(head, sha);
         assert_eq!(git_clone_remote(&dir), Some(good));
         assert!(dir.starts_with(&cache), "{}", dir.display());
+    }
+
+    /// Only a repository that answers without the commit has lost it. One out of
+    /// reach may still have it, so nothing may move to another commit.
+    #[test]
+    fn test_git_shallow_clone_tells_a_lost_commit_from_an_unreachable_remote() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, _) = fixture_repo(tmp.path(), "repo", None);
+        let unreachable = tmp.path().join("missing").display().to_string();
+        let cache = tmp.path().join("cache");
+        let lost = "a".repeat(40);
+        let clone = |remotes: &[String]| {
+            crate::git::git_shallow_clone_at(&cache, remotes, &lost, false).unwrap_err()
+        };
+        let err = clone(&[repo, unreachable.clone()]);
+        assert!(matches!(err, Error::GitCommitMissing { .. }), "{err}");
+        let err = clone(&[unreachable]);
+        assert!(matches!(err, Error::Git(_)), "{err}");
+    }
+
+    #[test]
+    fn test_git_expand_commit_completes_what_a_ref_is_at() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, sha) = fixture_repo(tmp.path(), "repo", None);
+        let other = if sha.starts_with('a') {
+            "bbbbbbb"
+        } else {
+            "aaaaaaa"
+        };
+        let repo = [repo];
+        assert_eq!(git_expand_commit(&repo, &sha[..7]), sha);
+        assert_eq!(git_expand_commit(&repo, other), other);
+        let unreachable = [tmp.path().join("missing").display().to_string()];
+        assert_eq!(git_expand_commit(&unreachable, &sha[..7]), sha[..7]);
     }
 
     /// The remotes share one scratch clone, so a tag an earlier one left there

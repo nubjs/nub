@@ -101,7 +101,7 @@ pub(super) fn apply_add_lifecycle(
     Ok(())
 }
 
-/// Have the chained install take the versions `add` picked for the project at
+/// Have the chained install take what `add` picked for the project at
 /// `project_dir`.
 fn install_picks(
     opts: &mut install::InstallOptions,
@@ -112,7 +112,7 @@ fn install_picks(
     let root = crate::dirs::find_workspace_root(project_dir);
     let root = root.as_deref().unwrap_or(project_dir);
     let importer = super::workspace_importer_path(root, project_dir)?;
-    opts.picked_versions.insert(importer, picks);
+    opts.picks.insert(importer, picks);
     Ok(())
 }
 

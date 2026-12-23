@@ -116,6 +116,7 @@ pub const WARN_AUBE_LOCKFILE_CONFLICT_MARKERS: &str = "WARN_AUBE_LOCKFILE_CONFLI
 pub const WARN_AUBE_LOCKFILE_IGNORED: &str = "WARN_AUBE_LOCKFILE_IGNORED";
 pub const WARN_AUBE_YARN_BERRY_UNSUPPORTED: &str = "WARN_AUBE_YARN_BERRY_UNSUPPORTED";
 #[rustfmt::skip] pub const WARN_AUBE_LOCKFILE_CONVERSION_INCOMPLETE: &str = "WARN_AUBE_LOCKFILE_CONVERSION_INCOMPLETE";
+pub const WARN_AUBE_GIT_COMMIT_GONE: &str = "WARN_AUBE_GIT_COMMIT_GONE";
 #[rustfmt::skip] pub const WARN_AUBE_YARN_ONE_VERSION_PER_RANGE: &str = "WARN_AUBE_YARN_ONE_VERSION_PER_RANGE";
 #[rustfmt::skip] pub const WARN_AUBE_LOCKFILE_UNSUPPORTED_SOURCE: &str = "WARN_AUBE_LOCKFILE_UNSUPPORTED_SOURCE";
 pub const WARN_AUBE_LOCKFILE_MALFORMED_PEER_SUFFIX: &str =
@@ -680,6 +681,12 @@ pub const ALL: &[CodeMeta] = &[
         name: WARN_AUBE_LOCKFILE_CONVERSION_INCOMPLETE,
         category: category::LOCKFILE,
         description: "Converting a lockfile needed what the source one doesn't record (declared ranges, integrity), and neither the store nor the registry had it for some packages.",
+        exit_code: None,
+    },
+    CodeMeta {
+        name: WARN_AUBE_GIT_COMMIT_GONE,
+        category: category::LOCKFILE,
+        description: "A git dependency's repository no longer has the commit the lockfile holds, as after a force-push. The dependency was resolved again from its declared branch, tag or range.",
         exit_code: None,
     },
     CodeMeta {

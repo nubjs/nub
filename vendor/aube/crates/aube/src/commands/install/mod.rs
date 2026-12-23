@@ -1412,7 +1412,7 @@ async fn run_inner(
         }
         resolve::run_lockfile_only(resolve::LockfileOnlyInput {
             rewrite_lockfile: opts.rewrite_lockfile,
-            picked_versions: &opts.picked_versions,
+            picks: &opts.picks,
             cwd: &cwd,
             mode,
             lockfile_dir: &lockfile_dir,
@@ -2265,7 +2265,7 @@ async fn run_inner(
                 read_package_hook,
             )
             .with_missing_integrity_read(mode == FrozenMode::No)
-            .with_picked_versions(opts.picked_versions.clone())
+            .with_picks(opts.picks.clone())
             .with_linked_manifest_reader({
                 let reads = resolver_reads.clone();
                 std::sync::Arc::new(move |path: &std::path::Path| reads.read(path))

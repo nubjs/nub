@@ -458,18 +458,6 @@ pub fn is_non_registry_specifier(s: &str) -> bool {
 /// so git compares by repository and commit. A branch or tag has no commit to compare,
 /// and the commit the lockfile pinned is what reuse is there to keep.
 pub(crate) fn source_matches_declaration(held: &LocalSource, declared: &str) -> bool {
-    fn git_source(source: &LocalSource) -> Option<GitSource> {
-        match source {
-            LocalSource::Git(git) => Some(git.clone()),
-            LocalSource::RemoteTarball(tarball) => tarball.as_hosted_git_source(),
-            _ => None,
-        }
-    }
-    // A login says how to reach a repository, not which one it is.
-    let same_repository = |a: &str, b: &str| match (parse_hosted_git(a), parse_hosted_git(b)) {
-        (Some(a), Some(b)) => a.same_repository(&b),
-        _ => git_remote_urls(a) == git_remote_urls(b),
-    };
     let Some(declared) = LocalSource::parse(declared, Path::new("")) else {
         return false;
     };
@@ -489,6 +477,36 @@ pub(crate) fn source_matches_declaration(held: &LocalSource, declared: &str) -> 
         }
         (None, None) => held.pnpm_specifier() == declared.pnpm_specifier(),
         _ => false,
+    }
+}
+
+/// Whether two specs ask one repository for the same thing: the same branch, tag,
+/// commit or range, and the same directory of it.
+pub(crate) fn same_git_request(a: &str, b: &str) -> bool {
+    let git = |spec: &str| git_source(&LocalSource::parse(spec, Path::new(""))?);
+    match (git(a), git(b)) {
+        (Some(a), Some(b)) => {
+            same_repository(&a.url, &b.url)
+                && (a.committish, a.resolved, a.subpath) == (b.committish, b.resolved, b.subpath)
+        }
+        _ => false,
+    }
+}
+
+/// The repository behind `source`, which can be stored as its host's archive.
+pub(crate) fn git_source(source: &LocalSource) -> Option<GitSource> {
+    match source {
+        LocalSource::Git(git) => Some(git.clone()),
+        LocalSource::RemoteTarball(tarball) => tarball.as_hosted_git_source(),
+        _ => None,
+    }
+}
+
+/// A login says how to reach a repository, not which one it is.
+pub(crate) fn same_repository(a: &str, b: &str) -> bool {
+    match (parse_hosted_git(a), parse_hosted_git(b)) {
+        (Some(a), Some(b)) => a.same_repository(&b),
+        _ => git_remote_urls(a) == git_remote_urls(b),
     }
 }
 
@@ -717,9 +735,12 @@ fn is_version_tag(tag: &str) -> bool {
 /// `LocalSource::Git.url` is the address pnpm records, so its next install
 /// leaves the lockfile alone: the repository's HTTPS clone URL however the
 /// spec spells it, or the SSH one (see the end of this function).
+///
+/// `locked_commit` is the commit to stay at, whatever the spec leads to by now.
 pub(crate) async fn resolve_git_source(
     name: &str,
     git: &aube_lockfile::GitSource,
+    locked_commit: Option<&str>,
     shallow: bool,
     client: Option<&RegistryClient>,
     locked_tarball: impl FnOnce(&str) -> Option<(LocalSource, LocalManifest)>,
@@ -741,7 +762,7 @@ pub(crate) async fn resolve_git_source(
     let remotes_for_ref = remotes.clone();
     let committish_for_ref = committish.clone();
     let name_for_ref = name.to_string();
-    let resolved_sha = tokio::task::spawn_blocking(move || -> Result<String, Error> {
+    let resolve_ref = move || -> Result<String, Error> {
         if let Some(range) = committish_for_ref
             .as_deref()
             .and_then(|c| c.strip_prefix("semver:"))
@@ -762,14 +783,24 @@ pub(crate) async fn resolve_git_source(
         // through to the clone path so `git checkout <prefix>` can
         // expand them.
         Ok(seed)
-    })
-    .await
-    .map_err(|e| {
-        Error::Registry(
-            name.to_string(),
-            format!("git ls-remote task panicked: {e}"),
-        )
-    })??;
+    };
+    let resolved_sha = match locked_commit {
+        Some(commit) if commit.len() == 40 => commit.to_string(),
+        locked => {
+            let short = locked.map(str::to_string);
+            let remotes = remotes.clone();
+            let look_up = move || match short {
+                Some(commit) => Ok(aube_store::git_expand_commit(&remotes, &commit)),
+                None => resolve_ref(),
+            };
+            tokio::task::spawn_blocking(look_up).await.map_err(|e| {
+                Error::Registry(
+                    name.to_string(),
+                    format!("git ls-remote task panicked: {e}"),
+                )
+            })??
+        }
+    };
 
     let codeload_url = hosted.as_ref().and_then(|h| h.tarball_url(&resolved_sha));
 
@@ -922,8 +953,17 @@ pub(crate) async fn resolve_git_source(
     let declared_url = git.url.clone();
     let (local, manifest) = tokio::task::spawn_blocking(move || -> Result<_, Error> {
         let (clone_dir, resolved) =
-            aube_store::git_shallow_clone(&remotes, &resolved_sha_for_clone, shallow)
-                .map_err(|e| Error::Registry(name_for_clone.clone(), e.to_string()))?;
+            aube_store::git_shallow_clone(&remotes, &resolved_sha_for_clone, shallow).map_err(
+                |e| {
+                    let (name, message) = (name_for_clone.clone(), e.to_string());
+                    match e {
+                        aube_store::Error::GitCommitMissing { .. } => {
+                            Error::GitCommitMissing(name, message)
+                        }
+                        _ => Error::Registry(name, message),
+                    }
+                },
+            )?;
         let pkg_root = match &subpath_for_clone {
             Some(sub) => clone_dir.join(sub),
             None => clone_dir.clone(),

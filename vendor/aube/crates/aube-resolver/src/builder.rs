@@ -1,6 +1,7 @@
 use crate::{
-    DependencyPolicy, LinkedManifestReader, MinimumReleaseAge, ReadPackageHook, ResolutionMode,
-    ResolvedPackage, Resolver, SupportedArchitectures, Unlocked, override_rule,
+    DependencyPolicy, LinkedManifestReader, MinimumReleaseAge, Pick, ReadPackageHook,
+    ResolutionMode, ResolvedPackage, Resolver, SupportedArchitectures, Unlocked, locked_commits,
+    override_rule,
 };
 use crate::{FxHashMap, FxHashSet};
 use aube_registry::client::RegistryClient;
@@ -58,6 +59,7 @@ impl Resolver {
             preferred_versions: BTreeMap::new(),
             manifest_specifiers: BTreeMap::new(),
             highest_preferred_version: false,
+            locked_commits: Default::default(),
             npm_links: false,
             linked_paths: false,
             section_precedence: aube_lockfile::SectionPrecedence::default(),
@@ -66,7 +68,7 @@ impl Resolver {
             unlocked: BTreeMap::new(),
             workspace_members: BTreeMap::new(),
             vulnerable_ranges: BTreeMap::new(),
-            picked_versions: BTreeMap::new(),
+            picks: BTreeMap::new(),
             git_shallow_hosts: Vec::new(),
             store: None,
             optional_importer_peers: false,
@@ -131,6 +133,7 @@ impl Resolver {
                 preferred_versions: BTreeMap::new(),
                 manifest_specifiers: BTreeMap::new(),
                 highest_preferred_version: false,
+                locked_commits: Default::default(),
                 npm_links: false,
                 linked_paths: false,
                 section_precedence: aube_lockfile::SectionPrecedence::default(),
@@ -139,7 +142,7 @@ impl Resolver {
                 unlocked: BTreeMap::new(),
                 workspace_members: BTreeMap::new(),
                 vulnerable_ranges: BTreeMap::new(),
-                picked_versions: BTreeMap::new(),
+                picks: BTreeMap::new(),
                 git_shallow_hosts: Vec::new(),
                 store: None,
                 optional_importer_peers: false,
@@ -584,6 +587,14 @@ impl Resolver {
             .cloned()
     }
 
+    /// Keep the git dependencies of `graph` at their commits, in a resolve without an
+    /// existing lockfile. One with it keeps them anyway. Call after
+    /// [`Self::with_npm_links`].
+    pub fn with_locked_commits(mut self, graph: &aube_lockfile::LockfileGraph) -> Self {
+        self.locked_commits = locked_commits::LockedCommits::new(graph, !self.npm_links);
+        self
+    }
+
     /// Link `file:` directories instead of copying them, and resolve each
     /// one inside the project as an importer, as npm installs them. Set for
     /// an npm lockfile. See [`crate::npm_linked_directories`].
@@ -630,15 +641,12 @@ impl Resolver {
         self
     }
 
-    /// Install these versions of direct dependencies: importer path, then name in
-    /// `package.json`, then version. For a command that picked a version and saved
-    /// a range that may admit newer ones. An override of the dependency, or a range
-    /// that doesn't admit the version, has the last word.
-    pub fn with_picked_versions(
-        mut self,
-        versions: BTreeMap<String, BTreeMap<String, String>>,
-    ) -> Self {
-        self.picked_versions = versions;
+    /// Install these picks of direct dependencies: importer path, then name in
+    /// `package.json`. For a command that picked one and saved a range that may admit
+    /// others. An override of the dependency, or a range that doesn't admit the
+    /// version, has the last word.
+    pub fn with_picks(mut self, picks: BTreeMap<String, BTreeMap<String, Pick>>) -> Self {
+        self.picks = picks;
         self
     }
 
