@@ -1,4 +1,6 @@
+use aube_lockfile::LocalSource;
 use miette::miette;
+use std::path::Path;
 
 /// Parsed result of a package spec like "lodash@^4" or "my-alias@npm:real-pkg@^2".
 #[cfg_attr(test, derive(Debug))]
@@ -27,11 +29,9 @@ pub(super) struct ParsedPkgSpec {
     /// skip the packument fetch, write the verbatim string into
     /// `package.json`, and let the resolver dispatch the git path.
     pub(super) git_spec: Option<String>,
-    /// Original verbatim spec when the user typed a `file:` / `link:`
-    /// path form (`file:./pkg`, `link:../sibling`, `file:./bundle.tgz`).
-    /// `Some(_)` flags the spec for the non-registry local branch:
-    /// skip the packument fetch, write the verbatim string into
-    /// `package.json`, and let the resolver dispatch the local path.
+    /// The spec as typed when it names any other source (`file:./pkg`,
+    /// `link:../sibling`, `https://host/bundle.tgz`). It is saved as it is and
+    /// the resolver reads it, without a look at the registry.
     pub(super) local_spec: Option<String>,
     /// Set when `linkWorkspacePackages=true` matched a local sibling
     /// for this spec. The string is the sibling's `package.json#version`
@@ -66,6 +66,9 @@ pub(super) struct ParsedPkgSpec {
 ///   manifest key derived from the path basename (alias overrides)
 /// - `my-alias@file:./pkg`, `my-alias@link:../sibling` → local with
 ///   alias: manifest key is `my-alias`, spec written verbatim
+/// - `https://host/pkg.tgz`, with or without an alias → a tarball: spec
+///   written verbatim. Without one the name is in the archive, so `name` is the
+///   URL until the archive is read
 ///
 /// [`parse_pkg_spec_with`] for a caller that does not save the spec, or whose
 /// package manager links directories.
@@ -99,18 +102,18 @@ pub(super) fn parse_pkg_spec_with(
         if aube_lockfile::parse_git_spec(rest).is_some() {
             return parse_git_pkg_spec(rest, Some(alias.to_string()));
         }
-        if is_local_path_spec(rest) {
+        if is_source(rest) {
             return parse_local_pkg_spec(rest, Some(alias.to_string()), links_directories);
         }
     }
-    // Local path specs use the same skip-packument routing. The alias goes
+    // The other sources use the same skip-packument routing. The alias goes
     // first: all of `lib@vendor/deep/lib` has a path's shape too.
     if let Some((alias, rest)) = split_local_alias(spec)
-        && is_local_path_spec(rest)
+        && is_source(rest)
     {
         return parse_local_pkg_spec(rest, Some(alias.to_string()), links_directories);
     }
-    if is_local_path_spec(spec) {
+    if is_source(spec) {
         return parse_local_pkg_spec(spec, None, links_directories);
     }
 
@@ -166,25 +169,11 @@ fn split_git_alias(spec: &str) -> Option<(&str, &str)> {
     split_protocol_alias(spec)
 }
 
-/// `true` when `spec` is a local-path form: an explicit `file:` /
-/// `link:` prefix, or a bare path the user typed at the shell
-/// (`./foo`, `/abs/foo`, `~/foo`, `C:/foo`). Mirrors pnpm's
-/// `parseBareSpecifier` so `aube add /path/to/lib` no longer falls
-/// through to the registry path and 405s. Any `file:` URL form that
-/// `parse_git_spec` recognizes (e.g. `file:///host/repo.git`) is
-/// treated as a git spec instead — same precedence the resolver's
-/// `is_non_registry_specifier` uses.
-fn is_local_path_spec(spec: &str) -> bool {
-    if spec.starts_with("link:") {
-        return true;
-    }
-    if spec.starts_with("file:") {
-        // `file:` git URLs (`file:///host/repo.git`) belong on the git
-        // branch, not here. The bare-path branch below has no such
-        // collision because git URL forms always use a protocol.
-        return aube_lockfile::parse_git_spec(spec).is_none();
-    }
-    aube_util::pkg::is_path_spec(spec)
+/// Whether `spec` says where a package comes from: a bare path, as in pnpm, or
+/// anything else an install takes for a source (`file:`, `link:`, `portal:`,
+/// `exec:`, a tarball's URL). Git forms are the caller's to rule out first.
+fn is_source(spec: &str) -> bool {
+    aube_util::pkg::is_path_spec(spec) || LocalSource::parse(spec, Path::new("")).is_some()
 }
 
 /// Expand a leading `~/` (or `~\`) to the user's home directory.
@@ -206,7 +195,7 @@ fn expand_tilde(s: &str) -> miette::Result<String> {
 /// Returns the input unchanged when it already carries an explicit
 /// protocol prefix.
 fn prefix_bare_local_path(spec: &str, links_directories: bool) -> miette::Result<String> {
-    if spec.starts_with("file:") || spec.starts_with("link:") {
+    if !aube_util::pkg::is_path_spec(spec) {
         return Ok(spec.to_string());
     }
     let expanded = expand_tilde(spec)?;
@@ -307,16 +296,19 @@ fn parse_local_pkg_spec(
     links_directories: bool,
 ) -> miette::Result<ParsedPkgSpec> {
     let verbatim = prefix_bare_local_path(input, links_directories)?;
-    let path = verbatim
-        .strip_prefix("file:")
-        .or_else(|| verbatim.strip_prefix("link:"))
-        .ok_or_else(|| miette!("expected file:/link: spec, got `{verbatim}`"))?;
     // Only derive a name from the path when the user didn't supply an
     // alias — a bare `file:` (empty path) would otherwise hard-fail
     // even though the alias makes the derivation unnecessary.
     let name = match &alias {
         Some(a) => a.clone(),
-        None => basename_from_local_path(path).ok_or_else(|| {
+        None if LocalSource::looks_like_remote_tarball_url(&verbatim) => verbatim.clone(),
+        None if verbatim.starts_with("exec:") => {
+            return Err(miette!(
+                "`{verbatim}` has no name before its script has run; \
+                 give it one: `my-name@{verbatim}`"
+            ));
+        }
+        None => basename_from_local_path(local_path(&verbatim)).ok_or_else(|| {
             miette!(
                 "could not derive a package name from local spec `{verbatim}`; \
                  pass an alias (e.g. `my-name@{verbatim}`)"
@@ -333,6 +325,11 @@ fn parse_local_pkg_spec(
         local_spec: Some(verbatim),
         linked_workspace_version: None,
     })
+}
+
+/// The path behind the protocol of a `file:`, `link:`, `portal:` or `exec:` spec.
+pub(super) fn local_path(spec: &str) -> &str {
+    spec.split_once(':').map_or(spec, |(_, path)| path)
 }
 
 /// Pull the repo segment out of a git clone URL, stripping a trailing
@@ -717,6 +714,42 @@ mod tests {
         assert_eq!(s.local_spec.as_deref(), Some("file:"));
         assert_eq!(s.alias.as_deref(), Some("my-alias"));
         assert_eq!(s.name, "my-alias");
+    }
+
+    #[test]
+    fn a_source_is_whatever_an_install_takes_for_one() {
+        for (typed, alias, source) in [
+            (
+                "https://host.test/x-1.0.0.tgz",
+                None,
+                "https://host.test/x-1.0.0.tgz",
+            ),
+            (
+                "https://host.test/@acme/x@1.0.0",
+                None,
+                "https://host.test/@acme/x@1.0.0",
+            ),
+            (
+                "y@http://host.test/x.tgz",
+                Some("y"),
+                "http://host.test/x.tgz",
+            ),
+            (
+                "@acme/y@https://host.test/x.tgz",
+                Some("@acme/y"),
+                "https://host.test/x.tgz",
+            ),
+            ("portal:../x", None, "portal:../x"),
+            ("y@exec:./make-x.js", Some("y"), "exec:./make-x.js"),
+        ] {
+            let spec = parse_pkg_spec(typed).unwrap();
+            assert_eq!(spec.local_spec.as_deref(), Some(source), "{typed}");
+            assert_eq!(spec.alias.as_deref(), alias, "{typed}");
+        }
+        let repository = parse_pkg_spec("https://host.test/acme/x.git").unwrap();
+        assert!(repository.git_spec.is_some());
+        let unnamed = parse_pkg_spec("exec:./make-x.js").unwrap_err();
+        assert!(unnamed.to_string().contains("my-name@exec:./make-x.js"));
     }
 
     #[test]

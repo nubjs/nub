@@ -1043,6 +1043,27 @@ pub(crate) async fn probe_remote_tarball_manifest(
     url: &str,
     client: &RegistryClient,
 ) -> Option<LocalManifest> {
+    LocalManifest::parse(&probe_remote_package_json(url, client).await?).ok()
+}
+
+/// The `package.json` of a remote tarball, for a command that needs to know what
+/// it installs before the install.
+pub async fn fetch_tarball_package_json(
+    url: &str,
+    client: &RegistryClient,
+) -> Result<Vec<u8>, Error> {
+    if let Some(manifest) = probe_remote_package_json(url, client).await {
+        return Ok(manifest);
+    }
+    let failed = |error: String| Error::Registry(aube_util::url::redact_url(url), error);
+    let bytes = client
+        .fetch_tarball_bytes(url)
+        .await
+        .map_err(|e| failed(e.to_string()))?;
+    read_tarball_package_json(&bytes).map_err(failed)
+}
+
+async fn probe_remote_package_json(url: &str, client: &RegistryClient) -> Option<Vec<u8>> {
     let prefix = client
         .fetch_tarball_prefix(url, REMOTE_MANIFEST_PROBE_BYTES)
         .await
@@ -1053,8 +1074,7 @@ pub(crate) async fn probe_remote_tarball_manifest(
             );
         })
         .ok()?;
-    let manifest_bytes = read_tarball_package_json(&prefix).ok()?;
-    LocalManifest::parse(&manifest_bytes).ok()
+    read_tarball_package_json(&prefix).ok()
 }
 
 #[cfg(test)]
