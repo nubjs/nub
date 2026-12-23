@@ -4565,6 +4565,70 @@ fn a_switch_writes_a_folder_as_the_new_package_manager_does() {
     assert_eq!(app.read("package.json"), before);
 }
 
+/// A folder has versions of its own, wherever a lockfile keeps them. What it depends on
+/// stays where it is as long as its range allows that, whatever version the project has: in
+/// an install and an `add`, and in a switch.
+#[test]
+fn a_folder_keeps_its_own_locked_versions() {
+    let version = |spec| Package {
+        spec,
+        source: "module.exports = require('./package.json').version",
+        ..Default::default()
+    };
+    let manager = |spec| Package {
+        spec,
+        runs: true,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        version("leaf@1.0.0"),
+        version("leaf@1.1.0"),
+        version("other@1.0.0"),
+        manager("npm@11.21.3"),
+        manager("pnpm@11.29.1"),
+        manager("bun@1.5.0"),
+    ]);
+    let managers = ["npm@11.21.3", "pnpm@11.29.1", "bun@1.5.0", "nub"];
+    for (own, projects) in [("1.0.0", "1.1.0"), ("1.1.0", "1.0.0")] {
+        for from in managers {
+            let app = registry.project();
+            app.write("folder/index.js", "module.exports = require('leaf')");
+            let folder = |leaf: &str| {
+                let asks = json!({ "leaf": leaf });
+                let folder = json!({ "name": "folder", "version": "1.0.0", "dependencies": asks });
+                app.write("folder/package.json", &folder.to_string());
+            };
+            folder(own);
+            let manifest = json!({
+                "name": "app", "version": "1.0.0", "private": true,
+                "dependencies": { "folder": "file:./folder", "leaf": projects },
+            });
+            app.write("package.json", &manifest.to_string());
+            app.nub(&["pm", "use", from]);
+            app.nub(&["install"]);
+            let keeps = |step: &str| {
+                for dir in ["", "folder"] {
+                    let _ = std::fs::remove_dir_all(app.dir.join(dir).join("node_modules"));
+                }
+                app.nub(&["install", "--frozen-lockfile"]);
+                let has = [app.load("folder"), app.load("leaf")];
+                assert_eq!(has, [own, projects], "{from}, {step}");
+            };
+            folder("^1.0.0");
+            app.nub_outside_ci(&["install"]);
+            keeps("a wider range");
+            app.nub(&["add", "other"]);
+            keeps("an unrelated add");
+            for to in managers.iter().filter(|to| **to != from) {
+                app.nub(&["pm", "use", to]);
+                keeps(to);
+                app.nub(&["pm", "use", from]);
+                keeps("back");
+            }
+        }
+    }
+}
+
 /// bun.lock has a path where package-lock.json has the version of a workspace's project,
 /// and no peers of it.
 #[test]

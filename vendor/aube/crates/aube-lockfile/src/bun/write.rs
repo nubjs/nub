@@ -176,7 +176,7 @@ pub(crate) fn render(
         let Some(pkg) = canonical.get(canonical_key).copied() else {
             continue;
         };
-        if let Some(link @ LocalSource::Link(_)) = &pkg.local_source {
+        if let Some(link @ LocalSource::Link(path)) = &pkg.local_source {
             // A project's dependencies are under `workspaces`, and it has no
             // entry of its own where another package has its name.
             if let Some(project) = projects.by_key(canonical_key) {
@@ -188,12 +188,26 @@ pub(crate) fn render(
                 }
             } else {
                 // bun installs nothing for a folder it links, so the entry names none
-                // of its dependencies. The root's has its commands.
+                // of its dependencies, but it does name its commands.
                 let tail = link_tail(graph, pkg, link);
-                let bin = manifest.extra.get("bin").filter(|_| tail == ROOT);
-                let meta = bin.map_or_else(|| json!({}), |bin| json!({ "bin": bin }));
+                let commands = |fields: &BTreeMap<String, Value>| {
+                    let bin = fields.get("bin").map(|bin| json!({ "bin": bin }));
+                    let dir = || fields.get("directories")?.get("bin");
+                    bin.or_else(|| dir().map(|dir| json!({ "binDir": dir })))
+                };
+                let own = project_dir.join(path).join("package.json");
+                let commands = match aube_manifest::PackageJson::from_path(&own) {
+                    _ if tail == ROOT => commands(&manifest.extra),
+                    Ok(own) => commands(&own.extra),
+                    // What the lockfile has of a folder that isn't here.
+                    Err(_) => ["bin", "binDir"].iter().find_map(|key| {
+                        let recorded = pkg.extra_meta.get(*key)?;
+                        Some(json!({ (*key): recorded }))
+                    }),
+                };
                 let ident = format!("{}@{tail}", pkg.registry_name());
-                package_entries.push((segs.clone(), json!([ident, meta])));
+                let entry = json!([ident, commands.unwrap_or_else(|| json!({}))]);
+                package_entries.push((segs.clone(), entry));
             }
             continue;
         }
