@@ -536,6 +536,22 @@ fn keys_work_after_one_program_has_left_another_running() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A script can be handed more than its stdio, as with `make`'s jobserver or `<(...)`.
+#[test]
+fn a_file_nub_was_given_reaches_the_script() {
+    let dir = project("given");
+    let manifest = r#"{"name":"app","scripts":{"show":"cat <&9"}}"#;
+    std::fs::write(dir.join("package.json"), manifest).unwrap();
+    std::fs::write(dir.join("given"), "from file 9").unwrap();
+    let output = command("bash", &dir)
+        .args(["-c", "./nub run show 9<given"])
+        .output()
+        .unwrap();
+    let shown = String::from_utf8_lossy(&output.stdout);
+    assert!(shown.contains("from file 9"), "{output:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The other half of the rule above. macOS does not tell a key from another process's
 /// signal.
 #[cfg(target_os = "linux")]

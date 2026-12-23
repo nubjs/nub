@@ -252,6 +252,12 @@ impl ChildGuard {
     }
 }
 
+/// Call before nub opens files of its own ([`super::unix_child::given_files`]).
+#[cfg(target_os = "macos")]
+pub fn remember_given_files() {
+    super::unix_child::given_files();
+}
+
 /// `cmd.status()` for a program nub runs for the user, so that the two act as one
 /// ([`spawn_tracked`]).
 pub fn status_forwarding_signals(cmd: &mut Command, reach: Reach) -> std::io::Result<ExitStatus> {
@@ -4912,33 +4918,26 @@ mod tests {
         );
     }
 
-    /// They would now and then leave one waiting for the other's program to end, too rarely
-    /// for a test to see ([`unix_child`]'s `LAUNCHES`).
+    /// Such a pipe is not marked closed-on-exec yet, like the one here.
     #[cfg(target_os = "macos")]
     #[test]
-    fn launches_do_not_overlap() {
-        use std::os::unix::process::CommandExt;
+    fn a_program_does_not_get_a_pipe_that_another_thread_is_opening() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
         let _serial = CTRL_C_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         unix_child::reset();
-        let hold = std::time::Duration::from_millis(500);
-        let start = std::time::Instant::now();
-        std::thread::scope(|scope| {
-            for _ in 0..2 {
-                scope.spawn(|| {
-                    let mut cmd = Command::new("true");
-                    // SAFETY: an async-signal-safe call.
-                    unsafe {
-                        cmd.pre_exec(move || {
-                            libc::usleep(hold.as_micros() as u32);
-                            Ok(())
-                        });
-                    }
-                    status_forwarding_signals(&mut cmd, Reach::Tree).expect("run true");
-                });
-            }
-        });
-        let took = start.elapsed();
-        assert!(took >= hold * 2, "two launches overlapped: {took:?}");
+        remember_given_files();
+        let mut ends = [0; 2];
+        // SAFETY: two files that nothing else owns.
+        let ends = unsafe {
+            assert_eq!(libc::pipe(ends.as_mut_ptr()), 0);
+            ends.map(|end| OwnedFd::from_raw_fd(end))
+        };
+        for end in &ends {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", &format!("[ ! -e /dev/fd/{} ]", end.as_raw_fd())]);
+            let status = status_forwarding_signals(&mut cmd, Reach::Tree).expect("run sh");
+            assert!(status.success(), "the program got nub's pipe");
+        }
     }
 
     #[cfg(unix)]
