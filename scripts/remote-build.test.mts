@@ -582,14 +582,14 @@ void test("a synced file is dated old only when the image compiled the same cont
   copyFileSync(join(home, "sync/vm-manifest.txt"), join(home, "bake.txt"));
   const freshVm = () => copyFileSync(join(home, "bake.txt"), join(home, "baked/manifest.txt"));
   freshVm();
-  put(`baked/generated/${resolver}/data/primer.zst`, "generated");
+  put(`baked/generated/${resolver}/data/primer.json`, "generated");
   put("src/edited.toml", "an edit older than the bake");
   put("src/added.rs", "an untracked file");
   rmSync(join(home, "src/dir/gone.rs"));
   verify();
   assert.deepEqual(
-    Object.fromEntries(["same.rs", "edited.toml", "added.rs", "dir/kept.rs", "dir", `${resolver}/data/primer.zst`].map((f) => [f, dated(f)])),
-    { "same.rs": "source", "edited.toml": "now", "added.rs": "now", "dir/kept.rs": "source", dir: "now", [`${resolver}/data/primer.zst`]: "source" },
+    Object.fromEntries(["same.rs", "edited.toml", "added.rs", "dir/kept.rs", "dir", `${resolver}/data/primer.json`].map((f) => [f, dated(f)])),
+    { "same.rs": "source", "edited.toml": "now", "added.rs": "now", "dir/kept.rs": "source", dir: "now", [`${resolver}/data/primer.json`]: "source" },
   );
   put("src/edited.toml", "edited.toml");
   verify();
@@ -601,7 +601,7 @@ void test("a synced file is dated old only when the image compiled the same cont
   put("src/Cargo.lock", "a dependency moved");
   freshVm();
   verify();
-  assert.equal(dated(`${resolver}/data/primer.zst`), "2026-01-01T00:00:00.000Z");
+  assert.equal(dated(`${resolver}/data/primer.json`), "2026-01-01T00:00:00.000Z");
   rmSync(join(home, "src", resolver, "data"), { recursive: true });
   put(`src/${resolver}/build.rs`, "a new generator");
   freshVm();
