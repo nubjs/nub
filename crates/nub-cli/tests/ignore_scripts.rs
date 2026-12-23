@@ -173,6 +173,15 @@ fn a_pinned_release_that_reads_only_the_flag_is_handed_it() {
         let expected = format!("{} --ignore-scripts", line.join(" "));
         assert_eq!(handed("0.8.3", files, &[], &line), expected);
     }
+    // A global command takes the user's settings, not the project's.
+    let global = ["update", "-g"];
+    let project = [("app/.npmrc", OFF)];
+    assert_eq!(handed("0.11.5", &project, &[], &global), "update -g");
+    let lifted = [user[0], ("app/.npmrc", "ignore-scripts=false\n")];
+    assert_eq!(
+        handed("0.11.5", &lifted, &[], &global),
+        "update -g --ignore-scripts"
+    );
     // The command line outranks the setting.
     let lifted = ["install", "--ignore-scripts=false"];
     assert_eq!(handed("0.8.3", &user, &[], &lifted), lifted.join(" "));

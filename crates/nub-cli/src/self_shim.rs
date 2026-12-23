@@ -260,7 +260,9 @@ impl Request {
     /// anyway. A global `add` did until the setting, and `dedupe` had no flag.
     fn obeys_the_flag_since(&self) -> semver::Version {
         match self.verb.as_str() {
-            _ if self.global || self.unread => READS_IGNORE_SCRIPTS,
+            _ if self.unread => READS_IGNORE_SCRIPTS,
+            // `install -g` is a global `add`.
+            "add" | "install" if self.global => READS_IGNORE_SCRIPTS,
             "install" | "ci" | "remove" | "import" => semver::Version::new(0, 0, 0),
             "add" | "update" => semver::Version::new(0, 9, 0),
             _ => READS_IGNORE_SCRIPTS,
@@ -298,7 +300,8 @@ fn scripts_off(request: &Request, cwd_override: Option<&Path>) -> bool {
         let _ = std::env::set_current_dir(dir);
     }
     crate::pm_engine::ensure_engine_config_policy();
-    let off = aube::commands::lifecycle_scripts_off(&effective_cwd(None), request.ignore_scripts);
+    let cwd = effective_cwd(None);
+    let off = aube::commands::lifecycle_scripts_off(&cwd, request.global, request.ignore_scripts);
     if let Ok(original) = original {
         let _ = std::env::set_current_dir(original);
     }
@@ -405,6 +408,7 @@ mod tests {
             ("0.8.3", "i -Cpkg/g", "i -Cpkg/g --ignore-scripts"),
             ("0.8.3", "ci", "ci --ignore-scripts"),
             ("0.8.3", "rm ms", "rm ms --ignore-scripts"),
+            ("0.8.3", "rm -g ms", "rm -g ms --ignore-scripts"),
             (
                 "0.8.3",
                 "install --ignore-scripts",
@@ -412,7 +416,7 @@ mod tests {
             ),
             ("0.9.0", "add ms -- -g", "add ms --ignore-scripts -- -g"),
             ("0.9.0", "i ms", "i ms --ignore-scripts"),
-            ("0.9.0", "up", "up --ignore-scripts"),
+            ("0.9.0", "up -g", "up -g --ignore-scripts"),
         ] {
             let handed = handed(pin, typed);
             assert_eq!(handed.as_deref(), Ok(expected), "{pin}: nub {typed}");
