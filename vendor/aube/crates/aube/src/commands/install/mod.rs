@@ -1,4 +1,5 @@
 use super::add_supply_chain::AdvisoryVerdict;
+use super::locked_versions::{LockedGate, LockedPolicy, runs_scripts_when_fetched};
 use super::make_client;
 use crate::progress::InstallProgress;
 use miette::{Context, IntoDiagnostic, miette};
@@ -142,7 +143,7 @@ use lockfile_dir::{
 };
 use materialize::{
     GvsPrewarmInputs, VirtualStorePlanInputs, combine_install_pipeline_errors, materialize_channel,
-    plan_virtual_store, spawn_gvs_prewarm_unless_reset_pending,
+    plan_virtual_store, spawn_gvs_prewarm,
 };
 pub(crate) use settings::PeerDependencyRules;
 pub(crate) use settings::declared_overrides;
@@ -1203,7 +1204,13 @@ async fn run_inner(
     // this install has already missed the unchanged-tree fast path. Prefer mode
     // then takes a fresh-metadata resolver path; explicit Frozen remains
     // lockfile-as-truth.
+    let locked_policy = if opts.locked_versions_checked {
+        LockedPolicy::Trusted
+    } else {
+        LockedPolicy::resolve(&settings_ctx)
+    };
     let revalidate_release_policy = release_policy_drift
+        && matches!(locked_policy, LockedPolicy::Unchecked)
         && opts
             .minimum_release_age_override
             .unwrap_or_else(|| aube_settings::resolved::minimum_release_age(&settings_ctx))
@@ -1391,6 +1398,7 @@ async fn run_inner(
             lockfile_pre_parse: lockfile_pre_parse.as_ref(),
             lockfile_conflicted,
             revalidate_release_policy,
+            locked_policy: &locked_policy,
             existing_for_resolver,
             write_kind,
             lockfile_enabled,
@@ -1683,6 +1691,31 @@ async fn run_inner(
     let mut offline_skipped_optional = false;
     let mut optional_engines = BTreeMap::new();
     let advisory_vetting_owed = crate::state::read_state_advisory_vetting_owed(&cwd);
+    let locked = match &lockfile_result {
+        Ok((graph, _)) => Some(graph),
+        Err(_) => lockfile_pre_parse.as_ref().map(|(graph, _)| graph),
+    };
+    // Started here, it runs beside the resolve and the downloads.
+    let mut locked_gate = LockedGate::start(
+        &locked_policy,
+        &cwd,
+        &settings_ctx,
+        opts.network_mode,
+        locked,
+        |locked| {
+            let mut graph = locked.clone();
+            aube_resolver::platform::filter_graph(&mut graph, &optional_filter);
+            let linked = filter_graph_for_install(
+                &cwd,
+                &workspace_packages,
+                &graph,
+                &opts,
+                &link_scope,
+                false,
+            );
+            Some((store.clone(), linked.ok()?))
+        },
+    );
     let (graph, package_indices, cached_count, fetch_count) = match lockfile_result {
         Ok((mut graph, kind)) => {
             // What a classic yarn.lock lacks is resolved, with the resolver this
@@ -1744,6 +1777,9 @@ async fn run_inner(
             // selected packages the store lacks and resolve again, until the
             // selection adds none; the fetch below then finds them all there.
             let mut prefetched = 0;
+            if !missing.is_empty() {
+                locked_gate.pass(None).await?;
+            }
             let graph = loop {
                 // The resolver's inline filter never runs on this path, so this
                 // one, before any tarball is fetched, is what makes a
@@ -1820,10 +1856,10 @@ async fn run_inner(
                     super::security_scanner::run_scanner(&scanner, &cwd, &scanner_packages).await?;
                 }
             }
-            // The lockfile is the trust boundary: trustPolicy is enforced when
-            // a version is selected, then the recorded version is trusted on
-            // frozen and reused-lockfile installs. Re-fetching publishing
-            // evidence here would turn a cold install into a metadata resolve.
+            // trustPolicy is enforced when a version is selected, then the
+            // recorded version is trusted on frozen and reused-lockfile
+            // installs. Re-fetching publishing evidence here would turn a cold
+            // install into a metadata resolve.
             control::check_cancelled()?;
             let source_label = resolve::lockfile_source_label(kind);
             tracing::debug!(
@@ -1940,6 +1976,14 @@ async fn run_inner(
             let phase_start = std::time::Instant::now();
             let network_mode = opts.network_mode;
             let cwd_for_client = cwd.clone();
+            if lock_install_graph
+                .packages
+                .values()
+                .filter_map(|package| package.local_source.as_ref())
+                .any(runs_scripts_when_fetched)
+            {
+                locked_gate.pass(None).await?;
+            }
 
             let lock_node_version = crate::engines::build_node_version();
             let lock_build_policy = std::sync::Arc::new(build_policy.clone());
@@ -1984,8 +2028,9 @@ async fn run_inner(
                 optional_filter: optional_filter.clone(),
                 optional_peer_hoist: optional_peer_hoist.clone(),
             };
-            let lock_materialize_handle = spawn_gvs_prewarm_unless_reset_pending(
+            let lock_materialize_handle = spawn_gvs_prewarm(
                 mode_reset_pending,
+                locked_gate.cleared(),
                 lock_prewarm_inputs,
                 lock_materialize_rx,
             );
@@ -2079,6 +2124,7 @@ async fn run_inner(
                 Some(joined) => joined.into_diagnostic()??,
                 None => unreachable!("OSV JoinSet had exactly one spawned task"),
             };
+            locked_gate.pass(None).await?;
             tracing::debug!(
                 "phase:fetch {:.1?} ({fetched} packages){}",
                 phase_start.elapsed(),
@@ -2243,6 +2289,9 @@ async fn run_inner(
             // filtered graph keeps (#1120). Local sources still import up
             // front, because their lockfile integrity comes from the bytes.
             let fetch_defer_registry = opts.dep_selection.is_filtered();
+            // A package whose scripts run as it is fetched waits there too,
+            // until the versions in the lockfile have passed.
+            let fetch_defer_scripts = locked_gate.is_running();
             // Each imported (dep_path, index) feeds the GVS-prewarm
             // materializer running concurrently with the rest of fetch.
             /*
@@ -2380,7 +2429,11 @@ async fn run_inner(
                         );
                         continue;
                     }
-                    if fetch_defer_registry && pkg.local_source.is_none() {
+                    let deferred = match &pkg.local_source {
+                        Some(source) => fetch_defer_scripts && runs_scripts_when_fetched(source),
+                        None => fetch_defer_registry,
+                    };
+                    if deferred {
                         continue;
                     }
 
@@ -2948,8 +3001,9 @@ async fn run_inner(
                 "materialize_spawn",
                 None,
             );
-            let materialize_handle = spawn_gvs_prewarm_unless_reset_pending(
+            let materialize_handle = spawn_gvs_prewarm(
                 mode_reset_pending,
+                locked_gate.cleared(),
                 materialize_inputs,
                 materialize_rx,
             );
@@ -2986,6 +3040,7 @@ async fn run_inner(
                 Some(joined) => joined.into_diagnostic()??,
                 None => unreachable!("OSV JoinSet had exactly one spawned task"),
             };
+            locked_gate.pass(Some(&graph)).await?;
             control::check_cancelled()?;
             let (canonical_indices, mut cached, mut fetched, computed_integrities) = fetch_result;
             tracing::debug!(
@@ -3233,9 +3288,10 @@ async fn run_inner(
                 .packages
                 .iter()
                 // Scope to what the streaming skip above can have
-                // deferred: registry tarballs, and local sources whose
-                // own manifest fails the host check (a required
-                // native `filter_graph` kept). Every other local source
+                // deferred: registry tarballs, local sources whose own
+                // manifest fails the host check (a required native
+                // `filter_graph` kept), and the ones whose scripts run as
+                // they are fetched. Every other local source
                 // already ran its `import_local_source` + `inc_reused`
                 // up front; link-only deps legitimately leave no
                 // `indices` entry, so a plain `!indices.contains_key`
@@ -3244,8 +3300,9 @@ async fn run_inner(
                 .filter(|(dep_path, pkg)| {
                     !indices.contains_key(*dep_path)
                         && !skipped_by_selection(dep_path, pkg)
-                        && (pkg.local_source.is_none()
-                            || !optional_filter.fits(&pkg.os, &pkg.cpu, &pkg.libc, &pkg.engines))
+                        && (pkg.local_source.as_ref().is_none_or(|source| {
+                            fetch_defer_scripts && runs_scripts_when_fetched(source)
+                        }) || !optional_filter.fits(&pkg.os, &pkg.cpu, &pkg.libc, &pkg.engines))
                 })
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();

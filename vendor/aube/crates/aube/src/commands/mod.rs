@@ -38,6 +38,7 @@ pub mod install_test;
 pub mod licenses;
 pub mod link;
 pub mod list;
+pub(crate) mod locked_versions;
 pub mod login;
 pub mod logout;
 pub mod node;

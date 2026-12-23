@@ -266,6 +266,13 @@ pub struct Packument {
     pub time: BTreeMap<String, String>,
 }
 
+/// Whether a packument's `time` map dates any version. A full packument always
+/// has the `created` and `modified` keys, also from a registry that keeps no
+/// publish times.
+pub fn dates_versions(time: &BTreeMap<String, String>) -> bool {
+    time.keys().any(|key| key != "created" && key != "modified")
+}
+
 /// The subset of a full packument needed to enforce publish-time and
 /// trust-downgrade policies for an exact version. Deserializing this shape
 /// skips dependency maps and distribution metadata for every historical

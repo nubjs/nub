@@ -402,6 +402,24 @@ precedence = ["workspaceYaml", "npmrc"]
 managedPolicy = "trueWins"
 examples = []
 
+[trustLockfile]
+description = "Install the versions in the lockfile without checking their age."
+type = "bool"
+default = "false"
+docs = """
+In a project on pnpm 11 or later that sets `minimumReleaseAge`, an install
+looks up when each version in the lockfile was published, and refuses the ones
+that are too young. Set to `true` where the lockfile has already been checked,
+or comes from someone you trust.
+"""
+sources.cli = ["trust-lockfile"]
+sources.env = ["npm_config_trust_lockfile", "NPM_CONFIG_TRUST_LOCKFILE", "AUBE_TRUST_LOCKFILE"]
+sources.npmrc = ["trustLockfile"]
+sources.workspaceYaml = ["trustLockfile"]
+precedence = ["workspaceYaml", "npmrc"]
+managedPolicy = "falseWins"
+examples = ["aube install --trust-lockfile"]
+
 [securityScanner]
 description = "Bun-compatible security scanner module."
 type = "string"

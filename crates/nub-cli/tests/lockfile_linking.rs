@@ -10,8 +10,8 @@ use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -41,7 +41,12 @@ struct Package {
     vulnerable: &'static str,
     /// Has the `deprecated` message in the registry.
     deprecated: bool,
+    /// When it was published, if that isn't at the start of 2020.
+    published: &'static str,
 }
+
+/// A publish time that no limit is short enough for.
+const JUST_NOW: &str = "2999-01-01T00:00:00.000Z";
 
 fn split(spec: &str) -> (&str, &str) {
     let at = spec.find("@npm:").or_else(|| spec.rfind('@')).unwrap();
@@ -67,6 +72,8 @@ struct Registry {
     url: String,
     packages: Vec<Package>,
     integrity: HashMap<&'static str, String>,
+    /// The path of every request.
+    asked: Arc<Mutex<Vec<String>>>,
     stop: Arc<AtomicBool>,
     server: Option<thread::JoinHandle<()>>,
 }
@@ -81,6 +88,7 @@ impl Registry {
         let mut responses = HashMap::new();
         let mut integrities = HashMap::new();
         let mut packuments: BTreeMap<&str, Map<String, Value>> = BTreeMap::new();
+        let mut times: BTreeMap<&str, Map<String, Value>> = BTreeMap::new();
         for pkg in packages {
             let (name, version) = split(pkg.spec);
             let src = root.join("src").join(pkg.spec).join("package");
@@ -140,6 +148,12 @@ impl Registry {
             );
             let versions = packuments.entry(name).or_default();
             versions.insert(version.to_string(), manifest);
+            let published = match pkg.published {
+                "" => "2020-01-01T00:00:00.000Z",
+                published => published,
+            };
+            let times = times.entry(name).or_default();
+            times.insert(version.to_string(), published.into());
             responses.insert(format!("/{path}"), tarball);
         }
         let advisories: Map<String, Value> = packages
@@ -158,15 +172,11 @@ impl Registry {
         );
         for (name, versions) in packuments {
             let latest = versions.keys().next_back().unwrap().clone();
-            let time: Map<String, Value> = versions
-                .keys()
-                .map(|version| (version.clone(), "2020-01-01T00:00:00.000Z".into()))
-                .collect();
             let packument = json!({
                 "name": name,
                 "dist-tags": { "latest": latest },
                 "versions": versions,
-                "time": time,
+                "time": times[name],
             });
             responses.insert(format!("/{name}"), serde_json::to_vec(&packument).unwrap());
         }
@@ -174,13 +184,15 @@ impl Registry {
         let stop = Arc::new(AtomicBool::new(false));
         let server_stop = stop.clone();
         let responses = Arc::new(responses);
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let server_asked = asked.clone();
         let server = thread::spawn(move || {
             while !server_stop.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        let responses = responses.clone();
+                        let (responses, asked) = (responses.clone(), server_asked.clone());
                         thread::spawn(move || {
-                            let _ = serve_one(stream, &responses);
+                            let _ = serve_one(stream, &responses, &asked);
                         });
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -195,6 +207,7 @@ impl Registry {
             url,
             packages: packages.to_vec(),
             integrity: integrities,
+            asked,
             stop,
             server: Some(server),
         }
@@ -384,7 +397,11 @@ impl Drop for Registry {
 
 /// Half-closes and drains, since closing a socket with unread bytes aborts the
 /// response; BSD `accept` inherits the listener's non-blocking flag.
-fn serve_one(mut stream: TcpStream, responses: &HashMap<String, Vec<u8>>) -> std::io::Result<()> {
+fn serve_one(
+    mut stream: TcpStream,
+    responses: &HashMap<String, Vec<u8>>,
+    asked: &Mutex<Vec<String>>,
+) -> std::io::Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
@@ -400,6 +417,7 @@ fn serve_one(mut stream: TcpStream, responses: &HashMap<String, Vec<u8>>) -> std
     }
     let headers = String::from_utf8_lossy(&request);
     let path = headers.split_whitespace().nth(1).unwrap_or("/");
+    asked.lock().unwrap().push(path.to_string());
     let (status, body) = match responses.get(path) {
         Some(all) if path == ADVISORIES => ("200 OK", advisories_for(all, posted.unwrap_or(&[]))),
         Some(body) => ("200 OK", body.clone()),
@@ -9290,4 +9308,394 @@ fn add_moves_a_dependency_within_the_registry_it_names() {
         );
         assert_eq!(project.load(key), gets, "{case}");
     }
+}
+
+/// The settings of a project that installs nothing published in the last day.
+const ONE_DAY: &str = "minimumReleaseAge: 1440\n";
+
+impl Registry {
+    /// A project with this `packageManager`, these lines in its workspace file
+    /// and `^1.0.0` of each of `names`, and a lockfile with the newest version
+    /// of each, which nothing has checked.
+    fn locked_unchecked(&self, manager: &str, yaml: &str, names: &[&str]) -> Project {
+        let project = self.project();
+        project.depend(manager, names);
+        project.nub(&["install", "--lockfile-only", "--minimum-release-age=0"]);
+        if !yaml.is_empty() {
+            project.write("pnpm-workspace.yaml", yaml);
+        }
+        project
+    }
+
+    /// What it was asked for since the last call, without the advisories and the
+    /// request to `/` that opens a connection ahead of the first package.
+    fn asked(&self) -> Vec<String> {
+        let mut asked = std::mem::take(&mut *self.asked.lock().unwrap());
+        asked.retain(|path| path != "/" && !path.starts_with("/-/"));
+        asked.sort();
+        asked.dedup();
+        asked
+    }
+}
+
+/// pnpm 11 and 12 check the versions a lockfile holds against the project's
+/// `minimumReleaseAge`, and pnpm 10 doesn't. Theirs applies without the setting
+/// too, as a day; Nub leaves a lockfile alone until somebody sets a limit.
+#[test]
+fn a_limit_applies_to_the_versions_a_pnpm_11_lockfile_holds() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "fresh@1.0.0",
+            published: JUST_NOW,
+            ..Default::default()
+        },
+        Package {
+            spec: "old@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    let and = |more: &str| format!("{ONE_DAY}{more}\n");
+    let (pnpm_10, pnpm_11) = ("pnpm@10.34.4", "pnpm@11.29.1");
+    for (manager, yaml, flags, installs) in [
+        (pnpm_11, ONE_DAY.to_string(), &[][..], false),
+        ("pnpm@12.30.1", ONE_DAY.to_string(), &[], false),
+        (pnpm_10, ONE_DAY.to_string(), &[], true),
+        (pnpm_11, String::new(), &[], true),
+        (pnpm_11, String::new(), &["--minimum-release-age=1d"], false),
+        (pnpm_11, "minimumReleaseAge: 0\n".to_string(), &[], true),
+        (pnpm_11, and("minimumReleaseAgeStrict: false"), &[], false),
+        (pnpm_11, and("minimumReleaseAgeExclude: [fresh]"), &[], true),
+        (pnpm_11, and("trustLockfile: true"), &[], true),
+        (pnpm_11, ONE_DAY.to_string(), &["--trust-lockfile"], true),
+        (
+            pnpm_11,
+            and("trustLockfile: true"),
+            &["--no-trust-lockfile"],
+            false,
+        ),
+    ] {
+        for mode in ["--frozen-lockfile", "--no-frozen-lockfile"] {
+            let case = format!("{manager}, {yaml:?}, {flags:?}, {mode}");
+            let project = registry.locked_unchecked(manager, &yaml, &["fresh", "old"]);
+            let lockfile = project.read("pnpm-lock.yaml");
+            let out = project.run(&[&["install", mode], flags].concat());
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.success(), installs, "{case}:\n{stderr}");
+            let linked = project.dir.join("node_modules/fresh").exists();
+            assert_eq!(linked, installs, "{case}: whether it is linked");
+            assert_eq!(project.read("pnpm-lock.yaml"), lockfile, "{case}");
+            if !installs {
+                assert!(
+                    stderr.contains(&format!("fresh@1.0.0, published {JUST_NOW}"))
+                        && !stderr.contains("old@1.0.0"),
+                    "{case}:\n{stderr}"
+                );
+            }
+        }
+    }
+}
+
+/// A package from a named registry is looked up there, and no other registry
+/// hears of it, even where the lockfile still has that one's package.
+#[test]
+fn a_limit_is_checked_with_the_registry_a_dependency_names() {
+    let tool = |published, source| Package {
+        spec: "tool@1.0.0",
+        published,
+        source,
+        ..Default::default()
+    };
+    let public = Registry::start(&[tool("", "module.exports = 'public';")]);
+    let old = Registry::start(&[tool("", "module.exports = 'own';")]);
+    let fresh = Registry::start(&[tool(JUST_NOW, "")]);
+    let project = public.locked_unchecked("pnpm@11.29.1", "", &["tool"]);
+    let named = |own: &Registry| format!("{ONE_DAY}namedRegistries:\n  work: {}\n", own.url);
+    for file in ["package.json", "pnpm-lock.yaml"] {
+        let text = project.read(file).replace("^1.0.0", "work:^1.0.0");
+        project.write(file, &text);
+    }
+    public.asked();
+
+    project.write("pnpm-workspace.yaml", &named(&old));
+    project.nub(&["install", "--no-frozen-lockfile"]);
+    assert_eq!(project.load("tool"), "own");
+
+    project.write("pnpm-workspace.yaml", &named(&fresh));
+    std::fs::remove_file(project.dir.join("pnpm-lock.yaml")).unwrap();
+    project.nub(&["install", "--lockfile-only", "--minimum-release-age=0"]);
+    let refused = project.nub_fails(&["install", "--frozen-lockfile"]);
+    let young = format!("tool@1.0.0, published {JUST_NOW}");
+    assert!(refused.contains(&young), "{refused}");
+    assert_eq!(public.asked(), Vec::<String>::new());
+}
+
+/// pnpm checks the whole lockfile, whatever part of it an install links.
+#[test]
+fn a_limit_applies_to_versions_that_an_install_leaves_out() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "fresh@1.0.0",
+            published: JUST_NOW,
+            ..Default::default()
+        },
+        Package {
+            spec: "foreign@1.0.0",
+            published: JUST_NOW,
+            os: &["aix"],
+            ..Default::default()
+        },
+    ]);
+    for (section, name) in [
+        ("devDependencies", "fresh"),
+        ("optionalDependencies", "foreign"),
+    ] {
+        let project = registry.project();
+        let mut manifest = json!({ "name": "app", "packageManager": "pnpm@11.29.1" });
+        manifest[section] = json!({ name: "1.0.0" });
+        project.write("package.json", &manifest.to_string());
+        project.nub(&["install", "--lockfile-only", "--minimum-release-age=0"]);
+        project.write("pnpm-workspace.yaml", ONE_DAY);
+        let stderr = project.nub_fails(&["install", "--frozen-lockfile", "--prod"]);
+        assert!(stderr.contains(&format!("{name}@1.0.0")), "{stderr}");
+    }
+}
+
+/// A git package runs its `prepare` while it is fetched, before anything is
+/// linked. That waits for the check like the other packages' builds.
+#[test]
+fn nothing_is_linked_and_no_script_runs_before_the_lockfile_has_passed() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "fresh@1.0.0",
+            published: JUST_NOW,
+            ..Default::default()
+        },
+        Package {
+            spec: "built@1.0.0",
+            postinstall: "require('fs').appendFileSync(process.env.RAN_LOG, 'postinstall ')",
+            ..Default::default()
+        },
+    ]);
+    let repo = registry.root.join("prepared");
+    let prepare = "node -e \"require('fs').appendFileSync(process.env.RAN_LOG, 'prepare ')\"";
+    let manifest = json!({ "name": "prepared", "version": "1.0.0",
+        "scripts": { "prepare": prepare } });
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(repo.join("package.json"), manifest.to_string()).unwrap();
+    let identity = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+    for args in [
+        &["init", "-q", "--template="][..],
+        &["add", "-A"],
+        &["-c", "commit.gpgsign=false", "commit", "-qm", "init"],
+    ] {
+        let status = Command::new("git")
+            .args(identity)
+            .args(args)
+            .current_dir(&repo)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", registry.root.join("gitconfig"))
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+    let repo = repo.to_string_lossy().replace('\\', "/");
+    let project = registry.project();
+    let deps = json!({
+        "built": "1.0.0", "fresh": "1.0.0",
+        "prepared": format!("git+file:///{}", repo.trim_start_matches('/')),
+    });
+    let manifest = json!({ "name": "app", "packageManager": "pnpm@11.29.1", "dependencies": deps });
+    project.write("package.json", &manifest.to_string());
+
+    let log = project.dir.join("ran.log");
+    let install = |args: &[&str]| {
+        for dir in [project.dir.join("node_modules"), project.home.clone()] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        std::fs::write(&log, "").unwrap();
+        let mut command = project.command(args);
+        command.env("CI", "true").env("RAN_LOG", &log);
+        let out = command.env("GIT_CONFIG_NOSYSTEM", "1").output().unwrap();
+        let ran = std::fs::read_to_string(&log).unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.success(), ran, stderr)
+    };
+    let both = "prepare postinstall ";
+    let builds = "dangerouslyAllowAllBuilds: true\n";
+    project.write("pnpm-workspace.yaml", builds);
+    let (_, ran, stderr) = install(&["install", "--minimum-release-age=0"]);
+    assert_eq!(ran, both, "{stderr}");
+
+    project.write("pnpm-workspace.yaml", &format!("{builds}{ONE_DAY}"));
+    for args in [
+        &["ci"][..],
+        &["install", "--frozen-lockfile"],
+        &["install", "--no-frozen-lockfile"],
+    ] {
+        let (_, ran, stderr) = install(args);
+        assert!(stderr.contains("fresh@1.0.0, published"), "{stderr}");
+        assert_eq!(ran, "", "{args:?} ran a script:\n{stderr}");
+        for linked in ["fresh", "built", "prepared", ".store/built@1.0.0"] {
+            let linked = project.dir.join("node_modules").join(linked);
+            assert!(!linked.exists(), "{args:?} left {}", linked.display());
+        }
+        let (installed, ran, stderr) = install(&[args, &["--trust-lockfile"]].concat());
+        assert!(installed, "{args:?}:\n{stderr}");
+        assert_eq!(ran, both, "{args:?} --trust-lockfile:\n{stderr}");
+    }
+}
+
+/// A command that leaves a young version in the lockfile is refused before it
+/// has changed anything, and one that takes it out goes through.
+#[test]
+fn a_command_that_keeps_a_younger_version_changes_nothing() {
+    let package = |spec| Package {
+        spec,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        package("fresh@1.0.0"),
+        Package {
+            published: JUST_NOW,
+            ..package("fresh@1.1.0")
+        },
+        package("old@1.0.0"),
+        package("other@1.0.0"),
+    ]);
+    let files = ["package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml"];
+    for args in [
+        &["add", "other"][..],
+        &["remove", "old"],
+        &["update", "old"],
+        &["install", "--lockfile-only"],
+        &["fetch"],
+    ] {
+        let project = registry.locked_unchecked("pnpm@11.29.1", ONE_DAY, &["fresh", "old"]);
+        let before = files.map(|file| project.read(file));
+        let stderr = project.nub_fails(args);
+        assert!(stderr.contains("fresh@1.1.0, published"), "{stderr}");
+        assert_eq!(files.map(|file| project.read(file)), before, "{args:?}");
+        assert!(!project.dir.join("node_modules/old").exists(), "{args:?}");
+    }
+    for args in [&["update", "fresh"][..], &["update"], &["remove", "fresh"]] {
+        let project = registry.locked_unchecked("pnpm@11.29.1", ONE_DAY, &["fresh", "old"]);
+        project.nub(args);
+        let lockfile = project.read("pnpm-lock.yaml");
+        assert!(!lockfile.contains("fresh@1.1.0"), "{args:?}:\n{lockfile}");
+        project.nub(&["ci"]);
+    }
+
+    // `remove -r` installs after each project, when the later ones still have it.
+    let depends = json!({ "dependencies": { "fresh": "^1.0.0", "old": "^1.0.0" } });
+    let members = [("a", depends.clone()), ("b", depends)];
+    let project = registry.workspace("pnpm@11.29.1", &json!({}), &members);
+    project.nub(&["install", "--lockfile-only", "--minimum-release-age=0"]);
+    let yaml = format!("{}{ONE_DAY}", project.read("pnpm-workspace.yaml"));
+    project.write("pnpm-workspace.yaml", &yaml);
+    let manifests = ["packages/a/package.json", "packages/b/package.json"];
+    let before = manifests.map(|file| project.read(file));
+    project.nub_fails(&["remove", "-r", "old"]);
+    assert_eq!(manifests.map(|file| project.read(file)), before);
+    project.nub(&["remove", "-r", "fresh"]);
+    assert!(!project.read("pnpm-lock.yaml").contains("fresh"));
+}
+
+/// Without a limit, a changed one makes an install pick its versions again.
+/// Where the versions in the lockfile are checked, they stay.
+#[test]
+fn a_new_limit_leaves_the_versions_that_pass_it() {
+    let registry = two_releases_of_each();
+    let (project, lockfile) =
+        registry.locked_behind("pnpm-lock.yaml", "pnpm@11.29.1", &["direct", "left"]);
+    project.nub_shared_store(&["install"]);
+    project.write("pnpm-workspace.yaml", "minimumReleaseAge: 2880\n");
+    project.nub_shared_store(&["install"]);
+    assert_eq!(project.read("pnpm-lock.yaml"), lockfile);
+    assert_eq!(project.load("direct"), "1.0.0,1.0.0");
+}
+
+/// `minimumReleaseAgeStrict: false` lets a young version in where a range has no
+/// other, and excludes it, so that the next install takes it from the lockfile.
+#[test]
+fn a_version_that_loose_mode_picks_passes_the_next_install() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "fresh@1.0.0",
+            published: JUST_NOW,
+            ..Default::default()
+        },
+        Package {
+            spec: "old@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    let loose = format!("{ONE_DAY}minimumReleaseAgeStrict: false\n");
+    let project = registry.locked_unchecked("pnpm@11.29.1", &loose, &["old"]);
+    project.nub(&["add", "fresh"]);
+    assert!(project.read("pnpm-workspace.yaml").contains("fresh@1.0.0"));
+    project.nub(&["ci"]);
+
+    // So does one that the lockfile already held, once it is picked again.
+    project.write("pnpm-workspace.yaml", &loose);
+    project.nub(&["update", "fresh"]);
+    assert!(project.read("pnpm-workspace.yaml").contains("fresh@1.0.0"));
+    project.nub(&["ci"]);
+}
+
+/// A publish time never changes, so it is asked for once, and a lockfile that
+/// has changed costs only what is new in it.
+#[test]
+fn a_machine_asks_once_when_a_version_was_published() {
+    let package = |spec| Package {
+        spec,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[package("a@1.0.0"), package("b@1.0.0"), package("c@1.0.0")]);
+    let lock = |names| registry.locked_unchecked("pnpm@11.29.1", ONE_DAY, names);
+    let (first, second, changed) = (lock(&["a", "b"]), lock(&["a", "b"]), lock(&["a", "b", "c"]));
+    // What locking them has cached would answer for all three.
+    std::fs::remove_dir_all(&first.home).unwrap();
+    registry.asked();
+
+    let frozen = ["install", "--frozen-lockfile"];
+    first.nub(&frozen);
+    assert_eq!(
+        registry.asked(),
+        ["/a", "/a/-/a-1.0.0.tgz", "/b", "/b/-/b-1.0.0.tgz"]
+    );
+    second.nub(&frozen);
+    assert_eq!(registry.asked(), [""; 0], "a second checkout");
+    changed.nub(&frozen);
+    assert_eq!(registry.asked(), ["/c", "/c/-/c-1.0.0.tgz"]);
+}
+
+/// Without a way to learn a publish time the version doesn't pass, and the error
+/// says which ones and how to go on.
+#[test]
+fn a_publish_time_that_cannot_be_learned_stops_the_install() {
+    let registry = Registry::start(&[Package {
+        spec: "a@1.0.0",
+        ..Default::default()
+    }]);
+    let project = registry.locked_unchecked("pnpm@11.29.1", "", &["a"]);
+    std::fs::remove_dir_all(&project.home).unwrap();
+    // Leaves the tarball in the store and asks for no metadata.
+    project.nub(&["install", "--frozen-lockfile"]);
+    std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+    let limit = format!("{ONE_DAY}fetchRetries: 0\n");
+    project.write("pnpm-workspace.yaml", &limit);
+    let unreachable = "registry=http://127.0.0.1:1/\n";
+    for (npmrc, flags) in [("", &["--offline"][..]), (unreachable, &[])] {
+        if !npmrc.is_empty() {
+            project.write(".npmrc", npmrc);
+        }
+        let args = [&["install", "--frozen-lockfile"], flags].concat();
+        let stderr = project.nub_fails(&args);
+        assert!(
+            stderr.contains("a@1.0.0") && stderr.contains("trustLockfile"),
+            "{args:?}:\n{stderr}"
+        );
+        assert!(!project.dir.join("node_modules/a").exists(), "{args:?}");
+    }
+    project.nub(&["install", "--frozen-lockfile", "--trust-lockfile"]);
 }

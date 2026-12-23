@@ -45,6 +45,14 @@ impl Seed {
     pub(crate) fn packument(&self) -> Packument {
         self.packument.to_packument()
     }
+
+    pub(crate) fn published_at(&self, version: &str) -> Option<String> {
+        let mut versions = self.packument.versions.iter();
+        versions
+            .find(|one| one.version == version)?
+            .published_at
+            .clone()
+    }
 }
 
 impl PrimerPackument {
