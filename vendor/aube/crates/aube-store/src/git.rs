@@ -30,6 +30,17 @@ pub(crate) fn git_command() -> Command {
     command
 }
 
+/// [`git_command`] for one that may connect. The URL is checked before git sees it, but a
+/// `url.<base>.insteadOf` of the user can lead a local one elsewhere, so an offline
+/// command's git gets the transport of a local repository alone.
+fn git_transport(network: NetworkMode) -> Command {
+    let mut command = git_command();
+    if network == NetworkMode::Offline {
+        command.env("GIT_ALLOW_PROTOCOL", "file");
+    }
+    command
+}
+
 /// Entry-name prefixes for the two git caches, brand-scoped to the active
 /// embedder. These directories live under the embedder's own cache root, so a
 /// hardcoded `aube` leaf would put the engine's brand inside a host's tree.
@@ -75,18 +86,61 @@ pub(crate) fn cached_checkout_at(
     let (dir, commit) = if integrity.is_some() {
         codeload_cache_paths(git_root, url, commit, integrity)?
     } else {
-        let note = std::fs::read_to_string(checkout_note_path(git_root, url, commit)).ok()?;
-        let (commit, entry) = note.split_once(' ')?;
-        (
-            git_root.join(Path::new(entry).file_name()?),
-            commit.to_string(),
-        )
+        noted_checkout(git_root, url, commit).or_else(|| unnoted_checkout(git_root, url, commit))?
     };
-    dir.is_dir().then(|| CachedCheckout {
+    dir.is_dir().then(|| checkout_at(dir, commit))
+}
+
+fn noted_checkout(git_root: &Path, url: &str, commit: &str) -> Option<(PathBuf, String)> {
+    let note = std::fs::read_to_string(checkout_note_path(git_root, url, commit)).ok()?;
+    let (commit, entry) = note.split_once(' ')?;
+    Some((
+        git_root.join(Path::new(entry).file_name()?),
+        commit.to_string(),
+    ))
+}
+
+/// What a Nub that wrote no notes (0.11.7 and earlier) left of `commit`. An entry's name
+/// is a hash of what it was made from and the commit's first digits, so it can be told
+/// once the rest is known: the clone has its commit, and beside an archive lies its hash.
+fn unnoted_checkout(git_root: &Path, url: &str, commit: &str) -> Option<(PathBuf, String)> {
+    let commit = commit.to_ascii_lowercase();
+    let digits = commit.get(..commit.len().min(12))?;
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(git_root)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|dir| {
+            let name = dir.file_name().and_then(|name| name.to_str());
+            name.and_then(|name| name.rsplit_once('-'))
+                .is_some_and(|(_, held)| held.len() == 12 && held.starts_with(digits))
+        })
+        .collect();
+    // An archive comes before a clone, for the hash it has.
+    entries.sort();
+    let (dir, commit) = entries.into_iter().find_map(|dir| {
+        let integrity = read_codeload_integrity(&dir);
+        let archive = [None, integrity.as_deref()]
+            .into_iter()
+            .filter_map(|integrity| codeload_cache_paths(git_root, url, &commit, integrity))
+            .find(|(own, _)| *own == dir);
+        archive.or_else(|| {
+            let head = std::fs::read_to_string(dir.join(".git/HEAD")).ok()?;
+            let head = head.trim().to_string();
+            let own = clone_cache_path(git_root, url, &head);
+            (head.starts_with(&commit) && own == dir).then_some((own, head))
+        })
+    })?;
+    note_checkout(git_root, url, &commit, &commit, &dir);
+    Some((dir, commit))
+}
+
+fn checkout_at(dir: PathBuf, commit: String) -> CachedCheckout {
+    CachedCheckout {
         integrity: read_codeload_integrity(&dir),
         dir,
         commit,
-    })
+    }
 }
 
 fn checkout_note_path(git_root: &Path, url: &str, commit: &str) -> PathBuf {
@@ -115,6 +169,13 @@ fn note_checkout(git_root: &Path, url: &str, asked: &str, commit: &str, dir: &Pa
     }
 }
 
+/// Where a clone of `commit`, in full or abbreviated, is kept.
+fn clone_cache_path(git_root: &Path, url: &str, commit: &str) -> PathBuf {
+    let short = commit.get(..commit.len().min(12)).unwrap_or(commit);
+    let key = entry_key(&[url, commit]);
+    git_root.join(format!("{}{key}-{short}", git_entry_prefix()))
+}
+
 fn entry_key(parts: &[&str]) -> String {
     let digest = blake3::hash(parts.join("\0").as_bytes());
     let head = digest.as_bytes().iter().take(8);
@@ -123,8 +184,11 @@ fn entry_key(parts: &[&str]) -> String {
 
 /// Whether this machine has a git to clone with.
 pub fn git_is_installed() -> bool {
-    let version = git_command().arg("--version").output();
-    version.is_ok_and(|out| out.status.success())
+    static INSTALLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        let version = git_command().arg("--version").output();
+        version.is_ok_and(|out| out.status.success())
+    });
+    *INSTALLED
 }
 
 /// Render a git argv tail for error messages with any embedded
@@ -198,7 +262,7 @@ pub fn git_ls_remote(url: &str, network: NetworkMode) -> Result<String, Error> {
     // `--` terminates git's own option parsing so an attacker-supplied
     // url that slips a leading `-` past `validate_git_positional` (we
     // don't expect this, but defense in depth) can't land as an option.
-    let out = git_command()
+    let out = git_transport(network)
         .args(["ls-remote", "--", url])
         .output()
         .map_err(|e| Error::Git(format!("spawn git ls-remote {}: {e}", redact_url(url))))?;
@@ -256,14 +320,14 @@ pub fn git_ls_first_remote(
 /// in the history takes a clone. Otherwise `commit` as it is.
 pub fn git_expand_commit(remotes: &[String], commit: &str, network: NetworkMode) -> String {
     let refs = git_ls_first_remote(remotes, network).map(|(_, refs)| refs);
-    let mut full = refs
-        .iter()
-        .flat_map(|refs| refs.lines())
-        .filter_map(|line| {
-            let sha = line.split('\t').next()?;
-            sha.starts_with(commit).then(|| sha.to_string())
-        });
-    full.next().unwrap_or_else(|| commit.to_string())
+    let full = refs.ok().and_then(|refs| advertised_id(&refs, commit));
+    full.unwrap_or_else(|| commit.to_string())
+}
+
+/// The id in `git ls-remote` output that starts with `digits`.
+fn advertised_id(refs: &str, digits: &str) -> Option<String> {
+    let mut ids = refs.lines().filter_map(|line| line.split('\t').next());
+    ids.find(|id| id.starts_with(digits)).map(str::to_string)
 }
 
 /// Resolve a git ref (branch name, tag, or partial commit) to a full
@@ -341,7 +405,10 @@ pub fn git_resolve_ref(
         let looks_hex =
             want.len() >= 7 && want.len() < 40 && want.chars().all(|c| c.is_ascii_hexdigit());
         if looks_hex {
-            return Ok(want.to_ascii_lowercase());
+            let want = want.to_ascii_lowercase();
+            // A clone would lead from a tag's own id to its commit.
+            let full = (tag_id == TagId::Own).then(|| advertised_id(&stdout, &want));
+            return Ok(full.flatten().unwrap_or(want));
         }
         Err(Error::Git(format!(
             "git ls-remote {}: no ref matched {want}",
@@ -565,15 +632,7 @@ fn clone_into_cache(
     // a follow-up call (typically the installer reading the
     // lockfile-pinned full SHA) hits the same checkout instead of
     // re-cloning.
-    let cache_key = |key_input: &str| -> (String, String) {
-        let short = key_input
-            .get(..key_input.len().min(12))
-            .unwrap_or(key_input)
-            .to_string();
-        (entry_key(&[url, key_input]), short)
-    };
-    let (key, commit_short) = cache_key(commit);
-    let target = git_root.join(format!("{}{key}-{commit_short}", git_entry_prefix()));
+    let target = clone_cache_path(git_root, url, commit);
 
     // Fast path: a previous call already finished this (url, commit)
     // pair and left a complete checkout at `target`. Verify cheaply
@@ -619,14 +678,15 @@ fn clone_into_cache(
     // guessable, so a local attacker could pre-plant a symlink at the
     // exact scratch path before git init ever ran. CSPRNG bytes make
     // that race unwinnable.
+    let entry = target.file_name().unwrap_or_default().to_string_lossy();
     let scratch = tempfile::Builder::new()
-        .prefix(&format!("{}{key}-{commit_short}.", git_entry_prefix()))
+        .prefix(&format!("{entry}."))
         .tempdir_in(git_root)
         .map_err(|e| Error::Io(git_root.to_path_buf(), e))?
         .keep();
 
     let run_in = |dir: &Path, args: &[&str]| -> Result<(), Error> {
-        let out = git_command()
+        let out = git_transport(network)
             .args(args)
             .current_dir(dir)
             .output()
@@ -733,7 +793,7 @@ fn clone_into_cache(
     //    commit and reuse it; otherwise remove it and retry once.
     match aube_util::fs_atomic::rename_with_retry(&scratch, &target) {
         Ok(()) => Ok((
-            canonicalize_clone_dir(&target, commit, &head_sha, &cache_key),
+            canonicalize_clone_dir(&target, commit, &head_sha, git_root, url),
             head_sha,
         )),
         Err(_) => {
@@ -748,7 +808,7 @@ fn clone_into_cache(
                 if names_commit(&target, commit, &head) {
                     let _ = std::fs::remove_dir_all(&scratch);
                     return Ok((
-                        canonicalize_clone_dir(&target, commit, &head, &cache_key),
+                        canonicalize_clone_dir(&target, commit, &head, git_root, url),
                         head,
                     ));
                 }
@@ -763,7 +823,7 @@ fn clone_into_cache(
                 Error::Git(format!("rename clone into place: {e}"))
             })?;
             Ok((
-                canonicalize_clone_dir(&target, commit, &head_sha, &cache_key),
+                canonicalize_clone_dir(&target, commit, &head_sha, git_root, url),
                 head_sha,
             ))
         }
@@ -794,19 +854,15 @@ fn canonicalize_clone_dir(
     target: &Path,
     commit: &str,
     head_sha: &str,
-    cache_key: &dyn Fn(&str) -> (String, String),
+    git_root: &Path,
+    url: &str,
 ) -> PathBuf {
     // Only an abbreviation re-keys. A full id that differs from HEAD names an
     // annotated tag, and keeps its own key so the next lookup by it hits.
     if commit.len() >= head_sha.len() || !git_commit_matches(head_sha, commit) {
         return target.to_path_buf();
     }
-    let parent = match target.parent() {
-        Some(p) => p,
-        None => return target.to_path_buf(),
-    };
-    let (key, short) = cache_key(head_sha);
-    let canonical = parent.join(format!("{}{key}-{short}", git_entry_prefix()));
+    let canonical = clone_cache_path(git_root, url, head_sha);
     if canonical.join(".git").is_dir() {
         // Race: another caller already wrote the canonical entry.
         // Drop our duplicate so disk doesn't bloat with two copies.

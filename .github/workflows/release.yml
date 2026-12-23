@@ -1924,6 +1924,9 @@ jobs:
           # upgrade channel (`nub upgrade`) can verify the download before swapping it
           # into place. Format is `sha256sum`'s `<hex>  <name>`; `nub upgrade` reads
           # the first field.
+          # Nub's own share/licenses/nub/ has an entry, share/ and share/licenses/ have
+          # none: somebody can unpack an archive over a shared directory such as
+          # ~/.local, and tar then applies the mode of an entry to what is there.
           # Normalize payload metadata before packaging. Immutable-release
           # reconciliation byte-compares reruns, so stable ordering, timestamps,
           # modes, archive ownership, and compression headers are required.
@@ -1961,7 +1964,7 @@ jobs:
             find "$PKG/bin" "$PKG/runtime" "$PKG/share" -exec touch -h -d "@$ARCHIVE_MTIME" {} +
             if [[ "$platform" == win32-* ]]; then
               archive="nub-$platform.zip"
-              (cd "$PKG" && LC_ALL=C find bin runtime share -print | LC_ALL=C sort | TZ=UTC zip -X -q "$GITHUB_WORKSPACE/release-archives/$archive" -@)
+              (cd "$PKG" && LC_ALL=C find bin runtime share/licenses/nub -print | LC_ALL=C sort | TZ=UTC zip -X -q "$GITHUB_WORKSPACE/release-archives/$archive" -@)
             else
               # Re-apply +x BEFORE tarring: the build job's chmod (assemble step)
               # does NOT survive the upload-artifact → download-artifact round-trip
@@ -1972,7 +1975,7 @@ jobs:
               # ("command not found" after upgrade). Ship 0755 in the archive so both
               # the curl|sh installer and `nub upgrade` get an executable binary.
               archive="nub-$platform.tar.gz"
-              (cd "$PKG" && tar --sort=name --mtime="@$ARCHIVE_MTIME" --owner=0 --group=0 --numeric-owner --mode='u+rwX,go+rX,go-w' -cf - bin runtime share | gzip -n > "$GITHUB_WORKSPACE/release-archives/$archive")
+              (cd "$PKG" && tar --sort=name --mtime="@$ARCHIVE_MTIME" --owner=0 --group=0 --numeric-owner --mode='u+rwX,go+rX,go-w' -cf - bin runtime share/licenses/nub | gzip -n > "$GITHUB_WORKSPACE/release-archives/$archive")
             fi
             (cd release-archives && sha256sum "$archive" > "$archive.sha256")
             # Prove the aliases are in the archive as shipped — a symlink entry on

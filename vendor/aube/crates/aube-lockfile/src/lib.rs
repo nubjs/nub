@@ -605,8 +605,10 @@ pub fn dep_type_label(dt: DepType) -> &'static str {
 /// Shared by the pnpm writer and the resolver's `workspace:` alias
 /// rewrite, which has to synthesize the same importer-relative target
 /// the writer would later render.
+///
+/// An absolute target stays. It has no relative path from another Windows drive.
 pub fn link_from_importer(importer_path: &str, target_posix: &str) -> String {
-    if importer_path == "." {
+    if importer_path == "." || std::path::Path::new(target_posix).has_root() {
         return target_posix.to_string();
     }
     let from: Vec<&str> = importer_path
@@ -995,7 +997,8 @@ impl LockedPackage {
 
     /// What a listing of `importer`'s dependencies prints as the version: the
     /// recorded one, else where the package comes from (`link:../react`), as pnpm
-    /// prints it. A stand-in that is no version, like Bun's, says that itself.
+    /// prints it, without its credentials. A stand-in that is no version, like Bun's,
+    /// says that itself.
     pub fn version_label(&self, importer: &str) -> Cow<'_, str> {
         match &self.local_source {
             Some(source)
@@ -1007,7 +1010,10 @@ impl LockedPackage {
                         let target = link_from_importer(importer, &source.pnpm_path());
                         format!("link:{target}")
                     }
-                    _ => aube_util::url::without_login(&source.pnpm_specifier()).into_owned(),
+                    _ => {
+                        let source = source.pnpm_specifier();
+                        aube_util::url::redact_query(&aube_util::url::without_login(&source))
+                    }
                 })
             }
             _ => Cow::Borrowed(&self.version),
@@ -1348,6 +1354,20 @@ mod locked_package_tests {
         dep.version = "0.0.0".to_string();
         dep.version_unrecorded = false;
         assert_eq!(dep.version_label("."), "0.0.0");
+
+        let tarball = LocalSource::RemoteTarball(RemoteTarballSource {
+            url: "https://h.example/dep.tgz?token=secret&v=1".to_string(),
+            integrity: String::new(),
+            git_hosted: false,
+        });
+        for (source, listed) in [
+            (tarball, "https://h.example/dep.tgz?token=***&v=1"),
+            (LocalSource::Link("dep".into()), "link:../../dep"),
+            (LocalSource::Link("/opt/dep".into()), "link:/opt/dep"),
+        ] {
+            let dep = LockedPackage::without_version("dep", source);
+            assert_eq!(dep.version_label("packages/app"), listed);
+        }
     }
 
     #[test]

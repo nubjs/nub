@@ -1470,6 +1470,51 @@ async fn a_version_held_for_another_peer_is_no_dependency_of_the_project() {
     }
 }
 
+/// `wrap` and the `lib` below it peer on `backend` with ranges that exclude each other,
+/// so a project that has none holds a version for each. Its `wrap` then has the key of
+/// the one in a project that depends on `backend@2.0.0`, which leads to that alone.
+#[tokio::test]
+async fn a_shared_key_leads_to_the_version_it_names() {
+    let mut wrap = required_peer("wrap", "backend", "^2.0.0");
+    let meta = wrap.versions.get_mut("1.0.0").unwrap();
+    meta.dependencies
+        .insert("lib".to_string(), "1.0.0".to_string());
+    let mut resolver = resolver([
+        ("lib".to_string(), required_peer("lib", "backend", "^1.0.0")),
+        ("wrap".to_string(), wrap),
+        pkg("outer", "1.0.0", &[], &[("wrap", "1.0.0")]),
+        (
+            "backend".to_string(),
+            make_packument("backend", &["1.0.0", "2.0.0"], "2.0.0"),
+        ),
+    ]);
+    let none: &[(&str, &str)] = &[("outer", "1.0.0")];
+    let one: &[(&str, &str)] = &[("backend", "1.0.0"), ("outer", "1.0.0")];
+    let two: &[(&str, &str)] = &[("backend", "2.0.0"), ("outer", "1.0.0")];
+    for deps in [[none, one, two], [two, one, none]] {
+        let deps = [
+            ("packages/a", deps[0]),
+            ("packages/b", deps[1]),
+            ("packages/c", deps[2]),
+        ];
+        let locked = members(&mut resolver, &deps).await;
+        let graph = relock(&mut resolver, &deps, Some(locked.clone())).await;
+
+        for (run, graph) in [("fresh", locked), ("relocked", graph)] {
+            for (importer, deps) in deps {
+                let backend = if deps == one { "1.0.0" } else { "2.0.0" };
+                let mut key = direct(&graph, importer, "outer").unwrap().to_string();
+                for (name, below) in [("outer", "wrap"), ("wrap", "lib"), ("lib", "backend")] {
+                    let named = format!("{name}@1.0.0(backend@{backend})");
+                    assert_eq!(key, named, "{run}, {importer} with {deps:?}");
+                    key = format!("{below}@{}", graph.packages[&key].dependencies[below]);
+                }
+                assert_eq!(key, format!("backend@{backend}"), "{run}, {importer}");
+            }
+        }
+    }
+}
+
 /// The package above `host` has the peer, out of range. pnpm binds that one and looks
 /// for no other, so a registry without a version in range is no error.
 #[tokio::test]

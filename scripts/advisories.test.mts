@@ -4,8 +4,9 @@
 // Run: node --test scripts/advisories.test.mts
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { join } from "node:path";
 import { readFileSync } from "node:fs";
-import { findings, lockedVersions, registryCrates, report, type Package, type Vuln } from "./advisories.mts";
+import { findings, lockedVersions, report, upstreamCrates, type Package, type Vuln } from "./advisories.mts";
 import { vendoredRuntimePackages } from "./vendored-runtime.mts";
 
 const crate = (name: string, version: string, lockfile: string): Package => ({ ecosystem: "crates.io", name, version, lockfiles: [lockfile] });
@@ -36,9 +37,11 @@ void test("an advisory is reported once, whichever databases, versions and lockf
   assert.equal(
     report(found),
     [
-      "block-buffer 0.12.0 (Cargo.lock), 0.12.1 (vendor/aube/Cargo.lock)",
+      "block-buffer 0.12.0 (Cargo.lock)",
       "  About GHSA-aaaa",
       "    fixed in 0.12.1, https://osv.dev/vulnerability/GHSA-aaaa",
+      "",
+      "block-buffer 0.12.0 (Cargo.lock), 0.12.1 (vendor/aube/Cargo.lock)",
       "  About RUSTSEC-2",
       "    fixed in 0.12.2, https://osv.dev/vulnerability/RUSTSEC-2",
       "",
@@ -46,17 +49,25 @@ void test("an advisory is reported once, whichever databases, versions and lockf
   );
 });
 
-void test("reads registry crates from cargo tree, and not this repository's own", () => {
+void test("reads crates from cargo tree, the ones copied into vendor/ too, but not Nub's own", () => {
+  const root = join("/home", "me", "nub");
   const tree = [
-    "nub-core v0.11.7 (/home/runner/work/nub/nub/crates/nub-core)",
+    `nub-core v0.11.7 (${join(root, "crates", "nub-core")})`,
+    `nub-core v0.11.7 (${join(root, "crates", "nub-core")}) (*)`,
     "zstd-sys v2.1.3+zstd.1.5.7",
     "serde_derive v1.0.228 (proc-macro)",
     "zstd-sys v2.1.3+zstd.1.5.7 (*)",
     "serde_derive v1.0.228 (proc-macro) (*)",
-    "aube-util v2.2.9 (/home/runner/work/nub/nub/vendor/aube/crates/aube-util) (*)",
+    `libsui v0.16.4 (${join(root, "vendor", "libsui")})`,
+    `aube-util v2.2.9 (${join(root, "vendor", "aube", "crates", "aube-util")}) (*)`,
     "",
   ].join("\n");
-  assert.deepEqual(registryCrates(tree), ["zstd-sys 2.1.3+zstd.1.5.7", "serde_derive 1.0.228"]);
+  assert.deepEqual(upstreamCrates(tree, join(root, "crates")), [
+    "zstd-sys 2.1.3+zstd.1.5.7",
+    "serde_derive 1.0.228",
+    "libsui 0.16.4",
+    "aube-util 2.2.9",
+  ]);
 });
 
 void test("reads a vendored npm package's version from nub.lock, and refuses one that isn't there", () => {

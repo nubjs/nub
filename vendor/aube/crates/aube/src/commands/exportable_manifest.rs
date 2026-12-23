@@ -90,7 +90,8 @@ pub(crate) struct PublishRegistry {
 /// A registry that is set for the scope, in `publishConfig` or in the
 /// configuration, comes before `--registry`, as in npm, pnpm 10, 11 and 12: a
 /// private package must not reach another registry because of an option meant for
-/// the rest of a workspace.
+/// the rest of a workspace. An option that repeats `publishConfig.registry` changes
+/// nothing.
 pub(crate) fn publish_registry(
     manifest: Option<&PackageJson>,
     name: &str,
@@ -107,14 +108,19 @@ pub(crate) fn publish_registry(
     let scope = name.split_once('/').map(|(scope, _)| scope);
     let scope = scope.filter(|scope| scope.starts_with('@'));
     let own = scope.and_then(|scope| named(&format!("{scope}:registry")));
-    let configured = scope.and_then(|scope| config.scoped_registry(scope));
+    // The route that installs of `jsr:` packages take is no place to publish to.
+    let configured = scope
+        .and_then(|scope| config.scoped_registry(scope))
+        .filter(|url| *url != aube_registry::jsr::JSR_DEFAULT_REGISTRY);
+    let general = named("registry").map(normalize_registry_url_pub);
+    let typed = typed.filter(|url| general != Some(normalize_registry_url_pub(url)));
     let (url, scope_set_in) = match (own, typed, configured) {
         (Some(own), ..) => (own, Some("`publishConfig`")),
         (None, Some(_), Some(configured)) => (configured, Some("the configuration")),
         (None, Some(typed), None) => (typed, None),
         (None, None, _) => {
-            let url = named("registry").unwrap_or_else(|| config.registry_for(name));
-            (url, None)
+            let url = general.as_deref();
+            (url.unwrap_or_else(|| config.registry_for(name)), None)
         }
     };
     PublishRegistry {
@@ -501,6 +507,10 @@ mod tests {
         assert_eq!(registry("@private/ui", none(), Some(typed)), configured);
         assert_eq!(registry("@private/ui", both(), Some(typed)), configured);
         assert_eq!(registry("@private/ui", both(), None), general);
+        // The option repeats `publishConfig.registry`.
+        assert_eq!(registry("@private/ui", both(), Some(general)), general);
+        let unslashed = general.trim_end_matches('/');
+        assert_eq!(registry("@private/ui", both(), Some(unslashed)), general);
         let key = serde_json::json!({ "@private:registry": own });
         assert_eq!(registry("@private/ui", key, Some(typed)), own);
     }

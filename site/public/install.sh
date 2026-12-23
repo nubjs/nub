@@ -182,11 +182,12 @@ info "Installing nub ${display_version} for ${target}..."
 
 mkdir -p "$bin_dir" || error "Failed to create install directory: $bin_dir"
 
-# Download the per-platform archive and extract it into the install dir. nub is a
+# Download the per-platform archive and install what is in it. nub is a
 # single self-contained binary that embeds its runtime (preload + vendored
 # node_modules + native addon) and JIT-extracts it to ~/.cache/nub on first run.
-# The archive ships bin/ plus a vestigial empty runtime/ (kept only to satisfy the
-# sidecar-era `nub upgrade`; the binary ignores ~/.nub/runtime — see release.yml).
+# The archive ships bin/, the license files in share/licenses/nub/, and a vestigial
+# empty runtime/ (kept only to satisfy the sidecar-era `nub upgrade`; the binary
+# ignores ~/.nub/runtime — see release.yml).
 # (Windows is handled by install.ps1 above, so $target is always darwin/linux.)
 archive_name="nub-${target}.tar.gz"
 url="https://github.com/nubjs/nub/releases/download/${release_tag}/${archive_name}"
@@ -212,25 +213,34 @@ if [[ "$actual_sha256" != "$expected_sha256" ]]; then
     error "Checksum mismatch for $url (expected $expected_sha256, got $actual_sha256). Refusing to install a corrupt or mismatched archive."
 fi
 
+# Unpack to the side and copy the files from there. NUB_INSTALL_DIR can be a shared
+# directory such as ~/.local, and tar straight into it would reset the mode of its
+# bin/ and share/, and replace one that is a symlink with a directory.
+unpacked="$tmp_dir/unpacked"
+mkdir "$unpacked" && tar -xzf "$tmp_archive" -C "$unpacked" ||
+    error "Failed to extract nub archive from: $url"
+[[ -f "$unpacked/bin/nub" ]] || error "Archive did not contain bin/nub"
+
 # Replace any prior nub artifacts for a clean upgrade. In the default ~/.nub —
 # which nub owns outright — drop the whole bin/ and a stale runtime/ from a
 # pre-single-binary install. A user-supplied NUB_INSTALL_DIR may hold unrelated
-# files, so there remove only the executables we wrote. Then extract bin/.
+# files, so there remove only the executables we wrote.
 if [[ "$install_dir" == "$default_install_dir" ]]; then
     rm -rf "${install_dir:?}/bin" "${install_dir:?}/runtime"
 else
     rm -f "${bin_dir:?}/nub" "${bin_dir:?}/nubx" "${bin_dir:?}/nubr"
 fi
-tar -xzf "$tmp_archive" -C "$install_dir" ||
-    error "Failed to extract nub archive from: $url"
-
-[[ -f "$exe" ]] || error "Archive did not contain bin/nub"
+for dir in bin share/licenses/nub runtime; do
+    [[ -n $(ls -A "$unpacked/$dir" 2>/dev/null) ]] || continue
+    mkdir -p "$install_dir/$dir" && cp -R "$unpacked/$dir/." "$install_dir/$dir/" ||
+        error "Failed to install $dir/ to $install_dir"
+done
 chmod +x "$exe" || error "Failed to set permissions on $exe"
 
 # `nubx` and `nubr` are the same binary as `nub`, dispatched on argv[0] (cli.rs
 # reads args_os()[0].file_stem(): "nubx" -> exec, "nubr" -> the unified runner).
 # The release archive carries each alias as a relative symlink beside bin/nub,
-# which tar restored above. Recreate them anyway: an archive from before they
+# which cp -R kept as one. Recreate them anyway: an archive from before they
 # shipped has none, and `-f` makes this idempotent across reinstall/upgrade.
 # Relative target keeps it valid if ~/.nub moves.
 for alias in nubx nubr; do
