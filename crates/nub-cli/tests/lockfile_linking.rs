@@ -11582,6 +11582,55 @@ fn a_patched_peer_is_recorded_as_the_projects_pnpm_records_it() {
     }
 }
 
+/// A package can be installed under the name of another one, which a patch of either
+/// leaves alone.
+#[test]
+fn a_patch_stays_with_its_package_when_another_has_its_name() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "even@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "odd@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "takes@1.0.0",
+            peers: &["another@1.0.0"],
+            ..Default::default()
+        },
+    ]);
+    for patched in ["even", "odd"] {
+        let project = registry.project();
+        let root = json!({ "name": "root", "private": true, "packageManager": "pnpm@11.29.1",
+            "dependencies": { "odd": "npm:even@1.0.0", "another": "npm:odd@1.0.0",
+                "takes": "1.0.0" } });
+        project.write("package.json", &root.to_string());
+        let yaml = format!("patchedDependencies:\n  {patched}@1.0.0: some.patch\n");
+        project.write("pnpm-workspace.yaml", &yaml);
+        let patch = "--- /dev/null\n+++ b/patched.txt\n@@ -0,0 +1 @@\n+patched\n";
+        project.write("some.patch", patch);
+        project.nub(&["install"]);
+
+        let lockfile = project.read("pnpm-lock.yaml");
+        let (_, rest) = lockfile.split_once("(patch_hash=").unwrap();
+        let hash = format!("(patch_hash={})", rest.split(')').next().unwrap());
+        let key = |name| match name == patched {
+            true => format!("{name}@1.0.0{hash}"),
+            false => format!("{name}@1.0.0"),
+        };
+        let (even, odd) = (key("even"), key("odd"));
+        for package in [&even, &odd, &format!("takes@1.0.0({odd})")] {
+            assert!(
+                lockfile.contains(&format!("\n  {package}:")),
+                "{package} with {patched} patched:\n{lockfile}"
+            );
+        }
+        project.nub(&["install", "--frozen-lockfile"]);
+    }
+}
+
 #[test]
 fn an_update_leaves_what_the_project_ignores_by_pattern() {
     let registry = two_releases_of_each();

@@ -7258,6 +7258,45 @@ fn a_long_suffix_is_hashed_as_pnpm_hashes_it() {
     }
 }
 
+// The hash is of the suffix as the lockfile spells it, which has a folder's path. Each
+// of the three writes these for `both`, with `p` patched and not.
+#[test]
+fn a_long_suffix_is_hashed_with_the_path_of_a_folder() {
+    let mut kit = mk_locked("kit", "1.0.0", &[], &[]);
+    let source = LocalSource::Directory("kit".into());
+    let tail = source.dep_path("kit").replacen("kit@", "", 1);
+    kit.dep_path = format!("kit@{tail}");
+    kit.local_source = Some(source);
+    let graph = root_graph(
+        vec![
+            kit,
+            mk_locked("p", "1.0.0", &[], &[]),
+            mk_locked("both", "1.0.0", &[], &[("kit", "*"), ("p", "*")]),
+        ],
+        &[("kit", &tail), ("p", "1.0.0"), ("both", "1.0.0")],
+    );
+    let patch = "e95ef33fedf73a6bf860abe96f72237fb5525ded79405c0e9bdd0a6be326319c";
+    for (patched, hash) in [
+        (false, "627577d6d62c046778120df452e13271"),
+        (true, "eeb7206c2de2d0c636b86bc990bac843"),
+    ] {
+        let mut graph = graph.clone();
+        if patched {
+            let hashes = &mut graph.patched_dependency_hashes;
+            hashes.insert("p@1.0.0".to_string(), patch.to_string());
+        }
+        let options = PeerContextOptions {
+            peers_suffix_max_length: 10,
+            ..PeerContextOptions::default()
+        };
+        let out = apply_peer_contexts(graph, &options);
+        let key = format!("both@1.0.0({hash})");
+        let keys = out.packages.keys();
+        assert!(out.packages.contains_key(&key), "{key} not in {keys:?}");
+        assert_edges_resolve(&out);
+    }
+}
+
 // Default cap leaves the nested form byte-identical to pre-cap output.
 // Regression guard: the wiring must not change behavior when the cap
 // isn't hit — which is the overwhelmingly common case.
