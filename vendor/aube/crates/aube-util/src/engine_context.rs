@@ -51,6 +51,24 @@ impl CliSupportedArchitectures {
     }
 }
 
+/// What `add` writes to `package.json` where package managers differ (measured
+/// on pnpm 10.34, 11.29 and 12.30, npm 11.20 and Bun 1.4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AddConvention {
+    /// A dependency the project has, named without a version, keeps what it
+    /// declares. For a range, the version picked is saved behind the range's
+    /// own operator.
+    #[default]
+    Pnpm,
+    /// Such a dependency moves to the newest version its range admits. The
+    /// version picked is saved behind the save prefix, unless that reaches
+    /// further than the range.
+    Npm,
+    /// Such a dependency moves to its latest version. A range is saved as typed.
+    /// Yarn's way too.
+    Bun,
+}
+
 /// Which project `.npmrc` files a command inside a workspace reads. Every
 /// package manager reads the workspace root's `.npmrc`, whichever member a
 /// command targets; they disagree on whether the `.npmrc` of the package the
@@ -473,27 +491,9 @@ pub struct EngineContext {
     /// [`Embedder::user_agent`]: crate::identity::Embedder::user_agent
     pub lifecycle_user_agent_product: Option<String>,
 
-    /// Whether a bare *exact* version on `add` (`add pkg@1.2.3`, or a bare
-    /// `add pkg` that resolves to a concrete version) is saved to
-    /// `package.json` with the configured `save-prefix` applied (e.g.
-    /// `"^1.2.3"`) rather than the literal version (`"1.2.3"`). `false`
-    /// (default) preserves upstream aube/pnpm behavior: pnpm and bun write the
-    /// user-typed bare version verbatim, so standalone aube (a pnpm drop-in)
-    /// does too. An embedder mirroring an **npm** incumbent sets this `true`,
-    /// because real `npm install pkg@1.2.3` applies its `save-prefix` default
-    /// (`^`) and writes `"^1.2.3"`.
-    ///
-    /// This gates ONLY the bare-exact-version path. An explicit *range*
-    /// (`add pkg@^1`, `add pkg@~1.2`, `add pkg@>=1`) is always preserved
-    /// verbatim on every PM, and `--save-exact` (or `save-exact=true`) always
-    /// pins the bare version regardless of this posture. The prefix applied is
-    /// the resolved `save-prefix` (honoring `.npmrc` `save-prefix` /
-    /// `save-exact`), so a custom `save-prefix=~` yields `"~1.2.3"`.
-    ///
-    /// Embedder-fixed per invocation: the host derives it from the project's
-    /// incumbent PM, exactly like [`read_branded_pnpm_config`](Self::read_branded_pnpm_config)
-    /// and the other incumbent-keyed read postures. aube assigns no policy.
-    pub npm_save_prefix_on_bare_exact: bool,
+    /// Whose way `add` writes `package.json`. An embedder derives it from the
+    /// package manager of the project.
+    pub add_convention: AddConvention,
 
     /// Whether pnpm's `namedRegistries` alias→URL routing is active — a dep
     /// spec like `"@work/constants": "work:1.x.x"` resolves from the aliased
@@ -637,7 +637,7 @@ impl Default for EngineContext {
             runtime_node_bin: None,
             runtime_node_version: None,
             lifecycle_user_agent_product: None,
-            npm_save_prefix_on_bare_exact: false,
+            add_convention: AddConvention::default(),
             named_registries_enabled: false,
             embedder_package_extensions: None,
             bundled_package_extensions: None,
@@ -711,7 +711,7 @@ mod tests {
         assert_eq!(ctx.runtime_node_bin, None);
         assert_eq!(ctx.runtime_node_version, None);
         assert_eq!(ctx.lifecycle_user_agent_product, None);
-        assert!(!ctx.npm_save_prefix_on_bare_exact);
+        assert_eq!(ctx.add_convention, AddConvention::Pnpm);
         assert!(!ctx.named_registries_enabled);
         assert_eq!(ctx.embedder_package_extensions, None);
         assert!(ctx.bundled_package_extensions.is_none());

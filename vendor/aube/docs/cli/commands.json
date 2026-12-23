@@ -836,6 +836,21 @@
             "global": false
           },
           {
+            "name": "save-prod",
+            "usage": "-P --save-prod",
+            "help": "Add to `dependencies`.",
+            "help_long": "Add to `dependencies`.\n\nThat is where a new package goes anyway. A dependency the project already has stays in its section unless a flag names another one, so this moves one there from `devDependencies` or `optionalDependencies`.",
+            "help_first_line": "Add to `dependencies`.",
+            "short": [
+              "P"
+            ],
+            "long": [
+              "save-prod"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
             "name": "allow-build",
             "usage": "--allow-build=<PKG>",
             "help": "Pre-approve a dependency's lifecycle scripts as part of the add.",

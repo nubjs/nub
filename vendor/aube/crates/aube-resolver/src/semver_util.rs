@@ -73,6 +73,27 @@ pub fn pick_version_for_add<'a>(
     range: &str,
     minimum_release_age: Option<&crate::MinimumReleaseAge>,
 ) -> PickResult<'a> {
+    pick_direct_version(
+        packument,
+        registry_name,
+        range,
+        minimum_release_age,
+        None,
+        false,
+    )
+}
+
+/// [`pick_version_for_add`] as a resolve picks for a dependency of the project:
+/// the `locked` version stays when the range admits it, and `lowest` is for the
+/// resolution modes that take the lowest version.
+pub fn pick_direct_version<'a>(
+    packument: &'a Packument,
+    registry_name: &str,
+    range: &str,
+    minimum_release_age: Option<&crate::MinimumReleaseAge>,
+    locked: Option<&str>,
+    lowest: bool,
+) -> PickResult<'a> {
     let cutoff = minimum_release_age.and_then(|m| m.cutoff());
     let range = registry_alias_range(range);
     let strict = minimum_release_age.is_some_and(|m| m.strict);
@@ -89,8 +110,8 @@ pub fn pick_version_for_add<'a>(
     pick_version(
         packument,
         range,
-        None,
-        false,
+        locked,
+        lowest,
         cutoff.as_deref(),
         None,
         strict,

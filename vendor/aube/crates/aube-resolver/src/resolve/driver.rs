@@ -1019,6 +1019,20 @@ impl<'a> ResolveDriver<'a> {
             return Err(self.workspace_pkg_not_found(&task, &name));
         }
 
+        // The lockfile records the specifier the task was made from, so narrowing
+        // the range here makes every way to settle it agree on the version.
+        if task.is_root
+            && task.lockfile_override_specifier.is_none()
+            && let Some(picked) = self
+                .resolver
+                .picked_versions
+                .get(&task.importer)
+                .and_then(|picked| picked.get(&task.name))
+            && version_satisfies(picked, &task.range)
+        {
+            task.range = picked.clone();
+        }
+
         if self.try_sibling_dedupe(&mut task) {
             return Ok(());
         }

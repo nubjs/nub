@@ -2,6 +2,7 @@ pub(crate) mod build_flags;
 mod filtered;
 mod global;
 mod manifest;
+mod request;
 mod rollback;
 mod spec;
 mod supply_chain;
@@ -11,7 +12,7 @@ use build_flags::{
     apply_allow_build_flags, apply_deny_build_flags, parse_allow_build_value,
     parse_deny_build_value, reject_conflicting_build_flags,
 };
-use manifest::{AddManifestOptions, flag_pair, update_manifest_for_add};
+use manifest::{AddManifestOptions, Picks, flag_pair, update_manifest_for_add};
 use miette::{Context, IntoDiagnostic, miette};
 
 /// Options for embedders that need npm-style `install(dir, { add })`
@@ -100,6 +101,19 @@ pub(super) fn apply_add_lifecycle(
     Ok(())
 }
 
+/// Have the chained install take the versions `add` picked for the project at
+/// `project_dir`.
+fn install_picks(
+    opts: &mut install::InstallOptions,
+    lock: &super::project_lock::ProjectLock,
+    project_dir: &std::path::Path,
+    picks: Picks,
+) -> miette::Result<()> {
+    let importer = super::workspace_importer_path(lock.project_dir(), project_dir)?;
+    opts.picked_versions.insert(importer, picks);
+    Ok(())
+}
+
 /// Resolve, save, and install packages in an explicitly selected project.
 ///
 /// This is the in-process counterpart to [`run`] for embedders. It holds the
@@ -144,12 +158,31 @@ pub(crate) async fn add_to_project_with_overrides(
     let mutation_result = install::control::scope(options.control.clone(), async {
         tokio::select! {
             biased;
-            _ = mutation_control.cancelled() => mutation_control.check_cancelled(),
+            _ = mutation_control.cancelled() => {
+                mutation_control.check_cancelled().map(|()| Picks::new())
+            }
             result = async {
+                let manifest_options = AddManifestOptions {
+                    save_dev: options.save_dev,
+                    save_exact: options.save_exact.then_some(true),
+                    save_optional: options.save_optional,
+                    save_peer: options.save_peer,
+                    save_prod: false,
+                    save_types: Some(false),
+                    network_mode: if options.offline {
+                        aube_registry::NetworkMode::Offline
+                    } else {
+                        aube_registry::NetworkMode::Online
+                    },
+                    save_catalog: None,
+                    workspace_protocol_override: None,
+                    setting_overrides: setting_overrides.clone(),
+                    convention: aube_util::engine_context().add_convention,
+                };
                 if !options.offline {
                     supply_chain::run_cli_name_gates(
                         lock.project_dir(),
-                        packages,
+                        &request::new_to_some([project_dir], packages, &manifest_options)?,
                         Default::default(),
                         crate::commands::add_supply_chain::LowDownloadPrompt::Host(
                             options.control.clone(),
@@ -158,35 +191,16 @@ pub(crate) async fn add_to_project_with_overrides(
                     )
                     .await?;
                 }
-                update_manifest_for_add(
-                    project_dir,
-                    packages,
-                    AddManifestOptions {
-                        save_dev: options.save_dev,
-                        save_exact: options.save_exact.then_some(true),
-                        save_optional: options.save_optional,
-                        save_peer: options.save_peer,
-                        save_types: Some(false),
-                        network_mode: if options.offline {
-                            aube_registry::NetworkMode::Offline
-                        } else {
-                            aube_registry::NetworkMode::Online
-                        },
-                        save_catalog: None,
-                        workspace_protocol_override: None,
-                        setting_overrides: setting_overrides.clone(),
-                    },
-                    false,
-                )
-                .await
+                update_manifest_for_add(project_dir, packages, manifest_options, false).await
             } => result,
         }
     })
     .await;
     let operation_result = match mutation_result {
         Err(error) => Err(error),
-        Ok(()) => {
+        Ok(picks) => {
             let mut install_options = install::InstallOptions::with_mode(install::FrozenMode::Fix);
+            install_picks(&mut install_options, &lock, project_dir, picks)?;
             install_options.project_dir = Some(project_dir.to_path_buf());
             install_options.set_ignore_scripts(options.ignore_scripts.then_some(true));
             install_options.run_dev_preinstall = true;
@@ -244,6 +258,13 @@ pub struct AddArgs {
     /// Add as optional dependency.
     #[usage(short = 'O', long)]
     pub save_optional: bool,
+    /// Add to `dependencies`.
+    ///
+    /// That is where a new package goes anyway. A dependency the project
+    /// already has stays in its section unless a flag names another one, so
+    /// this moves one there from `devDependencies` or `optionalDependencies`.
+    #[usage(short = 'P', long)]
+    pub save_prod: bool,
     /// Pre-approve a dependency's lifecycle scripts as part of the add.
     ///
     /// Writes `allowBuilds: { <pkg>: true }` into the workspace yaml
@@ -492,6 +513,7 @@ pub async fn run(
         global,
         save_dev,
         save_optional,
+        save_prod,
         save_exact,
         no_save_exact,
         save_peer,
@@ -692,9 +714,25 @@ pub async fn run(
         // full resolved graph (matching Bun's contract), with
         // concrete versions + transitives the OSV/downloads probes
         // wouldn't see at this stage.
+        let manifest_opts = AddManifestOptions {
+            save_dev,
+            save_exact,
+            save_optional,
+            save_peer,
+            save_prod,
+            save_types: flag_pair(save_types, no_save_types),
+            network_mode: aube_registry::NetworkMode::Online,
+            save_catalog: save_catalog_target,
+            workspace_protocol_override: flag_pair(
+                save_workspace_protocol,
+                no_save_workspace_protocol,
+            ),
+            setting_overrides: Vec::new(),
+            convention: aube_util::engine_context().add_convention,
+        };
         supply_chain::run_cli_name_gates(
             &cwd,
-            packages,
+            &request::new_to_some([cwd.as_path()], packages, &manifest_opts)?,
             crate::commands::add_supply_chain::ReputationOverrides {
                 similar_name: allow_similar_name,
                 new_name: allow_new_name,
@@ -705,26 +743,7 @@ pub async fn run(
         )
         .await?;
 
-        update_manifest_for_add(
-            &cwd,
-            packages,
-            AddManifestOptions {
-                save_dev,
-                save_exact,
-                save_optional,
-                save_peer,
-                save_types: flag_pair(save_types, no_save_types),
-                network_mode: aube_registry::NetworkMode::Online,
-                save_catalog: save_catalog_target,
-                workspace_protocol_override: flag_pair(
-                    save_workspace_protocol,
-                    no_save_workspace_protocol,
-                ),
-                setting_overrides: Vec::new(),
-            },
-            !no_save,
-        )
-        .await?;
+        let picks = update_manifest_for_add(&cwd, packages, manifest_opts, !no_save).await?;
 
         // 4. Run install. It re-reads the mutated package.json, runs the
         // resolver (reusing locked entries for unchanged specs), writes the
@@ -745,6 +764,7 @@ pub async fn run(
         let mut install_opts = install::InstallOptions::with_mode(super::chained_frozen_mode(
             install::FrozenMode::Fix,
         ));
+        install_picks(&mut install_opts, &lock, &cwd, picks)?;
         apply_dangerously_allow_all_builds(&mut install_opts, dangerously_allow_all_builds);
         install_opts.set_ignore_scripts(ignore_scripts);
         install_opts.run_dev_preinstall = true;

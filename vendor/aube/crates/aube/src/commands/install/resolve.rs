@@ -77,6 +77,8 @@ pub(super) struct LockfileOnlyInput<'a> {
     pub ws_package_versions: &'a HashMap<String, String>,
     pub write_lockfile: bool,
     pub rewrite_lockfile: bool,
+    pub picked_versions:
+        &'a std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
     pub prog_ref: Option<&'a InstallProgress>,
 }
 
@@ -114,6 +116,7 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
         ws_package_versions,
         write_lockfile,
         rewrite_lockfile,
+        picked_versions,
         prog_ref,
     } = input;
 
@@ -320,7 +323,8 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
             cache_full_packuments: true,
         },
         read_package_hook,
-    );
+    )
+    .with_picked_versions(picked_versions.clone());
     let mut graph = if has_workspace {
         resolver
             .resolve_workspace(manifests, existing_for_resolver, ws_package_versions)

@@ -1,9 +1,12 @@
 use super::AddArgs;
+use super::request::{Request, is_from_registry, place};
 use super::spec::{ParsedPkgSpec, parse_pkg_spec};
 use crate::commands::catalogs::{
     CatalogRewrite, CatalogUpsert, decide_add_rewrite, range_compatible,
 };
+use crate::commands::specifier::{self, Asked};
 use aube_settings::resolved::CatalogMode;
+use aube_util::AddConvention;
 use miette::{Context, IntoDiagnostic, miette};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -15,6 +18,7 @@ pub(super) struct AddManifestOptions {
     pub(super) save_exact: Option<bool>,
     pub(super) save_optional: bool,
     pub(super) save_peer: bool,
+    pub(super) save_prod: bool,
     /// `None` follows the `saveTypes` setting.
     pub(super) save_types: Option<bool>,
     pub(super) network_mode: aube_registry::NetworkMode,
@@ -32,6 +36,7 @@ pub(super) struct AddManifestOptions {
     pub(super) workspace_protocol_override: Option<bool>,
     /// Highest-precedence settings supplied by an embedding host.
     pub(super) setting_overrides: Vec<(String, String)>,
+    pub(super) convention: AddConvention,
 }
 
 impl AddManifestOptions {
@@ -41,6 +46,7 @@ impl AddManifestOptions {
             save_exact: flag_pair(args.save_exact, args.no_save_exact),
             save_optional: args.save_optional,
             save_peer: args.save_peer,
+            save_prod: args.save_prod,
             save_types: flag_pair(args.save_types, args.no_save_types),
             network_mode: aube_registry::NetworkMode::Online,
             save_catalog: args.save_catalog_name.clone().or_else(|| {
@@ -55,6 +61,27 @@ impl AddManifestOptions {
                 args.no_save_workspace_protocol,
             ),
             setting_overrides: Vec::new(),
+            convention: aube_util::engine_context().add_convention,
+        }
+    }
+}
+
+#[cfg(test)]
+impl AddManifestOptions {
+    /// No flag given.
+    pub(super) fn for_test() -> Self {
+        Self {
+            save_dev: false,
+            save_exact: None,
+            save_optional: false,
+            save_peer: false,
+            save_prod: false,
+            save_types: Some(false),
+            network_mode: aube_registry::NetworkMode::Online,
+            save_catalog: None,
+            workspace_protocol_override: None,
+            setting_overrides: Vec::new(),
+            convention: AddConvention::Pnpm,
         }
     }
 }
@@ -88,49 +115,6 @@ pub(super) fn flag_pair(on: bool, off: bool) -> Option<bool> {
         (true, _) => Some(true),
         (_, true) => Some(false),
         _ => None,
-    }
-}
-
-/// Scrub `name` from every dependency section, then write `specifier`
-/// into the section(s) the `--save-*` flags select. Shared by all four
-/// manifest-write paths (registry, linked-workspace, git, file/link)
-/// so the section-routing rules live in exactly one place.
-///
-/// `--save-peer` matches pnpm: the package lands in BOTH
-/// `peerDependencies` (the downstream contract) AND `devDependencies`
-/// (so the local project actually installs it) — pnpm's
-/// `getSaveType` maps `savePeer` to `devDependencies` and writes the
-/// peer entry on top, regardless of whether `--save-dev` was also
-/// passed. The peer section is therefore not scrubbed when
-/// `--save-peer` is set, and the dev section is scrubbed only when we
-/// are not about to re-add to it.
-fn place_dep_in_manifest(
-    manifest: &mut aube_manifest::PackageJson,
-    name: &str,
-    specifier: String,
-    opts: &AddManifestOptions,
-) {
-    manifest.dependencies.remove(name);
-    manifest.optional_dependencies.remove(name);
-    if !opts.save_peer {
-        manifest.peer_dependencies.remove(name);
-    }
-    if !opts.save_peer && !opts.save_dev {
-        manifest.dev_dependencies.remove(name);
-    }
-
-    let dep_name = name.to_string();
-    if opts.save_peer {
-        manifest
-            .peer_dependencies
-            .insert(dep_name.clone(), specifier.clone());
-        manifest.dev_dependencies.insert(dep_name, specifier);
-    } else if opts.save_dev {
-        manifest.dev_dependencies.insert(dep_name, specifier);
-    } else if opts.save_optional {
-        manifest.optional_dependencies.insert(dep_name, specifier);
-    } else {
-        manifest.dependencies.insert(dep_name, specifier);
     }
 }
 
@@ -189,12 +173,17 @@ fn has_bundled_types(version: &serde_json::Value) -> bool {
         || exports_have_types(root)
 }
 
+/// The version picked for each dependency saved with a range made from it. The
+/// range may admit newer ones, so the install that follows has to be told.
+pub(super) type Picks = BTreeMap<String, String>;
+
 pub(super) async fn update_manifest_for_add(
     cwd: &Path,
     packages: &[String],
     opts: AddManifestOptions,
     print_updated: bool,
-) -> miette::Result<()> {
+) -> miette::Result<Picks> {
+    let convention = opts.convention;
     // Resolve settings (savePrefix, tag, catalogMode, link/save
     // workspace protocol) from .npmrc / workspace yaml. `catalog_mode`
     // decides whether a newly-added dep that already lives in the
@@ -218,6 +207,7 @@ pub(super) async fn update_manifest_for_add(
         registry_supports_time,
         cache_dir,
         save_types,
+        lowest_direct,
     ) = crate::commands::with_settings_ctx_and_cli(cwd, &opts.setting_overrides, |ctx| {
         let tag = aube_settings::resolved::tag(ctx);
         // `--save-exact` (CLI) OR a resolved `.npmrc`/env `save-exact=true`
@@ -254,6 +244,10 @@ pub(super) async fn update_manifest_for_add(
             aube_settings::resolved::registry_supports_time_field(ctx);
         let cache_dir = crate::commands::resolved_cache_dir_with_ctx(cwd, ctx);
         let save_types = aube_settings::resolved::save_types(ctx);
+        let lowest_direct = matches!(
+            crate::commands::install::resolve_resolution_mode(ctx),
+            aube_resolver::ResolutionMode::TimeBased | aube_resolver::ResolutionMode::LowestDirect
+        );
         (
             tag,
             prefix,
@@ -262,6 +256,7 @@ pub(super) async fn update_manifest_for_add(
             registry_supports_time_field,
             cache_dir,
             save_types,
+            lowest_direct,
         )
     });
     let workspace_settings_cwd = crate::dirs::find_workspace_yaml_root(cwd)
@@ -311,7 +306,8 @@ pub(super) async fn update_manifest_for_add(
     let mut parsed: Vec<_> = packages
         .iter()
         .map(|s| {
-            let mut spec = parse_pkg_spec(s)?;
+            let mut request = Request::new(&manifest, s, &opts)?;
+            let spec = &mut request.spec;
             // Replace the implicit default tag with the configured one
             // so that `aube add lodash` respects `tag=next` in .npmrc.
             // Only applies when the user didn't write an explicit version
@@ -327,7 +323,7 @@ pub(super) async fn update_manifest_for_add(
             {
                 spec.name = name;
             }
-            Ok::<_, miette::Report>(spec)
+            Ok::<_, miette::Report>(request)
         })
         .collect::<miette::Result<Vec<_>>>()?;
 
@@ -343,8 +339,9 @@ pub(super) async fn update_manifest_for_add(
     ) || matches!(opts.workspace_protocol_override, Some(true))
     {
         let workspace_versions = collect_workspace_versions(cwd);
-        for spec in &mut parsed {
-            if spec.linked_workspace_version.is_some() {
+        for request in &mut parsed {
+            let spec = &mut request.spec;
+            if request.kept.is_some() || spec.linked_workspace_version.is_some() {
                 continue;
             }
             // Only registry-shaped, non-aliased specs are eligible:
@@ -391,6 +388,48 @@ pub(super) async fn update_manifest_for_add(
         }
     }
 
+    // As in pnpm, a package the project gets without a version takes the range
+    // its workspace already uses. A catalog that lists it has a say first.
+    if convention == AddConvention::Pnpm {
+        let catalog = opts.save_catalog.as_deref().unwrap_or("default");
+        let catalog = workspace_catalogs.get(catalog);
+        let mut projects = None;
+        for (request, typed) in parsed.iter_mut().zip(packages) {
+            let spec = &mut request.spec;
+            if request.kept.is_none()
+                && *typed == spec.name
+                && spec.linked_workspace_version.is_none()
+                && catalog.is_none_or(|catalog| !catalog.contains_key(typed))
+                && let Some(range) = agreed_range(
+                    projects.get_or_insert_with(|| workspace_manifests(cwd)),
+                    typed,
+                )
+            {
+                spec.range = range;
+                request.agreed = true;
+            }
+        }
+    }
+
+    // A dependency that stays as it is needs its version only for the catalog
+    // and `@types` rules, which are about packages from the registry.
+    let such_rules =
+        save_types || opts.save_catalog.is_some() || !matches!(catalog_mode, CatalogMode::Manual);
+    let needs_version = |request: &Request| match request.kept.as_deref() {
+        Some(kept) => such_rules && is_from_registry(kept),
+        None => true,
+    };
+    // npm picks a version anew. The others keep the one the lockfile has.
+    let locked_versions = if convention != AddConvention::Npm
+        && parsed
+            .iter()
+            .any(|r| needs_version(r) && (r.agreed || r.spec.has_explicit_range))
+    {
+        locked_versions(cwd, &opts.setting_overrides)
+    } else {
+        BTreeMap::new()
+    };
+
     // Skip packument fetches for `workspace:*` / `workspace:^` /
     // `workspace:<range>` specs — they resolve against the local
     // workspace, not the registry. Same skip applies to git specs
@@ -411,8 +450,10 @@ pub(super) async fn update_manifest_for_add(
     let corgi_cache_dir = cache_dir.join("packuments-v1");
     let full_cache_dir = cache_dir.join("packuments-full-v1");
     let offline = opts.network_mode == aube_registry::NetworkMode::Offline;
-    for spec in &parsed {
-        if aube_util::pkg::is_workspace_spec(&spec.range)
+    for request in &parsed {
+        let spec = &request.spec;
+        if !needs_version(request)
+            || aube_util::pkg::is_workspace_spec(&spec.range)
             || spec.git_spec.is_some()
             || spec.local_spec.is_some()
             || spec.linked_workspace_version.is_some()
@@ -481,12 +522,23 @@ pub(super) async fn update_manifest_for_add(
     // `--save-types` candidates: (manifest key, registry name, installed version).
     let mut types_candidates: Vec<(String, String, String)> = Vec::new();
 
+    let mut picks = Picks::new();
+
     // Resolve each package and update manifest.
-    for (spec, orig) in parsed.iter().zip(packages.iter()) {
-        let pkg_name_for_manifest = spec.alias.as_deref().unwrap_or(&spec.name);
+    for (request, orig) in parsed.iter().zip(packages.iter()) {
+        let spec = &request.spec;
+        let pkg_name_for_manifest = request.key();
         // A later spec for the same name replaces the dependency, so it also
         // replaces (or drops) that name's `@types` candidate.
         types_candidates.retain(|(key, ..)| key != pkg_name_for_manifest);
+        picks.remove(pkg_name_for_manifest);
+
+        if let Some(kept) = request.kept.as_deref()
+            && !needs_version(request)
+        {
+            save_verbatim(&mut manifest, pkg_name_for_manifest, kept, &opts);
+            continue;
+        }
 
         // Workspace-protocol specs (`pkg@workspace:*`, `pkg@workspace:^`,
         // `pkg@workspace:1.2.0`) bypass the registry path entirely:
@@ -510,7 +562,7 @@ pub(super) async fn update_manifest_for_add(
         // dispatch the git branch on the next install. Catalog logic
         // is skipped (catalogs are for registry deps).
         if let Some(verbatim) = spec.git_spec.as_deref() {
-            apply_git_spec_to_manifest(&mut manifest, pkg_name_for_manifest, verbatim, &opts);
+            save_verbatim(&mut manifest, pkg_name_for_manifest, verbatim, &opts);
             continue;
         }
 
@@ -518,7 +570,7 @@ pub(super) async fn update_manifest_for_add(
         // as git: skip the registry, write the verbatim spec, let the
         // resolver dispatch the local branch on next install.
         if let Some(verbatim) = spec.local_spec.as_deref() {
-            apply_local_spec_to_manifest(&mut manifest, pkg_name_for_manifest, verbatim, &opts);
+            save_verbatim(&mut manifest, pkg_name_for_manifest, verbatim, &opts);
             continue;
         }
 
@@ -574,6 +626,22 @@ pub(super) async fn update_manifest_for_add(
             spec.range.clone()
         };
 
+        let asked = if spec.range == default_tag || packument.dist_tags.contains_key(&spec.range) {
+            Asked::Tag
+        } else if request.agreed {
+            Asked::Agreed(&spec.range)
+        } else {
+            Asked::Range(&spec.range)
+        };
+        // What the install keeps or picks for this range.
+        let (locked, lowest) = match asked {
+            Asked::Tag => (None, false),
+            Asked::Range(range) | Asked::Agreed(range) => (
+                highest_admitted(locked_versions.get(&spec.name), range),
+                lowest_direct,
+            ),
+        };
+
         // Version pick, shared with the `catalogMode` rewrite below — the
         // display version must match what will actually get installed, so
         // the same pick runs when the rewrite redirects resolution to the
@@ -592,11 +660,13 @@ pub(super) async fn update_manifest_for_add(
                 aube_resolver::PickResult::NoMatch | aube_resolver::PickResult::AgeGated(_) => None,
             }
         };
-        let resolved_version = match aube_resolver::pick_version_for_add(
+        let resolved_version = match aube_resolver::pick_direct_version(
             packument,
             &spec.name,
             &effective_range,
             minimum_release_age.as_ref(),
+            locked,
+            lowest,
         ) {
             aube_resolver::PickResult::Found(meta) => meta.version.clone(),
             // An age the registry gave us no way to check is a different
@@ -664,78 +734,37 @@ pub(super) async fn update_manifest_for_add(
             }
         };
 
-        // Build the specifier for package.json.
-        // Dist-tags (including "latest") are written as ^version — this matches pnpm's behavior
-        // where the lockfile records the resolved version, not the tag name.
-        // `--save-exact` drops the `^` so the manifest pins the resolved version.
-        //
-        // The `npm:` protocol must survive every branch: either the user wrote
-        // an alias (`foo@npm:real@range`), which produced `spec.alias`, or they
-        // used the bare form (`npm:real@range`), which leaves `alias` empty but
-        // keeps the prefix on `orig`. Both cases round-trip back as `npm:...`.
-        // `jsr:` is handled separately below, because the manifest form omits
-        // the name when the alias equals the JSR name (matching pnpm).
+        // An alias is saved with the package it stands for. Bun saves
+        // `npm:real@range` as typed, npm and pnpm without the prefix.
         let is_jsr = spec.jsr_name.is_some();
-        let needs_npm_prefix = !is_jsr && (spec.alias.is_some() || orig.starts_with("npm:"));
-        // A prerelease saves exact, as in pnpm: `^7.1.0-beta` also admits
-        // `7.1.0-dev.20261105.1`, because `dev` sorts after `beta`, and the
-        // install that follows re-resolves this range, so the caret would
-        // install a nightly the user never asked for.
-        let prefix = if node_semver::Version::parse(&resolved_version)
-            .is_ok_and(|version| version.is_prerelease())
-        {
-            ""
+        let needs_npm_prefix = !is_jsr
+            && (spec
+                .alias
+                .as_deref()
+                .is_some_and(|alias| alias != spec.name)
+                || convention == AddConvention::Bun
+                    && (spec.alias.is_some() || orig.starts_with("npm:")));
+        let manual_specifier = if let Some(kept) = &request.kept {
+            kept.clone()
         } else {
-            default_prefix.as_str()
-        };
-        // npm-incumbent save-prefix convention: `npm install pkg@1.2.3` applies
-        // its `save-prefix` default and writes `"^1.2.3"`, whereas pnpm/bun
-        // preserve the bare version. The embedder turns this on
-        // (`npm_save_prefix_on_bare_exact`) only under an npm incumbent; under
-        // pnpm/bun/nub-identity it stays off and the literal is preserved.
-        // Scope is exactly a BARE EXACT version the user supplied — an explicit
-        // range (`^1`, `~1.2`, `>=1`) never parses as a strict `Version`, so it
-        // is preserved verbatim. Dist-tags and `--save-exact` are handled by the
-        // other `pin_to_resolved` clauses; this one only catches the
-        // bare-exact-version add.
-        let bare_exact_npm_save_prefix = aube_util::engine_context().npm_save_prefix_on_bare_exact
-            && spec.has_explicit_range
-            && node_semver::Version::parse(&spec.range).is_ok();
-        let pin_to_resolved = spec.range == default_tag
-            || packument.dist_tags.contains_key(&spec.range)
-            || opts.save_exact == Some(true)
-            || bare_exact_npm_save_prefix;
-        // Dist-tags and `--save-exact` both resolve to a concrete version
-        // with the configured prefix (empty when `--save-exact`). Non-dist-tag
-        // explicit ranges (e.g. `lodash@^4`) are preserved as-is.
-        let manual_specifier = if let Some(jsr_name) = spec.jsr_name.as_deref() {
-            // jsr:<range> when the manifest key matches the JSR name (the
-            // default when the user didn't supply an alias); otherwise we
-            // embed the JSR name so the resolver can rebuild the npm-compat
-            // name on its next read.
-            let effective_range = if pin_to_resolved {
-                format!("{prefix}{resolved_version}")
-            } else {
-                spec.range.clone()
-            };
-            let alias_matches_jsr_name =
-                spec.alias.as_deref() == Some(jsr_name) || spec.alias.is_none();
-            if alias_matches_jsr_name {
-                format!("jsr:{effective_range}")
-            } else {
-                format!("jsr:{jsr_name}@{effective_range}")
+            let saved = specifier::saved(
+                convention,
+                asked,
+                request.declared.as_deref(),
+                &resolved_version,
+                &default_prefix,
+            );
+            match spec.jsr_name.as_deref() {
+                // The manifest form leaves out the name when the key is the
+                // JSR name. Otherwise the resolver needs it to rebuild the
+                // npm-compat name on its next read.
+                Some(jsr_name) if pkg_name_for_manifest != jsr_name => {
+                    format!("jsr:{jsr_name}@{saved}")
+                }
+                Some(_) => format!("jsr:{saved}"),
+                None if needs_npm_prefix => format!("npm:{}@{saved}", spec.name),
+                None => saved,
             }
-        } else if pin_to_resolved {
-            if needs_npm_prefix {
-                format!("npm:{}@{prefix}{resolved_version}", spec.name)
-            } else {
-                format!("{prefix}{resolved_version}")
-            }
-        } else if needs_npm_prefix {
-            // Preserve npm: protocol for aliases and bare-prefix specs.
-            format!("npm:{}@{}", spec.name, spec.range)
-        } else {
-            spec.range.clone()
         };
         // `--save-catalog` / `--save-catalog-name` short-circuits the
         // `catalogMode` decision: the user explicitly asked for the
@@ -823,7 +852,12 @@ pub(super) async fn update_manifest_for_add(
             format!("  + {pkg_name_for_manifest}@{display_version} (specifier: {specifier})"),
         );
 
-        place_dep_in_manifest(&mut manifest, pkg_name_for_manifest, specifier, &opts);
+        let range_is_typed = matches!((convention, asked), (AddConvention::Bun, Asked::Range(_)));
+        if request.kept.is_none() && !range_is_typed && !aube_util::pkg::is_catalog_spec(&specifier)
+        {
+            picks.insert(pkg_name_for_manifest.to_string(), resolved_version);
+        }
+        place(&mut manifest, pkg_name_for_manifest, specifier, &opts);
         if save_types && !is_jsr && !spec.name.starts_with("@types/") {
             types_candidates.push((
                 pkg_name_for_manifest.to_string(),
@@ -1009,7 +1043,7 @@ pub(super) async fn update_manifest_for_add(
         crate::commands::catalogs::apply_catalog_upserts(target, &catalog_upserts)?;
     }
 
-    Ok(())
+    Ok(picks)
 }
 
 /// Resolve a `pkg@workspace:<range>` spec against the local workspace
@@ -1072,7 +1106,7 @@ fn apply_workspace_spec_to_manifest(
         ),
     );
 
-    place_dep_in_manifest(manifest, pkg_name_for_manifest, spec.range.clone(), opts);
+    place(manifest, pkg_name_for_manifest, spec.range.clone(), opts);
     Ok(())
 }
 
@@ -1101,6 +1135,62 @@ pub(super) fn collect_workspace_versions(cwd: &Path) -> std::collections::HashMa
         }
     }
     out
+}
+
+fn workspace_manifests(cwd: &Path) -> Vec<aube_manifest::PackageJson> {
+    let Some(root) = crate::dirs::find_workspace_root(cwd) else {
+        return Vec::new();
+    };
+    let mut dirs = aube_workspace::find_workspace_packages(&root).unwrap_or_default();
+    dirs.push(root);
+    dirs.iter()
+        .filter_map(|dir| aube_manifest::PackageJson::from_path(&dir.join("package.json")).ok())
+        .collect()
+}
+
+/// The range every one of `projects` that has `name` declares for it. `None`
+/// when they disagree or one of them has it from elsewhere.
+fn agreed_range(projects: &[aube_manifest::PackageJson], name: &str) -> Option<String> {
+    let mut ranges = projects
+        .iter()
+        .filter_map(|project| project.direct_dependency_range(name));
+    let agreed = ranges.next()?;
+    (aube_semver::parse_range(agreed).is_ok() && ranges.all(|range| range == agreed))
+        .then(|| agreed.to_string())
+}
+
+/// The versions the project's lockfile has of each registry package. A lockfile
+/// that can't be read is the install's to report.
+fn locked_versions(
+    cwd: &Path,
+    setting_overrides: &[(String, String)],
+) -> BTreeMap<String, Vec<String>> {
+    let dir = crate::commands::lockfile_project_dir(cwd);
+    let graph = crate::commands::load_manifest_or_default(&dir).and_then(|manifest| {
+        let lockfile_dir =
+            crate::commands::with_settings_ctx_and_cli(&dir, setting_overrides, |ctx| {
+                crate::commands::install::resolve_active_lockfile_dir(&dir, &manifest, ctx)
+            })?;
+        aube_lockfile::parse_lockfile(&lockfile_dir, &manifest).into_diagnostic()
+    });
+    let mut versions = BTreeMap::<String, Vec<String>>::new();
+    for package in graph.iter().flat_map(|graph| graph.packages.values()) {
+        if package.local_source.is_none() {
+            versions
+                .entry(package.registry_name().to_string())
+                .or_default()
+                .push(package.version.clone());
+        }
+    }
+    versions
+}
+
+fn highest_admitted<'a>(versions: Option<&'a Vec<String>>, range: &str) -> Option<&'a str> {
+    versions?
+        .iter()
+        .map(String::as_str)
+        .filter(|version| specifier::admits(range, version))
+        .max_by_key(|version| node_semver::Version::parse(version).ok())
 }
 
 /// Write the manifest entry for a `linkWorkspacePackages` match. The
@@ -1166,70 +1256,27 @@ fn apply_linked_workspace_to_manifest(
         format!("  + {pkg_name_for_manifest}@{workspace_version} (specifier: {specifier})"),
     );
 
-    place_dep_in_manifest(manifest, pkg_name_for_manifest, specifier, opts);
+    place(manifest, pkg_name_for_manifest, specifier, opts);
 }
 
-/// Write a git-form spec verbatim into the manifest. Mirrors the
-/// duplicate-section scrub of the registry path so re-running
-/// `aube add <git-spec>` after a previous registry add overwrites the
-/// old entry instead of duplicating it across `dependencies` and
-/// `devDependencies`.
-///
-/// The manifest carries the literal user-typed string
-/// (`kevva/is-negative`, `github:user/repo`, …) — preserving the
-/// verbatim form keeps the manifest readable, and aube's resolver
-/// handles every form `parse_git_spec` recognizes equivalently.
-///
-/// Limitation: when the user didn't supply an alias, the manifest key
-/// is the repo segment of the clone URL (e.g. `is-negative` for
-/// `kevva/is-negative`). If the upstream package's `package.json`
-/// `name` differs from the repo segment, pass an alias:
-/// `aube add my-pkg@kevva/is-negative`.
-fn apply_git_spec_to_manifest(
+/// Save a specifier as it is: a git repository, a folder or tarball
+/// (`file:`, `link:`), or what the project already declares. The resolver reads
+/// every form `parse_git_spec` and `LocalSource::parse` know.
+fn save_verbatim(
     manifest: &mut aube_manifest::PackageJson,
-    pkg_name_for_manifest: &str,
-    verbatim_spec: &str,
+    name: &str,
+    specifier: &str,
     opts: &AddManifestOptions,
 ) {
     crate::commands::install::control::output(
         crate::commands::install::InstallOutputLevel::Info,
         None,
         format!(
-            "  + {pkg_name_for_manifest} (specifier: {})",
-            aube_util::url::redact_url(verbatim_spec)
+            "  + {name} (specifier: {})",
+            aube_util::url::redact_url(specifier)
         ),
     );
-
-    place_dep_in_manifest(
-        manifest,
-        pkg_name_for_manifest,
-        verbatim_spec.to_string(),
-        opts,
-    );
-}
-
-/// Write a `file:` / `link:` spec verbatim into the manifest. Same
-/// section-scrub semantics as [`apply_git_spec_to_manifest`] — the
-/// only difference is the manifest-key derivation (URL repo segment
-/// vs path basename) which lives in the parser.
-///
-/// The manifest carries the literal user-typed string
-/// (`file:./pkg`, `link:../sibling`, …) — preserving the verbatim
-/// form keeps the manifest readable, and aube's resolver handles
-/// every form `LocalSource::parse` recognizes equivalently.
-///
-/// Limitation: when the user didn't supply an alias, the manifest
-/// key is the basename of the path (e.g. `foo` for
-/// `file:./packages/foo`, `bundle` for `file:./bundle.tgz`). Pass an
-/// alias when the upstream `package.json` `name` differs from the
-/// basename: `aube add my-pkg@file:./packages/foo`.
-fn apply_local_spec_to_manifest(
-    manifest: &mut aube_manifest::PackageJson,
-    pkg_name_for_manifest: &str,
-    verbatim_spec: &str,
-    opts: &AddManifestOptions,
-) {
-    apply_git_spec_to_manifest(manifest, pkg_name_for_manifest, verbatim_spec, opts);
+    place(manifest, name, specifier.to_string(), opts);
 }
 
 /// Decide what `aube add --save-catalog[=<name>]` should write to the
@@ -1294,13 +1341,9 @@ fn decide_save_catalog(
         // catalogs" test).
         return (manual_specifier.to_string(), resolved_version.to_string());
     }
-    // Not in target catalog — queue the addition. The catalog entry
-    // mirrors what we'd otherwise write to `package.json`: `manual_specifier`
-    // already encodes the right shape — explicit semver ranges pass through,
-    // dist-tags resolve to `<save-prefix><resolved-version>`, bare `aube
-    // add <pkg>` defaults to the same prefix+resolved form. The npm:/jsr:
-    // cases are unreachable here because they hit the `exclude_from_catalog`
-    // early return above.
+    // Not in target catalog — queue the addition. The entry is what
+    // `package.json` would have got. The npm:/jsr: cases are unreachable here
+    // because they hit the `exclude_from_catalog` early return above.
     upserts.push(CatalogUpsert {
         catalog: target.to_string(),
         package: spec.name.clone(),
@@ -1312,94 +1355,6 @@ fn decide_save_catalog(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn opts(save_dev: bool, save_optional: bool, save_peer: bool) -> AddManifestOptions {
-        AddManifestOptions {
-            save_dev,
-            setting_overrides: Vec::new(),
-            save_exact: None,
-            save_optional,
-            save_peer,
-            save_types: Some(false),
-            network_mode: aube_registry::NetworkMode::Online,
-            save_catalog: None,
-            workspace_protocol_override: None,
-        }
-    }
-
-    fn place(opts: &AddManifestOptions) -> aube_manifest::PackageJson {
-        let mut m = aube_manifest::PackageJson::default();
-        place_dep_in_manifest(&mut m, "is-odd", "^3.0.1".to_string(), opts);
-        m
-    }
-
-    #[test]
-    fn save_peer_writes_both_peer_and_dev() {
-        // pnpm's `getSaveType` maps `savePeer` to `devDependencies` and writes
-        // the peer entry on top, so `--save-peer` (even WITHOUT `--save-dev`)
-        // lands the package in BOTH sections. Verified against pnpm 10.15.
-        let m = place(&opts(false, false, true));
-        assert_eq!(
-            m.peer_dependencies.get("is-odd").map(String::as_str),
-            Some("^3.0.1")
-        );
-        assert_eq!(
-            m.dev_dependencies.get("is-odd").map(String::as_str),
-            Some("^3.0.1")
-        );
-        assert!(m.dependencies.is_empty());
-        assert!(m.optional_dependencies.is_empty());
-    }
-
-    #[test]
-    fn save_peer_with_save_dev_still_writes_both() {
-        let m = place(&opts(true, false, true));
-        assert!(m.peer_dependencies.contains_key("is-odd"));
-        assert!(m.dev_dependencies.contains_key("is-odd"));
-    }
-
-    #[test]
-    fn plain_add_writes_only_dependencies() {
-        let m = place(&opts(false, false, false));
-        assert_eq!(
-            m.dependencies.get("is-odd").map(String::as_str),
-            Some("^3.0.1")
-        );
-        assert!(m.dev_dependencies.is_empty());
-        assert!(m.peer_dependencies.is_empty());
-    }
-
-    #[test]
-    fn save_dev_and_save_optional_route_to_their_own_section() {
-        assert!(
-            place(&opts(true, false, false))
-                .dev_dependencies
-                .contains_key("is-odd")
-        );
-        assert!(
-            place(&opts(false, true, false))
-                .optional_dependencies
-                .contains_key("is-odd")
-        );
-    }
-
-    #[test]
-    fn scrub_clears_stale_section_on_resave() {
-        // A package previously in `dependencies` moves cleanly to peer+dev
-        // (no duplicate left behind in `dependencies`).
-        let mut m = aube_manifest::PackageJson::default();
-        m.dependencies
-            .insert("is-odd".to_string(), "^1.0.0".to_string());
-        place_dep_in_manifest(
-            &mut m,
-            "is-odd",
-            "^3.0.1".to_string(),
-            &opts(false, false, true),
-        );
-        assert!(m.dependencies.is_empty());
-        assert!(m.peer_dependencies.contains_key("is-odd"));
-        assert!(m.dev_dependencies.contains_key("is-odd"));
-    }
 
     #[test]
     fn missing_package_hints_use_only_the_registry_the_name_routes_through() {
@@ -1461,15 +1416,8 @@ mod tests {
             project.path(),
             &["cached-only".to_string()],
             AddManifestOptions {
-                save_dev: false,
-                save_exact: None,
-                save_optional: false,
-                save_peer: false,
-                save_types: Some(false),
                 network_mode: aube_registry::NetworkMode::Offline,
-                save_catalog: None,
-                workspace_protocol_override: None,
-                setting_overrides: Vec::new(),
+                ..AddManifestOptions::for_test()
             },
             false,
         )
@@ -1513,15 +1461,8 @@ mod tests {
                     &dir,
                     &[spec.to_string()],
                     AddManifestOptions {
-                        save_dev: false,
-                        save_exact: None,
-                        save_optional: false,
-                        save_peer: false,
-                        save_types: Some(false),
                         network_mode: aube_registry::NetworkMode::Offline,
-                        save_catalog: None,
-                        workspace_protocol_override: None,
-                        setting_overrides: Vec::new(),
+                        ..AddManifestOptions::for_test()
                     },
                     false,
                 )
@@ -1536,7 +1477,8 @@ mod tests {
                 .await
                 .contains(r#""tagged": "7.1.0-beta""#)
         );
-        // A stable tag keeps the configured prefix.
+        // A stable tag gets the configured prefix.
+        std::fs::write(project.path().join("package.json"), "{}\n").unwrap();
         assert!(add("tagged@latest").await.contains(r#""tagged": "^7.0.2""#));
     }
 
@@ -1673,7 +1615,7 @@ mod tests {
         .unwrap();
         let save_types = || AddManifestOptions {
             save_types: Some(true),
-            ..opts(false, false, false)
+            ..AddManifestOptions::for_test()
         };
 
         #[derive(Default)]
@@ -1778,7 +1720,7 @@ mod tests {
             let options = AddManifestOptions {
                 save_types: Some(true),
                 save_catalog: save_catalog.map(String::from),
-                ..opts(false, false, false)
+                ..AddManifestOptions::for_test()
             };
             async move { update_manifest_for_add(dir, &packages, options, false).await }
         };
@@ -1829,7 +1771,7 @@ mod tests {
         for (name, save_types) in [("one", None), ("two", Some(false))] {
             let options = AddManifestOptions {
                 save_types,
-                ..opts(false, false, false)
+                ..AddManifestOptions::for_test()
             };
             update_manifest_for_add(&member, &[name.to_string()], options, false)
                 .await
@@ -1839,6 +1781,153 @@ mod tests {
         let manifest = aube_manifest::PackageJson::from_path(&manifest_path).unwrap();
         assert_eq!(manifest.dev_dependencies["@types/one"], "^1.0.0");
         assert!(!manifest.dev_dependencies.contains_key("@types/two"));
+    }
+
+    /// Measured on npm 11.20, pnpm 10.34, 11.29 and 12.30 and Bun 1.4.
+    #[tokio::test]
+    async fn a_dependency_the_project_has_is_added_again_the_way_of_its_package_manager() {
+        use AddConvention::{Bun, Npm, Pnpm};
+        use serde_json::json;
+
+        let versions = ["2.0.0", "2.1.0", "2.1.2", "2.1.3", "3.0.0"];
+        let (registry, server) =
+            serve_registry(vec![registry_doc("x", &versions, json!({}))]).await;
+        let project = tempfile::tempdir().unwrap();
+        let project = project.path();
+        let cache = project.join("cache");
+        std::fs::write(
+            project.join(".npmrc"),
+            format!(
+                "registry={registry}\ncache-dir={}\nminimumReleaseAge=0\n",
+                cache.display()
+            ),
+        )
+        .unwrap();
+        // Something else has `x` at 2.1.2.
+        std::fs::write(
+            project.join("pnpm-lock.yaml"),
+            "lockfileVersion: '9.0'\n\nimporters:\n\n  .: {}\n\npackages:\n\n  \
+             x@2.1.2:\n    resolution: {integrity: sha512-AAAA}\n\nsnapshots:\n\n  x@2.1.2: {}\n",
+        )
+        .unwrap();
+        let manifest_path = project.join("package.json");
+
+        for (convention, declared, typed, saved, picked) in [
+            // Without a version, pnpm changes nothing about it.
+            (Pnpm, "~2.0.0", "x", "~2.0.0", None),
+            (Pnpm, "file:./folder", "x", "file:./folder", None),
+            (Pnpm, "catalog:", "x", "catalog:", None),
+            // npm takes the newest version the range admits, Bun the latest.
+            (Npm, "~2.0.0", "x", "~2.0.0", Some("2.0.0")),
+            (Npm, "^2.0.0", "x", "^2.1.3", Some("2.1.3")),
+            (Npm, "2.1.0", "x", "^2.1.0", Some("2.1.0")),
+            (Npm, "", "x", "^3.0.0", Some("3.0.0")),
+            (Npm, "file:./folder", "x", "file:./folder", None),
+            (Bun, "~2.0.0", "x", "^3.0.0", Some("3.0.0")),
+            // A typed version or range wins.
+            (Pnpm, "~2.0.0", "x@latest", "~3.0.0", Some("3.0.0")),
+            (Pnpm, "~2.0.0", "x@^2.0.0", "^2.1.2", Some("2.1.2")),
+            (Npm, "~2.0.0", "x@latest", "^3.0.0", Some("3.0.0")),
+            (Npm, "~2.0.0", "x@^2.0.0", "^2.1.3", Some("2.1.3")),
+            (Npm, "~2.0.0", "x@2.1.0", "^2.1.0", Some("2.1.0")),
+            (Bun, "~2.0.0", "x@^2.0.0", "^2.0.0", None),
+            // The package's own name needs no `npm:`.
+            (Npm, "npm:x@^2.0.0", "x", "^2.1.3", Some("2.1.3")),
+            (Pnpm, "~2.0.0", "npm:x@^2.0.0", "^2.1.2", Some("2.1.2")),
+            (Pnpm, "~2.0.0", "x@npm:x@2.1.0", "2.1.0", Some("2.1.0")),
+        ] {
+            let case = format!("{convention:?}, {declared}, add {typed}");
+            let manifest = json!({ "devDependencies": { "x": declared } });
+            std::fs::write(&manifest_path, manifest.to_string()).unwrap();
+            let options = AddManifestOptions {
+                convention,
+                ..AddManifestOptions::for_test()
+            };
+            let picks = update_manifest_for_add(project, &[typed.to_string()], options, false)
+                .await
+                .unwrap_or_else(|error| panic!("{case}: {error:?}"));
+            let manifest = aube_manifest::PackageJson::from_path(&manifest_path).unwrap();
+            assert_eq!(manifest.dev_dependencies["x"], saved, "{case}");
+            assert!(manifest.dependencies.is_empty(), "{case}");
+            assert_eq!(picks.get("x").map(String::as_str), picked, "{case}");
+        }
+
+        // An alias is looked up as the package it stands for.
+        for (convention, saved) in [(Pnpm, "npm:x@^2.0.0"), (Npm, "npm:x@^2.1.3")] {
+            std::fs::write(
+                &manifest_path,
+                r#"{ "dependencies": { "y": "npm:x@^2.0.0" } }"#,
+            )
+            .unwrap();
+            let options = AddManifestOptions {
+                convention,
+                ..AddManifestOptions::for_test()
+            };
+            update_manifest_for_add(project, &["y".to_string()], options, false)
+                .await
+                .unwrap();
+            let manifest = aube_manifest::PackageJson::from_path(&manifest_path).unwrap();
+            assert_eq!(manifest.dependencies["y"], saved, "{convention:?}");
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn pnpm_takes_the_range_the_rest_of_the_workspace_agrees_on() {
+        use serde_json::json;
+
+        let versions = ["2.0.0", "2.1.0", "2.1.3", "3.0.0"];
+        let (registry, server) =
+            serve_registry(vec![registry_doc("x", &versions, json!({}))]).await;
+        let project = tempfile::tempdir().unwrap();
+        let project = project.path();
+        for (file, content) in [
+            (
+                ".npmrc",
+                format!(
+                    "registry={registry}\ncache-dir={}\nminimumReleaseAge=0\n",
+                    project.join("cache").display()
+                ),
+            ),
+            ("pnpm-workspace.yaml", "packages:\n  - packages/*\n".into()),
+            ("package.json", "{}".into()),
+        ] {
+            std::fs::write(project.join(file), content).unwrap();
+        }
+        let member = |name: &str| project.join("packages").join(name);
+        for name in ["a", "b", "c"] {
+            std::fs::create_dir_all(member(name)).unwrap();
+        }
+        for (a, b, typed, saved, picked) in [
+            ("~2.0.0", "~2.0.0", "x", "~2.0.0", "2.0.0"),
+            ("^2.0.0", "^2.0.0", "x", "^2.1.3", "2.1.3"),
+            ("2.1.0", "2.1.0", "x", "^2.1.0", "2.1.0"),
+            ("~2.0.0", "^2.0.0", "x", "^3.0.0", "3.0.0"),
+            ("latest", "latest", "x", "^3.0.0", "3.0.0"),
+            ("~2.0.0", "~2.0.0", "x@latest", "^3.0.0", "3.0.0"),
+        ] {
+            for (name, range) in [("a", a), ("b", b)] {
+                let manifest = json!({ "name": name, "dependencies": { "x": range } });
+                std::fs::write(member(name).join("package.json"), manifest.to_string()).unwrap();
+            }
+            let manifest_path = member("c").join("package.json");
+            std::fs::write(&manifest_path, "{}").unwrap();
+            let picks = update_manifest_for_add(
+                &member("c"),
+                &[typed.to_string()],
+                AddManifestOptions::for_test(),
+                false,
+            )
+            .await
+            .unwrap();
+            let manifest = aube_manifest::PackageJson::from_path(&manifest_path).unwrap();
+            assert_eq!(
+                manifest.dependencies["x"], saved,
+                "{a} and {b}, add {typed}"
+            );
+            assert_eq!(picks["x"], picked, "{a} and {b}, add {typed}");
+        }
+        server.abort();
     }
 
     #[tokio::test]
@@ -1856,7 +1945,7 @@ mod tests {
         update_manifest_for_add(
             project.path(),
             &["./named", "./unnamed", "picked@./named"].map(String::from),
-            opts(false, false, false),
+            AddManifestOptions::for_test(),
             false,
         )
         .await
@@ -1908,15 +1997,8 @@ mod tests {
             project.path(),
             &["full-cached-only".to_string()],
             AddManifestOptions {
-                save_dev: false,
-                save_exact: None,
-                save_optional: false,
-                save_peer: false,
-                save_types: Some(false),
                 network_mode: aube_registry::NetworkMode::Offline,
-                save_catalog: None,
-                workspace_protocol_override: None,
-                setting_overrides: Vec::new(),
+                ..AddManifestOptions::for_test()
             },
             false,
         )

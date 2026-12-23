@@ -147,10 +147,10 @@ use materialize::{
 };
 pub(crate) use settings::PeerDependencyRules;
 pub(crate) use settings::resolve_catalog_prune;
-pub(crate) use settings::resolve_minimum_release_age;
 pub(crate) use settings::{
     ResolverConfigInputs, configure_resolver, finalize_lockfile_graph, resolve_dependency_policy,
 };
+pub(crate) use settings::{resolve_minimum_release_age, resolve_resolution_mode};
 pub(crate) use side_effects_cache::{
     SideEffectsCacheConfig, SideEffectsCacheLocation, build_ended, cached_builds,
     remove_cached_builds, side_effects_cache_root, unused_for,
@@ -1398,6 +1398,7 @@ async fn run_inner(
         }
         resolve::run_lockfile_only(resolve::LockfileOnlyInput {
             rewrite_lockfile: opts.rewrite_lockfile,
+            picked_versions: &opts.picked_versions,
             cwd: &cwd,
             mode,
             lockfile_dir: &lockfile_dir,
@@ -2230,6 +2231,7 @@ async fn run_inner(
                 },
                 read_package_hook,
             )
+            .with_picked_versions(opts.picked_versions.clone())
             .with_linked_manifest_reader({
                 let reads = resolver_reads.clone();
                 std::sync::Arc::new(move |path: &std::path::Path| reads.read(path))

@@ -59,6 +59,7 @@ impl Resolver {
             linked_manifest_reader: None,
             workspace_members: BTreeMap::new(),
             vulnerable_ranges: BTreeMap::new(),
+            picked_versions: BTreeMap::new(),
             git_shallow_hosts: Vec::new(),
             store: None,
             peers_suffix_max_length: 1000,
@@ -121,6 +122,7 @@ impl Resolver {
                 linked_manifest_reader: None,
                 workspace_members: BTreeMap::new(),
                 vulnerable_ranges: BTreeMap::new(),
+                picked_versions: BTreeMap::new(),
                 git_shallow_hosts: Vec::new(),
                 store: None,
                 peers_suffix_max_length: 1000,
@@ -542,6 +544,18 @@ impl Resolver {
     /// steering only vulnerable packages away from affected versions.
     pub fn with_vulnerable_ranges(mut self, ranges: BTreeMap<String, Vec<String>>) -> Self {
         self.vulnerable_ranges = ranges;
+        self
+    }
+
+    /// Install these versions of direct dependencies: importer path, then name in
+    /// `package.json`, then version. For a command that picked a version and saved
+    /// a range that may admit newer ones. An override of the dependency, or a range
+    /// that doesn't admit the version, has the last word.
+    pub fn with_picked_versions(
+        mut self,
+        versions: BTreeMap<String, BTreeMap<String, String>>,
+    ) -> Self {
+        self.picked_versions = versions;
         self
     }
 
