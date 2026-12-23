@@ -482,6 +482,7 @@ dependencies = [
  "blake3",
  "bytes",
  "foldhash 0.2.0",
+ "icu_normalizer",
  "indexmap 2.14.0",
  "libc",
  "node-semver",
