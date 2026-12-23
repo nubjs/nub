@@ -1274,7 +1274,7 @@ mod locked_package_tests {
                 "https://me:token@h.example/o/r.git",
                 "git+https://h.example/o/r.git",
             ),
-            ("ssh://git@h.example/O/r", "git+ssh://git@h.example/O/r"),
+            ("ssh://git@H.Example/O/r", "git+ssh://git@h.example/O/r"),
             (
                 "ssh://git@h.example:o/r.git",
                 "git+ssh://git@h.example/o/r.git",
@@ -1291,6 +1291,12 @@ mod locked_package_tests {
             ("gitlab:o/r", "git+https://gitlab.com/o/r"),
             ("bitbucket:o/r", "git+https://bitbucket.org/o/r"),
             ("git@gitlab.com:a/b/r.git", "git+https://gitlab.com/a/b/r"),
+            ("git@GitHub.com:O/r", "git+https://github.com/o/r"),
+            ("git+ssh://git@GitHub.com:o/r", "git+https://github.com/o/r"),
+            (
+                "https://me:Token@GitHub.com/o/r",
+                "git+https://github.com/o/r",
+            ),
         ] {
             for (pin, pinned) in [
                 (String::new(), String::new()),

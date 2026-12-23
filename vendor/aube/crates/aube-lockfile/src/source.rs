@@ -601,6 +601,23 @@ fn pnpm_git_url(url: &str) -> String {
     }
 }
 
+/// `address`, a URL or `user@host:path`, with its host in lower case: host names
+/// don't differ by case, and the rest of an address can.
+fn with_lowercase_host(address: &str) -> String {
+    let start = address.find("://").map_or(0, |at| at + "://".len());
+    let authority = address[start..].split(['/', '#']).next().unwrap_or("");
+    let (login, _) = split_login(authority);
+    if start == 0 && login.is_empty() {
+        return address.to_string();
+    }
+    let host = start + login.len();
+    let end = address[host..]
+        .find([':', '/', '#'])
+        .map_or(address.len(), |at| host + at);
+    let name = address[host..end].to_ascii_lowercase();
+    format!("{}{name}{}", &address[..host], &address[end..])
+}
+
 /// The git repository `source` names, with the ref and the folder it names there,
 /// as `git+<repository>[#<ref>[&path:/<folder>]]`. `None` for a source that isn't
 /// git.
@@ -616,7 +633,8 @@ fn pnpm_git_url(url: &str) -> String {
 /// another host all of it is: `dep` and `dep.git` can be two repositories there.
 /// Only with a commit is `.git` left out, as one commit is the same in both.
 pub fn git_source_identity(source: &str) -> Option<String> {
-    let (url, commit, folder) = match parse_hosted_git_tarball(source) {
+    let source = with_lowercase_host(source);
+    let (url, commit, folder) = match parse_hosted_git_tarball(&source) {
         Some((hosted, commit)) => (hosted.https_url(), Some(commit), None),
         None => {
             let (address, pin) = source.split_at(source.find('#').unwrap_or(source.len()));
@@ -625,7 +643,7 @@ pub fn git_source_identity(source: &str) -> Option<String> {
             if bare.starts_with("ssh://") || scp_as_ssh_url(bare).is_some() {
                 parse_git_spec(&format!("{}{pin}", pnpm_git_url(bare)))?
             } else {
-                parse_git_spec(source)?
+                parse_git_spec(&source)?
             }
         }
     };
