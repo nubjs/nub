@@ -541,8 +541,8 @@ pub fn resolve_dep_edge(name: &str, tail: &str, contains: impl Fn(&str) -> bool)
 pub fn parse_git_spec(spec: &str) -> Option<(String, Option<String>, Option<String>)> {
     let (body, mut committish, subpath) = match spec.find('#') {
         Some(idx) => {
-            let (c, s) = parse_git_fragment(&spec[idx + 1..]);
-            (&spec[..idx], c, s)
+            let fragment = parse_git_fragment(&spec[idx + 1..]);
+            (&spec[..idx], fragment.committish, fragment.subpath)
         }
         None => (spec, None, None),
     };
@@ -1105,7 +1105,7 @@ pub(crate) fn percent_decode(s: &str) -> Option<String> {
 /// yarn.lock v1 has no field for that directory, and older Nub versions left it
 /// out of bun.lock, so the entry alone names the repository root. Both files
 /// keep the specifier that asked for the package beside it.
-pub(crate) fn with_declared_subpath(source: LocalSource, spec: &str) -> LocalSource {
+pub fn with_declared_subpath(source: LocalSource, spec: &str) -> LocalSource {
     let Some((url, _, Some(subpath))) = parse_git_spec(spec) else {
         return source;
     };
@@ -1147,13 +1147,21 @@ pub(crate) fn subpath_fragment(sub: &str) -> String {
     field
 }
 
-/// Parse a git URL fragment into `(committish, subpath)`. Handles the
-/// pnpm/hosted-git-info form `<ref>&path:/sub/dir` (the `path:` key
-/// uses a colon, not `=`, by historical convention) as well as the
-/// `key=value` form npm/Yarn Berry write. Subpath is returned without
-/// leading slash so the caller can join it with a clone dir without
-/// tripping the absolute-path branch of `Path::join`.
-pub(crate) fn parse_git_fragment(fragment: &str) -> (Option<String>, Option<String>) {
+/// What the fragment of a git URL asks for.
+pub(crate) struct GitFragment {
+    pub(crate) committish: Option<String>,
+    /// Without a leading slash, so that joining it with a clone's directory
+    /// doesn't trip the absolute-path branch of `Path::join`.
+    pub(crate) subpath: Option<String>,
+    /// The package's name in the repository's workspace, unless a `path:` says
+    /// where that package is.
+    workspace: Option<String>,
+}
+
+/// Parse a git URL fragment. Handles the pnpm/hosted-git-info form
+/// `<ref>&path:/sub/dir` (the `path:` key uses a colon, not `=`, by historical
+/// convention) as well as the `key=value` form npm/Yarn Berry write.
+pub(crate) fn parse_git_fragment(fragment: &str) -> GitFragment {
     // Each field is decoded as the tool that defines it decodes it. A
     // `key=` selector (Yarn's, or `path=`) is a query field, decoded after
     // the split at `&`, so `tag=a%26b` names the tag `a&b` and `path=a%26b`
@@ -1200,6 +1208,8 @@ pub(crate) fn parse_git_fragment(fragment: &str) -> (Option<String>, Option<Stri
     }
     let mut selected = None;
     let mut subpath: Option<String> = None;
+    let mut workspace = None;
+    let mut names_path = false;
     for part in parts.iter().map(String::as_str) {
         if part.is_empty() {
             continue;
@@ -1245,8 +1255,11 @@ pub(crate) fn parse_git_fragment(fragment: &str) -> (Option<String>, Option<Stri
             "tag" => offer(&mut selected, TAG, format!("refs/tags/{value}").into()),
             // Yarn's `workspace=<name>` picks a package inside the
             // repository and names no ref, so the ref stays HEAD.
-            "workspace" => continue,
-            // `cwd=` is Yarn's name for the same directory.
+            "workspace" => {
+                workspace.get_or_insert_with(|| value.to_string());
+            }
+            // `cwd=` is Yarn's name for the same directory. With a
+            // `workspace=` it is the project that one is looked up in.
             "path" | "cwd" => {
                 // Drop empty and `.` components (pnpm writes `path:/sub`,
                 // and a trailing slash names the same directory) and
@@ -1266,6 +1279,7 @@ pub(crate) fn parse_git_fragment(fragment: &str) -> (Option<String>, Option<Stri
                     continue;
                 }
                 subpath = Some(components.join("/"));
+                names_path = key == "path";
             }
             "" => offer(&mut selected, REF, value.into()),
             // Not a selector, so a ref whose name holds `=`: pnpm reads
@@ -1275,21 +1289,31 @@ pub(crate) fn parse_git_fragment(fragment: &str) -> (Option<String>, Option<Stri
             _ => offer(&mut selected, UNKNOWN, part.into()),
         }
     }
-    (
-        selected.map(|(_, committish)| committish.into_owned()),
+    GitFragment {
+        committish: selected.map(|(_, committish)| committish.into_owned()),
         subpath,
-    )
+        workspace: workspace.filter(|_| !names_path),
+    }
+}
+
+/// The name in its repository's workspace by which the git specifier `spec`
+/// asks for a package, as only Yarn 2+ can: `repo.git#workspace=ui`.
+pub fn git_workspace_name(spec: &str) -> Option<String> {
+    let (_, fragment) = spec.split_once('#')?;
+    let workspace = parse_git_fragment(fragment).workspace?;
+    parse_git_spec(spec).map(|_| workspace)
 }
 
 /// Whether the `lockfile` text holds a git specifier that names a package
-/// inside its repository.
+/// inside its repository, by its directory or by its name.
 pub fn names_git_subpath(lockfile: &str) -> bool {
     lockfile.match_indices('#').any(|(at, _)| {
         let fragment = lockfile[at + 1..]
             .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
             .next()
             .unwrap_or_default();
-        parse_git_fragment(fragment).1.is_some()
+        let fragment = parse_git_fragment(fragment);
+        fragment.subpath.is_some() || fragment.workspace.is_some()
     })
 }
 
@@ -1873,6 +1897,21 @@ mod tests {
         assert_eq!(subpath.as_deref(), Some("packages/pkg"));
         let (_, committish, _) = parse_git_spec("github:org/dep#workspace=pkg&tag=v1.0.0").unwrap();
         assert_eq!(committish.as_deref(), Some("refs/tags/v1.0.0"));
+        // A `path:` says where that package is. Yarn's `cwd=` says in which
+        // project to look its name up.
+        for (spec, want) in [
+            ("github:org/dep#workspace=pkg", Some("pkg")),
+            (
+                "https://git.example.com/dep.git#cwd=a&workspace=pkg",
+                Some("pkg"),
+            ),
+            ("github:org/dep#workspace=pkg&path:/packages/pkg", None),
+            ("github:org/dep#workspace=pkg&path=packages/pkg", None),
+            ("github:org/dep#workspace=", None),
+            ("https://example.com/dep.tgz#workspace=pkg", None),
+        ] {
+            assert_eq!(git_workspace_name(spec).as_deref(), want, "{spec}");
+        }
         // `semver=` is Yarn's spelling of `semver:`, read as a query-string
         // value: `+` is a space, `%2B` a plus, and an empty range is `*`.
         for (fragment, want) in [
@@ -2298,7 +2337,7 @@ mod tests {
 
 #[cfg(test)]
 mod git_fragment_proptests {
-    use super::{GitSource, LocalSource, parse_git_spec};
+    use super::{GitSource, LocalSource, git_workspace_name, parse_git_spec};
     use proptest::prelude::*;
 
     fn comparator() -> impl Strategy<Value = String> {
@@ -2372,6 +2411,20 @@ mod git_fragment_proptests {
                     parse_git_spec(&format!("github:org/dep#{spec}")).unwrap();
                 prop_assert_eq!(committish, Some(format!("refs/tags/{name}")), "{}", spec);
                 prop_assert_eq!(subpath.as_deref(), Some("pkg"), "{}", spec);
+            }
+        }
+
+        #[test]
+        fn yarn_workspace_name_is_read_beside_any_ref(
+            name in "(@[a-z0-9._&=-]{1,8}/)?[a-z0-9._&=-]{1,12}",
+            pin in prop::sample::select(vec!["main", "head=main", "semver:^1.0.0"]),
+        ) {
+            let field = format!("workspace={}", encode(&name));
+            for fragment in [field.clone(), format!("{field}&{pin}"), format!("{pin}&{field}")] {
+                let spec = format!("github:org/dep#{fragment}");
+                prop_assert_eq!(git_workspace_name(&spec), Some(name.clone()), "{}", spec);
+                let spec = format!("{spec}&path:/pkg");
+                prop_assert_eq!(git_workspace_name(&spec), None, "{}", spec);
             }
         }
     }

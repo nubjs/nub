@@ -85,6 +85,12 @@
       "exit_code": 26
     },
     {
+      "name": "ERR_AUBE_GIT_WORKSPACE_NAME",
+      "category": "Resolver",
+      "description": "A git dependency asks for a package by its name in the repository's workspace (Yarn's `workspace=<name>`), and only a directory can be installed from a repository.",
+      "exit_code": null
+    },
+    {
       "name": "ERR_AUBE_PEER_CONTEXT_NOT_CONVERGED",
       "category": "Resolver",
       "description": "Peer-dependency resolution didn't converge after 16 passes — usually mutually-recursive peers.",

@@ -20,6 +20,7 @@ use super::ImporterMemberLinks;
 use super::fetch::{FetchKey, FetchScheduler, FetchSource, TrustHistory};
 use super::seed::seed_direct_deps;
 use super::vulnerable::{is_vulnerable, prefer_non_vulnerable_pick};
+use crate::git_workspace::GitWorkspaceDetails;
 use crate::local_drift::apply_local_manifest_rules;
 use crate::local_source::{
     LocalManifest, cached_remote_tarball, dep_path_for, edge_names_a_source, importer_specifier,
@@ -2565,6 +2566,10 @@ impl<'a> ResolveDriver<'a> {
                 importer: task.importer.clone(),
             })));
         }
+        if let Some(details) = GitWorkspaceDetails::of(&task.range, &task.importer, &task.ancestors)
+        {
+            return Err(Error::GitWorkspaceName(Box::new(details)));
+        }
         // Pull the parent's on-disk package root, when the parent
         // is a directory-backed source. `exec:` stores the
         // generator script path, not the generated package
@@ -4426,7 +4431,11 @@ impl<'a> ResolveDriver<'a> {
         };
         let (picked, below) = self.enter_override(name, declared, above);
         // Off a vulnerable version, the declared range is what leads to a patched one.
-        if picked.is_some() || is_vulnerable(name, edge, &self.resolver.vulnerable_ranges) {
+        // One with a package's workspace name is refused, whatever it is locked to.
+        if picked.is_some()
+            || is_vulnerable(name, edge, &self.resolver.vulnerable_ranges)
+            || aube_lockfile::git_workspace_name(declared).is_some()
+        {
             return Some(ReusedEdge {
                 range: declared.clone(),
                 decided: None,

@@ -1,4 +1,5 @@
 use crate::ResolveTask;
+use crate::git_workspace::GitWorkspaceDetails;
 use crate::semver_util::highest_stable_version;
 use crate::trust::{MissingTimeDetails, TrustDowngradeDetails};
 use aube_codes::errors::*;
@@ -35,6 +36,11 @@ pub enum Error {
         .0.name, .0.spec, .0.parent
     )]
     BlockedExoticSubdep(Box<ExoticSubdepDetails>),
+    #[error(
+        "`{}` asks for the package `{}` by its name in the repository's workspace, which isn't supported. Ask for its directory in the repository instead: `cwd=<directory>` in place of `workspace={}`, or `path:/<directory>` as pnpm spells it",
+        .0.spec, .0.workspace, .0.workspace
+    )]
+    GitWorkspaceName(Box<GitWorkspaceDetails>),
     #[error(
         "trust downgrade for {}@{} (trustPolicy=no-downgrade): earlier published version {} had {} but this version has {}",
         .0.name, .0.picked_version, .0.prior_version, .0.prior_evidence.label(),
@@ -213,6 +219,7 @@ impl miette::Diagnostic for Error {
             Self::UnknownCatalog(_) => ERR_AUBE_UNKNOWN_CATALOG,
             Self::UnknownCatalogEntry(_) => ERR_AUBE_UNKNOWN_CATALOG_ENTRY,
             Self::BlockedExoticSubdep(_) => ERR_AUBE_BLOCKED_EXOTIC_SUBDEP,
+            Self::GitWorkspaceName(_) => ERR_AUBE_GIT_WORKSPACE_NAME,
             Self::TrustDowngrade(_) => ERR_AUBE_TRUST_DOWNGRADE,
             Self::TrustCheckMissingTime(_) => ERR_AUBE_TRUST_MISSING_TIME,
             Self::WorkspacePkgNotFound(_) => ERR_AUBE_WORKSPACE_PKG_NOT_FOUND,
@@ -231,6 +238,7 @@ impl miette::Diagnostic for Error {
             Self::UnknownCatalog(d) => Some(Box::new(format_unknown_catalog_help(d))),
             Self::UnknownCatalogEntry(d) => Some(Box::new(format_unknown_catalog_entry_help(d))),
             Self::BlockedExoticSubdep(d) => Some(Box::new(format_exotic_subdep_help(d))),
+            Self::GitWorkspaceName(d) => Some(Box::new(format_git_workspace_name_help(d))),
             Self::TrustDowngrade(d) => Some(Box::new(format_trust_downgrade_help(d))),
             Self::TrustCheckMissingTime(d) => Some(Box::new(format_trust_missing_time_help(d))),
             Self::WorkspacePkgNotFound(d) => Some(Box::new(format_workspace_pkg_not_found_help(d))),
@@ -694,6 +702,14 @@ fn format_exotic_subdep_help(d: &ExoticSubdepDetails) -> String {
         "to allow: either pin `{}` in your root package.json (moves the exotic spec out of the transitive graph), or set `blockExoticSubdeps=false` in .npmrc / settings.toml to trust every transitive git/file/tarball dep",
         d.name
     ));
+    s
+}
+
+fn format_git_workspace_name_help(d: &GitWorkspaceDetails) -> String {
+    let mut s = String::new();
+    push_importer(&mut s, &d.importer);
+    push_chain(&mut s, &d.ancestors, &d.workspace);
+    s.push_str("a package with `workspace:` dependencies can't be installed from its directory either; depend on a published version of it");
     s
 }
 

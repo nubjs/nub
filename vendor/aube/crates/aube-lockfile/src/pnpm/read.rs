@@ -178,7 +178,7 @@ fn respell_git_directory(spelling: &str) -> Option<String> {
         };
         // pnpm writes the directory as it is, so it is encoded to be parsed.
         let subpath = subpath_fragment(subpath.trim_start_matches('/'));
-        let subpath = parse_git_fragment(&subpath).1?;
+        let subpath = parse_git_fragment(&subpath).subpath?;
         Some(format!(
             "{repository}#{commit}&{}",
             subpath_fragment(&subpath)

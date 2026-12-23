@@ -1888,6 +1888,7 @@ async fn run_inner(
                 &link_scope,
                 false,
             )?);
+            aube_resolver::refuse_locked_git_workspace_names(&lock_install_graph, &cwd)?;
 
             // Lockfile path: the total is known upfront, so seed the overall
             // bar with the package count and enter the fetch phase.

@@ -603,7 +603,8 @@ fn links_outdated(
         return true;
     }
     // 7: a git dependency in a directory of its repository was read from some
-    // lockfiles as the repository's root.
+    // lockfiles as the repository's root, and one asked for by its workspace name
+    // always was the root.
     revision < 7 && locks_git_subpath(project_dir, member_lockfiles)
 }
 
@@ -3607,7 +3608,7 @@ mod tests {
     /// must be linked again, one in the shared store before the optional
     /// peer fallback, with or without a root lockfile, one from a bun.lock
     /// that had no version of a project's own, one of projects that each have a
-    /// lockfile, and one whose lockfile names a directory of a git repository; any
+    /// lockfile, and one whose lockfile names a package inside a git repository; any
     /// other project-local tree from a format that records peer contexts must not be.
     #[cfg(unix)]
     #[test]
@@ -3632,12 +3633,12 @@ mod tests {
         assert!(!outdated(Some(LockfileKind::Pnpm), &layout));
         assert!(!outdated(None, &layout));
 
-        // Revision 7 changed only what is read for a git dependency in a
-        // directory, which the project's lockfile or a member's own says.
+        // Revision 7 changed only what is read for a package inside a git
+        // repository, which the project's lockfile or a member's own says.
         layout.links_revision = 6;
         let own_lockfiles = ["packages/a/pnpm-lock.yaml", "pnpm-lock.yaml"];
         std::fs::create_dir_all(project_dir.join("packages/a")).expect("member should write");
-        let lock = |path, specifier| {
+        let lock = |path, specifier: &str| {
             std::fs::write(project_dir.join(path), format!("specifier: {specifier}\n"))
                 .expect("lockfile should write");
         };
@@ -3646,8 +3647,10 @@ mod tests {
         }
         assert!(!outdated(None, &layout));
         for path in own_lockfiles {
-            lock(path, "github:org/mono#main&path:/packages/ui");
-            assert!(outdated(None, &layout), "{path}");
+            for fragment in ["main&path:/packages/ui", "workspace=ui"] {
+                lock(path, &format!("github:org/mono#{fragment}"));
+                assert!(outdated(None, &layout), "{path}: {fragment}");
+            }
             std::fs::remove_file(project_dir.join(path)).expect("lockfile should remove");
         }
 

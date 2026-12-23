@@ -2,6 +2,7 @@ mod builder;
 mod catalog;
 mod direct_dep_info;
 mod error;
+mod git_workspace;
 mod local_drift;
 mod local_source;
 mod locked_versions;
@@ -30,6 +31,7 @@ pub use error::{
     AgeGateDetails, CatalogDetails, Error, ExoticSubdepDetails, NoMatchDetails, UndatedDetails,
     WorkspacePkgNotFoundDetails, WorkspaceVersionMismatchDetails,
 };
+pub use git_workspace::{GitWorkspaceDetails, refuse_locked_git_workspace_names};
 pub use local_drift::{LocalArchives, LocalDependencyContext, local_dependency_drift};
 pub use local_source::{
     LocalManifest, fetch_tarball_package_json, is_non_registry_specifier, read_local_manifest,

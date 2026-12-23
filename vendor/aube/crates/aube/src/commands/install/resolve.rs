@@ -1474,6 +1474,7 @@ pub async fn backfill_imported_graph(
     if let DriftStatus::Stale { reason } = graph.check_required_entries(kind) {
         return Err(miette!("{} is broken: {reason}", kind.filename()));
     }
+    aube_resolver::refuse_locked_git_workspace_names(graph, project_dir)?;
     graph.name_edges_by_key();
     let client = crate::commands::make_client(project_dir);
     let packument_cache_dir = crate::commands::packument_cache_dir_for_cwd(project_dir);

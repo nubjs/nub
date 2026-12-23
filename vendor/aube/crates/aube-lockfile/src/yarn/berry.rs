@@ -1259,7 +1259,8 @@ pub(super) fn strip_hash_fragment(s: &str) -> &str {
 /// carries the subpath its specifier records.
 fn git_source_from_url(url: &str) -> LocalSource {
     let (resolved, subpath) = url.split_once('#').map_or((None, None), |(_, fragment)| {
-        crate::source::parse_git_fragment(fragment)
+        let fragment = crate::source::parse_git_fragment(fragment);
+        (fragment.committish, fragment.subpath)
     });
     LocalSource::Git(GitSource {
         url: strip_commit_hash(url),

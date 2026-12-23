@@ -470,8 +470,10 @@ fn git_directory_package(graph: &LockfileGraph) -> Option<String> {
 /// manifest is touched. npm, yarn and bun can't install a [`git_directory_package`].
 /// And npm and yarn v1 know neither `workspace:` nor `catalog:`: npm fails with
 /// EUNSUPPORTEDPROTOCOL, and yarn v1 installs only as long as nothing has to be
-/// resolved.
+/// resolved. No target gets a repository's root for a dependency that asks for a
+/// package in it by its workspace name.
 fn refuse_unconvertible(root: &Path, target: &str, graph: &LockfileGraph) -> Result<()> {
+    aube_resolver::refuse_locked_git_workspace_names(graph, root)?;
     if !matches!(target, "pnpm" | "nub")
         && let Some(pkg) = git_directory_package(graph)
     {

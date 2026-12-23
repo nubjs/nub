@@ -7147,6 +7147,198 @@ fn a_private_repository_is_recorded_as_the_projects_pnpm_does() {
     }
 }
 
+const BY_WORKSPACE_NAME: &str = "ui@https://git.example.com/org/mono.git#workspace=ui&head=main";
+
+/// Asserts that a `nub` command refuses [`BY_WORKSPACE_NAME`] and changes nothing.
+fn refuses_the_workspace_name(project: &Project, args: &[&str]) {
+    let files = || {
+        let names = [
+            "package.json",
+            "yarn.lock",
+            "package-lock.json",
+            "bun.lock",
+            "pnpm-lock.yaml",
+        ];
+        names.map(|name| std::fs::read_to_string(project.dir.join(name)).ok())
+    };
+    let before = files();
+    let err = project.nub_fails(args).replace('│', " ");
+    let flat: String = err.split_whitespace().collect();
+    let with_code = flat.contains("ERR_NUB_GIT_WORKSPACE_NAME");
+    assert!(
+        with_code || ["pm", "import"].contains(&args[0]),
+        "{args:?}: {err}"
+    );
+    for part in [
+        "package`ui`byitsname",
+        "`cwd=<directory>`",
+        "`path:/<directory>`",
+    ] {
+        assert!(flat.contains(part), "{args:?}, {part}: {err}");
+    }
+    assert_eq!(files(), before, "{args:?}");
+    assert!(!project.dir.join("node_modules").exists(), "{args:?}");
+}
+
+/// Only Yarn 2+ looks up a package by its name in a git repository's workspace.
+/// Without that, the dependency would be the repository's root.
+#[test]
+fn a_git_dependency_by_workspace_name_is_refused() {
+    let registry = Registry::start(&[]);
+    let (name, spec) = split(BY_WORKSPACE_NAME);
+    for section in ["dependencies", "optionalDependencies"] {
+        let project = registry.project();
+        let manifest = json!({ "name": "app", "version": "1.0.0", section: { name: spec } });
+        project.write("package.json", &manifest.to_string());
+        refuses_the_workspace_name(&project, &["install"]);
+    }
+    let project = registry.project();
+    project.write("package.json", r#"{"name":"app","version":"1.0.0"}"#);
+    for added in [spec, BY_WORKSPACE_NAME] {
+        refuses_the_workspace_name(&project, &["add", added]);
+    }
+}
+
+/// Lockfiles with the repository's root for it: Yarn 2+'s own, whose entry reads
+/// so without the name, and those that Nub wrote.
+#[test]
+fn a_locked_git_dependency_by_workspace_name_is_refused() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "lib@1.0.0",
+            source: "module.exports = 'lib';",
+            ..Default::default()
+        },
+        Package {
+            spec: "extra@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "host@1.0.0",
+            dependencies: &[BY_WORKSPACE_NAME],
+            ..Default::default()
+        },
+        Package {
+            spec: "pnpm@10.34.9",
+            runs: true,
+            ..Default::default()
+        },
+    ]);
+    let (name, spec) = split(BY_WORKSPACE_NAME);
+    let commit = "4ff48cec099f0514c3e9bbca18706c9c21122bfb";
+    let root = format!("git+https://git.example.com/org/mono.git#{commit}");
+    let lib = &registry.integrity["lib@1.0.0"];
+    let tarball = format!("{}lib/-/lib-1.0.0.tgz", registry.url);
+    let project = |pm: &str, lockfile: &str, text: &str| {
+        let project = registry.project();
+        let manifest = json!({
+            "name": "app", "version": "1.0.0", "private": true, "packageManager": pm,
+            "dependencies": { "lib": "1.0.0" }, "devDependencies": { name: spec },
+        });
+        project.write("package.json", &manifest.to_string());
+        project.write(".yarnrc.yml", "nodeLinker: node-modules\n");
+        project.write(lockfile, text);
+        project
+    };
+    let yarn = format!(
+        "__metadata:\n  version: 8\n  cacheKey: 10c0\n\n\
+         \"app@workspace:.\":\n  version: 0.0.0-use.local\n  resolution: \"app@workspace:.\"\n  \
+         dependencies:\n    lib: \"npm:1.0.0\"\n    ui: \"{spec}\"\n  \
+         languageName: unknown\n  linkType: soft\n\n\
+         \"lib@npm:1.0.0\":\n  version: 1.0.0\n  resolution: \"lib@npm:1.0.0\"\n  \
+         languageName: node\n  linkType: hard\n\n\
+         \"{BY_WORKSPACE_NAME}\":\n  version: 1.0.0\n  resolution: \
+         \"ui@https://git.example.com/org/mono.git#workspace=ui&commit={commit}\"\n  \
+         languageName: node\n  linkType: hard\n"
+    );
+    let npm = json!({
+        "name": "app", "version": "1.0.0", "lockfileVersion": 3, "requires": true,
+        "packages": {
+            "": {
+                "name": "app", "version": "1.0.0",
+                "dependencies": { "lib": "1.0.0" }, "devDependencies": { name: spec },
+            },
+            "node_modules/lib": { "version": "1.0.0", "resolved": tarball, "integrity": lib },
+            "node_modules/ui": {
+                "name": "mono-root", "version": "0.0.0", "resolved": root, "dev": true,
+            },
+        },
+    });
+    let bun = json!({
+        "lockfileVersion": 1,
+        "workspaces": { "": {
+            "name": "app",
+            "dependencies": { "lib": "1.0.0" }, "devDependencies": { name: spec },
+        } },
+        "packages": {
+            "lib": ["lib@1.0.0", tarball, {}, lib],
+            "ui": [format!("ui@{root}"), {}, commit],
+        },
+    });
+    let pnpm = format!(
+        "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      lib:\n        \
+         specifier: 1.0.0\n        version: 1.0.0\n    devDependencies:\n      ui:\n        \
+         specifier: {spec}\n        version: {root}\n\npackages:\n\n  \
+         lib@1.0.0:\n    resolution: {{integrity: {lib}}}\n\n  \
+         ui@{root}:\n    resolution: {{commit: {commit}, \
+         repo: https://git.example.com/org/mono.git, type: git}}\n    version: 0.0.0\n\n\
+         snapshots:\n\n  lib@1.0.0: {{}}\n\n  ui@{root}: {{}}\n"
+    );
+    for (pm, lockfile, text) in [
+        ("yarn@4.10.0", "yarn.lock", yarn),
+        ("npm@11.0.0", "package-lock.json", npm.to_string()),
+        ("bun@1.3.0", "bun.lock", bun.to_string()),
+        ("pnpm@10.34.9", "pnpm-lock.yaml", pnpm),
+    ] {
+        let project = project(pm, lockfile, &text);
+        refuses_the_workspace_name(&project, &["install", "--frozen-lockfile"]);
+        refuses_the_workspace_name(&project, &["install"]);
+        if lockfile != "pnpm-lock.yaml" {
+            refuses_the_workspace_name(&project, &["pm", "use", "pnpm@10.34.9"]);
+            refuses_the_workspace_name(&project, &["import"]);
+        }
+        if lockfile == "yarn.lock" {
+            // Yarn 2+ installs a name in two sections under its development range.
+            let one = project.read("package.json");
+            let two = one.replace(r#""lib":"1.0.0""#, r#""lib":"1.0.0","ui":"^1.0.0""#);
+            assert_ne!(one, two);
+            project.write("package.json", &two);
+            refuses_the_workspace_name(&project, &["install", "--frozen-lockfile"]);
+            project.write("package.json", &one);
+        }
+        // Without the section that asks for it, there is nothing to refuse.
+        project.nub(&["install", "--frozen-lockfile", "--prod"]);
+        assert_eq!(project.load("lib"), "lib", "{pm}");
+        if lockfile != "yarn.lock" {
+            std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+            refuses_the_workspace_name(&project, &["add", "extra@1.0.0"]);
+            project.nub_outside_ci(&["remove", "ui"]);
+            project.nub(&["install", "--frozen-lockfile"]);
+        }
+    }
+
+    // A package's own dependency isn't kept either when something else is added.
+    let project = registry.project();
+    let manifest =
+        json!({ "name": "app", "version": "1.0.0", "dependencies": { "host": "1.0.0" } });
+    project.write("package.json", &manifest.to_string());
+    let locked = json!({
+        "name": "app", "version": "1.0.0", "lockfileVersion": 3, "requires": true,
+        "packages": {
+            "": { "name": "app", "version": "1.0.0", "dependencies": { "host": "1.0.0" } },
+            "node_modules/host": {
+                "version": "1.0.0", "resolved": format!("{}host/-/host-1.0.0.tgz", registry.url),
+                "integrity": registry.integrity["host@1.0.0"], "dependencies": { name: spec },
+            },
+            "node_modules/ui": { "name": "mono-root", "version": "0.0.0", "resolved": root },
+        },
+    });
+    project.write("package-lock.json", &locked.to_string());
+    refuses_the_workspace_name(&project, &["install", "--frozen-lockfile"]);
+    let err = project.nub_fails(&["add", "extra@1.0.0"]);
+    assert!(err.contains("#workspace=ui"), "{err}");
+}
+
 /// A package that the project asks a named registry for never comes from the
 /// default one, whoever has the name there.
 #[test]
