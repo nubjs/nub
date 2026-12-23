@@ -23,6 +23,7 @@ pub const ERR_AUBE_LOCKFILE_AMBIGUOUS: &str = "ERR_AUBE_LOCKFILE_AMBIGUOUS";
 pub const ERR_AUBE_LOCKFILE_CONFIG_MISMATCH: &str = "ERR_AUBE_LOCKFILE_CONFIG_MISMATCH";
 pub const ERR_AUBE_UNSUPPORTED_NAMED_REGISTRY: &str = "ERR_AUBE_UNSUPPORTED_NAMED_REGISTRY";
 #[rustfmt::skip] pub const ERR_AUBE_LOCKFILE_MISSING_DEPENDENCY: &str = "ERR_AUBE_LOCKFILE_MISSING_DEPENDENCY";
+pub const ERR_AUBE_LOCKFILE_DEPENDENCY_CYCLE: &str = "ERR_AUBE_LOCKFILE_DEPENDENCY_CYCLE";
 #[rustfmt::skip] pub const ERR_AUBE_UNSUPPORTED_PNPM_LOCKFILE_VERSION: &str = "ERR_AUBE_UNSUPPORTED_PNPM_LOCKFILE_VERSION";
 
 // ── resolver ─────────────────────────────────────────────────────────
@@ -245,6 +246,12 @@ pub const ALL: &[CodeMeta] = &[
         category: category::LOCKFILE,
         description: "A lockfile was not written: a package in it depends on one that the resolved graph does not hold.",
         exit_code: Some(94),
+    },
+    CodeMeta {
+        name: ERR_AUBE_LOCKFILE_DEPENDENCY_CYCLE,
+        category: category::LOCKFILE,
+        description: "A bun.lock was not written: packages in it each need a nested copy of the next, without an end.",
+        exit_code: Some(95),
     },
     CodeMeta {
         name: ERR_AUBE_UNSUPPORTED_PNPM_LOCKFILE_VERSION,

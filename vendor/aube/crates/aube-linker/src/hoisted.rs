@@ -218,6 +218,10 @@ struct TreeNode {
     parent: Option<usize>,
     children: BTreeMap<String, usize>,
     dep_path: Option<String>,
+    /// The node above that holds this very package, for one that is a link to it.
+    /// Two versions that depend on each other in turn (`a@1` on `b@1`, that on
+    /// `a@2`, on `b@2`, on `a@1`) would nest forever; npm ends that the same way.
+    copy_of: Option<usize>,
     /// Names this node — or something below it — resolves through an
     /// ANCESTOR's `node_modules/`, mapped to the `dep_path` they land on.
     /// Node's resolver walks up from the consumer, so a different version
@@ -256,6 +260,7 @@ impl PlacementPlan {
             parent: None,
             children: BTreeMap::new(),
             dep_path: None,
+            copy_of: None,
             resolved_above: BTreeMap::new(),
         };
         Self {
@@ -282,6 +287,7 @@ impl PlacementPlan {
             parent,
             children: BTreeMap::new(),
             dep_path: None,
+            copy_of: None,
             resolved_above: BTreeMap::new(),
         });
         self.importer_nodes.push(idx);
@@ -377,12 +383,15 @@ impl PlacementPlan {
         let pkg_dir = parent_nm.join(name);
         let nm_dir = pkg_dir.join("node_modules");
         let new_idx = self.nodes.len();
+        let copy_of = std::iter::successors(Some(candidate), |&idx| self.nodes[idx].parent)
+            .find(|&idx| self.nodes[idx].dep_path.as_deref() == Some(dep_path));
         self.nodes.push(TreeNode {
             pkg_dir: Some(pkg_dir),
             nm_dir,
             parent: Some(candidate),
             children: BTreeMap::new(),
             dep_path: Some(dep_path.to_string()),
+            copy_of,
             resolved_above: BTreeMap::new(),
         });
         self.nodes[candidate]
@@ -390,7 +399,8 @@ impl PlacementPlan {
             .insert(name.to_string(), new_idx);
         Ok(PlaceOutcome {
             node_idx: new_idx,
-            created: true,
+            // What it depends on is placed around the copy it leads to.
+            created: copy_of.is_none(),
         })
     }
 
@@ -437,6 +447,7 @@ impl PlacementPlan {
             parent: Some(self.root_idx),
             children: BTreeMap::new(),
             dep_path: Some(dep_path.to_string()),
+            copy_of: None,
             resolved_above: BTreeMap::new(),
         });
         self.nodes[self.root_idx]
@@ -865,6 +876,7 @@ fn materialize_hoisted_node(
     dep_path: &str,
     pkg_dir: PathBuf,
     children: &BTreeMap<String, usize>,
+    copy_of: Option<&Path>,
     parent_reused: bool,
     pkg: &LockedPackage,
     package_indices: &BTreeMap<String, PackageIndex>,
@@ -877,13 +889,18 @@ fn materialize_hoisted_node(
     // `link:` packages were excluded from the dependency plan (their
     // target owns its deps); `portal:` stays on the materialized path.
     // Counting toward `top_level_linked` is the caller's job (it adds
-    // the root's child count once), so no stat bump here.
-    if let Some(LocalSource::Link(rel)) = pkg.local_source.as_ref() {
+    // the root's child count once), so no stat bump here. A package that is
+    // above already is a link to there.
+    let abs_target = match (copy_of, pkg.local_source.as_ref()) {
+        (Some(above), _) => Some(above.to_path_buf()),
+        (None, Some(LocalSource::Link(rel))) => Some(root_dir.join(rel)),
+        _ => None,
+    };
+    if let Some(abs_target) = abs_target {
         if let Some(parent) = pkg_dir.parent() {
             crate::mkdirp(parent)?;
         }
         crate::try_remove_entry(&pkg_dir);
-        let abs_target = root_dir.join(rel);
         let link_parent = pkg_dir.parent().unwrap_or(nm);
         let rel_target = pathdiff::diff_paths(&abs_target, link_parent).unwrap_or(abs_target);
         crate::sys::create_dir_link(&rel_target, &pkg_dir)
@@ -1163,6 +1180,8 @@ pub(crate) fn materialize_plan(
                         dep_path,
                         pkg_dir.clone(),
                         &node.children,
+                        node.copy_of
+                            .and_then(|above| plan.nodes[above].pkg_dir.as_deref()),
                         node.parent.is_none_or(|parent| reused[parent]),
                         pkg,
                         package_indices,
