@@ -1583,7 +1583,14 @@ fn peer_provider(graph: &LockfileGraph, name: &str, target_tail: &str) -> PeerPr
         aube_lockfile::resolve_dep_edge(name, target_tail, |key| graph.packages.contains_key(key))
             .and_then(|key| graph.packages.get(&key))
             .filter(|pkg| pkg.local_source.is_some());
-    let local = from_a_source.filter(|pkg| !is_fetched_by_url(pkg));
+    // A suffix names a `link:` by its path, and a `portal:`, which pnpm lacks, by its
+    // version. Everything else is named by its key.
+    let local = from_a_source.filter(|pkg| {
+        matches!(
+            pkg.local_source,
+            Some(LocalSource::Link(_) | LocalSource::Portal(_))
+        )
+    });
     // The tail may carry a nested peer suffix on fixed-point iterations 2+.
     let version = from_a_source.map_or(canonical_tail(target_tail), |pkg| &pkg.version);
     let context_tail = local
@@ -1951,7 +1958,7 @@ fn with_cyclic_peer_contexts(
 /// One `(name@version…)` segment of a peer suffix, with the key of the package
 /// it names when that is certain: the segment's text is the target of the owning
 /// package's edge for the peer, in full or bare, as a peer cycle member is written
-/// once the first pass shortens it. A `file:` peer shows its manifest version,
+/// once the first pass shortens it. A `portal:` peer shows its manifest version,
 /// which can also be the key of an unrelated registry copy, so its provider stays
 /// unknown and its segment is kept as written.
 #[derive(Clone)]
@@ -1974,6 +1981,8 @@ impl PeerSegment {
     }
 
     /// The segment as `dedupe-peers` writes it: the peer's name and version alone.
+    /// One from git or a URL has its source there, as pnpm 12 writes it: that release
+    /// refuses the version, and 10 and 11, which write the version, take either.
     fn without_nested(&self, graph: &LockfileGraph) -> String {
         match self
             .provider
@@ -1982,7 +1991,12 @@ impl PeerSegment {
         {
             Some(peer) => {
                 let name = peer.alias_of.as_ref().unwrap_or(&peer.name);
-                format!("({name}@{})", peer.version)
+                match &peer.local_source {
+                    Some(source) if source.is_globally_shareable() => {
+                        format!("({})", source.dep_path(name))
+                    }
+                    _ => format!("({name}@{})", peer.version),
+                }
             }
             None => format!("({})", canonical_tail(self.text.trim_matches(['(', ')']))),
         }
@@ -2277,26 +2291,22 @@ fn propagate_peer_suffixes_to_ancestors(
             let Some(provider) = &seg.provider else {
                 return seg.text.clone();
             };
-            // A package on a peer cycle is named bare, as `name@version`, in
+            // A package on a peer cycle is named without its own peers in
             // every key that names it: pnpm settles each dep path on a cycle to
             // that, so the members' own keys and `eslint-module-utils`, which
             // names `eslint-import-resolver-typescript` from outside its cycle
             // with `eslint-plugin-import`, all show it bare. The cycle is over
             // contextualized keys: two contexts of one `name@version` on an
             // acyclic chain both expand.
-            let peer_key = if on_cycle.contains(provider) {
-                canonical_tail(provider).to_string()
-            } else {
-                propagated_key(provider, graph, segments_of, options, on_cycle, memo)
-            };
-            // pnpm names the package, not the alias it is installed under. The
-            // writer finds a local one by that alias.
+            if on_cycle.contains(provider) {
+                return seg.without_nested(graph);
+            }
+            let peer_key = propagated_key(provider, graph, segments_of, options, on_cycle, memo);
+            // pnpm names the package, not the alias it is installed under.
             let renamed = graph.packages.get(provider).and_then(|peer| {
                 let name = peer.alias_of.as_ref()?;
                 let version = peer_key.strip_prefix(&peer.name)?;
-                peer.local_source
-                    .is_none()
-                    .then(|| format!("({name}{version})"))
+                Some(format!("({name}{version})"))
             });
             renamed.unwrap_or_else(|| format!("({peer_key})"))
         }));

@@ -5138,6 +5138,9 @@ importers:
 
   .:
     dependencies:
+      consumer:
+        specifier: 1.0.0
+        version: 1.0.0(@acme/database@file:packages/database)
       db:
         specifier: file:./packages/database
         version: '@acme/database@file:packages/database'
@@ -5153,6 +5156,11 @@ packages:
   '@acme/database@file:packages/database':
     resolution: {directory: packages/database, type: directory}
 
+  consumer@1.0.0:
+    resolution: {integrity: sha512-consumer}
+    peerDependencies:
+      db: '*'
+
   holder@file:holder:
     resolution: {directory: holder, type: directory}
 
@@ -5163,6 +5171,10 @@ packages:
 snapshots:
 
   '@acme/database@file:packages/database': {}
+
+  consumer@1.0.0(@acme/database@file:packages/database):
+    dependencies:
+      db: '@acme/database@file:packages/database'
 
   holder@file:holder:
     dependencies:
@@ -5181,6 +5193,7 @@ snapshots:
         LocalSource::Directory("holder".into()).dep_path("holder"),
         database.dep_path("inner"),
         packed.dep_path("packed"),
+        format!("consumer@1.0.0({})", database.dep_path("@acme/database")),
     ];
     expected.sort();
     assert_eq!(keys, expected.iter().collect::<Vec<_>>());
@@ -5224,12 +5237,18 @@ importers:
       cloned:
         specifier: git+ssh://git@example.com/acme/tool.git
         version: '@acme/tool@git+ssh://git@example.com/acme/tool.git#0123456789abcdef0123456789abcdef01234567(core@1.0.0)'
+      consumer:
+        specifier: 1.0.0
+        version: 1.0.0(real@https://example.com/real.tgz(core@1.0.0))
       core:
         specifier: 1.0.0
         version: 1.0.0
       packed:
         specifier: https://example.com/real.tgz
         version: real@https://example.com/real.tgz(core@1.0.0)
+      renamed:
+        specifier: npm:consumer@1.0.0
+        version: consumer@1.0.0(real@https://example.com/real.tgz(core@1.0.0))
 
 packages:
 
@@ -5239,8 +5258,17 @@ packages:
     peerDependencies:
       core: '*'
 
+  consumer@1.0.0:
+    resolution: {integrity: sha512-consumer}
+    peerDependencies:
+      packed: '*'
+
   core@1.0.0:
     resolution: {integrity: sha512-core}
+
+  plain@https://example.com/plain.tgz:
+    resolution: {integrity: sha512-plain, tarball: https://example.com/plain.tgz}
+    version: 1.2.3
 
   real@https://example.com/real.tgz:
     resolution: {integrity: sha512-real, tarball: https://example.com/real.tgz}
@@ -5254,7 +5282,14 @@ snapshots:
     dependencies:
       core: 1.0.0
 
+  consumer@1.0.0(real@https://example.com/real.tgz(core@1.0.0)):
+    dependencies:
+      inner: plain@https://example.com/plain.tgz
+      packed: real@https://example.com/real.tgz(core@1.0.0)
+
   core@1.0.0: {}
+
+  plain@https://example.com/plain.tgz: {}
 
   real@https://example.com/real.tgz(core@1.0.0):
     dependencies:

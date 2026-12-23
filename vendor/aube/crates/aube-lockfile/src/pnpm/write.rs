@@ -239,26 +239,32 @@ pub(super) fn build(
             None => value.to_string(),
         }
     };
-    // Translate a *flat* peer reference from aube's internal FS-safe
-    // hashed dep_path (`request@url+<hash>` / `request@git+<hash>`) to the
-    // resolved spec pnpm writes inside a peer suffix
-    // (`request@https://codeload.…/tar.gz/<sha>`). The reference is itself a
-    // package key, so a direct lookup yields the target's source. Registry
-    // peers aren't in the table under their suffix head (or carry no
-    // `local_source`) and return `None`, leaving `react@18.2.0` untouched.
-    // Restricted to git / remote-tarball so it stays the exact inverse of
-    // the reader's `shared_local_dep_path` pass (which only re-derives those
-    // two kinds); `file:` / `link:` peers never occur in practice and a
-    // one-sided translation would break the round-trip.
-    let peer_suffix_to_spec = |head: &str| -> Option<String> {
-        let pkg = graph.packages.get(head)?;
-        match pkg.local_source.as_ref()? {
-            local @ (LocalSource::Git(_) | LocalSource::RemoteTarball(_)) => {
-                Some(format!("{}@{}", pkg.name, local.specifier()))
-            }
-            _ => None,
-        }
-    };
+    // A peer suffix names a package from outside the registry by its own name and
+    // the hash that keys it in the graph (`request@url+<hash>`), where pnpm writes
+    // the source: `request@https://codeload.…/tar.gz/<sha>`. A file from before the
+    // own name was used has the installed one there. The reader's
+    // `spec_peer_to_hashed` is the inverse.
+    let peer_specs: BTreeMap<String, String> = graph
+        .packages
+        .iter()
+        .filter_map(|(key, pkg)| {
+            let local = pkg.local_source.as_ref().filter(|local| {
+                matches!(
+                    local,
+                    LocalSource::Git(_)
+                        | LocalSource::RemoteTarball(_)
+                        | LocalSource::Directory(_)
+                        | LocalSource::Tarball(_)
+                )
+            })?;
+            let own = pkg.registry_name();
+            let hash = dep_path_tail(key.split('(').next()?, &pkg.name);
+            let spec = format!("{own}@{}", local.pnpm_specifier());
+            Some([own, &pkg.name].map(|name| (format!("{name}@{hash}"), spec.clone())))
+        })
+        .flatten()
+        .collect();
+    let peer_suffix_to_spec = |head: &str| peer_specs.get(head).cloned();
     // A package's key carries its peers, and pnpm spells them after the specifier:
     // `file:vendor/a(react@18.2.0)`. `link:` has none.
     let local_spelling = |local: &LocalSource, key: &str| match local {
@@ -277,7 +283,7 @@ pub(super) fn build(
     };
     // An edge to a package keyed by a name the edge doesn't have says which:
     // `db: '@acme/database@file:packages/database'`.
-    let local_ref = |pkg: &LockedPackage, spelling: String| {
+    let named_ref = |pkg: &LockedPackage, spelling: String| {
         let name = key_name(pkg, native_pnpm_aliases);
         if name == pkg.name {
             spelling
@@ -394,24 +400,19 @@ pub(super) fn build(
                 // stay root-relative — that's pnpm's own shape.
                 match local {
                     LocalSource::Link(_) => link_to(&local.pnpm_path()),
-                    _ => local_ref(pkg, local_spelling(local, &dep.dep_path)),
+                    _ => named_ref(pkg, local_spelling(local, &dep.dep_path)),
                 }
             } else if let Some(member_dir) = workspace_link_dir {
                 link_to(member_dir)
-            } else if native_pnpm_aliases
-                && let Some(pkg) = graph.packages.get(&dep.dep_path)
-                && let Some(real_name) = pkg.alias_of.as_deref()
-            {
-                format!("{real_name}@{}", dep_path_tail(&dep.dep_path, &dep.name))
             } else {
                 // Registry dep: the tail may carry a `(git/tarball@hash)`
                 // peer suffix that must render as the resolved spec.
-                rewrite_peer_suffix(
-                    dep.dep_path
-                        .strip_prefix(&format!("{}@", dep.name))
-                        .unwrap_or(&dep.dep_path),
-                    &peer_suffix_to_spec,
-                )
+                let tail = dep_path_tail(&dep.dep_path, &dep.name);
+                let spelling = rewrite_peer_suffix(tail, &peer_suffix_to_spec);
+                match graph.packages.get(&dep.dep_path) {
+                    Some(pkg) => named_ref(pkg, spelling),
+                    None => spelling,
+                }
             };
             let target = graph
                 .packages
@@ -856,26 +857,27 @@ pub(super) fn build(
         deps.into_iter()
             .map(|(name, value)| {
                 let dp = version_to_dep_path(&name, &value);
+                // The reader keeps the URL on an edge to a git or tarball package.
                 let target = graph
                     .packages
                     .get(&dp)
-                    .or_else(|| graph.packages.get(&peerless_dep_path(&name, &value)));
-                let rewritten = if let Some(target) = target
-                    && let Some(ref local) = target.local_source
-                {
+                    .or_else(|| graph.packages.get(&peerless_dep_path(&name, &value)))
+                    .or_else(|| {
+                        let key = crate::shared_local_dep_path(&name, &value)?;
+                        graph.packages.get(&key)
+                    });
+                let spelling = match target.and_then(|target| target.local_source.as_ref()) {
                     // A `link:` path is relative to the lockfile directory on every
                     // parent, where pnpm links it from. It has no `packages:` entry.
-                    local_ref(target, local_spelling(local, &value))
-                } else if native_pnpm_aliases
-                    && let Some(target) = target
-                    && let Some(real_name) = target.alias_of.as_deref()
-                {
-                    format!("{real_name}@{value}")
-                } else {
+                    Some(local) => local_spelling(local, &value),
                     // Registry dep whose value may carry a
                     // `(git/tarball@hash)` peer suffix — render the suffix
                     // as the resolved spec (`1.1.4(request@https://…)`).
-                    rewrite_peer_suffix(&value, &peer_suffix_to_spec)
+                    None => rewrite_peer_suffix(&value, &peer_suffix_to_spec),
+                };
+                let rewritten = match target {
+                    Some(target) => named_ref(target, spelling),
+                    None => spelling,
                 };
                 let rewritten = decorate_patch_hash(&rewritten, target);
                 (name, rewritten)
@@ -897,13 +899,15 @@ pub(super) fn build(
                 format!("{name}@{}", local_spelling(local, dep_path))
             }
             None => {
-                if native_pnpm_aliases && let Some(real_name) = pkg.alias_of.as_deref() {
-                    format!("{real_name}@{}", dep_path_tail(dep_path, &pkg.name))
+                // Registry snapshot key whose `(git/tarball@hash)` peer
+                // suffix must render as the resolved spec to match pnpm
+                // (`request-promise-core@1.1.4(request@https://…)`).
+                let key = rewrite_peer_suffix(dep_path, &peer_suffix_to_spec);
+                let name = key_name(pkg, native_pnpm_aliases);
+                if name == pkg.name {
+                    key
                 } else {
-                    // Registry snapshot key whose `(git/tarball@hash)` peer
-                    // suffix must render as the resolved spec to match pnpm
-                    // (`request-promise-core@1.1.4(request@https://…)`).
-                    rewrite_peer_suffix(dep_path, &peer_suffix_to_spec)
+                    format!("{name}@{}", dep_path_tail(&key, &pkg.name))
                 }
             }
         };

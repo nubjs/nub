@@ -1236,8 +1236,8 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
     // and graph hasher look them up under the FS-safe hashed form
     // (`request@url+<hash>` / `request@git+<hash>`) — the same form
     // `push_direct` already uses for *direct* git/tarball deps. Two
-    // independent rewrites are needed, and both run whenever a git/tarball
-    // dep is present (not only when a peer suffix exists):
+    // independent rewrites are needed, and both run whenever a package from
+    // outside the registry is present (not only when a peer suffix exists):
     //
     //   1. Package keys. A *transitive* git/tarball package keyed by URL
     //      (`<pkg>@https://codeload.…/<sha>`) has its own virtual-store
@@ -1254,6 +1254,9 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
     //      warm path (and emitting a churned lockfile).
     let spec_peer_to_hashed = |head: &str| -> Option<String> {
         let (name, value) = parse_dep_path(head)?;
+        if value.starts_with("file:") {
+            return Some(LocalSource::parse(&value, Path::new(""))?.dep_path(&name));
+        }
         crate::shared_local_dep_path(&name, &value)
     };
     // Canonicalize a git/remote-tarball package's own `name@<url>` head to
@@ -1283,7 +1286,12 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
     let has_local_source = packages.values().any(|p| {
         matches!(
             p.local_source,
-            Some(LocalSource::Git(_) | LocalSource::RemoteTarball(_))
+            Some(
+                LocalSource::Git(_)
+                    | LocalSource::RemoteTarball(_)
+                    | LocalSource::Directory(_)
+                    | LocalSource::Tarball(_)
+            )
         )
     });
     if has_local_source {
