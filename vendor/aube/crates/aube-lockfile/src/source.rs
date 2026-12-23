@@ -630,13 +630,14 @@ fn is_gitlab_file_route(path: &str) -> bool {
     })
 }
 
-/// The group, with its subgroups, and the repository that a path on gitlab.com names.
+/// The group, with its subgroups, and the repository that a path on gitlab.com
+/// names. One without `.git` can be a file that GitLab serves.
 fn gitlab_repository(path: &str) -> Option<(&str, &str)> {
-    if path.contains("/-/")
+    let is_file = path.contains("/-/")
         || path.contains("/archive.tar.gz")
         || path.starts_with("api/")
-        || is_gitlab_file_route(path)
-    {
+        || is_gitlab_file_route(path);
+    if is_file && !path.ends_with(".git") {
         return None;
     }
     path.rsplit_once('/')
@@ -1544,6 +1545,24 @@ mod tests {
             );
             let hosted = parse_hosted_git(stored).unwrap();
             assert_eq!(hosted.tarball_url(&"a".repeat(40)), None, "{stored}");
+        }
+    }
+
+    proptest::proptest! {
+        // GitLab's own rule for a path, which allows names that look like a file.
+        #[test]
+        fn a_gitlab_clone_url_names_its_repository(
+            group in "[a-z0-9_]([a-z0-9._-]{0,9}[a-z0-9])?(/[a-z0-9_]([a-z0-9._-]{0,9}[a-z0-9])?){0,2}",
+            repo in "(raw|uploads|archive\\.tar\\.gz)?[a-z0-9_]([a-z0-9._-]{0,9}[a-z0-9_])?",
+        ) {
+            proptest::prop_assume!(!repo.ends_with(".git"));
+            for url in [
+                format!("https://gitlab.com/{group}/{repo}.git"),
+                format!("git+ssh://git@gitlab.com/{group}/{repo}.git"),
+            ] {
+                let hosted = parse_hosted_git(&url).unwrap();
+                proptest::prop_assert_eq!((&hosted.owner, &hosted.repo), (&group, &repo));
+            }
         }
     }
 
