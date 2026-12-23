@@ -477,7 +477,7 @@ pub async fn with_embedder_runtime<F: Future>(
 pub fn node_program() -> PathBuf {
     resolve_node_bin(
         current().and_then(|c| c.node_program.clone()),
-        aube_util::engine_context().runtime_node_bin,
+        aube_util::engine_context().runtime_node_bin.clone(),
         None,
     )
     .unwrap_or_else(|| PathBuf::from("node"))
@@ -493,7 +493,7 @@ pub fn node_program() -> PathBuf {
 pub fn internal_node_program() -> PathBuf {
     resolve_node_bin(
         current().and_then(|c| c.internal_node.clone().or_else(|| c.node_program.clone())),
-        aube_util::engine_context().runtime_node_bin,
+        aube_util::engine_context().runtime_node_bin.clone(),
         None,
     )
     .unwrap_or_else(|| PathBuf::from("node"))
@@ -511,7 +511,7 @@ pub fn internal_node_program() -> PathBuf {
 pub fn path_entries() -> Vec<PathBuf> {
     resolve_path_entry(
         current().and_then(|c| c.bin_dir.clone()),
-        aube_util::engine_context().runtime_node_dir,
+        aube_util::engine_context().runtime_node_dir.clone(),
     )
     .into_iter()
     .collect()
@@ -555,7 +555,10 @@ pub fn path_entries_with_project_bins(project_bins: Vec<PathBuf>) -> Vec<PathBuf
         && context
             .as_ref()
             .is_some_and(|c| c.bin_dir_precedes_project_bins);
-    let runtime_bin = resolve_path_entry(switched, aube_util::engine_context().runtime_node_dir);
+    let runtime_bin = resolve_path_entry(
+        switched,
+        aube_util::engine_context().runtime_node_dir.clone(),
+    );
     aube_scripts::order_path_entries(project_bins, runtime_bin.as_deref(), runtime_precedes)
 }
 
@@ -566,7 +569,7 @@ pub fn path_entries_with_project_bins(project_bins: Vec<PathBuf>) -> Vec<PathBuf
 pub fn node_execpath() -> Option<PathBuf> {
     resolve_node_bin(
         current().and_then(|c| c.node_execpath.clone().or_else(|| c.node_program.clone())),
-        aube_util::engine_context().runtime_node_bin,
+        aube_util::engine_context().runtime_node_bin.clone(),
         None,
     )
 }
@@ -611,7 +614,7 @@ pub fn apply_child_env(cmd: &mut tokio::process::Command) {
 /// [`EngineContext::runtime_node_bin`]: aube_util::EngineContext::runtime_node_bin
 pub fn child_env_vars() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
     let ctx = current();
-    let embedder_node = aube_util::engine_context().runtime_node_bin;
+    let embedder_node = aube_util::engine_context().runtime_node_bin.clone();
     let execpath = resolve_node_bin(
         ctx.as_ref()
             .and_then(|c| c.node_execpath.clone().or_else(|| c.node_program.clone())),

@@ -40,6 +40,7 @@ impl Linker {
             disk_materialize: self.disk_materialize.clone(),
             project_local_dep_paths: self.project_local_dep_paths.clone(),
             reusable_hoisted: self.reusable_hoisted.clone(),
+            unlisted: self.unlisted.clone(),
         }
     }
 
@@ -155,7 +156,12 @@ impl Linker {
         } else {
             None
         };
-        sweep_stale_top_level_entries(&nm, &root_dep_names, aube_dir_leaf.as_deref());
+        sweep_stale_top_level_entries(
+            &nm,
+            &root_dep_names,
+            aube_dir_leaf.as_deref(),
+            &self.unlisted,
+        );
 
         let mut stats = LinkStats::default();
 
@@ -1073,7 +1079,7 @@ impl Linker {
             } else {
                 None
             };
-            sweep_stale_top_level_entries(&nm, &preserve, aube_leaf_here);
+            sweep_stale_top_level_entries(&nm, &preserve, aube_leaf_here, &self.unlisted);
         }
 
         // Step 2b: Create top-level symlinks in parallel.

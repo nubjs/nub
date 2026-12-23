@@ -344,7 +344,7 @@ impl LocalSource {
     }
 
     /// Classify a user-written `file:` / `link:` specifier against the
-    /// project root. Returns `None` if `spec` isn't a local specifier.
+    /// project root. A bare path counts as `file:`. Returns `None` if `spec` isn't a local specifier.
     /// Resolves the target path relative to `project_root`; a `file:`
     /// target that resolves to a `.tgz` / `.tar.gz` on disk is treated
     /// as a tarball, anything else as a directory.
@@ -383,11 +383,17 @@ impl LocalSource {
             ("link", r)
         } else if let Some(r) = spec.strip_prefix("portal:") {
             ("portal", r)
+        } else if aube_util::pkg::is_path_spec(spec) {
+            ("file", spec)
         } else {
             let r = spec.strip_prefix("exec:")?;
             return Some(LocalSource::Exec(PathBuf::from(r)));
         };
-        let rel = PathBuf::from(rest);
+        let mut rel = aube_util::path::expand_home(rest)?;
+        // npm and pnpm record a path under the home directory from the project.
+        if rest.starts_with('~') && rel.is_absolute() && project_root.is_absolute() {
+            rel = pathdiff::diff_paths(&rel, project_root).unwrap_or(rel);
+        }
         let abs = project_root.join(&rel);
         if kind == "link" {
             return Some(LocalSource::Link(rel));

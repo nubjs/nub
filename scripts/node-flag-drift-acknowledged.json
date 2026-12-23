@@ -24,6 +24,13 @@
       "why": "New experimental flag on the dev line (nodejs/node#63869): lets Node's own type stripping run on TypeScript inside node_modules for packages marked private. Off by default, and crates/nub-core/src/node/feature_matrix.rs carries no band for it, so nub never injects it.",
       "removeWhen": "The snapshot moves to a released Node that carries the flag; the snapshot then records it directly and this entry is inert."
     },
+    "--experimental-test-repeat": {
+      "shape": "kUInteger, env=1, default=off",
+      "firstSeen": "v28.0.0-nightly20261222c3a70ab0ab",
+      "vetted": "2026-12-22",
+      "why": "Node's test runner can run each test a given number of times (nodejs/node#68082). The flag only affects `node --test` runs that pass it, and nub never injects it.",
+      "removeWhen": "The snapshot moves to a released Node that carries the flag. Then add it to the value-taking flags in crates/nub-core/src/node/argv.rs, so `nub --experimental-test-repeat 100 --test` finds its file."
+    },
     "--experimental-yaml": {
       "shape": "kBoolean, env=0, default=off",
       "firstSeen": "v28.0.0-nightly202612114d8f7d5cc6",

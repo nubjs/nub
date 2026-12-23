@@ -1,4 +1,5 @@
 use crate::{LocalSource, LockedPackage, LockfileGraph, bun, npm, pnpm, yarn};
+use aube_util::pkg::PlainRanges;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -31,27 +32,18 @@ pub enum LockfileKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParseOptions {
     pub strict_store_integrity: bool,
-    /// Any project by default: only an install goes by its own settings, since only it
+    /// `excludeLinksFromLockfile` leaves the link of a plain range out of the lockfile,
+    /// and so says nothing of one that has no row: a link, or a package added since.
+    /// A link by default: only an install goes by its own settings, since only it
     /// refuses a lockfile that lacks a package.
-    pub plain_range_links: PlainRangeLinks,
-}
-
-/// Which projects of the workspace an install links to a plain range (`^1.0.0`).
-/// `excludeLinksFromLockfile` leaves such a link out of the lockfile, and so says
-/// nothing of a range that has no row: a link, or a package added since.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PlainRangeLinks {
-    Never,
-    /// Every project but the one at the root.
-    Members,
-    Every,
+    pub plain_ranges: PlainRanges,
 }
 
 impl Default for ParseOptions {
     fn default() -> Self {
         Self {
             strict_store_integrity: true,
-            plain_range_links: PlainRangeLinks::Every,
+            plain_ranges: PlainRanges::Projects,
         }
     }
 }
@@ -94,6 +86,14 @@ impl LockfileKind {
         }
     }
 
+    /// Whether a project's own *optional* peers are among its dependencies too.
+    /// pnpm's `autoInstallPeers` installs every peer a project declares, and its
+    /// frozen install refuses a lockfile that lacks one. npm and Bun leave an
+    /// optional peer to the project, and so do installs that write `nub.lock`.
+    pub fn records_optional_importer_peers(self) -> bool {
+        self == LockfileKind::Pnpm
+    }
+
     /// Whether the format records which copy of each peer every package was
     /// resolved against. A graph read from any other format needs the
     /// peer-context pass before it is linked or written as one that does.
@@ -121,6 +121,20 @@ impl LockfileKind {
             | LockfileKind::NpmShrinkwrap
             | LockfileKind::YarnBerry
             | LockfileKind::Bun => true,
+        }
+    }
+
+    /// Whether an optional dependency is left out when the running Node doesn't
+    /// meet its `engines.node`. npm and pnpm do it; Bun and Yarn 2 and later
+    /// install the package. Yarn 1 leaves it out too, unless `.yarnrc` sets
+    /// `ignore-engines`, which isn't read here, so it is installed.
+    pub fn skips_optional_by_engine(self) -> bool {
+        match self {
+            LockfileKind::Aube
+            | LockfileKind::Pnpm
+            | LockfileKind::Npm
+            | LockfileKind::NpmShrinkwrap => true,
+            LockfileKind::Yarn | LockfileKind::YarnBerry | LockfileKind::Bun => false,
         }
     }
 
@@ -377,8 +391,10 @@ fn write_lockfile_with(
     } else {
         legacy_present.first()
     };
-    let existing =
-        replaced.and_then(|file| parse_one(file, kind, manifest, ParseOptions::default()).ok());
+    let existing = replaced.and_then(|file| {
+        let content = read_lockfile(file).ok()?;
+        parse_one(file, content, kind, manifest, ParseOptions::default()).ok()
+    });
     // Every command that writes a lockfile passes here, and most of them built
     // the graph from a fresh resolve, which knows nothing of what only the file
     // records. Without this a runtime pin that nobody touched looks removed, and
@@ -397,6 +413,17 @@ fn write_lockfile_with(
     if kind == LockfileKind::Bun {
         let trusted = trusted_now(&graph, project_dir, manifest);
         graph.to_mut().trusted_dependencies = trusted;
+    }
+    // With the line, pnpm takes every link in the file for good. Without it, its next
+    // install adds the copies again that a resolve here replaced with links.
+    let keeps_copies = |existing: &LockfileGraph| {
+        existing.settings.inject_workspace_packages
+            && existing
+                .project_copies()
+                .all(|copy| graph.packages.contains_key(copy))
+    };
+    if graph.settings.inject_workspace_packages && !existing.as_ref().is_some_and(keeps_copies) {
+        graph.to_mut().settings.inject_workspace_packages = false;
     }
     let graph = &*graph;
 
@@ -467,7 +494,7 @@ fn changed_text(
         return Ok(None);
     }
     let text = render(path, graph, manifest, kind)?;
-    let read_back = parse_text(path, &text, kind, manifest, ParseOptions::default());
+    let read_back = parse_one(path, text.clone(), kind, manifest, ParseOptions::default());
     let same = read_back.is_ok_and(|graph| records_the_same(existing, kind, &graph));
     Ok((!same).then_some(text))
 }
@@ -560,7 +587,8 @@ pub fn sync_trusted_dependencies(
 ) -> Result<(), Error> {
     let kind = LockfileKind::Bun;
     let path = project_dir.join(kind.filename());
-    let graph = parse_one(&path, kind, manifest, ParseOptions::default())?;
+    let content = read_lockfile(&path)?;
+    let graph = parse_one(&path, content, kind, manifest, ParseOptions::default())?;
     if !records_trusted_dependencies(&graph, project_dir, manifest) {
         write_lockfile_as(project_dir, &graph, manifest, kind)?;
     }
@@ -681,6 +709,8 @@ fn records_same_config(kind: LockfileKind, a: &LockfileGraph, b: &LockfileGraph)
         trusted_dependencies,
         patched_dependencies,
         patched_dependency_hashes,
+        // Read as if it had been right, `b` has to be written.
+        unlinked_members: _,
         // The identity hash covers these.
         importers: _,
         packages: _,
@@ -697,6 +727,10 @@ fn records_same_config(kind: LockfileKind, a: &LockfileGraph, b: &LockfileGraph)
             let crate::LockfileSettings {
                 auto_install_peers,
                 exclude_links_from_lockfile,
+                dedupe_peers,
+                peers_suffix_max_length,
+                inject_workspace_packages,
+                resolution,
                 lockfile_include_tarball_url,
             } = settings;
             // pnpm records the URLs without the setting, so they are what counts.
@@ -704,6 +738,10 @@ fn records_same_config(kind: LockfileKind, a: &LockfileGraph, b: &LockfileGraph)
                 |pkg: &LockedPackage| pkg.local_source.is_none() && pkg.tarball_url.is_none();
             *auto_install_peers == b.settings.auto_install_peers
                 && *exclude_links_from_lockfile == b.settings.exclude_links_from_lockfile
+                && *dedupe_peers == b.settings.dedupe_peers
+                && *peers_suffix_max_length == b.settings.peers_suffix_max_length
+                && *inject_workspace_packages == b.settings.inject_workspace_packages
+                && *resolution == b.settings.resolution
                 && !(*lockfile_include_tarball_url && b.packages.values().any(lacks_url))
                 && *overrides == b.overrides
                 // Standalone aube never stamps this one.
@@ -732,10 +770,8 @@ fn records_same_config(kind: LockfileKind, a: &LockfileGraph, b: &LockfileGraph)
                 && *patched_dependencies == b.patched_dependencies
                 && ranges(a) == ranges(b)
         }
-        LockfileKind::Npm
-        | LockfileKind::NpmShrinkwrap
-        | LockfileKind::Yarn
-        | LockfileKind::YarnBerry => true,
+        LockfileKind::Npm | LockfileKind::NpmShrinkwrap => b.unlinked_members.is_empty(),
+        LockfileKind::Yarn | LockfileKind::YarnBerry => true,
     }
 }
 
@@ -754,32 +790,6 @@ pub fn detect_existing_lockfile_kind(project_dir: &Path) -> Option<LockfileKind>
         }
     }
     None
-}
-
-/// Return true when the active lockfile contains Git conflict markers.
-///
-/// Used by install's prefer-frozen path to distinguish a merge/rebase
-/// artifact from an arbitrary parse error: conflict markers can be
-/// repaired by regenerating from the already-resolved `package.json`,
-/// while other parse failures should stay loud.
-pub fn active_lockfile_has_conflict_markers(project_dir: &Path) -> bool {
-    for (path, _) in lockfile_candidates(project_dir, /*include_aube=*/ true) {
-        if !path.exists() {
-            continue;
-        }
-        return read_lockfile(&path)
-            .map(|content| has_conflict_markers(&content))
-            .unwrap_or(false);
-    }
-    false
-}
-
-fn has_conflict_markers(content: &str) -> bool {
-    content.lines().any(|line| {
-        line.starts_with("<<<<<<< ")
-            || line.trim_end_matches('\r') == "======="
-            || line.starts_with(">>>>>>> ")
-    })
 }
 
 /// Resolve the canonical lockfile filename for `project_dir` (aube's own).
@@ -924,7 +934,7 @@ pub fn parse_lockfile_with_kind_and_options(
     reject_bun_binary(project_dir)?;
     let (path, kind) =
         lockfile_to_read(project_dir).ok_or_else(|| Error::NotFound(project_dir.to_path_buf()))?;
-    let graph = parse_one(&path, kind, manifest, options)?;
+    let graph = parse_one(&path, read_lockfile(&path)?, kind, manifest, options)?;
     Ok((graph, kind))
 }
 
@@ -955,8 +965,11 @@ pub fn parse_for_import(
             continue;
         }
         let kind = refine_yarn_kind(&path, kind);
-        let graph = parse_one(&path, kind, manifest, ParseOptions::default())?;
-        return Ok((graph, kind));
+        let content = read_lockfile(&path)?;
+        match parse_one(&path, content, kind, manifest, ParseOptions::default()) {
+            Err(Error::NotFound(_)) => {}
+            graph => return Ok((graph?, kind)),
+        }
     }
     Err(Error::NotFound(project_dir.to_path_buf()))
 }
@@ -1063,8 +1076,10 @@ pub(crate) fn lockfile_candidates(
     out
 }
 
-fn parse_one(
+/// Parse `content` as a lockfile of `kind`; `path` names it in errors.
+pub(crate) fn parse_one(
     path: &Path,
+    content: String,
     kind: LockfileKind,
     manifest: &aube_manifest::PackageJson,
     options: ParseOptions,
@@ -1083,31 +1098,20 @@ fn parse_one(
                 aube_util::diag::jstr(&display)
             )
         });
-    parse_text(path, &read_lockfile(path)?, kind, manifest, options)
-}
-
-/// [`parse_one`] for `content`, the text the file at `path` has or would get.
-fn parse_text(
-    path: &Path,
-    content: &str,
-    kind: LockfileKind,
-    manifest: &aube_manifest::PackageJson,
-    options: ParseOptions,
-) -> Result<LockfileGraph, Error> {
     let graph = match kind {
         // `aube-lock.yaml` uses the same on-disk format as pnpm v9 for
         // now — same parser, same writer — so we piggyback on the pnpm
         // module. Keeping the variant distinct lets detection/import
         // treat the two differently even though the bytes are the same.
-        LockfileKind::Aube | LockfileKind::Pnpm => pnpm::parse_text(path, content, options),
-        // yarn.rs::parse peeks the file for `__metadata:` and
+        LockfileKind::Aube | LockfileKind::Pnpm => pnpm::parse_str(path, content, options),
+        // `yarn::parse_str` peeks the text for `__metadata:` and
         // dispatches between classic (v1) and berry (v2+) internally,
         // so we can hand both kinds to the same entry point. The
         // caller keeps the kind label it resolved from
         // `refine_yarn_kind` for downstream write-back.
-        LockfileKind::Yarn | LockfileKind::YarnBerry => yarn::parse_text(path, content, manifest),
-        LockfileKind::Npm | LockfileKind::NpmShrinkwrap => npm::parse_text(path, content, manifest),
-        LockfileKind::Bun => bun::parse_text(path, content),
+        LockfileKind::Yarn | LockfileKind::YarnBerry => yarn::parse_str(path, &content, manifest),
+        LockfileKind::Npm | LockfileKind::NpmShrinkwrap => npm::parse_str(path, &content, manifest),
+        LockfileKind::Bun => bun::parse_str(path, content),
     }?;
     validate_resolution_shapes(path, &graph)?;
     Ok(graph)
@@ -1437,6 +1441,14 @@ mod tests {
             own.insert("node".into(), pin);
         };
         let peers: Change = |graph| graph.settings.auto_install_peers = false;
+        let resolution: Change = |graph| {
+            graph.settings.resolution = Some(crate::ResolutionSettings {
+                auto_dedupe: false,
+                dedupe_injected_deps: true,
+                dedupe_peer_dependents: true,
+                plain_ranges: aube_util::pkg::PlainRanges::Registry,
+            });
+        };
         let hook: Change = |graph| graph.pnpmfile_checksum = Some("sha256-a".into());
         let patch: Change = |graph| {
             let hashes = &mut graph.patched_dependency_hashes;
@@ -1446,7 +1458,16 @@ mod tests {
             let paths = &mut graph.patched_dependencies;
             paths.insert("foo@1.0.0".into(), "patches/foo.patch".into());
         };
-        let pnpm = [override_one, catalog, ignore, pin, peers, hook, patch];
+        let pnpm = [
+            override_one,
+            catalog,
+            ignore,
+            pin,
+            peers,
+            resolution,
+            hook,
+            patch,
+        ];
         let mut without = LockfileGraph::default();
         without.importers.insert(".".into(), Vec::new());
         let manifest = asks_for_node(Some("^24"));
@@ -1507,6 +1528,15 @@ mod tests {
         let mut with = without.clone();
         override_one(&mut with);
         assert!(is_noop(&path, &with, &manifest, kind));
+        // Only the reader's record says that the file has a member as a package.
+        let mut existing = parsed(&path, kind);
+        existing.unlinked_members.insert(crate::UnlinkedMember {
+            name: "lib".into(),
+            version: "1.0.5".into(),
+            dir: "packages/lib".into(),
+        });
+        let text = super::changed_text(&path, &existing, &with, &manifest, kind);
+        assert!(text.unwrap().is_some());
     }
 
     /// Whether a no-churn write of `graph` leaves the lockfile at `path` alone.
@@ -1516,7 +1546,9 @@ mod tests {
         manifest: &aube_manifest::PackageJson,
         kind: LockfileKind,
     ) -> bool {
-        let existing = super::parse_one(path, kind, manifest, super::ParseOptions::default());
+        let content = super::read_lockfile(path).unwrap();
+        let options = super::ParseOptions::default();
+        let existing = super::parse_one(path, content, kind, manifest, options);
         super::changed_text(path, &existing.unwrap(), graph, manifest, kind)
             .unwrap()
             .is_none()
@@ -1603,7 +1635,15 @@ mod tests {
 
     fn parsed(path: &Path, kind: LockfileKind) -> LockfileGraph {
         let manifest = aube_manifest::PackageJson::default();
-        super::parse_one(path, kind, &manifest, super::ParseOptions::default()).unwrap()
+        let content = super::read_lockfile(path).unwrap();
+        super::parse_one(
+            path,
+            content,
+            kind,
+            &manifest,
+            super::ParseOptions::default(),
+        )
+        .unwrap()
     }
 
     /// A manifest that asks for Node `range`, or for none.
@@ -1956,11 +1996,12 @@ pub enum Error {
     /// `/name@version`, with no `importers:` or `snapshots:`. Those
     /// parse into an *empty* graph rather than failing, so without
     /// this guard an install would link nothing and still exit 0.
+    /// A format newer than v9 is refused too, rather than half read.
     #[error("lockfile {path} declares lockfileVersion {version}, which aube does not support")]
     #[diagnostic(
         code(ERR_AUBE_UNSUPPORTED_PNPM_LOCKFILE_VERSION),
         help(
-            "aube reads pnpm lockfile version 9 (pnpm v9 and newer). regenerate it with `npx pnpm@latest install`, or delete the lockfile and run `aube install` to resolve from package.json"
+            "aube reads pnpm lockfile version 9, which pnpm v9 and newer write unless `lockfile.format` in pnpm-workspace.yaml says otherwise. regenerate it with `npx pnpm@latest install`, or delete the lockfile and run `aube install` to resolve from package.json"
         )
     )]
     UnsupportedPnpmLockfileVersion {
@@ -2070,8 +2111,10 @@ pub fn parse_json<T: serde::de::DeserializeOwned>(
     // bytes stay intact for the serde_json fallback's diagnostic.
     match sonic_rs::from_slice(content.as_bytes()) {
         Ok(v) => Ok(v),
-        Err(_) => serde_json::from_str(content)
-            .map_err(|e| Error::parse_json_err(path, content.to_string(), &e)),
+        Err(_) => match serde_json::from_str(content) {
+            Ok(v) => Ok(v),
+            Err(e) => Err(Error::parse_json_err(path, content.to_string(), &e)),
+        },
     }
 }
 
