@@ -593,6 +593,16 @@ fn find_loader_cli(roots: &[PathBuf]) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
+/// The environment is process-global, so every test that writes `PATH`, the
+/// loader's blob or the release URLs, or that runs a program from `PATH`, takes
+/// this lock rather than racing a sibling. One lock covers them all, because a
+/// second one would only invite a nested-acquisition deadlock.
+#[cfg(test)]
+pub(crate) fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|err| err.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -612,15 +622,6 @@ mod tests {
             write(path, contents);
         }
         dir
-    }
-
-    /// The environment is process-global, so every test that reads or writes
-    /// `PATH` or the loader's blob takes this lock rather than racing a sibling.
-    /// One lock covers both, because `with_env` sets both and a second lock would
-    /// only invite a nested-acquisition deadlock.
-    fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap_or_else(|err| err.into_inner())
     }
 
     fn with_env<T>(dir: Option<&Path>, blob: Option<&str>, f: impl FnOnce() -> T) -> T {

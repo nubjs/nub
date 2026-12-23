@@ -3108,6 +3108,97 @@ fn test_catalogs_roundtrip() {
     assert_eq!(entry.version, "18.2.0");
 }
 
+/// pnpm 12 refuses a catalog version that isn't the one its project has.
+#[test]
+fn a_catalog_entry_has_the_version_of_the_project_that_uses_it() {
+    let url =
+        "https://codeload.github.com/acme/tool/tar.gz/2425af99d1cff2331ccf3aacfa892c314e99e18d";
+    let text = |lib: &str, tool: &str| {
+        format!(
+            r#"lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+catalogs:
+  default:
+    lib:
+      specifier: ^1.0.0
+      version: {lib}
+  tools:
+    renamed:
+      specifier: npm:lib@^1.0.0
+      version: 1.1.0
+    tool:
+      specifier: github:acme/tool#2425af99d1cff2331ccf3aacfa892c314e99e18d
+      version: {tool}
+    ui:
+      specifier: workspace:*
+      version: workspace:*
+
+importers:
+
+  .:
+    dependencies:
+      lib:
+        specifier: 1.1.0
+        version: 1.1.0
+
+  app:
+    dependencies:
+      lib:
+        specifier: 'catalog:'
+        version: 1.0.0
+      renamed:
+        specifier: catalog:tools
+        version: lib@1.1.0
+      tool:
+        specifier: catalog:tools
+        version: {url}
+      ui:
+        specifier: catalog:tools
+        version: link:../ui
+
+  ui: {{}}
+
+packages:
+
+  lib@1.0.0:
+    resolution: {{integrity: sha512-a}}
+
+  lib@1.1.0:
+    resolution: {{integrity: sha512-b}}
+
+  tool@{url}:
+    resolution: {{gitHosted: true, integrity: sha512-c, tarball: {url}}}
+    version: 1.0.0
+
+snapshots:
+
+  lib@1.0.0: {{}}
+
+  lib@1.1.0: {{}}
+
+  tool@{url}: {{}}
+"#
+        )
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pnpm-lock.yaml");
+    std::fs::write(
+        &path,
+        text(
+            "1.1.0",
+            "github:acme/tool#2425af99d1cff2331ccf3aacfa892c314e99e18d",
+        ),
+    )
+    .unwrap();
+    let graph = parse(&path).unwrap();
+    write(&path, &graph, &PackageJson::default()).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text("1.0.0", url));
+}
+
 #[test]
 fn ignored_optional_dependencies_section_matches_pnpm_order() {
     let dir = tempfile::tempdir().unwrap();
@@ -3230,9 +3321,8 @@ fn exclude_links_from_lockfile_drops_link_deps_from_importer() {
         importers,
         packages,
         settings: LockfileSettings {
-            auto_install_peers: true,
             exclude_links_from_lockfile: true,
-            lockfile_include_tarball_url: false,
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -3676,11 +3766,9 @@ fn parse_accepts_v9_lockfile_with_no_packages() {
     assert!(parse(&path).is_ok());
 }
 
-/// Versions at or above the v9 baseline stay readable, including a
-/// hypothetical future major so a newer pnpm isn't locked out.
 #[test]
-fn parse_accepts_v9_and_newer_lockfile_versions() {
-    for version in ["'9.0'", "9", "'10.0'"] {
+fn parse_accepts_v9_as_text_and_as_a_number() {
+    for version in ["'9.0'", "9"] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pnpm-lock.yaml");
         std::fs::write(
@@ -5031,57 +5119,193 @@ snapshots:
     assert!(!graph.packages.contains_key("@types/node@20.11.0"));
 }
 
+/// pnpm keys a local package by the name in its own `package.json` and spells
+/// that name on an edge that has another. The graph holds it under the edge's
+/// name alone, as a fresh resolve builds it, and is written back as it was.
 #[test]
-fn parse_keeps_a_file_alias_target_the_writer_cannot_regenerate() {
-    // pnpm writes `version: <real>@file:<path>` when a local dep is
-    // consumed under another in-tree name. That reaches the SAME generic
-    // clone branch as a registry alias whenever the package is not also a
-    // local direct dep, so the orphan sweep would see an unreferenced
-    // canonical and drop it — but the writer keys locals by `pkg.name`,
-    // not `alias_of`, so the entry could never be regenerated from the
-    // clone. The `local_source` gate on the sweep is what keeps it.
+fn a_local_package_under_another_name_round_trips() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("pnpm-lock.yaml");
-    std::fs::write(
-        &path,
-        r#"
-lockfileVersion: '9.0'
+    let lockfile = r#"lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
 
 importers:
 
   .:
     dependencies:
-      aliased-dep:
-        specifier: file:./vendor/real-dep
-        version: real-dep@file:vendor/real-dep
+      consumer:
+        specifier: 1.0.0
+        version: 1.0.0(@acme/database@file:packages/database)
+      db:
+        specifier: file:./packages/database
+        version: '@acme/database@file:packages/database'
+      holder:
+        specifier: file:./holder
+        version: file:holder
+      packed:
+        specifier: file:./real.tgz
+        version: real@file:real.tgz
 
 packages:
 
-  real-dep@file:vendor/real-dep:
-    resolution: {directory: vendor/real-dep, type: directory}
-"#,
-    )
-    .unwrap();
+  '@acme/database@file:packages/database':
+    resolution: {directory: packages/database, type: directory}
+
+  consumer@1.0.0:
+    resolution: {integrity: sha512-consumer}
+    peerDependencies:
+      db: '*'
+
+  holder@file:holder:
+    resolution: {directory: holder, type: directory}
+
+  real@file:real.tgz:
+    resolution: {integrity: sha512-fake, tarball: file:real.tgz}
+    version: 1.0.0
+
+snapshots:
+
+  '@acme/database@file:packages/database': {}
+
+  consumer@1.0.0(@acme/database@file:packages/database):
+    dependencies:
+      db: '@acme/database@file:packages/database'
+
+  holder@file:holder:
+    dependencies:
+      inner: '@acme/database@file:packages/database'
+
+  real@file:real.tgz: {}
+"#;
+    std::fs::write(&path, lockfile).unwrap();
 
     let graph = parse(&path).unwrap();
+    let database = LocalSource::Directory("packages/database".into());
+    let packed = LocalSource::Tarball("real.tgz".into());
+    let keys: Vec<&String> = graph.packages.keys().collect();
+    let mut expected = [
+        database.dep_path("db"),
+        LocalSource::Directory("holder".into()).dep_path("holder"),
+        database.dep_path("inner"),
+        packed.dep_path("packed"),
+        format!("consumer@1.0.0({})", database.dep_path("@acme/database")),
+    ];
+    expected.sort();
+    assert_eq!(keys, expected.iter().collect::<Vec<_>>());
+    let direct = |name: &str| {
+        let dep = graph.importers["."].iter().find(|dep| dep.name == name);
+        &graph.packages[&dep.unwrap().dep_path]
+    };
+    assert_eq!(direct("db").alias_of.as_deref(), Some("@acme/database"));
+    assert_eq!(direct("packed").alias_of.as_deref(), Some("real"));
 
-    assert!(
-        graph
-            .packages
-            .contains_key(&LocalSource::Directory("vendor/real-dep".into()).dep_path("real-dep")),
-        "a file: alias target must survive the sweep: {:?}",
-        graph.packages.keys().collect::<Vec<_>>()
-    );
-    let direct = graph.importers["."]
-        .iter()
-        .find(|dep| dep.name == "aliased-dep")
-        .expect("the alias stays a direct dependency");
-    assert!(
-        graph.packages.contains_key(&direct.dep_path),
-        "the importer must reach its alias at {}: {:?}",
-        direct.dep_path,
-        graph.packages.keys().collect::<Vec<_>>()
-    );
+    write(&path, &graph, &PackageJson::default()).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), lockfile);
+
+    // A lockfile that isn't pnpm's keys it by the edge's name and has the own one
+    // in a field, which a build rule may be written for.
+    let path = dir.path().join("nub.lock");
+    write(&path, &graph, &PackageJson::default()).unwrap();
+    let reread = parse(&path).unwrap();
+    for (key, pkg) in &graph.packages {
+        assert_eq!(reread.packages[key].alias_of, pkg.alias_of, "{key}");
+    }
+}
+
+/// The edge to a renamed tarball or git package was left at the URL while the
+/// package moved to its hashed key, so an install skipped the dependency and
+/// still succeeded.
+#[test]
+fn a_renamed_tarball_or_git_dependency_reaches_its_package() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pnpm-lock.yaml");
+    let lockfile = r#"lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .:
+    dependencies:
+      cloned:
+        specifier: git+ssh://git@example.com/acme/tool.git
+        version: '@acme/tool@git+ssh://git@example.com/acme/tool.git#0123456789abcdef0123456789abcdef01234567(core@1.0.0)'
+      consumer:
+        specifier: 1.0.0
+        version: 1.0.0(real@https://example.com/real.tgz(core@1.0.0))
+      core:
+        specifier: 1.0.0
+        version: 1.0.0
+      packed:
+        specifier: https://example.com/real.tgz
+        version: real@https://example.com/real.tgz(core@1.0.0)
+      renamed:
+        specifier: npm:consumer@1.0.0
+        version: consumer@1.0.0(real@https://example.com/real.tgz(core@1.0.0))
+
+packages:
+
+  '@acme/tool@git+ssh://git@example.com/acme/tool.git#0123456789abcdef0123456789abcdef01234567':
+    resolution: {commit: 0123456789abcdef0123456789abcdef01234567, repo: git+ssh://git@example.com/acme/tool.git, type: git}
+    version: 1.2.3
+    peerDependencies:
+      core: '*'
+
+  consumer@1.0.0:
+    resolution: {integrity: sha512-consumer}
+    peerDependencies:
+      packed: '*'
+
+  core@1.0.0:
+    resolution: {integrity: sha512-core}
+
+  plain@https://example.com/plain.tgz:
+    resolution: {integrity: sha512-plain, tarball: https://example.com/plain.tgz}
+    version: 1.2.3
+
+  real@https://example.com/real.tgz:
+    resolution: {integrity: sha512-real, tarball: https://example.com/real.tgz}
+    version: 1.2.3
+    peerDependencies:
+      core: '*'
+
+snapshots:
+
+  '@acme/tool@git+ssh://git@example.com/acme/tool.git#0123456789abcdef0123456789abcdef01234567(core@1.0.0)':
+    dependencies:
+      core: 1.0.0
+
+  consumer@1.0.0(real@https://example.com/real.tgz(core@1.0.0)):
+    dependencies:
+      inner: plain@https://example.com/plain.tgz
+      packed: real@https://example.com/real.tgz(core@1.0.0)
+
+  core@1.0.0: {}
+
+  plain@https://example.com/plain.tgz: {}
+
+  real@https://example.com/real.tgz(core@1.0.0):
+    dependencies:
+      core: 1.0.0
+"#;
+    std::fs::write(&path, lockfile).unwrap();
+
+    let graph = parse(&path).unwrap();
+    for (name, real) in [("cloned", "@acme/tool"), ("packed", "real")] {
+        let dep = graph.importers["."].iter().find(|dep| dep.name == name);
+        let dep_path = &dep.unwrap().dep_path;
+        let pkg = graph.packages.get(dep_path);
+        let pkg = pkg.unwrap_or_else(|| panic!("{dep_path} in {:?}", graph.packages.keys()));
+        assert_eq!(pkg.alias_of.as_deref(), Some(real));
+    }
+
+    write(&path, &graph, &PackageJson::default()).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), lockfile);
 }
 
 #[test]
@@ -6879,16 +7103,16 @@ mod lockfile_version_properties {
         }
 
         /// Whatever the encoding, a version resolves iff the reader
-        /// would accept it, and the accept threshold is exactly 9.
+        /// would accept it, and 9 is the only one it accepts.
         #[test]
         fn acceptance_tracks_the_v9_baseline(major in 0u64..64) {
             let quoted = yaml_serde::Value::String(format!("{major}.0"));
             let bare = yaml_serde::Value::Number(major.into());
             let accepted = |v: &yaml_serde::Value| {
-                lockfile_version_major(v).is_some_and(|m| m >= super::super::read::MIN_LOCKFILE_VERSION)
+                lockfile_version_major(v) == Some(super::super::read::LOCKFILE_MAJOR)
             };
-            prop_assert_eq!(accepted(&quoted), major >= 9);
-            prop_assert_eq!(accepted(&bare), major >= 9);
+            prop_assert_eq!(accepted(&quoted), major == 9);
+            prop_assert_eq!(accepted(&bare), major == 9);
         }
     }
 }

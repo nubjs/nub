@@ -1096,7 +1096,7 @@ pub(crate) fn materialize_plan(
         let nm = plan.nodes[imp_idx].nm_dir.clone();
         crate::mkdirp(&nm)?;
         let keep: std::collections::HashSet<&str> = plan.child_names_of(imp_idx).collect();
-        crate::sweep_stale_top_level_entries(&nm, &keep, None);
+        crate::sweep_stale_top_level_entries(&nm, &keep, None, &linker.unlisted);
     }
 
     // Materialize every placed node, parallelized across packages.

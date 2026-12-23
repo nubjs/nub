@@ -106,7 +106,7 @@ aube-workspace = { opt-level = 0 }
 split-debuginfo = "unpacked"
 
 [workspace.package]
-version = "0.11.7"
+version = "0.11.8"
 edition = "2024"
 # Workspace floor is 1.95: every member now builds on oxc 0.140 (unified so a
 # `--features compile` build links ONE oxc stack — the oxc-lockstep gate), and

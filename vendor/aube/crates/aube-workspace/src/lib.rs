@@ -5,9 +5,13 @@
 //! yaml is present. Supports the `workspace:` protocol for inter-package
 //! dependencies.
 
+pub mod graph;
+mod path_glob;
 pub mod selector;
 pub mod topo;
 
+use path_glob::{Dots, PathGlob, Segment, expand_braces, globstar_spans};
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
 pub use aube_manifest::workspace::WorkspaceConfig;
@@ -85,14 +89,15 @@ pub fn find_workspace_packages(project_dir: &Path) -> Result<Vec<PathBuf>, Error
 /// aube equivalent) when one exists, else `package.json#workspaces`.
 pub(crate) fn workspace_patterns(project_dir: &Path) -> Result<Vec<String>, Error> {
     if aube_manifest::workspace::workspace_yaml_existing(project_dir).is_some() {
-        let config = WorkspaceConfig::load(project_dir).map_err(|e| match e {
-            aube_manifest::Error::Io(p, e) => Error::Io(p, e),
-            aube_manifest::Error::YamlParse(p, e) | aube_manifest::Error::YamlEdit(p, e) => {
-                Error::Parse(p, e)
-            }
-            aube_manifest::Error::Parse(pe) => Error::ParseDiag(pe),
-        })?;
-        return Ok(config.packages);
+        let packages =
+            aube_manifest::workspace::load_key(project_dir, "packages").map_err(|e| match e {
+                aube_manifest::Error::Io(p, e) => Error::Io(p, e),
+                aube_manifest::Error::YamlParse(p, e) | aube_manifest::Error::YamlEdit(p, e) => {
+                    Error::Parse(p, e)
+                }
+                aube_manifest::Error::Parse(pe) => Error::ParseDiag(pe),
+            })?;
+        return Ok(packages.unwrap_or_default());
     }
     package_json_workspace_patterns(project_dir)
 }
@@ -108,26 +113,13 @@ pub fn find_workspace_packages_with_options(
     project_dir: &Path,
     options: WorkspaceDiscoveryOptions,
 ) -> Result<Vec<PathBuf>, Error> {
-    let config = WorkspaceConfig::load(project_dir).map_err(|e| match e {
-        aube_manifest::Error::Io(p, e) => Error::Io(p, e),
-        aube_manifest::Error::YamlParse(p, e) | aube_manifest::Error::YamlEdit(p, e) => {
-            Error::Parse(p, e)
-        }
-        aube_manifest::Error::Parse(pe) => Error::ParseDiag(pe),
-    })?;
-
-    let workspace_yaml = aube_manifest::workspace::workspace_yaml_existing(project_dir);
-    let patterns: Vec<String> = if workspace_yaml.is_some() {
-        config.packages.clone()
-    } else {
-        package_json_workspace_patterns(project_dir)?
-    };
-
+    let patterns = workspace_patterns(project_dir)?;
     if patterns.is_empty() {
         return Ok(vec![]);
     }
 
-    let definition_path = workspace_yaml.unwrap_or_else(|| project_dir.join("package.json"));
+    let definition_path = aube_manifest::workspace::workspace_yaml_existing(project_dir)
+        .unwrap_or_else(|| project_dir.join("package.json"));
     let confined_root = (options.boundary == WorkspaceBoundary::ConfinedToRoot)
         .then(|| {
             project_dir
@@ -135,20 +127,15 @@ pub fn find_workspace_packages_with_options(
                 .map_err(|error| Error::Io(project_dir.to_path_buf(), error))
         })
         .transpose()?;
-    let mut neg_matchers = Vec::new();
+    let mut negations = Vec::new();
     let mut positives = Vec::new();
     for raw in &patterns {
-        let (negated, pattern) = raw
-            .strip_prefix('!')
-            .map_or((false, raw.as_str()), |pattern| (true, pattern));
-        for expanded in expand_braces(pattern) {
-            validate_workspace_pattern(&definition_path, &expanded, options.boundary)?;
-            if negated {
-                let matcher = member_glob(&expanded)
-                    .map_err(|e| Error::Parse(definition_path.clone(), e.to_string()))?;
-                neg_matchers.push((matcher, expanded));
+        for pattern in member_patterns(raw) {
+            validate_workspace_pattern(&definition_path, &pattern.written, options.boundary)?;
+            if pattern.negated {
+                negations.push(pattern);
             } else {
-                positives.push(expanded);
+                positives.push(pattern);
             }
         }
     }
@@ -160,16 +147,14 @@ pub fn find_workspace_packages_with_options(
     // filter matching) see each workspace package exactly once;
     // otherwise `link_workspace` tries to symlink the same top-level
     // dep twice and blows up with EEXIST.
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     let mut packages = Vec::new();
     for pattern in &positives {
-        for pkg_dir in expand_workspace_pattern(project_dir, &definition_path, pattern)? {
-            // Each negation matches in its own frame: `../sibling` as written
-            // from `project_dir` for a relative one, the absolute path for an
-            // absolute one.
-            if neg_matchers.iter().any(|(matcher, negation)| {
-                member_glob_matches(matcher, &member_key(&pkg_dir, project_dir, negation), true)
-            }) {
+        for pkg_dir in pattern.walk(project_dir) {
+            if negations
+                .iter()
+                .any(|negation| negation.names(&pkg_dir, project_dir))
+            {
                 continue;
             }
             let package_path = if let Some(confined_root) = &confined_root {
@@ -205,7 +190,7 @@ fn validate_workspace_pattern(
     boundary: WorkspaceBoundary,
 ) -> Result<(), Error> {
     if boundary == WorkspaceBoundary::ConfinedToRoot
-        && (Path::new(pattern).is_absolute()
+        && (Path::new(pattern).has_root()
             || Path::new(pattern)
                 .components()
                 .any(|component| component == Component::ParentDir))
@@ -235,59 +220,171 @@ fn validate_workspace_pattern(
 /// source of truth, so the reader matches against them here rather than
 /// guessing from the lockfile.
 ///
-/// Matches as the discovery walk does, through
-/// [`member_glob`]: braces expand first, a `!` prefix negates, and a match
-/// needs some positive pattern and no negative one.
+/// Matches as the discovery walk does, through [`MemberPattern`]: braces
+/// expand first, a `!` prefix negates, and a match needs some positive
+/// pattern and no negative one.
 pub fn matches_member_patterns(path: &str, patterns: &[String]) -> bool {
-    // Both discovery branches skip `node_modules` outright, so no path
-    // under one is ever a member however well it matches.
+    // The walk never enters a `node_modules`, so no path under one is ever a
+    // member however well it matches.
     if path.split('/').any(|component| component == "node_modules") {
         return false;
     }
     let mut matched = false;
-    for raw in patterns {
-        let (negated, pattern) = raw
-            .strip_prefix('!')
-            .map_or((false, raw.as_str()), |p| (true, p));
-        for expanded in expand_braces(pattern) {
-            let hit = member_glob(&expanded).is_ok_and(|g| member_glob_matches(&g, path, negated));
-            if hit && negated {
-                return false;
-            } else if hit {
-                matched = true;
-            }
+    for pattern in patterns.iter().flat_map(|raw| member_patterns(raw)) {
+        if !pattern.matches(path) {
+            continue;
         }
+        if pattern.negated {
+            return false;
+        }
+        matched = true;
     }
     matched
 }
 
-/// pnpm (micromatch over tinyglobby) and npm (glob) select a member by its manifest:
-/// `<dir>/package.json` must match `<pattern>/package.json`, the pattern normalised
-/// first. So a `**` matches no directory as well as many (`packages/**` names
-/// `packages` itself, `packages/**/__tests__/**` a `__tests__` directory), a `*` stays
-/// within one directory, and a wildcard skips dot directories, except in a negation,
-/// which pnpm matches with `dot: true`. The `glob` crate needs a `**` to consume a
-/// directory when it ends a pattern, which the appended manifest name sidesteps.
-fn member_glob(pattern: &str) -> Result<glob::Pattern, glob::PatternError> {
-    glob::Pattern::new(&manifest_path(&normalize_member_pattern(pattern)))
+/// One member pattern: a `workspaces` or `packages:` entry, its `!` taken off
+/// and one of its brace alternatives normalized.
+///
+/// pnpm (micromatch over tinyglobby) and npm (glob) select a member by its
+/// manifest, `<pattern>/package.json`, so a `**` matches no directory as well
+/// as many (`packages/**` names `packages` itself, `packages/**/__tests__/**`
+/// a `__tests__` directory). A wildcard skips dot directories, except in a
+/// negation, which pnpm matches with `dot: true`.
+struct MemberPattern {
+    negated: bool,
+    /// Written from the filesystem root rather than from the workspace's.
+    absolute: bool,
+    /// The alternative as written, before it was normalized.
+    written: String,
+    glob: PathGlob,
 }
 
-fn member_glob_matches(glob: &glob::Pattern, dir: &str, negated: bool) -> bool {
-    glob.matches_with(
-        &manifest_path(dir),
-        glob::MatchOptions {
-            case_sensitive: true,
-            require_literal_separator: true,
-            require_literal_leading_dot: !negated,
-        },
-    )
+fn member_patterns(raw: &str) -> impl Iterator<Item = MemberPattern> {
+    // `!(a|b)` opens an extended glob, not a negation.
+    let (negated, pattern) = match raw.strip_prefix('!') {
+        Some(rest) if !rest.starts_with('(') => (true, rest),
+        _ => (false, raw),
+    };
+    // npm reads `packages\*` as `packages/*`, on every system. pnpm names no
+    // member by it, which no workspace can mean. Both read `[!a]` as `[^a]`,
+    // which a `--filter` does not.
+    expand_braces(&pattern.replace('\\', "/").replace("[!", "[^"))
+        .into_iter()
+        .map(move |written| MemberPattern {
+            negated,
+            // On Windows `/a` is absolute to Node, and so to pnpm, but not to
+            // `Path::is_absolute`.
+            absolute: Path::new(&written).has_root(),
+            glob: PathGlob::new(&normalize_member_pattern(&written)),
+            written,
+        })
 }
 
-fn manifest_path(dir: &str) -> String {
-    if dir.is_empty() {
-        "package.json".to_string()
-    } else {
-        format!("{dir}/package.json")
+impl MemberPattern {
+    /// Whether this pattern matches `path`, written in the pattern's own frame.
+    fn matches(&self, path: &str) -> bool {
+        let dots = if self.negated {
+            Dots::Match
+        } else {
+            Dots::Spelled
+        };
+        self.glob.is_match(path, dots)
+    }
+
+    /// Whether this pattern matches the directory `dir`: its absolute path for
+    /// an absolute pattern, else as written from `project_dir`.
+    fn names(&self, dir: &Path, project_dir: &Path) -> bool {
+        self.matches(&if self.absolute {
+            normalize_member_pattern(&dir.to_string_lossy().replace('\\', "/"))
+        } else {
+            relative_key(dir, project_dir)
+        })
+    }
+
+    /// The directories holding a `package.json` that this pattern matches.
+    fn walk(&self, project_dir: &Path) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let (base, segments) = match self.glob.segments.split_first() {
+            // `/a/b` splits to an empty name first, `C:/a` to its drive.
+            Some((Segment::Literal(root), rest)) if self.absolute => {
+                (project_dir.join(format!("{root}/")), rest)
+            }
+            _ => (project_dir.to_path_buf(), &self.glob.segments[..]),
+        };
+        walk_members(base, segments, &mut HashSet::new(), &mut found);
+        // The project root is a member only where a pattern spells it (`.`).
+        if !segments.is_empty() {
+            found.retain(|dir| !relative_key(dir, project_dir).is_empty());
+        }
+        found
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The directories [`walk_members`] listed on this thread.
+    static LISTED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Collects the members `segments` reaches from `dir`, opening only the
+/// directories a match can be in: `packages/*` reads `packages` and nothing
+/// else, so a `target` or a home folder beside it costs nothing.
+///
+/// A `**` does not follow a symlink, as in npm: pnpm follows one and lists a
+/// member once more for each link to it. Any other wildcard does. `opened` keeps a pattern with two `**` from reading a
+/// directory twice for the same remainder.
+fn walk_members(
+    dir: PathBuf,
+    segments: &[Segment],
+    opened: &mut HashSet<(PathBuf, usize)>,
+    found: &mut Vec<PathBuf>,
+) {
+    let Some((segment, rest)) = segments.split_first() else {
+        if dir.join("package.json").is_file() {
+            found.push(dir);
+        }
+        return;
+    };
+    if let Segment::Literal(name) = segment {
+        match name.as_str() {
+            "node_modules" => {}
+            ".." => {
+                // As pnpm normalizes it: the directory above by name, even
+                // where `dir` is a symlink.
+                let parent = match dir.file_name() {
+                    Some(_) => dir.parent().unwrap_or(&dir).to_path_buf(),
+                    None => dir.join(".."),
+                };
+                walk_members(parent, rest, opened, found);
+            }
+            name => walk_members(dir.join(name), rest, opened, found),
+        }
+        return;
+    }
+    let globstar = matches!(segment, Segment::Globstar);
+    if globstar {
+        if !opened.insert((dir.clone(), segments.len())) {
+            return;
+        }
+        walk_members(dir.clone(), rest, opened, found);
+    }
+    #[cfg(test)]
+    LISTED.with_borrow_mut(|listed| listed.push(dir.clone()));
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str().filter(|name| *name != "node_modules") else {
+            continue;
+        };
+        if globstar {
+            if globstar_spans(name, Dots::Spelled) && entry.file_type().is_ok_and(|t| t.is_dir()) {
+                walk_members(entry.path(), segments, opened, found);
+            }
+        } else if segment.matches(name, Dots::Spelled) && entry.path().is_dir() {
+            walk_members(entry.path(), rest, opened, found);
+        }
     }
 }
 
@@ -340,181 +437,6 @@ fn normalize_member_pattern(pattern: &str) -> String {
     } else {
         joined
     }
-}
-
-/// `dir` in the frame `pattern` is written in: its absolute path for an
-/// absolute pattern, else as written from `project_dir`.
-fn member_key(dir: &Path, project_dir: &Path, pattern: &str) -> String {
-    if Path::new(pattern).is_absolute() {
-        normalize_member_pattern(&dir.to_string_lossy().replace('\\', "/"))
-    } else {
-        relative_key(dir, project_dir)
-    }
-}
-
-fn expand_braces(pattern: &str) -> Vec<String> {
-    let mut depth = 0;
-    let mut open = None;
-    let mut commas = Vec::new();
-    for (index, character) in pattern.char_indices() {
-        match character {
-            '{' => {
-                if depth == 0 {
-                    open = Some(index);
-                    commas.clear();
-                }
-                depth += 1;
-            }
-            ',' if depth == 1 => commas.push(index),
-            '}' if depth > 0 => {
-                depth -= 1;
-                if depth == 0 {
-                    let Some(open_index) = open else {
-                        continue;
-                    };
-                    if commas.is_empty() {
-                        open = None;
-                        continue;
-                    }
-                    let mut boundaries = Vec::with_capacity(commas.len() + 2);
-                    boundaries.push(open_index + 1);
-                    boundaries.extend(commas.iter().map(|comma| comma + 1));
-                    boundaries.push(index + 1);
-                    return boundaries
-                        .windows(2)
-                        .flat_map(|window| {
-                            let end = window[1] - 1;
-                            let expanded = format!(
-                                "{}{}{}",
-                                &pattern[..open_index],
-                                &pattern[window[0]..end],
-                                &pattern[index + 1..]
-                            );
-                            expand_braces(&expanded)
-                        })
-                        .collect();
-                }
-            }
-            _ => {}
-        }
-    }
-    vec![pattern.to_string()]
-}
-
-fn expand_workspace_pattern(
-    project_dir: &Path,
-    definition_path: &Path,
-    pattern: &str,
-) -> Result<Vec<PathBuf>, Error> {
-    let matcher = member_glob(pattern)
-        .map_err(|e| Error::Parse(definition_path.to_path_buf(), e.to_string()))?;
-    let pattern = normalize_member_pattern(pattern);
-    if !pattern.contains("**") {
-        return Ok(glob_workspace_pattern(project_dir, &pattern));
-    }
-
-    // The project root is never a member through a pattern.
-    let is_member = |dir: &Path| {
-        !relative_key(dir, project_dir).is_empty()
-            && member_glob_matches(&matcher, &member_key(dir, project_dir, &pattern), false)
-            && dir.join("package.json").is_file()
-    };
-    let root = workspace_pattern_root(project_dir, &pattern);
-    // A `**` matches no directory too, so the walk's own root can be a member.
-    let mut packages: Vec<PathBuf> = std::iter::once(root.clone())
-        .filter(|dir| is_member(dir))
-        .collect();
-    let mut visited = std::collections::HashSet::new();
-    let mut stack = vec![root];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
-            if !file_type.is_dir() {
-                continue;
-            }
-            if entry.file_name() == "node_modules" {
-                continue;
-            }
-            // Parent-relative globs (`../**`) anchor the walk above
-            // `project_dir`, so the recursion can sweep back into the
-            // project itself via `parent/our-project`. Dedupe by
-            // canonical path to guarantee each directory is visited
-            // once even when symlinks or `..` rejoin it under a new
-            // name. Failing to canonicalize (race / permissions)
-            // falls back to the raw path — losing dedupe but not
-            // correctness.
-            let dedupe_key = path.canonicalize().unwrap_or_else(|_| path.clone());
-            if !visited.insert(dedupe_key) {
-                continue;
-            }
-            stack.push(path.clone());
-            if is_member(&path) {
-                packages.push(path);
-            }
-        }
-    }
-    Ok(packages)
-}
-
-fn glob_workspace_pattern(project_dir: &Path, pattern: &str) -> Vec<PathBuf> {
-    let full_pattern = project_dir.join(pattern).join("package.json");
-    let options = glob::MatchOptions {
-        case_sensitive: true,
-        require_literal_separator: true,
-        require_literal_leading_dot: true,
-    };
-    let mut packages = Vec::new();
-    if let Ok(entries) = glob::glob_with(full_pattern.to_str().unwrap_or_default(), options) {
-        for entry in entries.flatten() {
-            if entry.components().any(|c| c.as_os_str() == "node_modules") {
-                continue;
-            }
-            if let Some(parent) = entry.parent() {
-                packages.push(parent.to_path_buf());
-            }
-        }
-    }
-    packages
-}
-
-fn workspace_pattern_root(project_dir: &Path, pattern: &str) -> PathBuf {
-    let wildcard_idx = pattern.find(['*', '?', '[', '{']).unwrap_or(pattern.len());
-    let literal_prefix = &pattern[..wildcard_idx];
-    // Take only the dir portion before the wildcard — e.g.
-    // `packages/prefix-*/**/*` → `packages/`, not `packages/prefix-`,
-    // because `prefix-` is an incomplete name segment that would
-    // break `read_dir`. For `../**` the dir portion is `../`. For
-    // `packages/**` it's `packages/`. For `**` it's empty.
-    let dir_prefix = literal_prefix
-        .rfind('/')
-        .map_or("", |idx| &literal_prefix[..idx]);
-    // Lexically apply the dir prefix to `project_dir` so a
-    // parent-relative pattern (`../packages/**`) anchors the walk
-    // above the workspace root instead of starting from it. Without
-    // this the recursion would never see the parent tree's siblings
-    // and `../**` patterns would silently match nothing. Lexical
-    // (not canonicalized) so symlinked workspace setups behave the
-    // same way they do for in-tree patterns.
-    let mut anchor = PathBuf::from(project_dir);
-    for component in Path::new(dir_prefix).components() {
-        match component {
-            Component::ParentDir => {
-                anchor.pop();
-            }
-            Component::CurDir => {}
-            Component::Normal(name) => anchor.push(name),
-            // A root or prefix component replaces the anchor, so an
-            // absolute pattern walks from its own absolute base.
-            other => anchor.push(other.as_os_str()),
-        }
-    }
-    anchor
 }
 
 /// Read the `workspaces` field from `<project_dir>/package.json`. Returns
@@ -699,12 +621,7 @@ mod tests {
     /// a property of the volume rather than of the pattern language, and
     /// the comparison would mean different things on the two.
     ///
-    /// What is pinned here is the pattern language: every discovery path
-    /// matches through `MatchOptions::new()`, which is case-SENSITIVE.
-    /// `MatchOptions` also derives `Default`, whose `case_sensitive` is
-    /// `false` — the crate documents the mismatch as a FIXME — so a
-    /// `..Default::default()` here silently made matching insensitive and
-    /// kept a differently-cased path as a phantom importer.
+    /// What is pinned here is the pattern language, which is case-sensitive.
     #[test]
     fn member_matching_is_case_sensitive() {
         let patterns = vec!["packages/*".to_string()];
@@ -715,7 +632,7 @@ mod tests {
         let shouty = vec!["PACKAGES/*".to_string()];
         assert!(
             !matches_member_patterns("packages/app", &shouty),
-            "a differently-cased pattern must not match, as `MatchOptions::new()` would not"
+            "a differently-cased pattern must not match"
         );
     }
 
@@ -1043,16 +960,60 @@ mod tests {
     }
 
     #[test]
-    fn negation_with_invalid_glob_errors() {
+    fn an_unclosed_bracket_is_literal_text() {
         let dir = tempfile::tempdir().unwrap();
+        for member in ["a", "[b"] {
+            write(
+                &dir.path()
+                    .join("packages")
+                    .join(member)
+                    .join("package.json"),
+                "{}",
+            );
+        }
         write(
             &dir.path().join("pnpm-workspace.yaml"),
-            "packages:\n  - 'packages/*'\n  - '![bad'\n",
+            "packages:\n  - 'packages/*'\n  - '!packages/[b'\n",
         );
-        let err = find_workspace_packages(dir.path()).unwrap_err();
-        assert!(
-            matches!(err, Error::Parse(_, _)),
-            "expected Error::Parse, got {err:?}"
+        assert_eq!(
+            names(find_workspace_packages(dir.path()).unwrap()),
+            ["a".to_string()].into()
+        );
+    }
+
+    #[test]
+    fn the_walk_lists_only_directories_a_pattern_can_reach() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            &dir.path().join("package.json"),
+            r#"{"workspaces":["packages/*","{apps,tools}/*","libs/**","./docs"]}"#,
+        );
+        for path in [
+            "packages/a",
+            "apps/web",
+            "tools/cli",
+            "libs/x/y",
+            "docs",
+            "unlisted/z",
+            "target/debug/deps",
+        ] {
+            write(&dir.path().join(path).join("package.json"), "{}");
+        }
+        LISTED.take();
+        assert_eq!(
+            names(find_workspace_packages(dir.path()).unwrap()),
+            ["a", "web", "cli", "y", "docs"].map(String::from).into()
+        );
+        let listed: BTreeSet<String> = LISTED
+            .take()
+            .iter()
+            .map(|listed| relative_key(listed, dir.path()))
+            .collect();
+        assert_eq!(
+            listed,
+            ["packages", "apps", "tools", "libs", "libs/x", "libs/x/y"]
+                .map(String::from)
+                .into()
         );
     }
 
@@ -1076,6 +1037,31 @@ mod tests {
     /// dedup, `link_workspace` later symlinks the same workspace dep
     /// twice into a downstream importer's `node_modules` and fails
     /// with EEXIST on the second write.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_member_needs_a_pattern_that_reaches_it_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir.path().join("packages/b/package.json"), "{}");
+        std::fs::create_dir(dir.path().join("links")).unwrap();
+        std::os::unix::fs::symlink("../packages/b", dir.path().join("links/b")).unwrap();
+        for (pattern, member) in [
+            ("links/*", "links/b"),
+            ("links/b", "links/b"),
+            // Through a link, `**` would list `packages/b` a second time.
+            ("**", "packages/b"),
+        ] {
+            write(
+                &dir.path().join("package.json"),
+                &format!(r#"{{"workspaces":["{pattern}"]}}"#),
+            );
+            assert_eq!(
+                find_workspace_packages(dir.path()).unwrap(),
+                [dir.path().join(member)],
+                "{pattern}"
+            );
+        }
+    }
+
     #[test]
     fn overlapping_patterns_dedupe_matched_packages() {
         let dir = tempfile::tempdir().unwrap();

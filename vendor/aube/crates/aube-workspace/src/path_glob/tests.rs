@@ -1,4 +1,4 @@
-use super::DirGlob;
+use super::{DirGlob, Dots, PathGlob};
 
 fn is_match(candidate: &str, pattern: &str) -> bool {
     DirGlob::new(pattern).is_match(candidate)
@@ -299,6 +299,13 @@ fn an_endpoint_of_several_characters_stays_literal() {
 }
 
 #[test]
+fn a_parent_directory_in_a_group_is_no_range() {
+    assert!(is_match("../a/x", "{../a,b}/*"));
+    assert!(is_match("b/x", "{../a,b}/*"));
+    assert!(!is_match("a/x", "{../a,b}/*"));
+}
+
+#[test]
 fn a_bracket_expression_hides_the_dots_inside_it() {
     // The `..` sits in a class, so the group is not a range.
     assert!(is_match("/packages/{[a..b]}", "/packages/{[a..b]}"));
@@ -353,6 +360,9 @@ fn a_literal_dot_or_a_character_class_matches_a_hidden_segment() {
     assert!(is_match("/packages/.hidden", "/packages/.*"));
     assert!(is_match("/packages/.hidden", "/packages/[.]hidden"));
     assert!(is_match("/packages/.hidden", "/packages/[a-z.]hidden"));
+    // A class names no hidden member, so `packages/[!a]*` leaves it out.
+    let names = |pattern: &str| PathGlob::new(pattern).is_match(".hidden", Dots::Spelled);
+    assert!(names(".*") && !names("[.]hidden") && !names("[^a]*"));
 }
 
 #[test]
@@ -374,4 +384,52 @@ fn windows_drive_paths_support_micromatch_wildcards() {
     assert!(is_match(r"C:\packages\pkg-b", r"C:\packages\pkg-[ab]"));
     assert!(!is_match(r"C:\packages\pkg-c", r"C:\packages\pkg-[ab]"));
     assert!(!is_match(r"D:\packages\pkg-a", r"C:\packages\pkg-?"));
+}
+
+#[test]
+fn an_extended_glob_matches_within_one_segment() {
+    for (pattern, yes, no) in [
+        ("@(a|b)", &["a", "b"][..], &["ab", "c", "aa"][..]),
+        ("+(a|b)", &["a", "ab", "bba"], &["c", "abc"]),
+        ("*(a|b)c", &["c", "abc"], &["dc", "ab"]),
+        (
+            "lib?(-core)",
+            &["lib", "lib-core"],
+            &["lib-", "lib-core-core"],
+        ),
+        ("!(a|b)", &["ab", "c", "a-b"], &["a", "b", ".hidden"]),
+        ("!(*-temp)", &["a", "temp"], &["a-temp"]),
+        ("@(a|+(b|c)d)", &["a", "bcd"], &["bc", "ad"]),
+        // Without its `)` the text stands for itself.
+        ("@(a", &["@(a"], &["a"]),
+    ] {
+        for name in yes {
+            assert!(
+                is_match(&format!("/p/{name}"), &format!("/p/{pattern}")),
+                "{pattern} {name}"
+            );
+        }
+        for name in no {
+            assert!(
+                !is_match(&format!("/p/{name}"), &format!("/p/{pattern}")),
+                "{pattern} {name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_slash_inside_a_class_separates_nothing() {
+    assert!(is_match("/packages/a", "/packages/[^/]*"));
+    assert!(!is_match("/packages/a/b", "/packages/[^/]*"));
+}
+
+#[test]
+fn matching_dots_never_lets_a_wildcard_stand_for_a_parent_directory() {
+    let matches = |pattern: &str, path: &str| PathGlob::new(pattern).is_match(path, Dots::Match);
+    assert!(matches("**/x", ".config/x"));
+    assert!(matches("*", ".config"));
+    assert!(!matches("**/x", "../x"));
+    assert!(!matches("*/x", "../x"));
+    assert!(matches("../x", "../x"));
 }

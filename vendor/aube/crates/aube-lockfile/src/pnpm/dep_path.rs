@@ -83,9 +83,9 @@ pub(super) fn peer_references(dep_path: &str) -> Vec<&str> {
 /// before the first `(` is left untouched — only the parenthesized peer
 /// references are rewritten, and nested suffixes recurse.
 ///
-/// `translate(head)` returns `Some(new_head)` to replace a *flat* peer
-/// reference, or `None` to keep it verbatim. The two boundary passes use
-/// it in opposite directions:
+/// `translate(head)` returns `Some(new_head)` to replace a peer reference's
+/// head, or `None` to keep it verbatim. The two boundary passes use it in
+/// opposite directions:
 ///
 /// * writer: hashed `request@url+<hash>` → spec `request@https://…/tar.gz/<sha>`
 ///   (a `graph.packages` lookup yields the target's `local_source.specifier()`).
@@ -131,10 +131,8 @@ fn warn_unbalanced_peer_suffix(s: &str) {
 }
 
 /// Rewrite a single peer reference (the contents between one pair of
-/// suffix parens). A flat reference (`request@url+<hash>`) is handed to
-/// `translate`; a reference that carries its own nested suffix
-/// (`request-promise@4.2.6(request@url+<hash>)`) keeps its head and
-/// recurses, so the nested git / tarball peer is still translated.
+/// suffix parens): its head (`request@url+<hash>`), and the peers that head
+/// carries itself (`request@url+<hash>(core@1.0.0)`).
 fn rewrite_peer_reference(inner: &str, translate: &impl Fn(&str) -> Option<String>) -> String {
     let Some(nested_start) = inner.find('(') else {
         return translate(inner).unwrap_or_else(|| inner.to_string());
@@ -145,7 +143,8 @@ fn rewrite_peer_reference(inner: &str, translate: &impl Fn(&str) -> Option<Strin
         return inner.to_string();
     }
     let mut out = String::with_capacity(inner.len());
-    out.push_str(&inner[..nested_start]);
+    let head = &inner[..nested_start];
+    out.push_str(&translate(head).unwrap_or_else(|| head.to_string()));
     for seg in segments {
         out.push('(');
         out.push_str(&rewrite_peer_reference(&seg[1..seg.len() - 1], translate));

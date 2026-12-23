@@ -68,11 +68,9 @@ YAML
 	assert_output "[]"
 }
 
-@test "dedupe-peers=true emits version-only suffixes in aube-lock.yaml" {
-	# With dedupePeers on, peer suffixes in the lockfile switch from
-	# `(react@18.x.y)` to `(18.x.y)`. We check for the exact version
-	# the fixture pins so the assertion isn't tied to whatever latest
-	# satisfies.
+@test "dedupe-peers=true is recorded in aube-lock.yaml and names each peer" {
+	# pnpm refuses a frozen install when the header and the project disagree,
+	# and it keeps the names of the peers: only the peers of peers go.
 	cat >.npmrc <<EOF
 registry=${AUBE_TEST_REGISTRY}
 dedupePeers=true
@@ -90,15 +88,10 @@ JSON
 	run aube install
 	assert_success
 
-	# Lockfile should contain a version-only peer suffix on
-	# use-sync-external-store. The canonical default ships the name
-	# form `(react@17.0.2)`; under dedupePeers=true it drops to
-	# `(17.0.2)`.
-	run grep -E "use-sync-external-store@1\.2\.0\(17\.0\.2\)" aube-lock.yaml
-	assert_success
-
 	run grep -E "use-sync-external-store@1\.2\.0\(react@17\.0\.2\)" aube-lock.yaml
-	assert_failure
+	assert_success
+	run grep "  dedupePeers: true" aube-lock.yaml
+	assert_success
 }
 
 @test "dedupe-peer-dependents=false preserves peer-suffixed variants" {
@@ -167,9 +160,7 @@ JSON
 
 @test "flipping dedupe-peers reinstall produces updated lockfile" {
 	# Install with the default (dedupePeers=false), flip the setting,
-	# reinstall, and verify the lockfile now carries the version-only
-	# suffix form. Guards against caching the previous suffix format
-	# across `aube install` invocations.
+	# reinstall, and verify the lockfile records the new setting.
 	cat >.npmrc <<EOF
 registry=${AUBE_TEST_REGISTRY}
 EOF
@@ -185,9 +176,8 @@ EOF
 JSON
 	run aube install
 	assert_success
-	# First install: the name-form suffix is written.
-	run grep -E "use-sync-external-store@1\.2\.0\(react@17\.0\.2\)" aube-lock.yaml
-	assert_success
+	run grep "dedupePeers" aube-lock.yaml
+	assert_failure
 
 	# Flip the setting, blow away the lockfile so the resolver
 	# re-computes suffixes from scratch (an existing lockfile with the
@@ -199,8 +189,6 @@ EOF
 	rm -f aube-lock.yaml
 	run aube install
 	assert_success
-	run grep -E "use-sync-external-store@1\.2\.0\(17\.0\.2\)" aube-lock.yaml
+	run grep "  dedupePeers: true" aube-lock.yaml
 	assert_success
-	run grep -E "use-sync-external-store@1\.2\.0\(react@17\.0\.2\)" aube-lock.yaml
-	assert_failure
 }

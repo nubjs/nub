@@ -1,11 +1,5 @@
-use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
-
-#[derive(Archive, Clone, RkyvSerialize, RkyvDeserialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
 pub(crate) struct Seed {
-    #[serde(default, rename = "e")]
-    pub(crate) etag: Option<String>,
-    #[serde(default, rename = "lm")]
-    pub(crate) last_modified: Option<String>,
     /// `generate-primer.mjs` dropped at least one old version from this
     /// seed (`--prune-age-days`), keeping the highest version of every
     /// `major.minor` line and every dist-tag target. The resolver reads
@@ -17,7 +11,7 @@ pub(crate) struct Seed {
     pub(super) packument: PrimerPackument,
 }
 
-#[derive(Archive, Clone, RkyvSerialize, RkyvDeserialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
 pub(super) struct PrimerPackument {
     #[serde(rename = "n")]
     pub(super) name: String,
@@ -29,7 +23,7 @@ pub(super) struct PrimerPackument {
     pub(super) versions: Vec<PrimerVersion>,
 }
 
-#[derive(Archive, Clone, RkyvSerialize, RkyvDeserialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
 pub(super) struct PrimerVersion {
     #[serde(rename = "v")]
     pub(super) version: String,
@@ -39,7 +33,7 @@ pub(super) struct PrimerVersion {
     pub(super) metadata: PrimerVersionMetadata,
 }
 
-#[derive(Archive, Clone, Default, RkyvSerialize, RkyvDeserialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize)]
 pub(super) struct PrimerVersionMetadata {
     #[serde(default, rename = "d")]
     pub(super) dependencies: std::collections::BTreeMap<String, String>,
@@ -75,20 +69,20 @@ pub(super) struct PrimerVersionMetadata {
     pub(super) trusted_publisher: bool,
 }
 
-#[derive(Archive, Clone, RkyvSerialize, RkyvDeserialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
 pub(super) struct PrimerPeerDepMeta {
     #[serde(default)]
     pub(super) optional: bool,
 }
 
-#[derive(Archive, Clone, RkyvSerialize, RkyvDeserialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
 #[serde(untagged)]
 pub(super) enum PrimerBundledDependencies {
     List(Vec<String>),
     All(bool),
 }
 
-#[derive(Archive, Clone, RkyvSerialize, RkyvDeserialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
 pub(super) struct PrimerDist {
     /// `None` for npm publishes whose tarball URL matches the
     /// deterministic `{registry}/{name}/-/{unscoped}-{version}.tgz`
@@ -107,7 +101,7 @@ pub(super) struct PrimerDist {
 /// single largest field — one `sha512-<base64>` per version, ~97k of them in
 /// the release primer — and a digest compresses no better than its own bytes,
 /// so the base64 text costs a third more for nothing. Re-encoded on read.
-#[derive(Archive, Clone, RkyvSerialize, RkyvDeserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) enum PrimerIntegrity {
     Sha512([u8; 64]),
     /// Any other SRI form (the ~100 legacy `sha1-` publishes), verbatim.

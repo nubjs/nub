@@ -1090,12 +1090,10 @@ fn classic_resolved(
             _ => return Ok(Some(archive.url.clone())),
         },
         Some(archive @ LocalSource::Tarball(_)) => {
-            return Ok(Some(
-                match super::is_path(range) || range.starts_with('.') {
-                    true => range.to_string(),
-                    false => archive.specifier(),
-                },
-            ));
+            return Ok(Some(match super::is_path(range) {
+                true => range.to_string(),
+                false => archive.specifier(),
+            }));
         }
         Some(_) => return Ok(None),
     };

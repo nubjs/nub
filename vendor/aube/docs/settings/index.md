@@ -74,6 +74,7 @@ aube generates this page from [`settings.toml`](https://github.com/aubepkg/aube/
 | [`strictSsl`](#setting-strictssl) | `bool` | Validate SSL certificates for HTTPS requests. |
 | [`lockfile`](#setting-lockfile) | `bool` | Read and generate `aube-lock.yaml`. |
 | [`defaultLockfileFormat`](#setting-defaultlockfileformat) | `"aube" \| "pnpm"` | Lockfile format to create when a project has no supported lockfile. |
+| [`lockfile.includeResolutionSettings`](#setting-lockfile-includeresolutionsettings) | `bool` | Record the settings that decide a resolution in the lockfile's header. |
 | [`lockfileDir`](#setting-lockfiledir) | `path` | Directory the lockfile is written to and read from. |
 | [`preferFrozenLockfile`](#setting-preferfrozenlockfile) | `bool` | Perform a headless install if the lockfile already satisfies `package.json`. |
 | [`lockfileIncludeTarballUrl`](#setting-lockfileincludetarballurl) | `bool` | Add the full tarball URL to each lockfile entry. |
@@ -95,7 +96,10 @@ aube generates this page from [`settings.toml`](https://github.com/aubepkg/aube/
 | [`tarballMaxBytes`](#setting-tarballmaxbytes) | `int` | Hard cap on a tarball response body size in bytes (on-wire, still compressed). |
 | [`autoInstallPeers`](#setting-autoinstallpeers) | `bool` | Automatically install missing peer dependencies. |
 | [`dedupePeerDependents`](#setting-dedupepeerdependents) | `bool` | Deduplicate packages that have peer dependencies. |
-| [`dedupePeers`](#setting-dedupepeers) | `bool` | Use version-only identifiers for peer suffixes in the lockfile. |
+| [`dedupePeers`](#setting-dedupepeers) | `bool` | Leave the peers of peers out of the peer suffixes in the lockfile. |
+| [`autoDedupe`](#setting-autodedupe) | `bool` | Keep pnpm's record of this setting in the lockfile's header. |
+| [`dedupeInjectedDeps`](#setting-dedupeinjecteddeps) | `bool` | Keep pnpm's record of this setting in the lockfile's header. |
+| [`injectWorkspacePackages`](#setting-injectworkspacepackages) | `bool` | Keep pnpm's record of this setting in the lockfile's header. |
 | [`strictPeerDependencies`](#setting-strictpeerdependencies) | `bool` | Fail if peer dependencies are missing or invalid. |
 | [`resolvePeersFromWorkspaceRoot`](#setting-resolvepeersfromworkspaceroot) | `bool` | Use root workspace dependencies for peer resolution. |
 | [`peerDependencyRules.ignoreMissing`](#setting-peerdependencyrules-ignoremissing) | `list<string>` | Suppress warnings for specific missing peer dependencies. |
@@ -128,7 +132,7 @@ aube generates this page from [`settings.toml`](https://github.com/aubepkg/aube/
 | [`runtimeInstaller`](#setting-runtimeinstaller) | `"auto" \| "mise" \| "aube"` | Who installs a missing runtime: Node.js versions and, with `managePackageManagerVersions`, pinned aube versions. |
 | [`runtimeOnFail`](#setting-runtimeonfail) | `"download" \| "error" \| "warn" \| "ignore"` | Override the `onFail` policy applied when the active Node.js doesn't satisfy the project's runtime requirement. |
 | [`savePrefix`](#setting-saveprefix) | `"^" \| "~" \| ""` | Version prefix used when installing a package. |
-| [`linkWorkspacePackages`](#setting-linkworkspacepackages) | `"false" \| "true" \| "deep"` | Resolve `aube add &lt;name&gt;` against local workspace siblings before falling back to the registry. |
+| [`linkWorkspacePackages`](#setting-linkworkspacepackages) | `"false" \| "true" \| "deep"` | Link workspace siblings to plain version ranges, and to `aube add &lt;name&gt;`. |
 | [`saveTypes`](#setting-savetypes) | `bool` | Also save the matching `@types/*` package when adding a dependency. |
 | [`saveWorkspaceProtocol`](#setting-saveworkspaceprotocol) | `"true" \| "false" \| "rolling"` | Spec form written to `package.json` when `aube add` resolves against a workspace sibling. |
 | [`tag`](#setting-tag) | `string` | Default dist-tag used by `aube add` without a version. |
@@ -149,7 +153,7 @@ aube generates this page from [`settings.toml`](https://github.com/aubepkg/aube/
 | [`deployAllFiles`](#setting-deployallfiles) | `bool` | Copy all files when deploying a workspace package. |
 | [`dedupeDirectDeps`](#setting-dedupedirectdeps) | `bool` | Skip symlinking workspace-root dependencies if identical across packages. |
 | [`optimisticRepeatInstall`](#setting-optimisticrepeatinstall) | `bool` | Fast-path check before running a full install. |
-| [`requiredScripts`](#setting-requiredscripts) | `list<string>` | Scripts that must be present in every workspace project. |
+| [`requiredScripts`](#setting-requiredscripts) | `list<string>` | Scripts a recursive run may start only when every selected project has them. |
 | [`enablePrePostScripts`](#setting-enableprepostscripts) | `bool` | Run pre/post scripts automatically when a named script is invoked. |
 | [`scriptShell`](#setting-scriptshell) | `path` | Shell used to invoke package scripts. |
 | [`shellEmulator`](#setting-shellemulator) | `bool` | Use a JavaScript bash-like shell to run scripts cross-platform. |
@@ -805,9 +809,11 @@ Registry URLs, including scoped registry overrides.
 - Type: `object`
 - Default: `{ default = "https://registry.npmjs.org/" }`
 - .npmrc keys: `registry`, `@scope:registry`, `//host/:_authToken`, `//host/:_auth`
+- Workspace YAML keys: `registry`, `registries`
 
 Maps `default` and `@scope` keys to registry URLs. aube reads these from
-`.npmrc`. Bearer tokens and basic auth per
+`.npmrc` and from `registries` in `pnpm-workspace.yaml`, which wins and may also
+map a URL to its `scopes`. Bearer tokens and basic auth per
 registry are parsed from `.npmrc` and URL-scoped `npm_config_//...` /
 `pnpm_config_//...` environment variables. `tokenHelper` is only accepted
 from trusted user-level config, not from URL-scoped environment variables.
@@ -1155,6 +1161,7 @@ Minutes before orphan packages are removed from the virtual store.
 - Default: `10080`
 - Environment: `npm_config_modules_cache_max_age`, `NPM_CONFIG_MODULES_CACHE_MAX_AGE`, `AUBE_MODULES_CACHE_MAX_AGE`
 - .npmrc keys: `modulesCacheMaxAge`, `modules-cache-max-age`
+- Workspace YAML keys: `modulesCacheMaxAge`
 
 After each successful install, aube sweeps the per-project
 `node_modules/.aube/` virtual store and removes entries whose
@@ -1175,6 +1182,7 @@ Minutes before the dlx cache is considered stale.
 - Default: `1440`
 - Environment: `npm_config_dlx_cache_max_age`, `NPM_CONFIG_DLX_CACHE_MAX_AGE`, `AUBE_DLX_CACHE_MAX_AGE`
 - .npmrc keys: `dlx-cache-max-age`, `dlxCacheMaxAge`
+- Workspace YAML keys: `dlxCacheMaxAge`
 
 Accepted for pnpm parity. `aube dlx` currently installs into a fresh
 temporary directory per invocation and removes it on exit, so there is
@@ -1413,6 +1421,7 @@ Validate package names and versions in the store.
 - Default: `true`
 - Environment: `npm_config_strict_store_pkg_content_check`, `NPM_CONFIG_STRICT_STORE_PKG_CONTENT_CHECK`, `AUBE_STRICT_STORE_PKG_CONTENT_CHECK`
 - .npmrc keys: `strict-store-pkg-content-check`, `strictStorePkgContentCheck`
+- Workspace YAML keys: `strictStorePkgContentCheck`
 - Managed policy: `trueWins`
 
 After each registry tarball is imported, aube reads the freshly stored
@@ -1470,6 +1479,7 @@ Comma-separated list of domains that bypass the proxy.
 - Default: `null`
 - Environment: `npm_config_noproxy`, `NPM_CONFIG_NOPROXY`, `npm_config_no_proxy`, `NPM_CONFIG_NO_PROXY`, `AUBE_NO_PROXY`, `no_proxy`, `NO_PROXY`
 - .npmrc keys: `noproxy`, `noProxy`, `no-proxy`
+- Workspace YAML keys: `noProxy`, `noproxy`
 
 Passed through to the HTTP client's no-proxy parser verbatim, so
 wildcard and port-qualified hosts behave the same as curl / node.
@@ -1484,6 +1494,7 @@ Local interface IP address to bind registry connections to.
 - Default: `undefined`
 - Environment: `npm_config_local_address`, `NPM_CONFIG_LOCAL_ADDRESS`, `AUBE_LOCAL_ADDRESS`
 - .npmrc keys: `local-address`, `localAddress`
+- Workspace YAML keys: `localAddress`
 
 Used on multi-homed hosts where outbound traffic must leave a
 specific interface. Parsed as an IP address; unparseable values are
@@ -1497,6 +1508,7 @@ Idle connection pool size per host.
 - Default: `networkConcurrency x 3`
 - Environment: `npm_config_maxsockets`, `NPM_CONFIG_MAXSOCKETS`, `AUBE_MAXSOCKETS`
 - .npmrc keys: `maxsockets`
+- Workspace YAML keys: `maxSockets`, `maxsockets`
 
 Caps the HTTP client's idle connection pool per host. This is the
 closest analogue to pnpm's per-origin socket cap — aube's HTTP client
@@ -1568,6 +1580,21 @@ second lockfile alongside an existing `aube-lock.yaml`, `package-lock.json`,
 Examples:
 
 - `echo 'default-lockfile-format=pnpm' >> .npmrc && aube install`
+
+### `lockfile.includeResolutionSettings` {#setting-lockfile-includeresolutionsettings}
+
+Record the settings that decide a resolution in the lockfile's header.
+
+- Type: `bool`
+- Default: `false`
+- Environment: `npm_config_lockfile_include_resolution_settings`, `NPM_CONFIG_LOCKFILE_INCLUDE_RESOLUTION_SETTINGS`, `AUBE_LOCKFILE_INCLUDE_RESOLUTION_SETTINGS`
+- Workspace YAML keys: `lockfile.includeResolutionSettings`
+
+pnpm 12 then writes `autoDedupe`, `dedupeInjectedDeps`,
+`dedupePeerDependents` and `linkWorkspacePackages` into the `settings` of
+`pnpm-lock.yaml`, and refuses a frozen install when one of them has
+changed. aube writes the same four lines, and resolves again when the
+project's settings differ from them.
 
 ### `lockfileDir` {#setting-lockfiledir}
 
@@ -1795,6 +1822,7 @@ Hosts for which aube performs shallow git clones.
 - Default: `["github.com", "gist.github.com", "gitlab.com", "bitbucket.com", "bitbucket.org"]`
 - Environment: `npm_config_git_shallow_hosts`, `NPM_CONFIG_GIT_SHALLOW_HOSTS`, `AUBE_GIT_SHALLOW_HOSTS`
 - .npmrc keys: `git-shallow-hosts`, `gitShallowHosts`
+- Workspace YAML keys: `gitShallowHosts`
 
 Consulted when cloning a git dependency. When the URL's hostname
 matches an entry in this list
@@ -1846,6 +1874,7 @@ Number of retry attempts for failed registry fetches.
 - CLI flags: `fetch-retries`
 - Environment: `npm_config_fetch_retries`, `NPM_CONFIG_FETCH_RETRIES`, `AUBE_FETCH_RETRIES`
 - .npmrc keys: `fetch-retries`, `fetchRetries`
+- Workspace YAML keys: `fetchRetries`
 
 Number of *additional* attempts the registry client makes after a
 transient failure (5xx / 429 / connection error). `2` means up to 3
@@ -1870,6 +1899,7 @@ Exponential backoff factor for fetch retries.
 - CLI flags: `fetch-retry-factor`
 - Environment: `npm_config_fetch_retry_factor`, `NPM_CONFIG_FETCH_RETRY_FACTOR`, `AUBE_FETCH_RETRY_FACTOR`
 - .npmrc keys: `fetch-retry-factor`, `fetchRetryFactor`
+- Workspace YAML keys: `fetchRetryFactor`
 
 Multiplier used between retry attempts. Attempt `n` waits
 `min(fetchRetryMintimeout * fetchRetryFactor ^ (n-1), fetchRetryMaxtimeout)`
@@ -1885,6 +1915,7 @@ Minimum retry timeout in milliseconds.
 - CLI flags: `fetch-retry-mintimeout`
 - Environment: `npm_config_fetch_retry_mintimeout`, `NPM_CONFIG_FETCH_RETRY_MINTIMEOUT`, `AUBE_FETCH_RETRY_MINTIMEOUT`
 - .npmrc keys: `fetch-retry-mintimeout`, `fetchRetryMintimeout`
+- Workspace YAML keys: `fetchRetryMintimeout`
 
 Lower bound on the computed retry backoff. See `fetchRetryFactor`.
 
@@ -1897,6 +1928,7 @@ Maximum retry timeout in milliseconds.
 - CLI flags: `fetch-retry-maxtimeout`
 - Environment: `npm_config_fetch_retry_maxtimeout`, `NPM_CONFIG_FETCH_RETRY_MAXTIMEOUT`, `AUBE_FETCH_RETRY_MAXTIMEOUT`
 - .npmrc keys: `fetch-retry-maxtimeout`, `fetchRetryMaxtimeout`
+- Workspace YAML keys: `fetchRetryMaxtimeout`
 
 Upper bound on the computed retry backoff. See `fetchRetryFactor`.
 
@@ -1909,6 +1941,7 @@ Max time (ms) to wait for an HTTP request.
 - CLI flags: `fetch-timeout`
 - Environment: `npm_config_fetch_timeout`, `NPM_CONFIG_FETCH_TIMEOUT`, `AUBE_FETCH_TIMEOUT`
 - .npmrc keys: `fetch-timeout`, `fetchTimeout`
+- Workspace YAML keys: `fetchTimeout`
 
 Per-request HTTP timeout, applied via `reqwest`'s single-knob
 `.timeout()` so it covers headers + body together. A request that
@@ -1927,6 +1960,7 @@ Warn if a metadata request exceeds this threshold (ms).
 - Default: `10000`
 - Environment: `npm_config_fetch_warn_timeout_ms`, `NPM_CONFIG_FETCH_WARN_TIMEOUT_MS`, `AUBE_FETCH_WARN_TIMEOUT_MS`
 - .npmrc keys: `fetchWarnTimeoutMs`, `fetch-warn-timeout-ms`
+- Workspace YAML keys: `fetchWarnTimeoutMs`
 
 Observability threshold for registry *metadata* requests (packument,
 dist-tags). When a successful response takes longer than
@@ -1947,6 +1981,7 @@ Warn if download speed falls below this threshold (KiB/s).
 - Default: `50`
 - Environment: `npm_config_fetch_min_speed_ki_bps`, `NPM_CONFIG_FETCH_MIN_SPEED_KI_BPS`, `AUBE_FETCH_MIN_SPEED_KI_BPS`
 - .npmrc keys: `fetchMinSpeedKiBps`, `fetch-min-speed-ki-bps`
+- Workspace YAML keys: `fetchMinSpeedKiBps`
 
 Warn when a tarball's end-to-end average throughput falls below this
 many KiB/s. Set to `0` to disable.
@@ -2033,7 +2068,7 @@ peer-suffixed variant (matching pnpm's opt-out).
 
 ### `dedupePeers` {#setting-dedupepeers}
 
-Use version-only identifiers for peer suffixes in the lockfile.
+Leave the peers of peers out of the peer suffixes in the lockfile.
 
 - Type: `bool`
 - Default: `false`
@@ -2041,11 +2076,53 @@ Use version-only identifiers for peer suffixes in the lockfile.
 - .npmrc keys: `dedupePeers`, `dedupe-peers`
 - Workspace YAML keys: `dedupePeers`
 
-When true, lockfile peer suffixes emit `(18.2.0)` instead of the
-default `(react@18.2.0)`. Applied as a post-pass over the resolved
-graph — the resolver's cycle detection still runs against the full
-`name@version` form, so mutual-peer cycles converge the same way
-either form.
+When true, a peer suffix names each peer without the peers that peer
+resolved itself: `(react-dom@18.2.0)(react@18.2.0)` instead of
+`(react-dom@18.2.0(react@18.2.0))(react@18.2.0)`. Copies of a package
+that differ in nothing else become one.
+
+### `autoDedupe` {#setting-autodedupe}
+
+Keep pnpm's record of this setting in the lockfile's header.
+
+- Type: `bool`
+- Default: `false`
+- Environment: `npm_config_auto_dedupe`, `NPM_CONFIG_AUTO_DEDUPE`, `AUBE_AUTO_DEDUPE`
+- Workspace YAML keys: `autoDedupe`
+
+pnpm 12 can dedupe on every install. aube doesn't: `aube dedupe` does it
+on request. The value only goes into the lockfile, under
+`lockfile.includeResolutionSettings`.
+
+### `dedupeInjectedDeps` {#setting-dedupeinjecteddeps}
+
+Keep pnpm's record of this setting in the lockfile's header.
+
+- Type: `bool`
+- Default: `true`
+- Environment: `npm_config_dedupe_injected_deps`, `NPM_CONFIG_DEDUPE_INJECTED_DEPS`, `AUBE_DEDUPE_INJECTED_DEPS`
+- Workspace YAML keys: `dedupeInjectedDeps`
+
+It decides which copies of workspace projects pnpm replaces with links.
+aube makes no copies. The value only goes into the lockfile, under
+`lockfile.includeResolutionSettings`.
+
+### `injectWorkspacePackages` {#setting-injectworkspacepackages}
+
+Keep pnpm's record of this setting in the lockfile's header.
+
+- Type: `bool`
+- Default: `false`
+- Environment: `npm_config_inject_workspace_packages`, `NPM_CONFIG_INJECT_WORKSPACE_PACKAGES`, `AUBE_INJECT_WORKSPACE_PACKAGES`
+- .npmrc keys: `inject-workspace-packages`, `injectWorkspacePackages`
+- Workspace YAML keys: `injectWorkspacePackages`
+
+pnpm gives a project a copy of another workspace project it depends on,
+where the two resolve their peers differently, and records the setting
+in the lockfile's header. aube always links workspace projects. It
+keeps the line when the lockfile holds no such copy, so that pnpm
+accepts the file, and otherwise drops it, so that pnpm adds its copies
+on the next install.
 
 ### `strictPeerDependencies` {#setting-strictpeerdependencies}
 
@@ -2193,9 +2270,10 @@ Fail if a package is incompatible with the current Node version.
 - Default: `false`
 - Environment: `npm_config_engine_strict`, `NPM_CONFIG_ENGINE_STRICT`, `AUBE_ENGINE_STRICT`
 - .npmrc keys: `engine-strict`, `engineStrict`
+- Workspace YAML keys: `engineStrict`
 - Managed policy: `trueWins`
 
-When on, an `engines.node` mismatch on the root project or any dependency fails the install. When off, mismatches are warnings only.
+When on, an `engines.node` mismatch on the root project or any required dependency fails the install. When off, mismatches are warnings only. An optional dependency that doesn't match is left out either way, as in npm and pnpm.
 
 ### `npmPath` {#setting-npmpath}
 
@@ -2314,7 +2392,7 @@ Cache the results of install hooks.
 - CLI flags: `side-effects-cache`
 - Environment: `npm_config_side_effects_cache`, `NPM_CONFIG_SIDE_EFFECTS_CACHE`, `AUBE_SIDE_EFFECTS_CACHE`
 - .npmrc keys: `side-effects-cache`, `sideEffectsCache`
-- Workspace YAML keys: `sideEffectsCache`
+- Workspace YAML keys: `sideEffectsCache`, `sideEffectsCache.read`
 
 When an allowlisted dependency runs lifecycle scripts, aube snapshots
 the post-build package directory under the cache dir keyed by
@@ -2337,9 +2415,12 @@ Only read from the side-effects cache; don't write.
 - Default: `false`
 - Environment: `npm_config_side_effects_cache_readonly`, `NPM_CONFIG_SIDE_EFFECTS_CACHE_READONLY`, `AUBE_SIDE_EFFECTS_CACHE_READONLY`
 - .npmrc keys: `sideEffectsCacheReadonly`, `side-effects-cache-readonly`
+- Workspace YAML keys: `sideEffectsCacheReadonly`
 
 When true, aube may restore allowlisted dependency build output from the
 side-effects cache but will not write new cache entries after scripts run.
+pnpm 12 also spells it `sideEffectsCache: { write: false }` in
+`pnpm-workspace.yaml`.
 
 ### `jailBuilds` {#setting-jailbuilds}
 
@@ -2425,6 +2506,7 @@ Value of npm's `unsafe-perm` exported to scripts; aube does not switch users its
 - Default: `false (as root), true (otherwise)`
 - Environment: `npm_config_unsafe_perm`, `NPM_CONFIG_UNSAFE_PERM`, `AUBE_UNSAFE_PERM`
 - .npmrc keys: `unsafePerm`, `unsafe-perm`
+- Workspace YAML keys: `unsafePerm`
 
 aube exports the resolved value to lifecycle and `run` scripts as
 `npm_config_unsafe_perm`, matching the environment surface npm-style
@@ -2438,8 +2520,9 @@ Options passed to Node.js via `NODE_OPTIONS`.
 - Default: `null`
 - Environment: `npm_config_node_options`, `NPM_CONFIG_NODE_OPTIONS`, `AUBE_NODE_OPTIONS`, `NODE_OPTIONS`
 - .npmrc keys: `nodeOptions`, `node-options`
+- Workspace YAML keys: `nodeOptions`
 
-When set in `.npmrc`, aube exports the value as `NODE_OPTIONS` for
+When set in `.npmrc` or `pnpm-workspace.yaml`, aube exports the value as `NODE_OPTIONS` for
 lifecycle scripts and `aube run` scripts. An existing `NODE_OPTIONS`
 environment variable is also honored through the same setting path.
 
@@ -2451,6 +2534,7 @@ Check dependencies before running scripts.
 - Default: `"install"`
 - Environment: `npm_config_verify_deps_before_run`, `NPM_CONFIG_VERIFY_DEPS_BEFORE_RUN`, `AUBE_VERIFY_DEPS_BEFORE_RUN`
 - .npmrc keys: `verifyDepsBeforeRun`, `verify-deps-before-run`
+- Workspace YAML keys: `verifyDepsBeforeRun`
 
 Controls `run`, lifecycle shortcuts, `exec`, and implicit script commands.
 `install` preserves aube's auto-install behavior, `warn` reports stale
@@ -2528,8 +2612,9 @@ Node.js version aube reports when evaluating `engines` checks.
 - Default: `` output of `node -v` with the leading `v` stripped ``
 - Environment: `npm_config_node_version`, `NPM_CONFIG_NODE_VERSION`, `AUBE_NODE_VERSION`
 - .npmrc keys: `node-version`, `nodeVersion`
+- Workspace YAML keys: `nodeVersion`
 
-Paired with `engineStrict`. Set this in `.npmrc` to pin the Node version
+Paired with `engineStrict`. Set this to pin the Node version
 engines checks validate against, rather than probing `node --version`
 at install time.
 
@@ -2624,7 +2709,7 @@ Resolved from `.npmrc`. `--save-exact` overrides it to an empty prefix.
 
 ### `linkWorkspacePackages` {#setting-linkworkspacepackages}
 
-Resolve `aube add <name>` against local workspace siblings before falling back to the registry.
+Link workspace siblings to plain version ranges, and to `aube add <name>`.
 
 - Type: `"false" | "true" | "deep"`
 - Default: `"false"`
@@ -2642,11 +2727,17 @@ sibling's version must satisfy it — otherwise the spec falls through
 to the registry path so an incompatible local copy isn't silently
 linked.
 
-Off by default to match pnpm 8+ — opt in via `pnpm-workspace.yaml`
-when you want every `aube add` to prefer the local copy of a sibling.
-aube's resolver already prefers workspace siblings on bare semver
-ranges at install time, including transitives, so pnpm's `"deep"`
-mode is accepted as an alias for the add-time manifest behavior.
+`aube add` prefers the registry's copy unless this is on. Set it in
+`pnpm-workspace.yaml` when you want every `aube add` to take the sibling.
+
+An install links the sibling a project's plain range (`^1.2.0`) meets when
+this is on. With `false` it takes the registry's copy, so that only
+`workspace:` links. Unset, a pnpm project installs the registry's copy, as
+pnpm 9 and later do, and every other project links the sibling, as npm,
+Yarn 1, Bun and pnpm 8 do.
+With `"deep"`, the dependencies of installed packages link siblings too.
+A sibling that meets the range links even when the registry has a newer
+version, as with pnpm's `preferWorkspacePackages`.
 
 ### `saveTypes` {#setting-savetypes}
 
@@ -2695,8 +2786,9 @@ Default dist-tag used by `aube add` without a version.
 - Default: `"latest"`
 - Environment: `npm_config_tag`, `NPM_CONFIG_TAG`, `AUBE_TAG`
 - .npmrc keys: `tag`
+- Workspace YAML keys: `tag`
 
-Resolved from `.npmrc`. Used by `aube add` when no version or dist-tag is specified.
+Used by `aube add` when no version or dist-tag is specified.
 
 ### `globalDir` {#setting-globaldir}
 
@@ -2780,6 +2872,7 @@ Directory for the global virtual store and cached package metadata.
 - Default: `` platform cache dir (`$XDG_CACHE_HOME/aube`) ``
 - Environment: `npm_config_cache_dir`, `NPM_CONFIG_CACHE_DIR`, `AUBE_CACHE_DIR`
 - .npmrc keys: `cache-dir`, `cacheDir`
+- Workspace YAML keys: `cacheDir`
 
 Overrides the cache directory. Unset, aube derives it per platform:
 `$XDG_CACHE_HOME/aube` when
@@ -2866,6 +2959,7 @@ Create symlinks instead of shims for `.bin` entries.
 - Default: `` true under `nodeLinker=hoisted`, false otherwise ``
 - Environment: `npm_config_prefer_symlinked_executables`, `NPM_CONFIG_PREFER_SYMLINKED_EXECUTABLES`, `AUBE_PREFER_SYMLINKED_EXECUTABLES`
 - .npmrc keys: `preferSymlinkedExecutables`, `prefer-symlinked-executables`
+- Workspace YAML keys: `preferSymlinkedExecutables`
 
 POSIX only. When unset, defaults to `false` for the standard
 isolated layout (`.bin/<name>` is a shell-script shim that exports
@@ -2888,6 +2982,7 @@ Disable bundled package compatibility repairs.
 - Default: `false`
 - Environment: `npm_config_ignore_compatibility_db`, `NPM_CONFIG_IGNORE_COMPATIBILITY_DB`, `AUBE_IGNORE_COMPATIBILITY_DB`
 - .npmrc keys: `ignoreCompatibilityDb`, `ignore-compatibility-db`
+- Workspace YAML keys: `ignoreCompatibilityDb`
 
 Disables aube's bundled Yarn and pnpm compatibility repairs for
 known-broken package manifests. Project-defined `packageExtensions`
@@ -2902,6 +2997,7 @@ Dependency version resolution strategy.
 - CLI flags: `resolution-mode`
 - Environment: `npm_config_resolution_mode`, `NPM_CONFIG_RESOLUTION_MODE`, `AUBE_RESOLUTION_MODE`
 - .npmrc keys: `resolution-mode`, `resolutionMode`
+- Workspace YAML keys: `resolutionMode`
 
 Controls how aube chooses versions during resolution. `highest` picks
 the newest satisfying version. `time-based` filters candidates through
@@ -2965,6 +3061,7 @@ Set NODE_PATH in command shims.
 - Default: `true`
 - Environment: `npm_config_extend_node_path`, `NPM_CONFIG_EXTEND_NODE_PATH`, `AUBE_EXTEND_NODE_PATH`
 - .npmrc keys: `extendNodePath`, `extend-node-path`
+- Workspace YAML keys: `extendNodePath`
 
 When `true` (default), aube-generated `.bin` shims export a
 `NODE_PATH` covering the project's top-level `node_modules/` *and*
@@ -3036,15 +3133,17 @@ runs its pipeline regardless of this setting.
 
 ### `requiredScripts` {#setting-requiredscripts}
 
-Scripts that must be present in every workspace project.
+Scripts a recursive run may start only when every selected project has them.
 
 - Type: `list<string>`
 - Default: `undefined`
 - Environment: `npm_config_required_scripts`, `NPM_CONFIG_REQUIRED_SCRIPTS`, `AUBE_REQUIRED_SCRIPTS`
 - .npmrc keys: `requiredScripts`, `required-scripts`
+- Workspace YAML keys: `requiredScripts`
 
-During install, aube verifies that the root package and every discovered
-workspace package define each required script in `package.json`.
+`aube run -r build` with `build` listed here fails before any script starts
+when a selected project has no `build` script, and names each such project. A
+script that isn't listed is skipped where it is missing.
 
 ### `enablePrePostScripts` {#setting-enableprepostscripts}
 
@@ -3066,6 +3165,7 @@ Shell used to invoke package scripts.
 - Default: `null (uses /bin/sh on Unix, cmd on Windows)`
 - Environment: `npm_config_script_shell`, `NPM_CONFIG_SCRIPT_SHELL`, `AUBE_SCRIPT_SHELL`
 - .npmrc keys: `scriptShell`, `script-shell`
+- Workspace YAML keys: `scriptShell`
 
 Overrides the shell executable used for lifecycle and `aube run`
 scripts. On Unix, aube invokes the configured shell with `-c`.
@@ -3078,6 +3178,7 @@ Use a JavaScript bash-like shell to run scripts cross-platform.
 - Default: `false`
 - Environment: `npm_config_shell_emulator`, `NPM_CONFIG_SHELL_EMULATOR`, `AUBE_SHELL_EMULATOR`
 - .npmrc keys: `shellEmulator`, `shell-emulator`
+- Workspace YAML keys: `shellEmulator`
 
 Accepted for pnpm config parity. aube does not embed pnpm's JavaScript
 shell emulator, but it exports `npm_config_shell_emulator=true` for

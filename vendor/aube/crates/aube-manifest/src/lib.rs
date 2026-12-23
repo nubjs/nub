@@ -609,9 +609,43 @@ impl PackageJson {
         // no object key and is skipped. The compatible (`pnpm`) namespaces are
         // gated on the engine context's `read_branded_pnpm_config` (upstream
         // default true) — an embedder under a non-pnpm incumbent clears it, so
-        // only this tool's own namespace is consulted.
+        // only this tool's own namespace is consulted. pnpm 11 and later read no
+        // setting from theirs.
+        let settings = aube_util::engine_context().pnpm_settings;
+        self.config_objects(settings != aube_util::PnpmSettings::Workspace)
+    }
+
+    /// Whether `package.json` gives pnpm's setting `name`. pnpm counts
+    /// `resolutions` among the overrides, and an empty map of those as none.
+    pub(crate) fn gives_pnpm_setting(&self, name: &str) -> bool {
+        let filled = |map: Option<&serde_json::Value>| {
+            map.and_then(|map| map.as_object())
+                .is_some_and(|map| !map.is_empty())
+        };
+        let setting = self.extra.get("pnpm").and_then(|pnpm| pnpm.get(name));
+        match name {
+            "overrides" => filled(setting) || filled(self.extra.get("resolutions")),
+            _ => setting.is_some(),
+        }
+    }
+
+    /// [`Self::pnpm_aube_objects`] for the lists that say which dependencies may
+    /// run build scripts. Under a pnpm that ignores its `package.json` object
+    /// these still count: a refusal dropped would let a script run, and
+    /// `approve-builds` recorded its answers here until it wrote them where that
+    /// pnpm looks.
+    fn build_policy_objects(
+        &self,
+    ) -> impl Iterator<Item = &serde_json::Map<String, serde_json::Value>> {
+        self.config_objects(true)
+    }
+
+    fn config_objects(
+        &self,
+        settings: bool,
+    ) -> impl Iterator<Item = &serde_json::Map<String, serde_json::Value>> {
         let id = aube_util::embedder();
-        let read_pnpm = aube_util::engine_context().read_branded_pnpm_config;
+        let read_pnpm = settings && aube_util::engine_context().read_branded_pnpm_config;
         let compatible = if read_pnpm { id.compatible_names } else { &[] };
         let self_ns = (!id.manifest_namespace.is_empty()).then_some(id.manifest_namespace);
         compatible
@@ -643,7 +677,7 @@ impl PackageJson {
     /// it's nested under a `pnpm`/`aube` object.
     pub fn pnpm_allow_builds(&self) -> BTreeMap<String, AllowBuildRaw> {
         let mut out = BTreeMap::new();
-        for ns in self.pnpm_aube_objects() {
+        for ns in self.build_policy_objects() {
             if let Some(map) = ns.get("allowBuilds").and_then(|v| v.as_object()) {
                 for (k, v) in map {
                     out.insert(k.clone(), AllowBuildRaw::from_json(v));
@@ -687,7 +721,7 @@ impl PackageJson {
     /// `pnpm.*` and deduped while preserving insertion order.
     pub fn pnpm_only_built_dependencies(&self) -> Vec<String> {
         let mut out = Vec::new();
-        for ns in self.pnpm_aube_objects() {
+        for ns in self.build_policy_objects() {
             if let Some(arr) = ns.get("onlyBuiltDependencies").and_then(|v| v.as_array()) {
                 push_unique_strs(&mut out, arr);
             }
@@ -703,8 +737,23 @@ impl PackageJson {
     /// namespaces with insertion order preserved.
     pub fn pnpm_never_built_dependencies(&self) -> Vec<String> {
         let mut out = Vec::new();
-        for ns in self.pnpm_aube_objects() {
+        for ns in self.build_policy_objects() {
             if let Some(arr) = ns.get("neverBuiltDependencies").and_then(|v| v.as_array()) {
+                push_unique_strs(&mut out, arr);
+            }
+        }
+        out
+    }
+
+    /// `pnpm.ignoredBuiltDependencies`: the builds the user turned down in
+    /// pnpm 10's `approve-builds`.
+    pub fn pnpm_ignored_built_dependencies(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for ns in self.build_policy_objects() {
+            if let Some(arr) = ns
+                .get("ignoredBuiltDependencies")
+                .and_then(|v| v.as_array())
+            {
                 push_unique_strs(&mut out, arr);
             }
         }
@@ -1041,8 +1090,8 @@ impl PackageJson {
         // Embedder seam: when a tool has computed a scoped override source
         // (e.g. only the active PM's native field), use it verbatim and skip
         // the per-source walk below. Default `None` ⇒ upstream behavior.
-        if let Some(scoped) = aube_util::engine_context().embedder_overrides {
-            return scoped;
+        if let Some(scoped) = &aube_util::engine_context().embedder_overrides {
+            return scoped.clone();
         }
         let mut out = OverrideMap::new();
 
@@ -1128,8 +1177,8 @@ impl PackageJson {
         // applies per active PM (e.g. honoring the top-level home only under
         // its own identity) supplies the pre-scoped map; use it verbatim and
         // skip the per-source walk below. Default `None` ⇒ upstream behavior.
-        if let Some(scoped) = aube_util::engine_context().embedder_package_extensions {
-            return scoped;
+        if let Some(scoped) = &aube_util::engine_context().embedder_package_extensions {
+            return scoped.clone();
         }
         let mut out = BTreeMap::new();
         for value in self.package_extension_values() {

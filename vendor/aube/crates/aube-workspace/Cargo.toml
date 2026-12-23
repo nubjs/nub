@@ -16,7 +16,8 @@ include = ["src/**/*.rs"]
 # usage. Same situation as aube-scripts and aube-store.
 aube-codes = { workspace = true }
 aube-manifest = { workspace = true }
-glob = { workspace = true }
+aube-semver = { workspace = true }
+aube-util = { workspace = true }
 miette = { workspace = true }
 # Lexical relative-path computation. Used to render parent-relative
 # importer keys (`../package-1`) when `pnpm-workspace.yaml#packages`
@@ -28,4 +29,5 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+serde_json = { workspace = true }
 tempfile = "3"

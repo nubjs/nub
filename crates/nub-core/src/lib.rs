@@ -18,6 +18,7 @@ pub mod resource_limits;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod test_support;
+pub mod tool_range;
 pub mod unpacked;
 pub mod version_management;
 #[cfg(windows)]
