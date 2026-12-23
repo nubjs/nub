@@ -153,6 +153,8 @@ impl ProjectFold {
             patched_dependencies: _,
             patched_dependency_hashes: _,
             trusted_dependencies: _,
+            // Of a workspace, which `project` isn't.
+            unlinked_members: _,
             // Stay in the project's lockfile, and the next write takes them from it.
             runtimes: _,
             extra_fields: _,
