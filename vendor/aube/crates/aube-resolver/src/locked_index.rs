@@ -65,6 +65,18 @@ impl<'a> LockedIndex<'a> {
         Self { by_name }
     }
 
+    /// Leave out the packages that `keep` turns down.
+    pub fn retain(&mut self, keep: impl Fn(&LockedPackage) -> bool) {
+        for bucket in self.by_name.values_mut() {
+            bucket.retain(|pkg| keep(pkg));
+        }
+    }
+
+    /// Whether the lockfile holds a package under `name`.
+    pub fn has(&self, name: &str) -> bool {
+        !self.bucket(name).is_empty()
+    }
+
     fn bucket(&self, name: &str) -> &[&'a LockedPackage] {
         self.by_name
             .get(name)

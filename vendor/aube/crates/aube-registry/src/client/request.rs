@@ -40,6 +40,12 @@ impl RegistryClient {
         }
     }
 
+    /// Whether [`Self::record_named_route`] named a registry for `name`.
+    pub fn has_named_route(&self, name: &str) -> bool {
+        let routes = self.named_routes.read();
+        routes.is_ok_and(|routes| routes.contains_key(name))
+    }
+
     /// The config-derived registry URL for `name` — the DEFAULT/scoped registry
     /// a frozen install would reconstruct a tarball URL from, IGNORING any
     /// named-registry route.
@@ -47,14 +53,18 @@ impl RegistryClient {
         self.config.registry_for(name).to_string()
     }
 
-    /// Whether `tarball_url` is on another host than [`Self::config_registry_for`]
-    /// gives. A lockfile has to keep the URL and the checksum of such a package:
-    /// without the URL a frozen install would ask the wrong host, and without the
-    /// checksum it refuses the bytes.
+    /// Whether `tarball_url` is outside [`Self::config_registry_for`]: on another
+    /// host, or in one of the project's named registries. A lockfile has to keep
+    /// the URL and the checksum of such a package: without the URL a frozen
+    /// install would ask the wrong registry, and without the checksum it refuses
+    /// the bytes.
     pub fn is_pinned_elsewhere(&self, name: &str, tarball_url: Option<&str>) -> bool {
+        let configured = self.config.registry_for(name);
         tarball_url.is_some_and(|url| {
-            crate::registry_host_key(url)
-                != crate::registry_host_key(self.config.registry_for(name))
+            let share = |registry: &str| crate::registry_share(url, registry);
+            let named = self.named_registries.iter().filter_map(|it| share(it));
+            crate::registry_host_key(url) != crate::registry_host_key(configured)
+                || named.max() > share(configured)
         })
     }
 
@@ -843,5 +853,62 @@ mod tests {
             )),
             "always-auth must attach the home registry's token cross-host"
         );
+    }
+
+    #[test]
+    fn registries_on_one_host_are_told_apart_by_path() {
+        let client = |configured: &str, named: &str| {
+            RegistryClient::new(configured).with_named_registries([named.to_string()])
+        };
+        for (configured, named, url, elsewhere) in [
+            (
+                "https://a.test/npm/",
+                "https://a.test/own/",
+                "https://a.test/own/x.tgz",
+                true,
+            ),
+            (
+                "https://a.test/npm/",
+                "https://a.test/own/",
+                "https://a.test/npm/x.tgz",
+                false,
+            ),
+            (
+                "https://a.test/npm/",
+                "https://a.test/own/",
+                "https://a.test/files/x.tgz",
+                false,
+            ),
+            (
+                "https://a.test/",
+                "https://A.test/own",
+                "https://a.test/own/x.tgz",
+                true,
+            ),
+            (
+                "https://a.test/",
+                "https://a.test/own/",
+                "https://a.test/owner/x.tgz",
+                false,
+            ),
+            (
+                "https://a.test/npm/",
+                "https://a.test/",
+                "https://a.test/npm/x.tgz",
+                false,
+            ),
+            (
+                "https://a.test/",
+                "https://b.test/",
+                "https://b.test/x.tgz",
+                true,
+            ),
+        ] {
+            assert_eq!(
+                client(configured, named).is_pinned_elsewhere("x", Some(url)),
+                elsewhere,
+                "{url} with {configured} and {named}"
+            );
+        }
     }
 }
