@@ -92,7 +92,7 @@ fn merge_named_registry(
 /// Sources, ascending precedence (later overrides earlier per-alias):
 /// 1. the built-in `gh:` → GitHub Packages;
 /// 2. `namedRegistries` in pnpm's GLOBAL `config.yaml` (via
-///    [`super::settings_context::load_global_config_yaml`], itself gated by the
+///    [`super::load_global_config_yaml`], itself gated by the
 ///    global-scope pnpm posture);
 /// 3. `namedRegistries` in the nearest workspace yaml
 ///    (`pnpm-workspace.yaml` / `aube-workspace.yaml`) — the project surface
@@ -112,7 +112,7 @@ pub(crate) fn discover_named_registries(
     out.insert("gh".to_string(), BUILTIN_GH_REGISTRY.to_string());
 
     // (2) global config.yaml, lower precedence than the workspace yaml.
-    let global = super::settings_context::load_global_config_yaml();
+    let global = super::load_global_config_yaml();
     if let Some(value) = global.get("namedRegistries")
         && let Ok(map) =
             yaml_serde::from_value::<std::collections::BTreeMap<String, String>>(value.clone())

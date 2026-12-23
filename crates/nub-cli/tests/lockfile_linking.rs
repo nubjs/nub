@@ -468,6 +468,7 @@ fn serve_one(
     }
     let headers = String::from_utf8_lossy(&request);
     let path = headers.split_whitespace().nth(1).unwrap_or("/");
+    let path = &path.replace("%2F", "/");
     asked.lock().unwrap().push(path.to_string());
     let (status, body) = match responses.get(path) {
         Some(all) if path == ADVISORIES => ("200 OK", advisories_for(all, posted.unwrap_or(&[]))),
@@ -2301,6 +2302,78 @@ fn a_bun_project_asks_the_registry_its_bun_asks() {
             "{bun}: {stderr}"
         );
         assert_eq!(project.load("leaf"), "2.0.0", "{bun}");
+    }
+}
+
+/// pnpm's global `config.yaml` outranks every `.npmrc` from pnpm 11 on, for a scope
+/// too, and the `pnpm-workspace.yaml` outranks it. pnpm 10 has no such file. A variable
+/// in it is expanded. pnpm refuses an unset one, and no other registry is asked for it.
+#[test]
+fn a_pnpm_project_asks_the_registry_its_config_yaml_names() {
+    let leaf = |spec| Package {
+        spec,
+        source: "module.exports = require('./package.json').version;",
+        ..Default::default()
+    };
+    let npmrcs = Registry::start(&[leaf("leaf@1.0.0"), leaf("@acme/leaf@1.0.0")]);
+    let globals = Registry::start(&[leaf("leaf@2.0.0"), leaf("@acme/leaf@2.0.0")]);
+    let project = npmrcs.project();
+    let config = project.home.join("config/pnpm/config.yaml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let default = format!("registry: {}\n", globals.url);
+    let scope = format!("registries: {{ '@acme': '{}' }}\n", globals.url);
+    let variable = "registry: '${REGISTRY}'\n".to_string();
+    let empty = format!("registry: '{}${{EMPTY}}'\n", globals.url);
+    let unset = format!("registry: '{}${{UNSET}}'\n", globals.url);
+    let workspace = format!("registry: {}\n", npmrcs.url);
+    for (pnpm, yaml, workspace, loaded) in [
+        ("pnpm@11.29.1", &default, "", Some(["2.0.0", "2.0.0"])),
+        ("pnpm@12.30.1", &default, "", Some(["2.0.0", "2.0.0"])),
+        ("pnpm@12.30.1", &scope, "", Some(["1.0.0", "2.0.0"])),
+        ("pnpm@12.30.1", &variable, "", Some(["2.0.0", "2.0.0"])),
+        ("pnpm@11.29.1", &empty, "", Some(["2.0.0", "2.0.0"])),
+        ("pnpm@11.29.1", &unset, "", None),
+        (
+            "pnpm@12.30.1",
+            &default,
+            &workspace,
+            Some(["1.0.0", "1.0.0"]),
+        ),
+        ("pnpm@10.34.10", &default, "", Some(["1.0.0", "1.0.0"])),
+    ] {
+        let project = npmrcs.project();
+        let manifest = json!({
+            "packageManager": pnpm,
+            "dependencies": { "leaf": "*", "@acme/leaf": "*" },
+        });
+        project.write("package.json", &manifest.to_string());
+        if !workspace.is_empty() {
+            project.write("pnpm-workspace.yaml", workspace);
+        }
+        std::fs::write(&config, yaml).unwrap();
+        npmrcs.asked();
+        let nub = |args: &[&str]| {
+            let mut command = project.command(args);
+            command.env("EMPTY", "").env("REGISTRY", &globals.url);
+            command.output().expect("spawn nub")
+        };
+        let out = nub(&["install"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.success(),
+            loaded.is_some(),
+            "{pnpm}, {yaml}{stderr}"
+        );
+        let Some(loaded) = loaded else {
+            assert_eq!(npmrcs.asked(), [""; 0], "{pnpm}, {yaml}");
+            continue;
+        };
+        let read = ["leaf", "@acme/leaf"].map(|name| project.load(name));
+        assert_eq!(read, loaded, "{pnpm}, {yaml}{workspace}");
+        let shown = nub(&["config", "get", "registry"]).stdout;
+        let shown = String::from_utf8_lossy(&shown);
+        let asked = [&npmrcs.url, &globals.url][usize::from(loaded[0] == "2.0.0")];
+        assert_eq!(shown.trim(), asked, "{pnpm}, {yaml}{workspace}");
     }
 }
 

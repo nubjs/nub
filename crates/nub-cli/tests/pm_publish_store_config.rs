@@ -1320,50 +1320,57 @@ fn config_set_under_unknown_pm_name_at_high_major_does_not_leak_yaml() {
     );
 }
 
-/// Pnpm 11's global `config.yaml` is still a pnpm-named, per-major source. Nub
-/// reads it under a v11+ incumbent, not under pnpm 10's rc model and never in a
-/// Nub-identity project.
+/// pnpm's global `config.yaml` and `auth.ini` are pnpm-named, per-major sources. Nub
+/// reads them under a v11+ incumbent, in the folder where that release of pnpm looks:
+/// `PNPM_CONFIG_HOME` came with 12.23.0. It doesn't under pnpm 10's rc model, and never
+/// in a Nub-identity project.
 #[cfg(unix)]
 #[test]
-fn global_pnpm_config_is_read_only_under_pnpm_v11_incumbency() {
-    // One shared fake HOME carrying a pnpm GLOBAL config.yaml.
+fn global_pnpm_config_is_read_as_the_projects_pnpm_does() {
     let home = pm_tmpdir("global-read-home");
-    let pnpm_cfg = home.join("xdg-config").join("pnpm");
-    std::fs::create_dir_all(&pnpm_cfg).unwrap();
-    // A global scalar pnpm resolves from config.yaml.
-    std::fs::write(pnpm_cfg.join("config.yaml"), "networkConcurrency: 7\n").unwrap();
-
-    let run = |project: &Path, args: &[&str]| -> (String, i32) {
-        let out = Command::new(nub_binary())
-            .args(args)
-            .current_dir(project)
-            .env("NUB_SELF_SHIM", "0")
-            .env("HOME", &home)
-            .env("XDG_DATA_HOME", home.join("xdg-data"))
-            .env("XDG_CACHE_HOME", home.join("xdg-cache"))
-            .env("XDG_CONFIG_HOME", home.join("xdg-config"))
-            .output()
-            .expect("failed to spawn nub");
-        (
-            String::from_utf8_lossy(&out.stdout).to_string(),
-            out.status.code().unwrap_or(-1),
-        )
-    };
-
-    for (tag, manifest, expected) in [
-        ("gread-pnpm11", PNPM11_MANIFEST, "7"),
-        ("gread-pnpm10", PNPM10_MANIFEST, "undefined"),
-        ("gread-nub", NUB_MANIFEST, "undefined"),
+    let (xdg, own) = (home.join("xdg-config"), home.join("own"));
+    for (folder, name, concurrency) in [(xdg.join("pnpm"), "xdg", 7), (own.clone(), "own", 9)] {
+        std::fs::create_dir_all(&folder).unwrap();
+        let yaml = format!("networkConcurrency: {concurrency}\n");
+        std::fs::write(folder.join("config.yaml"), yaml).unwrap();
+        let ini = format!("registry=https://{name}.example.test/\n");
+        std::fs::write(folder.join("auth.ini"), ini).unwrap();
+    }
+    let own = own.to_str().unwrap();
+    for (pin, config_home, from) in [
+        ("pnpm@11.29.1", own, Some("xdg")),
+        ("pnpm@12.22.0", own, Some("xdg")),
+        ("pnpm@12.23.0", own, Some("own")),
+        ("pnpm@12.23.0", "", Some("xdg")),
+        ("pnpm@10.34.10", own, None),
+        ("nub@0.11.0", own, None),
     ] {
-        let project = pm_tmpdir(tag);
+        let project = pm_tmpdir("global-read");
+        let manifest = format!(r#"{{"name":"app","version":"1.0.0","packageManager":"{pin}"}}"#);
         std::fs::write(project.join("package.json"), manifest).unwrap();
-        let (stdout, code) = run(&project, &["config", "get", "networkConcurrency"]);
-        assert_eq!(code, 0, "[{tag}] get exited non-zero: {stdout}");
-        assert_eq!(
-            stdout.trim(),
-            expected,
-            "[{tag}] pnpm global config must follow incumbent identity and major"
-        );
+        let get = |key: &str| {
+            let out = Command::new(nub_binary())
+                .args(["config", "get", key])
+                .current_dir(&project)
+                .env("NUB_SELF_SHIM", "0")
+                .env("HOME", &home)
+                .env("XDG_DATA_HOME", home.join("xdg-data"))
+                .env("XDG_CACHE_HOME", home.join("xdg-cache"))
+                .env("XDG_CONFIG_HOME", &xdg)
+                .env("PNPM_CONFIG_HOME", config_home)
+                .output()
+                .expect("failed to spawn nub");
+            assert!(out.status.success(), "{pin}, {key}: {out:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let (concurrency, registry) = match from {
+            Some("own") => ("9", "https://own.example.test/"),
+            Some(_) => ("7", "https://xdg.example.test/"),
+            None => ("undefined", "https://registry.npmjs.org/"),
+        };
+        let read = (get("networkConcurrency"), get("registry"));
+        let expected = (concurrency.to_string(), registry.to_string());
+        assert_eq!(read, expected, "{pin}, PNPM_CONFIG_HOME={config_home:?}");
     }
 }
 

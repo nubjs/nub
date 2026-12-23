@@ -402,7 +402,7 @@ pub(super) fn read_merged(cwd: &Path) -> miette::Result<Vec<(String, String)>> {
         files.project_npmrc,
     ));
     out.extend(files.project_aube_config);
-    out.extend(read_yaml_flat(&files.global_config_yaml));
+    out.extend(read_global_yaml(&files.global_config_yaml));
     out.extend(read_workspace_yaml(cwd));
     out.extend(read_env_entries());
     out.extend(
@@ -473,7 +473,7 @@ pub(super) fn read_user_entries(cwd: &Path) -> miette::Result<Vec<(String, Strin
         aube_registry::config::load_user_npmrc_entries(cwd),
     ));
     out.extend(aube_config::load_user_entries());
-    out.extend(read_yaml_flat(&crate::commands::load_global_config_yaml()));
+    out.extend(read_global_yaml(&crate::commands::load_global_config_yaml()));
     Ok(out)
 }
 
@@ -487,12 +487,28 @@ pub(super) fn read_project_entries(cwd: &Path) -> miette::Result<Vec<(String, St
     Ok(out)
 }
 
-/// The workspace yaml's settings, with its registries as the registry client
-/// reads them: which spelling counts depends on the pnpm major.
+/// The settings of the workspace yaml that answers for the project at `cwd`.
 fn read_workspace_yaml(cwd: &Path) -> Vec<(String, String)> {
-    let mut out = read_yaml_flat(&crate::commands::workspace_yaml_settings(cwd));
+    let registries = aube_registry::config::workspace_yaml_registries(cwd);
+    read_yaml(&crate::commands::workspace_yaml_settings(cwd), registries)
+}
+
+/// The settings of pnpm's global `config.yaml`.
+fn read_global_yaml(
+    map: &std::collections::BTreeMap<String, yaml_serde::Value>,
+) -> Vec<(String, String)> {
+    read_yaml(map, aube_registry::config::yaml_registries(map))
+}
+
+/// The settings in `map`, with the `registries` that the registry client reads from
+/// it: which spelling counts depends on the pnpm major.
+fn read_yaml(
+    map: &std::collections::BTreeMap<String, yaml_serde::Value>,
+    registries: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    let mut out = read_yaml_flat(map);
     out.retain(|(key, _)| key != "registry" && key != "registries");
-    out.extend(aube_registry::config::workspace_yaml_registries(cwd));
+    out.extend(registries);
     out
 }
 
