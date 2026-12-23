@@ -3097,6 +3097,17 @@ fn a_login_in_a_locked_address_does_not_make_it_another_address() {
     assert_eq!(project.load("dep"), "dep");
 }
 
+/// The version of `loglevel` beside the package at `from` in the store, where that
+/// package's import finds it.
+fn loglevel_beside(project: &Project, from: &str) -> Option<String> {
+    let package = project.dir.join("node_modules").join(from);
+    let package = std::fs::canonicalize(package).unwrap();
+    let linked = package.parent().unwrap().join("loglevel/package.json");
+    let manifest = std::fs::read_to_string(linked).ok()?;
+    let manifest: Value = serde_json::from_str(&manifest).unwrap();
+    Some(manifest["version"].as_str().unwrap().to_string())
+}
+
 /// `loglevel-plugin-prefix` imports `loglevel` and names it nowhere, which the
 /// compatibility database makes up for. No package manager knows of that link, so no
 /// lockfile gets it, and every install makes it, whoever wrote the lockfile.
@@ -3125,15 +3136,7 @@ fn a_link_from_the_compatibility_database_is_in_the_tree_and_in_no_lockfile() {
         },
     ]);
     let specs = ["loglevel-plugin-prefix@0.8.4", "loglevel@1.9.2"];
-    // What lies beside the package in the store, where its import finds it.
-    let linked = |project: &Project, from: &str| {
-        let package = project.dir.join("node_modules").join(from);
-        let package = std::fs::canonicalize(package).unwrap();
-        let linked = package.parent().unwrap().join("loglevel/package.json");
-        let manifest = std::fs::read_to_string(linked).ok()?;
-        let manifest: Value = serde_json::from_str(&manifest).unwrap();
-        Some(manifest["version"].as_str().unwrap().to_string())
-    };
+    let linked = loglevel_beside;
     let prefix = "loglevel-plugin-prefix";
 
     for (manager, lockfile) in [
@@ -3219,6 +3222,70 @@ fn a_link_from_the_compatibility_database_is_in_the_tree_and_in_no_lockfile() {
         .join(prefix)
         .join("node_modules");
     assert!(!copies.exists());
+}
+
+/// An install names its entries in the shared store while the downloads run, and links
+/// them once more when they are done. A `loglevel` that only another platform installs is
+/// a provider for neither pass. Were it one for the first, the second would put its link
+/// into the entry that a project without any `loglevel` uses.
+#[test]
+fn a_package_for_another_platform_gets_no_link_from_the_compatibility_database() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "loglevel-plugin-prefix@0.8.4",
+            ..Default::default()
+        },
+        Package {
+            spec: "loglevel@1.9.2",
+            os: &["aix"],
+            ..Default::default()
+        },
+        Package {
+            spec: "loglevel@1.8.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "holder@1.0.0",
+            dependencies: &["loglevel-plugin-prefix@0.8.4", "loglevel@1.8.0"],
+            ..Default::default()
+        },
+    ]);
+    let prefix = "loglevel-plugin-prefix";
+    let manifest = |dependencies: &[&str], optional: &[&str]| {
+        let manifest = json!({
+            "name": "app", "version": "1.0.0",
+            "dependencies": ranges(dependencies),
+            "optionalDependencies": ranges(optional),
+        });
+        manifest.to_string()
+    };
+    for shared_store in [true, false] {
+        let install = |project: &Project, args: &[&str]| match shared_store {
+            true => project.nub_shared_store(args),
+            false => drop(project.nub(args)),
+        };
+        let without = registry.project();
+        without.write(
+            "package.json",
+            &manifest(&["loglevel-plugin-prefix@0.8.4"], &[]),
+        );
+        let with = registry.project();
+        let dependencies = ["loglevel-plugin-prefix@0.8.4", "holder@1.0.0"];
+        with.write(
+            "package.json",
+            &manifest(&dependencies, &["loglevel@1.9.2"]),
+        );
+
+        install(&with, &["install", "--no-frozen-lockfile"]);
+        let locked = with.read("nub.lock");
+        assert!(locked.contains("loglevel@1.9.2"), "{locked}");
+        let found = loglevel_beside(&with, prefix);
+        assert_eq!(found.as_deref(), Some("1.8.0"), "shared: {shared_store}");
+
+        install(&without, &["install", "--no-frozen-lockfile"]);
+        let found = loglevel_beside(&without, prefix);
+        assert_eq!(found, None, "shared: {shared_store}");
+    }
 }
 
 /// A yarn.lock written before Yarn 1.10 records no `integrity`, and Yarn 1

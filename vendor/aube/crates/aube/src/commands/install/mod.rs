@@ -190,8 +190,7 @@ use startup::{
 use summary::print_already_up_to_date;
 use workspace::{
     discover_workspace_plan, filter_graph_to_importers, fold_member_lockfiles,
-    per_project_write_selection, project_hook_importers, workspace_selection_importers,
-    write_per_project_lockfiles,
+    per_project_write_selection, project_hook_importers, write_per_project_lockfiles,
 };
 
 /// Process-global toggle for the warm-relink store verification depth.
@@ -1088,10 +1087,18 @@ async fn run_inner(
         || aube_settings::resolved::dangerously_allow_all_builds(&settings_ctx);
     // Importer keys whose per-project lockfiles a filtered install may
     // (re)write. `None` for an unfiltered install (write every importer).
-    // Computed once and shared by the `--lockfile-only` short-circuit and
-    // the streaming-install write so both paths stay scoped identically.
+    // Computed once and shared by the `--lockfile-only` short-circuit, the
+    // streaming-install write and every graph this install links: a hook or a
+    // written lockfile can change the answer of a filter that asks git.
     let per_project_write_selection =
         per_project_write_selection(&cwd, &workspace_packages, &opts.workspace_filter)?;
+    let linked_projects = |relinked_importers: &std::collections::BTreeSet<String>| {
+        workspace::linked_workspace_selection(
+            per_project_write_selection.as_ref(),
+            !has_workspace || link_all_workspace_importers,
+            relinked_importers,
+        )
+    };
     let (build_policy, policy_warnings) =
         if let Some(override_policy) = opts.build_policy_override.as_deref() {
             (override_policy.clone(), Vec::new())
@@ -1400,18 +1407,22 @@ async fn run_inner(
                 member_lockfiles,
                 install_selection: &|graph| {
                     let scope = LinkScope {
-                        root_only: has_workspace && !link_all_workspace_importers,
-                        relinked_importers: workspace::relinked_importers(
+                        optional_filter: &optional_filter,
+                        projects: linked_projects(&workspace::relinked_importers(
                             &cwd,
                             link::resolve_node_linker(&settings_ctx)?,
                             &manifests,
-                        ),
+                        )),
                         database_peers: None,
+                        optional_peer_hoist: None,
                     };
-                    let mut linked =
-                        selected_for_install(&cwd, &workspace_packages, graph, &opts, &scope)?;
-                    aube_resolver::platform::filter_graph(&mut linked, &optional_filter);
-                    Ok(linked)
+                    Ok(selected_for_install(
+                        &cwd,
+                        &workspace_packages,
+                        graph,
+                        &opts,
+                        &scope,
+                    ))
                 },
                 strict_no_lockfile: opts.strict_no_lockfile,
                 read_manifest: &|path: &std::path::Path| {
@@ -1527,22 +1538,28 @@ async fn run_inner(
         resolved_node_linker,
     );
     let effective_gvs = materialization.uses_shared_store();
+    if per_project_write_selection
+        .as_ref()
+        .is_some_and(|selected| selected.is_empty())
+    {
+        return Err(miette!(
+            "{}: filter {:?} did not match any workspace package",
+            aube_util::cmd("install"),
+            opts.workspace_filter
+        ));
+    }
     let link_scope = LinkScope {
-        root_only: has_workspace && !link_all_workspace_importers,
-        relinked_importers: relinked_importers.clone(),
+        optional_filter: &optional_filter,
+        projects: linked_projects(&relinked_importers),
         database_peers: settings::resolve_database_peers(
             &settings_ctx,
             resolved_node_linker,
             &dependency_policy,
         ),
+        optional_peer_hoist: (effective_gvs && resolved_hoist).then(|| {
+            aube_linker::NamePatterns::new(&aube_settings::resolved::hoist_pattern(&settings_ctx))
+        }),
     };
-    // A package in the shared store can't see the project's hidden hoist, so
-    // it is linked to what the hoist would have shown it for the optional
-    // peers it declares. Applied to each graph after host filtering, which
-    // decides the hoist's pick: the plan's, the prewarm's and the link's.
-    let optional_peer_hoist = (effective_gvs && resolved_hoist).then(|| {
-        aube_linker::NamePatterns::new(&aube_settings::resolved::hoist_pattern(&settings_ctx))
-    });
     // `effective_gvs`, not the raw `requested_gvs`: the callee only compares its
     // argument against the on-disk tree, so passing the raw request is what
     // produced the spurious `disabled → enabled` wipe (#71). The reset itself
@@ -1678,10 +1695,13 @@ async fn run_inner(
         package_extensions: &dependency_policy.package_extensions,
         member_lockfiles,
         install_selection: &|graph| {
-            let mut linked =
-                selected_for_install(&cwd, &workspace_packages, graph, &opts, &link_scope)?;
-            aube_resolver::platform::filter_graph(&mut linked, &optional_filter);
-            Ok(linked)
+            Ok(selected_for_install(
+                &cwd,
+                &workspace_packages,
+                graph,
+                &opts,
+                &link_scope,
+            ))
         },
         strict_no_lockfile: opts.strict_no_lockfile,
         read_manifest: &read_for_drift,
@@ -1723,6 +1743,8 @@ async fn run_inner(
     let mut direct_dep_info: std::collections::HashMap<String, aube_resolver::DirectDepInfo> =
         std::collections::HashMap::new();
 
+    // What the prewarm put into the store, for a check in debug builds.
+    let prewarmed_graph: Option<std::sync::Arc<aube_lockfile::LockfileGraph>>;
     // Captures the prewarm task's `compute_graph_hashes` output so the
     // link phase can reuse it instead of recomputing the same 4-pass
     // BLAKE3 walk over `graph.packages`. Populated by the no-lockfile
@@ -1771,17 +1793,15 @@ async fn run_inner(
         opts.network_mode,
         locked,
         |locked| {
-            let mut graph = locked.clone();
-            aube_resolver::platform::filter_graph(&mut graph, &optional_filter);
             let linked = filter_graph_for_install(
                 &cwd,
                 &workspace_packages,
-                &graph,
+                locked,
                 &opts,
                 &link_scope,
                 false,
             );
-            Some((store.clone(), linked.ok()?))
+            Some((store.clone(), linked))
         },
     );
     let (graph, package_indices, cached_count, fetch_count) = match lockfile_result {
@@ -1871,7 +1891,7 @@ async fn run_inner(
                     &opts,
                     &link_scope,
                     false,
-                )?;
+                );
                 let wanted: BTreeMap<String, aube_lockfile::LockedPackage> = selected
                     .packages
                     .keys()
@@ -1955,7 +1975,7 @@ async fn run_inner(
                 &opts,
                 &link_scope,
                 false,
-            )?;
+            );
             aube_resolver::refuse_locked_git_workspace_names(&lock_install_graph, &cwd)?;
 
             // Lockfile path: the total is known upfront, so seed the overall
@@ -2082,6 +2102,8 @@ async fn run_inner(
                 crate::patches::load_patches_for_linker(&cwd, &graph)?;
             let (lock_materialize_tx, lock_materialize_rx) = materialize_channel();
             let lock_materialize_graph = lock_install_graph.clone();
+            prewarmed_graph =
+                cfg!(debug_assertions).then(|| std::sync::Arc::clone(&lock_materialize_graph));
             // Hoisted out of the prewarm task (where it used to run
             // concurrently with fetch) because the already-linked
             // shortcut below cannot classify an entry without it. The
@@ -2100,8 +2122,6 @@ async fn run_inner(
                 node_version: lock_node_version,
                 build_policy: lock_build_policy,
                 default_trust_enabled,
-                optional_filter: &optional_filter,
-                optional_peer_hoist: optional_peer_hoist.clone(),
             })
             .await?;
             let lock_prewarm_inputs = GvsPrewarmInputs {
@@ -2115,8 +2135,6 @@ async fn run_inner(
                 use_global_virtual_store_override: prewarm_gvs_override,
                 virtual_store_plan: lock_virtual_store_plan.clone(),
                 virtual_store_dir: aube_dir.clone(),
-                optional_filter: optional_filter.clone(),
-                optional_peer_hoist: optional_peer_hoist.clone(),
             };
             let lock_materialize_handle = spawn_gvs_prewarm(
                 mode_reset_pending,
@@ -3070,7 +3088,9 @@ async fn run_inner(
                 &opts,
                 &link_scope,
                 false,
-            )?);
+            ));
+            prewarmed_graph =
+                cfg!(debug_assertions).then(|| std::sync::Arc::clone(&materialize_graph_arc));
             let materialize_strategy = resolve_link_strategy(&cwd, &settings_ctx, effective_gvs)?;
             let (materialize_patches, materialize_patch_hashes) =
                 crate::patches::load_patches_for_linker(&cwd, &graph)?;
@@ -3088,8 +3108,6 @@ async fn run_inner(
                 node_version: node_version_for_prewarm.clone(),
                 build_policy: build_policy_for_prewarm.clone(),
                 default_trust_enabled,
-                optional_filter: &optional_filter,
-                optional_peer_hoist: optional_peer_hoist.clone(),
             })
             .await?;
             let materialize_inputs = GvsPrewarmInputs {
@@ -3103,8 +3121,6 @@ async fn run_inner(
                 use_global_virtual_store_override: prewarm_gvs_override,
                 virtual_store_plan: materialize_virtual_store_plan.clone(),
                 virtual_store_dir: aube_dir.clone(),
-                optional_filter: optional_filter.clone(),
-                optional_peer_hoist: optional_peer_hoist.clone(),
             };
             aube_util::diag::instant(
                 aube_util::diag::Category::Install,
@@ -3331,9 +3347,6 @@ async fn run_inner(
             // filter pass the lockfile-happy branch above runs against a
             // parsed lockfile. A no-op when the manifest didn't trigger
             // widening (graph was already host-only).
-            // The filter the GVS prewarm applied to its graph clone, so the
-            // prewarm and link phases hash and materialize the identical
-            // host-only graph.
             optional_engines = aube_resolver::platform::filter_graph(&mut graph, &optional_filter);
 
             // Reconcile the progress denominator and the running
@@ -3357,7 +3370,7 @@ async fn run_inner(
                     &opts,
                     &link_scope,
                     false,
-                )?)
+                ))
             } else {
                 None
             };
@@ -3572,11 +3585,12 @@ async fn run_inner(
     //     only reachable through them. The filtered graph is what gets passed
     //     to the linker, so node_modules won't contain the excluded deps.
     //     The lockfile on disk is untouched.
-    let mut graph_for_link =
-        filter_graph_for_install(&cwd, &workspace_packages, &graph, &opts, &link_scope, true)?;
-    if let Some(names) = &optional_peer_hoist {
-        graph_for_link.link_unresolved_optional_peers(&|name| names.matches(name));
-    }
+    let graph_for_link =
+        filter_graph_for_install(&cwd, &workspace_packages, &graph, &opts, &link_scope, true);
+    debug_assert!(
+        prewarmed_graph.is_none_or(|it| links_alike(&it, &graph_for_link)),
+        "the prewarm put another graph into the store than this install links"
+    );
 
     // 5c. Validate root + dependency `engines.node` constraints against
     //     the current Node version. Runs against `graph_for_link` so
@@ -3770,11 +3784,7 @@ async fn run_inner(
         npm_link_lifecycle: settings::links_file_directories(
             lockfile_enabled.then_some(write_kind),
         ),
-        workspace_selection: workspace::linked_workspace_selection(
-            per_project_write_selection.as_ref(),
-            !has_workspace || link_all_workspace_importers,
-            &relinked_importers,
-        ),
+        workspace_selection: link_scope.projects,
         lockfile_behind,
         locked_versions_checked: opts.locked_versions_checked || locked_policy.checks(),
         injected_copies,
@@ -4035,13 +4045,17 @@ mod engine_fold_agreement_tests {
 /// What an install links beyond its dependency selection, the same for every
 /// graph it derives for fetching, materializing and linking.
 struct LinkScope<'a> {
-    /// Only the root importer, under `recursiveInstall=false`.
-    root_only: bool,
-    /// See [`workspace::relinked_importers`].
-    relinked_importers: std::collections::BTreeSet<String>,
+    optional_filter: &'a aube_resolver::OptionalFilter,
+    /// The projects to link, or `None` for every one. See
+    /// [`workspace::linked_workspace_selection`].
+    projects: Option<std::collections::BTreeSet<String>>,
     /// `None` for a layout where a package finds what its manifest doesn't name without
     /// them, as under npm.
     database_peers: Option<aube_resolver::DatabasePeers<'a>>,
+    /// The names the hidden hoist admits, under the shared store. A package there can't
+    /// see that hoist, so it is linked to what the hoist would have shown it for the
+    /// optional peers it declares.
+    optional_peer_hoist: Option<aube_linker::NamePatterns>,
 }
 
 /// The part of `graph` that the sections and projects this install selects
@@ -4052,13 +4066,25 @@ fn selected_for_install(
     graph: &aube_lockfile::LockfileGraph,
     opts: &InstallOptions,
     scope: &LinkScope<'_>,
-) -> miette::Result<aube_lockfile::LockfileGraph> {
-    if !opts.dep_selection.is_filtered() && opts.workspace_filter.is_empty() && !scope.root_only {
-        return Ok(graph.clone());
+) -> aube_lockfile::LockfileGraph {
+    if !opts.dep_selection.is_filtered() && scope.projects.is_none() {
+        let mut graph = graph.clone();
+        aube_resolver::platform::filter_graph(&mut graph, scope.optional_filter);
+        return graph;
     }
     filter_graph_for_install(cwd, workspace_packages, graph, opts, scope, false)
 }
 
+/// The graph this install links: what `graph` has for this host, the dependency
+/// selection and the projects, with the links that no lockfile records.
+///
+/// The prewarm writes store entries from it while the downloads run, and the link phase
+/// then takes each entry it finds. An entry's name is a hash of what the graph links it
+/// to, so a second way to derive that graph fills an entry with links that its name
+/// doesn't stand for, or leaves a package in two folders and a program with two
+/// instances of it. The steps depend on each other in this order: a package that only
+/// another platform installs is neither a reason to keep something nor a target for a
+/// link.
 fn filter_graph_for_install(
     cwd: &std::path::Path,
     workspace_packages: &[std::path::PathBuf],
@@ -4066,34 +4092,43 @@ fn filter_graph_for_install(
     opts: &InstallOptions,
     scope: &LinkScope<'_>,
     log_dropped_packages: bool,
-) -> miette::Result<aube_lockfile::LockfileGraph> {
+) -> aube_lockfile::LockfileGraph {
+    let mut graph = graph.clone();
+    aube_resolver::platform::filter_graph(&mut graph, scope.optional_filter);
+    // A `file:` directory npm links is not a project of its own: it is
+    // installed through the edge that links it, so it goes with the projects
+    // that still reach it once the selection has dropped what it drops.
+    let members: std::collections::BTreeSet<String> = workspace_packages
+        .iter()
+        .filter_map(|dir| crate::commands::workspace_importer_path(cwd, dir).ok())
+        .collect();
+    let linked: std::collections::BTreeSet<String> = graph
+        .file_link_importers()
+        .into_iter()
+        .filter(|path| !members.contains(*path))
+        .map(str::to_string)
+        .collect();
     let selected = if opts.dep_selection.is_filtered() {
         let sel = opts.dep_selection;
         // `--no-optional` omits optional dependencies at every depth, not
         // only the importer's own: readers mirror a package's optional
         // edges into `dependencies`, so cut them before the closure walk. A
         // package also reached through a required edge stays.
-        let without_optional;
-        let graph = if sel.skip_optional() {
-            let mut g = graph.clone();
-            for pkg in g.packages.values_mut() {
+        if sel.skip_optional() {
+            for pkg in graph.packages.values_mut() {
                 for name in std::mem::take(&mut pkg.optional_dependencies).into_keys() {
                     pkg.dependencies.remove(&name);
                 }
             }
-            without_optional = g;
-            &without_optional
-        } else {
-            graph
-        };
-        let selected = sel.select(graph);
+        }
+        let selected = sel.select(&graph);
         let dropped = graph.packages.len() - selected.packages.len();
         if log_dropped_packages && dropped > 0 {
             tracing::debug!("{}: skipping {dropped} packages", sel.label());
         }
         selected
     } else {
-        graph.clone()
+        graph
     };
     // Before the projects are selected, or which of them an install names would decide what
     // a package that they share is linked to.
@@ -4102,43 +4137,38 @@ fn filter_graph_for_install(
         None => selected,
     };
 
-    // A `file:` directory npm links is not a project of its own: it is
-    // installed through the edge that links it, so it goes with the projects
-    // that still reach it once the selection has dropped what it drops.
-    let members: std::collections::BTreeSet<String> = workspace_packages
-        .iter()
-        .filter_map(|dir| crate::commands::workspace_importer_path(cwd, dir).ok())
-        .collect();
-    let linked: std::collections::BTreeSet<&str> = graph
-        .file_link_importers()
-        .into_iter()
-        .filter(|path| !members.contains(*path))
-        .collect();
-    let projects = if !opts.workspace_filter.is_empty() {
-        workspace_selection_importers(
-            cwd,
-            workspace_packages,
-            &selected,
-            &opts.workspace_filter,
-            &scope.relinked_importers,
-        )?
-    } else if scope.root_only {
-        let mut keep = scope.relinked_importers.clone();
-        keep.insert(".".to_string());
-        keep
-    } else {
-        selected
-            .importers
-            .keys()
-            .filter(|path| !linked.contains(path.as_str()))
-            .cloned()
-            .collect()
+    let projects = match &scope.projects {
+        Some(projects) => projects.clone(),
+        None => {
+            let importers = selected.importers.keys();
+            let projects = importers.filter(|path| !linked.contains(*path));
+            projects.cloned().collect()
+        }
     };
     let keep = selected.reach_linked_importers(projects, &linked);
-    if selected.importers.keys().all(|path| keep.contains(path)) {
-        return Ok(selected);
+    let mut installed = if selected.importers.keys().all(|path| keep.contains(path)) {
+        selected
+    } else {
+        filter_graph_to_importers(&selected, &keep)
+    };
+    // Once more, as only what this install links is a reason to keep a package that doesn't
+    // run here, as in pnpm from 11.18 on.
+    if opts.dep_selection.is_filtered() || scope.projects.is_some() {
+        aube_resolver::platform::filter_graph(&mut installed, scope.optional_filter);
     }
-    Ok(filter_graph_to_importers(&selected, &keep))
+    if let Some(names) = &scope.optional_peer_hoist {
+        installed.link_unresolved_optional_peers(&|name| names.matches(name));
+    }
+    installed
+}
+
+/// Whether two graphs link the same packages to the same packages.
+fn links_alike(a: &aube_lockfile::LockfileGraph, b: &aube_lockfile::LockfileGraph) -> bool {
+    a.packages.len() == b.packages.len()
+        && a.packages.iter().all(|(key, pkg)| {
+            let other = b.packages.get(key);
+            other.is_some_and(|other| pkg.dependencies == other.dependencies)
+        })
 }
 
 fn has_explicit_store_dir_override(cli_flags: &[(String, String)]) -> bool {
