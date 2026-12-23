@@ -36,7 +36,7 @@ pub use override_blocks::{
     Projects, linked_directories, project_blocks, project_ident, without_peers,
 };
 pub use projects::{ProjectFold, locked_key};
-pub use registries::{AskedPackage, MergedRegistries, registry_in_key};
+pub use registries::{AskedPackage, MergedRegistries, keys_go_by_address, registry_in_key};
 pub use source::{
     GitSource, HostedGit, HostedGitHost, LocalSource, RemoteTarballSource, git_commits_match,
     git_remote_urls, git_source_identity, git_workspace_name, names_absolute_path,

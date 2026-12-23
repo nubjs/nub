@@ -166,7 +166,7 @@ impl NpmConfig {
         // `${VAR}`: the other is committed, as a project's `.npmrc` is.
         let global_yaml = yaml_entries(&load_global_config_yaml()).into_iter();
         tagged.extend(global_yaml.map(|(k, v)| (NpmrcSource::PnpmConfigYaml, k, v)));
-        let workspace_yaml = from_workspace_yaml(project_dir, yaml_entries).into_iter();
+        let workspace_yaml = workspace_yaml_entries(project_dir).into_iter();
         tagged.extend(workspace_yaml.map(|(k, v)| (NpmrcSource::WorkspaceYaml, k, v)));
         if aube_util::engine_context().read_yarn_config {
             tagged.extend(
@@ -330,6 +330,12 @@ fn yaml_entries(raw: &BTreeMap<String, yaml_serde::Value>) -> Vec<(String, Strin
     entries
 }
 
+/// What the workspace yaml says to the registry client of the project at `project_dir`,
+/// spelled as `.npmrc` spells it. It outranks every `.npmrc`.
+pub fn workspace_yaml_entries(project_dir: &Path) -> Vec<(String, String)> {
+    from_workspace_yaml(project_dir, yaml_entries)
+}
+
 /// The registries the workspace yaml gives the project at `project_dir`, under
 /// the `.npmrc` keys that name them: `registry` and `@scope:registry`.
 pub fn workspace_yaml_registries(project_dir: &Path) -> Vec<(String, String)> {
@@ -406,7 +412,7 @@ pub fn yaml_registries(raw: &BTreeMap<String, yaml_serde::Value>) -> Vec<(String
     {
         entries.push(("registry".to_string(), url.to_string()));
     }
-    // `<scope>: <url>`, or pnpm 12's `<url>: { scopes: [<scope>] }`.
+    // `<scope>: <url>`, or pnpm 11.23's `<url>: { scopes: [<scope>] }`.
     if let Some(yaml_serde::Value::Mapping(registries)) = raw.get("registries") {
         let registry_key = |scope: &str| match scope {
             "default" | "@" => "registry".to_string(),

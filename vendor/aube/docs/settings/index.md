@@ -907,10 +907,11 @@ Registry URLs, including scoped registry overrides.
 
 Maps `default` and `@scope` keys to registry URLs. aube reads these from
 `.npmrc` and from `registries` in `pnpm-workspace.yaml`, which wins and may also
-map a URL to its `scopes`. Bearer tokens and basic auth per
-registry are parsed from `.npmrc` and URL-scoped `npm_config_//...` /
-`pnpm_config_//...` environment variables. `tokenHelper` is only accepted
-from trusted user-level config, not from URL-scoped environment variables.
+map a URL to its `scopes`, and to the `prefix` that a specifier asks it by.
+Bearer tokens and basic auth per registry are parsed from `.npmrc` and
+URL-scoped `npm_config_//...` / `pnpm_config_//...` environment variables.
+`tokenHelper` is only accepted from trusted user-level config, not from
+URL-scoped environment variables.
 
 Examples:
 

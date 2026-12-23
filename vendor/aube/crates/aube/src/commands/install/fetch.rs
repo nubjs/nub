@@ -1317,7 +1317,13 @@ where
                     let host_matches = !client
                         .is_pinned_elsewhere(&registry_name, Some(lockfile_url))
                         && (url == lockfile_url || integrity.is_none());
+                    // The reader takes the address of a package from a named registry out
+                    // of its key, so there is nothing recorded to check.
+                    let is_from_its_key = package.registry().is_some_and(|it| {
+                        it.address_of(package.name(), &version) == lockfile_url
+                    });
                     match locked_tarball_url_action(host_matches, integrity.is_some()) {
+                        LockedTarballUrlAction::Verify if is_from_its_key => {}
                         LockedTarballUrlAction::Verify => {
                             verify_lockfile_tarball_url(
                                 &client,

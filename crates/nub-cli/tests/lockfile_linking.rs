@@ -152,7 +152,7 @@ impl Registry {
                 "sha512-{}",
                 base64::engine::general_purpose::STANDARD.encode(Sha512::digest(&tarball))
             );
-            let path = format!("{name}/-/{name}-{version}.tgz");
+            let path = archive_path(name, version);
             manifest["hasInstallScript"] = (pkg.builds || !pkg.postinstall.is_empty()).into();
             manifest["dist"] = json!({ "tarball": format!("{url}{path}"), "integrity": integrity });
             if pkg.deprecated {
@@ -259,7 +259,7 @@ impl Registry {
         let locked = self.packages.iter().filter(|p| specs.contains(&p.spec));
         let tarball = |spec: &str| {
             let (name, version) = split(spec);
-            format!("{}{name}/-/{name}-{version}.tgz", self.url)
+            format!("{}{}", self.url, archive_path(name, version))
         };
         let section = |title: &str, specs: &[&str], range: &dyn Fn(&str) -> String| {
             let lines: String = specs
@@ -514,6 +514,12 @@ fn serve_one(
 fn one_line(error: &str) -> String {
     let words: Vec<_> = error.split_whitespace().filter(|it| *it != "│").collect();
     words.join(" ")
+}
+
+/// Where a registry has the archive of a version. A scope is no part of the file's name.
+fn archive_path(name: &str, version: &str) -> String {
+    let file = name.rsplit('/').next().unwrap();
+    format!("{name}/-/{file}-{version}.tgz")
 }
 
 const ADVISORIES: &str = "/-/npm/v1/security/advisories/bulk";
@@ -10018,6 +10024,344 @@ fn a_switch_from_pnpm_keeps_or_refuses_a_package_of_a_named_registry() {
     project.nub(&["install", "--frozen-lockfile"]);
     for (name, gets) in [("tool", "own"), ("wants", "public"), ("same", "own")] {
         assert_eq!(project.load(name), gets, "{name}");
+    }
+}
+
+/// pnpm sends a scope where its yaml says, whatever `.npmrc` has for it. The others don't
+/// read the yaml.
+#[test]
+fn a_scope_keeps_its_registry_in_a_switch_from_pnpm() {
+    let package = |spec, source| Package {
+        spec,
+        source,
+        ..Default::default()
+    };
+    let both = ["@own/lib@1.0.0", "@own/later@1.0.0"];
+    let managers = ["npm@11.21.3", "bun@1.3.0", "yarn@1.22.22"].map(|spec| Package {
+        runs: true,
+        ..package(spec, "")
+    });
+    let packages = both.map(|spec| package(spec, "module.exports = 'public';"));
+    let public = Registry::start(&[&packages[..], &managers].concat());
+    let own = Registry::start(&both.map(|spec| package(spec, "module.exports = 'own';")));
+    let map = format!("'@own': {}", own.url);
+    let entry = format!("{}: {{ scopes: ['@own'] }}", own.url);
+    for (target, registries) in [
+        ("nub", &map),
+        ("nub", &entry),
+        ("npm@11.21.3", &map),
+        ("npm@11.21.3", &entry),
+        ("bun@1.3.0", &map),
+        ("yarn@1.22.22", &map),
+    ] {
+        let case = format!("{target}, {registries}");
+        let project = public.project();
+        let manifest = json!({ "name": "app", "packageManager": "pnpm@11.29.1",
+            "dependencies": { "@own/lib": "1.0.0" } });
+        project.write("package.json", &manifest.to_string());
+        let npmrc = project.read(".npmrc");
+        let scope = |url: &str| format!("# ours\n@own:registry={url}\n");
+        project.write(".npmrc", &format!("{}{npmrc}", scope(&public.url)));
+        let yaml = format!("registries:\n  {registries}\n");
+        project.write("pnpm-workspace.yaml", &yaml);
+        project.nub(&["install"]);
+        assert_eq!(project.load("@own/lib"), "own", "{case}");
+
+        project.nub_outside_ci(&["pm", "use", target]);
+        let expected = format!("{}{npmrc}", scope(&own.url));
+        assert_eq!(project.read(".npmrc"), expected, "{case}");
+        // Nub doesn't write the lockfile of Yarn 1.
+        if target.starts_with("yarn") {
+            continue;
+        }
+        project.nub_outside_ci(&["add", "@own/later@1.0.0"]);
+        for name in ["@own/lib", "@own/later"] {
+            assert_eq!(project.load(name), "own", "{case}: {name}");
+        }
+    }
+}
+
+/// pnpm 11.23 took `namedRegistries` into `registries`, where a registry has its
+/// name beside the scopes that go to it.
+#[test]
+fn a_registry_can_get_its_name_from_its_entry() {
+    let package = |spec, source| Package {
+        spec,
+        source,
+        ..Default::default()
+    };
+    let public = Registry::start(&[package("tool@1.0.0", "module.exports = 'public';")]);
+    let own = Registry::start(&[
+        package("tool@1.0.0", "module.exports = 'own';"),
+        package("@own/lib@1.0.0", "module.exports = 'own';"),
+    ]);
+    let project = public.project();
+    let manifest = json!({ "name": "app", "packageManager": "pnpm@11.29.1",
+        "dependencies": { "tool": "work:^1.0.0", "@own/lib": "^1.0.0", "public": "npm:tool@^1.0.0" } });
+    project.write("package.json", &manifest.to_string());
+    let yaml = format!(
+        "registries:\n  {}: {{ prefix: work, scopes: ['@own'] }}\n",
+        own.url
+    );
+    project.write("pnpm-workspace.yaml", &yaml);
+    project.nub(&["install"]);
+    for (name, gets) in [("tool", "own"), ("@own/lib", "own"), ("public", "public")] {
+        assert_eq!(project.load(name), gets, "{name}");
+    }
+    let lockfile = project.read("pnpm-lock.yaml");
+    for key in [
+        "\n  tool@work:1.0.0:",
+        "\n  tool@1.0.0:",
+        "\n  '@own/lib@work:1.0.0':",
+    ] {
+        assert!(lockfile.contains(key), "{key}\n{lockfile}");
+    }
+    assert!(!lockfile.contains("/tool/-/"), "{lockfile}");
+}
+
+/// pnpm 11.28.9 and 12.16 name a registry in a key by its address: with the first name
+/// that the project has for it, whichever a dependency says, also for a scope that
+/// `.npmrc` sends there. The default registry has none. A resolve keeps such keys, and
+/// spells those of an older pnpm that way too, with the versions they have.
+#[test]
+fn a_key_has_one_name_for_a_registry() {
+    let package = |spec| Package {
+        spec,
+        source: "module.exports = 'public';",
+        ..Default::default()
+    };
+    let public = Registry::start(&[
+        package("later@1.0.0"),
+        package("other@1.0.0"),
+        package("other@1.1.0"),
+        Package {
+            peers: &["@own/lib@^1.0.0"],
+            source: "module.exports = require('@own/lib');",
+            ..package("page@1.0.0")
+        },
+    ]);
+    let own = Registry::start(&["@own/lib@1.0.0", "@own/lib@1.1.0"].map(|spec| Package {
+        source: "module.exports = 'own';",
+        ..package(spec)
+    }));
+    let keys = |project: &Project| {
+        let lockfile = project.read("pnpm-lock.yaml");
+        let (_, snapshots) = lockfile.split_once("\nsnapshots:\n").unwrap();
+        let keys = snapshots.lines().filter(|line| {
+            line.starts_with("  ") && !line.starts_with("   ") && !line.contains("later")
+        });
+        let keys = keys.map(|line| {
+            line.trim()
+                .trim_end_matches(" {}")
+                .trim_matches([':', '\''])
+        });
+        keys.map(|key| key.trim_end_matches('\'').to_string())
+            .collect::<Vec<_>>()
+    };
+    let start = |manager: &str, lib: &str| {
+        let project = public.project();
+        let npmrc = format!("{}\n@own:registry={}\n", project.read(".npmrc"), own.url);
+        project.write(".npmrc", &npmrc);
+        let yaml = format!(
+            "namedRegistries:\n  zed: {0}\n  work: {0}\n  main: {1}\n",
+            own.url, public.url
+        );
+        project.write("pnpm-workspace.yaml", &yaml);
+        let manifest = json!({ "name": "app", "packageManager": manager, "dependencies": {
+            "@own/lib": lib, "mine": format!("zed:@own/lib@{lib}"),
+            "other": format!("main:{lib}"), "page": "1.0.0",
+        } });
+        project.write("package.json", &manifest.to_string());
+        project
+    };
+    let by_address = |lib: &str| {
+        [
+            format!("@own/lib@work:{lib}"),
+            format!("other@{lib}"),
+            format!("page@1.0.0(@own/lib@work:{lib})"),
+        ]
+    };
+    let as_asked = |lib: &str| {
+        [
+            format!("@own/lib@{lib}"),
+            format!("@own/lib@zed:{lib}"),
+            format!("other@main:{lib}"),
+            format!("page@1.0.0(@own/lib@{lib})"),
+        ]
+    };
+    let gets_own = |project: &Project, case: &str| {
+        for name in ["@own/lib", "mine", "page"] {
+            assert_eq!(project.load(name), "own", "{case}, {name}");
+        }
+    };
+    for (manager, is_by_address) in [
+        ("pnpm@11.28.8", false),
+        ("pnpm@11.28.9", true),
+        ("pnpm@11.29.1", true),
+        ("pnpm@12.8.0", false),
+        ("pnpm@12.30.1", true),
+    ] {
+        let expected = match is_by_address {
+            true => by_address("1.1.0").to_vec(),
+            false => as_asked("1.1.0").to_vec(),
+        };
+        let project = start(manager, "^1.0.0");
+        project.nub(&["install"]);
+        assert_eq!(keys(&project), expected, "{manager}");
+        // The registry has to give the archives only, whichever name is asked.
+        let fresh = public.project_at_home(&manager.replace('@', "-"));
+        for file in [
+            ".npmrc",
+            "package.json",
+            "pnpm-workspace.yaml",
+            "pnpm-lock.yaml",
+        ] {
+            fresh.write(file, &project.read(file));
+        }
+        own.asked();
+        fresh.nub(&["install", "--frozen-lockfile"]);
+        let asked = own.asked();
+        let archives_only = asked.iter().all(|path| path.ends_with(".tgz"));
+        assert!(archives_only && !asked.is_empty(), "{manager}: {asked:?}");
+        gets_own(&fresh, manager);
+        project.nub_outside_ci(&["add", "later@1.0.0"]);
+        assert_eq!(keys(&project), expected, "{manager}, add");
+        gets_own(&project, manager);
+    }
+
+    let old = start("pnpm@11.28.8", "1.0.0");
+    old.nub(&["install", "--lockfile-only"]);
+    let lockfile = old.read("pnpm-lock.yaml");
+    let lockfile = lockfile.replace(
+        "specifier: 1.0.0\n        version: 1.0.0\n      mine",
+        "specifier: ^1.0.0\n        version: 1.0.0\n      mine",
+    );
+    let lockfile = lockfile.replace("zed:@own/lib@1.0.0", "zed:@own/lib@^1.0.0");
+    let lockfile = lockfile.replace("specifier: main:1.0.0", "specifier: main:^1.0.0");
+    let project = start("pnpm@11.29.1", "^1.0.0");
+    project.write("pnpm-lock.yaml", &lockfile);
+    project.nub(&["install", "--frozen-lockfile"]);
+    assert_eq!(project.read("pnpm-lock.yaml"), lockfile);
+    gets_own(&project, "frozen");
+    for spec in ["later@1.0.0", "@own/lib@^1.0.0"] {
+        project.nub_outside_ci(&["add", spec]);
+        assert_eq!(keys(&project), by_address("1.0.0"), "{spec}");
+        gets_own(&project, spec);
+    }
+
+    // Without a declared pnpm the keys stay as they are.
+    let manifest = project.read("package.json");
+    let undeclared = manifest.replace("pnpm@11.29.1", "");
+    let undeclared = undeclared.replace("\"packageManager\": \"\",", "");
+    assert!(!undeclared.contains("packageManager"), "{undeclared}");
+    project.write("package.json", &undeclared);
+    for args in [["remove", "later"], ["add", "later@1.0.0"]] {
+        project.nub_outside_ci(&args);
+        assert_eq!(keys(&project), by_address("1.0.0"), "{args:?}");
+    }
+}
+
+/// The others read a scope in `.npmrc` as pnpm does, whatever name its registry has.
+#[test]
+fn a_switch_from_pnpm_converts_a_scope_with_a_named_registry() {
+    let package = |spec| Package {
+        spec,
+        source: "module.exports = 'public';",
+        ..Default::default()
+    };
+    let manager = |spec| Package {
+        spec,
+        runs: true,
+        ..Default::default()
+    };
+    let public = Registry::start(&[
+        package("@own/lib@1.0.0"),
+        Package {
+            dependencies: &["@own/lib@work:^1.0.0"],
+            source: "module.exports = require('@own/lib');",
+            ..package("asks@1.0.0")
+        },
+        manager("npm@11.21.3"),
+        manager("bun@1.3.0"),
+        manager("yarn@1.22.22"),
+    ]);
+    let own = Registry::start(&[Package {
+        source: "module.exports = 'own';",
+        ..package("@own/lib@1.0.0")
+    }]);
+    let project = |manifest: &str, scope: &str| {
+        let project = public.project();
+        project.write(".npmrc", &(project.read(".npmrc") + scope));
+        let yaml = format!("namedRegistries:\n  work: {}\n", own.url);
+        project.write("pnpm-workspace.yaml", &yaml);
+        let manifest = manifest.replace("PNPM", "\"packageManager\": \"pnpm@11.29.1\"");
+        project.write("package.json", &manifest);
+        project.nub(&["install", "--lockfile-only"]);
+        project
+    };
+    let scope = format!("\n@own:registry={}\n", own.url);
+    for (target, lockfile) in [
+        ("npm@11.21.3", "package-lock.json"),
+        ("bun@1.3.0", "bun.lock"),
+        ("yarn@1.22.22", "yarn.lock"),
+    ] {
+        let plain = r#"{ "name": "app", PNPM, "dependencies": { "@own/lib": "^1.0.0" } }"#;
+        let plain = project(plain, &scope);
+        plain.nub_outside_ci(&["pm", "use", target]);
+        let converted = plain.read(lockfile);
+        assert!(!converted.contains("work:"), "{target}:\n{converted}");
+        if lockfile != "yarn.lock" {
+            plain.nub(&["install", "--frozen-lockfile"]);
+            assert_eq!(plain.load("@own/lib"), "own", "{target}");
+        }
+        // Another package's dependency names the registry too.
+        for (asked, scope) in [
+            (r#""@own/lib": "work:^1.0.0""#, &*scope),
+            (r#""asks": "1.0.0""#, ""),
+        ] {
+            let manifest = format!(r#"{{ "name": "app", PNPM, "dependencies": {{ {asked} }} }}"#);
+            let project = project(&manifest, scope);
+            let said = one_line(&project.nub_fails(&["pm", "use", target]));
+            assert!(
+                said.contains("`@own/lib` from `work`"),
+                "{target}, {asked}:\n{said}"
+            );
+            assert!(!project.dir.join(lockfile).exists(), "{target}, {asked}");
+        }
+    }
+}
+
+/// The name of a scope's registry in a key doesn't mean that a dependency asks for that
+/// registry.
+#[test]
+fn a_scope_with_a_named_registry_still_links_a_sibling() {
+    let package = |spec| Package {
+        spec,
+        ..Default::default()
+    };
+    let public = Registry::start(&[package("later@1.0.0")]);
+    let own = Registry::start(&[package("@own/ui@1.0.0")]);
+    for manager in ["pnpm@11.29.1", "pnpm@12.30.1"] {
+        let project = public.project();
+        let npmrc = format!("{}\n@own:registry={}\n", project.read(".npmrc"), own.url);
+        project.write(".npmrc", &npmrc);
+        let yaml = format!(
+            "packages: [ui]\nlinkWorkspacePackages: true\nnamedRegistries:\n  work: {}\n",
+            own.url
+        );
+        project.write("pnpm-workspace.yaml", &yaml);
+        let ui = json!({ "name": "@own/ui", "version": "1.0.0" });
+        project.write("ui/package.json", &ui.to_string());
+        let manifest = json!({ "name": "app", "packageManager": manager,
+            "dependencies": { "@own/ui": "^1.0.0" } });
+        project.write("package.json", &manifest.to_string());
+        project.nub(&["install"]);
+        project.nub_outside_ci(&["add", "-w", "later@1.0.0"]);
+        let lockfile = project.read("pnpm-lock.yaml");
+        assert!(
+            lockfile.contains("version: link:ui"),
+            "{manager}:\n{lockfile}"
+        );
     }
 }
 

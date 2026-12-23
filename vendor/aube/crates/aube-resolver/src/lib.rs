@@ -235,6 +235,8 @@ pub struct Resolver {
     missing_integrity_read: bool,
     /// See [`Resolver::with_preferred_versions`].
     preferred_versions: BTreeMap<String, Vec<String>>,
+    /// Whether a lockfile that only its versions are read from has registries in its keys.
+    registries_in_keys: bool,
     /// See [`Resolver::with_kept_versions`].
     kept_versions: BTreeMap<String, Vec<String>>,
     /// See [`Resolver::with_manifest_preferences`].
@@ -413,9 +415,11 @@ pub(crate) struct ResolveTask {
     pub(crate) override_decided: bool,
     /// A peer that nothing provides, which `autoInstallPeers` installs.
     auto_peer: bool,
-    /// The one of the project's `namedRegistries` that is asked, so no member
-    /// stands in.
+    /// The one of the project's `namedRegistries` that is asked, by its name in keys.
     registry: Option<Arc<NamedRegistry>>,
+    /// The specifier names that registry, so no member stands in. A plain one can lead to
+    /// a named registry too, by the package's scope.
+    names_registry: bool,
 }
 
 impl ResolveTask {
@@ -509,6 +513,7 @@ impl ResolveTask {
             override_decided: false,
             auto_peer: false,
             registry: None,
+            names_registry: false,
         }
     }
 
@@ -540,6 +545,7 @@ impl ResolveTask {
             override_decided: false,
             auto_peer: false,
             registry: None,
+            names_registry: false,
         }
     }
 }

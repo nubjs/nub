@@ -2,7 +2,7 @@
 
 A pnpm project can ask a registry of its own for a package, and two registries can have the same name and version. This records where pnpm keeps the registry, release by release, and how Nub does.
 
-Measured on pnpm 10.34, 11.4, 11.15, 11.20, 11.29 and 12.30 with one local registry for each name, and read in `pnpm11/deps/path/src` and `pnpm/crates/deps-path/src` at `github.com/pnpm/pnpm`.
+Measured on pnpm 10.34, 11.4, 11.15, 11.20, 11.28, 11.29 and releases from 12.0 to 12.30 with one local registry for each name, and read in `pnpm11/deps/path/src` and `pnpm/crates/deps-path/src` at `github.com/pnpm/pnpm`.
 
 ## What a project writes
 
@@ -16,7 +16,9 @@ With `namedRegistries: { work: 'https://npm.example.com/' }`, a project can ask 
 | `"tool": "work:tool"` | `tool` | the `latest` tag |
 | `"renamed": "work:tool@^1.0.0"` | `tool` | `^1.0.0` |
 
-A catalog entry and an override can say the same, and `gh:` is there without a declaration.
+A catalog entry and an override can say the same. `gh:` (GitHub Packages) is there without a declaration, and from 11.20 on so is `npmjs:`, which stays with the public registry when the project uses a mirror.
+
+pnpm 11.23 moved the names into `registries`, where the entry of an address has a `prefix` beside its `scopes`. `namedRegistries` still counts for names that no entry has.
 
 ## What the lockfile holds
 
@@ -35,6 +37,23 @@ A package with such a peer gets a `version` line in `packages`, although its own
 
 A name that the settings don't declare is an error in every release that writes the key, since nothing else in the file has the address.
 
+## One name for each registry
+
+Since 11.28.9 and 12.16, pnpm looks for the registry's name by its address, and no longer in the specifier. So a scope that `.npmrc` sends to a named registry has the name in its keys too.
+
+With `namedRegistries: { zed: R, work: R }` and `@own:registry=R`, where `R` is one address:
+
+| Dependency | Key before | Key since |
+| --- | --- | --- |
+| `"@own/lib": "^1.0.0"` | `@own/lib@1.1.0` | `@own/lib@work:1.1.0` |
+| `"tool": "zed:^1.0.0"` | `tool@zed:1.1.0` | `tool@work:1.1.0` |
+
+Of several names for one address the alphabetically first counts. `gh` and `npmjs` count only where the project declares them. A package from the default registry has a plain key, also for a specifier that names that registry. Only pnpm 11.28.9 and 12.16.0 gave it the name.
+
+A frozen install takes the older keys and leaves them as they are. Any other install writes the newer ones with the versions that were locked.
+
+pnpm 12 approves the build of such a package by its key only, as below. So `'@own/lib': true` stops being an approval once the key has the name.
+
 ## Where Nub keeps it
 
 In memory the key always names the registry, whatever the file looks like, so edges, peer suffixes and folder names follow without a second field.
@@ -42,6 +61,8 @@ In memory the key always names the registry, whatever the file looks like, so ed
 [[vendor/aube/crates/aube-lockfile/src/registries.rs]] does the translation. A plain key gets the registry when the package's address is in it and a dependency asks it for the package. The address alone isn't enough: a project can declare the registry that it also uses for everything else.
 
 The writer uses the form of the project's own pnpm. Where the project declares none, the file keeps its form and a new file gets the older one, which every release reads.
+
+[[vendor/aube/crates/aube-registry/src/client/request.rs#RegistryClient#in_key]] has the rule for the one name of a registry, and [[vendor/aube/crates/aube-lockfile/src/registries.rs#keys_go_by_address]] says which projects follow it. A resolve spells the keys of the lockfile it starts from that way before it compares anything. A frozen install doesn't, so an approval by name goes on counting there.
 
 A version has its registry only in a key or an edge. [[vendor/aube/crates/aube-util/src/named_registry.rs#plain_version]] takes it off for ranges and rules: patches, overrides, `minimumReleaseAgeExclude` and advisories name `tool@1.1.0` and mean it from either registry, as in pnpm.
 

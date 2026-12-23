@@ -406,7 +406,9 @@ impl Alignment {
         }
         if converts {
             refuse_unconvertible(root, target, &graph)?;
-            alignment.source = Some(graph);
+            // The registries that are left are the ones of a scope, which `target` reads.
+            let plain = graph.with_registries(|_| None);
+            alignment.source = Some(plain.unwrap_or(graph));
         }
         Ok(alignment)
     }
