@@ -4087,6 +4087,150 @@ fn legacy_v1_reconstructs_parent_bundle_dependencies_from_bundled_children() {
     assert!(graph.packages["gyp-dep@1.0.0"].in_bundle);
 }
 
+/// npm 5 marks what a linked folder has installed as bundled, and records neither an
+/// address nor a hash for it. No archive has those packages.
+#[test]
+fn legacy_v1_installs_the_dependencies_of_a_linked_folder() {
+    const V1_FOLDER: &str = r#"{
+      "name": "legacy-folder",
+      "version": "1.0.0",
+      "lockfileVersion": 1,
+      "requires": true,
+      "dependencies": {
+        "folder": {
+          "version": "file:local/folder",
+          "requires": { "leaf": "1.0.0" },
+          "dependencies": { "leaf": { "version": "1.0.0", "bundled": true } }
+        },
+        "leaf": {
+          "version": "2.0.0",
+          "resolved": "https://registry.npmjs.org/leaf/-/leaf-2.0.0.tgz",
+          "integrity": "sha512-leaf-2"
+        },
+        "project": { "version": "file:" },
+        "same-folder": {
+          "version": "file:local/folder",
+          "requires": { "leaf": "1.0.0" },
+          "dependencies": { "leaf": { "version": "1.0.0", "bundled": true } }
+        },
+        "tree": {
+          "version": "3.0.0",
+          "resolved": "https://registry.npmjs.org/tree/-/tree-3.0.0.tgz",
+          "integrity": "sha512-tree",
+          "requires": { "leaf": "^1.0.0" },
+          "dependencies": {
+            "leaf": {
+              "version": "1.0.0",
+              "resolved": "https://registry.npmjs.org/leaf/-/leaf-1.0.0.tgz",
+              "integrity": "sha512-leaf-1"
+            }
+          }
+        }
+      }
+    }"#;
+    let tmp = write_lockfile(V1_FOLDER);
+    let manifest = manifest_with_deps(&[
+        ("folder", "file:local/folder"),
+        ("leaf", "2.0.0"),
+        ("project", "file:."),
+        ("same-folder", "file:local/folder"),
+        ("tree", "3.0.0"),
+    ]);
+    let graph = read::parse(tmp.path(), &manifest).unwrap();
+
+    let folder = LocalSource::Link("local/folder".into());
+    for name in ["folder", "same-folder"] {
+        let linked = &graph.packages[&folder.dep_path(name)];
+        assert_eq!(linked.local_source.as_ref(), Some(&folder), "{name}");
+        assert_eq!(linked.dependencies["leaf"], "1.0.0", "{name}");
+        assert!(linked.bundled_dependencies.is_empty(), "{name}");
+    }
+    let leaf = &graph.packages["leaf@1.0.0"];
+    assert!(!leaf.in_bundle);
+    // The copy in `tree` has it, and comes after the folder's.
+    assert_eq!(leaf.integrity.as_deref(), Some("sha512-leaf-1"));
+    // `project` links the project itself, which keeps its dependencies.
+    assert_eq!(graph.importers["."].len(), 5);
+}
+
+/// The first npm 5 writes no `requires`, so nothing names the address of an archive that
+/// a package brings.
+#[test]
+fn legacy_v1_reads_an_archive_that_no_range_names() {
+    const V1_ARCHIVE: &str = r#"{
+      "name": "legacy-archive",
+      "version": "1.0.0",
+      "lockfileVersion": 1,
+      "dependencies": {
+        "host": {
+          "version": "https://registry.npmjs.org/host/-/host-1.0.0.tgz",
+          "integrity": "sha512-host",
+          "dependencies": {
+            "tool": {
+              "version": "https://files.example.com/tool.tgz",
+              "integrity": "sha512-tool"
+            }
+          }
+        }
+      }
+    }"#;
+    let tmp = write_lockfile(V1_ARCHIVE);
+    let manifest = manifest_with_deps(&[("host", "^1.0.0")]);
+    let graph = read::parse(tmp.path(), &manifest).unwrap();
+
+    let archive = LocalSource::RemoteTarball(crate::RemoteTarballSource {
+        url: "https://files.example.com/tool.tgz".to_string(),
+        integrity: "sha512-tool".to_string(),
+        git_hosted: false,
+    });
+    let tool = &graph.packages[&archive.dep_path("tool")];
+    assert_eq!(tool.local_source, Some(archive));
+    assert!(tool.version_unrecorded);
+    assert!(
+        graph.packages["host@1.0.0"]
+            .dependencies
+            .contains_key("tool")
+    );
+}
+
+/// `requires` has the optional dependencies among the others, and only an entry's
+/// own flag tells that every path to it is optional.
+#[test]
+fn legacy_v1_tells_optional_dependencies_by_their_entries() {
+    const V1_OPTIONAL: &str = r#"{
+      "name": "legacy-optional",
+      "version": "1.0.0",
+      "lockfileVersion": 1,
+      "requires": true,
+      "dependencies": {
+        "helper": { "version": "1.0.0", "integrity": "sha512-helper", "optional": true },
+        "native": {
+          "version": "1.0.0",
+          "integrity": "sha512-native",
+          "optional": true,
+          "requires": { "helper": "^1.0.0" }
+        },
+        "plain": { "version": "1.0.0", "integrity": "sha512-plain" },
+        "watcher": {
+          "version": "1.0.0",
+          "integrity": "sha512-watcher",
+          "requires": { "native": "^1.0.0", "plain": "^1.0.0" }
+        }
+      }
+    }"#;
+    let tmp = write_lockfile(V1_OPTIONAL);
+    let manifest = manifest_with_deps(&[("watcher", "^1.0.0")]);
+    let graph = read::parse(tmp.path(), &manifest).unwrap();
+
+    let watcher = &graph.packages["watcher@1.0.0"];
+    assert!(watcher.dependencies.contains_key("plain"));
+    let optional = watcher.optional_dependencies.keys().collect::<Vec<_>>();
+    assert_eq!(optional, ["native"]);
+    let native = &graph.packages["native@1.0.0"];
+    assert!(native.dependencies.contains_key("helper"));
+    assert!(native.optional_dependencies.is_empty());
+}
+
 /// The differential oracle: the lifted v1 graph equals the v2 graph for
 /// the same dependency set, comparing every field v1 carries.
 #[test]
@@ -4192,7 +4336,7 @@ fn legacy_old_shrinkwrap_no_version_no_integrity() {
 /// nests only the conflicting one. The tree walk must synthesize the
 /// nested install path so `resolve_nested` routes each parent to the
 /// right version — `a → shared@1` (hoisted), `b → shared@2` (nested
-/// under b).
+/// under b). `deep@1` is there only for `shared@2`, so `b` doesn't get it.
 #[test]
 fn legacy_v1_nested_dedupe_hoisting() {
     const NESTED: &str = r#"{
@@ -4218,17 +4362,28 @@ fn legacy_v1_nested_dedupe_hoisting() {
           "integrity": "sha512-bbb",
           "requires": { "shared": "^2.0.0" },
           "dependencies": {
+            "deep": {
+              "version": "1.0.0",
+              "resolved": "https://registry.npmjs.org/deep/-/deep-1.0.0.tgz",
+              "integrity": "sha512-d1"
+            },
             "shared": {
               "version": "2.0.0",
               "resolved": "https://registry.npmjs.org/shared/-/shared-2.0.0.tgz",
-              "integrity": "sha512-s2"
+              "integrity": "sha512-s2",
+              "requires": { "deep": "^1.0.0" }
             }
           }
+        },
+        "deep": {
+          "version": "2.0.0",
+          "resolved": "https://registry.npmjs.org/deep/-/deep-2.0.0.tgz",
+          "integrity": "sha512-d2"
         }
       }
     }"#;
     let tmp = write_lockfile(NESTED);
-    let manifest = manifest_with_deps(&[("a", "^1.0.0"), ("b", "^1.0.0")]);
+    let manifest = manifest_with_deps(&[("a", "^1.0.0"), ("b", "^1.0.0"), ("deep", "^2.0.0")]);
     let graph = read::parse(tmp.path(), &manifest).unwrap();
 
     // Both versions of the conflicting dep are present.
@@ -4243,19 +4398,17 @@ fn legacy_v1_nested_dedupe_hoisting() {
         Some("1.0.0")
     );
     assert_eq!(
-        graph.packages["b@1.0.0"]
-            .dependencies
-            .get("shared")
-            .map(String::as_str),
-        Some("2.0.0")
+        graph.packages["b@1.0.0"].dependencies,
+        [("shared".to_string(), "2.0.0".to_string())].into()
     );
+    assert_eq!(graph.packages["shared@2.0.0"].dependencies["deep"], "1.0.0");
 
     let mut root: Vec<&str> = graph.importers["."]
         .iter()
         .map(|d| d.name.as_str())
         .collect();
     root.sort_unstable();
-    assert_eq!(root, vec!["a", "b"]);
+    assert_eq!(root, vec!["a", "b", "deep"]);
 }
 
 /// Scoped package install path (`node_modules/@scope/pkg`) plus
