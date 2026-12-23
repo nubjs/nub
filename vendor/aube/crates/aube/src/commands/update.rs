@@ -84,17 +84,8 @@ pub struct UpdateArgs {
     /// Use no pnpmfile.
     #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
     pub ignore_pnpmfile: Option<bool>,
-    /// Skip lifecycle scripts.
-    ///
-    /// Skips the root `pnpm:devPreinstall` hook and all approved
-    /// dependency build scripts in the chained install.
-    #[usage(
-        long,
-        hide,
-        value_name = "BOOL",
-        require_equals,
-        default_missing = "true"
-    )]
+    /// Skip lifecycle scripts, the project's own included.
+    #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
     pub ignore_scripts: Option<bool>,
     /// Internal recursive-update marker: the workspace root hook already ran.
     #[usage(skip)]

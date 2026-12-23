@@ -25,6 +25,11 @@ const SHORTHANDS: &[(&str, &str, &str)] = &[
     ),
     ("nub list", "nub la", "nub list --long"),
     ("nub list", "nub ll", "nub list --long"),
+    (
+        "nub config",
+        "nub config [options]",
+        "nub config list [options]",
+    ),
     ("nub config", "nub get <key>", "nub config get <key>"),
     (
         "nub config",
@@ -173,16 +178,20 @@ fn surface() -> Surface {
                 continue;
             }
         };
-        if !SHORTHANDS.iter().any(|short| shorthand_word(short) == word) {
+        if !SHORTHANDS
+            .iter()
+            .any(|short| shorthand_word(short) == Some(word))
+        {
             entries.push(Entry::new(format!("nub {word}"), meta, verb.aliases));
         }
     }
     Surface { entries, omitted }
 }
 
-/// `la` from `nub la`.
-fn shorthand_word<'a>(shorthand: &(&'a str, &'a str, &'a str)) -> &'a str {
-    shorthand.1.split(' ').nth(1).unwrap_or_default()
+/// `la` from `nub la`, and none from `nub config`, a command of its own.
+fn shorthand_word<'a>(shorthand: &(&'a str, &'a str, &'a str)) -> Option<&'a str> {
+    let word = shorthand.1.split(' ').nth(1)?;
+    (shorthand.0.strip_prefix("nub ") != Some(word)).then_some(word)
 }
 
 fn aliases(meta: Meta) -> Vec<&'static str> {
@@ -674,7 +683,7 @@ fn both_help_pages_list_every_command() {
     let mut known = public.clone();
     known.push("global");
     known.extend(entries.iter().flat_map(|entry| &entry.aliases));
-    known.extend(SHORTHANDS.iter().map(shorthand_word));
+    known.extend(SHORTHANDS.iter().filter_map(shorthand_word));
     // An unpublished command is still a command; a refused one is not.
     let refused = |word: &&str| crate::pm_engine::lookup_verb(word).is_some();
     known.extend(omitted.iter().filter(|word| !refused(word)));
@@ -722,7 +731,7 @@ fn every_registered_word_is_documented_or_omitted() {
             !omitted.contains(word)
                 && !SHORTHANDS
                     .iter()
-                    .any(|short| shorthand_word(short) == *word)
+                    .any(|short| shorthand_word(short) == Some(*word))
                 && !entries
                     .iter()
                     .any(|entry| entry.word() == *word || entry.aliases.contains(word))

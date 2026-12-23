@@ -314,6 +314,7 @@ nub add [options] [package]...  # alias: a
 | `--deny-build=<pkg>` | Refuse this package's build scripts. Repeatable. |
 | `--global-pnpmfile <path>` | Use this pnpmfile before the project's. |
 | `--ignore-pnpmfile` | Use no pnpmfile. |
+| `--ignore-scripts` | Skip lifecycle scripts, the project's own included. |
 | `--lockfile-only` | Update `package.json` and the lockfile, and leave `node_modules` alone. |
 | `--no-save` | Install without changing `package.json` or the lockfile. |
 | `--no-save-types` | Don't save the matching `@types/*` package. |
@@ -376,6 +377,7 @@ nub update [options] [package]...  # alias: up
 | `--depth <depth>` | Levels of the dependency tree to update. Defaults to all of them. |
 | `--global-pnpmfile <path>` | Use this pnpmfile before the project's. |
 | `--ignore-pnpmfile` | Use no pnpmfile. |
+| `--ignore-scripts` | Skip lifecycle scripts, the project's own included. |
 | `--lockfile-only` | Update the lockfile and leave `node_modules` alone. |
 | `--no-optional` | Skip `optionalDependencies`. |
 | `--no-save` | Update the lockfile and leave `package.json` alone. |
@@ -417,6 +419,8 @@ nub import [options]
 | --- | --- |
 | `--force` | Overwrite an existing lockfile. |
 | `-C`, `--dir <dir>` | Run as if started in this directory. |
+| `--minimum-release-age <duration>` | Only pick versions published at least this long ago, such as `3d`. |
+| `--minimum-release-age-exclude <pkg>` | Exempt a package from the release age check. Repeatable. |
 
 Also takes the [output](#output-options) options.
 
@@ -1228,6 +1232,7 @@ Read and write settings in `nub.jsonc` and `.npmrc`.
 
 ```bash
 nub config [command]         # alias: c
+nub config [options]         # nub config list [options]
 nub get <key>                # nub config get <key>
 nub set <key> <value>        # nub config set <key> <value>
 nub global config <command>  # nub config <command> --global

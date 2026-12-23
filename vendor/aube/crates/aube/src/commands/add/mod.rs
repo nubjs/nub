@@ -367,14 +367,8 @@ pub struct AddArgs {
     /// Use no pnpmfile.
     #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
     pub ignore_pnpmfile: Option<bool>,
-    /// Skip root and approved dependency lifecycle scripts.
-    #[usage(
-        long,
-        hide,
-        value_name = "BOOL",
-        require_equals,
-        default_missing = "true"
-    )]
+    /// Skip lifecycle scripts, the project's own included.
+    #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
     pub ignore_scripts: Option<bool>,
     /// Update `package.json` and the lockfile, and leave `node_modules` alone.
     ///

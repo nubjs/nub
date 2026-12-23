@@ -2130,6 +2130,9 @@ fn config_list_has_the_fields_of_both_nub_jsonc_files() {
         ]
         .map(|line| list.lines().any(|l| l == line));
         assert_eq!(has, expected, "{args:?}:\n{list}");
+        // `config` alone takes the same options and prints the same.
+        let bare = [&args[..1], &args[2..]].concat();
+        assert_eq!(ctx.run(&bare).0, list, "{bare:?}");
     }
 }
 
