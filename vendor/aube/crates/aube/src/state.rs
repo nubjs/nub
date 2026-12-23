@@ -2285,6 +2285,7 @@ struct LinkedPackage {
 #[derive(Debug, Serialize, Deserialize)]
 struct LinkedGit {
     name: String,
+    /// Without a login, which isn't part of what [`linked_graph`] compares.
     url: String,
     commit: String,
 }
@@ -2335,7 +2336,7 @@ pub fn write_linked_graph(
                     link,
                     git: git_source(pkg).map(|git| LinkedGit {
                         name: pkg.name.clone(),
-                        url: git.url,
+                        url: aube_util::url::without_login(&git.url).into_owned(),
                         commit: git.resolved,
                     }),
                 };
@@ -3291,6 +3292,17 @@ fn hash_settings(project_dir: &Path, cli_flags: &[(String, String)]) -> String {
         }
     }
     hasher.update(b"\0");
+    // What a `yarn.lock` installs also depends on Yarn's `packageExtensions`.
+    if aube_util::engine_context().read_yarn_config {
+        hasher.update(b"yarnrc=");
+        for path in aube_manifest::yarnrc_paths(project_dir) {
+            if let Ok(bytes) = std::fs::read(path) {
+                hasher.update(&bytes);
+                hasher.update(b"\x1e");
+            }
+        }
+        hasher.update(b"\0");
+    }
     // The files that a workspace above, which doesn't list this project, keeps its
     // safeguards in. They hold here too, a build it approves later included.
     for workspace in aube_manifest::workspace::enclosing_workspaces(project_dir) {
@@ -3518,51 +3530,67 @@ mod tests {
 
     /// A first install downloads the archive of a GitHub commit. A lockfile names the
     /// repository, and `bun.lock` seven digits of the commit, so what is linked has
-    /// another key than the package it is.
+    /// another key than the package it is. The login that a repository is cloned with
+    /// isn't recorded.
     #[test]
     fn a_linked_git_package_is_found_in_every_lockfile() {
         use aube_lockfile::{
-            DepType, DirectDep, LocalSource, LockedPackage, LockfileGraph, LockfileKind,
+            DepType, DirectDep, GitSource, LocalSource, LockedPackage, LockfileGraph, LockfileKind,
             RemoteTarballSource,
         };
         const COMMIT: &str = "0123456789012345678901234567890123456789";
-        let source = LocalSource::RemoteTarball(RemoteTarballSource {
+        let archive = LocalSource::RemoteTarball(RemoteTarballSource {
             url: format!("https://codeload.github.com/acme/dep/tar.gz/{COMMIT}"),
             integrity: String::new(),
             git_hosted: true,
         });
-        let key = source.dep_path("dep");
-        let fresh = LockedPackage {
-            name: "dep".into(),
-            version: "1.0.0".into(),
-            dep_path: key.clone(),
-            local_source: Some(source),
-            ..Default::default()
-        };
-        let direct = DirectDep {
-            name: "dep".into(),
-            dep_path: key.clone(),
-            dep_type: DepType::Production,
-            specifier: Some("github:acme/dep".into()),
-        };
-        let graph = LockfileGraph {
-            importers: [(".".to_string(), vec![direct])].into(),
-            packages: [(key.clone(), fresh)].into(),
-            ..Default::default()
-        };
-        let mut manifest = aube_manifest::PackageJson::default();
-        let spec = "github:acme/dep".to_string();
-        manifest.dependencies.insert("dep".into(), spec);
-        let kinds = LockfileKind::ALL.into_iter();
-        for kind in kinds.filter(|kind| !kind.records_peer_contexts()) {
-            let dir = tempfile::tempdir().unwrap();
-            aube_lockfile::write_lockfile_as(dir.path(), &graph, &manifest, kind).unwrap();
-            write_linked_graph(dir.path(), &graph).unwrap();
-            let read = aube_lockfile::parse_lockfile(dir.path(), &manifest).unwrap();
-            let linked = linked_graph(dir.path(), read)
-                .unwrap_or_else(|| panic!("{kind:?} has no package for {key}"));
-            let rule = linked.packages[&key].source_approval_key().unwrap();
-            assert!(rule.contains(COMMIT), "{kind:?}: {rule}");
+        let url = "https://octocat:secret@git.example.com/acme/dep.git";
+        let clone = LocalSource::Git(GitSource {
+            url: url.to_string(),
+            committish: None,
+            resolved: COMMIT.to_string(),
+            integrity: None,
+            subpath: None,
+        });
+        for (spec, source) in [
+            ("github:acme/dep".to_string(), archive),
+            (format!("git+{url}"), clone),
+        ] {
+            let key = source.dep_path("dep");
+            let fresh = LockedPackage {
+                name: "dep".into(),
+                version: "1.0.0".into(),
+                dep_path: key.clone(),
+                local_source: Some(source),
+                ..Default::default()
+            };
+            let direct = DirectDep {
+                name: "dep".into(),
+                dep_path: key.clone(),
+                dep_type: DepType::Production,
+                specifier: Some(spec.clone()),
+            };
+            let graph = LockfileGraph {
+                importers: [(".".to_string(), vec![direct])].into(),
+                packages: [(key.clone(), fresh)].into(),
+                ..Default::default()
+            };
+            let mut manifest = aube_manifest::PackageJson::default();
+            manifest.dependencies.insert("dep".into(), spec.clone());
+            let kinds = LockfileKind::ALL.into_iter();
+            for kind in kinds.filter(|kind| !kind.records_peer_contexts()) {
+                let dir = tempfile::tempdir().unwrap();
+                aube_lockfile::write_lockfile_as(dir.path(), &graph, &manifest, kind).unwrap();
+                write_linked_graph(dir.path(), &graph).unwrap();
+                let record = state_dir(dir.path()).join(super::LINKED_GRAPH_FILE_NAME);
+                let record = std::fs::read_to_string(record).unwrap();
+                assert!(!record.contains("secret"), "{kind:?}: {record}");
+                let read = aube_lockfile::parse_lockfile(dir.path(), &manifest).unwrap();
+                let linked = linked_graph(dir.path(), read)
+                    .unwrap_or_else(|| panic!("{kind:?} has no package for {spec}"));
+                let rule = linked.packages[&key].source_approval_key().unwrap();
+                assert!(rule.contains(COMMIT), "{kind:?}: {rule}");
+            }
         }
     }
 

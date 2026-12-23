@@ -7,7 +7,7 @@ mod yarnrc;
 pub use dev_engines::{DevEngineDependency, DevEngines, Engines, OnFail, dev_engines_tolerant};
 pub use workspace::{JailBuildPermission, WorkspaceConfig};
 pub use yaml_value::to_yaml_value;
-pub use yarnrc::{YarnPackageExtension, YarnPeerMeta, yarn_package_extensions};
+pub use yarnrc::{YarnPackageExtension, YarnPeerMeta, yarn_package_extensions, yarnrc_paths};
 
 use aube_util::overrides::OverrideMap;
 use serde::{Deserialize, Deserializer, Serialize};

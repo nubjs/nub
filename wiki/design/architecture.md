@@ -137,6 +137,12 @@ A program gets the files Nub was started with and none of Nub's own. macOS opens
 
 Whatever reads that pipe would then wait until the program ends, and a daemon that a lifecycle script leaves running may never end. [[crates/nub-given-files/src/lib.rs#only]] marks everything else in the new process, just before it becomes the program. `nub run` and the package manager both start programs through it. Linux and Windows have no such gap.
 
+## The shell for scripts on Windows
+
+Windows has no POSIX shell, so Nub ships busybox beside its executable. `nub run` and the package manager run scripts in it, unless `script-shell` names another shell.
+
+The x64 package has two builds. `busybox-unicode.exe` keeps every character, but it needs Windows 10 1903 (build 18362) or later. Elsewhere, and where Nub can't read the version, `busybox.exe` runs, which turns a character outside the system's code page into a `?`. The arm64 package has one file, `busybox.exe`, and it is a Unicode build. [[crates/nub-cli/src/cli.rs#resolve_bundled_busybox]] picks the file for both callers.
+
 ## Turning it off
 
 Both `--node` and a truthy `NODE_COMPAT` disable runtime augmentation — no hooks, no preload, no injected flags, no path shim. They compose, and they differ in reach.
