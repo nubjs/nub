@@ -77,6 +77,7 @@ Install-time behavior: store layout, filter grammar, and which of pnpm's branded
 
 - [[gvs-in-ci]] — why the global virtual store stays disabled under CI
 - [[pnpm-filter-grammar]] — the pnpm filter grammar and its resolution algorithm
+- [[frozen-lockfile-checks]] — what each package manager's frozen install refuses, and how Nub follows it
 - [[pnpm-peer-copies]] — what keeps pnpm's count of a package's copies low, and how the compatibility database stays out of it
 - [[publishing]] — the registry, dist-tag and `package.json` that npm and pnpm publish with, and which of them Nub follows
 - [[npm-config-user-agent]] — what the user-agent string carries, and the scaffolder gap it opens

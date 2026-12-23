@@ -81,8 +81,8 @@ pub(super) struct FinalizePhaseInput<'a> {
     /// The importers a `--filter` install linked, `None` for the whole
     /// workspace ([`super::workspace::linked_workspace_selection`]).
     pub(super) workspace_selection: Option<std::collections::BTreeSet<String>>,
-    /// See [`crate::state::InstallState::local_drift_accepted`].
-    pub(super) local_drift_accepted: bool,
+    /// See [`crate::state::InstallState::lockfile_behind`].
+    pub(super) lockfile_behind: bool,
     /// See [`crate::state::InstallState::locked_versions_checked`].
     pub(super) locked_versions_checked: bool,
     /// See [`crate::state::InstallState::optional_engines`].
@@ -297,7 +297,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         skip_root_lifecycle,
         npm_link_lifecycle,
         workspace_selection,
-        local_drift_accepted,
+        lockfile_behind,
         locked_versions_checked,
         optional_engines,
         advisory_vetting_owed,
@@ -891,7 +891,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
                 deferred_dep_builds,
                 advisory_vetting_owed,
                 workspace_selection,
-                local_drift_accepted,
+                lockfile_behind,
                 locked_versions_checked,
                 optional_engines,
             },
@@ -1169,7 +1169,7 @@ mod tests {
                 deferred_dep_builds: Vec::new(),
                 advisory_vetting_owed: false,
                 workspace_selection: None,
-                local_drift_accepted: false,
+                lockfile_behind: false,
                 locked_versions_checked: false,
                 optional_engines: Some(BTreeMap::new()),
             },

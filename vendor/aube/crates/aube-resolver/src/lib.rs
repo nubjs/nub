@@ -42,7 +42,7 @@ pub use local_source::{
 pub use locked_versions::{LockedCheck, LockedFindings, LockedVersion};
 pub use named_registry::{MisplacedPackage, misplaced_packages};
 pub use npm_links::{LinkedDirectories, linked_directory_path, npm_linked_directories};
-pub use package_ext::is_deprecation_allowed;
+pub use package_ext::{is_deprecation_allowed, unapplied_extension};
 pub use peer_context::{
     AutoInstalledPeers, PeerContextOptions, UnmetPeer, apply_peer_contexts, detect_unmet_peers,
     hoist_auto_installed_peers, hoist_missing_peers, peer_pass_for_import,
@@ -53,7 +53,7 @@ pub use primer::{
     PruneStats as PrimerPruneStats, popular_package_names, popular_package_names_are_ranked,
     prune_cache as prune_primer_cache,
 };
-pub use resolve::{is_registry_alias, parse_named_registry_spec};
+pub use resolve::{apply_read_package_to_importers, is_registry_alias, parse_named_registry_spec};
 pub use semver_util::{
     AgeGateCause, PickResult, is_newer, peer_version_range, pick_direct_version,
     pick_version_for_add,

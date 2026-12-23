@@ -343,13 +343,8 @@ impl LockfileGraph {
             }
         }
         if kind == Some(LockfileKind::Bun)
-            && let Some(reason) = self
-                .unasked_version(manifests, &effective_overrides, workspace_catalogs)
-                .or_else(|| {
-                    let selection = aube_util::engine_context().override_selections[0];
-                    let overrides = &effective_overrides;
-                    self.registry_copy_of_a_url(manifests, overrides, workspace_catalogs, selection)
-                })
+            && let Some(reason) =
+                self.wrongly_locked(manifests, &effective_overrides, workspace_catalogs)
         {
             return DriftStatus::Stale { reason };
         }
@@ -388,6 +383,83 @@ impl LockfileGraph {
             }
         }
         DriftStatus::Fresh
+    }
+
+    /// Compare the overrides and the ignored optional dependencies the lockfile
+    /// records against what the root `manifest` and the workspace give now. A format
+    /// that records neither is never stale here.
+    pub fn check_resolution_metadata_drift(
+        &self,
+        manifest: &aube_manifest::PackageJson,
+        workspace_overrides: &OverrideMap,
+        workspace_ignored_optional: &[String],
+        workspace_catalogs: &BTreeMap<String, BTreeMap<String, String>>,
+        kind: LockfileKind,
+    ) -> DriftStatus {
+        let reason = kind_records_resolution_metadata(kind).then(|| {
+            self.resolution_metadata_drift_reason(
+                manifest,
+                &effective_overrides(manifest, workspace_overrides, workspace_catalogs),
+                workspace_ignored_optional,
+                workspace_catalogs,
+            )
+        });
+        match reason.flatten() {
+            Some(reason) => DriftStatus::Stale { reason },
+            None => DriftStatus::Fresh,
+        }
+    }
+
+    /// Drop each importer that is no longer one of `projects`, nor a directory a
+    /// `file:` dependency links to, with the packages only it reached. Returns
+    /// whether there was one. pnpm compares the projects it has and installs
+    /// nothing for the rest, while a plain install rewrites the lockfile without
+    /// them.
+    pub fn retain_projects(&mut self, projects: &[(String, aube_manifest::PackageJson)]) -> bool {
+        let current: BTreeSet<&str> = projects.iter().map(|(path, _)| path.as_str()).collect();
+        let gone: Vec<String> = {
+            let links = self.file_link_importers();
+            let kept = |path: &str| current.contains(path) || links.contains(path);
+            let importers = self.importers.keys().filter(|path| !kept(path));
+            importers.cloned().collect()
+        };
+        for path in &gone {
+            self.importers.remove(path);
+            self.skipped_optional_dependencies.remove(path);
+            self.runtimes.remove(path);
+            self.workspace_extra_fields.remove(path);
+        }
+        if !gone.is_empty() {
+            self.retain_reached();
+        }
+        !gone.is_empty()
+    }
+
+    /// Record each optional dependency that its project has no row for as one the
+    /// lockfile's own install could not resolve. Returns whether there was one.
+    pub fn skip_unresolved_optionals(
+        &mut self,
+        projects: &[(String, aube_manifest::PackageJson)],
+    ) -> bool {
+        let mut any = false;
+        for (importer, manifest) in projects {
+            let Some(rows) = self.importers.get(importer) else {
+                continue;
+            };
+            for (name, spec) in &manifest.optional_dependencies {
+                if rows.iter().any(|row| row.name == *name)
+                    || self.ignored_optional_dependencies.contains(name)
+                {
+                    continue;
+                }
+                self.skipped_optional_dependencies
+                    .entry(importer.clone())
+                    .or_default()
+                    .insert(name.clone(), spec.clone());
+                any = true;
+            }
+        }
+        any
     }
 
     fn resolution_metadata_drift_reason(
@@ -460,8 +532,13 @@ impl LockfileGraph {
                 };
             }
         }
+        // Bun records only the patches that match an installed package.
+        let selectors = effective_paths.keys().map(String::as_str);
+        let unused =
+            crate::patch_groups::unused_patch_keys(selectors, &self.packages).unwrap_or_default();
         for (selector, path) in effective_paths {
             match self.patched_dependencies.get(selector) {
+                None if unused.iter().any(|key| key.source_key == selector) => {}
                 None => {
                     return DriftStatus::Stale {
                         reason: format!(
@@ -755,12 +832,10 @@ impl LockfileGraph {
     /// not trusted — a divergence re-resolves (or frozen-fails) and the write
     /// path restamps the current value.
     ///
-    /// Meaningful only for embedders that STAMP the checksum on every lockfile
-    /// kind they write (so the check reaches a fixpoint); the caller gates the
-    /// invocation on that embedder posture
-    /// (`EngineContext::enforce_package_extensions_checksum`), so standalone
-    /// aube — which stamps only pnpm-lock.yaml and never enforces — never
-    /// reaches it.
+    /// Meaningful only for a lockfile in the pnpm format, the one that records the
+    /// checksum, under an embedder that stamps it on each one it writes
+    /// (`EngineContext::enforce_package_extensions_checksum`); the caller gates
+    /// on both.
     pub fn check_package_extensions_drift(&self, effective_checksum: Option<&str>) -> DriftStatus {
         if self.package_extensions_checksum.as_deref() == effective_checksum {
             DriftStatus::Fresh
@@ -890,6 +965,19 @@ impl LockfileGraph {
         let above = Above {
             parents: importer.as_slice(),
             blocks: workspace.blocks.get(importer_path).unwrap_or(&outside),
+        };
+        // pnpm applies overrides to a project's own peers too. A version range
+        // replaces the peer's, and any other value, such as a `link:`, becomes one
+        // of its `dependencies` whatever section declares the name already.
+        let records_peer_override = |name: &str, recorded: &str| {
+            matches!(kind, Some(LockfileKind::Aube | LockfileKind::Pnpm))
+                && manifest.peer_dependencies.get(name).is_some_and(|range| {
+                    selections.iter().any(|selection| {
+                        selection
+                            .pick(&override_rules, name, range, range, above)
+                            .is_some_and(|value| selection.records(recorded, value, importer_path))
+                    })
+                })
         };
 
         // Optionals the previous resolve recorded as intentionally
@@ -1063,34 +1151,6 @@ impl LockfileGraph {
                     }) {
                         continue;
                     }
-                    // A pnpmfile `readPackage` hook can rewrite an
-                    // importer's own dep spec into a local source — the
-                    // canonical case is wiring a monorepo package to a
-                    // sibling's build output (`"@scope/api": "*"` →
-                    // `link:../api/dist`). pnpm records the *rewritten*
-                    // spec in the lockfile importer (so does aube), then
-                    // re-runs the hook on every install to compare. The
-                    // drift fast path deliberately does not re-run the
-                    // hook, so a raw `manifest says *, lockfile says
-                    // link:...` comparison would read stale forever and
-                    // re-resolve (or hard-fail `--frozen-lockfile`) on
-                    // every install. Trust the lockfile's hook-derived
-                    // local spec when (a) the lockfile was produced with
-                    // a pnpmfile that exports hooks (`pnpmfileChecksum`
-                    // is recorded) and (b) the manifest spec is a plain
-                    // non-local range the hook turned into a
-                    // link/file/portal. A pnpmfile edit changes the
-                    // recorded checksum (busting the warm path
-                    // separately), so this cannot mask a stale link once
-                    // the hook itself changes; and gating on a non-local
-                    // manifest spec keeps a user-authored `link:` that
-                    // was later repointed at the registry detectable.
-                    if self.pnpmfile_checksum.is_some()
-                        && is_local_source_spec(locked_spec)
-                        && !is_local_source_spec(spec)
-                    {
-                        continue;
-                    }
                     return DriftStatus::Stale {
                         reason: format!(
                             "{label}{name}: manifest says {spec}, lockfile says {locked_spec}"
@@ -1158,7 +1218,12 @@ impl LockfileGraph {
                 .filter(|_| omits_replaced)
                 .map(|(section, _)| std::slice::from_ref(section));
             let expected = installed_from.unwrap_or(expected.as_slice());
-            if !expected.contains(&dep.dep_type) {
+            let is_overridden_peer = dep.dep_type == DepType::Production
+                && dep
+                    .specifier
+                    .as_deref()
+                    .is_some_and(|spec| records_peer_override(&dep.name, spec));
+            if !expected.contains(&dep.dep_type) && !is_overridden_peer {
                 let declared = expected
                     .iter()
                     .map(|t| dep_type_label(*t))
@@ -1225,6 +1290,9 @@ impl LockfileGraph {
                         retained_peer_spec_is_compatible(peer_range, locked_spec)
                     })
             {
+                continue;
+            }
+            if records_peer_override(locked_name, locked_spec) {
                 continue;
             }
             let workspace_link = importer_path == "."
@@ -1380,6 +1448,18 @@ impl LockfileGraph {
 }
 
 impl LockfileGraph {
+    /// What an older Nub wrote to `bun.lock` that Bun refuses.
+    pub(crate) fn wrongly_locked(
+        &self,
+        manifests: &[(String, aube_manifest::PackageJson)],
+        overrides: &OverrideMap,
+        catalogs: &BTreeMap<String, BTreeMap<String, String>>,
+    ) -> Option<String> {
+        let selection = aube_util::engine_context().override_selections[0];
+        self.unasked_version(manifests, overrides, catalogs)
+            .or_else(|| self.registry_copy_of_a_url(manifests, overrides, catalogs, selection))
+    }
+
     /// The first dependency on a tarball URL that is locked to the registry's package
     /// of its name, as Nub used to write it to `bun.lock`. The registry has another
     /// package there, or none.
@@ -1493,7 +1573,7 @@ fn may_admit(range: &str, version: &str) -> bool {
 /// `pnpm-workspace.yaml` on top, whose entries win on key conflict as in
 /// pnpm v10, where the workspace yaml is the canonical home for overrides.
 /// `$name` comes before `catalog:`, because the range it stands for can be one.
-fn effective_overrides(
+pub(crate) fn effective_overrides(
     manifest: &aube_manifest::PackageJson,
     workspace_overrides: &OverrideMap,
     workspace_catalogs: &BTreeMap<String, BTreeMap<String, String>>,
@@ -1831,67 +1911,6 @@ mod drift_tests {
     }
 
     #[test]
-    fn fresh_when_pnpmfile_hook_rewrites_dep_to_link() {
-        // A pnpmfile `readPackage` hook rewrites `"@scope/api": "*"` to
-        // `link:../api/dist` (wiring a sibling's build output). pnpm and
-        // aube both record the *rewritten* spec in the importer, so the
-        // raw manifest (`*`) never matches the lockfile (`link:...`). With
-        // a `pnpmfileChecksum` recorded — i.e. the lockfile was produced
-        // by a hook-exporting pnpmfile — trust the local spec instead of
-        // re-resolving on every install. Mirrors pnpm, which re-runs the
-        // hook and reports "Already up to date".
-        let manifest = make_manifest(&[("@scope/api", "*")]);
-        let mut graph = make_graph(&[(
-            "@scope/api",
-            "link:../api/dist",
-            "@scope/api@link:../api/dist",
-        )]);
-        graph.pnpmfile_checksum = Some("sha256-deadbeef".into());
-        assert_eq!(
-            graph.check_drift(&manifest, &OverrideMap::new(), &[], &BTreeMap::new()),
-            DriftStatus::Fresh
-        );
-    }
-
-    #[test]
-    fn stale_when_link_importer_spec_has_no_pnpmfile_checksum() {
-        // Without a recorded pnpmfileChecksum there's no hook to attribute
-        // the link to, so a `link:` importer spec the manifest doesn't
-        // contain is genuine drift (e.g. the user hand-edited the lockfile
-        // or repointed a dep) and must re-resolve.
-        let manifest = make_manifest(&[("@scope/api", "*")]);
-        let graph = make_graph(&[(
-            "@scope/api",
-            "link:../api/dist",
-            "@scope/api@link:../api/dist",
-        )]);
-        assert!(matches!(
-            graph.check_drift(&manifest, &OverrideMap::new(), &[], &BTreeMap::new()),
-            DriftStatus::Stale { .. }
-        ));
-    }
-
-    #[test]
-    fn stale_when_manifest_link_repointed_even_with_pnpmfile_checksum() {
-        // The hook exemption only covers a *non-local* manifest range the
-        // hook turned into a link. A user-authored `link:` that changed
-        // target stays a local spec on the manifest side, so the gate
-        // (`!is_local_source_spec(spec)`) keeps it detectable and forces a
-        // re-resolve rather than silently trusting a stale link.
-        let manifest = make_manifest(&[("@scope/api", "link:../api/old")]);
-        let mut graph = make_graph(&[(
-            "@scope/api",
-            "link:../api/new",
-            "@scope/api@link:../api/new",
-        )]);
-        graph.pnpmfile_checksum = Some("sha256-deadbeef".into());
-        assert!(matches!(
-            graph.check_drift(&manifest, &OverrideMap::new(), &[], &BTreeMap::new()),
-            DriftStatus::Stale { .. }
-        ));
-    }
-
-    #[test]
     fn fresh_when_importer_peer_dependency_is_recorded_as_dependency() {
         let mut manifest = make_manifest(&[]);
         manifest
@@ -2128,6 +2147,87 @@ mod drift_tests {
             DriftStatus::Stale { reason } => assert!(reason.contains("react-router-dom")),
             DriftStatus::Fresh => panic!("an incompatible retained peer must be stale"),
         }
+    }
+
+    /// The two projects of a pnpm workspace whose member `editor` depends on
+    /// `rows`, each `(name, specifier)` of its `dependencies`.
+    fn pnpm_workspace(rows: &[(&str, &str)]) -> LockfileGraph {
+        let mut graph = make_graph(&[]);
+        let rows = rows.iter().map(|(name, spec)| DirectDep {
+            name: (*name).into(),
+            dep_path: format!("{name}@1.0.0"),
+            dep_type: DepType::Production,
+            specifier: Some((*spec).into()),
+        });
+        graph.importers.insert("editor".into(), rows.collect());
+        graph
+    }
+
+    fn pnpm_drift(graph: &LockfileGraph, member: &PackageJson) -> DriftStatus {
+        let projects = [
+            (".".to_string(), make_manifest(&[])),
+            ("editor".to_string(), member.clone()),
+        ];
+        graph.check_drift_workspace_for_kind(
+            Projects::unlinked(&projects),
+            &graph.overrides,
+            &[],
+            &BTreeMap::new(),
+            true,
+            LockfileKind::Pnpm,
+        )
+    }
+
+    /// pnpm replaces the range of a project's own peer with an override's, and
+    /// turns one that is no range into a dependency, over the project's
+    /// `devDependencies`. It installs an optional own peer as well.
+    #[test]
+    fn a_projects_own_peer_is_recorded_as_its_override_says() {
+        let mut member = make_manifest(&[]);
+        for name in ["ranged", "linked"] {
+            member.peer_dependencies.insert(name.into(), "*".into());
+        }
+        member.dev_dependencies.insert("linked".into(), "^1".into());
+        let optional = serde_json::json!({ "ranged": { "optional": true } });
+        member.extra.insert("peerDependenciesMeta".into(), optional);
+        let rows = [("linked", "link:../vendor/linked"), ("ranged", "^1.2.0")];
+        let mut graph = pnpm_workspace(&rows);
+        graph.overrides.insert("ranged".into(), "^1.2.0".into());
+        let linked = "link:vendor/linked";
+        graph.overrides.insert("linked".into(), linked.into());
+        assert_eq!(pnpm_drift(&graph, &member), DriftStatus::Fresh);
+
+        member.peer_dependencies.remove("ranged");
+        let DriftStatus::Stale { reason } = pnpm_drift(&graph, &member) else {
+            panic!("a row no declaration explains must be stale");
+        };
+        assert_eq!(reason, "editor: manifest removed ranged");
+    }
+
+    #[test]
+    fn an_optional_dependency_without_a_row_can_count_as_unresolved() {
+        let mut member = make_manifest(&[("kept", "^1.0.0")]);
+        member
+            .optional_dependencies
+            .insert("private".into(), "^1".into());
+        let mut graph = pnpm_workspace(&[("kept", "^1.0.0")]);
+        assert_ne!(pnpm_drift(&graph, &member), DriftStatus::Fresh);
+
+        let projects = [("editor".to_string(), member.clone())];
+        assert!(graph.skip_unresolved_optionals(&projects));
+        assert_eq!(pnpm_drift(&graph, &member), DriftStatus::Fresh);
+
+        member.dependencies.insert("added".into(), "^1".into());
+        assert_ne!(pnpm_drift(&graph, &member), DriftStatus::Fresh);
+    }
+
+    #[test]
+    fn retaining_the_projects_drops_one_that_is_gone() {
+        let mut graph = pnpm_workspace(&[]);
+        let projects = [(".".to_string(), make_manifest(&[]))];
+        assert!(graph.retain_projects(&projects));
+        assert_eq!(graph.importers.keys().collect::<Vec<_>>(), ["."]);
+        assert!(!graph.retain_projects(&projects));
     }
 
     // Regression: when a user explicitly pinned a dep that also happens
@@ -4083,6 +4183,28 @@ mod drift_tests {
             DriftStatus::Stale { reason } => assert!(reason.contains("ms@2.1.3"), "{reason}"),
             other => panic!("expected stale on moved path, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_bun_lockfile_leaves_out_a_patch_that_matches_no_package() {
+        let mut graph = LockfileGraph::default();
+        let declares = |graph: &LockfileGraph| {
+            graph.check_patched_dependencies_drift(
+                LockfileKind::Bun,
+                &map(&[("ms@2.1.3", "patches/ms@2.1.3.patch")]),
+                &map(&[("ms@2.1.3", "abc123")]),
+            )
+        };
+        assert_eq!(declares(&graph), DriftStatus::Fresh);
+        graph.packages.insert(
+            "ms@2.1.3".to_string(),
+            LockedPackage {
+                name: "ms".to_string(),
+                version: "2.1.3".to_string(),
+                ..Default::default()
+            },
+        );
+        assert!(matches!(declares(&graph), DriftStatus::Stale { .. }));
     }
 }
 

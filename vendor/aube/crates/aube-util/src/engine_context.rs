@@ -429,6 +429,12 @@ pub struct EngineContext {
     /// Refusing it is the default.
     pub frozen_accepts_local_drift: bool,
 
+    /// `--frozen-lockfile` takes an optional dependency that a `pnpm-lock.yaml` has
+    /// no row for as one pnpm could not resolve, and installs without it. pnpm
+    /// leaves such a dependency out of the lockfile and has accepted the result
+    /// since 11.28.0 and 12.6.0.
+    pub frozen_skips_unresolved_optionals: bool,
+
     /// The ways the project's package manager may select among the overrides
     /// that match one dependency, which decide the specifier its lockfile
     /// records. Every pnpm's when no version is known, as any may have written
@@ -800,6 +806,7 @@ impl Default for EngineContext {
             global_pnpmfile_duplicate_hashed: true,
             list_covers_workspace: true,
             frozen_accepts_local_drift: false,
+            frozen_skips_unresolved_optionals: false,
             override_selections: &crate::overrides::OverrideSelection::ALL,
             npmrc_lists_verbatim: false,
             workspace_npmrc: WorkspaceNpmrc::RootBeneathMember,

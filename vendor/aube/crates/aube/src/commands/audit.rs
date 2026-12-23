@@ -911,16 +911,27 @@ async fn write_fix_lockfile_update(
     }
     let workspace_catalogs = super::load_workspace_catalogs(cwd)?;
     let kind = super::lockfile_kind_for_write(cwd)?;
-    let mut resolver =
-        super::build_resolver(&root, &root_manifest, workspace_catalogs, None, kind)?
-            .with_project_root(cwd.to_path_buf())
-            .with_workspace_member_importers(project_paths)
-            .with_vulnerable_ranges(vulnerable_ranges.clone());
+    let resolver = super::build_resolver(&root, &root_manifest, workspace_catalogs, None, kind)?
+        .with_project_root(cwd.to_path_buf())
+        .with_workspace_member_importers(project_paths)
+        .with_vulnerable_ranges(vulnerable_ranges.clone());
+    let pnpmfile_flags = crate::pnpmfile::PnpmfileFlags::default();
+    let (mut resolver, hooks) = super::ResolveHooks::attach(
+        resolver,
+        &root,
+        &pnpmfile_flags,
+        Some(graph),
+        &root_manifest,
+    )
+    .await?;
     let mut new_graph = resolver
         .resolve_workspace(&resolved, Some(graph), &project_versions)
         .await
         .map_err(miette::Report::new)
         .wrap_err("failed to resolve audit fixes")?;
+    hooks
+        .finish(resolver, &root, &root_manifest, &mut new_graph)
+        .await?;
 
     let after = resolved_versions_by_name(&new_graph, filter, no_optional, &vulnerable_names);
     let remaining: Vec<Row> = rows
@@ -962,7 +973,7 @@ async fn write_fix_lockfile_update(
         } else {
             &root_manifest
         },
-        &Default::default(),
+        &pnpmfile_flags,
     )
     .await?;
     super::write_and_log_lockfile(cwd, &new_graph, output_manifest)?;

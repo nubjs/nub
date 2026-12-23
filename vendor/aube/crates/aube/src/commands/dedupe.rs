@@ -126,11 +126,16 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
                 resolver = resolver.with_manifest_preferences(projects.iter().map(|(_, m)| m));
             }
         }
-        let graph = resolver
+        let locked = existing.as_ref().map(|(graph, _)| graph);
+        let (mut resolver, hooks) =
+            super::ResolveHooks::attach(resolver, &cwd, &Default::default(), locked, project)
+                .await?;
+        let mut graph = resolver
             .resolve_workspace(projects, None, &ws_package_versions)
             .await
             .map_err(miette::Report::new)
             .wrap_err("failed to resolve dependencies")?;
+        hooks.finish(resolver, &cwd, project, &mut graph).await?;
 
         total += graph.packages.len();
         let existing_graph = existing.as_ref().map(|(g, kind)| (g, *kind));

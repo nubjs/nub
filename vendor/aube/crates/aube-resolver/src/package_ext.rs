@@ -119,6 +119,34 @@ pub(crate) fn is_database_peer(
     })
 }
 
+/// The selector of the first of `extensions` that adds something to a locked package
+/// whose entry doesn't have it. This is how a changed extension shows in a lockfile
+/// that records no checksum of them.
+pub fn unapplied_extension<'a>(
+    graph: &LockfileGraph,
+    extensions: &'a [PackageExtension],
+) -> Option<&'a str> {
+    let unapplied = |extension: &&PackageExtension| {
+        graph.packages.values().any(|pkg| {
+            let declares = |name: &String| {
+                pkg.declared_dependencies.contains_key(name) || pkg.dependencies.contains_key(name)
+            };
+            package_selector_matches(&extension.selector, pkg.registry_name(), &pkg.version)
+                && !(extension.dependencies.keys().all(declares)
+                    && extension.optional_dependencies.keys().all(declares)
+                    && (pkg.local_source.is_some()
+                        || extension
+                            .peer_dependencies
+                            .keys()
+                            .all(|peer| pkg.peer_dependencies.contains_key(peer))))
+        })
+    };
+    extensions
+        .iter()
+        .find(unapplied)
+        .map(|extension| extension.selector.as_str())
+}
+
 fn extend_missing<K, V>(target: &mut BTreeMap<K, V>, additions: &BTreeMap<K, V>)
 where
     K: Ord + Clone,

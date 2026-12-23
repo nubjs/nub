@@ -9,7 +9,7 @@
 
 use crate::PackageExtension;
 use crate::local_source::{LocalManifest, read_local_manifest};
-use crate::package_ext::apply_package_extensions_to_deps;
+use crate::package_ext::{apply_package_extensions_to_deps, package_selector_matches};
 use crate::semver_util::{is_semver_range, strip_alias_prefix, version_satisfies};
 use aube_lockfile::{LocalSource, LockedPackage, LockfileGraph};
 use aube_util::overrides::OverrideMap;
@@ -195,7 +195,28 @@ fn package_drift(
         .keys()
         .chain(peer_dependencies_meta.keys())
         .collect();
-    if let Some(reason) = peer_drift(pkg, &peer_dependencies, &peer_dependencies_meta, overridden) {
+    // pnpm gives a local package an extension's peers and optional dependencies as well, and
+    // records them. A resolve here gives them to registry packages only, so they may be missing.
+    let extensions: Vec<&PackageExtension> = context
+        .package_extensions
+        .iter()
+        .filter(|extension| {
+            package_selector_matches(&extension.selector, pkg.registry_name(), &version)
+        })
+        .collect();
+    let added_peer = |name: &str| {
+        extensions.iter().any(|extension| {
+            extension.peer_dependencies.contains_key(name)
+                || extension.peer_dependencies_meta.contains_key(name)
+        }) || is_peer_types(name, &peer_dependencies)
+    };
+    if let Some(reason) = peer_drift(
+        pkg,
+        &peer_dependencies,
+        &peer_dependencies_meta,
+        overridden,
+        added_peer,
+    ) {
         return Some(reason);
     }
 
@@ -256,17 +277,36 @@ fn package_drift(
                 && !peers.contains(name)
                 && !overridden.contains(*name)
                 && !context.ignored_optional.contains(*name)
+                && !pkg.peer_dependencies.contains_key(*name)
+                && !pkg.peer_dependencies_meta.contains_key(*name)
+                && !extensions
+                    .iter()
+                    .any(|extension| extension.optional_dependencies.contains_key(*name))
         })
         .map(|name| format!("manifest removes {name}"))
 }
 
+/// Whether `name` is the types package of one of `peers`: `@types/react` of `react`,
+/// `@types/babel__core` of `@babel/core`. pnpm 12's `addMissingPeerTypes` records it as an
+/// optional peer of every package that doesn't declare it.
+fn is_peer_types(name: &str, peers: &BTreeMap<String, String>) -> bool {
+    name.strip_prefix("@types/").is_some_and(|types| {
+        peers.keys().any(|peer| match peer.strip_prefix('@') {
+            Some(scoped) => scoped.replacen('/', "__", 1) == types,
+            None => peer == types,
+        })
+    })
+}
+
 /// Peers resolve against the dependent, so only their declarations are compared: the range
-/// (`*` for a peer named in the metadata alone) and whether it is optional.
+/// (`*` for a peer named in the metadata alone) and whether it is optional. The lockfile may hold
+/// an `added` one that the manifest doesn't declare.
 fn peer_drift(
     pkg: &LockedPackage,
     declared: &BTreeMap<String, String>,
     meta: &BTreeMap<String, aube_lockfile::PeerDepMeta>,
     overridden: &BTreeSet<String>,
+    added: impl Fn(&str) -> bool,
 ) -> Option<String> {
     let names: BTreeSet<&String> = declared
         .keys()
@@ -289,6 +329,7 @@ fn peer_drift(
             .or_else(|| pkg.peer_dependencies_meta.contains_key(name).then_some("*"));
         match (range, locked) {
             (Some(_), None) => Some(format!("peer dependency {name} was added")),
+            (None, _) if added(name) => None,
             (None, _) => Some(format!("peer dependency {name} was removed")),
             (Some(range), Some(locked))
                 if range != locked
@@ -392,6 +433,17 @@ mod tests {
         workspace: &[&str],
         edit: impl FnOnce(&mut LockfileGraph),
     ) -> Option<String> {
+        drift_with(&[], manifest, locked, overrides, workspace, edit)
+    }
+
+    fn drift_with(
+        package_extensions: &[PackageExtension],
+        manifest: &str,
+        locked: &[(&str, &str)],
+        overrides: &[(&str, &str)],
+        workspace: &[&str],
+        edit: impl FnOnce(&mut LockfileGraph),
+    ) -> Option<String> {
         static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let root = std::env::temp_dir().join(format!(
             "aube-local-drift-{}-{}",
@@ -421,7 +473,7 @@ mod tests {
             .collect();
         let context = LocalDependencyContext {
             project_root: &root,
-            package_extensions: &[],
+            package_extensions,
             overrides: &overrides,
             ignored_optional: &BTreeSet::new(),
             workspace_packages: &workspace.iter().map(ToString::to_string).collect(),
@@ -508,6 +560,44 @@ mod tests {
             },
         );
         assert!(moved.unwrap().contains("a: manifest says file:../other"));
+    }
+
+    #[test]
+    fn what_pnpm_adds_to_a_local_package_is_not_drift() {
+        let extension = PackageExtension {
+            selector: "dep".into(),
+            peer_dependencies: [("host".to_string(), "^1.0.0".to_string())].into(),
+            optional_dependencies: [("extra".to_string(), "^1.0.0".to_string())].into(),
+            ..Default::default()
+        };
+        let against = |extensions: &[PackageExtension], types: &str| {
+            drift_with(
+                extensions,
+                r#"{"peerDependencies":{"@acme/p":"*"}}"#,
+                &[("host", "1.2.0")],
+                &[],
+                &[],
+                |graph| {
+                    let dep = graph.packages.get_mut("dep@file+x").unwrap();
+                    dep.optional_dependencies
+                        .insert("extra".into(), "1.0.0".into());
+                    for (name, range) in [("@acme/p", "*"), (types, "*"), ("host", "^1.0.0")] {
+                        dep.peer_dependencies.insert(name.into(), range.into());
+                    }
+                    let optional = aube_lockfile::PeerDepMeta { optional: true };
+                    dep.peer_dependencies_meta.insert(types.into(), optional);
+                },
+            )
+        };
+        let extended = std::slice::from_ref(&extension);
+        assert_eq!(against(extended, "@types/acme__p"), None);
+        let undeclared = against(extended, "@types/acme__q").unwrap();
+        assert!(
+            undeclared.contains("@types/acme__q was removed"),
+            "{undeclared}"
+        );
+        let unextended = against(&[], "@types/acme__p").unwrap();
+        assert!(unextended.contains("host was removed"), "{unextended}");
     }
 
     /// A false positive re-resolves on every install and fails every frozen one, so each

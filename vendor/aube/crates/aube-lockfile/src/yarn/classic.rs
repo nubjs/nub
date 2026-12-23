@@ -124,7 +124,7 @@ pub(super) fn parse_classic_str(
         // What follows `#` in `resolved` is an archive's SHA-1, but a git
         // source's commit.
         let (is_archive, in_repository) = match &local_source {
-            None => (true, false),
+            None | Some(LocalSource::Tarball(_)) => (true, false),
             Some(LocalSource::RemoteTarball(tarball)) => (!tarball.git_hosted, tarball.git_hosted),
             Some(source) => (false, matches!(source, LocalSource::Git(_))),
         };

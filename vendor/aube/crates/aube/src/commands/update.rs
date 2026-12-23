@@ -1107,28 +1107,6 @@ impl<'a> Update<'a> {
             }
         }
 
-        // Wire the pnpmfile in so `readPackage` applies during an update too, and
-        // `afterAllResolved` gets to rewrite the graph before it is written: the
-        // install that follows finds the lockfile fresh and runs neither.
-        let pnpmfile_paths = self.pnpmfile.resolve(&self.root)?.ordered();
-        // The importer ids count only when there is no lockfile at all, where an
-        // empty list means the root.
-        super::run_pnpmfile_pre_resolution(
-            &pnpmfile_paths,
-            &self.root,
-            self.lockfile.as_ref(),
-            &self.manifest,
-            &[],
-        )
-        .await?;
-        let (read_package_host, read_package_forwarders) =
-            match crate::pnpmfile::ReadPackageHostChain::spawn(&pnpmfile_paths, &self.root)
-                .await
-                .wrap_err("failed to start pnpmfile readPackage host")?
-            {
-                Some((h, f)) => (Some(h), f),
-                None => (None, Vec::new()),
-            };
         let mut locked_gate = super::with_settings_ctx(&self.root, |ctx| {
             let policy = LockedPolicy::resolve(ctx)?;
             let mode = super::global_network_mode();
@@ -1142,13 +1120,21 @@ impl<'a> Update<'a> {
                 |_| None,
             ))
         })?;
-        let mut resolver = super::build_resolver(
+        let resolver = super::build_resolver(
             &self.root,
             &self.manifest,
             catalogs,
             args.ignore_scripts,
             self.lockfile_kind,
         )?;
+        let (mut resolver, hooks) = super::ResolveHooks::attach(
+            resolver,
+            &self.root,
+            &self.pnpmfile,
+            self.lockfile.as_ref(),
+            &self.manifest,
+        )
+        .await?;
         // npm forgets the lockfile where nothing is named, and otherwise moves a
         // package up or not at all.
         if aube_util::engine_context().npm_release_age
@@ -1156,10 +1142,6 @@ impl<'a> Update<'a> {
             && let Some(locked) = &self.lockfile
         {
             resolver = resolver.with_kept_versions(locked);
-        }
-        if let Some(host) = read_package_host {
-            resolver = resolver
-                .with_read_package_hook(Box::new(host) as Box<dyn aube_resolver::ReadPackageHook>);
         }
         // A project with a lockfile of its own needs the members too: a
         // `workspace:<name>@<range>` alias is rewritten to its target's directory
@@ -1283,17 +1265,9 @@ impl<'a> Update<'a> {
                 .collect();
             super::warn_age_gated_updates(&blocked_updates);
         }
-        drop(resolver);
-        // Drain the readPackage stderr forwarders so resolve-time `ctx.log`
-        // records flush to stdout before afterAllResolved emits its own.
-        crate::pnpmfile::ReadPackageHostChain::drain_forwarders(read_package_forwarders).await;
-        crate::pnpmfile::run_after_all_resolved_chain(
-            &pnpmfile_paths,
-            &self.root,
-            &self.manifest,
-            &mut graph,
-        )
-        .await?;
+        hooks
+            .finish(resolver, &self.root, &self.manifest, &mut graph)
+            .await?;
         if is_workspace_root(&self.root) {
             install::link_projects_of_update(&self.root, &mut graph)?;
             if let Some(locked) = self.lockfile.clone() {
@@ -1302,7 +1276,7 @@ impl<'a> Update<'a> {
         }
         // The last things that can refuse the result, so nothing is written yet.
         locked_gate.pass(Some(&graph)).await?;
-        crate::patches::record_patches_on_graph(&self.root, &mut graph)?;
+        crate::patches::record_patches_on_graph(&self.root, &mut graph, self.lockfile_kind)?;
 
         // A `strict` catalog can still refuse one.
         let mut saving = CatalogSaving::load(

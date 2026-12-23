@@ -127,12 +127,37 @@ pub(super) fn restore(graph: &mut LockfileGraph, lockfile_dir: &Path, plain_rang
             Some((importer.clone(), PackageJson::from_path(&path).ok()?))
         })
         .collect();
+    let projects = Projects {
+        root: lockfile_dir,
+        manifests: &manifests,
+        read: &|path| PackageJson::from_path(path).ok(),
+    };
+    graph.restore_excluded_links(projects, plain_ranges);
+}
+
+impl LockfileGraph {
+    /// Puts the links that `excludeLinksFromLockfile` leaves out of a pnpm lockfile
+    /// back as `projects` declare them. The reader did so from the files on disk, and
+    /// a pnpmfile's `readPackage` can add, change or remove one.
+    pub fn restore_excluded_links(&mut self, projects: Projects<'_>, plain_ranges: PlainRanges) {
+        if self.settings.exclude_links_from_lockfile {
+            add_links(self, projects, plain_ranges);
+        }
+    }
+}
+
+fn add_links(graph: &mut LockfileGraph, projects: Projects<'_>, plain_ranges: PlainRanges) {
+    let Projects {
+        root: lockfile_dir,
+        manifests,
+        ..
+    } = projects;
     let overrides = aube_util::overrides::compile(&graph.overrides);
     let selections = aube_util::engine_context().override_selections;
     let precedence = SectionPrecedence::Pnpm;
     // Reads every project where each has a lockfile, so only a dependency without a row
     // that doesn't say itself where it leads comes to need it.
-    let workspace = LazyCell::new(|| Workspace::around(lockfile_dir, &manifests));
+    let workspace = LazyCell::new(|| Workspace::around(lockfile_dir, manifests));
     let blocks = LazyCell::new(|| {
         let projects = Projects {
             root: &workspace.root,
@@ -147,15 +172,32 @@ pub(super) fn restore(graph: &mut LockfileGraph, lockfile_dir: &Path, plain_rang
     });
     let outside = Blocks::default();
 
-    for (importer, manifest) in &manifests {
+    for (importer, manifest) in manifests {
         let project = crate::project_ident(importer, manifest, selections[0]);
-        let declared = crate::declared_dependencies(
+        let declared: Vec<_> = crate::declared_dependencies(
             manifest,
             &graph.ignored_optional_dependencies,
             precedence,
             |_| false,
-        );
-        let deps = graph.importers.get_mut(importer).expect("an importer");
+        )
+        .collect();
+        let Some(deps) = graph.importers.get_mut(importer) else {
+            continue;
+        };
+        deps.retain(|dep| {
+            let specifier = dep.specifier.as_deref();
+            let recorded = |it: &&str| is_recorded(&graph.catalogs, &dep.name, it);
+            let Some(specifier) = specifier.filter(|it| !recorded(it)) else {
+                return true;
+            };
+            let target = graph.packages.get(&dep.dep_path);
+            !matches!(
+                target.map(|it| &it.local_source),
+                Some(Some(LocalSource::Link(_)))
+            ) || declared
+                .iter()
+                .any(|(name, it, _)| **name == dep.name && *it == specifier)
+        });
         for (name, specifier, dep_type) in declared {
             if deps.iter().any(|dep| dep.name == *name) {
                 continue;

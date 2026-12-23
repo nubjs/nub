@@ -6174,3 +6174,48 @@ proptest::proptest! {
         proptest::prop_assert_eq!(rows, ["is-number"], "{}", spec);
     }
 }
+
+/// Three entries npm reads without a word: a directory it stopped linking, a git
+/// dependency whose manifest has no version, and a version 1 entry whose `resolved`
+/// is `false`.
+#[test]
+fn entries_npm_accepts_do_not_stop_the_lockfile_from_being_read() {
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let content = r#"{
+  "name": "root",
+  "lockfileVersion": 3,
+  "packages": {
+    "": { "name": "root", "dependencies": { "repo": "github:acme/repo" } },
+    "node_modules/repo": { "resolved": "git+ssh://git@github.com/acme/repo.git#COMMIT" },
+    "old/member": { "version": "1.0.0", "extraneous": true }
+  }
+}"#;
+    std::fs::write(tmp.path(), content.replace("COMMIT", commit)).unwrap();
+    let graph = parse(tmp.path()).unwrap();
+    let packages: Vec<(&str, &str)> = graph
+        .packages
+        .values()
+        .map(|package| (package.name.as_str(), package.version.as_str()))
+        .collect();
+    assert_eq!(packages, [("repo", "0.0.0")]);
+
+    let content = r#"{
+  "name": "root",
+  "lockfileVersion": 1,
+  "dependencies": {
+    "lib": {
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/lib/-/lib-1.0.0.tgz",
+      "dependencies": { "inner": { "version": "2.0.0", "resolved": false, "bundled": true } }
+    }
+  }
+}"#;
+    std::fs::write(tmp.path(), content).unwrap();
+    let manifest = aube_manifest::PackageJson {
+        dependencies: [("lib".to_string(), "^1.0.0".to_string())].into(),
+        ..Default::default()
+    };
+    let graph = super::read::parse(tmp.path(), &manifest).unwrap();
+    assert_eq!(graph.importers["."][0].dep_path, "lib@1.0.0");
+}

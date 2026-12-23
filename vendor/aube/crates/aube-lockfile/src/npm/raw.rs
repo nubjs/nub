@@ -43,8 +43,10 @@ pub(super) struct RawNpmLegacyLockfile {
 pub(super) struct RawNpmLegacyDep {
     #[serde(default)]
     pub(super) version: Option<String>,
+    /// The tarball's URL, or `false` where npm 5 took the package out of its
+    /// parent's tarball.
     #[serde(default)]
-    pub(super) resolved: Option<String>,
+    pub(super) resolved: Option<serde_json::Value>,
     /// sha512 (npm 5.1+/6), sha1 (npm 5.0), or ABSENT (npm ≤4 / npm 3).
     /// aube's store verifies sha512, so a missing/sha1 hash is recovered
     /// at install time: a `None` integrity is filled from the streaming
@@ -72,6 +74,12 @@ pub(super) struct RawNpmLegacyDep {
     // and the v2/v3 pipeline classifies dev/optional from the root
     // manifest sections — not from per-entry flags — so capturing them
     // here would have no place to flow. See `lift_legacy_to_packages`.
+}
+
+impl RawNpmLegacyDep {
+    pub(super) fn is_bundled(&self) -> bool {
+        self.bundled || self.resolved == Some(serde_json::Value::Bool(false))
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

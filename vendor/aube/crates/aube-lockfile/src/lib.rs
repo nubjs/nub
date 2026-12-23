@@ -1,4 +1,5 @@
 pub mod bun;
+mod declared;
 pub mod dep_path_filename;
 mod detect;
 mod drift;
@@ -23,13 +24,16 @@ pub use drift::DriftStatus;
 pub use io::{
     Error, LockfileKind, ParseOptions, aube_lock_filename, build_canonical_map,
     detect_existing_lockfile_kind, lockfile_to_read, parse_for_import, parse_json, parse_lockfile,
-    parse_lockfile_with_kind, parse_lockfile_with_kind_and_options, pnpm_lock_filename,
-    read_lockfile, records_trusted_dependencies, rewrite_lockfile_as, sync_trusted_dependencies,
-    write_lockfile, write_lockfile_as, write_lockfile_preserving_existing,
+    parse_lockfile_for_projects, parse_lockfile_with_kind, parse_lockfile_with_kind_and_options,
+    pnpm_lock_filename, read_lockfile, records_trusted_dependencies, rewrite_lockfile_as,
+    sync_trusted_dependencies, write_lockfile, write_lockfile_as,
+    write_lockfile_preserving_existing,
 };
 pub(crate) use io::{atomic_write_lockfile, current_git_branch};
 pub use merge::{MergeReport, merge_branch_lockfiles, merge_conflicted_lockfile};
-pub use override_blocks::{Projects, project_blocks, project_ident, without_peers};
+pub use override_blocks::{
+    Projects, linked_directories, project_blocks, project_ident, without_peers,
+};
 pub use projects::{ProjectFold, locked_key};
 pub use source::{
     GitSource, HostedGit, HostedGitHost, LocalSource, RemoteTarballSource, git_commits_match,
@@ -1634,6 +1638,16 @@ impl LockfileGraph {
         &self,
         roots: impl IntoIterator<Item = &'a str>,
     ) -> std::collections::HashSet<String> {
+        self.closure_along(roots, |_, _| true)
+    }
+
+    /// [`Self::transitive_closure`] along the edges `follow` accepts, given the
+    /// package and the dependency's name.
+    fn closure_along<'a>(
+        &self,
+        roots: impl IntoIterator<Item = &'a str>,
+        follow: impl Fn(&LockedPackage, &str) -> bool,
+    ) -> std::collections::HashSet<String> {
         let mut reachable: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
         for root in roots {
@@ -1650,6 +1664,9 @@ impl LockfileGraph {
             for (child_name, child_version) in
                 pkg.dependencies.iter().chain(&pkg.optional_dependencies)
             {
+                if !follow(pkg, child_name) {
+                    continue;
+                }
                 // Resolve across reader conventions (yarn full dep_path,
                 // npm/pnpm tail, git/tarball URL); `None` = edge outside the
                 // graph, skip. A raw `name@tail` reconstruction doubled the

@@ -211,12 +211,16 @@ pub struct InstallState {
     /// then credits it with the root alone, which every install links.
     #[serde(default)]
     pub workspace_selection_recorded: bool,
-    /// The install took a `--frozen-lockfile` that a plain install would update,
-    /// say for a local package, a field that earlier versions didn't write, or an
-    /// [unlinked member](aube_lockfile::UnlinkedMember). The next one must not
-    /// warm-skip, so that it does.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub local_drift_accepted: bool,
+    /// The install took a `--frozen-lockfile` that a plain install would update, say
+    /// for a range or a local package that changed, a field that earlier versions
+    /// didn't write, or an [unlinked member](aube_lockfile::UnlinkedMember). The next
+    /// one must not warm-skip, so that it does.
+    #[serde(
+        default,
+        alias = "local_drift_accepted",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub lockfile_behind: bool,
     /// The versions in the lockfile passed the project's `minimumReleaseAge` and
     /// `trustPolicy`. Without it, say after `--trust-lockfile` or an older version,
     /// an install that has to check them doesn't stop at an unchanged tree.
@@ -295,8 +299,12 @@ struct FreshnessState {
     workspace_selection: Option<BTreeSet<String>>,
     #[serde(default)]
     workspace_selection_recorded: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    local_drift_accepted: bool,
+    #[serde(
+        default,
+        alias = "local_drift_accepted",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    lockfile_behind: bool,
     /// See [`InstallState::locked_versions_checked`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     locked_versions_checked: bool,
@@ -453,7 +461,7 @@ impl From<&InstallState> for FreshnessState {
             advisory_vetting_owed: state.advisory_vetting_owed,
             workspace_selection: state.workspace_selection.clone(),
             workspace_selection_recorded: state.workspace_selection_recorded,
-            local_drift_accepted: state.local_drift_accepted,
+            lockfile_behind: state.lockfile_behind,
             locked_versions_checked: state.locked_versions_checked,
             optional_engines: state.optional_engines.clone(),
             local_archive_integrity: state.local_archive_integrity.clone(),
@@ -872,7 +880,7 @@ fn check_needs_install_compute(
         ));
     }
     // Only an install writes the lockfile again. One that links such a member and
-    // leaves the lockfile alone records it as `local_drift_accepted`.
+    // leaves the lockfile alone records it as `lockfile_behind`.
     if cli_flags.is_some()
         && let Some(layout) = &state.layout
         && layout.links_revision < 5
@@ -967,7 +975,7 @@ fn check_needs_install_compute(
     }
 
     // Only the install path: the tree is what a frozen install was asked for.
-    if cli_flags.is_some() && state.local_drift_accepted {
+    if cli_flags.is_some() && state.lockfile_behind {
         return Some("a frozen install accepted a lockfile this one updates".into());
     }
 
@@ -1509,8 +1517,8 @@ pub struct WriteStateInput<'a> {
     pub advisory_vetting_owed: bool,
     /// See [`InstallState::workspace_selection`].
     pub workspace_selection: Option<BTreeSet<String>>,
-    /// See [`InstallState::local_drift_accepted`].
-    pub local_drift_accepted: bool,
+    /// See [`InstallState::lockfile_behind`].
+    pub lockfile_behind: bool,
     /// See [`InstallState::locked_versions_checked`].
     pub locked_versions_checked: bool,
     /// See [`InstallState::optional_engines`].
@@ -1531,7 +1539,7 @@ pub fn write_state(project_dir: &Path, input: WriteStateInput<'_>) -> Result<(),
         deferred_dep_builds,
         advisory_vetting_owed,
         workspace_selection,
-        local_drift_accepted,
+        lockfile_behind,
         locked_versions_checked,
         optional_engines,
     } = input;
@@ -1610,7 +1618,7 @@ pub fn write_state(project_dir: &Path, input: WriteStateInput<'_>) -> Result<(),
         advisory_vetting_owed,
         workspace_selection,
         workspace_selection_recorded: true,
-        local_drift_accepted,
+        lockfile_behind,
         locked_versions_checked,
         optional_engines,
         local_archive_integrity: Some(local_archive_integrity),
@@ -3732,7 +3740,7 @@ mod tests {
             advisory_vetting_owed: false,
             workspace_selection: None,
             workspace_selection_recorded: true,
-            local_drift_accepted: false,
+            lockfile_behind: false,
             locked_versions_checked: false,
             optional_engines: Some(BTreeMap::new()),
             local_archive_integrity: Some(BTreeMap::new()),
@@ -4394,7 +4402,7 @@ mod tests {
             advisory_vetting_owed: false,
             workspace_selection: None,
             workspace_selection_recorded: true,
-            local_drift_accepted: false,
+            lockfile_behind: false,
             locked_versions_checked: false,
             optional_engines: Some(BTreeMap::new()),
             local_archive_integrity: Some(BTreeMap::new()),
@@ -4455,7 +4463,7 @@ mod tests {
             advisory_vetting_owed: false,
             workspace_selection: None,
             workspace_selection_recorded: true,
-            local_drift_accepted: false,
+            lockfile_behind: false,
             locked_versions_checked: false,
             optional_engines: Some(BTreeMap::new()),
             local_archive_integrity: Some(BTreeMap::new()),
@@ -4511,7 +4519,7 @@ mod tests {
             advisory_vetting_owed: true,
             workspace_selection: None,
             workspace_selection_recorded: true,
-            local_drift_accepted: false,
+            lockfile_behind: false,
             locked_versions_checked: false,
             optional_engines: Some(BTreeMap::new()),
             local_archive_integrity: Some(BTreeMap::new()),
@@ -4832,7 +4840,7 @@ mod tests {
             advisory_vetting_owed: false,
             workspace_selection: None,
             workspace_selection_recorded: true,
-            local_drift_accepted: false,
+            lockfile_behind: false,
             locked_versions_checked: false,
             optional_engines: Some(BTreeMap::new()),
             local_archive_integrity: Some(BTreeMap::new()),
@@ -4904,7 +4912,7 @@ mod tests {
             advisory_vetting_owed: false,
             workspace_selection: None,
             workspace_selection_recorded: true,
-            local_drift_accepted: false,
+            lockfile_behind: false,
             locked_versions_checked: false,
             optional_engines: Some(BTreeMap::new()),
             local_archive_integrity: Some(BTreeMap::new()),
@@ -4991,7 +4999,7 @@ mod tests {
             advisory_vetting_owed: false,
             workspace_selection: None,
             workspace_selection_recorded: true,
-            local_drift_accepted: false,
+            lockfile_behind: false,
             locked_versions_checked: false,
             optional_engines: Some(BTreeMap::new()),
             local_archive_integrity: Some(BTreeMap::new()),
@@ -5057,7 +5065,7 @@ mod tests {
             advisory_vetting_owed: false,
             workspace_selection: None,
             workspace_selection_recorded: true,
-            local_drift_accepted: false,
+            lockfile_behind: false,
             locked_versions_checked: false,
             optional_engines: Some(BTreeMap::new()),
             local_archive_integrity: Some(BTreeMap::new()),
@@ -5267,7 +5275,7 @@ mod tests {
                     deferred_dep_builds: Vec::new(),
                     advisory_vetting_owed: false,
                     workspace_selection: None,
-                    local_drift_accepted: false,
+                    lockfile_behind: false,
                     locked_versions_checked: false,
                     optional_engines: Some(BTreeMap::new()),
                 },
@@ -5383,7 +5391,7 @@ mod tests {
                 advisory_vetting_owed: false,
                 workspace_selection: None,
                 workspace_selection_recorded: true,
-                local_drift_accepted: false,
+                lockfile_behind: false,
                 locked_versions_checked: false,
                 optional_engines: Some(BTreeMap::new()),
                 local_archive_integrity: Some(BTreeMap::new()),

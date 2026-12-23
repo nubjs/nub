@@ -1962,6 +1962,16 @@ fn predates_bun_1_4(version: &str) -> bool {
     node_semver::Version::parse(version).is_ok_and(|bun| (bun.major, bun.minor) < (1, 4))
 }
 
+/// Whether pnpm `version` installs a frozen lockfile without the optional
+/// dependencies it has no row for: 11.28.0 and later pnpm 11, and 12.6 to 12.29. A
+/// range counts as the newest release it can mean.
+fn pnpm_skips_unresolved_optionals(version: &str) -> bool {
+    match node_semver::Version::parse(version) {
+        Ok(v) => matches!((v.major, v.minor), (11, 28..) | (12, 6..30)),
+        Err(_) => declared_pnpm_major() == Some(11),
+    }
+}
+
 /// How the exact pnpm pin `version` selects among overlapping overrides, or
 /// `None` for a range, which pins no one release.
 fn override_selections_of(version: &str) -> Option<&'static [OverrideSelection]> {
@@ -2988,6 +2998,9 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         Some(11) => MemberPick::Pnpm11,
         Some(_) | None => MemberPick::Pnpm10,
     };
+    let frozen_skips_unresolved_optionals = pnpm_version
+        .as_deref()
+        .is_some_and(pnpm_skips_unresolved_optionals);
     // Only a pnpm project's lockfile can hold an older pnpm's selection.
     let override_selections: &'static [OverrideSelection] = match &surface {
         ConfigSurface::PnpmOrFresh => pnpm_version
@@ -3070,6 +3083,7 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         // pnpm 11.28.7 began failing `--frozen-lockfile` when a `file:`
         // package's manifest moved on from the lockfile.
         c.frozen_accepts_local_drift = frozen_accepts_local_drift;
+        c.frozen_skips_unresolved_optionals = frozen_skips_unresolved_optionals;
         c.override_selections = override_selections;
         c.npmrc_lists_verbatim = read_branded_pnpm_config;
         c.workspace_npmrc = workspace_npmrc;
@@ -4439,6 +4453,14 @@ mod tests {
             let read = bun_scopes_overrides(dir.path());
             assert_eq!(read, scoped, "{pin} with {lockfile:?}");
         }
+    }
+
+    #[test]
+    fn unresolved_optionals_are_skipped_by_the_pnpm_releases_that_do() {
+        let skips = ["11.28.0", "11.29.1", "12.6.0", "12.29.0"];
+        let refuses = ["10.34.10", "11.27.1", "12.5.1", "12.30.0", "13.0.0"];
+        assert!(skips.into_iter().all(pnpm_skips_unresolved_optionals));
+        assert!(!refuses.into_iter().any(pnpm_skips_unresolved_optionals));
     }
 
     fn get<'a>(defaults: &'a [(String, String)], key: &str) -> Option<&'a str> {

@@ -372,8 +372,10 @@ mod tests {
             "packages/app/__tests__/fix",
             "packages/skipped",
         ][..];
-        let cases: [(&[&str], &[&str]); 13] = [
+        let cases: [(&[&str], &[&str]); 15] = [
             (&["packages/**"], all),
+            (&["packages/.*"], &["packages/.hidden"]),
+            (&["packages/.*/**"], &["packages/.hidden"]),
             (
                 &["packages/**/__tests__/**"],
                 &["packages/app/__tests__", "packages/app/__tests__/fix"],
@@ -1101,6 +1103,21 @@ mod tests {
         );
         assert!(is_workspace_project_root(dir.path()));
         assert!(find_workspace_packages(dir.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_dot_pattern_matches_hidden_directories_and_not_the_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            &dir.path().join("package.json"),
+            r#"{"workspaces":["examples/.*/*"]}"#,
+        );
+        write(&dir.path().join("examples/.lab/one/package.json"), "{}");
+        write(&dir.path().join("examples/shown/package.json"), "{}");
+        write(&dir.path().join("www/package.json"), "{}");
+
+        let found = find_workspace_packages(dir.path()).unwrap();
+        assert_eq!(names(found), ["one".to_string()].into());
     }
 
     #[test]

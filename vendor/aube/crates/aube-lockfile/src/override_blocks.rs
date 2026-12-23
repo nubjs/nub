@@ -192,8 +192,9 @@ pub fn project_blocks(
 }
 
 /// The directories inside the workspace that `projects` link to and that are none of
-/// them, and those that they link to in turn, by path as from [`directory`].
-fn linked_directories(
+/// them, and those that they link to in turn, with their manifests, by path as from
+/// [`directory`]. npm installs what they declare.
+pub fn linked_directories(
     projects: Projects<'_>,
     precedence: SectionPrecedence,
 ) -> Vec<(String, PackageJson)> {

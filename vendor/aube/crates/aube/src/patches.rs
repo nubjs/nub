@@ -3,9 +3,10 @@
 //!
 //! Patches are stored alongside the project (default `patches/`) and
 //! tracked as `{ "name@version": "patches/name@version.patch" }`.
-//! Sources are merged from Bun's top-level `patchedDependencies`,
-//! `pnpm.patchedDependencies` / `aube.patchedDependencies`, then
-//! workspace-yaml `patchedDependencies`, in that precedence order.
+//! Sources are Bun's top-level `patchedDependencies`, the
+//! `pnpm.patchedDependencies` / `aube.patchedDependencies` of `package.json`,
+//! and the workspace file's. Of the last two, `aube_util::PnpmSettings`
+//! says which one a pnpm project's major reads.
 
 use miette::{Context, IntoDiagnostic, Result, miette};
 use sha2::{Digest, Sha256};
@@ -413,9 +414,13 @@ pub fn effective_patch_config(
 /// stale lockfile-carried entries would resurrect patches the user
 /// just `patch-remove`d. The hash is the sha256 hex of the patch file
 /// contents — exactly what pnpm computes and verifies on a frozen
-/// install.
-pub fn record_patches_on_graph(cwd: &Path, graph: &mut aube_lockfile::LockfileGraph) -> Result<()> {
-    let (paths, hashes) = effective_patch_config(cwd)?;
+/// install. `kind` is the format the graph is written in.
+pub fn record_patches_on_graph(
+    cwd: &Path,
+    graph: &mut aube_lockfile::LockfileGraph,
+    kind: aube_lockfile::LockfileKind,
+) -> Result<()> {
+    let (mut paths, mut hashes) = effective_patch_config(cwd)?;
     // Surface a range CONFLICT (two ranges matching one resolved
     // version) here at resolve time — the earliest, most uniform gate,
     // matching pnpm's "raise during config grouping". Without it the
@@ -424,7 +429,14 @@ pub fn record_patches_on_graph(cwd: &Path, graph: &mut aube_lockfile::LockfileGr
     // invalid range already errored inside `effective_patch_config`.
     aube_lockfile::patch_groups::resolve_patched_by_version(&paths, &graph.packages)
         .map_err(map_patch_resolve_err)?;
-    verify_patches_used(cwd, &paths, graph)?;
+    let unused = verify_patches_used(cwd, &paths, graph, kind)?;
+    // Bun records only the patches that match an installed package.
+    if kind == aube_lockfile::LockfileKind::Bun {
+        for key in &unused {
+            paths.remove(key);
+            hashes.remove(key);
+        }
+    }
     graph.patched_dependencies = paths;
     graph.patched_dependency_hashes = hashes;
     Ok(())
@@ -432,7 +444,8 @@ pub fn record_patches_on_graph(cwd: &Path, graph: &mut aube_lockfile::LockfileGr
 
 /// pnpm's `verifyPatches`: a declared `patchedDependencies` key that
 /// matches no installed package fails the install, unless
-/// `allowUnusedPatches` downgrades it to a warning.
+/// `allowUnusedPatches` downgrades it to a warning. Bun only ever warns.
+/// Returns the keys that matched nothing.
 ///
 /// Runs here, at the resolve gate, because that is where pnpm runs it —
 /// inside the resolution step, which a warm "lockfile is up to date"
@@ -444,7 +457,8 @@ fn verify_patches_used(
     cwd: &Path,
     paths: &BTreeMap<String, String>,
     graph: &aube_lockfile::LockfileGraph,
-) -> Result<()> {
+    kind: aube_lockfile::LockfileKind,
+) -> Result<Vec<String>> {
     let unused = aube_lockfile::patch_groups::unused_patch_keys(
         paths.keys().map(String::as_str),
         &graph.packages,
@@ -452,10 +466,10 @@ fn verify_patches_used(
     // An invalid range is `effective_patch_config`'s error to raise, and
     // it already did; nothing here can add to it.
     .unwrap_or_default();
-    if unused.is_empty() {
-        return Ok(());
+    let keys: Vec<String> = unused.iter().map(|u| u.source_key.to_string()).collect();
+    if keys.is_empty() {
+        return Ok(keys);
     }
-    let keys: Vec<&str> = unused.iter().map(|u| u.source_key).collect();
     // Byte-identical to pnpm's ERR_PNPM_UNUSED_PATCH wording so a user
     // moving between the two reads the same sentence.
     let message = format!("The following patches were not used: {}", keys.join(", "));
@@ -476,12 +490,12 @@ fn verify_patches_used(
              in your dependencies."
                 .to_string()
         });
-    if allow_unused_patches(cwd) {
+    if kind == aube_lockfile::LockfileKind::Bun || allow_unused_patches(cwd) {
         tracing::warn!(
             code = aube_codes::warnings::WARN_AUBE_UNUSED_PATCH,
             "{message} {hint}"
         );
-        return Ok(());
+        return Ok(keys);
     }
     Err(miette!(
         code = aube_codes::errors::ERR_AUBE_UNUSED_PATCH,
@@ -736,7 +750,8 @@ mod tests {
 
     /// pnpm's `verifyPatches` contract: a declared key that matches no
     /// installed package fails the install, and `allowUnusedPatches`
-    /// downgrades exactly that failure to a warning.
+    /// downgrades exactly that failure to a warning. Bun warns and leaves the
+    /// patch out of its lockfile.
     #[test]
     fn unused_patch_key_fails_the_install_unless_allowed() {
         let dir = tempfile::tempdir().unwrap();
@@ -764,8 +779,9 @@ mod tests {
             ..Default::default()
         };
 
+        let pnpm = aube_lockfile::LockfileKind::Pnpm;
         manifest("");
-        let err = record_patches_on_graph(dir.path(), &mut graph)
+        let err = record_patches_on_graph(dir.path(), &mut graph, pnpm)
             .expect_err("an unused patch key must fail the install");
         assert_eq!(
             err.code().map(|c| c.to_string()).as_deref(),
@@ -774,8 +790,21 @@ mod tests {
         );
 
         manifest(r#","allowUnusedPatches":true"#);
-        record_patches_on_graph(dir.path(), &mut graph)
+        record_patches_on_graph(dir.path(), &mut graph, pnpm)
             .expect("allowUnusedPatches must downgrade the failure to a warning");
+
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"patchedDependencies":{
+                "ghost@1.0.0":"patches/ghost.patch","is-number@6.0.0":"patches/ghost.patch"}}"#,
+        )
+        .unwrap();
+        record_patches_on_graph(dir.path(), &mut graph, aube_lockfile::LockfileKind::Bun)
+            .expect("an unused patch is a warning in a Bun project");
+        assert_eq!(
+            graph.patched_dependencies.keys().collect::<Vec<_>>(),
+            ["is-number@6.0.0"]
+        );
     }
 
     #[test]

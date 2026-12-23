@@ -159,9 +159,9 @@ pub(crate) use script_settings::{
     LifecycleScripts, configure_script_settings, configure_script_settings_for_cwd,
 };
 pub(crate) use settings_context::{
-    FileSources, GlobalOutputFlags, build_resolver, chained_frozen_mode, default_lockfile_kind,
-    ensure_registry_auth_for_package, expand_setting_path, global_frozen_override,
-    global_network_mode, global_output_flags, global_virtual_store_dir,
+    FileSources, GlobalOutputFlags, ResolveHooks, build_resolver, chained_frozen_mode,
+    default_lockfile_kind, ensure_registry_auth_for_package, expand_setting_path,
+    global_frozen_override, global_network_mode, global_output_flags, global_virtual_store_dir,
     global_virtual_store_dir_with_ctx, global_virtual_store_flags, has_embedder_store_override,
     load_npm_config, lockfile_kind_for_write, lockfile_kind_for_write_with_ctx, make_client,
     make_client_for, metadata_cache_anchor, misplaced_packages, open_store,
