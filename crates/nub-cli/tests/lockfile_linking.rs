@@ -3008,6 +3008,91 @@ fn a_conflicted_lockfile_keeps_what_both_sides_lock() {
     }
 }
 
+/// A `pnpm-lock.yaml` that holds pnpm's own document and nothing about the project
+/// is no lockfile, as in pnpm, which leaves one after a first install that failed.
+/// What replaces it keeps that document.
+#[test]
+fn a_pnpm_lockfile_with_nothing_about_the_project_is_none() {
+    let registry = two_releases_of_each();
+    let (manager, file) = ("pnpm@10.34.9", "pnpm-lock.yaml");
+    let env = "---\nlockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    configDependencies: {}\n    \
+               packageManagerDependencies:\n      pnpm:\n        specifier: 12.30.1\n        \
+               version: 12.30.1\n\n---\n";
+    let project = |text: Option<&str>| {
+        let project = registry.project();
+        project.depend(manager, &["direct", "right"]);
+        if let Some(text) = text {
+            project.write(file, text);
+        }
+        project
+    };
+    let lockfile = |project: &Project| std::fs::read_to_string(project.dir.join(file)).ok();
+    for args in [
+        &["install"][..],
+        &["install", "--no-frozen-lockfile"],
+        &["install", "--frozen-lockfile"],
+        &["ci"],
+        &["add", "left"],
+        &["remove", "right"],
+        &["update"],
+        &["dedupe"],
+        &["list"],
+    ] {
+        let without = project(None);
+        let expected = without.run(args).status.code();
+        let written = lockfile(&without);
+        for (rest, kept) in [("", true), ("---\n", true), ("# none\n", true), ("", false)] {
+            let text = if kept {
+                format!("{env}{rest}")
+            } else {
+                String::new()
+            };
+            let project = project(Some(&text));
+            let out = project.run(args);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                out.status.code(),
+                expected,
+                "{args:?} on {text:?}:\n{stderr}"
+            );
+            let expected = match &written {
+                Some(main) if kept => format!("{env}{main}"),
+                Some(main) => main.clone(),
+                None => text.clone(),
+            };
+            assert_eq!(project.read(file), expected, "{args:?} on {text:?}");
+        }
+    }
+
+    // It isn't in the way of an import either.
+    let (project, _) = registry.locked_behind("package-lock.json", "npm@11.0.0", &["direct"]);
+    project.depend(manager, &["direct"]);
+    project.write(file, env);
+    project.nub(&["import"]);
+    let imported = project.read(file);
+    assert!(
+        imported.starts_with(env) && imported.contains("direct@1.0.0"),
+        "{imported}"
+    );
+    project.nub(&["install", "--frozen-lockfile"]);
+    assert_eq!(project.load("direct"), "1.0.0,1.0.0");
+
+    // Where each project has a lockfile, the root's says nothing about the others'.
+    let workspace = registry.workspace(manager, &json!({}), &[("a", json!({}))]);
+    let settings = "packages: ['packages/*']\nsharedWorkspaceLockfile: false\n";
+    workspace.write("pnpm-workspace.yaml", settings);
+    let (a, locked) = registry.locked_behind(file, manager, &["direct"]);
+    workspace.write("packages/a/package.json", &a.read("package.json"));
+    workspace.write("packages/a/pnpm-lock.yaml", &locked);
+    let frozen = || workspace.run(&["install", "--frozen-lockfile"]).status;
+    let without = frozen().code();
+    workspace.write(file, env);
+    assert_eq!(frozen().code(), without);
+    workspace.nub(&["install", "--no-frozen-lockfile"]);
+    assert_eq!(workspace.read("packages/a/pnpm-lock.yaml"), locked);
+    assert_eq!(workspace.member("a").load("direct"), "1.0.0,1.0.0");
+}
+
 /// A lockfile entry without an integrity gets one, at the version it locks,
 /// which is what the message about such an entry says these flags do.
 #[test]
@@ -7059,7 +7144,7 @@ fn an_audit_fix_updates_a_dependency_npm_cannot_override() {
 /// A fix replaces a version by one its consumers can use: the newest patched
 /// release of the same line, not of the package. Two lines get a fix each, but
 /// under Bun, which has no selector for a line. A fix that would lower a copy
-/// nothing is wrong with is not written.
+/// nothing is wrong with is not written, and the advisory counts as left.
 #[test]
 fn an_audit_fix_stays_in_the_line_it_replaces() {
     let lib = |spec, vulnerable| Package {
@@ -7083,6 +7168,7 @@ fn an_audit_fix_stays_in_the_line_it_replaces() {
         user("two@1.0.0", &["lib@2.0.0"]),
         user("three@1.0.0", &["lib@3.0.0"]),
         user("wide@1.0.0", &["lib@>1.0.0 <3"]),
+        user("open@1.0.0", &["lib@>2.0.0"]),
     ]);
     let per_line = json!({ "lib@1": "1.1.0", "lib@2": "2.2.0" });
     let one = json!({ "lib@1": "1.1.0" });
@@ -7134,7 +7220,15 @@ fn an_audit_fix_stays_in_the_line_it_replaces() {
         }
         project.write("package.json", &manifest.to_string());
         project.nub(&["install", "--no-frozen-lockfile"]);
-        project.nub(&["audit", "--fix"]);
+        if overrides.is_null() {
+            let told = project.nub_fails(&["audit", "--fix"]);
+            assert!(
+                told.contains("0 vulnerabilities fixed, 1 remain."),
+                "{told}"
+            );
+        } else {
+            project.nub(&["audit", "--fix"]);
+        }
         let manifest = std::fs::read_to_string(project.dir.join("package.json")).unwrap();
         let manifest: Value = serde_json::from_str(&manifest).unwrap();
         let written = manifest
@@ -7148,6 +7242,22 @@ fn an_audit_fix_stays_in_the_line_it_replaces() {
             assert_eq!(project.load(name), *version, "{manager} {loads:?}");
         }
     }
+
+    // The copy that stays is a dev dependency's, which `--prod` doesn't ask about.
+    let project = registry.project();
+    let manifest = json!({
+        "name": "app", "version": "1.0.0", "private": true, "packageManager": "npm@11.0.0",
+        "dependencies": { "one": "1.0.0" },
+        "devDependencies": { "two": "1.0.0", "open": "1.0.0" },
+    });
+    project.write("package.json", &manifest.to_string());
+    project.nub(&["install", "--no-frozen-lockfile"]);
+    project.nub(&["audit", "--fix", "--prod"]);
+    let told = project.nub_fails(&["audit", "--fix"]);
+    assert!(
+        told.contains("0 vulnerabilities fixed, 1 remain."),
+        "{told}"
+    );
 }
 
 /// `false` leaves a plain range to the registry, as pnpm does when nothing is

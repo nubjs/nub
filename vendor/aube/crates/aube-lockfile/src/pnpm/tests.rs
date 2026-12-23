@@ -4186,6 +4186,67 @@ snapshots:
 ";
 
 #[test]
+fn a_file_without_a_project_document_is_no_lockfile() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pnpm-lock.yaml");
+    let read = |text: &str| {
+        std::fs::write(&path, text).unwrap();
+        parse(&path)
+    };
+    let env_alone = super::compose_with_env_document(PNPM12_ENV_DOC, "");
+    let project = "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      a:\n        \
+                   specifier: 1.0.0\n        version: 1.0.0\n\npackages:\n\n  a@1.0.0:\n    \
+                   resolution: {integrity: sha512-aaa}\n\nsnapshots:\n\n  a@1.0.0: {}\n";
+    for text in [
+        String::new(),
+        env_alone.clone(),
+        format!("{env_alone}---\n"),
+        format!("{env_alone}# nothing locked\n"),
+        env_alone.replace('\n', "\r\n"),
+        // pnpm trims the empty document off, with the line above it or without.
+        env_alone.trim_end().to_string(),
+        format!("---\n{PNPM12_ENV_DOC}"),
+    ] {
+        let parsed = read(&text);
+        assert!(
+            matches!(parsed, Err(crate::Error::NotFound(_))),
+            "{text}\nis read as {parsed:?}"
+        );
+        // What is written next keeps the document about pnpm.
+        write(&path, &LockfileGraph::default(), &PackageJson::default()).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        let env = (!text.is_empty()).then_some(PNPM12_ENV_DOC.trim_end());
+        assert_eq!(
+            super::split_env_document(&written).0.map(str::trim_end),
+            env
+        );
+        assert!(super::has_main_document(&written), "{written}");
+    }
+
+    // An empty document hides neither the project nor what is wrong with it.
+    for text in [
+        format!("{env_alone}{project}---\n"),
+        format!("{env_alone}---\n{project}"),
+        format!("---\n{project}"),
+        format!("---\n{project}---\n"),
+        format!("{project}---\n"),
+    ] {
+        let graph = read(&text).unwrap_or_else(|e| panic!("{e}:\n{text}"));
+        assert!(graph.packages.contains_key("a@1.0.0"), "{text}");
+    }
+    for text in [
+        format!("{env_alone}<<<<<<< HEAD\n{project}=======\n>>>>>>> theirs\n"),
+        format!("{env_alone}---\n{project}broken: [\n"),
+    ] {
+        let parsed = read(&text);
+        assert!(
+            matches!(&parsed, Err(e) if !matches!(e, crate::Error::NotFound(_))),
+            "{text}\nis read as {parsed:?}"
+        );
+    }
+}
+
+#[test]
 fn rewriting_the_project_document_keeps_the_env_document_bytes() {
     let project = "lockfileVersion: '9.0'
 

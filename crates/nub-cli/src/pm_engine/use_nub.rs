@@ -1279,8 +1279,9 @@ pub(crate) fn regenerate_workspace_yaml(root: &Path) -> Result<Vec<String>> {
         ("auditConfig", audit_config),
     ] {
         if let Some(mut value) = value {
-            // A denial the manifest does not repeat has to outlast the switch.
-            if let ("allowBuilds", Some(new), Some(Value::Object(held))) =
+            // A denial or a catalog the manifest does not repeat has to outlast
+            // the switch.
+            if let ("allowBuilds" | "catalog" | "catalogs", Some(new), Some(Value::Object(held))) =
                 (key, value.as_object_mut(), yaml.get(key))
             {
                 fill_in(new, held);
@@ -1875,20 +1876,35 @@ mod tests {
         aube_util::update_engine_context(|c| c.declared_pnpm = None);
         let dir = tempfile::tempdir().unwrap();
         let file = |name: &str| dir.path().join(name);
-        let manifest = r#"{ "overrides": { "a": "1.0.0" }, "allowScripts": { "b": true } }"#;
-        std::fs::write(file("package.json"), manifest).unwrap();
-        let yaml = "# settings\ninclude:\n  ./versions.yaml: [catalog]\npermissions:\n  c:\n    build: false\n";
+        let manifest = json!({
+            "workspaces": {
+                "catalog": { "vue": "^3.0.0" },
+                "catalogs": { "web": { "vue": "^3.0.0" } },
+            },
+            "overrides": { "a": "1.0.0" },
+            "allowScripts": { "b": true },
+        });
+        std::fs::write(file("package.json"), manifest.to_string()).unwrap();
+        let yaml = "# settings\ninclude:\n  ./versions.yaml: [catalog, catalogs.old]\npermissions:\n  c:\n    build: false\n";
         std::fs::write(file("pnpm-workspace.yaml"), yaml).unwrap();
-        let versions = "# versions\ncatalog:\n  react: ^18.0.0\n";
+        let versions =
+            "# versions\ncatalog:\n  react: ^18.0.0\ncatalogs:\n  old:\n    vue: ^2.0.0\n";
         std::fs::write(file("versions.yaml"), versions).unwrap();
 
         regenerate_workspace_yaml(dir.path()).unwrap();
         let read = |name: &str| std::fs::read_to_string(file(name)).unwrap();
         assert_eq!(
             read("pnpm-workspace.yaml"),
-            format!("{yaml}  b:\n    build: true\noverrides:\n  a: 1.0.0\n")
+            format!(
+                "{yaml}  b:\n    build: true\ncatalogs:\n  web:\n    vue: ^3.0.0\noverrides:\n  a: 1.0.0\n"
+            )
         );
-        assert_eq!(read("versions.yaml"), versions);
+        // The included file has the default catalog, so its new entry goes there.
+        let entry = "  react: ^18.0.0\n";
+        assert_eq!(
+            read("versions.yaml"),
+            versions.replace(entry, &format!("{entry}  vue: ^3.0.0\n"))
+        );
     }
 
     #[test]

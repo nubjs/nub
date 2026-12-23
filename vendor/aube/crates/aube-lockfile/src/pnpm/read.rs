@@ -169,6 +169,9 @@ pub(crate) fn parse_str(
     content: String,
     options: ParseOptions,
 ) -> Result<LockfileGraph, Error> {
+    if !super::env::has_main_document(&content) {
+        return Err(Error::NotFound(path.to_path_buf()));
+    }
     // Parse the project document alone when pnpm 11+'s env document leads
     // the file, so the subset fast path still applies. A failure falls
     // back to the whole file so a diagnostic's span points into it.

@@ -453,26 +453,18 @@ pub(crate) fn npmrc_scalar_value(root: &Path, key: &str, include_global: bool) -
     npmrc_value_in(&npmrc_paths_inner(root, include_global), key)
 }
 
-/// A setting from the `pnpm-workspace.yaml` an install of the project at `dir`
-/// reads, for the commands that start without the engine. The file is pnpm's,
-/// so only a pnpm project has it read. Its text is searched for `key` first:
-/// `nub run` asks on every start, and parsing a big catalog would cost more than
-/// the rest of the lookup.
-pub(crate) fn pnpm_workspace_setting(dir: &Path, key: &str) -> Option<serde_json::Value> {
-    let root = aube_util::path::project_ancestors(dir)
-        .find(|dir| dir.join("pnpm-workspace.yaml").is_file())?;
-    let text = read_config_text(&root.join("pnpm-workspace.yaml"))?;
-    if !text.contains(key) || !super::reads_pnpm_files(dir) {
-        return None;
-    }
-    let settings = crate::pm_engine::use_nub::read_workspace_yaml(root).ok()??;
-    let value = settings.get(key)?;
-    match value.as_str() {
-        Some(shell) if key == "scriptShell" => {
-            Some(aube_manifest::workspace::script_shell_in(root, shell).into())
-        }
-        _ => Some(value.clone()),
-    }
+/// A setting from the YAML files an install of the pnpm project at `dir` reads,
+/// for the commands that start without the engine: its `pnpm-workspace.yaml`,
+/// then, from pnpm 11 on, the user's `config.yaml`. Both are pnpm's, and the
+/// config policy keeps them closed in any other project.
+pub(crate) fn pnpm_yaml_setting(dir: &Path, key: &str) -> Option<serde_json::Value> {
+    super::ensure_engine_config_policy();
+    aube_manifest::workspace::find_workspace_yaml_root(dir)
+        .and_then(|root| aube_manifest::workspace::load_key(&root, key).ok()?)
+        .or_else(|| {
+            let user = aube::commands::load_global_config_yaml().remove(key)?;
+            serde_json::to_value(user).ok()
+        })
 }
 
 fn npmrc_bool_set_in(paths: &[PathBuf], key: &str) -> bool {

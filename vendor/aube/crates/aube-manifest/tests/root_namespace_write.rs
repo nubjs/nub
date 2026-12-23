@@ -408,7 +408,7 @@ fn a_pnpm_that_ignores_package_json_gets_the_workspace_yaml() {
     assert!(parsed.pnpm_patched_dependencies().is_empty());
 }
 
-/// Before 11 pnpm reads settings from `package.json`, and from 10.5.1 on from the
+/// Before 11 pnpm reads settings from `package.json`, and from 10.5 on from the
 /// workspace yaml too, where a setting `package.json` gives is replaced as a
 /// whole. A new entry goes where that pnpm finds it.
 #[test]
@@ -469,6 +469,18 @@ fn a_setting_is_read_and_written_where_the_pnpm_looks() {
             "pnpm.peerDependencyRules",
         ),
         (PnpmSettings::Manifest, "{}", "overrides", "pnpm.overrides"),
+        (
+            PnpmSettings::ManifestOverrides,
+            "{}",
+            "peerDependencyRules",
+            "peerDependencyRules",
+        ),
+        (
+            PnpmSettings::ManifestOverrides,
+            "{}",
+            "overrides",
+            "pnpm.overrides",
+        ),
         (PnpmSettings::ManifestFirst, "{}", "overrides", "overrides"),
         (
             PnpmSettings::ManifestFirst,

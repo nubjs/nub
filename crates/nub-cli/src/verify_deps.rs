@@ -19,11 +19,10 @@
 //!   and the `npm_lifecycle_event` re-entry guard stops the inner `node`s a
 //!   running script spawns from re-checking (matching npm/pnpm).
 //!
-//! Policy lives in a pnpm project's `pnpm-workspace.yaml`
-//! (`verifyDepsBeforeRun`) and in the neutral `.npmrc` key
-//! `verify-deps-before-run`, with the `NUB_VERIFY_DEPS` env override (see
-//! `resolve_policy` for the order); nub's default is `warn`. That is a
-//! deliberate divergence from the vendored engine's (and pnpm 11's) `install`
+//! Policy lives in a pnpm project's YAML files (`verifyDepsBeforeRun`) and in
+//! the neutral `.npmrc` key `verify-deps-before-run`, with the `NUB_VERIFY_DEPS`
+//! env override (see `resolve_policy` for the order); nub's default is `warn`.
+//! That is a deliberate divergence from the vendored engine's (and pnpm 11's) `install`
 //! default, wired through nub's OWN resolution so the engine's default is
 //! untouched: running an install the user never asked for reshapes a tree
 //! another package manager may own. `install` is honored when set explicitly.
@@ -209,11 +208,11 @@ pub(crate) fn gate_if_installing(cwd: &Path, compat_mode: bool) -> Option<i32> {
 /// read below the snapshot branch would rank the variable BELOW a project
 /// `nub.jsonc`, which is the precedence inversion this consolidation removes.
 ///
-/// A pnpm project's `pnpm-workspace.yaml` comes first, as in every pnpm major,
-/// then the neutral `.npmrc`. pnpm 11 dropped `.npmrc` for this key, so there a
-/// line left over from an older pnpm counts for nothing.
+/// A pnpm project's YAML files come first, then the neutral `.npmrc`. pnpm 11
+/// dropped `.npmrc` for this key, so there a line left over from an older pnpm
+/// counts for nothing.
 fn resolve_policy(project: &Project) -> Policy {
-    use crate::pm_engine::unsupported_config::{npmrc_scalar_value, pnpm_workspace_setting};
+    use crate::pm_engine::unsupported_config::{npmrc_scalar_value, pnpm_yaml_setting};
     use crate::project_config::{ConfigKey, ConfigSourceKind};
 
     if let Some(config) = crate::project_config::effective_config()
@@ -223,7 +222,7 @@ fn resolve_policy(project: &Project) -> Policy {
     {
         return project_config_policy(value);
     }
-    if let Some(policy) = pnpm_workspace_setting(&project.root, "verifyDepsBeforeRun")
+    if let Some(policy) = pnpm_yaml_setting(&project.root, "verifyDepsBeforeRun")
         .and_then(|value| parse_policy_value(&value))
     {
         return policy;

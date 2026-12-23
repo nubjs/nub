@@ -4321,7 +4321,7 @@ fn resolve_bare_preload(resolver: &oxc_resolver::Resolver, spec: &str) -> String
 /// consistent with nub.jsonc `nodeOptions` being skipped there.
 fn npmrc_script_node_options(project: &nub_core::workspace::detect::Project) -> Vec<String> {
     npm_config_env("node_options")
-        .or_else(|| pnpm_workspace_text(project, "nodeOptions"))
+        .or_else(|| pnpm_yaml_text(project, "nodeOptions"))
         .or_else(|| {
             crate::pm_engine::unsupported_config::npmrc_scalar_value(
                 &project.root,
@@ -4343,13 +4343,10 @@ fn npm_config_env(key: &str) -> Option<String> {
         .filter(|value| !value.trim().is_empty())
 }
 
-/// What a pnpm project's `pnpm-workspace.yaml` says for a script run, which
-/// outranks `.npmrc` in every pnpm major and is the only file from pnpm 11 on.
-fn pnpm_workspace_text(
-    project: &nub_core::workspace::detect::Project,
-    key: &str,
-) -> Option<String> {
-    let value = crate::pm_engine::unsupported_config::pnpm_workspace_setting(&project.root, key)?;
+/// What a pnpm project's YAML files say for a script run. They outrank `.npmrc`,
+/// which pnpm 11 no longer reads for these.
+fn pnpm_yaml_text(project: &nub_core::workspace::detect::Project, key: &str) -> Option<String> {
+    let value = crate::pm_engine::unsupported_config::pnpm_yaml_setting(&project.root, key)?;
     let text = value.as_str()?;
     (!text.trim().is_empty()).then(|| text.to_string())
 }
@@ -6349,8 +6346,8 @@ fn build_script_command(
     );
 
     // Shell precedence: an explicit `--script-shell <path>` flag wins, then
-    // `npm_config_script_shell`, then `scriptShell` in a pnpm project's workspace
-    // yaml, then a `.npmrc` `script-shell=` setting where the package manager
+    // `npm_config_script_shell`, then `scriptShell` in a pnpm project's YAML
+    // files, then a `.npmrc` `script-shell=` setting where the package manager
     // reads one, then the platform default. The default is
     // the system `/bin/sh` on Unix and, on Windows, a bundled busybox-w32 POSIX
     // `sh` resolved next to nub.exe — a real spawnable child process, so one POSIX
@@ -6364,7 +6361,7 @@ fn build_script_command(
     let custom_shell = script_shell_override
         .map(str::to_string)
         .or_else(|| npm_config_env("script_shell"))
-        .or_else(|| pnpm_workspace_text(project, "scriptShell"))
+        .or_else(|| pnpm_yaml_text(project, "scriptShell"))
         .or_else(|| {
             nub_core::workspace::scripts::script_shell(&project.root)
                 .filter(|_| crate::pm_engine::reads_npmrc_settings(&project.root))
