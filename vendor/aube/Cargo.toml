@@ -188,9 +188,10 @@ zstd = { version = "0.13", default-features = false }
 # Zip reader for the OSV advisory mirror — the bulk dump at
 # `osv-vulnerabilities.storage.googleapis.com/<eco>/all.zip` is a
 # zip-of-JSONs and the dependency-free std crate ecosystem has no
-# alternative. `deflate` is the only OSV-used compression method, so
-# defeature everything else to keep the build slim.
-zip = { version = "8", default-features = false, features = ["deflate"] }
+# alternative. DEFLATE is the only OSV-used compression method, so
+# defeature everything else (`deflate`'s write-only zopfli encoder
+# included) to keep the build slim.
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 # Semver
 node-semver = "2"
