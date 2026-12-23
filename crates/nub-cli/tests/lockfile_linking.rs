@@ -11631,6 +11631,72 @@ fn a_project_is_linked_and_packed_from_the_directory_it_is_published_from() {
     assert!(ui.dir.join("ui-1.0.0.tgz").exists());
 }
 
+/// A published directory is a build's output as a rule, so the first install links one
+/// that isn't there. Its commands work from its build on, or from the next install if
+/// the project has other names for them.
+#[test]
+fn a_published_directory_may_be_built_after_the_first_install() {
+    let registry = Registry::start(&[Package {
+        spec: "dep@1.0.0",
+        ..Default::default()
+    }]);
+    let unbuilt = |ui_manifest: Value| {
+        let dist = json!({ "directory": "dist" });
+        let project = published_from_dist(&registry, "pnpm@11.29.1", dist.clone());
+        let ui = project.member("ui");
+        let mut manifest = json!({ "name": "ui", "version": "1.0.0", "publishConfig": dist });
+        let fields = ui_manifest.as_object().unwrap().clone();
+        manifest.as_object_mut().unwrap().extend(fields);
+        ui.write("package.json", &manifest.to_string());
+        std::fs::rename(ui.dir.join("dist"), ui.dir.join("built")).unwrap();
+        project
+    };
+    let build = |project: &Project| {
+        let ui = project.member("ui").dir;
+        std::fs::rename(ui.join("built"), ui.join("dist")).unwrap();
+    };
+
+    let project = unbuilt(json!({ "bin": "dist/built.js", "license": "ISC" }));
+    project.nub(&["install"]);
+    let app = project.member("app");
+    app.nub_fails(&["exec", "ui"]);
+    assert!(app.nub(&["licenses", "list"]).contains("ISC"));
+    build(&project);
+    assert_eq!(app.load("ui"), "dist");
+    assert_eq!(app.nub(&["exec", "ui"]).trim(), "dist");
+
+    let project = unbuilt(json!({ "bin": "cli.js" }));
+    let app = project.member("app");
+    let dependencies = json!({ "ui": "workspace:*", "dep": "1.0.0" });
+    let manifest = json!({ "name": "app", "version": "1.0.0", "dependencies": dependencies });
+    app.write("package.json", &manifest.to_string());
+    project.nub_outside_ci(&["install"]);
+    build(&project);
+    app.nub_fails(&["exec", "ui"]);
+    // Only an install has to do with that. This refuses a tree that is out of date.
+    project.nub_outside_ci(&["patch", "dep@1.0.0"]);
+    project.nub_outside_ci(&["install"]);
+    assert_eq!(app.nub(&["exec", "ui"]).trim(), "dist");
+
+    // The build is a script of the install: of `ui`, before `app` runs the command in
+    // its own, or of the last project.
+    let build =
+        |ui: &str| format!(r#"node -e "require('fs').renameSync('{ui}built', '{ui}dist')""#);
+    for (ui_prepare, app_prepare) in [
+        (build(""), "ui".to_string()),
+        ("node -v".to_string(), build("../ui/")),
+    ] {
+        let scripts = json!({ "prepare": ui_prepare });
+        let project = unbuilt(json!({ "bin": "cli.js", "scripts": scripts }));
+        let app = project.member("app");
+        let manifest = json!({ "name": "app", "version": "1.0.0",
+            "dependencies": { "ui": "workspace:*" }, "scripts": { "prepare": app_prepare } });
+        app.write("package.json", &manifest.to_string());
+        project.nub(&["install"]);
+        assert_eq!(app.nub(&["exec", "ui"]).trim(), "dist");
+    }
+}
+
 /// pnpm records a project's `dependenciesMeta`, and its frozen install refuses a
 /// lockfile with another one. Nub wrote none of a project's fields before, so a
 /// lockfile without any goes on installing.

@@ -512,6 +512,9 @@ fn link_importer_dep_bins(
 /// `package.json` from `pkg_dir` instead and offer each bin entry, which
 /// is what pnpm does for every one of these kinds.
 ///
+/// A directory that a build has yet to make (`publishConfig.directory`) offers the
+/// bins that its project names, at the place they will have in it, as in pnpm 11.
+///
 /// `cache` deduplicates the read+parse across importers — without it,
 /// a popular tooling package consumed by N workspace members gets its
 /// `package.json` read N times during a single install.
@@ -521,33 +524,86 @@ fn claim_bins_from_dir(
     pkg_dir: &Path,
     name: &str,
 ) -> miette::Result<()> {
-    let pkg_json = if let Some(cached) = cache.get(pkg_dir) {
-        cached.clone()
-    } else {
-        let pkg_json_path = pkg_dir.join("package.json");
-        let parsed = match aube_util::package_json::read(&pkg_json_path) {
-            Ok(content) => Some(
-                aube_manifest::parse_json::<serde_json::Value>(&pkg_json_path, content)
-                    .map_err(miette::Report::new)
-                    .wrap_err_with(|| {
-                        format!("failed to parse package.json for local dep {name}")
-                    })?,
-            ),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => {
-                return Err(miette!(
-                    "failed to read package.json for local dep {name} at {}: {e}",
-                    pkg_json_path.display()
-                ));
-            }
-        };
-        cache.insert(pkg_dir.to_path_buf(), parsed.clone());
-        parsed
+    if let Some(pkg_json) = read_linked_pkg_json(cache, pkg_dir, name)? {
+        return claims.offer_pkg(pkg_dir, name, &pkg_json);
+    }
+    let Some(project_dir) = project_published_from(pkg_dir) else {
+        return Ok(());
     };
-    if let Some(pkg_json) = pkg_json {
-        claims.offer_pkg(pkg_dir, name, &pkg_json)?;
+    let Some(pkg_json) = read_linked_pkg_json(cache, &project_dir, name)? else {
+        return Ok(());
+    };
+    let provider = BinProvider::new(name, &pkg_json);
+    let bins = declared_bins(&project_dir, Some(&provider.pkg_name), &pkg_json)?;
+    for (bin_name, target) in bins {
+        // The project may name `dist/cli.js`, which is `cli.js` in its `dist`.
+        let target = match target.strip_prefix(&project_dir) {
+            Ok(rel) if !target.starts_with(pkg_dir) => pkg_dir.join(rel),
+            _ => target,
+        };
+        claims.offer(bin_name, target, &provider);
     }
     Ok(())
+}
+
+fn read_linked_pkg_json(
+    cache: &mut WsPkgJsonCache,
+    pkg_dir: &Path,
+    name: &str,
+) -> miette::Result<Option<serde_json::Value>> {
+    if let Some(cached) = cache.get(pkg_dir) {
+        return Ok(cached.clone());
+    }
+    let pkg_json_path = pkg_dir.join("package.json");
+    let parsed = match aube_util::package_json::read(&pkg_json_path) {
+        Ok(content) => Some(
+            aube_manifest::parse_json::<serde_json::Value>(&pkg_json_path, content)
+                .map_err(miette::Report::new)
+                .wrap_err_with(|| format!("failed to parse package.json for local dep {name}"))?,
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(miette!(
+                "failed to read package.json for local dep {name} at {}: {e}",
+                pkg_json_path.display()
+            ));
+        }
+    };
+    cache.insert(pkg_dir.to_path_buf(), parsed.clone());
+    Ok(parsed)
+}
+
+/// The project whose `publishConfig.directory` is `dir`.
+pub(crate) fn project_published_from(dir: &Path) -> Option<PathBuf> {
+    let dir = aube_util::path::normalize_lexical(dir);
+    dir.ancestors().skip(1).find_map(|project| {
+        let manifest = aube_manifest::PackageJson::from_path(&project.join("package.json")).ok()?;
+        let published = project.join(manifest.publish_directory()?);
+        (aube_util::path::normalize_lexical(&published) == dir).then(|| project.to_path_buf())
+    })
+}
+
+/// The directories that projects link to and that have no `package.json`: as a
+/// rule another project's output, before its build. Only that build says for sure
+/// which bins they have.
+pub(crate) fn unbuilt_links(
+    root_dir: &Path,
+    graph: &aube_lockfile::LockfileGraph,
+) -> BTreeSet<PathBuf> {
+    let links = graph.importers.values().flatten().filter_map(|dep| {
+        match graph.packages.get(&dep.dep_path)?.local_source.as_ref()? {
+            aube_lockfile::LocalSource::Link(dir) => Some(dir),
+            _ => None,
+        }
+    });
+    links
+        .filter(|dir| !is_built(root_dir, dir))
+        .cloned()
+        .collect()
+}
+
+pub(crate) fn is_built(root_dir: &Path, link: &Path) -> bool {
+    root_dir.join(link).join("package.json").exists()
 }
 
 /// On-disk root of a dep the linker SYMLINKED rather than materialized
