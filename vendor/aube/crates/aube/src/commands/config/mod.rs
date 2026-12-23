@@ -23,6 +23,7 @@ mod tui;
 use crate::commands::npmrc::{NpmrcEdit, user_npmrc_path};
 use aube_settings::meta as settings_meta;
 use miette::miette;
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, usage_rs::Args)]
@@ -288,6 +289,15 @@ pub fn is_protected_key(key: &str) -> bool {
         return true;
     }
     PROTECTED_NAMES.contains(&key)
+}
+
+/// `value`, what `key` is set to, as `config` prints it: like pnpm, without the login in
+/// the address of a proxy.
+pub fn printed<'v>(key: &str, value: &'v str) -> Cow<'v, str> {
+    match setting_for_key(key).map(|setting| setting.name) {
+        Some("httpProxy" | "httpsProxy") => aube_util::url::proxy_without_login(value),
+        _ => Cow::Borrowed(value),
+    }
 }
 
 pub(super) fn setting_for_key(key: &str) -> Option<&'static settings_meta::SettingMeta> {

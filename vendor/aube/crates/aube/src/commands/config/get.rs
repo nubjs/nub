@@ -73,25 +73,26 @@ pub fn run(args: GetArgs) -> miette::Result<()> {
             local.or_else(|| setting_default_value(meta)),
             &managed_entries,
         ) {
-            if args.json {
-                println!("{}", serde_json::Value::String(v));
-            } else {
-                println!("{v}");
-            }
+            print(&args, &v);
             return Ok(());
         }
     }
 
     if let Some(v) = find_value(&entries, &aliases) {
-        if args.json {
-            println!("{}", serde_json::Value::String(v));
-        } else {
-            println!("{v}");
-        }
+        print(&args, &v);
         return Ok(());
     }
     println!("undefined");
     Ok(())
+}
+
+fn print(args: &GetArgs, value: &str) {
+    let value = super::printed(&args.key, value);
+    if args.json {
+        println!("{}", serde_json::json!(value));
+    } else {
+        println!("{value}");
+    }
 }
 
 pub(super) fn find_value(entries: &[(String, String)], aliases: &[String]) -> Option<String> {

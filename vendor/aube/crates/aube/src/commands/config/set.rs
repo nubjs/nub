@@ -260,6 +260,7 @@ fn write_npmrc(key: &str, value: &str, location: Location, report: bool) -> miet
         if super::is_protected_key(&write_key) {
             eprintln!("set {}=(protected) ({})", write_key, path.display());
         } else {
+            let value = super::printed(&write_key, value);
             eprintln!("set {}={} ({})", write_key, value, path.display());
         }
     }
