@@ -3376,6 +3376,353 @@ async fn full_metadata_reads_the_full_packument_when_no_time_is_needed() {
     );
 }
 
+/// A registry serving `foo@1.0.0` as an abbreviated document (no license, no
+/// `time`) or a full one (`license: MIT`, `time`), with an ETag, answering a
+/// conditional request with 304, and every request with `status` while that
+/// is non-zero. Counts requests.
+async fn serve_both_packument_documents(
+    status: Arc<std::sync::atomic::AtomicU16>,
+) -> (
+    String,
+    Arc<std::sync::atomic::AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let corgi_body = serde_json::to_vec(&make_packument("foo", &["1.0.0"], "1.0.0")).unwrap();
+    let mut full = serde_json::to_value(make_packument("foo", &["1.0.0"], "1.0.0")).unwrap();
+    full["versions"]["1.0.0"]["license"] = serde_json::json!("MIT");
+    full["time"] = serde_json::json!({"1.0.0": "2020-01-01T00:00:00.000Z"});
+    let full_body = serde_json::to_vec(&full).unwrap();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let registry = format!("http://{}/", listener.local_addr().unwrap());
+    let requests = Arc::new(AtomicUsize::new(0));
+    let server = {
+        let requests = requests.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                requests.fetch_add(1, Ordering::SeqCst);
+                let corgi_body = corgi_body.clone();
+                let full_body = full_body.clone();
+                let status = status.load(Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = vec![0_u8; 4096];
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                    if status != 0 {
+                        let head = format!(
+                            "HTTP/1.1 {status} Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                        );
+                        socket.write_all(head.as_bytes()).await.unwrap();
+                        return;
+                    }
+                    if request.contains("if-none-match") {
+                        let head = "HTTP/1.1 304 Not Modified\r\netag: \"v1\"\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+                        socket.write_all(head.as_bytes()).await.unwrap();
+                        return;
+                    }
+                    let body = if request.contains("application/vnd.npm.install-v1+json") {
+                        corgi_body
+                    } else {
+                        full_body
+                    };
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\netag: \"v1\"\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    socket.write_all(head.as_bytes()).await.unwrap();
+                    socket.write_all(&body).await.unwrap();
+                });
+            }
+        })
+    };
+    (registry, requests, server)
+}
+
+/// What a resolve reads from `foo`'s packument.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PackumentRead {
+    Abbreviated,
+    /// npm's lockfile records `license`.
+    License,
+    /// `trustPolicy=no-downgrade` reads `time`.
+    Time,
+}
+
+/// The license `foo` resolves with against `registry`, caching under
+/// `cache`, or the resolve's error. The client makes one attempt per request,
+/// so a registry out of reach fails at once rather than after the backoff.
+async fn resolve_foo_license(
+    registry: &str,
+    cache: &std::path::Path,
+    read: PackumentRead,
+    mode: aube_registry::NetworkMode,
+) -> Result<Option<String>, String> {
+    use aube_registry::config::{FetchPolicy, NpmConfig, normalize_registry_url_pub};
+    let client = Arc::new(
+        aube_registry::client::RegistryClient::from_config_with_policy(
+            NpmConfig {
+                registry: normalize_registry_url_pub(registry),
+                ..Default::default()
+            },
+            FetchPolicy {
+                retries: 0,
+                ..Default::default()
+            },
+        )
+        .with_network_mode(mode),
+    );
+    let trust_check = (read == PackumentRead::Time).then(crate::TrustCheck::default);
+    let mut resolver = Resolver::new(client)
+        .with_packument_cache(cache.join("packuments"))
+        .with_packument_full_cache(cache.join("packuments-full"))
+        .with_dependency_policy(crate::DependencyPolicy {
+            trust_check,
+            ..crate::DependencyPolicy::default()
+        })
+        .with_full_metadata(read == PackumentRead::License);
+    let mut manifest = PackageJson::default();
+    manifest
+        .dependencies
+        .insert("foo".to_string(), "1.0.0".to_string());
+    match resolver.resolve(&manifest, None).await {
+        Ok(graph) => Ok(graph.packages["foo@1.0.0"]
+            .license
+            .summary()
+            .map(str::to_string)),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+/// A cache-trusting mode answers a packument miss with the other cache
+/// tier's document where that one carries what the resolve reads: the full
+/// document for an abbreviated read under `--prefer-offline` and
+/// `--offline`; the abbreviated one for npm's `license` read only under
+/// `--offline`, leaving the license unknown; nothing for a read of `time`.
+#[tokio::test]
+async fn a_packument_miss_reads_the_other_cache_tier_only_where_it_suffices() {
+    use PackumentRead::{Abbreviated, License, Time};
+    use aube_registry::NetworkMode::{Offline, Online, PreferOffline};
+    use std::sync::atomic::Ordering;
+
+    let (registry, requests, server) = serve_both_packument_documents(Default::default()).await;
+    let resolve = |cache: &tempfile::TempDir, read, mode| {
+        let (registry, cache) = (registry.clone(), cache.path().to_path_buf());
+        async move { resolve_foo_license(&registry, &cache, read, mode).await }
+    };
+
+    let abbreviated_only = tempfile::tempdir().unwrap();
+    let full_only = tempfile::tempdir().unwrap();
+    assert_eq!(
+        resolve(&abbreviated_only, Abbreviated, Online).await,
+        Ok(None)
+    );
+    assert_eq!(
+        resolve(&full_only, License, Online).await,
+        Ok(Some("MIT".to_string()))
+    );
+    let online_requests = requests.load(Ordering::SeqCst);
+
+    let mut answers = Vec::new();
+    for (cache, read, mode) in [
+        (&abbreviated_only, License, Offline),
+        (&full_only, Abbreviated, Offline),
+        (&full_only, Abbreviated, PreferOffline),
+    ] {
+        answers.push((read, mode, resolve(cache, read, mode).await));
+    }
+    assert_eq!(
+        answers,
+        [
+            (License, Offline, Ok(None)),
+            (Abbreviated, Offline, Ok(Some("MIT".to_string()))),
+            (Abbreviated, PreferOffline, Ok(Some("MIT".to_string()))),
+        ],
+        "(read, mode, license) answered by the other tier"
+    );
+    let time = resolve(&abbreviated_only, Time, Offline).await;
+    assert!(
+        time.as_ref().is_err_and(|err| err.contains("offline")),
+        "an offline resolve that needs `time` must not read the abbreviated document: {time:?}"
+    );
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        online_requests,
+        "the cache-trusting resolves asked the registry"
+    );
+    // `--prefer-offline` asks the registry for the license rather than
+    // leaving it unknown.
+    assert_eq!(
+        resolve(&abbreviated_only, License, PreferOffline).await,
+        Ok(Some("MIT".to_string()))
+    );
+    server.abort();
+}
+
+/// A request that gets no answer at all leaves the cache to answer as
+/// `--offline` does: npm's `license` read takes the abbreviated document and
+/// leaves the license unknown, an abbreviated read takes the full one, and a
+/// read of `time` takes neither. A registry that answers, with a 500 too, is
+/// not out of reach.
+#[tokio::test]
+async fn an_unreachable_registry_leaves_the_other_cache_tier_to_answer() {
+    use PackumentRead::{Abbreviated, License, Time};
+    use aube_registry::NetworkMode::{Online, PreferOffline};
+    use std::sync::atomic::{AtomicU16, Ordering};
+
+    let status = Arc::new(AtomicU16::new(0));
+    let (registry, _, server) = serve_both_packument_documents(status.clone()).await;
+    let resolve = |cache: &tempfile::TempDir, read, mode| {
+        let (registry, cache) = (registry.clone(), cache.path().to_path_buf());
+        async move { resolve_foo_license(&registry, &cache, read, mode).await }
+    };
+    let abbreviated_only = tempfile::tempdir().unwrap();
+    let full_only = tempfile::tempdir().unwrap();
+    assert_eq!(
+        resolve(&abbreviated_only, Abbreviated, Online).await,
+        Ok(None)
+    );
+    assert_eq!(
+        resolve(&full_only, License, Online).await,
+        Ok(Some("MIT".to_string()))
+    );
+
+    status.store(500, Ordering::SeqCst);
+    let answered = resolve(&abbreviated_only, License, PreferOffline).await;
+    assert!(
+        answered.as_ref().is_err_and(|err| err.contains("500")),
+        "a registry that answers 500 is not out of reach: {answered:?}"
+    );
+
+    server.abort();
+    let _ = server.await;
+    let mut answers = Vec::new();
+    for (cache, read, mode) in [
+        (&abbreviated_only, License, PreferOffline),
+        (&abbreviated_only, License, Online),
+        (&full_only, Abbreviated, Online),
+    ] {
+        answers.push((read, mode, resolve(cache, read, mode).await));
+    }
+    assert_eq!(
+        answers,
+        [
+            (License, PreferOffline, Ok(None)),
+            (License, Online, Ok(None)),
+            (Abbreviated, Online, Ok(Some("MIT".to_string()))),
+        ],
+        "(read, mode, license) with nothing listening on the registry's port"
+    );
+    let time = resolve(&abbreviated_only, Time, Online).await;
+    assert!(
+        time.is_err(),
+        "a resolve that needs `time` must not read the abbreviated document: {time:?}"
+    );
+}
+
+/// An abbreviated-tier entry an older Nub wrote holds that version's parse.
+/// `--offline` reads it only when nothing current is cached, and every other
+/// mode refetches it in full rather than revalidating it.
+#[tokio::test]
+async fn an_entry_an_older_parse_wrote_answers_only_offline_and_last() {
+    use PackumentRead::{Abbreviated, License, Time};
+    use aube_registry::NetworkMode::{Offline, Online, PreferOffline};
+    use std::sync::atomic::Ordering;
+
+    let (registry, requests, server) = serve_both_packument_documents(Default::default()).await;
+    let resolve = |cache: &tempfile::TempDir, read, mode| {
+        let (registry, cache) = (registry.clone(), cache.path().to_path_buf());
+        async move { resolve_foo_license(&registry, &cache, read, mode).await }
+    };
+    // The one abbreviated-tier entry under `cache`, as JSON.
+    let entry = |cache: &tempfile::TempDir| {
+        let mut dirs = vec![cache.path().join("packuments")];
+        while let Some(dir) = dirs.pop() {
+            for item in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = item.path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "json") {
+                    return path;
+                }
+            }
+        }
+        panic!("no abbreviated-tier entry cached");
+    };
+    let format = |cache: &tempfile::TempDir| {
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(entry(cache)).unwrap()).unwrap();
+        json.get("format").cloned()
+    };
+    let write_as_an_older_parse = |cache: &tempfile::TempDir| {
+        let path = entry(cache);
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        json.as_object_mut().unwrap().remove("format");
+        std::fs::write(&path, json.to_string()).unwrap();
+    };
+
+    let older_only = tempfile::tempdir().unwrap();
+    let older_and_full = tempfile::tempdir().unwrap();
+    for cache in [&older_only, &older_and_full] {
+        assert_eq!(resolve(cache, Abbreviated, Online).await, Ok(None));
+        write_as_an_older_parse(cache);
+    }
+    assert_eq!(
+        resolve(&older_and_full, License, Online).await,
+        Ok(Some("MIT".to_string()))
+    );
+    let online_requests = requests.load(Ordering::SeqCst);
+
+    let mut answers = Vec::new();
+    for (cache, read, mode) in [
+        (&older_and_full, Abbreviated, Offline),
+        (&older_only, Abbreviated, Offline),
+        (&older_only, License, Offline),
+    ] {
+        answers.push((read, mode, resolve(cache, read, mode).await));
+    }
+    assert_eq!(
+        answers,
+        [
+            (Abbreviated, Offline, Ok(Some("MIT".to_string()))),
+            (Abbreviated, Offline, Ok(None)),
+            (License, Offline, Ok(None)),
+        ],
+        "(read, mode, license): the full tier answers ahead of the older entry, which answers last"
+    );
+    let time = resolve(&older_only, Time, Offline).await;
+    assert!(
+        time.as_ref().is_err_and(|err| err.contains("offline")),
+        "an offline resolve that needs `time` must not read the older entry: {time:?}"
+    );
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        online_requests,
+        "the offline resolves asked the registry"
+    );
+
+    // The registry answers a conditional request with 304, which would keep
+    // the older parse.
+    for (cache, mode) in [(&older_only, PreferOffline), (&older_and_full, Online)] {
+        let before = requests.load(Ordering::SeqCst);
+        assert_eq!(resolve(cache, Abbreviated, mode).await, Ok(None));
+        assert_eq!(
+            (requests.load(Ordering::SeqCst) - before, format(cache)),
+            (
+                1,
+                Some(serde_json::json!(
+                    aube_registry::client::PACKUMENT_CACHE_FORMAT
+                ))
+            ),
+            "{mode:?}: (requests, rewritten entry's format)"
+        );
+    }
+    server.abort();
+}
+
 #[tokio::test]
 async fn trust_policy_no_downgrade_blocks_downgraded_install() {
     use aube_registry::Attestations;

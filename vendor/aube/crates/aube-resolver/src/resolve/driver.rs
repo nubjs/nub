@@ -17,7 +17,7 @@
 //! later refactor.
 
 use super::ImporterMemberLinks;
-use super::fetch::{FetchKey, FetchScheduler, FetchSource, TrustHistory};
+use super::fetch::{FetchKey, FetchScheduler, FetchSource, PackumentNeed, TrustHistory};
 use super::seed::{kept_optional_peers, seed_direct_deps};
 use super::vulnerable::{is_vulnerable, prefer_non_vulnerable_pick};
 use crate::git_workspace::GitWorkspaceDetails;
@@ -330,12 +330,9 @@ pub(crate) struct ResolveDriver<'a> {
     /// true, transitives that reach the version-pick step are parked
     /// in `deferred_transitives`.
     cutoff_pending: bool,
-    /// True when the resolver needs the packument's `time:` map (and
-    /// must therefore take the full-packument path).
-    needs_time: bool,
-    /// True when packuments come from the full document: `needs_time`, or
-    /// [`Resolver::with_full_metadata`].
-    full_packuments: bool,
+    /// The packument document read, and whether the resolver needs its
+    /// `time:` map.
+    packument_need: PackumentNeed,
 
     packument_fetch_count: u32,
     packument_fetch_time: Duration,
@@ -471,11 +468,17 @@ impl<'a> ResolveDriver<'a> {
             || resolver.minimum_release_age.is_some()
             || resolver.dependency_policy.trust_check.is_some())
             && !resolver.registry_supports_time_field;
-        let full_packuments = needs_time || resolver.full_metadata;
+        let packument_need = if needs_time {
+            PackumentNeed::Time
+        } else if resolver.full_metadata {
+            PackumentNeed::Metadata
+        } else {
+            PackumentNeed::Abbreviated
+        };
 
         let direct_deps_pending = queue.len();
         let cutoff_pending = resolver.resolution_mode == ResolutionMode::TimeBased;
-        let fetcher = FetchScheduler::new(resolver, shared_semaphore, full_packuments);
+        let fetcher = FetchScheduler::new(resolver, shared_semaphore, packument_need);
 
         let existing_names: FxHashSet<&'a str> = existing
             .map(|g| g.packages.values().map(|p| p.name.as_str()).collect())
@@ -572,8 +575,7 @@ impl<'a> ResolveDriver<'a> {
             age_gate_cutoff,
             direct_deps_pending,
             cutoff_pending,
-            needs_time,
-            full_packuments,
+            packument_need,
             packument_fetch_count: 0,
             packument_fetch_time: Duration::ZERO,
             lockfile_reuse_count: 0,
@@ -665,7 +667,7 @@ impl<'a> ResolveDriver<'a> {
             // from package history. Exact optionals use the compact-history
             // path so every platform variant can stay in the lockfile without
             // retaining every release's dependency metadata.
-            if self.needs_time
+            if self.packument_need.needs_time()
                 && task.dep_type == DepType::Optional
                 && node_semver::Version::parse(&task.range).is_ok()
             {
@@ -1168,7 +1170,7 @@ impl<'a> ResolveDriver<'a> {
         let PickResult::Found(picked) = pick else {
             return true;
         };
-        (self.needs_time && !packument.time.contains_key(&picked.version))
+        (self.packument_need.needs_time() && !packument.time.contains_key(&picked.version))
             || self.primer_pick_needs_refetch(
                 packument,
                 &picked.version,
@@ -1343,7 +1345,7 @@ impl<'a> ResolveDriver<'a> {
                 .with_meta_fn(|| {
                     format!(r#"{{"name":{}}}"#, aube_util::diag::jstr(package.name()))
                 });
-        let exact_optional_version = (self.needs_time
+        let exact_optional_version = (self.packument_need.needs_time()
             && task.dep_type == DepType::Optional
             && node_semver::Version::parse(&task.range).is_ok())
         .then_some(task.range.as_str());
@@ -1525,7 +1527,7 @@ impl<'a> ResolveDriver<'a> {
                 // primer-seeded flag), so a registry whose full
                 // packument also lacks the time is not retried.
                 PickResult::Found(meta)
-                    if self.needs_time
+                    if self.packument_need.needs_time()
                         && !packument.time.contains_key(&meta.version)
                         && self.fetcher.take_primer_seeded(&package) =>
                 {
@@ -1613,7 +1615,7 @@ impl<'a> ResolveDriver<'a> {
                     // matching the other heal arms) and fetch live.
                     self.fetcher.take_primer_seeded(&package);
                     let fetch_start = std::time::Instant::now();
-                    let live = if self.full_packuments {
+                    let live = if self.packument_need.reads_full() {
                         match self.resolver.packument_full_cache_dir.as_ref() {
                             Some(dir) => {
                                 self.resolver
@@ -1651,7 +1653,7 @@ impl<'a> ResolveDriver<'a> {
                     if self.fetcher.take_primer_seeded(&package) =>
                 {
                     let fetch_start = std::time::Instant::now();
-                    let live = if self.full_packuments {
+                    let live = if self.packument_need.reads_full() {
                         match self.resolver.packument_full_cache_dir.as_ref() {
                             Some(dir) => {
                                 self.resolver
@@ -2379,7 +2381,7 @@ impl<'a> ResolveDriver<'a> {
                 );
                 continue;
             }
-            if self.needs_time && node_semver::Version::parse(dep_range).is_ok() {
+            if self.packument_need.needs_time() && node_semver::Version::parse(dep_range).is_ok() {
                 self.ensure_exact_optional_fetch(&self.plain_package(dep_name), dep_range);
             } else if !self.existing_names.contains(dep_name.as_str())
                 && self.resolver.is_prefetchable(

@@ -1305,11 +1305,16 @@ impl From<reqwest::Error> for Error {
 }
 
 impl Error {
-    /// True when the registry never answered, so asking it something else won't help.
+    /// True when the registry never answered, so asking it something else won't
+    /// help: the connection was refused, denied, timed out or cut off, or the
+    /// host did not resolve. Any status it sent, a 404 or a 500 included, is an
+    /// answer.
     pub fn is_unreachable(&self) -> bool {
         match self {
             Error::NetworkDenied(_) => true,
-            Error::Http(e) => e.is_connect() || e.is_timeout(),
+            Error::Http(e) => {
+                e.status().is_none() && !e.is_builder() && !e.is_decode() && !e.is_redirect()
+            }
             _ => false,
         }
     }
