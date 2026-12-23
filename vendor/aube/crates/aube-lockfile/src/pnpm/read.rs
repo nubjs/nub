@@ -1020,6 +1020,7 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
                 force_tarball_url: false,
                 alias_of,
                 yarn_checksum: None,
+                bun_git_tag: None,
                 engines,
                 bin,
                 // pnpm's `snapshots:` only records resolved pins, so
@@ -1543,7 +1544,7 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
             .unwrap_or_default();
     }
 
-    Ok(LockfileGraph {
+    let mut graph = LockfileGraph {
         importers,
         packages,
         settings,
@@ -1559,13 +1560,17 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
         skipped_optional_dependencies,
         catalogs,
         bun_config_version: None,
+        bun_lockfile_version: None,
         patched_dependencies,
         patched_dependency_hashes,
-        trusted_dependencies: Vec::new(),
+        trusted_dependencies: None,
         runtimes,
         extra_fields: BTreeMap::new(),
         workspace_extra_fields: BTreeMap::new(),
-    })
+    };
+    let lockfile_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    super::excluded_links::restore(&mut graph, lockfile_dir, options.plain_range_links);
+    Ok(graph)
 }
 
 fn tarball_url_needs_preserve(url: &str) -> bool {

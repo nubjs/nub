@@ -42,4 +42,5 @@ mod write;
 mod tests;
 
 pub use read::parse;
+pub(crate) use write::keep_github_entries;
 pub use write::write;

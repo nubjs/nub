@@ -1,6 +1,7 @@
 mod checksum;
 mod dep_path;
 mod env;
+mod excluded_links;
 mod format;
 pub mod hook_view;
 mod raw;

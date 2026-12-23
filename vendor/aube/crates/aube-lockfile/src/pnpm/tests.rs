@@ -1506,6 +1506,9 @@ importers:
       host:
         specifier: ^1.0.0
         version: 1.0.0
+      renamed:
+        specifier: https://gitlab.com/api/v4/projects/org%2Fsvgs/repository/archive.tar.gz?sha=SHA
+        version: '@org/svgs@https://gitlab.com/api/v4/projects/org%2Fsvgs/repository/archive.tar.gz?sha=SHA'
       root:
         specifier: github:org/mono
         version: https://codeload.github.com/org/mono/tar.gz/SHA
@@ -1514,6 +1517,10 @@ importers:
         version: https://codeload.github.com/org/mono/tar.gz/SHA#path:/packages/ui(react@18.2.0)
 
 packages:
+
+  '@org/svgs@https://gitlab.com/api/v4/projects/org%2Fsvgs/repository/archive.tar.gz?sha=SHA':
+    resolution: {tarball: https://gitlab.com/api/v4/projects/org%2Fsvgs/repository/archive.tar.gz?sha=SHA}
+    version: 6.0.0
 
   cli@git+ssh://git@git.example.com/org/tools.git#SHA&path:/cli:
     resolution: {commit: SHA, repo: ssh://git@git.example.com/org/tools.git, type: git}
@@ -1544,6 +1551,8 @@ packages:
       react: '*'
 
 snapshots:
+
+  '@org/svgs@https://gitlab.com/api/v4/projects/org%2Fsvgs/repository/archive.tar.gz?sha=SHA': {}
 
   cli@git+ssh://git@git.example.com/org/tools.git#SHA&path:/cli: {}
 
@@ -1628,13 +1637,15 @@ snapshots:
                 "{path:?}"
             );
         }
-        assert!(
-            matches!(
-                direct("root").local_source,
-                Some(LocalSource::RemoteTarball(_))
-            ),
-            "an archive with no path stays an archive: {path:?}"
-        );
+        for name in ["renamed", "root"] {
+            assert!(
+                matches!(
+                    direct(name).local_source,
+                    Some(LocalSource::RemoteTarball(_))
+                ),
+                "an archive with no path stays an archive: {name} in {path:?}"
+            );
+        }
     }
 }
 
@@ -3606,6 +3617,98 @@ fn exclude_links_from_lockfile_drops_link_deps_from_importer() {
         yaml_off.contains("sibling:"),
         "with flag off, sibling must reappear: {yaml_off}"
     );
+}
+
+// The importers as pnpm 10, 11 and 12 write them. `linked` is `^1.0.0` in the
+// manifest and `link:../linked` in `overrides`, as `pnpm link` leaves it.
+#[test]
+fn excluded_links_come_from_the_manifests() {
+    let lockfile = r#"lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: true
+
+overrides:
+  linked: link:../linked
+
+importers:
+
+  .:
+    dependencies:
+      foo:
+        specifier: ^1.0.0
+        version: 1.0.0
+
+  packages/a:
+    dependencies:
+      b:
+        specifier: workspace:*
+        version: link:../b
+
+  packages/b: {}
+
+  packages/c: {}
+
+packages:
+
+  foo@1.0.0:
+    resolution: {integrity: sha512-abc==}
+
+snapshots:
+
+  foo@1.0.0: {}
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let write_file = |file: &str, text: &str| {
+        let path = dir.path().join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write_file("pnpm-lock.yaml", lockfile);
+    write_file(
+        "package.json",
+        r#"{ "name": "root", "dependencies": { "foo": "^1.0.0", "linked": "^1.0.0" },
+            "optionalDependencies": { "own": "link:./own" } }"#,
+    );
+    write_file(
+        "packages/a/package.json",
+        r#"{ "name": "a", "dependencies": { "b": "workspace:*", "linked": "^1.0.0" },
+            "devDependencies": { "c": "^2.0.0", "own": "link:../../own", "new": "^1.0.0" } }"#,
+    );
+    write_file(
+        "packages/b/package.json",
+        r#"{ "name": "b", "version": "1.0.0" }"#,
+    );
+    write_file(
+        "packages/c/package.json",
+        r#"{ "name": "c", "version": "2.1.0" }"#,
+    );
+    let path = dir.path().join("pnpm-lock.yaml");
+    let graph = parse(&path).unwrap();
+    let mut links = Vec::new();
+    for (importer, deps) in &graph.importers {
+        for dep in deps {
+            if let Some(target) = &graph.packages[&dep.dep_path].local_source {
+                let (specifier, target) = (dep.specifier.as_deref().unwrap(), target.path_posix());
+                links.push(format!("{importer} {} {specifier} -> {target}", dep.name));
+            }
+        }
+    }
+    links.sort();
+    // `c` is a project whose version `^2.0.0` admits. `new` is none.
+    let expected = [
+        ". linked link:../linked -> ../linked",
+        ". own link:./own -> own",
+        "packages/a b workspace:* -> packages/b",
+        "packages/a c ^2.0.0 -> packages/c",
+        "packages/a linked link:../../../linked -> ../linked",
+        "packages/a own link:../../own -> own",
+    ];
+    assert_eq!(links, expected);
+    let manifest = PackageJson::from_path(&dir.path().join("package.json")).unwrap();
+    write(&path, &graph, &manifest).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), lockfile);
 }
 
 #[test]
@@ -6009,6 +6112,7 @@ snapshots:
         &path,
         ParseOptions {
             strict_store_integrity: false,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -6765,17 +6869,19 @@ fn runtime_pin_drift_detection() {
         "removed devEngines must be stale"
     );
 
-    // Entry still names node but drops the version: no concrete
-    // range to contradict the pin — must stay fresh (a hard frozen
-    // failure here would fire on a field that changes nothing).
-    let versionless: PackageJson =
-        serde_json::from_str(r#"{"name": "t", "devEngines": {"runtime": {"name": "node"}}}"#)
-            .unwrap();
-    assert_eq!(
-        graph.check_drift(&versionless, &empty, &[], &empty_catalogs),
-        DriftStatus::Fresh,
-        "version-less devEngines entry must not read as a removed pin"
-    );
+    // pnpm records what it downloads, so an entry that names node and has
+    // nothing downloaded doesn't hold the pin.
+    for entry in [
+        r#"{"name": "node", "version": "^24.4.0", "onFail": "warn"}"#,
+        r#"{"name": "node", "version": "^24.4.0"}"#,
+        r#"{"name": "node", "onFail": "download"}"#,
+        r#"[{"name": "node", "version": "22"}, {"name": "node", "version": "^24.4.0", "onFail": "download"}]"#,
+    ] {
+        let json = format!(r#"{{"name": "t", "devEngines": {{"runtime": {entry}}}}}"#);
+        let manifest: PackageJson = serde_json::from_str(&json).unwrap();
+        let status = graph.check_drift(&manifest, &empty, &[], &empty_catalogs);
+        assert!(matches!(status, DriftStatus::Stale { .. }), "{entry}");
+    }
 
     // No pin recorded + devEngines present → not drift (the install
     // driver records the pin on formats that support it).

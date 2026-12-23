@@ -132,6 +132,12 @@ pub struct EngineContext {
     /// Bun itself from the version that dropped it).
     pub trusted_dependencies_honored: bool,
 
+    /// Whether every runtime a project declares is downloaded (`Some(true)`) or
+    /// none (`Some(false)`), as pnpm's `runtimeOnFail` can say. `None` (default)
+    /// leaves it to the `onFail` of each entry. A lockfile records the runtimes
+    /// that are downloaded, so this decides which of its pins are current.
+    pub runtime_downloads: Option<bool>,
+
     /// Whether aube reads the *branded pnpm* config-compat surface. `true`
     /// (default) is upstream behavior: aube consults pnpm's surfaces alongside
     /// its own. This single posture drives all three pnpm-branded read-sites
@@ -272,6 +278,11 @@ pub struct EngineContext {
     /// incumbent sets it `false`.
     pub global_pnpmfile_duplicate_hashed: bool,
 
+    /// Whether `list` at the root of a workspace covers every project, as in pnpm 11
+    /// and later. pnpm 10 lists the root alone; an embedder mirroring a pnpm 9 or 10
+    /// incumbent sets it `false`.
+    pub list_covers_workspace: bool,
+
     /// Whether `--frozen-lockfile` installs a `pnpm-lock.yaml` that no longer
     /// matches a `file:` package's manifest, as pnpm does before 11.28.7.
     /// Refusing it is the default.
@@ -362,14 +373,20 @@ pub struct EngineContext {
     pub pnpmfile_default_enabled: bool,
 
     /// Additional user-scope `.npmrc`-shaped entries supplied by an embedder.
-    /// Empty by default. These are inserted below the real user `.npmrc`, so a
-    /// developer's own npm config keeps normal precedence.
+    /// Empty by default. [`synthetic_npmrc_wins`](Self::synthetic_npmrc_wins)
+    /// ranks them against the real files.
     pub synthetic_user_npmrc_entries: Vec<(String, String)>,
 
     /// Additional project-scope `.npmrc`-shaped entries supplied by an
-    /// embedder. Empty by default. These are inserted below the real project
-    /// `.npmrc`, preserving explicit project npm config precedence.
+    /// embedder. Empty by default. They outrank the synthetic user ones.
     pub synthetic_project_npmrc_entries: Vec<(String, String)>,
+
+    /// Whether the synthetic entries outrank every real `.npmrc`, the project's
+    /// included, as Bun's `bunfig.toml` files do since 1.4. `false` (default)
+    /// puts them all below the user's `.npmrc`, as Bun did before. A minimum
+    /// release age ranks the same either way: the project's synthetic one below
+    /// the project's `.npmrc` and above the user's, the user's below both.
+    pub synthetic_npmrc_wins: bool,
 
     /// Project-scoped settings supplied directly by an embedder. Unlike
     /// [`synthetic_project_npmrc_entries`](Self::synthetic_project_npmrc_entries),
@@ -587,6 +604,7 @@ impl Default for EngineContext {
         Self {
             embedder_overrides: None,
             trusted_dependencies_honored: true,
+            runtime_downloads: None,
             read_branded_pnpm_config: true,
             read_pnpm_global_config: true,
             read_layout_from_workspace_yaml: true,
@@ -597,6 +615,7 @@ impl Default for EngineContext {
             records_ssh_git_remote: true,
             ignored_pnpmfile_keeps_checksum: true,
             global_pnpmfile_duplicate_hashed: true,
+            list_covers_workspace: true,
             frozen_accepts_local_drift: false,
             override_selections: &crate::overrides::OverrideSelection::ALL,
             npmrc_lists_verbatim: false,
@@ -609,6 +628,7 @@ impl Default for EngineContext {
             pnpmfile_default_enabled: true,
             synthetic_user_npmrc_entries: Vec::new(),
             synthetic_project_npmrc_entries: Vec::new(),
+            synthetic_npmrc_wins: false,
             project_config_settings: Vec::new(),
             cli_supported_architectures: CliSupportedArchitectures::default(),
             path_prepends: Vec::new(),

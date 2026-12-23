@@ -460,39 +460,6 @@ pub fn find_package(pkg_dir: &Path, alias: &str) -> Option<GlobalPackageInfo> {
         .find(|info| info.aliases.iter().any(|a| a == alias))
 }
 
-/// Create a symlink (replacing any existing entry). Used both for hash
-/// pointers and for global bin entries. Delegates removal to
-/// `super::remove_existing` so an entry that happens to be a regular
-/// directory or a non-symlink file gets cleaned up correctly instead of
-/// silently failing the subsequent create with `EEXIST`.
-pub fn symlink_force(target: &Path, link: &Path) -> miette::Result<()> {
-    super::remove_existing(link)?;
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(target, link)
-            .into_diagnostic()
-            .wrap_err_with(|| format!("failed to symlink {}", link.display()))?;
-    }
-    #[cfg(windows)]
-    {
-        // Hash pointers target install dirs, so the common path uses
-        // `create_dir_link` (an NTFS junction — no Developer Mode
-        // required). The non-directory fallback is rare but still
-        // goes through the file-symlink syscall, which *does* need
-        // Developer Mode until cmd-shim generation lands.
-        if target.is_dir() {
-            aube_linker::create_dir_link(target, link)
-                .into_diagnostic()
-                .wrap_err_with(|| format!("failed to symlink {}", link.display()))?;
-        } else {
-            std::os::windows::fs::symlink_file(target, link)
-                .into_diagnostic()
-                .wrap_err_with(|| format!("failed to symlink {}", link.display()))?;
-        }
-    }
-    Ok(())
-}
-
 /// Whether a global install may write `<bin_dir>/<name>`.
 ///
 /// An empty slot is free. A slot owned by some install under `pkg_dir` is
@@ -504,7 +471,14 @@ pub fn symlink_force(target: &Path, link: &Path) -> miette::Result<()> {
 /// the user has on `PATH`, so it holds entries from every tool that installs
 /// there — which is why the mere existence of the slot can never be taken as
 /// permission to overwrite it.
-fn bin_slot_is_writable(bin_dir: &Path, pkg_dir: &Path, name: &str) -> bool {
+///
+/// `prior_bins` are ours as well: see [`link_bins`].
+fn bin_slot_is_writable(
+    bin_dir: &Path,
+    pkg_dir: &Path,
+    name: &str,
+    prior_bins: &[OwnedBin],
+) -> bool {
     // Windows writes THREE files per bin (`<name>`, `<name>.cmd`, `<name>.ps1`)
     // and overwrites each unconditionally, so the name is occupied when ANY of
     // them is. Checking only the extensionless path misses the common case
@@ -528,7 +502,7 @@ fn bin_slot_is_writable(bin_dir: &Path, pkg_dir: &Path, name: &str) -> bool {
         // removes it and leaves no command behind.
         let cmd = bin_dir.join(format!("{name}.cmd"));
         if cmd.symlink_metadata().is_ok() {
-            return slot_entry_is_ours(&cmd, pkg_dir);
+            return slot_entry_is_ours(&cmd, pkg_dir, prior_bins);
         }
         // No `.cmd`, so nothing here came from this writer — it never emits a
         // sibling without one. Any other occupant is somebody else's.
@@ -538,75 +512,71 @@ fn bin_slot_is_writable(bin_dir: &Path, pkg_dir: &Path, name: &str) -> bool {
     }
     #[cfg(not(windows))]
     {
-        slot_entry_is_ours(&bin_dir.join(name), pkg_dir)
+        slot_entry_is_ours(&bin_dir.join(name), pkg_dir, prior_bins)
     }
 }
 
 /// Whether one concrete path in the bin dir is free, or is occupied by an
 /// entry this tool created. See [`bin_slot_is_writable`] for the policy.
-fn slot_entry_is_ours(link: &Path, pkg_dir: &Path) -> bool {
-    let bin_dir = link.parent().unwrap_or(Path::new(""));
+fn slot_entry_is_ours(link: &Path, pkg_dir: &Path, prior_bins: &[OwnedBin]) -> bool {
     let Ok(meta) = link.symlink_metadata() else {
         return true; // nothing there
     };
-    // Both forms of the package dir. A lexical path never matches a
-    // canonicalized one once any component is a symlink — macOS `/tmp` ->
-    // `/private/tmp`, a symlinked `$HOME` under Docker or Nix, a relocated
-    // `XDG_DATA_HOME` — and the dangling-link arm below compares a LEXICAL
-    // target, so testing only the canonical form reports a bin we created as
-    // somebody else's. `unlink_bins` keeps both for the same reason.
-    let pkg_canon = std::fs::canonicalize(pkg_dir).unwrap_or_else(|_| pkg_dir.to_path_buf());
-    let pkg_lex = aube_linker::normalize_path(pkg_dir);
-
-    if meta.file_type().is_symlink() {
-        let Ok(raw) = std::fs::read_link(link) else {
-            return false;
-        };
-        let absolute = if raw.is_absolute() {
-            raw
-        } else {
-            link.parent().unwrap_or(bin_dir).join(raw)
-        };
-        // Surface shape: the link points straight into the global pkg dir.
-        let lex = aube_linker::normalize_path(&absolute);
-        if lex.starts_with(&pkg_lex) || lex.starts_with(&pkg_canon) {
-            return true;
-        }
-        match std::fs::canonicalize(&absolute) {
-            // Store shape: the link resolves through `node_modules/<alias>`
-            // into the shared content store, landing outside `pkg_dir`
-            // entirely, so it can only be recognised by matching it against
-            // what the installs living there actually own.
-            Ok(resolved) => scan_packages(pkg_dir).iter().any(|info| {
-                owned_bins(&info.install_dir, &info.aliases)
+    // The surface shape, a link or script straight into the global pkg dir. A
+    // broken one is a leftover of ours, so reclaiming it is right.
+    //
+    // For a script, its shape proves nothing about who wrote it: npm, pnpm and
+    // yarn all emit `%~dp0`-relative `.cmd` wrappers of the same form, so testing
+    // for the marker alone would adopt every one of them as ours and overwrite
+    // it — the precise failure this guard exists to stop. Only the file it
+    // starts distinguishes them.
+    if command_starts_in(link, pkg_dir) {
+        return true;
+    }
+    // Store shape: the link resolves through `node_modules/<alias>` into the
+    // shared content store, landing outside `pkg_dir` entirely, so it can only
+    // be recognised by matching it against what the installs living there
+    // actually own. One that is broken and points elsewhere stays untouched — we
+    // cannot show it is not something the user is repairing.
+    meta.file_type().is_symlink()
+        && std::fs::canonicalize(link).is_ok_and(|resolved| {
+            let own = |bins: &[OwnedBin]| {
+                bins.iter()
+                    .any(|bin| bin.target.as_ref() == Some(&resolved))
+            };
+            own(prior_bins)
+                || scan_packages(pkg_dir)
                     .iter()
-                    .any(|bin| bin.target.as_ref().is_some_and(|t| *t == resolved))
-            }),
-            // Broken link into our own tree: a leftover of ours, so reclaiming
-            // it is right. Broken and pointing elsewhere stays untouched — we
-            // cannot show it is not something the user is repairing.
-            Err(_) => false,
-        }
-    } else {
-        // A regular file is one of ours only when its embedded target points
-        // back into the global package dir.
-        //
-        // The presence of a shim shape proves nothing about who wrote it: npm,
-        // pnpm and yarn all emit `%~dp0`-relative `.cmd` wrappers of the same
-        // form, so testing for the marker alone would adopt every one of them
-        // as ours and overwrite it — the precise failure this guard exists to
-        // stop. Only where the target RESOLVES distinguishes them.
-        let Ok(content) = std::fs::read_to_string(link) else {
-            return false;
-        };
-        let rel = aube_linker::parse_posix_shim_target(&content)
-            .map(str::to_string)
-            .or_else(|| aube_linker::parse_win_shim_target(&content));
-        let Some(rel) = rel else {
-            return false;
-        };
-        let resolved = aube_linker::normalize_path(&bin_dir.join(rel.replace('\\', "/")));
-        resolved.starts_with(&pkg_lex) || resolved.starts_with(&pkg_canon)
+                    .any(|info| own(&owned_bins(&info.install_dir, &info.aliases)))
+        })
+}
+
+/// Whether the command at `link`, a symlink or a wrapper script, starts a file
+/// under `dir`. `false` for a file no reader here recognizes, which is somebody
+/// else's.
+///
+/// The file it starts is not followed: that would go through
+/// `node_modules/<alias>` into the shared virtual store, outside every install
+/// dir. Where the bin dir is reached through a link, a `..` in the command leads
+/// out of the folder behind that link on Unix, and out of the link itself on
+/// Windows, so it is read from both.
+fn command_starts_in(link: &Path, dir: &Path) -> bool {
+    let (Some(parent), Some(name)) = (link.parent(), link.file_name()) else {
+        return false;
+    };
+    let starts_in_dir = |link: &Path| {
+        command_target(link).is_some_and(|target| aube_util::path::lies_under(&target, dir))
+    };
+    starts_in_dir(link)
+        || crate::dirs::canonicalize(parent).is_ok_and(|real| starts_in_dir(&real.join(name)))
+}
+
+/// The file the command at `link` starts, by its text. A relative one counts
+/// from the link's own directory, one below the bin dir for a scoped name.
+fn command_target(link: &Path) -> Option<PathBuf> {
+    match std::fs::read_link(link) {
+        Ok(target) => Some(link.parent()?.join(target)),
+        Err(_) => aube_linker::shim_target(link),
     }
 }
 
@@ -620,12 +590,22 @@ fn slot_entry_is_ours(link: &Path, pkg_dir: &Path) -> bool {
 /// than overwritten, and rather than failing the whole install: the other
 /// packages in the same command still have to land, and the occupant is the
 /// user's to remove.
+///
+/// `prior_bins` are the [`owned_bins`] of what this install replaces, read before
+/// it did. Its commands are still in their slots, and no install says so any
+/// more: the hash pointer names the new one, or the update changed the old one in
+/// place.
+///
+/// `replaced` gets what stood in each slot written, in order and on failure
+/// too, for a caller that deletes `install_dir` when this fails.
 pub fn link_bins(
     install_dir: &Path,
     bin_dir: &Path,
     pkg_dir: &Path,
     aliases: &[String],
     shim_opts: aube_linker::BinShimOptions,
+    prior_bins: &[OwnedBin],
+    replaced: &mut Vec<aube_linker::SavedBinShim>,
 ) -> miette::Result<Vec<String>> {
     std::fs::create_dir_all(bin_dir)
         .into_diagnostic()
@@ -661,7 +641,7 @@ pub fn link_bins(
             {
                 continue;
             }
-            if !bin_slot_is_writable(bin_dir, pkg_dir, &name) {
+            if !bin_slot_is_writable(bin_dir, pkg_dir, &name, prior_bins) {
                 eprintln!(
                     "warning: not linking {name} — {} already exists and was not \
                      created by this tool; remove it to link {name}",
@@ -670,9 +650,12 @@ pub fn link_bins(
                 continue;
             }
             let target = alias_dir.join(&rel);
+            let slot = replaced.len();
+            replaced.push(aube_linker::SavedBinShim::read(bin_dir, &name));
             aube_linker::create_bin_shim(bin_dir, &name, &target, shim_opts)
                 .into_diagnostic()
                 .wrap_err_with(|| format!("failed to create bin shim for {name}"))?;
+            replaced[slot].note_written();
             linked.push(name);
         }
     }
@@ -703,119 +686,33 @@ pub fn unlink_bins(install_dir: &Path, bin_dir: &Path, bins: &[OwnedBin]) {
     #[cfg(unix)]
     {
         let install_canon = std::fs::canonicalize(install_dir).ok();
-        // Lex-normalized `install_dir` is the ownership anchor for the two
-        // cases that cannot be canonicalized: a regular-file shim
-        // (`preferSymlinkedExecutables=false`), whose `$basedir/<rel>` target
-        // would resolve through the project's symlinks into the shared virtual
-        // store, and a dangling link, whose target no longer exists at all.
-        let install_lex = aube_linker::normalize_path(install_dir);
         for bin in bins {
             let link = bin_dir.join(&bin.name);
-            // A scoped name (`@scope/foo`) puts the link a directory below
-            // `bin_dir`, and `create_bin_shim` anchors both the symlink
-            // target and the shim's `$basedir` on that deeper directory.
-            // Resolving from `bin_dir` instead lands one level too shallow
-            // and the bin silently survives the unlink.
-            let link_parent = link.parent().unwrap_or(bin_dir);
-            match std::fs::read_link(&link) {
-                Ok(target) => {
-                    let absolute = if target.is_absolute() {
-                        target
-                    } else {
-                        link_parent.join(target)
-                    };
-                    // The literal target, checked before resolving: a bin
-                    // whose path textually sits inside this install is ours
-                    // even when canonicalizing escapes into the shared
-                    // virtual store and `bin.target` was never captured.
-                    let lex = aube_linker::normalize_path(&absolute);
-                    match std::fs::canonicalize(&absolute) {
-                        Ok(resolved) => {
-                            let ours = bin.target.as_ref().is_some_and(|t| *t == resolved)
-                                || lex.starts_with(&install_lex)
-                                || install_canon
-                                    .as_ref()
-                                    .is_some_and(|canon| resolved.starts_with(canon));
-                            if ours {
-                                let _ = std::fs::remove_file(&link);
-                            }
-                        }
-                        // An unresolvable link is dangling — its target tree is
-                        // already gone. Reclaim it when the literal target sits
-                        // inside this install, which is what clears the
-                        // `<bin> -> global-<embedder>/<removed>` strays a
-                        // previous leak left behind.
-                        Err(_) => {
-                            if lex.starts_with(&install_lex)
-                                || install_canon
-                                    .as_ref()
-                                    .is_some_and(|canon| lex.starts_with(canon))
-                            {
-                                let _ = std::fs::remove_file(&link);
-                            }
-                        }
-                    }
-                }
-                Err(_) => {
-                    // Regular-file shim (`preferSymlinkedExecutables=false`):
-                    // read the `# aube-bin-shim` marker line generated
-                    // alongside the script body to recover the
-                    // `$basedir`-relative target, then lex-normalize from
-                    // the link's own directory to match the shim's
-                    // string-level resolution semantics (`$basedir` is
-                    // `dirname "$0"`). Canonicalizing here would
-                    // follow the install's symlinks into the shared
-                    // virtual store, so the ownership check has to
-                    // stay textual.
-                    let Some(content) = std::fs::read_to_string(&link).ok() else {
-                        continue;
-                    };
-                    let Some(rel) = aube_linker::parse_posix_shim_target(&content) else {
-                        continue;
-                    };
-                    let resolved = aube_linker::normalize_path(&link_parent.join(rel));
-                    if resolved.starts_with(&install_lex)
-                        || install_canon
-                            .as_ref()
-                            .is_some_and(|canon| resolved.starts_with(canon))
-                    {
-                        let _ = std::fs::remove_file(&link);
-                    }
-                }
+            // The literal target first: a bin whose path sits inside this
+            // install is ours even when it resolves into the shared virtual
+            // store and `bin.target` was never captured. It is also all a
+            // dangling link has, and clears the
+            // `<bin> -> global-<embedder>/<removed>` strays a previous leak left
+            // behind.
+            let ours = command_starts_in(&link, install_dir)
+                || link.is_symlink()
+                    && std::fs::canonicalize(&link).is_ok_and(|resolved| {
+                        bin.target.as_ref() == Some(&resolved)
+                            || install_canon
+                                .as_ref()
+                                .is_some_and(|canon| resolved.starts_with(canon))
+                    });
+            if ours {
+                aube_linker::remove_bin_shim(bin_dir, &bin.name);
             }
         }
     }
     #[cfg(windows)]
-    {
-        // On Windows, bins are cmd-shim wrapper scripts whose embedded target
-        // is the surface path under `install_dir` (`relative_bin_target`), not
-        // a store path — so containment alone still decides ownership here and
-        // the store-resolution problem the Unix arm handles cannot arise.
-        let Ok(install_canon) = std::fs::canonicalize(install_dir) else {
-            return;
-        };
-        for bin in bins {
-            let name = &bin.name;
-            let cmd_path = bin_dir.join(format!("{name}.cmd"));
-            let Ok(content) = std::fs::read_to_string(&cmd_path) else {
-                continue;
-            };
-            // One parse, shared with the link path — see
-            // `aube_linker::parse_win_shim_target`. Inlining a second copy here
-            // is what let the reader drift from the writer before: this is the
-            // DELETE path, so a stale parse removes the wrong binary or leaves
-            // a live one behind, and the round-trip test would stay green.
-            let owned = aube_linker::parse_win_shim_target(&content);
-            if let Some(rel) = owned {
-                let resolved = bin_dir.join(&rel);
-                if let Ok(resolved) = std::fs::canonicalize(&resolved)
-                    && !resolved.starts_with(&install_canon)
-                {
-                    continue; // owned by a different global install
-                }
-                // Remove if owned or target no longer exists (stale shim)
-            }
-            aube_linker::remove_bin_shim(bin_dir, name);
+    for bin in bins {
+        // The `.cmd` decides for the command's three files, as it does in
+        // `bin_slot_is_writable`.
+        if command_starts_in(&bin_dir.join(format!("{}.cmd", bin.name)), install_dir) {
+            aube_linker::remove_bin_shim(bin_dir, &bin.name);
         }
     }
 }
@@ -994,7 +891,6 @@ mod tests {
     /// resolves above the real target and leaves the bin behind on
     /// `remove -g`. Both link shapes carry a relative target, so both
     /// arms of the ownership check are exercised.
-    #[cfg(unix)]
     #[test]
     fn unlink_bins_removes_a_scoped_bin_it_owns() {
         for prefer_symlink in [None, Some(false)] {
@@ -1031,8 +927,9 @@ mod tests {
             unlink_bins(&install_dir, &bin_dir, &bins);
 
             for name in &names {
-                assert!(
-                    bin_dir.join(name).symlink_metadata().is_err(),
+                assert_eq!(
+                    command_files(&bin_dir, name),
+                    0,
                     "bin {name:?} is owned by this install and must be removed \
                      (prefer_symlinked_executables={prefer_symlink:?})"
                 );
@@ -1049,7 +946,6 @@ mod tests {
     /// Ownership must come from the target `owned_bins` captured off this
     /// install's own manifest, so the assertion below is what fails when that
     /// evidence is dropped.
-    #[cfg(unix)]
     #[test]
     fn unlink_bins_removes_a_bin_that_resolves_into_the_content_store() {
         for prefer_symlink in [None, Some(false)] {
@@ -1066,7 +962,8 @@ mod tests {
                 br#"{"name":"pkg","version":"1.0.0","bin":{"pkg":"cli.js"}}"#,
             )
             .unwrap();
-            std::os::unix::fs::symlink(&store_pkg, install_dir.join("node_modules/pkg")).unwrap();
+            aube_linker::create_dir_link(&store_pkg, &install_dir.join("node_modules/pkg"))
+                .unwrap();
 
             let bins = owned_bins(&install_dir, &["pkg".to_string()]);
             assert_eq!(
@@ -1094,15 +991,17 @@ mod tests {
                 },
             )
             .unwrap();
-            assert!(
-                bin_dir.join("pkg").symlink_metadata().is_ok(),
+            assert_ne!(
+                command_files(&bin_dir, "pkg"),
+                0,
                 "positive control: the bin must exist before we unlink it"
             );
 
             unlink_bins(&install_dir, &bin_dir, &bins);
 
-            assert!(
-                bin_dir.join("pkg").symlink_metadata().is_err(),
+            assert_eq!(
+                command_files(&bin_dir, "pkg"),
+                0,
                 "bin resolving into the content store is still ours and must be \
                  removed (prefer_symlinked_executables={prefer_symlink:?})"
             );
@@ -1146,13 +1045,13 @@ mod tests {
         std::os::unix::fs::symlink(&install_dir, pkg_dir.join("deadbeef")).unwrap();
 
         assert!(
-            bin_slot_is_writable(&bin_dir, &pkg_dir, "pkg"),
+            bin_slot_is_writable(&bin_dir, &pkg_dir, "pkg", &[]),
             "an empty slot is free"
         );
 
         std::fs::write(bin_dir.join("pkg"), b"#!/bin/sh\necho not ours\n").unwrap();
         assert!(
-            !bin_slot_is_writable(&bin_dir, &pkg_dir, "pkg"),
+            !bin_slot_is_writable(&bin_dir, &pkg_dir, "pkg", &[]),
             "a foreign regular file must not be overwritten"
         );
 
@@ -1165,7 +1064,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            bin_slot_is_writable(&bin_dir, &pkg_dir, "pkg"),
+            bin_slot_is_writable(&bin_dir, &pkg_dir, "pkg", &[]),
             "our own prior link is ours to replace on a re-add"
         );
     }
@@ -1196,7 +1095,7 @@ mod tests {
         std::fs::write(&target, b"#!/usr/bin/env node\n").unwrap();
 
         assert!(
-            bin_slot_is_writable(&bin_dir, &pkg_dir, "pkg"),
+            bin_slot_is_writable(&bin_dir, &pkg_dir, "pkg", &[]),
             "an empty slot is free"
         );
 
@@ -1208,7 +1107,7 @@ mod tests {
         };
         std::fs::write(&foreign, b"@echo not ours\n").unwrap();
         assert!(
-            !bin_slot_is_writable(&bin_dir, &pkg_dir, "pkg"),
+            !bin_slot_is_writable(&bin_dir, &pkg_dir, "pkg", &[]),
             "a foreign file must not be overwritten"
         );
         std::fs::remove_file(&foreign).unwrap();
@@ -1223,7 +1122,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            bin_slot_is_writable(&bin_dir, &pkg_dir, "pkg"),
+            bin_slot_is_writable(&bin_dir, &pkg_dir, "pkg", &[]),
             "a shim this writer just emitted is ours to replace on a re-add"
         );
     }
@@ -1238,7 +1137,6 @@ mod tests {
     /// its own control: an ignored `keep_bins` fails the first case, and a
     /// broken ownership check fails the second. Either way the install dir must
     /// go — skipping a bin is not skipping the removal.
-    #[cfg(unix)]
     #[test]
     fn remove_package_keeps_only_the_bins_the_replacing_install_relinked() {
         for keep in [
@@ -1262,7 +1160,8 @@ mod tests {
                 br#"{"name":"pkg","version":"1.0.0","bin":{"pkg":"cli.js"}}"#,
             )
             .unwrap();
-            std::os::unix::fs::symlink(&store_pkg, install_dir.join("node_modules/pkg")).unwrap();
+            aube_linker::create_dir_link(&store_pkg, &install_dir.join("node_modules/pkg"))
+                .unwrap();
 
             aube_linker::create_bin_shim(
                 &bin_dir,
@@ -1274,7 +1173,7 @@ mod tests {
 
             let info = GlobalPackageInfo {
                 hash: "deadbeef".to_string(),
-                install_dir: std::fs::canonicalize(&install_dir).unwrap(),
+                install_dir: crate::dirs::canonicalize(&install_dir).unwrap(),
                 aliases: vec!["pkg".to_string()],
             };
             let layout = GlobalLayout {
@@ -1284,7 +1183,7 @@ mod tests {
             remove_package(&info, &layout, &keep).unwrap();
 
             assert_eq!(
-                bin_dir.join("pkg").symlink_metadata().is_ok(),
+                command_files(&bin_dir, "pkg") > 0,
                 survives,
                 "with keep_bins={keep:?} the bin should {}",
                 if survives { "survive" } else { "be removed" }
@@ -1298,11 +1197,11 @@ mod tests {
     }
 
     /// A bin a LATER install took over keeps its new owner's target, so the
-    /// earlier install must leave it alone. This is the property the ownership
-    /// check exists to protect, and the one a blanket "remove by name" breaks.
-    #[cfg(unix)]
+    /// earlier install must leave it alone, and a file no install here wrote is
+    /// another tool's. This is the property the ownership check exists to
+    /// protect, and the one a blanket "remove by name" breaks.
     #[test]
-    fn unlink_bins_leaves_a_bin_another_install_took_over() {
+    fn unlink_bins_leaves_a_command_that_is_not_ours() {
         let dir = tempfile::tempdir().unwrap();
         let ours = dir.path().join("ours");
         let theirs = dir.path().join("theirs");
@@ -1313,24 +1212,133 @@ mod tests {
         }
         std::fs::create_dir_all(&bin_dir).unwrap();
 
-        // The link on disk belongs to `theirs`.
-        aube_linker::create_bin_shim(
-            &bin_dir,
-            "pkg",
-            &theirs.join("node_modules/pkg/cli.js"),
-            aube_linker::BinShimOptions::default(),
-        )
-        .unwrap();
+        for name in ["taken", "@scope/taken"] {
+            aube_linker::create_bin_shim(
+                &bin_dir,
+                name,
+                &theirs.join("node_modules/pkg/cli.js"),
+                aube_linker::BinShimOptions::default(),
+            )
+            .unwrap();
+        }
+        let foreign = if cfg!(windows) { "tool.cmd" } else { "tool" };
+        std::fs::write(bin_dir.join(foreign), b"@echo not ours\n").unwrap();
 
-        let bins = vec![OwnedBin {
-            name: "pkg".to_string(),
+        let names = ["taken", "@scope/taken", "tool"];
+        let bins = names.map(|name| OwnedBin {
+            name: name.to_string(),
             target: std::fs::canonicalize(ours.join("node_modules/pkg/cli.js")).ok(),
-        }];
+        });
         unlink_bins(&ours, &bin_dir, &bins);
 
-        assert!(
-            bin_dir.join("pkg").symlink_metadata().is_ok(),
-            "the bin belongs to a later install and must survive"
-        );
+        for name in names {
+            assert_ne!(command_files(&bin_dir, name), 0, "{name} was removed");
+        }
+    }
+
+    /// A home, and in it a bin dir, that are links to folders at another depth,
+    /// as a relocated home and a dotfiles repository make them: `(home, bin_dir)`.
+    /// macOS's `/tmp` and a short Windows name (`RUNNER~1`) are second spellings
+    /// of a folder too.
+    fn linked_home(root: &Path) -> (PathBuf, PathBuf) {
+        let (disk, home) = (root.join("disk/users/me"), root.join("home"));
+        let (dotfiles, bin_dir) = (root.join("dotfiles/home/bin"), home.join("bin"));
+        for (dir, link) in [(&disk, &home), (&dotfiles, &bin_dir)] {
+            std::fs::create_dir_all(dir).unwrap();
+            aube_linker::create_dir_link(dir, link).unwrap();
+        }
+        (home, bin_dir)
+    }
+
+    #[test]
+    fn a_command_is_ours_however_its_folders_are_spelled() {
+        for prefer_symlink in [None, Some(false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (home, bin_dir) = linked_home(dir.path());
+            let pkg_dir = home.join("global-aube");
+            let install_dir = pkg_dir.join("1234-abcd");
+            std::fs::create_dir_all(&install_dir).unwrap();
+            // The spelling `scan_packages` gives.
+            let real_install_dir = crate::dirs::canonicalize(&install_dir).unwrap();
+
+            for written_as in [&install_dir, &real_install_dir] {
+                let pkg = written_as.join("node_modules/pkg");
+                std::fs::create_dir_all(&pkg).unwrap();
+                std::fs::write(pkg.join("cli.js"), b"#!/usr/bin/env node\n").unwrap();
+                aube_linker::create_bin_shim(
+                    &bin_dir,
+                    "pkg",
+                    &pkg.join("cli.js"),
+                    aube_linker::BinShimOptions {
+                        prefer_symlinked_executables: prefer_symlink,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                // Leaves the command nothing but the text of its target.
+                std::fs::remove_dir_all(install_dir.join("node_modules")).unwrap();
+
+                let case = format!("{prefer_symlink:?}, {}", written_as.display());
+                assert!(
+                    bin_slot_is_writable(&bin_dir, &pkg_dir, "pkg", &[]),
+                    "{case}"
+                );
+                let bin = OwnedBin {
+                    name: "pkg".to_string(),
+                    target: None,
+                };
+                unlink_bins(&real_install_dir, &bin_dir, &[bin]);
+                assert_eq!(command_files(&bin_dir, "pkg"), 0, "{case}");
+            }
+        }
+    }
+
+    /// From such a bin dir a command links straight into the shared store, so
+    /// once a new version is in place nothing in the install leads to it.
+    #[test]
+    fn a_new_version_takes_over_the_command_of_the_one_it_replaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let (home, bin_dir) = linked_home(dir.path());
+        let pkg_dir = home.join("global-aube");
+        let install_dir = pkg_dir.join("1234-abcd");
+        std::fs::create_dir_all(install_dir.join("node_modules")).unwrap();
+        let aliases = ["pkg".to_string()];
+        let link_version = |version: &str, prior_bins: &[OwnedBin]| {
+            let stored = home.join(format!("store/pkg@{version}/node_modules/pkg"));
+            std::fs::create_dir_all(&stored).unwrap();
+            std::fs::write(stored.join("cli.js"), "#!/usr/bin/env node\n").unwrap();
+            let manifest = r#"{"name":"pkg","bin":"cli.js"}"#;
+            std::fs::write(stored.join("package.json"), manifest).unwrap();
+            aube_linker::create_dir_link(&stored, &install_dir.join("node_modules/pkg")).unwrap();
+            link_bins(
+                &install_dir,
+                &bin_dir,
+                &pkg_dir,
+                &aliases,
+                aube_linker::BinShimOptions::default(),
+                prior_bins,
+                &mut Vec::new(),
+            )
+            .unwrap()
+        };
+
+        assert_eq!(link_version("1.0.0", &[]), aliases);
+        let prior_bins = owned_bins(&install_dir, &aliases);
+
+        assert_eq!(link_version("2.0.0", &prior_bins), aliases);
+    }
+
+    /// How many files the command `name` has in `bin_dir`: up to one on Unix,
+    /// up to three on Windows.
+    fn command_files(bin_dir: &Path, name: &str) -> usize {
+        ["", ".cmd", ".ps1"]
+            .iter()
+            .filter(|ext| {
+                bin_dir
+                    .join(format!("{name}{ext}"))
+                    .symlink_metadata()
+                    .is_ok()
+            })
+            .count()
     }
 }

@@ -83,12 +83,16 @@ pub(super) fn classify_bun_ident(
             alias_of,
         ));
     }
-    // bun itself writes no `gitlab:` or `bitbucket:` ident, but older nub
-    // versions did.
+    // bun writes no `gitlab:` or `bitbucket:` ident. Nub used to.
     let is_git = ["github:", "git+", "git://", "git@", "gitlab:", "bitbucket:"]
         .iter()
         .any(|prefix| raw_version.starts_with(prefix));
-    if is_git && let Some((url, committish, subpath)) = crate::parse_git_spec(raw_version) {
+    // bun up to 1.3 only puts `git+ssh://` before such a shorthand.
+    let spec = raw_version
+        .strip_prefix("git+ssh://")
+        .filter(|rest| rest.starts_with("gitlab:") || rest.starts_with("bitbucket:"))
+        .unwrap_or(raw_version);
+    if is_git && let Some((url, committish, subpath)) = crate::parse_git_spec(spec) {
         return Ok((
             name,
             raw_version.to_string(),

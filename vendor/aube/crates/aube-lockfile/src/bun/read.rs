@@ -10,7 +10,7 @@ use crate::{
     DepType, DirectDep, Error, LocalSource, LockedPackage, LockfileGraph, PeerDepMeta,
     parse_git_spec, version_protocol,
 };
-use aube_util::overrides::OverrideSelection;
+use aube_util::overrides::{Above, Blocks, OverrideSelection};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -31,9 +31,12 @@ fn git_directory_specs(
 ) -> BTreeMap<String, String> {
     let overrides = aube_util::overrides::compile(&raw.overrides);
     let effective = |name: &str, spec: &str, parent: (&str, &str)| {
-        let parent = [(parent.0.to_string(), parent.1.to_string())];
+        let above = Above {
+            parents: &[(parent.0.to_string(), parent.1.to_string())],
+            blocks: &Blocks::default(),
+        };
         let spec = OverrideSelection::BUN
-            .pick(&overrides, name, spec, spec, &parent)
+            .pick(&overrides, name, spec, spec, above)
             // `$name` is the root's own specifier for it.
             .filter(|replacement| !replacement.starts_with('$'))
             .unwrap_or(spec);
@@ -57,8 +60,9 @@ fn git_directory_specs(
         let ws_version = ws.extra.get("version").and_then(serde_json::Value::as_str);
         let parent = (ws_name.unwrap_or_default(), ws_version.unwrap_or_default());
         let scope = scope_of(workspace_scopes, ws_path);
-        for (name, spec, _) in ws.linked_dependencies() {
-            if let Some(spec) = effective(name, spec, parent)
+        for (name, spec, section) in ws.linked_dependencies() {
+            if ws.installs_under(name, section)
+                && let Some(spec) = effective(name, spec, parent)
                 && let Some(key) = resolve_project_dep(scope, name, is_entry)
             {
                 specs.entry(key).or_insert(spec);
@@ -335,6 +339,7 @@ pub fn parse(path: &Path) -> Result<LockfileGraph, Error> {
                 // re-route a scoped/private dep to the default npm
                 // registry on the next resolve. Empty/default → None.
                 tarball_url: entry.registry_url.clone(),
+                bun_git_tag: entry.git_tag.clone(),
                 declared_dependencies: declared,
                 declared_dependencies_known: true,
                 bin: bin_map,
@@ -550,21 +555,17 @@ pub fn parse(path: &Path) -> Result<LockfileGraph, Error> {
         importers,
         packages,
         bun_config_version: Some(raw.config_version),
+        bun_lockfile_version: Some(raw.lockfile_version),
         overrides: raw.overrides,
         patched_dependencies: raw.patched_dependencies,
         // Preserve bun's insertion order verbatim — dedupe to guard
         // against a hand-authored lockfile with repeats but never
         // reorder, so a re-emit is byte-identical to bun's own output.
-        trusted_dependencies: {
+        trusted_dependencies: raw.trusted_dependencies.map(|mut names| {
             let mut seen = BTreeSet::new();
-            let mut out: Vec<String> = Vec::with_capacity(raw.trusted_dependencies.len());
-            for name in raw.trusted_dependencies {
-                if seen.insert(name.clone()) {
-                    out.push(name);
-                }
-            }
-            out
-        },
+            names.retain(|name| seen.insert(name.clone()));
+            names
+        }),
         catalogs: catalogs_map,
         extra_fields: raw.extra,
         workspace_extra_fields,

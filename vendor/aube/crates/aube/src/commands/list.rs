@@ -10,7 +10,10 @@
 
 use aube_lockfile::{DepType, DirectDep, LocalSource, LockedPackage, LockfileGraph};
 use miette::{Context, IntoDiagnostic, miette};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use super::package_query::{NamePatterns, PackageQuery, Search};
+use aube_workspace::selector::EffectiveFilter;
 
 pub const AFTER_LONG_HELP: &str = "\
 Examples:
@@ -46,14 +49,20 @@ Examples:
   /home/user/project/node_modules/.aube/express@4.19.2/node_modules/express
   /home/user/project/node_modules/.aube/lodash@4.17.21/node_modules/lodash
 
-  # Filter to a single package
-  $ aube list express
+  # Show some packages, by name, glob or version
+  $ aube list express '@types/*' zod@3
+
+  # Show what leads to a package
+  $ aube list accepts --depth 1
+
+  # In a workspace, the root lists every project. Show the root's own packages
+  $ aube list --filter .
 ";
 
 #[derive(Debug, usage_rs::Args)]
 pub struct ListArgs {
-    /// Optional package name (or glob-like prefix match) to filter the output
-    pub pattern: Option<String>,
+    /// Show only these packages (`react`, `@babel/*`, `react@18`)
+    pub packages: Vec<String>,
 
     /// Show only devDependencies
     #[usage(short = 'D', long, conflicts = "--prod")]
@@ -74,7 +83,7 @@ pub struct ListArgs {
     /// `--depth=Infinity` is accepted for pnpm/npm compat.
     /// `--depth=-1` (pnpm spelling) lists project headers only —
     /// no direct or transitive deps.
-    #[usage(long, default = "0")]
+    #[usage(long, default = "0", allow_negative_numbers)]
     pub depth: Depth,
 
     /// Output format: one of `default`, `json`, or `parseable`
@@ -180,15 +189,13 @@ pub enum ListFormat {
     Parseable,
 }
 
-pub async fn run(
-    args: ListArgs,
-    filter: aube_workspace::selector::EffectiveFilter,
-) -> miette::Result<()> {
+pub async fn run(args: ListArgs, filter: EffectiveFilter) -> miette::Result<()> {
     let _ = args.lockfile_only;
 
     if args.global {
         return run_global(&args);
     }
+    let queries = PackageQuery::parse_all(&args.packages)?;
 
     // Workspace root wins over the nearest project root so `aube list`
     // run from inside `packages/foo/` reads the lockfile + manifest at
@@ -207,10 +214,8 @@ pub async fn run(
         args.format
     };
 
-    // Run inside a workspace member, a plain `list` lists that member, as
-    // pnpm does, out of the workspace lockfile at the root.
-    let filter = if filter.is_empty() && invoked_in_member(&cwd)? {
-        aube_workspace::selector::EffectiveFilter::from_filters(["."])
+    let filter = if filter.is_empty() {
+        default_filter(&cwd)?
     } else {
         filter
     };
@@ -232,10 +237,12 @@ pub async fn run(
                 cwd.display()
             ));
         }
-        let selected = super::select_projects(&cwd, &workspace_pkgs, &filter, "list")?;
+        let mut selected = super::select_projects(&cwd, &workspace_pkgs, &filter, "list")?;
         if selected.is_empty() {
             return super::no_projects_matched(&cwd, &filter, super::NoMatchReport::Quiet);
         }
+        // By folder, as pnpm lists them, which puts the root first.
+        selected.sort_by(|a, b| a.dir.cmp(&b.dir));
         Some(selected)
     } else {
         None
@@ -252,6 +259,12 @@ pub async fn run(
     // installed yet" rather than a hard error, and print an empty tree.
     let graph = match super::install::parse_installed_graph(&cwd, &manifest, false) {
         Ok(g) => g,
+        // The projects themselves need no lockfile.
+        Err(aube_lockfile::Error::NotFound(_))
+            if format == ListFormat::Json || !args.depth.include_direct =>
+        {
+            LockfileGraph::default()
+        }
         Err(aube_lockfile::Error::NotFound(_)) => {
             eprintln!(
                 "No lockfile found. Run `{}` to populate node_modules.",
@@ -265,6 +278,7 @@ pub async fn run(
     };
 
     let dep_filter = DepFilter::from_flags(args.prod, args.dev);
+    let search = Search::new(&graph, queries, args.depth.max);
 
     // Resolve `virtualStoreDirMaxLength` once so `--long` mode prints
     // the same `.aube/<name>` filename the linker actually wrote.
@@ -288,6 +302,7 @@ pub async fn run(
             &cwd,
             &manifest,
             &graph,
+            &search,
             &args,
             dep_filter,
             &selected,
@@ -301,13 +316,14 @@ pub async fn run(
             &cwd,
             &manifest,
             &graph,
+            &search,
             &args,
             dep_filter,
             vstore_max_len,
             &vstore_prefix,
         )?,
-        ListFormat::Json => render_json(&cwd, &manifest, &graph, &args, dep_filter)?,
-        ListFormat::Parseable => render_parseable(&graph, &args, dep_filter)?,
+        ListFormat::Json => render_json(&cwd, &manifest, &graph, &search, &args, dep_filter)?,
+        ListFormat::Parseable => render_parseable(&graph, &search, &args, dep_filter)?,
     }
 
     Ok(())
@@ -315,18 +331,31 @@ pub async fn run(
 
 use super::DepFilter;
 
-/// Whether the command was invoked inside a workspace member of the
-/// workspace rooted at `workspace_root`, the nearest `package.json` at or
-/// above the cwd being one of its members.
-fn invoked_in_member(workspace_root: &std::path::Path) -> miette::Result<bool> {
-    let Some(project) = crate::dirs::find_project_root(&crate::dirs::cwd()?) else {
-        return Ok(false);
-    };
-    if project == workspace_root || !project.starts_with(workspace_root) {
-        return Ok(false);
-    }
-    Ok(aube_workspace::find_workspace_packages(workspace_root)
-        .is_ok_and(|members| members.contains(&project)))
+/// What a `list` with no selector covers, as in pnpm: the project it runs in, or at
+/// the root of a workspace every project. pnpm 10 lists the root alone there.
+fn default_filter(workspace_root: &std::path::Path) -> miette::Result<EffectiveFilter> {
+    let project = crate::dirs::find_project_root(&crate::dirs::cwd()?)
+        .filter(|project| project.starts_with(workspace_root));
+    let members = aube_workspace::find_workspace_packages(workspace_root).unwrap_or_default();
+    Ok(match project {
+        Some(project) if project != workspace_root => {
+            if members.contains(&project) {
+                EffectiveFilter::from_filters(["."])
+            } else {
+                EffectiveFilter::default()
+            }
+        }
+        // A root that is its own only member is one project.
+        _ if members.iter().any(|member| member != workspace_root)
+            && aube_util::engine_context().list_covers_workspace =>
+        {
+            EffectiveFilter {
+                recursive: true,
+                ..EffectiveFilter::from_filters(["*"])
+            }
+        }
+        _ => EffectiveFilter::default(),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -334,6 +363,7 @@ fn run_filtered(
     root: &std::path::Path,
     root_manifest: &aube_manifest::PackageJson,
     graph: &LockfileGraph,
+    search: &Search,
     args: &ListArgs,
     dep_filter: DepFilter,
     selected: &[aube_workspace::selector::SelectedPackage],
@@ -357,6 +387,7 @@ fn run_filtered(
                     &pkg.dir,
                     &pkg.manifest,
                     graph,
+                    search,
                     args,
                     dep_filter,
                     &importer,
@@ -370,15 +401,21 @@ fn run_filtered(
             );
         }
         ListFormat::Default => {
-            for (idx, pkg) in selected.iter().enumerate() {
-                if idx > 0 {
+            let mut printed = false;
+            for pkg in selected {
+                let importer = super::workspace_importer_path(root, &pkg.dir)?;
+                if !is_listed(graph, search, args, dep_filter, &importer) {
+                    continue;
+                }
+                if printed {
                     println!();
                 }
-                let importer = super::workspace_importer_path(root, &pkg.dir)?;
+                printed = true;
                 render_default_for_importer(
                     &pkg.dir,
                     &pkg.manifest,
                     graph,
+                    search,
                     args,
                     dep_filter,
                     &importer,
@@ -397,9 +434,12 @@ fn run_filtered(
                 // the legacy deps-only format that other tools depend
                 // on (test/list.bats asserts 3-field tab-separated
                 // lines).
-                println!("{}", pkg.dir.display());
                 let importer = super::workspace_importer_path(root, &pkg.dir)?;
-                render_parseable_for_importer(graph, args, dep_filter, &importer)?;
+                if !is_listed(graph, search, args, dep_filter, &importer) {
+                    continue;
+                }
+                println!("{}", pkg.dir.display());
+                render_parseable_for_importer(graph, search, args, dep_filter, &importer)?;
             }
         }
     }
@@ -418,14 +458,12 @@ fn run_global(args: &ListArgs) -> miette::Result<()> {
     packages.sort_by(|a, b| a.aliases.first().cmp(&b.aliases.first()));
 
     // For each alias, read its installed version from the install dir's
-    // node_modules/<alias>/package.json. Honor the positional name filter
-    // the same way the local path does — prefix match, via
-    // `matches_pattern` — so `aube list -g semver` shows only that entry.
-    let pattern = args.pattern.as_deref();
+    // node_modules/<alias>/package.json.
+    let patterns = NamePatterns::new(&args.packages);
     let mut rows: Vec<(String, String, std::path::PathBuf)> = Vec::new();
     for pkg in &packages {
         for alias in &pkg.aliases {
-            if !matches_pattern(pattern, alias) {
+            if !patterns.matches(alias) {
                 continue;
             }
             // Match what `global::link_bins` wrote: each per-package
@@ -484,8 +522,12 @@ fn run_global(args: &ListArgs) -> miette::Result<()> {
             }
         }
         ListFormat::Default => {
-            if rows.is_empty() {
+            if packages.is_empty() {
                 eprintln!("(no global packages installed)");
+                return Ok(());
+            }
+            if rows.is_empty() {
+                eprintln!("(no matching global packages)");
                 return Ok(());
             }
             println!("{}", layout.pkg_dir.display());
@@ -509,31 +551,42 @@ fn run_global(args: &ListArgs) -> miette::Result<()> {
     Ok(())
 }
 
-/// Match the user-supplied name filter (prefix match — mirrors pnpm's
-/// loose matching without pulling in a glob dependency).
-fn matches_pattern(pat: Option<&str>, name: &str) -> bool {
-    match pat {
-        None => true,
-        // starts_with covers the exact-match case; an empty pattern matches
-        // everything, which is the same as passing no pattern at all.
-        Some(p) => name.starts_with(p),
+/// Whether the text formats list a project at all. pnpm leaves out one that holds
+/// none of the packages named.
+fn is_listed(
+    graph: &LockfileGraph,
+    search: &Search,
+    args: &ListArgs,
+    filter: DepFilter,
+    importer: &str,
+) -> bool {
+    if !search.is_active() || !args.depth.include_direct {
+        return true;
     }
+    let roots = group_roots(graph, importer, filter, search);
+    !(roots.prod.is_empty() && roots.dev.is_empty() && roots.optional.is_empty())
 }
 
 /// Default tree output, pnpm-style.
+#[allow(clippy::too_many_arguments)]
 fn render_default(
     cwd: &std::path::Path,
     manifest: &aube_manifest::PackageJson,
     graph: &LockfileGraph,
+    search: &Search,
     args: &ListArgs,
     filter: DepFilter,
     vstore_max_len: usize,
     vstore_prefix: &str,
 ) -> miette::Result<()> {
+    if !is_listed(graph, search, args, filter, ".") {
+        return Ok(());
+    }
     render_default_for_importer(
         cwd,
         manifest,
         graph,
+        search,
         args,
         filter,
         ".",
@@ -547,6 +600,7 @@ fn render_default_for_importer(
     cwd: &std::path::Path,
     manifest: &aube_manifest::PackageJson,
     graph: &LockfileGraph,
+    search: &Search,
     args: &ListArgs,
     filter: DepFilter,
     importer: &str,
@@ -568,7 +622,7 @@ fn render_default_for_importer(
         return Ok(());
     }
 
-    let grouped = group_roots(graph, importer, filter, args.pattern.as_deref());
+    let grouped = group_roots(graph, importer, filter, search);
     let sanitize_tree = graph_needs_terminal_sanitization(graph);
     if grouped.prod.is_empty() && grouped.dev.is_empty() && grouped.optional.is_empty() {
         println!("(no dependencies)");
@@ -579,6 +633,7 @@ fn render_default_for_importer(
         println!("dependencies:");
         render_section(
             graph,
+            search,
             &grouped.prod,
             args,
             vstore_max_len,
@@ -593,6 +648,7 @@ fn render_default_for_importer(
         println!("optionalDependencies:");
         render_section(
             graph,
+            search,
             &grouped.optional,
             args,
             vstore_max_len,
@@ -607,6 +663,7 @@ fn render_default_for_importer(
         println!("devDependencies:");
         render_section(
             graph,
+            search,
             &grouped.dev,
             args,
             vstore_max_len,
@@ -628,7 +685,7 @@ fn group_roots<'g>(
     graph: &'g LockfileGraph,
     importer: &str,
     filter: DepFilter,
-    pattern: Option<&str>,
+    search: &Search,
 ) -> GroupedRoots<'g> {
     let mut prod = Vec::new();
     let mut dev = Vec::new();
@@ -642,7 +699,7 @@ fn group_roots<'g>(
         if !filter.keeps(dep.dep_type) {
             continue;
         }
-        if !matches_pattern(pattern, &dep.name) {
+        if !search.shows(&dep.name, &dep.dep_path, 0, &mut BTreeSet::new()) {
             continue;
         }
         match dep.dep_type {
@@ -665,6 +722,7 @@ fn group_roots<'g>(
 /// as a tree, honoring `--depth` for transitive expansion.
 fn render_section(
     graph: &LockfileGraph,
+    search: &Search,
     roots: &[&DirectDep],
     args: &ListArgs,
     vstore_max_len: usize,
@@ -713,6 +771,7 @@ fn render_section(
             visited.insert(dep.dep_path.clone());
             render_subtree(
                 graph,
+                search,
                 pkg,
                 child_prefix,
                 args,
@@ -730,6 +789,7 @@ fn render_section(
 #[allow(clippy::too_many_arguments)]
 fn render_subtree(
     graph: &LockfileGraph,
+    search: &Search,
     pkg: &LockedPackage,
     prefix: &str,
     args: &ListArgs,
@@ -742,12 +802,11 @@ fn render_subtree(
     if current_depth > args.depth.max {
         return;
     }
-    let children: Vec<(&String, &String)> = pkg.dependencies.iter().collect();
+    let children = shown_children(search, pkg, current_depth, visited);
     let last = children.len().saturating_sub(1);
-    for (i, (name, version)) in children.iter().enumerate() {
+    for (i, (name, version, dep_path)) in children.into_iter().enumerate() {
         let is_last = i == last;
         let connector = if is_last { "└── " } else { "├── " };
-        let dep_path = child_dep_path(graph, name, version);
         let label = edge_label(graph, &dep_path, version);
         let (display_name, display_version) = if sanitize_tree {
             (
@@ -787,6 +846,7 @@ fn render_subtree(
                 let nested_prefix = format!("{prefix}{}", if is_last { "    " } else { "│   " });
                 render_subtree(
                     graph,
+                    search,
                     child,
                     &nested_prefix,
                     args,
@@ -802,12 +862,19 @@ fn render_subtree(
     }
 }
 
-/// The key of the package an edge leads to. One the lockfile has no entry for is
-/// still listed, under the key it would have.
-fn child_dep_path(graph: &LockfileGraph, name: &str, value: &str) -> String {
-    graph
-        .edge_target(name, value)
-        .unwrap_or_else(|| format!("{name}@{value}"))
+/// The dependencies of `pkg` that a listing shows `depth` edges below a direct
+/// dependency: name, version and key of each.
+fn shown_children<'p>(
+    search: &Search,
+    pkg: &'p LockedPackage,
+    depth: usize,
+    visited: &mut BTreeSet<String>,
+) -> Vec<(&'p String, &'p String, String)> {
+    pkg.dependencies
+        .iter()
+        .map(|(name, version)| (name, version, search.child(name, version)))
+        .filter(|(name, _, dep_path)| search.shows(name, dep_path, depth, visited))
+        .collect()
 }
 
 /// What a dependency edge prints as: its version, or for a local package the
@@ -845,11 +912,12 @@ fn render_json(
     cwd: &std::path::Path,
     manifest: &aube_manifest::PackageJson,
     graph: &LockfileGraph,
+    search: &Search,
     args: &ListArgs,
     filter: DepFilter,
 ) -> miette::Result<()> {
     let output = serde_json::Value::Array(vec![json_importer_value(
-        cwd, manifest, graph, args, filter, ".",
+        cwd, manifest, graph, search, args, filter, ".",
     )]);
     println!(
         "{}",
@@ -864,11 +932,12 @@ fn json_importer_value(
     cwd: &std::path::Path,
     manifest: &aube_manifest::PackageJson,
     graph: &LockfileGraph,
+    search: &Search,
     args: &ListArgs,
     filter: DepFilter,
     importer_path: &str,
 ) -> serde_json::Value {
-    let grouped = group_roots(graph, importer_path, filter, args.pattern.as_deref());
+    let grouped = group_roots(graph, importer_path, filter, search);
 
     let mut importer = serde_json::Map::new();
     importer.insert(
@@ -897,19 +966,19 @@ fn json_importer_value(
     if !grouped.prod.is_empty() {
         importer.insert(
             "dependencies".to_string(),
-            serde_json::Value::Object(build_json_deps(graph, &grouped.prod, args)),
+            serde_json::Value::Object(build_json_deps(graph, search, &grouped.prod, args)),
         );
     }
     if !grouped.dev.is_empty() {
         importer.insert(
             "devDependencies".to_string(),
-            serde_json::Value::Object(build_json_deps(graph, &grouped.dev, args)),
+            serde_json::Value::Object(build_json_deps(graph, search, &grouped.dev, args)),
         );
     }
     if !grouped.optional.is_empty() {
         importer.insert(
             "optionalDependencies".to_string(),
-            serde_json::Value::Object(build_json_deps(graph, &grouped.optional, args)),
+            serde_json::Value::Object(build_json_deps(graph, search, &grouped.optional, args)),
         );
     }
 
@@ -918,6 +987,7 @@ fn json_importer_value(
 
 fn build_json_deps(
     graph: &LockfileGraph,
+    search: &Search,
     roots: &[&DirectDep],
     args: &ListArgs,
 ) -> serde_json::Map<String, serde_json::Value> {
@@ -936,7 +1006,7 @@ fn build_json_deps(
         {
             let mut visited: BTreeSet<String> = BTreeSet::new();
             visited.insert(dep.dep_path.clone());
-            let children = build_json_subtree(graph, pkg, args, 1, &mut visited);
+            let children = build_json_subtree(graph, search, pkg, args, 1, &mut visited);
             if !children.is_empty() {
                 entry.insert(
                     "dependencies".to_string(),
@@ -951,6 +1021,7 @@ fn build_json_deps(
 
 fn build_json_subtree(
     graph: &LockfileGraph,
+    search: &Search,
     pkg: &LockedPackage,
     args: &ListArgs,
     current_depth: usize,
@@ -960,8 +1031,7 @@ fn build_json_subtree(
     if current_depth > args.depth.max {
         return out;
     }
-    for (name, version) in &pkg.dependencies {
-        let dep_path = child_dep_path(graph, name, version);
+    for (name, version, dep_path) in shown_children(search, pkg, current_depth, visited) {
         let mut entry = serde_json::Map::new();
         entry.insert(
             "version".to_string(),
@@ -973,7 +1043,8 @@ fn build_json_subtree(
         } else {
             visited.insert(dep_path.clone());
             if let Some(child) = graph.get_package(&dep_path) {
-                let children = build_json_subtree(graph, child, args, current_depth + 1, visited);
+                let children =
+                    build_json_subtree(graph, search, child, args, current_depth + 1, visited);
                 if !children.is_empty() {
                     entry.insert(
                         "dependencies".to_string(),
@@ -994,14 +1065,16 @@ fn build_json_subtree(
 /// enough for shell pipelines; depth-limited walk, no tree characters.
 fn render_parseable(
     graph: &LockfileGraph,
+    search: &Search,
     args: &ListArgs,
     filter: DepFilter,
 ) -> miette::Result<()> {
-    render_parseable_for_importer(graph, args, filter, ".")
+    render_parseable_for_importer(graph, search, args, filter, ".")
 }
 
 fn render_parseable_for_importer(
     graph: &LockfileGraph,
+    search: &Search,
     args: &ListArgs,
     filter: DepFilter,
     importer: &str,
@@ -1014,59 +1087,43 @@ fn render_parseable_for_importer(
         return Ok(());
     }
 
-    let grouped = group_roots(graph, importer, filter, args.pattern.as_deref());
+    let grouped = group_roots(graph, importer, filter, search);
 
     // Collect roots + transitives (respecting --depth) into a BTreeMap so
-    // output is stable and deduplicated.
-    let mut out: BTreeMap<String, (String, String)> = BTreeMap::new();
+    // output is stable and deduplicated. Breadth first, so each package is opened
+    // where it is nearest to a root and has the most of `--depth` left.
+    let mut out: BTreeMap<String, &LockedPackage> = BTreeMap::new();
+    let mut queue: VecDeque<(&LockedPackage, usize)> = VecDeque::new();
     for dep in grouped
         .prod
         .iter()
         .chain(grouped.optional.iter())
         .chain(grouped.dev.iter())
     {
-        if let Some(pkg) = graph.get_package(&dep.dep_path) {
-            out.insert(
-                dep.dep_path.clone(),
-                (pkg.name.clone(), pkg.version.clone()),
-            );
-            if args.depth.includes_transitive() {
-                collect_transitive(graph, pkg, args.depth.max, 1, &mut out);
+        if let Some(pkg) = graph.get_package(&dep.dep_path)
+            && out.insert(dep.dep_path.clone(), pkg).is_none()
+        {
+            queue.push_back((pkg, 1));
+        }
+    }
+    while let Some((pkg, depth)) = queue.pop_front() {
+        if depth > args.depth.max {
+            break;
+        }
+        for (_, _, dep_path) in shown_children(search, pkg, depth, &mut BTreeSet::new()) {
+            if !out.contains_key(&dep_path)
+                && let Some(child) = graph.get_package(&dep_path)
+            {
+                out.insert(dep_path, child);
+                queue.push_back((child, depth + 1));
             }
         }
     }
 
-    for (dep_path, (name, version)) in &out {
-        println!("{dep_path}\t{name}\t{version}");
+    for (dep_path, pkg) in &out {
+        println!("{dep_path}\t{}\t{}", pkg.name, pkg.version);
     }
     Ok(())
-}
-
-fn collect_transitive(
-    graph: &LockfileGraph,
-    pkg: &LockedPackage,
-    max_depth: usize,
-    current_depth: usize,
-    out: &mut BTreeMap<String, (String, String)>,
-) {
-    if current_depth > max_depth {
-        return;
-    }
-    for (name, version) in &pkg.dependencies {
-        let Some(dep_path) = graph.edge_target(name, version) else {
-            continue;
-        };
-        if out.contains_key(&dep_path) {
-            continue;
-        }
-        if let Some(child) = graph.get_package(&dep_path) {
-            out.insert(
-                dep_path.clone(),
-                (child.name.clone(), child.version.clone()),
-            );
-            collect_transitive(graph, child, max_depth, current_depth + 1, out);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1107,7 +1164,7 @@ mod tests {
         };
 
         let args = ListArgs {
-            pattern: None,
+            packages: Vec::new(),
             dev: false,
             prod: false,
             global: false,
@@ -1124,7 +1181,8 @@ mod tests {
 
         let mut visited: BTreeSet<String> = BTreeSet::new();
         visited.insert("a@1.0.0".to_string());
-        let children = build_json_subtree(&graph, &a, &args, 1, &mut visited);
+        let everything = Search::new(&graph, Vec::new(), usize::MAX);
+        let children = build_json_subtree(&graph, &everything, &a, &args, 1, &mut visited);
 
         let b_entry = children.get("b").expect("b missing");
         let b_obj = b_entry.as_object().unwrap();
@@ -1156,7 +1214,7 @@ mod tests {
             ..Default::default()
         };
         let args = ListArgs {
-            pattern: None,
+            packages: Vec::new(),
             dev: false,
             prod: false,
             global: false,
@@ -1170,7 +1228,9 @@ mod tests {
             lockfile_only: false,
             parseable: false,
         };
-        let children = build_json_subtree(&graph, &store, &args, 1, &mut BTreeSet::new());
+        let everything = Search::new(&graph, Vec::new(), usize::MAX);
+        let children =
+            build_json_subtree(&graph, &everything, &store, &args, 1, &mut BTreeSet::new());
         assert_eq!(
             children["react"]["version"],
             serde_json::Value::String("link:packages/react".to_string())
