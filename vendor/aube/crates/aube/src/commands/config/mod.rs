@@ -116,7 +116,20 @@ impl Location {
     }
 }
 
+/// Settings that a host keeps in files of its own, for `list` to print too.
+#[derive(Debug, Default)]
+pub struct HostSettings {
+    pub user: Vec<(String, String)>,
+    pub project: Vec<(String, String)>,
+    /// The engine's settings that these decide, whatever its own files say.
+    pub decided: Vec<String>,
+}
+
 pub async fn run(args: ConfigArgs) -> miette::Result<()> {
+    run_with(args, HostSettings::default()).await
+}
+
+pub async fn run_with(args: ConfigArgs, host: HostSettings) -> miette::Result<()> {
     match args.command {
         Some(ConfigCommand::Get(a)) => {
             reject_parent_list_args(&args.list, "get")?;
@@ -140,13 +153,13 @@ pub async fn run(args: ConfigArgs) -> miette::Result<()> {
         }
         Some(ConfigCommand::List(mut a)) => {
             a.apply_parent(args.list);
-            list::run(a)
+            list::run(a, host)
         }
         Some(ConfigCommand::Tui) => {
             reject_parent_list_args(&args.list, "tui")?;
             tui::run()
         }
-        None => list::run(args.list),
+        None => list::run(args.list, host),
     }
 }
 

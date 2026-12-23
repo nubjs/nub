@@ -188,7 +188,7 @@ fn emit_ndjson_summary(passed: usize, failed: usize) {
 static ENV_FILE_VARS: OnceLock<HashMap<String, String>> = OnceLock::new();
 
 /// Explicit `--env-file` / `--env-file-if-exists` paths in command-line order
-/// (absolutized against the scan-time cwd — the directory `read_env_file`
+/// (absolutized against the scan-time cwd — the directory the scan
 /// resolved them from), tagged with the if-exists flavor. Retained for the
 /// watch path, which forwards them to the watched Node as `--env-file*` args
 /// so Node watches each file and every restarted child re-reads it (#479);
@@ -1720,20 +1720,23 @@ pub(crate) fn color_mode() -> ColorWhen {
 /// variables. The script launcher closes it by exporting `FORCE_COLOR=0` for exactly
 /// that contradictory pair; see the `ColorWhen::Auto` arm in `build_script_command`.
 pub(crate) fn color_enabled(stream_is_tty: bool) -> bool {
+    color_choice().unwrap_or(stream_is_tty)
+}
+
+/// The part of [`color_enabled`] that no stream decides: what the flags and the
+/// environment ask for, if they do.
+pub(crate) fn color_choice() -> Option<bool> {
     match color_mode() {
-        ColorWhen::Always => return true,
-        ColorWhen::Never => return false,
+        ColorWhen::Always => return Some(true),
+        ColorWhen::Never => return Some(false),
         ColorWhen::Auto => {}
     }
     // The NO_COLOR convention is "present and non-empty", so an empty value is
     // explicitly NOT an opt-out. Node spells the same check in `getColorDepth`.
     if std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
-        return false;
+        return Some(false);
     }
-    if let Some(v) = std::env::var_os("FORCE_COLOR") {
-        return force_color_enables(&v);
-    }
-    stream_is_tty
+    std::env::var_os("FORCE_COLOR").map(|v| force_color_enables(&v))
 }
 
 /// Whether a `FORCE_COLOR` value turns color ON, per Node's `getColorDepth` table
@@ -2067,6 +2070,9 @@ fn run_nub() -> Result<i32> {
     // `--no-env-file`: load zero env files. Wins over `--env-file` regardless of
     // order (both are captured, the flag decides at the end of the scan).
     let mut no_env_file = false;
+    // What is wrong with the named files. Reported behind the scan, where it is
+    // known whether `--no-env-file` leaves them out.
+    let mut env_file_errors: Vec<String> = Vec::new();
     let mut no_check = false;
 
     let mut i = 0;
@@ -2142,8 +2148,8 @@ fn run_nub() -> Result<i32> {
                 }
                 OwnOption::EnvFile | OwnOption::EnvFileIfExists => {
                     // `--env-file-if-exists` mirrors Node v22: load the file if present,
-                    // skip SILENTLY when it is absent — vs `--env-file`, which errors on
-                    // a missing file. Everything else is identical: same last-writer
+                    // skip SILENTLY when it is absent — vs `--env-file`, for which a
+                    // missing file is an error. Everything else is identical: same last-writer
                     // merge, and the flag's presence opts the
                     // run out of eager `.env*` auto-discovery either way (even when the
                     // if-exists target turns out to be absent — the user named explicit
@@ -2151,10 +2157,13 @@ fn run_nub() -> Result<i32> {
                     let if_exists = option == OwnOption::EnvFileIfExists;
                     env_file_present = true;
                     let file_path = value.unwrap_or_default();
-                    if !file_path.is_empty() {
+                    if file_path.is_empty() {
+                        let name = arg.trim_end_matches('=');
+                        env_file_errors.push(format!("{name} needs the path of a file"));
+                    } else {
                         let path = std::path::Path::new(file_path);
-                        // Absolutize against the CURRENT cwd — the directory
-                        // read_env_file resolves the relative path from right below
+                        // Absolutize against the CURRENT cwd — the directory the
+                        // read right below resolves the relative path from
                         // (this scan runs before any `--cwd` chdir) — so the watch
                         // path's forwarding names the same file the parse read.
                         let abs_path = if path.is_absolute() {
@@ -2162,42 +2171,43 @@ fn run_nub() -> Result<i32> {
                         } else {
                             env::current_dir().ok().map(|d| d.join(path))
                         };
-                        // `--env-file-if-exists`: a non-existent file is a silent no-op
-                        // (Node's whole reason for the flag). A file that DOES exist but
-                        // can't be read still surfaces the error, matching Node — only
-                        // the missing-file case is suppressed.
-                        if if_exists && !path.exists() {
-                            // Silent no-op for values — but still retained for watch
-                            // forwarding: Node's own `--env-file-if-exists` no-ops on
-                            // an absent file too, and a restarted child picks the file
-                            // up if it appears later (parity).
-                            if let Some(abs) = abs_path {
-                                env_file_paths.push((abs, if_exists));
+                        match nub_core::workspace::env::read_named_env_file(path) {
+                            Ok(content) => {
+                                // The watched Node opens the file again on each restart,
+                                // which a pipe doesn't survive. Its values are handed
+                                // over as they are.
+                                if let Some(abs) = abs_path.filter(|abs| abs.is_file()) {
+                                    env_file_paths.push((abs, if_exists));
+                                }
+                                // Route through parse_env so the explicit --env-file flag
+                                // strips backtick-quoted values like Node's parser, matching
+                                // the .env auto-load path.
+                                for (k, v) in nub_core::workspace::env::parse_env(&content) {
+                                    // Last-writer-wins across multiple `--env-file` flags,
+                                    // matching Node: "subsequent files override pre-existing
+                                    // variables defined in previous files" (doc/api/cli.md).
+                                    // Shell env still wins over all of them — enforced later
+                                    // in `overlay_env_file_vars` (skips keys already set).
+                                    env_file_vars.insert(k, v);
+                                }
                             }
-                        } else if let Some(content) =
-                            // read_env_file refuses non-regular files (e.g. /dev/zero) and
-                            // oversized files, so a hostile --env-file can't hang or OOM.
-                            nub_core::workspace::env::read_env_file(path)
-                        {
-                            if let Some(abs) = abs_path {
-                                env_file_paths.push((abs, if_exists));
+                            // `--env-file-if-exists`: a non-existent file is a silent no-op
+                            // (Node's whole reason for the flag) for values — but still
+                            // retained for watch forwarding: Node's own flag no-ops on an
+                            // absent file too, and a restarted child picks the file up if
+                            // it appears later (parity).
+                            Err(e) if if_exists && e.kind() == std::io::ErrorKind::NotFound => {
+                                env_file_paths.extend(abs_path.map(|abs| (abs, if_exists)));
                             }
-                            // Route through parse_env so the explicit --env-file flag
-                            // strips backtick-quoted values like Node's parser, matching
-                            // the .env auto-load path.
-                            for (k, v) in nub_core::workspace::env::parse_env(&content) {
-                                // Last-writer-wins across multiple `--env-file` flags,
-                                // matching Node: "subsequent files override pre-existing
-                                // variables defined in previous files" (doc/api/cli.md).
-                                // Shell env still wins over all of them — enforced later
-                                // in `overlay_env_file_vars` (skips keys already set).
-                                env_file_vars.insert(k, v);
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                env_file_errors.push(format!(
+                                    "env file {file_path} not found (--env-file-if-exists skips a missing one)"
+                                ));
                             }
-                        } else {
-                            // Warn-and-continue (softer than Node's hard error) — and do
-                            // NOT retain the path: forwarding an unreadable file would
-                            // turn the warning into a per-restart child error under watch.
-                            eprintln!("nub: cannot read env file: {file_path}");
+                            Err(e) => {
+                                env_file_errors
+                                    .push(format!("cannot read env file {file_path}: {e}"));
+                            }
                         }
                     }
                 }
@@ -2363,6 +2373,14 @@ fn run_nub() -> Result<i32> {
             .filter(|s| is_help_routable(s));
         run_help(sub, help_verbose);
         return Ok(0);
+    }
+
+    // Before anything runs, with Node's exit code for it.
+    if !no_env_file && !env_file_errors.is_empty() {
+        for error in env_file_errors {
+            eprintln!("nub: {error}");
+        }
+        return Ok(9);
     }
 
     // AFTER the version/help short-circuits: neither consumes project config, and
@@ -2951,6 +2969,9 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
                     &ws_opts,
                 )
             } else {
+                if ws_opts.workspace_root {
+                    enter_workspace_root()?;
+                }
                 run_exec(&bin, node, &args)
             }
         }
@@ -3047,6 +3068,9 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
                     quiet,
                     yes,
                 };
+                if workspace_root {
+                    enter_workspace_root()?;
+                }
                 run_exec_with_dlx(&bin, node, &args, Some(&dlx_flags))
             }
         }
@@ -7980,6 +8004,15 @@ fn run_watch(file: &str, args: &[String]) -> Result<i32> {
     Ok(nub_core::node::spawn::exit_code_from_status(&status))
 }
 
+/// `-w` on `exec` and `nubx`: the workspace root is the directory the binary is
+/// looked up from and runs in, as for `run -w`.
+fn enter_workspace_root() -> Result<()> {
+    if let Some(project) = nub_core::workspace::detect::detect_project(&env::current_dir()?) {
+        env::set_current_dir(project.workspace_root.unwrap_or(project.root))?;
+    }
+    Ok(())
+}
+
 fn run_exec(bin: &str, compat_mode: bool, args: &[String]) -> Result<i32> {
     run_exec_with_dlx(bin, compat_mode, args, None)
 }
@@ -10564,16 +10597,18 @@ fn run_pm(args: &[String]) -> Result<i32> {
             // pin as unresolvable, so the generic "no pin — declare one" context
             // below would dead-end the user: they already declared it, and
             // `nub pm use <name>` can't provision it either. Name the real
-            // identity and its own update path instead. Excludes nub (its own
-            // manager) and Berry (provisionable; a committed `yarnPath` with no
-            // pin field has nothing to update). Mirrors the `which` verb's
-            // declared-unprovisionable branch.
+            // identity and its own update path instead. Excludes Berry
+            // (provisionable; a committed `yarnPath` with no pin field has nothing
+            // to update). Mirrors the `which` verb's declared-unprovisionable
+            // branch.
             if let Some(id) = resolve::project_pm_identity(&cwd)
-                && id.name != "nub"
                 && !id.berry
                 && resolve::resolve_pin_with_source(&cwd).is_none()
             {
                 let name = &id.name;
+                if name == "nub" {
+                    bail!("this project is pinned to Nub: `nub pm pin [<version>]` moves the pin");
+                }
                 bail!(
                     "this project is pinned to {name} — nub doesn't provision or update {name}. \
                      Update {name} with its own tooling (e.g. `{name} upgrade`)."
@@ -14834,6 +14869,21 @@ mod tests {
             !err.contains("nub pm use"),
             "update on a bun pin must NOT emit the declare-a-pm dead-end, got: {err}"
         );
+    }
+
+    #[test]
+    fn update_on_a_nub_pin_names_the_command_that_moves_it() {
+        for (tag, pin) in [
+            ("up-nub", r#"{"packageManager":"nub@1.0.0"}"#),
+            (
+                "up-nub-range",
+                r#"{"devEngines":{"packageManager":{"name":"nub","version":"^1.0.0"}}}"#,
+            ),
+        ] {
+            let dir = offline_project(tag, pin);
+            let err = with_cwd(&dir, || run_pm(&["update".into()])).unwrap_err();
+            assert!(err.to_string().contains("nub pm pin"), "{pin}: {err}");
+        }
     }
 
     #[test]

@@ -224,8 +224,8 @@ async fn unpublish_package(
     if let Some(otp) = otp {
         req = req.header("npm-otp", otp);
     }
-    let resp = req
-        .send()
+    let resp = client
+        .send_retried(req)
         .await
         .into_diagnostic()
         .wrap_err_with(|| format!("failed to DELETE {}", redact_url(&url)))?;
@@ -265,8 +265,8 @@ async fn unpublish_version(
     if let Some(otp) = otp {
         req = req.header("npm-otp", otp);
     }
-    let resp = req
-        .send()
+    let resp = client
+        .send_retried(req)
         .await
         .into_diagnostic()
         .wrap_err_with(|| format!("failed to PUT {}", redact_url(&put_url)))?;
@@ -322,8 +322,8 @@ async fn unpublish_version(
     if let Some(otp) = otp {
         req = req.header("npm-otp", otp);
     }
-    let resp = req
-        .send()
+    let resp = client
+        .send_retried(req)
         .await
         .into_diagnostic()
         .wrap_err_with(|| format!("failed to DELETE {}", redact_url(&del_url)))?;
@@ -354,9 +354,9 @@ async fn fetch_packument(
         registry_url.trim_end_matches('/'),
         encode_package_name(name)
     );
+    let request = client.authed_request_for_package(reqwest::Method::GET, &url, registry_url, name);
     let resp = client
-        .authed_request_for_package(reqwest::Method::GET, &url, registry_url, name)
-        .send()
+        .send_retried(request)
         .await
         .into_diagnostic()
         .wrap_err_with(|| format!("failed to GET {}", redact_url(&url)))?;

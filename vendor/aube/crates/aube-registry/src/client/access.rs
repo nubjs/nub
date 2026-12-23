@@ -286,7 +286,7 @@ impl RegistryClient {
             request = request.header("npm-otp", otp);
         }
 
-        let resp = request.send().await?;
+        let resp = self.send_retried(request).await?;
         match resp.status() {
             reqwest::StatusCode::NOT_FOUND => {
                 if let Some(not_found) = target.not_found {

@@ -24,6 +24,15 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{IsTerminal, Write};
 use std::path::Path;
 
+/// `println!`, unless the command is `--silent`.
+macro_rules! say {
+    ($($line:tt)*) => {
+        if !super::global_output_flags().silent {
+            println!($($line)*);
+        }
+    };
+}
+
 const INTERACTIVE_TTY_ERROR: &str = "approve-builds needs stdin and stderr to be TTYs for the interactive picker; pass `--all` or name packages positionally to approve non-interactively";
 
 #[derive(Debug, usage_rs::Args)]
@@ -76,7 +85,7 @@ pub async fn run(args: ApproveBuildsArgs) -> miette::Result<()> {
 fn run_project(cwd: &Path, all: bool, packages: Vec<String>) -> miette::Result<Vec<String>> {
     let ignored = super::ignored_builds::collect_ignored(cwd)?;
     if ignored.is_empty() {
-        println!("No ignored builds to approve.");
+        say!("No ignored builds to approve.");
         return Ok(Vec::new());
     }
     let cwd = &super::ignored_builds::approvals_dir(cwd);
@@ -115,9 +124,9 @@ fn run_project(cwd: &Path, all: bool, packages: Vec<String>) -> miette::Result<V
             .strip_prefix(cwd)
             .unwrap_or(written.as_path())
             .display();
-        println!("Denied {} package(s) in {rel}:", keys.len());
+        say!("Denied {} package(s) in {rel}:", keys.len());
         for entry in &entries {
-            println!("  {}", entry.display_spec());
+            say!("  {}", entry.display_spec());
         }
         if packages.is_empty() {
             return Ok(Vec::new());
@@ -128,7 +137,7 @@ fn run_project(cwd: &Path, all: bool, packages: Vec<String>) -> miette::Result<V
     let selected = select_project(&ignored, all, packages)?;
 
     if selected.is_empty() {
-        println!("No packages selected.");
+        say!("No packages selected.");
         return Ok(Vec::new());
     }
 
@@ -173,9 +182,9 @@ fn run_project(cwd: &Path, all: bool, packages: Vec<String>) -> miette::Result<V
         .strip_prefix(cwd)
         .unwrap_or(written.as_path())
         .display();
-    println!("Approved {} package(s) in {rel}:", approval_keys.len());
+    say!("Approved {} package(s) in {rel}:", approval_keys.len());
     for entry in &entries {
-        println!("  {}", entry.display_spec());
+        say!("  {}", entry.display_spec());
     }
     Ok(rebuild_handoff_names(&entries))
 }
@@ -211,7 +220,7 @@ fn selected_entries<'a>(
 fn run_global(args: ApproveBuildsArgs) -> miette::Result<()> {
     let global_ignored = collect_global_ignored()?;
     if global_ignored.is_empty() {
-        println!("No ignored builds to approve.");
+        say!("No ignored builds to approve.");
         return Ok(());
     }
 
@@ -244,7 +253,7 @@ fn run_global(args: ApproveBuildsArgs) -> miette::Result<()> {
     };
 
     if selected.is_empty() {
-        println!("No packages selected.");
+        say!("No packages selected.");
         return Ok(());
     }
 
@@ -256,18 +265,18 @@ fn run_global(args: ApproveBuildsArgs) -> miette::Result<()> {
             .wrap_err("failed to update global install workspace yaml")?;
         written_dirs += 1;
         approved += approval_keys.len();
-        println!(
+        say!(
             "Approved {} package(s) in {}:",
             approval_keys.len(),
             written.display()
         );
         for key in &approval_keys {
-            println!("  {key}");
+            say!("  {key}");
         }
     }
 
-    println!("Approved {approved} package(s) across {written_dirs} global install(s).");
-    println!(
+    say!("Approved {approved} package(s) across {written_dirs} global install(s).");
+    say!(
         "Run `{} -C <global-install-dir> install` (or `{} -C <global-install-dir> rebuild`) to execute their scripts.",
         aube_util::prog(),
         aube_util::prog()

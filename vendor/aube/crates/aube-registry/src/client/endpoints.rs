@@ -106,13 +106,12 @@ impl RegistryClient {
         let body = serde_json::to_vec(pkg_versions)
             .map_err(|e| Error::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
 
-        let resp = self
+        let request = self
             .authed(self.http_for(registry_url).post(&url), registry_url)
             .header("Content-Type", "application/json")
             .header("Accept", "application/json")
-            .body(body)
-            .send()
-            .await?;
+            .body(body);
+        let resp = self.send_retried(request).await?;
 
         // Some registries (Verdaccio, private mirrors) don't implement the
         // bulk advisory endpoint and return 404. Treat that as "no advisories"
@@ -244,7 +243,7 @@ impl RegistryClient {
             req = req.header("npm-otp", code);
         }
 
-        let resp = req.send().await?;
+        let resp = self.send_retried(req).await?;
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
@@ -324,10 +323,8 @@ impl RegistryClient {
         } else {
             req
         };
-        let resp = self
-            .authed_for_package(req, &registry_url, name)
-            .send()
-            .await?;
+        let request = self.authed_for_package(req, &registry_url, name);
+        let resp = self.send_retried(request).await?;
         let resp = check_dist_tag_status(resp, name).await?;
         resp.error_for_status()?;
         Ok(())
@@ -352,10 +349,8 @@ impl RegistryClient {
         } else {
             req
         };
-        let resp = self
-            .authed_for_package(req, &registry_url, name)
-            .send()
-            .await?;
+        let request = self.authed_for_package(req, &registry_url, name);
+        let resp = self.send_retried(request).await?;
         // 404 here is ambiguous: package doesn't exist vs tag doesn't
         // exist on this package. Surface the `name@tag` form so the
         // caller can render it either way.

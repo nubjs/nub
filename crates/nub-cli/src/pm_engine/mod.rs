@@ -985,6 +985,9 @@ fn engine_session_inner(
     // exhausts macOS's stingy default soft limit (256) and dies with
     // `Too many open files (os error 24)`.
     resource_limits::raise_nofile_limit();
+    if let Some(on) = crate::cli::color_choice() {
+        aube::set_color(on);
+    }
     apply_dir(dir)?;
     // Install-family `-C/--dir` is verb-local, so this is the first point at
     // which its final effective cwd is known. Initialize exactly one project

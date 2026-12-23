@@ -210,15 +210,8 @@ pub async fn run(args: AuditArgs) -> miette::Result<Option<i32>> {
         Ok(v) => v,
         Err(e) => {
             if args.ignore_registry_errors {
-                // Old code here printed "No known vulnerabilities
-                // found" and exited 0. That is a false negative. User
-                // passed --ignore-registry-errors to keep CI green
-                // when offline, but silently claiming clean audit can
-                // mask real CVEs. If the registry was down on a scan
-                // day, whole pipeline would ship vuln'd code with a
-                // "passed" audit step. Now: report degraded status,
-                // exit non-zero. CI fails loudly. JSON consumers
-                // check `status` field.
+                // Success, as in pnpm, but never as a clean audit: the output
+                // says that the advisories are unknown.
                 eprintln!("warn: advisory fetch failed: {e}");
                 if args.json {
                     // Build the JSON via serde_json so the error
@@ -239,10 +232,7 @@ pub async fn run(args: AuditArgs) -> miette::Result<Option<i32>> {
                         "audit degraded: advisory fetch failed, vulnerability status unknown"
                     );
                 }
-                // Degraded status exits 2. Return the code for the binary's
-                // single `std::process::exit` rather than terminating here,
-                // keeping the command embed-safe.
-                return Ok(Some(2));
+                return Ok(None);
             }
             return Err(miette!("advisory fetch failed: {e}"));
         }
@@ -526,6 +516,16 @@ fn filter_ignored_ids(v: &serde_json::Value, ignore: &[String]) -> serde_json::V
     Value::Object(out)
 }
 
+/// An advisory's `GHSA-…` ID. npm's registry gives it in the advisory's link
+/// and in no field of its own.
+fn github_advisory_id(adv: &serde_json::Value) -> Option<&str> {
+    let field = |name| adv.get(name).and_then(|v| v.as_str());
+    field("github_advisory_id").or_else(|| {
+        let (_, id) = field("url")?.rsplit_once('/')?;
+        id.get(..5)?.eq_ignore_ascii_case("GHSA-").then_some(id)
+    })
+}
+
 fn advisory_matches_ignore(adv: &serde_json::Value, needles: &BTreeSet<String>) -> bool {
     if let Some(id) = adv.get("id") {
         let id_str = match id {
@@ -537,7 +537,7 @@ fn advisory_matches_ignore(adv: &serde_json::Value, needles: &BTreeSet<String>) 
             return true;
         }
     }
-    if let Some(ghsa) = adv.get("github_advisory_id").and_then(|v| v.as_str())
+    if let Some(ghsa) = github_advisory_id(adv)
         && needles.contains(&ghsa.to_ascii_lowercase())
     {
         return true;
@@ -1749,11 +1749,9 @@ mod tests {
                 {
                     "id": 1405,
                     "severity": "low",
-                    "github_advisory_id": "GHSA-yyyy-cccc-dddd",
-                    "cves": [],
                     "title": "b",
                     "vulnerable_versions": "<2.0.0",
-                    "url": "https://example.test/b"
+                    "url": "https://github.com/advisories/GHSA-yyyy-cccc-dddd"
                 }
             ],
             "pkg-b": [{

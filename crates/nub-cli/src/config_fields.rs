@@ -267,6 +267,25 @@ pub(crate) fn get(field: &Field, scope: Scope, json: bool) -> anyhow::Result<i32
     Ok(0)
 }
 
+/// Every field that the project's file, or the global one, sets, as `get` prints it.
+pub(crate) fn listed(scope: Scope) -> anyhow::Result<Vec<(String, String)>> {
+    let mut entries = Vec::new();
+    for field in FIELDS {
+        let path = match scope {
+            Scope::Global => match global_file(field) {
+                Ok(path) => path,
+                Err(_) => continue,
+            },
+            _ if field.global_only => continue,
+            _ => project_file(),
+        };
+        if let Some(value) = read_at(&path, field)? {
+            entries.push((field.address.to_string(), render(&value)));
+        }
+    }
+    Ok(entries)
+}
+
 /// Validate `raw` against the schema, then write it.
 pub(crate) fn set(field: &Field, raw: &str, scope: Scope) -> anyhow::Result<i32> {
     let path = write_target(field, scope)?;
