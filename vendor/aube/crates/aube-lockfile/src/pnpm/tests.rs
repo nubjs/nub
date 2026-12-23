@@ -5193,6 +5193,15 @@ snapshots:
 
     write(&path, &graph, &PackageJson::default()).unwrap();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), lockfile);
+
+    // A lockfile that isn't pnpm's keys it by the edge's name and has the own one
+    // in a field, which a build rule may be written for.
+    let path = dir.path().join("nub.lock");
+    write(&path, &graph, &PackageJson::default()).unwrap();
+    let reread = parse(&path).unwrap();
+    for (key, pkg) in &graph.packages {
+        assert_eq!(reread.packages[key].alias_of, pkg.alias_of, "{key}");
+    }
 }
 
 /// The edge to a renamed tarball or git package was left at the URL while the
