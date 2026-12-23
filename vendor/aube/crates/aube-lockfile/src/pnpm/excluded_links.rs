@@ -2,9 +2,11 @@
 //! gets them back.
 
 use crate::{
-    DirectDep, LocalSource, LockedPackage, LockfileGraph, PlainRangeLinks, SectionPrecedence,
+    DirectDep, LocalSource, LockedPackage, LockfileGraph, PlainRangeLinks, Projects,
+    SectionPrecedence,
 };
 use aube_manifest::PackageJson;
+use aube_util::overrides::{Above, Blocks};
 use aube_util::path::normalize_lexical;
 use std::path::{Path, PathBuf};
 
@@ -36,6 +38,14 @@ pub(super) fn restore(
         .collect();
     let overrides = aube_util::overrides::compile(&graph.overrides);
     let selections = aube_util::engine_context().override_selections;
+    let projects = Projects {
+        root: lockfile_dir,
+        manifests: &manifests,
+        read: &|path| PackageJson::from_path(path).ok(),
+    };
+    let precedence = SectionPrecedence::Pnpm;
+    let blocks = crate::project_blocks(&overrides, selections[0], projects, precedence);
+    let outside = Blocks::default();
     // The project a plain range was linked to: a published package has a row.
     let linked = |name: &str, range: &str| {
         let (dir, project) = manifests.iter().find(|(dir, it)| {
@@ -52,14 +62,15 @@ pub(super) fn restore(
     };
 
     for (importer, manifest) in &manifests {
-        let ancestors = [(
-            manifest.name.clone().unwrap_or_default(),
-            manifest.version.clone().unwrap_or_default(),
-        )];
+        let project = crate::project_ident(importer, manifest, selections[0]);
+        let above = Above {
+            parents: project.as_slice(),
+            blocks: blocks.get(importer).unwrap_or(&outside),
+        };
         let declared = crate::declared_dependencies(
             manifest,
             &graph.ignored_optional_dependencies,
-            SectionPrecedence::Pnpm,
+            precedence,
             |_| false,
         );
         let deps = graph.importers.get_mut(importer).expect("an importer");
@@ -69,7 +80,7 @@ pub(super) fn restore(
             }
             let replacement = selections
                 .iter()
-                .find_map(|it| it.pick(&overrides, name, specifier, specifier, &ancestors));
+                .find_map(|it| it.pick(&overrides, name, specifier, specifier, above));
             // An override's path starts at the root, a manifest's at its project.
             let (target, specifier) = if let Some(value) = replacement {
                 let Some(path) = value.strip_prefix("link:") else {
