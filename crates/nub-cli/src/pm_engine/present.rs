@@ -109,12 +109,6 @@ pub(crate) fn rewrite_help(text: impl AsRef<str>) -> String {
             "the global store cache",
         ),
         ("`~/.cache/aube/virtual-store/`", "the global store cache"),
-        // `patch-commit`'s arg help names the engine's on-disk state
-        // sidecar; help describes the mechanism structurally.
-        (
-            "the `.aube_patch_state.json` sidecar",
-            "the patch-state sidecar",
-        ),
         // "Aube-only and pnpm-only settings" — prose, but the `-` welds
         // the brand to the suffix so the word pass must preserve it.
         ("Aube-only", "Engine-only"),

@@ -33,11 +33,10 @@ _common_setup() {
 	export TMPDIR="$TEST_TEMP_DIR/tmp"
 	mkdir -p "$XDG_CACHE_HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$TMPDIR"
 
-	# Tests assume a "local dev" install environment. Unset CI so the
-	# default FrozenMode is Prefer, not Frozen — otherwise tests that
-	# install without a pre-built lockfile (e.g. workspace fixtures)
-	# would fail with a frozen-lockfile error in CI runs.
-	unset CI
+	# Tests assume a "local dev" install environment, where the default
+	# FrozenMode is Prefer, not Frozen. `CI=false` says so whatever else the
+	# runner sets: without `CI`, a pnpm project still goes by `GITHUB_ACTIONS`.
+	export CI=false
 
 	# Keep host shell logging preferences from overriding tests that assert
 	# aube's CLI/config loglevel behavior.

@@ -136,10 +136,14 @@ fn a_script_and_a_lifecycle_script_get_windows_own_ping() {
 fn a_script_and_a_lifecycle_script_have_a_temp_dir() {
     let dir = fixture(
         "tmp",
-        "cp probe.cjs ${TMPDIR:?}/nub-probe.cjs && mv $TMPDIR/nub-probe.cjs /tmp/ && rm /tmp/nub-probe.cjs",
+        r#"cp probe.cjs \"${TMPDIR:?}/nub-probe.cjs\" && mv \"$TMPDIR/nub-probe.cjs\" /tmp/ && rm /tmp/nub-probe.cjs"#,
     );
-    nub(&dir, &["run", "probe"]);
-    nub(&dir, &["install"]);
+    // Windows takes `TMP` first, so a machine can do without a `TEMP`.
+    for args in [["run", "probe"].as_slice(), &["install"]] {
+        let mut command = Command::new(nub_binary());
+        command.env("TMP", std::env::temp_dir()).env_remove("TEMP");
+        run(command, &dir, args);
+    }
 }
 
 /// The program is in the project's `node_modules/.bin`, so its folder reaches it through

@@ -992,7 +992,7 @@ fn accept_frozen_lockfile(
         && matches!(kind, LockfileKind::Aube | LockfileKind::Pnpm)
         && graph.retain_projects(manifests);
     if kind == LockfileKind::Pnpm
-        && aube_util::engine_context().frozen_skips_unresolved_optionals
+        && aube_util::engine_context().frozen_skips_unresolved_optionals()
         && graph.skip_unresolved_optionals(manifests)
     {
         behind = true;

@@ -311,6 +311,19 @@ struct WriteNpmFunding<'a> {
     url: &'a str,
 }
 
+/// A project's own `peerDependenciesMeta`.
+fn own_peer_meta(manifest: &aube_manifest::PackageJson) -> BTreeMap<&str, WriteNpmPeerDepMeta> {
+    let meta = manifest.extra.get("peerDependenciesMeta");
+    let entries = meta.and_then(|meta| meta.as_object()).into_iter().flatten();
+    entries
+        .map(|(peer, meta)| {
+            let optional = meta.get("optional").and_then(|it| it.as_bool());
+            let optional = optional.unwrap_or(false);
+            (peer.as_str(), WriteNpmPeerDepMeta { optional })
+        })
+        .collect()
+}
+
 /// Serialized form of a `peerDependenciesMeta` entry. Mirrors the
 /// reader's `RawNpmPeerDepMeta` so writer → reader → writer round
 /// trips byte-identically for every meta variant we model today.
@@ -651,6 +664,7 @@ pub(crate) fn render(
             dev_dependencies: borrow_map(&manifest.dev_dependencies),
             optional_dependencies: borrow_map(&manifest.optional_dependencies),
             peer_dependencies: borrow_map(&manifest.peer_dependencies),
+            peer_dependencies_meta: own_peer_meta(manifest),
             bin: root_bin,
             engines: manifest
                 .engines
@@ -819,6 +833,7 @@ pub(crate) fn render(
                 dev_dependencies,
                 optional_dependencies,
                 peer_dependencies,
+                peer_dependencies_meta: own.map(own_peer_meta).unwrap_or_default(),
                 ..Default::default()
             }
         };
@@ -1256,22 +1271,7 @@ impl<'r> LinkEntries<'r> {
             (entry.license, entry.bin) = root_manifest_metadata(manifest);
             entry.engines = borrow_map(&manifest.engines);
             entry.peer_dependencies = borrow_map(&manifest.peer_dependencies);
-            if let Some(meta) = manifest
-                .extra
-                .get("peerDependenciesMeta")
-                .and_then(|meta| meta.as_object())
-            {
-                entry.peer_dependencies_meta = meta
-                    .iter()
-                    .map(|(peer, meta)| {
-                        let optional = meta
-                            .get("optional")
-                            .and_then(|optional| optional.as_bool())
-                            .unwrap_or(false);
-                        (peer.as_str(), WriteNpmPeerDepMeta { optional })
-                    })
-                    .collect();
-            }
+            entry.peer_dependencies_meta = own_peer_meta(manifest);
         }
         entry
     }
