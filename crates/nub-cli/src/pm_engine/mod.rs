@@ -2007,6 +2007,9 @@ pub(crate) fn register_incumbent_probe() {
             workspace_npmrc_model(&resolve_config_surface(dir), declared_pnpm_major_in(dir))
         },
         install_root,
+        enclosing_workspace: |dir| {
+            workspace_rule(&resolve_config_surface(dir), dir).enclosing_workspace(dir)
+        },
         user_npmrc: || {
             ensure_engine_config_policy();
             aube_registry::config::user_npmrc_path()
@@ -3071,6 +3074,7 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         c.npmrc_lists_verbatim = read_branded_pnpm_config;
         c.workspace_npmrc = workspace_npmrc;
         c.workspace_membership = rule.membership;
+        c.pnpm_yaml_marks_workspaces = rule.pnpm_yaml;
         c.invocation_dir = cwd.clone();
         // `config.yaml` and `auth.ini` are pnpm-NAMED global files. Read them
         // only for a provable pnpm-v11+ incumbent; unknown majors use the v10
@@ -5079,6 +5083,33 @@ mod tests {
             "workspace root seen from the member"
         );
         assert_eq!(declared_pnpm_major_in(&member), Some(11));
+    }
+
+    /// pnpm 11 and later save build approvals in a `pnpm-workspace.yaml`, which a project
+    /// that its workspace doesn't list then has beside its lockfile.
+    #[test]
+    fn a_yaml_for_approvals_leaves_a_project_its_workspaces_pnpm() {
+        register_incumbent_probe();
+        let approvals = "allowBuilds: { leaf: true }\n";
+        for (manifest, yaml, major) in [
+            ("{}", approvals, Some(12)),
+            ("{}", "packages: [sub]\n", None),
+            (r#"{"packageManager":"pnpm@11.29.1"}"#, approvals, Some(11)),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let x = root.path().join("x");
+            std::fs::create_dir(&x).unwrap();
+            for (file, text) in [
+                ("package.json", r#"{"packageManager":"pnpm@12.30.1"}"#),
+                ("pnpm-workspace.yaml", "packages: [packages/*]\n"),
+                ("x/package.json", manifest),
+                ("x/pnpm-workspace.yaml", yaml),
+                ("x/pnpm-lock.yaml", "lockfileVersion: '9.0'\n"),
+            ] {
+                std::fs::write(root.path().join(file), text).unwrap();
+            }
+            assert_eq!(declared_pnpm_major_in(&x), major, "{manifest} {yaml}");
+        }
     }
 
     #[test]

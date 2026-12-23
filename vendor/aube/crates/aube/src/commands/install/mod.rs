@@ -327,7 +327,7 @@ pub(crate) fn build_policy_manifests(
         .lifecycle_manifests
         .into_iter()
         .map(|(_, manifest)| manifest)
-        .chain(enclosing_manifest(cwd)?)
+        .chain(enclosing_manifests(cwd)?)
         .collect())
 }
 
@@ -353,12 +353,13 @@ fn no_lockfile_error(
     )
 }
 
-/// The root manifest of the workspace that the project at `cwd` stands alone in. What
-/// it lets build, and what it doesn't, holds in the project too.
-fn enclosing_manifest(cwd: &std::path::Path) -> miette::Result<Option<aube_manifest::PackageJson>> {
-    aube_manifest::workspace::enclosing_workspace(cwd)
-        .map(|workspace| super::load_manifest_or_default(&workspace))
-        .transpose()
+/// The root manifests of the workspaces that the project at `cwd` stands alone in. What
+/// they let build, and what they don't, holds in the project too.
+fn enclosing_manifests(cwd: &std::path::Path) -> miette::Result<Vec<aube_manifest::PackageJson>> {
+    aube_manifest::workspace::enclosing_workspaces(cwd)
+        .iter()
+        .map(|workspace| super::load_manifest_or_default(workspace))
+        .collect()
 }
 
 pub(crate) fn emit_pre_summary(cwd: &std::path::Path, uses_shared_store: bool, is_noop: bool) {
@@ -1101,7 +1102,7 @@ async fn run_inner(
                 lifecycle_manifests
                     .iter()
                     .map(|(_, manifest)| manifest)
-                    .chain(&enclosing_manifest(&cwd)?),
+                    .chain(&enclosing_manifests(&cwd)?),
                 &ws_config_shared,
                 dangerously_allow_all_builds,
             );

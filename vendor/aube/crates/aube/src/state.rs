@@ -3284,7 +3284,7 @@ fn hash_settings(project_dir: &Path, cli_flags: &[(String, String)]) -> String {
     hasher.update(b"\0");
     // The files that a workspace above, which doesn't list this project, keeps its
     // safeguards in. They hold here too, a build it approves later included.
-    if let Some(workspace) = aube_manifest::workspace::enclosing_workspace(project_dir) {
+    for workspace in aube_manifest::workspace::enclosing_workspaces(project_dir) {
         hasher.update(b"enclosing=");
         let yaml = aube_manifest::workspace::workspace_yaml_existing(&workspace);
         let own = ["package.json", ".npmrc"].map(|name| workspace.join(name));

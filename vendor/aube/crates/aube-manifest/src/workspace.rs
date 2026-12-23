@@ -32,8 +32,9 @@ mod yaml_render;
 
 pub use config::{
     ConfigWriteTarget, JailBuildPermission, SupportedArchitectures, WorkspaceConfig,
-    config_write_target, included_files, load_both, load_key, load_raw, read_workspace_yaml,
-    script_shell_in, workspace_yaml_existing, workspace_yaml_names, workspace_yaml_target,
+    config_write_target, included_files, load_both, load_key, load_raw, load_raw_by_origin,
+    read_workspace_yaml, script_shell_in, workspace_yaml_existing, workspace_yaml_names,
+    workspace_yaml_target,
 };
 pub use document::unenforced_settings;
 pub use edits::{
@@ -67,9 +68,17 @@ impl WorkspaceRule {
     pub fn current() -> Self {
         let context = aube_util::engine_context();
         Self {
-            pnpm_yaml: context.read_branded_pnpm_config,
+            pnpm_yaml: context.read_branded_pnpm_config || context.pnpm_yaml_marks_workspaces,
             exclusions: !context.yarn_is_classic,
             membership: context.workspace_membership,
+        }
+    }
+
+    /// [`Self::current`] for what a yaml holds, which only a pnpm project reads.
+    fn reading() -> Self {
+        Self {
+            pnpm_yaml: aube_util::engine_context().read_branded_pnpm_config,
+            ..Self::current()
         }
     }
 
@@ -102,12 +111,32 @@ impl WorkspaceRule {
 
     /// The nearest workspace above `project`, a project that is none of its own: it
     /// installs by itself there, but not outside the workspace's safeguards.
+    ///
+    /// A yaml in `project` that names no other project makes no difference. pnpm keeps
+    /// build approvals, patches and catalogs there, so the first one saved would lift
+    /// everything the workspace asks for.
     pub fn enclosing_workspace(self, project: &Path) -> Option<PathBuf> {
-        if self.find_workspace_root(project).is_some() {
+        let alone = self.yaml_is_for_one_project(project);
+        let is_root = |dir: &Path| self.is_root(dir) && !(alone && dir == project);
+        if self.find_root(project, is_root).is_some() {
             return None;
         }
         let mut above = aube_util::path::project_ancestors(project).skip(1);
         above.find(|dir| self.is_root(dir)).map(Path::to_path_buf)
+    }
+
+    /// [`Self::enclosing_workspace`] and the ones around that, the nearest first.
+    pub fn enclosing_workspaces(self, project: &Path) -> Vec<PathBuf> {
+        let nearest = self.enclosing_workspace(project);
+        std::iter::successors(nearest, |dir| self.enclosing_workspace(dir)).collect()
+    }
+
+    /// Whether `dir` has a workspace yaml that names no project but the one there.
+    fn yaml_is_for_one_project(self, dir: &Path) -> bool {
+        self.yaml(dir).is_some_and(|yaml| {
+            config::packages_in(dir, yaml)
+                .is_ok_and(|listed| listed.iter().all(|it| matches!(it.as_str(), "." | "./")))
+        })
     }
 
     fn is_root(self, dir: &Path) -> bool {
@@ -151,13 +180,18 @@ pub fn find_workspace_root(start: &Path) -> Option<PathBuf> {
 /// [`find_workspace_root`] by the workspace yaml alone, for what only that file
 /// holds (catalogs, settings).
 pub fn find_workspace_yaml_root(start: &Path) -> Option<PathBuf> {
-    let rule = WorkspaceRule::current();
+    let rule = WorkspaceRule::reading();
     rule.find_root(start, |dir| rule.yaml(dir).is_some())
 }
 
 /// [`WorkspaceRule::enclosing_workspace`] by the engine context's rule.
 pub fn enclosing_workspace(project: &Path) -> Option<PathBuf> {
     WorkspaceRule::current().enclosing_workspace(project)
+}
+
+/// [`WorkspaceRule::enclosing_workspaces`] by the engine context's rule.
+pub fn enclosing_workspaces(project: &Path) -> Vec<PathBuf> {
+    WorkspaceRule::current().enclosing_workspaces(project)
 }
 
 /// The catalogs Yarn 4.10 and later keep in `.yarnrc.yml`, in pnpm's shape.
@@ -375,6 +409,51 @@ mod tests {
             if start != "group/m/app" && start != "group/m/other" {
                 check(by_yaml.path(), EveryProject, (nearest, None));
             }
+        }
+    }
+
+    /// pnpm makes a yaml in the project to save a build approval, a patch or a catalog.
+    #[test]
+    fn a_yaml_for_one_project_lifts_no_safeguard() {
+        use WorkspaceMembership::*;
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        for (path, text) in [
+            ("package.json", "{}"),
+            ("pnpm-workspace.yaml", "packages: [packages/*]\n"),
+            ("alone/package.json", "{}"),
+            ("alone/pnpm-workspace.yaml", "allowBuilds: { a: true }\n"),
+            ("alone/below/package.json", "{}"),
+            ("whole/package.json", "{}"),
+            ("whole/pnpm-workspace.yaml", "packages: [libs/*]\n"),
+            ("whole/below/package.json", "{}"),
+        ] {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        for (membership, project, around) in [
+            (ListedByNearest, "alone", &[""][..]),
+            (ListedByNearest, "alone/below", &["alone", ""]),
+            (ListedByNearest, "whole", &[]),
+            (ListedByNearest, "whole/below", &["whole"]),
+            // Without a yaml of its own it would be the workspace's.
+            (EveryProject, "alone", &[]),
+        ] {
+            let rule = WorkspaceRule {
+                pnpm_yaml: true,
+                exclusions: true,
+                membership,
+            };
+            let project = root.join(project);
+            let what = format!("{membership:?} in {}", project.display());
+            assert_eq!(
+                rule.find_install_root(&project),
+                Some(project.clone()),
+                "{what}"
+            );
+            let around: Vec<_> = around.iter().map(|dir| root.join(dir)).collect();
+            assert_eq!(rule.enclosing_workspaces(&project), around, "{what}");
         }
     }
 

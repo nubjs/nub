@@ -150,23 +150,14 @@ enum WriteTarget {
 
 /// Pick the config file to write. See the module docs for the rule.
 fn resolve_target(cwd: &Path) -> WriteTarget {
-    // The workspace around a project it doesn't list holds that project's release-age
-    // settings too. A yaml of its own would cut the project off from them.
-    let around = aube_manifest::workspace::enclosing_workspace(cwd);
-    if let Some(path) = [Some(cwd), around.as_deref()]
-        .into_iter()
-        .flatten()
-        .find_map(workspace_yaml_existing)
-    {
+    if let Some(path) = workspace_yaml_existing(cwd) {
         return WriteTarget::WorkspaceYaml(path);
     }
     // pnpm is the incumbent (nub round-trips its lockfile) but keeps no
     // workspace yaml yet: create one, the only surface pnpm reads the setting
     // from. Gated on the pnpm-compat posture so a nub-identity / npm / yarn /
     // bun project (or a fresh one) is never handed a pnpm-workspace.yaml.
-    if around.is_none()
-        && aube_util::engine_context().read_branded_pnpm_config
-        && cwd.join("pnpm-lock.yaml").is_file()
+    if aube_util::engine_context().read_branded_pnpm_config && cwd.join("pnpm-lock.yaml").is_file()
     {
         return WriteTarget::WorkspaceYaml(cwd.join("pnpm-workspace.yaml"));
     }
