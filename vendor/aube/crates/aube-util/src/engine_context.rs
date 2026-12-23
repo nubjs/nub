@@ -128,6 +128,11 @@ impl PeerHoisting {
             Self::Bun | Self::Placed => true,
         }
     }
+
+    /// Whether these are pnpm's rules, whichever its major.
+    pub fn is_pnpm(self) -> bool {
+        matches!(self, Self::Pnpm11 | Self::Pnpm10)
+    }
 }
 
 /// Which projects below a workspace root are the workspace's. One that isn't

@@ -1798,7 +1798,7 @@ pub(super) fn resolve_lockfile_graph(
     project_dir: &Path,
     settings_ctx: &aube_settings::ResolveCtx<'_>,
     mut filter: impl FnMut(&mut LockfileGraph),
-) -> miette::Result<LockfileGraph> {
+) -> LockfileGraph {
     // npm, yarn and bun lockfiles serialize a flat, pre-hoisted tree and rely
     // on Node's upward `node_modules/` walk to find peers, which the isolated
     // virtual store breaks: a peer-dependent package (`@tanstack/devtools-vite`
@@ -1807,7 +1807,7 @@ pub(super) fn resolve_lockfile_graph(
     // again would double-suffix every key.
     if kind.records_peer_contexts() {
         filter(&mut graph);
-        return Ok(graph);
+        return graph;
     }
     let peer_options = aube_resolver::PeerContextOptions {
         dedupe_peer_dependents: super::settings::resolve_dedupe_peer_dependents(settings_ctx),
@@ -1826,15 +1826,14 @@ pub(super) fn resolve_lockfile_graph(
         super::settings::resolve_lockfile_per_project(settings_ctx),
         super::settings::resolve_auto_install_peers(settings_ctx),
         filter,
-    )
-    .map_err(|e| miette!("peer-context pass failed: {e}"))?;
+    );
     tracing::debug!(
         "peer-context pass (lockfile={:?}) {} packages in {:.1?}",
         kind,
         graph.packages.len(),
         start.elapsed()
     );
-    Ok(graph)
+    graph
 }
 
 pub(super) fn lockfile_source_label(kind: LockfileKind) -> &'static str {

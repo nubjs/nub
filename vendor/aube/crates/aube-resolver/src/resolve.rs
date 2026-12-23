@@ -8,7 +8,7 @@ pub use driver::{is_registry_alias, parse_named_registry_spec};
 use crate::local_source::{importer_specifier, is_non_registry_specifier};
 use crate::semver_util::version_satisfies;
 use crate::{
-    Error, FxHashMap, PeerContextOptions, ReadPackageHook, Resolver, apply_peer_contexts, catalog,
+    Error, FxHashMap, PeerContextOptions, ReadPackageHook, Resolver, catalog,
     hoist_auto_installed_peers,
 };
 use aube_lockfile::{
@@ -407,10 +407,11 @@ impl Resolver {
         let _diag_peer =
             aube_util::diag::Span::new(aube_util::diag::Category::Resolver, "peer_context_apply");
         let mut member_links = BTreeMap::new();
-        let mut bind_peers = |graph: LockfileGraph| -> Result<LockfileGraph, Error> {
+        let mut bind_peers = |graph: LockfileGraph| {
             let mut auto_installed_peers = auto_installed_peers.clone();
             let database_peers = crate::peer_context::database_peer_targets(
                 &graph,
+                &auto_installed_peers,
                 &self.dependency_policy.package_extensions,
                 &peer_options,
                 |graph| {
@@ -429,15 +430,19 @@ impl Resolver {
                 graph
             };
             member_links.extend(link_workspace_members(&mut hoisted, importer_member_links));
-            let mut contextualized = apply_peer_contexts(hoisted, &peer_options)?;
+            let mut contextualized = crate::peer_context::apply_hoisted_peer_contexts(
+                hoisted,
+                &auto_installed_peers,
+                &peer_options,
+            );
             crate::remove_auto_installed_peers(&mut contextualized, &auto_installed_peers);
             crate::peer_context::bind_database_peers(&mut contextualized, &database_peers);
-            Ok(contextualized)
+            contextualized
         };
         let mut contextualized = if self.lockfile_per_project {
-            hoisted.map_projects(bind_peers)?
+            hoisted.map_projects(bind_peers)
         } else {
-            bind_peers(hoisted)?
+            bind_peers(hoisted)
         };
         // After the repairs, which may be all that still reaches a linked member.
         unlink_workspace_members(&mut contextualized, &member_links);

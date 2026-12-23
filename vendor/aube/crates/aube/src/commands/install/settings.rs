@@ -2,7 +2,7 @@ use super::version_from_dep_path;
 use aube_lockfile::LockfileKind;
 use aube_util::overrides::OverrideMap;
 use miette::miette;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Whether an install writing `kind` links a `file:` directory as npm does,
 /// rather than copying it. The resolver and the lifecycle pass that builds
@@ -339,7 +339,7 @@ pub(super) fn maybe_cleanup_unused_catalogs(
         .find(|(importer, _)| importer == ".")
         .map(|(_, root)| aube_util::overrides::compile(&declared_overrides(ctx, root)))
         .unwrap_or_default();
-    let referenced: std::collections::BTreeSet<(&str, &str)> = manifests
+    let referenced: BTreeSet<(&str, &str)> = manifests
         .iter()
         .flat_map(|(_, manifest)| {
             [
@@ -1585,9 +1585,23 @@ pub(super) fn check_unmet_peers(
                     || pkg.version != "0.0.0" && node_semver::Version::parse(&pkg.version).is_ok()
             })
     };
-    let unmet: Vec<_> = aube_resolver::detect_unmet_peers(graph)
+    // Copies of one package can share a mismatch, and read the same without their peers.
+    let unmet: BTreeSet<String> = aube_resolver::detect_unmet_peers(graph)
         .into_iter()
         .filter(|u| !rules.silences(u) && (!from_lockfile || has_version(u)))
+        .map(|u| {
+            let from_ver = version_from_dep_path(&u.from_dep_path, &u.from_name);
+            match &u.found {
+                Some(found) => format!(
+                    "  {}@{from_ver}: expected peer {}@{}, found {found}",
+                    u.from_name, u.peer_name, u.declared,
+                ),
+                None => format!(
+                    "  {}@{from_ver}: missing required peer {}@{}",
+                    u.from_name, u.peer_name, u.declared,
+                ),
+            }
+        })
         .collect();
     if unmet.is_empty() {
         return Ok(());
@@ -1597,19 +1611,8 @@ pub(super) fn check_unmet_peers(
         None,
         "Issues with peer dependencies found",
     );
-    for u in &unmet {
-        let from_ver = version_from_dep_path(&u.from_dep_path, &u.from_name);
-        let msg = match &u.found {
-            Some(found) => format!(
-                "  {}@{from_ver}: expected peer {}@{}, found {found}",
-                u.from_name, u.peer_name, u.declared,
-            ),
-            None => format!(
-                "  {}@{from_ver}: missing required peer {}@{}",
-                u.from_name, u.peer_name, u.declared,
-            ),
-        };
-        super::control::output(super::InstallOutputLevel::Error, None, msg);
+    for line in &unmet {
+        super::control::output(super::InstallOutputLevel::Error, None, line);
     }
     Err(miette!(
         "{} unmet peer dependenc{} (strict-peer-dependencies is enabled)\n  \

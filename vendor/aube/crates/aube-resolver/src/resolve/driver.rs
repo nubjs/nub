@@ -356,6 +356,11 @@ pub(crate) struct ResolveDriver<'a> {
     /// can't drag a major nothing depends on into the graph (the Expo/RN
     /// `@babel/core` 8-vs-7 break). Full rationale at the drain site.
     deferred_auto_peers: Vec<ResolveTask>,
+    /// Required peers of the packages in the tree, for [`Self::take_missing_peers`]
+    /// to pick the missing ones from.
+    parked_peers: Vec<ResolveTask>,
+    /// How many packages the tree held when it last did, unless a peer was bound since.
+    parked_peers_checked: Option<usize>,
     /// A lockfile's optional edges that a database entry names, parked until
     /// the other versions in the graph are known. A lockfile cannot say whether
     /// such an edge is that repair, which `database_peer_targets` recomputes, or
@@ -606,6 +611,8 @@ impl<'a> ResolveDriver<'a> {
             catalog_picks: BTreeMap::new(),
             deferred_transitives: Vec::new(),
             deferred_auto_peers: Vec::new(),
+            parked_peers: Vec::new(),
+            parked_peers_checked: None,
             deferred_database_edges: Vec::new(),
             deferred_peers: Vec::new(),
             importer_versions: None,
@@ -991,8 +998,12 @@ impl<'a> ResolveDriver<'a> {
                 // seeds `resolved_versions`, so the peer already reuses the
                 // overridden version) but NOT to a peer edge, so reusing the
                 // raw range here matches pnpm — verified empirically.
+                if self.deferred_auto_peers.is_empty() {
+                    self.take_missing_peers();
+                }
                 if let Some(peer_task) = self.deferred_auto_peers.pop() {
-                    if self.source_provides_peer(&peer_task) || self.try_peer_reuse(&peer_task) {
+                    self.parked_peers_checked = None;
+                    if self.try_root_peer(&peer_task) || self.try_peer_reuse(&peer_task) {
                         continue;
                     }
                     if self.names_a_member(&peer_task) {
@@ -3085,10 +3096,7 @@ impl<'a> ResolveDriver<'a> {
         meta: &mut BTreeMap<String, aube_lockfile::PeerDepMeta>,
         optional: &BTreeMap<String, String>,
     ) {
-        if !matches!(
-            self.resolver.peer_hoisting,
-            PeerHoisting::Pnpm11 | PeerHoisting::Pnpm10
-        ) {
+        if !self.resolver.peer_hoisting.is_pnpm() {
             return;
         }
         let ignored = &self.resolver.ignored_optional_dependencies;
@@ -3098,8 +3106,29 @@ impl<'a> ResolveDriver<'a> {
         }
     }
 
-    /// Park the required peers of a just-resolved package that nothing
-    /// in scope provides, to be bound after the main tree drains.
+    /// npm binds a parked peer to the workspace root's own version while that is in
+    /// range. Otherwise the peer gets a copy of its own beside the package.
+    fn try_root_peer(&mut self, task: &ResolveTask) -> bool {
+        let root_deps = self.importers.get(".").into_iter().flatten();
+        let Some(root) = root_deps
+            .filter(|dep| dep.name == task.name)
+            .filter_map(|dep| self.resolved.get(&dep.dep_path))
+            .find(|root| version_satisfies(&root.version, &task.range))
+            .filter(|_| self.resolver.resolve_peers_from_workspace_root)
+        else {
+            return false;
+        };
+        if root.local_source.is_none() {
+            let version = root.version.clone();
+            self.link_to_existing_version(task, &version);
+        }
+        true
+    }
+
+    /// Park the required peers of a just-resolved package, for
+    /// [`Self::take_missing_peers`] to pick the missing ones once the main tree is
+    /// known. Under npm's and Bun's rules those that this first path to the package
+    /// provides are left out.
     ///
     /// pnpm's `auto-install-peers=true` fills in missing required peers,
     /// but it does not install optional peer alternatives the user did
@@ -3136,32 +3165,18 @@ impl<'a> ResolveDriver<'a> {
                 .importer_declared_dep_names
                 .get(&task.importer)
                 .is_some_and(|names| names.contains(dep_name));
-            let root_declares_peer = self.resolver.resolve_peers_from_workspace_root
-                && task.importer != "."
-                && self
-                    .importer_declared_dep_names
-                    .get(".")
-                    .is_some_and(|names| names.contains(dep_name));
+            let root_declares_peer =
+                task.importer != "." && self.root_provided_peers().contains(dep_name);
             let peer_dep_is_ancestor = task.ancestors.iter().any(|(name, _)| name == dep_name);
-            if importer_declares_peer || root_declares_peer || peer_dep_is_ancestor {
-                continue;
-            }
-            if is_own_dep(dep_name) {
-                continue;
-            }
-            if self.resolver.dependency_policy.block_exotic_subdeps
-                && is_non_registry_specifier(dep_range)
+            let provided = importer_declares_peer || peer_dep_is_ancestor;
+            if root_declares_peer
+                || is_own_dep(dep_name)
+                || provided && !self.resolver.peer_hoisting.is_pnpm()
             {
-                tracing::warn!(
-                    code = aube_codes::warnings::WARN_AUBE_EXOTIC_SUBDEP_SKIPPED,
-                    "skipping peer dependency {dep_name} of {} — \
-                             exotic specifier \"{dep_range}\" blocked \
-                             by blockExoticSubdeps",
-                    task.name
-                );
                 continue;
             }
-            if !self.existing_names.contains(dep_name.as_str())
+            if !provided
+                && !self.existing_names.contains(dep_name.as_str())
                 && self.resolver.is_prefetchable(
                     dep_name.as_str(),
                     dep_range.as_str(),
@@ -3174,7 +3189,7 @@ impl<'a> ResolveDriver<'a> {
             // (see `deferred_auto_peers` / the drain in `bfs_loop`), so the
             // peer reuses an already-resolved version instead of racing the
             // hard deps and pulling in a registry-highest major.
-            self.deferred_auto_peers.push(ResolveTask {
+            self.parked_peers.push(ResolveTask {
                 auto_peer: true,
                 ..ResolveTask::transitive(
                     dep_name.clone(),
@@ -3187,6 +3202,19 @@ impl<'a> ResolveDriver<'a> {
                 )
             });
         }
+    }
+
+    /// The names whose version in the workspace root serves every project. npm takes
+    /// one only in range, which is known once the root is resolved: `try_root_peer`.
+    fn root_provided_peers(&self) -> &BTreeSet<String> {
+        static NONE: BTreeSet<String> = BTreeSet::new();
+        self.importer_declared_dep_names
+            .get(".")
+            .filter(|_| {
+                self.resolver.resolve_peers_from_workspace_root
+                    && self.resolver.peer_hoisting != PeerHoisting::Npm
+            })
+            .unwrap_or(&NONE)
     }
 
     /// Apply catalog, override, and `npm:`/`jsr:` alias rewrites
@@ -4011,6 +4039,8 @@ impl<'a> ResolveDriver<'a> {
             self.queue.retain(elsewhere);
             self.deferred_transitives.retain(elsewhere);
             self.deferred_auto_peers.retain(elsewhere);
+            self.parked_peers.retain(elsewhere);
+            self.parked_peers_checked = None;
             self.deferred_database_edges.retain(elsewhere);
             self.deferred_peers.retain(|peer| elsewhere(&peer.edge));
         }
@@ -4303,8 +4333,10 @@ impl<'a> ResolveDriver<'a> {
     /// these edges (`getInfoFromLockfile`). One in range that every variant shares
     /// stays here, since binding from nothing does not always give what pnpm wrote,
     /// and so does a required one with nothing locked in range, which would
-    /// otherwise be fetched, on an unrelated edit. npm, bun and yarn lockfiles hold
-    /// one copy's edges, which place the peer.
+    /// otherwise be fetched, on an unrelated edit. An optional one nobody fetches, and
+    /// the one variant left can be the copy others gave way to, for paths that hold no
+    /// such peer. npm, bun and yarn lockfiles hold one copy's edges, which place the
+    /// peer.
     fn recorded_binding(
         &self,
         locked_pkg: &LockedPackage,
@@ -4328,7 +4360,7 @@ impl<'a> ResolveDriver<'a> {
         }
         match self.locked_peer(name, range) {
             Some(provider) => Some(RecordedBinding::Replace(provider.version.clone())),
-            None if shared || !peer_is_optional(locked_pkg, name) => None,
+            None if !peer_is_optional(locked_pkg, name) => None,
             None => Some(RecordedBinding::PathOnly),
         }
     }
@@ -4789,52 +4821,110 @@ impl<'a> ResolveDriver<'a> {
         }
     }
 
-    /// Whether the package with the parked peer is only ever installed below one
-    /// that takes that name from git, a tarball or a directory. As in pnpm the peer
-    /// is then no missing one, and `apply_peer_contexts` binds it.
-    /// `resolved_versions` holds registry versions only, so nothing else here sees
-    /// such a provider.
-    fn source_provides_peer(&self, task: &ResolveTask) -> bool {
-        let from_a_source = |pkg: &LockedPackage| {
-            let edge = pkg.dependencies.get(&task.name);
-            edge.and_then(|tail| self.resolved.get(&format!("{}@{tail}", task.name)))
-                .is_some_and(|provider| provider.local_source.is_some())
-        };
-        let prefix = format!("{}@", task.name);
-        let copies = self.resolved.range(prefix.clone()..);
-        if !copies
-            .take_while(|(key, _)| key.starts_with(&prefix))
-            .any(|(_, pkg)| pkg.local_source.is_some())
-        {
-            return false;
+    /// Move the parked peers that are missing to [`Self::deferred_auto_peers`]: those of
+    /// a package that some path from a project leads to with nothing above it that
+    /// provides the peer.
+    ///
+    /// The path that reached the package first can't tell, since all projects share the
+    /// one package here, and the next project may lack what the first one has. Under
+    /// pnpm's rules a provider counts whatever its version. npm and Bun give the package
+    /// a copy of its own then, but one from git, a tarball or a directory counts there
+    /// too, as `resolved_versions` holds registry versions only.
+    fn take_missing_peers(&mut self) {
+        let size = self.resolved.len();
+        if self.parked_peers.is_empty() || self.parked_peers_checked == Some(size) {
+            return;
         }
-        let mut dependents: FxHashMap<String, Vec<&str>> = FxHashMap::default();
-        for (key, pkg) in &self.resolved {
-            for (name, tail) in &pkg.dependencies {
-                let target = dependents.entry(format!("{name}@{tail}")).or_default();
-                target.push(key);
-            }
-        }
-        let is_missing_for_a_project = |key: &str| {
-            self.importers.iter().any(|(importer, deps)| {
-                let declared = self.importer_declared_dep_names.get(importer);
-                deps.iter().any(|dep| dep.dep_path == key)
-                    && !declared.is_some_and(|names| names.contains(&task.name))
+        self.parked_peers_checked = Some(size);
+        let packages: Vec<&LockedPackage> = self.resolved.values().collect();
+        let ids: FxHashMap<&str, usize> = self
+            .resolved
+            .keys()
+            .enumerate()
+            .map(|(id, key)| (key.as_str(), id))
+            .collect();
+        let edges: Vec<Vec<(&str, usize)>> = packages
+            .iter()
+            .map(|package| {
+                let dependencies = package.dependencies.iter();
+                dependencies
+                    .filter_map(|(name, tail)| {
+                        let id = ids.get(dep_path_for(name, tail).as_str())?;
+                        Some((name.as_str(), *id))
+                    })
+                    .collect()
             })
-        };
-        let mut seen: FxHashSet<&str> = FxHashSet::default();
-        let mut climb: Vec<&str> = task.parent.as_deref().into_iter().collect();
-        while let Some(key) = climb.pop() {
-            if is_missing_for_a_project(key) {
-                return false;
-            }
-            for dependent in dependents.get(key).into_iter().flatten().copied() {
-                if !from_a_source(&self.resolved[dependent]) && seen.insert(dependent) {
-                    climb.push(dependent);
+            .collect();
+        let pnpm = self.resolver.peer_hoisting.is_pnpm();
+        let root = self.root_provided_peers();
+        // The packages some project reaches with nothing on the way that provides `peer`.
+        let reached_without = |peer: Option<&str>| {
+            let mut reached = vec![false; size];
+            let mut stack: Vec<usize> = Vec::new();
+            for (importer, deps) in &self.importers {
+                let own = self.importer_declared_dep_names.get(importer);
+                let provided = peer.is_some_and(|peer| {
+                    root.contains(peer) || own.is_some_and(|names| names.contains(peer))
+                });
+                if !provided {
+                    stack.extend(deps.iter().filter_map(|dep| ids.get(dep.dep_path.as_str())));
                 }
             }
+            while let Some(id) = stack.pop() {
+                if std::mem::replace(&mut reached[id], true) {
+                    continue;
+                }
+                let is_provider = |(name, target): &(&str, usize)| {
+                    Some(*name) == peer
+                        && (pnpm && !packages[id].peer_dependencies.contains_key(*name)
+                            || packages[*target].local_source.is_some())
+                };
+                let provided =
+                    peer == Some(packages[id].name.as_str()) || edges[id].iter().any(is_provider);
+                if !provided {
+                    stack.extend(edges[id].iter().map(|(_, target)| *target));
+                }
+            }
+            reached
+        };
+        // A version only the lockfile holds is in no tree yet, so nothing provides its
+        // peers. The peer pass may still hoist it.
+        let in_tree = reached_without(None);
+        let mut by_name: BTreeMap<&str, Vec<bool>> = BTreeMap::new();
+        let missing: Vec<bool> = self
+            .parked_peers
+            .iter()
+            .map(|task| {
+                let Some(id) = task.parent.as_deref().and_then(|key| ids.get(key)) else {
+                    return true;
+                };
+                let reached = by_name
+                    .entry(&task.name)
+                    .or_insert_with(|| reached_without(Some(&task.name)));
+                reached[*id] || !in_tree[*id]
+            })
+            .collect();
+        for (task, missing) in std::mem::take(&mut self.parked_peers)
+            .into_iter()
+            .zip(missing)
+        {
+            if !missing {
+                self.parked_peers.push(task);
+            } else if self.resolver.dependency_policy.block_exotic_subdeps
+                && is_non_registry_specifier(&task.range)
+            {
+                tracing::warn!(
+                    code = aube_codes::warnings::WARN_AUBE_EXOTIC_SUBDEP_SKIPPED,
+                    "skipping peer dependency {} of {} — exotic specifier \"{}\" blocked \
+                             by blockExoticSubdeps",
+                    task.name,
+                    task.parent.as_deref().unwrap_or_default(),
+                    task.range
+                );
+            } else {
+                self.deferred_auto_peers.push(task);
+            }
         }
-        true
     }
 
     /// Bind a parked auto-installed peer to the HIGHEST already-resolved
@@ -4896,8 +4986,8 @@ enum RecordedBinding {
     /// The variants differ or the version is out of range, and the lockfile holds
     /// this one in range.
     Replace(String),
-    /// Only the path can provide the peer: the variants differ and the lockfile
-    /// holds nothing in range, or pnpm 9 and 10 never hoist it.
+    /// Only the path can provide the peer: it is optional and the lockfile holds
+    /// nothing in range, or pnpm 9 and 10 never hoist it.
     PathOnly,
 }
 

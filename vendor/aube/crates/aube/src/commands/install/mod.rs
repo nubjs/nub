@@ -1822,9 +1822,9 @@ async fn run_inner(
                     })
                 };
                 if missing.is_empty() {
-                    break resolve_graph(graph)?;
+                    break resolve_graph(graph);
                 }
-                let resolved = resolve_graph(graph.clone())?;
+                let resolved = resolve_graph(graph.clone());
                 let selected = filter_graph_for_install(
                     &cwd,
                     &workspace_packages,

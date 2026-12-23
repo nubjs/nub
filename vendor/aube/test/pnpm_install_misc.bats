@@ -294,8 +294,7 @@ JSON
 	# 100+-package real-world workspace; we use the minimal shape that
 	# reproduces the cycle (two workspace packages peer-depending on each
 	# other) to keep the test hermetic. The regression guard is the
-	# resolver actually terminating — bounded by the fixed-point loop in
-	# aube-resolver/src/peer_context.rs (bounded by graph size).
+	# resolver actually terminating.
 	mkdir -p packages/a packages/b
 	cat >pnpm-workspace.yaml <<'YAML'
 packages:

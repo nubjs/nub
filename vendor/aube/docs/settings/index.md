@@ -1857,9 +1857,9 @@ parenthesized short hash `(<short-hash>)` — the first 32 chars of the
 SHA-256 of the suffix body — matching pnpm's `createPeerDepGraphHash`
 so lockfiles stay portable.
 
-Mutual-peer cycles in large graphs can otherwise grow suffixes
-unboundedly across fixed-point iterations of the resolver. The default
-of 1000 bytes is pnpm's default and rarely fires in practice.
+A package with many peers, each with peers of its own, can otherwise
+have a suffix longer than a file name may be. The default of 1000 bytes
+is pnpm's default and rarely fires in practice.
 
 ## Request
 
@@ -2106,14 +2106,11 @@ Deduplicate packages that have peer dependencies.
 - .npmrc keys: `dedupePeerDependents`, `dedupe-peer-dependents`
 - Workspace YAML keys: `dedupePeerDependents`
 
-When true (the default), aube collapses packages that landed at
-different peer-suffixed dep_paths but resolved every declared peer to
-the same copy into a single canonical variant, and collapses a
-variant missing peers another variant resolved into that variant.
-Ancestor dedupe happens inside the per-package DFS; this flag
-additionally controls the cross-subtree intersection pass that runs
-inside the fixed-point loop. Set to `false` to keep every distinct
-peer-suffixed variant (matching pnpm's opt-out).
+When true (the default), a copy of a package gives way to a larger
+one that has all its dependencies and resolved peers, so a package
+that misses an optional peer in one place uses the copy that has it
+from another. Set to `false` to keep every distinct peer-suffixed
+copy (matching pnpm's opt-out).
 
 ### `dedupePeers` {#setting-dedupepeers}
 

@@ -609,7 +609,7 @@ pub(crate) fn parse_installed_graph(
     // Install ran at that root, with its settings and its store.
     let root = unshared_root.as_deref().unwrap_or(project_dir);
     let ws_config = aube_manifest::WorkspaceConfig::load(root).unwrap_or_default();
-    crate::commands::with_settings_ctx(root, |ctx| {
+    Ok(crate::commands::with_settings_ctx(root, |ctx| {
         if !kind.records_package_metadata()
             && let Ok(store) = crate::commands::open_store_for_maintenance(root)
         {
@@ -621,8 +621,7 @@ pub(crate) fn parse_installed_graph(
                 aube_resolver::platform::filter_graph(graph, &filter);
             }
         })
-    })
-    .map_err(|e| aube_lockfile::Error::parse(project_dir, format!("{e:#}")))
+    }))
 }
 
 /// Reconstruct missing workspace-member importer entries from each

@@ -256,10 +256,10 @@ impl LockfileGraph {
     }
 
     /// What `pass` makes of each project alone, in one graph again.
-    pub fn map_projects<E>(
+    pub fn map_projects(
         mut self,
-        mut pass: impl FnMut(LockfileGraph) -> Result<LockfileGraph, E>,
-    ) -> Result<LockfileGraph, E> {
+        mut pass: impl FnMut(LockfileGraph) -> LockfileGraph,
+    ) -> LockfileGraph {
         let projects = LockfileGraph {
             importers: std::mem::take(&mut self.importers),
             packages: std::mem::take(&mut self.packages),
@@ -270,9 +270,9 @@ impl LockfileGraph {
         let mut together = ProjectFold::onto(self);
         for project in projects.importers.keys() {
             let project = projects.project(project).expect("an importer of the graph");
-            together.add(pass(project)?);
+            together.add(pass(project));
         }
-        Ok(together.finish())
+        together.finish()
     }
 
     /// The direct dependencies `deps` of one project and what they reach, under the keys
