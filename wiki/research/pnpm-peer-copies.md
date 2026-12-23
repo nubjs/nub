@@ -33,6 +33,17 @@ pnpm answers this once for the whole workspace, since it resolves the dependenci
 
 The lockfile tells the two apart. A dependency that stays is among the `dependencies`, and the package's key does not name it. An optional peer that took its place is among the `optionalDependencies` and in the key.
 
+What provided the peer can go again, while the lockfile still has the peer's version for the package:
+
+| The peer | `auto-install-peers` | The package has a dependency of that name too | The package has the peer alone |
+| --- | --- | --- | --- |
+| Required | On | The peer's version stays | The peer's version stays |
+| Optional, pnpm 11.28 and later, 12.7 and later | On | The dependency is back, at a version the lockfile has in its range | The version stays, in pnpm 12.30 as long as something else needs it |
+| Optional, earlier pnpm | On | The peer's version stays | The peer's version stays |
+| Either, except 12.0 to 12.6 | Off | The dependency is back | The version goes, unless something else needs it |
+
+To see a dependency in a peer of the lockfile, pnpm reads the package's manifest. [[vendor/aube/crates/aube-resolver/src/resolve/driver.rs#ResolveDriver]] does so once a project or a package that depended on the name no longer does (`lost_provider`). The dependency is then resolved like any other, and the rules above decide between it and the peer.
+
 [[vendor/aube/crates/aube-resolver/src/peer_context/own.rs#take_own_peers]] follows these rules, and leaves the peers that a dependency stands for out of the graph while the others are bound. It differs in one case. Where early pnpm installs neither, Nub keeps the dependency, because the package loads it at run time.
 
 Yarn 2 and later goes by the parent alone. What the parent has replaces the dependency, in range or not. A version that only the project has does not reach a package one level further down.
@@ -146,7 +157,7 @@ Nub reuses one copy of a package for every importer, so keeping its peers would 
 
 Keeping what every copy agrees on matters because the two tools do not always bind alike from nothing. pnpm 10 binds a missing required peer to the highest version in the graph, even one out of range, where Nub installs one in range. Binding everything again would then move peers and add packages on an unrelated edit.
 
-A pnpm lockfile writes a resolved peer among the dependencies, so an edge can also be a dependency the package declares under the same name. The package's manifest is read for an edge that would go with nothing in range to replace it, and for an optional peer about to be replaced. The package's own optional dependency stays. Another dependency stays while the lockfile records it as one, under the rules for [[pnpm-peer-copies#A dependency that is also a peer]]: an optional peer that took its place is recorded as an optional dependency and bound again. The key settles it for a required peer, which has the same section either way. What stays is held to the range the manifest gives it, since the recorded copy can be one another package provided. That takes the manifest of one version, from the bundled metadata or one small request, and not the package's history. Where it cannot be read, the section the lockfile records decides. The manifest is also read to tell a peer named only in `peerDependenciesMeta`, and for a package Nub's compatibility database names a peer of. Releases before 0.11 recorded those as the package's own optional peers, and one the manifest does not declare is dropped.
+A pnpm lockfile writes a resolved peer among the dependencies, so an edge can also be a dependency the package declares under the same name. The package's manifest is read for an edge that would go with nothing in range to replace it, and for an optional peer about to be replaced. The package's own optional dependency stays. Another dependency stays while the lockfile records it as one, under the rules for [[pnpm-peer-copies#A dependency that is also a peer]]: an optional peer that took its place is recorded as an optional dependency and bound again, and gives way to the dependency when nothing provides it any more. The key settles it for a required peer, which has the same section either way. What stays is held to the range the manifest gives it, since the recorded copy can be one another package provided. That takes the manifest of one version, from the bundled metadata or one small request, and not the package's history. Where it cannot be read, the section the lockfile records decides. The manifest is also read to tell a peer named only in `peerDependenciesMeta`, and for a package Nub's compatibility database names a peer of. Releases before 0.11 recorded those as the package's own optional peers, and one the manifest does not declare is dropped.
 
 ## Injected projects
 
@@ -220,3 +231,4 @@ Revision history.
 - 2026-12-23 — Added when a peer takes the place of a package's own dependency, by package manager and release. The page had said that the project's version always wins, and that pnpm 11 and 10 differ only on a relock.
 - 2026-12-23 — Added what a pnpm lockfile lists for a peer that an override reaches.
 - 2026-12-23 — Added when a package behind an alias is a candidate for a missing peer.
+- 2026-12-23 — Added what happens to a peer in the lockfile when what provided it goes.

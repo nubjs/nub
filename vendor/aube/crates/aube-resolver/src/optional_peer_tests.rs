@@ -1445,7 +1445,7 @@ async fn a_relock_keeps_a_dependency_an_optional_peer_of_the_same_name_would_rep
 fn backend_of(graph: &LockfileGraph) -> String {
     let copies = copies(graph, "host");
     let [key] = copies[..] else {
-        panic!("more than one copy: {copies:?}")
+        return format!("more than one copy: {copies:?}");
     };
     let host = &graph.packages[key];
     let version = &host.dependencies["backend"];
@@ -1477,7 +1477,7 @@ async fn a_dependency_that_is_also_a_peer_goes_by_the_package_managers_rule() {
     let other: Deps = &[("backend", "2.0.0")];
     use PeerHoisting::{Bun, Npm, Pnpm10, Pnpm11};
 
-    for (optional, auto_install, rules, a, b, expected) in [
+    let rows = [
         (true, true, Pnpm11, host, None, "own 1.1.0"),
         (true, true, Pnpm11, project, None, "peer 2.0.0"),
         (true, true, Pnpm11, beside, None, "own 1.1.0"),
@@ -1503,7 +1503,8 @@ async fn a_dependency_that_is_also_a_peer_goes_by_the_package_managers_rule() {
         (false, true, Npm, beside_project, None, "own 1.0.0"),
         (true, true, Bun, project, None, "own 1.1.0"),
         (false, true, Bun, project, None, "own 1.1.0"),
-    ] {
+    ];
+    let start = |optional: bool, auto_install: bool, rules: PeerHoisting| {
         let mut package = pkg(
             "host",
             "1.0.0",
@@ -1514,7 +1515,7 @@ async fn a_dependency_that_is_also_a_peer_goes_by_the_package_managers_rule() {
             let meta = package.1.versions.get_mut("1.0.0").unwrap();
             meta.peer_dependencies_meta.clear();
         }
-        let mut resolver = resolver([
+        let packuments = [
             package,
             pkg("beside", "1.0.0", &[], project),
             pkg("in", "1.0.0", &[], host),
@@ -1532,19 +1533,85 @@ async fn a_dependency_that_is_also_a_peer_goes_by_the_package_managers_rule() {
                 "backend".to_string(),
                 make_packument("backend", &["1.0.0", "1.1.0", "2.0.0"], "2.0.0"),
             ),
-        ])
-        .with_auto_install_peers(auto_install)
-        .with_peer_hoisting(rules);
+        ];
+        resolver(packuments)
+            .with_auto_install_peers(auto_install)
+            .with_peer_hoisting(rules)
+    };
+    let projects = |a: Deps<'static>, b: Option<Deps<'static>>| {
         let mut deps = vec![("packages/a", a)];
         deps.extend(b.map(|b| ("packages/b", b)));
+        deps
+    };
+    let mut wrong = Vec::new();
+    for (optional, auto_install, rules, a, b, expected) in rows {
+        let mut resolver = start(optional, auto_install, rules);
+        let deps = projects(a, b);
         let case = format!("{rules:?}, optional {optional}, auto-install {auto_install}, {deps:?}");
 
         let fresh = members(&mut resolver, &deps).await;
         assert_eq!(backend_of(&fresh), expected, "{case}");
         // An npm or Bun lockfile keeps the declarations that `relock` drops.
-        if rules.is_pnpm() {
-            let graph = relock(&mut resolver, &deps, Some(fresh)).await;
-            assert_eq!(backend_of(&graph), expected, "{case}, again");
+        if !rules.is_pnpm() {
+            continue;
+        }
+        // The projects can have been any others before, and lost what provided the peer. An
+        // older pnpm keeps what it recorded.
+        let before = rows.iter().filter(|row| {
+            let same = (row.0, row.1, row.2) == (optional, auto_install, rules);
+            same && ((row.3, row.4) == (a, b) || rules != Pnpm10)
+        });
+        for (.., a, b, _) in before {
+            let before = projects(a, *b);
+            let locked = members(&mut resolver, &before).await;
+            // A dependency takes the version that is locked, if there is one in range.
+            let expected = match locked.packages.contains_key("backend@1.0.0") {
+                true => expected.replace("own 1.1.0", "own 1.0.0"),
+                false => expected.to_string(),
+            };
+            let found = backend_of(&relock(&mut resolver, &deps, Some(locked)).await);
+            if found != expected {
+                wrong.push(format!("{case}, after {before:?}: {found}, not {expected}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// With `auto-install-peers` off, pnpm binds a peer to what the project has anyway. A
+/// version that is only left in the lockfile goes, and is kept with the setting on.
+#[tokio::test]
+async fn a_peer_that_is_not_installed_goes_with_its_provider() {
+    let host = &[("host", "1.0.0")][..];
+    let provided = &[("backend", "1.0.0"), ("host", "1.0.0")][..];
+    let elsewhere = &[("holder", "1.0.0"), ("host", "1.0.0")][..];
+    for (auto_install, after, expected) in [
+        (false, host, None),
+        (false, elsewhere, Some("backend@1.0.0")),
+        (true, host, Some("backend@1.0.0")),
+    ] {
+        for (rules, optional) in [
+            (PeerHoisting::Pnpm10, true),
+            (PeerHoisting::Pnpm11, true),
+            (PeerHoisting::Pnpm11, false),
+        ] {
+            let host = match optional {
+                true => pkg("host", "1.0.0", &[("backend", "*")], &[]),
+                false => ("host".into(), required_peer("host", "backend", "*")),
+            };
+            let backend = make_packument("backend", &["1.0.0", "2.0.0"], "2.0.0");
+            let holder = pkg("holder", "1.0.0", &[], &[("backend", "1.0.0")]);
+            let mut resolver = resolver([host, holder, ("backend".into(), backend)])
+                .with_auto_install_peers(auto_install)
+                .with_peer_hoisting(rules);
+            let locked = members(&mut resolver, &[("packages/a", provided)]).await;
+            let deps = [("packages/a", after)];
+            let graph = relock(&mut resolver, &deps, Some(locked)).await;
+            assert_eq!(
+                copies(&graph, "backend").first().copied(),
+                expected,
+                "{rules:?}, optional {optional}, auto-install {auto_install}, {after:?}"
+            );
         }
     }
 }
