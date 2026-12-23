@@ -7769,9 +7769,9 @@ fn a_yarn_lockfile_keeps_the_versions_of_its_catalogs() {
     }
 }
 
-/// Yarn keeps `catalog:` and `catalog:default` apart, and an install takes each
-/// range from its own. Everywhere else the two are one catalog, so with two ranges
-/// for a package nothing is packed or moved to another package manager.
+/// Yarn keeps `catalog:` and `catalog:default` apart, and Nub takes each range from
+/// its own. Everywhere else the two are one catalog, so with two ranges for a
+/// package the project can't move to another package manager or its lockfile.
 #[test]
 fn a_yarn_project_keeps_its_two_default_catalogs_apart() {
     let specs = ["lib@1.0.0", "lib@2.0.0"];
@@ -7812,20 +7812,57 @@ fn a_yarn_project_keeps_its_two_default_catalogs_apart() {
         assert_eq!(project.load("lib"), "2.0.0", "{args:?}");
         assert_eq!(project.member("a").load("lib"), "1.0.0", "{args:?}");
     }
-    let shown = project.nub(&["run", "-r", "show"]);
-    assert!(shown.contains("ran"), "{shown}");
+    for (packed, name, range) in [
+        (&project, "app", "^2.0.0"),
+        (&project.member("a"), "a", "^1.0.0"),
+    ] {
+        packed.nub(&["pack"]);
+        let out = Command::new("tar")
+            .args([
+                "-xzOf",
+                &format!("{name}-1.0.0.tgz"),
+                "package/package.json",
+            ])
+            .current_dir(&packed.dir)
+            .output()
+            .expect("spawn tar");
+        let manifest: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(manifest["dependencies"], json!({ "lib": range }), "{name}");
+    }
 
-    let refused = |project: &Project, args: &[&str]| {
+    project.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
+    for args in [
+        &["pm", "use", "nub"][..],
+        &["pm", "use", "bun"],
+        &["pm", "use", "pnpm"],
+        &["import", "--force"],
+    ] {
         let told = project.nub_fails(args);
         assert!(told.contains("gives lib two ranges"), "{args:?}: {told}");
-    };
-    refused(&project.member("a"), &["pack"]);
-    for manager in ["nub", "bun", "pnpm"] {
-        refused(&project, &["pm", "use", manager]);
     }
+    assert_eq!(project.read("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n");
     for (name, text) in &files {
-        let now = std::fs::read_to_string(project.dir.join(name)).unwrap();
-        assert_eq!(now, *text, "{name}");
+        assert_eq!(project.read(name), *text, "{name}");
+    }
+
+    // One of the two can name a project of the workspace.
+    let yarnrc = "catalog:\n  lib: workspace:*\ncatalogs:\n  default:\n    lib: ^2.0.0\n";
+    project.write(".yarnrc.yml", yarnrc);
+    for (name, dependencies) in [
+        ("lib", json!({})),
+        ("a", json!({ "lib": "catalog:default" })),
+        ("b", json!({ "lib": "catalog:" })),
+    ] {
+        let manifest = json!({ "name": name, "version": "1.0.0", "dependencies": dependencies,
+            "scripts": { "show": format!("echo ran-{name}") } });
+        project.write(
+            &format!("packages/{name}/package.json"),
+            &manifest.to_string(),
+        );
+    }
+    for (filter, also_lib) in [("a...", false), ("b...", true)] {
+        let shown = project.nub(&["run", "--filter", filter, "show"]);
+        assert_eq!(shown.contains("ran-lib"), also_lib, "{filter}: {shown}");
     }
 }
 
