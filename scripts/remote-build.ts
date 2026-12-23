@@ -11,14 +11,13 @@
 // Concurrent builds across worktrees contend for one disk, even when CPU is
 // available. Each remote builder gets its own disk.
 //
-// WHAT GOES REMOTE, AND WHAT MUST NOT. Measured on n2-standard-16 vs the Mac:
-//   warm incremental   8.1s remote vs ~5s local   -> STAYS LOCAL, remote loses
-//   cold `release`     7m00s remote vs ~15m local -> remote wins 2x
-//   clippy --all-targets --all-features  35.3s    -> remote
-//   cargo test -p nub-cli   39.4s warm            -> remote, 718 passed / 0 failed
-// The inner loop is deliberately NOT a job type here. Everything else — the CI gates AND
-// ad-hoc fixture runs (`--job adhoc`) — defaults to a VM: only the warm incremental loop
-// and macOS-specific behavior belong on the Mac.
+// WHAT GOES REMOTE: every build and test. Nothing is built or tested on the dev Mac
+// (AGENTS.md). Measured on n2-standard-16:
+//   warm incremental                      8.1s
+//   cold `release`                        7m00s
+//   clippy --all-targets --all-features   35.3s
+//   cargo test -p nub-cli                 39.4s warm, 718 passed / 0 failed
+// There is no job type for a bare compile check: clippy type-checks every target.
 //
 // LINUX-NATIVE ONLY, DELIBERATELY. An earlier version of this tool also cross-compiled
 // `aarch64-apple-darwin` here via cargo-zigbuild plus hand-written Apple framework stub
@@ -150,6 +149,10 @@ runner. This tool is Linux-native gates only.
 Options:
   --job <j>          Job to run (default: clippy).
   --script <file>    The local script an adhoc job runs on the VM (required for --job adhoc).
+  --no-build         With --job adhoc: run the script without building nub first. It gets no
+                     NUB_BIN, and runtime/addons holds a placeholder. For a script that only
+                     runs cargo, above all when nub does not compile yet. Cargo with
+                     --all-features also needs NUB_ALLOW_INCOMPLETE_RUNTIME=1 in the script.
   --fanout <n>       Run n builders concurrently; samples local CPU/load throughout.
   --source <dir>     Worktree to build (default: the git root of the cwd).
   --machine <type>   GCE machine type (default: ${MACHINE_TYPE}).
@@ -186,6 +189,7 @@ export function parseArgs(argv: string[]) {
     fanout: 1,
     source: "",
     script: "",
+    build: true,
     machine: MACHINE_TYPE,
     onDemand: false,
     keep: false,
@@ -207,6 +211,7 @@ export function parseArgs(argv: string[]) {
     else if (v === "--fanout") a.fanout = Number(argv[++i]);
     else if (v === "--source") a.source = argv[++i];
     else if (v === "--script") a.script = argv[++i];
+    else if (v === "--no-build") a.build = false;
     else if (v === "--machine") a.machine = argv[++i];
     else if (v === "--on-demand") a.onDemand = true;
     else if (v === "--keep") a.keep = true;
@@ -237,6 +242,10 @@ export function parseArgs(argv: string[]) {
   }
   if (a.script && a.job !== "adhoc") {
     process.stderr.write(`remote-build: --script only applies to --job adhoc\n`);
+    process.exit(2);
+  }
+  if (!a.build && a.job !== "adhoc") {
+    process.stderr.write(`remote-build: --no-build only applies to --job adhoc\n`);
     process.exit(2);
   }
   // Whitelisted for the same reason --job is: `profile` is interpolated into a script piped
@@ -901,7 +910,7 @@ mkdir -p runtime/addons
 [ -d node_modules ] || npm install --no-audit --no-fund --loglevel=error
 `;
 
-export function jobScript(job: string, profile: string, adhocB64 = "") {
+export function jobScript(job: string, profile: string, adhocB64 = "", build = true) {
   // Mirror .github/workflows/ci.yml EXACTLY. The root clippy does NOT cover nub-native —
   // it is its own workspace (panic=unwind cdylib), `exclude`d from the root — so a
   // root-only run goes green on code CI then rejects. The brand lints are cheap greps.
@@ -961,12 +970,16 @@ cargo test -p nub-cli --features compile --test integration`;
   // remoteJobCommand documents. Contract: cwd is the synced repo root, NUB_BIN names the
   // built binary, and the payload's exit code is the job's rc (PREPARE's `set -e`).
   if (job === "adhoc") {
-    return `${PREPARE}(cd crates/nub-native && cargo build)
+    const nubBuild = build
+      ? `(cd crates/nub-native && cargo build)
 cp "$CARGO_TARGET_DIR/debug/libnub_native.so" runtime/addons/nub-native.node
 cargo build -p nub-cli --profile ${profile}
-printf %s '${adhocB64}' | base64 -d > "$HOME/adhoc-job.sh"
+`
+      : "";
+    const nubBin = build ? `NUB_BIN="$CARGO_TARGET_DIR/${profile}/nub" ` : "";
+    return `${PREPARE}${nubBuild}printf %s '${adhocB64}' | base64 -d > "$HOME/adhoc-job.sh"
 unset NUB_ALLOW_INCOMPLETE_RUNTIME
-NUB_BIN="$CARGO_TARGET_DIR/${profile}/nub" bash "$HOME/adhoc-job.sh"`;
+${nubBin}bash "$HOME/adhoc-job.sh"`;
   }
 }
 
@@ -1207,7 +1220,7 @@ async function startDetached(a: ReturnType<typeof parseArgs>, source: string, li
     await waitForSsh(name, zone, ip, key, 240_000);
     log(`ssh up at ${ip} on ${zone}/${placement.machine} (${since()})`);
     await syncSource(name, source, ip, key, a.fullSync ? "full" : "delta", log);
-    await startDetachedJob(ip, key, jobScript(a.job, a.profile, scriptB64)!);
+    await startDetachedJob(ip, key, jobScript(a.job, a.profile, scriptB64, a.build)!);
     log(`job started (${since()})`);
   } catch (e) {
     if (!a.keep) await deleteInstance(name, zone);
@@ -1258,7 +1271,7 @@ async function oneBuild(
     await syncSource(name, source, ip, key, a.fullSync ? "full" : "delta", log);
     log(`source synced (+${((Date.now() - t0) / 1000).toFixed(0)}s)`);
 
-    await runJob(ip, key, jobScript(a.job, a.profile, scriptB64)!, (l) => log(l));
+    await runJob(ip, key, jobScript(a.job, a.profile, scriptB64, a.build)!, (l) => log(l));
 
     const secs = (Date.now() - t0) / 1000;
     log(`done in ${secs.toFixed(0)}s`);

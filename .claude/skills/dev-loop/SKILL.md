@@ -2,55 +2,43 @@
 name: dev-loop
 description: >-
   Build and test nub during development. Invoke (via the Skill tool) whenever
-  you need to compile the dev `nub` binary, set up a worktree for fast
-  incremental iteration, run a specific test file or a single test, or get
-  oriented in the codebase (the crate map). Encodes the measured fast-build
-  loop: the `fast` profile built through `scripts/rust-build.sh`, which shares
-  ONE CARGO_TARGET_DIR across worktrees (`~/.cache/nub/shared-target`) so deps
-  are reused and only the workspace crates recompile — but auto-isolates a
-  worktree to a private target dir the moment it diverges a depended-on crate
-  (vendor/aube, nub-core, …), which is when a shared dir would clobber a sibling
-  and fail with a phantom compile error on correct source (the `rust-build`
-  skill). A shared cross-worktree compiler-WRAPPER cache (sccache) was
-  separately measured to give 0% Rust speedup and is NOT used. Covers the real
-  incantations (`cargo
-  build -p nub-cli --profile fast`, `make install-dev`, `make addon-fast`), the
-  test invocations, and the exact CI cheap gates. SCOPE — the local loop is the
-  EXCEPTION, not the default: a cold build, `clippy --all-targets
-  --all-features`, a full `cargo test`, a `release` build or a multi-fixture
-  sweep goes OFF-HOST, via a CI-run test or the `remote-build` skill, and any
-  test or fixture that installs packages, runs lifecycle scripts or another PM,
-  or writes PATH/profile/global state NEVER runs on the dev Mac (safety). This
-  skill covers only what may stay local — the ~5s warm rebuild you are actively
-  iterating against, and synthetic, offline macOS-native checks.
+  you need to compile the dev `nub` binary, check that an edit compiles, run a
+  specific test file or a single test, or get oriented in the codebase (the
+  crate map). THE RULE IT CARRIES: nothing is built or tested on the dev Mac, a
+  warm rebuild or a single test included — you edit in a worktree, and a
+  `remote-build` job or CI compiles and runs it. Covers which job answers which
+  question, the test invocations that go in an adhoc script, the exact CI cheap
+  gates, and the `fast`-profile build for a machine where Nub may be built (the
+  `rust-build` skill owns its shared target dir).
 metadata:
   internal: true
 ---
 
 # Building & testing nub
 
-**Before you build anything here: does this belong on the local box at all?** The default home for a build, a gate, or a test run is off-host — a committed test that CI runs, or an ephemeral spot VM via the `remote-build` skill (`--job clippy|test|adhoc --detach`, collected with `--attach`). What stays local is a rebuild of what this worktree has already built, while `scripts/build-status.sh` shows no other build compiling or queued, and synthetic, offline macOS-native behavior. **Safety comes before load:** third-party code (registry or Verdaccio packages, lifecycle scripts, external projects, dlx, global installs, Node downloads, other PMs) runs only on the builder or in CI, and no test writes a real PATH, shell profile, global bin or user config on any host — "macOS-native", "a tight loop" or "the box is idle" never change that. A full `cargo test`, a multi-fixture sweep, or any test file that installs packages is therefore always remote; a cold build, `clippy --all-targets --all-features` or a `release` build goes remote unless you have a stated reason. See `AGENTS.md` → "Builds and tests go REMOTE by default" and "Third-party code and persistent writes never run on a developer machine".
+**Nothing compiles on the dev Mac.** Edit in a worktree, then send that tree to a builder VM (the `remote-build` skill) or to CI:
 
-**Your dev build enforces this.** Every debug-assertion nub (`--profile fast`, `nub-dev`, `cargo run`, every `cargo test` build) carries a host guard: it refuses to write a persistent user location (shell profile, PATH dir, global package dir or bin, user config or credentials) outside the temp dir, and on the Mac refuses to download third-party code (tarballs, git deps, Node binaries, upgrades). A guard refusal in a local run means the run belongs off-host or needs `sandbox_user_env` (`tests/lib/host-guard.sh`) — never work around it, and never set `__NUB_DISPOSABLE_HOST` here.
+| Question | Job |
+|---|---|
+| Does it compile, and is it lint-clean? | `nub scripts/remote-build.ts --job clippy --detach` |
+| Does this test pass? | `--job adhoc --script <file> --detach`, with a `cargo test` line from Step 3 in the script |
+| Does the whole suite pass? | `--job test --detach` |
+| Does the feature work on a fixture? | `--job adhoc --script <file> --detach`, where `NUB_BIN` names the fresh build (the `ad-hoc-test` skill) |
+| Does it work on macOS or Windows? | a CI branch probe (the `ci-adhoc-test` skill) |
+
+Collect a job with `nub scripts/remote-build.ts --attach <vm-name>`. Each job is its own VM, so batch your edits, and ask everything you want to know in one script. The rule and its reasons are in `AGENTS.md` → "Builds and tests never run on the dev Mac".
+
+**A debug build enforces the safety half.** Every debug-assertion nub (`--profile fast`, `nub-dev`, `cargo run`, every `cargo test` build) carries a host guard: it refuses to write a persistent user location (shell profile, PATH dir, global package dir or bin, user config or credentials) outside the temp dir, and off a disposable host it refuses to download third-party code (tarballs, git deps, Node binaries, upgrades). A refusal means the fixture needs `sandbox_user_env` (`tests/lib/host-guard.sh`) — never work around it, and never set `__NUB_DISPOSABLE_HOST` on a developer machine.
 
 nub is a Rust workspace — `nub-cli`, `nub-core`, `nub-native` plus the vendored aube PM engine (`vendor/aube`, plain in-tree files, its own Cargo workspace, linked in-process as a library).
 
-**The rule that makes iteration fast:** build with `--profile fast` (never `release`), through `scripts/rust-build.sh`, which points `CARGO_TARGET_DIR` at the shared dir `~/.cache/nub/shared-target` — cold ≈ 3 min, every rebuild after ≈ 5s. Don't clean the shared dir between iterations.
-
-**Use the wrapper, not a raw `export CARGO_TARGET_DIR`.** The shared dir is safe only while every worktree agrees on the depended-on crates; two that diverge the same one (classically `vendor/aube`) clobber each other's rlib and fail with a phantom `E0063`-class error on correct source. The wrapper auto-isolates exactly then. **The `rust-build` skill owns the target-dir decision.**
-
 ## Step 1 — Set up a worktree
 
-Create one with the `worktree` skill (`nub scripts/new-worktree.ts <slug>`), then build through the wrapper:
-
-```bash
-cd ~/.cache/nub/worktrees/<slug>
-scripts/rust-build.sh build -p nub-cli --profile fast          # shared cache; auto-isolates on divergence
-```
-
-Two sharing worktrees serialize on cargo's build lock — a latency cost, never a correctness one.
+Create one with the `worktree` skill (`nub scripts/new-worktree.ts <slug>`) and edit there. `remote-build` sends the worktree it is started in.
 
 ## Step 2 — Build the dev binary (the `fast` profile)
+
+An adhoc job has already built it: use `$NUB_BIN`. This step is for a machine where Nub may be built, such as a cloud box or a contributor's own. Build with `--profile fast` (never `release`) through `scripts/rust-build.sh`, not with a raw `export CARGO_TARGET_DIR`: the wrapper shares one target dir across worktrees and isolates one that would clobber a sibling. **The `rust-build` skill owns the target-dir decision.**
 
 ```bash
 # The dev CLI binary -> $(scripts/rust-build.sh --print-target)/fast/nub. This is the iteration build.
@@ -70,10 +58,6 @@ make addon
 ```
 
 There is **no `nub build` command**.
-
-**Build politeness — the maintainer works on this machine.**
-
-- **The machine-wide governor does the clamping, not you.** `~/.cargo/config.toml` binds `scripts/rustc-qos.sh` as the rustc wrapper (`make qos-global`; `install-dev` re-runs it), which runs every rustc at utility QoS, lets at most two builds compile at once (the rest queue first-come-first-served), and caps the host at six rustc. So a build that sits at `Compiling` with no CPU is queued, not hung: `make build-status` shows who holds the slots and who is waiting. Do not wrap builds in `taskpolicy`/`nice` yourself, and never set `NUB_BUILD_FG=1` or blank `RUSTC_WRAPPER` from an agent — the `rust-build-hygiene` skill has the rules. `~/.cargo/config.toml` also pins `[build] jobs = 6`; CI is unaffected. Leave both in place.
 
 **Why `fast`, never `release`, for iteration** (measured, macOS arm64):
 
@@ -165,7 +149,7 @@ cargo test -p <crate>        # on the builder; scoped to what you changed; DEFAU
 
 Keep `--profile fast` on clippy — it is what CI's check and clippy jobs run and it keeps the gates in the same artifact universe as the dev loop; without it, gating drives a second full dependency build under `dev`. `cargo test` stays on the default profile, matching CI's test jobs.
 
-**The heavy gates run on a remote builder BY DEFAULT — local is the exception.** `cargo clippy --all-targets --all-features`, a full `cargo test`, and any cold build are what saturate the host when many worktrees are building (the bottleneck is disk churn on one APFS volume, not cores). The same tool also runs ad-hoc fixture probes off-box: `--job adhoc --script <file>` builds the fast-profile `nub` on the VM and runs your script against it (the `ad-hoc-test` skill). Run the gates off-box — `nub scripts/remote-build.ts --job clippy --detach`, then `--attach <vm-name>` to collect (the `remote-build` skill) — for a few cents each, with the byte-identical CI invocation. **Use `--detach`/`--attach`, not the plain foreground form**: a foreground run is SIGKILLed at the agent harness's timeout, which no handler can catch, so cleanup is skipped and the builder leaks until its server-side TTL. The `--profile fast` inner loop stays local. For a macOS binary, `nub scripts/mac-build.ts` builds natively on a real macOS runner and pulls the signed artifact back.
+**`cargo fmt --check` is the one gate that runs here; clippy and the tests run on a builder** — `nub scripts/remote-build.ts --job clippy --detach`, then `--attach <vm-name>` to collect (the `remote-build` skill) — for a few cents each, with the byte-identical CI invocation. **Use `--detach`/`--attach`, not the plain foreground form**: a foreground run is SIGKILLed at the agent harness's timeout, which no handler can catch, so cleanup is skipped and the builder leaks until its server-side TTL. For a macOS binary, `nub scripts/mac-build.ts` builds natively on a real macOS runner and pulls the signed artifact back.
 
 Then run the full [pre-push verification loop in AGENTS.md](../../../AGENTS.md). For the e2e probe loop, use the `ad-hoc-test` skill (a builder adhoc script). Get it green before pushing and push ONCE.
 
@@ -196,18 +180,16 @@ Then run the full [pre-push verification loop in AGENTS.md](../../../AGENTS.md).
 ```bash
 # fresh worktree (see the `worktree` skill: nub scripts/new-worktree.ts <slug>)
 cd ~/.cache/nub/worktrees/<slug>
-scripts/rust-build.sh build -p nub-cli --profile fast
+cargo fmt --check                                              # the one gate that runs here
 
-# build (fast profile)
-cargo build -p nub-cli --profile fast          # -> target/fast/nub  (~3 min cold, ~5s incremental)
-make install-dev                                # full binary + addon on PATH as nub-dev/nubx-dev
-make addon-fast                                 # native addon only
+# compile and lint, the whole suite, or a script of your own — all on a VM
+nub scripts/remote-build.ts --job clippy --detach
+nub scripts/remote-build.ts --job test --detach
+nub scripts/remote-build.ts --job adhoc --script probe.sh --detach
+nub scripts/remote-build.ts --attach <vm-name>                 # again each time it exits 75
 
-# test (inside a builder adhoc script)
-cargo test -p nub-cli --test <file_stem>        # one file
-cargo test -p nub-cli <substring>               # one test by name
-
-# CI cheap gates
-NUB_ALLOW_INCOMPLETE_RUNTIME=1 cargo clippy --all-targets --all-features --profile fast -- -D warnings
-cargo fmt --check
+# lines for probe.sh
+cargo test -p nub-cli --test <file_stem>                       # one file
+cargo test -p nub-cli <substring>                              # one test by name
+"$NUB_BIN" <file>                                              # the fresh build, on a fixture
 ```

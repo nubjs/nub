@@ -17,10 +17,6 @@
         "hooks": [
           {
             "type": "command",
-            "command": "sh \"$(git rev-parse --show-toplevel)/scripts/exec-hook.sh\" node \"$(git rev-parse --show-toplevel)/.codex/hooks/gh-comment-guard.mjs\""
-          },
-          {
-            "type": "command",
             "command": "sh \"$(git rev-parse --show-toplevel)/scripts/exec-hook.sh\" node \"$(git rev-parse --show-toplevel)/scripts/host-guard-hook.mjs\""
           }
         ]
