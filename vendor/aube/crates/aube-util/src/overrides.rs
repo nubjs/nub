@@ -210,6 +210,8 @@ impl OverrideRule {
 pub struct Blocks(Vec<Vec<Segment>>);
 
 impl Blocks {
+    pub const NONE: Self = Self(Vec::new());
+
     fn new(mut blocks: Vec<Vec<Segment>>) -> Self {
         blocks.sort();
         blocks.dedup();

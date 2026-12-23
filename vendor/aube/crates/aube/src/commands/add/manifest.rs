@@ -420,7 +420,10 @@ pub(super) async fn update_manifest_for_add(
     // As in pnpm, a package the project gets without a version takes the range
     // its workspace already uses. A catalog that lists it has a say first, and so
     // does a sibling from pnpm 12 on. Before, the range is the sibling's to meet.
-    if convention == AddConvention::Pnpm {
+    // pnpm 12 had no such rule until 12.18.
+    let engine = aube_util::engine_context();
+    let shares_ranges = !engine.pnpm_reaches((12, 0, 0)) || engine.pnpm_reaches((12, 18, 0));
+    if convention == AddConvention::Pnpm && shares_ranges {
         let catalog = opts.save_catalog.as_deref().unwrap_or("default");
         let catalog = workspace_catalogs.get(catalog);
         let mut projects = None;
@@ -483,7 +486,6 @@ pub(super) async fn update_manifest_for_add(
     let needs_time = minimum_release_age.is_some() && !registry_supports_time;
     let corgi_cache_dir = cache_dir.join("packuments-v1");
     let full_cache_dir = cache_dir.join("packuments-full-v1");
-    let offline = opts.network_mode == aube_registry::NetworkMode::Offline;
     for request in &parsed {
         let spec = &request.spec;
         if !needs_version(request)
@@ -501,45 +503,7 @@ pub(super) async fn update_manifest_for_add(
         let full_dir = full_cache_dir.clone();
         let name = spec.name.clone();
         handles.spawn(async move {
-            let primary = if needs_time {
-                client
-                    .fetch_packument_with_time_cached(&name, &full_dir)
-                    .await
-            } else {
-                client.fetch_packument_cached(&name, &corgi_dir).await
-            };
-            // Offline adds serve whichever cache format holds the
-            // packument: the needs_time split writes online fetches to
-            // one cache only, so an add cached online under the gate
-            // lives in `packuments-full-v1` while an ungated one lives
-            // in the corgi cache — an offline retry must not fail on a
-            // package that's on disk in the other format. The full
-            // payload is a superset of corgi, so that direction always
-            // picks correctly.
-            //
-            // The corgi direction is WEAKER than it once was. A missing
-            // `time` map no longer keeps versions cutoff-eligible —
-            // #581 made an undeterminable publish age fail closed — so an
-            // offline add falling back to a corgi-cached packument
-            // resolves only what the document's `modified` timestamp
-            // proves mature, and otherwise reports the age gate instead
-            // of silently installing. Intended: an offline fallback must
-            // not be a way around the gate. But it does mean this
-            // fallback can now fail where it previously succeeded.
-            let packument = match primary {
-                Ok(packument) => Ok(packument),
-                Err(primary_err) if offline => {
-                    let fallback = if needs_time {
-                        client.fetch_packument_cached(&name, &corgi_dir).await
-                    } else {
-                        client
-                            .fetch_packument_with_time_cached(&name, &full_dir)
-                            .await
-                    };
-                    fallback.map_err(|_| primary_err)
-                }
-                Err(primary_err) => Err(primary_err),
-            };
+            let packument = fetch_to_pick(&client, &name, needs_time, &corgi_dir, &full_dir).await;
             if sibling && packument.is_err() {
                 return Ok(None);
             }
@@ -556,6 +520,36 @@ pub(super) async fn update_manifest_for_add(
     let mut packuments = BTreeMap::new();
     while let Some(handle) = handles.join_next().await {
         packuments.extend(handle.into_diagnostic()??);
+    }
+    // What the cache holds can be older than the version asked for.
+    for request in &parsed {
+        let spec = &request.spec;
+        let misses = |packument: &aube_registry::Packument| {
+            let range = untagged_range(spec, packument);
+            let age = minimum_release_age.as_ref();
+            matches!(
+                aube_resolver::pick_direct_version(packument, &spec.name, &range, age, None, false),
+                aube_resolver::PickResult::NoMatch
+            )
+        };
+        if !packuments.get(&spec.name).is_some_and(misses) || !client.distrust_cached(&spec.name) {
+            continue;
+        }
+        match fetch_to_pick(
+            &client,
+            &spec.name,
+            needs_time,
+            &corgi_cache_dir,
+            &full_cache_dir,
+        )
+        .await
+        {
+            Ok(packument) => {
+                packuments.insert(spec.name.clone(), packument);
+            }
+            Err(_) if spec.linked_workspace_version.is_some() => {}
+            Err(e) => return Err(miette!("failed to fetch {}: {e}", spec.name)),
+        }
     }
     // `--save-types` candidates: (manifest key, registry name, installed version).
     let mut types_candidates: Vec<(String, String, String)> = Vec::new();
@@ -707,9 +701,8 @@ pub(super) async fn update_manifest_for_add(
 
         let asked = if is_tag(packument) {
             Asked::Tag
-        } else if request.agreed && aube_util::engine_context().pnpm_reaches((12, 0, 0)) {
-            // pnpm 10 and 11 save it as if it had been typed.
-            Asked::Agreed(&spec.range)
+        } else if request.agreed {
+            Asked::agreed(&spec.range, &engine)
         } else {
             Asked::Range(&spec.range)
         };
@@ -1278,6 +1271,55 @@ fn highest_admitted<'a>(versions: Option<&'a Vec<String>>, range: &str) -> Optio
         .map(String::as_str)
         .filter(|version| specifier::admits(range, version))
         .max_by_key(|version| node_semver::Version::parse(version).ok())
+}
+
+/// The packument of `name` that `add` picks a version from.
+async fn fetch_to_pick(
+    client: &aube_registry::client::RegistryClient,
+    name: &str,
+    needs_time: bool,
+    corgi_dir: &Path,
+    full_dir: &Path,
+) -> Result<aube_registry::Packument, aube_registry::Error> {
+    let primary = if needs_time {
+        client
+            .fetch_packument_with_time_cached(name, full_dir)
+            .await
+    } else {
+        client.fetch_packument_cached(name, corgi_dir).await
+    };
+    // Offline adds serve whichever cache format holds the
+    // packument: the needs_time split writes online fetches to
+    // one cache only, so an add cached online under the gate
+    // lives in `packuments-full-v1` while an ungated one lives
+    // in the corgi cache — an offline retry must not fail on a
+    // package that's on disk in the other format. The full
+    // payload is a superset of corgi, so that direction always
+    // picks correctly.
+    //
+    // The corgi direction is WEAKER than it once was. A missing
+    // `time` map no longer keeps versions cutoff-eligible —
+    // #581 made an undeterminable publish age fail closed — so an
+    // offline add falling back to a corgi-cached packument
+    // resolves only what the document's `modified` timestamp
+    // proves mature, and otherwise reports the age gate instead
+    // of silently installing. Intended: an offline fallback must
+    // not be a way around the gate. But it does mean this
+    // fallback can now fail where it previously succeeded.
+    match primary {
+        Ok(packument) => Ok(packument),
+        Err(primary_err) if client.network_mode() == aube_registry::NetworkMode::Offline => {
+            let fallback = if needs_time {
+                client.fetch_packument_cached(name, corgi_dir).await
+            } else {
+                client
+                    .fetch_packument_with_time_cached(name, full_dir)
+                    .await
+            };
+            fallback.map_err(|_| primary_err)
+        }
+        Err(primary_err) => Err(primary_err),
+    }
 }
 
 /// Resolve non-`latest` dist-tags to their tagged version: like
@@ -2126,5 +2168,48 @@ mod tests {
 
         let manifest = std::fs::read_to_string(project.path().join("package.json")).unwrap();
         assert!(manifest.contains(r#""full-cached-only": "^1.0.0""#));
+    }
+
+    #[tokio::test]
+    async fn add_finds_a_version_published_after_the_metadata_was_cached() {
+        let routes = vec![registry_doc(
+            "lib",
+            &["1.0.0", "2.0.0"],
+            serde_json::json!({}),
+        )];
+        let old = registry_doc("lib", &["1.0.0"], serde_json::json!({})).2;
+        let (registry, server) = serve_registry(routes).await;
+        let project = tempfile::tempdir().unwrap();
+        let cache_root = project.path().join("cache");
+        std::fs::write(project.path().join("package.json"), "{}\n").unwrap();
+        std::fs::write(
+            project.path().join(".npmrc"),
+            format!(
+                "registry={registry}\ncache-dir={}\nminimumReleaseAge=0\n",
+                cache_root.display()
+            ),
+        )
+        .unwrap();
+        let cached: aube_registry::Packument = serde_json::from_str(&old).unwrap();
+        crate::commands::make_client(project.path()).seed_packument_cache(
+            "lib",
+            &crate::commands::packument_cache_dir_for_cwd(project.path()),
+            &cached,
+            None,
+            None,
+            true,
+        );
+
+        update_manifest_for_add(
+            project.path(),
+            &["lib@2.0.0".to_string()],
+            AddManifestOptions::for_test(),
+            false,
+        )
+        .await
+        .unwrap();
+        server.abort();
+        let manifest = std::fs::read_to_string(project.path().join("package.json")).unwrap();
+        assert!(manifest.contains(r#""lib": "2.0.0""#), "{manifest}");
     }
 }

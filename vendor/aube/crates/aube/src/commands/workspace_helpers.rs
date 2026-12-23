@@ -434,11 +434,7 @@ pub(crate) fn workspace_linking(
     });
     manifest.resolve_override_refs(&mut overrides);
     Ok(aube_workspace::graph::Linking {
-        // The shared reader: two ranges for a package, which
-        // `super::discover_catalogs` refuses, change no order.
-        catalogs: aube_manifest::catalogs::discover_catalogs(workspace_root)
-            .into_diagnostic()
-            .wrap_err("failed to load workspace config")?,
+        catalogs: super::discover_catalogs(workspace_root)?,
         plain_ranges,
         overrides: aube_workspace::graph::Overrides {
             rules: aube_util::overrides::compile(&overrides),

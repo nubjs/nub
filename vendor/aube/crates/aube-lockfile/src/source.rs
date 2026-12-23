@@ -107,6 +107,17 @@ pub struct GitSource {
     pub subpath: Option<String>,
 }
 
+impl GitSource {
+    /// Whether both are at one commit of one repository, however its address is spelled.
+    /// A fork has the commits of the repository it came from.
+    pub fn same_commit(&self, other: &Self) -> bool {
+        let identity = |git: &Self| {
+            git_source_identity(&format!("{}#{}", pnpm_git_url(&git.url), other.resolved))
+        };
+        git_commits_match(&self.resolved, &other.resolved) && identity(self) == identity(other)
+    }
+}
+
 pub fn git_commits_match(left: &str, right: &str) -> bool {
     if left.eq_ignore_ascii_case(right) {
         return true;

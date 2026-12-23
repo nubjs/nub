@@ -671,7 +671,11 @@ pub(crate) fn parse_str(
             // from the importer's `version:` URL — pnpm v9 encodes
             // the subpath in the snapshot key and doesn't always
             // echo it on the resolution block.
-            let pkg_info = raw.packages.get(&canonical).or_else(|| match local {
+            let pkg_info = raw.packages.get(&canonical).or_else(|| {
+                let written = format!("{}@{}", local_pkg.name, local.pnpm_specifier());
+                raw.packages.get(&written)
+            });
+            let pkg_info = pkg_info.or_else(|| match local {
                 LocalSource::Git(git) => raw.packages.iter().find_map(|(key, pkg_info)| {
                     parse_dep_path(key)
                         .filter(|(name, _)| name == &local_pkg.name)
@@ -679,7 +683,7 @@ pub(crate) fn parse_str(
                         .and_then(local_source_from_resolution)
                         .and_then(|candidate| match candidate {
                             LocalSource::Git(candidate)
-                                if git_commits_match(&candidate.resolved, &git.resolved)
+                                if candidate.same_commit(git)
                                     && candidate.subpath == git.subpath =>
                             {
                                 Some(pkg_info)

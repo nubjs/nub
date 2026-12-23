@@ -10,7 +10,9 @@
 //
 // Run: node --test scripts/package-json-readers.test.mts
 import assert from "node:assert/strict";
-import { readFileSync, readdirSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -115,14 +117,23 @@ function scan(file: string, source: string): Found[] {
 
 /** The same for the runtime's JavaScript, where Node reads past the mark and `JSON.parse` doesn't. */
 function scanRuntime(file: string, source: string): Found[] {
-  return [...source.matchAll(/\bJSON\.parse\(/g)].flatMap((m) => {
+  return [...source.matchAll(/\bJSON(?:\.p|P)arse\(/g)].flatMap((m) => {
     const open = m.index + m[0].length - 1;
     const argument = source.slice(open + 1, close(source, open) - 1);
-    const bound = [...argument.matchAll(/\b[a-zA-Z_]\w*\b/g)].some(([name]) => new RegExp(`\\b(?:const|let) ${name} = [^;]*"package\\.json"`).test(source));
-    if (!/readFileSync\(/.test(argument) || !(argument.includes(FILE) || bound) || /FEFF/.test(argument)) return [];
+    // The argument, and what each name in it was last bound to before the call.
+    const names = new Set<string>();
+    const add = (text: string) => [...text.matchAll(/\b[a-zA-Z_]\w*\b/g)].forEach(([name]) => names.add(name));
+    let value = argument;
+    add(argument);
+    for (const name of names) {
+      const bound = [...source.slice(0, m.index).matchAll(new RegExp(`\\b(?:const|let) ${name} = ([^;]*)`, "g"))].at(-1)?.[1] ?? "";
+      value += `\n${bound}`;
+      add(bound);
+    }
+    if (!/readFileSync\(/.test(value) || !value.includes(FILE) || /FEFF/.test(value)) return [];
     const line = source.slice(0, m.index).split("\n").length;
     const owner = [...source.slice(0, m.index).matchAll(/\bfunction (\w+)|^const (\w+) = \(/gm)].at(-1);
-    return [{ key: `${file}: ${owner?.[1] ?? owner?.[2] ?? ""}`, at: `${file}:${line}: JSON.parse(${argument})` }];
+    return [{ key: `${file}: ${owner?.[1] ?? owner?.[2] ?? ""}`, at: `${file}:${line}: ${m[0]}${argument})` }];
   });
 }
 
@@ -161,6 +172,8 @@ void test("the scan sees the ways a reader goes past the shared one (instrument 
 
   const js = `const file = join(dir, "package.json"); JSON.parse(readFileSync(file, "utf8"))`;
   assert.equal(scanRuntime("x.mjs", js).length, 1);
+  assert.equal(scanRuntime("x.cjs", js.replace("JSON.parse", "JSONParse")).length, 1);
+  assert.equal(scanRuntime("x.mjs", `const file = join(dir, "package.json"); const raw = readFileSync(file, "utf8"); JSON.parse(raw)`).length, 1);
   assert.equal(scanRuntime("x.mjs", js.replace(`"utf8")`, `"utf8").replace(/^\\uFEFF/, "")`)).length, 0);
 
   assert.ok(rust.length > 400, `expected the Rust tree, found ${rust.length} files`);
@@ -174,6 +187,15 @@ void test("every package.json is read through nub-package-json", () => {
     "read the file with package_json::load, or package_json::read and package_json::parse (nub_core or aube_util); in the " +
       "runtime drop a leading \\uFEFF before JSON.parse. If the mark can't hurt, add the function to ALLOWED with the reason",
   );
+});
+
+void test("Plug'n'Play reads the type of a package.json that starts with the mark", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "nub-pnp-mark-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(join(dir, "package.json"), '\uFEFF{ "type": "module" }');
+  const { pnpResolveEsm } = createRequire(import.meta.url)("../runtime/pnp-util.cjs");
+  const api = { resolveRequest: () => join(dir, "index.js") };
+  assert.equal(pnpResolveEsm(api, "dep", { conditions: ["import"] }).format, "module");
 });
 
 void test("every allowlist entry is still needed", () => {
