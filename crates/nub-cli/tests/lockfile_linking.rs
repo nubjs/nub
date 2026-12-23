@@ -5,7 +5,7 @@ use aube_lockfile::LockfileKind;
 use base64::Engine as _;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha512};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -526,17 +526,16 @@ impl Project {
 
     /// The names in `.bin`, one for each command's three files on Windows.
     fn commands(&self) -> Vec<String> {
-        let names: std::collections::BTreeSet<String> =
-            std::fs::read_dir(self.dir.join("node_modules/.bin"))
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(|entry| {
-                    let name = entry.file_name().into_string().unwrap();
-                    let command = name.strip_suffix(".cmd").or(name.strip_suffix(".ps1"));
-                    command.unwrap_or(&name).to_string()
-                })
-                .collect();
+        let names: BTreeSet<String> = std::fs::read_dir(self.dir.join("node_modules/.bin"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| {
+                let name = entry.file_name().into_string().unwrap();
+                let command = name.strip_suffix(".cmd").or(name.strip_suffix(".ps1"));
+                command.unwrap_or(&name).to_string()
+            })
+            .collect();
         names.into_iter().collect()
     }
 
@@ -562,6 +561,44 @@ impl Project {
         walk(&self.dir.join("node_modules"), "", &mut tree);
         tree
     }
+}
+
+/// The folder of `name` that a module in `from` loads.
+fn found_from(from: &Path, name: &str) -> PathBuf {
+    let from = std::fs::canonicalize(from).unwrap();
+    let mut places = from
+        .ancestors()
+        .map(|dir| dir.join("node_modules").join(name));
+    let found = places.find(|dir| dir.join("package.json").exists());
+    let found = found.unwrap_or_else(|| panic!("no {name} from {}", from.display()));
+    std::fs::canonicalize(found).unwrap()
+}
+
+/// Every version that `json` gives the package `name`, as `list` nests packages or as
+/// `why` lists them.
+fn versions_of(name: &str, json: &Value, versions: &mut BTreeSet<String>) {
+    let mut found = |it: &Value| versions.extend(it["version"].as_str().map(str::to_string));
+    match json {
+        Value::Object(fields) => {
+            if fields.get("name").is_some_and(|it| it == name) {
+                found(json);
+            }
+            if let Some(package) = fields.get(name) {
+                found(package);
+            }
+            fields
+                .values()
+                .for_each(|it| versions_of(name, it, versions));
+        }
+        Value::Array(items) => items.iter().for_each(|it| versions_of(name, it, versions)),
+        _ => {}
+    }
+}
+
+fn version_at(package: &Path) -> String {
+    let manifest = std::fs::read(package.join("package.json")).unwrap();
+    let manifest: Value = serde_json::from_slice(&manifest).unwrap();
+    manifest["version"].as_str().unwrap().to_string()
 }
 
 /// `first` has the devDependency `second` as a peer, and `second` has the
@@ -3954,7 +3991,9 @@ fn prune_trims_only_the_filtered_projects() {
             let nm = project.dir.join(format!("{dir}node_modules"));
             std::fs::create_dir_all(nm.join("stray")).unwrap();
             #[cfg(unix)]
-            std::os::unix::fs::symlink("../gone/cli.js", nm.join(".bin/broken")).unwrap();
+            for (target, link) in [("../gone/cli.js", ".bin/broken"), (".store/gone", "gone")] {
+                std::os::unix::fs::symlink(target, nm.join(link)).unwrap();
+            }
         }
         let has = |path: &str| project.dir.join(path).symlink_metadata().is_ok();
 
@@ -3965,6 +4004,9 @@ fn prune_trims_only_the_filtered_projects() {
         assert!(!has("packages/a/node_modules/stray"), "{linker}");
         for kept in ["node_modules/stray", "packages/b/node_modules/stray"] {
             assert!(has(kept), "{linker}: {kept} is outside the selection");
+        }
+        for kept in ["node_modules/gone", "node_modules/.bin/broken"] {
+            assert_eq!(has(kept), cfg!(unix), "{linker}: {kept} was broken before");
         }
         let commands = |project: &str| {
             ["broken", "only-a", "only-b"]
@@ -4077,19 +4119,28 @@ importers:
     // A project beside the workspace root shares its store as well.
     let manifest = std::fs::read_to_string(project.dir.join("package.json")).unwrap();
     let mut manifest: Value = serde_json::from_str(&manifest).unwrap();
-    manifest["workspaces"] = json!(["packages/*", "../beside"]);
+    manifest["workspaces"] = json!(["packages/*", "../outside/**"]);
     project.write("package.json", &manifest.to_string());
     let beside = Project {
-        dir: project.dir.with_file_name("beside"),
+        dir: project.dir.with_file_name("outside").join("beside"),
         home: project.home.clone(),
     };
-    std::fs::create_dir(&beside.dir).unwrap();
+    std::fs::create_dir_all(&beside.dir).unwrap();
     let manifest = r#"{"name":"beside","version":"1.0.0","dependencies":{"only-a":"1.0.0"}}"#;
     beside.write("package.json", manifest);
     project.nub(&["install", "--no-frozen-lockfile"]);
     assert!(link(&beside, "only-a").exists());
     project.nub(&["-r", "unlink"]);
     assert!(link(&beside, "only-a").exists(), "the install linked it");
+    // Once each project has a lockfile, the one they shared says nothing of a link that
+    // came since.
+    let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+    project.write(".npmrc", &format!("{npmrc}sharedWorkspaceLockfile=false\n"));
+    let manifest = r#"{"name":"beside","version":"1.0.0","dependencies":{"a":"workspace:*"}}"#;
+    beside.write("package.json", manifest);
+    project.nub(&["install", "--no-frozen-lockfile", "--filter", "beside"]);
+    project.nub(&["unlink", "--filter", "beside"]);
+    assert!(link(&beside, "a").exists(), "the install linked it");
 }
 
 /// A lockfile with nothing to dedupe still gets its `node_modules`, as pnpm's
@@ -4428,9 +4479,18 @@ fn a_project_with_its_own_lockfile_finds_peers_in_it_alone() {
             ..Default::default()
         },
         Package {
+            spec: "backend@1.0.0",
+            ..Default::default()
+        },
+        Package {
             spec: "wants@1.0.0",
             peers: &["backend@2.0.0"],
             meta_peers: &["backend"],
+            ..Default::default()
+        },
+        Package {
+            spec: "needs@1.0.0",
+            peers: &["backend@>=1"],
             ..Default::default()
         },
     ];
@@ -4443,18 +4503,23 @@ fn a_project_with_its_own_lockfile_finds_peers_in_it_alone() {
     ] {
         let project = registry.project();
         let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
-        let settings = "sharedWorkspaceLockfile=false\nnode-linker=isolated\n";
+        let settings =
+            "sharedWorkspaceLockfile=false\nnode-linker=isolated\nautoInstallPeers=false\n";
         project.write(".npmrc", &format!("{npmrc}{settings}"));
+        // Projects without the peer come before and after the one that has it.
         for (dir, name, specs) in [
             (".", "root", &["backend@2.0.0"][..]),
             ("alone", "alone", &["wants@1.0.0"]),
             ("both", "both", &["wants@1.0.0", "backend@2.0.0"]),
+            ("high", "high", &["needs@1.0.0", "backend@2.0.0"]),
+            ("low", "low", &["needs@1.0.0", "backend@1.0.0"]),
+            ("without", "without", &["wants@1.0.0", "needs@1.0.0"]),
         ] {
             std::fs::create_dir_all(project.dir.join(dir)).unwrap();
             let mut manifest = json!({ "name": name, "version": "1.0.0", "private": true,
                 "dependencies": ranges(specs) });
             if dir == "." {
-                manifest["workspaces"] = json!(["alone", "both"]);
+                manifest["workspaces"] = json!(["alone", "both", "high", "low", "without"]);
             }
             if let Some(manager) = manager {
                 manifest["packageManager"] = json!(manager);
@@ -4462,11 +4527,16 @@ fn a_project_with_its_own_lockfile_finds_peers_in_it_alone() {
             project.write(&format!("{dir}/package.json"), &manifest.to_string());
         }
         for install in [&["install"][..], &["install", "--frozen-lockfile"]] {
-            for dir in [".", "alone", "both"] {
+            for dir in [".", "alone", "both", "high", "low", "without"] {
                 let _ = std::fs::remove_dir_all(project.dir.join(dir).join("node_modules"));
             }
             project.nub(install);
-            for (name, takes_it) in [("alone", false), ("both", true)] {
+            for (name, version) in [("high", "2.0.0"), ("low", "1.0.0")] {
+                let needs = found_from(&project.dir.join(name), "needs");
+                let backend = version_at(&found_from(&needs, "backend"));
+                assert_eq!(backend, version, "{file} {install:?}: {name}");
+            }
+            for (name, takes_it) in [("alone", false), ("both", true), ("without", false)] {
                 let dir = project.dir.join(name);
                 let lockfile = std::fs::read_to_string(dir.join(file)).unwrap();
                 let recorded = lockfile.contains("wants@1.0.0(backend@2.0.0)");
@@ -4478,7 +4548,275 @@ fn a_project_with_its_own_lockfile_finds_peers_in_it_alone() {
             }
         }
         project.nub(&["dedupe", "--check"]);
+        let why = project.nub(&["why", "-r", "--json", "backend"]);
+        let why: Vec<Value> = serde_json::from_str(&why).unwrap();
+        let mut from: Vec<_> = why
+            .iter()
+            .map(|it| it["importer"].as_str().unwrap())
+            .collect();
+        from.dedup();
+        assert_eq!(from, [".", "both", "high", "low"], "{file}");
     }
+}
+
+/// `dedupePeers` leaves the peer's name out of the suffix, so what two projects bind to
+/// one package looks the same in their lockfiles. Each still loads its own.
+#[test]
+fn shortened_peer_suffixes_keep_each_projects_own_peer() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "consumer@1.0.0",
+            peers: &["bar@1.0.0", "foo@1.0.0"],
+            meta_peers: &["bar", "foo"],
+            ..Default::default()
+        },
+        Package {
+            spec: "foo@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "bar@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    let project = registry.project();
+    let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+    let settings = "sharedWorkspaceLockfile=false\ndedupePeers=true\n";
+    project.write(".npmrc", &format!("{npmrc}{settings}"));
+    let root = json!({ "name": "root", "version": "1.0.0", "workspaces": ["packages/*"] });
+    project.write("package.json", &root.to_string());
+    for (name, peer) in [("a", "foo@1.0.0"), ("b", "bar@1.0.0")] {
+        std::fs::create_dir_all(project.dir.join("packages").join(name)).unwrap();
+        let manifest = json!({ "name": name, "version": "1.0.0",
+            "dependencies": ranges(&["consumer@1.0.0", peer]) });
+        project.write(
+            &format!("packages/{name}/package.json"),
+            &manifest.to_string(),
+        );
+    }
+    for args in [
+        &["install"][..],
+        &["dedupe", "--check"],
+        &["install", "--frozen-lockfile"],
+        &["dedupe"],
+    ] {
+        project.nub(args);
+        for (name, peer) in [("a", "foo"), ("b", "bar")] {
+            let dir = project.dir.join("packages").join(name);
+            let lockfile = std::fs::read_to_string(dir.join("nub.lock")).unwrap();
+            assert!(lockfile.contains("consumer@1.0.0(1.0.0):"), "{lockfile}");
+            found_from(&found_from(&dir, "consumer"), peer);
+        }
+    }
+}
+
+/// Projects that keep a lockfile each can lock different dependencies under one version
+/// of a package: here `a` has `dep@1.0.0` below `wrap@1.0.0`, and `b` has `dep@1.1.0`.
+/// Each lockfile is what the project gets alone.
+fn disagreeing_lockfiles(
+    registry: &Registry,
+    manager: Option<&str>,
+    file: &str,
+    linker: &str,
+) -> Project {
+    let project = registry.project();
+    let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+    let settings = format!("sharedWorkspaceLockfile=false\nnode-linker={linker}\n");
+    project.write(".npmrc", &format!("{npmrc}{settings}"));
+    if file == "pnpm-lock.yaml" {
+        let settings = "packages: [packages/*]\nsharedWorkspaceLockfile: false\n";
+        project.write("pnpm-workspace.yaml", settings);
+    }
+    for (dir, name, specs) in [
+        (".", "root", &[][..]),
+        ("packages/a", "a", &["wrap@1.0.0", "top@1.0.0", "dep@1.0.0"]),
+        ("packages/b", "b", &["wrap@1.0.0", "top@1.0.0"]),
+    ] {
+        std::fs::create_dir_all(project.dir.join(dir)).unwrap();
+        let mut manifest =
+            json!({ "name": name, "version": "1.0.0", "dependencies": ranges(specs) });
+        if dir == "." {
+            manifest["workspaces"] = json!(["packages/*"]);
+        }
+        if let Some(manager) = manager {
+            manifest["packageManager"] = json!(manager);
+        }
+        project.write(&format!("{dir}/package.json"), &manifest.to_string());
+    }
+    project.nub(&["install", "--lockfile-only"]);
+    let root = std::fs::read(project.dir.join(file)).unwrap();
+    let away = project.dir.with_extension("away");
+    for (name, other) in [("a", "b"), ("b", "a")] {
+        let [dir, other] = [name, other].map(|it| project.dir.join("packages").join(it));
+        std::fs::rename(&other, &away).unwrap();
+        std::fs::remove_file(dir.join(file)).unwrap();
+        std::fs::remove_file(project.dir.join(file)).unwrap();
+        project.nub(&["install", "--lockfile-only"]);
+        std::fs::rename(&away, &other).unwrap();
+    }
+    std::fs::write(project.dir.join(file), root).unwrap();
+    project
+}
+
+/// Each project installs and reports what its own lockfile locks, and no command for one
+/// project moves another.
+#[test]
+fn each_project_gets_the_versions_its_own_lockfile_has() {
+    let check = |manager: Option<&str>, file: &str, linker: &str| {
+        let registry = Registry::start(&[
+            Package {
+                spec: "dep@1.0.0",
+                ..Default::default()
+            },
+            Package {
+                spec: "dep@1.1.0",
+                ..Default::default()
+            },
+            Package {
+                spec: "other@1.0.0",
+                ..Default::default()
+            },
+            Package {
+                spec: "wrap@1.0.0",
+                dependencies: &["dep@^1.0.0"],
+                ..Default::default()
+            },
+            Package {
+                spec: "top@1.0.0",
+                dependencies: &["wrap@1.0.0"],
+                ..Default::default()
+            },
+        ]);
+        let project = disagreeing_lockfiles(&registry, manager, file, linker);
+        let member = |name: &str| Project {
+            dir: project.dir.join("packages").join(name),
+            home: project.home.clone(),
+        };
+        let locked = |name: &str| std::fs::read_to_string(member(name).dir.join(file)).unwrap();
+        let clean = || {
+            for dir in [".", "packages/a", "packages/b"] {
+                let _ = std::fs::remove_dir_all(project.dir.join(dir).join("node_modules"));
+            }
+        };
+        // The folders of `wrap` as the project loads it, and as `top` does.
+        let wraps = |name: &str| {
+            let dir = member(name).dir;
+            [
+                found_from(&dir, "wrap"),
+                found_from(&found_from(&dir, "top"), "wrap"),
+            ]
+        };
+        let assert_own = |names: &[(&str, &str)], after: &str| {
+            for (name, version) in names {
+                let deps = wraps(name).map(|wrap| version_at(&found_from(&wrap, "dep")));
+                let at = format!("{file}, {linker}: {name} after {after}");
+                assert_eq!(deps, [*version; 2], "{at}");
+            }
+        };
+        let both = &[("a", "1.0.0"), ("b", "1.1.0")][..];
+        let before = ["a", "b"].map(locked);
+        for (lockfile, [has, lacks]) in before.iter().zip([["1.0.0", "1.1.0"], ["1.1.0", "1.0.0"]])
+        {
+            let holds = |version: &str| {
+                [format!("dep@{version}"), format!("dep-{version}.tgz")]
+                    .iter()
+                    .any(|it| lockfile.contains(it))
+            };
+            assert!(holds(has) && !holds(lacks), "the fixture:\n{lockfile}");
+        }
+
+        project.nub(&["install", "--frozen-lockfile"]);
+        assert_own(both, "a frozen install");
+        // A version that gave every project the first one's copy left this tree.
+        let state = project
+            .dir
+            .join("node_modules/.store/.nub-state/fresh.json");
+        let read_state =
+            || -> Value { serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap() };
+        let mut older = read_state();
+        let current = older["layout"]["links_revision"].take();
+        assert!(current.is_u64(), "the state must record the revision");
+        older["layout"]["links_revision"] = json!(4);
+        std::fs::write(&state, older.to_string()).unwrap();
+        project.nub(&["install"]);
+        let relinked = read_state()["layout"]["links_revision"].take();
+        assert_eq!(
+            relinked, current,
+            "{file}, {linker}: an install over an older tree"
+        );
+        for args in [
+            &["list", "-r", "--depth", "4", "--json"][..],
+            &["why", "-r", "--json", "--long", "dep"],
+        ] {
+            let printed = project.nub(args);
+            assert!(!printed.contains("deps="), "{args:?}: {printed}");
+            let printed: Value = serde_json::from_str(&printed).unwrap();
+            for (name, version) in both {
+                let own = printed.as_array().unwrap().iter().filter(|it| {
+                    it["name"] == *name || it["importer"] == format!("packages/{name}")
+                });
+                let own = Value::Array(own.cloned().collect());
+                let mut reported = BTreeSet::new();
+                versions_of("dep", &own, &mut reported);
+                assert_eq!(
+                    reported,
+                    BTreeSet::from([version.to_string()]),
+                    "{file}, {linker}: {args:?} on {name}: {own}"
+                );
+            }
+        }
+        for args in [&["prune"][..], &["rebuild"], &["dedupe", "--check"]] {
+            project.nub(args);
+            assert_own(both, args[0]);
+        }
+
+        clean();
+        project.nub(&["install", "--filter", "b"]);
+        project.nub(&["prune"]);
+        assert_own(&both[1..], "a filtered install and a prune");
+
+        // With the store that projects of other workspaces share, too, the copies that
+        // differ only in what they depend on have folders of their own.
+        clean();
+        project.nub_shared_store(&["install"]);
+        assert_own(both, "an install from the shared store");
+        let folders = ["a", "b"].map(|name| wraps(name)[0].clone());
+        assert_ne!(folders[0], folders[1], "{file}, {linker}");
+        assert!(
+            !folders[1].to_string_lossy().contains("deps="),
+            "{}",
+            folders[1].display()
+        );
+        assert_eq!(["a", "b"].map(locked), before, "{file}, {linker}");
+
+        // What resolves again leaves the other project's lockfile as it was.
+        member("a").nub(&["add", "other"]);
+        assert_own(both, "an add in a");
+        assert!(locked("a").contains("other"), "{}", locked("a"));
+        assert_eq!(locked("b"), before[1], "{file}, {linker}: an add in a");
+        let specs = ["wrap@1.0.0", "top@1.0.0", "dep@1.0.0"];
+        let manifest = json!({ "name": "a", "version": "1.0.0", "dependencies": ranges(&specs) });
+        member("a").write("package.json", &manifest.to_string());
+        for args in [&["install"][..], &["install", "--fix-lockfile"]] {
+            project.nub_shared_store(args);
+            assert_own(both, "an edit of a");
+            assert!(!locked("a").contains("other"), "{}", locked("a"));
+            assert_eq!(locked("b"), before[1], "{file}, {linker}: an edit of a");
+        }
+        member("b").nub(&["update"]);
+        assert_own(both, "an update in b");
+    };
+    thread::scope(|scope| {
+        for (manager, file) in [
+            (None, "nub.lock"),
+            (Some("npm@11.0.0"), "package-lock.json"),
+            (Some("pnpm@11.0.0"), "pnpm-lock.yaml"),
+        ] {
+            for linker in ["isolated", "hoisted"] {
+                scope.spawn(move || check(manager, file, linker));
+            }
+        }
+    });
 }
 
 /// Each project's lockfile records the catalog entries that the project uses, at the
@@ -4662,79 +5000,110 @@ fn audit_fix_applies_the_settings_of_the_workspace() {
 }
 
 /// `excludeLinksFromLockfile` keeps every link but a `workspace:` one out of the
-/// lockfile, and an install links what the manifests declare.
+/// lockfile, and an install links what the manifests declare. A project's own lockfile
+/// names no other project, and none says what a `catalog:` stands for.
 #[test]
 fn links_left_out_of_the_lockfile_are_installed() {
     let registry = Registry::start(&[Package {
         spec: "dep@1.0.0",
         ..Default::default()
     }]);
-    let project = registry.project();
-    let write = |file: &str, manifest: Value| {
-        std::fs::create_dir_all(project.dir.join(file).parent().unwrap()).unwrap();
-        project.write(file, &manifest.to_string());
-    };
-    let root = |deps: Value| {
-        let manifest = json!({ "name": "root", "version": "1.0.0",
-            "packageManager": "pnpm@11.0.0", "dependencies": deps });
-        write("package.json", manifest);
-    };
-    root(json!({ "dep": "1.0.0", "own": "link:./own" }));
-    for name in ["own", "added", "linked", "packages/b", "packages/c"] {
-        let base = name.rsplit('/').next().unwrap();
-        let manifest = json!({ "name": base, "version": "1.0.0" });
-        write(&format!("{name}/package.json"), manifest);
-    }
-    let a = json!({ "name": "a", "version": "1.0.0",
-        "dependencies": { "b": "workspace:*", "c": "^1.0.0", "linked": "^1.0.0" },
-        "devDependencies": { "own": "link:../../own" } });
-    write("packages/a/package.json", a);
-    project.write(
-        "pnpm-workspace.yaml",
-        "packages: [packages/*]\nexcludeLinksFromLockfile: true\nlinkWorkspacePackages: true\n\
-         overrides:\n  linked: link:./linked\n",
-    );
-    let lockfile = || std::fs::read_to_string(project.dir.join("pnpm-lock.yaml")).unwrap();
-    let missing = || {
-        let links = [
-            "node_modules/own",
-            "packages/a/node_modules/b",
-            "packages/a/node_modules/c",
-            "packages/a/node_modules/linked",
-            "packages/a/node_modules/own",
-        ];
-        links
-            .into_iter()
-            .filter(|link| !project.dir.join(link).join("package.json").exists())
-            .collect::<Vec<_>>()
-    };
+    for shared in [true, false] {
+        let project = registry.project();
+        let write = |file: &str, manifest: Value| {
+            std::fs::create_dir_all(project.dir.join(file).parent().unwrap()).unwrap();
+            project.write(file, &manifest.to_string());
+        };
+        let root = |deps: Value| {
+            // A pnpm that reads an override's range against a catalog's.
+            let manifest = json!({ "name": "root", "version": "1.0.0",
+                "packageManager": "pnpm@11.29.1", "dependencies": deps });
+            write("package.json", manifest);
+        };
+        root(json!({ "dep": "1.0.0", "own": "link:./own" }));
+        for name in [
+            "own",
+            "added",
+            "linked",
+            "ranged",
+            "leaf",
+            "packages/b",
+            "packages/c",
+        ] {
+            let base = name.rsplit('/').next().unwrap();
+            let manifest = json!({ "name": base, "version": "1.0.0" });
+            write(&format!("{name}/package.json"), manifest);
+        }
+        let d = json!({ "name": "d", "version": "1.0.0" });
+        write("packages/d/package.json", d);
+        // `leaf` is a link only below `outer`, which `a` is.
+        let outer = json!({ "name": "outer", "version": "1.0.0",
+            "dependencies": { "a": "workspace:*" } });
+        write("packages/outer/package.json", outer);
+        let a = json!({ "name": "a", "version": "1.0.0",
+            "dependencies": { "b": "workspace:*", "c": "^1.0.0", "d": "catalog:",
+                "leaf": "^1.0.0", "linked": "^1.0.0", "ranged": "catalog:" },
+            "devDependencies": { "own": "link:../../own" } });
+        write("packages/a/package.json", a);
+        project.write(
+            "pnpm-workspace.yaml",
+            &format!(
+                "packages: [packages/*]\nexcludeLinksFromLockfile: true\n\
+                 linkWorkspacePackages: true\nsharedWorkspaceLockfile: {shared}\n\
+                 catalog:\n  d: ^1.0.0\n  ranged: ^1.0.0\n\
+                 overrides:\n  linked: link:./linked\n  ranged@^1.0.0: link:./ranged\n  \
+                 outer>**>leaf: link:./leaf\n"
+            ),
+        );
+        let lockfiles = || -> Vec<String> {
+            ["", "packages/a/", "packages/outer/"]
+                .iter()
+                .filter(|dir| shared == dir.is_empty() || !shared)
+                .map(|dir| {
+                    let path = project.dir.join(format!("{dir}pnpm-lock.yaml"));
+                    std::fs::read_to_string(path).unwrap()
+                })
+                .collect()
+        };
+        let missing = || {
+            let of_a = ["b", "c", "d", "leaf", "linked", "own", "ranged"]
+                .map(|name| format!("packages/a/node_modules/{name}"));
+            std::iter::once("node_modules/own".to_string())
+                .chain(of_a)
+                .filter(|link| !project.dir.join(link).join("package.json").exists())
+                .collect::<Vec<_>>()
+        };
 
-    project.nub(&["install", "--lockfile-only"]);
-    let written = lockfile();
-    let a = written.split("  packages/a:\n").nth(1).unwrap();
-    let a = a.split("\n  packages/b:").next().unwrap().trim_end();
-    assert_eq!(
-        a,
-        "    dependencies:\n      b:\n        specifier: workspace:*\n        version: link:../b"
-    );
-    for args in [
-        &["install", "--frozen-lockfile"][..],
-        &["prune"],
-        &["update"],
-        &["dedupe"],
-        &["install", "--no-frozen-lockfile"],
-    ] {
-        project.nub(args);
-        assert_eq!(missing(), [""; 0], "after {args:?}");
-        assert_eq!(lockfile(), written, "after {args:?}");
-    }
+        project.nub(&["install", "--lockfile-only"]);
+        let written = lockfiles();
+        let (file, importer) = if shared { (0, "packages/a") } else { (1, ".") };
+        let start = format!("  {importer}:\n");
+        let a = written[file].split(&start).nth(1).unwrap();
+        let a = a.split("\n\n").next().unwrap().trim_end();
+        assert_eq!(
+            a,
+            "    dependencies:\n      b:\n        specifier: workspace:*\n        version: link:../b",
+            "shared: {shared}"
+        );
+        for args in [
+            &["install", "--frozen-lockfile"][..],
+            &["prune"],
+            &["update"],
+            &["dedupe"],
+            &["install", "--no-frozen-lockfile"],
+        ] {
+            project.nub(args);
+            assert_eq!(missing(), [""; 0], "shared: {shared}, after {args:?}");
+            assert_eq!(lockfiles(), written, "shared: {shared}, after {args:?}");
+        }
 
-    // A new link needs no new lockfile. A new package does.
-    root(json!({ "dep": "1.0.0", "own": "link:./own", "added": "link:./added" }));
-    project.nub(&["install", "--frozen-lockfile"]);
-    assert!(project.dir.join("node_modules/added/package.json").exists());
-    root(json!({ "dep": "1.0.0", "own": "link:./own", "other": "1.0.0" }));
-    project.nub_fails(&["install", "--frozen-lockfile"]);
+        // A new link needs no new lockfile. A new package does.
+        root(json!({ "dep": "1.0.0", "own": "link:./own", "added": "link:./added" }));
+        project.nub(&["install", "--frozen-lockfile"]);
+        assert!(project.dir.join("node_modules/added/package.json").exists());
+        root(json!({ "dep": "1.0.0", "own": "link:./own", "other": "1.0.0" }));
+        project.nub_fails(&["install", "--frozen-lockfile"]);
+    }
 }
 
 /// With links left out of the lockfile, a plain range that has no row is a link where

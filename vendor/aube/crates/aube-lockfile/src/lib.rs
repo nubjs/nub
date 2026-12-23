@@ -10,6 +10,7 @@ mod override_blocks;
 mod override_match;
 pub mod patch_groups;
 pub mod pnpm;
+mod projects;
 mod source;
 pub mod yarn;
 
@@ -29,6 +30,7 @@ pub use io::{
 pub(crate) use io::{atomic_write_lockfile, current_git_branch};
 pub use merge::{MergeReport, merge_branch_lockfiles};
 pub use override_blocks::{Projects, project_blocks, project_ident, without_peers};
+pub use projects::{fold_order, locked_key};
 pub use source::{
     GitSource, HostedGit, HostedGitHost, LocalSource, RemoteTarballSource, git_commits_match,
     git_remote_urls, parse_git_spec, parse_hosted_git, parse_hosted_git_tarball, resolve_dep_edge,
@@ -1684,10 +1686,7 @@ impl LockfileGraph {
         let src_deps = self.importers.get(importer_path)?;
         let kept: Vec<DirectDep> = src_deps.iter().filter(|d| keep(d)).cloned().collect();
 
-        // BFS the transitive closure from retained roots, scoped to
-        // just this importer's kept direct deps.
-        let reachable = self.transitive_closure(kept.iter().map(|d| d.dep_path.as_str()));
-        let packages = self.packages_restricted_to(&reachable);
+        let (kept, packages) = self.take_out(kept);
 
         // Per-importer metadata: keep only the retained importer's
         // entry, rekeyed to `.`. The source workspace's other

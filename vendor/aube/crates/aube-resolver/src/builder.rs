@@ -1,8 +1,8 @@
-use crate::FxHashMap;
 use crate::{
     DependencyPolicy, LinkedManifestReader, MinimumReleaseAge, ReadPackageHook, ResolutionMode,
     ResolvedPackage, Resolver, SupportedArchitectures, override_rule,
 };
+use crate::{FxHashMap, FxHashSet};
 use aube_registry::client::RegistryClient;
 use aube_util::PeerHoisting;
 use aube_util::overrides::OverrideMap;
@@ -30,6 +30,7 @@ impl Resolver {
             // 1024 covers typical monorepo without rehash. 5000-pkg tail pays one grow.
             cache: FxHashMap::with_capacity_and_hasher(1024, Default::default()),
             resolved_tx: None,
+            streamed: FxHashSet::default(),
             packument_cache_dir: None,
             packument_full_cache_dir: None,
             auto_install_peers: true,
@@ -92,6 +93,7 @@ impl Resolver {
                 // 1024 covers typical monorepo without rehash. 5000-pkg tail pays one grow.
                 cache: FxHashMap::with_capacity_and_hasher(1024, Default::default()),
                 resolved_tx: Some(tx),
+                streamed: FxHashSet::default(),
                 packument_cache_dir: None,
                 packument_full_cache_dir: None,
                 auto_install_peers: true,

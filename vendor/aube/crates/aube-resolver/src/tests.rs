@@ -4765,8 +4765,8 @@ fn apply_dedupe_peers_to_key_strips_names_in_suffix() {
     );
 }
 
-// Projects that each have a lockfile are resolved alone, and two of them can bind
-// different peers of one version. The collision check must see both variants.
+// Projects that each have a lockfile bind their peers alone, and two of them can bind
+// different peers of one version, which shortened suffixes don't tell apart.
 #[test]
 fn dedupe_peers_tells_the_variants_of_separate_projects_apart() {
     let peers = [("foo", "^1"), ("bar", "^1")];
@@ -4791,10 +4791,11 @@ fn dedupe_peers_tells_the_variants_of_separate_projects_apart() {
     };
     let options = PeerContextOptions {
         dedupe_peers: true,
-        lockfile_per_project: true,
         ..PeerContextOptions::default()
     };
-    let out = apply_peer_contexts(graph, &options).expect("test graph should converge");
+    let out = graph
+        .map_projects(|project| apply_peer_contexts(project, &options))
+        .expect("test graph should converge");
     for peer in ["foo", "bar"] {
         let consumer = &out.packages[&out.importers[peer][0].dep_path];
         let bound: Vec<_> = consumer.dependencies.keys().collect();

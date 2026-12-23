@@ -1650,7 +1650,7 @@ pub(super) fn resolve_lockfile_graph(
     kind: LockfileKind,
     project_dir: &Path,
     settings_ctx: &aube_settings::ResolveCtx<'_>,
-    filter: impl FnOnce(&mut LockfileGraph),
+    mut filter: impl FnMut(&mut LockfileGraph),
 ) -> miette::Result<LockfileGraph> {
     // npm, yarn and bun lockfiles serialize a flat, pre-hoisted tree and rely
     // on Node's upward `node_modules/` walk to find peers, which the isolated
@@ -1670,13 +1670,13 @@ pub(super) fn resolve_lockfile_graph(
         ),
         peers_suffix_max_length: super::settings::resolve_peers_suffix_max_length(settings_ctx),
         hoisting: aube_util::engine_context().peer_hoisting,
-        lockfile_per_project: super::settings::resolve_lockfile_per_project(settings_ctx),
     };
     let start = std::time::Instant::now();
     let graph = aube_resolver::resolve_lockfile_peers(
         graph,
         project_dir,
         &peer_options,
+        super::settings::resolve_lockfile_per_project(settings_ctx),
         super::settings::resolve_auto_install_peers(settings_ctx),
         filter,
     )

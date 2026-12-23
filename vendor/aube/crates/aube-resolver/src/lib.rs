@@ -123,6 +123,9 @@ pub struct Resolver {
     cache: FxHashMap<String, Packument>,
     /// Optional channel to stream resolved packages as they're discovered.
     resolved_tx: Option<mpsc::Sender<ResolvedPackage>>,
+    /// What went down `resolved_tx`, by key and integrity: projects resolved one after
+    /// the other share most of their packages.
+    streamed: FxHashSet<(String, Option<String>)>,
     /// Optional disk cache directory for packuments (with ETag revalidation).
     packument_cache_dir: Option<std::path::PathBuf>,
     /// Separate disk cache for full (non-corgi) packuments; only used
@@ -291,7 +294,8 @@ pub struct Resolver {
     /// subpackage can peer on it without hoisting the version into
     /// every sibling.
     resolve_peers_from_workspace_root: bool,
-    /// See [`PeerContextOptions::lockfile_per_project`].
+    /// Every project has a lockfile of its own (`sharedWorkspaceLockfile: false`), so each
+    /// finds its peers in that alone, and one that locked other versions keeps them.
     lockfile_per_project: bool,
     /// pnpm's `registry-supports-time-field`. When true, the resolver
     /// trusts the abbreviated (corgi) packument to carry the `time:`

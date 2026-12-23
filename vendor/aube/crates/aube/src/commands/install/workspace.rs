@@ -657,7 +657,7 @@ pub(super) fn merge_member_lockfile_graphs(
     manifests: &[(String, aube_manifest::PackageJson)],
 ) -> Option<String> {
     let mut mismatch = None;
-    for (importer_path, manifest) in manifests {
+    for (importer_path, manifest) in in_fold_order(manifests) {
         if importer_path == "." {
             continue;
         }
@@ -682,25 +682,22 @@ pub(super) fn merge_member_lockfile_graphs(
     mismatch
 }
 
+fn in_fold_order(
+    manifests: &[(String, aube_manifest::PackageJson)],
+) -> Vec<&(String, aube_manifest::PackageJson)> {
+    let mut manifests: Vec<_> = manifests.iter().collect();
+    manifests.sort_by_key(|(importer, _)| aube_lockfile::fold_order(importer));
+    manifests
+}
+
 fn fold_member_graph(
     graph: &mut aube_lockfile::LockfileGraph,
     importer_path: &str,
-    member_graph: aube_lockfile::LockfileGraph,
+    mut member_graph: aube_lockfile::LockfileGraph,
 ) {
-    for (catalog, entries) in member_graph.catalogs {
-        let merged = graph.catalogs.entry(catalog).or_default();
-        for (name, entry) in entries {
-            merged.entry(name).or_insert(entry);
-        }
-    }
-    if let Some(deps) = member_graph.importers.get(".") {
-        graph
-            .importers
-            .insert(importer_path.to_string(), deps.clone());
-    }
-    for (dep_path, pkg) in member_graph.packages {
-        graph.packages.entry(dep_path).or_insert(pkg);
-    }
+    member_graph.importers.retain(|importer, _| importer == ".");
+    member_graph.rename_importer(".", importer_path);
+    graph.fold_project(member_graph);
 }
 
 /// The projects of the workspace at `root` that its own lockfile, read as `graph`,
@@ -734,7 +731,7 @@ pub fn fold_project_lockfile(
     let importer = crate::commands::workspace_importer_path(root, dir)?;
     let manifest =
         aube_manifest::PackageJson::from_path(&dir.join("package.json")).into_diagnostic()?;
-    let project = parse_member_lockfile(root, &importer, &manifest)
+    let mut project = parse_member_lockfile(root, &importer, &manifest)
         .map_err(|e| miette!("{importer}: {e}"))?;
     let edges = |pkg: &aube_lockfile::LockedPackage| {
         (pkg.dependencies.clone(), pkg.optional_dependencies.clone())
@@ -756,6 +753,9 @@ pub fn fold_project_lockfile(
             super::resolve::first_few(&split),
         );
     }
+    project
+        .packages
+        .retain(|key, _| !graph.packages.contains_key(key));
     fold_member_graph(graph, &importer, project);
     Ok(())
 }
@@ -775,6 +775,7 @@ fn merge_installed_member_graphs(
         .map_err(|e| fail(format!("failed to find workspace members: {e}")))?;
     let linked = crate::state::known_linked_importers(workspace_root);
     let modules_dir_name = crate::commands::resolve_modules_dir_name_for_cwd(workspace_root);
+    let mut manifests = Vec::with_capacity(members.len());
     for dir in members {
         let importer_path = crate::commands::workspace_importer_path(workspace_root, &dir)
             .map_err(|e| fail(format!("{}: {e}", dir.display())))?;
@@ -783,10 +784,14 @@ fn merge_installed_member_graphs(
         }
         let manifest = aube_manifest::PackageJson::from_path(&dir.join("package.json"))
             .map_err(|e| fail(format!("{importer_path}: {e}")))?;
-        match parse_member_lockfile(workspace_root, &importer_path, &manifest) {
-            Ok(member_graph) => fold_member_graph(graph, &importer_path, member_graph),
+        manifests.push((importer_path, manifest));
+    }
+    for (importer_path, manifest) in in_fold_order(&manifests) {
+        let dir = importer_project_dir(workspace_root, importer_path);
+        match parse_member_lockfile(workspace_root, importer_path, manifest) {
+            Ok(member_graph) => fold_member_graph(graph, importer_path, member_graph),
             Err(aube_lockfile::Error::NotFound(_))
-                if graph.importers.contains_key(&importer_path) => {}
+                if graph.importers.contains_key(importer_path) => {}
             Err(aube_lockfile::Error::NotFound(_))
                 if manifest.dependencies.is_empty()
                     && manifest.dev_dependencies.is_empty()
@@ -794,7 +799,7 @@ fn merge_installed_member_graphs(
             Err(aube_lockfile::Error::NotFound(_))
                 if linked
                     .as_ref()
-                    .is_some_and(|linked| !linked.contains(&importer_path))
+                    .is_some_and(|linked| !linked.contains(importer_path))
                     && dir.join(&modules_dir_name).symlink_metadata().is_err() => {}
             Err(e) => return Err(fail(format!("{importer_path}: {e}"))),
         }

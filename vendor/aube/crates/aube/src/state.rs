@@ -548,9 +548,9 @@ pub(crate) fn install_settings_changed_since_last_run(
 }
 
 /// Raised when a change to how a lockfile is read links a different tree from
-/// the same bytes. [`required_links_revision`] then says which formats it
-/// changed, and their installed trees are linked again.
-const LINKS_REVISION: u32 = 4;
+/// the same bytes. [`links_outdated`] then says which trees it changed, and they
+/// are linked again.
+const LINKS_REVISION: u32 = 5;
 
 /// Whether a tree an older version linked is out of date: `kind` is the root
 /// lockfile's, `None` when only the members have lockfiles.
@@ -575,7 +575,12 @@ fn links_outdated(
     // declares that the lockfile leaves unresolved.
     // 4: a package there that this project builds, and one in a dependency
     // cycle with it, no longer shares its path with a project that does not.
-    revision < 4 && installed_in_shared_store(project_dir)
+    if revision < 4 && installed_in_shared_store(project_dir) {
+        return true;
+    }
+    // 5: a project with a lockfile of its own gets the dependencies and peers it has
+    // there, where it got those of the first project that locked the same package.
+    revision < 5 && crate::commands::install::per_project_lockfile_root(project_dir).is_some()
 }
 
 /// Whether the installed packages live in the shared store, read from the
@@ -3429,9 +3434,10 @@ mod tests {
 
     /// A tree linked before the peer pass from a format without peer contexts
     /// must be linked again, one in the shared store before the optional
-    /// peer fallback, with or without a root lockfile, and one from a bun.lock
-    /// that had no version of a project's own; a project-local tree from a
-    /// format that records peer contexts must not be.
+    /// peer fallback, with or without a root lockfile, one from a bun.lock
+    /// that had no version of a project's own, and one of projects that each have
+    /// a lockfile; a project-local tree from a format that records peer contexts
+    /// must not be.
     #[cfg(unix)]
     #[test]
     fn a_tree_from_before_the_links_revision_is_outdated() {
@@ -3479,9 +3485,20 @@ mod tests {
             Some("the members' lockfiles")
         );
 
+        // Revision 5 changed only trees of projects that each have a lockfile.
+        layout.links_revision = 4;
+        assert!(!outdated(Some(LockfileKind::Pnpm), &layout));
+        let projects = temp_project_dir("links-revision-projects");
+        let settings = "packages: [packages/*]\nsharedWorkspaceLockfile: false\n";
+        std::fs::write(projects.join("pnpm-workspace.yaml"), settings)
+            .expect("settings should write");
+        assert!(links_outdated(&projects, Some(LockfileKind::Pnpm), &layout));
+        assert!(links_outdated(&projects, None, &layout));
+
         layout.links_revision = LINKS_REVISION;
         assert!(!outdated(Some(LockfileKind::Bun), &layout));
         assert!(!outdated(Some(LockfileKind::Pnpm), &layout));
+        assert!(!links_outdated(&projects, None, &layout));
     }
 
     /// If the link symlink itself is gone (not merely its target), the

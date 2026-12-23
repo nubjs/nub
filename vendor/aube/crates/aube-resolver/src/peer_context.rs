@@ -509,17 +509,6 @@ pub fn hoist_missing_peers(
     options: &PeerContextOptions,
     auto_install_peers: bool,
 ) -> LockfileGraph {
-    if options.lockfile_per_project {
-        let options = &PeerContextOptions {
-            lockfile_per_project: false,
-            ..*options
-        };
-        for project in split_by_importer(&graph) {
-            let project = hoist_missing_peers(project, hoisted, options, auto_install_peers);
-            graph.importers.extend(project.importers);
-        }
-        return graph;
-    }
     // Where the root's version doesn't always win, it is left out of the probes and
     // weighed in `hoistable_peers`: one out of range is what an optional peer falls
     // back to when nothing can be hoisted.
@@ -775,21 +764,6 @@ fn reachable<'g>(graph: &'g LockfileGraph, roots: &[DirectDep]) -> Vec<&'g Locke
     packages
 }
 
-/// `graph` as one graph per importer, each with the packages that importer reaches.
-/// A package's key names the peers it bound, so what the peer passes make of these
-/// goes back into one graph.
-fn split_by_importer(graph: &LockfileGraph) -> Vec<LockfileGraph> {
-    let alone = |(importer, deps): (&String, &Vec<DirectDep>)| LockfileGraph {
-        importers: BTreeMap::from([(importer.clone(), deps.clone())]),
-        packages: reachable(graph, deps)
-            .into_iter()
-            .map(|pkg| (pkg.dep_path.clone(), pkg.clone()))
-            .collect(),
-        ..Default::default()
-    };
-    graph.importers.iter().map(alone).collect()
-}
-
 /// Strip the importer entries [`hoist_auto_installed_peers`] synthesized,
 /// once the peer-context and graph-filter passes that needed them have
 /// run.
@@ -893,10 +867,6 @@ pub struct PeerContextOptions {
     pub peers_suffix_max_length: usize,
     /// Whose rules supply a peer with no provider on its package's path.
     pub hoisting: PeerHoisting,
-    /// Every project has a lockfile of its own (`sharedWorkspaceLockfile: false`), so
-    /// [`hoist_missing_peers`] and [`apply_peer_contexts`] take each importer alone.
-    /// A package finds a peer among those of its project, never in another one.
-    pub lockfile_per_project: bool,
 }
 
 impl Default for PeerContextOptions {
@@ -907,7 +877,6 @@ impl Default for PeerContextOptions {
             resolve_from_workspace_root: true,
             peers_suffix_max_length: 1000,
             hoisting: PeerHoisting::Pnpm11,
-            lockfile_per_project: false,
         }
     }
 }
@@ -932,29 +901,6 @@ pub fn apply_peer_contexts(
     canonical: LockfileGraph,
     options: &PeerContextOptions,
 ) -> Result<LockfileGraph, crate::Error> {
-    if options.lockfile_per_project {
-        // Two projects can bind different peers of one version, which shortened
-        // suffixes don't tell apart. So they are shortened once all are together.
-        let shorten = options.dedupe_peers;
-        let options = &PeerContextOptions {
-            lockfile_per_project: false,
-            dedupe_peers: false,
-            ..*options
-        };
-        let mut graph = canonical;
-        let projects = split_by_importer(&graph);
-        graph.packages.clear();
-        for project in projects {
-            let project = apply_peer_contexts(project, options)?;
-            graph.importers.extend(project.importers);
-            graph.packages.extend(project.packages);
-        }
-        return Ok(if shorten {
-            dedupe_peer_suffixes(graph)
-        } else {
-            graph
-        });
-    }
     // This pass joins `name@tail` by hand. That is the key, for a git or tarball
     // package too: the resolver and the npm, yarn and bun readers store what
     // follows the name in it. Only the pnpm reader stores a URL, and its graph
@@ -1087,8 +1033,8 @@ pub fn apply_peer_contexts(
 ///   imported lockfile stays cross-platform, so no host pruning.
 /// * A yarn v1 graph has to have its `peerDependencies` filled in first (the
 ///   format records none), or the pass has nothing to resolve.
-/// * The options are [`PeerContextOptions::default()`]'s but for
-///   `lockfile_per_project`, because import threads no settings context. Those defaults match aube's own settings defaults, so a
+/// * The options are [`PeerContextOptions::default()`]'s, because import threads
+///   no settings context. Those defaults match aube's own settings defaults, so a
 ///   project with no peer-knob overrides gets install-identical suffixes; one
 ///   that DOES override a knob (e.g. `dedupe-peers`) won't see it reflected —
 ///   a fidelity gap, never a runtime break, since a later install reads the
@@ -1103,11 +1049,15 @@ pub fn peer_pass_for_import(
     if kind.records_peer_contexts() {
         return Ok(graph);
     }
-    let options = PeerContextOptions {
+    let options = PeerContextOptions::default();
+    resolve_lockfile_peers(
+        graph,
+        project_dir,
+        &options,
         lockfile_per_project,
-        ..Default::default()
-    };
-    resolve_lockfile_peers(graph, project_dir, &options, true, |_| {})
+        true,
+        |_| {},
+    )
 }
 
 /// Resolve the peers of a graph read from a lockfile that records no peer
@@ -1115,12 +1065,16 @@ pub fn peer_pass_for_import(
 /// isn't wanted: after the hoist, because bun keeps a peer nothing else depends
 /// on reachable only through it, and before the rest, so that nothing dropped
 /// can be what a peer resolves to.
+///
+/// With `lockfile_per_project` each project is alone in it: a package finds a peer
+/// among those of its project, never in another one.
 pub fn resolve_lockfile_peers(
     mut graph: LockfileGraph,
     project_dir: &std::path::Path,
     options: &PeerContextOptions,
+    lockfile_per_project: bool,
     auto_install_peers: bool,
-    filter: impl FnOnce(&mut LockfileGraph),
+    mut filter: impl FnMut(&mut LockfileGraph),
 ) -> Result<LockfileGraph, crate::Error> {
     for pkg in graph.packages.values_mut() {
         pkg.peer_dependencies = pkg.peer_dependencies_with_meta_defaults();
@@ -1129,15 +1083,27 @@ pub fn resolve_lockfile_peers(
         hoisting: PeerHoisting::Placed,
         ..*options
     };
-    let (mut graph, mut auto_installed) = hoist_auto_installed_peers(graph, options);
-    filter(&mut graph);
-    let mut graph = hoist_missing_peers(graph, &mut auto_installed, options, auto_install_peers);
-    let members = crate::resolve::link_lockfile_members(&mut graph, project_dir);
-    let mut graph = apply_peer_contexts(graph, options)?;
-    // The hoisted importer entries were scaffolding for the passes above; pnpm
-    // never surfaces auto-installed peers as importer deps.
-    remove_auto_installed_peers(&mut graph, &auto_installed);
-    members.unlink(&mut graph);
+    let importer_member_links = crate::resolve::lockfile_member_links(&graph, project_dir);
+    let mut member_links = BTreeMap::new();
+    let mut bind_peers = |graph: LockfileGraph| -> Result<LockfileGraph, crate::Error> {
+        let (mut graph, mut auto_installed) = hoist_auto_installed_peers(graph, options);
+        filter(&mut graph);
+        let mut graph =
+            hoist_missing_peers(graph, &mut auto_installed, options, auto_install_peers);
+        let links = crate::resolve::link_workspace_members(&mut graph, &importer_member_links);
+        member_links.extend(links);
+        let mut graph = apply_peer_contexts(graph, options)?;
+        // The hoisted importer entries were scaffolding for the passes above; pnpm
+        // never surfaces auto-installed peers as importer deps.
+        remove_auto_installed_peers(&mut graph, &auto_installed);
+        Ok(graph)
+    };
+    let mut graph = if lockfile_per_project {
+        graph.map_projects(bind_peers)?
+    } else {
+        bind_peers(graph)?
+    };
+    crate::resolve::unlink_workspace_members(&mut graph, &member_links);
     Ok(graph)
 }
 

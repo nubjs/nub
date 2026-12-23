@@ -1761,8 +1761,7 @@ Trade-offs to know about before flipping the default:
   so a `false` install re-resolves more aggressively than a shared
   install would.
 - Workspace deps (`workspace:*`) still resolve correctly because
-  the resolver runs once over the whole workspace before lockfile
-  writes are split.
+  the resolver knows every project of the workspace.
 
 ### `peersSuffixMaxLength` {#setting-peerssuffixmaxlength}
 

@@ -207,14 +207,29 @@ fn prune(cwd: &Path, args: &PruneArgs, selected: Option<&BTreeSet<String>>) -> m
     // back to `<modulesDir>/.aube` when unset) so prune lands on the
     // same directory the linker wrote to.
     let aube_dir = super::resolve_virtual_store_dir_for_cwd(cwd);
-    if aube_dir.is_dir() {
-        prune_aube_store(&aube_dir, &allowed_dep_paths, &mut stats)?;
-    }
-
     let modules_dir_of = |importer: &str| match importer {
         "." => cwd.join(&modules_dir_name),
         member => cwd.join(member).join(&modules_dir_name),
     };
+    let dangling_in = |nm: &Path| -> Vec<(String, PathBuf)> {
+        super::install::dangling_commands(nm, &modules_dir_of("."), &aube_dir)
+    };
+    // The root holds what other projects hoist there, so even outside the selection it
+    // loses the links and commands this prune breaks. What was broken before stays.
+    let broken_before: HashSet<PathBuf> = if is_selected(".") {
+        HashSet::new()
+    } else {
+        let nm = modules_dir_of(".");
+        let links = super::install::packages_in(&nm).into_iter();
+        links
+            .filter(|(_, link)| is_dangling_store_symlink(link, aube_dir.file_name()))
+            .chain(dangling_in(&nm))
+            .map(|(_, path)| path)
+            .collect()
+    };
+    if aube_dir.is_dir() {
+        prune_aube_store(&aube_dir, &allowed_dep_paths, &mut stats)?;
+    }
 
     // A hoisted tree nests a package wherever its version conflicts with the
     // one above, so a keep-set of names can't find it. The install recorded
@@ -246,8 +261,6 @@ fn prune(cwd: &Path, args: &PruneArgs, selected: Option<&BTreeSet<String>>) -> m
     // are relative paths like `"packages/app"`.
     let managed = crate::state::managed_modules_dirs(cwd, &modules_dir_name);
     for (importer_path, allowed) in &allowed_top_level {
-        // The root holds what other projects hoist there, so even outside the
-        // selection it loses the links the store sweep broke, and nothing else.
         let allowed = is_selected(importer_path).then_some(allowed);
         if allowed.is_none() && importer_path != "." {
             continue;
@@ -274,11 +287,13 @@ fn prune(cwd: &Path, args: &PruneArgs, selected: Option<&BTreeSet<String>>) -> m
             allowed,
             preserve_leaf.as_deref(),
             aube_dir.file_name(),
+            &broken_before,
             &mut stats,
         )?;
 
-        stats.bins +=
-            super::install::remove_dangling_commands(&nm, &cwd.join(&modules_dir_name), &aube_dir);
+        let mut commands = dangling_in(&nm);
+        commands.retain(|(_, path)| !broken_before.contains(path));
+        stats.bins += super::install::remove_commands(&nm, &commands);
     }
 
     // Summary
@@ -348,7 +363,7 @@ fn prune_aube_store(
 
 /// Walk a `node_modules/` directory and remove top-level entries that
 /// aren't in `allowed`, or only the broken links into the store when that is
-/// `None`. Skips all dotfile/dotdir internals. When
+/// `None`, less those `broken_before`. Skips all dotfile/dotdir internals. When
 /// `preserve_leaf` is `Some`, any entry whose name matches is also
 /// preserved — this is how prune avoids deleting a non-dotfile
 /// `virtualStoreDir` (e.g. `node_modules/vstore`) that sits directly
@@ -358,11 +373,12 @@ fn prune_top_level(
     allowed: Option<&HashSet<String>>,
     preserve_leaf: Option<&std::ffi::OsStr>,
     store_leaf: Option<&std::ffi::OsStr>,
+    broken_before: &HashSet<PathBuf>,
     stats: &mut PruneStats,
 ) -> miette::Result<()> {
     let is_stale = |name: &str, path: &Path| {
         allowed.is_some_and(|allowed| !allowed.contains(name))
-            || is_dangling_store_symlink(path, store_leaf)
+            || is_dangling_store_symlink(path, store_leaf) && !broken_before.contains(path)
     };
     for entry in std::fs::read_dir(nm).into_diagnostic()? {
         let entry = entry.into_diagnostic()?;
