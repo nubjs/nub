@@ -1,7 +1,8 @@
 //! `minimumReleaseAge` and `trustPolicy` for the versions a lockfile holds.
 //! Another run picked those, before the settings were there or without them.
 
-use super::install::settings::{resolve_minimum_release_age, resolve_trust_check};
+use super::install::settings::resolve_trust_check;
+use super::release_age;
 use aube_lockfile::{LocalSource, LockedPackage, LockfileGraph};
 use aube_registry::NetworkMode;
 use aube_resolver::{
@@ -33,9 +34,13 @@ pub(crate) enum LockedPolicy {
 }
 
 impl LockedPolicy {
-    pub(crate) fn resolve(ctx: &ResolveCtx<'_>) -> Self {
-        if !aube_util::engine_context().checks_locked_versions {
-            return Self::Unchecked;
+    pub(crate) fn resolve(ctx: &ResolveCtx<'_>) -> miette::Result<Self> {
+        let engine = aube_util::engine_context();
+        if engine.npm_release_age {
+            return Ok(Self::Trusted);
+        }
+        if !engine.checks_locked_versions {
+            return Ok(Self::Unchecked);
         }
         // Only a limit that somebody set. pnpm checks its built-in day as well,
         // which costs every fresh CI install a request per package, and stops
@@ -46,19 +51,19 @@ impl LockedPolicy {
         };
         let is_limited = resolved::minimum_release_age(&set_by_somebody) != 0;
         if resolved::trust_lockfile(ctx) {
-            return if is_limited {
+            return Ok(if is_limited {
                 Self::Trusted
             } else {
                 Self::Unchecked
-            };
+            });
         }
-        let limit = resolve_minimum_release_age(ctx, None).filter(|_| is_limited);
+        let limit = release_age::resolve(ctx, None)?.filter(|_| is_limited);
         // Nub's own check is for the versions it picks.
         let trust = resolve_trust_check(ctx).filter(|check| check.rules != TrustRules::BuiltIn);
-        match (&limit, &trust) {
+        Ok(match (&limit, &trust) {
             (None, None) => Self::Unchecked,
             _ => Self::Checked { limit, trust },
-        }
+        })
     }
 
     /// Whether the versions stay after the limit has changed.
@@ -202,7 +207,7 @@ impl LockedGate {
         let kept: Option<BTreeSet<String>> =
             result.map(|graph| registry_packages(graph).map(spec).collect());
         let held = |spec: &String| kept.as_ref().is_none_or(|kept| kept.contains(spec));
-        let minutes = check.limit.as_ref().map_or(0, |limit| limit.minutes);
+        let minutes = check.limit.as_ref().map_or(0, |age| age.limit.minutes());
         let failure = findings.failure.as_ref();
         let failure = failure.map_or(String::new(), |failure| format!("\n{failure}"));
         let too_young: Vec<_> = findings
@@ -300,9 +305,17 @@ pub(crate) async fn check_locked_versions(
     locked: &LockfileGraph,
 ) -> miette::Result<()> {
     let mut gate = super::with_settings_ctx(cwd, |ctx| {
-        let policy = LockedPolicy::resolve(ctx);
-        LockedGate::start(&policy, cwd, ctx, network_mode, Some(locked), |_| None)
-    });
+        let policy = LockedPolicy::resolve(ctx)?;
+        let locked = Some(locked);
+        Ok::<_, miette::Report>(LockedGate::start(
+            &policy,
+            cwd,
+            ctx,
+            network_mode,
+            locked,
+            |_| None,
+        ))
+    })?;
     gate.pass(None).await
 }
 

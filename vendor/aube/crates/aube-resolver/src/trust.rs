@@ -17,7 +17,9 @@
 //! pnpm.
 
 use aube_registry::{Attestations, NpmUser, Packument, VersionMetadata, VersionTrustMetadata};
+use aube_util::path_glob::{Dots, PathGlob};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Trust-evidence ranks. Higher is stronger. Variants intentionally do
@@ -346,7 +348,7 @@ impl TrustCheck {
 /// for a highest-wins pick, strictly higher for `pick_lowest`. Unbounded, a
 /// re-pick could climb ABOVE `dist-tags.latest` and hand back a release the
 /// publisher has already moved the tag off, which is the same trap
-/// `pick_version`'s `<=` fallback avoids for a gated `latest`.
+/// `pick_version` avoids for a tag that is too new.
 ///
 /// Two tiers, mirroring [`crate::resolve::vulnerable::prefer_non_vulnerable_pick`]:
 /// a known-vulnerable version is a worse answer than a clean one, but still a
@@ -372,8 +374,8 @@ pub(crate) fn repick_past_downgrade<'a>(
 ) -> Option<&'a VersionMetadata> {
     // Mirror `pick_version`'s dist-tag handling. A bare tag is not a semver
     // range, and a `latest` the gate refused widens to everything at or below
-    // the tag so the scan can reach the release under it — the same widening
-    // `pick_version` does for an age-gated `latest` (#681), which is the shape
+    // the tag so the scan can reach the release under it, much as an age-gated
+    // tag stands for an older version there (#681). `latest` is the shape
     // `dlx` and an unversioned `add` always take. Restricted to `latest`
     // pointing at a STABLE release: every other tag resolves to exactly one
     // version, which has no lower alternative by definition, and a channel
@@ -571,6 +573,8 @@ enum NameMatcher {
     Exact(String),
     Glob(GlobMatcher),
     Any,
+    /// As npm matches a name, whose `*` stops at the `/` of a scope.
+    Npm(Arc<[PathGlob]>),
 }
 
 #[derive(Debug, Clone)]
@@ -618,6 +622,16 @@ impl TrustExcludeRules {
             Ok(version) => self.matches(name, &version),
             Err(_) => self.matches_name_only(name),
         }
+    }
+
+    /// Adds the names and globs of npm's `min-release-age-exclude`. npm turns extended
+    /// globs, comments and negation off, so one written with them exempts nothing.
+    pub fn add_npm_patterns<'p>(&mut self, patterns: impl IntoIterator<Item = &'p str>) {
+        let patterns = patterns.into_iter().filter(|it| !it.contains('('));
+        self.rules.extend(patterns.map(|pattern| TrustExcludeRule {
+            name_matcher: NameMatcher::Npm(PathGlob::alternatives(pattern).into()),
+            version_ranges: None,
+        }));
     }
 
     pub fn with_defaults_and_user_rules(user_rules: Self) -> Self {
@@ -780,6 +794,7 @@ impl NameMatcher {
             Self::Any => true,
             Self::Exact(s) => s == input,
             Self::Glob(g) => g.matches(input),
+            Self::Npm(globs) => globs.iter().any(|glob| glob.is_match(input, Dots::Spelled)),
         }
     }
 }
@@ -1878,10 +1893,34 @@ mod tests {
         assert_eq!(picked.version, "1.20.1");
     }
 
+    /// Measured on npm 11.20 and 12.2, with a list split at its commas.
+    #[test]
+    fn npms_patterns_exempt_the_names_they_match_in_npm() {
+        for (list, exempt) in [
+            ("tool", &["tool"][..]),
+            ("tool,leaf", &["tool", "leaf"]),
+            ("*", &["tool", "leaf"]),
+            ("@acme/*", &["@acme/lib"]),
+            ("t?ol", &["tool"]),
+            ("!leaf", &[]),
+            ("{tool,x}", &[]),
+            ("+(tool)", &[]),
+            ("tool@1.2.0", &[]),
+        ] {
+            let mut rules = TrustExcludeRules::default();
+            rules.add_npm_patterns(list.split(','));
+            let version = node_semver::Version::parse("1.2.0").unwrap();
+            let names = ["tool", "leaf", "@acme/lib"];
+            let found = names
+                .into_iter()
+                .filter(|name| rules.matches(name, &version));
+            assert_eq!(Vec::from_iter(found), exempt, "{list}");
+        }
+    }
+
     /// An unversioned request — `dlx`, a bare `add` — arrives as the literal
     /// range `latest`, which is not semver. It widens to everything at or below
-    /// the tag, exactly as an age-gated `latest` does. A channel tag names one
-    /// version and stays un-widened.
+    /// the tag. A channel tag names one version and stays un-widened.
     #[test]
     fn repick_widens_a_refused_latest_but_not_another_tag() {
         let mut p = packument(

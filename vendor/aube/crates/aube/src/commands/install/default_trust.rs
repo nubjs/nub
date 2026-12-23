@@ -245,26 +245,22 @@ impl DefaultTrustFloor {
         osv_gate_active: bool,
         lockfile_vetted: bool,
         inherited: InheritedPicks,
-    ) -> Self {
+    ) -> miette::Result<Self> {
+        // Before the switch, so that a limit nobody can read stops every install.
+        let limit = crate::commands::release_age::resolve(ctx, mra_cli_minutes)?;
         let enabled = aube_settings::resolved::default_trust(ctx);
         if !enabled {
-            return Self::disabled();
+            return Ok(Self::disabled());
         }
-        let minutes =
-            mra_cli_minutes.unwrap_or_else(|| aube_settings::resolved::minimum_release_age(ctx));
-        let age_cutoff = aube_resolver::MinimumReleaseAge {
-            minutes,
-            ..Default::default()
-        }
-        .cutoff();
-        Self {
+        let age_cutoff = limit.and_then(|limit| limit.cutoff());
+        Ok(Self {
             enabled,
             osv_gate_active,
             lockfile_vetted,
             inherited,
             age_cutoff,
             last_install: BTreeSet::new(),
-        }
+        })
     }
 
     /// Cheap pre-check: could this floor trust *anything*? Lets the
@@ -819,7 +815,7 @@ mod tests {
             lockfile_vetted: false,
             inherited: InheritedPicks::FromPriorLockfile(HashSet::new()),
             age_cutoff: aube_resolver::MinimumReleaseAge {
-                minutes: 1440,
+                limit: aube_resolver::AgeLimit::Minutes(1440),
                 ..Default::default()
             }
             .cutoff(),
@@ -875,7 +871,7 @@ mod tests {
         minutes: u64,
     ) -> BTreeMap<String, String> {
         let published = aube_resolver::MinimumReleaseAge {
-            minutes,
+            limit: aube_resolver::AgeLimit::Minutes(minutes),
             ..Default::default()
         }
         .cutoff()

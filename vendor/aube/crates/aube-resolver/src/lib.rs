@@ -64,7 +64,7 @@ pub use trust::{
 };
 pub use trust::{PackageVersionPolicy, TrustEvidence, TrustExcludeParseError, TrustExcludeRules};
 pub use types::{
-    DependencyPolicy, MinimumReleaseAge, PackageExtension, Pick, Picks, ReadPackageHook,
+    AgeLimit, DependencyPolicy, MinimumReleaseAge, PackageExtension, Pick, Picks, ReadPackageHook,
     ResolutionMode, ResolvedPackage,
 };
 
@@ -240,6 +240,8 @@ pub struct Resolver {
     missing_integrity_read: bool,
     /// See [`Resolver::with_preferred_versions`].
     preferred_versions: BTreeMap<String, Vec<String>>,
+    /// See [`Resolver::with_kept_versions`].
+    kept_versions: BTreeMap<String, Vec<String>>,
     /// See [`Resolver::with_manifest_preferences`].
     manifest_specifiers: BTreeMap<String, Vec<String>>,
     /// See [`Resolver::with_highest_preferred_version`].

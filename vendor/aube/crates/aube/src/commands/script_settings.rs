@@ -232,7 +232,10 @@ fn checkout_env(
         ),
         (
             "minimum_release_age",
-            resolved::minimum_release_age_explicit(&set).map(|minutes| minutes.to_string()),
+            // In Nub's words, because the checkout can be another package manager's.
+            // The install itself refuses a limit that can't be read.
+            (super::release_age::set_by_somebody(&set).ok().flatten())
+                .map(|limit| limit.minutes().to_string()),
         ),
         (
             "minimum_release_age_exclude",

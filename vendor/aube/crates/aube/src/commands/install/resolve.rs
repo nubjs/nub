@@ -330,7 +330,7 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
             cache_full_packuments: true,
         },
         read_package_hook,
-    )
+    )?
     .with_missing_integrity_read(mode == FrozenMode::No)
     .with_picks(picks.clone());
     let mut graph = if has_workspace {

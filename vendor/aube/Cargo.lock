@@ -258,6 +258,7 @@ dependencies = [
  "glob",
  "hex",
  "is_ci",
+ "jiff",
  "libc",
  "miette",
  "mimalloc",

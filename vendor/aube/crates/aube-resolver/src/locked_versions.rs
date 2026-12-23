@@ -522,7 +522,7 @@ mod tests {
             cache_dir: dir.join("cache"),
             store: Some(Arc::new(Store::at(dir.join("store/files")))),
             limit: Some(MinimumReleaseAge {
-                minutes: 1440,
+                limit: crate::AgeLimit::Minutes(1440),
                 ..Default::default()
             }),
             trust: None,

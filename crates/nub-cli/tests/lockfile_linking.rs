@@ -43,6 +43,8 @@ struct Package {
     deprecated: bool,
     /// When it was published, if that isn't at the start of 2020.
     published: &'static str,
+    /// The dist-tag that names it. `latest` names the last version otherwise.
+    tag: &'static str,
     /// What the registry has on who published it: `publisher`, `provenance` and
     /// `approver`.
     evidence: &'static [&'static str],
@@ -198,9 +200,16 @@ impl Registry {
         );
         for (name, versions) in packuments {
             let latest = versions.keys().next_back().unwrap().clone();
+            let mut tags = json!({ "latest": latest });
+            for pkg in packages.iter().filter(|pkg| !pkg.tag.is_empty()) {
+                let (tagged, version) = split(pkg.spec);
+                if tagged == name {
+                    tags[pkg.tag] = version.into();
+                }
+            }
             let packument = json!({
                 "name": name,
-                "dist-tags": { "latest": latest },
+                "dist-tags": tags,
                 "versions": versions,
                 "time": times[name],
             });
@@ -8231,6 +8240,11 @@ fn a_git_dependency_is_prepared_with_the_settings_its_projects_manager_hands_on(
     let error = aged("aged-10", "pnpm@10.34.10").nub_fails(&["install", "--no-frozen-lockfile"]);
     assert!(error.contains("NO_MATURE_MATCHING_VERSION"), "{error}");
     aged("aged-11", "pnpm@11.29.1").nub(&["install", "--no-frozen-lockfile"]);
+    let dated = project("dated", "npm@11.20.0", "");
+    let npmrc = dated.read(".npmrc") + "before=2019-01-01\n";
+    dated.write(".npmrc", &npmrc);
+    let error = dated.nub_fails(&["install", "--no-frozen-lockfile"]);
+    assert!(error.contains("NO_MATURE_MATCHING_VERSION"), "{error}");
 
     for (home, manager, lockfile) in [
         ("npm", "npm@11.20.0", "package-lock.json"),
@@ -12620,4 +12634,181 @@ fn an_npm_project_downloads_from_its_registry_what_the_lockfile_has_on_another()
     pnpm.write("pnpm-lock.yaml", &lockfile.replace(integrity, &recorded));
     let error = pnpm.nub_fails(&["install", "--frozen-lockfile"]);
     assert!(error.contains("old.invalid"), "{error}");
+}
+
+/// `published` early in 2020 or at the start of 2021. [`SUMMER_2020`] is between them.
+fn releases(old: &[&'static str], new: &[&'static str]) -> Vec<Package> {
+    let new = new.iter().map(|spec| (*spec, "2021-01-01T00:00:00.000Z"));
+    let all = old.iter().map(|spec| (*spec, "")).chain(new);
+    all.map(|(spec, published)| Package {
+        spec,
+        published,
+        ..Default::default()
+    })
+    .collect()
+}
+
+const SUMMER_2020: &str = "before=2020-06-01\n";
+
+fn minutes_since_summer_2020() -> u64 {
+    let summer = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_590_969_600);
+    summer.elapsed().unwrap().as_secs() / 60
+}
+
+/// npm's `before`, `min-release-age` and `min-release-age-exclude` hold in an npm project
+/// and nowhere else. Measured on npm 11.20 and 12.2.
+#[test]
+fn an_npm_project_has_npms_limit_on_the_age_of_a_release() {
+    let mut packages = releases(
+        &["leaf@1.0.0", "other@1.0.0"],
+        &["leaf@1.1.0", "other@1.1.0"],
+    );
+    packages[1].dependencies = &["leaf@^1.0.0"];
+    packages[3].dependencies = &["leaf@^1.0.0"];
+    let registry = Registry::start(&packages);
+    let project = |home: &str, manager: &str, npmrc: &str, user: &str| {
+        let project = registry.project_at_home(home);
+        let manifest = json!({ "name": "app", "version": "1.0.0", "packageManager": manager,
+            "dependencies": { "other": "^1.0.0" } });
+        project.write("package.json", &manifest.to_string());
+        let npmrc = project.read(".npmrc") + npmrc;
+        project.write(".npmrc", &npmrc);
+        std::fs::write(project.home.join(".npmrc"), user).unwrap();
+        project
+    };
+    let versions = |project: &Project| {
+        let other = found_from(&project.dir, "other");
+        let leaf = found_from(&other, "leaf");
+        [version_at(&other), version_at(&leaf)]
+    };
+    let (old, new) = (["1.0.0"; 2], ["1.1.0"; 2]);
+    let ages = "min-release-age=36500\nmin-release-age-exclude=other";
+    let excluded = format!("{ages},l*\n");
+    let npm = "npm@11.20.0";
+    let resolve = &["install", "--no-frozen-lockfile"];
+    for (home, manager, npmrc, user, expected) in [
+        ("none", npm, "", "", new),
+        ("before", npm, SUMMER_2020, "", old),
+        ("user", npm, "", SUMMER_2020, old),
+        ("null", npm, "before=null\n", SUMMER_2020, new),
+        ("excluded", npm, &excluded, "", new),
+        ("pnpm", "pnpm@11.29.1", SUMMER_2020, "", new),
+        ("bun", "bun@1.4.0", SUMMER_2020, "", new),
+    ] {
+        let project = project(home, manager, npmrc, user);
+        project.nub(resolve);
+        assert_eq!(versions(&project), expected, "{home}");
+    }
+    for (home, npmrc, error) in [
+        ("age", format!("{ages}\n"), "36500 day(s)"),
+        ("unit", "min-release-age=7d\n".into(), "min-release-age=7d"),
+        ("word", "before=yesterday\n".into(), "before=yesterday"),
+    ] {
+        let stderr = project(home, npm, &npmrc, "").nub_fails(resolve);
+        assert!(one_line(&stderr).contains(error), "{home}: {stderr}");
+    }
+
+    // npm holds a version it picks to the limit, never one the lockfile has.
+    let own = format!("minimumReleaseAge={}\n", minutes_since_summer_2020());
+    for (home, npmrc, args, expected) in [
+        ("own", own.as_str(), &["install"][..], new),
+        ("changed", SUMMER_2020, &["install"], new),
+        ("resolved", SUMMER_2020, resolve, new),
+        ("deduped", SUMMER_2020, &["dedupe"], new),
+        ("one", SUMMER_2020, &["update", "other"], new),
+        ("all", SUMMER_2020, &["update"], old),
+    ] {
+        let project = project(home, npm, "", "");
+        project.nub(resolve);
+        project.write(".npmrc", &(project.read(".npmrc") + npmrc));
+        project.nub_outside_ci(args);
+        assert_eq!(versions(&project), expected, "{home}");
+    }
+}
+
+/// What a tag stands for while its version is too new, see `aube_util::TagStandIn`.
+#[test]
+fn a_tag_that_is_too_new_stands_for_what_the_projects_manager_takes() {
+    let old =
+        ["1.0.0", "1.1.0", "1.5.0", "2.0.0-beta.1"].map(|v| format!("lib@{v}").leak() as &str);
+    let mut packages = releases(&old, &["lib@2.0.0"]);
+    packages[1].tag = "latest";
+    packages[4].tag = "next";
+    packages.extend(releases(&["new@1.1.0", "new@2.0.0-beta.1"], &["new@2.0.0"]));
+    let registry = Registry::start(&packages);
+    let limit = format!("--minimum-release-age={}m", minutes_since_summer_2020());
+    for (manager, next, latest) in [
+        ("npm@11.20.0", Some("^1.1.0"), "^1.1.0"),
+        ("pnpm@10.34.10", None, "^1.1.0"),
+        ("pnpm@11.28.2", None, "^1.1.0"),
+        ("pnpm@11.29.1", Some("2.0.0-beta.1"), "2.0.0-beta.1"),
+        ("bun@1.4.0", Some("^1.5.0"), "^1.1.0"),
+        ("nub@0.12.0", Some("^1.5.0"), "^1.1.0"),
+        ("", Some("^1.5.0"), "^1.1.0"),
+    ] {
+        for (package, saved) in [("lib@next", next), ("new", Some(latest))] {
+            let project = registry.project();
+            let mut manifest = json!({ "name": "app", "version": "1.0.0" });
+            if !manager.is_empty() {
+                manifest["packageManager"] = manager.into();
+            }
+            project.write("package.json", &manifest.to_string());
+            let args = ["add", package, &limit];
+            let case = format!("{manager}, {package}");
+            let Some(saved) = saved else {
+                let error = project.nub_fails(&args);
+                assert!(
+                    error.contains("NO_MATURE_MATCHING_VERSION"),
+                    "{case}: {error}"
+                );
+                continue;
+            };
+            project.nub(&args);
+            let manifest: Value = serde_json::from_str(&project.read("package.json")).unwrap();
+            let name = package.trim_end_matches("@next");
+            assert_eq!(manifest["dependencies"], json!({ name: saved }), "{case}");
+            assert_eq!(
+                version_at(&found_from(&project.dir, name)),
+                saved.trim_start_matches('^'),
+                "{case}"
+            );
+        }
+    }
+}
+
+/// pnpm before 12 updates a git dependency that is added again, also where a catalog has it.
+#[test]
+fn a_git_dependency_of_a_catalog_is_fetched_anew_when_it_is_added_again() {
+    let registry = Registry::start(&[]);
+    let manifest = r#"{ "name": "lib", "version": "1.0.0" }"#;
+    let files = [
+        ("package.json", manifest),
+        ("index.js", "module.exports = 'old'"),
+    ];
+    for (pnpm, expected) in [("11.29.1", "new"), ("12.30.1", "old")] {
+        let url = registry.repository(&format!("lib-{pnpm}"), &files);
+        let project = registry.project_at_home(pnpm);
+        let manifest = json!({ "name": "app", "packageManager": format!("pnpm@{pnpm}"),
+            "dependencies": { "lib": "catalog:" } });
+        project.write("package.json", &manifest.to_string());
+        let yaml = format!("catalogMode: prefer\ncatalog:\n  lib: {url}\n");
+        project.write("pnpm-workspace.yaml", &yaml);
+        project.nub(&["install", "--no-frozen-lockfile"]);
+        assert_eq!(project.load("lib"), "old", "{pnpm}");
+
+        let repo = registry.root.join(format!("lib-{pnpm}"));
+        std::fs::write(repo.join("index.js"), "module.exports = 'new'").unwrap();
+        git(&repo, &registry.root.join("gitconfig"), "commit -qam new");
+        project.nub(&["install", "--no-frozen-lockfile"]);
+        assert_eq!(project.load("lib"), "old", "{pnpm}");
+        project.nub(&["add", &format!("lib@{url}")]);
+        assert_eq!(project.load("lib"), expected, "{pnpm}");
+        assert_eq!(project.read("pnpm-workspace.yaml"), yaml, "{pnpm}");
+        let manifest: Value = serde_json::from_str(&project.read("package.json")).unwrap();
+        assert_eq!(
+            manifest["dependencies"],
+            json!({ "lib": "catalog:" }),
+            "{pnpm}"
+        );
+    }
 }

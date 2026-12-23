@@ -843,7 +843,7 @@ pub(crate) fn build_resolver(
     // install; empty under any non-pnpm posture.
     let named_registries = super::discover_named_registries(cwd);
     let dependency_policy = install::resolve_dependency_policy(manifest, &ctx)?;
-    Ok(install::configure_resolver(
+    install::configure_resolver(
         aube_resolver::Resolver::new(std::sync::Arc::new(make_client(cwd))),
         cwd,
         manifest,
@@ -865,7 +865,7 @@ pub(crate) fn build_resolver(
             cache_full_packuments: false,
         },
         None,
-    ))
+    )
 }
 
 /// Declaration-aware lockfile-kind resolution for `cwd`, collapsed to

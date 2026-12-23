@@ -273,7 +273,7 @@ pub(super) async fn update_manifest_for_add(
         // does: dist-tag adds and `--save-exact` pin a concrete
         // version here, and a pinned fresh version would sail past
         // the resolver's gate via its lenient exact-range fallback.
-        let minimum_release_age = crate::commands::install::resolve_minimum_release_age(ctx, None);
+        let minimum_release_age = crate::commands::release_age::resolve(ctx, None);
         let registry_supports_time_field =
             aube_settings::resolved::registry_supports_time_field(ctx);
         let cache_dir = crate::commands::resolved_cache_dir_with_ctx(cwd, ctx);
@@ -296,6 +296,7 @@ pub(super) async fn update_manifest_for_add(
             crate::commands::plain_ranges(ctx),
         )
     });
+    let minimum_release_age = minimum_release_age?;
     let save_types = opts.save_types.unwrap_or(save_types);
     let mut catalogs = opts.catalogs(cwd)?;
     let manifest_path = cwd.join("package.json");
@@ -530,10 +531,10 @@ pub(super) async fn update_manifest_for_add(
     for request in &parsed {
         let spec = &request.spec;
         let misses = |packument: &aube_registry::Packument| {
-            let range = untagged_range(spec, packument);
+            let (name, range) = (&spec.name, &spec.range);
             let age = minimum_release_age.as_ref();
             matches!(
-                aube_resolver::pick_direct_version(packument, &spec.name, &range, age, None, false),
+                aube_resolver::pick_direct_version(packument, name, range, age, None, false),
                 aube_resolver::PickResult::NoMatch
             )
         };
@@ -627,7 +628,7 @@ pub(super) async fn update_manifest_for_add(
             aube_resolver::pick_direct_version(
                 packument,
                 &spec.name,
-                &untagged_range(spec, packument),
+                &spec.range,
                 minimum_release_age.as_ref(),
                 locked,
                 lowest,
@@ -696,8 +697,6 @@ pub(super) async fn update_manifest_for_add(
             format!("Resolving {}@{}...", spec.name, spec.range),
         );
 
-        let effective_range = untagged_range(spec, packument);
-
         let asked = if is_tag(packument) {
             Asked::Tag
         } else if request.agreed {
@@ -710,67 +709,23 @@ pub(super) async fn update_manifest_for_add(
         // dist-tags, `minimumReleaseAgeExclude` and the strict or lenient age gate.
         let resolved_version = match registry_pick(packument) {
             aube_resolver::PickResult::Found(meta) => meta.version.clone(),
-            // An age the registry gave us no way to check is a different
-            // refusal from a release that is genuinely too new (#581), and
-            // `minimumReleaseAgeStrict=false` is not offered for it: loosening
-            // strictness would take the newest matching version with no age
-            // evidence at all. Mirrors the resolver's split so `add` and a
-            // full install report the same failure the same way.
-            aube_resolver::PickResult::AgeGated(aube_resolver::AgeGateCause::Undeterminable) => {
-                return Err(miette!(
-                    code = aube_codes::errors::ERR_AUBE_RELEASE_AGE_MISSING_TIME,
-                    help = format!(
-                        "the minimumReleaseAge window is checked against the registry's `time` \
-                         metadata, which omits these versions — no window would admit them\n\
-                         to proceed: unset `registry-supports-time-field` if it is on (it \
-                         suppresses the full-packument fetch that carries `time`), check the \
-                         registry config in .npmrc, add `{}` to `minimumReleaseAgeExclude`, or \
-                         set `minimumReleaseAge=0` to turn the window off for this project \
-                         (`--minimum-release-age=0` for this run alone)",
-                        spec.name
-                    ),
-                    "cannot check the publish age of {}@{effective_range} — the registry served no publish time for any matching version",
-                    spec.name,
-                ));
-            }
-            aube_resolver::PickResult::AgeGated(aube_resolver::AgeGateCause::TooNew) => {
-                // Only reachable in strict mode today (the lenient pick
-                // falls back instead), but derive the label anyway so a
-                // future lenient AgeGated path can't print a lie.
-                let (minutes, strict) = minimum_release_age
-                    .as_ref()
-                    .map_or((0, false), |m| (m.minutes, m.strict));
-                // Same remedies the resolver's `format_age_gate_help` offers on
-                // the install path — `add` used to send the user away with no
-                // way out at all.
-                return Err(miette!(
-                    code = aube_codes::errors::ERR_AUBE_NO_MATURE_MATCHING_VERSION,
-                    // `spec.name` is already the REGISTRY identity here — an
-                    // aliased add carries the user-facing key in `spec.alias`
-                    // and writes `npm:{spec.name}@…` to the manifest — so it is
-                    // the right thing to name in an exclude remedy, unlike the
-                    // resolver's `task.name` (see `AgeGateDetails::registry_name`).
-                    help = format!(
-                        "to bypass for this run: `--minimum-release-age=<duration>` to shorten \
-                         the window (`0` turns it off), or \
-                         `--minimum-release-age-exclude={0}` to exempt just this package\n\
-                         to bypass persistently: shorten `minimumReleaseAge` in .npmrc (`0` \
-                         turns it off), or add `{0}` to `minimumReleaseAgeExclude`",
-                        spec.name
-                    ),
-                    "no version of {} matching {effective_range} is older than {minutes} minute(s){}",
-                    spec.name,
-                    if strict {
-                        " (minimumReleaseAgeStrict=true)"
-                    } else {
-                        ""
-                    },
-                ));
+            // The resolver's own refusal, so `add` and a full install report the same
+            // failure the same way. `spec.name` is the registry's name, an alias being in
+            // `spec.alias`, so it is the one to exclude.
+            aube_resolver::PickResult::AgeGated(cause) => {
+                let limit = minimum_release_age.as_ref().map(|age| age.limit);
+                return Err(miette::Report::new(aube_resolver::Error::age_gated(
+                    &spec.name,
+                    &spec.range,
+                    cause,
+                    limit.unwrap_or(aube_resolver::AgeLimit::Minutes(0)),
+                )));
             }
             aube_resolver::PickResult::NoMatch => {
                 return Err(miette!(
-                    "no version of {} matches {effective_range}",
-                    spec.name
+                    "no version of {} matches {}",
+                    spec.name,
+                    spec.range
                 ));
             }
         };
@@ -1179,22 +1134,6 @@ async fn fetch_to_pick(
             fallback.map_err(|_| primary_err)
         }
         Err(primary_err) => Err(primary_err),
-    }
-}
-
-/// Resolve non-`latest` dist-tags to their tagged version: like
-/// exact pins, they're a deliberate user override (strict mode
-/// still refuses a gated one). `latest` passes through
-/// verbatim so `pick_version` can widen it (#681): a gated
-/// `latest` steers to the newest release clearing the
-/// minimumReleaseAge cutoff at or below the tag, and a mature one
-/// keeps the plain dist-tag preference. A `latest` pointing at a
-/// prerelease is refused rather than widened, like any other
-/// channel tag.
-fn untagged_range(spec: &ParsedPkgSpec, packument: &aube_registry::Packument) -> String {
-    match packument.dist_tags.get(&spec.range) {
-        Some(tagged) if spec.range != "latest" => tagged.clone(),
-        _ => spec.range.clone(),
     }
 }
 

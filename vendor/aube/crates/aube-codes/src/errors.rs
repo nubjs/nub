@@ -31,6 +31,7 @@ pub const ERR_AUBE_NO_MATCHING_VERSION: &str = "ERR_AUBE_NO_MATCHING_VERSION";
 pub const ERR_AUBE_NO_MATURE_MATCHING_VERSION: &str = "ERR_AUBE_NO_MATURE_MATCHING_VERSION";
 pub const ERR_AUBE_RELEASE_AGE_MISSING_TIME: &str = "ERR_AUBE_RELEASE_AGE_MISSING_TIME";
 pub const ERR_AUBE_MINIMUM_RELEASE_AGE_VIOLATION: &str = "ERR_AUBE_MINIMUM_RELEASE_AGE_VIOLATION";
+pub const ERR_AUBE_INVALID_RELEASE_AGE: &str = "ERR_AUBE_INVALID_RELEASE_AGE";
 pub const ERR_AUBE_REGISTRY_ERROR: &str = "ERR_AUBE_REGISTRY_ERROR";
 pub const ERR_AUBE_UNKNOWN_CATALOG: &str = "ERR_AUBE_UNKNOWN_CATALOG";
 pub const ERR_AUBE_UNKNOWN_CATALOG_ENTRY: &str = "ERR_AUBE_UNKNOWN_CATALOG_ENTRY";
@@ -283,6 +284,12 @@ pub const ALL: &[CodeMeta] = &[
         category: category::RESOLVER,
         description: "The lockfile holds a version that is younger than `minimumReleaseAge`, or whose publish time can't be found. `minimumReleaseAgeExclude` lets a package in, and `trustLockfile` skips the check.",
         exit_code: Some(29),
+    },
+    CodeMeta {
+        name: ERR_AUBE_INVALID_RELEASE_AGE,
+        category: category::RESOLVER,
+        description: "In an npm project, `min-release-age` isn't a number or `before` isn't a date.",
+        exit_code: None,
     },
     CodeMeta {
         name: ERR_AUBE_BLOCKED_EXOTIC_SUBDEP,

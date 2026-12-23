@@ -57,6 +57,7 @@ pub enum Dots {
 }
 
 /// A path pattern with no braces left in it.
+#[derive(Debug)]
 pub struct PathGlob {
     pub segments: Vec<Segment>,
 }

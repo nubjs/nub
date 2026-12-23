@@ -1271,7 +1271,7 @@ impl<'a> ResolveDriver<'a> {
             cutoff,
             None,
             age.is_none_or(|age| age.strict),
-            |version, _| age.is_some_and(|age| age.exclude.excludes(name, version)),
+            |version, parsed| age.is_some_and(|age| age.exempts(name, version, parsed)),
         );
         let PickResult::Found(picked) = pick else {
             return true;
@@ -1573,19 +1573,11 @@ impl<'a> ResolveDriver<'a> {
         // sibling (`check_no_downgrade`) key on. Reuses an already-parsed
         // version when the caller has one, falling back to a name-only
         // match for unparseable versions.
-        let mra_exclude = self
-            .resolver
-            .minimum_release_age
-            .as_ref()
-            .map(|m| &m.exclude);
+        let kept = self.resolver.kept_versions.get(&registry_name);
+        let age = self.resolver.minimum_release_age.as_ref();
         let is_age_exempt = |ver: &str, parsed: Option<&node_semver::Version>| {
-            mra_exclude.is_some_and(|ex| match parsed {
-                Some(v) => ex.matches(&registry_name, v),
-                None => match node_semver::Version::parse(ver) {
-                    Ok(v) => ex.matches(&registry_name, &v),
-                    Err(_) => ex.matches_name_only(&registry_name),
-                },
-            })
+            kept.is_some_and(|kept| kept.iter().any(|version| version == ver))
+                || age.is_some_and(|age| age.exempts(&registry_name, ver, parsed))
         };
         let selected_pick = loop {
             let packument = self.resolver.cache.get(&registry_name).ok_or_else(|| {
@@ -1801,9 +1793,7 @@ impl<'a> ResolveDriver<'a> {
                         }
                         (Some(mra), AgeGateCause::TooNew) => {
                             return Err(Error::AgeGate(Box::new(error::build_age_gate(
-                                &task,
-                                packument,
-                                mra.minutes,
+                                &task, packument, mra.limit,
                             ))));
                         }
                         (None, _) => {
@@ -2010,11 +2000,10 @@ impl<'a> ResolveDriver<'a> {
         let mut picked_owned = picked_ref.clone();
         let picked_publish_time = packument.time.get(&picked_ref.version).cloned();
 
-        // Gate-steered `latest` (#681). `pick_version` widens a `latest` the
-        // cutoff blocks to `<=dist-tags.latest`, so a pick below the tag is
-        // the newest release that cleared the window. Surface it: `dlx`
-        // deletes its scratch project, so this is the only trace that the
-        // tool which ran is not the one the user asked for.
+        // A tag the gate steered to an older version (#681, see
+        // `aube_util::TagStandIn`). Surface it: `dlx` deletes its scratch
+        // project, so this is the only trace that the tool which ran is not
+        // the one the user asked for.
         //
         // Keyed on `minimum_release_age` being configured at all, NOT on
         // `age_gate_cutoff` — that field is deliberately `None` in strict
@@ -2026,21 +2015,19 @@ impl<'a> ResolveDriver<'a> {
         //
         // Root deps only. The notice answers "which version of the thing I
         // asked for am I getting"; a transitive dep that happens to declare a
-        // `latest` range is the resolver doing its job and not something the
-        // caller named.
+        // tag is the resolver doing its job and not something the caller named.
         if self.resolver.minimum_release_age.is_some()
             && task.is_root
-            && task.range == "latest"
-            && let Some(latest) = packument.dist_tags.get("latest")
-            && latest != &picked_ref.version
-            // The trust gate can move a pick below `latest` too, and this
-            // notice names `minimumReleaseAge` by wording. Fire it only when
-            // `latest` genuinely fails the age cutoff, so a trust re-pick does
+            && let Some(tagged) = packument.dist_tags.get(&task.range)
+            && tagged != &picked_ref.version
+            // The trust gate can move a pick below the tag too, and this
+            // notice names the release-age limit. Fire it only when
+            // the tag genuinely fails the age cutoff, so a trust re-pick does
             // not get reported as an age-gate fallback.
             && !crate::semver_util::version_clears_cutoff(
                 packument,
-                latest,
-                if is_age_exempt(latest, None) {
+                tagged,
+                if is_age_exempt(tagged, None) {
                     exempt_cutoff
                 } else {
                     cutoff_for_pkg
@@ -2048,7 +2035,7 @@ impl<'a> ResolveDriver<'a> {
                 strict,
             )
         {
-            aube_util::record_age_gate_downgrade(task.registry_name(), &picked_ref.version, latest);
+            aube_util::record_age_gate_downgrade(task.registry_name(), &picked_ref.version, tagged);
         }
         // Skip the readPackage hook entirely for a `(name, version)`
         // pair we've already fully processed via a prior task. The

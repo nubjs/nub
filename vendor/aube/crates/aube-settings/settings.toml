@@ -404,6 +404,50 @@ managedPolicy = "trueWins"
 explicitAccessor = true
 examples = []
 
+[before]
+description = "npm's `before`: install only versions published by this date."
+type = "string"
+default = "undefined"
+docs = """
+Read in an npm project, where it takes the place of npm's
+`min-release-age` in the same file. A day (`2026-12-01`), or a time
+(`2026-12-01T10:00:00Z`), which is a local one without an offset.
+`minimumReleaseAge` in the same file or a nearer one wins.
+"""
+sources.cli = []
+sources.env = ["npm_config_before", "NPM_CONFIG_BEFORE"]
+sources.npmrc = ["before"]
+npmShared = true
+examples = []
+
+[minReleaseAge]
+description = "npm's `min-release-age`: delay installation of newly published versions (days)."
+type = "string"
+default = "undefined"
+docs = """
+Read in an npm project, in days as npm does. `0` turns the limit off.
+`minimumReleaseAge` in the same file or a nearer one wins.
+"""
+sources.cli = []
+sources.env = ["npm_config_min_release_age", "NPM_CONFIG_MIN_RELEASE_AGE"]
+sources.npmrc = ["min-release-age"]
+npmShared = true
+examples = []
+
+[minReleaseAgeExclude]
+description = "npm's `min-release-age-exclude`: packages exempt from the release-age limit."
+type = "list<string>"
+default = "undefined"
+docs = """
+Read in an npm project, in addition to `minimumReleaseAgeExclude`. Each
+entry is a name or a glob, in which `*` stops at the `/` of a scope.
+"""
+sources.cli = []
+sources.env = ["npm_config_min_release_age_exclude", "NPM_CONFIG_MIN_RELEASE_AGE_EXCLUDE"]
+sources.npmrc = ["min-release-age-exclude"]
+npmShared = true
+examples = []
+
 [trustLockfile]
 description = "Install the versions in the lockfile without checking their age or trust evidence."
 type = "bool"

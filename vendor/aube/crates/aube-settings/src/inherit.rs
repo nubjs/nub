@@ -23,7 +23,7 @@ pub enum Heir {
 /// that names a project file does worse than nothing in a scratch project:
 /// installing into the project's `virtualStoreDir` removes every package the
 /// scratch project does not use.
-const INHERITED: [&str; 38] = [
+const INHERITED: [&str; 41] = [
     // How to reach a registry.
     "fetchMinSpeedKiBps",
     "fetchRetries",
@@ -48,10 +48,13 @@ const INHERITED: [&str; 38] = [
     "advisoryCheck",
     "advisoryCheckEveryInstall",
     "advisoryCheckOnInstall",
+    "before",
     "blockExoticSubdeps",
     "ignoreScripts",
     "jailBuildExclusions",
     "jailBuilds",
+    "minReleaseAge",
+    "minReleaseAgeExclude",
     "minimumReleaseAge",
     "minimumReleaseAgeExclude",
     "minimumReleaseAgeStrict",

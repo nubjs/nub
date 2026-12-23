@@ -90,7 +90,9 @@ use aube_lockfile::LockfileKind;
 use aube_manifest::workspace::WorkspaceRule;
 use aube_util::overrides::OverrideSelection;
 use aube_util::pkg::{MemberPick, PlainRanges};
-use aube_util::{AddConvention, CheckoutSettings, PeerHoisting, PnpmSettings, WorkspaceMembership};
+use aube_util::{
+    AddConvention, CheckoutSettings, PeerHoisting, PnpmSettings, TagStandIn, WorkspaceMembership,
+};
 
 /// Serializes tests that touch the process-global engine state — the
 /// `aube_util` embedder profile (`set_embedder`, set-once) and the
@@ -2946,6 +2948,17 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         }
         _ => pnpm_10_or_older || pnpm_predates((11, 28, 0)),
     };
+    // Nub limits the age by default, so by pnpm's rule a project that set nothing
+    // would get a prerelease of a major that came out today.
+    let tag_stand_in = match &surface {
+        ConfigSurface::NonPnpmCompat { role: "npm", .. } => TagStandIn::Npm,
+        ConfigSurface::NonPnpmCompat { role: "bun", .. } | ConfigSurface::NubIdentity(_) => {
+            TagStandIn::Bun
+        }
+        ConfigSurface::NonPnpmCompat { .. } => TagStandIn::Yarn,
+        _ if pnpm_10_or_older || pnpm_predates((11, 28, 3)) => TagStandIn::Pnpm10,
+        ConfigSurface::PnpmOrFresh => TagStandIn::Pnpm,
+    };
     let pnpm_settings = if pnpm_v11_incumbent {
         PnpmSettings::Workspace
     } else if pnpm_predates((10, 5, 0)) {
@@ -3040,6 +3053,7 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         c.peer_hoisting = peer_hoisting;
         c.checkout_settings = checkout_settings;
         c.takes_deprecated_latest = takes_deprecated_latest;
+        c.tag_stand_in = tag_stand_in;
         c.records_ssh_git_remote = !pnpm_12_or_newer;
         c.pins_github_tag_ids =
             matches!(&surface, ConfigSurface::NonPnpmCompat { role: "bun", .. });
@@ -3084,8 +3098,9 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         c.synthetic_project_npmrc_entries = bunfig.project;
         c.synthetic_npmrc_wins = bunfig_wins;
         c.add_convention = add_convention;
-        c.replaces_registry_host =
-            matches!(&surface, ConfigSurface::NonPnpmCompat { role: "npm", .. });
+        let is_npm = matches!(&surface, ConfigSurface::NonPnpmCompat { role: "npm", .. });
+        c.replaces_registry_host = is_npm;
+        c.npm_release_age = is_npm;
         // pnpm's `namedRegistries` alias routing is a pnpm-compat surface, so it
         // engages under the same posture as the pnpm-branded config reads
         // (pnpm incumbent or fresh nub-as-pnpm-drop-in). Distinct EngineContext

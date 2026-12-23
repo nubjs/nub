@@ -102,6 +102,7 @@ tempfile = "3"
 diffy = { workspace = true }
 libc = { workspace = true }
 pathdiff = "0.2"
+jiff = "0.2"
 is_ci = "1"
 ci_info = "0.14"
 pluralizer = "0.5"

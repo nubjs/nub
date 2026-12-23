@@ -99,42 +99,6 @@ fn map_resolution_mode(
     }
 }
 
-/// Resolve the effective `minimumReleaseAge` configuration from a
-/// pre-built resolve context. Every lookup goes through the
-/// build-time-generated typed accessors in `aube_settings::resolved`
-/// — `.npmrc` first, then `pnpm-workspace.yaml`. CLI override
-/// (currently always `None`, no flag yet) wins over both.
-pub(crate) fn resolve_minimum_release_age(
-    ctx: &aube_settings::ResolveCtx<'_>,
-    cli_minutes: Option<u64>,
-) -> Option<aube_resolver::MinimumReleaseAge> {
-    let minutes = cli_minutes.unwrap_or_else(|| aube_settings::resolved::minimum_release_age(ctx));
-    if minutes == 0 {
-        return None;
-    }
-    // Parse pattern-by-pattern (bare names, `*` name globs, exact-version
-    // unions) so one malformed entry doesn't silently drop the rest and
-    // weaken the gate. Same engine pnpm uses for both exclude settings.
-    let (exclude, parse_errors) = aube_resolver::PackageVersionPolicy::parse_lossy(
-        aube_settings::resolved::minimum_release_age_exclude(ctx).unwrap_or_default(),
-    );
-    for err in parse_errors {
-        tracing::warn!(
-            code = aube_codes::warnings::WARN_AUBE_INVALID_MINIMUM_RELEASE_AGE_EXCLUDE,
-            error = %err,
-            "ignoring malformed minimumReleaseAgeExclude entry"
-        );
-    }
-    // `paranoid=true` forces the gate to be hard, not advisory.
-    let strict = aube_settings::resolved::minimum_release_age_strict(ctx)
-        || aube_settings::resolved::paranoid(ctx);
-    Some(aube_resolver::MinimumReleaseAge {
-        minutes,
-        exclude,
-        strict,
-    })
-}
-
 /// Resolve the effective `autoInstallPeers` setting from a
 /// pre-built resolve context. Delegates to the build-time-generated
 /// accessor in `aube_settings::resolved`, which walks `.npmrc` and
@@ -1380,7 +1344,7 @@ pub(crate) fn configure_resolver(
     manifest: &aube_manifest::PackageJson,
     inputs: ResolverConfigInputs<'_>,
     read_package_hook: Option<Box<dyn aube_resolver::ReadPackageHook>>,
-) -> aube_resolver::Resolver {
+) -> miette::Result<aube_resolver::Resolver> {
     let ResolverConfigInputs {
         settings_ctx,
         workspace_config,
@@ -1484,11 +1448,11 @@ pub(crate) fn configure_resolver(
     }
     let resolution_mode = resolve_resolution_mode(settings_ctx);
     let minimum_release_age =
-        resolve_minimum_release_age(settings_ctx, minimum_release_age_override);
+        crate::commands::release_age::resolve(settings_ctx, minimum_release_age_override)?;
     if let Some(ref mra) = minimum_release_age {
         tracing::debug!(
             "minimumReleaseAge: {} min, {} exclude rules, strict={}",
-            mra.minutes,
+            mra.limit.minutes(),
             mra.exclude.len(),
             mra.strict
         );
@@ -1555,7 +1519,7 @@ pub(crate) fn configure_resolver(
     if let Ok(store) = crate::commands::open_store_for_maintenance_with_ctx(cwd, settings_ctx) {
         resolver = resolver.with_store(store);
     }
-    resolver
+    Ok(resolver)
 }
 
 /// Check the resolved graph for declared required peer deps whose
