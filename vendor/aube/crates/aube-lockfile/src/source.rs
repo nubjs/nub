@@ -633,11 +633,10 @@ fn is_gitlab_file_route(path: &str) -> bool {
 /// The group, with its subgroups, and the repository that a path on gitlab.com
 /// names. One without `.git` can be a file that GitLab serves.
 fn gitlab_repository(path: &str) -> Option<(&str, &str)> {
-    let is_file = path.contains("/-/")
-        || path.contains("/archive.tar.gz")
-        || path.starts_with("api/")
-        || is_gitlab_file_route(path);
-    if is_file && !path.ends_with(".git") {
+    // Names that GitLab gives no project.
+    let reserved = path.contains("/-/") || path.starts_with("api/");
+    let like_a_file = path.contains("/archive.tar.gz") || is_gitlab_file_route(path);
+    if reserved || like_a_file && !path.ends_with(".git") {
         return None;
     }
     path.rsplit_once('/')
@@ -1551,17 +1550,24 @@ mod tests {
     proptest::proptest! {
         // GitLab's own rule for a path, which allows names that look like a file.
         #[test]
-        fn a_gitlab_clone_url_names_its_repository(
+        fn a_gitlab_clone_url_names_its_repository_and_a_file_url_none(
             group in "[a-z0-9_]([a-z0-9._-]{0,9}[a-z0-9])?(/[a-z0-9_]([a-z0-9._-]{0,9}[a-z0-9])?){0,2}",
             repo in "(raw|uploads|archive\\.tar\\.gz)?[a-z0-9_]([a-z0-9._-]{0,9}[a-z0-9_])?",
         ) {
-            proptest::prop_assume!(!repo.ends_with(".git"));
+            proptest::prop_assume!(!repo.ends_with(".git") && group.split('/').next() != Some("api"));
             for url in [
                 format!("https://gitlab.com/{group}/{repo}.git"),
                 format!("git+ssh://git@gitlab.com/{group}/{repo}.git"),
             ] {
                 let hosted = parse_hosted_git(&url).unwrap();
                 proptest::prop_assert_eq!((&hosted.owner, &hosted.repo), (&group, &repo));
+            }
+            for file in [
+                format!("https://gitlab.com/{group}/{repo}/-/raw/main/{repo}.git?inline=false"),
+                format!("https://gitlab.com/{group}/{repo}/-/archive/v1/{repo}-v1.tar.gz"),
+                format!("https://gitlab.com/api/v4/projects/1/repository/files/{repo}.git?ref=main"),
+            ] {
+                proptest::prop_assert!(parse_git_spec(&file).is_none(), "{}", file);
             }
         }
     }
