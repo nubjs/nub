@@ -32,7 +32,7 @@ nub ci                           # clean install from the lockfile
 nub ci -P                        # clean install, no devDependencies
 ```
 
-With `nub.lock`, `pnpm-lock.yaml` or `package-lock.json`, a dependency change inside a `file:` package updates the lockfile on the next install. Frozen installs fail until it does, and they refuse a `file:` tarball that no longer matches its recorded checksum (under `bun.lock` too). Under `package-lock.json` they install a rebuilt tarball, as `npm ci` does. A project pinned to pnpm older than 11.28.7 passes frozen after a `package.json` change, as that pnpm does.
+With `nub.lock`, `pnpm-lock.yaml` or `package-lock.json`, a dependency change inside a `file:` package updates the lockfile on the next install. Frozen installs fail until it does, and they refuse a `file:` tarball that no longer matches its recorded checksum (under `bun.lock` too). A project pinned to pnpm older than 11.28.7 passes frozen after a `package.json` change, as that pnpm does.
 
 The accepted flags are pnpm's spellings:
 
@@ -258,7 +258,7 @@ Resolution decides which version of each package ends up in the graph. Every fie
 
 ### `overrides`
 
-Force one version of a package everywhere in the graph. A selector is a bare name, a name with a range to match, a path that scopes the pin to one parent, or `$name` to reuse your own dependency's range.
+Force one version of a package everywhere in the graph. A selector is a bare name, a name with a range, a path for a direct dependency, a nested object for any depth below a package, or `$name` to reuse your own dependency's range.
 
 ```json title="package.json"
 {
@@ -266,12 +266,13 @@ Force one version of a package everywhere in the graph. A selector is a bare nam
     "is-number": "7.0.0",
     "is-number@^6.0.0": "7.0.0",
     "is-odd>is-number": "7.0.0",
+    "mocha": { "semver": "7.7.0" },
     "semver": "$semver"
   }
 }
 ```
 
-When several selectors match a dependency, only one applies: parent-scoped first, then the narrowest range (any range beats a bare name), then first declared. In a pnpm, npm, or Bun project, precedence follows that package manager instead (for pnpm, the pinned version).
+When several selectors match a dependency, only one applies: nested objects first, then parent paths, then the narrowest range (any range beats a bare name), then first declared. In a pnpm, npm, or Bun project, precedence follows that package manager instead (for pnpm, the pinned version).
 
 <Callout>
 Read the [full docs](https://pnpm.io/settings/dependency-resolution#overrides) on pnpm.io.

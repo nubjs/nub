@@ -1364,12 +1364,16 @@ async fn run_global(args: UpdateArgs) -> miette::Result<Option<i32>> {
                     hidden_modules_dir: None,
                 }
             });
+            // Nothing to put back on failure: the install dir stays, so a
+            // command already linked into it still runs.
             let linked = super::global::link_bins(
                 &info.install_dir,
                 &layout.bin_dir,
                 &layout.pkg_dir,
                 &info.aliases,
                 shim_opts,
+                &old_bins,
+                &mut Vec::new(),
             )?;
             let linked_set: std::collections::BTreeSet<&str> =
                 linked.iter().map(String::as_str).collect();
@@ -1447,7 +1451,7 @@ fn select_global_updates(
 /// Directories rather than importer paths because the caller has to
 /// express them relative to whichever project root its resolve runs
 /// in, which this function cannot know.
-fn workspace_members(
+pub(super) fn workspace_members(
     cwd: &std::path::Path,
 ) -> miette::Result<(
     HashMap<String, String>,
