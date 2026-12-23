@@ -44,6 +44,16 @@ A lockfile keeps a version that still fits, and an alias can leave one behind th
 | The same package, with a required peer | `inner` | `alt` | `alt`, while its version fits | Nothing, as Yarn installs no peer |
 | A package whose dependency an override had aliased | `inner` | `alt` | `alt`, while its version fits | `inner`, in Yarn 1 `alt` |
 
+## When an override changes a project's own dependency
+
+An override can make `inner` an alias, name another target, or go away, while the range in `package.json` stays the same.
+
+| The override | Bun 1.5.0 | Bun 1.3.14 | npm 11.20 |
+| --- | --- | --- | --- |
+| Comes, or names another target | The new target | The new target | What the lockfile has. For a dependency of the root, npm refuses the override |
+| Goes | `inner` | The old target, while its version fits | The old target, while its version fits |
+| Has a range that the dependency isn't in | No change | No change | No change |
+
 ## How Nub looks a package up
 
 Nub follows the project's package manager while the alias is there. A project always gets the package it asks for, and under pnpm's rules nothing stays on an alias that is gone.
@@ -51,6 +61,7 @@ Nub follows the project's package manager while the alias is there. A project al
 A lookup by name alone would find either package, so each one also says which package it wants:
 
 - [[vendor/aube/crates/aube-resolver/src/resolve/driver.rs#ResolveDriver]] compares the package behind a version it has already settled, and behind one the lockfile has, with the one a dependency asks for. `is_settled_package` and `is_wanted` hold the exceptions for npm and Bun.
+- Under npm's and Bun's rules a project's dependency stays on an alias that the lockfile gave it only if the same override applies now as did then. `package-lock.json` records no overrides, so one that is there counts as new, and Nub installs what it names as soon as it resolves the project again.
 - An edge in a lockfile gives an aliased child's version and not its package. [[vendor/aube/crates/aube-resolver/src/locked_index.rs#LockedIndex]] finds it among the locked packages, and the edge carries it from there on.
 - Under pnpm's rules a dependency that is new takes a version the lockfile has of its package, also when that is there under another name.
 - The search for a missing peer leaves aliases out under pnpm's rules, as [[research/pnpm-peer-copies#How many copies of a package pnpm installs#Hoisting a missing peer]] describes. A peer that an alias provided is bound again on each resolve. pnpm 11, and 12 where another version could take its place, keep it as long as the alias's package is in the tree at all, under whatever name.
@@ -60,4 +71,5 @@ A lookup by name alone would find either package, so each one also says which pa
 
 Revision history.
 
+- 2026-12-23 — Added what an override does to a project's own dependency, measured on Bun 1.5.0 and 1.3.14 and npm 11.20.
 - 2026-12-23 — Initial publication.
