@@ -60,6 +60,9 @@ fn marked(text: &str) -> String {
 /// A publish time that no limit is short enough for.
 const JUST_NOW: &str = "2999-01-01T00:00:00.000Z";
 
+/// For a version that the registry has no publish time of.
+const UNDATED: &str = "undated";
+
 fn split(spec: &str) -> (&str, &str) {
     let at = spec.find("@npm:").or_else(|| spec.rfind('@')).unwrap();
     (&spec[..at], &spec[at + 1..])
@@ -181,7 +184,9 @@ impl Registry {
                 published => published,
             };
             let times = times.entry(name).or_default();
-            times.insert(version.to_string(), published.into());
+            if published != UNDATED {
+                times.insert(version.to_string(), published.into());
+            }
             responses.insert(format!("/{path}"), tarball);
         }
         let advisories: Map<String, Value> = packages
@@ -12044,6 +12049,29 @@ fn a_limit_applies_to_the_versions_a_pnpm_11_lockfile_holds() {
     }
 }
 
+/// Some registries keep no publish times. What they have passes, unless the project
+/// says that it mustn't.
+#[test]
+fn a_registry_without_publish_times_passes_unless_the_project_minds() {
+    let registry = Registry::start(&[Package {
+        spec: "a@1.0.0",
+        published: UNDATED,
+        ..Default::default()
+    }]);
+    let frozen = ["install", "--frozen-lockfile"];
+    for (more, installs) in [("", true), ("true", true), ("false", false)] {
+        let yaml = match more {
+            "" => ONE_DAY.to_string(),
+            _ => format!("{ONE_DAY}minimumReleaseAgeIgnoreMissingTime: {more}\n"),
+        };
+        let project = registry.locked_unchecked("pnpm@11.29.1", &yaml, &["a"]);
+        let out = project.run(&frozen);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.success(), installs, "{yaml:?}:\n{stderr}");
+        assert!(stderr.contains("a@1.0.0"), "{yaml:?}:\n{stderr}");
+    }
+}
+
 /// A package from a named registry is looked up there, and no other registry
 /// hears of it, even where the lockfile still has that one's package.
 #[test]
@@ -12234,6 +12262,26 @@ fn a_command_that_keeps_a_younger_version_changes_nothing() {
         project.nub(&["ci"]);
     }
 
+    // The same with the lockfile in another directory.
+    let project = registry.project();
+    let app = Project {
+        dir: project.dir.join("app"),
+        home: project.home.clone(),
+    };
+    app.write(".npmrc", &project.read(".npmrc"));
+    app.depend("pnpm@11.29.1", &["fresh", "old"]);
+    app.write("pnpm-workspace.yaml", "lockfileDir: ..\n");
+    app.nub(&["install", "--lockfile-only", "--minimum-release-age=0"]);
+    app.write(
+        "pnpm-workspace.yaml",
+        &format!("{ONE_DAY}lockfileDir: ..\n"),
+    );
+    let files = ["package.json", "../pnpm-lock.yaml"];
+    let before = files.map(|file| app.read(file));
+    let stderr = app.nub_fails(&["remove", "old"]);
+    assert!(stderr.contains("fresh@1.1.0, published"), "{stderr}");
+    assert_eq!(files.map(|file| app.read(file)), before);
+
     // `remove -r` installs after each project, when the later ones still have it.
     let depends = json!({ "dependencies": { "fresh": "^1.0.0", "old": "^1.0.0" } });
     let members = [("a", depends.clone()), ("b", depends)];
@@ -12247,6 +12295,55 @@ fn a_command_that_keeps_a_younger_version_changes_nothing() {
     assert_eq!(manifests.map(|file| project.read(file)), before);
     project.nub(&["remove", "-r", "fresh"]);
     assert!(!project.read("pnpm-lock.yaml").contains("fresh"));
+}
+
+/// An install of an unchanged tree still checks a lockfile that the last one trusted,
+/// and once it has passed doesn't look again.
+#[test]
+fn a_tree_installed_on_trust_is_checked_by_the_next_install() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "fresh@1.0.0",
+            published: JUST_NOW,
+            ..Default::default()
+        },
+        Package {
+            spec: "old@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    let manager = "pnpm@11.29.1";
+    let trust = ["install", "--trust-lockfile"];
+    let project = registry.locked_unchecked(manager, ONE_DAY, &["fresh", "old"]);
+    let up_to_date = |project: &Project, args: &[&str]| {
+        let out = project.run(args);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{args:?}:\n{stderr}");
+        // It counts the packages once it has looked at them.
+        stderr.contains("Already up to date") && !stderr.contains("up to date (")
+    };
+    assert!(!up_to_date(&project, &trust));
+    assert!(up_to_date(&project, &trust));
+    for args in [&["install"][..], &["install", "--no-trust-lockfile"]] {
+        for _ in 0..2 {
+            let out = project.command(args).env_remove("CI").output().unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(stderr.contains("fresh@1.0.0, published"), "{stderr}");
+            assert!(!out.status.success(), "{args:?}");
+        }
+    }
+    project.write(
+        "pnpm-workspace.yaml",
+        &format!("{ONE_DAY}trustLockfile: true\n"),
+    );
+    project.nub_outside_ci(&["install"]);
+
+    let project = registry.locked_unchecked(manager, ONE_DAY, &["old"]);
+    project.nub(&trust);
+    assert!(!up_to_date(&project, &["install"]));
+    registry.asked();
+    assert!(up_to_date(&project, &["install"]));
+    assert_eq!(registry.asked(), [""; 0]);
 }
 
 /// Without a limit, a changed one makes an install pick its versions again.

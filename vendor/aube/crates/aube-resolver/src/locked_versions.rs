@@ -8,7 +8,7 @@ use aube_registry::{Error, PackumentTrustHistory};
 use aube_store::Store;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
@@ -44,6 +44,8 @@ pub struct LockedCheck {
     pub store: Option<Arc<Store>>,
     pub limit: Option<MinimumReleaseAge>,
     pub trust: Option<TrustCheck>,
+    /// Refuse the versions of a registry that keeps no publish times.
+    pub needs_times: bool,
 }
 
 /// The locked versions that don't pass, each as `name@version`.
@@ -105,8 +107,10 @@ impl LockedCheck {
 
         // The downloads run beside this, so what they are is settled first.
         let mut by_name: BTreeMap<String, Lookup> = BTreeMap::new();
+        let out_of_reach: Arc<Mutex<BTreeSet<String>>> = Arc::default();
         let lookup = |name: &str| Lookup {
             check: self.clone(),
+            out_of_reach: out_of_reach.clone(),
             cutoff: cutoff.clone(),
             name: name.to_string(),
             open: Vec::new(),
@@ -158,7 +162,7 @@ impl LockedCheck {
                 unjudged.remove(&spec);
                 trusted.extend(for_good.then_some(spec));
             }
-            if lookup.undated {
+            if lookup.undated && !self.needs_times {
                 let unjudged_specs = lookup.unjudged.iter();
                 let unjudged_specs = unjudged_specs.map(|one| format!("{}@{one}", lookup.name));
                 let specs = lookup.open.iter().map(LockedVersion::spec);
@@ -169,11 +173,7 @@ impl LockedCheck {
                 }
             }
             if let Some(failure) = failure {
-                let out_of_reach = out_of_reach(&failure);
                 findings.failure.get_or_insert(failure);
-                if out_of_reach {
-                    break;
-                }
             }
         }
         client.record_publish_times(cache_dir, &learned);
@@ -207,8 +207,8 @@ impl LockedCheck {
     }
 }
 
-/// Whether the registry has been retried in vain, as the others would be.
-fn out_of_reach(failure: &Error) -> bool {
+/// Whether the registry has been retried in vain, as it would be for the next package.
+fn is_out_of_reach(failure: &Error) -> bool {
     match failure {
         Error::NetworkDenied(_) => true,
         Error::Http(error) => !error
@@ -226,6 +226,8 @@ fn settles(time: &PublishTime, cutoff: &str) -> bool {
 /// The search for what the check needs about one package's locked versions.
 struct Lookup {
     check: Arc<LockedCheck>,
+    /// The registries that another lookup found [out of reach](is_out_of_reach).
+    out_of_reach: Arc<Mutex<BTreeSet<String>>>,
     cutoff: String,
     name: String,
     /// The versions whose publish time is still looked for.
@@ -247,7 +249,22 @@ struct Lookup {
 impl Lookup {
     async fn run(mut self) -> (Self, Option<Error>) {
         let failure = self.search().await.err();
+        if failure.as_ref().is_some_and(is_out_of_reach) {
+            let registry = self.registry();
+            self.out_of_reach.lock().unwrap().insert(registry);
+        }
         (self, failure)
+    }
+
+    fn registry(&self) -> String {
+        self.check.client.registry_url_for(&self.name)
+    }
+
+    /// Whether the registry may still answer. What this machine has is read all the
+    /// same.
+    fn can_ask(&self) -> bool {
+        let out_of_reach = self.out_of_reach.lock().unwrap();
+        !out_of_reach.contains(&self.registry())
     }
 
     /// Looks for the publish times through what is on this machine first, and
@@ -260,7 +277,7 @@ impl Lookup {
         }
         self.read_local().await;
         judged?;
-        if self.open.is_empty() {
+        if self.open.is_empty() || !self.can_ask() {
             return Ok(());
         }
         let check = self.check.clone();
@@ -303,7 +320,7 @@ impl Lookup {
             .await?;
         let full = PublishedVersions::from(full);
         self.settle_from(&full);
-        self.undated = !full.dates_versions();
+        self.undated = !full.dates_all_versions();
         Ok(())
     }
 
@@ -318,7 +335,7 @@ impl Lookup {
         if let Some(cached) = client.cached_trust_history(&self.name, &dir) {
             self.judge_by(trust, &cached, false);
         }
-        if self.unjudged.is_empty() {
+        if self.unjudged.is_empty() || !self.can_ask() {
             return Ok(());
         }
         let history = client.fetch_trust_history_cached(&self.name, &dir, &self.unjudged);
@@ -427,6 +444,7 @@ impl LockedCheck {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aube_registry::config::{FetchPolicy, NpmConfig};
     use serde_json::{Value, json};
     use std::sync::Mutex;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -434,7 +452,7 @@ mod tests {
     const OLD: &str = "2020-01-01T00:00:00.000Z";
     const YOUNG: &str = "2999-01-01T00:00:00.000Z";
 
-    /// What a registry says about `pkg`; it answers 404 to the rest.
+    /// What a registry says about `pkg`; it has no answer to the rest.
     #[derive(Clone, Copy, Default)]
     struct Answers {
         /// The `Last-Modified` of a `HEAD`.
@@ -447,6 +465,8 @@ mod tests {
         full: Option<&'static [(&'static str, &'static str)]>,
         /// Whether a trusted publisher has attested to `0.9.0`.
         signed_before: bool,
+        /// Whether it answers 503 for every other package.
+        down: bool,
     }
 
     /// The URL of a registry with these answers, and what it has been asked for.
@@ -495,7 +515,9 @@ mod tests {
                     ("full", answers.full.map(body))
                 };
                 log.lock().unwrap().push(kind);
-                let status = if body.is_some() {
+                let status = if answers.down && !request.contains("/pkg") {
+                    "503 Service Unavailable"
+                } else if body.is_some() {
                     "200 OK"
                 } else {
                     "404 Not Found"
@@ -526,6 +548,7 @@ mod tests {
                 ..Default::default()
             }),
             trust: None,
+            needs_times: false,
         })
     }
 
@@ -606,13 +629,13 @@ mod tests {
                 true,
             ),
             (
-                "one that the registry alone doesn't date",
+                "a registry that doesn't date each version",
                 Answers {
                     full: Some(&[("2.0.0", OLD)]),
                     ..changed_now
                 },
                 false,
-                "unknown",
+                "undated",
                 &all[..],
                 false,
             ),
@@ -727,6 +750,7 @@ mod tests {
                     exclude: crate::PackageVersionPolicy::empty(),
                     ignore_after,
                 }),
+                needs_times: false,
             });
             for (run, asked) in [("first", true), ("second", !kept)] {
                 let findings = check.clone().run(locked(false)).await;
@@ -738,6 +762,44 @@ mod tests {
                 let _ = std::fs::remove_dir_all(check.cache_dir.join(TRUST_HISTORY_SUBDIR));
             }
         }
+    }
+
+    /// What this machine has still answers for a package when the registry is out of
+    /// reach for the others.
+    #[tokio::test]
+    async fn a_registry_out_of_reach_leaves_the_answers_that_are_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let (registry, log) = registry(Answers {
+            abbreviated: Some(OLD),
+            down: true,
+            ..Default::default()
+        })
+        .await;
+        let mut check = Arc::into_inner(check(&registry, dir.path())).unwrap();
+        let config = NpmConfig {
+            registry,
+            ..Default::default()
+        };
+        let once = FetchPolicy {
+            retries: 0,
+            ..Default::default()
+        };
+        check.client = Arc::new(RegistryClient::from_config_with_policy(config, once));
+        let cache = check.abbreviated_dir();
+        let known = check.client.fetch_packument_cached("pkg", &cache).await;
+        known.unwrap();
+
+        let mut all = locked(false);
+        let known = all[0].clone();
+        all.extend((0..200).map(|number| LockedVersion {
+            name: format!("a{number}"),
+            ..known.clone()
+        }));
+        let findings = Arc::new(check).run(all).await;
+        assert!(findings.failure.is_some());
+        assert!(!findings.unknown.contains("pkg@1.0.0"));
+        assert_eq!(findings.unknown.len(), 200);
+        assert!(log.lock().unwrap().len() <= CONCURRENCY + 1);
     }
 
     /// A `HEAD` dates a version that doesn't exist too, so its date is kept only

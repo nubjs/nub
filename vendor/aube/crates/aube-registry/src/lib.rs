@@ -257,6 +257,17 @@ pub fn dates_versions(time: &BTreeMap<String, String>) -> bool {
     time.keys().any(|key| key != "created" && key != "modified")
 }
 
+/// Whether it dates each of `versions`, which are all the packument has. Some
+/// registries date only what they published themselves, and pnpm 11 takes one of
+/// those for a registry that keeps no publish times.
+pub fn dates_all_versions<'a>(
+    time: &BTreeMap<String, String>,
+    versions: impl IntoIterator<Item = &'a String>,
+) -> bool {
+    let has_time = |version| time.get(version).is_some_and(|time| !time.is_empty());
+    dates_versions(time) && versions.into_iter().all(has_time)
+}
+
 /// The subset of a full packument needed to enforce publish-time and
 /// trust-downgrade policies for an exact version. Deserializing this shape
 /// skips dependency maps and distribution metadata for every historical

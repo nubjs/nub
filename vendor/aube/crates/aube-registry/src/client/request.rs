@@ -13,7 +13,7 @@ impl RegistryClient {
     /// an owned `String` (not `&str`) because a route lookup borrows through a
     /// lock guard that can't outlive the call — the default (empty-map) path is
     /// behaviorally identical to the old `&str` return.
-    pub(super) fn registry_url_for(&self, name: &str) -> String {
+    pub fn registry_url_for(&self, name: &str) -> String {
         if let Ok(routes) = self.named_routes.read()
             && let Some(url) = routes.get(name)
         {

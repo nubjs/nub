@@ -65,9 +65,9 @@ impl PublishedVersions {
             .then(|| PublishTime::By(modified.clone()))
     }
 
-    /// False for a registry that keeps no publish times.
-    pub fn dates_versions(&self) -> bool {
-        crate::dates_versions(&self.time)
+    /// See [`crate::dates_all_versions`].
+    pub fn dates_all_versions(&self) -> bool {
+        crate::dates_all_versions(&self.time, self.versions.keys())
     }
 }
 

@@ -28,6 +28,7 @@ aube generates this page from [`settings.toml`](https://github.com/aubepkg/aube/
 | [`minimumReleaseAge`](#setting-minimumreleaseage) | `int` | Delay installation of newly published versions (minutes). |
 | [`minimumPackageAge`](#setting-minimumpackageage) | `int` | Challenge newly registered package names during `aube add` (minutes). |
 | [`minimumReleaseAgeExclude`](#setting-minimumreleaseageexclude) | `list<string>` | Packages exempt from the `minimumReleaseAge` requirement. |
+| [`minimumReleaseAgeIgnoreMissingTime`](#setting-minimumreleaseageignoremissingtime) | `bool` | Accept versions from a registry that keeps no publish times. |
 | [`minimumReleaseAgeStrict`](#setting-minimumreleaseagestrict) | `bool` | Fail the install when no version satisfies the `minimumReleaseAge` cutoff. |
 | [`before`](#setting-before) | `string` | npm's `before`: install only versions published by this date. |
 | [`minReleaseAge`](#setting-minreleaseage) | `string` | npm's `min-release-age`: delay installation of newly published versions (days). |
@@ -461,6 +462,21 @@ without waiting for the age gate. Each entry is a bare name (`react`), a
 (`nx@21.6.5`, `webpack@^4.47.0 || >=5.102.1 <6`). Once
 `aube audit --fix` learns to record patched versions, it will append
 them to this list automatically.
+
+### `minimumReleaseAgeIgnoreMissingTime` {#setting-minimumreleaseageignoremissingtime}
+
+Accept versions from a registry that keeps no publish times.
+
+- Type: `bool`
+- Default: `true`
+- Environment: `npm_config_minimum_release_age_ignore_missing_time`, `pnpm_config_minimum_release_age_ignore_missing_time`, `NPM_CONFIG_MINIMUM_RELEASE_AGE_IGNORE_MISSING_TIME`, `PNPM_CONFIG_MINIMUM_RELEASE_AGE_IGNORE_MISSING_TIME`, `AUBE_MINIMUM_RELEASE_AGE_IGNORE_MISSING_TIME`
+- .npmrc keys: `minimumReleaseAgeIgnoreMissingTime`, `minimum-release-age-ignore-missing-time`
+- Workspace YAML keys: `minimumReleaseAgeIgnoreMissingTime`
+- Managed policy: `falseWins`
+
+Some registries don't say when a version was published. In a project on pnpm 11
+or later, the check of the lockfile against `minimumReleaseAge` and `trustPolicy`
+passes what comes from one, with a warning. Set to `false` to refuse it.
 
 ### `minimumReleaseAgeStrict` {#setting-minimumreleaseagestrict}
 

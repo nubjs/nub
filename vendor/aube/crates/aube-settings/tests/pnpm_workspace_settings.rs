@@ -105,7 +105,6 @@ const NOT_READ: &[(&str, &[&str])] = &[
             "maxTarballUnpackedSize",
             "mergeGitBranchLockfiles",
             "minimumReleaseAgeExcludePrune",
-            "minimumReleaseAgeIgnoreMissingTime",
             "packageConfigs",
             "packageLock",
             "pipelineBase",
