@@ -164,42 +164,53 @@ pub(super) fn build(
             hint: c.hint(),
         },
     })?;
-    let mut patched_versions: BTreeMap<String, &str> = BTreeMap::new();
+    // A peer suffix names an aliased package by its own name, and in a file from
+    // before that by the installed one, which can be another package's own.
+    let own_names: std::collections::BTreeSet<String> = match hashes.is_empty() {
+        true => Default::default(),
+        false => {
+            let packages = graph.packages.values();
+            packages
+                .filter(|pkg| pkg.local_source.is_none())
+                .map(|pkg| version_to_dep_path(pkg.registry_name(), &pkg.version))
+                .collect()
+        }
+    };
+    let mut patched_peers: BTreeMap<String, &str> = BTreeMap::new();
     let mut patched_without_peers = std::collections::BTreeSet::new();
-    for (dep_path, hash) in hashes {
-        let pkg = &graph.packages[dep_path];
-        // A peer suffix names an aliased package by its own name.
-        let names = [Some(&pkg.name), pkg.alias_of.as_ref()];
-        for name in names.into_iter().flatten() {
+    for (dep_path, hash) in &hashes {
+        let pkg = &graph.packages[*dep_path];
+        for name in [pkg.registry_name(), &pkg.name] {
             let key = version_to_dep_path(name, dep_path_tail(dep_path, &pkg.name));
-            patched_versions.insert(remove_suffix(&key).to_string(), hash);
+            let version = remove_suffix(&key);
+            if name != pkg.registry_name() && own_names.contains(version) {
+                continue;
+            }
+            patched_peers.insert(version.to_string(), hash);
             if !key.contains('(') {
                 patched_without_peers.insert(key);
             }
         }
     }
-    // Every dep-path-shaped reference to a package flows through the two below.
     // The graph's dep paths hold no hash: the reader takes them all out.
-    let patch_of = |dep_path: &str| -> Option<&str> {
+    let patch_of_peer = |dep_path: &str| -> Option<&str> {
         let version = remove_suffix(dep_path);
         // A package with peers, spelled without them, is a peer that a cycle
         // cut short. pnpm writes no hash there.
         let cut_short = version == dep_path && !patched_without_peers.contains(dep_path);
-        patched_versions
-            .get(version)
-            .copied()
-            .filter(|_| !cut_short)
+        patched_peers.get(version).copied().filter(|_| !cut_short)
     };
     let decorate_patch_hash = |value: &str, pkg: Option<&crate::LockedPackage>| -> String {
-        with_patch_hash(value, pkg.and_then(|pkg| patch_of(&pkg.dep_path)))
+        let hash = pkg.and_then(|pkg| hashes.get(pkg.dep_path.as_str()));
+        with_patch_hash(value, hash.copied())
     };
     // Reads the suffix as the graph spells it, so it comes before
     // `peer_suffix_to_spec`. Peers under `dedupePeers` carry no hash.
     let mark_peers = |value: &str| -> String {
-        if patched_versions.is_empty() || graph.settings.dedupe_peers {
+        if patched_peers.is_empty() || graph.settings.dedupe_peers {
             value.to_string()
         } else {
-            mark_patched_peers(value, &patch_of)
+            mark_patched_peers(value, &patch_of_peer)
         }
     };
     // A peer suffix names a package from outside the registry by its own name and

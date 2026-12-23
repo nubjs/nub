@@ -263,25 +263,19 @@ fn widen_cyclic(bound: &Bound, segments: &[Segments], cyclic: &[bool]) -> Vec<Se
     }
 }
 
-/// A copy's key as the graph spells it, and as pnpm does, with the hash of each patch.
+/// A copy's key as the graph spells it, and as pnpm does: with the hash of each
+/// patch, and the source of a package from outside the registry (`kit@file:kit`).
 #[derive(Clone)]
 struct Key {
     plain: Rc<str>,
-    patched: Rc<str>,
+    written: Rc<str>,
 }
 
 impl Key {
-    fn unpatched(key: Rc<str>) -> Self {
-        Self {
-            patched: key.clone(),
-            plain: key,
-        }
-    }
-
     fn map(self, spell: impl Fn(Rc<str>) -> Rc<str>) -> Self {
         Self {
             plain: spell(self.plain),
-            patched: spell(self.patched),
+            written: spell(self.written),
         }
     }
 }
@@ -303,8 +297,8 @@ impl Keys<'_, '_> {
             .collect()
     }
 
-    /// pnpm measures a suffix with the patch hashes of the packages it names, and
-    /// makes the hash that stands for a long one from all of it.
+    /// pnpm measures a suffix as it writes it, and makes the hash that stands for a
+    /// long one from all of it.
     ///
     /// A git or remote-tarball package takes only the peers it declares. pnpm keys
     /// one by its pinned URL and adds nothing for what its subtree resolves: a
@@ -322,13 +316,13 @@ impl Keys<'_, '_> {
             .as_ref()
             .is_some_and(LocalSource::is_globally_shareable);
         let segments = self.segments;
-        let (plain, patched): (Vec<String>, Vec<String>) = segments[node]
+        let (plain, written): (Vec<String>, Vec<String>) = segments[node]
             .iter()
             .filter(|(peer, _)| !own_only || copy.bound.iter().any(|(own, _)| own == *peer))
             .map(|(peer, provider)| match provider {
                 Provider::Copy(node) => {
                     let name = self.name_in_suffix(*node);
-                    (format!("({})", name.plain), format!("({})", name.patched))
+                    (format!("({})", name.plain), format!("({})", name.written))
                 }
                 Provider::Version(version) => {
                     let name = self.bound.peer_names[*peer as usize];
@@ -337,19 +331,25 @@ impl Keys<'_, '_> {
                 }
             })
             .unzip();
-        let whole = join_peer_segments(patched.into_iter());
-        let patched = effective_peer_suffix(&whole, self.options.peers_suffix_max_length);
-        let plain = if patched == whole {
+        let whole = join_peer_segments(written.into_iter());
+        let written = effective_peer_suffix(&whole, self.options.peers_suffix_max_length);
+        let plain = if written == whole {
             join_peer_segments(plain.into_iter())
         } else {
-            patched.clone()
+            written.clone()
         };
         let name = canonical_tail(package.key);
+        let source = written_source(package.locked, &package.locked.name);
         let patch = self.patches.get(package.key);
         let patch = patch.map(|hash| format!("(patch_hash={hash})"));
         let key = Key {
             plain: format!("{name}{plain}").into(),
-            patched: format!("{name}{}{patched}", patch.unwrap_or_default()).into(),
+            written: format!(
+                "{}{}{written}",
+                source.as_deref().unwrap_or(name),
+                patch.unwrap_or_default()
+            )
+            .into(),
         };
         self.memo[node] = Some(key.clone());
         key
@@ -370,10 +370,17 @@ impl Keys<'_, '_> {
         let locked = self.bound.packages[self.bound.nodes[node].package].locked;
         let name = locked.alias_of.as_ref().unwrap_or(&locked.name);
         if self.options.dedupe_peers || self.cyclic[node] {
-            return Key::unpatched(match &locked.local_source {
-                Some(source) if source.is_globally_shareable() => source.dep_path(name).into(),
-                _ => format!("{name}@{}", locked.version).into(),
-            });
+            let version: Rc<str> = format!("{name}@{}", locked.version).into();
+            return match &locked.local_source {
+                Some(source) if source.is_globally_shareable() => Key {
+                    plain: source.dep_path(name).into(),
+                    written: written_source(locked, name).map_or(version, Into::into),
+                },
+                _ => Key {
+                    plain: version.clone(),
+                    written: version,
+                },
+            };
         }
         self.key(node)
             .map(|key| match key.strip_prefix(locked.name.as_str()) {
@@ -381,6 +388,21 @@ impl Keys<'_, '_> {
                 _ => key,
             })
     }
+}
+
+/// How a pnpm lockfile keys a package that isn't from the registry, under `name`.
+/// It writes no key for a `link:`, and has no `portal:` or `exec:`.
+fn written_source(locked: &LockedPackage, name: &str) -> Option<String> {
+    let source = locked.local_source.as_ref().filter(|source| {
+        matches!(
+            source,
+            LocalSource::Directory(_)
+                | LocalSource::Tarball(_)
+                | LocalSource::Git(_)
+                | LocalSource::RemoteTarball(_)
+        )
+    })?;
+    Some(format!("{name}@{}", source.pnpm_specifier()))
 }
 
 /// Link the peers a copy declares, couldn't bind, and is named with all the same.
