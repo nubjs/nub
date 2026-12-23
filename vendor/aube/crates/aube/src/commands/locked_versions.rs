@@ -30,6 +30,8 @@ pub(crate) enum LockedPolicy {
     Checked {
         limit: Option<MinimumReleaseAge>,
         trust: Option<TrustCheck>,
+        /// See [`LockedCheck::needs_times`].
+        needs_times: bool,
     },
 }
 
@@ -62,8 +64,16 @@ impl LockedPolicy {
         let trust = resolve_trust_check(ctx).filter(|check| check.rules != TrustRules::BuiltIn);
         Ok(match (&limit, &trust) {
             (None, None) => Self::Unchecked,
-            _ => Self::Checked { limit, trust },
+            _ => Self::Checked {
+                limit,
+                trust,
+                needs_times: !resolved::minimum_release_age_ignore_missing_time(ctx),
+            },
         })
+    }
+
+    pub(crate) fn checks(&self) -> bool {
+        matches!(self, Self::Checked { .. })
     }
 
     /// Whether the versions stay after the limit has changed.
@@ -99,7 +109,15 @@ impl LockedGate {
         locked: Option<&LockfileGraph>,
         links: impl FnOnce(&LockfileGraph) -> Option<(Arc<Store>, LockfileGraph)>,
     ) -> Self {
-        let (LockedPolicy::Checked { limit, trust }, Some(locked)) = (policy, locked) else {
+        let LockedPolicy::Checked {
+            limit,
+            trust,
+            needs_times,
+        } = policy
+        else {
+            return Self(None);
+        };
+        let Some(locked) = locked else {
             return Self(None);
         };
         let client = super::make_client(cwd).with_network_mode(network_mode);
@@ -133,6 +151,7 @@ impl LockedGate {
             store,
             limit: limit.clone(),
             trust: trust.clone(),
+            needs_times: *needs_times,
         });
         let (settled, all_pass) = watch::channel(None);
         let findings = check.clone().run(versions);

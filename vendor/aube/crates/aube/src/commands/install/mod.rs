@@ -139,6 +139,20 @@ pub(crate) fn resolve_active_lockfile_dir(
 ) -> miette::Result<std::path::PathBuf> {
     layout::resolve_lockfile_location(cwd, manifest, settings_ctx).map(|(dir, _)| dir)
 }
+
+/// The lockfile of the project at `cwd`, wherever `lockfileDir` puts it, with the
+/// project as its `.`.
+pub(crate) fn read_active_lockfile(
+    cwd: &std::path::Path,
+    manifest: &aube_manifest::PackageJson,
+) -> miette::Result<aube_lockfile::LockfileGraph> {
+    let (dir, importer) = super::with_settings_ctx(cwd, |ctx| {
+        layout::resolve_lockfile_location(cwd, manifest, ctx)
+    })?;
+    let mut graph = aube_lockfile::parse_lockfile(&dir, manifest).map_err(miette::Report::new)?;
+    graph.rename_importer(&importer, ".");
+    Ok(graph)
+}
 use lockfile_dir::{
     parse_lockfile_dir_remapped_with_kind_and_options, write_lockfile_dir_remapped,
 };
@@ -3729,6 +3743,7 @@ async fn run_inner(
             &relinked_importers,
         ),
         local_drift_accepted,
+        locked_versions_checked: opts.locked_versions_checked || locked_policy.checks(),
         optional_engines: (optional_filter.node_version.is_some()
             || !write_kind.skips_optional_by_engine())
         .then_some(optional_engines),

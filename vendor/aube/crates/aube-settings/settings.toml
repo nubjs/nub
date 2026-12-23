@@ -386,6 +386,24 @@ precedence = ["workspaceYaml", "npmrc"]
 managedPolicy = "managedWins"
 examples = []
 
+[minimumReleaseAgeIgnoreMissingTime]
+description = "Accept versions from a registry that keeps no publish times."
+type = "bool"
+default = "true"
+docs = """
+Some registries don't say when a version was published. In a project on pnpm 11
+or later, the check of the lockfile against `minimumReleaseAge` and `trustPolicy`
+passes what comes from one, with a warning. Set to `false` to refuse it.
+"""
+sources.cli = []
+sources.env = ["npm_config_minimum_release_age_ignore_missing_time", "NPM_CONFIG_MINIMUM_RELEASE_AGE_IGNORE_MISSING_TIME", "AUBE_MINIMUM_RELEASE_AGE_IGNORE_MISSING_TIME"]
+sources.npmrc = ["minimumReleaseAgeIgnoreMissingTime"]
+sources.workspaceYaml = ["minimumReleaseAgeIgnoreMissingTime"]
+precedence = ["workspaceYaml", "npmrc"]
+managedPolicy = "falseWins"
+explicitAccessor = true
+examples = []
+
 [minimumReleaseAgeStrict]
 description = "Fail the install when no version satisfies the `minimumReleaseAge` cutoff."
 type = "bool"

@@ -83,6 +83,8 @@ pub(super) struct FinalizePhaseInput<'a> {
     pub(super) workspace_selection: Option<std::collections::BTreeSet<String>>,
     /// See [`crate::state::InstallState::local_drift_accepted`].
     pub(super) local_drift_accepted: bool,
+    /// See [`crate::state::InstallState::locked_versions_checked`].
+    pub(super) locked_versions_checked: bool,
     /// See [`crate::state::InstallState::optional_engines`].
     pub(super) optional_engines: Option<BTreeMap<String, bool>>,
     /// See [`crate::state::InstallState::advisory_vetting_owed`].
@@ -296,6 +298,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         npm_link_lifecycle,
         workspace_selection,
         local_drift_accepted,
+        locked_versions_checked,
         optional_engines,
         advisory_vetting_owed,
         dep_selection,
@@ -889,6 +892,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
                 advisory_vetting_owed,
                 workspace_selection,
                 local_drift_accepted,
+                locked_versions_checked,
                 optional_engines,
             },
         )
@@ -1166,6 +1170,7 @@ mod tests {
                 advisory_vetting_owed: false,
                 workspace_selection: None,
                 local_drift_accepted: false,
+                locked_versions_checked: false,
                 optional_engines: Some(BTreeMap::new()),
             },
         )

@@ -11,6 +11,7 @@
 
 use super::{install, member_manifests};
 use aube_lockfile::{LocalSource, LockfileKind};
+use aube_registry::NetworkMode;
 use miette::{Context, IntoDiagnostic, miette};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -147,6 +148,10 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
         return Err(miette!("dedupe --check: lockfile is not deduped"));
     }
 
+    // The install below checks them too, but by then the lockfile is written.
+    for (_, _, graph) in &changed {
+        super::locked_versions::check_locked_versions(&cwd, NetworkMode::Online, graph).await?;
+    }
     for (importer, project, mut graph) in changed {
         install::finalize_lockfile_graph(&cwd, &mut graph, &manifest, &Default::default()).await?;
         if !per_project {

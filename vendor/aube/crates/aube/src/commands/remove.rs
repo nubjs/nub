@@ -355,7 +355,7 @@ async fn check_remaining_versions(
     save_dev: bool,
 ) -> miette::Result<bool> {
     let policy = super::with_settings_ctx(root, LockedPolicy::resolve)?;
-    if !matches!(policy, LockedPolicy::Checked { .. }) {
+    if !policy.checks() {
         return Ok(false);
     }
     let mut remaining: BTreeMap<&Path, aube_lockfile::LockfileGraph> = BTreeMap::new();
@@ -366,7 +366,7 @@ async fn check_remaining_versions(
         if !remaining.contains_key(home) {
             let manifest = aube_manifest::PackageJson::from_path(&home.join("package.json"));
             let manifest = manifest.unwrap_or_default();
-            let Ok(graph) = aube_lockfile::parse_lockfile(home, &manifest) else {
+            let Ok(graph) = install::read_active_lockfile(home, &manifest) else {
                 return Ok(false);
             };
             remaining.insert(home, graph);
