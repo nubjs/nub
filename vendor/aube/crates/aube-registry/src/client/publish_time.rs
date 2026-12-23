@@ -209,7 +209,7 @@ impl RegistryClient {
             .join(registry_origin_segment(&self.registry_url_for(package)))
     }
 
-    /// What the packument of `name` cached in `packument_dir` says, however old
+    /// What the packument of `package` cached in `packument_dir` says, however old
     /// that is.
     pub fn cached_published_versions(
         &self,
@@ -226,7 +226,7 @@ impl RegistryClient {
         Some(cached.packument)
     }
 
-    /// When the package `name` last changed, from the headers of its packument.
+    /// When `package` last changed, from the headers of its packument.
     /// `None` when the registry doesn't say.
     pub async fn last_change(&self, package: &RegistryPackage) -> Option<PublishTime> {
         let name = package.name();

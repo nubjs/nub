@@ -146,6 +146,7 @@ pub const WARN_AUBE_OSV_MIRROR_REFRESH_FAILED: &str = "WARN_AUBE_OSV_MIRROR_REFR
 pub const WARN_AUBE_OSV_BLOOM_REFRESH_FAILED: &str = "WARN_AUBE_OSV_BLOOM_REFRESH_FAILED";
 pub const WARN_AUBE_SECURITY_SCANNER_FINDING: &str = "WARN_AUBE_SECURITY_SCANNER_FINDING";
 pub const WARN_AUBE_PACKAGE_FROM_WRONG_REGISTRY: &str = "WARN_AUBE_PACKAGE_FROM_WRONG_REGISTRY";
+pub const WARN_AUBE_NAMED_REGISTRIES_MERGED: &str = "WARN_AUBE_NAMED_REGISTRIES_MERGED";
 
 // ── linker ──────────────────────────────────────────────────────────
 #[rustfmt::skip] pub const WARN_AUBE_BIN_SHIM_NAME_IS_INTERPRETER: &str = "WARN_AUBE_BIN_SHIM_NAME_IS_INTERPRETER";
@@ -800,6 +801,12 @@ pub const ALL: &[CodeMeta] = &[
         name: WARN_AUBE_PACKAGE_FROM_WRONG_REGISTRY,
         category: category::SUPPLY_CHAIN,
         description: "The lockfile held a package from the configured registry for a dependency that asks one of the `namedRegistries` for it. It was resolved again from the registry that the dependency names. Or an npm workspace had a registry's package, in the lockfile or in `node_modules`, for one of its members, which was linked instead. An install that ran before may have put the wrong package into `node_modules`.",
+        exit_code: None,
+    },
+    CodeMeta {
+        name: WARN_AUBE_NAMED_REGISTRIES_MERGED,
+        category: category::SUPPLY_CHAIN,
+        description: "Two packages of one name and version were wanted, one from an entry of `namedRegistries` and one from another registry. The lockfile of pnpm before 11.20 can't tell them apart, so every dependent gets the one from the named registry. pnpm 11.20 and later keep both.",
         exit_code: None,
     },
     // Linker

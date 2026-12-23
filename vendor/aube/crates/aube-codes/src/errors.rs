@@ -21,7 +21,7 @@ pub const ERR_AUBE_OUTDATED_LOCKFILE: &str = "ERR_AUBE_OUTDATED_LOCKFILE";
 #[rustfmt::skip] pub const ERR_AUBE_LOCKFILE_DECLARATION_MISMATCH: &str = "ERR_AUBE_LOCKFILE_DECLARATION_MISMATCH";
 pub const ERR_AUBE_LOCKFILE_AMBIGUOUS: &str = "ERR_AUBE_LOCKFILE_AMBIGUOUS";
 pub const ERR_AUBE_LOCKFILE_CONFIG_MISMATCH: &str = "ERR_AUBE_LOCKFILE_CONFIG_MISMATCH";
-pub const ERR_AUBE_UNSUPPORTED_NAMED_REGISTRY: &str = "ERR_AUBE_UNSUPPORTED_NAMED_REGISTRY";
+pub const ERR_AUBE_MISSING_NAMED_REGISTRY: &str = "ERR_AUBE_MISSING_NAMED_REGISTRY";
 #[rustfmt::skip] pub const ERR_AUBE_LOCKFILE_MISSING_DEPENDENCY: &str = "ERR_AUBE_LOCKFILE_MISSING_DEPENDENCY";
 pub const ERR_AUBE_LOCKFILE_DEPENDENCY_CYCLE: &str = "ERR_AUBE_LOCKFILE_DEPENDENCY_CYCLE";
 #[rustfmt::skip] pub const ERR_AUBE_UNSUPPORTED_PNPM_LOCKFILE_VERSION: &str = "ERR_AUBE_UNSUPPORTED_PNPM_LOCKFILE_VERSION";
@@ -238,9 +238,9 @@ pub const ALL: &[CodeMeta] = &[
         exit_code: Some(19),
     },
     CodeMeta {
-        name: ERR_AUBE_UNSUPPORTED_NAMED_REGISTRY,
+        name: ERR_AUBE_MISSING_NAMED_REGISTRY,
         category: category::LOCKFILE,
-        description: "A pnpm lockfile contains registry-qualified package identities that aube cannot safely resolve yet.",
+        description: "A dependency or a locked package is from a registry that the project gives no address for (`namedRegistries`).",
         exit_code: Some(15),
     },
     CodeMeta {

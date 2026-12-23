@@ -262,15 +262,15 @@ impl RegistryClient {
         Ok(value)
     }
 
-    /// Drop any on-disk *full* packument cache entry for `name`, if one
+    /// Drop any on-disk *full* packument cache entry for `package`, if one
     /// exists. Call this after a successful mutating PUT (deprecate,
     /// dist-tag, ...) so subsequent `aube view` calls don't serve the
     /// pre-mutation document for the remaining TTL window. Missing files
     /// and I/O errors are swallowed — the cache is advisory, not load
     /// bearing.
-    pub fn invalidate_full_packument_cache(&self, name: &str, cache_dir: &Path) {
-        let registry_url = self.config_registry_for(name);
-        if let Some(path) = packument_full_cache_path(cache_dir, name, &registry_url) {
+    pub fn invalidate_full_packument_cache(&self, package: &RegistryPackage, cache_dir: &Path) {
+        let registry_url = self.registry_url_for(package);
+        if let Some(path) = packument_full_cache_path(cache_dir, package.name(), &registry_url) {
             let _ = std::fs::remove_file(&path);
         }
     }
@@ -374,19 +374,10 @@ impl RegistryClient {
         Ok(())
     }
 
-    /// Construct the tarball URL for a package from the registry.
-    /// Format: {registry}/{name}/-/{unscoped_name}-{version}.tgz
+    /// Where the registry of `package` has its archive, unless the packument says otherwise.
     pub fn tarball_url(&self, package: &RegistryPackage, version: &str) -> String {
-        let name = package.name();
-        let registry_url = self.registry_url_for(package);
-        let registry = registry_url.trim_end_matches('/');
-        let unscoped = if let Some(rest) = name.strip_prefix('@') {
-            // @scope/pkg -> pkg
-            rest.split('/').nth(1).unwrap_or(rest)
-        } else {
-            name
-        };
-        format!("{registry}/{name}/-/{unscoped}-{version}.tgz")
+        let registry = self.registry_url_for(package);
+        aube_util::url::registry_tarball(&registry, package.name(), version)
     }
 }
 

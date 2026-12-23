@@ -658,7 +658,16 @@ pub(crate) fn make_client(cwd: &std::path::Path) -> aube_registry::client::Regis
     let policy = resolve_fetch_policy(cwd);
     aube_registry::client::RegistryClient::from_config_with_policy(config, policy)
         .with_network_mode(global_network_mode())
-        .with_named_registries(super::discover_named_registries(cwd).into_values())
+        .with_named_registries(aube_util::engine_context().named_registries.clone())
+}
+
+/// `locked` as its registry is asked for it. Fails for one from a registry that the
+/// project doesn't declare.
+pub(crate) fn locked_package(
+    client: &aube_registry::client::RegistryClient,
+    locked: &aube_lockfile::LockedPackage,
+) -> miette::Result<RegistryPackage> {
+    Ok(client.package(locked.registry_name(), locked.named_registry())?)
 }
 
 /// The packages in `graph` that `cwd`'s dependencies ask a named registry for and
@@ -666,25 +675,27 @@ pub(crate) fn make_client(cwd: &std::path::Path) -> aube_registry::client::Regis
 pub(crate) fn misplaced_packages<'a>(
     cwd: &std::path::Path,
     graph: &'a aube_lockfile::LockfileGraph,
-) -> Vec<aube_resolver::MisplacedPackage<'a>> {
-    let registries = super::discover_named_registries(cwd);
-    if registries.is_empty() {
+) -> Vec<aube_lockfile::AskedPackage<'a>> {
+    let context = aube_util::engine_context();
+    if graph.asked_packages(&context.named_registries).is_empty() {
         return Vec::new();
     }
-    let client = std::cell::LazyCell::new(|| make_client(cwd));
-    aube_resolver::misplaced_packages(graph, &registries, |name, url| {
-        client.is_pinned_elsewhere(name, url)
-    })
+    aube_resolver::misplaced_packages(graph, &make_client(cwd))
 }
 
-/// Refuse a lockfile that an install must take as it is while it holds
-/// [`misplaced_packages`]. The named registry is asked for each, since one that
-/// hands out addresses of the configured registry leaves the same traces.
+/// Refuse a lockfile that an install must take as it is while it holds a package of a
+/// registry that the project doesn't declare, or [`misplaced_packages`]. The named
+/// registry is asked for each of those, since one that hands out addresses of the
+/// configured registry leaves the same traces.
 pub(crate) async fn refuse_misplaced_packages(
     cwd: &std::path::Path,
     graph: &aube_lockfile::LockfileGraph,
     network_mode: aube_registry::NetworkMode,
 ) -> miette::Result<()> {
+    let context = aube_util::engine_context();
+    if let Some(locked) = graph.undeclared_packages(&context.named_registries).next() {
+        locked_package(&make_client(cwd), locked)?;
+    }
     let misplaced = misplaced_packages(cwd, graph);
     if misplaced.is_empty() {
         return Ok(());
@@ -692,19 +703,16 @@ pub(crate) async fn refuse_misplaced_packages(
     let client = make_client(cwd).with_network_mode(network_mode);
     let cache_dir = super::packument_cache_dir_for_cwd(cwd);
     for package in misplaced {
-        let aube_resolver::MisplacedPackage {
+        let aube_lockfile::AskedPackage {
             dependency,
             specifier,
             registry,
             locked,
         } = package;
         let (name, version) = (locked.registry_name(), &locked.version);
-        client.record_named_route(name.to_string(), registry.clone());
-        let registry = aube_util::url::redact_url(&registry);
-        let problem = match client
-            .fetch_packument_cached(&RegistryPackage::configured(name), &cache_dir)
-            .await
-        {
+        let address = aube_util::url::redact_url(&registry.url);
+        let asked = RegistryPackage::named(name, registry);
+        let problem = match client.fetch_packument_cached(&asked, &cache_dir).await {
             Ok(packument) => {
                 let version = packument.versions.get(version);
                 match version.and_then(|it| it.dist.as_ref()?.integrity.as_ref()) {
@@ -718,39 +726,40 @@ pub(crate) async fn refuse_misplaced_packages(
         };
         return Err(miette!(
             code = aube_codes::errors::ERR_AUBE_OUTDATED_LOCKFILE,
-            "lockfile is out of date with package.json: {dependency} is locked to {name}@{version}, but {specifier} asks {registry} for it, which {problem}\n\
+            "lockfile is out of date with package.json: {dependency} is locked to {name}@{version}, but {specifier} asks {address} for it, which {problem}\n\
              help: run without --frozen-lockfile to update the lockfile"
         ));
     }
     Ok(())
 }
 
-/// [`make_client`] for a command that reads the packages of `specs`, the
-/// project's dependencies by key and spec. One that a spec asks one of the
-/// project's `namedRegistries` for is only asked of that registry.
-pub(crate) fn make_client_for<'a>(
-    cwd: &std::path::Path,
-    specs: impl IntoIterator<Item = (&'a str, &'a str)>,
-) -> aube_registry::client::RegistryClient {
-    let client = make_client(cwd);
-    let registries = super::discover_named_registries(cwd);
-    if registries.is_empty() {
-        return client;
-    }
-    let catalogs = super::discover_catalogs(cwd).unwrap_or_default();
-    for (key, spec) in specs {
-        let entry = spec.strip_prefix("catalog:").and_then(|name| {
-            let name = if name.is_empty() { "default" } else { name };
-            catalogs.get(name)?.get(key)
-        });
-        let spec = entry.map_or(spec, String::as_str);
-        if let Some((registry, package, _)) =
-            aube_resolver::parse_named_registry_spec(spec, key, &registries)
-        {
-            client.record_named_route(package.unwrap_or_else(|| key.to_string()), registry);
+/// The packages that a project's dependencies ask one of its `namedRegistries` for, by
+/// their specifiers or their catalog entries'.
+pub(crate) struct NamedRequests {
+    catalogs: super::CatalogMap,
+    client: std::sync::Arc<aube_registry::client::RegistryClient>,
+}
+
+impl NamedRequests {
+    pub(crate) fn new(
+        cwd: &std::path::Path,
+        client: &std::sync::Arc<aube_registry::client::RegistryClient>,
+    ) -> Self {
+        let catalogs = (!client.named_registries().is_empty())
+            .then(|| super::discover_catalogs(cwd).unwrap_or_default());
+        Self {
+            catalogs: catalogs.unwrap_or_default(),
+            client: client.clone(),
         }
     }
-    client
+
+    /// `None` for a dependency that asks the configured registry.
+    pub(crate) fn get(&self, key: &str, spec: &str) -> Option<RegistryPackage> {
+        let entry = aube_util::pkg::catalog_name(spec)
+            .and_then(|catalog| self.catalogs.get(catalog)?.get(key));
+        let spec = entry.map_or(spec, String::as_str);
+        self.client.named_request(key, spec).map(|(it, _)| it)
+    }
 }
 
 /// Run the pnpmfile `preResolution` hook before the resolver walks
@@ -901,9 +910,6 @@ pub(crate) fn build_resolver(
         .into_iter()
         .collect();
     let ctx = files.ctx(&raw_workspace, env, &cli);
-    // `add`/`update`/`dedupe`/`audit` route `<alias>:<spec>` deps the same as
-    // install; empty under any non-pnpm posture.
-    let named_registries = super::discover_named_registries(cwd);
     let dependency_policy = install::resolve_dependency_policy(manifest, &ctx)?;
     install::configure_resolver(
         aube_resolver::Resolver::new(std::sync::Arc::new(make_client(cwd))),
@@ -913,7 +919,6 @@ pub(crate) fn build_resolver(
             settings_ctx: &ctx,
             workspace_config: &ws_config,
             workspace_catalogs: &catalogs,
-            named_registries: &named_registries,
             minimum_release_age_override: None,
             target_lockfile_kind: Some(target_lockfile_kind),
             dependency_policy,

@@ -441,7 +441,9 @@ snapshots:
         .peer_dependencies
         .insert("peer-a".to_string(), "^1.0.0".to_string());
     let mut resolver = Resolver::new(client(&fx));
-    resolver.cache.insert("consumer".to_string(), consumer);
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("consumer"), consumer);
     let mut manifest = PackageJson::default();
     manifest
         .dependencies

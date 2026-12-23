@@ -20,6 +20,7 @@ use crate::{
     DirectDep, Error, LockfileGraph, LockfileKind, ParseOptions, lockfile_to_read, pnpm,
     read_lockfile,
 };
+use aube_util::named_registry::plain_version;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -516,6 +517,7 @@ fn existing_version_from_dep_path(dep: &DirectDep) -> &str {
     };
     // Strip peer suffix first (everything from the first `(`), then
     // the hashed marker if present.
+    let after_at = plain_version(after_at);
     let without_peer = after_at.split_once('(').map(|(v, _)| v).unwrap_or(after_at);
     without_peer
         .split_once('_')

@@ -297,7 +297,7 @@ pub fn hoist_auto_installed_peers(
                                     .map(|v| (accepted, v, p))
                             })
                             .max_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)))
-                            .map(|(_, _, p)| p.version.clone())
+                            .map(|(_, _, p)| p.version_in_key().into_owned())
                     });
                 let Some(version) = resolved_version else {
                     continue;

@@ -53,7 +53,7 @@ pub(crate) fn render(
             }
             continue;
         }
-        canonical.entry(pkg.spec_key()).or_insert(pkg);
+        canonical.entry(pkg.source_key()).or_insert(pkg);
         // Git- and url-sourced packages are referenced by their hashed
         // FS-safe dep_path (`ms@git+<hash>`) in importer DirectDeps and
         // parent dependency maps, which never matches the

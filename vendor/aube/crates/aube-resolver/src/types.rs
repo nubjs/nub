@@ -318,6 +318,11 @@ impl ResolvedPackage {
     pub fn registry_name(&self) -> &str {
         self.alias_of.as_deref().unwrap_or(&self.name)
     }
+
+    /// See [`aube_lockfile::LockedPackage::named_registry`].
+    pub fn named_registry(&self) -> Option<&str> {
+        aube_lockfile::registry_in_key(&self.name, &self.dep_path)
+    }
 }
 
 /// Which version-picking strategy the resolver uses for a workspace.

@@ -1,6 +1,7 @@
 //! The range a command saves in `package.json` for a version it picked.
 
 use aube_util::AddConvention;
+use aube_util::named_registry::is_registry_alias;
 use aube_util::pkg::{NpmSpec, parse_npm_spec};
 
 /// `<protocol>[<name>@]<range>` taken apart. The protocol is `npm:`, or in a
@@ -8,8 +9,8 @@ use aube_util::pkg::{NpmSpec, parse_npm_spec};
 fn parts(spec: &str) -> (&str, Option<&str>, &str) {
     let split = spec.split_once(':').filter(|(protocol, rest)| {
         *protocol == "npm"
-            || (aube_util::engine_context().named_registries_enabled
-                && aube_resolver::is_registry_alias(protocol)
+            || (aube_util::engine_context().read_branded_pnpm_config
+                && is_registry_alias(protocol)
                 && !rest.starts_with(['/', '\\']))
     });
     let Some((protocol, rest)) = split else {

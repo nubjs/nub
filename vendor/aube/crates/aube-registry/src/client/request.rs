@@ -4,50 +4,61 @@ use super::body::{
 };
 use super::cache::{CacheTrust, now_secs};
 use super::{RegistryClient, encoded_name};
-use crate::{Error, NetworkMode, RegistryPackage};
+use crate::{Error, NamedRegistry, NetworkMode, RegistryPackage};
+use std::sync::Arc;
 
 impl RegistryClient {
     /// The registry URL a package is fetched (and cached) against: the one it
-    /// names, else a route recorded for its name, else the configured one.
+    /// names, else the configured one.
     pub fn registry_url_for(&self, package: &RegistryPackage) -> String {
-        if let Some(registry) = package.registry() {
-            return registry.url.clone();
+        let Some(registry) = package.registry() else {
+            return self.config.registry_for(package.name()).to_string();
+        };
+        if let Ok(mut asked) = self.asked_registries.write() {
+            asked.insert(package.name().to_string(), registry.url.clone());
         }
-        if let Ok(routes) = self.named_routes.read()
-            && let Some(url) = routes.get(package.name())
-        {
-            return url.clone();
-        }
-        self.config.registry_for(package.name()).to_string()
+        registry.url.clone()
     }
 
-    /// Record a pnpm `namedRegistries` route so a subsequent fetch of `pkg`
-    /// resolves against `url` (its aliased registry) rather than the default.
-    /// Called by the resolver's `preprocess_task` before the package's fetch.
-    ///
-    /// KNOWN LIMITATION: the route map is keyed by package NAME only (flat,
-    /// global). If one importer declares `@acme/foo` via a named-registry
-    /// alias and another declares the same `@acme/foo` with a plain range
-    /// expecting the default registry, the resolver dedups them to one node
-    /// and BOTH fetch from the aliased registry. pnpm encodes the registry into
-    /// the depPath and can keep the two as distinct nodes; nub cannot yet. This
-    /// is a narrow same-name-two-registries divergence, recorded here as a
-    /// known limitation rather than a bug fixed at this layer.
-    pub fn record_named_route(&self, pkg: String, url: String) {
-        if let Ok(mut routes) = self.named_routes.write() {
-            routes.insert(pkg, url);
+    /// `name` in the registry that `alias` names in the project, or in the configured
+    /// one without an alias. The alias in a lockfile's key can be one that the project
+    /// doesn't declare, and then nobody may be asked: the same name elsewhere is
+    /// another package.
+    pub fn package(&self, name: &str, alias: Option<&str>) -> Result<RegistryPackage, Error> {
+        let Some(alias) = alias else {
+            return Ok(RegistryPackage::configured(name));
+        };
+        match self.named_registries.get(alias) {
+            Some(registry) => Ok(RegistryPackage::named(name, registry.clone())),
+            None => Err(Error::MissingNamedRegistry {
+                package: name.to_string(),
+                alias: alias.to_string(),
+            }),
         }
     }
 
-    /// Whether [`Self::record_named_route`] named a registry for `name`.
-    pub fn has_named_route(&self, name: &str) -> bool {
-        let routes = self.named_routes.read();
-        routes.is_ok_and(|routes| routes.contains_key(name))
+    /// The package that `spec`, the specifier of a dependency on `name`, asks one of the
+    /// project's `namedRegistries` for, and the range or tag it asks for.
+    pub fn named_request(&self, name: &str, spec: &str) -> Option<(RegistryPackage, String)> {
+        let request = self.named_registries.request(spec, name)?;
+        let package = RegistryPackage::named(request.package, request.registry);
+        Some((package, request.range))
     }
 
-    /// The config-derived registry URL for `name` — the DEFAULT/scoped registry
-    /// a frozen install would reconstruct a tarball URL from, IGNORING any
-    /// named-registry route.
+    /// Whether `registry` can have given the package `name` that a lockfile has at
+    /// `address` without saying from where, as pnpm before 11.20 and earlier versions
+    /// write it. They leave the address out only for the configured registry's.
+    pub fn may_be_from(&self, name: &str, address: Option<&str>, registry: &NamedRegistry) -> bool {
+        match address.filter(|address| self.is_pinned_elsewhere(name, Some(address))) {
+            Some(address) => self
+                .named_registry_of(name, address)
+                .is_none_or(|it| **it == *registry),
+            None => !self.is_pinned_elsewhere(name, Some(&registry.url)),
+        }
+    }
+
+    /// The registry that the configuration has for `name`: the default one, or the
+    /// one of its scope.
     pub fn config_registry_for(&self, name: &str) -> &str {
         self.config.registry_for(name)
     }
@@ -74,12 +85,12 @@ impl RegistryClient {
 
     /// The project's named registry that `tarball_url` is in, unless
     /// [`Self::config_registry_for`] has more of the address.
-    pub fn named_registry_of(&self, name: &str, tarball_url: &str) -> Option<&str> {
+    pub fn named_registry_of(&self, name: &str, tarball_url: &str) -> Option<&Arc<NamedRegistry>> {
         let share = |registry: &str| crate::registry_share(tarball_url, registry);
         let named = self
             .named_registries
             .iter()
-            .filter_map(|it| Some((share(it)?, it)));
+            .filter_map(|it| Some((share(&it.url)?, it)));
         let (most, registry) = named.max_by_key(|(share, _)| *share)?;
         (Some(most) > share(self.config.registry_for(name))).then_some(registry)
     }
@@ -369,8 +380,10 @@ impl RegistryClient {
             // that registry's credentials even though the tarball lives on
             // a different origin. Keyed off the home registry URL so the
             // existing prefix lookup resolves the configured token.
-            let home = RegistryPackage::configured(&*package_name);
-            let home_registry = self.registry_url_for(&home);
+            let asked = self.asked_registries.read().ok();
+            let asked = asked.and_then(|asked| asked.get(&package_name).cloned());
+            let home_registry =
+                asked.unwrap_or_else(|| self.config_registry_for(&package_name).to_string());
             if self.config.always_auth_for(&home_registry) {
                 return self.authed_for_package(req, &home_registry, &package_name);
             }
@@ -721,6 +734,7 @@ mod tests {
     use super::{RegistryClient, package_name_from_tarball_url};
     use crate::config::{AuthConfig, NpmConfig};
     use crate::{NamedRegistry, RegistryPackage};
+    use aube_util::NamedRegistries;
 
     #[test]
     fn package_name_from_tarball_url_handles_scoped_paths() {
@@ -921,7 +935,8 @@ mod tests {
     #[test]
     fn registries_on_one_host_are_told_apart_by_path() {
         let client = |configured: &str, named: &str| {
-            RegistryClient::new(configured).with_named_registries([named.to_string()])
+            RegistryClient::new(configured)
+                .with_named_registries(NamedRegistries::from_iter([("work", named)]))
         };
         for (configured, named, url, elsewhere) in [
             (

@@ -431,7 +431,7 @@ impl RegistryClient {
         }
     }
 
-    /// The trust history of `name` cached in `cache_dir`, however old it is.
+    /// The trust history of `package` cached in `cache_dir`, however old it is.
     pub fn cached_trust_history(
         &self,
         package: &RegistryPackage,

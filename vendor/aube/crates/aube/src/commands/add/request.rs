@@ -7,16 +7,17 @@ use crate::commands::catalog_saving::{CatalogSaving, ToSave, reference};
 use crate::commands::specifier;
 use aube_lockfile::DepType;
 use aube_manifest::PackageJson;
-use aube_util::AddConvention;
+use aube_registry::RegistryPackage;
 use aube_util::pkg::catalog_name;
-use std::collections::BTreeMap;
+use aube_util::{AddConvention, NamedRegistries, NamedRegistry};
 use std::path::Path;
+use std::sync::Arc;
 
 /// What a project says about the packages it is given by name.
 pub(super) struct Project<'a> {
     pub(super) manifest: &'a PackageJson,
     pub(super) catalogs: &'a CatalogSaving,
-    pub(super) named_registries: &'a BTreeMap<String, String>,
+    pub(super) named_registries: &'a NamedRegistries,
     /// See [`parse_pkg_spec_with`].
     pub(super) links_directories: bool,
 }
@@ -36,11 +37,14 @@ pub(super) struct Request {
     pub(super) agreed: bool,
     /// Set for a package of one of the project's `namedRegistries`, which is then
     /// the only one to be asked for it.
-    pub(super) named: Option<NamedRegistry>,
+    pub(super) named: Option<Named>,
+    /// Whether the command has the registry first, `work:tool@^1.0.0`. pnpm then saves
+    /// the range as it does for a new dependency.
+    by_registry: bool,
 }
 
-pub(super) struct NamedRegistry {
-    pub(super) url: String,
+pub(super) struct Named {
+    pub(super) registry: Arc<NamedRegistry>,
     /// The declaration that names it, `work:^1.0.0` or `work:tool@^1.0.0`. The one
     /// to be saved differs in its range alone.
     pub(super) like: String,
@@ -59,6 +63,12 @@ impl Request {
         typed: &str,
         opts: &AddManifestOptions,
     ) -> miette::Result<Self> {
+        // `work:tool@^1.0.0` is pnpm's other spelling of `tool@work:^1.0.0`.
+        let spelled = project.named_registries.request(typed, "").map(|asked| {
+            let (name, alias) = (&asked.package, &asked.registry.alias);
+            format!("{name}@{alias}:{name}@{}", asked.range)
+        });
+        let typed = spelled.as_deref().unwrap_or(typed);
         let mut request = Self {
             text: typed.to_string(),
             spec: parse_pkg_spec_with(typed, project.links_directories)?,
@@ -67,6 +77,7 @@ impl Request {
             kept: None,
             agreed: false,
             named: None,
+            by_registry: spelled.is_some(),
         };
         let key = request.key().to_string();
         if typed != key {
@@ -134,9 +145,7 @@ impl Request {
     /// else the one of the project's entry or of its catalog's. The default registry
     /// can have another package of that name.
     fn route(&mut self, project: &Project, key: &str) {
-        let parse = |spec: &str| {
-            aube_resolver::parse_named_registry_spec(spec, key, project.named_registries)
-        };
+        let parse = |spec: &str| project.named_registries.request(spec, key);
         let to_save = self.to_save();
         let has = match to_save.declared {
             Some(declared) if catalog_name(declared).is_none() => Some(declared),
@@ -160,16 +169,30 @@ impl Request {
         } else {
             return;
         };
-        let Some((url, package, range)) = parse(&wanted) else {
+        let Some(asked) = parse(&wanted) else {
             return;
         };
-        if let Some(package) = package {
+        if asked.package != key {
             self.spec.alias = Some(key.to_string());
-            self.spec.name = package;
+            self.spec.name = asked.package;
         }
-        self.spec.range = range;
+        self.spec.range = asked.range;
         self.spec.has_explicit_range = true;
-        self.named = Some(NamedRegistry { url, like });
+        let registry = asked.registry;
+        let like = match self.by_registry {
+            true => format!("{}:", registry.alias),
+            false => like,
+        };
+        self.named = Some(Named { registry, like });
+    }
+
+    /// The package that a registry is asked for.
+    pub(super) fn package(&self) -> RegistryPackage {
+        let name = self.spec.name.as_str();
+        match &self.named {
+            Some(named) => RegistryPackage::named(name, named.registry.clone()),
+            None => RegistryPackage::configured(name),
+        }
     }
 
     /// The name the package has in `package.json`.
@@ -192,7 +215,7 @@ impl Request {
 
     /// The range the project declares for this very package.
     pub(super) fn declared_range(&self) -> Option<&str> {
-        let declared = self.declared.as_deref()?;
+        let declared = self.declared.as_deref().filter(|_| !self.by_registry)?;
         let range = specifier::range_of(declared);
         (specifier::real_name(self.key(), declared) == self.spec.name
             && aube_semver::parse_range(range).is_ok())
@@ -220,7 +243,7 @@ pub(super) fn new_to_some<'a>(
         let project = Project {
             manifest: &crate::commands::load_manifest(&dir.join("package.json"))?,
             catalogs: &opts.catalogs(dir)?,
-            named_registries: &crate::commands::discover_named_registries(dir),
+            named_registries: &aube_util::engine_context().named_registries,
             // What a path is saved as says nothing about a name.
             links_directories: true,
         };
@@ -374,7 +397,7 @@ mod tests {
         let project = Project {
             manifest,
             catalogs: &CatalogSaving::for_test(CatalogMode::Manual, None, CatalogMap::new()),
-            named_registries: &BTreeMap::new(),
+            named_registries: &NamedRegistries::default(),
             links_directories: true,
         };
         Request::new(&project, typed, opts).unwrap()

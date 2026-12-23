@@ -14,6 +14,7 @@ use super::{
 use crate::{FxHashMap, FxHashSet};
 use aube_lockfile::patch_groups::patch_hashes;
 use aube_lockfile::{DirectDep, LocalSource, LockedPackage, LockfileGraph};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 
@@ -51,6 +52,7 @@ pub(super) fn contextualize(
         options,
         // Whoever records the patches on the finished graph reports a bad selector.
         patches: patch_hashes(graph).unwrap_or_default(),
+        names_registries: graph.names_registries(),
         memo: vec![None; bound.nodes.len()],
     }
     .all();
@@ -266,8 +268,9 @@ fn widen_cyclic(bound: &Bound, segments: &[Segments], cyclic: &[bool]) -> Vec<Se
     }
 }
 
-/// A copy's key as the graph spells it, and as pnpm does: with the hash of each
-/// patch, and the source of a package from outside the registry (`kit@file:kit`).
+/// A copy's key as the graph spells it, and as the lockfile does: with the hash of each
+/// patch, the source of a package from outside the registry (`kit@file:kit`), and
+/// without the registries where the project's pnpm leaves those out.
 #[derive(Clone)]
 struct Key {
     plain: Rc<str>,
@@ -290,6 +293,8 @@ struct Keys<'b, 'g> {
     options: &'b PeerContextOptions,
     /// By the key of the package a patch applies to.
     patches: BTreeMap<&'g str, &'g str>,
+    /// See [`LockfileGraph::names_registries`].
+    names_registries: bool,
     memo: Vec<Option<Key>>,
 }
 
@@ -300,8 +305,16 @@ impl Keys<'_, '_> {
             .collect()
     }
 
-    /// pnpm measures a suffix as it writes it, and makes the hash that stands for a
-    /// long one from all of it.
+    /// The version of a package as its key in the lockfile has it.
+    fn written_version<'p>(&self, locked: &'p LockedPackage) -> Cow<'p, str> {
+        match self.names_registries {
+            true => locked.version_in_key(),
+            false => locked.version.as_str().into(),
+        }
+    }
+
+    /// pnpm measures a suffix as its lockfile spells it, and makes the hash that stands
+    /// for a long one from all of it.
     ///
     /// A git or remote-tarball package takes only the peers it declares. pnpm keys
     /// one by its pinned URL and adds nothing for what its subtree resolves: a
@@ -342,17 +355,16 @@ impl Keys<'_, '_> {
             written.clone()
         };
         let name = canonical_tail(package.key);
-        let source = written_source(package.locked, &package.locked.name);
+        let locked = package.locked;
+        let written_name = match locked.named_registry() {
+            Some(_) => format!("{}@{}", locked.name, self.written_version(locked)).into(),
+            None => written_source(locked, &locked.name).map_or(Cow::from(name), Cow::from),
+        };
         let patch = self.patches.get(package.key);
         let patch = patch.map(|hash| format!("(patch_hash={hash})"));
         let key = Key {
             plain: format!("{name}{plain}").into(),
-            written: format!(
-                "{}{}{written}",
-                source.as_deref().unwrap_or(name),
-                patch.unwrap_or_default()
-            )
-            .into(),
+            written: format!("{written_name}{}{written}", patch.unwrap_or_default()).into(),
         };
         self.memo[node] = Some(key.clone());
         key
@@ -373,15 +385,15 @@ impl Keys<'_, '_> {
         let locked = self.bound.packages[self.bound.nodes[node].package].locked;
         let name = locked.alias_of.as_ref().unwrap_or(&locked.name);
         if self.options.dedupe_peers || self.cyclic[node] {
-            let version: Rc<str> = format!("{name}@{}", locked.version).into();
+            let written = format!("{name}@{}", self.written_version(locked));
             return match &locked.local_source {
                 Some(source) if source.is_globally_shareable() => Key {
                     plain: source.dep_path(name).into(),
-                    written: written_source(locked, name).map_or(version, Into::into),
+                    written: written_source(locked, name).unwrap_or(written).into(),
                 },
                 _ => Key {
-                    plain: version.clone(),
-                    written: version,
+                    plain: format!("{name}@{}", locked.version_in_key()).into(),
+                    written: written.into(),
                 },
             };
         }

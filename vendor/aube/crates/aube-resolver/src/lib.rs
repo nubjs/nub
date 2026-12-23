@@ -40,7 +40,7 @@ pub use local_source::{
     read_local_manifest, read_tarball_package_json, resolve_exec_script_path,
 };
 pub use locked_versions::{LockedCheck, LockedFindings, LockedVersion};
-pub use named_registry::{MisplacedPackage, misplaced_packages};
+pub use named_registry::misplaced_packages;
 pub use npm_links::{LinkedDirectories, linked_directory_path, npm_linked_directories};
 pub use package_ext::{is_deprecation_allowed, unapplied_extension};
 pub use peer_context::{
@@ -53,7 +53,7 @@ pub use primer::{
     PruneStats as PrimerPruneStats, popular_package_names, popular_package_names_are_ranked,
     prune_cache as prune_primer_cache,
 };
-pub use resolve::{apply_read_package_to_importers, is_registry_alias, parse_named_registry_spec};
+pub use resolve::apply_read_package_to_importers;
 pub use semver_util::{
     AgeGateCause, PickResult, is_newer, peer_version_range, pick_direct_version,
     pick_version_for_add,
@@ -108,9 +108,10 @@ use semver_util::{pick_version, strip_alias_prefix, version_satisfies};
 use types::format_iso8601_utc;
 
 use aube_lockfile::DepType;
-use aube_registry::Packument;
 use aube_registry::client::RegistryClient;
+use aube_registry::{NamedRegistry, Packument, RegistryPackage};
 use aube_util::PeerHoisting;
+use aube_util::named_registry::split_registry_version;
 use aube_util::overrides::{Blocks, OverrideMap};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -135,7 +136,7 @@ pub type Unlocked = std::sync::Arc<dyn Fn(&str, &[(String, String)]) -> bool + S
 /// BFS dependency resolver.
 pub struct Resolver {
     client: Arc<RegistryClient>,
-    cache: FxHashMap<String, Packument>,
+    cache: FxHashMap<RegistryPackage, Packument>,
     /// Optional channel to stream resolved packages as they're discovered.
     resolved_tx: Option<mpsc::Sender<ResolvedPackage>>,
     /// What went down `resolved_tx`, by key and integrity: projects resolved one after
@@ -222,13 +223,6 @@ pub struct Resolver {
     /// `original_specifier` so the lockfile importer keeps the
     /// reference verbatim.
     catalogs: BTreeMap<String, BTreeMap<String, String>>,
-    /// `namedRegistries` alias→registry-URL map (pnpm-compat). A task whose
-    /// range is `<alias>:<spec>` where `<alias>` is a key here is rewritten to
-    /// the real package/range and its registry route recorded on the client
-    /// (see `preprocess_task`). Empty (the standalone-aube default) makes the
-    /// named-registry branch inert, so every `<alias>:` spec falls through
-    /// exactly as before.
-    named_registries: BTreeMap<String, String>,
     /// Optional `readPackage` hook, invoked once per resolved package
     /// before its transitive deps are enqueued. See [`ReadPackageHook`].
     /// Wired up by `aube` when a `.pnpmfile.cjs` is detected and
@@ -419,8 +413,9 @@ pub(crate) struct ResolveTask {
     pub(crate) override_decided: bool,
     /// A peer that nothing provides, which `autoInstallPeers` installs.
     auto_peer: bool,
-    /// Asked of one of the project's `namedRegistries`, so no member stands in.
-    named_registry: bool,
+    /// The one of the project's `namedRegistries` that is asked, so no member
+    /// stands in.
+    registry: Option<Arc<NamedRegistry>>,
 }
 
 impl ResolveTask {
@@ -430,6 +425,43 @@ impl ResolveTask {
     /// through this accessor so alias handling stays localized.
     fn registry_name(&self) -> &str {
         self.real_name.as_deref().unwrap_or(&self.name)
+    }
+
+    /// The package that a registry is asked for.
+    fn package(&self) -> RegistryPackage {
+        match &self.registry {
+            Some(registry) => RegistryPackage::named(self.registry_name(), registry.clone()),
+            None => RegistryPackage::configured(self.registry_name()),
+        }
+    }
+
+    /// [`Self::package`] by the name that `locked`, which this task reuses, has it under.
+    fn package_of(&self, locked: &aube_lockfile::LockedPackage) -> RegistryPackage {
+        let name = locked.alias_of.as_deref();
+        let name = name.unwrap_or_else(|| self.registry_name());
+        match &self.registry {
+            Some(registry) => RegistryPackage::named(name, registry.clone()),
+            None => RegistryPackage::configured(name),
+        }
+    }
+
+    /// `version` as the key of this task's package and the edges to it have it.
+    fn keyed(&self, version: &str) -> String {
+        match &self.registry {
+            Some(registry) => format!("{}:{version}", registry.alias),
+            None => version.to_string(),
+        }
+    }
+
+    /// The version in `keyed`, if that is from the registry this task asks.
+    fn version_of<'v>(&self, keyed: &'v str) -> Option<&'v str> {
+        match (split_registry_version(keyed), &self.registry) {
+            (None, None) => Some(keyed),
+            (Some((alias, version)), Some(registry)) => {
+                (alias == registry.alias).then_some(version)
+            }
+            _ => None,
+        }
     }
 
     /// The registry name to record beside the package's own. A dependency
@@ -476,7 +508,7 @@ impl ResolveTask {
             range_from_override: false,
             override_decided: false,
             auto_peer: false,
-            named_registry: false,
+            registry: None,
         }
     }
 
@@ -507,7 +539,7 @@ impl ResolveTask {
             range_from_override: false,
             override_decided: false,
             auto_peer: false,
-            named_registry: false,
+            registry: None,
         }
     }
 }

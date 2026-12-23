@@ -824,12 +824,12 @@ async fn requests_for(
         };
         let mut range = pkg.declared_dependencies.get(name).cloned();
         // A pnpm lockfile records no ranges of packages.
-        if range.is_none() && pkg.local_source.is_none() {
+        if range.is_none()
+            && pkg.local_source.is_none()
+            && let Ok(package) = super::locked_package(client, pkg)
+        {
             range = client
-                .fetch_packument_cached(
-                    &RegistryPackage::configured(pkg.registry_name()),
-                    cache_dir,
-                )
+                .fetch_packument_cached(&package, cache_dir)
                 .await
                 .ok()
                 .and_then(|packument| {

@@ -11,8 +11,9 @@ use aube_resolver::{
 };
 use aube_settings::{ResolveCtx, resolved};
 use aube_store::Store;
+use aube_util::named_registry::plain_version;
 use miette::{IntoDiagnostic, miette};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -121,28 +122,42 @@ impl LockedGate {
             return Self(None);
         };
         let client = super::make_client(cwd).with_network_mode(network_mode);
-        for package in registry_packages(locked) {
+        // By the registry that is asked for it, also where the lockfile has another's.
+        let misplaced = super::misplaced_packages(cwd, locked).into_iter();
+        let misplaced: BTreeMap<&str, _> = misplaced
+            .map(|it| (it.locked.dep_path.as_str(), it.registry))
+            .collect();
+        let registry_of = |package: &LockedPackage| {
             let name = package.registry_name();
-            let url = package.tarball_url.as_deref();
-            if let Some(registry) = url.and_then(|url| client.named_registry_of(name, url)) {
-                client.record_named_route(name.to_string(), registry.to_string());
+            if let Some(registry) = misplaced.get(package.dep_path.as_str()) {
+                return Some(RegistryPackage::named(name, registry.clone()));
             }
-        }
-        for package in super::misplaced_packages(cwd, locked) {
-            let name = package.locked.registry_name();
-            client.record_named_route(name.to_string(), package.registry);
-        }
+            // An address outside the configured registry can be a named one's without a
+            // dependency that says so, as what a proxy hands out.
+            let address = package.tarball_url.as_deref();
+            let holder = address.and_then(|url| client.named_registry_of(name, url));
+            match (package.named_registry(), holder) {
+                (None, Some(registry)) => Some(RegistryPackage::named(name, registry.clone())),
+                // The install says of a registry that isn't declared.
+                _ => super::locked_package(&client, package).ok(),
+            }
+        };
         let (store, linked) = match links(locked) {
-            Some((store, graph)) => (Some(store), registry_packages(&graph).map(spec).collect()),
+            Some((store, graph)) => {
+                let linked = registry_packages(&graph).map(LockedPackage::registry_key);
+                (Some(store), linked.collect())
+            }
             None => (None, BTreeSet::new()),
         };
         let versions = registry_packages(locked)
-            .map(|package| LockedVersion {
-                package: RegistryPackage::configured(package.registry_name()),
-                version: package.version.clone(),
-                integrity: package.integrity.clone(),
-                tarball_url: package.tarball_url.clone(),
-                linked: linked.contains(&spec(package)),
+            .filter_map(|package| {
+                Some(LockedVersion {
+                    package: registry_of(package)?,
+                    version: package.version.clone(),
+                    integrity: package.integrity.clone(),
+                    tarball_url: package.tarball_url.clone(),
+                    linked: linked.contains(&package.registry_key()),
+                })
             })
             .collect();
         let check = Arc::new(LockedCheck {
@@ -223,22 +238,30 @@ impl LockedGate {
             .into_iter()
             .map(|(name, version)| format!("{name}@{version}"))
             .collect();
-        let kept: Option<BTreeSet<String>> =
-            result.map(|graph| registry_packages(graph).map(spec).collect());
-        let held = |spec: &String| kept.as_ref().is_none_or(|kept| kept.contains(spec));
+        // Without the registries: a finding names the one that was asked, which isn't
+        // always the one in the package's key.
+        let kept: Option<BTreeSet<String>> = result.map(|graph| {
+            registry_packages(graph)
+                .map(|it| format!("{}@{}", it.registry_name(), it.version))
+                .collect()
+        });
+        let held = |spec: &String| {
+            let spec = without_registry(spec);
+            kept.as_ref().is_none_or(|kept| kept.contains(&spec))
+        };
         let minutes = check.limit.as_ref().map_or(0, |age| age.limit.minutes());
         let failure = findings.failure.as_ref();
         let failure = failure.map_or(String::new(), |failure| format!("\n{failure}"));
         let too_young: Vec<_> = findings
             .too_young
             .iter()
-            .filter(|(spec, _)| held(spec) && !picked.contains(*spec))
+            .filter(|(spec, _)| held(spec) && !picked.contains(&without_registry(spec)))
             .collect();
         if !too_young.is_empty() {
             let are = if too_young.len() == 1 { "is" } else { "are" };
             let lines = too_young
                 .iter()
-                .map(|(spec, time)| format!("{spec}, published {time}"));
+                .map(|(spec, time)| format!("{}, published {time}", without_registry(spec)));
             let update = update_of(too_young.iter().map(|(spec, _)| *spec));
             return Err(miette!(
                 code = aube_codes::errors::ERR_AUBE_MINIMUM_RELEASE_AGE_VIOLATION,
@@ -255,7 +278,7 @@ impl LockedGate {
         let unknown: Vec<_> = findings
             .unknown
             .iter()
-            .filter(|spec| held(spec) && !picked.contains(*spec))
+            .filter(|spec| held(spec) && !picked.contains(&without_registry(spec)))
             .cloned()
             .collect();
         if !unknown.is_empty() {
@@ -280,6 +303,7 @@ impl LockedGate {
                 let evidence = found.current_evidence;
                 let evidence = evidence.map_or("no evidence", TrustEvidence::label);
                 let (before, prior) = (&found.prior_version, found.prior_evidence.label());
+                let spec = without_registry(spec);
                 format!("{spec}: {evidence}, after {prior} on {before}")
             });
             let update = update_of(downgraded.iter().map(|(spec, _)| *spec));
@@ -349,8 +373,10 @@ fn registry_packages(graph: &LockfileGraph) -> impl Iterator<Item = &LockedPacka
     packages.filter(|package| package.local_source.is_none())
 }
 
-fn spec(package: &LockedPackage) -> String {
-    format!("{}@{}", package.registry_name(), package.version)
+/// `name@1.0.0` of `name@work:1.0.0`, which is how a rule names either.
+fn without_registry(spec: &str) -> String {
+    let (name, version) = spec.rsplit_once('@').unwrap_or((spec, ""));
+    format!("{name}@{}", plain_version(version))
 }
 
 /// The command that moves these packages to other versions.

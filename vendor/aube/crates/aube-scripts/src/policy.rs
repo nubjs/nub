@@ -17,6 +17,8 @@
 //! - `"esbuild@0.19.0 || 0.20.0"` — exact version union
 //! - `"esbuild@git+https://github.com/acme/esbuild.git"` — every commit
 //!   from one Git repository
+//! - `"esbuild@work:0.19.0"` — one version from the registry `work` of
+//!   `namedRegistries`, in a pnpm 12 project
 //!
 //! Semver ranges are intentionally *not* supported, matching pnpm's
 //! `expandPackageVersionSpecs` behavior: if you pin a version in the
@@ -34,6 +36,7 @@
 
 use aube_lockfile::git_commits_match;
 use aube_manifest::AllowBuildRaw;
+use aube_util::named_registry::split_registry_version;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 
@@ -277,6 +280,7 @@ impl BuildPolicy {
     /// Source-backed packages (`file:`, `git:`, direct tarball, etc.)
     /// require an exact source key such as `pkg@file+abc123`; otherwise
     /// a trusted package name could approve arbitrary untrusted bytes.
+    /// In a pnpm 12 project so does one from a named registry.
     pub fn decide_package(
         &self,
         name: &str,
@@ -432,6 +436,9 @@ impl BuildPolicy {
         );
         hash_vec(&mut hasher, b"denied_wildcards", &self.denied_wildcards);
         hash_set(&mut hasher, b"refused", &self.refused);
+        if aube_util::engine_context().approves_builds_by_registry() {
+            hasher.update(b"by registry");
+        }
         hasher.finalize().to_hex().to_string()
     }
 
@@ -719,6 +726,8 @@ fn is_source_version(version: &str) -> bool {
         ]
         .iter()
         .any(|prefix| version.starts_with(prefix))
+        || split_registry_version(version).is_some()
+            && aube_util::engine_context().approves_builds_by_registry()
 }
 
 /// Split `pattern` into `(name, version_spec)`, respecting a leading

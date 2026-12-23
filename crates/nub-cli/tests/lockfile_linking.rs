@@ -9593,7 +9593,7 @@ fn a_lockfile_with_another_registrys_package_is_corrected() {
         (
             r#""tool": "^1.0.0", "wants": "1.0.0""#,
             "",
-            "wants",
+            "tool",
             "1.5.0",
             "1.1.0",
         ),
@@ -9636,6 +9636,9 @@ fn a_lockfile_with_another_registrys_package_is_corrected() {
             let warned = project.nub_outside_ci(args).contains("WRONG_REGISTRY");
             assert!(warned, "{settings:?}, {args:?}");
             assert_eq!(project.load(loads), own, "{settings:?}, {args:?}");
+            if dependencies.contains("tool") && dependencies.contains("wants") {
+                assert_eq!(project.load("wants"), "public 1.5.0", "{args:?}");
+            }
         }
         let right = std::fs::read_to_string(&lockfile).unwrap();
         for args in [&["install", "--frozen-lockfile"][..], &["install"]] {
@@ -9698,10 +9701,184 @@ fn a_named_registry_may_hand_out_the_default_registrys_addresses() {
     }
 }
 
-/// An override that doesn't apply to a dependency says nothing about its registry,
-/// and one name goes to one registry, whichever project asks for it first.
+/// A project's `tool` from its own registry, a second one from another registry, and
+/// what a public package wants under that name. pnpm keeps them apart from 11.20 on.
+/// Its older lockfile can't, so there the named registry's package stands for all.
 #[test]
-fn a_named_registry_answers_for_a_whole_workspace() {
+fn one_name_and_version_can_come_from_three_registries() {
+    let package = |spec, source| Package {
+        spec,
+        source,
+        ..Default::default()
+    };
+    let tool = |source| package("tool@1.0.0", source);
+    let public = Registry::start(&[
+        tool("module.exports = 'public';"),
+        // The version that another registry gave comes before a newer one.
+        package("leaf@1.0.0", "module.exports = 'public';"),
+        package("leaf@1.5.0", "module.exports = 'public 1.5.0';"),
+        Package {
+            dependencies: &["leaf@^1.0.0"],
+            ..package("over@1.0.0", "module.exports = require('leaf');")
+        },
+        Package {
+            spec: "wants@1.0.0",
+            dependencies: &["tool@^1.0.0"],
+            source: "module.exports = require('tool');",
+            ..Default::default()
+        },
+        Package {
+            spec: "page@1.0.0",
+            peers: &["tool@^1.0.0"],
+            source: "module.exports = require('tool');",
+            ..Default::default()
+        },
+    ]);
+    let work = Registry::start(&[
+        tool("module.exports = 'work';"),
+        package("leaf@1.0.0", "module.exports = 'work';"),
+    ]);
+    let other = Registry::start(&[tool("module.exports = 'other';")]);
+    let all = [
+        ("tool", "work:^1.0.0"),
+        ("second", "other:tool@^1.0.0"),
+        ("wants", "1.0.0"),
+        ("page", "1.0.0"),
+        ("leaf", "work:1.0.0"),
+        ("over", "1.0.0"),
+    ];
+    let apart = ["work", "other", "public", "work", "work", "public"];
+    let merged = ["work", "work", "work", "work"];
+    for (manager, dependencies, linker, gets) in [
+        ("pnpm@11.20.0", &all[..], "isolated", &apart[..]),
+        ("pnpm@12.30.1", &all, "isolated", &apart),
+        ("pnpm@12.30.1", &all, "hoisted", &apart),
+        (
+            "pnpm@11.15.0",
+            &[all[0], all[2], all[3]],
+            "isolated",
+            &merged[..3],
+        ),
+        ("pnpm@11.15.0", &all[1..3], "isolated", &["other", "other"]),
+    ] {
+        let case = format!("{manager}, {linker}, {}", dependencies.len());
+        let project = public.project();
+        let npmrc = format!("{}node-linker={linker}\n", project.read(".npmrc"));
+        project.write(".npmrc", &npmrc);
+        let manifest = json!({ "name": "app", "packageManager": manager,
+            "dependencies": dependencies.iter().copied().collect::<BTreeMap<_, _>>() });
+        project.write("package.json", &manifest.to_string());
+        let (work, other) = (&work.url, &other.url);
+        let yaml = format!("namedRegistries:\n  work: {work}\n  other: {other}\n");
+        project.write("pnpm-workspace.yaml", &yaml);
+        let loads = || {
+            let names = dependencies.iter().map(|(name, _)| project.load(name));
+            names.collect::<Vec<_>>()
+        };
+        let said = project.nub_outside_ci(&["install"]);
+        let warns = manager == "pnpm@11.15.0";
+        assert_eq!(
+            said.contains("WARN_NUB_NAMED_REGISTRIES_MERGED"),
+            warns,
+            "{case}:\n{said}"
+        );
+        assert_eq!(loads(), gets, "{case}");
+        let lockfile = project.read("pnpm-lock.yaml");
+
+        std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+        project.nub(&["install", "--frozen-lockfile"]);
+        assert_eq!(loads(), gets, "{case}, frozen");
+        std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+        project.nub_shared_store(&["install"]);
+        assert_eq!(loads(), gets, "{case}, shared store");
+        assert_eq!(project.read("pnpm-lock.yaml"), lockfile, "{case}");
+
+        // The lockfile has one of them, and the project gets the others.
+        for file in ["node_modules", "pnpm-lock.yaml"].map(|file| project.dir.join(file)) {
+            std::fs::remove_dir_all(&file)
+                .or_else(|_| std::fs::remove_file(&file))
+                .unwrap();
+        }
+        let (name, spec) = dependencies[0];
+        let first = json!({ "name": "app", "packageManager": manager,
+            "dependencies": { name: spec } });
+        project.write("package.json", &first.to_string());
+        project.nub(&["install"]);
+        project.write("package.json", &manifest.to_string());
+        project.nub_outside_ci(&["install"]);
+        assert_eq!(loads(), gets, "{case}, one after another");
+        assert_eq!(project.read("pnpm-lock.yaml"), lockfile, "{case}");
+    }
+}
+
+/// Only pnpm's lockfile can name a registry. The others have the address of the archive,
+/// and one package for a name and version.
+#[test]
+fn a_package_of_a_named_registry_keeps_its_address_in_another_format() {
+    let package = |spec, source| Package {
+        spec,
+        source,
+        ..Default::default()
+    };
+    let manager = |spec| Package {
+        spec,
+        runs: true,
+        ..Default::default()
+    };
+    let public = Registry::start(&[
+        package("tool@1.5.0", "module.exports = 'public';"),
+        Package {
+            dependencies: &["tool@^1.5.0"],
+            ..package("wants@1.0.0", "module.exports = require('tool');")
+        },
+        package("tool@1.0.0", "module.exports = 'public';"),
+        Package {
+            dependencies: &["tool@1.0.0"],
+            ..package("same@1.0.0", "module.exports = require('tool');")
+        },
+        manager("npm@11.21.3"),
+        manager("bun@1.3.0"),
+        manager("yarn@1.22.22"),
+    ]);
+    let own = Registry::start(&[package("tool@1.0.0", "module.exports = 'own';")]);
+    let address = format!("{}tool/-/tool-1.0.0.tgz", own.url);
+    for (target, lockfile) in [
+        ("nub", "nub.lock"),
+        ("npm@11.21.3", "package-lock.json"),
+        ("bun@1.3.0", "bun.lock"),
+        ("yarn@1.22.22", "yarn.lock"),
+    ] {
+        let project = public.project();
+        let manifest = json!({ "name": "app", "packageManager": "pnpm@11.29.1",
+            "dependencies": { "tool": "work:^1.0.0", "wants": "1.0.0", "same": "1.0.0" } });
+        project.write("package.json", &manifest.to_string());
+        let yaml = format!("namedRegistries:\n  work: {}\n", own.url);
+        project.write("pnpm-workspace.yaml", &yaml);
+        project.nub(&["install", "--lockfile-only"]);
+        let said = project.nub_outside_ci(&["pm", "use", target]);
+        assert!(
+            said.contains("WARN_NUB_NAMED_REGISTRIES_MERGED"),
+            "{target}:\n{said}"
+        );
+        let converted = project.read(lockfile);
+        assert!(converted.contains(&address), "{target}:\n{converted}");
+        let named = converted.replace("work:^1.0.0", "").contains("work:");
+        assert!(!named, "{target}:\n{converted}");
+        if lockfile == "yarn.lock" {
+            // It has the specifiers too, and Nub refuses `work:` there.
+            continue;
+        }
+        project.nub(&["install", "--frozen-lockfile"]);
+        for (name, gets) in [("tool", "own"), ("wants", "public"), ("same", "own")] {
+            assert_eq!(project.load(name), gets, "{target}: {name}");
+        }
+    }
+}
+
+/// An override that doesn't apply to a dependency says nothing about its registry,
+/// and each project of a workspace gets the package it asks for.
+#[test]
+fn a_named_registry_answers_for_the_project_that_asks_it() {
     let package = |spec, source| Package {
         spec,
         source,
@@ -9712,6 +9889,7 @@ fn a_named_registry_answers_for_a_whole_workspace() {
         package("tool@1.0.0", "module.exports = 'public';"),
     ]);
     let own = Registry::start(&[package("tool@1.0.0", "module.exports = 'own';")]);
+    let third = Registry::start(&[package("tool@1.0.0", "module.exports = 'third';")]);
     for rule in ["other>tool", "tool@2"] {
         let project = public.project();
         let manifest = |name: &str, spec: &str| {
@@ -9720,15 +9898,319 @@ fn a_named_registry_answers_for_a_whole_workspace() {
             .to_string()
         };
         project.write("package.json", &manifest("app", "work:^1.0.0"));
-        std::fs::create_dir(project.dir.join("a")).unwrap();
         project.write("a/package.json", &manifest("a", "^1.0.0"));
+        project.write("b/package.json", &manifest("b", "third:^1.0.0"));
         let yaml = format!(
-            "packages: [a]\nnamedRegistries:\n  work: {}\noverrides:\n  {rule}: 1.0.0\n",
-            own.url
+            "packages: [a, b]\nnamedRegistries:\n  work: {}\n  third: {}\n\
+             overrides:\n  {rule}: 1.0.0\n",
+            own.url, third.url
         );
         project.write("pnpm-workspace.yaml", &yaml);
         project.nub(&["install"]);
         assert_eq!(project.load("tool"), "own", "{rule}");
+        for (member, gets) in [("a", "public"), ("b", "third")] {
+            let tool = project.dir.join(member).join("node_modules/tool");
+            assert_eq!(project.load(tool.to_str().unwrap()), gets, "{rule}");
+        }
+    }
+}
+
+/// pnpm names the registry in the package's key from 11.20 on, and before that gives
+/// the package's address. Nub reads both and writes what the project's pnpm does.
+#[test]
+fn a_lockfile_names_a_registry_as_the_projects_pnpm_does() {
+    let package = |spec| Package {
+        spec,
+        ..Default::default()
+    };
+    let public = Registry::start(&[
+        package("before@1.0.0"),
+        Package {
+            peers: &["tool@^1.0.0"],
+            source: "module.exports = require('tool');",
+            ..package("page@1.0.0")
+        },
+    ]);
+    let own = Registry::start(&[Package {
+        source: "module.exports = 'own';",
+        ..package("tool@1.1.0")
+    }]);
+    let project = |manager: Option<&str>| {
+        let project = public.project();
+        let mut manifest = json!({ "name": "app", "dependencies": {
+            "before": "1.0.0", "page": "1.0.0", "renamed": "work:tool@^1.0.0", "tool": "work:^1.0.0",
+        } });
+        if let Some(manager) = manager {
+            manifest["packageManager"] = manager.into();
+        }
+        project.write("package.json", &manifest.to_string());
+        let yaml = format!("namedRegistries:\n  work: {}\n", own.url);
+        project.write("pnpm-workspace.yaml", &yaml);
+        project
+    };
+    let by_key = [
+        "        version: tool@work:1.1.0\n",
+        "        version: work:1.1.0\n",
+        "        version: 1.0.0(tool@work:1.1.0)\n",
+        "\n  tool@work:1.1.0:\n    resolution: {integrity: ",
+        "\n  tool@work:1.1.0: {}\n",
+        "\n  page@1.0.0(tool@work:1.1.0):\n    dependencies:\n      tool: work:1.1.0\n",
+    ];
+    let by_address = by_key.map(|part| part.replace("work:", ""));
+    let address = format!("tarball: {}tool/-/tool-1.1.0.tgz}}", own.url);
+    let is_by_key = |lockfile: &str| {
+        let named = by_key.iter().all(|part| lockfile.contains(part));
+        let unnamed = by_address.iter().all(|part| lockfile.contains(part));
+        assert!(named != unnamed, "{lockfile}");
+        assert_eq!(lockfile.contains(&address), unnamed, "{lockfile}");
+        // `page`, whose key has a colon because of its peer.
+        let versions = lockfile.matches("\n    version: 1.0.0\n").count();
+        assert_eq!(versions, usize::from(named), "{lockfile}");
+        named
+    };
+
+    let written = |manager| {
+        let project = project(manager);
+        project.nub(&["install", "--lockfile-only"]);
+        project.read("pnpm-lock.yaml")
+    };
+    let (old, new) = (written(Some("pnpm@11.15.0")), written(Some("pnpm@11.20.0")));
+    assert!(!is_by_key(&old) && is_by_key(&new));
+    for (manager, writes_key) in [
+        (Some("pnpm@10.34.4"), false),
+        (Some("pnpm@11.29.1"), true),
+        (Some("pnpm@12.30.1"), true),
+    ] {
+        assert_eq!(is_by_key(&written(manager)), writes_key, "{manager:?}");
+    }
+
+    // A suffix over the limit is a hash of what the file would say there.
+    for (manager, hash) in [
+        ("pnpm@11.15.0", "de3fd801570df73d2a6d4e2f992e38ae"),
+        ("pnpm@11.29.1", "570fac501f8d10c83aea812c9224f922"),
+    ] {
+        let project = project(Some(manager));
+        let yaml = project.read("pnpm-workspace.yaml") + "peersSuffixMaxLength: 9\n";
+        project.write("pnpm-workspace.yaml", &yaml);
+        project.nub(&["install", "--lockfile-only"]);
+        let lockfile = project.read("pnpm-lock.yaml");
+        let page = format!("\n  page@1.0.0({hash}):\n");
+        assert!(lockfile.contains(&page), "{manager}:\n{lockfile}");
+    }
+
+    // Neither form is a reason to write the file, and the next change of it brings the
+    // project's own. Without a declared pnpm, the file says which one reads it.
+    for (manager, given, becomes) in [
+        (Some("pnpm@11.29.1"), &old, &new),
+        (Some("pnpm@12.30.1"), &old, &new),
+        (Some("pnpm@11.15.0"), &new, &old),
+        (None, &old, &old),
+        (None, &new, &new),
+    ] {
+        let project = project(manager);
+        project.write("pnpm-lock.yaml", given);
+        for args in [&["install", "--frozen-lockfile"][..], &["install"]] {
+            project.nub_outside_ci(args);
+            assert_eq!(
+                &project.read("pnpm-lock.yaml"),
+                given,
+                "{manager:?} {args:?}"
+            );
+            assert_eq!(project.load("page"), "own", "{manager:?} {args:?}");
+            assert_eq!(project.load("renamed"), "own", "{manager:?} {args:?}");
+        }
+        for args in [&["peers", "check"][..], &["list", "--depth", "1", "--json"]] {
+            let said = project.nub(args);
+            assert!(!said.contains("work:"), "{manager:?} {args:?}:\n{said}");
+        }
+        project.nub_outside_ci(&["remove", "before"]);
+        let after = project.read("pnpm-lock.yaml");
+        assert_eq!(is_by_key(&after), is_by_key(becomes), "{manager:?}");
+    }
+}
+
+/// The key of a package names a registry that only the settings have the address of.
+#[test]
+fn a_registry_that_a_lockfile_names_has_to_be_declared() {
+    let public = Registry::start(&[
+        Package {
+            spec: "before@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "page@1.0.0",
+            peers: &["tool@^1.0.0"],
+            source: "module.exports = require('tool');",
+            ..Default::default()
+        },
+        Package {
+            spec: "wants@1.0.0",
+            dependencies: &["tool@^1.0.0"],
+            source: "module.exports = require('tool');",
+            ..Default::default()
+        },
+    ]);
+    let own = Registry::start(&[Package {
+        spec: "tool@1.0.0",
+        source: "module.exports = 'own';",
+        ..Default::default()
+    }]);
+    let project = public.project();
+    let declare = |alias: &str, asks: &str| {
+        let manifest = json!({ "name": "app", "packageManager": "pnpm@11.29.1",
+            "dependencies": { "before": "1.0.0", "page": "1.0.0", "wants": "1.0.0",
+                "tool": format!("{asks}:^1.0.0") } });
+        project.write("package.json", &manifest.to_string());
+        let yaml = format!(
+            "namedRegistries:\n  {alias}: {}\noverrides:\n  wants>tool: '{asks}:^1.0.0'\n",
+            own.url
+        );
+        project.write("pnpm-workspace.yaml", &yaml);
+    };
+    declare("work", "work");
+    project.nub(&["install"]);
+    let lockfile = project.read("pnpm-lock.yaml");
+
+    // The store has the package, which doesn't say that it's from there.
+    declare("own", "work");
+    for args in [
+        &["install", "--frozen-lockfile"][..],
+        &["install", "--no-frozen-lockfile"],
+        &["update"],
+        &["add", "before@1.0.0"],
+    ] {
+        std::fs::remove_dir_all(project.dir.join("node_modules")).ok();
+        let refused = project.nub_fails(args);
+        for part in ["ERR_NUB_MISSING_NAMED_REGISTRY", "`tool`", "`work`"] {
+            assert!(refused.contains(part), "{args:?}:\n{refused}");
+        }
+        assert_eq!(project.read("pnpm-lock.yaml"), lockfile, "{args:?}");
+    }
+    for args in [&["list"][..], &["why", "tool"]] {
+        assert!(project.nub(args).contains("tool"), "{args:?}");
+    }
+
+    // Renamed everywhere but in the lockfile.
+    declare("own", "own");
+    project.nub_fails(&["install", "--frozen-lockfile"]);
+    project.nub_outside_ci(&["install"]);
+    for name in ["tool", "page", "wants"] {
+        assert_eq!(project.load(name), "own", "{name}");
+    }
+    let renamed = lockfile.replace("work:", "own:");
+    assert_eq!(project.read("pnpm-lock.yaml"), renamed);
+}
+
+/// pnpm 12 takes a package's name for the configured registry's. One from another
+/// registry is approved by its key. A denial by name holds for both.
+#[test]
+fn a_build_from_a_named_registry_is_approved_as_the_projects_pnpm_does() {
+    let addon = Package {
+        spec: "addon@1.0.0",
+        builds: true,
+        ..Default::default()
+    };
+    let public = Registry::start(&[addon]);
+    let own = Registry::start(&[addon]);
+    let project = |pnpm: &str, settings: &str| {
+        let project = public.project();
+        let manifest = json!({ "name": "app", "packageManager": pnpm,
+            "dependencies": { "addon": "work:1.0.0", "public": "npm:addon@1.0.0" } });
+        project.write("package.json", &manifest.to_string());
+        let yaml = format!("namedRegistries:\n  work: {}\n{settings}\n", own.url);
+        project.write("pnpm-workspace.yaml", &yaml);
+        project
+    };
+    let built = |project: &Project| {
+        ["addon", "public"].map(|name| {
+            let package = project.dir.join("node_modules").join(name);
+            package.join("built").exists()
+        })
+    };
+    let (pnpm_11, pnpm_12) = ("pnpm@11.29.1", "pnpm@12.30.1");
+    let all = "dangerouslyAllowAllBuilds: true\n";
+    for (pnpm, settings, builds) in [
+        (pnpm_11, "allowBuilds: { addon: true }", [true, true]),
+        (pnpm_12, "allowBuilds: { addon: true }", [false, true]),
+        (pnpm_11, "allowBuilds: { addon@1.0.0: true }", [true, true]),
+        (pnpm_12, "allowBuilds: { addon@1.0.0: true }", [false, true]),
+        (
+            pnpm_11,
+            "allowBuilds: { 'addon@work:1.0.0': true }",
+            [false, false],
+        ),
+        (
+            pnpm_12,
+            "allowBuilds: { 'addon@work:1.0.0': true }",
+            [true, false],
+        ),
+        (
+            pnpm_12,
+            "allowBuilds: { 'addon@work:2.0.0': true }",
+            [false, false],
+        ),
+        (
+            pnpm_11,
+            &format!("{all}allowBuilds: {{ addon: false }}"),
+            [false, false],
+        ),
+        (
+            pnpm_12,
+            &format!("{all}allowBuilds: {{ addon: false }}"),
+            [false, false],
+        ),
+        (
+            pnpm_12,
+            &format!("{all}allowBuilds: {{ addon@1.0.0: false }}"),
+            [false, false],
+        ),
+        (
+            pnpm_12,
+            &format!("{all}allowBuilds: {{ 'addon@work:1.0.0': false }}"),
+            [false, true],
+        ),
+    ] {
+        let project = project(pnpm, &format!("strictDepBuilds: false\n{settings}"));
+        project.nub(&["install"]);
+        assert_eq!(built(&project), builds, "{pnpm}, {settings}");
+    }
+
+    for (pnpm, names, writes, builds) in [
+        (pnpm_11, &["--all"][..], &["addon: true"][..], [true, true]),
+        (
+            pnpm_12,
+            &["--all"],
+            &["addon: true", "addon@work:1.0.0"],
+            [true, true],
+        ),
+        (pnpm_12, &["addon"], &["addon: true"], [false, true]),
+        (
+            pnpm_12,
+            &["addon@work:1.0.0"],
+            &["addon@work:1.0.0"],
+            [true, false],
+        ),
+    ] {
+        let project = project(pnpm, "strictDepBuilds: false");
+        let said = project.nub_outside_ci(&["install"]);
+        let key = if pnpm == pnpm_12 {
+            "addon@work:1.0.0"
+        } else {
+            "addon@1.0.0"
+        };
+        assert!(said.contains(key), "{pnpm}:\n{said}");
+        assert_eq!(built(&project), [false, false], "{pnpm}");
+        project.nub(&[&["approve-builds"], names].concat());
+        let yaml = project.read("pnpm-workspace.yaml");
+        let approved = yaml.split_once("allowBuilds:").unwrap().1;
+        for key in writes {
+            assert!(approved.contains(key), "{pnpm}, {names:?}:\n{yaml}");
+        }
+        assert_eq!(approved.matches("addon").count(), writes.len(), "{yaml}");
+        assert_eq!(built(&project), builds, "{pnpm}, {names:?}");
+        std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+        project.nub(&["install", "--frozen-lockfile"]);
+        assert_eq!(built(&project), builds, "{pnpm}, {names:?}, again");
     }
 }
 
@@ -9752,6 +10234,10 @@ fn an_added_package_comes_from_the_registry_the_project_names() {
     for (has, settings, add, saved, gets) in [
         ("", "", "tool@work:^1.0.0", "work:^1.0.0", "own 1.0.0"),
         ("", "", "tool@work:tool", "work:tool@^2.0.0", "own 2.0.0"),
+        ("", "", "work:tool", "work:^2.0.0", "own 2.0.0"),
+        ("", "", "work:tool@1.0.0", "work:1.0.0", "own 1.0.0"),
+        ("^1.0.0", "", "work:tool@latest", "work:^2.0.0", "own 2.0.0"),
+        ("work:~1.0.0", "", "work:tool", "work:^2.0.0", "own 2.0.0"),
         ("", "", "tool@^3.0.0", "^3.0.0", "public 3.0.0"),
         ("work:^1.0.0", "", "tool", "work:^1.0.0", "own 1.0.0"),
         ("catalog:", catalog, "tool", "catalog:", "own 1.0.0"),

@@ -9,6 +9,7 @@
 //! doesn't hit the network, doesn't take the project lock.
 
 use aube_lockfile::{DepType, DirectDep, LockedPackage, LockfileGraph};
+use aube_util::named_registry::plain_version;
 use miette::{Context, IntoDiagnostic, miette};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -894,9 +895,10 @@ fn edge_label<'a>(
     graph
         .get_package(dep_path)
         .filter(|pkg| pkg.local_source.is_some())
-        .map_or(Cow::Borrowed(aube_lockfile::locked_key(tail)), |pkg| {
-            pkg.version_label(importer)
-        })
+        .map_or_else(
+            || Cow::Borrowed(plain_version(aube_lockfile::locked_key(tail))),
+            |pkg| pkg.version_label(importer),
+        )
 }
 
 fn graph_needs_terminal_sanitization(graph: &LockfileGraph) -> bool {

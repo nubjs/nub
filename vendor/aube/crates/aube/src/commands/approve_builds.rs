@@ -10,15 +10,16 @@
 //! (dep scripts only; root lifecycle hooks stay untouched). Matches
 //! pnpm v11, which collapsed the old allow/deny list keys into one
 //! review map and builds approved packages as part of `approve-builds`
-//! itself. Entries are added as bare package names so a future
-//! resolution of the same dep under a different version keeps working
-//! without re-prompting.
+//! itself. Entries are added as bare package names, where a name can
+//! approve the package, so a future resolution of the same dep under a
+//! different version keeps working without re-prompting.
 //!
 //! The global path stays write-only: pnpm 11 removed `approve-builds
 //! --global` outright, so there is no reference behavior to mirror,
 //! and each global install dir would need its own retargeted rebuild —
 //! the printed hint keeps that flow explicit instead.
 
+use super::ignored_builds::IgnoredEntry;
 use miette::{Context, IntoDiagnostic, miette};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{IsTerminal, Write};
@@ -116,7 +117,7 @@ fn run_project(cwd: &Path, all: bool, packages: Vec<String>) -> miette::Result<V
         }
         let denied = select_project(&ignored, false, denials)?;
         let entries = selected_entries(&ignored, &denied);
-        let keys = dedupe(entries.iter().map(|e| e.approval_key.clone()).collect());
+        let keys = dedupe(denied);
         let written = aube_manifest::workspace::set_allow_builds(cwd, &keys, false)
             .into_diagnostic()
             .wrap_err("failed to update workspace yaml")?;
@@ -141,16 +142,12 @@ fn run_project(cwd: &Path, all: bool, packages: Vec<String>) -> miette::Result<V
         return Ok(Vec::new());
     }
 
-    // A source-backed package (`file:`/tarball/git/…) is authorized by its
-    // source key, never its bare name, so the `allowBuilds` write must use
-    // `approval_key`. The follow-up rebuild instead matches deps by graph
-    // `name` (pnpm's `rebuild <name>` contract), so the two lists diverge
-    // for source-backed deps and must be threaded separately. An `npm:`
-    // alias is the second divergence class: the entry is reported and
-    // approved under the REAL name, while the graph node it must rebuild
-    // is keyed by the alias — hence `graph_names` rather than `selected`.
+    // The `allowBuilds` write takes the approval keys. The follow-up rebuild
+    // instead matches deps by graph `name` (pnpm's `rebuild <name>` contract),
+    // which is another one for a source-backed dep and for an `npm:` alias, whose
+    // entry has the REAL name — hence `graph_names` rather than `selected`.
     let entries = selected_entries(&ignored, &selected);
-    let approval_keys = dedupe(entries.iter().map(|e| e.approval_key.clone()).collect());
+    let approval_keys = dedupe(selected);
     let display = entries
         .iter()
         .map(|e| e.display_spec())
@@ -192,7 +189,7 @@ fn run_project(cwd: &Path, all: bool, packages: Vec<String>) -> miette::Result<V
 /// The names to hand `rebuild` for a set of approved entries: the GRAPH
 /// spelling, which is the alias for an `npm:`-aliased dep and so differs
 /// from the real name the entry was reported and approved under.
-fn rebuild_handoff_names(entries: &[&super::ignored_builds::IgnoredEntry]) -> Vec<String> {
+fn rebuild_handoff_names(entries: &[&IgnoredEntry]) -> Vec<String> {
     dedupe(
         entries
             .iter()
@@ -201,20 +198,30 @@ fn rebuild_handoff_names(entries: &[&super::ignored_builds::IgnoredEntry]) -> Ve
     )
 }
 
-/// The `IgnoredEntry`s whose bare `name` the caller selected, preserving
-/// `ignored`'s sorted order. Bridges the name-keyed selection surface
-/// (picker values, positional args, `--all`) to the entries' richer
-/// identity — `approval_key` for the `allowBuilds` write and
-/// `display_spec` for user-facing output.
-fn selected_entries<'a>(
-    ignored: &'a [super::ignored_builds::IgnoredEntry],
-    selected: &[String],
-) -> Vec<&'a super::ignored_builds::IgnoredEntry> {
-    let want: HashSet<&str> = selected.iter().map(String::as_str).collect();
+/// The entries that the `allowBuilds` keys in `selected` decide, in
+/// `ignored`'s sorted order.
+fn selected_entries<'a>(ignored: &'a [IgnoredEntry], selected: &[String]) -> Vec<&'a IgnoredEntry> {
+    let selected: HashSet<&str> = selected.iter().map(String::as_str).collect();
     ignored
         .iter()
-        .filter(|e| want.contains(e.name.as_str()))
+        .filter(|e| selected.contains(e.approval_key.as_str()))
         .collect()
+}
+
+/// The `allowBuilds` keys that `typed` stands for: itself where it is one, else
+/// those of the packages with that name. So a name that decides a registry's
+/// package doesn't also decide one it can't, such as `dep@file:./dep`.
+fn approval_keys<'a>(ignored: &[&'a IgnoredEntry], typed: &str) -> Vec<&'a str> {
+    let keys_by = |field: fn(&IgnoredEntry) -> &str| -> Vec<&'a str> {
+        let entries = ignored.iter().filter(|e| field(e) == typed);
+        entries.map(|e| e.approval_key.as_str()).collect()
+    };
+    let exact = keys_by(|e| &e.approval_key);
+    if exact.is_empty() {
+        keys_by(|e| &e.name)
+    } else {
+        exact
+    }
 }
 
 fn run_global(args: ApproveBuildsArgs) -> miette::Result<()> {
@@ -285,7 +292,7 @@ fn run_global(args: ApproveBuildsArgs) -> miette::Result<()> {
 }
 
 fn select_project(
-    ignored: &[super::ignored_builds::IgnoredEntry],
+    ignored: &[IgnoredEntry],
     all: bool,
     packages: Vec<String>,
 ) -> miette::Result<Vec<String>> {
@@ -295,23 +302,13 @@ fn select_project(
                 "`--all` and positional package names are mutually exclusive"
             ));
         }
-        return Ok(ignored.iter().map(|e| e.name.clone()).collect());
+        return Ok(ignored.iter().map(|e| e.approval_key.clone()).collect());
     }
     if !packages.is_empty() {
-        let known: HashSet<&str> = ignored.iter().map(|e| e.name.as_str()).collect();
-        let unknown: Vec<&str> = packages
-            .iter()
-            .filter(|p| !known.contains(p.as_str()))
-            .map(String::as_str)
-            .collect();
-        if !unknown.is_empty() {
-            return Err(miette!(
-                "not in the ignored-builds set: {}. Run `{}` to see candidates.",
-                unknown.join(", "),
-                aube_util::cmd("ignored-builds")
-            ));
-        }
-        return Ok(dedupe(packages));
+        let ignored: Vec<&IgnoredEntry> = ignored.iter().collect();
+        refuse_unknown(&ignored, &packages, "")?;
+        let keys = packages.iter().flat_map(|p| approval_keys(&ignored, p));
+        return Ok(dedupe(keys.map(str::to_string).collect()));
     }
     if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
         return Err(miette!(INTERACTIVE_TTY_ERROR));
@@ -319,11 +316,32 @@ fn select_project(
     pick_interactively(ignored)
 }
 
+/// Refuse the `packages` that name none of the `ignored` builds.
+fn refuse_unknown(
+    ignored: &[&IgnoredEntry],
+    packages: &[String],
+    flags: &str,
+) -> miette::Result<()> {
+    let unknown: Vec<&str> = packages
+        .iter()
+        .filter(|p| approval_keys(ignored, p).is_empty())
+        .map(String::as_str)
+        .collect();
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    Err(miette!(
+        "not in the ignored-builds set: {}. Run `{}` to see candidates.",
+        unknown.join(", "),
+        aube_util::cmd(&format!("ignored-builds{flags}"))
+    ))
+}
+
 #[derive(Debug)]
 struct GlobalIgnored {
     install_dir: std::path::PathBuf,
     aliases: Vec<String>,
-    ignored: Vec<super::ignored_builds::IgnoredEntry>,
+    ignored: Vec<IgnoredEntry>,
 }
 
 fn collect_global_ignored() -> miette::Result<Vec<GlobalIgnored>> {
@@ -353,35 +371,14 @@ fn select_global_packages(
     packages: Vec<String>,
 ) -> miette::Result<BTreeMap<std::path::PathBuf, Vec<String>>> {
     let wanted = dedupe(packages);
-    let known: HashSet<&str> = global_ignored
-        .iter()
-        .flat_map(|entry| entry.ignored.iter().map(|ignored| ignored.name.as_str()))
-        .collect();
-    let unknown: Vec<&str> = wanted
-        .iter()
-        .filter(|name| !known.contains(name.as_str()))
-        .map(String::as_str)
-        .collect();
-    if !unknown.is_empty() {
-        return Err(miette!(
-            "not in the ignored-builds set: {}. Run `{} -g` to see candidates.",
-            unknown.join(", "),
-            aube_util::cmd("ignored-builds")
-        ));
-    }
+    let all = global_ignored.iter().flat_map(|entry| &entry.ignored);
+    refuse_unknown(&all.collect::<Vec<_>>(), &wanted, " -g")?;
 
-    let wanted: HashSet<&str> = wanted.iter().map(String::as_str).collect();
     let mut selected = BTreeMap::new();
     for entry in global_ignored {
-        // Match on the user-typed bare `name`, but record the
-        // `approval_key` — the source key authorizes a source-backed
-        // build; the bare name would be silently ignored by the policy.
-        let keys: Vec<String> = entry
-            .ignored
-            .iter()
-            .filter(|ignored| wanted.contains(ignored.name.as_str()))
-            .map(|ignored| ignored.approval_key.clone())
-            .collect();
+        let ignored: Vec<&IgnoredEntry> = entry.ignored.iter().collect();
+        let keys = wanted.iter().flat_map(|p| approval_keys(&ignored, p));
+        let keys = dedupe(keys.map(str::to_string).collect());
         if !keys.is_empty() {
             selected.insert(entry.install_dir.clone(), keys);
         }
@@ -398,8 +395,8 @@ fn dedupe(packages: Vec<String>) -> Vec<String> {
 }
 
 /// Show a `demand::MultiSelect` picker seeded with every ignored package
-/// and return the names the user accepted. Using bare names (not
-/// `name@version`) keeps the written allowBuilds entry broad, so the
+/// and return the `allowBuilds` keys of those the user accepted. A
+/// registry package's is its bare name (not `name@version`), so the
 /// next resolution with a patch-level bump doesn't silently drop back
 /// into the ignored set.
 ///
@@ -408,16 +405,14 @@ fn dedupe(packages: Vec<String>) -> Vec<String> {
 /// full list of flagged signals (the picker label only has room for
 /// a short tag). The picker entry itself is annotated with `⚠
 /// suspicious: <category>` so flagged rows stand out while scrolling.
-fn pick_interactively(
-    ignored: &[super::ignored_builds::IgnoredEntry],
-) -> miette::Result<Vec<String>> {
+fn pick_interactively(ignored: &[IgnoredEntry]) -> miette::Result<Vec<String>> {
     print_suspicion_summary(ignored);
     let mut picker = demand::MultiSelect::new("Choose which packages to allow building")
         .description("Space to toggle, Enter to confirm")
         .min(1);
     for entry in ignored {
         let label = format_picker_label(&entry.display_spec(), &entry.suspicions);
-        picker = picker.option(demand::DemandOption::new(entry.name.clone()).label(&label));
+        picker = picker.option(demand::DemandOption::new(entry.approval_key.clone()).label(&label));
     }
     picker
         .run()
@@ -446,8 +441,8 @@ fn format_picker_label(spec: &str, suspicions: &[aube_scripts::Suspicion]) -> St
 /// Print every flagged package's full suspicion list to stderr before
 /// the picker takes over the screen. No-op when nothing flagged so
 /// the clean case stays terse.
-fn print_suspicion_summary(ignored: &[super::ignored_builds::IgnoredEntry]) {
-    let flagged: Vec<&super::ignored_builds::IgnoredEntry> = ignored
+fn print_suspicion_summary(ignored: &[IgnoredEntry]) {
+    let flagged: Vec<&IgnoredEntry> = ignored
         .iter()
         .filter(|e| !e.suspicions.is_empty())
         .collect();
@@ -522,7 +517,7 @@ fn pick_global_interactively(
 
 #[cfg(test)]
 mod tests {
-    use super::format_picker_label;
+    use super::{IgnoredEntry, format_picker_label};
     use aube_scripts::{Suspicion, SuspicionKind};
 
     /// The rebuild handoff must carry the GRAPH names, not the approved
@@ -532,7 +527,7 @@ mod tests {
     /// `approve-builds` dead-end in `no installed dependency matches`.
     #[test]
     fn rebuild_handoff_uses_graph_names_not_the_approved_name() {
-        let entry = super::super::ignored_builds::IgnoredEntry {
+        let entry = IgnoredEntry {
             name: "esbuild".to_string(),
             version: "0.21.5".to_string(),
             approval_key: "esbuild".to_string(),
@@ -549,6 +544,32 @@ mod tests {
             !super::rebuild_handoff_names(&[&entry]).contains(&entry.name),
             "the approved registry name is not a graph node and would not match"
         );
+    }
+
+    /// A name decides what it can, and else what only a source key can.
+    #[test]
+    fn a_typed_name_prefers_the_build_it_can_decide() {
+        let entry = |name: &str, approval_key: &str| IgnoredEntry {
+            name: name.to_string(),
+            version: "1.0.0".to_string(),
+            approval_key: approval_key.to_string(),
+            suspicions: Vec::new(),
+            graph_names: vec![name.to_string()],
+        };
+        let ignored = [
+            entry("tool", "tool"),
+            entry("tool", "tool@work:1.0.0"),
+            entry("dep", "dep@file:dep"),
+        ];
+        let ignored: Vec<&IgnoredEntry> = ignored.iter().collect();
+        for (typed, keys) in [
+            ("tool", vec!["tool"]),
+            ("tool@work:1.0.0", vec!["tool@work:1.0.0"]),
+            ("dep", vec!["dep@file:dep"]),
+            ("other", vec![]),
+        ] {
+            assert_eq!(super::approval_keys(&ignored, typed), keys, "{typed}");
+        }
     }
 
     #[test]

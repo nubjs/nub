@@ -19,6 +19,7 @@ use crate::commands::{
 };
 use crate::progress::InstallProgress;
 use aube_lockfile::dep_path_filename::dep_path_to_filename;
+use aube_lockfile::registry_in_key;
 use aube_registry::RegistryPackage;
 use miette::{Context, IntoDiagnostic, miette};
 use rayon::prelude::*;
@@ -791,7 +792,7 @@ fn warm_read_key<'a>(
 ) -> Option<&'a str> {
     pkg.integrity.as_deref().or_else(|| {
         no_integrity_index
-            .get(&format!("{}@{}", pkg.registry_name(), pkg.version))
+            .get(&pkg.registry_key())
             .map(String::as_str)
     })
 }
@@ -1297,21 +1298,17 @@ where
                 // we skip re-deriving it from `registry_name` — the
                 // lockfile captured the exact URL at write time
                 // against whatever registry was active then.
+                let package = client
+                    .package(&registry_name, registry_in_key(&display_name, &dep_path))?;
                 let url = match &tarball_url_override {
                     Some(url) => client.locked_tarball_url(url).into_owned(),
-                    None => {
-                        client.tarball_url(&RegistryPackage::configured(&registry_name), &version)
-                    }
+                    None => client.tarball_url(&package, &version),
                 };
                 if let Some(lockfile_url) = tarball_url_override.as_deref() {
-                    // The recheck re-fetches the packument via `registry_name`,
-                    // which resolves to the config (DEFAULT/scoped) registry. A
-                    // pnpm `namedRegistries` package lives on a host recorded
-                    // ONLY in the lockfile URL — a frozen install skips the
-                    // resolve that would record the route — so re-fetching would
-                    // hit the wrong registry and 404. Skip the recheck when the
-                    // locked host isn't the one we'd resolve to; the tarball is
-                    // still fetched directly from the persisted URL with
+                    // The recheck re-fetches the packument, which costs a request.
+                    // Skip it when the locked host isn't the configured registry's,
+                    // as for every package of a pnpm `namedRegistries` entry; the
+                    // tarball is still fetched directly from the persisted URL with
                     // URL-keyed auth, and the SHA-512 integrity check validates
                     // the CONTENT, so dropping the URL-consistency recheck is safe.
                     //
@@ -1324,7 +1321,7 @@ where
                         LockedTarballUrlAction::Verify => {
                             verify_lockfile_tarball_url(
                                 &client,
-                                &registry_name,
+                                &package,
                                 &version,
                                 &url,
                                 &packument_cache_dir,
@@ -1584,7 +1581,7 @@ where
                 let sri = computed_integrities.get(strip_peer_context_suffix(dep_path))?;
                 let url = crate::state::no_integrity_binding_key(
                     &url_client,
-                    pkg.registry_name(),
+                    &crate::commands::locked_package(&url_client, pkg).ok()?,
                     &pkg.version,
                     pkg.tarball_url.as_deref(),
                 )?;
@@ -1614,16 +1611,14 @@ where
 
 async fn verify_lockfile_tarball_url(
     client: &aube_registry::client::RegistryClient,
-    registry_name: &str,
+    package: &RegistryPackage,
     version: &str,
     lockfile_url: &str,
     packument_cache_dir: &std::path::Path,
 ) -> miette::Result<()> {
+    let registry_name = package.name();
     let packument = client
-        .fetch_packument_cached(
-            &RegistryPackage::configured(registry_name),
-            packument_cache_dir,
-        )
+        .fetch_packument_cached(package, packument_cache_dir)
         .await
         .map_err(|e| {
             miette!(

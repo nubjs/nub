@@ -2,7 +2,6 @@ use super::add_supply_chain::AdvisoryVerdict;
 use super::locked_versions::{LockedGate, LockedPolicy, runs_scripts_when_fetched};
 use super::make_client;
 use crate::progress::InstallProgress;
-use aube_registry::RegistryPackage;
 use miette::{Context, IntoDiagnostic, miette};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -697,7 +696,7 @@ fn persist_no_integrity_index(
             let sri = computed.get(strip_peer_context_suffix(&pkg.dep_path))?;
             let url = crate::state::no_integrity_binding_key(
                 &client,
-                pkg.registry_name(),
+                &crate::commands::locked_package(&client, pkg).ok()?,
                 &pkg.version,
                 pkg.tarball_url.as_deref(),
             )?;
@@ -944,10 +943,6 @@ async fn run_inner(
     // workspace's catalog. See `discover_catalogs` for the precedence
     // order.
     let workspace_catalogs = super::discover_catalogs_for_install(&cwd)?;
-    // pnpm `namedRegistries` alias→URL map (empty under any non-pnpm posture);
-    // routes `<alias>:<spec>` deps to the aliased registry. Same discovery
-    // shape as catalogs.
-    let named_registries = super::discover_named_registries(&cwd);
     let packument_cache_dir =
         super::resolved_cache_dir_with_ctx(&cwd, &settings_ctx).join("packuments-v1");
     let explicit_store_dir_override = has_explicit_store_dir_override(&opts.cli_flags);
@@ -1456,7 +1451,6 @@ async fn run_inner(
             per_project_write_selection: per_project_write_selection.as_ref(),
             ws_config: &ws_config_shared,
             workspace_catalogs: &workspace_catalogs,
-            named_registries: &named_registries,
             settings_ctx: &settings_ctx,
             dependency_policy: &dependency_policy,
             lockfile_pre_parse: vetted.as_ref().or(lockfile_pre_parse.as_ref()),
@@ -1804,7 +1798,6 @@ async fn run_inner(
                             settings_ctx: &settings_ctx,
                             workspace_config: &ws_config_shared,
                             workspace_catalogs: &workspace_catalogs,
-                            named_registries: &named_registries,
                             minimum_release_age_override: opts.minimum_release_age_override,
                             // Nothing is written, so no platform widening.
                             target_lockfile_kind: None,
@@ -2311,7 +2304,6 @@ async fn run_inner(
                     settings_ctx: &settings_ctx,
                     workspace_config: &ws_config_shared,
                     workspace_catalogs: &workspace_catalogs,
-                    named_registries: &named_registries,
                     minimum_release_age_override: opts.minimum_release_age_override,
                     // Same disambiguation as the `--lockfile-only` path:
                     // `None` only when no lockfile will be written, so
@@ -2354,7 +2346,7 @@ async fn run_inner(
                     .into_iter()
                     .flat_map(|graph| graph.packages.values())
                     .filter(|pkg| pkg.integrity.is_none())
-                    .map(|pkg| format!("{}@{}", pkg.registry_name(), pkg.version))
+                    .map(|pkg| pkg.registry_key())
                     .collect();
             let fetch_git_shallow_hosts = resolve_git_shallow_hosts(&settings_ctx);
             let fetch_deploy_all_files = aube_settings::resolved::deploy_all_files(&settings_ctx);
@@ -2596,6 +2588,8 @@ async fn run_inner(
                     // `ERR_AUBE_MISSING_STORE_FILE`. Independent of
                     // import-time SRI / `verifyStoreIntegrity`.
                     let pkg_registry_name = pkg.registry_name().to_string();
+                    let registry_package =
+                        fetch_local_client.package(&pkg_registry_name, pkg.named_registry())?;
                     // Content-address the lookup; a no-integrity package
                     // with no binding yet has no read key and falls through
                     // to fetch rather than reading the content-free root
@@ -2606,7 +2600,7 @@ async fn run_inner(
                         .then(|| {
                             let url = crate::state::no_integrity_binding_key(
                                 &fetch_local_client,
-                                &pkg_registry_name,
+                                &registry_package,
                                 &pkg.version,
                                 pkg.tarball_url.as_deref(),
                             )?;
@@ -2658,7 +2652,7 @@ async fn run_inner(
                     // A package the resolve kept from the lockfile has the
                     // lockfile's integrity, or none when the lockfile has none.
                     let integrity_source = if fetch_locked_without_integrity
-                        .contains(&format!("{pkg_registry_name}@{}", pkg.version))
+                        .contains(&registry_package.at(&pkg.version))
                     {
                         lifecycle::IntegritySource::Lockfile
                     } else {
@@ -2688,10 +2682,7 @@ async fn run_inner(
                         );
                         let url = match &pkg.tarball_url {
                             Some(url) => client.locked_tarball_url(url).into_owned(),
-                            None => client.tarball_url(
-                                &RegistryPackage::configured(&pkg_registry_name),
-                                &pkg.version,
-                            ),
+                            None => client.tarball_url(&registry_package, &pkg.version),
                         };
 
                         tracing::trace!("Fetching {}@{}", pkg.name, pkg.version);

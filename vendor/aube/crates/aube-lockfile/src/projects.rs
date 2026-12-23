@@ -164,6 +164,7 @@ impl ProjectFold {
             patched_dependencies: _,
             patched_dependency_hashes: _,
             trusted_dependencies: _,
+            registries_in_keys,
             // Of a workspace, which `project` isn't.
             unlinked_members: _,
             // Stay in the project's lockfile, and the next write takes them from it.
@@ -172,6 +173,7 @@ impl ProjectFold {
             bun_config_version: _,
             bun_lockfile_version: _,
         } = project;
+        self.graph.registries_in_keys |= registries_in_keys;
         self.graph.importers.extend(importers);
         self.graph.required_peers.extend(required_peers);
         self.graph

@@ -24,6 +24,7 @@
 //! runtime analogue of [`AUBE`](crate::identity::AUBE) being the unset
 //! [`Embedder`] fallback.
 
+use crate::named_registry::NamedRegistries;
 use crate::pkg::{MemberPick, PlainRanges};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -648,27 +649,16 @@ pub struct EngineContext {
     /// address a lockfile records.
     pub replaces_registry_host: bool,
 
+    /// The registries a pnpm project gives names to, pnpm's own (`gh`) included. A
+    /// specifier such as `work:^1.0.0` asks one of them, and a lockfile says which of
+    /// them gave a package. Empty, `<alias>:` has no meaning, which is right for every
+    /// project that isn't pnpm's.
+    pub named_registries: NamedRegistries,
+
     /// Whether npm's rules for the age of a release hold: `min-release-age` and `before`
     /// are read beside `minimumReleaseAge`, and only a version that is newly picked has
     /// to meet the limit, never one the lockfile has.
     pub npm_release_age: bool,
-
-    /// Whether pnpm's `namedRegistries` alias→URL routing is active — a dep
-    /// spec like `"@work/constants": "work:1.x.x"` resolves from the aliased
-    /// registry declared in a `namedRegistries` map (plus the built-in `gh:`
-    /// alias → GitHub Packages). `false` (default) preserves upstream aube
-    /// behavior: the alias→URL map is never populated, so every `<alias>:`
-    /// spec falls through to its existing resolver exactly as today — the
-    /// resolver logic is a no-op on an empty map. An embedder mirroring a pnpm
-    /// incumbent sets this `true` to opt into the feature; standalone aube
-    /// (default `false`) stays byte-identical on the resolve path.
-    ///
-    /// DELIBERATELY separate from [`read_branded_pnpm_config`](Self::read_branded_pnpm_config)
-    /// (which defaults `true`): that posture cannot gate this feature without
-    /// activating it for standalone aube, breaking default-preservation. nub
-    /// sets this to the same value it computes for `read_branded_pnpm_config`
-    /// (pnpm incumbent or fresh nub-as-pnpm-drop-in).
-    pub named_registries_enabled: bool,
 
     /// Replacement `packageExtensions` source. `Some(map)` makes the supplied
     /// map the manifest's *sole* packageExtensions contribution —
@@ -838,8 +828,8 @@ impl Default for EngineContext {
             lifecycle_user_agent_product: None,
             add_convention: AddConvention::default(),
             replaces_registry_host: false,
+            named_registries: NamedRegistries::default(),
             npm_release_age: false,
-            named_registries_enabled: false,
             embedder_package_extensions: None,
             bundled_package_extensions: None,
             enforce_package_extensions_checksum: false,
@@ -857,6 +847,13 @@ impl EngineContext {
         };
         aube_semver::Range::parse(&format!(">={major}.{minor}.{patch}"))
             .is_some_and(|from| declared.intersects(&from))
+    }
+
+    /// Whether the build of a package from one of the `namedRegistries` is approved
+    /// as `tool@work:1.0.0` and by no name alone: pnpm 12's rule. A project that
+    /// declares no pnpm keeps the older one.
+    pub fn approves_builds_by_registry(&self) -> bool {
+        self.declared_pnpm.is_some() && self.pnpm_reaches((12, 0, 0))
     }
 
     /// Whether the project's pnpm leaves out a dependency that its package also declares
@@ -981,7 +978,7 @@ mod tests {
         assert_eq!(ctx.pending_node, None);
         assert_eq!(ctx.lifecycle_user_agent_product, None);
         assert_eq!(ctx.add_convention, AddConvention::Pnpm);
-        assert!(!ctx.named_registries_enabled);
+        assert!(ctx.named_registries.is_empty());
         assert_eq!(ctx.embedder_package_extensions, None);
         assert!(ctx.bundled_package_extensions.is_none());
         assert!(!ctx.enforce_package_extensions_checksum);

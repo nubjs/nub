@@ -669,7 +669,8 @@ impl<'a> Update<'a> {
         let preserve_pin: BTreeSet<String> = if (args.latest || !explicit_specs.is_empty())
             && !rich_picker
         {
-            let client = std::sync::Arc::new(client_for(&self.root, &all_specifiers));
+            let client = std::sync::Arc::new(super::make_client(&self.root));
+            let named = super::NamedRequests::new(&self.root, &client);
             // The release-age window is checked against per-version publish times,
             // which the abbreviated packument does not carry — so a project with a
             // window in effect needs the full document here, exactly as `outdated`
@@ -683,6 +684,7 @@ impl<'a> Update<'a> {
                     continue;
                 }
                 let real_name = real_names[key].clone();
+                let package = asked_package(&named, key, original, &real_name);
                 // Candidate "current" versions to compare against the registry
                 // `latest`: the manifest pin (if exact) and the locked version
                 // (if any). Either tipping above latest is enough to preserve.
@@ -726,13 +728,9 @@ impl<'a> Update<'a> {
                     let want_time = age_gate.is_some();
                     let fetched = if want_time {
                         client
-                            .fetch_packument_with_time_cached(
-                                &RegistryPackage::configured(&real_name),
-                                &full_cache_dir,
-                            )
+                            .fetch_packument_with_time_cached(&package, &full_cache_dir)
                             .await
                     } else {
-                        let package = RegistryPackage::configured(&real_name);
                         match client.network_mode() {
                             NetworkMode::Online => client.fetch_packument(&package).await,
                             _ => client.fetch_packument_cached(&package, &cache_dir).await,
@@ -1777,7 +1775,8 @@ async fn pick_update_interactively(
         }));
     }
 
-    let client = std::sync::Arc::new(client_for(cwd, specifiers));
+    let client = std::sync::Arc::new(super::make_client(cwd));
+    let named = super::NamedRequests::new(cwd, &client);
     let (minimum_release_age, registry_supports_time) = super::with_settings_ctx(cwd, |ctx| {
         (
             super::release_age::resolve(ctx, None),
@@ -1793,22 +1792,18 @@ async fn pick_update_interactively(
     };
     let mut set = tokio::task::JoinSet::new();
     for key in &registry_keys {
-        let real_name = real_names[*key].clone();
+        let spec = specifiers.get(*key).map(String::as_str).unwrap_or("");
+        let package = asked_package(&named, key, spec, &real_names[*key]);
         let key_owned = (*key).clone();
         let client = client.clone();
         let cache_dir = cache_dir.clone();
         set.spawn(async move {
             let result = if needs_time {
                 client
-                    .fetch_packument_with_time_cached(
-                        &RegistryPackage::configured(&real_name),
-                        &cache_dir,
-                    )
+                    .fetch_packument_with_time_cached(&package, &cache_dir)
                     .await
             } else {
-                client
-                    .fetch_packument_cached(&RegistryPackage::configured(&real_name), &cache_dir)
-                    .await
+                client.fetch_packument_cached(&package, &cache_dir).await
             };
             (key_owned, result)
         });
@@ -1928,12 +1923,15 @@ async fn pick_update_interactively(
     }))
 }
 
-fn client_for(
-    cwd: &std::path::Path,
-    specifiers: &BTreeMap<String, String>,
-) -> aube_registry::client::RegistryClient {
-    let specs = specifiers.iter();
-    super::make_client_for(cwd, specs.map(|(key, spec)| (key.as_str(), spec.as_str())))
+/// The package `key: spec` asks for: in the registry that it names, or `real_name`.
+fn asked_package(
+    named: &super::NamedRequests,
+    key: &str,
+    spec: &str,
+    real_name: &str,
+) -> RegistryPackage {
+    let asked = named.get(key, spec);
+    asked.unwrap_or_else(|| RegistryPackage::configured(real_name))
 }
 
 /// Concurrently fetch (cache-aware) packuments for the picker rows. A
@@ -1945,7 +1943,8 @@ async fn fetch_packuments(
     real_names: &BTreeMap<String, String>,
     cwd: &std::path::Path,
 ) -> miette::Result<HashMap<String, aube_registry::Packument>> {
-    let client = std::sync::Arc::new(client_for(cwd, specifiers));
+    let client = std::sync::Arc::new(super::make_client(cwd));
+    let named = super::NamedRequests::new(cwd, &client);
     let cache_dir = super::packument_cache_dir();
     // A release-age window is checked against per-version publish times, which
     // the abbreviated packument does not carry. Callers that gate a pick off
@@ -1955,7 +1954,8 @@ async fn fetch_packuments(
     let full_cache_dir = super::packument_full_cache_dir_for_cwd(cwd);
     let mut set = tokio::task::JoinSet::new();
     for key in registry_keys {
-        let real_name = real_names[*key].clone();
+        let spec = specifiers.get(*key).map(String::as_str).unwrap_or("");
+        let package = asked_package(&named, key, spec, &real_names[*key]);
         let key_owned = (*key).clone();
         let client = client.clone();
         let cache_dir = cache_dir.clone();
@@ -1963,15 +1963,10 @@ async fn fetch_packuments(
         set.spawn(async move {
             let result = if needs_time {
                 client
-                    .fetch_packument_with_time_cached(
-                        &RegistryPackage::configured(&real_name),
-                        &full_cache_dir,
-                    )
+                    .fetch_packument_with_time_cached(&package, &full_cache_dir)
                     .await
             } else {
-                client
-                    .fetch_packument_cached(&RegistryPackage::configured(&real_name), &cache_dir)
-                    .await
+                client.fetch_packument_cached(&package, &cache_dir).await
             };
             (key_owned, result)
         });
@@ -2498,12 +2493,7 @@ fn retain_package_times(graph: &mut aube_lockfile::LockfileGraph) {
     let live_specs: BTreeSet<String> = graph
         .packages
         .values()
-        .flat_map(|pkg| {
-            [
-                pkg.spec_key(),
-                format!("{}@{}", pkg.registry_name(), pkg.version),
-            ]
-        })
+        .flat_map(|pkg| [pkg.source_key(), pkg.registry_key()])
         .collect();
     graph.times.retain(|spec, _| live_specs.contains(spec));
 }

@@ -1,6 +1,7 @@
 use crate::commands::install::DepSelection;
 use crate::commands::pack;
 use aube_registry::RegistryPackage;
+use aube_util::NamedRegistries;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -583,16 +584,16 @@ pub(crate) fn install_settings_changed_since_last_run(
 /// Raised when a change to how a lockfile is read links a different tree from
 /// the same bytes. [`links_outdated`] then says which trees it changed, and they
 /// are linked again.
-const LINKS_REVISION: u32 = 7;
+const LINKS_REVISION: u32 = 8;
 
 /// Whether a tree an older version linked is out of date: `kind` is the root
-/// lockfile's, `None` when only the members have lockfiles, and
-/// `holds_wrong_packages` says it of the project.
+/// lockfile's, `None` when only the members have lockfiles, and `asks_a_registry`
+/// says whether the project asks a named registry for anything.
 fn links_outdated(
     project_dir: &Path,
     kind: Option<aube_lockfile::LockfileKind>,
     layout: &InstallLayoutState,
-    holds_wrong_packages: impl FnOnce() -> bool,
+    asks_a_registry: impl Fn() -> bool,
     member_lockfiles: &BTreeMap<String, String>,
 ) -> bool {
     let revision = layout.links_revision;
@@ -609,7 +610,8 @@ fn links_outdated(
     }
     // 5: a package that the project asks a named registry for could be the
     // configured registry's, and a member of an npm workspace a package.
-    if revision < 5 && holds_wrong_packages() {
+    if revision < 5 && (asks_a_registry() || !members_installed_as_packages(project_dir).is_empty())
+    {
         return true;
     }
     // 2: a package in the shared store is linked to the optional peers it
@@ -630,31 +632,35 @@ fn links_outdated(
     // the next install corrects in the lockfile. And where a lockfile leaves out peer
     // contexts, nothing says under which key a git package was linked.
     let peerless = kind.is_some_and(|kind| !kind.records_peer_contexts());
-    revision < 7
-        && some_lockfile(project_dir, member_lockfiles, |text| {
-            aube_lockfile::names_git_subpath(text)
-                || aube_lockfile::names_absolute_path(text)
-                || peerless && aube_lockfile::names_git_commit(text)
-        })
+    let is_misread = |text: &str| {
+        aube_lockfile::names_git_subpath(text)
+            || aube_lockfile::names_absolute_path(text)
+            || peerless && aube_lockfile::names_git_commit(text)
+    };
+    if revision < 7 && some_lockfile(project_dir, member_lockfiles, is_misread) {
+        return true;
+    }
+    // 8: the folder of a package from a named registry has the registry in its name.
+    revision < 8 && asks_a_registry()
 }
 
 /// Whether the project's lockfile [`names_a_registry`]. Taken for granted where
 /// only the members have lockfiles.
-fn asks_a_named_registry(project_dir: &Path, lockfile: Option<&Path>) -> bool {
-    let registries = crate::commands::discover_named_registries(project_dir);
+fn asks_a_named_registry(lockfile: Option<&Path>) -> bool {
+    let registries = &aube_util::engine_context().named_registries;
     !registries.is_empty()
         && lockfile.is_none_or(|path| {
-            std::fs::read_to_string(path).is_ok_and(|text| names_a_registry(&text, &registries))
+            std::fs::read_to_string(path).is_ok_and(|text| names_a_registry(&text, registries))
         })
 }
 
 /// Whether a specifier, a catalog entry or an override in a pnpm lockfile names
 /// one of `registries`. Read as text, since this can run ahead of every script.
-fn names_a_registry(lockfile: &str, registries: &BTreeMap<String, String>) -> bool {
+fn names_a_registry(lockfile: &str, registries: &NamedRegistries) -> bool {
     lockfile.lines().any(|line| {
         let value = line.split_once(": ").map_or("", |(_, value)| value);
         let scheme = value.trim_start_matches(['\'', '"']).split_once(':');
-        scheme.is_some_and(|(name, _)| registries.contains_key(name))
+        scheme.is_some_and(|(name, _)| registries.get(name).is_some())
     })
 }
 
@@ -739,12 +745,7 @@ fn outdated_links_lockfile(
         project_dir,
         lockfile.as_ref().map(|(_, kind)| *kind),
         layout,
-        || {
-            asks_a_named_registry(
-                project_dir,
-                lockfile.as_ref().map(|(path, _)| path.as_path()),
-            ) || !members_installed_as_packages(project_dir).is_empty()
-        },
+        || asks_a_named_registry(lockfile.as_ref().map(|(path, _)| path.as_path())),
         member_lockfiles,
     )
     .then(|| {
@@ -2588,26 +2589,26 @@ fn no_integrity_binding_file(dir: &Path, url: &str) -> PathBuf {
 /// same version.
 pub fn no_integrity_binding_key(
     client: &aube_registry::client::RegistryClient,
-    registry_name: &str,
+    package: &RegistryPackage,
     version: &str,
     tarball_url: Option<&str>,
 ) -> Option<String> {
-    (!client.is_pinned_elsewhere(registry_name, tarball_url))
-        .then(|| no_integrity_source(client, registry_name, version, tarball_url))
+    (!client.is_pinned_elsewhere(package.name(), tarball_url))
+        .then(|| no_integrity_source(client, package, version, tarball_url))
 }
 
-/// Where a no-integrity package comes from: its tarball on the configured registry,
+/// Where a no-integrity package comes from: its tarball on the registry it is asked of,
 /// and the lockfile's own address if that is another one. Several registries can
 /// share a host, each under a path of its own, and a frozen install checks such an
 /// address against the project's registry. So one accepted under another registry
 /// answers for nothing here.
 fn no_integrity_source(
     client: &aube_registry::client::RegistryClient,
-    registry_name: &str,
+    package: &RegistryPackage,
     version: &str,
     tarball_url: Option<&str>,
 ) -> String {
-    let registry = client.tarball_url(&RegistryPackage::configured(registry_name), version);
+    let registry = client.tarball_url(package, version);
     match tarball_url.map(|url| client.locked_tarball_url(url)) {
         Some(url) if url != registry => format!("{registry} {url}"),
         _ => registry,
@@ -2632,11 +2633,11 @@ pub fn no_integrity_sources(
     }
     let client = crate::commands::make_client(project_dir);
     packages
-        .map(|(dep_path, pkg)| {
+        .filter_map(|(dep_path, pkg)| {
             let pinned = pkg.tarball_url.as_deref();
-            let name = pkg.registry_name();
-            let source = no_integrity_source(&client, name, &pkg.version, pinned);
-            (dep_path.clone(), source)
+            let package = crate::commands::locked_package(&client, pkg).ok()?;
+            let source = no_integrity_source(&client, &package, &pkg.version, pinned);
+            Some((dep_path.clone(), source))
         })
         .collect()
 }
@@ -2683,11 +2684,10 @@ where
     pkgs.into_iter()
         .filter(|pkg| pkg.integrity.is_none() && pkg.local_source.is_none())
         .filter_map(|pkg| {
-            let name = pkg.registry_name();
+            let package = crate::commands::locked_package(&client, pkg).ok()?;
             let pinned = pkg.tarball_url.as_deref();
-            let key = no_integrity_binding_key(&client, name, &pkg.version, pinned)?;
-            read_no_integrity_binding_in(&dirs, &key)
-                .map(|sri| (format!("{name}@{}", pkg.version), sri))
+            let key = no_integrity_binding_key(&client, &package, &pkg.version, pinned)?;
+            read_no_integrity_binding_in(&dirs, &key).map(|sri| (pkg.registry_key(), sri))
         })
         .collect()
 }
@@ -3513,6 +3513,7 @@ mod tests {
         write_hoisted_placements, write_linked_graph, write_state,
     };
     use aube_registry::RegistryPackage;
+    use aube_util::NamedRegistries;
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::{Path, PathBuf};
 
@@ -3898,14 +3899,16 @@ mod tests {
             Some("the members' lockfiles")
         );
 
-        // Revision 5 concerns only a project that asks a named registry.
-        layout.links_revision = 4;
+        // Revisions 5 and 8 concern only a project that asks a named registry.
         let kind = Some(LockfileKind::Pnpm);
-        assert!(!outdated(kind, &layout));
         let asks = |layout: &InstallLayoutState| {
             links_outdated(&project_dir, kind, layout, || true, &member_lockfiles)
         };
-        assert!(asks(&layout));
+        for before in [4, 7] {
+            layout.links_revision = before;
+            assert!(!outdated(kind, &layout));
+            assert!(asks(&layout));
+        }
         // Revision 6 changed only trees of projects that each have a lockfile.
         layout.links_revision = 5;
         assert!(!outdated(kind, &layout));
@@ -3928,7 +3931,7 @@ mod tests {
 
     #[test]
     fn a_pnpm_lockfile_names_a_registry_in_a_specifier_a_catalog_or_an_override() {
-        let registries = BTreeMap::from([("work".to_string(), "https://work.test/".to_string())]);
+        let registries = NamedRegistries::from_iter([("work", "https://work.test/")]);
         for (line, names) in [
             ("        specifier: work:^1.0.0", true),
             ("      specifier: 'work:tool@^1.0.0'", true),

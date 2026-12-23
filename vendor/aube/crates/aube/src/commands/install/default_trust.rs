@@ -100,7 +100,7 @@ impl InheritedPicks {
                     g.packages
                         .values()
                         .filter(|p| p.local_source.is_none())
-                        .map(|p| format!("{}@{}", p.registry_name(), p.version))
+                        .map(|p| p.registry_key())
                         .collect()
                 })
                 .unwrap_or_default(),
@@ -379,11 +379,10 @@ impl DefaultTrustFloor {
         // Cooling window. The resolver keys fresh entries by dep_path
         // (peer suffix included); the pnpm lockfile round-trip re-keys
         // them as canonical `name@version`. Probe all spellings.
-        let canonical = format!("{}@{}", pkg.registry_name(), pkg.version);
-        let aliased = format!("{}@{}", pkg.name, pkg.version);
+        let canonical = pkg.registry_key();
         let published = times
             .get(&canonical)
-            .or_else(|| times.get(&aliased))
+            .or_else(|| times.get(&pkg.source_key()))
             .or_else(|| times.get(&pkg.dep_path));
         match published {
             // Known publish time: enforce the window on every install.
@@ -446,7 +445,10 @@ pub(crate) fn decide_package_build(
 ) -> AllowDecision {
     match &pkg.local_source {
         Some(source) => decide_source_build(policy, source, pkg.build_rule_names(), &pkg.version),
-        None => policy.decide(pkg.registry_name(), &pkg.version),
+        None => {
+            let source_key = pkg.source_approval_key();
+            policy.decide_package(pkg.registry_name(), &pkg.version, source_key.as_deref())
+        }
     }
 }
 
