@@ -23,7 +23,7 @@ pub use detect::{
 };
 pub use drift::DriftStatus;
 pub use io::{
-    Error, LockfileKind, ParseOptions, aube_lock_filename, build_canonical_map,
+    Error, LockfileKind, ParseOptions, RequiredElsewhere, aube_lock_filename, build_canonical_map,
     detect_existing_lockfile_kind, lockfile_to_read, parse_for_import, parse_json, parse_lockfile,
     parse_lockfile_for_projects, parse_lockfile_with_kind, parse_lockfile_with_kind_and_options,
     pnpm_lock_filename, read_lockfile, records_trusted_dependencies, rewrite_lockfile_as,

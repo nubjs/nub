@@ -772,9 +772,8 @@ pub(crate) fn effective_supported_architectures(
     (os, cpu, libc)
 }
 
-/// Which optional dependencies this host leaves out of a project whose lockfile
-/// is `kind`. Everything that trims a graph to what an install links takes its
-/// filter from here.
+/// Which dependencies this host leaves out of a project whose lockfile is `kind`.
+/// Everything that trims a graph to what an install links takes its filter from here.
 pub(crate) fn optional_filter(
     manifest: &aube_manifest::PackageJson,
     ws_config: &aube_manifest::workspace::WorkspaceConfig,
@@ -788,6 +787,14 @@ pub(crate) fn optional_filter(
             cpu,
             libc,
             ..Default::default()
+        },
+        required: match kind {
+            aube_lockfile::LockfileKind::YarnBerry
+                if aube_util::engine_context().yarn_links_as_pnpm =>
+            {
+                aube_lockfile::RequiredElsewhere::Installed
+            }
+            kind => kind.required_elsewhere(),
         },
         ignored: aube_manifest::effective_ignored_optional_dependencies(manifest, ws_config),
         node_version: kind

@@ -297,12 +297,16 @@ impl Registry {
                             .map(|peer| format!("    {peer}:\n      optional: true\n"))
                             .collect();
                         format!(
-                            "\n\"{name}@npm:{version}\":\n  version: {version}\n  resolution: \"{name}@npm:{version}\"\n{}{}{}  languageName: node\n  linkType: hard\n",
+                            "\n\"{name}@npm:{version}\":\n  version: {version}\n  resolution: \"{name}@npm:{version}\"\n{}{}{}{}  languageName: node\n  linkType: hard\n",
                             section("dependencies", pkg.dependencies, &npm),
                             section("peerDependencies", pkg.peers, &|v| format!(": \"{v}\"")),
                             match pkg.meta_peers {
                                 [] => String::new(),
                                 _ => format!("  peerDependenciesMeta:\n{meta}"),
+                            },
+                            match pkg.os {
+                                [] => String::new(),
+                                _ => format!("  conditions: os={}\n", pkg.os.join(" | os=")),
                             },
                         )
                     })
@@ -6278,6 +6282,138 @@ fn a_bun_project_keeps_the_optional_peers_its_lockfile_has() {
                 let _ = std::fs::remove_file(project.dir.join(written));
             }
         }
+    }
+}
+
+/// Bun leaves out what is made for another system although it is required, and what only
+/// that needs. The lockfile keeps it for the systems it runs on, and `check` doesn't miss
+/// it. Bun doesn't know where a folder runs, and installs it.
+#[test]
+fn a_bun_project_leaves_out_a_required_package_that_does_not_run_here() {
+    let package = |spec| Package {
+        spec,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        Package {
+            os: &["aix"],
+            dependencies: &["under@1.0.0"],
+            runs: true,
+            ..package("foreign@1.0.0")
+        },
+        package("under@1.0.0"),
+        Package {
+            dependencies: &["foreign@1.0.0", "plain@1.0.0"],
+            ..package("holder@1.0.0")
+        },
+        package("plain@1.0.0"),
+        package("other@1.0.0"),
+    ]);
+    let without_foreign = |project: &Project, case: &str| {
+        let installed = ["holder", "plain", "other", "foreign", "under"]
+            .map(|name| project.entry(&format!("{name}@1.0.0")).exists());
+        assert_eq!(installed[..2], [true, true], "{case}");
+        assert_eq!(installed[3..], [false, false], "{case}");
+        for dir in ["node_modules/foreign", "a/node_modules/foreign"] {
+            assert!(
+                std::fs::symlink_metadata(project.dir.join(dir)).is_err(),
+                "{case}"
+            );
+        }
+        assert_eq!(project.commands(), Vec::<String>::new(), "{case}");
+        project.nub(&["check"]);
+        installed[2]
+    };
+    for section in ["dependencies", "devDependencies", "peerDependencies"] {
+        let project = registry.project();
+        for (file, name) in [("package.json", "app"), ("a/package.json", "a")] {
+            let mut manifest = json!({
+                "name": name, "version": "1.0.0", "dependencies": ranges(&["holder@1.0.0"]),
+            });
+            manifest[section]["foreign"] = "1.0.0".into();
+            if name == "app" {
+                manifest["dependencies"]["folder"] = "file:folder".into();
+                manifest["packageManager"] = "bun@1.3.14".into();
+                manifest["workspaces"] = json!(["a"]);
+            }
+            project.write(file, &manifest.to_string());
+        }
+        let folder = r#"{ "name": "folder", "version": "1.0.0", "os": ["aix"] }"#;
+        project.write("folder/package.json", folder);
+        project.nub(&["install"]);
+        let lock = project.read("bun.lock");
+        assert!(lock.contains(r#"["folder@file:folder", {}]"#), "{lock}");
+        for spec in ["foreign@1.0.0", "under@1.0.0"] {
+            assert!(lock.contains(&format!("[\"{spec}\"")), "{section}:\n{lock}");
+        }
+        without_foreign(&project, section);
+        for args in [&["install", "--frozen-lockfile"][..], &["install"]] {
+            for dir in ["node_modules", "a/node_modules"] {
+                let _ = std::fs::remove_dir_all(project.dir.join(dir));
+            }
+            project.nub_outside_ci(args);
+            assert_eq!(project.read("bun.lock"), lock, "{section}, {args:?}");
+            without_foreign(&project, &format!("{section}, {args:?}"));
+            assert!(
+                project
+                    .dir
+                    .join("node_modules/folder/package.json")
+                    .exists()
+            );
+        }
+        project.nub(&["add", "-W", "other"]);
+        assert!(
+            without_foreign(&project, section),
+            "{section}: `other` is added"
+        );
+        assert!(
+            project.read("bun.lock").contains("[\"foreign@1.0.0\""),
+            "{section}"
+        );
+    }
+}
+
+/// Yarn 2 and later leave out what is made for another system although it is required.
+/// Their `pnpm` linker keeps it.
+#[test]
+fn a_yarn_project_leaves_out_a_required_package_as_its_linker_does() {
+    let package = |spec, dependencies| Package {
+        spec,
+        dependencies,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        Package {
+            os: &["aix"],
+            ..package("foreign@1.0.0", &["under@1.0.0"])
+        },
+        package("holder@1.0.0", &["foreign@1.0.0", "plain@1.0.0"]),
+        package("plain@1.0.0", &[]),
+        package("under@1.0.0", &[]),
+    ]);
+    let direct = ["foreign@1.0.0", "holder@1.0.0"];
+    let locked = [
+        "foreign@1.0.0",
+        "holder@1.0.0",
+        "plain@1.0.0",
+        "under@1.0.0",
+    ];
+    for (linker, kept) in [("node-modules", false), ("pnpm", true)] {
+        let project = registry.project();
+        let manifest = json!({
+            "name": "app", "version": "1.0.0", "packageManager": "yarn@4.12.0",
+            "dependencies": ranges(&direct),
+        });
+        project.write("package.json", &manifest.to_string());
+        project.write(".yarnrc.yml", &format!("nodeLinker: {linker}\n"));
+        let lock = registry.lockfile(LockfileKind::YarnBerry, &direct, &locked);
+        project.write("yarn.lock", &lock);
+        project.nub(&["install", "--frozen-lockfile"]);
+        let installed = locked.map(|spec| project.entry(spec).exists());
+        assert_eq!(installed, [kept, true, true, kept], "{linker}");
+        let link = project.dir.join("node_modules/foreign");
+        assert_eq!(std::fs::symlink_metadata(link).is_ok(), kept, "{linker}");
+        project.nub(&["check"]);
     }
 }
 
