@@ -57,16 +57,17 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 const FAKE_VERSION: &str = "9.9.9";
 const NEW_BYTES: &[u8] = b"NEW-NUB-RELEASE-BYTES";
-/// `bin/` carries more than the two verbs: busybox.exe (the Windows script shell)
+/// `bin/` carries more than the two verbs: both builds of the Windows script shell
 /// and the `nub compile` launcher template. Windows swaps per-FILE instead of
 /// renaming the whole dir, so these only travel if the swap refreshes them
 /// explicitly — hence stale-vs-new marker bytes rather than a presence check.
 const NEW_SIDECAR_BYTES: &[u8] = b"NEW-NUB-SIDECAR-BYTES";
 const STALE_SIDECAR_BYTES: &[u8] = b"STALE-NUB-SIDECAR-BYTES";
 
-fn sidecar_names() -> [String; 2] {
+fn sidecar_names() -> [String; 3] {
     [
         "busybox.exe".to_string(),
+        "busybox-unicode.exe".to_string(),
         format!("nub-launcher-{}.exe", target_token()),
     ]
 }

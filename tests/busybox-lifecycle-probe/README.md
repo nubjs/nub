@@ -4,7 +4,7 @@ A throwaway, branch-scoped CI probe (see `.claude/skills/ci-adhoc-test`). No PR 
 needed: `.github/workflows/busybox-lifecycle-probe.yml` runs on a manual dispatch,
 and on pushes to the `busybox-lifecycle-probe` branch. It covers both published
 Windows triples — `windows-latest` for x64 and `windows-11-arm` for arm64 — because
-they ship different sidecar binaries (`busybox64.exe` and `busybox64a.exe`).
+they ship different sidecar binaries (`busybox64u.exe` and `busybox64a.exe`).
 
 Sibling of `tests/busybox-run-probe/`, which covers the same shell swap for
 `nub run`. This one covers the engine's **dependency lifecycle** path
@@ -60,5 +60,5 @@ harness smoke test: it proves the fixtures, the approve step, and every POSIX
 body are correct.
 
 ```sh
-node tests/busybox-lifecycle-probe/run-probe.mjs target/fast/nub /tmp/bblp vendor/busybox-w32/busybox64.exe
+node tests/busybox-lifecycle-probe/run-probe.mjs target/fast/nub /tmp/bblp vendor/busybox-w32/busybox64u.exe
 ```

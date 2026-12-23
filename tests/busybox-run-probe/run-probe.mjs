@@ -247,7 +247,8 @@ runMatrix(nubBin, "sidecar");
 // global bin dir for the PATHEXT fast path, which has no sibling busybox; the shell is
 // carried into a nub-owned `nub-sh/` subdir instead (launch.js healWindowsBinDir, and
 // cli.rs resolve_bundled_busybox's second candidate). Reproduce that exactly: the exe
-// alone in a fresh dir, the shell ONLY under nub-sh/.
+// alone in a fresh dir, the shell ONLY under nub-sh/. It gets `busybox.exe` alone, so on
+// x64 this also runs the matrix on the build an older Windows gets.
 //
 // The busybox source is the sidecar beside the real binary — the layout the caller
 // staged for (1) — so this needs no second copy of the vendored blob.

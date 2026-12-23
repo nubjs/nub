@@ -6149,6 +6149,15 @@ enum StreamMode {
 /// relocates `nub.exe`. Must match `SHELL_SUBDIR` in `npm/nub/bin/launch.js`.
 const NUB_SHELL_SUBDIR: &str = "nub-sh";
 
+/// The builds of busybox-w32 a Windows package carries, the preferred one first. Must
+/// match `SHELLS` in `npm/nub/bin/launch.js`.
+///
+/// The first is upstream's Unicode build for x64. The second reads and writes the
+/// system's code page, so a name or an argument outside it reaches a script as `?`,
+/// but it runs on every Windows. The arm64 package has only `busybox.exe`, which is a
+/// Unicode build there.
+const BUNDLED_SHELLS: [&str; 2] = ["busybox-unicode.exe", "busybox.exe"];
+
 /// How the bundled busybox runs a script body: its `sh` applet, which a multi-call
 /// binary needs named ahead of `-c`, and `-X`.
 ///
@@ -6181,6 +6190,9 @@ pub(crate) const BUSYBOX_SH_ARGS: [&str; 3] = ["sh", "-X", "-c"];
 ///     subdirectory rather than beside the binary: a bare `busybox.exe` on PATH would
 ///     shadow a busybox the user installed themselves.
 ///
+/// In each, busybox's Unicode build comes first where Windows can run it
+/// ([`BUNDLED_SHELLS`]).
+///
 /// The second layout is what #687 needed. 0.7.0 began relocating the binary and this
 /// resolution had no way to follow it, so every `nub run` on a Windows npm install
 /// failed from the second invocation onward.
@@ -6210,30 +6222,52 @@ pub(crate) fn resolve_bundled_busybox() -> Result<String> {
     let dir = exe
         .parent()
         .ok_or_else(|| anyhow::anyhow!("nub binary has no parent directory"))?;
-    let [beside, staged] = busybox_candidates(dir);
-    if beside.is_file() {
-        return to_utf8(beside);
-    }
-    if staged.is_file() {
-        return to_utf8(staged);
+    if let Some(found) = busybox_candidates(dir, runs_utf8_programs())
+        .into_iter()
+        .find(|path| path.is_file())
+    {
+        return to_utf8(found);
     }
     bail!(
         "nub's bundled POSIX shell (busybox.exe) was not found next to the nub \
-         executable — looked at {} and {}. Reinstall nub, or set `script-shell` in \
+         executable — looked in {} and {}. Reinstall nub, or set `script-shell` in \
          .npmrc to a POSIX shell on PATH.",
-        display_path(&beside),
-        display_path(&staged)
+        display_path(dir),
+        display_path(&dir.join(NUB_SHELL_SUBDIR))
     );
 }
 
-/// The two busybox layouts, in resolution order, for an executable directory.
+/// Where the shell can be, in resolution order, for an executable directory.
 /// Split out from [`resolve_bundled_busybox`] so the ORDER is unit-testable without
 /// having to relocate the test binary's own `current_exe()`.
-fn busybox_candidates(dir: &Path) -> [PathBuf; 2] {
-    [
-        dir.join("busybox.exe"),
-        dir.join(NUB_SHELL_SUBDIR).join("busybox.exe"),
-    ]
+fn busybox_candidates(dir: &Path, unicode: bool) -> Vec<PathBuf> {
+    let shells = &BUNDLED_SHELLS[usize::from(!unicode)..];
+    [dir.to_path_buf(), dir.join(NUB_SHELL_SUBDIR)]
+        .iter()
+        .flat_map(|dir| shells.iter().map(|shell| dir.join(shell)))
+        .collect()
+}
+
+/// Whether Windows runs a program in UTF-8 when its manifest asks for that. It does from
+/// Windows 10 1903 (build 18362) on; Windows Server 2016 and 2019 are older. busybox's
+/// Unicode build exits with an error where it doesn't, so an unknown version is a no.
+#[cfg(windows)]
+fn runs_utf8_programs() -> bool {
+    use windows_sys::Wdk::System::SystemServices::RtlGetVersion;
+    use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
+
+    let mut version = OSVERSIONINFOW {
+        dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
+        ..Default::default()
+    };
+    // `GetVersionEx` reports Windows 8 to a program without a compatibility manifest.
+    // SAFETY: `version` is a writable `OSVERSIONINFOW` that states its own size.
+    unsafe { RtlGetVersion(&mut version) == 0 && version.dwBuildNumber >= 18362 }
+}
+
+#[cfg(not(windows))]
+fn runs_utf8_programs() -> bool {
+    false
 }
 
 /// Build the shell `Command` for a package script with Nub's augmentation
@@ -9160,7 +9194,7 @@ fn perform_selfowned_upgrade(install_dir: &Path, version_spec: &str) -> Result<(
 /// aside to `nub.exe.old` (succeeds even mid-run; rustup and uv ride the same
 /// fact), rename the ready binary into place, then refresh the `nubx.exe` COPY
 /// from it (install.ps1 ships nubx as a copy — symlinks need admin/Developer
-/// Mode), then install the `busybox.exe` sidecar and overwrite the remaining bin/
+/// Mode), then install the busybox shells and overwrite the remaining bin/
 /// sidecars so none can go stale against the new binary.
 ///
 /// All-or-nothing (the upgrade.md#atomicity contract, per-file form): if either
@@ -9188,14 +9222,14 @@ fn swap_bin_files_windows(install_dir: &Path, staged_bin: &Path) -> Result<()> {
         .with_context(|| format!("could not create {}", display_path(&bin_dir)))?;
     let nub = bin_dir.join("nub.exe");
     let nub_old = bin_dir.join("nub.exe.old");
-    let busybox = bin_dir.join("busybox.exe");
-    let busybox_old = bin_dir.join("busybox.exe.old");
 
     let _ = std::fs::remove_file(&nub_old);
     for alias in ["nubx", "nubr"] {
         let _ = std::fs::remove_file(bin_dir.join(format!("{alias}.exe.old")));
     }
-    let _ = std::fs::remove_file(&busybox_old);
+    for shell in BUNDLED_SHELLS {
+        let _ = std::fs::remove_file(bin_dir.join(format!("{shell}.old")));
+    }
 
     // Renaming the extracted binary BEFORE the live one moves aside waits out a
     // scanner still reading it while `nub.exe` is in place, not while it is
@@ -9250,7 +9284,7 @@ fn swap_bin_files_windows(install_dir: &Path, staged_bin: &Path) -> Result<()> {
         }
     }
 
-    // busybox.exe is nub's bundled POSIX shell for `nub run`, and unlike nubx it
+    // busybox is nub's bundled POSIX shell for `nub run`, and unlike nubx it
     // is NOT derivable from nub.exe — it has to come out of the archive. Archives
     // before v0.6.0 carried no busybox at all, so an upgrade from one of those
     // used to install nub.exe and leave `nub run` hard-erroring with "nub's
@@ -9263,10 +9297,14 @@ fn swap_bin_files_windows(install_dir: &Path, staged_bin: &Path) -> Result<()> {
     // rename-aside dance rather than the generic refresh below because busybox
     // can be RUNNING (it is the shell `nub run` spawns), and a rename over a
     // running image fails on Windows.
-    let staged_busybox = staged_bin.join("busybox.exe");
-    if staged_busybox.is_file() {
+    for shell in BUNDLED_SHELLS {
+        let staged_busybox = staged_bin.join(shell);
+        if !staged_busybox.is_file() {
+            continue;
+        }
+        let busybox = bin_dir.join(shell);
         if busybox.exists() && std::fs::remove_file(&busybox).is_err() {
-            let _ = rename_with_retry(&busybox, &busybox_old);
+            let _ = rename_with_retry(&busybox, &bin_dir.join(format!("{shell}.old")));
         }
         if let Err(e) = rename_with_retry(&staged_busybox, &busybox) {
             eprintln!(
@@ -9295,7 +9333,7 @@ fn swap_bin_files_windows(install_dir: &Path, staged_bin: &Path) -> Result<()> {
             let name = entry.file_name();
             if name == "nubx.exe"
                 || name == "nubr.exe"
-                || name == "busybox.exe"
+                || BUNDLED_SHELLS.iter().any(|shell| name == *shell)
                 || !entry.file_type().is_ok_and(|t| t.is_file())
             {
                 continue;
@@ -15157,16 +15195,26 @@ mod tests {
         let staged = root.join(NUB_SHELL_SUBDIR).join("busybox.exe");
 
         assert_eq!(
-            busybox_candidates(root),
+            busybox_candidates(root, false),
             [beside.clone(), staged.clone()],
             "the sibling sidecar must be probed before the relocated nub-sh/ copy"
+        );
+        // Where Windows can run the Unicode build, it comes first in each layout.
+        assert_eq!(
+            busybox_candidates(root, true),
+            [
+                root.join("busybox-unicode.exe"),
+                beside.clone(),
+                root.join(NUB_SHELL_SUBDIR).join("busybox-unicode.exe"),
+                staged.clone(),
+            ]
         );
 
         // Neither present: the caller bails. Asserting on the candidate list rather
         // than resolve_bundled_busybox() because that reads the TEST binary's
         // current_exe(), which no fixture can relocate.
         assert!(
-            !busybox_candidates(root).iter().any(|p| p.is_file()),
+            !busybox_candidates(root, true).iter().any(|p| p.is_file()),
             "an empty dir must offer no resolvable candidate"
         );
 
@@ -15174,7 +15222,9 @@ mod tests {
         std::fs::create_dir_all(staged.parent().unwrap()).expect("mkdir nub-sh");
         std::fs::write(&staged, b"stub").expect("write staged busybox");
         assert_eq!(
-            busybox_candidates(root).into_iter().find(|p| p.is_file()),
+            busybox_candidates(root, true)
+                .into_iter()
+                .find(|p| p.is_file()),
             Some(staged.clone()),
             "a binary relocated away from its sidecar must resolve nub-sh/busybox.exe"
         );
@@ -15182,7 +15232,9 @@ mod tests {
         // Both present: the sibling wins.
         std::fs::write(&beside, b"stub").expect("write sibling busybox");
         assert_eq!(
-            busybox_candidates(root).into_iter().find(|p| p.is_file()),
+            busybox_candidates(root, true)
+                .into_iter()
+                .find(|p| p.is_file()),
             Some(beside),
             "the packaged sibling layout must take precedence over the staged copy"
         );

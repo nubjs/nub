@@ -10,7 +10,11 @@
 //! none of Windows' flags, so a script gets Windows' `ping`. Windows has neither
 //! `$TMPDIR` nor `/tmp`, so a script gets both.
 //!
-//! CI points `__NUB_BUSYBOX_EXE` at the vendored busybox for the Windows test leg.
+//! The x64 package has two builds of busybox. The one for every Windows puts a `?` where
+//! the system's code page lacks a character, so a newer Windows gets the Unicode build.
+//!
+//! CI points `__NUB_BUSYBOX_EXE` at the vendored busybox for the Windows test leg. The
+//! tests of the choice itself run a Nub that has its shells beside it instead.
 #![cfg(windows)]
 
 use std::path::{Path, PathBuf};
@@ -53,8 +57,26 @@ fn fixture(name: &str, body: &str) -> PathBuf {
     dir
 }
 
+/// A Nub in a folder of its own, with these vendored shells beside it under the names
+/// they ship as.
+fn nub_with_shells(name: &str, shells: &[(&str, &str)]) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("nub-win-shell-{name}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let vendored = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vendor/busybox-w32");
+    for (build, shipped) in shells {
+        std::fs::copy(vendored.join(build), dir.join(shipped)).unwrap();
+    }
+    std::fs::hard_link(nub_binary(), dir.join("nub.exe")).unwrap();
+    dir.join("nub.exe")
+}
+
 fn nub(dir: &Path, args: &[&str]) {
-    let out = Command::new(nub_binary())
+    run(Command::new(nub_binary()), dir, args);
+}
+
+fn run(mut nub: Command, dir: &Path, args: &[&str]) {
+    let out = nub
         .args(args)
         .current_dir(dir)
         .env("ENV_PROBE_PATH", PROBE_PATH)
@@ -118,4 +140,47 @@ fn a_script_and_a_lifecycle_script_have_a_temp_dir() {
     );
     nub(&dir, &["run", "probe"]);
     nub(&dir, &["install"]);
+}
+
+/// The program is in the project's `node_modules/.bin`, so its folder reaches it through
+/// `PATH`, and its argument through the shell.
+#[test]
+fn a_script_keeps_names_the_system_code_page_lacks() {
+    let shells: &[(&str, &str)] = if cfg!(target_arch = "aarch64") {
+        &[("busybox64a.exe", "busybox.exe")]
+    } else {
+        &[
+            ("busybox64.exe", "busybox.exe"),
+            ("busybox64u.exe", "busybox-unicode.exe"),
+        ]
+    };
+    let nub = nub_with_shells("unicode", shells);
+    let dir = fixture("\u{17e}lu\u{165} \u{4f60}\u{597d}", "tool \u{4f60}\u{597d}");
+    let bin = dir.join("node_modules").join(".bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("tool.cmd"), "@node \"%~dp0tool.cjs\" %*\r\n").unwrap();
+    std::fs::write(
+        bin.join("tool.cjs"),
+        "require('fs').writeFileSync('seen.txt', process.argv[2]);",
+    )
+    .unwrap();
+
+    let mut command = Command::new(nub);
+    command.env_remove("__NUB_BUSYBOX_EXE");
+    run(command, &dir, &["run", "probe"]);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("seen.txt")).unwrap(),
+        "\u{4f60}\u{597d}"
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn a_script_runs_without_the_unicode_shell() {
+    let nub = nub_with_shells("ansi", &[("busybox64.exe", "busybox.exe")]);
+    let dir = fixture("ansi", "node probe.cjs");
+    let mut command = Command::new(nub);
+    command.env_remove("__NUB_BUSYBOX_EXE");
+    run(command, &dir, &["run", "probe"]);
+    assert_unchanged(&dir, "`nub run` under the other x64 build");
 }
