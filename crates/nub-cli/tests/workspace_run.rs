@@ -268,6 +268,27 @@ fn built_in(dir: &Path, args: &[&str]) -> Vec<String> {
     names
 }
 
+fn git(dir: &Path, args: &[&str]) {
+    let identity = ["user.name=t", "user.email=t@t", "commit.gpgsign=false"];
+    let out = Command::new("git")
+        .args(identity.iter().flat_map(|it| ["-c", it]))
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("git");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn commit_all(dir: &Path) {
+    git(dir, &["init", "-q"]);
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-qm", "init"]);
+}
+
 /// pnpm's `[<since>]` compares against the working tree, so unstaged and
 /// staged edits count, and a `{dir}` part narrows the diff by glob.
 #[test]
@@ -277,35 +298,13 @@ fn a_changed_since_selector_sees_uncommitted_edits_and_globs_its_directory() {
         &root.join("package.json"),
         r#"{"name":"e2e-root","private":true,"workspaces":["packages/*"],"scripts":{"build":"echo BUILD:e2e-root"}}"#,
     );
-    let git = |args: &[&str]| {
-        let out = Command::new("git")
-            .args([
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@t",
-                "-c",
-                "commit.gpgsign=false",
-            ])
-            .args(args)
-            .current_dir(&root)
-            .output()
-            .expect("git");
-        assert!(
-            out.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    };
-    git(&["init", "-q"]);
-    git(&["add", "-A"]);
-    git(&["commit", "-qm", "init"]);
+    commit_all(&root);
     write(&root.join("packages/api/src.txt"), "unstaged");
-    git(&["add", "-N", "packages/api/src.txt"]);
+    git(&root, &["add", "-N", "packages/api/src.txt"]);
     write(&root.join("packages/utils/src.txt"), "staged");
-    git(&["add", "packages/utils/src.txt"]);
+    git(&root, &["add", "packages/utils/src.txt"]);
     write(&root.join("notes.txt"), "root");
-    git(&["add", "notes.txt"]);
+    git(&root, &["add", "notes.txt"]);
 
     assert_eq!(
         built_in(&root, &["run", "--filter", "[HEAD]", "build"]),
@@ -315,6 +314,47 @@ fn a_changed_since_selector_sees_uncommitted_edits_and_globs_its_directory() {
         built_in(&root, &["run", "--filter", "{./packages/*}[HEAD]", "build"]),
         ["api", "utils"]
     );
+}
+
+/// An install settles once which projects a filter selects. Here the root's `preinstall`
+/// takes back the edit that `[HEAD]` found; a lockfile written as it was committed does so
+/// too.
+#[test]
+fn an_install_links_the_projects_that_were_changed_when_it_started() {
+    let root = script_workspace("changed-until");
+    write(
+        &root.join("package.json"),
+        r#"{"name":"e2e-root","private":true,"workspaces":["packages/*"],"scripts":{"preinstall":"node restore.js"}}"#,
+    );
+    write(
+        &root.join("restore.js"),
+        "require('fs').writeFileSync('packages/api/src.txt', 'committed')",
+    );
+    write(
+        &root.join("dep/package.json"),
+        r#"{"name":"dep","version":"1.0.0"}"#,
+    );
+    for project in ["api", "web"] {
+        write(
+            &root.join(format!("packages/{project}/package.json")),
+            &format!(
+                r#"{{"name":"{project}","version":"1.0.0","dependencies":{{"dep":"file:../../dep"}}}}"#
+            ),
+        );
+    }
+    write(&root.join("packages/api/src.txt"), "committed");
+    commit_all(&root);
+    write(&root.join("packages/api/src.txt"), "edited");
+
+    let (stdout, stderr, code) = run_nub(&root, &["install", "--filter", "[HEAD]"]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    let read = std::fs::read_to_string(root.join("packages/api/src.txt")).unwrap();
+    assert_eq!(read, "committed", "the hook ran");
+    let linked = |project: &str| {
+        root.join(format!("packages/{project}/node_modules/dep"))
+            .exists()
+    };
+    assert!(linked("api") && !linked("web"));
 }
 
 /// A directory selector resolves against the project the command runs in,
