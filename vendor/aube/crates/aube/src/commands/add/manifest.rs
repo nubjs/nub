@@ -343,9 +343,15 @@ pub(super) async fn update_manifest_for_add(
         }
     }
 
-    // `linkWorkspacePackages=true` (or the `--save-workspace-protocol`
-    // flag) makes `aube add <name>` look the package up in the local
-    // workspace before falling back to the registry. Build the
+    let member_pick = aube_util::engine_context().member_pick;
+    let up_to_pnpm_11 = matches!(member_pick, MemberPick::Pnpm10 | MemberPick::Pnpm11);
+    // In pnpm the flag only says how a sibling is saved.
+    let asks_for_members =
+        opts.workspace_protocol_override == Some(true) && member_pick == MemberPick::Member;
+
+    // `linkWorkspacePackages=true` (or, outside pnpm projects, the
+    // `--save-workspace-protocol` flag) makes `aube add <name>` look the package up in
+    // the local workspace before falling back to the registry. Build the
     // (name → version) map once for this invocation and tag any
     // matching specs so the packument-fetch loop skips them and the
     // manifest-write path branches into the workspace formatter. npm always
@@ -360,21 +366,19 @@ pub(super) async fn update_manifest_for_add(
             link_workspace_packages,
             aube_settings::resolved::LinkWorkspacePackages::False
         )
-        || matches!(opts.workspace_protocol_override, Some(true))
+        || asks_for_members
     {
         for request in &mut parsed {
             let spec = &mut request.spec;
             if request.kept.is_some() || spec.linked_workspace_version.is_some() {
                 continue;
             }
-            // Only registry-shaped, non-aliased specs are eligible:
-            // workspace/git/local/jsr/npm-aliased specs already have
+            // Only registry-shaped specs are eligible:
+            // workspace/git/local/jsr specs already have
             // their own routing and the user typed them on purpose.
-            // Aliased specs (`my-alias@project-2`) need to skip the
-            // workspace path too — `workspace:` resolves by manifest
-            // key, so writing `"my-alias": "workspace:^"` would point
-            // the resolver at a sibling named `my-alias` (which
-            // doesn't exist) and 404 on the registry fallback.
+            // An alias (`my-alias@npm:project-2`) is a sibling's
+            // only up to pnpm 11. pnpm 12 saves it as the
+            // registry's, and its install links the sibling.
             if aube_util::pkg::is_workspace_spec(&spec.range)
                 || aube_util::pkg::is_catalog_spec(&spec.range)
                 || aube_util::pkg::is_npm_spec(&spec.range)
@@ -383,7 +387,7 @@ pub(super) async fn update_manifest_for_add(
                 || spec.local_spec.is_some()
                 || spec.jsr_name.is_some()
                 || request.named.is_some()
-                || spec.alias.is_some()
+                || (spec.alias.is_some() && !up_to_pnpm_11)
             {
                 continue;
             }
@@ -421,12 +425,8 @@ pub(super) async fn update_manifest_for_add(
     }
 
     // pnpm up to 11 asks the registry what a sibling's name gets, unless
-    // `preferWorkspacePackages` or `--save-workspace-protocol` asked for the
-    // sibling.
-    let member_pick = aube_util::engine_context().member_pick;
-    let up_to_pnpm_11 = matches!(member_pick, MemberPick::Pnpm10 | MemberPick::Pnpm11);
-    let weigh_siblings =
-        up_to_pnpm_11 && !prefer_members && opts.workspace_protocol_override != Some(true);
+    // `preferWorkspacePackages` asked for the sibling.
+    let weigh_siblings = up_to_pnpm_11 && !prefer_members;
 
     // As in pnpm, a package the project gets without a version takes the range
     // its workspace already uses, unless a catalog lists it, and so does a sibling
@@ -673,6 +673,7 @@ pub(super) async fn update_manifest_for_add(
             apply_linked_workspace_to_manifest(
                 &mut manifest,
                 pkg_name_for_manifest,
+                &spec.name,
                 version,
                 save_workspace_protocol_setting,
                 opts.workspace_protocol_override,
@@ -782,11 +783,11 @@ pub(super) async fn update_manifest_for_add(
             .unwrap_or(&specifier);
         let is_linked = !as_npm
             && links_plain_ranges
-            && workspace_versions
-                .get(pkg_name_for_manifest)
-                .is_some_and(|version| {
-                    specifier::admits(range, version.as_deref().unwrap_or("0.0.0"))
-                });
+            && request.named.is_none()
+            && workspace_versions.get(&spec.name).is_some_and(|version| {
+                let version = version.as_deref().unwrap_or("0.0.0");
+                specifier::admits(specifier::range_of(range), version)
+            });
         if request.kept.is_none() && !range_is_typed && !is_linked {
             let picked = Pick::Version(resolved_version.clone());
             picks.insert(pkg_name_for_manifest, &specifier, picked);
@@ -1142,6 +1143,9 @@ async fn fetch_to_pick(
 /// `--save-workspace-protocol` / `--no-save-workspace-protocol`
 /// override pick the form:
 ///
+/// For another key than the sibling's name, each has the name before the range,
+/// `workspace:ui@^` or `npm:ui@^1.2.3`.
+///
 /// - rolling: `workspace:^` (or `~`/`*` per `savePrefix`)
 /// - true: `workspace:<prefix><version>` (e.g. `workspace:^1.2.3`)
 /// - false: `<prefix><version>` (e.g. `^1.2.3`) — the manifest looks
@@ -1155,6 +1159,7 @@ async fn fetch_to_pick(
 fn apply_linked_workspace_to_manifest(
     manifest: &mut aube_manifest::PackageJson,
     pkg_name_for_manifest: &str,
+    workspace_name: &str,
     workspace_version: &str,
     save_workspace_protocol: aube_settings::resolved::SaveWorkspaceProtocol,
     workspace_protocol_override: Option<bool>,
@@ -1163,15 +1168,21 @@ fn apply_linked_workspace_to_manifest(
 ) {
     use aube_settings::resolved::SaveWorkspaceProtocol;
     // `--no-save-workspace-protocol` forces registry-style; explicit
-    // `--save-workspace-protocol` keeps the configured workspace form
-    // (defaulting to `rolling` when nothing else picks); otherwise
-    // defer to the resolved setting.
+    // `--save-workspace-protocol` is pnpm's `true`, and elsewhere keeps the
+    // configured workspace form (defaulting to `rolling` when nothing else
+    // picks); otherwise defer to the resolved setting.
+    let is_pnpm = aube_util::engine_context().member_pick != MemberPick::Member;
     let effective = match workspace_protocol_override {
         Some(false) => SaveWorkspaceProtocol::False,
+        Some(true) if is_pnpm => SaveWorkspaceProtocol::True,
         Some(true) if matches!(save_workspace_protocol, SaveWorkspaceProtocol::False) => {
             SaveWorkspaceProtocol::Rolling
         }
         _ => save_workspace_protocol,
+    };
+    let name = match pkg_name_for_manifest == workspace_name {
+        true => String::new(),
+        false => format!("{workspace_name}@"),
     };
     let specifier = match effective {
         SaveWorkspaceProtocol::Rolling => {
@@ -1183,13 +1194,14 @@ fn apply_linked_workspace_to_manifest(
                 "" | "=" => "*",
                 prefix => prefix,
             };
-            format!("workspace:{sigil}")
+            format!("workspace:{name}{sigil}")
         }
         SaveWorkspaceProtocol::True => {
-            format!("workspace:{save_prefix}{workspace_version}")
+            format!("workspace:{name}{save_prefix}{workspace_version}")
         }
         SaveWorkspaceProtocol::False => {
-            format!("{save_prefix}{workspace_version}")
+            let npm = if name.is_empty() { "" } else { "npm:" };
+            format!("{npm}{name}{save_prefix}{workspace_version}")
         }
     };
 

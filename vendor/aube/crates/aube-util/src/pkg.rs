@@ -187,12 +187,13 @@ pub enum MemberPick {
     #[default]
     Member,
     /// pnpm 10 and earlier: the newer of the two, and the member on a tie. A
-    /// registry version that the lockfile holds for the project stays.
+    /// registry version that the lockfile holds for the project stays. A
+    /// `workspace:` range takes the member whatever its version.
     Pnpm10,
     /// pnpm 11: weighs the version in the lockfile again as well.
     Pnpm11,
     /// pnpm 12: as pnpm 10, but `add` takes the member without asking the
-    /// registry.
+    /// registry, and a `workspace:` range has to admit it.
     Pnpm12,
 }
 
