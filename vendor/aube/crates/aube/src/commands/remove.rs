@@ -49,23 +49,24 @@ pub async fn run(
         return Err(miette!("no packages specified"));
     }
 
+    let frozen = matches!(
+        super::global_frozen_override(),
+        Some(install::FrozenOverride::Frozen)
+    );
+    if frozen && !args.global {
+        return Err(miette!(
+            code = aube_codes::errors::ERR_AUBE_OUTDATED_LOCKFILE,
+            "removing {} changes the lockfile, which `--frozen-lockfile` forbids",
+            packages.join(", ")
+        ));
+    }
+
     if !filter.is_empty() && !args.global && !args.workspace {
         return run_filtered(args, &filter).await;
     }
 
     if args.global {
         return run_global(packages);
-    }
-
-    if matches!(
-        super::global_frozen_override(),
-        Some(install::FrozenOverride::Frozen)
-    ) {
-        return Err(miette!(
-            code = aube_codes::errors::ERR_AUBE_OUTDATED_LOCKFILE,
-            "removing {} changes the lockfile, which `--frozen-lockfile` forbids",
-            packages.join(", ")
-        ));
     }
 
     // `--workspace` / `-w`: redirect the remove at the workspace root

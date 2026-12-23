@@ -3,6 +3,7 @@ use super::body::{
     read_body_capped_streaming_sha512, retry_after_from,
 };
 use super::cache::{CacheTrust, now_secs};
+use super::npm_verbs::TOKEN_PATH;
 use super::{RegistryClient, encoded_name};
 use crate::{Error, NamedRegistry, NetworkMode, RegistryPackage};
 use aube_util::url::is_same_registry;
@@ -477,6 +478,10 @@ impl RegistryClient {
                     if is_last || aube_util::agent_sandbox::is_hard_network_deny(&e) {
                         return Err(e);
                     }
+                    // The address of a token that is revoked can be the token itself.
+                    let of_a_token = |url: &reqwest::Url| url.path().contains(TOKEN_PATH);
+                    let hidden = e.url().is_some_and(of_a_token);
+                    let e = if hidden { e.without_url() } else { e };
                     let wait = self.fetch_policy.backoff_for_attempt(attempt + 1);
                     tracing::warn!(
                         attempt = attempt + 1,
@@ -505,6 +510,10 @@ impl RegistryClient {
         &self,
         request: reqwest::RequestBuilder,
     ) -> Result<reqwest::Response, reqwest::Error> {
+        if request.try_clone().is_none() {
+            // Its address isn't a URL, which sending it says.
+            return request.send().await;
+        }
         let copy = || request.try_clone().expect("no request streams its body");
         Ok(self.send_with_retry_timed(copy).await?.0)
     }

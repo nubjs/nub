@@ -11212,13 +11212,21 @@ fn what_an_install_stored_is_found_by_the_commands_that_look_it_up() {
         "package.json",
         r#"{ "name": "app", "dependencies": { "dep": "1.0.0", "@acme/dep": "1.0.0" } }"#,
     );
+    // With this the install asks for the short metadata, and `view` for the whole.
+    let npmrc = project.read(".npmrc") + "registry-supports-time-field=true\n";
+    project.write(".npmrc", &npmrc);
     project.nub_outside_ci(&["install"]);
 
     assert_eq!(project.nub(&["cache", "list"]), "@acme/dep\ndep\n");
     assert_eq!(project.nub(&["cache", "list", "@acme/*"]), "@acme/dep\n");
+    project.nub(&["view", "dep"]);
     let cached = project.nub(&["cache", "view", "dep", "--json"]);
-    let cached: Value = serde_json::from_str(&cached).unwrap();
-    assert_eq!(cached["packument"]["name"], "dep", "{cached}");
+    let cached: BTreeMap<PathBuf, Value> = serde_json::from_str(&cached).unwrap();
+    assert_eq!(cached.len(), 2, "{cached:?}");
+    for (file, entry) in cached {
+        assert!(file.is_file(), "{}", file.display());
+        assert_eq!(entry["packument"]["name"], "dep", "{entry}");
+    }
     project.nub(&["cache", "delete", "@acme/*"]);
     assert_eq!(project.nub(&["cache", "list"]), "dep\n");
 
@@ -14659,14 +14667,18 @@ fn an_injected_project_with_peers_leaves_the_copy_to_pnpm() {
 #[test]
 fn a_frozen_lockfile_keeps_its_packages() {
     let registry = two_releases_of_each();
-    let project = registry.project();
-    project.depend("", &["left"]);
+    let left = json!({ "dependencies": { "left": "1.0.0" } });
+    let project = registry.workspace("", &left, &[("member", left.clone())]);
     project.nub_outside_ci(&["install"]);
-    let before = ["package.json", "nub.lock"].map(|file| project.read(file));
-    let error = project.nub_fails(&["remove", "--frozen-lockfile", "left"]);
-    assert!(error.contains("ERR_NUB_OUTDATED_LOCKFILE"), "{error}");
-    let after = ["package.json", "nub.lock"].map(|file| project.read(file));
-    assert_eq!(before, after);
+    let files = ["package.json", "packages/member/package.json", "nub.lock"];
+    let before = files.map(|file| project.read(file));
+    for filter in [&[][..], &["--filter", "member"]] {
+        let remove = [filter, &["remove", "--frozen-lockfile", "left"]].concat();
+        let error = project.nub_fails(&remove);
+        assert!(error.contains("ERR_NUB_OUTDATED_LOCKFILE"), "{error}");
+        let after = files.map(|file| project.read(file));
+        assert_eq!(before, after, "{remove:?}");
+    }
 }
 
 /// In CI the project gets a store of its own, and the lockfile stays as it is. `CI`

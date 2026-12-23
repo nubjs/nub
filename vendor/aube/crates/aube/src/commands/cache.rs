@@ -52,7 +52,7 @@ pub enum CacheCommand {
     /// View the cached metadata for a single package.
     ///
     /// Prints a summary (versions, dist-tags, ETag, fetched-at) by
-    /// default; `--json` dumps the raw cache file.
+    /// default; `--json` prints everything the cache holds.
     View(ViewArgs),
 }
 
@@ -77,7 +77,7 @@ pub struct ListArgs {
 pub struct ViewArgs {
     /// Package name (scoped names like `@babel/core` are accepted).
     pub name: String,
-    /// Dump the raw on-disk cache JSON instead of a summary.
+    /// Print the package's cache files as one JSON object, by path.
     #[usage(long)]
     pub json: bool,
 }
@@ -240,24 +240,6 @@ fn view(args: ViewArgs) -> miette::Result<()> {
         let named = cached.filter(|(name, _)| *name == args.name);
         files.extend(named.map(|(_, path)| (kind, path)));
     }
-    for (kind, path) in &files {
-        let bytes = std::fs::read(path)
-            .into_diagnostic()
-            .map_err(|e| miette!("failed to read {}: {e}", path.display()))?;
-
-        if args.json {
-            // Dump verbatim: one line of JSON for each file.
-            eprintln!("# {} ({kind})", path.display());
-            println!("{}", String::from_utf8_lossy(&bytes));
-            continue;
-        }
-
-        let value: serde_json::Value = serde_json::from_slice(&bytes)
-            .into_diagnostic()
-            .map_err(|e| miette!("failed to parse {}: {e}", path.display()))?;
-        print_summary(&args.name, kind, path, &value);
-    }
-
     if files.is_empty() {
         return Err(miette!(
             "no cached metadata for `{}`\nhelp: run `{} {}` or `{}` first to populate the cache",
@@ -266,6 +248,27 @@ fn view(args: ViewArgs) -> miette::Result<()> {
             args.name,
             aube_util::cmd("install"),
         ));
+    }
+
+    let mut entries = serde_json::Map::new();
+    for (kind, path) in &files {
+        let bytes = std::fs::read(path)
+            .into_diagnostic()
+            .map_err(|e| miette!("failed to read {}: {e}", path.display()))?;
+        let value: serde_json::Value = serde_json::from_slice(&bytes)
+            .into_diagnostic()
+            .map_err(|e| miette!("failed to parse {}: {e}", path.display()))?;
+        if args.json {
+            entries.insert(path.display().to_string(), value);
+        } else {
+            print_summary(&args.name, kind, path, &value);
+        }
+    }
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&entries).into_diagnostic()?
+        );
     }
     Ok(())
 }

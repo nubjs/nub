@@ -305,18 +305,23 @@ fn registry() -> (String, Arc<Mutex<Vec<String>>>) {
     registry_with(None)
 }
 
-/// [`registry`], with this answer to every read.
+/// [`registry`], with this answer to every read. The first request for `cut-off` gets
+/// none.
 fn registry_with(packument: Option<serde_json::Value>) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let seen = Arc::new(Mutex::new(Vec::new()));
     let log = seen.clone();
     std::thread::spawn(move || {
+        let mut cut_off = false;
         for stream in listener.incoming() {
             let mut stream = BufReader::new(stream.unwrap());
             let mut line = String::new();
             stream.read_line(&mut line).unwrap();
             let request = line.trim_end_matches(" HTTP/1.1\r\n").to_string();
+            if request.ends_with("cut-off") && !std::mem::replace(&mut cut_off, true) {
+                continue;
+            }
             let (mut token, mut length) = (String::new(), 0);
             loop {
                 line.clear();
@@ -1847,6 +1852,46 @@ fn registry_verbs_are_native_not_npm_only_fallbacks() {
         assert!(
             !stderr.contains("npm-only command") && !stderr.contains("run it with `npm"),
             "{args:?}: must not steer the user to npm: {stderr}"
+        );
+    }
+}
+
+/// A whole token goes to the registry as it is, so one that has leaked can be revoked
+/// with nothing else at hand. The list shows tokens shortened, if there is one. Only a
+/// key is printed.
+#[test]
+fn a_whole_token_is_revoked_by_itself() {
+    let listed = serde_json::json!({ "key": "abc123", "token": "npm_aBcD...7890" });
+    let list = serde_json::json!({ "objects": [listed] });
+    let whole = "npm_aBcDXXXXXXXX7890";
+    let ctx = Ctx::new("token-revoke", MANIFEST);
+    for (list, typed, sent) in [
+        (Some(&list), whole, whole),
+        (None, whole, whole),
+        (None, "npm_cut-off", "npm_cut-off"),
+        (Some(&list), "npm_aBcD...7890", "abc123"),
+        (Some(&list), "abc", "abc123"),
+        (Some(&list), "", ""),
+    ] {
+        let (url, seen) = registry_with(list.cloned());
+        let npmrc = format!("registry={url}\n{}:_authToken=t\n", &url["http:".len()..]);
+        std::fs::write(ctx.project.join(".npmrc"), npmrc).unwrap();
+        let soon = [("npm_config_fetch_retry_mintimeout", "1")];
+        let (stdout, stderr, code) = ctx.run_env(&["token", "revoke", typed], &soon);
+        assert_eq!(code == 0, !typed.is_empty(), "{typed}\n{stdout}\n{stderr}");
+        for token in [whole, "cut-off"] {
+            let printed = format!("{stdout}{stderr}").contains(token);
+            assert!(!printed, "{stdout}{stderr}");
+        }
+        let again = stderr.contains("retrying HTTP request after transport error");
+        assert_eq!(again, typed.ends_with("cut-off"), "{stderr}");
+        let seen = seen.lock().unwrap();
+        let deleted = seen.iter().filter(|request| request.starts_with("DELETE"));
+        let expected = format!("DELETE /-/npm/v1/tokens/token/{sent} with t");
+        let expected = [expected].into_iter().filter(|_| !sent.is_empty());
+        assert!(
+            deleted.eq(expected.collect::<Vec<_>>().iter()),
+            "{typed}: {seen:?}"
         );
     }
 }
