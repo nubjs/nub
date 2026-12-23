@@ -35,8 +35,8 @@ pub struct InstallArgs {
     /// Force reinstall, ignoring lockfile/state freshness.
     ///
     /// Bypasses the `node_modules/.aube-state` freshness check and
-    /// re-resolves the lockfile even when nothing has drifted. Mirrors
-    /// pnpm's `install --force`.
+    /// resolves again even when nothing has drifted, keeping the versions
+    /// the lockfile has. Mirrors pnpm's `install --force`.
     #[usage(long)]
     pub force: bool,
     /// Add a global pnpmfile that runs before the local one.
@@ -290,6 +290,7 @@ impl InstallArgs {
             ignore_pnpmfile: self.ignore_pnpmfile,
             pnpmfile: self.pnpmfile,
             global_pnpmfile: self.global_pnpmfile,
+            picked_versions: Default::default(),
             pre_resolution_hook_already_ran: false,
             root_preinstall_already_ran: false,
             dry_run: self.dry_run,
@@ -392,6 +393,10 @@ pub struct InstallOptions {
     /// *before* the local one, so org-wide rules can be layered under
     /// per-project hooks.
     pub global_pnpmfile: Option<std::path::PathBuf>,
+    /// The version `add` picked for each direct dependency it saved, by importer
+    /// path and name. The range it saved may admit newer ones.
+    pub picked_versions:
+        std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
     /// Set by a command that already ran `preResolution` itself and is
     /// now chaining an install to materialize what it resolved — today
     /// only `aube update`. pnpm fires the hook once per install
@@ -605,6 +610,7 @@ impl InstallOptions {
             ignore_pnpmfile: None,
             pnpmfile: None,
             global_pnpmfile: None,
+            picked_versions: Default::default(),
             pre_resolution_hook_already_ran: false,
             root_preinstall_already_ran: false,
             dry_run: false,

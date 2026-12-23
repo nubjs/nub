@@ -133,6 +133,57 @@ fn use_nub_migrates_a_single_package_catalog_project_offline_and_idempotently() 
     );
 }
 
+/// Only Yarn reads catalogs from `.yarnrc.yml`, so the switch moves them. A
+/// project that switched before it did has them there still: its install takes
+/// what it needs from the file and says so, and the switch run again adds what
+/// `package.json` lacks.
+#[test]
+fn use_nub_moves_the_catalogs_out_of_yarnrc() {
+    let yarnrc = "# flat\nnodeLinker: node-modules\ncatalog:\n  left-pad: 1.3.0\n  \
+                  is-odd: 3.0.1\ncatalogs:\n  old:\n    left-pad: 1.2.0\n";
+    for (manager, workspaces, moved) in [
+        (
+            "yarn@4.10.0",
+            r#"["packages/*"]"#,
+            serde_json::json!({
+                "packages": ["packages/*"],
+                "catalog": { "left-pad": "1.3.0", "is-odd": "3.0.1" },
+                "catalogs": { "old": { "left-pad": "1.2.0" } },
+            }),
+        ),
+        (
+            "nub@0.1.0",
+            r#"{ "catalog": { "is-odd": "2.0.0" } }"#,
+            serde_json::json!({
+                "catalog": { "is-odd": "2.0.0", "left-pad": "1.3.0" },
+                "catalogs": { "old": { "left-pad": "1.2.0" } },
+            }),
+        ),
+    ] {
+        let manifest = format!(
+            r#"{{"name":"app","version":"1.0.0","packageManager":"{manager}","workspaces":{workspaces},"dependencies":{{"left-pad":"catalog:"}}}}"#
+        );
+        let files = [("package.json", manifest.as_str()), (".yarnrc.yml", yarnrc)];
+        let dir = project("yarn-catalogs", &files);
+        let read = |file: &str| std::fs::read_to_string(dir.join(file)).unwrap();
+        if manager.starts_with("nub") {
+            // The registry is a dead port, so the entry is found and the install
+            // still fails.
+            let (_, stderr, code) = run(&dir, &["install"]);
+            assert_ne!(code, 0, "{stderr}");
+            assert!(!stderr.contains("CATALOG_ENTRY"), "{stderr}");
+            let warning = ".yarnrc.yml has catalog entries, which only Yarn reads.";
+            assert_eq!(stderr.matches(warning).count(), 1, "{stderr}");
+        }
+        let (stdout, stderr, code) = run(&dir, &["pm", "use", "nub"]);
+        assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+        assert!(stdout.contains(".yarnrc.yml: catalogs moved"), "{stdout}");
+        let manifest: serde_json::Value = serde_json::from_str(&read("package.json")).unwrap();
+        assert_eq!(manifest["workspaces"], moved, "{manager}");
+        assert_eq!(read(".yarnrc.yml"), "# flat\nnodeLinker: node-modules\n");
+    }
+}
+
 /// Crash-recovery for the one half-migrated window `use nub` can be killed in:
 /// the manifest edit (atomic — devEngines range written, the yaml's catalog
 /// already copied into `workspaces`, the `pnpm` namespace dropped) and the

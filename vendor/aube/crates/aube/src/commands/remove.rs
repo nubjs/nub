@@ -479,14 +479,17 @@ async fn run_filtered(
     // unlinks anything and every `postuninstall` after, each batch in
     // dependency order.
     let hook_projects: Vec<(std::path::PathBuf, aube_manifest::PackageJson)> =
-        install::order_lifecycle_manifests(hook_order)
-            .into_iter()
-            .filter_map(|(importer, manifest)| {
-                plan.iter()
-                    .find(|(key, _, _)| *key == importer)
-                    .map(|(_, dir, _)| (dir.clone(), manifest))
-            })
-            .collect();
+        install::order_lifecycle_manifests(
+            hook_order,
+            &super::workspace_linking(&root, std::path::Path::new("."))?,
+        )
+        .into_iter()
+        .filter_map(|(importer, manifest)| {
+            plan.iter()
+                .find(|(key, _, _)| *key == importer)
+                .map(|(_, dir, _)| (dir.clone(), manifest))
+        })
+        .collect();
     let scripts = super::LifecycleScripts::for_cwd(&root, args.ignore_scripts);
     let result = async {
         install::run_dev_preinstall(scripts, &root, false, false, Some("remove")).await?;

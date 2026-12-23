@@ -214,7 +214,8 @@ pub(super) fn write_cached_trust_history(
     path: &Path,
     cached: &CachedTrustHistory,
 ) -> std::io::Result<()> {
-    let json = sonic_rs::to_vec(cached).map_err(std::io::Error::other)?;
+    // The same trust evidence as the packument cache's, so the same writer.
+    let json = to_cache_bytes(cached)?;
     aube_util::fs_atomic::atomic_write(path, &json)
 }
 

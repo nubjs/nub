@@ -47,9 +47,10 @@ use advisory::resolve_osv_routing_settings;
 pub use args::{EmbedderInstallOverrides, InstallArgs, InstallOptions, ProjectStages};
 pub(crate) use bin_linking::{
     LinkDepBinsInput, ManagedBinLinks, PkgJsonCache, dep_modules_dir_for, link_dep_bins,
-    materialized_pkg_dir, remove_managed_bin_links, remove_unclaimed_preserved_bin_links,
+    materialized_pkg_dir, packages_in, remove_managed_bin_links,
+    remove_unclaimed_preserved_bin_links,
 };
-pub(crate) use bin_sweep::remove_dangling_commands;
+pub(crate) use bin_sweep::{dangling_commands, remove_commands};
 pub use control::{
     INSTALL_OUTPUT_CODE_LIFECYCLE_SCRIPT, InstallControl, InstallEvent, InstallOutputLevel,
     InstallOutputMode, InstallPhase, InstallProgressSnapshot, InstallPrompt, InstallPromptFuture,
@@ -66,11 +67,9 @@ pub(crate) use lifecycle::{
     BuildCandidates, JailBuildPolicy, build_policy_from_manifest_sources,
     run_dep_lifecycle_scripts, run_importer_lifecycle,
 };
-use lifecycle::{
-    resolve_link_strategy, run_import_on_blocking, run_root_lifecycle_script,
-    validate_required_scripts,
-};
+use lifecycle::{resolve_link_strategy, run_import_on_blocking, run_root_lifecycle_script};
 pub use resolve::backfill_imported_graph;
+pub(crate) use sweep::linked_entries;
 pub use workspace::{
     fold_project_lockfile, import_destinations, projects_missing_from,
     unshared_lockfile_workspace_root, write_imported_lockfile,
@@ -146,11 +145,13 @@ use materialize::{
     plan_virtual_store, spawn_gvs_prewarm_unless_reset_pending,
 };
 pub(crate) use settings::PeerDependencyRules;
+pub(crate) use settings::declared_overrides;
 pub(crate) use settings::resolve_catalog_prune;
-pub(crate) use settings::resolve_minimum_release_age;
 pub(crate) use settings::{
-    ResolverConfigInputs, configure_resolver, finalize_lockfile_graph, resolve_dependency_policy,
+    ResolverConfigInputs, configure_resolver, finalize_lockfile_graph, links_bare_directories,
+    resolve_dependency_policy,
 };
+pub(crate) use settings::{resolve_minimum_release_age, resolve_resolution_mode};
 pub(crate) use side_effects_cache::{
     SideEffectsCacheConfig, SideEffectsCacheLocation, build_ended, cached_builds,
     remove_cached_builds, side_effects_cache_root, unused_for,
@@ -170,7 +171,7 @@ use startup::{
 };
 use summary::print_already_up_to_date;
 use workspace::{
-    discover_workspace_plan, filter_graph_to_importers, merge_member_lockfile_graphs,
+    discover_workspace_plan, filter_graph_to_importers, fold_member_lockfiles,
     per_project_write_selection, project_hook_importers, workspace_selection_importers,
     write_per_project_lockfiles,
 };
@@ -683,33 +684,6 @@ fn apply_computed_integrities(
     filled
 }
 
-/// The `(supported architectures, ignoredOptionalDependencies)` pair for
-/// [`aube_resolver::platform::filter_graph`]. Shared by the GVS-prewarm
-/// materializer and the pre-link host-filter (below) so both trim the
-/// widened, cross-platform resolve graph to the SAME host-installable set.
-/// A mismatch would have the two phases hash one dep_path's subtree
-/// differently and split a shared-store singleton — see
-/// `run_gvs_prewarm_materializer`.
-fn prewarm_host_filter_inputs(
-    manifest: &aube_manifest::PackageJson,
-    ws_config: &aube_manifest::workspace::WorkspaceConfig,
-    settings_ctx: &aube_settings::ResolveCtx<'_>,
-) -> (
-    aube_resolver::SupportedArchitectures,
-    std::collections::BTreeSet<String>,
-) {
-    let (os, cpu, libc) =
-        settings::effective_supported_architectures(manifest, ws_config, settings_ctx);
-    let supported = aube_resolver::SupportedArchitectures {
-        os,
-        cpu,
-        libc,
-        ..Default::default()
-    };
-    let ignored = aube_manifest::effective_ignored_optional_dependencies(manifest, ws_config);
-    (supported, ignored)
-}
-
 pub async fn run(opts: InstallOptions) -> miette::Result<()> {
     let cwd = resolve_project_cwd(&opts)?;
     let lock = super::take_project_lock(&cwd)?;
@@ -772,6 +746,13 @@ async fn run_inner(
     if super::empty_selection_noop(&cwd, &opts.workspace_filter, "install")? {
         return Ok(());
     }
+    let release_policy_moved = || {
+        opts.revalidate_release_policy
+            && crate::state::install_settings_changed_since_last_run(&cwd, &opts.cli_flags)
+            && crate::state::release_policy_changed_since_last_run(&cwd, &opts.cli_flags)
+    };
+    // `--force` removes the state this compares with, so it is asked first.
+    let release_policy_moved_before_force = opts.force && release_policy_moved();
     if !opts.dry_run {
         apply_force_state_reset(&cwd, &opts)?;
     }
@@ -871,8 +852,14 @@ async fn run_inner(
     // prefer-frozen lockfile reuse; the active-policy check happens after the
     // settings context is loaded below. Standalone aube leaves the opt-in off,
     // so it never pays this extra post-miss fingerprint.
-    let release_policy_settings_drift = opts.revalidate_release_policy
-        && crate::state::install_settings_changed_since_last_run(&cwd, &opts.cli_flags);
+    //
+    // `settings_hash` also covers the raw workspace yaml, so it moves on any
+    // catalog, overrides, or packageExtensions edit. Those cannot change the
+    // age gate, and revalidation discards the lockfile (below), which
+    // re-resolves the whole graph to newest-in-range. So the age policy itself
+    // must have moved: a pick that was already admitted under an unchanged gate
+    // only ever gets older, so it stays admissible and needs no revalidation.
+    let release_policy_drift = release_policy_moved_before_force || release_policy_moved();
 
     // Full installs require typed workspace fields. Load the raw and typed
     // views together once the warm path has been ruled out, then use the same
@@ -905,7 +892,7 @@ async fn run_inner(
     // `aube install` run from a monorepo subpackage still sees the root
     // workspace's catalog. See `discover_catalogs` for the precedence
     // order.
-    let workspace_catalogs = super::discover_catalogs(&cwd)?;
+    let workspace_catalogs = super::discover_catalogs_for_install(&cwd)?;
     // pnpm `namedRegistries` alias→URL map (empty under any non-pnpm posture);
     // routes `<alias>:<spec>` deps to the aliased registry. Same discovery
     // shape as catalogs.
@@ -927,7 +914,7 @@ async fn run_inner(
     let strict_store_integrity_setting = settings::resolve_strict_store_integrity(&settings_ctx);
     let lockfile_parse_options = aube_lockfile::ParseOptions {
         strict_store_integrity: strict_store_integrity_setting,
-        plain_range_links: settings::plain_range_links(&settings_ctx),
+        plain_ranges: super::plain_ranges(&settings_ctx),
     };
     // An embedding host (mise, or a wrapper) can describe how Node is
     // invoked for lifecycle scripts. Seed it into the scoped runtime slot
@@ -1007,9 +994,6 @@ async fn run_inner(
     // instead of being silently skipped.
     let strict_dep_builds_setting = aube_settings::resolved::strict_dep_builds(&settings_ctx)
         || aube_settings::resolved::paranoid(&settings_ctx);
-    let required_scripts =
-        aube_settings::resolved::required_scripts(&settings_ctx).unwrap_or_default();
-    validate_required_scripts(&cwd, &manifest, &required_scripts)?;
     warn_accepted_noop_install_settings(&settings_ctx);
     // `dlxCacheMaxAge` has no consumer yet (aube `dlx` uses a
     // tempdir per invocation) but resolving it here keeps the value
@@ -1160,6 +1144,8 @@ async fn run_inner(
     };
     let write_kind =
         source_kind_before.unwrap_or_else(|| super::default_lockfile_kind(&settings_ctx));
+    let optional_filter =
+        settings::optional_filter(&manifest, &ws_config_shared, &settings_ctx, write_kind);
 
     // Hand any parseable lockfile to the resolver as `existing` so
     // unchanged specs reuse their already-pinned versions and only
@@ -1170,70 +1156,58 @@ async fn run_inner(
     // `electron-to-chromium@1.5.344` → `1.5.343`), which is the
     // opposite of what pnpm/bun's default `install` does.
     //
-    // Scope:
-    //   - Fix: existing behavior (`--fix-lockfile`).
-    //   - Prefer: default mode; the bug above lives here.
-    //   - Frozen: short-circuits to the lockfile-as-truth branch and
-    //     never calls the resolver, so parsing is wasted work.
-    //   - No (`--no-frozen-lockfile`): kept as fresh-resolve so users
-    //     who reach for that flag to bump transitives still get a
-    //     fresh pass. Matching pnpm's "lockfile may drift but locked
-    //     versions are still preferred" semantics is a separate
-    //     decision and would change observable behavior on this path.
+    // Every mode but Frozen: `--no-frozen-lockfile`, `--force` and
+    // `preferFrozenLockfile: false` always resolve, and keep the locked
+    // versions as pnpm 10, 11 and 12 do. `update` is what upgrades. Frozen
+    // takes the lockfile as it is and never calls the resolver, except where
+    // only the lockfile is wanted.
     //
     // We parse once and keep both the graph and its kind so the
     // `--lockfile-only` block below can reuse the same result for its
     // freshness check instead of re-reading + re-parsing the same file.
     //
-    // Hard-fail on a real parse error: the prior in-arm parse in
-    // `FrozenMode::Prefer` propagated parse errors out of
-    // `lockfile_result`, and silently swallowing them here would leave
-    // a corrupt lockfile masquerading as "no lockfile" and trigger a
-    // full re-resolve without surfacing the actionable diagnostic.
-    // `NotFound` is the one error we treat as expected — it just means
-    // the lockfile is absent, which the downstream arms already handle.
-    let lockfile_pre_parse = resolve::pre_parse_lockfile(
-        lockfile_enabled,
-        mode,
-        &lockfile_dir,
-        &lockfile_importer_key,
-        &manifest,
-        lockfile_parse_options,
-    )?;
+    // A real parse error stops the install, so a corrupt lockfile is never
+    // taken for none and re-resolved in silence. `No` is the way out of one: it
+    // warns and starts over, as pnpm does for each of its spellings. `NotFound`
+    // just means the lockfile is absent, which the downstream arms handle.
+    let reads_lockfile =
+        lockfile_enabled && (mode != FrozenMode::Frozen || lockfile_only_effective || opts.dry_run);
+    let resolve::PreParsedLockfile {
+        parsed: lockfile_pre_parse,
+        conflicted: lockfile_conflicted,
+    } = if reads_lockfile {
+        resolve::pre_parse_lockfile(
+            mode,
+            &lockfile_dir,
+            &lockfile_importer_key,
+            &manifest,
+            lockfile_parse_options,
+        )?
+    } else {
+        Default::default()
+    };
     // Under `sharedWorkspaceLockfile=false` the root lockfile holds only the
     // `.` importer. Fold every member's own lockfile in before the drift
     // check and the resolver hint read it: a root-only graph is stale against
     // every member manifest, so each install re-resolved the members from
     // scratch and dropped their locked versions.
     let member_lockfiles = !shared_workspace_lockfile && has_workspace;
-    let lockfile_pre_parse = lockfile_pre_parse.map(|(mut graph, kind)| {
-        if member_lockfiles {
-            // A member left out for a config mismatch keeps the graph stale.
-            let _ = merge_member_lockfile_graphs(&cwd, &mut graph, &manifests);
-        }
-        (graph, kind)
-    });
-    let lockfile_conflict_marker_warning_emitted = lockfile_pre_parse.is_none()
-        && lockfile_enabled
-        && matches!(mode, FrozenMode::Fix | FrozenMode::Prefer)
-        && aube_lockfile::active_lockfile_has_conflict_markers(&lockfile_dir);
+    let lockfile_pre_parse = if member_lockfiles && reads_lockfile {
+        // A member left out for a config mismatch keeps the graph stale.
+        let options = lockfile_parse_options;
+        fold_member_lockfiles(lockfile_pre_parse, write_kind, &cwd, &manifests, options).0
+    } else {
+        lockfile_pre_parse
+    };
     // An embedder may require active release-age policy to be re-applied when
     // this install has already missed the unchanged-tree fast path. Prefer mode
     // then takes a fresh-metadata resolver path; explicit Frozen remains
     // lockfile-as-truth.
-    // `release_policy_settings_drift` is derived from `settings_hash`, which
-    // also covers the raw workspace yaml — so it fires on any catalog,
-    // overrides, or packageExtensions edit. Those cannot change the age gate,
-    // and revalidation discards the lockfile (below), which re-resolves the
-    // whole graph to newest-in-range. Narrow it to real age-policy drift: a
-    // pick that was already admitted under an unchanged gate only ever gets
-    // older, so it stays admissible and needs no revalidation.
-    let revalidate_release_policy = release_policy_settings_drift
+    let revalidate_release_policy = release_policy_drift
         && opts
             .minimum_release_age_override
             .unwrap_or_else(|| aube_settings::resolved::minimum_release_age(&settings_ctx))
-            > 0
-        && crate::state::release_policy_changed_since_last_run(&cwd, &opts.cli_flags);
+            > 0;
     // The project's effective packageExtensions checksum, for the lockfile
     // drift check. Computed only under an enforcing embedder (nub); standalone
     // aube leaves it `None` and the drift check (gated on the same posture) is
@@ -1280,12 +1254,11 @@ async fn run_inner(
     // lockfile-reuse arm, and the cold resolve.
     //
     // The hook is handed the lockfile as it is ON DISK. `lockfile_pre_parse`
-    // is deliberately `None` under `--frozen-lockfile` and
-    // `--no-frozen-lockfile` — neither mode reuses locked picks — but
-    // `wantedLockfile` is the file, not the subset the resolver is willing
-    // to reuse, so parse for the hook when one is declared and nothing has
-    // been parsed yet. Under `lockfile=false` there is deliberately no
-    // lockfile to show, and pnpm passes an empty one there too.
+    // is deliberately `None` under `--frozen-lockfile`, which resolves
+    // nothing, but `wantedLockfile` is the file, not the subset the resolver
+    // is willing to reuse, so parse for the hook when one is declared and
+    // nothing has been parsed yet. Under `lockfile=false` there is
+    // deliberately no lockfile to show, and pnpm passes an empty one there too.
     {
         let hook_lockfile =
             if pre_resolution_hook_declared && lockfile_enabled && lockfile_pre_parse.is_none() {
@@ -1350,7 +1323,9 @@ async fn run_inner(
                 ws_config: &ws_config_shared,
                 workspace_catalogs: &workspace_catalogs,
                 is_workspace_project,
+                write_kind,
                 lockfile_pre_parse: lockfile_pre_parse.as_ref(),
+                lockfile_conflicted,
                 revalidate_release_policy,
                 effective_package_extensions_checksum: effective_package_extensions_checksum
                     .clone(),
@@ -1368,17 +1343,13 @@ async fn run_inner(
                     };
                     let mut linked =
                         selected_for_install(&cwd, &workspace_packages, graph, &opts, &scope)?;
-                    resolve::drop_unsupported_optionals(
-                        &mut linked,
-                        &manifest,
-                        &ws_config_shared,
-                        &settings_ctx,
-                    );
+                    aube_resolver::platform::filter_graph(&mut linked, &optional_filter);
                     Ok(linked)
                 },
                 read_manifest: &|path: &std::path::Path| {
                     aube_manifest::PackageJson::from_path(path).ok()
                 },
+                recorded_settings: &settings::recorded_settings(&settings_ctx),
             })?
             .lockfile
             {
@@ -1404,12 +1375,12 @@ async fn run_inner(
         }
         resolve::run_lockfile_only(resolve::LockfileOnlyInput {
             rewrite_lockfile: opts.rewrite_lockfile,
+            picked_versions: &opts.picked_versions,
             cwd: &cwd,
             mode,
             lockfile_dir: &lockfile_dir,
             lockfile_importer_key: &lockfile_importer_key,
             manifest: &manifest,
-            parse_options: lockfile_parse_options,
             manifests: &manifests,
             per_project_write_selection: per_project_write_selection.as_ref(),
             ws_config: &ws_config_shared,
@@ -1418,8 +1389,8 @@ async fn run_inner(
             settings_ctx: &settings_ctx,
             dependency_policy: &dependency_policy,
             lockfile_pre_parse: lockfile_pre_parse.as_ref(),
+            lockfile_conflicted,
             revalidate_release_policy,
-            lockfile_conflict_marker_warning_emitted,
             existing_for_resolver,
             write_kind,
             lockfile_enabled,
@@ -1629,7 +1600,9 @@ async fn run_inner(
         ws_config: &ws_config_shared,
         workspace_catalogs: &workspace_catalogs,
         is_workspace_project,
+        write_kind,
         lockfile_pre_parse: lockfile_pre_parse.as_ref(),
+        lockfile_conflicted,
         revalidate_release_policy,
         effective_package_extensions_checksum,
         pnpmfile_checksum: &pnpmfile_checksum,
@@ -1638,15 +1611,11 @@ async fn run_inner(
         install_selection: &|graph| {
             let mut linked =
                 selected_for_install(&cwd, &workspace_packages, graph, &opts, &link_scope)?;
-            resolve::drop_unsupported_optionals(
-                &mut linked,
-                &manifest,
-                &ws_config_shared,
-                &settings_ctx,
-            );
+            aube_resolver::platform::filter_graph(&mut linked, &optional_filter);
             Ok(linked)
         },
         read_manifest: &read_for_drift,
+        recorded_settings: &settings::recorded_settings(&settings_ctx),
     })?;
     if mode == FrozenMode::Frozen
         && let Ok((graph, _)) = &lockfile_result
@@ -1712,6 +1681,7 @@ async fn run_inner(
     // unavailable must not leave state that lets the next (online) install
     // report "already up to date" without it.
     let mut offline_skipped_optional = false;
+    let mut optional_engines = BTreeMap::new();
     let advisory_vetting_owed = crate::state::read_state_advisory_vetting_owed(&cwd);
     let (graph, package_indices, cached_count, fetch_count) = match lockfile_result {
         Ok((mut graph, kind)) => {
@@ -1761,21 +1731,11 @@ async fn run_inner(
                 )
                 .await;
                 if opts.network_mode == aube_registry::NetworkMode::Offline {
-                    let (os, cpu, libc) = settings::effective_supported_architectures(
-                        &manifest,
-                        &ws_config_shared,
-                        &settings_ctx,
-                    );
                     offline_skipped_optional = resolve::drop_unavailable_optionals(
                         &mut graph,
                         &store,
                         &cwd,
-                        &aube_resolver::SupportedArchitectures {
-                            os,
-                            cpu,
-                            libc,
-                            ..Default::default()
-                        },
+                        &optional_filter.supported,
                     );
                 }
             }
@@ -1785,15 +1745,14 @@ async fn run_inner(
             // selection adds none; the fetch below then finds them all there.
             let mut prefetched = 0;
             let graph = loop {
-                let resolve_graph = |graph| {
-                    resolve::apply_lockfile_graph_platform_rules(
-                        graph,
-                        kind,
-                        &cwd,
-                        &manifest,
-                        &ws_config_shared,
-                        &settings_ctx,
-                    )
+                // The resolver's inline filter never runs on this path, so this
+                // one, before any tarball is fetched, is what makes a
+                // cross-platform lockfile installable.
+                let mut resolve_graph = |graph| {
+                    resolve::resolve_lockfile_graph(graph, kind, &cwd, &settings_ctx, |graph| {
+                        optional_engines =
+                            aube_resolver::platform::filter_graph(graph, &optional_filter);
+                    })
                 };
                 if missing.is_empty() {
                     break resolve_graph(graph)?;
@@ -1987,8 +1946,6 @@ async fn run_inner(
             let lock_strategy = resolve_link_strategy(&cwd, &settings_ctx, effective_gvs)?;
             let (lock_patches, lock_patch_hashes) =
                 crate::patches::load_patches_for_linker(&cwd, &graph)?;
-            let (lock_supported_architectures, lock_ignored_optional) =
-                prewarm_host_filter_inputs(&manifest, &ws_config_shared, &settings_ctx);
             let (lock_materialize_tx, lock_materialize_rx) = materialize_channel();
             let lock_materialize_graph = lock_install_graph.clone();
             // Hoisted out of the prewarm task (where it used to run
@@ -2009,8 +1966,7 @@ async fn run_inner(
                 node_version: lock_node_version,
                 build_policy: lock_build_policy,
                 default_trust_enabled,
-                supported_architectures: lock_supported_architectures.clone(),
-                ignored_optional_dependencies: lock_ignored_optional.clone(),
+                optional_filter: &optional_filter,
                 optional_peer_hoist: optional_peer_hoist.clone(),
             })
             .await?;
@@ -2025,8 +1981,7 @@ async fn run_inner(
                 use_global_virtual_store_override: prewarm_gvs_override,
                 virtual_store_plan: lock_virtual_store_plan.clone(),
                 virtual_store_dir: aube_dir.clone(),
-                supported_architectures: lock_supported_architectures,
-                ignored_optional_dependencies: lock_ignored_optional,
+                optional_filter: optional_filter.clone(),
                 optional_peer_hoist: optional_peer_hoist.clone(),
             };
             let lock_materialize_handle = spawn_gvs_prewarm_unless_reset_pending(
@@ -2140,29 +2095,11 @@ async fn run_inner(
             tracing::debug!("No lockfile found, resolving dependencies for {project_name}...");
             control::check_cancelled()?;
             if let Some(p) = prog_ref {
-                // Seed the resolving-phase denominator floor from any
-                // existing lockfile on disk. In FrozenMode::Fix /
-                // Prefer we already parsed it into
-                // `existing_for_resolver`; in FrozenMode::No the
-                // pre-parse is skipped (we always re-resolve), so peek
-                // the disk lockfile inline. The cost is one extra
-                // parse on the fresh-resolve path, dwarfed by the
-                // resolve itself — and the resulting estimate lets
-                // the resolving bar show real progress instead of an
-                // empty placeholder.
-                let lockfile_estimate =
-                    existing_for_resolver.map(|g| g.packages.len()).or_else(|| {
-                        parse_lockfile_dir_remapped_with_kind_and_options(
-                            &lockfile_dir,
-                            &lockfile_importer_key,
-                            &manifest,
-                            lockfile_parse_options,
-                        )
-                        .ok()
-                        .map(|(g, _)| g.packages.len())
-                    });
-                if let Some(n) = lockfile_estimate {
-                    p.set_total_floor(n);
+                // The locked package count is a floor for the total, so the
+                // resolving bar shows real progress instead of an empty
+                // placeholder.
+                if let Some((graph, _)) = lockfile_pre_parse.as_ref() {
+                    p.set_total_floor(graph.packages.len());
                 }
                 p.set_phase("resolving");
             }
@@ -2249,6 +2186,8 @@ async fn run_inner(
                 },
                 read_package_hook,
             )
+            .with_missing_integrity_read(mode == FrozenMode::No)
+            .with_picked_versions(opts.picked_versions.clone())
             .with_linked_manifest_reader({
                 let reads = resolver_reads.clone();
                 std::sync::Arc::new(move |path: &std::path::Path| reads.read(path))
@@ -2271,8 +2210,10 @@ async fn run_inner(
             let fetch_verify_integrity = verify_store_integrity_setting;
             let fetch_strict_integrity = strict_store_integrity_setting;
             let fetch_strict_pkg_content_check = strict_store_pkg_content_check_setting;
+            // Under `No` the resolver reads those from the registry instead.
             let fetch_locked_without_integrity: std::collections::HashSet<String> =
                 existing_for_resolver
+                    .filter(|_| mode != FrozenMode::No)
                     .into_iter()
                     .flat_map(|graph| graph.packages.values())
                     .filter(|pkg| pkg.integrity.is_none())
@@ -2280,31 +2221,19 @@ async fn run_inner(
                     .collect();
             let fetch_git_shallow_hosts = resolve_git_shallow_hosts(&settings_ctx);
             let fetch_deploy_all_files = aube_settings::resolved::deploy_all_files(&settings_ctx);
-            // Host-side platform filter for the streaming fetch. The
+            // Host-side filter for the streaming fetch. The
             // resolver widens its graph filter for aube-lock.yaml so
             // the committed lockfile carries native optionals for every
             // common platform, but that widening mustn't make us
             // download every foreign-platform tarball up front — most
             // of them will disappear when `filter_graph` trims optional
-            // edges below, and only a vanishingly rare broken-package
-            // shape (required dep with platform constraints) actually
-            // needs the fetch. A post-resolve catch-up pass picks up
-            // those stragglers from the finalized graph; here we just
-            // defer. `filter_graph` keys off the same narrow manifest
-            // set, so a deferred package that survives the trim is
-            // exactly one the catch-up must fetch.
-            let (fetch_sup_os, fetch_sup_cpu, fetch_sup_libc) =
-                settings::effective_supported_architectures(
-                    &manifest,
-                    &ws_config_shared,
-                    &settings_ctx,
-                );
-            let fetch_supported_arch = aube_resolver::SupportedArchitectures {
-                os: fetch_sup_os,
-                cpu: fetch_sup_cpu,
-                libc: fetch_sup_libc,
-                ..Default::default()
-            };
+            // edges below, and only a required dep that doesn't fit the
+            // host actually needs the fetch. A post-resolve catch-up
+            // pass picks up those stragglers from the finalized graph;
+            // here we just defer. `filter_graph` takes the same filter,
+            // so a deferred package that survives the trim is exactly
+            // one the catch-up must fetch.
+            let fetch_filter = optional_filter.clone();
             // Under `--prod` / `--dev` / `--no-optional` the resolver still
             // walks every dependency set (the lockfile records them all), but
             // which packages survive the selection is only known once it
@@ -2436,21 +2365,16 @@ async fn run_inner(
                         }
                     }
 
-                    // Defer platform-mismatched packages to the
+                    // Defer packages that don't fit this host to the
                     // post-filter_graph catch-up pass: almost all of
                     // them are optional natives that `filter_graph` is
                     // about to drop, so fetching up front would just
                     // waste bandwidth. That includes URL-tarball
                     // natives (`@next/swc-*` from a preview build),
                     // which carry their manifest's platform arrays.
-                    if !aube_resolver::is_supported(
-                        &pkg.os,
-                        &pkg.cpu,
-                        &pkg.libc,
-                        &fetch_supported_arch,
-                    ) {
+                    if !fetch_filter.fits(&pkg.os, &pkg.cpu, &pkg.libc, &pkg.engines) {
                         tracing::debug!(
-                            "deferring tarball fetch for {}@{}: platform mismatch (catch-up will cover survivors)",
+                            "deferring tarball fetch for {}@{}: platform or engine mismatch (catch-up will cover survivors)",
                             pkg.name,
                             pkg.version
                         );
@@ -2799,12 +2723,9 @@ async fn run_inner(
             let fetch_handle = tokio::spawn(fetch);
 
             // Run resolution (this streams packages to the fetch coordinator).
-            // `existing_for_resolver` is `Some` when Fix / Prefer parsed a
-            // lockfile cleanly; the resolver reuses already-pinned versions
-            // for unchanged specs and only re-resolves entries whose spec
-            // drifted. `No` mode (`--no-frozen-lockfile`) intentionally
-            // stays at `None` so the user gets the fresh resolve they
-            // asked for.
+            // With an `existing_for_resolver`, it reuses already-pinned
+            // versions for unchanged specs and only re-resolves entries whose
+            // spec drifted.
             aube_util::diag::instant(aube_util::diag::Category::Install, "resolve_begin", None);
             let _diag_resolve =
                 aube_util::diag::Span::new(aube_util::diag::Category::Install, "phase_resolve");
@@ -2860,18 +2781,8 @@ async fn run_inner(
             // on every re-resolve even though the resolved versions
             // didn't change, which churns the lockfile diff against
             // formats (npm, bun) that preserve them.
-            // Reuse the pre-parsed lockfile when the resolver already
-            // loaded it for seeding (Fix/Prefer modes). Skips a second
-            // YAML parse pass over the same 5-50 KB file.
             if let Some((prior, _)) = lockfile_pre_parse.as_ref() {
                 graph.overlay_metadata_from(prior);
-            } else if let Ok((prior, _)) = parse_lockfile_dir_remapped_with_kind_and_options(
-                &lockfile_dir,
-                &lockfile_importer_key,
-                &manifest,
-                lockfile_parse_options,
-            ) {
-                graph.overlay_metadata_from(&prior);
             }
             // A pnpm lockfile's patchedDependencies block describes the
             // resolution that produced that lockfile; it is not authoritative
@@ -3000,8 +2911,6 @@ async fn run_inner(
             let materialize_strategy = resolve_link_strategy(&cwd, &settings_ctx, effective_gvs)?;
             let (materialize_patches, materialize_patch_hashes) =
                 crate::patches::load_patches_for_linker(&cwd, &graph)?;
-            let (prewarm_supported_architectures, prewarm_ignored_optional) =
-                prewarm_host_filter_inputs(&manifest, &ws_config_shared, &settings_ctx);
             // Shared with the catch-up fetch below, which needs it to
             // classify already-linked packages the same way the linker
             // will.
@@ -3016,8 +2925,7 @@ async fn run_inner(
                 node_version: node_version_for_prewarm.clone(),
                 build_policy: build_policy_for_prewarm.clone(),
                 default_trust_enabled,
-                supported_architectures: prewarm_supported_architectures.clone(),
-                ignored_optional_dependencies: prewarm_ignored_optional.clone(),
+                optional_filter: &optional_filter,
                 optional_peer_hoist: optional_peer_hoist.clone(),
             })
             .await?;
@@ -3032,8 +2940,7 @@ async fn run_inner(
                 use_global_virtual_store_override: prewarm_gvs_override,
                 virtual_store_plan: materialize_virtual_store_plan.clone(),
                 virtual_store_dir: aube_dir.clone(),
-                supported_architectures: prewarm_supported_architectures,
-                ignored_optional_dependencies: prewarm_ignored_optional,
+                optional_filter: optional_filter.clone(),
                 optional_peer_hoist: optional_peer_hoist.clone(),
             };
             aube_util::diag::instant(
@@ -3261,16 +3168,10 @@ async fn run_inner(
             // filter pass the lockfile-happy branch above runs against a
             // parsed lockfile. A no-op when the manifest didn't trigger
             // widening (graph was already host-only).
-            // Same host-filter inputs the GVS prewarm applied to its graph
-            // clone, so the prewarm and link phases hash and materialize the
-            // identical host-only graph (`prewarm_host_filter_inputs`).
-            let (install_supported_architectures, install_ignored_optional) =
-                prewarm_host_filter_inputs(&manifest, &ws_config_shared, &settings_ctx);
-            aube_resolver::platform::filter_graph(
-                &mut graph,
-                &install_supported_architectures,
-                &install_ignored_optional,
-            );
+            // The filter the GVS prewarm applied to its graph clone, so the
+            // prewarm and link phases hash and materialize the identical
+            // host-only graph.
+            optional_engines = aube_resolver::platform::filter_graph(&mut graph, &optional_filter);
 
             // Reconcile the progress denominator and the running
             // estimated-download total. The streaming pass bumped
@@ -3317,23 +3218,23 @@ async fn run_inner(
             }
 
             // Catch-up fetch: the streaming coordinator deferred
-            // platform-mismatched registry tarballs on the assumption
+            // mismatched registry tarballs on the assumption
             // `filter_graph` would drop them. Anything still in
             // `graph.packages` without a store index is a survivor
             // (i.e. reached via a non-optional edge) and needs its
             // tarball before the linker runs. In practice this set is
             // usually empty: platform-constrained packages are almost
             // always `optionalDependencies`, and `filter_graph` culls
-            // those. The rare non-empty case is a broken package that
-            // declares `os`/`cpu` without marking itself optional — we
-            // still install it with a warning, matching pnpm's
-            // `packageIsInstallable` behavior.
+            // those. What is left is a required package whose `engines`
+            // or `os`/`cpu` this host doesn't meet — we still install it
+            // with a warning, matching pnpm's `packageIsInstallable`
+            // behavior.
             let missing_packages: BTreeMap<String, aube_lockfile::LockedPackage> = graph
                 .packages
                 .iter()
-                // Scope to what the streaming platform-skip above can
-                // have deferred: registry tarballs, and local sources
-                // whose platform arrays fail the host check (a required
+                // Scope to what the streaming skip above can have
+                // deferred: registry tarballs, and local sources whose
+                // own manifest fails the host check (a required
                 // native `filter_graph` kept). Every other local source
                 // already ran its `import_local_source` + `inc_reused`
                 // up front; link-only deps legitimately leave no
@@ -3344,12 +3245,7 @@ async fn run_inner(
                     !indices.contains_key(*dep_path)
                         && !skipped_by_selection(dep_path, pkg)
                         && (pkg.local_source.is_none()
-                            || !aube_resolver::is_supported(
-                                &pkg.os,
-                                &pkg.cpu,
-                                &pkg.libc,
-                                &install_supported_architectures,
-                            ))
+                            || !optional_filter.fits(&pkg.os, &pkg.cpu, &pkg.libc, &pkg.engines))
                 })
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
@@ -3483,7 +3379,13 @@ async fn run_inner(
     // its own return). Pruning is independent of the lockfile write
     // below since the resolver already recorded the used subset in
     // `graph.catalogs`.
-    maybe_cleanup_unused_catalogs(&cwd, &settings_ctx, &workspace_catalogs, &graph.catalogs)?;
+    maybe_cleanup_unused_catalogs(
+        &cwd,
+        &settings_ctx,
+        &manifests,
+        &workspace_catalogs,
+        &graph.catalogs,
+    )?;
 
     // 5a. Under `strict-peer-dependencies=true`, scan the resolved
     //     graph for unmet required peers and fail the install with the
@@ -3568,6 +3470,9 @@ async fn run_inner(
     // pauses the bar and holds the terminal lock for atomic output.
     for w in &policy_warnings {
         control::output(InstallOutputLevel::Warning, None, w.to_string());
+    }
+    for w in aube_manifest::workspace::unenforced_settings(settings_ctx.workspace_yaml) {
+        control::output(InstallOutputLevel::Warning, None, w);
     }
     for w in &jail_policy_warnings {
         control::output(InstallOutputLevel::Warning, None, w.to_string());
@@ -3711,6 +3616,9 @@ async fn run_inner(
             &relinked_importers,
         ),
         local_drift_accepted,
+        optional_engines: (optional_filter.node_version.is_some()
+            || !write_kind.skips_optional_by_engine())
+        .then_some(optional_engines),
         // A check that could not run, over picks no vetting was inherited for.
         advisory_vetting_owed: osv_verdict == AdvisoryVerdict::Owed && !lockfile_vetted,
         dep_selection: opts.dep_selection,
@@ -4013,7 +3921,7 @@ fn filter_graph_for_install(
         } else {
             graph
         };
-        let selected = graph.filter_deps(|d| sel.keeps(d));
+        let selected = sel.select(graph);
         let dropped = graph.packages.len() - selected.packages.len();
         if log_dropped_packages && dropped > 0 {
             tracing::debug!("{}: skipping {dropped} packages", sel.label());

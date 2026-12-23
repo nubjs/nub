@@ -4196,3 +4196,55 @@ fn workspace_member_reads_the_workspace_root_npmrc() {
     }
     aube_util::set_engine_context(saved);
 }
+
+/// The workspace yaml names registries for every member, above `.npmrc`. It is
+/// committed, so like a project `.npmrc` it neither sets a proxy, nor turns TLS
+/// checks off, nor expands a variable into a registry's address.
+#[test]
+fn the_workspace_yaml_names_registries_but_no_proxy() {
+    let _gate = AUTH_INI_GATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let member = dir.path().join("packages/app");
+    std::fs::create_dir_all(&member).unwrap();
+    std::fs::write(
+        dir.path().join("pnpm-workspace.yaml"),
+        "packages: [packages/*]
+registries:
+  default: https://yaml.example/
+  '@a': https://a.example/
+  https://b.example/: { scopes: ['@b'] }
+  '@v': https://${NPM_TOKEN}.example/
+httpsProxy: http://proxy.example:8080
+strictSsl: false
+localAddress: 127.0.0.1
+maxSockets: 7
+",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join(".npmrc"),
+        "registry=https://rc.example/\n@a:registry=https://rc.example/\n@c:registry=https://c.example/\n",
+    )
+    .unwrap();
+    let mut env = isolated_npmrc_env(dir.path());
+    env.push(("NPM_TOKEN".to_string(), "secret".to_string()));
+
+    let config = NpmConfig::load_with_env(&member, &env);
+    assert_eq!(config.registry, "https://yaml.example/");
+    let scoped = |scope: &str| config.scoped_registries[scope].as_str();
+    assert_eq!(scoped("@a"), "https://a.example/");
+    assert_eq!(scoped("@b"), "https://b.example/");
+    assert_eq!(scoped("@c"), "https://c.example/");
+    assert_eq!(scoped("@v"), "https://${NPM_TOKEN}.example/");
+    assert_eq!(config.https_proxy, None);
+    assert!(config.strict_ssl);
+    assert_eq!(config.local_address, Some([127, 0, 0, 1].into()));
+    assert_eq!(config.max_sockets, Some(7));
+
+    env.push((
+        "npm_config_registry".to_string(),
+        "https://env.example/".to_string(),
+    ));
+    let config = NpmConfig::load_with_env(&member, &env);
+    assert_eq!(config.registry, "https://env.example/");
+}

@@ -42,8 +42,8 @@ pub use patches::{apply_multi_file_patch, copy_package_from_store};
 pub use pool::default_linker_parallelism;
 pub use quarantine::strip_quarantine_from_tree;
 pub use sweep::{
-    is_physical_importer, mkdirp, remove_dir_all_with_retry, remove_published_dir, rename_dir,
-    sweep_all_staging_dirs, sweep_stale_tmp_dirs,
+    Unlisted, is_physical_importer, mkdirp, remove_dir_all_with_retry, remove_published_dir,
+    rename_dir, sweep_all_staging_dirs, sweep_stale_tmp_dirs,
 };
 pub(crate) use sweep::{sweep_stale_top_level_entries, try_remove_entry};
 #[cfg(windows)]
@@ -299,6 +299,8 @@ pub struct Linker {
     /// and the linker sees neither. Empty for standalone callers and every
     /// existing test → the hoisted pass is byte-for-byte unchanged.
     reusable_hoisted: ReusableHoisted,
+    /// See [`Unlisted`]. The default clears what this link doesn't place.
+    pub(crate) unlisted: Unlisted,
 }
 
 /// Strategy for linking files from the store to node_modules.

@@ -344,7 +344,7 @@ impl LocalSource {
     }
 
     /// Classify a user-written `file:` / `link:` specifier against the
-    /// project root. Returns `None` if `spec` isn't a local specifier.
+    /// project root. A bare path counts as `file:`. Returns `None` if `spec` isn't a local specifier.
     /// Resolves the target path relative to `project_root`; a `file:`
     /// target that resolves to a `.tgz` / `.tar.gz` on disk is treated
     /// as a tarball, anything else as a directory.
@@ -383,11 +383,17 @@ impl LocalSource {
             ("link", r)
         } else if let Some(r) = spec.strip_prefix("portal:") {
             ("portal", r)
+        } else if aube_util::pkg::is_path_spec(spec) {
+            ("file", spec)
         } else {
             let r = spec.strip_prefix("exec:")?;
             return Some(LocalSource::Exec(PathBuf::from(r)));
         };
-        let rel = PathBuf::from(rest);
+        let mut rel = aube_util::path::expand_home(rest)?;
+        // npm and pnpm record a path under the home directory from the project.
+        if rest.starts_with('~') && rel.is_absolute() && project_root.is_absolute() {
+            rel = pathdiff::diff_paths(&rel, project_root).unwrap_or(rel);
+        }
         let abs = project_root.join(&rel);
         if kind == "link" {
             return Some(LocalSource::Link(rel));
@@ -633,11 +639,10 @@ fn is_gitlab_file_route(path: &str) -> bool {
 /// The group, with its subgroups, and the repository that a path on gitlab.com
 /// names. One without `.git` can be a file that GitLab serves.
 fn gitlab_repository(path: &str) -> Option<(&str, &str)> {
-    let is_file = path.contains("/-/")
-        || path.contains("/archive.tar.gz")
-        || path.starts_with("api/")
-        || is_gitlab_file_route(path);
-    if is_file && !path.ends_with(".git") {
+    // Names that GitLab gives no project.
+    let reserved = path.contains("/-/") || path.starts_with("api/");
+    let like_a_file = path.contains("/archive.tar.gz") || is_gitlab_file_route(path);
+    if reserved || like_a_file && !path.ends_with(".git") {
         return None;
     }
     path.rsplit_once('/')
@@ -981,12 +986,18 @@ pub fn parse_hosted_git(url: &str) -> Option<HostedGit> {
 /// Returns `None` for any non-codeload URL (a genuine remote tarball stays a
 /// remote tarball) or a SHA that isn't 40 hex chars.
 pub fn parse_hosted_git_tarball(url: &str) -> Option<(HostedGit, String)> {
+    parse_hosted_git_archive(url)
+        .filter(|(_, sha)| sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(|(hosted, sha)| (hosted, sha.to_ascii_lowercase()))
+}
+
+/// [`parse_hosted_git_tarball`] for an archive of any ref, returned as written.
+pub(crate) fn parse_hosted_git_archive(url: &str) -> Option<(HostedGit, &str)> {
     let rest = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))?;
     let before_query = rest.split_once('?').map_or(rest, |(b, _)| b);
     let (host, path) = before_query.split_once('/')?;
-    let is_sha = |s: &str| s.len() == 40 && s.chars().all(|c| c.is_ascii_hexdigit());
     let (host, owner, repo, sha) = match host.to_ascii_lowercase().as_str() {
         // `codeload.github.com/<owner>/<repo>/tar.gz/<sha>`
         "codeload.github.com" => {
@@ -997,6 +1008,22 @@ pub fn parse_hosted_git_tarball(url: &str) -> Option<(HostedGit, String)> {
                 return None;
             }
             (HostedGitHost::GitHub, owner, repo, segs.next()?)
+        }
+        // `gitlab.com/api/v4/projects/<owner>%2F<repo>/repository/archive.tar.gz?sha=<sha>`,
+        // as pnpm wrote it up to 11.0. It takes `ref=` for the same, and 9.0
+        // encodes the slash twice in a key.
+        "gitlab.com" if path.starts_with("api/v4/projects/") => {
+            let project = path
+                .strip_prefix("api/v4/projects/")?
+                .strip_suffix("/repository/archive.tar.gz")?;
+            let (owner, repo) = project
+                .rsplit_once("%2F")
+                .or_else(|| project.rsplit_once("%252F"))?;
+            let (_, query) = rest.split_once('?')?;
+            let sha = query
+                .strip_prefix("sha=")
+                .or_else(|| query.strip_prefix("ref="))?;
+            (HostedGitHost::GitLab, owner, repo, sha)
         }
         // `gitlab.com/<owner>/<repo>/-/archive/<sha>/<repo>-<sha>.tar.gz`
         "gitlab.com" => {
@@ -1015,7 +1042,7 @@ pub fn parse_hosted_git_tarball(url: &str) -> Option<(HostedGit, String)> {
         }
         _ => return None,
     };
-    if owner.is_empty() || repo.is_empty() || !is_sha(sha) {
+    if owner.is_empty() || repo.is_empty() || sha.is_empty() {
         return None;
     }
     Some((
@@ -1025,7 +1052,7 @@ pub fn parse_hosted_git_tarball(url: &str) -> Option<(HostedGit, String)> {
             owner: owner.to_string(),
             repo: repo.to_string(),
         },
-        sha.to_ascii_lowercase(),
+        sha,
     ))
 }
 
@@ -1074,13 +1101,36 @@ pub(crate) fn percent_decode(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+/// `source` narrowed to the directory `spec` declares inside the repository.
+/// yarn.lock v1 has no field for that directory, and older Nub versions left it
+/// out of bun.lock, so the entry alone names the repository root. Both files
+/// keep the specifier that asked for the package beside it.
+pub(crate) fn with_declared_subpath(source: LocalSource, spec: &str) -> LocalSource {
+    let Some((url, _, Some(subpath))) = parse_git_spec(spec) else {
+        return source;
+    };
+    let git = source
+        .git_prepared_source()
+        .filter(|git| git.subpath.is_none())
+        .filter(|git| git_remote_urls(&git.url) == git_remote_urls(&url))
+        .map(Cow::into_owned);
+    match git {
+        Some(git) => LocalSource::Git(GitSource {
+            subpath: Some(subpath),
+            ..git
+        }),
+        None => source,
+    }
+}
+
 /// A git subpath as the fragment field `parse_git_fragment` reads back
 /// unchanged. pnpm's `path:` form is decoded before the fragment is split at
 /// `&`, so it cannot carry an `&`; a name holding `%`, `&` or `#` is written
-/// as the query field `path=`, encoded. Any other name keeps pnpm's
-/// spelling, so lockfiles written before this do not change.
+/// as the query field `path=`, encoded. So is one holding a parenthesis, which
+/// starts the peer suffix in a dep path. Any other name keeps pnpm's spelling,
+/// so lockfiles written before this do not change.
 pub(crate) fn subpath_fragment(sub: &str) -> String {
-    if !sub.contains(['%', '&', '#']) {
+    if !sub.contains(['%', '&', '#', '(', ')']) {
         return format!("path:/{sub}");
     }
     let mut field = String::from("path=");
@@ -1089,6 +1139,8 @@ pub(crate) fn subpath_fragment(sub: &str) -> String {
             '%' => field.push_str("%25"),
             '&' => field.push_str("%26"),
             '#' => field.push_str("%23"),
+            '(' => field.push_str("%28"),
+            ')' => field.push_str("%29"),
             _ => field.push(c),
         }
     }
@@ -1119,7 +1171,7 @@ pub(crate) fn parse_git_fragment(fragment: &str) -> (Option<String>, Option<Stri
             Some(("semver", range)) => {
                 parts.push(format!("semver={}", decode(&range.replace('+', " "))));
             }
-            Some(("commit" | "head" | "tag" | "workspace" | "path", _)) => {
+            Some(("commit" | "head" | "tag" | "workspace" | "cwd" | "path", _)) => {
                 parts.push(decode(field));
             }
             _ => parts.extend(decode(field).split('&').map(str::to_string)),
@@ -1194,27 +1246,26 @@ pub(crate) fn parse_git_fragment(fragment: &str) -> (Option<String>, Option<Stri
             // Yarn's `workspace=<name>` picks a package inside the
             // repository and names no ref, so the ref stays HEAD.
             "workspace" => continue,
-            "path" => {
-                // Strip leading slashes (pnpm writes `path:/sub`) and
-                // reject any `..` / `.` component. Without this, a
-                // crafted spec like `&path:/../../etc` would let the
-                // resolver and installer escape the clone dir and
-                // import an arbitrary host directory into the store.
+            // `cwd=` is Yarn's name for the same directory.
+            "path" | "cwd" => {
+                // Drop empty and `.` components (pnpm writes `path:/sub`,
+                // and a trailing slash names the same directory) and
+                // reject any `..`. Without this, a crafted spec like
+                // `&path:/../../etc` would let the resolver and installer
+                // escape the clone dir and import an arbitrary host
+                // directory into the store.
                 if subpath.is_some() {
                     // First wins, as within each kind of ref.
                     continue;
                 }
-                let trimmed = value.trim_start_matches('/');
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if trimmed
+                let components: Vec<&str> = value
                     .split('/')
-                    .any(|c| c.is_empty() || c == "." || c == "..")
-                {
+                    .filter(|c| !c.is_empty() && *c != ".")
+                    .collect();
+                if components.is_empty() || components.contains(&"..") {
                     continue;
                 }
-                subpath = Some(trimmed.to_string());
+                subpath = Some(components.join("/"));
             }
             "" => offer(&mut selected, REF, value.into()),
             // Not a selector, so a ref whose name holds `=`: pnpm reads
@@ -1228,6 +1279,18 @@ pub(crate) fn parse_git_fragment(fragment: &str) -> (Option<String>, Option<Stri
         selected.map(|(_, committish)| committish.into_owned()),
         subpath,
     )
+}
+
+/// Whether the `lockfile` text holds a git specifier that names a package
+/// inside its repository.
+pub fn names_git_subpath(lockfile: &str) -> bool {
+    lockfile.match_indices('#').any(|(at, _)| {
+        let fragment = lockfile[at + 1..]
+            .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
+            .next()
+            .unwrap_or_default();
+        parse_git_fragment(fragment).1.is_some()
+    })
 }
 
 #[cfg(test)]
@@ -1551,17 +1614,24 @@ mod tests {
     proptest::proptest! {
         // GitLab's own rule for a path, which allows names that look like a file.
         #[test]
-        fn a_gitlab_clone_url_names_its_repository(
+        fn a_gitlab_clone_url_names_its_repository_and_a_file_url_none(
             group in "[a-z0-9_]([a-z0-9._-]{0,9}[a-z0-9])?(/[a-z0-9_]([a-z0-9._-]{0,9}[a-z0-9])?){0,2}",
             repo in "(raw|uploads|archive\\.tar\\.gz)?[a-z0-9_]([a-z0-9._-]{0,9}[a-z0-9_])?",
         ) {
-            proptest::prop_assume!(!repo.ends_with(".git"));
+            proptest::prop_assume!(!repo.ends_with(".git") && group.split('/').next() != Some("api"));
             for url in [
                 format!("https://gitlab.com/{group}/{repo}.git"),
                 format!("git+ssh://git@gitlab.com/{group}/{repo}.git"),
             ] {
                 let hosted = parse_hosted_git(&url).unwrap();
                 proptest::prop_assert_eq!((&hosted.owner, &hosted.repo), (&group, &repo));
+            }
+            for file in [
+                format!("https://gitlab.com/{group}/{repo}/-/raw/main/{repo}.git?inline=false"),
+                format!("https://gitlab.com/{group}/{repo}/-/archive/v1/{repo}-v1.tar.gz"),
+                format!("https://gitlab.com/api/v4/projects/1/repository/files/{repo}.git?ref=main"),
+            ] {
+                proptest::prop_assert!(parse_git_spec(&file).is_none(), "{}", file);
             }
         }
     }
@@ -1844,6 +1914,16 @@ mod tests {
         let (_, committish, subpath) = parse_git_spec("github:org/dep#v0.1.4&path:/a=b").unwrap();
         assert_eq!(committish.as_deref(), Some("v0.1.4"));
         assert_eq!(subpath.as_deref(), Some("a=b"));
+        // pnpm joins the path onto the clone, so these all name one directory.
+        for path in ["packages/ui/", "/./packages/ui", "/packages//ui"] {
+            let (_, _, subpath) = parse_git_spec(&format!("github:org/dep#path:{path}")).unwrap();
+            assert_eq!(subpath.as_deref(), Some("packages/ui"), "path:{path}");
+        }
+        // Yarn names the directory `cwd=`, in its query-string form.
+        let (_, committish, subpath) =
+            parse_git_spec("github:org/dep#cwd=packages%2Fui%26examples&commit=abc1234").unwrap();
+        assert_eq!(committish.as_deref(), Some("abc1234"));
+        assert_eq!(subpath.as_deref(), Some("packages/ui&examples"));
     }
 
     #[test]
@@ -1944,6 +2024,28 @@ mod tests {
         }
     }
 
+    /// pnpm has named GitLab's archive of a commit in all of these ways.
+    #[test]
+    fn every_spelling_of_a_gitlab_archive_names_its_repository() {
+        let sha = "1c6264b795492e8fdecbc82cb8802fcfbfc08d26";
+        let api = "https://gitlab.com/api/v4/projects";
+        for url in [
+            format!("https://gitlab.com/org/mono/-/archive/{sha}/mono-{sha}.tar.gz"),
+            format!("{api}/org%2Fmono/repository/archive.tar.gz?sha={sha}"),
+            format!("{api}/org%2Fmono/repository/archive.tar.gz?ref={sha}"),
+            format!("{api}/org%252Fmono/repository/archive.tar.gz?sha={sha}"),
+        ] {
+            let (hosted, commit) =
+                parse_hosted_git_tarball(&url).unwrap_or_else(|| panic!("{url} is an archive"));
+            assert_eq!(
+                hosted.https_url(),
+                "https://gitlab.com/org/mono.git",
+                "{url}"
+            );
+            assert_eq!(commit, sha, "{url}");
+        }
+    }
+
     #[test]
     fn parse_hosted_git_tarball_rejects_non_codeload() {
         for url in [
@@ -2039,14 +2141,12 @@ mod tests {
 
     #[test]
     fn path_traversal_components_in_subpath_are_rejected() {
-        // `..` and `.` components would let a crafted spec escape the
-        // clone dir at install time. The parser drops them so the
+        // A `..` component would let a crafted spec escape the clone dir
+        // at install time. The parser drops such a path so the
         // resolver/installer never see a traversal-laden subpath.
         let cases = [
             "github:org/dep#main&path:/../../etc",
             "github:org/dep#main&path:/packages/../../../etc",
-            "github:org/dep#main&path:/./packages/foo",
-            "github:org/dep#main&path:/packages//foo",
         ];
         for spec in cases {
             let (_, _, subpath) = parse_git_spec(spec).unwrap();

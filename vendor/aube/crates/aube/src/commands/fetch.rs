@@ -122,9 +122,7 @@ pub async fn run(args: FetchArgs) -> miette::Result<()> {
     // inside a project pick up that project's configuration without
     // any extra CLI plumbing.
     let files = crate::commands::FileSources::load(&cwd);
-    let raw_workspace = aube_manifest::workspace::load_both(&cwd)
-        .map(|(_, raw)| raw)
-        .unwrap_or_default();
+    let raw_workspace = crate::commands::workspace_yaml_settings(&cwd);
     let env = aube_settings::values::process_env();
     let ctx = files.ctx(&raw_workspace, env, &[]);
     let git_shallow_hosts = aube_settings::resolved::git_shallow_hosts(&ctx);

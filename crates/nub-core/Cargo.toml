@@ -55,7 +55,6 @@ dirs-next = "2"
 # which is not the case on a Windows runner. A pure-Rust backend removes the whole
 # question, and takes CMake out of the cross-compile path as a bonus.
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
-glob-match = "0.2"
 hex = "0.4"
 getrandom = "0.3"
 liblzma = { version = "0.4", features = ["static"] }
@@ -184,10 +183,6 @@ blake3 = "1"
 # the decode/unpack/rename/GC path). The PRODUCT decodes with pure-Rust `ruzstd`;
 # only the test fixtures need the libzstd encoder, so it stays a dev-dep.
 zstd = "0.13"
-
-[[bench]]
-name = "workspace_filter"
-harness = false
 
 [[bench]]
 name = "cache_hash"

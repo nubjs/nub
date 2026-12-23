@@ -55,7 +55,7 @@ pub fn npm_linked_directories(
         )
         .filter(|(name, _, _)| !(root && workspace_members.contains_key(name.as_str())))
         .map(|(_, spec, _)| spec)
-        .filter(|spec| spec.starts_with("file:"));
+        .filter(|spec| spec.starts_with("file:") || aube_util::pkg::is_path_spec(spec));
         for spec in specs {
             let Some(local @ LocalSource::Directory(_)) = LocalSource::parse(spec, &importer_root)
             else {

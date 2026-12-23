@@ -30,9 +30,9 @@ Update dependencies
 
   **Aliases:** `--production`
 - **`-w --workspace`** — Update dependencies in the current workspace package.
-- **`--depth <DEPTH>`** — Dependency traversal depth.
+- **`--depth <DEPTH>`** — How far below the project to update.
 
-  Parsed for pnpm compatibility but ignored: aube only ever refreshes direct deps (pnpm's `--depth 0` default). Setting the flag emits a one-line warning pointing at `rm aube-lock.yaml && aube install` for the `--depth Infinity` case.
+  `0` updates direct dependencies alone, `1` theirs as well, and so on. The default, `Infinity`, updates the whole tree.
 - **`--global-pnpmfile <PATH>`** — Add a global pnpmfile that runs before the local one.
 
   Mirrors pnpm's `--global-pnpmfile <path>`. The global hook runs first and the local hook (if any) runs second.

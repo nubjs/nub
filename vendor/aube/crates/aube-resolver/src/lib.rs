@@ -31,7 +31,8 @@ pub use error::{
 };
 pub use local_drift::{LocalArchives, LocalDependencyContext, local_dependency_drift};
 pub use local_source::{
-    LocalManifest, read_local_manifest, read_tarball_package_json, resolve_exec_script_path,
+    LocalManifest, fetch_tarball_package_json, is_non_registry_specifier, read_local_manifest,
+    read_tarball_package_json, resolve_exec_script_path,
 };
 pub use named_registry::{MisplacedPackage, misplaced_packages};
 pub use npm_links::{LinkedDirectories, npm_linked_directories};
@@ -41,13 +42,13 @@ pub use peer_context::{
     hoist_auto_installed_peers, hoist_missing_peers, peer_pass_for_import,
     remove_auto_installed_peers, resolve_lockfile_peers,
 };
-pub use platform::{SupportedArchitectures, is_supported};
+pub use platform::{OptionalFilter, SupportedArchitectures, is_supported};
 pub use primer::{
     PruneStats as PrimerPruneStats, popular_package_names, popular_package_names_are_ranked,
     prune_cache as prune_primer_cache,
 };
 pub use resolve::{is_registry_alias, parse_named_registry_spec};
-pub use semver_util::{AgeGateCause, PickResult, pick_version_for_add};
+pub use semver_util::{AgeGateCause, PickResult, pick_direct_version, pick_version_for_add};
 pub use trust::{
     MissingTimeDetails as MissingTrustTimeDetails, PriorTrustEvidence, TrustCheckError,
     TrustDowngradeDetails, check_no_downgrade, check_no_downgrade_history, evidence_for,
@@ -92,8 +93,7 @@ use package_ext::{
 };
 #[cfg(test)]
 use peer_context::{
-    apply_dedupe_peers_to_key, contains_canonical_back_ref, dedupe_peer_suffixes,
-    dedupe_peer_variants, effective_peer_suffix, is_hashed_peer_suffix,
+    contains_canonical_back_ref, dedupe_peer_variants, effective_peer_suffix, is_hashed_peer_suffix,
 };
 #[cfg(test)]
 use semver_util::{pick_version, strip_alias_prefix};
@@ -120,12 +120,20 @@ pub(crate) use aube_util::collections::FxSet as FxHashSet;
 pub type LinkedManifestReader =
     std::sync::Arc<dyn Fn(&std::path::Path) -> Option<aube_manifest::PackageJson> + Send + Sync>;
 
+/// Whether an update may move a dependency off its locked version, given its
+/// name and the `(name, version)` frames above it, outermost first and none for
+/// a direct dependency. See [`Resolver::with_unlocked`].
+pub type Unlocked = std::sync::Arc<dyn Fn(&str, &[(String, String)]) -> bool + Send + Sync>;
+
 /// BFS dependency resolver.
 pub struct Resolver {
     client: Arc<RegistryClient>,
     cache: FxHashMap<String, Packument>,
     /// Optional channel to stream resolved packages as they're discovered.
     resolved_tx: Option<mpsc::Sender<ResolvedPackage>>,
+    /// What went down `resolved_tx`, by key and integrity: projects resolved one after
+    /// the other share most of their packages.
+    streamed: FxHashSet<(String, Option<String>)>,
     /// Optional disk cache directory for packuments (with ETag revalidation).
     packument_cache_dir: Option<std::path::PathBuf>,
     /// Separate disk cache for full (non-corgi) packuments; only used
@@ -167,6 +175,8 @@ pub struct Resolver {
     /// dropped before enqueueing — the resolver never fetches or locks it.
     /// Mirrors pnpm's `createOptionalDependenciesRemover` read-package hook.
     ignored_optional_dependencies: BTreeSet<String>,
+    /// See [`Resolver::with_plain_ranges`].
+    plain_ranges: aube_util::pkg::PlainRanges,
     /// pnpm's `resolution-mode`.
     resolution_mode: ResolutionMode,
     /// Project root used to resolve `file:` / `link:` paths to the
@@ -183,8 +193,8 @@ pub struct Resolver {
     /// are overlaid on top, so a caller passing the full set is
     /// unaffected.
     workspace_member_importers: BTreeMap<String, String>,
-    /// See [`Resolver::with_unlinked_workspace_root`].
-    unlinked_workspace_root: Option<String>,
+    /// See [`Resolver::with_workspace_root_name`].
+    workspace_root_name: Option<String>,
     /// When true, resolver-time `exec:` generators are blocked the
     /// same way fetch-time execution is blocked.
     ignore_scripts: bool,
@@ -216,6 +226,8 @@ pub struct Resolver {
     dependency_policy: DependencyPolicy,
     /// See [`Resolver::with_highest_locked_version`].
     highest_locked_version: bool,
+    /// See [`Resolver::with_missing_integrity_read`].
+    missing_integrity_read: bool,
     /// See [`Resolver::with_preferred_versions`].
     preferred_versions: BTreeMap<String, Vec<String>>,
     /// See [`Resolver::with_manifest_preferences`].
@@ -224,6 +236,8 @@ pub struct Resolver {
     highest_preferred_version: bool,
     /// See [`Resolver::with_npm_links`].
     npm_links: bool,
+    /// See [`Resolver::with_linked_paths`].
+    linked_paths: bool,
     /// See [`Resolver::with_section_precedence`].
     section_precedence: aube_lockfile::SectionPrecedence,
     /// The `file:` directories a resolve links, project-relative, found from
@@ -231,6 +245,8 @@ pub struct Resolver {
     linked_directories: BTreeSet<String>,
     /// See [`Resolver::with_linked_manifest_reader`].
     linked_manifest_reader: Option<LinkedManifestReader>,
+    /// See [`Resolver::with_unlocked`].
+    unlocked: BTreeMap<String, Unlocked>,
     /// Each workspace member's name and directory. An npm root links a
     /// member's name to the member, whatever section declares it and with
     /// whatever specifier. Set by each resolve from its importers and
@@ -243,6 +259,8 @@ pub struct Resolver {
     /// pick; if not, resolution falls back to the ordinary pick so the
     /// caller can report the advisory as remaining.
     vulnerable_ranges: BTreeMap<String, Vec<String>>,
+    /// See [`Resolver::with_picked_versions`].
+    picked_versions: BTreeMap<String, BTreeMap<String, String>>,
     /// Hosts for which aube performs shallow git clones, mirroring
     /// pnpm's `git-shallow-hosts`. When a git dep's URL host is in
     /// this list, the store attempts `git fetch --depth 1 origin
@@ -261,6 +279,8 @@ pub struct Resolver {
     /// read from the stored `package.json` instead of downloading the
     /// tarball again. `None` (the default) always downloads.
     store: Option<aube_store::Store>,
+    /// See [`Resolver::with_optional_importer_peers`].
+    optional_importer_peers: bool,
     /// pnpm's `peersSuffixMaxLength`. When the peer-ID suffix body on a
     /// `dep_path` (the `(name@version)(…)` portion without its outer
     /// parens) would exceed this many bytes, the post-pass replaces the
@@ -276,11 +296,11 @@ pub struct Resolver {
     /// debugging peer-context divergence or mimicking pnpm v6/v7
     /// behavior.
     dedupe_peer_dependents: bool,
-    /// pnpm's `dedupe-peers`. When true, peer suffixes in the lockfile
-    /// emit just the resolved version — `(18.2.0)` — instead of the
-    /// full `(react@18.2.0)` form. Shorter dep_paths at the cost of
-    /// peer-name fidelity in the snapshot. Defaults to false.
+    /// pnpm's `dedupe-peers`. When true, a peer suffix names each peer
+    /// without the peers that peer resolved itself. Defaults to false.
     dedupe_peers: bool,
+    /// See [`Self::with_recorded_settings`].
+    recorded_settings: aube_lockfile::LockfileSettings,
     /// See [`PeerContextOptions::hoisting`]. Under [`PeerHoisting::Pnpm10`], a
     /// lockfile package that may hold a peer named only in `peerDependenciesMeta`
     /// also goes back to its packument, since a lockfile records one like a
@@ -294,7 +314,8 @@ pub struct Resolver {
     /// subpackage can peer on it without hoisting the version into
     /// every sibling.
     resolve_peers_from_workspace_root: bool,
-    /// See [`PeerContextOptions::lockfile_per_project`].
+    /// Every project has a lockfile of its own (`sharedWorkspaceLockfile: false`), so each
+    /// finds its peers in that alone, and one that locked other versions keeps them.
     lockfile_per_project: bool,
     /// pnpm's `registry-supports-time-field`. When true, the resolver
     /// trusts the abbreviated (corgi) packument to carry the `time:`
@@ -394,6 +415,16 @@ impl ResolveTask {
     /// aliased to its own name (`"foo": "npm:foo@^1"`) resolves to plain `foo`.
     fn alias_of(&self) -> Option<String> {
         self.real_name.clone().filter(|real| *real != self.name)
+    }
+
+    /// Sends the task to the registry for the version `locked` has. An edge
+    /// reused from a lockfile carries only the alias, and the real name stands
+    /// in the package entry.
+    fn look_up_locked(&mut self, locked: &aube_lockfile::LockedPackage) {
+        self.range = locked.version.clone();
+        if locked.alias_of.is_some() {
+            self.real_name = locked.alias_of.clone();
+        }
     }
 
     fn lockfile_specifier(&self) -> Option<String> {

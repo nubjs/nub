@@ -1,5 +1,6 @@
 # What npm records of each package: licenses, funding, a deprecation notice, an
-# install script, the systems an optional package runs on.
+# install script, the systems an optional package runs on, and what a project of the
+# workspace says of itself.
 keep: install
 keep: install --no-frozen-lockfile
 keep: install --lockfile-only --no-frozen-lockfile

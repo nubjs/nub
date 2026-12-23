@@ -329,7 +329,12 @@ pub(super) async fn import_local_source(
                     if !scripts.ignored()
                         && checkout_needs_build(manifest, |p| pkg_root.join(p).exists()) =>
                 {
-                    checkout_build_allowed(inherited_build_policy.as_deref(), local, manifest)?
+                    checkout_build_allowed(
+                        inherited_build_policy.as_deref(),
+                        local,
+                        pkg_name,
+                        manifest,
+                    )?
                 }
                 _ => false,
             };
@@ -412,7 +417,12 @@ pub(super) async fn import_local_source(
                 Some(manifest)
                     if checkout_needs_build(manifest, |p| archive_has_path(&index, p)) =>
                 {
-                    checkout_build_allowed(inherited_build_policy.as_deref(), local, manifest)?
+                    checkout_build_allowed(
+                        inherited_build_policy.as_deref(),
+                        local,
+                        pkg_name,
+                        manifest,
+                    )?
                 }
                 _ => false,
             };
@@ -677,9 +687,7 @@ pub(in crate::commands) async fn fetch_packages(
     // path share the same hardcoded fallback behavior when no
     // setting is configured.
     let files = crate::commands::FileSources::load(&cwd);
-    let raw_workspace = aube_manifest::workspace::load_both(&cwd)
-        .map(|(_, raw)| raw)
-        .unwrap_or_default();
+    let raw_workspace = crate::commands::workspace_yaml_settings(&cwd);
     let env = aube_settings::values::process_env();
     let ctx = files.ctx(&raw_workspace, env, &[]);
     let network_concurrency = resolve_network_concurrency(&ctx);

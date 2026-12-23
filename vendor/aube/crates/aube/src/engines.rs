@@ -101,7 +101,7 @@ pub fn resolve_node_version(override_: Option<&str>) -> Option<String> {
 /// validation-only (pnpm semantics — it never switches the runtime scripts
 /// run on), so letting it name the engine would key artifacts to a Node that
 /// never compiled them. Use [`effective_node_version`] where the override is
-/// meant to win — the `engines.node` check and `doctor`.
+/// meant to win — the `engines.node` check.
 ///
 /// [`EngineContext::runtime_node_version`]: aube_util::EngineContext::runtime_node_version
 pub fn build_node_version() -> Option<String> {
@@ -110,20 +110,24 @@ pub fn build_node_version() -> Option<String> {
     {
         return Some(v.clone());
     }
-    if let Some(v) = aube_util::engine_context().runtime_node_version {
-        return Some(v);
+    if let Some(v) = &aube_util::engine_context().runtime_node_version {
+        return Some(v.clone());
     }
     resolve_node_version(None)
 }
 
-/// The Node version for the `engines.node` check and `doctor` display: the
-/// `.npmrc` `node-version` override wins (validation-only knob, pnpm
-/// semantics), else [`build_node_version`]. Do NOT use this to key an
-/// ABI-sensitive cache — the override does not switch the runtime, so it would
-/// mis-key. That is [`build_node_version`]'s job.
+/// The Node version for the `engines.node` check: the `node-version` override
+/// wins (validation-only knob, pnpm semantics), then a pinned Node still to be
+/// downloaded, else [`build_node_version`]. `None` is a Node nobody can name
+/// yet, and nothing is checked against it. Do NOT use this to key an
+/// ABI-sensitive cache — neither of the first two is the Node a build runs on
+/// now. That is [`build_node_version`]'s job.
 pub fn effective_node_version(override_: Option<&str>) -> Option<String> {
     if override_.is_some() {
         return resolve_node_version(override_);
+    }
+    if let Some(node) = &aube_util::engine_context().pending_node {
+        return node.version.clone();
     }
     build_node_version()
 }
@@ -164,34 +168,20 @@ fn probe_node_version(program: &std::path::Path) -> Option<String> {
     probed
 }
 
-/// Test whether `version` satisfies `range`. A version or range we can't
-/// parse is treated as "no opinion" (returns `true`) — matches pnpm's
-/// leniency and avoids failing installs over malformed `engines.<key>`
-/// fields or unusual binaries that report non-standard version strings
-/// (e.g. nightly builds, custom forks).
-fn version_satisfies(version: &str, range: &str) -> bool {
-    let Ok(v) = node_semver::Version::parse(version) else {
-        return true;
-    };
-    let Ok(r) = aube_semver::parse_range(range) else {
-        return true;
-    };
-    r.satisfies_node(&v)
-}
-
-/// Check a single field in an `engines` map. Returns the declared range
-/// on mismatch, `None` when the field is absent or satisfied.
+/// Check a single field in a project's own `engines` map. Returns the declared
+/// range on mismatch, `None` when the field is absent or satisfied.
+///
+/// A comma range (`>=22, <25`) counts here, because the project's Node may have
+/// been picked by it. npm rejects one, so a dependency's is still a mismatch.
 fn check_engine_field(
     engines: &BTreeMap<String, String>,
     field: &str,
     current_version: &str,
 ) -> Option<String> {
     let range = engines.get(field)?;
-    if version_satisfies(current_version, range) {
-        None
-    } else {
-        Some(range.clone())
-    }
+    let met = aube_semver::commas_to_spaces(range)
+        .is_some_and(|range| aube_semver::meets_engine(current_version, &range));
+    (!met).then(|| range.clone())
 }
 
 /// Check the `node` and `aube` engine fields on a single manifest,
@@ -373,7 +363,7 @@ pub fn collect_dep_mismatches(
             let Some(node_range) = engines.get("node").and_then(|v| v.as_str()) else {
                 return Ok(None);
             };
-            if version_satisfies(node_version, node_range) {
+            if aube_semver::meets_engine(node_version, node_range) {
                 Ok(None)
             } else {
                 Ok(Some(Mismatch {
@@ -525,18 +515,6 @@ mod tests {
     }
 
     #[test]
-    fn range_satisfied_basic() {
-        assert!(version_satisfies("18.0.0", ">=16"));
-        assert!(!version_satisfies("14.0.0", ">=16"));
-    }
-
-    #[test]
-    fn unparseable_range_is_permissive() {
-        // Some real packages ship nonsense here; we don't want to block on it.
-        assert!(version_satisfies("18.0.0", "this-is-not-a-range"));
-    }
-
-    #[test]
     fn check_root_skips_when_no_engines() {
         let m = empty_manifest();
         assert!(check_root(&m, Some("18.0.0")).is_empty());
@@ -567,6 +545,16 @@ mod tests {
     }
 
     #[test]
+    fn check_root_reads_a_comma_range_as_the_project_pin_does() {
+        let mut m = empty_manifest();
+        m.engines.insert("node".into(), ">=22, <25".into());
+        assert!(check_root(&m, Some("24.1.0")).is_empty());
+        let v = check_root(&m, Some("25.0.0"));
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].declared, ">=22, <25");
+    }
+
+    #[test]
     fn check_root_ignores_pnpm_engine() {
         // engines.pnpm is intentionally not honored: aube's own
         // version (1.x) lives in a different namespace than pnpm's
@@ -582,7 +570,7 @@ mod tests {
     fn check_root_aube_satisfied_when_range_matches() {
         // Pin to a range any aube release will satisfy. Regression
         // guard: a refactor that swaps current vs declared in
-        // `version_satisfies` would flip this assertion.
+        // `check_engine_field` would flip this assertion.
         let mut m = empty_manifest();
         m.engines.insert("aube".into(), ">=0.0.1".into());
         assert!(check_root(&m, Some("18.0.0")).is_empty());
@@ -846,7 +834,7 @@ mod tests {
         // PATH probe — and the GVS engine fingerprint keyed off it then names a
         // different node than the one lifecycle scripts build against. The
         // `.npmrc` `node-version` knob still outranks it (pnpm semantics).
-        let prev = aube_util::engine_context().runtime_node_version;
+        let prev = aube_util::engine_context().runtime_node_version.clone();
         aube_util::update_engine_context(|c| c.runtime_node_version = Some("18.19.0".into()));
         assert_eq!(
             effective_node_version(None).as_deref(),
@@ -868,7 +856,7 @@ mod tests {
         // the `.npmrc` `node-version` knob, which is validation-only and never
         // switches the runtime. `effective_node_version` still honors the
         // override for the `engines.node` check.
-        let prev = aube_util::engine_context().runtime_node_version;
+        let prev = aube_util::engine_context().runtime_node_version.clone();
         aube_util::update_engine_context(|c| c.runtime_node_version = Some("22.15.0".into()));
         assert_eq!(
             build_node_version().as_deref(),

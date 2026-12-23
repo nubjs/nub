@@ -127,7 +127,7 @@ pub(super) async fn rebuild_project(
         // installed only for an unselected project stays out.
         let closure = importers.map(|importers| {
             let selection = crate::state::read_dep_selection(&cwd);
-            let installed = graph.filter_deps(|dep| selection.keeps(dep));
+            let installed = selection.select(&graph);
             importers_dep_closure(&installed, importers)
         });
         // What to build, by dep path. A name is the in-tree one (the alias when
@@ -153,6 +153,9 @@ pub(super) async fn rebuild_project(
             aube_settings::resolved::dangerously_allow_all_builds(&settings_ctx),
         );
         for warning in warnings {
+            eprintln!("warn: {warning}");
+        }
+        for warning in aube_manifest::workspace::unenforced_settings(settings_ctx.workspace_yaml) {
             eprintln!("warn: {warning}");
         }
 
@@ -320,7 +323,9 @@ pub(super) async fn rebuild_project(
                         // `rebuild` means "run scripts again"; readonly
                         // cache may not write, but it must not restore and
                         // skip the script work either.
-                        if aube_settings::resolved::side_effects_cache_readonly(&settings_ctx) {
+                        if super::install::settings::resolve_side_effects_cache_readonly(
+                            &settings_ctx,
+                        ) {
                             super::install::SideEffectsCacheConfig::RunAgain {
                                 node_version: node_version.as_deref(),
                             }

@@ -663,6 +663,12 @@
       "exit_code": null
     },
     {
+      "name": "WARN_AUBE_CATALOG_IN_YARNRC",
+      "category": "Settings / config",
+      "description": "A project that isn't Yarn's takes a catalog entry from a `.yarnrc.yml`, because no other file has it.",
+      "exit_code": null
+    },
+    {
       "name": "WARN_AUBE_CLONE_STRATEGY_FALLBACK",
       "category": "Install lifecycle",
       "description": "`package-import-method=clone` will silently fall back to copy if the filesystem doesn't support reflinks.",
@@ -945,12 +951,6 @@
       "exit_code": null
     },
     {
-      "name": "WARN_AUBE_PEER_DEDUPE_COLLISION",
-      "category": "Resolver",
-      "description": "`dedupe-peers=true` would have collapsed a distinct peer-variant; preserved the longer form to avoid dropping it.",
-      "exit_code": null
-    },
-    {
       "name": "WARN_AUBE_LOCKFILE_MERGE_CONFLICT",
       "category": "Lockfile",
       "description": "Branch-lockfile merge had conflicting entries for the same dep_path; one was chosen.",
@@ -965,7 +965,13 @@
     {
       "name": "WARN_AUBE_LOCKFILE_CONFLICT_MARKERS",
       "category": "Lockfile",
-      "description": "The active lockfile contains Git conflict markers; aube is regenerating it from package.json.",
+      "description": "The active lockfile contains Git conflict markers. aube merges its two sides and keeps the versions they lock, or regenerates it from package.json when a side doesn't parse.",
+      "exit_code": null
+    },
+    {
+      "name": "WARN_AUBE_LOCKFILE_IGNORED",
+      "category": "Lockfile",
+      "description": "The active lockfile can't be read, and `--no-frozen-lockfile`, `--force` or `preferFrozenLockfile: false` asked for a new one, so aube resolved without it.",
       "exit_code": null
     },
     {

@@ -208,14 +208,8 @@ fn install_family_grammar_accepts_documented_forms() {
                 &["install", "express", "--no-save-types"],
                 "pnpm --no-save-types",
             ),
-            (
-                &["install", "express", "-p"],
-                "pnpm -p / --save-prod (add default)",
-            ),
-            (
-                &["install", "express", "--save-prod"],
-                "pnpm --save-prod (add default)",
-            ),
+            (&["install", "express", "-p"], "pnpm -p / --save-prod"),
+            (&["install", "express", "--save-prod"], "pnpm --save-prod"),
             (
                 &["install", "express", "-P"],
                 "pnpm -P on an add (save to deps, default)",
@@ -436,6 +430,8 @@ fn engine_add_grammar_accepts_documented_forms() {
             (&["add", "foo", "-O"], "pnpm -O / --save-optional"),
             (&["add", "foo", "--save-optional"], "pnpm --save-optional"),
             (&["add", "foo", "--save-peer"], "pnpm --save-peer"),
+            (&["add", "foo", "-P"], "pnpm -P / --save-prod"),
+            (&["add", "foo", "--save-prod"], "pnpm --save-prod"),
             (&["add", "foo", "--save-types"], "pnpm --save-types"),
             (&["add", "foo", "--no-save-types"], "pnpm --no-save-types"),
             (&["add", "foo", "--no-save"], "pnpm --no-save"),
@@ -561,19 +557,14 @@ fn exec_dlx_grammar_accepts_documented_forms() {
 // table.
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// E (fork-side, `nubjs/aube`): aube's `AddArgs` lacks `-p`/`--save-prod`,
-/// `--offline`, `--prefer-offline` — all DOCUMENTED by `pnpm add --help`. The
-/// fix adds the flags to aube's `AddArgs` (default-preserving) via the nub-fork
-/// workflow, then this test un-ignores. The install→add routing already DROPS a
-/// translated `-p`/`-P`/`--save-prod` (save-to-deps is the add default), so the
-/// gap is only on the bare engine `add` verb, not on `install <pkg> --save-prod`.
+/// The engine's `AddArgs` lacks `--offline` and `--prefer-offline`, both
+/// documented by `pnpm add --help`.
 #[test]
-#[ignore = "E: aube AddArgs missing --save-prod/--offline/--prefer-offline (fork-side, nubjs/aube)"]
+#[ignore = "the engine's AddArgs misses --offline/--prefer-offline"]
 fn engine_add_pnpm_only_flags_blocked_on_fork() {
     assert_all_accepted(
         "add (fork-blocked)",
         &[
-            (&["add", "foo", "--save-prod"], "pnpm add -p / --save-prod"),
             (&["add", "foo", "--offline"], "pnpm add --offline"),
             (
                 &["add", "foo", "--prefer-offline"],

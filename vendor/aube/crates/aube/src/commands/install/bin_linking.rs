@@ -1081,7 +1081,7 @@ fn link_bundled_bins(
 
 /// The name and path of every package directly inside a `node_modules`, or of
 /// every command inside a `.bin`, which scopes its names the same way.
-pub(super) fn packages_in(modules_dir: &Path) -> Vec<(String, PathBuf)> {
+pub(crate) fn packages_in(modules_dir: &Path) -> Vec<(String, PathBuf)> {
     let entries = |dir: &Path| {
         let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
         entries.filter_map(|entry| Some((entry.file_name().into_string().ok()?, entry.path())))
