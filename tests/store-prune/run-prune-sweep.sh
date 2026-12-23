@@ -37,10 +37,16 @@ project(){
   install "$1"
 }
 install(){ RUST_LOG=debug run 0 "$1" install; }
+# script <folder> <arguments>: the last line that Node prints there, or how it failed.
+script(){
+  local dir=$1 out got; shift
+  out=$(cd "$SANDBOX/$dir" && node "$@" 2>&1); got=$?
+  [ "$got" = 0 ] && tail -1 <<< "$out" || echo "exit status $got: $(tail -3 <<< "$out" | tr '\n' ' ')"
+}
 # What the project loads a package from: the store, or somewhere else.
 loads(){
   local path
-  path=$(cd "$SANDBOX/$1" && node -e 'require(process.argv[1]); console.log(fs.realpathSync(require.resolve(process.argv[1])))' "$2" 2>&1 | tail -1)
+  path=$(script "$1" -e 'require(process.argv[1]); console.log(fs.realpathSync(require.resolve(process.argv[1])))' "$2")
   case "$path" in "$(cd "$GVS" && pwd -P)"/*) echo store;; *) echo "$path";; esac
 }
 plant(){ mkdir -p "$1/$ORPHAN/node_modules" && echo x > "$1/$ORPHAN/node_modules/marker"; }
@@ -110,8 +116,7 @@ mkdir -p "$SANDBOX/flat"; printf 'node-linker=hoisted\n' > "$SANDBOX/flat/.npmrc
 project flat ms 2.1.3
 ok "a hoisted project registers too" "$(records)" "$((BEFORE + 1))"
 prune 0
-ok "  ...and loads its package after a prune" \
-   "$(cd "$SANDBOX/flat" && node -p 'typeof require("ms")' 2>&1 | tail -1)" "function"
+ok "  ...and loads its package after a prune" "$(script flat -p 'typeof require("ms")')" "function"
 
 # ---------- nubx leaves no record of the folder it installed into ----------
 BEFORE=$(records)
