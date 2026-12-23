@@ -48,6 +48,8 @@ impl Sandbox {
         let mut cmd = Command::cargo_bin("aube").unwrap();
         cmd.current_dir(&self.project)
             .env_remove("AUBE_CONFIG")
+            // Makes a bare `install` a frozen one.
+            .env_remove("CI")
             .env("HOME", &self.home)
             .env("USERPROFILE", &self.home)
             .env("AUBE_STORE_DIR", &self.store)
