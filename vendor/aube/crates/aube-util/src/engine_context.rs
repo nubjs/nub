@@ -282,6 +282,11 @@ pub struct EngineContext {
     /// pnpm 11 and 12 do, since that is their default. pnpm 10 only prefers it.
     pub ci_freezes_preferred_lockfile: bool,
 
+    /// Whether the variable of a CI service that doesn't set `CI`, such as `TF_BUILD` on
+    /// Azure Pipelines, means CI ([`is_ci`](crate::env::is_ci)). The project's pnpm says
+    /// which variables do.
+    pub vendor_variables_mean_ci: bool,
+
     /// What a git dependency's checkout takes from the project's settings.
     pub checkout_settings: CheckoutSettings,
 
@@ -789,6 +794,7 @@ impl Default for EngineContext {
             member_pick: MemberPick::Member,
             checks_locked_versions: false,
             ci_freezes_preferred_lockfile: false,
+            vendor_variables_mean_ci: false,
             checkout_settings: CheckoutSettings::None,
             read_pnpm_global_config: true,
             read_layout_from_workspace_yaml: true,

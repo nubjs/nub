@@ -259,13 +259,14 @@ impl InstallArgs {
         let force = self.force;
         let chosen = FrozenOverride::chosen(global, configured);
         let frozen = chosen == Some(FrozenOverride::Frozen);
-        let mode = if self.fix_lockfile {
-            FrozenMode::Fix
-        } else if force && global.is_none() && !frozen {
-            // `--force` without an explicit frozen mode re-resolves.
-            FrozenMode::No
-        } else {
-            FrozenMode::from_override(chosen, self.lockfile_only)
+        // `--force` without an explicit frozen mode re-resolves. In a pnpm project the
+        // lockfile that CI freezes stays frozen, as in pnpm.
+        let ci_holds = aube_util::engine_context().read_branded_pnpm_config;
+        let mode = match FrozenMode::from_override(chosen, self.lockfile_only) {
+            _ if self.fix_lockfile => FrozenMode::Fix,
+            FrozenMode::Frozen if frozen || ci_holds => FrozenMode::Frozen,
+            _ if force && global.is_none() => FrozenMode::No,
+            mode => mode,
         };
         // pnpm parity: `--frozen-lockfile` and its setting error on a missing
         // lockfile (ERR_PNPM_NO_LOCKFILE), but the auto-CI default does

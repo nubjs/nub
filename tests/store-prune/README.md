@@ -15,7 +15,7 @@ bash tests/store-prune/run-prune-sweep.sh target/fast/nub
 
 The script takes the binary path as its first argument (or `$NUB`), defaulting to `target/fast/nub`. It exits non-zero if any case fails.
 
-**It reassigns `HOME`, `XDG_CACHE_HOME`, and `XDG_DATA_HOME` into a `mktemp` sandbox and unsets `CI`.** That isolation is load-bearing rather than tidiness: the sweep plants orphan entries and then deletes unreachable ones, so pointing it at a real store would collect that machine's real packages. It also needs `CI` unset, because the global virtual store is auto-disabled under CI and the whole feature would sit idle.
+**It reassigns `HOME`, `XDG_CACHE_HOME`, and `XDG_DATA_HOME` into a `mktemp` sandbox and sets `CI=false`.** That isolation is load-bearing rather than tidiness: the sweep plants orphan entries and then deletes unreachable ones, so pointing it at a real store would collect that machine's real packages. It also needs to run outside CI, because the global virtual store is auto-disabled under CI and the whole feature would sit idle.
 
 ## What each case pins
 

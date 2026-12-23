@@ -8,7 +8,7 @@ require_disposable_host "the store prune sweep installs real registry packages"
 NUB=$(cd "$(dirname "${1:-${NUB:-target/fast/nub}}")" && pwd)/$(basename "${1:-${NUB:-target/fast/nub}}")
 SANDBOX=$(mktemp -d /tmp/gvsgc.XXXXXX)
 sandbox_user_env "$SANDBOX"
-unset CI
+export CI=false
 GVS="$HOME/.cache/nub/pm/store"
 PASS=0; FAIL=0
 ok(){ if [ "$2" = "$3" ]; then echo "PASS  $1"; PASS=$((PASS+1)); else echo "FAIL  $1: got [$2] want [$3]"; FAIL=$((FAIL+1)); fi; }

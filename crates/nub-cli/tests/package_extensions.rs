@@ -60,9 +60,8 @@ fn run_install_in_store(dir: &Path, store: &Path, cache: &Path, args: &[&str]) -
         // CI=true (set by GitHub Actions) auto-defaults nub to Frozen mode,
         // where a packageExtensions drift hard-fails with ERR_NUB_OUTDATED_LOCKFILE
         // instead of re-resolving. This test asserts the re-resolve path, so
-        // force the default Fix mode regardless of the host CI env. is_ci()
-        // checks var presence, not value, so the var must be removed entirely.
-        .env_remove("CI");
+        // force the default Fix mode regardless of the host CI env.
+        .env("CI", "false");
     apply_test_registry(&mut cmd, dir);
     let out = cmd.output().expect("failed to spawn nub");
     (

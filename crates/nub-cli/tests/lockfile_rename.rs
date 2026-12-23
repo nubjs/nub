@@ -40,9 +40,8 @@ fn run(dir: &Path, args: &[&str]) -> (String, String, i32) {
     run_env(dir, args, &[])
 }
 
-/// Like [`run`] but with extra env vars. The `CI` var is stripped from the
-/// inherited environment unless a caller overrides it: aube defaults a flagless
-/// install to FROZEN when `CI` is set (pnpm parity), and a frozen op never
+/// Like [`run`] but with extra env vars. `CI` is `false` unless a caller sets it: aube
+/// defaults a flagless install to FROZEN in CI (pnpm parity), and a frozen op never
 /// writes the lockfile, so a real-change row that relied on the flagless
 /// writable default would flip to frozen (no write, no migration) when the
 /// suite runs on a CI runner. Rows exercising the frozen-read-only path opt
@@ -51,7 +50,7 @@ fn run_env(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> (String, String,
     let mut cmd = Command::new(nub_binary());
     cmd.args(args)
         .current_dir(dir)
-        .env_remove("CI")
+        .env("CI", "false")
         .env("XDG_DATA_HOME", dir.join("xdg-data"))
         .env("XDG_CACHE_HOME", dir.join("xdg-cache"));
     for (k, v) in envs {

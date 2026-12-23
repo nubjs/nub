@@ -1484,8 +1484,7 @@ async fn run_inner(
         return Ok(());
     }
 
-    let requested_gvs =
-        gvs::planned_global_virtual_store(use_global_virtual_store_override);
+    let requested_gvs = gvs::planned_global_virtual_store(use_global_virtual_store_override);
     // The mode-change check must compare the existing `.aube/` tree against
     // what the linker will *actually* write, not the raw requested mode:
     // the linker forces per-project materialization when the hidden hoist

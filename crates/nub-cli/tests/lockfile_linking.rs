@@ -596,7 +596,7 @@ impl Project {
 
     /// The stderr of a command that may change the lockfile, as outside CI.
     fn nub_outside_ci(&self, args: &[&str]) -> String {
-        let out = self.command(args).env_remove("CI").output();
+        let out = self.command(args).env("CI", "false").output();
         let out = out.expect("spawn nub");
         let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
         assert!(out.status.success(), "nub {args:?} failed:\n{stderr}");
@@ -607,7 +607,7 @@ impl Project {
     fn nub_shared_store(&self, args: &[&str]) {
         let out = self
             .command(args)
-            .env_remove("CI")
+            .env("CI", "false")
             .output()
             .expect("spawn nub");
         assert!(
@@ -2644,7 +2644,7 @@ fn installs_that_need_the_same_build_run_it_once() {
         project.write("package.json", APP_WITH_ADDON);
         project
             .command(&["install"])
-            .env_remove("CI")
+            .env("CI", "false")
             .env("BUILDS", &log)
             .spawn()
             .unwrap()
@@ -2675,7 +2675,7 @@ fn a_build_after_a_failed_one_starts_from_the_package_as_published() {
     }
     let failed = projects[0]
         .command(&["install"])
-        .env_remove("CI")
+        .env("CI", "false")
         .env("CUT_SHORT", "1")
         .output()
         .unwrap();
@@ -9281,7 +9281,7 @@ fn a_filtered_rebuild_builds_what_it_moves_for_other_projects() {
     }
     let nub = |args: &[&str]| {
         let mut command = registry.command_without_archives(&project, args);
-        let out = command.env_remove("CI").output().unwrap();
+        let out = command.env("CI", "false").output().unwrap();
         let output = [out.stdout, out.stderr].concat();
         let built = |path: &str| project.dir.join(path).join("built").exists();
         let [native, wrap] = [
@@ -9320,7 +9320,7 @@ fn a_bun_project_keeps_its_build_rule_for_a_github_package() {
         let nub = |args: &[&str]| {
             let mut command = registry.command_without_archives(&project, args);
             if shared_store {
-                command.env_remove("CI");
+                command.env("CI", "false");
             } else {
                 command.env("CI", "true");
             }
@@ -12663,7 +12663,7 @@ fn a_tree_installed_on_trust_is_checked_by_the_next_install() {
     assert!(up_to_date(&project, &trust));
     for args in [&["install"][..], &["install", "--no-trust-lockfile"]] {
         for _ in 0..2 {
-            let out = project.command(args).env_remove("CI").output().unwrap();
+            let out = project.command(args).env("CI", "false").output().unwrap();
             let stderr = String::from_utf8_lossy(&out.stderr);
             assert!(stderr.contains("fresh@1.0.0, published"), "{stderr}");
             assert!(!out.status.success(), "{args:?}");
@@ -13292,36 +13292,50 @@ fn a_frozen_lockfile_keeps_its_packages() {
     assert_eq!(before, after);
 }
 
-/// An install counts as one in CI if `CI` is set, but not if it is empty or `false`, as
-/// in pnpm and Yarn 4. In CI the project gets a store of its own, and the lockfile stays
-/// as it is.
+/// In CI the project gets a store of its own, and the lockfile stays as it is. `CI`
+/// tells it, unless it is empty or `false`. A pnpm project also goes by the variables of
+/// services that don't set `CI`, as its pnpm does.
 #[test]
-fn an_empty_or_false_ci_is_not_ci() {
+fn what_counts_as_ci_goes_by_the_projects_package_manager() {
     let registry = two_releases_of_each();
-    for (value, in_ci) in [
-        (None, false),
-        (Some(""), false),
-        (Some("false"), false),
-        (Some("0"), true),
-        (Some("true"), true),
+    let (pnpm, azure) = ("pnpm@11.29.1", ("TF_BUILD", "True"));
+    for (manager, set, in_ci) in [
+        ("", &[][..], false),
+        ("", &[("CI", "")], false),
+        ("", &[("CI", "false")], false),
+        ("", &[("CI", "0")], true),
+        ("", &[("CI", "true")], true),
+        ("", &[azure], false),
+        ("npm@11.6.0", &[azure], false),
+        ("bun@1.5.0", &[azure], false),
+        (pnpm, &[], false),
+        (pnpm, &[("TF_BUILD", "")], false),
+        (pnpm, &[azure], true),
+        (pnpm, &[azure, ("CI", "")], true),
+        (pnpm, &[azure, ("CI", "false")], false),
     ] {
         let project = registry.project();
         let install = || {
             let mut command = project.command(&["install"]);
-            match value {
-                Some(value) => command.env("CI", value),
-                None => command.env_remove("CI"),
-            };
-            command.output().unwrap().status.success()
+            command.env_remove("CI").env_remove("GITHUB_ACTIONS");
+            command.envs(set.iter().copied());
+            let out = command.output().unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            (out.status.success(), stderr)
         };
-        project.depend("", &["left"]);
-        assert!(install(), "{value:?}");
+        let case = format!("{manager} {set:?}");
+        project.depend(manager, &["left"]);
+        let (installed, stderr) = install();
+        assert!(installed, "{case}:\n{stderr}");
         let left = std::fs::canonicalize(project.dir.join("node_modules/left")).unwrap();
         let root = project.dir.canonicalize().unwrap();
-        assert_eq!(left.starts_with(root), in_ci, "{value:?}: {left:?}");
+        assert_eq!(left.starts_with(root), in_ci, "{case}: {left:?}");
 
-        project.depend("", &["left", "deep"]);
-        assert_eq!(install(), !in_ci, "{value:?}");
+        project.depend(manager, &["left", "deep"]);
+        let (installed, stderr) = install();
+        assert_eq!(installed, !in_ci, "{case}:\n{stderr}");
+        let outdated = stderr.contains("ERR_NUB_OUTDATED_LOCKFILE");
+        assert_eq!(outdated, in_ci, "{case}:\n{stderr}");
     }
 }
 
@@ -13376,7 +13390,7 @@ fn a_frozen_lockfile_is_not_written() {
         let (project, lockfile) = outdated(manager);
         project.write("pnpm-workspace.yaml", yaml);
         let install = |project: &Project| {
-            let out = project.command(&args).env_remove("CI").output().unwrap();
+            let out = project.command(&args).env("CI", "false").output().unwrap();
             (
                 out.status.success(),
                 String::from_utf8_lossy(&out.stderr).into_owned(),
@@ -13434,14 +13448,30 @@ fn a_frozen_lockfile_is_not_written() {
     let (project, _) = outdated(manager);
     project.write("pnpm-workspace.yaml", "preferFrozenLockfile: true\n");
     project.nub_fails(&["install"]);
+    // Nor does `--force` lift what CI froze, in any pnpm.
+    for manager in ["pnpm@10.34.4", manager, "pnpm@12.30.1"] {
+        let (project, lockfile) = outdated(manager);
+        project.nub_fails(&["install", "--force"]);
+        assert_eq!(project.read("pnpm-lock.yaml"), lockfile, "{manager}");
+        project.depend(manager, &["direct"]);
+        project.nub(&["install", "--force"]);
+        assert_eq!(project.read("pnpm-lock.yaml"), lockfile, "{manager}");
+    }
 
-    // npm has no such setting.
+    // npm has no such setting, and there `--force` lifts what Nub froze in CI.
     let npm = "npm@11.0.0";
-    let (project, lockfile) = registry.locked_behind("package-lock.json", npm, &["direct"]);
-    project.depend(npm, &["direct", "left"]);
-    let npmrc = format!("{}frozen-lockfile=true\n", project.read(".npmrc"));
-    project.write(".npmrc", &npmrc);
+    let npm_outdated = || {
+        let (project, lockfile) = registry.locked_behind("package-lock.json", npm, &["direct"]);
+        project.depend(npm, &["direct", "left"]);
+        let npmrc = format!("{}frozen-lockfile=true\n", project.read(".npmrc"));
+        project.write(".npmrc", &npmrc);
+        (project, lockfile)
+    };
+    let (project, lockfile) = npm_outdated();
     project.nub_outside_ci(&["install"]);
+    assert_ne!(project.read("package-lock.json"), lockfile);
+    let (project, lockfile) = npm_outdated();
+    project.nub(&["install", "--force"]);
     assert_ne!(project.read("package-lock.json"), lockfile);
 }
 

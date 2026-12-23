@@ -13659,7 +13659,7 @@ fn store_status_reports_a_dependency_link_missing_from_a_store_entry() {
             .env_remove("NUB_CACHE_DIR")
             .env("NUB_SELF_SHIM", "0")
             // CI turns the shared store off, and it is the store under test.
-            .env_remove("CI");
+            .env("CI", "false");
         for (name, _) in std::env::vars_os() {
             let lower = name.to_string_lossy().to_ascii_lowercase();
             if lower.starts_with("npm_config_") || lower.starts_with("pnpm_config_") {
