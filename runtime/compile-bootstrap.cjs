@@ -112,6 +112,7 @@ if (!validExisting) {
 
   if (needsChildProcess) {
     installCompiledForkIdentity(getBuiltin("node:child_process"), process.execPath);
+    installCompiledSelfStart(getBuiltin("node:child_process"), process.execPath, getBuiltin);
   }
   // Only where the bootstrap is a file: the module it names sits beside this one.
   // A single executable installs the same thing from its own loader, and the
@@ -304,30 +305,125 @@ function installCompiledForkIdentity(childProcess, realNodeExecPath) {
     const compiledExecPath = process.execPath;
     if (optIdx >= 0 && compiledExecPath !== realNodeExecPath) {
       const originalOptions = optIdx < rest.length ? rest[optIdx] : undefined;
-      const hasOptions = originalOptions !== null && typeof originalOptions === "object";
-      const customEnv = hasOptions ? originalOptions.env : undefined;
-      const hasCustomEnv =
-        customEnv !== null &&
-        typeof customEnv === "object" &&
-        !Array.isArray(customEnv);
-      const compiledOptions = hasOptions ? { ...originalOptions } : {};
+      const compiledOptions = withCompiledIdentity(originalOptions, compiledExecPath);
       if (!compiledOptions.execPath) compiledOptions.execPath = realNodeExecPath;
       compiledOptions.execArgv = withBootstrapFirst(compiledOptions.execArgv);
-      // An explicit env replaces the inherited one, dropping the private identity
-      // channel the launcher set; restore it so the child's own preamble can still
-      // resolve the compiled executable.
-      if (hasCustomEnv) {
-        compiledOptions.env = {
-          ...compiledOptions.env,
-          __NUB_COMPILED_EXEC_PATH: compiledExecPath,
-          ...(process.env.__NUB_NEUTRALIZE_LOCALSTORAGE !== undefined
-            ? { __NUB_NEUTRALIZE_LOCALSTORAGE: "1" }
-            : {}),
-        };
-      }
       if (optIdx === rest.length) rest.push(compiledOptions);
       else rest[optIdx] = compiledOptions;
     }
     return originalFork.call(this, modulePath, ...rest);
   };
+}
+
+// An explicit env replaces the inherited one, dropping the private identity channel the
+// launcher set; restore it so the child's own preamble can still resolve the compiled
+// executable.
+function withCompiledIdentity(options, compiledExecPath) {
+  if (options === null || typeof options !== "object") return {};
+  const { env } = options;
+  if (env === null || typeof env !== "object" || Array.isArray(env)) return { ...options };
+  return {
+    ...options,
+    env: {
+      ...env,
+      __NUB_COMPILED_EXEC_PATH: compiledExecPath,
+      ...(process.env.__NUB_NEUTRALIZE_LOCALSTORAGE !== undefined
+        ? { __NUB_NEUTRALIZE_LOCALSTORAGE: "1" }
+        : {}),
+    },
+  };
+}
+
+// Code written for Node starts `process.execPath` to run Node, and here that is the program:
+// Rollup asks it for a report with `-p`, `update-notifier` runs its check script in the
+// background, and each copy did the same again, without end. Where the arguments can only be
+// Node's, the Node this program runs on gets them, as `fork` does. Any others are the
+// program's own, and start it.
+//
+// Counting the starts instead would refuse a daemon that restarts itself, on a day nobody
+// can predict (nub-core's nesting.rs weighed the same). A command line that goes through a
+// shell is not read.
+function installCompiledSelfStart(childProcess, realNodeExecPath, getBuiltin) {
+  const { isAbsolute } = getBuiltin("node:path");
+
+  const isNodeScript = (file) => {
+    if (/\.[cm]?js$/.test(file)) return true;
+    const fs = getBuiltin("node:fs");
+    let fd;
+    try {
+      fd = fs.openSync(file, "r");
+      const start = Buffer.alloc(64);
+      fs.readSync(fd, start, 0, start.length, 0);
+      return /^#!.*\bnode\b/.test(start.toString("latin1"));
+    } catch {
+      return false;
+    } finally {
+      if (fd !== undefined) fs.closeSync(fd);
+    }
+  };
+
+  // The index of the script in a Node command line, -1 for one without a script, and
+  // undefined for arguments that may be the program's own.
+  const readNodeArguments = (args) => {
+    let index = 0;
+    for (; typeof args[index] === "string" && args[index].startsWith("-"); index++) {
+      const arg = args[index];
+      const [name] = arg.split("=", 1);
+      if (/^(?:-e|-p|-pe|--eval|--print)$/.test(name)) {
+        // A program may have a `-p <port>` or `-e <environment>` too.
+        const source = String(name === arg ? args[index + 1] : arg.slice(name.length));
+        return /[\w$\])]\(|\bprocess\./.test(source) ? -1 : undefined;
+      }
+      if (name === "--v8-options") return -1;
+      if (
+        !name.startsWith("--") ||
+        !(process.allowedNodeEnvironmentFlags.has(name) || /^--expose[-_]gc$/.test(name))
+      ) {
+        return undefined;
+      }
+      if (/^--(?:require|import|loader|experimental-loader|conditions)$/.test(arg)) index++;
+    }
+    const file = args[index];
+    if (typeof file !== "string" || !isAbsolute(file)) return undefined;
+    return file === process.argv[1] || isNodeScript(file) ? index : undefined;
+  };
+
+  const redirect = (call) => {
+    const [command, args, options] = call;
+    if (command !== process.execPath || command === realNodeExecPath || !Array.isArray(args)) {
+      return call;
+    }
+    const script = readNodeArguments(args);
+    if (script === undefined) return call;
+    if (script === -1 || args[script] !== process.argv[1]) {
+      return [realNodeExecPath, ...call.slice(1)];
+    }
+    if (script === 0) return [command, args.slice(1), ...call.slice(2)];
+    // Node flags for the program itself, which only its Node can take. A program that runs
+    // from memory has no file to give it.
+    if (requireArg === undefined) return call;
+    const own = process.execArgv.filter((flag) => flag !== requireArg);
+    const flags = args.slice(0, script).filter((flag) => flag !== requireArg && !own.includes(flag));
+    return [
+      realNodeExecPath,
+      [requireArg, ...own, ...flags, ...args.slice(script)],
+      ...(typeof options === "object" ? [withCompiledIdentity(options, command)] : [options]),
+      ...call.slice(3),
+    ];
+  };
+
+  const promisified = Symbol.for("nodejs.util.promisify.custom");
+  for (const name of ["spawn", "spawnSync", "execFile", "execFileSync"]) {
+    const original = childProcess[name];
+    if (typeof original !== "function") continue;
+    childProcess[name] = function (...call) {
+      return original.apply(this, redirect(call));
+    };
+    if (typeof original[promisified] === "function") {
+      Object.defineProperty(childProcess[name], promisified, {
+        ...Object.getOwnPropertyDescriptor(original, promisified),
+        value: (...call) => original[promisified](...redirect(call)),
+      });
+    }
+  }
 }
