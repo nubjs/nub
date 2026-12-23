@@ -650,7 +650,13 @@ pub(crate) fn lockfile_kind_for_write_with_ctx(
 /// `--fetch-retries`, and `--fetch-retry-{factor,mintimeout,maxtimeout}`
 /// flags before any command runs.
 pub(crate) fn make_client(cwd: &std::path::Path) -> aube_registry::client::RegistryClient {
-    let config = load_npm_config(cwd);
+    let mut config = load_npm_config(cwd);
+    // Where `registry` is set to nothing, Bun and Yarn 1 ask their default one. The
+    // others stop.
+    let context = aube_util::engine_context();
+    if config.registry == "/" && (context.read_bun_config || context.yarn_is_classic) {
+        config.registry = "https://registry.npmjs.org/".to_string();
+    }
     tracing::debug!("registry: {}", config.registry);
     for (scope, url) in &config.scoped_registries {
         tracing::debug!("scoped registry: {scope} -> {url}");
@@ -658,7 +664,7 @@ pub(crate) fn make_client(cwd: &std::path::Path) -> aube_registry::client::Regis
     let policy = resolve_fetch_policy(cwd);
     aube_registry::client::RegistryClient::from_config_with_policy(config, policy)
         .with_network_mode(global_network_mode())
-        .with_named_registries(aube_util::engine_context().named_registries.clone())
+        .with_named_registries(context.named_registries.clone())
 }
 
 /// `locked` as its registry is asked for it. Fails for one from a registry that the

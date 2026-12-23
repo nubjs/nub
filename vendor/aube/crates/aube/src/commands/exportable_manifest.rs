@@ -10,6 +10,7 @@
 
 use aube_manifest::PackageJson;
 use aube_registry::config::{NpmConfig, normalize_registry_url_pub};
+use aube_util::url::redact_url;
 use miette::{Context, miette};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -201,6 +202,23 @@ pub(crate) fn publish_registry(
         url: normalize_registry_url_pub(url),
         scope_set_in,
     }
+}
+
+/// Stops where `registry` is no address, as npm and pnpm do. A variable that is empty
+/// or missing in `registry=${VAR}` must not send a package anywhere else.
+pub(crate) fn ensure_registry_address(registry: &str) -> miette::Result<()> {
+    let is_address = |url: reqwest::Url| matches!(url.scheme(), "http" | "https");
+    if reqwest::Url::parse(registry).is_ok_and(is_address) {
+        return Ok(());
+    }
+    let what = match registry {
+        "/" => "the `registry` setting is empty".to_string(),
+        other => format!("`{}` is not the address of a registry", redact_url(other)),
+    };
+    Err(miette!(
+        help = "set `registry` to the address of a registry, or pass `--registry <url>`",
+        "{what}"
+    ))
 }
 
 fn apply_publish_config_overrides(manifest_json: &mut serde_json::Value) -> bool {

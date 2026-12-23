@@ -297,7 +297,7 @@ impl NpmConfig {
         let mut registries = SourceRegistries::default();
 
         for (source, key, value) in &entries {
-            if key == "registry" && !value.trim().is_empty() {
+            if key == "registry" {
                 *registries.slot_mut(*source) = normalize_registry_url(value);
             }
         }
@@ -312,9 +312,9 @@ impl NpmConfig {
                 continue;
             }
             if key == "registry" {
-                if !value.trim().is_empty() {
-                    self.registry = normalize_registry_url(&value);
-                }
+                // An empty one is kept, so that nothing is asked or published
+                // elsewhere because a variable is missing.
+                self.registry = normalize_registry_url(&value);
             } else if key == "_authToken" {
                 let registry = registries.slot(source);
                 self.rescope_unscoped_registry_setting(
