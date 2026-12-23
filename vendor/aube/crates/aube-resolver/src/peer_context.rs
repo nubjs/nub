@@ -1239,6 +1239,7 @@ pub(crate) fn dedupe_peer_variants(graph: LockfileGraph) -> LockfileGraph {
         runtimes,
         extra_fields,
         workspace_extra_fields,
+        required_peers,
     } = graph;
 
     let mut new_packages: BTreeMap<String, LockedPackage> = BTreeMap::new();
@@ -1291,6 +1292,7 @@ pub(crate) fn dedupe_peer_variants(graph: LockfileGraph) -> LockfileGraph {
         runtimes,
         extra_fields,
         workspace_extra_fields,
+        required_peers,
     }
 }
 
@@ -1489,6 +1491,7 @@ fn apply_peer_contexts_once(
         trusted_dependencies: canonical.trusted_dependencies,
         extra_fields: canonical.extra_fields,
         workspace_extra_fields: canonical.workspace_extra_fields,
+        required_peers: canonical.required_peers,
     }
 }
 
@@ -2387,6 +2390,7 @@ fn propagate_peer_suffixes_to_ancestors(
         runtimes,
         extra_fields,
         workspace_extra_fields,
+        required_peers,
     } = graph;
 
     let mut packages: Vec<(String, LockedPackage)> = packages.into_iter().collect();
@@ -2462,6 +2466,7 @@ fn propagate_peer_suffixes_to_ancestors(
         runtimes,
         extra_fields,
         workspace_extra_fields,
+        required_peers,
     };
     if options.dedupe_peers {
         // What only a copy that lost out depended on.

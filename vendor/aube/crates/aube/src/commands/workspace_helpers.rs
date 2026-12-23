@@ -58,15 +58,16 @@ pub(crate) fn collect_dep_closure(
     filter: DepFilter,
     no_optional: bool,
 ) -> std::collections::BTreeMap<String, &aube_lockfile::LockedPackage> {
-    let roots = graph
-        .importers
-        .values()
-        .flatten()
-        .filter(|d| filter.keeps(d.dep_type))
-        .filter(|d| !(no_optional && matches!(d.dep_type, aube_lockfile::DepType::Optional)))
-        .map(|d| d.dep_path.clone())
-        .collect();
-    dep_closure_from(graph, roots, no_optional)
+    let wanted = move |section| {
+        filter.wants(section) && !(no_optional && section == aube_lockfile::DepType::Optional)
+    };
+    let roots = graph.importers.iter().flat_map(|(importer, deps)| {
+        let kept = deps
+            .iter()
+            .filter(move |dep| graph.is_in_sections(importer, dep, wanted));
+        kept.map(|dep| dep.dep_path.clone())
+    });
+    dep_closure_from(graph, roots.collect(), no_optional)
 }
 
 /// The transitive dep-path closure reachable from the dep paths in `stack`.

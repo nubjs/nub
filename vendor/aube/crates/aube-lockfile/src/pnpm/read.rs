@@ -1492,6 +1492,7 @@ pub(crate) fn parse_str(
         runtimes,
         extra_fields: BTreeMap::new(),
         workspace_extra_fields: BTreeMap::new(),
+        required_peers: BTreeMap::new(),
     };
     let lockfile_dir = path.parent().unwrap_or_else(|| Path::new("."));
     super::excluded_links::restore(&mut graph, lockfile_dir, options.plain_ranges);

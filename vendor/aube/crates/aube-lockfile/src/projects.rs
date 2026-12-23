@@ -139,6 +139,7 @@ impl ProjectFold {
         // Exhaustive, so that a field added to the graph is sorted here as well.
         let LockfileGraph {
             importers,
+            required_peers,
             packages,
             catalogs,
             times,
@@ -162,6 +163,7 @@ impl ProjectFold {
             bun_lockfile_version: _,
         } = project;
         self.graph.importers.extend(importers);
+        self.graph.required_peers.extend(required_peers);
         for (key, pkg) in packages {
             self.graph.packages.entry(key).or_insert(pkg);
         }

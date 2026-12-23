@@ -721,6 +721,7 @@ fn records_same_config(kind: LockfileKind, a: &LockfileGraph, b: &LockfileGraph)
         bun_lockfile_version: _,
         extra_fields: _,
         workspace_extra_fields: _,
+        required_peers: _,
     } = a;
     match kind {
         LockfileKind::Aube | LockfileKind::Pnpm => {
@@ -934,7 +935,16 @@ pub fn parse_lockfile_with_kind_and_options(
     reject_bun_binary(project_dir)?;
     let (path, kind) =
         lockfile_to_read(project_dir).ok_or_else(|| Error::NotFound(project_dir.to_path_buf()))?;
-    let graph = parse_one(&path, read_lockfile(&path)?, kind, manifest, options)?;
+    let mut graph = parse_one(&path, read_lockfile(&path)?, kind, manifest, options)?;
+    // Not from the lockfile: bun's frozen install accepts one with other peers than
+    // the projects have now, and goes by theirs.
+    if kind == LockfileKind::Bun {
+        let projects = graph.importers.keys().filter_map(|importer| {
+            let own = manifest_of(importer, project_dir, manifest)?;
+            Some((importer.clone(), own.into_owned()))
+        });
+        graph.required_peers = crate::required_peers(&projects.collect::<Vec<_>>());
+    }
     Ok((graph, kind))
 }
 

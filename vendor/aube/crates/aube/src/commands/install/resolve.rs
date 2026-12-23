@@ -722,7 +722,9 @@ impl<'a> LocalDriftProject<'a> {
 /// sections under its path, so each directory inside the project is compared
 /// as an importer of its own. A rebuilt tarball is caught for these and for
 /// `bun.lock`, whose checksum bun itself enforces; bun keeps the recorded entry
-/// when only a manifest changes. nub does not write classic `yarn.lock`.
+/// when only a manifest changes. The exception is the peers of the workspace's
+/// own projects, which bun records anew in a plain install and takes from their
+/// manifests in a frozen one. nub does not write classic `yarn.lock`.
 /// `archives` is the one reading of the `file:` tarballs every verdict on this
 /// graph shares. `frozen` is the part of the graph a `--frozen-lockfile`
 /// install links, or `None` for one that may rewrite the lockfile.
@@ -751,6 +753,13 @@ fn local_package_drift(
         return DriftStatus::Fresh;
     }
     if let Some(reason) = archives.drift(frozen) {
+        return DriftStatus::Stale { reason };
+    }
+    if kind == LockfileKind::Bun
+        && frozen.is_none()
+        && !aube_lockfile::bun::records_peers(graph, manifests)
+    {
+        let reason = "peerDependencies changed".to_string();
         return DriftStatus::Stale { reason };
     }
     if kind == LockfileKind::Bun || frozen.is_some() && frozen_accepts_local_drift(kind) {

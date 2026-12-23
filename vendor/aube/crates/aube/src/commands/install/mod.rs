@@ -3921,7 +3921,7 @@ fn filter_graph_for_install(
         } else {
             graph
         };
-        let selected = graph.filter_deps(|d| sel.keeps(d));
+        let selected = sel.select(graph);
         let dropped = graph.packages.len() - selected.packages.len();
         if log_dropped_packages && dropped > 0 {
             tracing::debug!("{}: skipping {dropped} packages", sel.label());

@@ -272,7 +272,7 @@ fn collect_chains(
             continue;
         }
         for root in roots {
-            if !filter.keeps(root.dep_type) {
+            if !filter.keeps(graph, importer, root) {
                 continue;
             }
             let mut stack: Vec<Frame> = Vec::new();

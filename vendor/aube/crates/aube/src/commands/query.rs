@@ -177,7 +177,7 @@ fn collect_entries<'g>(
             continue;
         }
         for root in roots {
-            if !filter.keeps(root.dep_type) {
+            if !filter.keeps(graph, importer, root) {
                 continue;
             }
             let Some(pkg) = graph.get_package(&root.dep_path) else {

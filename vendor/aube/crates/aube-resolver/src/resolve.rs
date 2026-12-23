@@ -11,7 +11,9 @@ use crate::{
     Error, FxHashMap, PeerContextOptions, ReadPackageHook, Resolver, apply_peer_contexts, catalog,
     hoist_auto_installed_peers,
 };
-use aube_lockfile::{DirectDep, LocalSource, LockedPackage, LockfileGraph, ProjectFold};
+use aube_lockfile::{
+    DirectDep, LocalSource, LockedPackage, LockfileGraph, ProjectFold, SectionPrecedence,
+};
 use aube_manifest::PackageJson;
 use aube_registry::VersionMetadata;
 use aube_util::overrides::{Above, Blocks, OverrideMap};
@@ -113,9 +115,13 @@ impl Resolver {
             locked: existing,
             packages: workspace_packages,
         };
-        driver::ResolveDriver::new(self, manifests, existing, workspace)
+        let mut graph = driver::ResolveDriver::new(self, manifests, existing, workspace)
             .run()
-            .await
+            .await?;
+        if self.section_precedence == SectionPrecedence::Bun {
+            graph.required_peers = aube_lockfile::required_peers(manifests);
+        }
+        Ok(graph)
     }
 
     /// `spec`, with `link:` or `file:` in front when it is a bare path.
@@ -334,6 +340,8 @@ impl Resolver {
             runtimes: BTreeMap::new(),
             extra_fields: BTreeMap::new(),
             workspace_extra_fields: BTreeMap::new(),
+            // `resolve_workspace` fills it in from the manifests.
+            required_peers: BTreeMap::new(),
             // pnpm config checksums are an install-flow concern, stamped
             // onto the graph just before a pnpm-lock.yaml is written.
             // A fresh resolve leaves them unset.

@@ -6244,6 +6244,7 @@ async fn resolve_handles_lockfile_reused_name_with_incompatible_transitive_range
         runtimes: BTreeMap::new(),
         extra_fields: BTreeMap::new(),
         workspace_extra_fields: BTreeMap::new(),
+        required_peers: BTreeMap::new(),
     };
 
     let mut manifest = PackageJson::default();
@@ -6323,6 +6324,7 @@ async fn lockfile_reuse_preserves_transitive_optional_edges() {
         runtimes: BTreeMap::new(),
         extra_fields: BTreeMap::new(),
         workspace_extra_fields: BTreeMap::new(),
+        required_peers: BTreeMap::new(),
     };
 
     let mut manifest = PackageJson::default();

@@ -5,7 +5,7 @@
 //! closure as either CycloneDX 1.5 JSON or SPDX 2.3 JSON. Pure read; does not
 //! modify `node_modules/` or take the project lock.
 
-use aube_lockfile::{DepType, DirectDep, LockedPackage, LockfileGraph};
+use aube_lockfile::{LockedPackage, LockfileGraph};
 use miette::{Context, IntoDiagnostic};
 use std::collections::BTreeMap;
 
@@ -102,7 +102,7 @@ pub async fn run(args: SbomArgs) -> miette::Result<()> {
 
     let json = match args.format {
         SbomFormat::Cyclonedx => {
-            let dev_only = collect_dev_only_packages(&graph, graph.importers.values().flatten());
+            let dev_only = collect_dev_only_packages(&graph);
             render_cyclonedx(
                 &manifest,
                 &closure,
@@ -300,15 +300,15 @@ fn exclude_peer_only_packages<'a>(
     out
 }
 
-fn collect_dev_only_packages<'a>(
-    graph: &LockfileGraph,
-    roots: impl IntoIterator<Item = &'a DirectDep>,
-) -> BTreeMap<String, bool> {
+fn collect_dev_only_packages(graph: &LockfileGraph) -> BTreeMap<String, bool> {
     let mut out = BTreeMap::new();
-    let mut stack: Vec<(String, bool)> = roots
-        .into_iter()
-        .map(|d| (d.dep_path.clone(), matches!(d.dep_type, DepType::Dev)))
-        .collect();
+    let mut stack: Vec<(String, bool)> = Vec::new();
+    for (importer, deps) in &graph.importers {
+        stack.extend(deps.iter().map(|dep| {
+            let ships = DepFilter::ProdOnly.keeps(graph, importer, dep);
+            (dep.dep_path.clone(), !ships)
+        }));
+    }
 
     while let Some((dep_path, dev_only)) = stack.pop() {
         match out.get(&dep_path).copied() {
@@ -412,7 +412,7 @@ fn render_spdx(
     // SPDXRef-Root actually has outgoing edges — iterating id_map alone only
     // captures inter-package edges and leaves the root orphaned.
     for direct in graph.root_deps() {
-        if !filter.keeps(direct.dep_type) {
+        if !filter.keeps(graph, ".", direct) {
             continue;
         }
         if let Some(dep_id) = id_map.get(&direct.dep_path) {
@@ -552,6 +552,7 @@ fn format_unix_utc(secs: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aube_lockfile::{DepType, DirectDep};
 
     #[test]
     fn purl_plain() {
@@ -623,33 +624,46 @@ mod tests {
             },
         );
 
-        let roots = vec![DirectDep {
-            name: "a".into(),
-            dep_path: "a@1.0.0".into(),
-            dep_type: DepType::Dev,
-            specifier: None,
-        }];
-        let dev_only = collect_dev_only_packages(&graph, &roots);
-        assert_eq!(dev_only.get("a@1.0.0"), Some(&true));
-        assert_eq!(dev_only.get("b@1.0.0"), Some(&true));
-
-        let roots = vec![
-            DirectDep {
+        graph.importers.insert(
+            ".".into(),
+            vec![DirectDep {
                 name: "a".into(),
                 dep_path: "a@1.0.0".into(),
                 dep_type: DepType::Dev,
                 specifier: None,
-            },
-            DirectDep {
-                name: "b".into(),
-                dep_path: "b@1.0.0".into(),
-                dep_type: DepType::Production,
-                specifier: None,
-            },
-        ];
-        let runtime = collect_dev_only_packages(&graph, &roots);
+            }],
+        );
+        let dev_only = collect_dev_only_packages(&graph);
+        assert_eq!(dev_only.get("a@1.0.0"), Some(&true));
+        assert_eq!(dev_only.get("b@1.0.0"), Some(&true));
+
+        graph.importers.insert(
+            ".".into(),
+            vec![
+                DirectDep {
+                    name: "a".into(),
+                    dep_path: "a@1.0.0".into(),
+                    dep_type: DepType::Dev,
+                    specifier: None,
+                },
+                DirectDep {
+                    name: "b".into(),
+                    dep_path: "b@1.0.0".into(),
+                    dep_type: DepType::Production,
+                    specifier: None,
+                },
+            ],
+        );
+        let runtime = collect_dev_only_packages(&graph);
         assert_eq!(runtime.get("a@1.0.0"), Some(&false));
         assert_eq!(runtime.get("b@1.0.0"), Some(&false));
+
+        // A dev dependency that the project also requires as a peer ships.
+        graph.importers.get_mut(".").unwrap().truncate(1);
+        let peers = BTreeMap::from([("a".to_string(), "1".to_string())]);
+        graph.required_peers.insert(".".into(), peers);
+        let runtime = collect_dev_only_packages(&graph);
+        assert_eq!(runtime.get("a@1.0.0"), Some(&false));
     }
 
     #[test]
@@ -683,7 +697,7 @@ mod tests {
             }],
         );
 
-        let dev_only = collect_dev_only_packages(&graph, graph.importers.values().flatten());
+        let dev_only = collect_dev_only_packages(&graph);
         assert_eq!(dev_only.get("shared@1.0.0"), Some(&false));
     }
 

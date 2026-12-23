@@ -103,14 +103,13 @@ pub async fn run(args: LicensesArgs) -> miette::Result<()> {
     };
 
     let filter = DepFilter::from_flags(args.prod, args.dev);
-    let keep = |d: &aube_lockfile::DirectDep| filter.keeps(d.dep_type);
     // A project of a workspace lists its own packages, from the shared lockfile.
     let filtered = if cwd == project {
-        graph.filter_deps(keep)
+        filter.select(&graph)
     } else {
         let importer = super::workspace_importer_path(&cwd, &project)?;
         graph
-            .subset_to_importer(&importer, keep)
+            .subset_to_importer(&importer, |dep| filter.keeps(&graph, &importer, dep))
             .unwrap_or_default()
     };
     // A member of a workspace with per-project lockfiles was installed from

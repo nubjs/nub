@@ -15,8 +15,8 @@
 //! `LockfileGraph` given a predicate. We then walk `node_modules/` and delete
 //! anything outside that set.
 
+use aube_lockfile::LockedPackage;
 use aube_lockfile::dep_path_filename::dep_path_to_filename;
-use aube_lockfile::{DepType, LockedPackage};
 use miette::{Context, IntoDiagnostic, miette};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -96,16 +96,10 @@ fn prune(cwd: &Path, args: &PruneArgs, selected: Option<&BTreeSet<String>>) -> m
 
     // Build the filtered graph via the existing BFS helper. A project left out
     // of the selection keeps every dependency, so what it shares stays.
-    for (importer, deps) in &mut graph.importers {
-        if is_selected(importer) {
-            deps.retain(|dep| match dep.dep_type {
-                DepType::Dev => !args.prod,
-                DepType::Optional => !args.no_optional,
-                _ => true,
-            });
-        }
-    }
-    let filtered = graph.filter_deps(|_| true);
+    let selection = super::install::DepSelection::from_flags(args.prod, false, args.no_optional);
+    let filtered = graph.filter_importers(|importer, dep| {
+        !is_selected(importer) || selection.keeps(&graph, importer, dep)
+    });
 
     // Set of on-disk `.aube/` entry names that should stay. Built by
     // routing each reachable dep_path through the same filename
