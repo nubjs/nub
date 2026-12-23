@@ -6375,7 +6375,7 @@ fn build_script_command(
     // script body runs identically on macOS/Linux/Windows and a future OS sandbox
     // can confine it (an in-process interpreter could do neither). This replaces
     // the former implicit `cmd.exe` default. busybox is a multi-call binary, so
-    // it runs as [`BUSYBOX_SH_ARGS`]; every other shell here takes plain `-c`.
+    // it runs as [`BUSYBOX_SH_ARGS`].
     // The engine's dependency-lifecycle spawn resolves the same sidecar the same
     // way (`pm_engine::apply_lifecycle_script_shell`), so one POSIX script body
     // behaves identically whether `nub run` or a `postinstall` runs it.
@@ -6388,13 +6388,14 @@ fn build_script_command(
                 .filter(|_| crate::pm_engine::reads_npmrc_settings(&project.root))
         });
     let (shell, shell_args): (String, Vec<&str>) = match custom_shell {
-        Some(ref s) => (s.clone(), vec!["-c"]),
+        Some(ref s) => (s.clone(), aube_scripts::shell_args(Path::new(s)).to_vec()),
         None if cfg!(windows) => (resolve_bundled_busybox()?, BUSYBOX_SH_ARGS.to_vec()),
         None => ("sh".to_string(), vec!["-c"]),
     };
     // Only the bundled busybox needs the prologue below: a `--script-shell`
     // the user chose is theirs, and an explicit `cmd` is case-insensitive.
     let uses_bundled_busybox = cfg!(windows) && custom_shell.is_none();
+    let is_cmd = aube_scripts::is_cmd_program(Path::new(&shell));
 
     // Append the user's extra args the way npm does (@npmcli/promise-spawn):
     // each arg is escaped for the target shell and spliced onto the UNescaped
@@ -6404,7 +6405,12 @@ fn build_script_command(
     // not security — the args are the user's own argv (A42). The returned
     // `full_cmd` is also what the `$ <cmd>` preamble echoes, so the displayed
     // command matches the effective one (issue #146).
-    let full_cmd = nub_core::workspace::shell_escape::splice_args(cmd, args, &shell);
+    let full_cmd = nub_core::workspace::shell_escape::splice_args(
+        cmd,
+        args,
+        is_cmd,
+        std::ffi::OsStr::new(&bin_path),
+    );
 
     // Augmentation: NODE_OPTIONS + PATH shim so child `node` processes inside
     // the script inherit transpilation, polyfills, flag injection, and
@@ -6428,12 +6434,6 @@ fn build_script_command(
         &runtime_node_options,
     );
 
-    // Every shell here parses `-c <body>` with the body as a single word (system
-    // `sh`, busybox `sh <-c>`, or a custom POSIX `--script-shell`), so the args
-    // are escaped + spliced onto the body above and passed as one string. The
-    // former implicit Windows `cmd` default — the sole `windowsVerbatimArguments`
-    // consumer — is gone; an explicit `script-shell=cmd` still takes this path
-    // with cmd-escaped args (unchanged), it was never the verbatim default.
     // A configured `prefix` wraps the SHELL, so a body that never starts Node
     // still runs behind it; the marker it carries stops a `nub run` inside the
     // body from wrapping the same project again. Not in compat mode, which is a
@@ -6664,7 +6664,12 @@ fn build_script_command(
     } else {
         String::new()
     };
-    command.arg(format!("{prologue}{full_cmd}"));
+    // Behind a `prefix`, `cmd` gets its line from that program, which quotes one argument.
+    if is_cmd && prefix.is_none() {
+        aube_scripts::append_cmd_body(&mut command, &full_cmd);
+    } else {
+        command.arg(format!("{prologue}{full_cmd}"));
+    }
 
     Ok((command, full_cmd))
 }
@@ -7739,7 +7744,7 @@ fn run_watch(file: &str, args: &[String]) -> Result<i32> {
             cmd
         }
         (None, Some((loader, schema_dir))) => {
-            let mut cmd = nub_core::node::spawn::loader_command(loader);
+            let mut cmd = std::process::Command::new(loader);
             cmd.arg("run")
                 .arg("--path")
                 .arg(schema_dir)
@@ -8248,34 +8253,24 @@ fn is_node_bin(path: &Path) -> bool {
     shebang.starts_with(b"#!") && shebang.windows(4).any(|w| w == b"node")
 }
 
-/// Build the OS launcher for a non-node `.bin` entry. Windows `.cmd`/`.bat` need
-/// `cmd /C` and `.ps1` needs PowerShell (neither runs via bare `CreateProcess`);
-/// a Windows `.exe` and any POSIX entry exec directly (the kernel honors the
-/// shebang).
+/// Build the OS launcher for a non-node `.bin` entry. Windows needs PowerShell for a
+/// `.ps1`. Rust runs a `.cmd` or `.bat` through `cmd` by itself, with the quoting `cmd`
+/// expects. Anything else execs directly (the kernel honors the shebang).
 fn bin_launcher(path: &Path, args: &[String]) -> std::process::Command {
     #[cfg(windows)]
     {
-        let ext = path
+        if path
             .extension()
-            .and_then(|e| e.to_str())
-            .map(str::to_ascii_lowercase);
-        match ext.as_deref() {
-            Some("cmd") | Some("bat") => {
-                let mut c = std::process::Command::new("cmd");
-                c.arg("/C").arg(path).args(args);
-                return c;
-            }
-            Some("ps1") => {
-                let mut c = std::process::Command::new("powershell");
-                c.arg("-NoProfile")
-                    .arg("-ExecutionPolicy")
-                    .arg("Bypass")
-                    .arg("-File")
-                    .arg(path)
-                    .args(args);
-                return c;
-            }
-            _ => {}
+            .is_some_and(|e| e.eq_ignore_ascii_case("ps1"))
+        {
+            let mut c = std::process::Command::new("powershell");
+            c.arg("-NoProfile")
+                .arg("-ExecutionPolicy")
+                .arg("Bypass")
+                .arg("-File")
+                .arg(path)
+                .args(args);
+            return c;
         }
     }
     let mut c = std::process::Command::new(path);
@@ -16041,30 +16036,13 @@ mod tests {
         assert!(!is_node_bin(&sh_shim), "a non-node shebang does not");
     }
 
-    /// The Windows launcher must route `.cmd`/`.bat` through `cmd /C` and `.ps1`
-    /// through PowerShell (neither is launchable by a bare `CreateProcess`), with the
-    /// user args appended after the script — a regression here (wrong flag, dropped
-    /// args) would silently break every `nubx`-launched Windows shim. Asserted by
-    /// inspecting the constructed `Command` (no spawn), so it's fast and hermetic.
+    /// `CreateProcess` can't start a `.ps1`. A `.cmd` is covered by
+    /// `a_batch_file_gets_its_arguments_unchanged`, which runs one.
     #[cfg(windows)]
     #[test]
-    fn bin_launcher_routes_windows_shims_through_their_interpreter() {
+    fn bin_launcher_runs_a_ps1_through_powershell() {
         use std::ffi::OsStr;
         let argv = vec!["--flag".to_string(), "x".to_string()];
-
-        let cmd = bin_launcher(Path::new(r"C:\tools\tool.cmd"), &argv);
-        assert_eq!(cmd.get_program(), OsStr::new("cmd"));
-        let args: Vec<&OsStr> = cmd.get_args().collect();
-        assert_eq!(
-            args,
-            [
-                OsStr::new("/C"),
-                OsStr::new(r"C:\tools\tool.cmd"),
-                OsStr::new("--flag"),
-                OsStr::new("x"),
-            ],
-            "a .cmd runs as `cmd /C <path> <args...>`"
-        );
 
         let ps = bin_launcher(Path::new(r"C:\tools\tool.ps1"), &argv);
         assert_eq!(ps.get_program(), OsStr::new("powershell"));

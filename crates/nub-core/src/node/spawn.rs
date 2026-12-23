@@ -335,27 +335,10 @@ pub struct SpawnResult {
     status: ExitStatus,
 }
 
-/// Build the command that launches a program nub puts in front of Node — the
-/// env-owner loader, or the configured `prefix`.
-///
-/// On Windows an npm-installed program is a `.cmd` batch file, which
-/// `CreateProcess` cannot launch directly — it has to go through `cmd /C`, the
-/// same route `bin_launcher` and `npm_upgrade_command_invocation` already take
-/// for exactly this reason. Rust's `std::process` does auto-convert, but its own
-/// docs say that behavior "may be removed in the future and so should not be
-/// relied upon", and it returns `InvalidInput` for arguments it cannot escape.
-pub fn loader_command(program: &Path) -> Command {
-    let shim = cmd_shim_for(program);
-    if let Some((interpreter, flag)) = shim.split_first() {
-        let mut cmd = Command::new(interpreter);
-        cmd.args(flag).arg(program);
-        return cmd;
-    }
-    Command::new(program)
-}
-
-/// The `cmd /C` a Windows batch shim needs in front of it, as argv to splice
-/// wherever the shim sits in a command line — empty for anything else.
+/// The `cmd /C` a Windows batch shim needs in front of it where another program starts
+/// it, as argv to splice in — empty for anything else. A shim that nub starts itself
+/// goes to `Command::new` as it is: `cmd` has quoting rules of its own, which Rust
+/// applies to a `.cmd` or `.bat` and not to an argument of `cmd`.
 pub fn cmd_shim_for(program: &Path) -> &'static [&'static str] {
     let is_batch = cfg!(windows)
         && program
@@ -378,13 +361,12 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
     // the whole `NODE_OPTIONS` augmentation chain reach Node exactly as on a
     // direct spawn.
     //
-    // A configured `prefix` sits in front of the loader in turn, and the
-    // `.cmd`-aware launch (`loader_command`) applies to whichever program is
-    // first: `<prefix…> [cmd /C] <loader> run --path <dir> -- <node> …`.
+    // A configured `prefix` sits in front of the loader in turn:
+    // `<prefix…> [cmd /C] <loader> run --path <dir> -- <node> …`.
     let mut cmd = match (config.prefix, config.env_owner) {
         (Some(prefix), owner) => {
             let (program, args) = prefix.split_first().expect("a prefix names a program");
-            let mut cmd = loader_command(Path::new(program));
+            let mut cmd = Command::new(program);
             cmd.args(args);
             if let Some((loader, schema_dir)) = owner {
                 cmd.args(cmd_shim_for(loader));
@@ -398,7 +380,7 @@ pub fn spawn_node(config: &SpawnConfig<'_>) -> Result<SpawnResult> {
             cmd
         }
         (None, Some((loader, schema_dir))) => {
-            let mut cmd = loader_command(loader);
+            let mut cmd = Command::new(loader);
             cmd.arg("run")
                 .arg("--path")
                 .arg(schema_dir)

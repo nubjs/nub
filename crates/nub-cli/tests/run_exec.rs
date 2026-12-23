@@ -1,7 +1,8 @@
 //! `nub run` / `nub exec` behaviors driven through the binary against throwaway
 //! fixtures: a workspace bin that is not a Node script runs in each member's
-//! directory, a concurrent multi-script run reports a script that could not
-//! start, and the global `--cwd` takes its `=` spelling before the verb.
+//! directory, a Windows batch file gets the arguments as they were typed, a
+//! concurrent multi-script run reports a script that could not start, and the
+//! global `--cwd` takes its `=` spelling before the verb.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -141,4 +142,49 @@ fn cwd_equals_spelling_before_the_verb_changes_directory() {
         );
     }
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// npm programs are batch files on Windows, and `cmd` has quoting rules of its own:
+/// a space in the project's folder, or a `&` in a URL, must not split the command.
+/// The same holds for a `prefix` program, which gets the rest of the line.
+#[cfg(windows)]
+#[test]
+fn a_batch_file_gets_its_arguments_unchanged() {
+    let root = tmp_dir("batch args").join("John Smith & co");
+    write(&root.join("package.json"), r#"{"name":"app"}"#);
+    let bin = root.join("node_modules").join(".bin");
+    write(&bin.join("tool.cmd"), "@node \"%~dp0tool.cjs\" %*\r\n");
+    write(
+        &bin.join("tool.cjs"),
+        "console.log(JSON.stringify(process.argv.slice(2)));",
+    );
+    write(
+        &root.join("print.cjs"),
+        "console.log(JSON.stringify(process.argv.slice(2)));",
+    );
+    let typed = [
+        "plain",
+        "a b",
+        "https://example.com/?a=1&b=2",
+        "100%",
+        "%PATH%",
+        "a|b>c^d!",
+        r#"say "hi""#,
+        r"C:\dir with space\",
+        "",
+    ];
+
+    let args = [&["exec", "tool"], &typed[..]].concat();
+    let (stdout, stderr, code) = run_nub(&root, &args);
+    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    let seen: Vec<String> = serde_json::from_str(stdout.trim()).expect(&stdout);
+    assert_eq!(seen, typed);
+
+    write(&root.join("nub.jsonc"), r#"{"prefix": "tool --"}"#);
+    let args = [&["print.cjs"], &typed[..]].concat();
+    let (stdout, stderr, code) = run_nub(&root, &args);
+    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    let seen: Vec<String> = serde_json::from_str(stdout.trim()).expect(&stdout);
+    let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    assert_eq!(seen[seen.len() - typed.len()..], typed);
 }

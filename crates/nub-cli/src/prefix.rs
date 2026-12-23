@@ -82,7 +82,7 @@ impl Prefix {
     /// A command that runs the prefix, ready for the wrapped command line to be
     /// appended as arguments. Carries the re-entrancy marker.
     pub(crate) fn command(&self) -> Command {
-        let mut cmd = nub_core::node::spawn::loader_command(&self.program);
+        let mut cmd = std::process::Command::new(&self.program);
         cmd.args(&self.args);
         cmd.env(WRAPPED_ENV, &self.root);
         cmd
