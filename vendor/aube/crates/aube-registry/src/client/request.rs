@@ -78,19 +78,39 @@ impl RegistryClient {
         (Some(most) > share(self.config.registry_for(name))).then_some(registry)
     }
 
-    pub(super) fn force_cache(&self) -> bool {
-        matches!(
-            self.network_mode,
-            NetworkMode::PreferOffline | NetworkMode::Offline
-        )
+    /// `--prefer-offline` takes a cached document of any age, so it can be older than the
+    /// version somebody asks for. Call this when the document of `name` has no answer: from
+    /// then on its age counts, as it does without the flag. Returns whether another fetch
+    /// may tell more, which is once for each package.
+    pub fn distrust_cached(&self, name: &str) -> bool {
+        self.network_mode == NetworkMode::PreferOffline
+            && self
+                .distrusted
+                .lock()
+                .expect("distrusted mutex poisoned")
+                .insert(name.to_string())
+    }
+
+    /// Whether a cached document of `name` passes at any age.
+    pub(super) fn force_cache(&self, name: &str) -> bool {
+        match self.network_mode {
+            NetworkMode::Online => false,
+            NetworkMode::PreferOffline => !self
+                .distrusted
+                .lock()
+                .expect("distrusted mutex poisoned")
+                .contains(name),
+            NetworkMode::Offline => true,
+        }
     }
 
     pub(super) fn trust_cached_packument(
         &self,
+        name: &str,
         fetched_at: u64,
         max_age_secs: Option<u64>,
     ) -> bool {
-        self.force_cache() || cached_is_fresh(fetched_at, max_age_secs)
+        self.force_cache(name) || cached_is_fresh(fetched_at, max_age_secs)
     }
 
     /// Build `{registry}/{encoded_name}` — the packument route. Scoped

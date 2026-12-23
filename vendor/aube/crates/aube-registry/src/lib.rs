@@ -230,9 +230,9 @@ pub enum NetworkMode {
     /// registry when the cache is stale, fetch tarballs over the network.
     #[default]
     Online,
-    /// Use the packument cache regardless of age; only hit the network on a
-    /// cache miss. Tarballs fall back to the network when the store doesn't
-    /// already have them.
+    /// Use the packument cache regardless of age; only hit the network when the
+    /// package or a version in the wanted range isn't in it. Tarballs fall back
+    /// to the network when the store doesn't already have them.
     PreferOffline,
     /// Never hit the network. Packument and tarball fetches fail with
     /// `Error::Offline` if the requested data isn't already on disk.

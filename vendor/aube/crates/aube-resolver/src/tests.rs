@@ -10201,39 +10201,21 @@ async fn reuse_reads_meta_only_peers_from_the_manifest_a_fresh_resolve_sees() {
     server.abort();
 }
 
-// Reading debug's packument on reuse goes through the disk cache like any other
-// fetch, so `--prefer-offline` asks the registry for nothing it already has.
-#[tokio::test]
-async fn reuse_reads_a_cached_packument_without_the_registry_under_prefer_offline() {
+/// A registry that serves `packuments`: its URL, the paths it was asked for, and its task.
+async fn serve(
+    packuments: &[aube_registry::Packument],
+) -> (
+    String,
+    Arc<std::sync::Mutex<Vec<String>>>,
+    tokio::task::JoinHandle<()>,
+) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let mut debug = make_packument("debug", &["4.4.3"], "4.4.3");
-    debug
-        .versions
-        .get_mut("4.4.3")
-        .unwrap()
-        .peer_dependencies_meta
-        .insert(
-            "supports-color".to_string(),
-            aube_registry::PeerDepMeta { optional: true },
-        );
-    let mut chalk = make_packument("chalk", &["4.1.2"], "4.1.2");
-    chalk
-        .versions
-        .get_mut("4.1.2")
-        .unwrap()
-        .dependencies
-        .insert("supports-color".to_string(), "^7.1.0".to_string());
     let bodies: Arc<BTreeMap<String, Vec<u8>>> = Arc::new(
-        [
-            debug,
-            chalk,
-            make_packument("supports-color", &["7.2.0"], "7.2.0"),
-            make_packument("picocolors", &["1.1.1"], "1.1.1"),
-        ]
-        .iter()
-        .map(|p| (format!("/{}", p.name), serde_json::to_vec(p).unwrap()))
-        .collect(),
+        packuments
+            .iter()
+            .map(|p| (format!("/{}", p.name), serde_json::to_vec(p).unwrap()))
+            .collect(),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let registry = format!("http://{}/", listener.local_addr().unwrap());
@@ -10265,6 +10247,37 @@ async fn reuse_reads_a_cached_packument_without_the_registry_under_prefer_offlin
             }
         })
     };
+    (registry, requests, server)
+}
+
+// Reading debug's packument on reuse goes through the disk cache like any other
+// fetch, so `--prefer-offline` asks the registry for nothing it already has.
+#[tokio::test]
+async fn reuse_reads_a_cached_packument_without_the_registry_under_prefer_offline() {
+    let mut debug = make_packument("debug", &["4.4.3"], "4.4.3");
+    debug
+        .versions
+        .get_mut("4.4.3")
+        .unwrap()
+        .peer_dependencies_meta
+        .insert(
+            "supports-color".to_string(),
+            aube_registry::PeerDepMeta { optional: true },
+        );
+    let mut chalk = make_packument("chalk", &["4.1.2"], "4.1.2");
+    chalk
+        .versions
+        .get_mut("4.1.2")
+        .unwrap()
+        .dependencies
+        .insert("supports-color".to_string(), "^7.1.0".to_string());
+    let (registry, requests, server) = serve(&[
+        debug,
+        chalk,
+        make_packument("supports-color", &["7.2.0"], "7.2.0"),
+        make_packument("picocolors", &["1.1.1"], "1.1.1"),
+    ])
+    .await;
     let cache = tempfile::tempdir().unwrap();
     let resolve = |deps: &[&str], mode, existing: Option<LockfileGraph>| {
         let client =
@@ -11095,6 +11108,45 @@ async fn primer_sparse_pick_refetches_when_a_dropped_version_outranks_it() {
         "{name}: tilde pick must not refetch"
     );
 
+    server.abort();
+}
+
+/// `--prefer-offline` takes the cache at any age, but what it lacks can be newer than it.
+#[tokio::test]
+async fn prefer_offline_asks_the_registry_for_a_version_the_cache_lacks() {
+    let newer = ["foo", "maybe"].map(|name| make_packument(name, &["1.0.0", "2.0.0"], "2.0.0"));
+    let (registry, requests, server) = serve(&newer).await;
+    let cache = tempfile::tempdir().unwrap();
+    let client = aube_registry::client::RegistryClient::new(&registry)
+        .with_network_mode(aube_registry::NetworkMode::PreferOffline);
+    let mut manifest = PackageJson::default();
+    for (name, range) in [("foo", "^2.0.0"), ("maybe", "^2.0.0"), ("bar", "^1.0.0")] {
+        let packument = make_packument(name, &["1.0.0"], "1.0.0");
+        client.seed_full_packument_cache(name, cache.path(), &packument, None, None, true);
+        let origin = std::fs::read_dir(cache.path()).unwrap().next().unwrap();
+        let file = origin.unwrap().path().join(format!("{name}.json"));
+        let mut entry: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        entry["fetched_at"] = 1.into();
+        std::fs::write(&file, entry.to_string()).unwrap();
+        let section = match name {
+            "maybe" => &mut manifest.optional_dependencies,
+            _ => &mut manifest.dependencies,
+        };
+        section.insert(name.to_string(), range.to_string());
+    }
+
+    let graph = Resolver::new(Arc::new(client))
+        .with_packument_full_cache(cache.path().to_path_buf())
+        .resolve(&manifest, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        graph.packages.keys().collect::<Vec<_>>(),
+        ["bar@1.0.0", "foo@2.0.0", "maybe@2.0.0"]
+    );
+    requests.lock().unwrap().sort();
+    assert_eq!(*requests.lock().unwrap(), ["/foo", "/maybe"]);
     server.abort();
 }
 

@@ -1776,6 +1776,21 @@ impl<'a> ResolveDriver<'a> {
                         }
                     }
                 }
+                // What the cache holds can be older than the version.
+                PickResult::NoMatch if self.resolver.client.distrust_cached(&registry_name) => {
+                    let start = std::time::Instant::now();
+                    let fetched = self.fetcher.fetch_again(&registry_name).await;
+                    self.packument_fetch_time += start.elapsed();
+                    self.packument_fetch_count += 1;
+                    match fetched {
+                        Ok((name, packument, ..)) => {
+                            self.resolver.cache.insert(name, packument);
+                        }
+                        // Skipped below, as when its first fetch fails.
+                        Err(_) if task.dep_type == DepType::Optional => {}
+                        Err(e) => return Err(e),
+                    }
+                }
                 // An optional dep whose range matches nothing is skipped
                 // rather than fatal, matching the fetch-failure and
                 // platform-mismatch paths. A registry carrying only some
