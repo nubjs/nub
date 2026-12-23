@@ -383,9 +383,20 @@ pub(crate) fn resolve_catalog_write_target(cwd: &Path) -> miette::Result<Catalog
     // that YAML from every read, so a catalog written there is invisible
     // and must live in `workspaces.catalog` in package.json.
     if aube_util::engine_context().read_branded_pnpm_config {
-        let yaml_root = crate::dirs::find_workspace_yaml_root(cwd)
-            .or_else(|| crate::dirs::find_workspace_root(cwd))
-            .unwrap_or_else(|| cwd.to_path_buf());
+        let own = crate::dirs::find_workspace_yaml_root(cwd)
+            .or_else(|| crate::dirs::find_workspace_root(cwd));
+        if own.is_none()
+            && let Some(workspace) = aube_manifest::workspace::enclosing_workspace(cwd)
+        {
+            return Err(miette::miette!(
+                "cannot save to a catalog: {} is not one of the projects of the workspace at {}\n\
+                 help: list it there. A workspace yaml of its own would hold the catalog, but the \
+                 registry, release-age and build settings of that workspace would no longer apply here",
+                cwd.display(),
+                workspace.display()
+            ));
+        }
+        let yaml_root = own.unwrap_or_else(|| cwd.to_path_buf());
         return Ok(CatalogWriteTarget::WorkspaceYaml(
             aube_manifest::workspace::workspace_yaml_target(&yaml_root),
         ));

@@ -12,8 +12,10 @@ include = ["src/**/*.rs"]
 
 [dependencies]
 aube-codes = { workspace = true }
+aube-settings = { workspace = true }
 aube-util = { workspace = true }
 miette = { workspace = true }
+pathdiff = "0.2"
 serde = { workspace = true }
 serde_json = { workspace = true }
 sonic-rs = { workspace = true }

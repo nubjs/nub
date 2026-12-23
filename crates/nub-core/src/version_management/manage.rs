@@ -347,7 +347,7 @@ pub fn pin(spec: &str, cwd: &Path) -> Result<PinResult> {
     // beside a node entry there would change nothing the next run resolves.
     // Edit the entry the chain actually reads instead.
     if dev_engines_node_entry(&dir.join("package.json")) {
-        return pin_dev_engines(spec, cwd);
+        return pin_dev_engines(spec, &dir);
     }
 
     // Reject only obvious garbage — a pin legitimately holds aliases (`lts`, `22`),
@@ -396,7 +396,7 @@ fn is_node_entry(entry: &serde_json::Value) -> bool {
 /// A comma-joined range is written in npm's spelling (`>=22, <25` becomes
 /// `>=22 <25`): npm rejects the comma, then fails every command in the project
 /// with `EBADDEVENGINES`.
-fn pin_dev_engines(spec: &str, cwd: &Path) -> Result<PinResult> {
+fn pin_dev_engines(spec: &str, dir: &Path) -> Result<PinResult> {
     let spec = match VersionPin::parse_allowing_ranges(spec) {
         Ok(VersionPin::Alias(_)) => bail!(
             "nub node pin: \"{spec}\" is an alias, and this project pins Node in \
@@ -406,7 +406,7 @@ fn pin_dev_engines(spec: &str, cwd: &Path) -> Result<PinResult> {
         Ok(_) => spec.to_string(),
         Err(_) => bail!("nub node pin: \"{spec}\" is not a valid Node version or range"),
     };
-    let path = crate::pm::resolve::edit_root_manifest(cwd, |obj| {
+    let path = crate::pm::resolve::edit_root_manifest(dir, |obj| {
         let Some(runtime) = obj.get_mut("devEngines").and_then(|d| d.get_mut("runtime")) else {
             return;
         };

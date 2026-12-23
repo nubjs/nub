@@ -98,6 +98,8 @@ pub(crate) fn gate_with_members(cwd: &Path, members: &[Project], compat_mode: bo
     // No manifest here or above → nothing to verify (a bare `nub foo.ts` in a
     // non-project dir stays on the fast path).
     let project = nub_core::workspace::detect::detect_project(cwd)?;
+    let policy = resolve_policy(&project);
+    let project = with_install_root(project);
 
     // Static phantom-dependency nudge — warn-only, and independent of the
     // staleness policy below (a project can want phantom warnings without the
@@ -105,7 +107,6 @@ pub(crate) fn gate_with_members(cwd: &Path, members: &[Project], compat_mode: bo
     // once-per-command guards. It never aborts the run.
     crate::phantom_scan::scan_and_warn(&project);
 
-    let policy = resolve_policy(&project);
     if policy == Policy::Off {
         return None;
     }
@@ -302,11 +303,6 @@ fn parse_policy_value(value: &serde_json::Value) -> Option<Policy> {
 /// at all, and aborting a run that works today would be a regression. Returns
 /// the failure's exit code, which the `install` policy turns into an abort.
 fn repair_engine_mismatch(project: &Project, policy: Policy) -> Option<i32> {
-    // The install root, derived from the `project` the gate already walked —
-    // NOT a fresh `install_engine::anchor()` call, which would re-run
-    // `detect_project` (a whole manifest-tree walk, and a cache miss when the
-    // run is invoked from a subdir) on every run of a nub project. Same value
-    // `anchor()` computes (`workspace_root.unwrap_or(root)`), zero extra I/O.
     let anchor = install_root(project);
     // Anchored at the install root, matching how the installer resolved the
     // Node it built against (`pm_engine::apply_lifecycle_augmentation`). Only a
@@ -345,8 +341,21 @@ fn repair_engine_mismatch(project: &Project, policy: Policy) -> Option<i32> {
     Some(code)
 }
 
-/// The install root for `project`: the workspace root, else the project root —
-/// what `install_engine::anchor()` computes, from the walk the gate already did.
+/// `project` with the root its install acts on for its workspace root: the tree the
+/// gate judges, and reinstalls, is the one there. That is the project itself where the
+/// workspace doesn't list it. Asked only inside a workspace, so a run outside one pays
+/// for no second walk.
+fn with_install_root(mut project: Project) -> Project {
+    let inside = |workspace: &std::path::PathBuf| *workspace != project.root;
+    if project.workspace_root.as_ref().is_some_and(inside)
+        && let Some(root) = crate::pm_engine::install_root(&project.root)
+    {
+        project.workspace_root = Some(root);
+    }
+    project
+}
+
+/// The install root for `project`, from [`with_install_root`].
 fn install_root(project: &Project) -> std::path::PathBuf {
     project
         .workspace_root

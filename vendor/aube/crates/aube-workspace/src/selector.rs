@@ -1,7 +1,7 @@
 //! pnpm's `--filter` / `--filter-prod` selection of workspace projects.
 //!
 //! The grammar ([`parse_project_selector`]) and the directory glob
-//! ([`crate::path_glob`]) are ports of pnpm 12's `workspace-projects-filter`,
+//! ([`aube_util::path_glob`]) are ports of pnpm 12's `workspace-projects-filter`,
 //! and the selection below follows its `filter_workspace_projects`:
 //!
 //! - every workspace project is a candidate, the root included;
@@ -23,8 +23,8 @@ mod project_selector;
 pub use project_selector::{DependencyTraversal, ProjectSelector, parse_project_selector};
 
 use crate::graph::{Linking, ProjectGraph, Sections, lexical_normalize, waves};
-use crate::path_glob::DirGlob;
 use aube_manifest::PackageJson;
+use aube_util::path_glob::DirGlob;
 use std::cell::OnceCell;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};

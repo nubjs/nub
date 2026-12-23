@@ -394,6 +394,40 @@ impl Registry {
         project
     }
 
+    /// A workspace of `manager`'s that lists `packages/*`, and the project in its
+    /// `tools/x`, which it doesn't list. They want different versions of `leaf`.
+    fn workspace_around_x(&self, manager: &str) -> (Project, Project) {
+        let root = self.project();
+        let mut manifest = json!({
+            "name": "root",
+            "private": true,
+            "packageManager": match manager {
+                "nub" => concat!("nub@", env!("CARGO_PKG_VERSION")),
+                manager => manager,
+            },
+            "dependencies": { "leaf": "1.0.0" },
+        });
+        if manager.starts_with("pnpm") {
+            root.write("pnpm-workspace.yaml", "packages: [packages/*]\n");
+        } else {
+            manifest["workspaces"] = json!(["packages/*"]);
+        }
+        root.write("package.json", &manifest.to_string());
+        let [listed, x] = ["packages/a", "tools/x"].map(|dir| Project {
+            dir: root.dir.join(dir),
+            home: root.home.clone(),
+        });
+        for project in [&listed, &x] {
+            std::fs::create_dir_all(&project.dir).unwrap();
+        }
+        listed.write("package.json", r#"{"name": "a", "version": "1.0.0"}"#);
+        x.write(
+            "package.json",
+            r#"{"name": "x", "version": "1.0.0", "dependencies": {"leaf": "2.0.0"}}"#,
+        );
+        (root, x)
+    }
+
     /// A Yarn 1 project with this `package.json`, locking `specs`.
     fn yarn_project(&self, manifest: Value, specs: &[&str]) -> Project {
         let project = self.project();
@@ -450,6 +484,12 @@ fn serve_one(
     stream.shutdown(Shutdown::Write)?;
     while stream.read(&mut buf)? > 0 {}
     Ok(())
+}
+
+/// An error as one line, whatever width it was wrapped to.
+fn one_line(error: &str) -> String {
+    let words: Vec<_> = error.split_whitespace().filter(|it| *it != "│").collect();
+    words.join(" ")
 }
 
 const ADVISORIES: &str = "/-/npm/v1/security/advisories/bulk";
@@ -10798,4 +10838,282 @@ fn a_link_behind_a_catalog_is_left_out_by_the_range_in_the_catalog() {
         project.nub(&["install", "--frozen-lockfile"]);
         assert_eq!(project.member("app").load("ui"), "sibling", "{range}");
     }
+}
+
+/// A folder below a workspace that doesn't list it is a project of its own to npm, Bun,
+/// Yarn and pnpm from 11.27.1 and 12.6.0 on: it gets a lockfile and a tree there. The
+/// workspace's registry still answers for it. pnpm 10 installs the workspace instead.
+#[test]
+fn an_unlisted_project_has_an_install_of_its_own() {
+    let leaf = |spec, source| Package {
+        spec,
+        source,
+        ..Package::default()
+    };
+    let registry = Registry::start(&[
+        leaf("leaf@1.0.0", "module.exports = 'root'"),
+        leaf("leaf@2.0.0", "module.exports = 'x'"),
+    ]);
+    for (manager, lockfile, alone) in [
+        ("npm@11.21.3", "package-lock.json", true),
+        ("bun@1.5.0", "bun.lock", true),
+        ("pnpm@12.30.1", "pnpm-lock.yaml", true),
+        ("pnpm@12.5.1", "pnpm-lock.yaml", false),
+        ("pnpm@11.27.1", "pnpm-lock.yaml", true),
+        ("pnpm@10.34.4", "pnpm-lock.yaml", false),
+        ("nub", "nub.lock", true),
+    ] {
+        let (root, x) = registry.workspace_around_x(manager);
+        root.nub(&["install"]);
+        let read = |project: &Project| std::fs::read(project.dir.join(lockfile)).ok();
+        let locked = read(&root);
+        assert!(
+            locked.is_some(),
+            "{manager}: the workspace has a {lockfile}"
+        );
+
+        if alone {
+            let refused = one_line(&x.nub_fails(&["ci"]));
+            let why = "x is not one of the projects of the workspace at ";
+            assert!(refused.contains(why), "{manager}: {refused}");
+            assert!(refused.contains(&format!("commit {lockfile}")), "{refused}");
+            assert_eq!(root.load("leaf"), "root", "{manager}: ci leaves it alone");
+        }
+        x.nub(&["install"]);
+        assert_eq!(read(&x).is_some(), alone, "{manager}");
+        assert_eq!(
+            x.load("leaf"),
+            if alone { "x" } else { "root" },
+            "{manager}"
+        );
+        assert_eq!(read(&root), locked, "{manager}: the workspace's lockfile");
+        x.nub(&["ci"]);
+        assert_eq!(root.load("leaf"), "root", "{manager}");
+    }
+
+    // Nub writes no yarn.lock, and Yarn 2 and later refuse the folder themselves.
+    for (manager, listed_first) in [("yarn@1.22.22", false), ("yarn@4.12.0", true)] {
+        let (_, x) = registry.workspace_around_x(manager);
+        let refused = one_line(&x.nub_fails(&["install"]));
+        let why = "x is not one of the workspaces of the Yarn project around it, ";
+        assert!(refused.contains(why), "{manager}: {refused}");
+        assert_eq!(
+            refused.contains("want it listed"),
+            listed_first,
+            "{refused}"
+        );
+    }
+
+    // The workspace's catalog is for the projects it lists.
+    let (root, x) = registry.workspace_around_x("pnpm@12.30.1");
+    x.write(
+        "package.json",
+        r#"{"name": "x", "version": "1.0.0", "dependencies": {"leaf": "catalog:"}}"#,
+    );
+    let list = |projects: &str| {
+        let yaml = format!("packages: [{projects}]\ncatalog: {{ leaf: 2.0.0 }}\n");
+        root.write("pnpm-workspace.yaml", &yaml);
+    };
+    list("packages/*");
+    let refused = x.nub_fails(&["install"]);
+    assert!(refused.contains("catalog"), "{refused}");
+    list("tools/*");
+    x.nub(&["install"]);
+    assert_eq!(x.load("leaf"), "x");
+}
+
+/// What may be installed and what may run its scripts holds below a workspace, in a
+/// project it doesn't list too. Neither a new lockfile nor the package manager's own
+/// rule lifts it.
+#[test]
+fn a_workspaces_safeguards_hold_in_a_project_it_does_not_list() {
+    let registry = Registry::start(&[Package {
+        spec: "leaf@2.0.0",
+        builds: true,
+        ..Package::default()
+    }]);
+    let too_new =
+        "allowBuilds: { leaf: true }\nminimumReleaseAge: 52560000\nminimumReleaseAgeStrict: true\n";
+    let names_registry = format!(
+        "allowBuilds: {{ leaf: true }}\nregistries: {{ default: '{}' }}\n",
+        registry.url
+    );
+    for (manager, yaml, manifest, npmrc, outcome) in [
+        ("pnpm@12.30.1", "", json!({}), "", None),
+        // Its overrides are for its own dependencies: there is no such leaf to install.
+        (
+            "pnpm@12.30.1",
+            "allowBuilds: { leaf: true }\noverrides: { leaf: 3.0.0 }\n",
+            json!({}),
+            "",
+            Some(true),
+        ),
+        ("pnpm@12.30.1", too_new, json!({}), "", None),
+        (
+            "pnpm@12.30.1",
+            &names_registry,
+            json!({}),
+            "registry=http://127.0.0.1:9/\n",
+            Some(true),
+        ),
+        (
+            "bun@1.5.0",
+            "",
+            json!({ "trustedDependencies": ["leaf"] }),
+            "",
+            Some(true),
+        ),
+        ("bun@1.5.0", "", json!({}), "", None),
+        (
+            "nub",
+            "",
+            json!({ "allowScripts": { "leaf": true } }),
+            "",
+            Some(true),
+        ),
+        (
+            "nub",
+            "",
+            json!({ "allowScripts": { "leaf": true } }),
+            "ignore-scripts=true\n",
+            Some(false),
+        ),
+        (
+            "npm@11.21.3",
+            "",
+            json!({}),
+            "min-release-age=36500\n",
+            None,
+        ),
+    ] {
+        let (root, x) = registry.workspace_around_x(manager);
+        let row = format!("{manager} {yaml}{manifest}{npmrc}");
+        println!("{row}");
+        let append = |file: &str, more: &str| {
+            let text = std::fs::read_to_string(root.dir.join(file)).unwrap();
+            root.write(file, &format!("{text}{more}"));
+        };
+        append(".npmrc", npmrc);
+        if !yaml.is_empty() {
+            append("pnpm-workspace.yaml", yaml);
+        }
+        let mut whole: Map<String, Value> =
+            serde_json::from_slice(&std::fs::read(root.dir.join("package.json")).unwrap()).unwrap();
+        whole.remove("dependencies");
+        whole.extend(manifest.as_object().unwrap().clone());
+        root.write("package.json", &Value::Object(whole).to_string());
+
+        let Some(builds) = outcome else {
+            let refused = x.nub_fails(&["install"]);
+            assert!(refused.contains("leaf"), "{row}: {refused}");
+            assert!(!x.dir.join("node_modules/leaf/built").exists(), "{row}");
+            continue;
+        };
+        x.nub(&["install"]);
+        let built = x.dir.join("node_modules/leaf/built").exists();
+        assert_eq!(built, builds, "{row}");
+        assert!(!x.dir.join("pnpm-workspace.yaml").exists(), "{row}");
+    }
+}
+
+/// A workspace keeps its registry in a file that outranks every `.npmrc` of its own. It
+/// reaches a project the workspace doesn't list, but not past that project's `.npmrc`.
+#[test]
+fn an_unlisted_project_names_a_registry_of_its_own() {
+    let registry = Registry::start(&[Package {
+        spec: "leaf@2.0.0",
+        ..Package::default()
+    }]);
+    let dead = "http://127.0.0.1:9/";
+    let yaml =
+        format!("packages: [packages/*]\nfetchRetries: 0\nregistries: {{ default: '{dead}' }}\n");
+    let bunfig = format!("[install]\nregistry = '{dead}'\n");
+    for (manager, file, text) in [
+        ("pnpm@12.30.1", "pnpm-workspace.yaml", yaml),
+        ("bun@1.5.0", "bunfig.toml", bunfig),
+    ] {
+        let (root, x) = registry.workspace_around_x(manager);
+        root.write(file, &text);
+        let refused = x.nub_fails(&["install"]);
+        assert!(refused.contains(dead), "{file}: {refused}");
+        x.write(".npmrc", &format!("registry={}\n", registry.url));
+        x.nub(&["install"]);
+    }
+}
+
+/// Only package-manager commands take the folder for a project of its own. A script run
+/// there still gets the workspace's commands, `nub.jsonc` and Node, and its own `.env`.
+#[test]
+fn a_script_in_an_unlisted_project_still_runs_in_its_workspace() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "leaf@1.0.0",
+            bin: &["leaf"],
+            source: "console.log(process.env.FROM_ENV, process.noDeprecation)",
+            ..Package::default()
+        },
+        Package {
+            spec: "leaf@2.0.0",
+            ..Package::default()
+        },
+    ]);
+    let (root, x) = registry.workspace_around_x("npm@11.21.3");
+    root.write(".env", "FROM_ENV=workspace\n");
+    x.write(".env", "FROM_ENV=x\n");
+    root.write("nub.jsonc", r#"{ "nodeOptions": ["--no-deprecation"] }"#);
+    root.nub(&["install"]);
+    x.write(
+        "package.json",
+        r#"{"name": "x", "version": "1.0.0", "scripts": {"tool": "leaf"}}"#,
+    );
+    assert_eq!(x.nub(&["run", "tool"]).lines().last(), Some("x true"));
+
+    // No mirror has this one, so the failure names what was looked for.
+    root.write(".node-version", "24.99.99\n");
+    let out = x
+        .command(&["run", "tool"])
+        .env("NODEJS_ORG_MIRROR", &registry.url)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && said.contains("24.99.99"), "{said}");
+
+    // pnpm's own script settings are in its workspace yaml.
+    let (root, x) = registry.workspace_around_x("pnpm@12.30.1");
+    let yaml = "packages: [packages/*]\nnodeOptions: --no-deprecation\n";
+    root.write("pnpm-workspace.yaml", yaml);
+    let scripts = r#"{"name": "x", "scripts": {"tool": "node -p process.noDeprecation"}}"#;
+    x.write("package.json", scripts);
+    assert_eq!(x.nub(&["run", "tool"]).lines().last(), Some("true"));
+}
+
+/// The package manager of an unlisted project is the workspace's until the project
+/// names its own, which `nub pm use` writes there.
+#[test]
+fn a_switch_in_an_unlisted_project_stays_there() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "leaf@2.0.0",
+            source: "module.exports = 'x'",
+            ..Package::default()
+        },
+        Package {
+            spec: "bun@1.5.0",
+            runs: true,
+            ..Package::default()
+        },
+    ]);
+    let (root, x) = registry.workspace_around_x("npm@11.21.3");
+    let before = std::fs::read(root.dir.join("package.json")).unwrap();
+    x.nub(&["install"]);
+    x.nub(&["pm", "use", "bun@1.5.0"]);
+    assert!(x.dir.join("bun.lock").exists() && !x.dir.join("package-lock.json").exists());
+    let manifest = std::fs::read_to_string(x.dir.join("package.json")).unwrap();
+    assert!(manifest.contains("bun@1.5.0"), "{manifest}");
+    assert_eq!(
+        std::fs::read(root.dir.join("package.json")).unwrap(),
+        before
+    );
+    x.nub(&["install", "--frozen-lockfile"]);
+    assert_eq!(x.load("leaf"), "x");
 }

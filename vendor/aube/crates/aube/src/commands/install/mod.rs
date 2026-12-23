@@ -312,7 +312,38 @@ pub(crate) fn build_policy_manifests(
         .lifecycle_manifests
         .into_iter()
         .map(|(_, manifest)| manifest)
+        .chain(enclosing_manifest(cwd)?)
         .collect())
+}
+
+/// The refusal of a frozen install with nothing to install from. For a project that the
+/// workspace around it doesn't list, it says why that workspace's lockfile is none.
+fn no_lockfile_error(
+    project: &std::path::Path,
+    kind: aube_lockfile::LockfileKind,
+) -> miette::Report {
+    let why = aube_manifest::workspace::enclosing_workspace(project).map(|workspace| {
+        format!(
+            "{} is not one of the projects of the workspace at {}, so it needs a lockfile of its own\n",
+            project.display(),
+            workspace.display()
+        )
+    });
+    miette!(
+        "no lockfile found and --frozen-lockfile is set\n\
+         {}help: commit {} to your repository, or run `{} --no-frozen-lockfile` to generate one",
+        why.unwrap_or_default(),
+        kind.filename(),
+        aube_util::cmd("install")
+    )
+}
+
+/// The root manifest of the workspace that the project at `cwd` stands alone in. What
+/// it lets build, and what it doesn't, holds in the project too.
+fn enclosing_manifest(cwd: &std::path::Path) -> miette::Result<Option<aube_manifest::PackageJson>> {
+    aube_manifest::workspace::enclosing_workspace(cwd)
+        .map(|workspace| super::load_manifest_or_default(&workspace))
+        .transpose()
 }
 
 pub(crate) fn emit_pre_summary(cwd: &std::path::Path, uses_shared_store: bool, is_noop: bool) {
@@ -1052,7 +1083,10 @@ async fn run_inner(
             (override_policy.clone(), Vec::new())
         } else {
             let (mut build_policy, policy_warnings) = build_policy_from_manifest_sources(
-                lifecycle_manifests.iter().map(|(_, manifest)| manifest),
+                lifecycle_manifests
+                    .iter()
+                    .map(|(_, manifest)| manifest)
+                    .chain(&enclosing_manifest(&cwd)?),
                 &ws_config_shared,
                 dangerously_allow_all_builds,
             );
@@ -1365,12 +1399,7 @@ async fn run_inner(
                 }
                 Err(aube_lockfile::Error::NotFound(_)) if !opts.strict_no_lockfile => {}
                 Err(aube_lockfile::Error::NotFound(_)) => {
-                    return Err(miette!(
-                        "no lockfile found and --frozen-lockfile is set\n\
-                         help: commit pnpm-lock.yaml to your repository, or run \
-                         `{} --no-frozen-lockfile` to generate one",
-                        aube_util::cmd("install")
-                    ));
+                    return Err(no_lockfile_error(&cwd, write_kind));
                 }
                 Err(e) => {
                     return Err(miette::Report::new(e)).wrap_err("failed to parse lockfile");
@@ -3417,12 +3446,7 @@ async fn run_inner(
             // Reachable when mode == Frozen, strict_no_lockfile == true,
             // and no lockfile is on disk. Today that's `aube ci` /
             // `aube clean-install`, which match `npm ci` semantics.
-            return Err(miette!(
-                "no lockfile found and --frozen-lockfile is set\n\
-                 help: commit pnpm-lock.yaml to your repository, or run \
-                 `{} --no-frozen-lockfile` to generate one",
-                aube_util::cmd("install")
-            ));
+            return Err(no_lockfile_error(&cwd, write_kind));
         }
         Err(e) => {
             return Err(miette::Report::new(e)).wrap_err("failed to parse lockfile");

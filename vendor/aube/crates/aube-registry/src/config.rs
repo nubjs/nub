@@ -12,12 +12,12 @@ mod yarnrc;
 #[cfg(test)]
 mod tests;
 
-pub use apply::is_registry_npmrc_key;
+pub use apply::{inherited_npmrc_value, is_registry_npmrc_key};
 pub use fetch::FetchPolicy;
 pub use load::{
-    SplitNpmrcEntries, env_config_entries, load_npmrc_entries, load_npmrc_entries_split,
-    load_project_npmrc_entries, load_user_npmrc_entries, load_user_npmrc_settings, user_npmrc_path,
-    workspace_yaml_registries,
+    SplitNpmrcEntries, beneath_own_npmrc, env_config_entries, load_npmrc_entries,
+    load_npmrc_entries_split, load_project_npmrc_entries, load_user_npmrc_entries,
+    load_user_npmrc_settings, user_npmrc_path, workspace_yaml_registries,
 };
 pub use types::{AuthConfig, NpmConfig, TlsConfig};
 pub use url::{normalize_registry_url_pub, registry_uri_key_pub};

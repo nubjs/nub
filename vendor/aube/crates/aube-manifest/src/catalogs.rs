@@ -112,8 +112,7 @@ pub fn discover(project_root: &Path) -> Result<(CatalogMap, Option<PathBuf>), cr
     // either marker — yaml first (pnpm convention), then `workspaces`
     // field (bun / npm / yarn convention) — so a subpackage install in
     // a non-pnpm monorepo still picks up the root catalog.
-    let workspace_yaml_dir = aube_util::path::project_ancestors(project_root)
-        .find(|dir| workspace::workspace_yaml_existing(dir).is_some());
+    let workspace_yaml_dir = workspace::find_workspace_yaml_root(project_root);
     let workspace_root_dir = workspace::find_workspace_root(project_root);
     if let Some(dir) = &workspace_root_dir
         && dir != project_root
@@ -143,7 +142,7 @@ pub fn discover(project_root: &Path) -> Result<(CatalogMap, Option<PathBuf>), cr
 
     // (4): workspace yaml catalogs, highest precedence. Loaded from the
     // walk-up directory when present, else from `project_root`.
-    let yaml_dir = workspace_yaml_dir.unwrap_or(project_root);
+    let yaml_dir = workspace_yaml_dir.as_deref().unwrap_or(project_root);
     let catalog = workspace::load_key(yaml_dir, "catalog")?;
     let catalogs = workspace::load_key(yaml_dir, "catalogs")?;
     merge_catalog_source(
