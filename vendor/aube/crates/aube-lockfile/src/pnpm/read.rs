@@ -353,15 +353,8 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
             local_packages
                 .entry(dep_path.clone())
                 .or_insert_with(|| LockedPackage {
-                    name: name.to_string(),
-                    version: "0.0.0".to_string(),
-                    integrity: None,
-                    dependencies: BTreeMap::new(),
-                    peer_dependencies: BTreeMap::new(),
-                    peer_dependencies_meta: BTreeMap::new(),
                     dep_path: dep_path.clone(),
-                    local_source: Some(local),
-                    ..Default::default()
+                    ..LockedPackage::without_version(name, local)
                 });
             if should_rebase {
                 local_importers
@@ -1073,15 +1066,8 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
                     let key = local.dep_path(dep_name);
                     *value = dep_path_tail(&key, dep_name).to_string();
                     link_targets
-                        .entry(key.clone())
-                        .or_insert_with(|| LockedPackage {
-                            name: dep_name.clone(),
-                            version: "0.0.0".to_string(),
-                            version_unrecorded: true,
-                            dep_path: key,
-                            local_source: Some(local),
-                            ..Default::default()
-                        });
+                        .entry(key)
+                        .or_insert_with(|| LockedPackage::without_version(dep_name, local));
                 }
             }
         }

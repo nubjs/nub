@@ -870,6 +870,18 @@ pub struct LockedPackage {
 }
 
 impl LockedPackage {
+    /// The entry of a package from `source` for which a lockfile records no version.
+    pub fn without_version(name: &str, source: LocalSource) -> Self {
+        Self {
+            name: name.to_string(),
+            version: "0.0.0".to_string(),
+            version_unrecorded: true,
+            dep_path: source.dep_path(name),
+            local_source: Some(source),
+            ..Default::default()
+        }
+    }
+
     /// The package name to use for registry / store operations — the real
     /// name behind an npm-alias when aliased, otherwise just `name`. Used
     /// at every site that derives a tarball URL, a packument URL, or an

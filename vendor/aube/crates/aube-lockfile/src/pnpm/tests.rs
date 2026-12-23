@@ -3355,7 +3355,9 @@ snapshots:
     let mut links = Vec::new();
     for (importer, deps) in &graph.importers {
         for dep in deps {
-            if let Some(target) = &graph.packages[&dep.dep_path].local_source {
+            let pkg = &graph.packages[&dep.dep_path];
+            if let Some(target) = &pkg.local_source {
+                assert_eq!(pkg.recorded_version(), None, "{}", dep.name);
                 let (specifier, target) = (dep.specifier.as_deref().unwrap(), target.path_posix());
                 links.push(format!("{importer} {} {specifier} -> {target}", dep.name));
             }

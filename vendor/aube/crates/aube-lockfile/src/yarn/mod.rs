@@ -193,15 +193,7 @@ pub(super) fn stands_in_for_a_version(source: Option<&crate::LocalSource>, versi
 /// The package standing for a workspace that a published package depends on.
 /// It carries no version of its own: the tree links to the folder.
 pub(super) fn workspace_link_package(name: &str, dir: &Path) -> crate::LockedPackage {
-    let source = crate::LocalSource::Link(dir.to_path_buf());
-    crate::LockedPackage {
-        name: name.to_string(),
-        version: "0.0.0".to_string(),
-        version_unrecorded: true,
-        dep_path: source.dep_path(name),
-        local_source: Some(source),
-        ..Default::default()
-    }
+    crate::LockedPackage::without_version(name, crate::LocalSource::Link(dir.to_path_buf()))
 }
 
 /// A project's own required peers that none of its sections declares, linked
