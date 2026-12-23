@@ -1,0 +1,39 @@
+---
+title: "Nub 0.11.8"
+description: Nub 0.11.8 is a fix release for installs and lockfiles, and lets nub list, nub outdated, and nub why take several packages at once.
+author: The Nub Team
+date: 2026-12-23
+---
+
+Nub 0.11.8 is a fix release, mostly for installs and lockfiles. One addition: `nub list`, `nub outdated`, and `nub why` take several packages at once, each a name or a glob ([#1322](https://github.com/nubjs/nub/pull/1322)).
+
+```sh
+nub outdated zod '@babel/*'
+nub why '@babel/*' debug@2
+```
+
+<NubIntro />
+
+## Upgrading from 0.11.7
+
+- If you installed with a `NUB_INSTALL_DIR` that other programs share, such as `~/.local`, run the install script again instead of `nub upgrade`. On macOS and Linux, `nub upgrade` replaces the whole `bin` folder there and deletes the other programs in it ([#1370](https://github.com/nubjs/nub/pull/1370)).
+- The first install in an existing project links `node_modules` again. Before, two projects could load each other's code when a package from the registry depended on a folder in the project, for example through a `link:` override ([#1332](https://github.com/nubjs/nub/pull/1332)).
+- In npm and Nub projects, nested `overrides` such as `{ "foo": { "bar": "1.0.0" } }` now apply; before, they were dropped without a message. Run `nub install` once to apply them, or `nub install --no-frozen-lockfile` with a `package-lock.json`. Until then, a frozen install refuses a `nub.lock` that lacks them ([#1257](https://github.com/nubjs/nub/pull/1257)).
+- In Bun projects, `bunfig.toml` now outranks every `.npmrc` for registries, scopes, and credentials, as it does in Bun since 1.4.0. A project with an exact pin on an older Bun keeps the old order ([#1326](https://github.com/nubjs/nub/pull/1326)).
+- In pnpm projects, a dependency from a registry in `namedRegistries`, or from `gh:`, now always comes from that registry. Before, a first install could take a package with the same name from the default registry. An install now replaces such a package in an existing lockfile with a warning, and a frozen install stops ([#1368](https://github.com/nubjs/nub/pull/1368)).
+- In npm workspaces, a project that is a peer dependency of another one now stays linked. Since 0.11.5, Nub could record it in `package-lock.json` as a package from the registry, and the next install took that package instead. `nub install` now corrects such a lockfile with a warning ([#1369](https://github.com/nubjs/nub/pull/1369)).
+- In pnpm projects, `--frozen-lockfile` now refuses a `pnpm-lock.yaml` with a pinned Node that `package.json` no longer sets to `onFail: download`, as pnpm does. Run `nub install` once to remove the pin ([#1345](https://github.com/nubjs/nub/pull/1345)).
+- A frozen install now refuses a `file:` tarball that was rebuilt after the lockfile was written. With a `package-lock.json`, it used to install it ([#1314](https://github.com/nubjs/nub/pull/1314)).
+- In a workspace, `nub list` at the root now lists every project, as in pnpm 11 and 12. To list the root alone, use `nub list --filter .` ([#1325](https://github.com/nubjs/nub/pull/1325)).
+- Names passed to `nub list` and `nub outdated` now match in full. Before, `nub list post` also found `postcss`; `nub list 'post*'` still does ([#1322](https://github.com/nubjs/nub/pull/1322)).
+- After `nub remove` or `nub install --prod`, the commands of packages that are gone are now removed from `node_modules/.bin`; before, they stayed and could still run ([#1319](https://github.com/nubjs/nub/pull/1319)).
+- With `--filter`, `nub prune` and `nub unlink` now work on the selected projects alone; before, `nub prune` trimmed every project. Links that an install made are no longer removed by `nub unlink` ([#1320](https://github.com/nubjs/nub/pull/1320)).
+- In Bun projects, `bun.lock` now records `trustedDependencies`, and git dependencies outside GitHub with their full URL and commit, as Bun does. Older entries change the next time an edit rewrites the lockfile ([#1345](https://github.com/nubjs/nub/pull/1345), [#1347](https://github.com/nubjs/nub/pull/1347)).
+- Example files such as `.env.example` and `.env.template` are now included by `nub pack` and `nub publish`, as in npm. Files such as `.env` and `.env.local` still stay out ([#1327](https://github.com/nubjs/nub/pull/1327)).
+- Workflows on `nubjs/nub/install@v0` and `nubjs/nub/setup-node@v0` get this without upgrading. The first now installs the exact version in `packageManager: "nub@x.y.z"` when `nub-version` isn't set ([#1350](https://github.com/nubjs/nub/pull/1350)). The second now caches projects whose only lockfile is `nub.lock`, and on self-hosted runners it needs Actions Runner 2.327.1 or newer ([#1258](https://github.com/nubjs/nub/pull/1258)).
+
+The [full release notes](https://github.com/nubjs/nub/releases/tag/v0.11.8) list every change in this release.
+
+## Get started
+
+<GetStarted />
