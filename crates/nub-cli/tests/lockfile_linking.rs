@@ -6541,7 +6541,7 @@ fn an_audit_fix_updates_a_dependency_npm_cannot_override() {
 /// A fix replaces a version by one its consumers can use: the newest patched
 /// release of the same line, not of the package. Two lines get a fix each, but
 /// under Bun, which has no selector for a line. A fix that would lower a copy
-/// nothing is wrong with is not written.
+/// nothing is wrong with is not written, and the advisory counts as left.
 #[test]
 fn an_audit_fix_stays_in_the_line_it_replaces() {
     let lib = |spec, vulnerable| Package {
@@ -6616,7 +6616,15 @@ fn an_audit_fix_stays_in_the_line_it_replaces() {
         }
         project.write("package.json", &manifest.to_string());
         project.nub(&["install", "--no-frozen-lockfile"]);
-        project.nub(&["audit", "--fix"]);
+        if overrides.is_null() {
+            let told = project.nub_fails(&["audit", "--fix"]);
+            assert!(
+                told.contains("0 vulnerabilities fixed, 1 remain."),
+                "{told}"
+            );
+        } else {
+            project.nub(&["audit", "--fix"]);
+        }
         let manifest = std::fs::read_to_string(project.dir.join("package.json")).unwrap();
         let manifest: Value = serde_json::from_str(&manifest).unwrap();
         let written = manifest

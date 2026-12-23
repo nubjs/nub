@@ -329,9 +329,6 @@ pub async fn run(args: AuditArgs) -> miette::Result<Option<i32>> {
                     return Ok(None);
                 }
                 render_fix_remaining(&selected, &remaining);
-                eprintln!(
-                    "\nnpm refuses an override of a package that package.json depends on. The ranges that ask for these have to change."
-                );
                 return Ok(Some(1));
             }
         }
@@ -647,7 +644,9 @@ fn is_local_folder(pkg: &aube_lockfile::LockedPackage) -> bool {
 }
 
 /// Write overrides that force a patched version, and return the advisories left
-/// that only `package.json` can fix.
+/// where one that would do it can't be used: npm refuses it, or it would lower
+/// another copy. As in pnpm a package without a patched version is no failure of
+/// its own.
 async fn write_fix_overrides(
     cwd: &std::path::Path,
     manifest: &aube_manifest::PackageJson,
@@ -667,6 +666,8 @@ async fn write_fix_overrides(
     let mut fixes = OverrideMap::new();
     let mut patched = 0;
     let mut declared = Vec::new();
+    let mut unpatched = Vec::new();
+    let mut left = Vec::new();
     for (name, ranges) in vulnerable_ranges_by_name(rows) {
         let packument = client
             .fetch_packument_cached(&name, &cache_dir)
@@ -681,6 +682,7 @@ async fn write_fix_overrides(
         let mut found = fixes_by_selector(&name, &packument, &ranges, &installed, by_line);
         if found.is_empty() {
             eprintln!("warn: no patched version found for {name}");
+            unpatched.push(name);
             continue;
         }
         if is_npm && overrides_declared_dependency(manifest, &name, &found) {
@@ -692,11 +694,24 @@ async fn write_fix_overrides(
         };
         if found.values().any(lowers) {
             let requests = requests_for(&name, graph, client, &cache_dir).await;
-            for (selector, fix, version) in drop_lowering(&name, &mut found, &requests) {
+            let dropped = drop_lowering(&name, &mut found, &requests);
+            for (selector, fix, version) in &dropped {
                 eprintln!(
                     "warn: {name} is not fixed: `{selector}: {fix}` would also replace {version}"
                 );
             }
+            let stays = |version: &Version| {
+                let of_line = format!("{name}@{}", line(version));
+                let mut selectors = dropped.iter().map(|(selector, ..)| selector);
+                selectors.any(|selector| *selector == name || *selector == of_line)
+            };
+            left.extend(rows.iter().filter(|row| {
+                let range = std::slice::from_ref(&row.vulnerable_versions);
+                row.name == name
+                    && installed.iter().any(|version| {
+                        stays(version) && version_is_vulnerable(&version.to_string(), range)
+                    })
+            }));
         }
         patched += usize::from(!found.is_empty());
         fixes.extend(found);
@@ -716,16 +731,29 @@ async fn write_fix_overrides(
     } else if declared.is_empty() {
         eprintln!("No audit fixes available.");
     }
-    if declared.is_empty() {
-        return Ok(Vec::new());
+    let named = |names: &[String]| -> Vec<Row> {
+        let named = rows.iter().filter(|row| names.contains(&row.name));
+        named.cloned().collect()
+    };
+    let mut remaining: Vec<Row> = left.into_iter().cloned().collect();
+    if !declared.is_empty() {
+        let rows = named(&declared);
+        // npm raises what `package.json` pins only with `--force`.
+        let pinned =
+            write_fix_lockfile_update(cwd, manifest, graph, filter, no_optional, &rows, false)
+                .await?;
+        let names: BTreeSet<_> = pinned.iter().map(|row| &row.name).collect();
+        for name in names {
+            eprintln!(
+                "warn: {name} is not fixed: npm refuses an override of what package.json depends on, so the range there has to change"
+            );
+        }
+        remaining.extend(pinned);
     }
-    let rows: Vec<Row> = rows
-        .iter()
-        .filter(|row| declared.contains(&row.name))
-        .cloned()
-        .collect();
-    // npm raises what `package.json` pins only with `--force`.
-    write_fix_lockfile_update(cwd, manifest, graph, filter, no_optional, &rows, false).await
+    if !remaining.is_empty() {
+        remaining.extend(named(&unpatched));
+    }
+    Ok(remaining)
 }
 
 /// Whether one of `fixes` changes what npm's root project itself asks of `name`.
