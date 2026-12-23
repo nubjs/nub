@@ -501,7 +501,7 @@ fn a_packed_folder_says_where_its_package_is() {
     let ui = ctx.project.join("ui");
     std::fs::create_dir_all(ui.join("dist")).unwrap();
     let project = serde_json::json!({
-        "name": "@acme/ui", "version": "1.0.0", "publishConfig": { "directory": "dist" },
+        "name": "@acme/ui", "version": "0.0.0", "publishConfig": { "directory": "dist" },
     });
     std::fs::write(ui.join("package.json"), project.to_string()).unwrap();
     let packed = |registry: &str| {

@@ -576,9 +576,9 @@ pub(super) fn build(
         // Unix and vice versa. `Path::display()` honors the host
         // separator, so it would leak `\` into the YAML.
         let is_jsr_registry_pkg = pkg.registry_name().starts_with("@jsr/");
-        // The key of a package from a named registry says where to look, so only an
-        // address that can't be told from there is left to record.
-        let is_told_by_its_key = pkg.named_registry().is_some_and(|alias| {
+        // The key of a package from a named registry says where to look, so any other
+        // address is recorded, whatever it looks like.
+        let is_told_by_its_key = pkg.named_registry().map(|alias| {
             let Some(address) = &pkg.tarball_url else {
                 return true;
             };
@@ -590,21 +590,25 @@ pub(super) fn build(
         });
         let preserve_tarball_url = graph.settings.lockfile_include_tarball_url
             || is_jsr_registry_pkg
-            || !is_told_by_its_key
-                // A pnpm `namedRegistries` package resolved to a non-default host:
-                // the derivable `/-/…tgz` shape would reconstruct against the wrong
-                // (default) registry, so the URL must be persisted verbatim.
-                && (pkg.force_tarball_url
-                    || pkg
-                        .extra_meta
-                        .get(crate::EXTRA_PRESERVE_TARBALL_URL)
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false)
-                    || registry_tarball_url_is_not_derivable(
-                        pkg.registry_name(),
-                        &pkg.version,
-                        pkg.tarball_url.as_deref(),
-                    ));
+            || is_told_by_its_key.map_or_else(
+                || {
+                    // A pnpm `namedRegistries` package resolved to a non-default host:
+                    // the derivable `/-/…tgz` shape would reconstruct against the wrong
+                    // (default) registry, so the URL must be persisted verbatim.
+                    pkg.force_tarball_url
+                        || pkg
+                            .extra_meta
+                            .get(crate::EXTRA_PRESERVE_TARBALL_URL)
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false)
+                        || registry_tarball_url_is_not_derivable(
+                            pkg.registry_name(),
+                            &pkg.version,
+                            pkg.tarball_url.as_deref(),
+                        )
+                },
+                |is_told| !is_told,
+            );
         debug_assert!(
             !is_jsr_registry_pkg || pkg.tarball_url.is_some(),
             "JSR packages must preserve dist.tarball for cold lockfile installs"

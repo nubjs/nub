@@ -107,7 +107,9 @@ impl LockfileGraph {
                     .iter()
                     .find_map(|s| s.pick(&rules, name, spec, range, above))
                     .unwrap_or(range);
-                if !self.admits(dep, range, importer, projects, kind) {
+                let recorded = was.clone().find(|was| was.name == *name);
+                let recorded = recorded.and_then(|was| was.specifier.as_deref());
+                if !self.admits(dep, range, recorded, importer, projects, kind) {
                     let locked = self.packages.get(&dep.dep_path);
                     let locked = locked.map_or("nothing", |package| package.version.as_str());
                     return stale(
@@ -190,11 +192,13 @@ impl LockfileGraph {
     }
 
     /// Whether `range`, declared by the project at `importer`, admits the package
-    /// the lockfile places for `dep`: Arborist's `depValid`.
+    /// the lockfile places for `dep`: Arborist's `depValid`. `recorded` is what the
+    /// lockfile says that the project declared.
     fn admits(
         &self,
         dep: &DirectDep,
         range: &str,
+        recorded: Option<&str>,
         importer: &str,
         projects: &[(String, PackageJson)],
         kind: LockfileKind,
@@ -225,21 +229,36 @@ impl LockfileGraph {
                         == normalize_dep_path(&path.to_string_lossy())
             });
         }
+        let npm = matches!(kind, LockfileKind::Npm | LockfileKind::NpmShrinkwrap);
         let project = match &package.local_source {
-            None => None,
             Some(LocalSource::RemoteTarball(tarball)) if tarball.url == range => return true,
+            Some(source @ LocalSource::Git(_)) if names_commit(source, range, recorded) => {
+                return true;
+            }
             Some(source @ LocalSource::Link(_)) => {
                 let path = normalize_dep_path(&source.path_posix());
                 projects.iter().find(|(importer, _)| *importer == path)
             }
-            // The lockfile may hold what another spelling of the source names,
-            // which only the package manager that fetched it can tell.
-            Some(LocalSource::Git(_) | LocalSource::RemoteTarball(_)) => return false,
-            Some(_) => None,
+            Some(_) if !npm => return false,
+            _ => None,
         };
         package.alias_of.is_none()
             && admits_version(package, range, project.map(|(_, manifest)| manifest), kind)
     }
+}
+
+/// Whether `range` names the commit `source` is locked at, by itself or as another
+/// spelling of what the project `recorded`. Any other branch or tag, and a recorded
+/// commit's branch, can lead elsewhere by now, which takes a fetch to tell.
+fn names_commit(source: &LocalSource, range: &str, recorded: Option<&str>) -> bool {
+    let Some(named) = crate::git_source_identity(range) else {
+        return false;
+    };
+    let locked = source.specifier();
+    [Some(locked.as_str()), recorded]
+        .into_iter()
+        .flatten()
+        .any(|spec| crate::git_source_identity(spec).as_ref() == Some(&named))
 }
 
 /// Whether `package` has `name` as an optional peer, and as nothing else.
@@ -249,7 +268,8 @@ fn is_optional_peer(package: &LockedPackage, name: &str) -> bool {
 }
 
 /// `semver.satisfies` as npm reads a dependency's range, `project` being the
-/// workspace project `package` links to, whose version is the one on disk.
+/// workspace project `package` links to, whose version is the one on disk. npm asks
+/// nothing about where the package came from.
 fn admits_version(
     package: &LockedPackage,
     range: &str,
@@ -268,10 +288,14 @@ fn admits_version(
     };
     match aube_semver::parse_range(range) {
         Ok(range) => range.satisfies_str(version),
-        // A tag. npm takes any copy that came from the registry; Bun looks the tag
-        // up again, which a frozen install that trusts its lockfile does not.
+        // npm takes any package that has an address for a tag; Bun looks the tag up
+        // again, which a frozen install that trusts its lockfile does not.
         Err(_) => {
-            package.local_source.is_none()
+            aube_util::pkg::is_tag_name(range)
+                && matches!(
+                    package.local_source,
+                    None | Some(LocalSource::RemoteTarball(_))
+                )
                 && matches!(kind, LockfileKind::Npm | LockfileKind::NpmShrinkwrap)
         }
     }
@@ -458,6 +482,101 @@ mod tests {
                 Some("pkgs/two is in the workspace but not in the lockfile"),
                 "{kind:?}"
             );
+        }
+    }
+
+    /// npm compares a range with the locked version alone, a tag with nothing, and any
+    /// other source with the one the package came from.
+    #[test]
+    fn an_npm_dependency_from_another_source_is_refused() {
+        let registry = "https://registry.npmjs.org/lib/-/lib-1.5.0.tgz";
+        let archive = "https://example.com/lib-1.5.0.tgz";
+        let commit = "a".repeat(40);
+        let git = format!("git+ssh://git@github.com/acme/lib.git#{commit}");
+        let pinned = format!("acme/lib#{commit}");
+        for (resolved, recorded, declared, refused) in [
+            (registry, "^1.0.0", "latest", false),
+            (registry, "^1.0.0", "1.5.O", false),
+            (registry, "^1.0.0", "^1.5.O", true),
+            (registry, "^1.0.0", registry, false),
+            (registry, "^1.0.0", archive, true),
+            (registry, "^1.0.0", "acme/lib", true),
+            (registry, "^1.0.0", "github:acme/lib", true),
+            (
+                registry,
+                "^1.0.0",
+                "git+ssh://git@example.com/lib.git",
+                true,
+            ),
+            (registry, "^1.0.0", "file:./lib", true),
+            (registry, "^1.0.0", "./lib-1.5.0.tgz", true),
+            (archive, archive, "^1.0.0", false),
+            (archive, archive, "^2.0.0", true),
+            (archive, archive, "latest", false),
+            (archive, archive, "https://example.com/lib-1.6.0.tgz", true),
+            (&git, "acme/lib#main", "^1.0.0", false),
+            (&git, "acme/lib#main", "^2.0.0", true),
+            (&git, "acme/lib#main", "latest", true),
+            (&git, "acme/lib#main", "github:acme/lib#main", false),
+            (&git, "acme/lib#main", &pinned, false),
+            (&git, "acme/lib#main", "acme/lib#next", true),
+            (&git, "acme/lib#main", "acme/other#main", true),
+            (&git, &pinned, "acme/lib#main", true),
+        ] {
+            let lock = NPM.replacen("^1.0.0", recorded, 1).replace(
+                "sha512-lib==\"",
+                &format!("sha512-lib==\", \"resolved\": \"{resolved}\""),
+            );
+            let root = json!({
+                "name": "root",
+                "workspaces": ["pkgs/*"],
+                "dependencies": { "lib": declared },
+                "devDependencies": { "tool": "^1.0.0" },
+            });
+            let got = refusal(LockfileKind::Npm, &lock, &[(".", root)]);
+            assert_eq!(got.is_some(), refused, "{recorded} to {declared}: {got:?}");
+        }
+    }
+
+    /// Bun compares the source as well, whatever the version. A spec that names the
+    /// locked commit is the one change that needs no look at the repository.
+    #[test]
+    fn a_bun_dependency_from_another_source_is_refused() {
+        let commit = "a".repeat(40);
+        let registry =
+            r#"["lib@1.5.0", "", { "dependencies": { "deep": "^1.0.0" } }, "sha512-lib=="]"#;
+        let git = format!(
+            r#"["lib@git+ssh://git@github.com/acme/lib.git#{commit}", {{ "dependencies": {{ "deep": "^1.0.0" }} }}, "{commit}"]"#
+        );
+        let folder = r#"["lib@file:lib", { "dependencies": { "deep": "^1.0.0" } }]"#;
+        let pinned = format!("acme/lib#{commit}");
+        for (entry, recorded, declared, refused) in [
+            (registry, "^1.0.0", "latest", true),
+            (registry, "^1.0.0", "acme/lib", true),
+            (
+                registry,
+                "^1.0.0",
+                "https://example.com/lib-1.5.0.tgz",
+                true,
+            ),
+            (&git, "acme/lib#main", "^1.0.0", true),
+            (&git, "acme/lib#main", "*", true),
+            (&git, "acme/lib#main", &pinned, false),
+            (&git, "acme/lib#main", "acme/lib#next", true),
+            (&git, &pinned, "acme/lib#main", true),
+            (folder, "file:./lib", "*", true),
+            (folder, "file:./lib", "file:lib", false),
+        ] {
+            let lock = BUN.replacen("^1.0.0", recorded, 1);
+            let lock = lock.replace(registry, entry);
+            let root = json!({
+                "name": "root",
+                "workspaces": ["pkgs/*"],
+                "dependencies": { "lib": declared },
+                "devDependencies": { "tool": "^1.0.0" },
+            });
+            let got = refusal(LockfileKind::Bun, &lock, &[(".", root)]);
+            assert_eq!(got.is_some(), refused, "{recorded} to {declared}: {got:?}");
         }
     }
 

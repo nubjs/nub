@@ -3051,6 +3051,38 @@ fn an_override_can_name_a_bare_path() {
     }
 }
 
+/// A login in `resolved` says how to reach the archive and not which one it is,
+/// so npm installs such an entry. An address of another archive is refused, and
+/// the message leaves the login out.
+#[test]
+fn a_login_in_a_locked_address_does_not_make_it_another_address() {
+    let registry = Registry::start(&[Package {
+        spec: "dep@1.0.0",
+        source: "module.exports = 'dep'",
+        ..Default::default()
+    }]);
+    let project = registry.project();
+    project.write(
+        "package.json",
+        r#"{"name":"app","version":"1.0.0","dependencies":{"dep":"1.0.0"}}"#,
+    );
+    let lockfile = registry
+        .lockfile(LockfileKind::Npm, &["dep@1.0.0"], &["dep@1.0.0"])
+        .replace("http://", "http://reader:hunter2@");
+
+    project.write(
+        "package-lock.json",
+        &lockfile.replace("/dep/-/", "/other/-/"),
+    );
+    let refused = project.nub_fails(&["install", "--frozen-lockfile"]);
+    assert!(refused.contains("TARBALL_URL_MISMATCH"), "{refused}");
+    assert!(!refused.contains("hunter2"), "{refused}");
+
+    project.write("package-lock.json", &lockfile);
+    project.nub(&["install", "--frozen-lockfile"]);
+    assert_eq!(project.load("dep"), "dep");
+}
+
 /// A yarn.lock written before Yarn 1.10 records no `integrity`, and Yarn 1
 /// checks such a tarball against the SHA-1 after `#` in `resolved`. With
 /// neither, the tarball goes in unchecked, and the warning names the lockfile.
@@ -4427,14 +4459,21 @@ fn a_switch_from_bun_to_npm_records_what_each_project_is() {
             ..Default::default()
         },
     ]);
-    let member = json!({ "version": "3.0.0", "peerDependencies": { "leaf": "2" } });
-    let root = registry.workspace("bun@1.5.0", &json!({}), &[("member", member.clone())]);
+    let peers = json!({
+        "peerDependencies": { "leaf": "2", "other": "1" },
+        "peerDependenciesMeta": { "other": { "optional": true } },
+    });
+    let mut member = peers.clone();
+    member["version"] = "3.0.0".into();
+    let root = registry.workspace("bun@1.5.0", &peers, &[("member", member.clone())]);
     root.nub(&["install"]);
     root.nub(&["pm", "use", "npm@11.21.3"]);
     let lockfile: Value = serde_json::from_str(&root.read("package-lock.json")).unwrap();
-    let recorded = &lockfile["packages"]["packages/member"];
-    for field in ["version", "peerDependencies"] {
-        assert_eq!(recorded[field], member[field], "{recorded}");
+    for (path, own) in [("", &peers), ("packages/member", &member)] {
+        let recorded = &lockfile["packages"][path];
+        for (field, value) in own.as_object().unwrap() {
+            assert_eq!(&recorded[field], value, "{recorded}");
+        }
     }
 }
 
@@ -5305,6 +5344,33 @@ fn a_yarn_berry_dependency_repeated_as_a_dev_dependency_installs_under_the_dev_r
     project.write(".yarnrc.yml", "nodeLinker: node-modules\n");
     project.nub(&["install", "--frozen-lockfile"]);
     assert_eq!(project.load("child"), "child 1.0.0");
+}
+
+/// `yarn.lock` says nothing about `packageExtensions`, so the next install has to see
+/// for itself that they changed.
+#[test]
+fn a_package_extension_added_to_a_yarn_project_reaches_node_modules() {
+    let specs = ["extra@1.0.0", "lib@1.0.0"];
+    let registry = Registry::start(&specs.map(|spec| Package {
+        spec,
+        ..Default::default()
+    }));
+    let project = registry.project();
+    let manifest = json!({
+        "name": "app", "version": "1.0.0", "private": true, "dependencies": ranges(&specs),
+    });
+    project.write("package.json", &manifest.to_string());
+    let lockfile = registry.lockfile(LockfileKind::YarnBerry, &specs, &specs);
+    project.write("yarn.lock", &lockfile);
+    let settings = "nodeLinker: node-modules\n";
+    project.write(".yarnrc.yml", settings);
+    project.nub(&["install"]);
+    let linked = project.entry("lib@1.0.0/node_modules/extra/package.json");
+    assert!(!linked.exists());
+    let extended = "packageExtensions:\n  \"lib@*\":\n    dependencies:\n      extra: 1.0.0\n";
+    project.write(".yarnrc.yml", &format!("{settings}{extended}"));
+    project.nub(&["install"]);
+    assert!(linked.exists(), "{:?}", project.tree());
 }
 
 /// `wrap` declares no peers, and `lib` below it renders with the `react` of whoever
@@ -7370,6 +7436,40 @@ fn a_patch_is_edited_in_the_directory_the_user_names() {
     assert!(read("next/index.js").contains("patched"));
 }
 
+/// `patch-commit` is often run where the edits are made. The nearest `package.json`
+/// there is the package's own, so the project is the one that `patch` was run in, with
+/// its own settings. A clean install between the two deletes nothing the commit needs.
+#[test]
+fn a_patch_is_committed_from_inside_its_edit_directory() {
+    let registry = Registry::start(&[Package {
+        spec: "x@1.0.0",
+        source: "module.exports = 'original';",
+        ..Default::default()
+    }]);
+    for (manager, settings) in [
+        ("", "package.json"),
+        ("pnpm@11.29.1", "pnpm-workspace.yaml"),
+    ] {
+        let project = registry.project();
+        project.depend(manager, &["x"]);
+        project.nub_outside_ci(&["install"]);
+        project.nub(&["patch", "x@1.0.0", "--edit-dir", "work/x"]);
+        project.write("work/x/index.js", "module.exports = 'patched';");
+        project.nub(&["ci"]);
+        let edits = Project {
+            dir: project.dir.join("work/x"),
+            home: project.home.clone(),
+        };
+        edits.nub_outside_ci(&["patch-commit", "."]);
+        assert_eq!(project.load("x"), "patched", "{manager}");
+        let settings = project.read(settings);
+        assert!(
+            settings.contains("patches/x@1.0.0.patch"),
+            "{manager}: {settings}"
+        );
+    }
+}
+
 /// Nub 0.11.8 and earlier kept everything in the directory the user names, as
 /// `<dir>/user`, `<dir>/source` and a state file. Such a patch can still be
 /// committed, and nothing in the directory is deleted.
@@ -8835,6 +8935,47 @@ fn a_git_dependency_is_prepared_under_its_own_settings() {
     assert!(error.contains("NO_MATURE_MATCHING_VERSION"), "{error}");
 }
 
+/// The scripts that pack a checkout come after its install. They find what `prepare`
+/// finds: the same `node`, and the settings that Nub puts in a script's environment.
+#[test]
+fn a_git_dependencys_publishing_scripts_run_as_its_prepare_does() {
+    let registry = Registry::start(&[]);
+    let record = r#"
+const { env } = process, fs = require('fs'), path = require('path');
+const dirs = env.PATH.split(path.delimiter);
+const node = dirs.find((dir) => ['node', 'node.exe', 'node.cmd'].some((file) => fs.existsSync(path.join(dir, file))));
+const found = [node, env.npm_node_execpath, env.NODE_OPTIONS, env.npm_config_registry, env.npm_command];
+fs.appendFileSync('found.jsonl', JSON.stringify([env.npm_lifecycle_event, ...found]) + '\n');
+"#;
+    let index = r#"
+const lines = require('fs').readFileSync(__dirname + '/found.jsonl', 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+const environments = new Set(lines.map(([, ...found]) => JSON.stringify(found)));
+module.exports = lines.map(([event]) => event).join(', ') + ' in ' + (environments.size === 1 ? 'one environment' : [...environments].join(' or '));
+"#;
+    let run = "node record.cjs";
+    let manifest = json!({
+        "name": "prep", "version": "1.0.0", "packageManager": "pnpm@10.34.10",
+        "scripts": { "prepare": run, "prepublish": run, "prepack": run, "publish": run },
+    });
+    let files = [
+        ("package.json", &*manifest.to_string()),
+        ("record.cjs", record),
+        ("index.js", index),
+    ];
+    let url = registry.repository("prep", &files);
+    let project = registry.project();
+    let manifest = json!({
+        "name": "app", "dependencies": { "prep": url },
+        "allowScripts": { format!("prep@{url}"): true },
+    });
+    project.write("package.json", &manifest.to_string());
+    project.nub(&["install", "--no-frozen-lockfile"]);
+    assert_eq!(
+        project.load("prep"),
+        "prepare, prepublish, prepack, publish in one environment"
+    );
+}
+
 /// npm and pnpm 10 hand a project's settings to the install that prepares a git
 /// dependency, ahead of the ones in the checkout. pnpm 11 and 12 hand on none.
 #[test]
@@ -9678,13 +9819,14 @@ fn a_dependency_moved_to_a_named_registry_leaves_its_locked_package() {
 /// 0.11.6 left out.
 #[test]
 fn a_named_registry_may_hand_out_the_default_registrys_addresses() {
-    let public = Registry::start(&[Package {
-        spec: "tool@1.0.0",
+    let package = |spec| Package {
+        spec,
         ..Default::default()
-    }]);
+    };
+    let public = Registry::start(&[package("tool@1.0.0"), package("other@1.0.0")]);
     let project = public.project();
     let manifest = json!({ "name": "app", "packageManager": "pnpm@11.29.1",
-        "dependencies": { "tool": "mirror:^1.0.0" } });
+        "dependencies": { "other": "1.0.0", "tool": "mirror:^1.0.0" } });
     project.write("package.json", &manifest.to_string());
     let mirror = public.url.replace("127.0.0.1", "localhost");
     let yaml = format!("namedRegistries:\n  mirror: {mirror}\n");
@@ -9699,6 +9841,18 @@ fn a_named_registry_may_hand_out_the_default_registrys_addresses() {
         project.nub(&["install", "--frozen-lockfile"]);
         assert!(project.dir.join("node_modules/tool/index.js").exists());
     }
+
+    // The next change of the file still has the address, though it looks like one that
+    // the package's name and version tell.
+    project.write("pnpm-lock.yaml", &lockfile);
+    project.nub_outside_ci(&["remove", "other"]);
+    let after = project.read("pnpm-lock.yaml");
+    let (address, _) = address.split_once('}').unwrap();
+    assert!(!after.contains("other"), "{after}");
+    assert!(
+        after.contains(&format!(", tarball: {address}}}")),
+        "{after}"
+    );
 }
 
 /// A project's `tool` from its own registry, a second one from another registry, and
@@ -9811,18 +9965,14 @@ fn one_name_and_version_can_come_from_three_registries() {
     }
 }
 
-/// Only pnpm's lockfile can name a registry. The others have the address of the archive,
-/// and one package for a name and version.
+/// Only a pnpm project can name a registry. Nub's own lockfile has the address of the
+/// archive, and one package for a name and version. No other package manager can read
+/// the range, so there is no switch to one.
 #[test]
-fn a_package_of_a_named_registry_keeps_its_address_in_another_format() {
+fn a_switch_from_pnpm_keeps_or_refuses_a_package_of_a_named_registry() {
     let package = |spec, source| Package {
         spec,
         source,
-        ..Default::default()
-    };
-    let manager = |spec| Package {
-        spec,
-        runs: true,
         ..Default::default()
     };
     let public = Registry::start(&[
@@ -9836,42 +9986,38 @@ fn a_package_of_a_named_registry_keeps_its_address_in_another_format() {
             dependencies: &["tool@1.0.0"],
             ..package("same@1.0.0", "module.exports = require('tool');")
         },
-        manager("npm@11.21.3"),
-        manager("bun@1.3.0"),
-        manager("yarn@1.22.22"),
     ]);
     let own = Registry::start(&[package("tool@1.0.0", "module.exports = 'own';")]);
-    let address = format!("{}tool/-/tool-1.0.0.tgz", own.url);
+    let project = public.project();
+    let manifest = json!({ "name": "app", "packageManager": "pnpm@11.29.1",
+        "dependencies": { "tool": "work:^1.0.0", "wants": "1.0.0", "same": "1.0.0" } });
+    project.write("package.json", &manifest.to_string());
+    let yaml = format!("namedRegistries:\n  work: {}\n", own.url);
+    project.write("pnpm-workspace.yaml", &yaml);
+    project.nub(&["install", "--lockfile-only"]);
+    let files = ["package.json", "pnpm-workspace.yaml", "pnpm-lock.yaml"];
+    let before = files.map(|file| project.read(file));
     for (target, lockfile) in [
-        ("nub", "nub.lock"),
         ("npm@11.21.3", "package-lock.json"),
         ("bun@1.3.0", "bun.lock"),
         ("yarn@1.22.22", "yarn.lock"),
     ] {
-        let project = public.project();
-        let manifest = json!({ "name": "app", "packageManager": "pnpm@11.29.1",
-            "dependencies": { "tool": "work:^1.0.0", "wants": "1.0.0", "same": "1.0.0" } });
-        project.write("package.json", &manifest.to_string());
-        let yaml = format!("namedRegistries:\n  work: {}\n", own.url);
-        project.write("pnpm-workspace.yaml", &yaml);
-        project.nub(&["install", "--lockfile-only"]);
-        let said = project.nub_outside_ci(&["pm", "use", target]);
-        assert!(
-            said.contains("WARN_NUB_NAMED_REGISTRIES_MERGED"),
-            "{target}:\n{said}"
-        );
-        let converted = project.read(lockfile);
-        assert!(converted.contains(&address), "{target}:\n{converted}");
-        let named = converted.replace("work:^1.0.0", "").contains("work:");
-        assert!(!named, "{target}:\n{converted}");
-        if lockfile == "yarn.lock" {
-            // It has the specifiers too, and Nub refuses `work:` there.
-            continue;
-        }
-        project.nub(&["install", "--frozen-lockfile"]);
-        for (name, gets) in [("tool", "own"), ("wants", "public"), ("same", "own")] {
-            assert_eq!(project.load(name), gets, "{target}: {name}");
-        }
+        let said = one_line(&project.nub_fails(&["pm", "use", target]));
+        assert!(said.contains("`tool` from `work`"), "{target}:\n{said}");
+        assert_eq!(files.map(|file| project.read(file)), before, "{target}");
+        assert!(!project.dir.join(lockfile).exists(), "{target}");
+    }
+
+    let said = project.nub_outside_ci(&["pm", "use", "nub"]);
+    assert!(said.contains("WARN_NUB_NAMED_REGISTRIES_MERGED"), "{said}");
+    let converted = project.read("nub.lock");
+    let address = format!("{}tool/-/tool-1.0.0.tgz", own.url);
+    assert!(converted.contains(&address), "{converted}");
+    let named = converted.replace("work:^1.0.0", "").contains("work:");
+    assert!(!named, "{converted}");
+    project.nub(&["install", "--frozen-lockfile"]);
+    for (name, gets) in [("tool", "own"), ("wants", "public"), ("same", "own")] {
+        assert_eq!(project.load(name), gets, "{name}");
     }
 }
 
@@ -13784,6 +13930,11 @@ fn a_frozen_lockfile_keeps_its_packages() {
 #[test]
 fn what_counts_as_ci_goes_by_the_projects_package_manager() {
     let registry = two_releases_of_each();
+    // A test build downloads packages on GitHub's runners only while `GITHUB_ACTIONS`
+    // is set, so the store has them before the installs below drop it.
+    let packages = registry.project();
+    packages.depend("", &["left", "deep"]);
+    packages.nub_outside_ci(&["install"]);
     let (pnpm, azure) = ("pnpm@11.29.1", ("TF_BUILD", "True"));
     for (manager, set, in_ci) in [
         ("", &[][..], false),

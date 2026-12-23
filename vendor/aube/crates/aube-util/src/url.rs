@@ -67,6 +67,18 @@ pub fn registry_share(url: &str, registry: &str) -> Option<usize> {
     (rest.is_empty() || rest.starts_with('/')).then_some(root.len())
 }
 
+/// Whether two registries that a configuration spells are one: the scheme and the host in
+/// either case, with or without the last slash.
+pub fn is_same_registry(left: &str, right: &str) -> bool {
+    let key = |url: &str| {
+        let mut url = reqwest::Url::parse(url).ok()?;
+        let path = format!("{}/", url.path().trim_end_matches('/'));
+        url.set_path(&path);
+        Some(url)
+    };
+    left == right || key(left).is_some_and(|left| Some(left) == key(right))
+}
+
 /// The address that npm derives for the archive of a package:
 /// `{registry}/{name}/-/{name without its scope}-{version}.tgz`.
 pub fn registry_tarball(registry: &str, name: &str, version: &str) -> String {

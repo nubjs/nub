@@ -15,12 +15,14 @@
 //! repository, which none of them can install, and one to npm or yarn v1 of
 //! [a project they can't read](refuse_unreadable_project).
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use aube_lockfile::{LockfileGraph, LockfileKind};
 use aube_util::NamedRegistries;
 use aube_util::pkg::{NpmSpec, parse_npm_spec};
+use aube_util::url::is_same_registry;
 
 /// Nub's own lockfile name under nub identity (the two-mode model): the
 /// engine's canonical-lockfile slot under nub's own basename — `nub.lock`,
@@ -595,8 +597,9 @@ fn git_directory_package(graph: &LockfileGraph) -> Option<String> {
 
 /// Reject a conversion for a package manager that can't install `graph`, before the
 /// manifest is touched. None can install a package whose registry has no address. npm,
-/// yarn and bun can't install a [`git_directory_package`]. No target gets a repository's
-/// root for a dependency that asks for a package in it by its workspace name.
+/// yarn and bun can't install a [`git_directory_package`], and can't read a range that
+/// names a registry. No target gets a repository's root for a dependency that asks for a
+/// package in it by its workspace name.
 fn refuse_unconvertible(root: &Path, target: &str, graph: &LockfileGraph) -> Result<()> {
     aube_resolver::refuse_locked_git_workspace_names(graph, root)?;
     let registries = &aube_util::engine_context().named_registries;
@@ -607,9 +610,31 @@ fn refuse_unconvertible(root: &Path, target: &str, graph: &LockfileGraph) -> Res
         };
         bail!("{error}");
     }
-    if !matches!(target, "pnpm" | "nub")
-        && let Some(pkg) = git_directory_package(graph)
-    {
+    if matches!(target, "pnpm" | "nub") {
+        return Ok(());
+    }
+    // A scope can lead to a named registry too, and the others read that.
+    let config = aube_registry::config::NpmConfig::load(root);
+    let needs_name = graph.packages.values().filter_map(|pkg| {
+        let registry = registries.get(pkg.named_registry()?)?;
+        let configured = config.registry_for(pkg.registry_name());
+        (!is_same_registry(&registry.url, configured)).then_some((&*pkg.name, registry.clone()))
+    });
+    let asked = graph.asked_packages(registries);
+    let asked = asked.iter().map(|it| (it.dependency, it.registry.clone()));
+    let named: BTreeMap<&str, _> = needs_name.chain(asked).collect();
+    if !named.is_empty() {
+        let named: Vec<String> = (named.iter())
+            .map(|(name, registry)| format!("`{name}` from `{}`", registry.alias))
+            .collect();
+        bail!(
+            "only pnpm knows a registry by a name, and this project gets {} that way. \
+             Depend on the address of the archive, or on a scope that `.npmrc` sends to \
+             that registry, before `nub pm use {target}`, or stay with pnpm.",
+            named.join(", ")
+        );
+    }
+    if let Some(pkg) = git_directory_package(graph) {
         bail!(
             "{target} can't install a directory inside a git repository from its \
              lockfile, and this project depends on one (`{pkg}`). Depend on a \
