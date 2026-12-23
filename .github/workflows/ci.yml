@@ -1460,6 +1460,14 @@ jobs:
           cargo build -p nub-cli
           tests/brand-sweep/run.sh target/debug/nub
 
+      # What a store prune removes and keeps, over real installs in a sandboxed HOME.
+      # One leg is enough: the rules are OS- and Node-version-independent.
+      - name: Store prune sweep
+        if: matrix.part != 'compile' && matrix.os == 'ubuntu-latest' && matrix.node == '24'
+        run: |
+          cargo build -p nub-cli
+          tests/store-prune/run-prune-sweep.sh target/debug/nub
+
       # globalThis brand-boundary sweep for the RUNTIME: `nub <file>` must never put
       # a nub-named key on the user's globalThis, in the main realm OR a worker realm,
       # by enumerable OR own-property predicate. Regression guard for the floor-tier
