@@ -860,7 +860,8 @@ pub struct LockedPackage {
     /// Set on a package keyed by its source whose own version the lockfile
     /// leaves out. [`Self::version`] is then a stand-in, a reader's or Yarn's:
     /// read it through [`Self::recorded_version`] where the package's own is
-    /// meant.
+    /// meant. An address there has no credentials, since versions are printed
+    /// and saved: [`Self::local_source`] has the whole one.
     pub version_unrecorded: bool,
     /// `engines:` from the package's manifest, round-tripped through
     /// the lockfile so pnpm-style writers can emit the same flow-form
@@ -1040,10 +1041,7 @@ impl LockedPackage {
                         let target = link_from_importer(importer, &source.pnpm_path());
                         format!("link:{target}")
                     }
-                    _ => {
-                        let source = source.pnpm_specifier();
-                        aube_util::url::redact_query(&aube_util::url::without_login(&source))
-                    }
+                    _ => aube_util::url::without_credentials(&source.pnpm_specifier()),
                 })
             }
             _ => Cow::Borrowed(&self.version),
@@ -1380,6 +1378,67 @@ mod locked_package_tests {
             assert_eq!(linked.recorded_version(), None, "{text}");
             let listed = linked.version_label(".");
             assert!(!listed.starts_with("0.0.0"), "listed as {listed}: {text}");
+        }
+    }
+
+    /// A version is printed and saved. Where the lockfile has an address in place of
+    /// one, it is read without the credentials, and written back with them.
+    #[test]
+    fn an_address_in_place_of_a_version_has_no_credentials() {
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let git = format!("git+https://ci:secret@github.com/acme/dep#{commit}");
+        let tarball = "https://ci:secret@h.example/dep.tgz?token=secret";
+        let bun = |address: &str, tag: &str| {
+            format!(
+                r#"{{ "lockfileVersion": 1, "workspaces": {{ "": {{ "dependencies": {{ "dep": "{address}" }} }} }},
+                    "packages": {{ "dep": ["dep@{address}", {{}}{tag}] }} }}"#
+            )
+        };
+        // pnpm's reader gives a direct archive a placeholder, and one below another
+        // package its address.
+        let pnpm = format!(
+            "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      parent:\n        \
+             specifier: 1.0.0\n        version: 1.0.0\n\npackages:\n\n  dep@{tarball}:\n    \
+             resolution: {{integrity: sha512-dep, tarball: {tarball}}}\n\n  parent@1.0.0:\n    \
+             resolution: {{integrity: sha512-parent}}\n\nsnapshots:\n\n  dep@{tarball}: {{}}\n\n  \
+             parent@1.0.0:\n    dependencies:\n      dep: {tarball}\n"
+        );
+        let read_as = "https://h.example/dep.tgz?token=***".to_string();
+        for (kind, text, address, version) in [
+            (
+                LockfileKind::Bun,
+                bun(&git, &format!(r#", "{commit}""#)),
+                git.as_str(),
+                format!("git+https://github.com/acme/dep#{commit}"),
+            ),
+            (
+                LockfileKind::Bun,
+                bun(tarball, ""),
+                tarball,
+                read_as.clone(),
+            ),
+            (LockfileKind::Pnpm, pnpm, tarball, read_as),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join(kind.filename());
+            std::fs::write(&file, &text).unwrap();
+            let dependencies = match kind {
+                LockfileKind::Pnpm => serde_json::json!({ "parent": "1.0.0" }),
+                _ => serde_json::json!({ "dep": address }),
+            };
+            let manifest: aube_manifest::PackageJson =
+                serde_json::from_value(serde_json::json!({ "dependencies": dependencies }))
+                    .unwrap();
+            let graph = parse_lockfile(dir.path(), &manifest).unwrap();
+            let dep = graph.packages.values().find(|pkg| pkg.name == "dep");
+            let dep = dep.unwrap_or_else(|| panic!("no package in {text}"));
+            assert_eq!(dep.version, version, "{text}");
+            assert_eq!(dep.version_label("."), version, "{text}");
+
+            rewrite_lockfile_as(dir.path(), &graph, &manifest, kind).unwrap();
+            let written = std::fs::read_to_string(&file).unwrap();
+            let key = format!("dep@{address}");
+            assert!(written.contains(&key), "expected {key} in:\n{written}");
         }
     }
 

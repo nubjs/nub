@@ -15,6 +15,7 @@ use crate::{
 };
 use aube_util::named_registry::split_registry_version;
 use aube_util::path::normalize_lexical;
+use aube_util::url::without_credentials;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -882,7 +883,8 @@ pub(crate) fn parse_str(
         let version = recorded_version
             .or(named)
             .unwrap_or_else(|| match &local_source {
-                None | Some(LocalSource::RemoteTarball(_)) => version,
+                None => version,
+                Some(LocalSource::RemoteTarball(_)) => without_credentials(&version),
                 Some(_) => "0.0.0".to_string(),
             });
 

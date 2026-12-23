@@ -2,6 +2,7 @@ use super::projects::{self, Projects, ROOT};
 use crate::{DepType, Error, GitSource, LocalSource, LockedPackage, LockfileGraph};
 use aube_util::overrides::{OverrideMap, RangeMatching, Segment, bun_selector, target_name};
 use aube_util::path::normalize_dep_path;
+use aube_util::url::without_credentials;
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -372,8 +373,11 @@ pub(crate) fn render(
                 .find(|prefix| pkg.version.starts_with(**prefix))
                 .is_some_and(|prefix| *prefix != "github:" || github.is_some())
                 && pkg.version.ends_with(&directory);
-            let ident_tail = if recorded {
+            let ident_tail = if recorded && without_credentials(&git.url) == git.url {
                 pkg.version.clone()
+            } else if recorded {
+                // Only the source has a login that was read.
+                format!("git+{}#{commit}{directory}", git.url)
             } else if let Some(github) = github {
                 // bun pins GitHub idents to the SHORT (7-char) commit sha and
                 // silently skips the package on install when the ident

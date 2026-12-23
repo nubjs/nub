@@ -1,5 +1,6 @@
 use super::raw::RawBunWorkspace;
 use crate::{Error, GitSource, LocalSource, RemoteTarballSource};
+use aube_util::url::without_credentials;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -98,7 +99,7 @@ pub(super) fn classify_bun_ident(
     if is_git && let Some((url, committish, subpath)) = crate::parse_git_spec(spec) {
         return Ok((
             name,
-            raw_version.to_string(),
+            without_credentials(raw_version),
             Some(LocalSource::Git(GitSource {
                 url,
                 committish: committish.clone(),
@@ -117,7 +118,7 @@ pub(super) fn classify_bun_ident(
         // fields drift apart for the same entry.
         return Ok((
             name,
-            raw_version.to_string(),
+            without_credentials(raw_version),
             Some(LocalSource::RemoteTarball(RemoteTarballSource {
                 url: raw_version.to_string(),
                 integrity: integrity.map(str::to_string).unwrap_or_default(),

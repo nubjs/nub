@@ -30,6 +30,12 @@ pub fn without_login(url: &str) -> Cow<'_, str> {
     }
 }
 
+/// `url` with nothing in it that gives access: no login ([`without_login`]), and
+/// `***` for a token in the query.
+pub fn without_credentials(url: &str) -> String {
+    redact_query(&without_login(url))
+}
+
 /// The lowercased `host[:port]` key of a registry or tarball URL, or `None`
 /// when the string can't be parsed as a URL with a host. Userinfo
 /// (`user:pass@`) is dropped.
