@@ -11,7 +11,8 @@
     "x64"
   ],
   "files": [
-    "bin"
+    "bin",
+    "share"
   ],
   "libc": [
     "musl"
