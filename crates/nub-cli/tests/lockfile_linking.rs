@@ -2816,6 +2816,39 @@ impl Registry {
     fn locked_behind(&self, file: &str, manager: &str, names: &[&str]) -> (Project, String) {
         let project = self.project();
         project.depend(manager, names);
+        let lockfile = self.lock_behind(&project, file);
+        (project, lockfile)
+    }
+
+    /// A workspace whose root and members, in `packages/<name>`, add these fields
+    /// to their manifests.
+    fn workspace(&self, manager: &str, root: &Value, members: &[(&str, Value)]) -> Project {
+        let project = self.project();
+        let write = |file: &str, mut manifest: Value, fields: &Value| {
+            let fields = fields.as_object().unwrap().clone();
+            manifest.as_object_mut().unwrap().extend(fields);
+            project.write(file, &manifest.to_string());
+        };
+        let mut manifest = json!({ "name": "app", "version": "1.0.0", "private": true });
+        manifest["workspaces"] = json!(["packages/*"]);
+        if !manager.is_empty() {
+            manifest["packageManager"] = manager.into();
+        }
+        write("package.json", manifest, root);
+        if manager.starts_with("pnpm") {
+            project.write("pnpm-workspace.yaml", "packages: ['packages/*']\n");
+        }
+        for (name, fields) in members {
+            std::fs::create_dir_all(project.dir.join("packages").join(name)).unwrap();
+            let manifest = json!({ "name": name, "version": "1.0.0" });
+            write(&format!("packages/{name}/package.json"), manifest, fields);
+        }
+        project
+    }
+
+    /// Give `project` the lockfile it had when 1.0.0 was the only release of
+    /// everything.
+    fn lock_behind(&self, project: &Project, file: &str) -> String {
         project.nub(&["install"]);
         let mut lockfile = project.read(file);
         for (spec, integrity) in &self.integrity {
@@ -2827,11 +2860,18 @@ impl Registry {
         let lockfile = lockfile.replace("1.1.0", "1.0.0");
         std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
         project.write(file, &lockfile);
-        (project, lockfile)
+        lockfile
     }
 }
 
 impl Project {
+    fn member(&self, name: &str) -> Project {
+        Project {
+            dir: self.dir.join("packages").join(name),
+            home: self.home.clone(),
+        }
+    }
+
     fn depend(&self, manager: &str, names: &[&str]) {
         let ranges: Map<String, Value> = names
             .iter()
@@ -2875,10 +2915,6 @@ fn an_install_that_always_resolves_keeps_the_locked_versions() {
         project.nub(&["install", "--no-frozen-lockfile"]);
         assert_eq!(project.load("left"), "1.1.0", "{file}: a new dependency");
         assert_eq!(project.load("direct"), "1.0.0,1.0.0", "{file}: beside it");
-
-        project.nub(&["update"]);
-        let direct = project.load("direct");
-        assert!(direct.starts_with("1.1.0,"), "{file}: update: {direct}");
     }
 }
 
@@ -7260,4 +7296,254 @@ fn a_sibling_the_registry_lacks_is_named_with_the_setting_that_links_it() {
         &format!("{workspace}linkWorkspacePackages: true\n"),
     );
     project.nub(&["install"]);
+}
+
+/// What an update moves, as pnpm 11 and npm have it: everything within range,
+/// or what is named, wherever the project's tree has it.
+#[test]
+fn an_update_moves_indirect_dependencies_too() {
+    let registry = two_releases_of_each();
+    for (file, manager) in FORMATS {
+        for (args, direct, left) in [
+            ([].as_slice(), "1.1.0,1.1.0", "1.1.0"),
+            (&["--depth", "0"], "1.1.0,1.0.0", "1.1.0"),
+            (&["direct"], "1.1.0,1.0.0", "1.0.0"),
+            (&["direct", "--latest"], "1.1.0,1.1.0", "1.0.0"),
+            (&["deep"], "1.0.0,1.1.0", "1.0.0"),
+            (&["d*"], "1.1.0,1.1.0", "1.0.0"),
+            (&["!d*"], "1.0.0,1.0.0", "1.1.0"),
+        ] {
+            let (project, _) = registry.locked_behind(file, manager, &["direct", "left"]);
+            project.nub(&[&["update"], args].concat());
+            assert_eq!(project.load("direct"), direct, "{file} {args:?}");
+            assert_eq!(project.load("left"), left, "{file} {args:?}");
+        }
+    }
+}
+
+/// A version the project pins serves what depends on it too, as in a fresh
+/// install.
+#[test]
+fn an_update_shares_the_version_the_project_pins() {
+    let registry = two_releases_of_each();
+    for (file, manager) in FORMATS {
+        let project = registry.project();
+        project.depend(manager, &["direct", "deep"]);
+        let pinned = project
+            .read("package.json")
+            .replace(r#""deep":"^1.0.0""#, r#""deep":"1.0.0""#);
+        project.write("package.json", &pinned);
+        for args in [["update"].as_slice(), &["update", "deep", "direct"]] {
+            registry.lock_behind(&project, file);
+            project.nub(args);
+            assert_eq!(project.load("direct"), "1.1.0,1.0.0", "{file} {args:?}");
+        }
+    }
+}
+
+/// A peer that only the project itself asks for is a dependency like the others,
+/// but for its range, which stays.
+#[test]
+fn an_update_moves_the_peers_of_the_project() {
+    let registry = two_releases_of_each();
+    for (file, manager) in FORMATS {
+        for (args, versions) in [
+            (["update"].as_slice(), "1.1.0,1.1.0"),
+            (&["update", "direct"], "1.1.0,1.0.0"),
+        ] {
+            let project = registry.project();
+            project.depend(manager, &["left"]);
+            let peers = r#""peerDependencies":{"direct":"^1.0.0"},"dependencies":"#;
+            let manifest = project.read("package.json");
+            project.write(
+                "package.json",
+                &manifest.replace(r#""dependencies":"#, peers),
+            );
+            registry.lock_behind(&project, file);
+            project.nub(args);
+            assert_eq!(project.load("direct"), versions, "{file} {args:?}");
+            let manifest: Value = serde_json::from_str(&project.read("package.json")).unwrap();
+            assert_eq!(manifest["peerDependencies"]["direct"], "^1.0.0", "{file}");
+        }
+    }
+}
+
+/// An old version that another package asks for doesn't take what the rest of
+/// the tree has back to it.
+#[test]
+fn an_update_shares_no_version_below_the_locked_one() {
+    let package = |spec, dependencies, source| Package {
+        spec,
+        dependencies,
+        source,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        package(
+            "outer@1.0.0",
+            &["lib@^1.0.0"],
+            "module.exports = require('lib')",
+        ),
+        package(
+            "lib@1.0.0",
+            &["tool@^1.0.0"],
+            "module.exports = require('tool')",
+        ),
+        package(
+            "exact@1.0.0",
+            &["tool@1.0.0"],
+            "module.exports = require('tool')",
+        ),
+        package("tool@1.0.0", &[], "module.exports = '1.0.0'"),
+        package("tool@1.1.0", &[], "module.exports = '1.1.0'"),
+    ]);
+    for (file, manager) in FORMATS {
+        let project = registry.project();
+        project.depend(manager, &["outer"]);
+        for args in [["install"].as_slice(), &["add", "exact"], &["update"]] {
+            project.nub(args);
+            assert_eq!(project.load("outer"), "1.1.0", "{file} {args:?}");
+        }
+        assert_eq!(project.load("exact"), "1.0.0", "{file}");
+    }
+}
+
+/// The second project to move to a version finds it in the lockfile already,
+/// and what is below it moves all the same. A member that is a workspace of its
+/// own still depends on its siblings in the outer one.
+#[test]
+fn a_recursive_update_moves_indirect_dependencies_for_every_project() {
+    let registry = two_releases_of_each();
+    let ranges = json!({ "direct": "^1.0.0" });
+    for (file, manager) in FORMATS {
+        // pnpm takes a plain range from the registry; npm doesn't read `workspace:`.
+        let lib = if manager.starts_with("pnpm") {
+            "workspace:1.0.0"
+        } else {
+            "1.0.0"
+        };
+        let nested = json!({
+            "workspaces": ["apps/*"], "dependencies": { "direct": "^1.0.0", "lib": lib },
+        });
+        let project = registry.workspace(
+            manager,
+            &json!({ "dependencies": ranges }),
+            &[("lib", json!({})), ("nested", nested)],
+        );
+        registry.lock_behind(&project, file);
+
+        project.nub(&["update", "-r"]);
+        let lockfile = project.read(file);
+        for old in ["direct@1.0.0", "deep@1.0.0"] {
+            let integrity = &registry.integrity[old];
+            assert!(!lockfile.contains(integrity), "{old}:\n{lockfile}");
+        }
+    }
+
+    // Each project with a lockfile, and an install, of its own.
+    let members = [("member", json!({ "dependencies": ranges }))];
+    let project = registry.workspace("pnpm@10.34.9", &json!({ "dependencies": ranges }), &members);
+    let yaml = "packages: ['packages/*']\nsharedWorkspaceLockfile: false\n";
+    project.write("pnpm-workspace.yaml", yaml);
+    let member = project.member("member");
+    registry.lock_behind(&project, "pnpm-lock.yaml");
+    registry.lock_behind(&member, "pnpm-lock.yaml");
+    project.nub(&["update", "-r"]);
+    for project in [&project, &member] {
+        assert_eq!(project.load("direct"), "1.1.0,1.1.0");
+    }
+}
+
+/// The overrides, catalogs and settings of a workspace are its root's, wherever
+/// in it the command runs.
+#[test]
+fn an_update_in_a_member_follows_the_workspace_root() {
+    let registry = two_releases_of_each();
+    let ranges = json!({ "dependencies": { "direct": "^1.0.0" } });
+    for (file, manager) in FORMATS {
+        let overrides = json!({ "overrides": { "direct": "1.0.0" } });
+        let root = if manager.starts_with("pnpm") {
+            json!({ "pnpm": overrides })
+        } else {
+            overrides
+        };
+        let project = registry.workspace(manager, &root, &[("member", ranges.clone())]);
+        registry.lock_behind(&project, file);
+        let member = project.member("member");
+        member.nub(&["update"]);
+        assert_eq!(member.load("direct"), "1.0.0,1.1.0", "{file}");
+    }
+}
+
+/// The range of a catalog entry is every project's that asks for it, so they move
+/// together, as in pnpm 12.
+#[test]
+fn an_update_moves_a_catalog_entry_for_every_project() {
+    let registry = two_releases_of_each();
+    let uses = json!({ "dependencies": { "left": "catalog:", "right": "^1.0.0" } });
+    for updated in ["", "packages/member"] {
+        let project = registry.workspace("pnpm@10.34.9", &uses, &[("member", uses.clone())]);
+        let yaml = "packages: ['packages/*']\ncatalog:\n  left: ^1.0.0\n";
+        project.write("pnpm-workspace.yaml", yaml);
+        registry.lock_behind(&project, "pnpm-lock.yaml");
+
+        let member = project.member("member");
+        let (updated, other) = match updated {
+            "" => (&project, &member),
+            _ => (&member, &project),
+        };
+        updated.nub(&["update"]);
+        assert!(project.read("pnpm-workspace.yaml").contains("left: ^1.1.0"));
+        assert_eq!(updated.load("left"), "1.1.0");
+        assert_eq!(other.load("left"), "1.1.0");
+        assert_eq!(other.load("right"), "1.0.0");
+    }
+}
+
+/// A patch names one version, so an update that leaves it without a package
+/// fails, as in pnpm, and nothing is written before that is known.
+#[test]
+fn an_update_that_a_patch_refuses_changes_no_file() {
+    let registry = two_releases_of_each();
+    let uses = json!({ "dependencies": { "direct": "^1.0.0", "left": "catalog:" } });
+    let project = registry.workspace("pnpm@10.34.9", &uses, &[("member", uses.clone())]);
+    let yaml = "packages: ['packages/*']\ncatalog:\n  left: ^1.0.0\n";
+    project.write("pnpm-workspace.yaml", yaml);
+    registry.lock_behind(&project, "pnpm-lock.yaml");
+    project.write(
+        "direct.patch",
+        "--- /dev/null\n+++ b/patched.txt\n@@ -0,0 +1 @@\n+patched\n",
+    );
+    project.write(
+        "pnpm-workspace.yaml",
+        &format!("{yaml}patchedDependencies:\n  direct@1.0.0: direct.patch\n"),
+    );
+    project.nub(&["install", "--no-frozen-lockfile"]);
+
+    let files = [
+        "package.json",
+        "packages/member/package.json",
+        "pnpm-workspace.yaml",
+        "pnpm-lock.yaml",
+    ];
+    let before = files.map(|file| project.read(file));
+    let out = project.run(&["update", "-r"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(stderr.contains("direct@1.0.0"), "{stderr}");
+    for (file, before) in files.iter().zip(before) {
+        assert_eq!(project.read(file), before, "{file}");
+    }
+}
+
+#[test]
+fn an_update_leaves_what_the_project_ignores_by_pattern() {
+    let registry = two_releases_of_each();
+    let (project, _) =
+        registry.locked_behind("pnpm-lock.yaml", "pnpm@10.34.9", &["direct", "left"]);
+    let mut manifest: Value = serde_json::from_str(&project.read("package.json")).unwrap();
+    manifest["pnpm"] = json!({ "updateConfig": { "ignoreDependencies": ["de*"] } });
+    project.write("package.json", &manifest.to_string());
+    project.nub(&["update"]);
+    assert_eq!(project.load("direct"), "1.1.0,1.0.0");
 }
