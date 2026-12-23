@@ -10,7 +10,7 @@
 //!
 //! Auth and per-registry TLS come from `.npmrc` via `RegistryClient`, so
 //! `aube login` and pre-existing per-registry auth entries both work.
-//! Scoped packages are routed through their scope's registry when configured.
+//! [`publish_registry`] decides which registry a package goes to.
 //!
 //! This cut implements the P1 subset from `CLI_SPEC.md`:
 //! `--tag`, `--access`, `--dry-run`, `--registry`, `--otp`, `--no-git-checks`,
@@ -28,6 +28,7 @@
 //! "already published" error, leaving the registry itself to decide
 //! whether a republish is allowed.
 
+use crate::commands::exportable_manifest::{publish_registry, published_name};
 use crate::commands::pack::{
     BuiltArchive, Purpose, build_archive_with_package_json, tarball_filename,
 };
@@ -132,13 +133,7 @@ pub async fn run(
         if !args.no_git_checks {
             enforce_git_checks(&project_root)?;
         }
-        return run_recursive(
-            &project_root,
-            &args,
-            &filter,
-            args.network.registry.as_deref(),
-        )
-        .await;
+        return run_recursive(&project_root, &args, &filter).await;
     }
 
     let invocation_cwd = crate::dirs::cwd()?;
@@ -161,15 +156,7 @@ pub async fn run(
         let config = super::load_npm_config(&source);
         let policy = super::resolve_fetch_policy(&source);
         let client = RegistryClient::from_config_with_policy(config.clone(), policy);
-        let outcome = publish_one(
-            &source,
-            &config,
-            &client,
-            &args,
-            false,
-            args.network.registry.as_deref(),
-        )
-        .await?;
+        let outcome = publish_one(&source, &config, &client, &args, false).await?;
         emit_outcome(&outcome, args.json)?;
         return Ok(());
     }
@@ -192,16 +179,7 @@ pub async fn run(
             .await
             .into_diagnostic()
             .wrap_err_with(|| format!("publish tarball task failed for {}", source.display()))??;
-    let outcome = publish_tarball(
-        archive,
-        manifest,
-        &source,
-        &config,
-        &client,
-        &args,
-        args.network.registry.as_deref(),
-    )
-    .await?;
+    let outcome = publish_tarball(archive, manifest, &source, &config, &client, &args).await?;
     emit_outcome(&outcome, args.json)?;
     Ok(())
 }
@@ -303,7 +281,6 @@ async fn run_recursive(
     source_root: &Path,
     args: &PublishArgs,
     filter: &aube_workspace::selector::EffectiveFilter,
-    registry_override: Option<&str>,
 ) -> miette::Result<()> {
     let workspace_pkgs = aube_workspace::find_workspace_packages(source_root)
         .map_err(|e| miette!("failed to discover workspace packages: {e}"))?;
@@ -352,7 +329,7 @@ async fn run_recursive(
         // Each package carries its own display label for error attribution
         // — workspace folder names are usually more stable than package
         // names under refactors, so we lean on the path.
-        match publish_one(pkg_dir, &config, &client, args, true, registry_override).await {
+        match publish_one(pkg_dir, &config, &client, args, true).await {
             Ok(outcome) => outcomes.push(outcome),
             Err(e) => failures.push((pkg_dir.display().to_string(), e)),
         }
@@ -451,7 +428,6 @@ async fn publish_one(
     client: &RegistryClient,
     args: &PublishArgs,
     fanout: bool,
-    registry_override: Option<&str>,
 ) -> miette::Result<PublishOutcome> {
     // Resolve the initial target before lifecycle hooks so an
     // already-published package in a recursive fanout keeps its
@@ -461,18 +437,23 @@ async fn publish_one(
     let manifest = PackageJson::from_path(&pkg_dir.join("package.json"))
         .map_err(miette::Report::new)
         .wrap_err_with(|| format!("failed to read {}/package.json", pkg_dir.display()))?;
-    let initial_target =
-        resolve_publish_target(&manifest, pkg_dir, config, args, registry_override)?;
-    let initial_already_published = !args.dry_run
-        && !args.force
-        && version_on_registry(
-            client,
-            &initial_target.registry_url,
-            &initial_target.name,
-            &initial_target.version,
-        )
-        .await;
-    if initial_already_published && fanout {
+    let initial_target = resolve_publish_target(&manifest, pkg_dir, config, args)?;
+    // The folder that is packed can have a `package.json` that names another
+    // registry, which this version may not be on. That one is asked after the hooks.
+    let goes_elsewhere = super::pack::published_manifest(pkg_dir)
+        .and_then(|packed| resolve_publish_target(&packed, pkg_dir, config, args))
+        .is_ok_and(|packed| {
+            packed.name != initial_target.name || packed.registry_url != initial_target.registry_url
+        });
+    let is_on_registry = async |target: &PublishTarget| {
+        version_on_registry(client, &target.registry_url, &target.name, &target.version).await
+    };
+    let initial_already_published = if args.dry_run || args.force || goes_elsewhere {
+        None
+    } else {
+        Some(is_on_registry(&initial_target).await)
+    };
+    if initial_already_published == Some(true) && fanout {
         return Ok(PublishOutcome {
             name: initial_target.name,
             version: initial_target.version,
@@ -488,8 +469,8 @@ async fn publish_one(
     run_publish_lifecycle_pre(scripts, pkg_dir, &manifest).await?;
     let project = super::pack::read_root_manifest(pkg_dir)?;
     let packed_dir = super::pack::packed_dir(pkg_dir)?;
-    let manifest = super::pack::read_root_manifest(&packed_dir)?;
-    let target = resolve_publish_target(&manifest, &packed_dir, config, args, registry_override)?;
+    let manifest = super::pack::published_manifest(pkg_dir)?;
+    let target = resolve_publish_target(&manifest, &packed_dir, config, args)?;
 
     // Pre-flight: ask the registry whether `name@version` is already
     // there. In fanout mode a hit is a silent skip (so `-r publish` is
@@ -498,12 +479,10 @@ async fn publish_one(
     // opts out of both: it turns the skip into a PUT and suppresses
     // the single-package error, leaving the registry to decide whether
     // a republish is allowed (npm refuses, Verdaccio usually accepts).
-    let already_published = if args.dry_run || args.force {
-        false
-    } else if target == initial_target {
-        initial_already_published
-    } else {
-        version_on_registry(client, &target.registry_url, &target.name, &target.version).await
+    let already_published = match initial_already_published {
+        _ if args.dry_run || args.force => false,
+        Some(known) if target == initial_target => known,
+        _ => is_on_registry(&target).await,
     };
     if already_published {
         if fanout {
@@ -535,9 +514,8 @@ async fn publish_tarball(
     config: &NpmConfig,
     client: &RegistryClient,
     args: &PublishArgs,
-    registry_override: Option<&str>,
 ) -> miette::Result<PublishOutcome> {
-    let target = resolve_publish_target(&manifest, tarball_path, config, args, registry_override)?;
+    let target = resolve_publish_target(&manifest, tarball_path, config, args)?;
     if !args.dry_run
         && !args.force
         && version_on_registry(client, &target.registry_url, &target.name, &target.version).await
@@ -556,6 +534,16 @@ async fn publish_archive(
     args: &PublishArgs,
     lifecycle: Option<(LifecycleScripts, &Path, &PackageJson)>,
 ) -> miette::Result<PublishOutcome> {
+    if let Some(typed) = args.network.registry.as_deref()
+        && normalize_registry_url_pub(typed) != target.registry_url
+    {
+        tracing::warn!(
+            code = aube_codes::warnings::WARN_AUBE_PUBLISH_REGISTRY_OVERRULED,
+            "{}: publishing to {}, the registry that `publishConfig` names for its scope, and not to `--registry`",
+            target.name,
+            aube_util::url::redact_url(&target.registry_url),
+        );
+    }
     if args.dry_run {
         // Verify ambient OIDC availability without contacting Fulcio/Rekor,
         // keeping dry-run side-effect free while still validating CI setup.
@@ -672,27 +660,11 @@ fn normalize_archive_for_publish(archive: &mut BuiltArchive) {
     archive.filename = tarball_filename(&archive.name, &archive.version);
 }
 
-fn published_name(manifest: &PackageJson) -> miette::Result<String> {
-    let manifest_name = manifest
-        .name
-        .as_deref()
-        .ok_or_else(|| miette!("package.json has no `name`"))?;
-    Ok(manifest
-        .extra
-        .get("publishConfig")
-        .and_then(|value| value.as_object())
-        .and_then(|config| config.get("name"))
-        .and_then(|value| value.as_str())
-        .unwrap_or(manifest_name)
-        .to_string())
-}
-
 fn resolve_publish_target(
     manifest: &PackageJson,
     pkg_dir: &Path,
     config: &NpmConfig,
     args: &PublishArgs,
-    registry_override: Option<&str>,
 ) -> miette::Result<PublishTarget> {
     let name = published_name(manifest)
         .wrap_err_with(|| format!("publish: invalid {}/package.json", pkg_dir.display()))?;
@@ -703,23 +675,19 @@ fn resolve_publish_target(
         )
     })?);
 
-    // publishConfig overrides the published name and, when the user has
-    // not passed CLI flags, the registry and tag. The manifest name stays
-    // the workspace identity; only registry-facing operations use the
-    // published target.
+    // publishConfig overrides the published name and, when the user has not
+    // passed `--tag`, the tag. The manifest name stays the workspace identity;
+    // only registry-facing operations use the published target.
+    let registry_url = publish_registry(
+        Some(manifest),
+        &name,
+        args.network.registry.as_deref(),
+        config,
+    );
     let publish_config = manifest
         .extra
         .get("publishConfig")
         .and_then(|value| value.as_object());
-    let registry_url = registry_override
-        .map(normalize_registry_url_pub)
-        .or_else(|| {
-            publish_config
-                .and_then(|config| config.get("registry"))
-                .and_then(|value| value.as_str())
-                .map(normalize_registry_url_pub)
-        })
-        .unwrap_or_else(|| config.registry_for(&name).to_string());
     let tag = args
         .tag
         .as_deref()
@@ -951,7 +919,12 @@ async fn npm_oidc_id_token(
 
     let registry = Url::parse(registry_url)
         .into_diagnostic()
-        .wrap_err_with(|| format!("invalid registry URL for npm OIDC: {registry_url}"))?;
+        .wrap_err_with(|| {
+            format!(
+                "invalid registry URL for npm OIDC: {}",
+                aube_util::url::redact_url(registry_url)
+            )
+        })?;
     let host = registry
         .host_str()
         .ok_or_else(|| miette!("invalid registry URL for npm OIDC: missing host"))?;
@@ -1066,7 +1039,7 @@ async fn send_publish_put(
         .send()
         .await
         .into_diagnostic()
-        .wrap_err_with(|| format!("failed to PUT {url}"))?;
+        .wrap_err_with(|| format!("failed to PUT {}", aube_util::url::redact_url(url)))?;
     let status = resp.status();
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();

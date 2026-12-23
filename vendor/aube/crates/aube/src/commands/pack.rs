@@ -188,6 +188,36 @@ pub(crate) fn packed_dir(project_dir: &Path) -> miette::Result<PathBuf> {
     })
 }
 
+/// The `package.json` in [`packed_dir`], which is the one that is published. Where it
+/// names no registry, the project's own says which: a build that leaves out
+/// `publishConfig` must not send a private package to the default registry.
+pub(crate) fn published_manifest(project_dir: &Path) -> miette::Result<PackageJson> {
+    let packed_dir = packed_dir(project_dir)?;
+    let mut manifest = read_root_manifest(&packed_dir)?;
+    if packed_dir != project_dir && registries(&manifest).is_empty() {
+        let named = registries(&read_root_manifest(project_dir)?);
+        let config = manifest.extra.entry("publishConfig".to_string());
+        if let serde_json::Value::Object(config) = config.or_insert_with(|| serde_json::json!({})) {
+            config.extend(named);
+        }
+    }
+    Ok(manifest)
+}
+
+/// The registries in the `publishConfig` of `manifest`: `registry` and those of a scope.
+fn registries(manifest: &PackageJson) -> serde_json::Map<String, serde_json::Value> {
+    let config = manifest.extra.get("publishConfig");
+    let entries = config
+        .and_then(|config| config.as_object())
+        .into_iter()
+        .flatten();
+    entries
+        .filter(|(key, _)| *key == "registry" || key.ends_with(":registry"))
+        .filter(|(_, url)| url.as_str().is_some_and(|url| !url.is_empty()))
+        .map(|(key, url)| (key.clone(), url.clone()))
+        .collect()
+}
+
 /// Read and parse the root `package.json`. Shared helper so the
 /// lifecycle paths (pack/publish/version) all surface the same error
 /// context when the manifest is missing or malformed.
