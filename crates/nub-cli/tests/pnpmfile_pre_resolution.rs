@@ -215,10 +215,8 @@ fn pre_resolution_runs_on_every_install_with_pnpms_lockfile_shape() {
     );
 }
 
-/// `--frozen-lockfile` and `--no-frozen-lockfile` both withhold the
-/// parsed lockfile from the resolver, for reasons that have nothing to
-/// do with the hook. `wantedLockfile` is the file on disk, so neither
-/// flag may empty it out.
+/// `--frozen-lockfile` resolves nothing and `--no-frozen-lockfile` always
+/// resolves. `wantedLockfile` is the file on disk under both.
 #[test]
 fn frozen_modes_still_hand_the_hook_the_on_disk_lockfile() {
     for flag in ["--frozen-lockfile", "--no-frozen-lockfile"] {

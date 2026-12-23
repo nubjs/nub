@@ -1499,6 +1499,97 @@ fn intersects_covers_and_min_version_match_npm() {
     );
 }
 
+/// npm's answers, recorded by tests/reference-answers/record.mjs.
+fn recorded() -> serde_json::Value {
+    serde_json::from_str(include_str!(
+        "../../../../../tests/reference-answers/semver.json"
+    ))
+    .unwrap()
+}
+
+fn texts(list: &serde_json::Value) -> Vec<&str> {
+    let list = list.as_array().unwrap();
+    list.iter().map(|text| text.as_str().unwrap()).collect()
+}
+
+#[test]
+fn an_engines_check_admits_what_npms_does() {
+    let recorded = recorded();
+    let versions = texts(&recorded["versions"]);
+    for row in recorded["engines"].as_array().unwrap() {
+        let range = row[0].as_str().unwrap();
+        let ours: Option<String> = Range::parse_for_engines(range).map(|range| {
+            let verdict = |version: &&str| ['n', 'Y'][usize::from(range.satisfies_str(version))];
+            versions.iter().map(verdict).collect()
+        });
+        assert_eq!(
+            ours.as_deref(),
+            row[1].as_str(),
+            "{range:?} at {versions:?}"
+        );
+    }
+}
+
+#[test]
+fn an_engine_is_met_by_what_the_range_says_and_nothing_else() {
+    assert!(meets_engine("18.0.0", ">=16"));
+    assert!(!meets_engine("14.0.0", ">=16"));
+    // A prerelease counts, unlike when a version is being picked.
+    assert!(meets_engine("27.0.0-nightly20261221abcdef", ">=20"));
+    assert!(!meets_engine("22.0.0-rc.1", ">=22.0.0"));
+    // No version meets a range npm rejects; an empty one asks for nothing.
+    assert!(!meets_engine("18.0.0", "this-is-not-a-range"));
+    assert!(meets_engine("18.0.0", ""));
+    // A custom Node build's own version isn't the package's fault.
+    assert!(meets_engine("my-node", ">=20"));
+}
+
+#[test]
+fn versions_order_as_npm_orders_them() {
+    // Past 2^53 npm compares a numeric prerelease identifier as a float, so it
+    // calls these two equal. Here every digit counts, and which of two published
+    // versions is newer does not depend on rounding.
+    let exact = ["1.0.0-9007199254740992", "1.0.0-9007199254740993"];
+    let recorded = recorded();
+    let ordered = texts(&recorded["ordered"]);
+    for (a, row) in ordered.iter().zip(texts(&recorded["order"])) {
+        for (b, npm) in ordered.iter().zip(row.chars()) {
+            let read = |version| Version::parse_loose(version).unwrap();
+            let ours = match read(a).cmp(&read(b)) {
+                Ordering::Less => '<',
+                Ordering::Equal => '=',
+                Ordering::Greater => '>',
+            };
+            if a != b && exact.contains(a) && exact.contains(b) {
+                assert_eq!((npm, ours), ('=', if a < b { '<' } else { '>' }));
+            } else {
+                assert_eq!(ours, npm, "{a} against {b}");
+            }
+        }
+    }
+}
+
+/// `1.2.34.5` is `1.2.3-4.5` in loose mode, as npm's regular expression
+/// backtracks to it; and 256 digits or 250 letters are as far as it looks.
+#[test]
+fn loose_mode_reads_what_npms_bounded_expressions_reach() {
+    let version = |text: &str| Version::parse_loose(text).map(|version| version.to_string());
+    assert_eq!(version("1.2.34.5").as_deref(), Some("1.2.3-4.5"));
+    assert_eq!(version("1.2.3.4"), None);
+    assert_eq!(version("1.2.3-").as_deref(), Some("1.2.3--"));
+    assert_eq!(version("v= 1.2.3beta").as_deref(), Some("1.2.3-beta"));
+    let range = |text: &str| Range::parse_loose(text).map(|range| range.to_string());
+    let letters = |n: usize| format!("1.2.3-{} 2.0.0", "a".repeat(n));
+    // Read, and past the 256 characters npm allows a version.
+    assert_eq!(range(&letters(251)), None);
+    // Not read, so dropped.
+    assert_eq!(range(&letters(252)).as_deref(), Some("2.0.0"));
+    // npm measures a version with the spaces around it.
+    let longest = format!("1.2.3-{}", "a".repeat(250));
+    assert!(Version::parse(&longest).is_some());
+    assert!(Version::parse(&format!("{longest} ")).is_none());
+}
+
 #[test]
 fn overlaps_compares_bounds_and_ignores_the_prerelease_rule() {
     let overlaps = |a: &str, b: &str| Range::parse(a).unwrap().overlaps(&Range::parse(b).unwrap());

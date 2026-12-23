@@ -773,11 +773,7 @@ fn no_release_for_platform(pin: &VersionPin, target: &HostTarget, mirror: &str) 
         VersionPin::MajorMinor(major, minor) => format!("{major}.{minor}"),
         VersionPin::Major(major) => major.to_string(),
         VersionPin::Alias(alias) => alias.clone(),
-        VersionPin::Range(alts) => alts
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(" || "),
+        VersionPin::Range(range) => range.to_string(),
     };
     anyhow::anyhow!(
         "no Node release matching {spec} is published for {} at {mirror}",
@@ -821,7 +817,7 @@ pub fn resolve_host_pin(pin: &VersionPin, cache_root: &Path) -> Result<NodeVersi
 /// rather than touching `IndexEntry` directly.
 fn resolve_pin_in_index(pin: &VersionPin, index: &[node_index::IndexEntry]) -> Result<NodeVersion> {
     let resolved = match pin {
-        VersionPin::Range(alts) => node_index::resolve_range(alts, index),
+        VersionPin::Range(range) => node_index::resolve_range(range, index),
         VersionPin::Exact(v) => node_index::resolve_spec(&v.to_string(), index),
         VersionPin::MajorMinor(major, minor) => {
             node_index::resolve_spec(&format!("{major}.{minor}"), index)
@@ -841,8 +837,8 @@ fn resolve_pin_in_index_for_artifact(
     artifact_key: &str,
 ) -> Result<NodeVersion> {
     let resolved = match pin {
-        VersionPin::Range(alts) => {
-            node_index::resolve_range_for_artifact(alts, index, artifact_key)
+        VersionPin::Range(range) => {
+            node_index::resolve_range_for_artifact(range, index, artifact_key)
         }
         VersionPin::Exact(v) => {
             node_index::resolve_spec_for_artifact(&v.to_string(), index, artifact_key)
@@ -907,7 +903,7 @@ pub fn resolve_pin_floor_for_platform(
 /// would call that case enforceable and reopen the hole for any Node inside the
 /// range but below the gate.
 pub fn range_minimum_is(pin: &VersionPin, gate: &NodeVersion) -> bool {
-    matches!(pin, VersionPin::Range(alts) if range_floor(alts).as_ref() == Some(gate))
+    matches!(pin, VersionPin::Range(range) if range.floor().as_ref() == Some(&gate.0))
 }
 
 fn resolve_pin_floor_in_index(
@@ -927,8 +923,8 @@ fn resolve_pin_floor_in_index(
         VersionPin::Major(major) => {
             node_index::resolve_lowest_spec_for_artifact(&major.to_string(), index, artifact_key)
         }
-        VersionPin::Range(alts) if range_floor(alts).is_some() => {
-            node_index::resolve_lowest_range_for_artifact(alts, index, artifact_key)
+        VersionPin::Range(range) if range.floor().is_some() => {
+            node_index::resolve_lowest_range_for_artifact(range, index, artifact_key)
         }
         // Upper-only ranges and aliases have no lower contract, so keep the
         // documented normal-resolution behavior (newest matching release).
@@ -939,164 +935,9 @@ fn resolve_pin_floor_in_index(
     resolved.context("no published Node release satisfies the requested Node version")
 }
 
-/// The lowest satisfiable branch floor across `||` alternatives. Comparators in
-/// one [`semver::VersionReq`] are ANDed, so that branch's floor is its *highest*
-/// lower comparator; alternatives are ORed, so their floors use the minimum.
-/// `None` when any alternative has no unambiguous lower floor or when a derived
-/// candidate does not actually satisfy its branch.
-fn range_floor(alternatives: &[semver::VersionReq]) -> Option<NodeVersion> {
-    let mut floor: Option<NodeVersion> = None;
-    for req in alternatives {
-        let branch_floor = req.comparators.iter().filter_map(comparator_floor).max()?;
-
-        // A lower-bound-looking comparator is not sufficient by itself: a
-        // conflicting upper bound or prerelease constraint can exclude it.
-        // Returning no floor makes callers resolve a real satisfying release
-        // from the index instead of provisioning a version the range rejects.
-        if !req.matches(&branch_floor.0) {
-            return None;
-        }
-
-        floor = Some(match floor {
-            Some(f) if f <= branch_floor => f,
-            _ => branch_floor,
-        });
-    }
-    floor
-}
-
-/// The first stable release a single lower comparator can accept. A strict
-/// comparator advances at the precision it names (`>20` → `21.0.0`,
-/// `>20.1` → `20.2.0`, `>20.1.2` → `20.1.3`). Values outside NodeVersion's
-/// `u32` components and increments at their maximum are deliberately
-/// unrepresentable: the caller falls back to index resolution rather than
-/// wrapping into an unrelated, disallowed version.
-///
-/// A wildcard fixes every component it names and only opens the tail, so it has
-/// the same unambiguous floor as `~`/`^`: `24.x` → `24.0.0`, `24.1.x` → `24.1.0`.
-/// Reading it as unrepresentable resolved the floor to the NEWEST matching
-/// release instead, which under `--smol` gated the bundle on a Node far above the
-/// oldest one the artifact would then accept. A bare `*` parses to no comparators
-/// at all, so it never reaches here and keeps its fallback.
-fn comparator_floor(c: &semver::Comparator) -> Option<NodeVersion> {
-    let major = u32::try_from(c.major).ok()?;
-    let minor = u32::try_from(c.minor.unwrap_or(0)).ok()?;
-    let patch = u32::try_from(c.patch.unwrap_or(0)).ok()?;
-
-    match c.op {
-        semver::Op::GreaterEq | semver::Op::Exact | semver::Op::Tilde | semver::Op::Caret => {
-            Some(NodeVersion::new(major, minor, patch))
-        }
-        semver::Op::Greater => match (c.minor, c.patch) {
-            (None, _) => Some(NodeVersion::new(major.checked_add(1)?, 0, 0)),
-            (Some(_), None) => Some(NodeVersion::new(major, minor.checked_add(1)?, 0)),
-            (Some(_), Some(_)) => Some(NodeVersion::new(major, minor, patch.checked_add(1)?)),
-        },
-        semver::Op::Wildcard => Some(NodeVersion::new(major, minor, patch)),
-        semver::Op::Less | semver::Op::LessEq => None,
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod pin_resolution_tests {
     use super::*;
-
-    fn pin(s: &str) -> VersionPin {
-        parse_target_spec(s).unwrap()
-    }
-
-    #[test]
-    fn range_floor_uses_the_highest_and_lower_bound() {
-        // Comparators in one branch are ANDed, so the stricter lower bound wins.
-        assert_eq!(
-            range_floor(match &pin(">=20 >=20.11 <23") {
-                VersionPin::Range(a) => a,
-                _ => panic!("expected a range"),
-            }),
-            Some(NodeVersion::new(20, 11, 0))
-        );
-    }
-
-    #[test]
-    fn range_floor_uses_the_lowest_or_branch_floor() {
-        // `||` alternatives: the most permissive (lowest) branch floor wins.
-        assert_eq!(
-            range_floor(match &pin("^18 || >=20") {
-                VersionPin::Range(a) => a,
-                _ => panic!("expected a range"),
-            }),
-            Some(NodeVersion::new(18, 0, 0))
-        );
-    }
-
-    #[test]
-    fn range_floor_advances_strict_bounds_at_their_precision() {
-        for (range, expected) in [
-            (">20", NodeVersion::new(21, 0, 0)),
-            (">20.1", NodeVersion::new(20, 2, 0)),
-            (">20.1.2", NodeVersion::new(20, 1, 3)),
-        ] {
-            assert_eq!(
-                range_floor(match &pin(range) {
-                    VersionPin::Range(a) => a,
-                    _ => panic!("expected a range"),
-                }),
-                Some(expected),
-                "{range}"
-            );
-        }
-    }
-
-    #[test]
-    fn range_floor_keeps_exact_tilde_and_caret_lower_bounds() {
-        for range in ["=20.1.2", "~20.1.2", "^20.1.2"] {
-            assert_eq!(
-                range_floor(match &pin(range) {
-                    VersionPin::Range(a) => a,
-                    _ => panic!("expected a range"),
-                }),
-                Some(NodeVersion::new(20, 1, 2)),
-                "{range}"
-            );
-        }
-    }
-
-    /// A wildcard fixes every component it names, so its floor is that prefix at
-    /// zero. Reading it as unrepresentable resolved a `--smol` gate to the NEWEST
-    /// matching release while the launcher accepted the whole wildcard band, so the
-    /// artifact ran on Nodes whose polyfills the bundle had already stripped.
-    #[test]
-    fn range_floor_uses_the_prefix_a_wildcard_fixes() {
-        for (range, expected) in [
-            ("24.x", NodeVersion::new(24, 0, 0)),
-            ("22.x", NodeVersion::new(22, 0, 0)),
-            ("24.1.x", NodeVersion::new(24, 1, 0)),
-        ] {
-            assert_eq!(
-                range_floor(match &pin(range) {
-                    VersionPin::Range(a) => a,
-                    other => panic!("expected {range} to parse as a range, got {other:?}"),
-                }),
-                Some(expected),
-                "{range}"
-            );
-        }
-    }
-
-    #[test]
-    fn range_floor_falls_back_for_ambiguous_or_unrepresentable_branches() {
-        for range in ["<23", "<=24", ">20 <20", ">20.1.4294967295"] {
-            assert_eq!(
-                range_floor(match &pin(range) {
-                    VersionPin::Range(a) => a,
-                    _ => panic!("expected a range"),
-                }),
-                None,
-                "{range}"
-            );
-        }
-    }
 
     #[test]
     fn target_spec_rejects_garbage() {

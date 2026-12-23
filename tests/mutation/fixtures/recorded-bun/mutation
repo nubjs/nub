@@ -1,5 +1,6 @@
 # Everything Bun records beside the packages: `trustedDependencies` and
 # `configVersion`, which Nub only carries over, and the settings it works out again.
+# The project in `packages/` depends on what the override replaces.
 keep: install
 keep: install --no-frozen-lockfile
 keep: install --lockfile-only --no-frozen-lockfile

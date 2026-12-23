@@ -15,7 +15,7 @@ Check installed packages against the registry advisory DB
 - **`-D --dev`** — Only audit `devDependencies`.
 - **`--fix [FIX]`** — Fix advisories.
 
-  Bare `--fix` writes package.json overrides for backwards compatibility. `--fix=update` refreshes the lockfile without writing overrides.
+  Bare `--fix` writes overrides where the project's package manager reads them; `--fix=update` refreshes the lockfile without writing overrides.
 
   **Choices:** `update`, `override`
 - **`--ignore <ID>`** — Drop advisories whose ID matches one of these values.

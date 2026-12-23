@@ -17,6 +17,9 @@ Add a dependency
 
   Installs into the aube/pnpm global directory and links its binaries into the global bin directory. Mirrors `pnpm add -g`.
 - **`-O --save-optional`** — Add as optional dependency.
+- **`-P --save-prod`** — Add to `dependencies`.
+
+  That is where a new package goes anyway. A dependency the project already has stays in its section unless a flag names another one, so this moves one there from `devDependencies` or `optionalDependencies`.
 - **`--allow-build=<PKG>`** — Pre-approve a dependency's lifecycle scripts as part of the add.
 
   Writes `allowBuilds: { <pkg>: true }` into the workspace yaml (or `package.json#aube.allowBuilds`) before the install runs, so the named package's `preinstall` / `install` / `postinstall` scripts execute on this invocation. Repeatable — pass the flag once per package. Mirrors `pnpm add --allow-build=<pkg>`.

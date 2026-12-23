@@ -827,11 +827,6 @@ pub struct PreResolutionInputs<'a> {
     /// Resolved lockfile settings, stamped into that empty lockfile the
     /// way pnpm's `createLockfileObject` does.
     pub settings: aube_lockfile::LockfileSettings,
-    /// Effective `peersSuffixMaxLength`. Part of the synthesized settings
-    /// but not of [`aube_lockfile::LockfileSettings`], because pnpm omits
-    /// it from the file at its 1000 default and so it is not a
-    /// round-tripped lockfile field.
-    pub peers_suffix_max_length: u64,
     pub registries: BTreeMap<String, String>,
 }
 
@@ -855,16 +850,10 @@ impl<'a> PreResolutionContext<'a> {
             manifest,
             importer_ids,
             settings,
-            peers_suffix_max_length,
             registries,
         } = inputs;
-        let empty = || {
-            aube_lockfile::pnpm::hook_view::empty_lockfile_object(
-                importer_ids,
-                &settings,
-                peers_suffix_max_length,
-            )
-        };
+        let empty =
+            || aube_lockfile::pnpm::hook_view::empty_lockfile_object(importer_ids, &settings);
         let lockfile = match existing {
             Some(graph) => {
                 match aube_lockfile::pnpm::hook_view::lockfile_object(lockfile_dir, graph, manifest)

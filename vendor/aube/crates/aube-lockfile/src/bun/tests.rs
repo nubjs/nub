@@ -1,4 +1,6 @@
-use super::{jsonc::strip_jsonc, parse, raw::is_integrity_hash, source::split_ident, write};
+use super::{
+    jsonc::strip_jsonc, parse, raw::is_integrity_hash, records_peers, source::split_ident, write,
+};
 use crate::{DepType, DirectDep, LocalSource, LockedPackage, LockfileGraph};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -1105,7 +1107,13 @@ fn test_write_workspace_entry_carries_version_bin_and_optional_peers() {
     let project_dir = project.path();
     std::fs::write(
         project_dir.join("package.json"),
-        r#"{"name":"root","version":"1.0.0"}"#,
+        r#"{
+  "name": "root",
+  "version": "1.0.0",
+  "bin": "./bin.mjs",
+  "peerDependencies": { "kysely": "*" },
+  "peerDependenciesMeta": { "kysely": { "optional": true } }
+}"#,
     )
     .unwrap();
     std::fs::create_dir_all(project_dir.join("packages/drifti")).unwrap();
@@ -1166,17 +1174,14 @@ fn test_write_workspace_entry_carries_version_bin_and_optional_peers() {
         "bin rendered multi-line or unexpected shape:\n{raw}"
     );
 
-    // Root entry stays minimal: no version/bin/optionalPeers.
+    // The root's entry has everything but its version and commands.
     let root = &v["workspaces"][""];
     assert!(
         root.get("version").is_none(),
         "root carried version: {root}"
     );
     assert!(root.get("bin").is_none(), "root carried bin: {root}");
-    assert!(
-        root.get("optionalPeers").is_none(),
-        "root carried optionalPeers: {root}"
-    );
+    assert_eq!(root["optionalPeers"], serde_json::json!(["kysely"]));
 }
 
 /// Workspace-link packages must appear in `packages:` as
@@ -2064,8 +2069,7 @@ fn test_roundtrip_top_level_metadata() {
     "": { "name": "root" }
   },
   "overrides": {
-    "lodash": "^4.17.21",
-    "lodash>debug": "^4.0.0"
+    "lodash": { ".": "^4.17.21", "debug": "^4.0.0" }
   },
   "patchedDependencies": {
     "lodash@4.17.21": "patches/lodash@4.17.21.patch"
@@ -2157,25 +2161,217 @@ fn test_roundtrip_top_level_metadata() {
     assert_eq!(reparsed.catalogs["default"]["react"].specifier, "^18.2.0");
 }
 
-#[test]
-fn overrides_are_written_in_name_order() {
+/// Writes `graph` for the root manifest `manifest` and returns the lockfile.
+fn written(graph: &LockfileGraph, manifest: serde_json::Value) -> String {
     let file = tempfile::NamedTempFile::new().unwrap();
-    let content = r#"{
-  "lockfileVersion": 1,
-  "workspaces": { "": { "name": "root" } },
-  "overrides": { "semver": "7.7.0", "lodash": "4.17.21" },
-  "packages": {}
-}"#;
-    std::fs::write(file.path(), content).unwrap();
-    let graph = parse(file.path()).unwrap();
-    let manifest = aube_manifest::PackageJson {
-        name: Some("root".to_string()),
+    write(
+        file.path(),
+        graph,
+        &serde_json::from_value(manifest).unwrap(),
+    )
+    .unwrap();
+    std::fs::read_to_string(file.path()).unwrap()
+}
+
+/// Blocks that Bun 1.5.0 wrote, with the rules it applies.
+#[test]
+fn overrides_with_a_range_or_a_parent_are_grouped_as_bun_does() {
+    let blocks = [
+        (
+            r#"  "overrides": {
+    "a-first": "1.0.0",
+    "is-even": {
+      "is-odd": "0.1.1",
+    },
+    "is-number@^6.0.0": {
+      ".": "7.0.0",
+    },
+    "is-odd": "3.0.0",
+  },
+"#,
+            vec![
+                ("a-first", "1.0.0"),
+                ("is-even>is-odd", "0.1.1"),
+                ("is-number@^6.0.0", "7.0.0"),
+                ("is-odd", "3.0.0"),
+            ],
+        ),
+        (
+            r#"  "overrides": {
+    "is-odd": {
+      ".": "3.0.0",
+      "is-number": "7.0.0",
+    },
+  },
+"#,
+            vec![("is-odd", "3.0.0"), ("is-odd>is-number", "7.0.0")],
+        ),
+        (
+            r#"  "overrides": {
+    "is-odd": "3.0.0",
+    "is-odd@^3": {
+      "is-number": "7.0.0",
+    },
+  },
+"#,
+            vec![("is-odd@^3>is-number", "7.0.0"), ("is-odd", "3.0.0")],
+        ),
+    ];
+    for (block, rules) in blocks {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let lockfile = format!(
+            "{{\n  \"lockfileVersion\": 3,\n  \"workspaces\": {{ \"\": {{ \"name\": \"fx\" }} }},\n{block}  \"packages\": {{}}\n}}\n"
+        );
+        std::fs::write(file.path(), lockfile).unwrap();
+        let graph = parse(file.path()).unwrap();
+        let rules = rules
+            .into_iter()
+            .map(|(key, spec)| (key.to_string(), spec.to_string()));
+        assert_eq!(
+            graph.overrides,
+            rules.collect::<aube_util::overrides::OverrideMap>()
+        );
+        let written = written(&graph, serde_json::json!({ "name": "fx" }));
+        assert!(written.contains(block), "{written}");
+    }
+}
+
+/// As Bun 1.5.0 does: 3 is for groups alone, and 2 and 3 fail on an archive without a
+/// hash from anywhere but npm's registry.
+#[test]
+fn the_lockfile_version_follows_the_overrides() {
+    let version = |recorded, rule: &str, registry: &str, integrity: Option<&str>| {
+        let pkg = LockedPackage {
+            name: "dep".into(),
+            version: "1.0.0".into(),
+            dep_path: "dep@1.0.0".into(),
+            tarball_url: Some(format!("{registry}/dep/-/dep-1.0.0.tgz")),
+            integrity: integrity.map(str::to_string),
+            ..Default::default()
+        };
+        let dep = DirectDep {
+            name: "dep".into(),
+            dep_path: pkg.dep_path.clone(),
+            dep_type: DepType::Production,
+            specifier: Some("1.0.0".into()),
+        };
+        let graph = LockfileGraph {
+            bun_lockfile_version: recorded,
+            overrides: [(rule.to_string(), "7.0.0".to_string())].into(),
+            importers: BTreeMap::from([(".".to_string(), vec![dep])]),
+            packages: BTreeMap::from([(pkg.dep_path.clone(), pkg)]),
+            ..Default::default()
+        };
+        let manifest = serde_json::json!({ "name": "fx", "dependencies": { "dep": "1.0.0" } });
+        let written = written(&graph, manifest);
+        assert!(written.contains(registry), "{written}");
+        let line = written.lines().nth(1).unwrap();
+        line.trim_start_matches("  \"lockfileVersion\": ")
+            .to_string()
+    };
+    let (npm, own) = ("https://registry.npmjs.org", "https://npm.example.com");
+    let sri = fake_sri('d');
+    for (recorded, rule, registry, integrity, expected) in [
+        (None, "a", npm, Some(sri.as_str()), "1,"),
+        (Some(2), "a", own, None, "2,"),
+        (Some(3), "a", own, Some(&sri), "2,"),
+        (Some(3), "a", own, None, "1,"),
+        (None, "a@^6", own, Some(&sri), "3,"),
+        (Some(2), "b>a", npm, None, "3,"),
+        (Some(3), "b>a", own, None, "1,"),
+    ] {
+        let written = version(recorded, rule, registry, integrity);
+        assert_eq!(
+            written, expected,
+            "{recorded:?} with {rule}, from {registry}: {integrity:?}"
+        );
+    }
+}
+
+/// An override can replace the one dependency that names a catalog entry, and
+/// can take its version from another. Bun records both as declared.
+#[test]
+fn catalogs_are_recorded_as_the_manifest_declares_them() {
+    let is_odd = crate::CatalogEntry {
+        specifier: "3.0.1".to_string(),
+        version: "3.0.1".to_string(),
+    };
+    let used = BTreeMap::from([("is-odd".to_string(), is_odd)]);
+    let graph = LockfileGraph {
+        overrides: [
+            ("is-number".to_string(), "7.0.0".to_string()),
+            ("is-odd>is-buffer".to_string(), "2.0.5".to_string()),
+            ("is-odd>is-even".to_string(), "1.0.0".to_string()),
+        ]
+        .into(),
+        catalogs: BTreeMap::from([("default".to_string(), used)]),
         ..Default::default()
     };
-    write(file.path(), &graph, &manifest).unwrap();
-    let written = std::fs::read_to_string(file.path()).unwrap();
-    let sorted = "\"overrides\": {\n    \"lodash\": \"4.17.21\",\n    \"semver\": \"7.7.0\",\n  },";
-    assert!(written.contains(sorted), "{written}");
+    let written = written(
+        &graph,
+        serde_json::json!({
+            "name": "fx",
+            "dependencies": { "is-even": "catalog:two" },
+            "workspaces": {
+                "packages": [],
+                "catalog": { "is-number": "5.0.0" },
+                "catalogs": {
+                    "default": { "is-odd": "3.0.1" },
+                    "none": {},
+                    "two": { "is-buffer": "2.0.5", "is-even": "1.0.0" },
+                },
+            },
+            "overrides": {
+                "is-number": "7.0.0",
+                "is-odd>is-buffer": "catalog:two",
+                "is-odd>is-even": "$is-even",
+            },
+        }),
+    );
+    let recorded = r#"  "overrides": {
+    "is-number": "7.0.0",
+    "is-odd": {
+      "is-buffer": "catalog:two",
+      "is-even": "catalog:two",
+    },
+  },
+  "catalog": {
+    "is-number": "5.0.0",
+  },
+  "catalogs": {
+    "default": {
+      "is-odd": "3.0.1",
+    },
+    "none": {
+    },
+    "two": {
+      "is-buffer": "2.0.5",
+      "is-even": "1.0.0",
+    },
+  },
+"#;
+    assert!(written.contains(recorded), "{written}");
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn prop_overrides_read_back_as_written(
+        rules in proptest::collection::btree_map(
+            r"((@s/)?[a-c](@(\^1|>=2 <3))?>)?(@s/)?[a-c](@(\^1|>=2 <3|npm:d@\^1|catalog:))?",
+            r"[1-9]\.0\.0",
+            0..8,
+        ),
+    ) {
+        let graph = LockfileGraph {
+            overrides: rules.into_iter().collect(),
+            ..Default::default()
+        };
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), written(&graph, serde_json::json!({}))).unwrap();
+        proptest::prop_assert_eq!(parse(file.path()).unwrap().overrides, graph.overrides);
+    }
 }
 
 /// Non-registry specifier classes (github:, file:, link:, https:,
@@ -2443,34 +2639,30 @@ fn test_parse_scalar_platform_metadata() {
     assert_eq!(pkg.libc.as_slice(), &["glibc".to_string()]);
 }
 
-/// Workspace-level `peerDependencies` must survive round-trip
-/// through the serde-flatten `extra` map even though aube's
-/// typed workspace model doesn't claim the field directly. The
-/// prior revision had a typed slot that silently drained bun's
-/// peer block without plumbing it anywhere — regression guard.
+/// What `bun.lock` says of a project comes from its `package.json`, as in bun: a peer it
+/// no longer has is dropped, and one that only `peerDependenciesMeta` names has any
+/// version. A field Nub doesn't know is kept.
 #[test]
-fn test_roundtrip_workspace_peer_dependencies() {
-    use tempfile::TempDir;
-
-    let project = TempDir::new().unwrap();
-    let project_dir = project.path();
-    std::fs::write(
-        project_dir.join("package.json"),
-        r#"{"name":"root","version":"1.0.0"}"#,
-    )
-    .unwrap();
-    std::fs::create_dir_all(project_dir.join("packages/app")).unwrap();
-    // Non-root workspace's package.json deliberately omits
-    // peerDependencies; the lockfile is the only place they live.
-    std::fs::write(
-        project_dir.join("packages/app/package.json"),
-        r#"{"name":"app","version":"2.0.0"}"#,
-    )
-    .unwrap();
-
-    let lock_path = project_dir.join("bun.lock");
-    std::fs::write(
-        &lock_path,
+fn a_projects_peers_are_written_from_its_package_json() {
+    let project = tempfile::TempDir::new().unwrap();
+    let write_file = |name: &str, text: &str| {
+        let path = project.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        path
+    };
+    let manifest = write_file("package.json", r#"{"name":"root","version":"1.0.0"}"#);
+    write_file(
+        "packages/app/package.json",
+        r#"{
+  "name": "app",
+  "version": "2.0.0",
+  "peerDependencies": { "react": "^19.0.0" },
+  "peerDependenciesMeta": { "vite": { "optional": true } }
+}"#,
+    );
+    let lock_path = write_file(
+        "bun.lock",
         r#"{
   "lockfileVersion": 1,
   "workspaces": {
@@ -2478,37 +2670,36 @@ fn test_roundtrip_workspace_peer_dependencies() {
     "packages/app": {
       "name": "app",
       "version": "2.0.0",
-      "peerDependencies": { "react": "^18.0.0" }
+      "peerDependencies": { "react": "^18.0.0", "vue": "^3.0.0" },
+      "optionalPeers": ["react", "vue"],
+      "unknown": "kept"
     }
   },
   "packages": {}
 }"#,
-    )
-    .unwrap();
+    );
 
     let graph = parse(&lock_path).unwrap();
-    let app_extras = graph
-        .workspace_extra_fields
-        .get("packages/app")
-        .expect("packages/app workspace_extra_fields entry");
-    let peers = app_extras
-        .get("peerDependencies")
-        .and_then(serde_json::Value::as_object)
-        .expect("peerDependencies captured in extras");
-    assert_eq!(peers.get("react").and_then(|v| v.as_str()), Some("^18.0.0"));
-
-    let manifest =
-        aube_manifest::PackageJson::from_path(&project_dir.join("package.json")).unwrap();
-    write(&lock_path, &graph, &manifest).unwrap();
-    let written = std::fs::read_to_string(&lock_path).unwrap();
-    assert!(
-        written.contains("\"peerDependencies\""),
-        "workspace peerDependencies dropped on re-emit:\n{written}"
-    );
-    assert!(
-        written.contains("\"react\""),
-        "workspace peerDependencies.react dropped on re-emit:\n{written}"
-    );
+    let manifest = aube_manifest::PackageJson::from_path(&manifest).unwrap();
+    let app = project.path().join("packages/app/package.json");
+    let app = aube_manifest::PackageJson::from_path(&app).unwrap();
+    let manifests = [
+        (".".to_string(), manifest),
+        ("packages/app".to_string(), app),
+    ];
+    assert!(!records_peers(&graph, &manifests));
+    write(&lock_path, &graph, &manifests[0].1).unwrap();
+    let graph = parse(&lock_path).unwrap();
+    assert!(records_peers(&graph, &manifests));
+    let written = &graph.workspace_extra_fields["packages/app"];
+    let expected = serde_json::json!({
+        "name": "app",
+        "version": "2.0.0",
+        "peerDependencies": { "react": "^19.0.0", "vite": "*" },
+        "optionalPeers": ["vite"],
+        "unknown": "kept",
+    });
+    assert_eq!(serde_json::to_value(written).unwrap(), expected);
 }
 
 // bun records a git dep as `[ident, {meta}, "<owner>-<repo>-<commit>",
@@ -2825,6 +3016,167 @@ fn a_github_entry_is_kept_while_its_commit_is_the_same() {
     }
 }
 
+// bun's ident names a repository but no directory inside it. The specifier
+// that declared the dependency does, wherever the lockfile keeps it, unless an
+// override replaced it. Two directories of one repository are two packages. An
+// optional peer isn't linked, so its specifier declares nothing.
+#[test]
+fn a_git_directory_is_read_from_the_specifier_that_declares_it() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let content = r#"{
+  "lockfileVersion": 1,
+  "configVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "dirs",
+      "dependencies": {
+        "cataloged": "catalog:",
+        "host": "^1.0.0",
+        "moved": "github:org/mono#main&path:/packages/old",
+        "overridden": "^9.0.0",
+        "root": "github:org/mono#main&path:/packages/replaced",
+        "ui": "github:org/mono#main&path:/packages/ui",
+      },
+      "devDependencies": {
+        "root": "github:org/mono#main",
+      },
+      "peerDependencies": {
+        "peer": "github:org/mono#main&path:/packages/peer",
+      },
+    },
+    "packages/app": {
+      "name": "app",
+      "peerDependencies": {
+        "root": "github:org/mono#main&path:/packages/unused",
+      },
+      "optionalPeers": ["root"],
+    },
+  },
+  "overrides": {
+    "elsewhere>root": "github:org/mono#main&path:/packages/elsewhere",
+    "moved": "github:org/mono#main&path:/packages/moved",
+    "overridden": "github:org/mono#main&path:/packages/overridden",
+  },
+  "catalog": {
+    "cataloged": "github:org/mono#main&path:/packages/cataloged",
+  },
+  "packages": {
+    "cataloged": ["cataloged@github:org/mono#1c6264b", {}, "org-mono-1c6264b"],
+    "host": ["host@1.0.0", "", { "dependencies": { "ui": "github:org/mono#main&path=packages/ui%26examples" } }, "SRI"],
+    "moved": ["moved@github:org/mono#1c6264b", {}, "org-mono-1c6264b"],
+    "overridden": ["overridden@github:org/mono#1c6264b", {}, "org-mono-1c6264b"],
+    "peer": ["peer@github:org/mono#1c6264b", {}, "org-mono-1c6264b"],
+    "root": ["root@github:org/mono#1c6264b", {}, "org-mono-1c6264b"],
+    "ui": ["ui@github:org/mono#1c6264b", {}, "org-mono-1c6264b"],
+    "host/ui": ["ui@github:org/mono#1c6264b", {}, "org-mono-1c6264b"],
+  }
+}"#
+    .replace("SRI", &fake_sri('c'));
+    std::fs::write(tmp.path(), content).unwrap();
+    let graph = parse(tmp.path()).unwrap();
+
+    let directory = |dep_path: &str| {
+        let pkg = &graph.packages[dep_path];
+        assert_eq!(pkg.version, "github:org/mono#1c6264b", "{dep_path}");
+        let Some(LocalSource::Git(git)) = &pkg.local_source else {
+            panic!("{dep_path} must be a git source, got {pkg:?}");
+        };
+        assert_eq!(git.resolved, "1c6264b", "{dep_path}");
+        git.subpath.clone()
+    };
+    let direct: BTreeMap<&str, Option<String>> = graph.importers["."]
+        .iter()
+        .filter(|dep| dep.name != "host")
+        .map(|dep| (dep.name.as_str(), directory(&dep.dep_path)))
+        .collect();
+    assert_eq!(
+        direct,
+        BTreeMap::from([
+            ("cataloged", Some("packages/cataloged".to_string())),
+            ("moved", Some("packages/moved".to_string())),
+            ("overridden", Some("packages/overridden".to_string())),
+            ("peer", Some("packages/peer".to_string())),
+            ("root", None),
+            ("ui", Some("packages/ui".to_string())),
+        ])
+    );
+    let nested = &graph.packages["host@1.0.0"].dependencies["ui"];
+    assert_eq!(
+        directory(&format!("ui@{nested}")).as_deref(),
+        Some("packages/ui&examples")
+    );
+
+    // Writing it back records each directory in its own entry. bun can't
+    // install one, and a tag it can't find stops it installing the root.
+    let manifest = aube_manifest::PackageJson {
+        name: Some("dirs".to_string()),
+        dependencies: graph.importers["."]
+            .iter()
+            .map(|dep| (dep.name.clone(), dep.specifier.clone().unwrap()))
+            .collect(),
+        ..Default::default()
+    };
+    let rewrite = |graph: &LockfileGraph| {
+        let out = tempfile::NamedTempFile::new().unwrap();
+        write(out.path(), graph, &manifest).unwrap();
+        let body = std::fs::read_to_string(out.path()).unwrap();
+        (body, parse(out.path()).unwrap())
+    };
+    let (body, reread) = rewrite(&graph);
+    for (entry, directory) in [
+        ("root", ""),
+        ("ui", "&path:/packages/ui"),
+        ("host/ui", "&path=packages/ui%26examples"),
+    ] {
+        let name = entry.trim_start_matches("host/");
+        let line = format!(
+            "\"{entry}\": [\"{name}@github:org/mono#1c6264b{directory}\", {{}}, \"org-mono-1c6264b{directory}\"]"
+        );
+        assert!(body.contains(&line), "missing {line} in:\n{body}");
+    }
+    assert_eq!(rewrite(&reread).0, body);
+}
+
+// The entry of a directory says nothing about the repository's root at the same
+// commit, nor the other way round.
+#[test]
+fn a_github_entry_is_not_kept_for_another_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bun.lock");
+    let entry = |directory: &str| {
+        format!(
+            r#""ui": ["ui@github:org/mono#1c6264b{directory}", {{}}, "org-mono-1c6264b{directory}"]"#
+        )
+    };
+    let lock = |directory: &str| {
+        let content = format!(
+            r#"{{
+  "lockfileVersion": 1,
+  "workspaces": {{ "": {{ "name": "dirs", "dependencies": {{ "ui": "github:org/mono#main{directory}" }} }} }},
+  "packages": {{ {} }}
+}}"#,
+            entry(directory)
+        );
+        std::fs::write(&path, content).unwrap();
+    };
+    for (old, new) in [("&path:/packages/ui", ""), ("", "&path:/packages/ui")] {
+        lock(new);
+        let graph = parse(&path).unwrap();
+        lock(old);
+        let manifest = aube_manifest::PackageJson {
+            name: Some("dirs".to_string()),
+            dependencies: [("ui".to_string(), format!("github:org/mono#main{new}"))].into(),
+            ..Default::default()
+        };
+        crate::write_lockfile_as(dir.path(), &graph, &manifest, crate::LockfileKind::Bun).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            written.contains(&entry(new)),
+            "{old:?} to {new:?}:\n{written}"
+        );
+    }
+}
+
 // A hosted-git dependency the resolver fetched through a codeload archive
 // arrives as a `RemoteTarball { git_hosted: true }`, NOT a
 // `LocalSource::Git`. The writer must still emit bun's git tuple (git-spec
@@ -2957,14 +3309,14 @@ fn test_parse_accepts_lockfile_version_2() {
     assert!(root.iter().any(|d| d.name == "bar"));
 }
 
-/// Only v1 and v2 are known bun.lock shapes; an unknown version
-/// (a future format, or a corrupt/hand-edited header) must still be
-/// rejected rather than silently mis-parsed against the v1/v2 layout.
+/// v1 to v3 are the known bun.lock shapes; an unknown version (a future
+/// format, or a corrupt/hand-edited header) must still be rejected
+/// rather than silently mis-parsed against their layout.
 #[test]
 fn test_parse_rejects_unsupported_lockfile_version() {
     let tmp = tempfile::NamedTempFile::new().unwrap();
     let content = r#"{
-  "lockfileVersion": 3,
+  "lockfileVersion": 4,
   "workspaces": { "": { "name": "test" } },
   "packages": {}
 }"#;
@@ -2972,7 +3324,7 @@ fn test_parse_rejects_unsupported_lockfile_version() {
     let err = parse(tmp.path()).unwrap_err();
     let msg = err.to_string();
     assert!(
-        msg.contains("lockfileVersion 3") && msg.contains("expected 1 or 2"),
+        msg.contains("lockfileVersion 4") && msg.contains("expected 1, 2 or 3"),
         "unsupported version error should name the version and the supported set, got: {msg}"
     );
 }
