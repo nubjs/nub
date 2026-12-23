@@ -155,11 +155,11 @@ pub(crate) use package_spec::{
 };
 pub(crate) use project_lock::take_install_project_lock;
 pub(crate) use project_lock::take_project_lock;
-pub use script_settings::ignore_scripts_flag;
 pub(crate) use script_settings::{
     LifecycleScripts, configure_script_settings, configure_script_settings_for_cwd,
     ready_project_scripts,
 };
+pub use script_settings::{ignore_scripts_flag, lifecycle_scripts_off};
 pub(crate) use settings_context::{
     FileSources, GlobalOutputFlags, NamedRequests, ResolveHooks, build_resolver,
     chained_frozen_mode, default_lockfile_kind, ensure_registry_auth_for_package,

@@ -101,6 +101,12 @@ impl LifecycleScripts {
     }
 }
 
+/// Whether a command in `cwd` given `flag` runs no lifecycle scripts, for an
+/// embedder that hands the command to a release which reads only the flag.
+pub fn lifecycle_scripts_off(cwd: &Path, flag: Option<bool>) -> bool {
+    LifecycleScripts::for_cwd(cwd, flag).ignored()
+}
+
 /// `--ignore-scripts[=bool]` as an entry of the CLI bag settings resolve from.
 /// `None` when the flag was not given, so the other sources decide.
 pub fn ignore_scripts_flag(flag: Option<bool>) -> Option<(String, String)> {

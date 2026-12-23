@@ -190,6 +190,87 @@ pub(crate) fn delegate_target(rest: &[String], cwd_override: Option<&Path>) -> O
     }
 }
 
+/// The first release that reads `ignore-scripts` from configuration. An earlier
+/// one takes it only as a flag, so its scripts run unless the hand-off adds it.
+const READS_IGNORE_SCRIPTS: semver::Version = semver::Version::new(0, 11, 6);
+
+/// The first release whose `verb` runs no scripts under `--ignore-scripts`.
+/// `add` and `update` took the flag before 0.9.0 and built dependencies anyway,
+/// and no `dedupe` had it before the setting.
+fn obeys_the_flag_since(verb: &str) -> semver::Version {
+    match crate::pm_engine::lookup_verb(verb).map(|verb| verb.canonical) {
+        Some("add" | "update") => semver::Version::new(0, 9, 0),
+        Some("dedupe") => READS_IGNORE_SCRIPTS,
+        _ => semver::Version::new(0, 0, 0),
+    }
+}
+
+/// The argv for the pinned nub: the original, plus `--ignore-scripts` when
+/// configuration turns scripts off and `version` would not read that itself.
+/// The error is that `version` runs them whatever it is told.
+pub(crate) fn handoff_args(
+    version: &str,
+    verb: &str,
+    args: Vec<String>,
+    cwd_override: Option<&Path>,
+) -> Result<Vec<String>, String> {
+    let pinned = semver::Version::parse(version).map_err(|err| err.to_string())?;
+    if pinned >= READS_IGNORE_SCRIPTS || !scripts_off(typed_flag(&args), cwd_override) {
+        return Ok(args);
+    }
+    with_scripts_off(&pinned, verb, args)
+}
+
+/// Where the options end: at a `--`, or with the line.
+fn options_end(args: &[String]) -> usize {
+    args.iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(args.len())
+}
+
+/// The command line's own `--ignore-scripts[=bool]`.
+fn typed_flag(args: &[String]) -> Option<bool> {
+    args[..options_end(args)].iter().rev().find_map(|arg| {
+        let value = arg.strip_prefix("--ignore-scripts")?;
+        (value.is_empty() || value.starts_with('=')).then_some(value != "=false")
+    })
+}
+
+/// Whether an install by this nub would skip scripts, given the flag.
+fn scripts_off(flag: Option<bool>, cwd_override: Option<&Path>) -> bool {
+    // The engine's config policy is that of the process's directory, and
+    // `--cwd` is not applied yet. It is put back for the child to apply.
+    let original = std::env::current_dir();
+    if let Some(dir) = cwd_override {
+        // A missing directory is the child's error to report.
+        let _ = std::env::set_current_dir(dir);
+    }
+    crate::pm_engine::ensure_engine_config_policy();
+    let off = aube::commands::lifecycle_scripts_off(&effective_cwd(None), flag);
+    if let (Some(_), Ok(original)) = (cwd_override, original) {
+        let _ = std::env::set_current_dir(original);
+    }
+    off
+}
+
+fn with_scripts_off(
+    pinned: &semver::Version,
+    verb: &str,
+    mut args: Vec<String>,
+) -> Result<Vec<String>, String> {
+    if *pinned < obeys_the_flag_since(verb) {
+        return Err(format!(
+            "install scripts are turned off, but this project pins nub@{pinned}, whose \
+             `nub {verb}` runs them anyway. Pin nub@{READS_IGNORE_SCRIPTS} or later, or set \
+             NUB_SELF_SHIM=0 to run with your installed nub."
+        ));
+    }
+    if typed_flag(&args).is_none() {
+        args.insert(options_end(&args), "--ignore-scripts".to_string());
+    }
+    Ok(args)
+}
+
 /// The dir to read the workspace-root pin from: the `--cwd` override resolved
 /// against the process cwd (an absolute override wins; a relative one joins), or
 /// the process cwd. Computed WITHOUT mutating the process cwd, so a delegated
@@ -258,6 +339,48 @@ mod tests {
             "rebuild",
         ] {
             assert!(!is_delegating_verb(verb), "{verb} must not delegate");
+        }
+    }
+
+    #[test]
+    fn scripts_stay_off_in_a_release_that_reads_only_the_flag() {
+        let handed = |pin: &str, line: &str| {
+            let args: Vec<String> = line.split(' ').map(String::from).collect();
+            let verb = args[0].clone();
+            with_scripts_off(&v(pin), &verb, args).map(|args| args.join(" "))
+        };
+        for (pin, typed, expected) in [
+            ("0.8.3", "install", "install --ignore-scripts"),
+            ("0.8.3", "rm ms", "rm ms --ignore-scripts"),
+            ("0.9.0", "add ms -- -x", "add ms --ignore-scripts -- -x"),
+            ("0.8.3", "ci --ignore-scripts", "ci --ignore-scripts"),
+        ] {
+            let handed = handed(pin, typed);
+            assert_eq!(handed.as_deref(), Ok(expected), "{pin}: nub {typed}");
+        }
+        // These run scripts with the flag or without it.
+        for (pin, typed) in [
+            ("0.8.3", "add ms"),
+            ("0.8.3", "a ms --ignore-scripts"),
+            ("0.8.3", "up"),
+            ("0.11.5", "dedupe"),
+        ] {
+            let refused = handed(pin, typed).expect_err(typed);
+            assert!(refused.contains("Pin nub@0.11.6"), "{refused}");
+        }
+    }
+
+    #[test]
+    fn the_typed_flag_is_the_last_one_before_the_separator() {
+        for (line, flag) in [
+            ("add ms", None),
+            ("add ms --ignore-scripts", Some(true)),
+            ("add ms --ignore-scripts=false", Some(false)),
+            ("i --ignore-scripts=false --ignore-scripts=true", Some(true)),
+            ("add ms -- --ignore-scripts", None),
+        ] {
+            let args: Vec<String> = line.split(' ').map(String::from).collect();
+            assert_eq!(typed_flag(&args), flag, "nub {line}");
         }
     }
 

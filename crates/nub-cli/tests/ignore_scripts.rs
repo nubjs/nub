@@ -137,6 +137,47 @@ fn each_configured_source_turns_scripts_off_and_the_flag_outranks_them() {
     assert_eq!(ran(None, &[], &aube, &[]), ALL, "AUBE_IGNORE_SCRIPTS");
 }
 
+/// A stand-in for the pinned release sits where a provisioned one is kept and
+/// logs its arguments as [`Project`]'s scripts log their names, so what a run
+/// returns is the command line it was handed.
+#[cfg(unix)]
+#[test]
+fn a_pinned_release_that_reads_only_the_flag_is_handed_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let handed = |pin: &str, files: &[(&str, &str)], env: &[(&str, &str)], args: &[&str]| {
+        let manifest = format!(r#"{{"name":"other","packageManager":"nub@{pin}"}}"#);
+        let files = [&[("other/package.json", manifest.as_str())], files].concat();
+        let project = Project::new("pinned", Some(&format!("nub@{pin}")), &files);
+        let bin = format!("cache/nub/self/{pin}/bin/nub");
+        project.write(&bin, "#!/bin/sh\nprintf '%s ' \"$@\" >> \"$RAN_LOG\"\n");
+        let executable = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(project.0.join(bin), executable).unwrap();
+        project.run(args, env).0.join(" ")
+    };
+    let user = [("home/.npmrc", OFF)];
+    let env = [("npm_config_ignore_scripts", "true")];
+
+    assert_eq!(handed("0.8.3", &[], &[], &["install"]), "install");
+    let install = "install --ignore-scripts";
+    assert_eq!(handed("0.8.3", &user, &[], &["install"]), install);
+    assert_eq!(handed("0.8.3", &[], &env, &["install"]), install);
+    // The project is the one `--cwd` names, and the release applies it itself.
+    assert_eq!(
+        handed(
+            "0.8.3",
+            &[("other/.npmrc", OFF)],
+            &[],
+            &["--cwd", "../other", "install"]
+        ),
+        "--cwd ../other install --ignore-scripts"
+    );
+    // The command line outranks the setting.
+    let lifted = ["install", "--ignore-scripts=false"];
+    assert_eq!(handed("0.8.3", &user, &[], &lifted), lifted.join(" "));
+    // This one reads the setting.
+    assert_eq!(handed("0.11.6", &user, &[], &["install"]), "install");
+}
+
 /// `LifecycleScripts` makes a new verb answer the question; this is the check
 /// that the existing ones pass their own configuration into it. The second
 /// round is the control: the same commands do run scripts when nothing is set.
