@@ -443,12 +443,18 @@ pub async fn prepare_checkout(checkout: GitCheckout) -> miette::Result<()> {
     opts.cli_flags
         .push(("strictDepBuilds".to_string(), "false".to_string()));
     run(opts).await?;
-    // The checkout's own scripts, whatever project's script this run is in.
-    run_prepublish_scripts(
-        LifecycleScripts::from_nested_flag(checkout.ignore_scripts),
-        &checkout.dir,
-    )
-    .await?;
+    // The install has taken its Node and its script settings with it. They get a scope
+    // of their own here too, since an install that waits for this one keeps its own.
+    let publishing = async {
+        crate::commands::ready_project_scripts(&checkout.dir, "install").await?;
+        // The checkout's own scripts, whatever project's script this run is in.
+        run_prepublish_scripts(
+            LifecycleScripts::from_nested_flag(checkout.ignore_scripts),
+            &checkout.dir,
+        )
+        .await
+    };
+    crate::runtime::scope(aube_scripts::scope(None, publishing)).await?;
     let archive = crate::commands::pack::build_archive(&checkout.dir)
         .wrap_err("failed to pack the prepared checkout")?;
     std::fs::write(&checkout.tarball, archive.tarball)
