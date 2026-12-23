@@ -7,6 +7,7 @@ use crate::commands::catalogs::{
 use crate::commands::specifier::{self, Asked};
 use aube_settings::resolved::CatalogMode;
 use aube_util::AddConvention;
+use aube_util::pkg::MemberPick;
 use miette::{Context, IntoDiagnostic, miette};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -211,6 +212,7 @@ pub(super) async fn update_manifest_for_add(
         cache_dir,
         save_types,
         link_workspace_packages,
+        prefer_members,
         save_workspace_protocol_setting,
         lowest_direct,
         plain_ranges,
@@ -263,6 +265,7 @@ pub(super) async fn update_manifest_for_add(
             cache_dir,
             save_types,
             aube_settings::resolved::link_workspace_packages(ctx),
+            aube_settings::resolved::prefer_workspace_packages(ctx),
             aube_settings::resolved::save_workspace_protocol(ctx),
             lowest_direct,
             crate::commands::plain_ranges(ctx),
@@ -403,8 +406,17 @@ pub(super) async fn update_manifest_for_add(
         }
     }
 
+    // pnpm up to 11 asks the registry what a sibling's name gets, unless
+    // `preferWorkspacePackages` or `--save-workspace-protocol` asked for the
+    // sibling.
+    let member_pick = aube_util::engine_context().member_pick;
+    let up_to_pnpm_11 = matches!(member_pick, MemberPick::Pnpm10 | MemberPick::Pnpm11);
+    let weigh_siblings =
+        up_to_pnpm_11 && !prefer_members && opts.workspace_protocol_override != Some(true);
+
     // As in pnpm, a package the project gets without a version takes the range
-    // its workspace already uses. A catalog that lists it has a say first.
+    // its workspace already uses. A catalog that lists it has a say first, and so
+    // does a sibling from pnpm 12 on. Before, the range is the sibling's to meet.
     if convention == AddConvention::Pnpm {
         let catalog = opts.save_catalog.as_deref().unwrap_or("default");
         let catalog = workspace_catalogs.get(catalog);
@@ -413,13 +425,17 @@ pub(super) async fn update_manifest_for_add(
             let spec = &mut request.spec;
             if request.kept.is_none()
                 && *typed == spec.name
-                && spec.linked_workspace_version.is_none()
+                && (up_to_pnpm_11 || spec.linked_workspace_version.is_none())
                 && catalog.is_none_or(|catalog| !catalog.contains_key(typed))
                 && let Some(range) = agreed_range(
                     projects.get_or_insert_with(|| workspace_manifests(cwd)),
                     typed,
                 )
             {
+                spec.linked_workspace_version = spec
+                    .linked_workspace_version
+                    .take()
+                    .filter(|version| specifier::admits(&range, version));
                 spec.range = range;
                 request.agreed = true;
             }
@@ -452,8 +468,8 @@ pub(super) async fn update_manifest_for_add(
     // `link:` local-path specs which the resolver dispatches via the
     // git or local branch respectively. Specs that the
     // `linkWorkspacePackages` pass tagged with a sibling version
-    // also bypass the registry — the workspace is the source of
-    // truth for those names. Without these guards the parallel
+    // also bypass the registry, unless it is weighed against the
+    // registry's. Without these guards the parallel
     // fetch below would 404 on the non-registry name.
     let mut handles = tokio::task::JoinSet::new();
     // The age gate compares against the packument `time` map, which the
@@ -471,10 +487,12 @@ pub(super) async fn update_manifest_for_add(
             || aube_util::pkg::is_workspace_spec(&spec.range)
             || spec.git_spec.is_some()
             || spec.local_spec.is_some()
-            || spec.linked_workspace_version.is_some()
+            || (spec.linked_workspace_version.is_some() && !weigh_siblings)
         {
             continue;
         }
+        // The sibling stands in for a package the registry cannot give.
+        let sibling = spec.linked_workspace_version.is_some();
         let client = client.clone();
         let corgi_dir = corgi_cache_dir.clone();
         let full_dir = full_cache_dir.clone();
@@ -518,21 +536,23 @@ pub(super) async fn update_manifest_for_add(
                     fallback.map_err(|_| primary_err)
                 }
                 Err(primary_err) => Err(primary_err),
+            };
+            if sibling && packument.is_err() {
+                return Ok(None);
             }
-            .map_err(|e| match e {
+            let packument = packument.map_err(|e| match e {
                 aube_registry::Error::NotFound(missing) => {
                     package_not_found_error_for_registry(&client, missing)
                 }
                 error => miette!("failed to fetch {name}: {error}"),
             })?;
-            Ok::<_, miette::Report>((name, packument))
+            Ok::<_, miette::Report>(Some((name, packument)))
         });
     }
 
     let mut packuments = BTreeMap::new();
     while let Some(handle) = handles.join_next().await {
-        let (name, packument) = handle.into_diagnostic()??;
-        packuments.insert(name, packument);
+        packuments.extend(handle.into_diagnostic()??);
     }
     // `--save-types` candidates: (manifest key, registry name, installed version).
     let mut types_candidates: Vec<(String, String, String)> = Vec::new();
@@ -587,13 +607,45 @@ pub(super) async fn update_manifest_for_add(
             continue;
         }
 
+        let is_tag = |packument: &aube_registry::Packument| {
+            spec.range == default_tag || packument.dist_tags.contains_key(&spec.range)
+        };
+        // What the install keeps or picks from the registry.
+        let registry_pick = |packument| {
+            let (locked, lowest) = if is_tag(packument) {
+                (None, false)
+            } else {
+                let locked = locked_versions.get(&spec.name);
+                (highest_admitted(locked, &spec.range), lowest_direct)
+            };
+            aube_resolver::pick_direct_version(
+                packument,
+                &spec.name,
+                &untagged_range(spec, packument),
+                minimum_release_age.as_ref(),
+                locked,
+                lowest,
+            )
+        };
+        let outranked = |version: &str| {
+            weigh_siblings
+                && packuments.get(&spec.name).is_some_and(|packument| {
+                    matches!(
+                        registry_pick(packument),
+                        aube_resolver::PickResult::Found(meta)
+                            if aube_resolver::is_newer(&meta.version, version)
+                    )
+                })
+        };
         // `linkWorkspacePackages=true` matched a sibling for this
         // spec. Write either a workspace-form specifier (rolling /
         // pinned) or a registry-form specifier per the resolved
         // `saveWorkspaceProtocol` setting and the per-invocation
         // override; the resolver picks the local copy regardless of
         // the form, because the same setting links plain ranges.
-        if let Some(version) = spec.linked_workspace_version.as_deref() {
+        if let Some(version) = spec.linked_workspace_version.as_deref()
+            && !outranked(version)
+        {
             if as_npm {
                 let asked = match spec.has_explicit_range {
                     true => Asked::Range(&spec.range),
@@ -606,13 +658,18 @@ pub(super) async fn update_manifest_for_add(
                 save_verbatim(&mut manifest, pkg_name_for_manifest, &saved, &opts);
                 continue;
             }
+            // pnpm saves `ui@1.2.0` as `workspace:*`, `ui@~1.2.0` as `workspace:~`.
+            let has_range = aube_semver::parse_range(&spec.range).is_ok();
+            let typed_operator = (has_range && convention != AddConvention::Npm)
+                .then(|| specifier::operator(&spec.range))
+                .flatten();
             apply_linked_workspace_to_manifest(
                 &mut manifest,
                 pkg_name_for_manifest,
                 version,
                 save_workspace_protocol_setting,
                 opts.workspace_protocol_override,
-                &default_prefix,
+                typed_operator.unwrap_or(&default_prefix),
                 &opts,
             );
             continue;
@@ -633,37 +690,14 @@ pub(super) async fn update_manifest_for_add(
             format!("Resolving {}@{}...", spec.name, spec.range),
         );
 
-        // Resolve non-`latest` dist-tags to their tagged version: like
-        // exact pins, they're a deliberate user override (strict mode
-        // still refuses a gated one below). `latest` passes through
-        // verbatim so `pick_version` can widen it (#681): a gated
-        // `latest` steers to the newest release clearing the
-        // minimumReleaseAge cutoff at or below the tag, and a mature one
-        // keeps the plain dist-tag preference. A `latest` pointing at a
-        // prerelease is refused rather than widened, like any other
-        // channel tag.
-        let effective_range = if spec.range == "latest" {
-            spec.range.clone()
-        } else if let Some(tagged_version) = packument.dist_tags.get(&spec.range) {
-            tagged_version.clone()
-        } else {
-            spec.range.clone()
-        };
+        let effective_range = untagged_range(spec, packument);
 
-        let asked = if spec.range == default_tag || packument.dist_tags.contains_key(&spec.range) {
+        let asked = if is_tag(packument) {
             Asked::Tag
         } else if request.agreed {
             Asked::Agreed(&spec.range)
         } else {
             Asked::Range(&spec.range)
-        };
-        // What the install keeps or picks for this range.
-        let (locked, lowest) = match asked {
-            Asked::Tag => (None, false),
-            Asked::Range(range) | Asked::Agreed(range) => (
-                highest_admitted(locked_versions.get(&spec.name), range),
-                lowest_direct,
-            ),
         };
 
         // Version pick, shared with the `catalogMode` rewrite below — the
@@ -684,14 +718,7 @@ pub(super) async fn update_manifest_for_add(
                 aube_resolver::PickResult::NoMatch | aube_resolver::PickResult::AgeGated(_) => None,
             }
         };
-        let resolved_version = match aube_resolver::pick_direct_version(
-            packument,
-            &spec.name,
-            &effective_range,
-            minimum_release_age.as_ref(),
-            locked,
-            lowest,
-        ) {
+        let resolved_version = match registry_pick(packument) {
             aube_resolver::PickResult::Found(meta) => meta.version.clone(),
             // An age the registry gave us no way to check is a different
             // refusal from a release that is genuinely too new (#581), and
@@ -1238,6 +1265,22 @@ fn highest_admitted<'a>(versions: Option<&'a Vec<String>>, range: &str) -> Optio
         .max_by_key(|version| node_semver::Version::parse(version).ok())
 }
 
+/// Resolve non-`latest` dist-tags to their tagged version: like
+/// exact pins, they're a deliberate user override (strict mode
+/// still refuses a gated one). `latest` passes through
+/// verbatim so `pick_version` can widen it (#681): a gated
+/// `latest` steers to the newest release clearing the
+/// minimumReleaseAge cutoff at or below the tag, and a mature one
+/// keeps the plain dist-tag preference. A `latest` pointing at a
+/// prerelease is refused rather than widened, like any other
+/// channel tag.
+fn untagged_range(spec: &ParsedPkgSpec, packument: &aube_registry::Packument) -> String {
+    match packument.dist_tags.get(&spec.range) {
+        Some(tagged) if spec.range != "latest" => tagged.clone(),
+        _ => spec.range.clone(),
+    }
+}
+
 /// Write the manifest entry for a `linkWorkspacePackages` match. The
 /// resolved `saveWorkspaceProtocol` and the per-invocation
 /// `--save-workspace-protocol` / `--no-save-workspace-protocol`
@@ -1280,10 +1323,9 @@ fn apply_linked_workspace_to_manifest(
             // `savePrefix` (`--save-exact`) collapses to
             // `workspace:*` so the rolling sigil still resolves the
             // sibling regardless of its version.
-            let sigil = if save_prefix.is_empty() {
-                "*"
-            } else {
-                save_prefix
+            let sigil = match save_prefix {
+                "" | "=" => "*",
+                prefix => prefix,
             };
             format!("workspace:{sigil}")
         }

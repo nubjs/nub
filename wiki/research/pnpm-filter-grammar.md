@@ -150,7 +150,7 @@ The workspace's inter-package dependency graph is built from `package.json` mani
 
 Nub builds one graph (`aube_workspace::graph::ProjectGraph`) for `--filter`'s `...` walks, `nub run -r`, recursive publishes and the order members' install scripts run in. It resolves each spec as step 3 does, reading a `catalog:` entry first.
 
-- A plain range on a sibling is an edge when the sibling's version meets it and an install links it. `linkWorkspacePackages` decides that. Where it is absent, a pnpm project takes the registry's copy, as pnpm 9 and later do, and every other project links the sibling, as npm, Yarn 1, Bun and pnpm 8 do.
+- A plain range on a sibling is an edge when the sibling's version meets it and an install links it. `linkWorkspacePackages` decides that. Where it is absent, a pnpm project takes the registry's copy, as pnpm 9 and later do, and every other project links the sibling, as npm, Yarn 1, Bun and pnpm 8 do. In a pnpm project the edge stays where an install takes a newer version from the registry instead: the graph is built without asking it, in pnpm too.
 - An override stands in for the spec: `ui: workspace:*` makes every project that asks for `ui` depend on the sibling, whatever it asks for, because that is what the install links. pnpm 11.29 and 12 read the graph the same way; pnpm 10 takes the specs as declared. A `workspace:` path in an override starts at the workspace root, as a `link:` path does; pnpm before 11.28.7, and 12 before 12.15.0, started it at each project, and Nub does so where the project pins one of those.
 - An unselected project still orders the selected ones around it, as in pnpm 11.28 and later: with `a → b → c` and only `a` and `c` selected, `c` runs first.
 - Projects in a dependency cycle share one batch, what the cycle needs runs before it, and what needs the cycle runs after. pnpm 11.28 and later refuse a cycle unless `ignoreWorkspaceCycles` is set.
@@ -348,3 +348,4 @@ Revision history, naming the pnpm source revision each pass was read against.
 - 2026-12-22 — A plain range is an edge only where an install links it, which `linkWorkspacePackages` decides. Where the setting is absent, a pnpm project has no such edge, as in pnpm 9 and later.
 - 2026-12-22 — Nub's project graph applies overrides, as pnpm 11.29's and 12's do. Read against `workspace-projects-graph` in pnpm 12.30.1 and measured on both.
 - 2026-12-22 — A `workspace:` path in an override starts where the project's pnpm starts it. Measured on pnpm 10.34.10, 11.28.6, 11.28.7, 11.29.1, 12.14.0, 12.15.0 and 12.30.1.
+- 2026-12-22 — An edge to a sibling doesn't depend on what the registry has, though an install in a pnpm project now does.

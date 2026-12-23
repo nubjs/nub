@@ -8494,6 +8494,279 @@ fn link_workspace_packages_decides_what_a_plain_range_gets() {
     }
 }
 
+/// A workspace whose `ui` is at `member`, with an `app` for one to depend on it.
+fn ui_workspace(registry: &Registry, manager: &str, settings: &str, member: &str) -> Project {
+    let project = registry.project();
+    let mut root = json!({ "name": "root", "private": true, "packageManager": manager });
+    if manager.starts_with("pnpm") {
+        let yaml = format!("packages: [\"packages/*\"]\n{settings}\n");
+        project.write("pnpm-workspace.yaml", &yaml);
+    } else {
+        root["workspaces"] = json!(["packages/*"]);
+    }
+    project.write("package.json", &root.to_string());
+    let ui = json!({ "name": "ui", "version": member });
+    project.write("packages/ui/package.json", &ui.to_string());
+    project.write("packages/ui/index.js", "module.exports = 'member';");
+    project.write("packages/app/index.js", "module.exports = require('ui');");
+    project
+}
+
+/// pnpm gives a plain range the newer of the two, and the member on a tie.
+/// Every other package manager links the member that meets the range.
+#[test]
+fn a_member_is_weighed_against_the_registry_in_a_pnpm_project() {
+    let registry = Registry::start(&[Package {
+        spec: "ui@1.2.3",
+        source: "module.exports = 'registry';",
+        ..Default::default()
+    }]);
+    let link = "linkWorkspacePackages: true";
+    let unrecorded = "linkWorkspacePackages: true\nexcludeLinksFromLockfile: true";
+    let prefer = "linkWorkspacePackages: true\npreferWorkspacePackages: true";
+    let named = format!("{prefer}\nnamedRegistries:\n  work: {}", registry.url);
+    let pnpm = "pnpm@11.29.1";
+    for (manager, settings, member, spec, gets) in [
+        (pnpm, link, "1.2.0", "^1.0.0", "registry"),
+        (pnpm, link, "1.2.3", "^1.0.0", "member"),
+        (pnpm, link, "1.3.0", "^1.0.0", "member"),
+        (pnpm, link, "2.0.0", "^2.0.0", "member"),
+        (pnpm, link, "1.2.0", "latest", "registry"),
+        (pnpm, link, "1.3.0", "latest", "member"),
+        (pnpm, link, "1.3.0", "npm:ui@^1.0.0", "member"),
+        (pnpm, link, "1.2.0", "npm:ui", "registry"),
+        (pnpm, unrecorded, "1.2.0", "^1.0.0", "registry"),
+        (pnpm, unrecorded, "1.3.0", "^1.0.0", "member"),
+        (pnpm, prefer, "1.2.0", "^1.0.0", "member"),
+        (pnpm, prefer, "1.2.0", "latest", "member"),
+        (pnpm, prefer, "1.2.0", "npm:ui", "member"),
+        (pnpm, named.as_str(), "1.3.0", "work:^1.0.0", "registry"),
+        ("pnpm@10.34.10", link, "1.2.0", "^1.0.0", "registry"),
+        ("pnpm@12.30.1", link, "1.2.0", "^1.0.0", "registry"),
+        ("nub@0.12.0", "", "1.2.0", "^1.0.0", "member"),
+        ("npm@11.19.0", "", "1.2.0", "^1.0.0", "member"),
+        ("bun@1.3.14", "", "1.2.0", "^1.0.0", "member"),
+    ] {
+        let project = ui_workspace(&registry, manager, settings, member);
+        let app = json!({ "name": "app", "version": "1.0.0", "dependencies": { "ui": spec } });
+        project.write("packages/app/package.json", &app.to_string());
+        for args in [&["install"][..], &["install", "--frozen-lockfile"]] {
+            project.nub(args);
+            let got = project.load("./packages/app");
+            assert_eq!(
+                got, gets,
+                "{manager}, {settings:?}, ui {member} for {spec}, {args:?}"
+            );
+        }
+    }
+}
+
+/// `injected` copies a member into the project that depends on it. There is
+/// none to copy where the registry's version won, or where the install leaves
+/// the dependency out.
+#[test]
+fn injecting_copies_only_a_member_that_the_project_gets() {
+    let registry = Registry::start(&[Package {
+        spec: "ui@1.2.3",
+        source: "module.exports = 'registry';",
+        ..Default::default()
+    }]);
+    for (member, gets) in [("1.2.0", "registry"), ("1.3.0", "member")] {
+        let project = ui_workspace(
+            &registry,
+            "pnpm@11.29.1",
+            "linkWorkspacePackages: true",
+            member,
+        );
+        let app = json!({ "name": "app", "version": "1.0.0",
+            "dependencies": { "ui": "^1.0.0", "kit": "workspace:*" },
+            "dependenciesMeta": { "ui": { "injected": true }, "kit": { "injected": true } } });
+        project.write("packages/app/package.json", &app.to_string());
+        project.write(
+            "packages/app/index.js",
+            "module.exports = `${require('ui')}, ${require('kit')} in kit`;",
+        );
+        let kit = json!({ "name": "kit", "version": "1.0.0", "dependencies": { "ui": "^1.0.0" } });
+        project.write("packages/kit/package.json", &kit.to_string());
+        project.write("packages/kit/index.js", "module.exports = require('ui');");
+        for args in [&["install"][..], &["install", "--frozen-lockfile"]] {
+            project.nub(args);
+            let got = project.load("./packages/app");
+            assert_eq!(
+                got,
+                format!("{gets}, {gets} in kit"),
+                "ui {member}, {args:?}"
+            );
+        }
+    }
+
+    let project = ui_workspace(&registry, "pnpm@11.29.1", "", "1.2.0");
+    let app = json!({ "name": "app", "version": "1.0.0",
+        "devDependencies": { "ui": "workspace:*" },
+        "dependenciesMeta": { "ui": { "injected": true } } });
+    project.write("packages/app/package.json", &app.to_string());
+    for (args, installed) in [(&["install", "--prod"][..], false), (&["install"], true)] {
+        project.nub(args);
+        let ui = project.dir.join("packages/app/node_modules/ui");
+        assert_eq!(ui.exists(), installed, "{args:?}");
+    }
+}
+
+/// A lockfile's choice stands until something else changes. The resolve that
+/// follows asks the registry again for what the member provided, as pnpm does.
+/// What the registry provided is weighed again by pnpm 11 alone.
+#[test]
+fn a_recorded_choice_is_weighed_again_when_something_else_changes() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "ui@1.2.3",
+            source: "module.exports = 'registry';",
+            ..Default::default()
+        },
+        Package {
+            spec: "leaf@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    let link = "linkWorkspacePackages: true";
+    let prefer = "linkWorkspacePackages: true\npreferWorkspacePackages: true";
+    let [p10, p11, p12] = ["pnpm@10.34.10", "pnpm@11.29.1", "pnpm@12.30.1"];
+    for (manager, then, before, after, recorded, gets) in [
+        (p10, link, "1.2.3", "1.2.0", "member", "registry"),
+        (p11, link, "1.2.3", "1.2.0", "member", "registry"),
+        (p12, link, "1.2.3", "1.2.0", "member", "registry"),
+        (p10, link, "1.2.0", "1.3.0", "registry", "registry"),
+        (p11, link, "1.2.0", "1.3.0", "registry", "member"),
+        (p12, link, "1.2.0", "1.3.0", "registry", "registry"),
+        (p10, prefer, "1.2.0", "1.2.1", "registry", "registry"),
+        (p11, prefer, "1.2.0", "1.2.1", "registry", "member"),
+        (p12, prefer, "1.2.0", "1.2.1", "registry", "registry"),
+    ] {
+        let project = ui_workspace(&registry, manager, link, before);
+        let app = json!({ "name": "app", "version": "1.0.0", "dependencies": { "ui": "^1.0.0" } });
+        project.write("packages/app/package.json", &app.to_string());
+        project.nub(&["install"]);
+        let ui = json!({ "name": "ui", "version": after });
+        project.write("packages/ui/package.json", &ui.to_string());
+        project.write(
+            "pnpm-workspace.yaml",
+            &format!("packages: [\"packages/*\"]\n{then}\n"),
+        );
+        project.nub(&["install", "--frozen-lockfile"]);
+        let got = project.load("./packages/app");
+        assert_eq!(
+            got, recorded,
+            "{manager}, {then:?}, ui {before} to {after}, frozen"
+        );
+        project.nub(&["add", "-w", "leaf@1.0.0"]);
+        let got = project.load("./packages/app");
+        assert_eq!(
+            got, gets,
+            "{manager}, {then:?}, ui {before} to {after}, after an add"
+        );
+    }
+}
+
+/// pnpm 12 saves the member without asking the registry. The operator is the
+/// one that was typed.
+#[test]
+fn add_saves_the_member_unless_the_registry_has_a_newer_version() {
+    let registry = Registry::start(&[Package {
+        spec: "ui@1.2.3",
+        ..Default::default()
+    }]);
+    let link = "linkWorkspacePackages: true";
+    let prefer = "linkWorkspacePackages: true\npreferWorkspacePackages: true";
+    let pnpm = "pnpm@11.29.1";
+    for (manager, settings, member, asked, saved) in [
+        (pnpm, link, "1.2.0", "ui", "^1.2.3"),
+        (pnpm, link, "1.2.3", "ui", "workspace:^"),
+        (pnpm, link, "1.3.0", "ui", "workspace:^"),
+        (pnpm, link, "1.2.0", "ui@~1.2.0", "~1.2.3"),
+        (pnpm, link, "1.2.0", "ui@1.2.0", "workspace:*"),
+        (pnpm, link, "1.2.3", "ui@~1.2.0", "workspace:~"),
+        (pnpm, prefer, "1.2.0", "ui", "workspace:^"),
+        ("pnpm@10.34.10", link, "1.2.0", "ui", "^1.2.3"),
+        ("pnpm@12.30.1", link, "1.2.0", "ui", "workspace:^"),
+    ] {
+        let project = ui_workspace(&registry, manager, settings, member);
+        project.write("packages/app/package.json", r#"{ "name": "app" }"#);
+        let out = project
+            .command(&["add", asked])
+            .current_dir(project.dir.join("packages/app"))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let app: Value = serde_json::from_str(&project.read("packages/app/package.json")).unwrap();
+        assert_eq!(
+            app["dependencies"]["ui"], saved,
+            "{manager}, {settings:?}, ui {member}, add {asked}"
+        );
+    }
+}
+
+/// A pnpmfile can swap an installed package's dependency for a project of the
+/// workspace, under that dependency's name. pnpm doesn't count one as exotic.
+#[test]
+fn a_hook_can_point_an_installed_package_at_a_member() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "heavy@1.0.0",
+            source: "module.exports = 'heavy';",
+            ..Default::default()
+        },
+        Package {
+            spec: "tool@1.0.0",
+            dependencies: &["heavy@1.0.0"],
+            source: "module.exports = require('heavy');",
+            ..Default::default()
+        },
+        Package {
+            spec: "leaf@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    let hook = "module.exports = { hooks: { readPackage(pkg) {
+        if (pkg.name === 'tool') pkg.dependencies.heavy = 'workspace:@acme/stub@*';
+        return pkg;
+    } } };";
+    for manager in ["pnpm@10.34.10", "pnpm@11.29.1", "pnpm@12.30.1"] {
+        let project = registry.project();
+        let manifest = |dependencies: Value| {
+            let root = json!({ "name": "root", "private": true, "packageManager": manager,
+                "dependencies": dependencies });
+            project.write("package.json", &root.to_string());
+        };
+        manifest(json!({ "tool": "1.0.0" }));
+        project.write(
+            "pnpm-workspace.yaml",
+            "packages: [\"packages/*\"]\nblockExoticSubdeps: true\n",
+        );
+        project.write(".pnpmfile.cjs", hook);
+        project.write(
+            "packages/stub/package.json",
+            r#"{ "name": "@acme/stub", "version": "1.0.0" }"#,
+        );
+        project.write("packages/stub/index.js", "module.exports = 'stub';");
+
+        project.nub(&["install"]);
+        assert_eq!(project.load("tool"), "stub", "{manager}");
+        let lockfile = project.read("pnpm-lock.yaml");
+        assert!(
+            lockfile.contains("heavy: link:packages/stub"),
+            "{manager}:\n{lockfile}"
+        );
+        // The edge then comes from the lockfile, as the link.
+        manifest(json!({ "tool": "1.0.0", "leaf": "1.0.0" }));
+        project.nub(&["install", "--no-frozen-lockfile"]);
+        assert_eq!(project.load("tool"), "stub", "{manager}, from the lockfile");
+    }
+}
+
 #[test]
 fn without_the_setting_a_plain_range_gets_what_the_package_manager_gives_it() {
     let registry = Registry::start(&[Package {

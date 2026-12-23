@@ -1493,6 +1493,10 @@ pub(crate) fn configure_resolver(
         .with_override_selection(aube_util::engine_context().override_selections[0])
         .with_ignored_optional_dependencies(ignored_optional)
         .with_plain_ranges(crate::commands::plain_ranges(settings_ctx))
+        .with_member_pick(aube_util::engine_context().member_pick)
+        .with_preferred_members(aube_settings::resolved::prefer_workspace_packages(
+            settings_ctx,
+        ))
         .with_resolution_mode(resolution_mode)
         .with_minimum_release_age(minimum_release_age)
         .with_catalogs(workspace_catalogs.clone())

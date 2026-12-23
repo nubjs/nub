@@ -794,6 +794,18 @@ pub(crate) fn version_satisfies(version: &str, range_str: &str) -> bool {
     })
 }
 
+/// Whether the registry's `version` is newer than `member`, a workspace
+/// member's. A member whose version is no semver never outranks it, as in pnpm.
+pub fn is_newer(version: &str, member: &str) -> bool {
+    match (
+        node_semver::Version::parse(version),
+        node_semver::Version::parse(member),
+    ) {
+        (Ok(version), Ok(member)) => version > member,
+        _ => true,
+    }
+}
+
 /// Whether `range_str` parses as a semver range at all.
 ///
 /// Distinct from [`version_satisfies`], which folds "does not parse"

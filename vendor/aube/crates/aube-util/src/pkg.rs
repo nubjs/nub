@@ -179,6 +179,23 @@ impl PlainRanges {
     }
 }
 
+/// Whose rule weighs a member that [`PlainRanges`] links against the registry:
+/// which of the two a dependency gets when both meet its range.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MemberPick {
+    /// The member, as in npm, Yarn 1 and Bun.
+    #[default]
+    Member,
+    /// pnpm 10 and earlier: the newer of the two, and the member on a tie. A
+    /// registry version that the lockfile holds for the project stays.
+    Pnpm10,
+    /// pnpm 11: weighs the version in the lockfile again as well.
+    Pnpm11,
+    /// pnpm 12: as pnpm 10, but `add` takes the member without asking the
+    /// registry.
+    Pnpm12,
+}
+
 /// Whether an importer's dependency on a workspace member's name gets the
 /// member, rather than the registry's package. `workspace` says the range
 /// followed the `workspace:` protocol, and `satisfies` whether the member's
