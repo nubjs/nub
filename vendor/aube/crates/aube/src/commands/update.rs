@@ -2425,19 +2425,23 @@ async fn write_update_lockfile(
         // install then re-resolved them from scratch, bumping packages nobody
         // named (nubjs/nub#1001). Carry the other importers over as locked.
         let previous = read_workspace_lockfile(&workspace_root, manifest)?;
-        let merged = carry_over_other_importers(graph.clone(), previous, source_importer);
+        let mut graph = graph.clone();
+        install::link_projects_of_update(cwd, &mut graph)?;
+        let merged = carry_over_other_importers(graph, previous, source_importer);
         super::write_and_log_lockfile(cwd, &merged, manifest)?;
         return Ok(());
     }
 
     let root_manifest = super::load_manifest_or_default(&workspace_root)?;
     let root_graph = read_workspace_lockfile(&workspace_root, &root_manifest)?;
+    let mut graph = graph.clone();
+    install::link_projects_of_update(&workspace_root, &mut graph)?;
     merge_update_graph_into_workspace_lockfile(
         &workspace_root,
         cwd,
         &root_manifest,
         root_graph,
-        graph.clone(),
+        graph,
         source_importer,
         pnpmfile_flags,
     )

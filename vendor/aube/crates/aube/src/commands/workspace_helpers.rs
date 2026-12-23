@@ -228,6 +228,7 @@ pub(crate) fn write_and_log_lockfile(
         if !persist_times {
             g.times.clear();
         }
+        super::install::link_workspace_projects(cwd, &mut g)?;
         g
     };
     // Preserve the project's resolved lockfile format — the existing

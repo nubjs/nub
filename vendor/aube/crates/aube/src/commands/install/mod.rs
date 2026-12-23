@@ -71,10 +71,14 @@ use lifecycle::{
     validate_required_scripts,
 };
 pub use resolve::backfill_imported_graph;
-pub use workspace::{fold_project_lockfile, projects_missing_from};
+pub use workspace::{
+    fold_project_lockfile, import_destinations, projects_missing_from,
+    unshared_lockfile_workspace_root, write_imported_lockfile,
+};
 pub(crate) use workspace::{
-    order_lifecycle_manifests, parse_installed_graph, parse_project_lockfile,
-    unshared_lockfile_workspace_root,
+    importer_project_dir, link_projects_of_update, link_workspace_projects,
+    order_lifecycle_manifests, parse_installed_graph, parse_member_lockfile_with_kind,
+    parse_project_lockfile, per_project_lockfile_root, project_lockfile_graph,
 };
 
 /// Record the project's pnpm pin in `pnpm-lock.yaml`'s env document after
@@ -1652,18 +1656,6 @@ async fn run_inner(
     let advisory_vetting_owed = crate::state::read_state_advisory_vetting_owed(&cwd);
     let (graph, package_indices, cached_count, fetch_count) = match lockfile_result {
         Ok((mut graph, kind)) => {
-            // Under `sharedWorkspaceLockfile=false` the project's own
-            // lockfile only carries the `.` importer, so the reuse path
-            // would hand the linker a root-only graph and never relink
-            // members (a deleted/incomplete member `node_modules` would
-            // be reported "up to date" yet stay broken). Fold every
-            // member's per-project lockfile back in so the linker sees
-            // all importers. No-op for shared lockfiles, non-workspace
-            // projects, and the cold resolve path (which already
-            // produces every importer).
-            if !shared_workspace_lockfile && has_workspace {
-                let _ = merge_member_lockfile_graphs(&cwd, &mut graph, &manifests);
-            }
             // What a classic yarn.lock lacks is resolved, with the resolver this
             // install would use; the graph as locked comes back when anything
             // was, so the new picks are vetted as a fresh resolve's are.
