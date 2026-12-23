@@ -8,8 +8,8 @@ use std::ops::Range;
  * Three credential shapes are scrubbed:
  *   - `user:password@host` userinfo (Artifactory, Nexus, JFrog,
  *     GitHub Packages, scoped npm registries with embedded auth).
- *   - Sensitive query parameters (`token`, `auth`, `api_key`,
- *     `apikey`, `access_token`) — values are replaced with `***`.
+ *   - Query parameters that give access, by [`redact_query`] — values
+ *     are replaced with `***`.
  *   - Returns the input unchanged when no credential pattern is
  *     present.
  */
@@ -36,9 +36,9 @@ pub fn without_credentials(url: &str) -> String {
     redact_query(&without_login(url))
 }
 
-/// The address of a proxy without the login in it. A proxy may have any scheme or none,
-/// and one whose password needs quoting is no URL, so all that comes before the last `@`
-/// is the login.
+/// The address of a proxy without the login in it. A proxy may have any scheme or none.
+/// One whose password needs quoting is no URL, or names another host, so all that comes
+/// before the last `@` is the login, unless a host without one comes first.
 pub fn proxy_without_login(proxy: &str) -> Cow<'_, str> {
     let Some(login) = proxy.rfind('@') else {
         return Cow::Borrowed(proxy);
@@ -50,6 +50,10 @@ pub fn proxy_without_login(proxy: &str) -> Cow<'_, str> {
         None if proxy.starts_with("//") => 2,
         None => 0,
     };
+    let address = reqwest::Url::parse(&format!("http://{}", &proxy[start..]));
+    if address.is_ok_and(|url| url.username().is_empty() && url.password().is_none()) {
+        return Cow::Borrowed(proxy);
+    }
     Cow::Owned(format!("{}{}", &proxy[..start], &proxy[login + 1..]))
 }
 
@@ -156,8 +160,11 @@ fn userinfo(url: &str) -> Option<Range<usize>> {
 }
 
 /**
- * Replace the value of any well-known credential query parameter with
- * `***`. Matching is case-insensitive on the parameter name.
+ * Replace the value of any query parameter that gives access with `***`.
+ * The last word of its name tells, in either case: `token` covers
+ * `access_token` and `X-Amz-Security-Token`, and `signature` those of the
+ * addresses that S3, Google Cloud Storage and CloudFront sign. Azure calls
+ * its own `sig`, and GitHub adds a `jwt`.
  */
 pub fn redact_query(url: &str) -> String {
     let Some(qpos) = url.find('?') else {
@@ -170,7 +177,20 @@ pub fn redact_query(url: &str) -> String {
         Some(h) => (&query[..h], &query[h..]),
         None => (query, ""),
     };
-    const SENSITIVE: &[&str] = &["token", "auth", "api_key", "apikey", "access_token"];
+    const SENSITIVE: &[&str] = &[
+        "token",
+        "auth",
+        "api_key",
+        "apikey",
+        "signature",
+        "sig",
+        "jwt",
+    ];
+    let gives_access = |name: &str| {
+        let name = name.to_ascii_lowercase();
+        let mut before = SENSITIVE.iter().filter_map(|word| name.strip_suffix(word));
+        before.any(|before| before.is_empty() || before.ends_with(['-', '_']))
+    };
     let mut out = String::with_capacity(url.len());
     out.push_str(head);
     out.push('?');
@@ -181,12 +201,10 @@ pub fn redact_query(url: &str) -> String {
         }
         first = false;
         if let Some(eq) = pair.find('=') {
-            let (k, v) = pair.split_at(eq);
-            let lower = k.to_ascii_lowercase();
-            if SENSITIVE.iter().any(|s| lower == *s) {
+            let k = &pair[..eq];
+            if gives_access(k) {
                 out.push_str(k);
                 out.push_str("=***");
-                let _ = v;
             } else {
                 out.push_str(pair);
             }
@@ -237,6 +255,13 @@ mod tests {
             ("me:pass@proxy.acme.dev:80", "proxy.acme.dev:80"),
             ("me:a://b@proxy.acme.dev:80", "proxy.acme.dev:80"),
             ("http://proxy.acme.dev:80/", "http://proxy.acme.dev:80/"),
+            ("http://me:p/ss@proxy.acme.dev", "http://proxy.acme.dev"),
+            // The path of an address without a login.
+            (
+                "http://proxy.acme.dev:80/path@edge",
+                "http://proxy.acme.dev:80/path@edge",
+            ),
+            ("proxy.acme.dev:80/path@edge", "proxy.acme.dev:80/path@edge"),
         ] {
             assert_eq!(proxy_without_login(proxy), without);
         }
@@ -325,6 +350,29 @@ mod tests {
             redact_url("https://reg.example.com/x?apikey=abc&api_key=def"),
             "https://reg.example.com/x?apikey=***&api_key=***"
         );
+    }
+
+    #[test]
+    fn redacts_what_a_signed_address_gives_access_with() {
+        for (signed, redacted) in [
+            (
+                "X-Amz-Credential=id&X-Amz-Security-Token=abc&X-Amz-Signature=def",
+                "X-Amz-Credential=id&X-Amz-Security-Token=***&X-Amz-Signature=***",
+            ),
+            (
+                "AWSAccessKeyId=id&Signature=abc&Expires=1",
+                "AWSAccessKeyId=id&Signature=***&Expires=1",
+            ),
+            (
+                "X-Goog-Expires=1&X-Goog-Signature=abc",
+                "X-Goog-Expires=1&X-Goog-Signature=***",
+            ),
+            ("sv=2024&sig=abc&jwt=def", "sv=2024&sig=***&jwt=***"),
+            ("design=1&tokens=2&author=3", "design=1&tokens=2&author=3"),
+        ] {
+            let url = |query: &str| format!("https://files.example.com/dep.tgz?{query}");
+            assert_eq!(redact_url(&url(signed)), url(redacted));
+        }
     }
 
     #[test]
