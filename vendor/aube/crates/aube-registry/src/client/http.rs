@@ -224,7 +224,10 @@ fn build_http_client_inner(
             .http2_keep_alive_interval(std::time::Duration::from_secs(30))
             .http2_keep_alive_timeout(std::time::Duration::from_secs(20))
             .http2_keep_alive_while_idle(true)
-            .http2_adaptive_window(true)
+            // No `http2_adaptive_window`: it replaces both windows below with
+            // 64 KB and sends a PING with every estimate. npm's CDN takes that
+            // for a flood and closes the connection with ENHANCE_YOUR_CALM, and
+            // each request it cut off waits out `fetchRetryMintimeout`.
             .http2_initial_stream_window_size(Some(16 * 1024 * 1024))
             .http2_initial_connection_window_size(Some(16 * 1024 * 1024))
             .http2_max_frame_size(Some(16 * 1024 * 1024 - 1));
@@ -541,6 +544,58 @@ mod tests {
             &FetchPolicy::default(),
             &[],
         ));
+    }
+
+    /// The window a stream starts with is the one set here. An adaptive window
+    /// would announce 64 KB instead, and probe the connection with PINGs.
+    #[tokio::test]
+    async fn an_http2_connection_announces_the_fixed_stream_window() {
+        const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+        const FRAME_HEADER: usize = 9;
+        const SETTINGS_INITIAL_WINDOW_SIZE: u16 = 4;
+
+        let (_, leaf_chain, leaf_key) = issue_private_chain();
+        let mut config = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(leaf_chain, leaf_key)
+            .expect("server tls config");
+        config.alpn_protocols = vec![b"h2".to_vec()];
+        let acceptor = TlsAcceptor::from(std::sync::Arc::new(config));
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind loopback listener");
+        let address = listener.local_addr().expect("listener address");
+
+        let npm_config = NpmConfig {
+            strict_ssl: false,
+            ..Default::default()
+        };
+        let client = build_http_client(&npm_config, None, &FetchPolicy::default(), &[]);
+        let request = tokio::spawn(client.get(format!("https://{address}/")).send());
+
+        let first_settings = async {
+            let (tcp, _) = listener.accept().await.expect("connection");
+            let mut tls = acceptor.accept(tcp).await.expect("handshake");
+            let mut head = [0u8; PREFACE.len() + FRAME_HEADER];
+            tls.read_exact(&mut head).await.expect("settings header");
+            let (preface, header) = head.split_at(PREFACE.len());
+            assert_eq!(preface, PREFACE);
+            let length = u32::from_be_bytes([0, header[0], header[1], header[2]]);
+            let mut settings = vec![0u8; length as usize];
+            tls.read_exact(&mut settings).await.expect("settings");
+            settings
+        };
+        let settings = tokio::time::timeout(std::time::Duration::from_secs(20), first_settings)
+            .await
+            .expect("no HTTP/2 connection from the client");
+        request.abort();
+
+        let (entries, _) = settings.as_chunks::<6>();
+        let window = entries.iter().find_map(|&[id0, id1, value @ ..]| {
+            (u16::from_be_bytes([id0, id1]) == SETTINGS_INITIAL_WINDOW_SIZE)
+                .then(|| u32::from_be_bytes(value))
+        });
+        assert_eq!(window, Some(16 * 1024 * 1024));
     }
 
     /// Smallest valid HTTP/1.1 reply. The trust test only cares that the
