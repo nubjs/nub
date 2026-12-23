@@ -2541,7 +2541,7 @@ fn no_integrity_source(
     tarball_url: Option<&str>,
 ) -> String {
     let registry = client.tarball_url(registry_name, version);
-    match tarball_url {
+    match tarball_url.map(|url| client.locked_tarball_url(url)) {
         Some(url) if url != registry => format!("{registry} {url}"),
         _ => registry,
     }

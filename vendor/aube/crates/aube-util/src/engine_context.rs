@@ -600,6 +600,11 @@ pub struct EngineContext {
     /// package manager of the project.
     pub add_convention: AddConvention,
 
+    /// Whether a lockfile's registry.npmjs.org stands for the configured registry, and
+    /// `replace-registry-host` is read: npm. pnpm 10 to 12 and Yarn 1 download from the
+    /// address a lockfile records.
+    pub replaces_registry_host: bool,
+
     /// Whether pnpm's `namedRegistries` alias→URL routing is active — a dep
     /// spec like `"@work/constants": "work:1.x.x"` resolves from the aliased
     /// registry declared in a `namedRegistries` map (plus the built-in `gh:`
@@ -782,6 +787,7 @@ impl Default for EngineContext {
             pending_node: None,
             lifecycle_user_agent_product: None,
             add_convention: AddConvention::default(),
+            replaces_registry_host: false,
             named_registries_enabled: false,
             embedder_package_extensions: None,
             bundled_package_extensions: None,

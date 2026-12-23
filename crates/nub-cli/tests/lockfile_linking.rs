@@ -11987,3 +11987,71 @@ fn an_install_with_a_broken_package_json_writes_no_lockfile() {
         }
     }
 }
+
+/// npm takes registry.npmjs.org in a lockfile, or the host `replace-registry-host`
+/// names, for the configured registry, so a lockfile written against one installs from
+/// a mirror. pnpm downloads from the address its lockfile records.
+#[test]
+fn an_npm_project_downloads_from_its_registry_what_the_lockfile_has_on_another() {
+    let specs = ["added@1.0.0", "locked@1.0.0"];
+    let registry = Registry::start(&specs.map(|spec| Package {
+        spec,
+        source: "module.exports = 'found'",
+        ..Default::default()
+    }));
+    let locked = ["locked@1.0.0"];
+    let project = |home: &str, npmrc: &str, dependencies: &[&str]| {
+        let project = Project {
+            home: registry.root.join(home),
+            ..registry.project()
+        };
+        let manifest =
+            json!({ "name": "app", "version": "1.0.0", "dependencies": ranges(dependencies) });
+        project.write("package.json", &manifest.to_string());
+        let npmrc = project.read(".npmrc") + npmrc;
+        project.write(".npmrc", &npmrc);
+        project
+    };
+    let (npmjs, old) = ("https://registry.npmjs.org/", "https://old.invalid/");
+    let replaced = "replace-registry-host=old.invalid\n";
+    let npm = |host| {
+        registry
+            .lockfile(LockfileKind::Npm, &locked, &locked)
+            .replace(&registry.url, host)
+    };
+    for (home, npmrc, host) in [("npmjs", "", npmjs), ("named", replaced, old)] {
+        let lockfile = npm(host);
+        let frozen = project(home, npmrc, &locked);
+        frozen.write("package-lock.json", &lockfile);
+        frozen.nub(&["install", "--frozen-lockfile"]);
+        assert_eq!(frozen.load("locked"), "found", "{home}");
+        assert_eq!(frozen.read("package-lock.json"), lockfile, "{home}");
+
+        let resolved = project(&format!("{home}-resolved"), npmrc, &specs);
+        resolved.write("package-lock.json", &lockfile);
+        resolved.nub(&["install", "--no-frozen-lockfile"]);
+        assert_eq!(resolved.load("locked"), "found", "{home}");
+        let kept = format!("{host}locked/-/locked-1.0.0.tgz");
+        assert!(resolved.read("package-lock.json").contains(&kept), "{home}");
+
+        let unhashed = project(&format!("{home}-unhashed"), npmrc, &locked);
+        let integrity = format!(r#""integrity":"{}","#, registry.integrity["locked@1.0.0"]);
+        assert!(lockfile.contains(&integrity), "{lockfile}");
+        unhashed.write("package-lock.json", &lockfile.replace(&integrity, ""));
+        unhashed.nub(&["install", "--frozen-lockfile"]);
+        assert_eq!(unhashed.load("locked"), "found", "{home}");
+    }
+
+    let other = project("other", "", &locked);
+    other.write("package-lock.json", &npm(old));
+    let error = other.nub_fails(&["install", "--frozen-lockfile"]);
+    assert!(error.contains("old.invalid"), "{error}");
+
+    let pnpm = project("pnpm", replaced, &locked);
+    let integrity = &registry.integrity["locked@1.0.0"];
+    let recorded = format!("{integrity}, tarball: {old}locked/-/locked-1.0.0.tgz");
+    let lockfile = registry.lockfile(LockfileKind::Pnpm, &locked, &locked);
+    pnpm.write("pnpm-lock.yaml", &lockfile.replace(integrity, &recorded));
+    let error = pnpm.nub_fails(&["install", "--frozen-lockfile"]);
+    assert!(error.contains("old.invalid"), "{error}");
+}

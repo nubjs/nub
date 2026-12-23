@@ -148,6 +148,9 @@ pub struct NpmConfig {
     /// per-registry `//host/:always-auth` on [`AuthConfig::always_auth`]
     /// takes precedence for that host. Defaults to `false`.
     pub always_auth: bool,
+    /// npm's `replace-registry-host`. Read where
+    /// [`replaces_registry_host`](aube_util::EngineContext::replaces_registry_host).
+    pub replace_registry_host: super::ReplaceRegistryHost,
 }
 
 /// Authentication for a specific registry.
@@ -210,6 +213,7 @@ impl Default for NpmConfig {
             ca: Vec::new(),
             npmrc_proxy: None,
             always_auth: false,
+            replace_registry_host: Default::default(),
         }
     }
 }

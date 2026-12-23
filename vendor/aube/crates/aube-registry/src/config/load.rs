@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use super::apply::inherited_npmrc_value;
 use super::env::{bun_env_entries_from, bun_env_entries_from_std, npm_config_env_entries_from};
 use super::npmrc::{parse_npmrc, parse_npmrc_untrusted};
+use super::replace_host::ReplaceRegistryHost;
 use super::types::{NpmConfig, NpmrcSource};
 use super::yarnrc;
 use aube_settings::Heir;
@@ -117,6 +118,11 @@ impl NpmConfig {
     pub(crate) fn load_with_env(project_dir: &Path, env: &[(String, String)]) -> Self {
         let mut config = Self {
             registry: "https://registry.npmjs.org/".to_string(),
+            replace_registry_host: if aube_util::engine_context().replaces_registry_host {
+                ReplaceRegistryHost::parse("npmjs")
+            } else {
+                ReplaceRegistryHost::Never
+            },
             ..Default::default()
         };
         // Feed tagged entries so `apply_tagged` can reject

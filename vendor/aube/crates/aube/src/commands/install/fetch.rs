@@ -1210,9 +1210,10 @@ where
                 // we skip re-deriving it from `registry_name` — the
                 // lockfile captured the exact URL at write time
                 // against whatever registry was active then.
-                let url = tarball_url_override
-                    .clone()
-                    .unwrap_or_else(|| client.tarball_url(&registry_name, &version));
+                let url = match &tarball_url_override {
+                    Some(url) => client.locked_tarball_url(url).into_owned(),
+                    None => client.tarball_url(&registry_name, &version),
+                };
                 if let Some(lockfile_url) = tarball_url_override.as_deref() {
                     // The recheck re-fetches the packument via `registry_name`,
                     // which resolves to the config (DEFAULT/scoped) registry. A
@@ -1224,15 +1225,19 @@ where
                     // still fetched directly from the persisted URL with
                     // URL-keyed auth, and the SHA-512 integrity check validates
                     // the CONTENT, so dropping the URL-consistency recheck is safe.
-                    let host_matches =
-                        !client.is_pinned_elsewhere(&registry_name, Some(lockfile_url));
+                    //
+                    // The same goes for an address that the configured registry
+                    // took the place of: npm asks a mirror for it unchecked.
+                    let host_matches = !client
+                        .is_pinned_elsewhere(&registry_name, Some(lockfile_url))
+                        && (url == lockfile_url || integrity.is_none());
                     match locked_tarball_url_action(host_matches, integrity.is_some()) {
                         LockedTarballUrlAction::Verify => {
                             verify_lockfile_tarball_url(
                                 &client,
                                 &registry_name,
                                 &version,
-                                lockfile_url,
+                                &url,
                                 &packument_cache_dir,
                             )
                             .await?;
@@ -1555,6 +1560,7 @@ async fn verify_lockfile_tarball_url(
             aube_util::url::redact_url(lockfile_url)
         ));
     };
+    let expected_url = &client.locked_tarball_url(expected_url);
     if !lockfile_tarball_url_matches_metadata(lockfile_url, expected_url) {
         return Err(miette!(
             code = aube_codes::errors::ERR_AUBE_TARBALL_URL_MISMATCH,

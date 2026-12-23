@@ -3,6 +3,7 @@ mod env;
 mod fetch;
 mod load;
 mod npmrc;
+mod replace_host;
 mod token;
 mod types;
 mod url;
@@ -20,6 +21,7 @@ pub use load::{
     load_user_npmrc_entries, load_user_npmrc_settings, user_npmrc_path, workspace_yaml_registries,
     yaml_registries,
 };
+pub use replace_host::ReplaceRegistryHost;
 pub use types::{AuthConfig, NpmConfig, TlsConfig};
 pub use url::{normalize_registry_url_pub, registry_uri_key_pub};
 
