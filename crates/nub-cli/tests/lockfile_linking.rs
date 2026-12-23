@@ -5101,6 +5101,72 @@ fn a_frozen_install_goes_by_the_peers_in_the_package_json_of_a_bun_project() {
     }
 }
 
+/// Bun keeps a project's own optional peer in `bun.lock` once the dependency that
+/// brought it is gone, and goes on installing it, for a member as for the root. So do an
+/// install, `--prod` included, and an `add` that resolves the project again.
+#[test]
+fn a_bun_project_keeps_the_optional_peer_its_lockfile_has() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "bringer@1.0.0",
+            dependencies: &["peer@1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "peer@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "other@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    for importer in ["", "a/"] {
+        let project = registry.project();
+        let member = project.dir.join(importer);
+        std::fs::create_dir_all(&member).unwrap();
+        if !importer.is_empty() {
+            let root = r#"{ "name": "root", "workspaces": ["a"], "packageManager": "bun@1.5.0" }"#;
+            project.write("package.json", root);
+        }
+        let manifest = |dependencies: &str| {
+            format!(
+                r#"{{ "name": "app", "packageManager": "bun@1.5.0", "dependencies": {{{dependencies}}},
+                "peerDependencies": {{ "peer": "^1.0.0" }},
+                "peerDependenciesMeta": {{ "peer": {{ "optional": true }} }} }}"#
+            )
+        };
+        let declared = format!("{importer}package.json");
+        project.write(&declared, &manifest(r#""bringer": "1.0.0""#));
+        project.nub(&["install"]);
+        let lock = project.read("bun.lock");
+        let without = lock.lines().filter(|line| !line.contains(r#""bringer":"#));
+        let without = without.collect::<Vec<_>>().join("\n") + "\n";
+        project.write("bun.lock", &without);
+        project.write(&declared, &manifest(""));
+
+        let peer = member.join("node_modules/peer/package.json");
+        for prod in [&[][..], &["--prod"]] {
+            let _ = std::fs::remove_dir_all(project.dir.join("node_modules"));
+            let _ = std::fs::remove_dir_all(member.join("node_modules"));
+            project.nub(&[&["install", "--frozen-lockfile"], prod].concat());
+            assert!(peer.exists(), "{importer}, {prod:?}");
+            assert_eq!(project.read("bun.lock"), without, "{importer}, {prod:?}");
+        }
+        let dir = member.to_str().unwrap();
+        project.nub(&["-C", dir, "add", "other"]);
+        let lock = project.read("bun.lock");
+        let entry = without
+            .lines()
+            .find(|line| line.contains(r#"["peer@1.0.0""#));
+        assert!(lock.contains(entry.unwrap()), "{importer}:\n{lock}");
+        assert!(
+            peer.exists() && lock.contains(r#"["other@1.0.0""#),
+            "{lock}"
+        );
+    }
+}
+
 /// Yarn 1 records a dependency that `resolutions` sends to a local folder
 /// under the dependency's own pattern, with no tarball. The install links the
 /// folder instead of fetching version 0.0.0 from the registry.

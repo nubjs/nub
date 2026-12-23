@@ -424,6 +424,23 @@ impl<'a> ResolveDriver<'a> {
     ) -> Self {
         let mut queue: VecDeque<ResolveTask> = VecDeque::with_capacity(512);
         let mut importers: BTreeMap<String, Vec<DirectDep>> = BTreeMap::new();
+        // Bun keeps an optional peer of a project that its lockfile has, whoever once
+        // brought it.
+        let bun_rows = existing.filter(|graph| graph.bun_lockfile_version.is_some());
+        let is_recorded = |importer: &str, peer: &str| {
+            let rows = bun_rows.and_then(|graph| graph.importers.get(importer));
+            rows.is_some_and(|rows| rows.iter().any(|row| row.name == peer))
+        };
+        let (auto_install_peers, optional_peers) = (
+            resolver.auto_install_peers,
+            resolver.optional_importer_peers,
+        );
+        let installs_peer = |importer: &str, manifest: &PackageJson, peer: &str| {
+            auto_install_peers
+                && (optional_peers
+                    || !manifest.peer_dependency_is_optional(peer)
+                    || is_recorded(importer, peer))
+        };
         let importer_declared_dep_names: BTreeMap<String, BTreeSet<String>> = manifests
             .iter()
             .map(|(importer_path, manifest)| {
@@ -434,18 +451,9 @@ impl<'a> ResolveDriver<'a> {
                     .chain(manifest.optional_dependencies.keys())
                     .cloned()
                     .collect();
-                if resolver.auto_install_peers {
-                    names.extend(
-                        manifest
-                            .peer_dependencies
-                            .keys()
-                            .filter(|name| {
-                                resolver.optional_importer_peers
-                                    || !manifest.peer_dependency_is_optional(name)
-                            })
-                            .cloned(),
-                    );
-                }
+                let peers = manifest.peer_dependencies.keys();
+                let installed = peers.filter(|peer| installs_peer(importer_path, manifest, peer));
+                names.extend(installed.cloned());
                 (importer_path.clone(), names)
             })
             .collect();
@@ -494,8 +502,7 @@ impl<'a> ResolveDriver<'a> {
             &resolver.ignored_optional_dependencies,
             resolver.section_precedence,
             &resolver.workspace_members,
-            resolver.auto_install_peers,
-            resolver.optional_importer_peers,
+            installs_peer,
             &mut queue,
             &mut importers,
         );
