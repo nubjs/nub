@@ -5839,3 +5839,115 @@ fn a_command_in_a_member_follows_the_workspace_yaml() {
     assert!(!added.status.success(), "a release too new was added");
     assert_eq!(saved()["dependencies"], json!({ "leaf": "1.0.0" }));
 }
+
+/// `catalogPrune` drops what nothing refers to. An override's value and a peer
+/// refer to an entry without a project taking its range from it, and the next
+/// install fails when the entry is gone.
+#[test]
+fn catalog_prune_keeps_what_an_override_or_a_peer_refers_to() {
+    let registry = Registry::start(
+        &["ranged@1.0.0", "over@1.0.0", "peer@1.0.0", "stale@1.0.0"].map(|spec| Package {
+            spec,
+            ..Default::default()
+        }),
+    );
+    let project = registry.project();
+    project.write(
+        "package.json",
+        &json!({
+            "name": "app", "version": "1.0.0", "private": true,
+            "packageManager": "pnpm@11.29.1",
+            "dependencies": { "ranged": "catalog:tools", "over": "^1.0.0" },
+            "peerDependencies": { "peer": "catalog:" },
+        })
+        .to_string(),
+    );
+    let settings = |stale: &str| {
+        format!(
+            "catalogPrune: true\ncatalog:\n  over: 1.0.0\n  peer: ^1.0.0\n{stale}catalogs:\n  tools:\n    ranged: 1.0.0\n    over: 1.0.0\noverrides:\n  over@^1: 'catalog:'\n"
+        )
+    };
+    project.write("pnpm-workspace.yaml", &settings("  stale: 1.0.0\n"));
+    project.nub(&["install", "--no-frozen-lockfile"]);
+    let left = std::fs::read_to_string(project.dir.join("pnpm-workspace.yaml")).unwrap();
+    assert_eq!(left, settings(""));
+    project.nub(&["install", "--frozen-lockfile"]);
+}
+
+/// Yarn keys a package by the range of its catalog entry and never by the
+/// `catalog:` reference. A frozen install finds it by that, in the Yarn project
+/// and after a switch, and gets the locked version.
+#[test]
+fn a_yarn_lockfile_keeps_the_versions_of_its_catalogs() {
+    let specs = ["bun@1.3.0", "pnpm@10.34.9", "lib@1.0.0", "lib@1.1.0"];
+    let registry = Registry::start(&specs.map(|spec| Package {
+        spec,
+        source: "module.exports = require('./package.json').version;",
+        runs: true,
+        ..Default::default()
+    }));
+    let lockfile = registry
+        .lockfile(LockfileKind::YarnBerry, &[], &["lib@1.0.0"])
+        .replace("\"lib@npm:1.0.0\":", "\"lib@npm:^1.0.0\":");
+    let manifest = json!({
+        "name": "app", "version": "1.0.0", "private": true,
+        "packageManager": "yarn@4.10.0",
+        "dependencies": { "lib": "catalog:old" },
+    });
+    for target in ["yarn", "nub", "pnpm@10.34.9", "bun@1.3.0"] {
+        let project = registry.project();
+        project.write("package.json", &manifest.to_string());
+        project.write("yarn.lock", &lockfile);
+        let yarnrc = "nodeLinker: node-modules\ncatalogs:\n  old:\n    lib: ^1.0.0\n";
+        project.write(".yarnrc.yml", yarnrc);
+        if target != "yarn" {
+            project.nub(&["pm", "use", target]);
+        }
+        project.nub(&["install", "--frozen-lockfile"]);
+        assert_eq!(project.load("lib"), "1.0.0", "{target}");
+    }
+}
+
+/// Yarn reads catalogs from `.yarnrc.yml` and Bun from `workspaces`, so
+/// `nub pm use bun` moves them. `nub pm use nub` has its test in
+/// `pm_two_mode.rs`; this switch asks the registry for Bun.
+#[test]
+fn use_bun_moves_the_catalogs_out_of_yarnrc() {
+    let registry = Registry::start(
+        &["bun@1.3.0", "lib@1.0.0", "lib@2.0.0"].map(|spec| Package {
+            spec,
+            runs: true,
+            ..Default::default()
+        }),
+    );
+    let project = registry.project();
+    project.write(
+        "package.json",
+        &json!({
+            "name": "app", "version": "1.0.0", "private": true,
+            "packageManager": "yarn@4.10.0", "workspaces": ["packages/*"],
+            "dependencies": { "lib": "catalog:old" },
+        })
+        .to_string(),
+    );
+    project.write(
+        ".yarnrc.yml",
+        "# flat\nnodeLinker: node-modules\ncatalog:\n  lib: 2.0.0\ncatalogs:\n  old:\n    lib: 1.0.0\n",
+    );
+    let out = project.nub(&["pm", "use", "bun@1.3.0"]);
+    assert!(out.contains(".yarnrc.yml: catalogs moved"), "{out}");
+    let read = |file: &str| std::fs::read_to_string(project.dir.join(file)).unwrap();
+    let manifest: Value = serde_json::from_str(&read("package.json")).unwrap();
+    assert_eq!(
+        manifest["workspaces"],
+        json!({
+            "packages": ["packages/*"],
+            "catalog": { "lib": "2.0.0" },
+            "catalogs": { "old": { "lib": "1.0.0" } },
+        })
+    );
+    assert_eq!(read(".yarnrc.yml"), "# flat\nnodeLinker: node-modules\n");
+    project.nub(&["install", "--no-frozen-lockfile"]);
+    project.nub(&["install", "--frozen-lockfile"]);
+    assert!(read("node_modules/lib/package.json").contains("1.0.0"));
+}

@@ -54,6 +54,7 @@ pub const WARN_AUBE_INVALID_SAVE_PREFIX: &str = "WARN_AUBE_INVALID_SAVE_PREFIX";
 pub const WARN_AUBE_CONCURRENCY_ENV_INVALID: &str = "WARN_AUBE_CONCURRENCY_ENV_INVALID";
 pub const WARN_AUBE_MANAGED_CONFIG_ENFORCED: &str = "WARN_AUBE_MANAGED_CONFIG_ENFORCED";
 pub const WARN_AUBE_INVALID_NAMED_REGISTRY_URL: &str = "WARN_AUBE_INVALID_NAMED_REGISTRY_URL";
+pub const WARN_AUBE_CATALOG_IN_YARNRC: &str = "WARN_AUBE_CATALOG_IN_YARNRC";
 
 // ── update / prerelease ─────────────────────────────────────────────
 pub const WARN_AUBE_PRERELEASE_CHECK_SKIPPED: &str = "WARN_AUBE_PRERELEASE_CHECK_SKIPPED";
@@ -418,6 +419,12 @@ pub const ALL: &[CodeMeta] = &[
         name: WARN_AUBE_INVALID_NAMED_REGISTRY_URL,
         category: category::SETTINGS_CONFIG,
         description: "A `namedRegistries` alias mapped to a value that is not a valid http(s) URL. The alias was dropped.",
+        exit_code: None,
+    },
+    CodeMeta {
+        name: WARN_AUBE_CATALOG_IN_YARNRC,
+        category: category::SETTINGS_CONFIG,
+        description: "A project that isn't Yarn's takes a catalog entry from a `.yarnrc.yml`, because no other file has it.",
         exit_code: None,
     },
     // Update / prerelease

@@ -1,3 +1,4 @@
+use aube_manifest::workspace::YarnCatalogs;
 use miette::{Context, IntoDiagnostic};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -59,30 +60,20 @@ fn merge_manifest_catalogs(out: &mut CatalogMap, manifest: &aube_manifest::Packa
     merge_catalog_source(out, &manifest.pnpm_catalog(), &manifest.pnpm_catalogs());
 }
 
-/// Read the yarn-style `catalog:` / `catalogs:` blocks out of the
-/// `.yarnrc.yml` at `dir` (if one exists) and merge them into `out`.
-///
-/// Yarn shipped catalogs in 4.10.0 (the catalog plugin is bundled by
-/// default from that release). The on-disk shape is byte-identical to
-/// pnpm's — top-level `catalog:` for the default catalog and `catalogs:`
-/// for named ones — so the same `WorkspaceConfig` deserializer reads it;
-/// only the file differs (`.yarnrc.yml` rather than `pnpm-workspace.yaml`).
-/// A malformed or catalog-less `.yarnrc.yml` is a no-op: `.yarnrc.yml`
-/// carries unrelated yarn config (registries, plugins, …), and a parse
-/// failure must not abort catalog discovery for the rest of the sources.
-fn merge_yarnrc_catalogs(out: &mut CatalogMap, dir: &std::path::Path) {
-    let path = dir.join(".yarnrc.yml");
-    let Ok(content) = std::fs::read_to_string(&path) else {
-        return;
-    };
-    if content.trim().is_empty() {
-        return;
+/// Add the entries of `dir`'s `.yarnrc.yml` that no other source names, and say
+/// whether there were any.
+fn fill_in_yarnrc_catalogs(out: &mut CatalogMap, dir: &std::path::Path) -> bool {
+    let mut filled = false;
+    for (name, entries) in YarnCatalogs::load(dir).by_name() {
+        let catalog = out.entry(name).or_default();
+        for (package, range) in entries {
+            catalog.entry(package).or_insert_with(|| {
+                filled = true;
+                range
+            });
+        }
     }
-    let Ok(cfg) = aube_manifest::parse_yaml::<aube_manifest::WorkspaceConfig>(&path, content)
-    else {
-        return;
-    };
-    merge_catalog_source(out, &cfg.catalog, &cfg.catalogs);
+    filled
 }
 
 /// Discover catalog entries from every supported source and merge them
@@ -100,7 +91,9 @@ fn merge_yarnrc_catalogs(out: &mut CatalogMap, dir: &std::path::Path) {
 ///    field — bun / npm / yarn projects use the latter and have no yaml.
 /// 4. `catalog:` / `catalogs:` in the `.yarnrc.yml` at the project root
 ///    and (when distinct) the workspace root — yarn's catalog feature
-///    (yarn 4.10+), same on-disk shape as pnpm's, different file.
+///    (yarn 4.10+), same on-disk shape as pnpm's, different file. Outside a
+///    Yarn project the file is left over from one, and only fills in entries
+///    that no other source names, after (5).
 /// 5. `catalog:` / `catalogs:` in the nearest `pnpm-workspace.yaml` /
 ///    `aube-workspace.yaml` walking up from `project_root`.
 ///
@@ -112,6 +105,30 @@ fn merge_yarnrc_catalogs(out: &mut CatalogMap, dir: &std::path::Path) {
 /// `Resolver::with_catalogs`; otherwise the resolver hard-fails any
 /// `catalog:` dep with `UnknownCatalog(Entry)`.
 pub(crate) fn discover_catalogs(project_root: &std::path::Path) -> miette::Result<CatalogMap> {
+    Ok(discover(project_root)?.0)
+}
+
+/// [`discover_catalogs`] for an install, which says when it takes an entry from
+/// the `.yarnrc.yml` of a project that no longer is Yarn's.
+pub(crate) fn discover_catalogs_for_install(
+    project_root: &std::path::Path,
+) -> miette::Result<CatalogMap> {
+    let (catalogs, left_over) = discover(project_root)?;
+    if let Some(dir) = left_over {
+        tracing::warn!(
+            code = aube_codes::warnings::WARN_AUBE_CATALOG_IN_YARNRC,
+            "{} has catalog entries, which only Yarn reads. `nub pm use nub` or `nub pm use bun` moves them to package.json; `nub pm use pnpm` moves them to pnpm-workspace.yaml.",
+            dir.join(".yarnrc.yml").display()
+        );
+    }
+    Ok(catalogs)
+}
+
+/// The catalogs, and the directory of a `.yarnrc.yml` that filled in for a
+/// source of the project's own package manager.
+fn discover(
+    project_root: &std::path::Path,
+) -> miette::Result<(CatalogMap, Option<std::path::PathBuf>)> {
     let mut out = CatalogMap::new();
 
     // (1)+(2): project-root package.json catalogs.
@@ -141,11 +158,17 @@ pub(crate) fn discover_catalogs(project_root: &std::path::Path) -> miette::Resul
     // Lower precedence than the pnpm/aube workspace yaml below (which never
     // co-exists with a yarn project in practice, but ordering keeps the
     // pnpm-native source authoritative if both somehow appear).
-    merge_yarnrc_catalogs(&mut out, project_root);
-    if let Some(dir) = &workspace_root_dir
-        && dir != project_root
-    {
-        merge_yarnrc_catalogs(&mut out, dir);
+    let workspace_root = workspace_root_dir.as_deref();
+    let yarnrc_dirs = [
+        Some(project_root),
+        workspace_root.filter(|dir| *dir != project_root),
+    ];
+    let is_yarn = aube_util::engine_context().read_yarn_config;
+    if is_yarn {
+        for dir in yarnrc_dirs.into_iter().flatten() {
+            let yarn = YarnCatalogs::load(dir);
+            merge_catalog_source(&mut out, &yarn.catalog, &yarn.catalogs);
+        }
     }
 
     // (4): workspace yaml catalogs, highest precedence. Loaded from the
@@ -163,8 +186,18 @@ pub(crate) fn discover_catalogs(project_root: &std::path::Path) -> miette::Resul
         &catalogs.unwrap_or_default(),
     );
 
+    // The workspace root's file outranks a member's here too.
+    let mut left_over = None;
+    if !is_yarn {
+        for dir in yarnrc_dirs.into_iter().flatten().rev() {
+            if fill_in_yarnrc_catalogs(&mut out, dir) {
+                left_over.get_or_insert_with(|| dir.to_path_buf());
+            }
+        }
+    }
+
     out.retain(|_, v| !v.is_empty());
-    Ok(out)
+    Ok((out, left_over))
 }
 
 /// Convenience alias preserved for existing call sites; forwards to
@@ -363,6 +396,41 @@ mod tests {
             "^4.17.21"
         );
     }
+
+    /// Left behind by a switch from Yarn, the file is the last place an entry
+    /// comes from. In a Yarn project it is the place.
+    #[test]
+    fn a_left_over_yarnrc_only_fills_in_catalog_entries() {
+        let _serial = YARN_CONFIG.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"y","workspaces":{"catalog":{"react":"^19.0.0"}}}"#,
+        )
+        .unwrap();
+        let yarnrc = |text: &str| std::fs::write(dir.path().join(".yarnrc.yml"), text).unwrap();
+        let react = |catalogs: &CatalogMap| catalogs["default"]["react"].clone();
+
+        yarnrc("catalog:\n  react: ^18.3.1\n  lodash: ^4.17.21\n");
+        let (catalogs, left_over) = discover(dir.path()).unwrap();
+        assert_eq!(react(&catalogs), "^19.0.0");
+        assert_eq!(catalogs["default"]["lodash"], "^4.17.21");
+        assert_eq!(left_over.as_deref(), Some(dir.path()));
+
+        aube_util::update_engine_context(|c| c.read_yarn_config = true);
+        let as_yarn = discover(dir.path());
+        aube_util::update_engine_context(|c| c.read_yarn_config = false);
+        let (catalogs, left_over) = as_yarn.unwrap();
+        assert_eq!(react(&catalogs), "^18.3.1");
+        assert_eq!(left_over, None);
+
+        yarnrc("catalog:\n  react: ^18.3.1\n");
+        assert_eq!(discover(dir.path()).unwrap().1, None);
+    }
+
+    /// Serializes the tests that read `.yarnrc.yml` against the one that turns
+    /// the process-global `read_yarn_config` on.
+    static YARN_CONFIG: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// A `.yarnrc.yml` with only non-catalog yarn config (the common case —
     /// registries, plugins) contributes nothing and never aborts discovery.

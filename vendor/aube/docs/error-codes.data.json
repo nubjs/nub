@@ -663,6 +663,12 @@
       "exit_code": null
     },
     {
+      "name": "WARN_AUBE_CATALOG_IN_YARNRC",
+      "category": "Settings / config",
+      "description": "A project that isn't Yarn's takes a catalog entry from a `.yarnrc.yml`, because no other file has it.",
+      "exit_code": null
+    },
+    {
       "name": "WARN_AUBE_CLONE_STRATEGY_FALLBACK",
       "category": "Install lifecycle",
       "description": "`package-import-method=clone` will silently fall back to copy if the filesystem doesn't support reflinks.",

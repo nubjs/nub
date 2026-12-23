@@ -15,6 +15,7 @@
 //! The submodules are private; the public API is re-exported from
 //! this module so callers continue to use `aube_manifest::workspace::X`.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 mod config;
@@ -63,6 +64,36 @@ pub fn find_workspace_yaml_root(start: &Path) -> Option<PathBuf> {
     aube_util::path::project_ancestors(start)
         .find(|dir| workspace_yaml_existing(dir).is_some())
         .map(Path::to_path_buf)
+}
+
+/// The catalogs Yarn 4.10 and later keep in `.yarnrc.yml`, in pnpm's shape.
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct YarnCatalogs {
+    #[serde(default)]
+    pub catalog: BTreeMap<String, String>,
+    #[serde(default)]
+    pub catalogs: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+impl YarnCatalogs {
+    /// What the `.yarnrc.yml` in `dir` holds. A missing or unreadable one holds
+    /// none: the rest of the file is Yarn's own.
+    pub fn load(dir: &Path) -> Self {
+        std::fs::read_to_string(dir.join(".yarnrc.yml"))
+            .ok()
+            .and_then(|content| yaml_serde::from_str(&content).ok())
+            .unwrap_or_default()
+    }
+
+    /// The entries of each catalog, `catalog` as `default`.
+    pub fn by_name(self) -> BTreeMap<String, BTreeMap<String, String>> {
+        let mut catalogs = self.catalogs;
+        if !self.catalog.is_empty() {
+            let default = catalogs.entry("default".to_string()).or_default();
+            default.extend(self.catalog);
+        }
+        catalogs
+    }
 }
 
 /// Shape-only check for a `package.json`'s `workspaces` field, skipping the
