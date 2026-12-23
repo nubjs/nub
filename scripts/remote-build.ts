@@ -1103,10 +1103,12 @@ tests/brand-lint/check-path-literals.sh`;
     // under `compile/`, and the PR was merged on that green. The registry and
     // the side Nodes are the same story: without them, the cases that need them
     // passed by skipping themselves. scripts/remote-build.test.mts holds this job
-    // to ci.yml's.
+    // to ci.yml's. GitHub sets `CI`, and a bare `nub install` is a frozen one there, so a test
+    // that inherits it can pass here and fail there.
     return `${PREPARE}${ADDON}
 cp "$CARGO_TARGET_DIR/debug/libnub_native.so" runtime/addons/nub-native.node
 unset NUB_ALLOW_INCOMPLETE_RUNTIME
+export CI=true
 (cd tests/registry && npm ci --no-audit --no-fund --loglevel=error)
 source tests/registry/start.bash
 trap stop_registry EXIT
