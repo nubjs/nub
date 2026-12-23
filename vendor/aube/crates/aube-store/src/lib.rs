@@ -2645,6 +2645,48 @@ mod tests {
         assert_eq!(clone(&cloned, Offline).unwrap().0, dir);
     }
 
+    /// Nub 0.11.7 and earlier wrote no notes beside what they unpacked and cloned: a
+    /// lockfile without a hash leads to those entries too, and to no other's.
+    #[test]
+    fn a_commit_is_found_in_the_cache_of_an_older_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cache");
+        let find = |url: &str, commit: &str| {
+            // The first look leaves a note.
+            for entry in std::fs::read_dir(&cache).unwrap() {
+                let path = entry.unwrap().path();
+                if path.to_string_lossy().contains("-commit-") {
+                    std::fs::remove_file(path).unwrap();
+                }
+            }
+            let found = crate::git::cached_checkout_at(&cache, url, commit, None);
+            found.map(|found| (found.dir, found.commit, found.integrity))
+        };
+        let hosted = "https://github.com/owner/repo.git";
+        let bytes = build_codeload_tarball("wrapper", &[("package.json", b"{}")]);
+        let hash = sha512_integrity(&bytes);
+        for (digit, key) in [("a", Some(&hash)), ("b", None)] {
+            let commit = digit.repeat(40);
+            let key = key.map(String::as_str);
+            let (dir, _) =
+                extract_codeload_tarball_at(&cache, &bytes, hosted, &commit, key).unwrap();
+            let archive = (dir, commit.clone(), Some(hash.clone()));
+            assert_eq!(find(hosted, &commit), Some(archive), "{key:?}");
+            let same_start = format!("{}{}", &commit[..12], "0".repeat(28));
+            assert_eq!(find(hosted, &same_start), None);
+            assert_eq!(find("https://github.com/owner/other.git", &commit), None);
+        }
+
+        let (local, cloned) = fixture_repo(tmp.path(), "repo", None);
+        let remotes = std::slice::from_ref(&local);
+        let clone = crate::git::git_shallow_clone_at(&cache, remotes, &cloned, false, Online);
+        let clone = Some((clone.unwrap().0, cloned.clone(), None));
+        for id in [&cloned[..], &cloned[..7]] {
+            assert_eq!(find(&local, id), clone, "{id}");
+        }
+        assert_eq!(find(hosted, &cloned), None);
+    }
+
     #[test]
     fn codeload_integrity_sidecar_uses_integrity_keyed_cache_path() {
         let tmp = tempfile::tempdir().unwrap();
