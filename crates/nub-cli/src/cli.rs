@@ -6201,6 +6201,7 @@ pub(crate) const BUSYBOX_SH_ARGS: [&str; 3] = ["sh", "-X", "-c"];
 /// fallback — that would resurrect the non-POSIX script semantics busybox replaces.
 /// Only reached on Windows (the `cfg!(windows)` default arm); cross-platform std so
 /// it compiles everywhere.
+// @lat: [[design/architecture#The shell for scripts on Windows]]
 pub(crate) fn resolve_bundled_busybox() -> Result<String> {
     let to_utf8 = |p: PathBuf| -> Result<String> {
         p.to_str()

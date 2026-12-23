@@ -2742,7 +2742,7 @@ fn reject_unsupported_pkg_specs(packages: &[String]) -> miette::Result<()> {
         let supported = s.is_empty()
             || s == "latest"
             || aube_semver::parse_range(s).is_ok()
-            || is_dist_tag_spec(s);
+            || aube_util::pkg::is_tag_name(s);
         if !supported {
             return Err(miette!(
                 "package spec '{name}@{s}' is not supported by `update` — pass a version, range, or dist-tag (e.g. `{name}@3.0.1`, `{name}@^2`, `{name}@latest`, `{name}@beta`)",
@@ -2750,17 +2750,6 @@ fn reject_unsupported_pkg_specs(packages: &[String]) -> miette::Result<()> {
         }
     }
     Ok(())
-}
-
-/// A registry dist-tag shape: a plain identifier-ish token (`beta`,
-/// `next`, `rc`, `nightly`). Protocol/alias/URL syntax (`:`, `/`, `+`,
-/// whitespace) never appears in a tag name, so anything carrying it stays
-/// on the rejection path above. Callers check `Range::parse` first — a
-/// token that parses as a version/range is a version, not a tag.
-fn is_dist_tag_spec(s: &str) -> bool {
-    !s.is_empty()
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 /// Whether an explicit `<pkg>@<spec>` arg writes an exact pin instead of

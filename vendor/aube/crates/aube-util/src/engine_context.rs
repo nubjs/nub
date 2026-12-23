@@ -429,12 +429,6 @@ pub struct EngineContext {
     /// Refusing it is the default.
     pub frozen_accepts_local_drift: bool,
 
-    /// `--frozen-lockfile` takes an optional dependency that a `pnpm-lock.yaml` has
-    /// no row for as one pnpm could not resolve, and installs without it. pnpm
-    /// leaves such a dependency out of the lockfile and has accepted the result
-    /// since 11.28.0 and 12.6.0.
-    pub frozen_skips_unresolved_optionals: bool,
-
     /// The ways the project's package manager may select among the overrides
     /// that match one dependency, which decide the specifier its lockfile
     /// records. Every pnpm's when no version is known, as any may have written
@@ -806,7 +800,6 @@ impl Default for EngineContext {
             global_pnpmfile_duplicate_hashed: true,
             list_covers_workspace: true,
             frozen_accepts_local_drift: false,
-            frozen_skips_unresolved_optionals: false,
             override_selections: &crate::overrides::OverrideSelection::ALL,
             npmrc_lists_verbatim: false,
             workspace_npmrc: WorkspaceNpmrc::RootBeneathMember,
@@ -857,6 +850,13 @@ impl EngineContext {
     /// as an optional peer, provided or not. pnpm 11.28 and 12.7 stopped that.
     pub fn optional_peer_replaces_dependency(&self) -> bool {
         !self.pnpm_has_change((28, 0), (7, 0))
+    }
+
+    /// Whether `--frozen-lockfile` takes an optional dependency that a `pnpm-lock.yaml`
+    /// has no row for as one pnpm could not resolve, and installs without it. pnpm 11.28
+    /// and 12.6 began that, and 12.30 refuses it again.
+    pub fn frozen_skips_unresolved_optionals(&self) -> bool {
+        self.pnpm_has_change((28, 0), (6, 0)) && !self.pnpm_reaches((12, 30, 0))
     }
 
     /// Whether the project's pnpm has a change that a release of 11 and one of 12 brought,
@@ -945,6 +945,32 @@ mod tests {
             };
             let answer = context.optional_peer_replaces_dependency();
             assert_eq!(answer, replaces, "{declared:?}");
+        }
+    }
+
+    #[test]
+    fn unresolved_optionals_are_skipped_by_the_pnpm_releases_that_do() {
+        for (declared, skips) in [
+            (None, false),
+            (Some("10.34.10"), false),
+            (Some("11.27.1"), false),
+            (Some("11.28.0"), true),
+            (Some("^11.0.0"), true),
+            (Some("12.5.1"), false),
+            (Some("12.6.0"), true),
+            (Some("~12.6.0"), true),
+            (Some(">=12.6.0 <12.30.0"), true),
+            (Some("~12.5.0"), false),
+            (Some("12.30.0"), false),
+            (Some("^12.6.0"), false),
+            (Some("13.0.0"), false),
+        ] {
+            let context = EngineContext {
+                declared_pnpm: declared.and_then(aube_semver::Range::parse),
+                ..EngineContext::default()
+            };
+            let answer = context.frozen_skips_unresolved_optionals();
+            assert_eq!(answer, skips, "{declared:?}");
         }
     }
 
