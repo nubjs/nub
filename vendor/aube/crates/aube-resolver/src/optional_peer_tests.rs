@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 
 /// A package with the given optional peers and dependencies.
-fn pkg(
+pub(super) fn pkg(
     name: &str,
     version: &str,
     optional_peers: &[(&str, &str)],
@@ -34,7 +34,7 @@ fn pkg(
     (name.to_string(), packument)
 }
 
-fn manifest(deps: &[(&str, &str)]) -> PackageJson {
+pub(super) fn manifest(deps: &[(&str, &str)]) -> PackageJson {
     let mut manifest = PackageJson::default();
     for (dep, range) in deps {
         manifest
@@ -44,7 +44,7 @@ fn manifest(deps: &[(&str, &str)]) -> PackageJson {
     manifest
 }
 
-fn resolver(packuments: impl IntoIterator<Item = (String, Packument)>) -> Resolver {
+pub(super) fn resolver(packuments: impl IntoIterator<Item = (String, Packument)>) -> Resolver {
     let client = Arc::new(aube_registry::client::RegistryClient::new(
         "http://127.0.0.1:0",
     ));
@@ -1630,7 +1630,7 @@ async fn an_override_of_a_peer_is_the_range_that_the_lockfile_lists() {
     }
 }
 
-fn required_peer(name: &str, peer: &str, range: &str) -> Packument {
+pub(super) fn required_peer(name: &str, peer: &str, range: &str) -> Packument {
     let mut packument = make_packument(name, &["1.0.0"], "1.0.0");
     packument
         .versions

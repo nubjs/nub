@@ -554,6 +554,9 @@ impl ResolveTask {
 mod tests;
 
 #[cfg(test)]
+mod alias_tests;
+
+#[cfg(test)]
 mod remote_tarball_tests;
 
 #[cfg(test)]

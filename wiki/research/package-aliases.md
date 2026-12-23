@@ -1,0 +1,63 @@
+# Which package a dependency gets beside an alias
+
+An alias such as `"lodash": "npm:lodash-es@^4"` puts one package into the folder of another. What a package gets that needs the real `lodash` depends on the package manager.
+
+Measured with small fixtures on pnpm 10.34, 11.29 and 12.30, npm 11.20, Bun 1.4, and Yarn 1.22 and 4.19: fresh, from a frozen lockfile, and again after the project changed. The project aliases `inner` to `alt` in the examples below.
+
+## A dependency
+
+pnpm and Yarn give every package the one it names. For npm a package is what its folder is called, so an alias answers for the name as well.
+
+| The graph | pnpm, Yarn | npm | Bun |
+| --- | --- | --- | --- |
+| Needs `inner`, beside the project's alias | `inner` | `alt`, if its version is in range | The same as npm |
+| Needs `inner`, once the lockfile has the alias | `inner` | `alt`, if its version is in range | `inner` |
+| Is an alias to `alt` itself, beside the real `inner` | `alt` | `inner`, if its version is in range | `alt` |
+
+Without a lockfile, Bun asks for a version of a name and takes whatever package it has already placed under it. Where two packages below the project's own dependencies compete, the first response from the registry decides, so its answer can change from one run to the next. With a lockfile it looks a package up by its own name.
+
+`async` 2 beside `"lodash": "npm:lodash-es@4.17.21"` is a common shape: under pnpm and Yarn it loads `lodash`, under npm and a fresh Bun install `lodash-es`.
+
+## A peer
+
+An alias provides a peer of its name, like any other package, to what is below the project or package that has it.
+
+All of the tools agree on that part, since the peer asks for whatever its surroundings have under the name. Where nothing on the path provides a required peer, they differ:
+
+| `alt` as `inner` is only elsewhere in the graph | pnpm | npm | Bun | Yarn |
+| --- | --- | --- | --- | --- |
+| The peer of a project's own dependency | Installs `inner` | Installs `inner`, before anything deeper | Takes `alt` | Installs nothing, and the package finds `alt` |
+| The peer of a deeper package | Installs `inner` | Takes `alt` | Takes `alt` | The same |
+
+Yarn's answer is not a choice of its own. It moves `inner` to the top of `node_modules`, where every package looks last. If the real `inner` is there too, the more common of the two gets the place.
+
+An optional peer doesn't bring a package in. pnpm binds it to an `inner` that something else installs. It takes an alias from elsewhere only where another package of the project has bound that one from its parent. npm and Bun take any, and under Yarn it finds what a required one would.
+
+## When the alias goes away
+
+A lockfile keeps a version that still fits, and an alias can leave one behind that belongs to another package.
+
+| Who asks for the name after that | pnpm 11 and 12 | pnpm 10 | npm and Bun | Yarn |
+| --- | --- | --- | --- | --- |
+| The project, for the plain package or a new target | What it asks for | What it asks for | `alt`, while its version fits | What it asks for |
+| A package that was beside the alias and needs `inner` | `inner` | `inner` | `alt`, while its version fits | `inner` |
+| The same package, with a required peer | `inner` | `alt` | `alt`, while its version fits | Nothing, as Yarn installs no peer |
+| A package whose dependency an override had aliased | `inner` | `alt` | `alt`, while its version fits | `inner`, in Yarn 1 `alt` |
+
+## How Nub looks a package up
+
+Nub follows the project's package manager while the alias is there. A project always gets the package it asks for, and under pnpm's rules nothing stays on an alias that is gone.
+
+A lookup by name alone would find either package, so each one also says which package it wants:
+
+- [[vendor/aube/crates/aube-resolver/src/resolve/driver.rs#ResolveDriver]] compares the package behind a version it has already settled, and behind one the lockfile has, with the one a dependency asks for. `is_settled_package` and `is_wanted` hold the exceptions for npm and Bun.
+- An edge in a lockfile gives an aliased child's version and not its package. [[vendor/aube/crates/aube-resolver/src/locked_index.rs#LockedIndex]] finds it among the locked packages, and the edge carries it from there on.
+- Under pnpm's rules a dependency that is new takes a version the lockfile has of its package, also when that is there under another name.
+- The search for a missing peer leaves aliases out under pnpm's rules, as [[research/pnpm-peer-copies#How many copies of a package pnpm installs#Hoisting a missing peer]] describes. A peer that an alias provided is bound again on each resolve. pnpm 11, and 12 where another version could take its place, keep it as long as the alias's package is in the tree at all, under whatever name.
+- From a `yarn.lock`, a missing peer does get an alias when no other package has the name (`peer_candidates`).
+
+## Changelog
+
+Revision history.
+
+- 2026-12-23 — Initial publication.

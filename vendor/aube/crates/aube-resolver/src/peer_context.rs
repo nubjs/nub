@@ -186,6 +186,7 @@ pub fn hoist_auto_installed_peers(
         .cloned()
         .unwrap_or_default();
     let importer_paths: Vec<String> = graph.importers.keys().cloned().collect();
+    let candidates = peer_candidates(graph.packages.values(), hoisting);
     for importer_path in importer_paths {
         let Some(direct_deps) = graph.importers.get(&importer_path) else {
             continue;
@@ -280,10 +281,10 @@ pub fn hoist_auto_installed_peers(
                         // entry sitting between two valid ones would cause
                         // `max_by` to pick an iteration-order-dependent
                         // result instead of the true maximum.
-                        graph
-                            .packages
-                            .values()
-                            .filter(|p| p.name == *peer_name)
+                        candidates
+                            .get(peer_name.as_str())
+                            .into_iter()
+                            .flatten()
                             .filter_map(|p| {
                                 let accepted = ranges
                                     .iter()
@@ -457,6 +458,31 @@ pub(crate) fn bind_database_peers(graph: &mut LockfileGraph, targets: &DatabaseP
     }
 }
 
+/// The packages that can stand in for a missing peer, by the name they are installed under.
+/// Behind an alias is another package than that name says. npm and Bun take it anyway, and
+/// pnpm never does. In a tree that Yarn laid out a package loads whatever has the name, so
+/// an alias counts there as long as nothing else does.
+fn peer_candidates<'g>(
+    packages: impl Iterator<Item = &'g LockedPackage>,
+    hoisting: PeerHoisting,
+) -> FxHashMap<&'g str, Vec<&'g LockedPackage>> {
+    let mut candidates: FxHashMap<&str, Vec<&LockedPackage>> = FxHashMap::default();
+    for pkg in packages {
+        candidates.entry(pkg.name.as_str()).or_default().push(pkg);
+    }
+    if !matches!(hoisting, PeerHoisting::Npm | PeerHoisting::Bun) {
+        let is_alias = |pkg: &&LockedPackage| pkg.alias_of.is_some();
+        candidates.retain(|_, packages| {
+            let only_aliases = packages.iter().all(is_alias);
+            if !only_aliases {
+                packages.retain(|pkg| !is_alias(pkg));
+            }
+            !only_aliases || hoisting == PeerHoisting::Placed
+        });
+    }
+    candidates
+}
+
 /// The highest semver version among `packages` that `qualifies`. An unparseable
 /// version never wins.
 fn highest_version<'g>(
@@ -550,12 +576,11 @@ fn hoistable_peers(
     options: &PeerContextOptions,
 ) -> BTreeMap<String, Vec<DirectDep>> {
     let left_out = bound.left_out();
-    let mut providers: FxHashMap<&str, Vec<&LockedPackage>> = FxHashMap::default();
-    for (key, pkg) in &graph.packages {
-        if !left_out.contains(key.as_str()) {
-            providers.entry(pkg.name.as_str()).or_default().push(pkg);
-        }
-    }
+    let kept = graph
+        .packages
+        .iter()
+        .filter(|(key, _)| !left_out.contains(key.as_str()));
+    let providers = peer_candidates(kept.map(|(_, pkg)| pkg), options.hoisting);
     let direct_versions = |deps: &[DirectDep]| -> FxHashMap<String, String> {
         deps.iter()
             .filter_map(|d| {
@@ -1354,6 +1379,39 @@ mod tests {
         for member in ["a", "b"] {
             let peer = reach(&out, member, &["wrap", "lib", "peer"]);
             assert_eq!(peer, "peer@1.0.0", "in {member}");
+        }
+    }
+
+    /// `holder` has `other` as `peer`. Yarn moves that folder up like any other, so a
+    /// package that misses its peer finds it, unless the real `peer` is there.
+    #[test]
+    fn an_alias_provides_a_missing_peer_in_a_yarn_tree_that_has_no_other() {
+        let packages: [Pkg; 6] = [
+            ("holder@1.0.0", &["peer@2.0.0"], &[]),
+            ("lib@1.0.0", &[], &["peer"]),
+            ("peer@2.0.0", &[], &[]),
+            ("wrap@1.0.0", &["lib@1.0.0"], &[]),
+            ("needs@1.0.0", &["peer@1.0.0"], &[]),
+            ("peer@1.0.0", &[], &[]),
+        ];
+        for (packages, direct, expected) in [
+            (&packages[..4], &["holder@1.0.0"][..], "peer@2.0.0"),
+            (&packages, &["holder@1.0.0", "needs@1.0.0"], "peer@1.0.0"),
+        ] {
+            for path in [&["lib", "peer"][..], &["wrap", "lib", "peer"]] {
+                let package = format!("{}@1.0.0", path[0]);
+                let mut graph = graph(&[(".", &[direct, &[&package]].concat())], packages);
+                let alias = graph.packages.get_mut("peer@2.0.0").unwrap();
+                alias.alias_of = Some("other".to_string());
+                let options = PeerContextOptions::default();
+                let dir = std::path::Path::new(".");
+                let out = resolve_lockfile_peers(graph, dir, &options, false, |_| {});
+                assert_eq!(
+                    reach(&out, ".", path),
+                    expected,
+                    "{path:?} beside {direct:?}"
+                );
+            }
         }
     }
 
