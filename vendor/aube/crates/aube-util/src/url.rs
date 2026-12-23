@@ -36,6 +36,23 @@ pub fn without_credentials(url: &str) -> String {
     redact_query(&without_login(url))
 }
 
+/// The address of a proxy without the login in it. A proxy may have any scheme or none,
+/// and one whose password needs quoting is no URL, so all that comes before the last `@`
+/// is the login.
+pub fn proxy_without_login(proxy: &str) -> Cow<'_, str> {
+    let Some(login) = proxy.rfind('@') else {
+        return Cow::Borrowed(proxy);
+    };
+    let is_scheme = |scheme: &&str| !scheme.contains([':', '@', '/']);
+    let scheme = proxy.split_once("://").map(|(scheme, _)| scheme);
+    let start = match scheme.filter(is_scheme) {
+        Some(scheme) => scheme.len() + "://".len(),
+        None if proxy.starts_with("//") => 2,
+        None => 0,
+    };
+    Cow::Owned(format!("{}{}", &proxy[..start], &proxy[login + 1..]))
+}
+
 /// The lowercased `host[:port]` key of a registry or tarball URL, or `None`
 /// when the string can't be parsed as a URL with a host. Userinfo
 /// (`user:pass@`) is dropped.
@@ -166,7 +183,7 @@ pub fn redact_query(url: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{redact_url, without_login};
+    use super::{proxy_without_login, redact_url, without_login};
 
     #[test]
     fn a_login_is_dropped_from_a_web_address_alone() {
@@ -183,6 +200,26 @@ mod tests {
             ),
         ] {
             assert_eq!(without_login(url), without);
+        }
+    }
+
+    #[test]
+    fn a_proxys_address_loses_its_login_however_it_is_written() {
+        for (proxy, without) in [
+            (
+                "http://me:p@ss/w@proxy.acme.dev:80/",
+                "http://proxy.acme.dev:80/",
+            ),
+            (
+                "socks5://me@proxy.acme.dev:1080",
+                "socks5://proxy.acme.dev:1080",
+            ),
+            ("//me:pass@proxy.acme.dev", "//proxy.acme.dev"),
+            ("me:pass@proxy.acme.dev:80", "proxy.acme.dev:80"),
+            ("me:a://b@proxy.acme.dev:80", "proxy.acme.dev:80"),
+            ("http://proxy.acme.dev:80/", "http://proxy.acme.dev:80/"),
+        ] {
+            assert_eq!(proxy_without_login(proxy), without);
         }
     }
 

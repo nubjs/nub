@@ -117,6 +117,9 @@ pub fn run(args: ListArgs, host: super::HostSettings) -> miette::Result<()> {
         }
     }
 
+    for (key, value) in &mut seen {
+        *value = super::printed(key, value).into_owned();
+    }
     if args.json {
         let obj: serde_json::Map<String, serde_json::Value> = seen
             .into_iter()

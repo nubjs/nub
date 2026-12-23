@@ -59,6 +59,19 @@ fn fixture(tag: &str) -> PathBuf {
 /// run two commands against one `.npmrc`. The home roots are derived from the
 /// project path rather than passed, so both entry points pin the same set.
 fn spawn_in(project: &std::path::Path, args: &[&str]) -> (String, String, i32, PathBuf) {
+    let out = command(project, args)
+        .output()
+        .expect("failed to spawn nub");
+    (
+        String::from_utf8_lossy(&out.stdout).to_string(),
+        String::from_utf8_lossy(&out.stderr).to_string(),
+        out.status.code().unwrap_or(-1),
+        project.to_path_buf(),
+    )
+}
+
+/// The command that [`spawn_in`] runs.
+fn command(project: &std::path::Path, args: &[&str]) -> Command {
     let home = project
         .parent()
         .expect("fixture project has a root")
@@ -77,16 +90,13 @@ fn spawn_in(project: &std::path::Path, args: &[&str]) -> (String, String, i32, P
         "npm_config_cache_dir",
         "NPM_CONFIG_CACHE_DIR",
         "NUB_CACHE_DIR",
+        // Would take the place of the `.npmrc` in `home`.
+        "npm_config_userconfig",
+        "NPM_CONFIG_USERCONFIG",
     ] {
         cmd.env_remove(key);
     }
-    let out = cmd.output().expect("failed to spawn nub");
-    (
-        String::from_utf8_lossy(&out.stdout).to_string(),
-        String::from_utf8_lossy(&out.stderr).to_string(),
-        out.status.code().unwrap_or(-1),
-        project.to_path_buf(),
-    )
+    cmd
 }
 
 /// [`spawn`] for the write-path rows, which name their own fixture tag off the
@@ -442,4 +452,72 @@ fn an_injected_dependency_changes_what_counts_as_supplied() {
         err.contains("install.linker"),
         "the refusal must name the field that wins: {err}"
     );
+}
+
+/// A proxy's address is shown without the login in it, as pnpm shows it, wherever the
+/// setting is from and whatever it is called.
+#[test]
+fn a_proxys_login_is_never_shown() {
+    const ADDRESS: &str = "http://octocat:hunter2@proxy.example.com:8080/";
+    let yaml = format!("httpsProxy: {ADDRESS}\n");
+    let npmrc = format!("https-proxy={ADDRESS}\n");
+    let sources = [
+        ("project/.npmrc", npmrc.as_str()),
+        ("home/.npmrc", "https-proxy=${PROXY_ADDRESS}\n"),
+        ("project/pnpm-workspace.yaml", &yaml),
+        (
+            "home/xdg-config/pnpm/config.yaml",
+            "httpsProxy: ${PROXY_ADDRESS}\n",
+        ),
+        ("npm_config_https_proxy", ""),
+    ];
+    let reads: [&[&str]; 6] = [
+        &["get", "https-proxy"],
+        &["get", "httpsProxy"],
+        &["get", "proxy"],
+        &["get", "https-proxy", "--json"],
+        &["list"],
+        &["list", "--json"],
+    ];
+    let shows_it = |project: &std::path::Path, args: &[&str], from_env: bool| {
+        let mut command = command(project, args);
+        command.env("PROXY_ADDRESS", ADDRESS);
+        if from_env {
+            command.env("npm_config_https_proxy", ADDRESS);
+        }
+        let out = command.output().expect("failed to spawn nub");
+        let shown = [out.stdout, out.stderr].concat();
+        let shown = String::from_utf8_lossy(&shown).into_owned();
+        assert!(
+            shown.contains("proxy.example.com:8080")
+                && !shown.contains("octocat")
+                && !shown.contains("hunter2"),
+            "nub config {args:?}:\n{shown}"
+        );
+    };
+    let pinned = |manager: &str| {
+        let project = fixture("proxy");
+        let manifest = format!(r#"{{"name":"app","version":"1.0.0"{manager}}}"#);
+        std::fs::write(project.join("package.json"), manifest).unwrap();
+        project
+    };
+    for (source, text) in sources {
+        let project = pinned(r#","packageManager":"pnpm@11.29.1""#);
+        if !text.is_empty() {
+            let file = project.parent().unwrap().join(source);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        }
+        for args in reads {
+            shows_it(&project, args, text.is_empty());
+        }
+    }
+    // What `set` says it wrote, to a `.npmrc` and to a `pnpm-workspace.yaml`. A web
+    // address loses its login in every message, and this is none.
+    let address = "octocat:hunter2@proxy.example.com:8080";
+    for manager in ["", r#","packageManager":"pnpm@11.29.1""#] {
+        for key in ["https-proxy", "httpProxy"] {
+            shows_it(&pinned(manager), &["set", key, address], false);
+        }
+    }
 }
