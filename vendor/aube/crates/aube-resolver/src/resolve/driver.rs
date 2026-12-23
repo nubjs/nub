@@ -49,6 +49,7 @@ use aube_registry::NetworkMode;
 use aube_util::PeerHoisting;
 use aube_util::adaptive::{AdaptiveLimit, PersistentState};
 use aube_util::overrides::{Above, Blocks};
+use aube_util::path::normalize_dep_path;
 use aube_util::pkg::{
     MemberPick, NpmSpec, PlainRanges, WorkspaceSpec, parse_npm_spec, parse_workspace_spec,
     strip_alias_prefix,
@@ -1359,12 +1360,13 @@ impl<'a> ResolveDriver<'a> {
 
         // `workspace:` never means "go to the registry". Reaching here
         // with the protocol still on the range means no member carries
-        // this name, so say that instead of letting a literal
-        // `workspace:*` hit the registry as if it were a version range.
-        if task.range.starts_with("workspace:") && !self.workspace_packages.contains_key(&task.name)
-        {
-            let name = task.name.clone();
-            return Err(self.workspace_pkg_not_found(&task, &name));
+        // this name in a version it admits, so say that instead of letting a
+        // literal `workspace:*` hit the registry as if it were a version range.
+        if let Some(range) = task.range.strip_prefix("workspace:") {
+            return Err(match self.workspace_packages.get(&task.name) {
+                Some(version) => workspace_version_mismatch(&task, &task.name, range, version),
+                None => self.workspace_pkg_not_found(&task, &task.name),
+            });
         }
 
         if task.is_root
@@ -2474,9 +2476,7 @@ impl<'a> ResolveDriver<'a> {
             if bundled_names.contains(dep_name) {
                 continue;
             }
-            if self.resolver.dependency_policy.block_exotic_subdeps
-                && is_non_registry_specifier(dep_range)
-            {
+            if self.is_exotic(dep_range) {
                 return Err(Error::Registry(
                     dep_name.clone(),
                     format!(
@@ -2517,9 +2517,7 @@ impl<'a> ResolveDriver<'a> {
             {
                 continue;
             }
-            if self.resolver.dependency_policy.block_exotic_subdeps
-                && is_non_registry_specifier(dep_range)
-            {
+            if self.is_exotic(dep_range) {
                 tracing::warn!(
                     code = aube_codes::warnings::WARN_AUBE_EXOTIC_SUBDEP_SKIPPED,
                     "skipping optional dependency {dep_name} of {} — \
@@ -3469,20 +3467,8 @@ impl<'a> ResolveDriver<'a> {
         let Some(ws_version) = self.workspace_packages.get(target) else {
             return Err(self.workspace_pkg_not_found(task, target));
         };
-        if !range_binds_member(ws_version, range, true) {
-            return Err(Error::WorkspaceVersionMismatch(Box::new(
-                WorkspaceVersionMismatchDetails {
-                    dep_name: task.name.clone(),
-                    spec: task
-                        .original_specifier
-                        .clone()
-                        .unwrap_or_else(|| task.range.clone()),
-                    target: target.to_string(),
-                    range: range.to_string(),
-                    local_version: ws_version.clone(),
-                    importer: task.importer.clone(),
-                },
-            )));
+        if !self.takes_member(ws_version, range) {
+            return Err(workspace_version_mismatch(task, target, range, ws_version));
         }
         // Missing would mean `workspace_packages` and `manifests`
         // disagreed about the member set, which the caller builds from
@@ -3542,27 +3528,51 @@ impl<'a> ResolveDriver<'a> {
     /// (`vue@link:packages/vue`) or a dependency that a hook swapped for the
     /// member.
     fn linked_member(&self, task: &ResolveTask) -> Option<String> {
-        let path = ["link:", "portal:"]
-            .iter()
-            .find_map(|protocol| task.range.strip_prefix(protocol))?;
+        let path = linked_path(&task.range)?;
         // One that a local package declares starts at that package.
         let from_project_root = task
             .parent
             .as_ref()
             .and_then(|parent| self.resolved.get(parent))
             .is_none_or(|parent| parent.local_source.is_none());
-        self.workspace_member_importers
-            .iter()
-            .find(|(_, dir)| from_project_root && (*dir == path || self.member_dir(dir) == path))
-            .map(|(member, _)| member)
+        self.member_at(path)
+            .filter(|_| from_project_root)
             .or_else(|| Some(self.workspace_packages.get_key_value(&task.name)?.0))
             .cloned()
     }
 
+    /// The member in the directory at `path`, seen from the project root.
+    fn member_at(&self, path: &str) -> Option<&String> {
+        let root = &self.resolver.project_root;
+        let path = LocalSource::Link(path.into()).rebase(root, root);
+        let path = normalize_dep_path(&path.path_posix());
+        let mut members = self.workspace_member_importers.iter();
+        members
+            .find(|(_, dir)| **dir == path || self.member_dir(dir) == path)
+            .map(|(member, _)| member)
+    }
+
+    /// Whether `blockExoticSubdeps` keeps a package from depending on `range`. A
+    /// member isn't exotic: a `readPackage` hook puts the link to one there.
+    fn is_exotic(&self, range: &str) -> bool {
+        self.resolver.dependency_policy.block_exotic_subdeps
+            && is_non_registry_specifier(range)
+            && linked_path(range).is_none_or(|path| self.member_at(path).is_none())
+    }
+
+    /// Whether a `workspace:` range takes the member at `version`. pnpm before 12
+    /// resolves a link as an update each time, and that takes any version.
+    fn takes_member(&self, version: &str, range: &str) -> bool {
+        matches!(
+            self.resolver.member_pick,
+            MemberPick::Pnpm10 | MemberPick::Pnpm11
+        ) || range_binds_member(version, range, true)
+    }
+
     /// Whether `task` links the member its key names: an explicit `workspace:`
-    /// protocol (range accepted unconditionally for `*`/`^`/`~`/`""`,
-    /// range-checked otherwise), or a bare semver range that the member meets,
-    /// where [`PlainRanges`] links those and the registry has no say.
+    /// protocol that [takes it](Self::takes_member), or a bare semver range that
+    /// the member meets, where [`PlainRanges`] links those and the registry has no
+    /// say.
     fn names_a_member(&mut self, task: &ResolveTask) -> bool {
         // `"ui": "npm:other@1"` asks for `other`, whichever member its key names.
         if task
@@ -3579,7 +3589,7 @@ impl<'a> ResolveDriver<'a> {
         // `bind_workspace_alias` runs first, which is what lets the alias
         // target outrank a dependency key that happens to name a member too.
         if let Some(rest) = task.range.strip_prefix("workspace:") {
-            return range_binds_member(ws_version, rest, true);
+            return self.takes_member(ws_version, rest);
         }
         let meets = range_binds_member(ws_version, &task.range, false);
         if meets && self.resolver.plain_ranges == PlainRanges::Registry {
@@ -4947,9 +4957,7 @@ impl<'a> ResolveDriver<'a> {
         {
             if !missing {
                 self.parked_peers.push(task);
-            } else if self.resolver.dependency_policy.block_exotic_subdeps
-                && is_non_registry_specifier(&task.range)
-            {
+            } else if self.is_exotic(&task.range) {
                 tracing::warn!(
                     code = aube_codes::warnings::WARN_AUBE_EXOTIC_SUBDEP_SKIPPED,
                     "skipping peer dependency {} of {} — exotic specifier \"{}\" blocked \
@@ -5046,6 +5054,29 @@ fn first_sent(
 /// The version a pnpm-style lockfile edge names, without its peer suffix.
 fn locked_version(edge: &str) -> &str {
     edge.split('(').next().unwrap_or(edge)
+}
+
+fn workspace_version_mismatch(
+    task: &ResolveTask,
+    target: &str,
+    range: &str,
+    local_version: &str,
+) -> Error {
+    let spec = task.original_specifier.as_ref().unwrap_or(&task.range);
+    Error::WorkspaceVersionMismatch(Box::new(WorkspaceVersionMismatchDetails {
+        dep_name: task.name.clone(),
+        spec: spec.clone(),
+        target: target.to_string(),
+        range: range.to_string(),
+        local_version: local_version.to_string(),
+        importer: task.importer.clone(),
+    }))
+}
+
+/// The path of a `link:` or `portal:` range.
+fn linked_path(range: &str) -> Option<&str> {
+    let mut protocols = ["link:", "portal:"].iter();
+    protocols.find_map(|protocol| range.strip_prefix(protocol))
 }
 
 fn peer_is_optional(pkg: &LockedPackage, peer: &str) -> bool {
