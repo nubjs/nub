@@ -151,7 +151,8 @@ Options:
   --script <file>    The local script an adhoc job runs on the VM (required for --job adhoc).
   --no-build         With --job adhoc: run the script without building nub first. It gets no
                      NUB_BIN, and runtime/addons holds a placeholder. For a script that only
-                     runs cargo, above all when nub does not compile yet.
+                     runs cargo, above all when nub does not compile yet. Cargo with
+                     --all-features also needs NUB_ALLOW_INCOMPLETE_RUNTIME=1 in the script.
   --fanout <n>       Run n builders concurrently; samples local CPU/load throughout.
   --source <dir>     Worktree to build (default: the git root of the cwd).
   --machine <type>   GCE machine type (default: ${MACHINE_TYPE}).
