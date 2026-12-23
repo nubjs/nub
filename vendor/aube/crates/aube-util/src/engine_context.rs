@@ -77,6 +77,20 @@ pub enum AddConvention {
     Bun,
 }
 
+/// Which of a project's settings go along to the install of a git dependency's
+/// checkout, which its `prepare` needs (measured on npm 10.9 to 12.2, pnpm 10.34 to
+/// 12.30 and Yarn 1.22).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CheckoutSettings {
+    /// None. The checkout's files and the user's decide: pnpm 11 and later, Yarn.
+    #[default]
+    None,
+    /// Those that somebody set, ahead of the checkout's own files: npm.
+    Set,
+    /// Those, and the default registry where nobody set one: pnpm 10 and earlier.
+    SetAndRegistry,
+}
+
 /// Which project `.npmrc` files a command inside a workspace reads. Every
 /// package manager reads the workspace root's `.npmrc`, whichever member a
 /// command targets; they disagree on whether the `.npmrc` of the package the
@@ -243,6 +257,9 @@ pub struct EngineContext {
     /// Whether CI freezes the lockfile under `preferFrozenLockfile: true` as well.
     /// pnpm 11 and 12 do, since that is their default. pnpm 10 only prefers it.
     pub ci_freezes_preferred_lockfile: bool,
+
+    /// What a git dependency's checkout takes from the project's settings.
+    pub checkout_settings: CheckoutSettings,
 
     /// Whether aube reads pnpm's GLOBAL / user-scope pnpm-named config files:
     /// `<configDir>/config.yaml` (pnpm v11's global settings file) and
@@ -726,6 +743,7 @@ impl Default for EngineContext {
             member_pick: MemberPick::Member,
             checks_locked_versions: false,
             ci_freezes_preferred_lockfile: false,
+            checkout_settings: CheckoutSettings::None,
             read_pnpm_global_config: true,
             read_layout_from_workspace_yaml: true,
             read_pnpm_config_env_registry: false,

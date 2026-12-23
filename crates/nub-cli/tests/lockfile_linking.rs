@@ -609,6 +609,9 @@ impl Project {
             .args(args)
             .current_dir(&self.dir)
             .env_remove("NODE_COMPAT")
+            // Would take the place of the `.npmrc` in `home`.
+            .env_remove("npm_config_userconfig")
+            .env_remove("NPM_CONFIG_USERCONFIG")
             .env("HOME", &self.home)
             .env("USERPROFILE", &self.home)
             .env("XDG_CONFIG_HOME", self.home.join("config"))
@@ -7755,6 +7758,240 @@ fn a_bun_project_pins_an_annotated_tag_as_bun_does() {
         project.nub(&["update"]);
         let updated = lockfile();
         assert!(updated.contains(&kept), "{declared}: {kept} in\n{updated}");
+    }
+}
+
+impl Registry {
+    /// The `git+file:` address of a repository with these files.
+    fn repository(&self, name: &str, files: &[(&str, &str)]) -> String {
+        let repo = self.root.join(name);
+        std::fs::create_dir_all(&repo).unwrap();
+        for (file, text) in files {
+            std::fs::write(repo.join(file), text).unwrap();
+        }
+        let gitconfig = self.root.join("gitconfig");
+        let user = "[user]\n name = t\n email = t@example.com\n";
+        std::fs::write(&gitconfig, user).unwrap();
+        for args in ["init -q", "add -A", "commit -qm init"] {
+            git(&repo, &gitconfig, args);
+        }
+        let repo = repo.to_string_lossy().replace('\\', "/");
+        format!("git+file:///{}", repo.trim_start_matches('/'))
+    }
+
+    /// [`Self::project`] with a home, and so a store, that no other project has.
+    fn project_at_home(&self, home: &str) -> Project {
+        let project = Project {
+            home: self.root.join(home),
+            ..self.project()
+        };
+        std::fs::create_dir_all(&project.home).unwrap();
+        project
+    }
+}
+
+/// pnpm installs the checkout of a git dependency by a command of its own, so
+/// its `prepare` finds what the checkout's package manager, catalogs and
+/// overrides give it, whatever the project's give the project.
+#[test]
+fn a_git_dependency_is_prepared_under_its_own_settings() {
+    let packages = [
+        "cataloged@1.0.0",
+        "cataloged@2.0.0",
+        "overridden@1.0.0",
+        "overridden@2.0.0",
+        "overridden@3.0.0",
+        "plain@1.0.0",
+        "plain@3.0.0",
+    ];
+    let registry = Registry::start(&packages.map(|spec| Package {
+        spec,
+        ..Default::default()
+    }));
+    let found = ["cataloged", "overridden", "plain"]
+        .map(|name| format!("require('{name}/package.json').version"))
+        .join("+' '+");
+    let prepare = format!(
+        "node -e \"require('fs').writeFileSync('index.js','module.exports='+JSON.stringify({found}))\""
+    );
+    let manifest = json!({
+        "name": "prep", "version": "1.0.0", "packageManager": "pnpm@10.34.10",
+        "scripts": { "prepare": prepare },
+        "devDependencies": { "cataloged": "catalog:", "overridden": "1.0.0", "plain": "1.0.0" },
+    });
+    let yaml = "catalog:\n  cataloged: 2.0.0\noverrides:\n  overridden: 2.0.0\n";
+    let files = [
+        ("package.json", &*manifest.to_string()),
+        ("pnpm-workspace.yaml", yaml),
+        // Left over from npm. Nobody but the repository's owner can remove it.
+        ("package-lock.json", "{}"),
+    ];
+    let url = registry.repository("prep", &files);
+
+    let project = |home: &str| {
+        let project = registry.project_at_home(home);
+        // The project's `.npmrc` isn't the checkout's.
+        let npmrc = format!("registry={}\n", registry.url);
+        std::fs::write(project.home.join(".npmrc"), npmrc).unwrap();
+        let manifest = json!({
+            "name": "app", "dependencies": { "prep": url },
+            "overrides": { "cataloged": "1.0.0", "overridden": "3.0.0", "plain": "3.0.0" },
+            "allowScripts": { format!("prep@{url}"): true },
+        });
+        project.write("package.json", &manifest.to_string());
+        project
+    };
+    let npm = project("npm");
+    let empty_npm = json!({ "name": "app", "lockfileVersion": 3, "packages": {} });
+    npm.write("package-lock.json", &empty_npm.to_string());
+    for project in [project("nub"), npm] {
+        project.nub(&["install", "--no-frozen-lockfile"]);
+        let home = project.home.display();
+        assert_eq!(project.load("prep"), "2.0.0 2.0.0 1.0.0", "{home}");
+    }
+
+    // The release age a project asks for covers what the checkout downloads.
+    let aged = project("aged");
+    aged.write(
+        "nub.jsonc",
+        r#"{ "install": { "minimumReleaseAge": "36500d" } }"#,
+    );
+    let error = aged.nub_fails(&["install"]);
+    assert!(error.contains("NO_MATURE_MATCHING_VERSION"), "{error}");
+}
+
+/// The scripts that pack a checkout come after its install. They find what `prepare`
+/// finds: the same `node`, and the settings that Nub puts in a script's environment.
+#[test]
+fn a_git_dependencys_publishing_scripts_run_as_its_prepare_does() {
+    let registry = Registry::start(&[]);
+    let record = r#"
+const { env } = process, fs = require('fs'), path = require('path');
+const dirs = env.PATH.split(path.delimiter);
+const node = dirs.find((dir) => ['node', 'node.exe', 'node.cmd'].some((file) => fs.existsSync(path.join(dir, file))));
+const found = [node, env.npm_node_execpath, env.NODE_OPTIONS, env.npm_config_registry, env.npm_command];
+fs.appendFileSync('found.jsonl', JSON.stringify([env.npm_lifecycle_event, ...found]) + '\n');
+"#;
+    let index = r#"
+const lines = require('fs').readFileSync(__dirname + '/found.jsonl', 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+const environments = new Set(lines.map(([, ...found]) => JSON.stringify(found)));
+module.exports = lines.map(([event]) => event).join(', ') + ' in ' + (environments.size === 1 ? 'one environment' : [...environments].join(' or '));
+"#;
+    let run = "node record.cjs";
+    let manifest = json!({
+        "name": "prep", "version": "1.0.0", "packageManager": "pnpm@10.34.10",
+        "scripts": { "prepare": run, "prepublish": run, "prepack": run, "publish": run },
+    });
+    let files = [
+        ("package.json", &*manifest.to_string()),
+        ("record.cjs", record),
+        ("index.js", index),
+    ];
+    let url = registry.repository("prep", &files);
+    let project = registry.project();
+    let manifest = json!({
+        "name": "app", "dependencies": { "prep": url },
+        "allowScripts": { format!("prep@{url}"): true },
+    });
+    project.write("package.json", &manifest.to_string());
+    project.nub(&["install", "--no-frozen-lockfile"]);
+    assert_eq!(
+        project.load("prep"),
+        "prepare, prepublish, prepack, publish in one environment"
+    );
+}
+
+/// npm and pnpm 10 hand a project's settings to the install that prepares a git
+/// dependency, ahead of the ones in the checkout. pnpm 11 and 12 hand on none.
+#[test]
+fn a_git_dependency_is_prepared_with_the_settings_its_projects_manager_hands_on() {
+    let start = |source| {
+        let leaf = Package {
+            spec: "leaf@1.0.0",
+            ..Default::default()
+        };
+        let tool = Package {
+            spec: "tool@1.0.0",
+            dependencies: &["leaf@1.0.0"],
+            source,
+            ..Default::default()
+        };
+        Registry::start(&[leaf, tool])
+    };
+    let registry = start("module.exports = 'the project'");
+    let checkouts = start("module.exports = 'the checkout'");
+    let prepare = "node -e \"let leaf='unhoisted';try{require('leaf');leaf='hoisted'}catch{}\
+        require('fs').writeFileSync('index.js',\
+        'module.exports='+JSON.stringify(require('tool')+', '+leaf))\"";
+    let manifest = json!({
+        "name": "prep", "version": "1.0.0",
+        "scripts": { "prepare": prepare }, "devDependencies": { "tool": "1.0.0" },
+    });
+    let files = [
+        ("package.json", &*manifest.to_string()),
+        (".npmrc", &*format!("registry={}\n", checkouts.url)),
+    ];
+    let url = registry.repository("prep", &files);
+
+    let project = |home: &str, manager: &str, yaml: &str| {
+        let project = registry.project_at_home(home);
+        let mut manifest = json!({
+            "name": "app", "dependencies": { "prep": url },
+            "allowScripts": { format!("prep@{url}"): true },
+        });
+        if !manager.is_empty() {
+            manifest["packageManager"] = manager.into();
+        }
+        if manager.starts_with("pnpm") {
+            let yaml = format!("dangerouslyAllowAllBuilds: true\n{yaml}");
+            project.write("pnpm-workspace.yaml", &yaml);
+        }
+        project.write("package.json", &manifest.to_string());
+        let npmrc = project.read(".npmrc") + "shamefully-hoist=true\n";
+        project.write(".npmrc", &npmrc);
+        project
+    };
+    let mut installed = HashMap::new();
+    for (home, manager, expected) in [
+        ("npm", "npm@11.20.0", "the project, hoisted"),
+        ("pnpm-10", "pnpm@10.34.10", "the project, hoisted"),
+        ("pnpm-11", "pnpm@11.29.1", "the checkout, unhoisted"),
+        ("nub", "", "the checkout, unhoisted"),
+    ] {
+        let project = project(home, manager, "");
+        project.nub(&["install", "--no-frozen-lockfile"]);
+        assert_eq!(project.load("prep"), expected, "{home}");
+        installed.insert(home, project);
+    }
+
+    let flag = project("flag", "npm@11.20.0", "");
+    flag.write(".npmrc", "");
+    let asked = format!("--registry={}", registry.url);
+    flag.nub(&["install", "--no-frozen-lockfile", &asked]);
+    assert_eq!(flag.load("prep"), "the project, unhoisted");
+
+    let aged = |home, manager| project(home, manager, "minimumReleaseAge: 52560000\n");
+    let error = aged("aged-10", "pnpm@10.34.10").nub_fails(&["install", "--no-frozen-lockfile"]);
+    assert!(error.contains("NO_MATURE_MATCHING_VERSION"), "{error}");
+    aged("aged-11", "pnpm@11.29.1").nub(&["install", "--no-frozen-lockfile"]);
+
+    for (home, manager, lockfile) in [
+        ("npm", "npm@11.20.0", "package-lock.json"),
+        ("nub", "", "nub.lock"),
+    ] {
+        let asked = || registry.asked.lock().unwrap().len() + checkouts.asked.lock().unwrap().len();
+        let locked = installed[home].read(lockfile);
+        let before = asked();
+        let project = project(&format!("offline-{home}"), manager, "");
+        for mode in ["--no-frozen-lockfile", "--frozen-lockfile"] {
+            let error = project.nub_fails(&["install", mode, "--offline"]);
+            assert!(
+                error.contains("tool") && error.contains("offline"),
+                "{home} {mode}: {error}"
+            );
+            project.write(lockfile, &locked);
+        }
+        assert_eq!(asked(), before, "{home}");
     }
 }
 

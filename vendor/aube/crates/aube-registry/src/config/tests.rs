@@ -3407,6 +3407,7 @@ fn translate_npm_config_env_maps_proxy_and_tls_knobs() {
         ("NPM_CONFIG_PROXY", "http://p:0", "proxy"),
         ("NPM_CONFIG_NOPROXY", "localhost,.internal", "noproxy"),
         ("NPM_CONFIG_STRICT_SSL", "false", "strict-ssl"),
+        ("npm_config_cafile", "/etc/ca.pem", "cafile"),
         ("NPM_CONFIG_LOCAL_ADDRESS", "127.0.0.1", "local-address"),
         ("NPM_CONFIG_MAXSOCKETS", "16", "maxsockets"),
     ];

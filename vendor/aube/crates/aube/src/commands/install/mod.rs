@@ -62,6 +62,7 @@ pub use dep_selection::DepSelection;
 pub(super) use fetch::fetch_packages;
 use fetch::{fetch_packages_with_root, import_local_source, version_from_dep_path};
 pub use frozen::{FrozenMode, FrozenOverride, GlobalVirtualStoreFlags};
+pub use git_prepare::{CheckoutPreparer, GitCheckout, prepare_checkout, set_checkout_preparer};
 pub(crate) use gvs::detect_existing_global_virtual_store;
 use index_remap::{remap_indices_to_contextualized, strip_peer_context_suffix};
 pub(crate) use lifecycle::{
@@ -4078,8 +4079,7 @@ pub(crate) async fn run_dev_preinstall(
     let root_dir =
         crate::dirs::find_workspace_root(project_dir).unwrap_or_else(|| project_dir.to_path_buf());
     if let Some(command) = initialize_environment_for {
-        crate::runtime::ensure_for_cwd(&root_dir).await?;
-        super::configure_script_settings_for_cwd(&root_dir, Some(command))?;
+        super::ready_project_scripts(&root_dir, command).await?;
     }
     let root_manifest = super::load_manifest_or_default(&root_dir)?;
     let modules_dir_name = super::resolve_modules_dir_name_for_cwd(&root_dir);
@@ -4115,8 +4115,7 @@ pub(crate) async fn run_root_preinstall(
     {
         return Ok(());
     }
-    crate::runtime::ensure_for_cwd(&root_dir).await?;
-    super::configure_script_settings_for_cwd(&root_dir, Some(command))?;
+    super::ready_project_scripts(&root_dir, command).await?;
     let modules_dir_name = super::resolve_modules_dir_name_for_cwd(&root_dir);
     run_importer_lifecycle(
         scripts,

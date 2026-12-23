@@ -56,6 +56,7 @@ mod compat_db;
 pub mod config_scope;
 mod duplicate_home;
 mod expo_compat;
+pub(crate) mod git_checkout;
 pub mod identity;
 pub mod info_family;
 pub mod install_family;
@@ -89,7 +90,7 @@ use aube_lockfile::LockfileKind;
 use aube_manifest::workspace::WorkspaceRule;
 use aube_util::overrides::OverrideSelection;
 use aube_util::pkg::{MemberPick, PlainRanges};
-use aube_util::{AddConvention, PeerHoisting, PnpmSettings, WorkspaceMembership};
+use aube_util::{AddConvention, CheckoutSettings, PeerHoisting, PnpmSettings, WorkspaceMembership};
 
 /// Serializes tests that touch the process-global engine state — the
 /// `aube_util` embedder profile (`set_embedder`, set-once) and the
@@ -103,35 +104,34 @@ use aube_util::{AddConvention, PeerHoisting, PnpmSettings, WorkspaceMembership};
 #[cfg(test)]
 pub(crate) static ENGINE_GLOBAL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Environment a frontend adds to every lifecycle-script spawn of this
-/// process's one install, on top of the runtime-augmentation overlay
-/// [`apply_lifecycle_augmentation`] builds. Set once, before the engine
-/// session opens; the npm-routing shim fills it with npm's
-/// `NODE_ENV=production` under an effective `omit=dev`. Per child, never the
-/// process environment (A19).
-static LIFECYCLE_ENV_EXTRA: std::sync::OnceLock<Vec<(std::ffi::OsString, std::ffi::OsString)>> =
-    std::sync::OnceLock::new();
-
-pub fn set_lifecycle_env(pairs: Vec<(String, String)>) {
-    let _ = LIFECYCLE_ENV_EXTRA.set(
-        pairs
-            .into_iter()
-            .map(|(key, value)| (key.into(), value.into()))
-            .collect(),
-    );
+/// How the lifecycle scripts of an install that took over a typed `npm
+/// install` or `npm ci` run, which is npm's contract for them. Set by the
+/// npm-routing shim before the engine session opens.
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RoutedLifecycle {
+    /// Run them under the Node on PATH: no pin lookup, no provisioning, no
+    /// augmentation. The user typed `npm ci` / `npm install` (or the npm-ci
+    /// GitHub Action did), so a project's `.nvmrc` pointing at a Node the
+    /// machine lacks must neither download one nor build native addons against
+    /// a different Node than the one the job's `node` is.
+    pub node_from_path: bool,
+    /// Environment for every script, on top of the runtime-augmentation overlay
+    /// [`apply_lifecycle_augmentation`] builds: npm's `NODE_ENV=production`
+    /// under an effective `omit=dev`. Per child, never the process environment
+    /// (A19).
+    pub env: Vec<(String, String)>,
 }
 
-/// Lifecycle scripts run under the Node on PATH — no pin lookup, no
-/// provisioning, no augmentation — which is npm's contract for them. Set by the
-/// npm-routing shim before the engine session opens: the user typed `npm ci` /
-/// `npm install` (or the npm-ci GitHub Action did), so a project's `.nvmrc`
-/// pointing at a Node the machine lacks must neither download one nor build
-/// native addons against a different Node than the one the job's `node` is.
-static LIFECYCLE_NODE_FROM_PATH: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static ROUTED_LIFECYCLE: std::sync::OnceLock<RoutedLifecycle> = std::sync::OnceLock::new();
 
-pub fn set_lifecycle_node_from_path() {
-    LIFECYCLE_NODE_FROM_PATH.store(true, std::sync::atomic::Ordering::Relaxed);
+impl RoutedLifecycle {
+    pub fn apply(self) {
+        let _ = ROUTED_LIFECYCLE.set(self);
+    }
+
+    fn current() -> Self {
+        ROUTED_LIFECYCLE.get().cloned().unwrap_or_default()
+    }
 }
 
 /// The four engine verb families. One module per family; each family module
@@ -810,6 +810,22 @@ pub(crate) fn engine_session_scratch(dir: Option<&Path>) -> Result<EngineSession
     )
 }
 
+/// [`engine_session`] for a git dependency's checkout, in the process that
+/// installs it ([`git_checkout`]). The checkout is a project of its own, but not
+/// one the user keeps: nothing it says about itself warns or refuses, a Yarn
+/// Plug'n'Play repository included, whose `prepare` runs from a `node_modules`
+/// tree here.
+fn engine_session_git_checkout(dir: &Path) -> Result<EngineSession> {
+    engine_session_inner(
+        Some(dir),
+        ConfigScopeNoise::Silent,
+        IdentityStrictness::Lenient,
+        VirtualStoreLocality::Default,
+        InstallConfig::Project,
+        SessionTarget::Checkout,
+    )
+}
+
 /// [`engine_session`] for the read-only PROJECT-GRAPH families that resolve
 /// the project's dependency tree from its lockfile (`list`, `why`, `outdated`,
 /// `query`, `audit`, `licenses`, `deprecations`, `peers`, `check`). The
@@ -916,12 +932,15 @@ enum InstallConfig {
 /// and `Scratch` ([`engine_session_scratch`]) are detached from the CWD
 /// project: no identity, no project override sources, a fresh Nub directory's
 /// defaults, no project Plug'n'Play loader. Only `Scratch` keeps the project's
-/// registry config.
+/// registry config. `Checkout` ([`engine_session_git_checkout`]) is a project,
+/// except for what it takes from the one that asked for it
+/// ([`git_checkout::Requester`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SessionTarget {
     Project,
     Global,
     Scratch,
+    Checkout,
 }
 
 fn engine_session_inner(
@@ -952,6 +971,7 @@ fn engine_session_inner(
     // the closure). On for users; a no-op only under the same internal A/B seam.
     // Idempotent set-once.
     crate::dynamic_phantom::register();
+    git_checkout::register();
     // Initialize the diagnostics recorder from NUB_DIAG_* env vars so that
     // `NUB_DIAG_SUMMARY=1 nub install` surfaces the same per-phase/per-op
     // spans + summary table that `AUBE_DIAG_SUMMARY=1 aube install` does. The
@@ -976,7 +996,7 @@ fn engine_session_inner(
     }
     let cwd = std::env::current_dir()?;
     let root = install_root(&cwd).unwrap_or_else(|| cwd.clone());
-    let detached = target != SessionTarget::Project;
+    let detached = matches!(target, SessionTarget::Global | SessionTarget::Scratch);
     let detected = if detached {
         None
     } else {
@@ -989,7 +1009,9 @@ fn engine_session_inner(
     // project the first token is nub's. Lifecycle-only — the registry UA and
     // stream-time tool naming stay on the `nub/<ver>` product identity set in
     // [`engine_brand_preflight`] (telemetry never lies).
-    let lifecycle_ua = lifecycle_ua_product(detected.as_ref(), &cwd, target);
+    let requester = git_checkout::requester().filter(|_| target == SessionTarget::Checkout);
+    let node_from = requester.map_or(cwd.as_path(), |requester| &requester.node_from);
+    let lifecycle_ua = lifecycle_ua_product(detected.as_ref(), &cwd, node_from, target);
     aube_util::update_engine_context(|c| c.lifecycle_user_agent_product = Some(lifecycle_ua));
     // Config-scoping policy (CP-3): mirror the active PM's graph-shaping
     // config (pins/catalogs), never silently. Computed AFTER identity
@@ -1065,7 +1087,11 @@ fn engine_session_inner(
     {
         warn_install_config_scoped_out(install, detected.as_ref(), &root);
     }
-    let scoped = scoped_install_settings(&native_install, native_mode, store_locality);
+    let mut scoped = scoped_install_settings(&native_install, native_mode, store_locality);
+    if let Some(requester) = requester {
+        requester.apply_release_age(&mut scoped);
+    }
+    git_checkout::set_requester(node_from, &scoped);
     aube_settings::set_embedder_defaults(setting_defaults);
     aube_util::update_engine_context(move |c| c.project_config_settings = scoped);
     // `runtimeOnFail`, new in pnpm 11, is read here and not as a setting: Nub doesn't
@@ -1092,9 +1118,14 @@ fn engine_session_inner(
     // share one source. Closes the ABI bug where dep build scripts (node-gyp)
     // compiled against ambient Node instead of the project's. Default-empty
     // overlay when augmentation can't engage ⇒ behavior preserved.
-    apply_lifecycle_augmentation(&cwd, detached)?;
-    if let Some(extra) = LIFECYCLE_ENV_EXTRA.get() {
-        let extra = extra.clone();
+    let detached_scripts = detached || target == SessionTarget::Checkout;
+    apply_lifecycle_augmentation(node_from, detached_scripts)?;
+    let extra = RoutedLifecycle::current().env;
+    let extra: Vec<_> = extra
+        .into_iter()
+        .map(|(key, value)| (key.into(), value.into()))
+        .collect();
+    if !extra.is_empty() {
         aube_util::update_engine_context(move |c| c.env_overlay.extend(extra));
     }
     apply_lifecycle_script_shell();
@@ -2082,13 +2113,14 @@ pub(crate) fn project_store_dir() -> String {
 fn lifecycle_ua_product(
     detected: Option<&DetectedLockfile>,
     cwd: &Path,
+    node_from: &Path,
     target: SessionTarget,
 ) -> String {
-    let node_version = nub_core::node::discovery::discover_node(cwd)
+    let node_version = nub_core::node::discovery::discover_node(node_from)
         .map(|n| n.version.to_string())
         .unwrap_or_else(|_| "?".to_string());
     match target {
-        SessionTarget::Project => compose_lifecycle_ua(
+        SessionTarget::Project | SessionTarget::Checkout => compose_lifecycle_ua(
             nub_core::pm::resolve::declared_pm_raw(cwd),
             detected.map(|d| d.kind),
             &node_version,
@@ -2289,7 +2321,7 @@ fn lifecycle_node_anchor(cwd: &Path) -> PathBuf {
 fn apply_lifecycle_augmentation(cwd: &Path, detached: bool) -> Result<()> {
     use nub_core::node::discovery::DiscoveryError;
     use nub_core::node::version::VersionPin;
-    if LIFECYCLE_NODE_FROM_PATH.load(std::sync::atomic::Ordering::Relaxed) {
+    if RoutedLifecycle::current().node_from_path {
         return apply_lifecycle_path_node(cwd);
     }
     let anchor = lifecycle_node_anchor(cwd);
@@ -2398,7 +2430,7 @@ fn apply_lifecycle_augmentation(cwd: &Path, detached: bool) -> Result<()> {
     Ok(())
 }
 
-/// The npm-routed install's lifecycle Node ([`set_lifecycle_node_from_path`]):
+/// The npm-routed install's lifecycle Node ([`RoutedLifecycle::node_from_path`]):
 /// the `node` on PATH, as npm hands it to scripts. No shim dir goes on PATH, so
 /// a script's `node` is the same binary the shell's `node` is, and nothing is
 /// provisioned. The version is still published so the engine keys its build
@@ -2894,6 +2926,11 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         _ if pnpm_10_or_older => PeerHoisting::Pnpm10,
         ConfigSurface::PnpmOrFresh | ConfigSurface::NubIdentity(_) => PeerHoisting::Pnpm11,
     };
+    let checkout_settings = match &surface {
+        ConfigSurface::NonPnpmCompat { role: "npm", .. } => CheckoutSettings::Set,
+        _ if pnpm_10_or_older => CheckoutSettings::SetAndRegistry,
+        _ => CheckoutSettings::None,
+    };
     let pnpm_version = read_branded_pnpm_config
         .then(|| nub_core::pm::resolve::declared_pm_version(cwd.as_deref()?, "pnpm"))
         .flatten();
@@ -3001,6 +3038,7 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         c.npmrc_settings_allowlist = npmrc_settings_allowlist;
         c.npmrc_lossy_env = npmrc_lossy_env;
         c.peer_hoisting = peer_hoisting;
+        c.checkout_settings = checkout_settings;
         c.takes_deprecated_latest = takes_deprecated_latest;
         c.records_ssh_git_remote = !pnpm_12_or_newer;
         c.pins_github_tag_ids =

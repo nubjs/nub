@@ -121,6 +121,9 @@ pub struct ScriptSettings {
     /// path so install postinstalls and `run` scripts agree. `None`
     /// leaves `npm_config_registry` unset.
     pub registry: Option<String>,
+    /// The settings of the project that go along to a git dependency's checkout,
+    /// as environment for the process that installs it ([`run_part_of_install`]).
+    pub checkout_env: Vec<(String, String)>,
     /// The proxy aube resolved for its own registry traffic, re-exported
     /// to lifecycle scripts as the standard `HTTPS_PROXY` / `HTTP_PROXY`
     /// / `NO_PROXY` env vars (plus `NODE_USE_ENV_PROXY=1`) so a script's
@@ -201,6 +204,7 @@ impl Drop for ScriptJailHomeCleanup {
 #[derive(Clone, Default)]
 struct ScriptSettingsState {
     settings: ScriptSettings,
+    is_set: bool,
     node_bin_dir_precedes_project_bins: bool,
     output_reporter: Option<std::sync::Arc<dyn ScriptOutputReporter>>,
     /// Locks held by whoever waits for the scripts spawned here.
@@ -344,33 +348,17 @@ pub fn set_script_settings_with_path_order(
     settings: ScriptSettings,
     node_bin_dir_precedes_project_bins: bool,
 ) {
-    if INSTALL_SCRIPT_SETTINGS
-        .try_with(|slot| match slot.write() {
-            Ok(mut guard) => {
-                guard.settings = settings.clone();
-                guard.node_bin_dir_precedes_project_bins = node_bin_dir_precedes_project_bins;
-            }
-            Err(poisoned) => {
-                let mut guard = poisoned.into_inner();
-                guard.settings = settings.clone();
-                guard.node_bin_dir_precedes_project_bins = node_bin_dir_precedes_project_bins;
-            }
-        })
-        .is_ok()
-    {
-        return;
-    }
-    match script_settings_lock().write() {
-        Ok(mut guard) => {
-            guard.settings = settings;
-            guard.node_bin_dir_precedes_project_bins = node_bin_dir_precedes_project_bins;
-        }
-        Err(poisoned) => {
-            let mut guard = poisoned.into_inner();
-            guard.settings = settings;
-            guard.node_bin_dir_precedes_project_bins = node_bin_dir_precedes_project_bins;
-        }
-    }
+    with_state_mut(|state| {
+        state.settings = settings.clone();
+        state.node_bin_dir_precedes_project_bins = node_bin_dir_precedes_project_bins;
+        state.is_set = true;
+    });
+}
+
+/// Whether a project's settings are in place for the scripts spawned from here. Without
+/// them a script runs on the defaults, and so without the project's Node.
+pub fn script_settings_are_set() -> bool {
+    script_settings_state().is_set
 }
 
 /// Route lifecycle child output through an embedding host. When unset,
@@ -1951,6 +1939,22 @@ pub async fn run_script(
     }
 
     Ok(())
+}
+
+/// Run a process that does a part of the current install's own work, where a
+/// script would run: it may pass the locks the install holds, its stderr
+/// survives `--silent`, and it ends with the install.
+pub async fn run_part_of_install(
+    mut cmd: tokio::process::Command,
+    name: &str,
+) -> Result<std::process::ExitStatus, Error> {
+    let state = script_settings_state();
+    cmd.stderr(child_stderr()).kill_on_drop(true);
+    cmd.envs(state.settings.checkout_env);
+    if let Some((key, tokens)) = aube_util::tree_lock::env_for_scripts(&state.held_locks) {
+        cmd.env(key, tokens);
+    }
+    run_command_killing_descendants(cmd, name).await
 }
 
 /// Run a lifecycle hook against the root package, if a script for it is

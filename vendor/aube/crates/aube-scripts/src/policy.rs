@@ -50,7 +50,7 @@ pub enum AllowDecision {
 
 /// Resolved policy for deciding whether a package may run its
 /// lifecycle scripts.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct BuildPolicy {
     allow_all: bool,
     /// Expanded allow-keys: bare names (match any version) and
