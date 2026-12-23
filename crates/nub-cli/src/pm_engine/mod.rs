@@ -2523,8 +2523,7 @@ fn busybox_script_shell(busybox: &str) -> aube_util::ScriptShell {
     aube_util::ScriptShell {
         program: PathBuf::from(busybox),
         args: crate::cli::BUSYBOX_SH_ARGS.map(str::to_string).to_vec(),
-        // busybox-w32 up-cases every environment name it loads.
-        restore_env_casing: true,
+        busybox: true,
     }
 }
 
@@ -6524,7 +6523,7 @@ mod tests {
              environment every build tool inherits. Both mistakes are invisible off Windows."
         );
         assert!(
-            spec.restore_env_casing,
+            spec.busybox,
             "busybox-w32 up-cases environment names, so `$npm_package_name` in a lifecycle \
              body expands to nothing unless the spawn re-binds the lowercase names"
         );

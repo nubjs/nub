@@ -6359,7 +6359,7 @@ fn build_script_command(
         None if cfg!(windows) => (resolve_bundled_busybox()?, BUSYBOX_SH_ARGS.to_vec()),
         None => ("sh".to_string(), vec!["-c"]),
     };
-    // Only the bundled busybox needs the casing prologue below: a `--script-shell`
+    // Only the bundled busybox needs the prologue below: a `--script-shell`
     // the user chose is theirs, and an explicit `cmd` is case-insensitive.
     let uses_bundled_busybox = cfg!(windows) && custom_shell.is_none();
 
@@ -6445,37 +6445,6 @@ fn build_script_command(
         None => std::ffi::OsString::from(bin_path.clone()),
     };
     command.env("PATH", path);
-
-    // busybox-w32 script-shell integration (Windows default only; `bin_path` on
-    // the PATH above already lets it resolve `node_modules/.bin/*.cmd` shims).
-    // Two POSIX temp conventions the native-Win32 busybox does not provide:
-    //   * `${TMPDIR}` shell expansion — ash reads it from the process env, and on
-    //     Windows it is normally unset (the OS uses %TMP%/%TEMP%), so a script's
-    //     `${TMPDIR}` would be empty. Point it at the real OS temp dir, leaving a
-    //     user-set value untouched. (busybox's own C `getenv` already falls back
-    //     to %TMP%/%TEMP%, so `mktemp` worked; ash variable expansion does not.)
-    //   * literal `/tmp` — busybox resolves an absolute POSIX path against the
-    //     current drive root, so `/tmp` is `<project-drive>:\tmp` with no remap.
-    //     Materialize it ONLY when the body actually references `/tmp` — most
-    //     scripts never do, so the ordinary run creates nothing and no stray
-    //     drive-root `\tmp` appears. When a body does write `> /tmp/x`, best-effort
-    //     create it; ignoring the error keeps a locked-down drive root a
-    //     no-regression (the old cmd.exe default had no `/tmp` at all), while
-    //     `$TMPDIR`/`mktemp` still resolve via the env above. Skipped under an
-    //     explicit `--script-shell` (that shell owns its own environment model).
-    #[cfg(windows)]
-    if custom_shell.is_none() {
-        if std::env::var_os("TMPDIR").is_none()
-            && let Some(tmp) = std::env::temp_dir().to_str()
-        {
-            command.env("TMPDIR", tmp);
-        }
-        if full_cmd.contains("/tmp")
-            && let Some(drive_root) = project.root.ancestors().last()
-        {
-            let _ = std::fs::create_dir_all(drive_root.join("tmp"));
-        }
-    }
 
     // Default-on compile cache for script children (same decision as spawn_node,
     // 2026-06-10): a script's node subtree inherits this env, so heavyweight
@@ -6658,7 +6627,7 @@ fn build_script_command(
     // The script body goes on LAST, because on Windows its prologue is derived
     // from every `command.env` call above.
     let prologue = if uses_bundled_busybox {
-        aube_scripts::lowercase_env_prologue(&command)
+        aube_scripts::busybox_prologue(&command, &full_cmd)
     } else {
         String::new()
     };
