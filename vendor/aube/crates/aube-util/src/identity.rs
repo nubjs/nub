@@ -286,17 +286,11 @@ pub struct Embedder {
     /// `now − generated_at < d`, and once the binary ages past `d` skip the
     /// primer entirely and resolve all-network.
     ///
-    /// This *replaces* the old `primer_evergreen` boolean. The per-pick regime
-    /// logic — a FROZEN pick (settled, immutable history) is served from the
-    /// offline primer, a live-frontier pick keeps the freshness refetch — is now
-    /// the always-on correctness layer beneath this TTL, not a thing the TTL
-    /// switches on and off. Cooling (`minimumReleaseAge` / `trustPolicy`) is
-    /// still enforced inside `pick_version` against the primer's own `time` map
-    /// regardless of TTL, so the TTL is a staleness bound on the *bundled data*,
-    /// never a security lever. The default `None` (unlimited) is correct because
-    /// frozen resolution data is immutable: an aged binary's frozen picks are
-    /// still right, so there is no reason for the primer to self-disable —
-    /// "evergreen" is just an ∞ TTL, not a separate flag.
+    /// No limit is needed for correctness: the resolver asks the registry
+    /// whenever it could answer a pick differently (`primer_pick_needs_refetch`),
+    /// however old the primer is. Cooling (`minimumReleaseAge` / `trustPolicy`)
+    /// is enforced inside `pick_version` against the primer's own `time` map
+    /// regardless of TTL.
     ///
     /// Both standalone aube ([`AUBE`]) and nub default to `None` (unlimited).
     /// The `{config_env_prefix}_PRIMER_TTL` env var (`AUBE_PRIMER_TTL` /

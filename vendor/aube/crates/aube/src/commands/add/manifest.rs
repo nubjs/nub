@@ -1448,13 +1448,10 @@ mod tests {
         }))
         .unwrap();
         let cache_dir = crate::commands::packument_cache_dir_for_cwd(project.path());
-        crate::commands::make_client(project.path()).seed_packument_cache(
+        crate::commands::make_client(project.path()).replace_packument_cache(
             "cached-only",
             &cache_dir,
             &packument,
-            None,
-            None,
-            true,
         );
 
         update_manifest_for_add(
@@ -1504,7 +1501,7 @@ mod tests {
         .unwrap();
         let cache_dir = crate::commands::packument_cache_dir_for_cwd(project.path());
         crate::commands::make_client(project.path())
-            .seed_packument_cache("tagged", &cache_dir, &packument, None, None, true);
+            .replace_packument_cache("tagged", &cache_dir, &packument);
 
         let add = |spec: &'static str| {
             let dir = project.path().to_path_buf();
@@ -1895,13 +1892,10 @@ mod tests {
         }))
         .unwrap();
         let full_cache_dir = crate::commands::packument_full_cache_dir_for_cwd(project.path());
-        crate::commands::make_client(project.path()).seed_full_packument_cache(
+        crate::commands::make_client(project.path()).replace_full_packument_cache(
             "full-cached-only",
             &full_cache_dir,
             &packument,
-            None,
-            None,
-            true,
         );
 
         update_manifest_for_add(

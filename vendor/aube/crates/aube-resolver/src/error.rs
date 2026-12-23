@@ -8,6 +8,9 @@ use aube_registry::Packument;
 pub enum Error {
     #[error("no version of {} matches range `{}`", .0.name, .0.range)]
     NoMatch(Box<NoMatchDetails>),
+    /// [`Self::NoMatch`] with no network to ask, so the registry may well have one.
+    #[error("offline: no version of {} in the local cache matches `{}`", .0.name, .0.range)]
+    NotCached(Box<NoMatchDetails>),
     #[error(
         "no version of {} matching {} is older than {} minute(s) (minimumReleaseAgeStrict=true)",
         .0.name, .0.range, .0.minutes
@@ -199,6 +202,7 @@ impl miette::Diagnostic for Error {
     fn code<'a>(&'a self) -> Option<Box<dyn std::fmt::Display + 'a>> {
         Some(Box::new(match self {
             Self::NoMatch(_) => ERR_AUBE_NO_MATCHING_VERSION,
+            Self::NotCached(_) => ERR_AUBE_OFFLINE,
             Self::AgeGate(_) => ERR_AUBE_NO_MATURE_MATCHING_VERSION,
             Self::ReleaseAgeMissingTime(_) => ERR_AUBE_RELEASE_AGE_MISSING_TIME,
             Self::Registry(_, _) => ERR_AUBE_REGISTRY_ERROR,
@@ -216,6 +220,7 @@ impl miette::Diagnostic for Error {
     fn help<'a>(&'a self) -> Option<Box<dyn std::fmt::Display + 'a>> {
         match self {
             Self::NoMatch(d) => Some(Box::new(format_no_match_help(d))),
+            Self::NotCached(d) => Some(Box::new(format_not_cached_help(d))),
             Self::AgeGate(d) => Some(Box::new(format_age_gate_help(d))),
             Self::ReleaseAgeMissingTime(d) => Some(Box::new(format_undated_help(d))),
             Self::Registry(name, msg) => Some(Box::new(format_registry_help(name, msg))),
@@ -484,6 +489,17 @@ fn format_no_match_help(d: &NoMatchDetails) -> String {
     } else {
         s.push_str(&format!("available versions: {}", d.available.join(", ")));
     }
+    s
+}
+
+fn format_not_cached_help(d: &NoMatchDetails) -> String {
+    let mut s = String::new();
+    push_importer(&mut s, &d.importer);
+    push_chain(&mut s, &d.ancestors, &d.name);
+    if !d.available.is_empty() {
+        s.push_str(&format!("known versions: {}\n", d.available.join(", ")));
+    }
+    s.push_str("run without `--offline` to ask the registry");
     s
 }
 

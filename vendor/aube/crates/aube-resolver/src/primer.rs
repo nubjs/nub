@@ -185,6 +185,8 @@ fn dictionary() -> Option<&'static DecoderDictionary<'static>> {
         .as_ref()
 }
 
+/// Whether the primer was built after `cutoff`, so that no version it has not
+/// seen is old enough to be picked.
 pub(crate) fn covers_cutoff(cutoff: &str) -> bool {
     generated_at().is_some_and(|generated_at| generated_at.as_str() >= cutoff)
 }
@@ -192,22 +194,15 @@ pub(crate) fn covers_cutoff(cutoff: &str) -> bool {
 /// Top-level primer-TTL gate: is the bundled primer young enough (relative to
 /// its build date) to be consulted at all?
 ///
-/// The per-pick *regime* logic — a FROZEN pick is served from the offline
-/// primer, a live-frontier pick keeps the freshness refetch (see
-/// `primer_pick_needs_refetch` + the `PickResult::Found` arm in `driver.rs`) —
-/// is the always-on correctness layer beneath this gate. This function only
-/// decides whether the primer is alive *at all*: while `now − generated_at <
-/// TTL` (or the TTL is unlimited) the primer is consulted and the regime logic
-/// runs; once the binary ages past a finite TTL the primer is fully disabled
-/// and resolution goes all-network.
+/// Past a finite TTL the primer is off and resolution goes all-network. Within
+/// it, whether an answer stands is decided per pick
+/// (`primer_pick_needs_refetch` in `driver.rs`).
 ///
 /// The effective TTL is the active embedder's [`primer_ttl`] default, overridden
 /// by the `{config_env_prefix}_PRIMER_TTL` env var (`AUBE_PRIMER_TTL` /
 /// `NUB_PRIMER_TTL`) when set to a recognized value (`0`/`unlimited`/… →
 /// unlimited; `30d`/`720h`/… → finite). The default for both standalone aube and
-/// nub is *unlimited* (frozen resolution data is immutable, so an aged binary's
-/// frozen picks are still correct — "evergreen" is just an ∞ TTL). Read once and
-/// memoized.
+/// nub is *unlimited*. Read once and memoized.
 ///
 /// [`primer_ttl`]: aube_util::identity::Embedder::primer_ttl
 pub(crate) fn primer_within_ttl() -> bool {
@@ -251,6 +246,12 @@ pub(crate) fn names() -> impl Iterator<Item = &'static str> {
     primer_pack::all_names(PRIMER_NAMES, PRIMER_BLOCKS)
         .into_iter()
         .map(|name| &*name.leak())
+}
+
+/// How long ago the bundled primer was built.
+#[cfg(test)]
+pub(crate) fn age() -> Duration {
+    Duration::from_secs(now_secs().saturating_sub(generated_at_secs().unwrap_or_default()))
 }
 
 /// Whether [`popular_package_names`] is ordered by download popularity.

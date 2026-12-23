@@ -6,9 +6,21 @@ Every Nub binary carries registry metadata for popular packages, so a first inst
 
 ## What a seed holds
 
-A seed is one package: some of its versions with their dependencies, publish time and checksum, and the dist-tags that point at them. The resolver takes it for the registry's document until it needs a version the seed may lack.
+A seed is one package: some of its versions with their dependencies, publish time and checksum, and the dist-tags that point at them. The resolver takes it for the registry's document as long as the registry could not answer differently.
 
-A seed that leaves versions out says so (`sparse`). It still holds the highest version of every `major.minor` line, so a pick that a missing version could outrank is recognized and fetched from the registry. The registry's cache validators are not stored: a request that carried them would be answered with "not modified", and the seed would pass for the whole document.
+A seed that leaves versions out says so (`sparse`). It still holds the highest version of every `major.minor` line, so a pick that a missing version could outrank is recognized and fetched from the registry. The seed is never saved to the metadata cache, where it would pass for the whole document: `--prefer-offline` would trust it, and the next resolve would refresh it over the network instead of asking the primer again.
+
+## When its answer stands
+
+The registry may know more than the seed. The resolver fetches the package whenever that could change the pick, and with `--offline` it takes the seed's answer.
+
+- **A dist-tag.** It may point somewhere else by now.
+- **A version the seed leaves out.** It counts when it could outrank the pick.
+- **A version published since the primer was built.** Older majors and minors get releases too, so only a range that ends at the pick rules one out, an exact version for example. Versions the release-age gate still holds back don't count, so a primer younger than the gate's window has every version there is to pick.
+- **An advisory.** `nub audit --fix` looks for a version without one, and the seed may lack it.
+- **The `no-downgrade` check.** It compares the pick with the versions published before it, unless the pick is excluded or old enough to pass without that.
+
+An older primer therefore answers mostly for exact versions.
 
 ## How a seed is packed
 

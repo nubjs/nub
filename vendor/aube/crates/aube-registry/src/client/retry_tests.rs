@@ -6,6 +6,7 @@
 //! Each test spins up a fresh `MockServer` and a `RegistryClient`
 //! pointing at it, then asserts request counts + returned values.
 //! Timeouts use sub-second values so the suite stays fast.
+use super::cache::{packument_full_cache_path, write_cached_full_packument};
 use super::*;
 use crate::config::FetchPolicy;
 use crate::{Error, Packument};
@@ -888,7 +889,8 @@ async fn concurrent_typed_revalidations_for_same_name_coalesce_to_one_request() 
         dist_tags: BTreeMap::new(),
         time: BTreeMap::new(),
     };
-    client.seed_full_packument_cache("demo", &dir, &seed, None, None, false);
+    let entry = packument_full_cache_path(&dir, "demo", &client.registry_url_for("demo")).unwrap();
+    write_cached_full_packument(&entry, None, None, 1, None, &serde_json::json!(seed)).unwrap();
 
     let lookup1 = client.cached_packument_lookup("demo", &dir);
     let lookup2 = client.cached_packument_lookup("demo", &dir);

@@ -63,6 +63,13 @@ pub(super) fn cached_is_fresh(fetched_at: u64, max_age_secs: Option<u64>) -> boo
     age < budget
 }
 
+/// Whether the registry served an entry. Until 0.11.7 the resolver also saved
+/// the metadata bundled with the binary here, with a fetch time of 0. That lacks
+/// versions the registry has, so such an entry counts as no entry.
+fn was_fetched(fetched_at: u64) -> bool {
+    fetched_at != 0
+}
+
 pub(super) fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -141,7 +148,9 @@ pub(super) fn read_cached_packument(path: &Path) -> Option<CachedPackument> {
     // unlike simd-json, takes an immutable `&[u8]` so the file content
     // doesn't need to be kept mutable for the parse to be zero-copy.
     let content = std::fs::read(path).ok()?;
-    sonic_rs::from_slice(&content).ok()
+    sonic_rs::from_slice(&content)
+        .ok()
+        .filter(|cached: &CachedPackument| was_fetched(cached.fetched_at))
 }
 
 /// Serialize a cache entry that reaches a `serde_json::Value`.
@@ -220,7 +229,9 @@ pub(super) fn write_cached_trust_history(
 
 pub(super) fn read_cached_full_packument(path: &Path) -> Option<CachedFullPackument> {
     let content = std::fs::read(path).ok()?;
-    sonic_rs::from_slice(&content).ok()
+    sonic_rs::from_slice(&content)
+        .ok()
+        .filter(|cached: &CachedFullPackument| was_fetched(cached.fetched_at))
 }
 
 /// Typed fast-path read used by `fetch_packument_with_time_cached`
@@ -251,6 +262,9 @@ pub(super) fn read_cached_full_packument_typed_lookup(
     let Ok(typed) = sonic_rs::from_slice::<Typed>(&content) else {
         return CachedPackumentLookup::default();
     };
+    if !was_fetched(typed.fetched_at) {
+        return CachedPackumentLookup::default();
+    }
     let typed = CachedFullPackumentTyped {
         etag: typed.etag,
         last_modified: typed.last_modified,

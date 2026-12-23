@@ -76,16 +76,10 @@ pub(super) enum FetchSource {
 }
 
 /// Top-level TTL gate: while the binary is within the primer's TTL
-/// (unlimited by default), always let the primer serve at fetch time. The
-/// freshness decision lives at the version-pick site, which keys it on the
-/// picked version's *regime* (not the build date) — a frozen pick is served
-/// offline, a live-edge pick refetches when stale (see
-/// `primer_pick_needs_refetch` + the `PickResult::Found` arm in driver.rs).
-/// Once the binary ages past a finite TTL this is false and the primer is
-/// skipped entirely (all-network resolve). Upstream's fetch-site build-date
-/// gate (`covers_cutoff`) is no longer the seeding decision — that build-date
-/// keying was the self-disable bug; it survives only as the per-regime
-/// staleness signal at the pick site.
+/// (unlimited by default), the primer may serve at fetch time. Whether its
+/// answer stands is decided at the version-pick site
+/// (`primer_pick_needs_refetch` in driver.rs), not from the build date alone:
+/// that turned the primer off for good a day after the build.
 fn primer_covers_cutoff() -> bool {
     crate::primer::primer_within_ttl()
 }
@@ -351,32 +345,10 @@ async fn fetch_one_packument(inputs: FetchInputs) -> Result<FetchResult, Error> 
                 });
             }
         }
-        // Deliberately seed WITHOUT the primer's ETag / Last-Modified, on
-        // BOTH cache tiers. The bundled primer is a *truncated* slice
-        // (newest `version_cap` versions) of the packument, but it carries
-        // the registry's real validators for the complete document.
-        // Writing them into a packument cache would let a later range-miss
-        // refetch (driver's `NoMatch` heal) send `If-None-Match`, get a
-        // `304 Not Modified`, and resurrect the *truncated* body as if it
-        // were authoritative — so a range like `^5.1.0` against a
-        // high-churn package whose newest `version_cap` publishes are all
-        // newer (e.g. `eslint-plugin-react-hooks`, 2600+ versions) would
-        // fail to resolve a version that plainly exists. Dropping the
-        // validators forces that heal to be an honest unconditional GET.
-        // The common primer-is-sufficient path never refetches, so it is
-        // unaffected.
-        //
-        // The abbreviated tier needs this as much as the full tier: it is
-        // the one in play whenever the age gate is off or
-        // `registry-supports-time-field` is set, and it was seeded WITH the
-        // validators until this was fixed.
-        if needs_time {
-            if let Some(dir) = full_cache_dir.as_ref() {
-                client.seed_full_packument_cache(&name, dir, &packument, None, None, false);
-            }
-        } else if let Some(dir) = cache_dir.as_ref() {
-            client.seed_packument_cache(&name, dir, &packument, None, None, false);
-        }
+        // Never saved to the packument cache. The seed lacks versions the
+        // registry has, and there it would pass for the registry's answer:
+        // `--prefer-offline` and `--offline` would trust it, and the next
+        // resolve would find a stale entry and skip the primer.
         aube_util::diag::instant_lazy(
             aube_util::diag::Category::Resolver,
             "packument_primer_hit",
@@ -636,7 +608,7 @@ mod tests {
 
         let cache = tempfile::tempdir().unwrap();
         let client = Arc::new(RegistryClient::new(&registry));
-        client.seed_full_packument_cache(name, cache.path(), &stale, None, None, true);
+        client.replace_full_packument_cache(name, cache.path(), &stale);
         let resolver = Resolver::new(Arc::clone(&client))
             .with_packument_full_cache(cache.path().to_path_buf())
             .with_force_metadata_primer(true);
@@ -670,13 +642,10 @@ mod tests {
         };
         let cache = tempfile::tempdir().unwrap();
         let client = Arc::new(RegistryClient::new("https://registry.npmjs.org"));
-        client.seed_packument_cache(
+        client.replace_packument_cache(
             name,
             cache.path(),
             &crate::primer::get(name).unwrap().packument(),
-            None,
-            None,
-            true,
         );
         let limiter = AdaptiveLimit::new(1, 1, 1);
         let held_network_permit = limiter.acquire().await;
@@ -777,7 +746,7 @@ mod tests {
             serve_registry_responses(vec![compact_miss, refreshed]).await;
         let cache = tempfile::tempdir().unwrap();
         let client = Arc::new(RegistryClient::new(&registry));
-        client.seed_full_packument_cache("shared", cache.path(), &incomplete, None, None, true);
+        client.replace_full_packument_cache("shared", cache.path(), &incomplete);
         let resolver = Resolver::new(client).with_packument_full_cache(cache.path().to_path_buf());
         let mut scheduler = FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), true);
 
