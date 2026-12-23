@@ -188,6 +188,8 @@ pub struct LockfileGraph {
     /// the root). Stores anything in the
     /// workspace entry the typed model doesn't capture so a parse/
     /// write cycle doesn't drop fields the user (or bun) wrote there.
+    /// Of a pnpm lockfile, a project's `dependenciesMeta`, `linkDirectory`
+    /// and `publishDirectory`.
     pub workspace_extra_fields: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
     /// The peers each importer of a Bun project requires in its `package.json`, with
     /// their ranges. Bun installs them in production too, whichever section gives them
@@ -1809,6 +1811,8 @@ impl LockfileGraph {
 
         let own_runtimes = self.runtimes.get(importer_path).cloned();
         let runtimes = own_runtimes.map(|pins| (".".to_string(), pins));
+        let own_fields = self.workspace_extra_fields.get(importer_path).cloned();
+        let extra_fields = own_fields.map(|fields| (".".to_string(), fields));
 
         let mut importers = BTreeMap::new();
         importers.insert(".".to_string(), kept);
@@ -1835,7 +1839,7 @@ impl LockfileGraph {
             trusted_dependencies: self.trusted_dependencies.clone(),
             runtimes: runtimes.into_iter().collect(),
             extra_fields: self.extra_fields.clone(),
-            workspace_extra_fields: self.workspace_extra_fields.clone(),
+            workspace_extra_fields: extra_fields.into_iter().collect(),
             required_peers: self
                 .required_peers
                 .get(importer_path)
@@ -1843,6 +1847,40 @@ impl LockfileGraph {
                 .into_iter()
                 .collect(),
         })
+    }
+
+    /// The lockfile's header: everything but the projects and their packages.
+    pub fn header(&self) -> LockfileGraph {
+        LockfileGraph {
+            settings: self.settings.clone(),
+            overrides: self.overrides.clone(),
+            package_extensions_checksum: self.package_extensions_checksum.clone(),
+            pnpmfile_checksum: self.pnpmfile_checksum.clone(),
+            ignored_optional_dependencies: self.ignored_optional_dependencies.clone(),
+            patched_dependencies: self.patched_dependencies.clone(),
+            patched_dependency_hashes: self.patched_dependency_hashes.clone(),
+            ..Default::default()
+        }
+    }
+
+    /// Leave in the header only what `other` records too. The rest is one project's
+    /// own, where each has a lockfile to itself.
+    pub fn keep_shared_header(&mut self, other: &LockfileGraph) {
+        fn keep<T: Default + PartialEq>(field: &mut T, other: &T) {
+            if field != other {
+                *field = T::default();
+            }
+        }
+        keep(&mut self.settings, &other.settings);
+        keep(&mut self.overrides, &other.overrides);
+        let checksum = &mut self.package_extensions_checksum;
+        keep(checksum, &other.package_extensions_checksum);
+        keep(&mut self.pnpmfile_checksum, &other.pnpmfile_checksum);
+        let ignored = &mut self.ignored_optional_dependencies;
+        keep(ignored, &other.ignored_optional_dependencies);
+        keep(&mut self.patched_dependencies, &other.patched_dependencies);
+        let hashes = &mut self.patched_dependency_hashes;
+        keep(hashes, &other.patched_dependency_hashes);
     }
 
     /// Move everything recorded for the importer `from` to the key `to`.
@@ -1859,15 +1897,19 @@ impl LockfileGraph {
         rename(&mut self.importers, from, to)
     }
 
-    /// Pass the path of every path-based local package (`file:`, `link:`,
-    /// `portal:`, `exec:`) through `rebase`, re-keying it and every importer
-    /// and package edge that points at it.
+    /// Pass the path of every patch and of every path-based local package (`file:`,
+    /// `link:`, `portal:`, `exec:`) through `rebase`, re-keying the package and
+    /// every importer and package edge that points at it.
     ///
     /// The resolver and linker keep those paths relative to the workspace
     /// root, while a per-project lockfile (`sharedWorkspaceLockfile=false`)
     /// records them relative to its own project, as pnpm does. This moves a
     /// graph between the two frames.
     pub fn rebase_local_paths(&mut self, rebase: impl Fn(&std::path::Path) -> std::path::PathBuf) {
+        for patch in self.patched_dependencies.values_mut() {
+            let rebased = rebase(patch.as_ref());
+            *patch = aube_util::path::normalize_dep_path(&rebased.to_string_lossy());
+        }
         let mut renames: BTreeMap<String, String> = BTreeMap::new();
         for (key, pkg) in &mut self.packages {
             let Some(local) = pkg.local_source.as_mut() else {
@@ -1932,8 +1974,7 @@ impl LockfileGraph {
             let Some(LocalSource::Directory(dir)) = &pkg.local_source else {
                 return None;
             };
-            let copied = self.importers.contains_key(&*dir.to_string_lossy());
-            copied.then_some(key)
+            self.project_at(&dir.to_string_lossy()).map(|_| key)
         })
     }
 

@@ -653,6 +653,9 @@ pub(crate) fn parse_installed_graph(
 /// read. A member whose catalog range or runtime pin no longer holds is left
 /// out, which makes the graph stale against its manifest, and the first such
 /// disagreement is returned for a frozen install to report.
+///
+/// A workspace root without a `package.json` has no lockfile, so there `graph` is
+/// empty and gets the header that the members' lockfiles agree on.
 pub(super) fn merge_member_lockfile_graphs(
     workspace_root: &std::path::Path,
     graph: &mut aube_lockfile::LockfileGraph,
@@ -660,6 +663,7 @@ pub(super) fn merge_member_lockfile_graphs(
     options: ParseOptions,
 ) -> Option<String> {
     let mut mismatch = None;
+    let without_root = graph.importers.is_empty();
     let mut projects = ProjectFold::onto(std::mem::take(graph));
     for (importer_path, manifest) in manifests {
         if importer_path == "." {
@@ -682,6 +686,9 @@ pub(super) fn merge_member_lockfile_graphs(
             );
             mismatch.get_or_insert(format!("{importer_path}: {reason}"));
             continue;
+        }
+        if without_root {
+            projects.share_header(&member_graph);
         }
         fold_member_graph(&mut projects, importer_path, member_graph);
     }

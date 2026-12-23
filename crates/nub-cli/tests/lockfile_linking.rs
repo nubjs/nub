@@ -1244,9 +1244,9 @@ fn add_treats_a_dependency_the_project_has_as_its_package_manager_does() {
             };
             // The lockfile has 1.0.0, which `^1.0.0` still admits.
             project.write("package.json", &manifest("1.0.0").to_string());
-            project.nub(&["install", "--prefer-frozen-lockfile"]);
+            project.nub_outside_ci(&["install"]);
             project.write("package.json", &manifest("^1.0.0").to_string());
-            project.nub(&["install", "--prefer-frozen-lockfile"]);
+            project.nub_outside_ci(&["install"]);
             assert_eq!(installed(&project.dir), "1.0.0", "{case}");
 
             project.nub(args);
@@ -9935,4 +9935,376 @@ fn a_trust_policy_applies_to_the_versions_a_pnpm_11_lockfile_holds() {
     project.nub(&["update", "signed"]);
     project.nub(&["ci"]);
     assert!(project.read("pnpm-lock.yaml").contains("signed@1.0.0"));
+}
+
+/// Whether a workspace's `app` loads its sibling `ui` from the project's folder
+/// (`source`) or from the one it is published from (`dist`).
+fn published_from_dist(registry: &Registry, manager: &str, publish: Value) -> Project {
+    let project = registry.workspace(
+        manager,
+        &json!({}),
+        &[
+            (
+                "app",
+                json!({ "dependencies": { "ui": if manager.starts_with("npm") { "*" } else { "workspace:*" } } }),
+            ),
+            ("ui", json!({ "bin": "cli.js", "publishConfig": publish })),
+        ],
+    );
+    let ui = project.member("ui");
+    let built = json!({ "name": "ui", "version": "1.0.0", "bin": "built.js",
+        "publishConfig": { "registry": "https://dist.example/" } });
+    ui.write("dist/package.json", &built.to_string());
+    ui.write("dist/index.js", "module.exports = 'dist'");
+    ui.write("index.js", "module.exports = 'source'");
+    for file in ["cli.js", "dist/built.js"] {
+        ui.write(
+            file,
+            "#!/usr/bin/env node\nconsole.log(require('./index.js'))\n",
+        );
+    }
+    project
+}
+
+/// pnpm links and packs a project from the directory in its `publishConfig`, and its
+/// frozen install compares what the lockfile has on that. Its majors differ in
+/// recording `linkDirectory: false`. Other package managers don't know the field.
+#[test]
+fn a_project_is_linked_and_packed_from_the_directory_it_is_published_from() {
+    let registry = Registry::start(&[]);
+    let dist = json!({ "directory": "dist" });
+    let not_linked = json!({ "directory": "dist", "linkDirectory": false });
+    let row = |fields: &str| format!("\n  packages/ui:{fields}");
+    for (manager, publish, loads, fields) in [
+        (
+            "pnpm@10.34.4",
+            &dist,
+            "dist",
+            "\n    publishDirectory: dist\n",
+        ),
+        (
+            "pnpm@11.29.1",
+            &dist,
+            "dist",
+            "\n    publishDirectory: dist\n",
+        ),
+        (
+            "pnpm@10.34.4",
+            &not_linked,
+            "source",
+            "\n    publishDirectory: dist\n",
+        ),
+        (
+            "pnpm@12.30.1",
+            &not_linked,
+            "source",
+            "\n    linkDirectory: false\n    publishDirectory: dist\n",
+        ),
+    ] {
+        let case = format!("{manager}, {publish}");
+        let project = published_from_dist(&registry, manager, publish.clone());
+        project.nub(&["install"]);
+        let (app, ui) = (project.member("app"), project.member("ui"));
+        assert_eq!(app.load("ui"), loads, "{case}");
+        let lockfile = project.read("pnpm-lock.yaml");
+        let target = if loads == "dist" {
+            "../ui/dist"
+        } else {
+            "../ui"
+        };
+        for expected in [&format!("version: link:{target}\n"), &row(fields)] {
+            assert!(lockfile.contains(expected.as_str()), "{case}:\n{lockfile}");
+        }
+        project.nub(&["install", "--frozen-lockfile"]);
+        assert_eq!(app.load("ui"), loads, "{case}, frozen");
+        assert_eq!(app.nub(&["exec", "ui"]).trim(), loads, "{case}");
+
+        let packed = ui.nub(&["pack"]);
+        assert!(ui.dir.join("dist/ui-1.0.0.tgz").exists(), "{case}");
+        let published = ui.nub(&["publish", "--dry-run", "--no-git-checks"]);
+        assert!(
+            published.contains("https://dist.example/ui"),
+            "{case}:\n{published}"
+        );
+        for files in [packed, published] {
+            let files: Vec<&str> = files.lines().map(str::trim).collect();
+            assert!(files.contains(&"built.js"), "{case}: {files:?}");
+        }
+
+        // The field is gone, and only a plain install takes that up.
+        ui.write("package.json", r#"{ "name": "ui", "version": "1.0.0" }"#);
+        project.nub_fails(&["install", "--frozen-lockfile"]);
+        assert_eq!(project.read("pnpm-lock.yaml"), lockfile, "{case}");
+        project.nub_outside_ci(&["install"]);
+        let lockfile = project.read("pnpm-lock.yaml");
+        assert!(lockfile.contains(&row(" {}\n")), "{case}:\n{lockfile}");
+        assert_eq!(app.load("ui"), "source", "{case}");
+    }
+
+    // So is the copy for a project that injects it.
+    let project = published_from_dist(&registry, "pnpm@11.29.1", dist.clone());
+    let app = project.member("app");
+    let manifest = json!({ "name": "app", "version": "1.0.0", "dependencies": { "ui": "workspace:*" },
+        "dependenciesMeta": { "ui": { "injected": true } } });
+    app.write("package.json", &manifest.to_string());
+    project.nub(&["install"]);
+    assert_eq!(app.load("ui"), "dist");
+
+    let project = published_from_dist(&registry, "npm@11.0.0", dist);
+    project.nub(&["install"]);
+    assert_eq!(project.member("app").load("ui"), "source");
+    let ui = project.member("ui");
+    ui.nub(&["pack"]);
+    assert!(ui.dir.join("ui-1.0.0.tgz").exists());
+}
+
+/// pnpm records a project's `dependenciesMeta`, and its frozen install refuses a
+/// lockfile with another one. Nub wrote none of a project's fields before, so a
+/// lockfile without any goes on installing.
+#[test]
+fn a_projects_dependencies_meta_is_part_of_its_lockfile() {
+    let registry = two_releases_of_each();
+    let (project, lockfile) = registry.locked_behind("pnpm-lock.yaml", "pnpm@11.29.1", &["direct"]);
+    let declare = |meta: Value| {
+        let mut manifest: Value = serde_json::from_str(&project.read("package.json")).unwrap();
+        manifest["dependenciesMeta"] = meta;
+        project.write("package.json", &manifest.to_string());
+    };
+    declare(json!({ "direct": { "injected": false, "built": true } }));
+    project.nub(&["install", "--frozen-lockfile"]);
+    assert_eq!(project.read("pnpm-lock.yaml"), lockfile);
+
+    // The locked versions stay.
+    project.nub_outside_ci(&["install"]);
+    let recorded =
+        "    dependenciesMeta:\n      direct:\n        built: true\n        injected: false\n";
+    let written = project.read("pnpm-lock.yaml");
+    assert_eq!(written.replace(recorded, ""), lockfile);
+    assert_ne!(written, lockfile);
+    project.nub(&["install", "--frozen-lockfile"]);
+    declare(json!({ "direct": { "injected": false, "built": false } }));
+    project.nub_fails(&["install", "--frozen-lockfile"]);
+
+    project.nub(&["remove", "direct"]);
+    assert!(!project.read("package.json").contains("dependenciesMeta"));
+    assert!(!project.read("pnpm-lock.yaml").contains("dependenciesMeta"));
+}
+
+/// pnpm locks a copy of an injected project apart from the project, with the peers of
+/// whoever asked for it. Nub locks a link. With the field on record pnpm would keep
+/// that link, so it is left out where the two can differ.
+#[test]
+fn an_injected_project_with_peers_leaves_the_copy_to_pnpm() {
+    let registry = Registry::start(&["peer@1.0.0", "leaf@1.0.0"].map(|spec| Package {
+        spec,
+        ..Default::default()
+    }));
+    for (ui, recorded) in [
+        (json!({}), true),
+        (json!({ "peerDependencies": { "peer": "*" } }), false),
+        // The built `package.json` says nothing about peers.
+        (
+            json!({ "peerDependencies": { "peer": "*" }, "publishConfig": { "directory": "dist" } }),
+            false,
+        ),
+    ] {
+        let app = json!({ "dependencies": { "ui": "workspace:*", "peer": "1.0.0" },
+            "dependenciesMeta": { "ui": { "injected": true } } });
+        let members = [("app", app), ("ui", ui.clone())];
+        let project = registry.workspace("pnpm@11.29.1", &json!({}), &members);
+        let dist = json!({ "name": "ui", "version": "1.0.0" }).to_string();
+        project.member("ui").write("dist/package.json", &dist);
+        project.nub(&["install"]);
+        let lockfile = project.read("pnpm-lock.yaml");
+        assert_eq!(
+            lockfile.contains("dependenciesMeta"),
+            recorded,
+            "{ui}:\n{lockfile}"
+        );
+        project.nub(&["install", "--frozen-lockfile"]);
+
+        // pnpm records the field beside a link where the peers are the same.
+        if !recorded {
+            let meta = "    dependenciesMeta:\n      ui:\n        injected: true\n";
+            let by_pnpm =
+                lockfile.replace("  packages/app:\n", &format!("  packages/app:\n{meta}"));
+            assert_ne!(by_pnpm, lockfile);
+            project.write("pnpm-lock.yaml", &by_pnpm);
+            project.nub(&["add", "-w", "leaf@1.0.0"]);
+            assert!(project.read("pnpm-lock.yaml").contains(meta), "{ui}");
+        }
+    }
+}
+
+/// `--frozen-lockfile` holds with `--lockfile-only` too, and `frozenLockfile: true`
+/// is the same as the flag. pnpm 10, 11 and 12 refuse each of these.
+#[test]
+fn a_frozen_lockfile_is_not_written() {
+    let registry = two_releases_of_each();
+    let outdated = |manager: &str| {
+        let (project, lockfile) = registry.locked_behind("pnpm-lock.yaml", manager, &["direct"]);
+        project.depend(manager, &["direct", "left"]);
+        (project, lockfile)
+    };
+    let manager = "pnpm@11.29.1";
+    let setting = "frozenLockfile: true\n";
+    for (yaml, args) in [
+        ("", &["--frozen-lockfile", "--lockfile-only"][..]),
+        (setting, &["--lockfile-only"]),
+        (setting, &[]),
+        (setting, &["--prefer-frozen-lockfile"]),
+        (setting, &["--force"]),
+    ] {
+        let args = [&["install"], args].concat();
+        let (project, lockfile) = outdated(manager);
+        project.write("pnpm-workspace.yaml", yaml);
+        let install = |project: &Project| {
+            let out = project.command(&args).env_remove("CI").output().unwrap();
+            (
+                out.status.success(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+        let (installed, stderr) = install(&project);
+        assert!(!installed, "{yaml:?} {args:?}");
+        assert!(
+            stderr.contains("ERR_NUB_OUTDATED_LOCKFILE"),
+            "{yaml:?} {args:?}:\n{stderr}"
+        );
+        assert_eq!(
+            project.read("pnpm-lock.yaml"),
+            lockfile,
+            "{yaml:?} {args:?}"
+        );
+
+        std::fs::remove_file(project.dir.join("pnpm-lock.yaml")).unwrap();
+        let (installed, stderr) = install(&project);
+        let written = project.dir.join("pnpm-lock.yaml").exists();
+        assert_eq!(
+            (installed, written),
+            (false, false),
+            "{yaml:?} {args:?}:\n{stderr}"
+        );
+
+        project.write("pnpm-lock.yaml", &lockfile);
+        project.depend(manager, &["direct"]);
+        let (installed, stderr) = install(&project);
+        assert!(installed, "{yaml:?} {args:?}:\n{stderr}");
+    }
+
+    // What isn't held to the lockfile still updates it.
+    for (manager, yaml, args) in [
+        (manager, setting, &["--no-frozen-lockfile"][..]),
+        (manager, "frozenLockfile: false\n", &[]),
+        (
+            manager,
+            "frozenLockfile: false\n",
+            &["--prefer-frozen-lockfile"],
+        ),
+        (manager, "", &["--lockfile-only"]),
+        // With a preference, pnpm 10 freezes no lockfile in CI. pnpm 11 does.
+        ("pnpm@10.34.4", "preferFrozenLockfile: true\n", &[]),
+    ] {
+        let (project, lockfile) = outdated(manager);
+        project.write("pnpm-workspace.yaml", yaml);
+        project.nub(&[&["install"], args].concat());
+        assert_ne!(
+            project.read("pnpm-lock.yaml"),
+            lockfile,
+            "{manager} {yaml:?} {args:?}"
+        );
+    }
+    let (project, _) = outdated(manager);
+    project.write("pnpm-workspace.yaml", "preferFrozenLockfile: true\n");
+    project.nub_fails(&["install"]);
+
+    // npm has no such setting.
+    let npm = "npm@11.0.0";
+    let (project, lockfile) = registry.locked_behind("package-lock.json", npm, &["direct"]);
+    project.depend(npm, &["direct", "left"]);
+    let npmrc = format!("{}frozen-lockfile=true\n", project.read(".npmrc"));
+    project.write(".npmrc", &npmrc);
+    project.nub_outside_ci(&["install"]);
+    assert_ne!(project.read("package-lock.json"), lockfile);
+}
+
+/// A lockfile of its own for each project repeats what the workspace declares, and
+/// without a root project those are the only record of it.
+#[test]
+fn a_workspace_without_a_root_project_has_its_settings_in_each_lockfile() {
+    let registry = two_releases_of_each();
+    let project = registry.project();
+    let settings = "packages: ['packages/*']\nsharedWorkspaceLockfile: false\n\
+        autoInstallPeers: false\noverrides:\n  deep: 1.0.0\npatchedDependencies:\n  direct@1.1.0: patches/direct.patch\n";
+    project.write("pnpm-workspace.yaml", settings);
+    let patch = "--- /dev/null\n+++ b/patched.txt\n@@ -0,0 +1 @@\n+patched\n";
+    project.write("patches/direct.patch", patch);
+    let publish = |directory: &str| {
+        for name in ["a", "b"] {
+            let manifest = json!({ "name": name, "version": "1.0.0",
+                "dependencies": { "direct": "^1.0.0" },
+                "publishConfig": { "directory": directory } });
+            let member = project.member(name);
+            member.write("package.json", &manifest.to_string());
+        }
+    };
+    publish("dist");
+    project.nub(&["install"]);
+    let lockfile = project.member("a").read("pnpm-lock.yaml");
+    assert!(
+        lockfile.contains("path: ../../patches/direct.patch"),
+        "{lockfile}"
+    );
+    for flag in ["--prefer-frozen-lockfile", "--frozen-lockfile"] {
+        project.nub(&["install", flag]);
+        assert_eq!(project.member("a").read("pnpm-lock.yaml"), lockfile);
+    }
+
+    // A member can have settings of its own in pnpm 10.
+    let ignored = "ignoredOptionalDependencies:\n  - other\n\npatchedDependencies:";
+    let own = lockfile.replace("patchedDependencies:", ignored);
+    assert_ne!(own, lockfile);
+    project.member("a").write("pnpm-lock.yaml", &own);
+    project.nub(&["install", "--frozen-lockfile"]);
+    project.member("a").write("pnpm-lock.yaml", &lockfile);
+
+    publish("lib");
+    project.nub_fails(&["install", "--frozen-lockfile"]);
+    publish("dist");
+    project.write("patches/direct.patch", &patch.replace("+patched", "+again"));
+    project.nub_fails(&["install", "--frozen-lockfile"]);
+    project.write("patches/direct.patch", patch);
+    project.write(
+        "pnpm-workspace.yaml",
+        &settings.replace("deep: 1.0.0", "deep: 1.1.0"),
+    );
+    project.nub_fails(&["install", "--frozen-lockfile"]);
+}
+
+/// A link is left out of the lockfile by the range its catalog has for it.
+#[test]
+fn a_link_behind_a_catalog_is_left_out_by_the_range_in_the_catalog() {
+    let registry = Registry::start(&[]);
+    for (range, recorded) in [("workspace:*", true), ("^1.0.0", false)] {
+        let app = json!({ "dependencies": { "ui": "catalog:" } });
+        let members = [("app", app), ("ui", json!({}))];
+        let project = registry.workspace("pnpm@12.30.1", &json!({}), &members);
+        project
+            .member("ui")
+            .write("index.js", "module.exports = 'sibling'");
+        project.write(
+            "pnpm-workspace.yaml",
+            &format!(
+                "packages: ['packages/*']\nlinkWorkspacePackages: true\n\
+                 excludeLinksFromLockfile: true\ncatalog:\n  ui: {range}\n"
+            ),
+        );
+        project.nub(&["install"]);
+        let lockfile = project.read("pnpm-lock.yaml");
+        let row = "      ui:\n        specifier: 'catalog:'\n        version: link:../ui\n";
+        assert_eq!(lockfile.contains(row), recorded, "{range}:\n{lockfile}");
+        std::fs::remove_dir_all(project.member("app").dir.join("node_modules")).unwrap();
+        project.nub(&["install", "--frozen-lockfile"]);
+        assert_eq!(project.member("app").load("ui"), "sibling", "{range}");
+    }
 }

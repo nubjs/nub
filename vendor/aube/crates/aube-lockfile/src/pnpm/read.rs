@@ -3,6 +3,7 @@ use super::dep_path::{
     registry_name_from_qualified_version, rewrite_peer_suffix, rewrite_snapshot_alias_deps,
     split_peer_suffix, strip_patch_hash_suffix, version_to_dep_path,
 };
+use super::project_fields::{DEPENDENCIES_META, LINK_DIRECTORY, PUBLISH_DIRECTORY};
 use super::raw::{
     RawBinSpec, RawDepSpec, RawPackageInfo, RawPnpmLockfile, RawRuntimeVariant,
     local_source_from_resolution, parse_raw_lockfile,
@@ -326,6 +327,7 @@ pub(crate) fn parse_str(
     let mut local_snapshot_keys: BTreeMap<String, String> = BTreeMap::new();
     let mut all_local_snapshot_keys: std::collections::HashSet<String> =
         std::collections::HashSet::new();
+    let mut workspace_extra_fields = BTreeMap::new();
     let mut skipped_optional_dependencies: BTreeMap<String, BTreeMap<String, String>> =
         BTreeMap::new();
     // pnpm v9 encodes npm-aliases implicitly: the importer key is
@@ -594,6 +596,19 @@ pub(crate) fn parse_str(
                 map.insert(name.clone(), info.specifier.clone());
             }
             skipped_optional_dependencies.insert(importer_path.to_string(), map);
+        }
+
+        let fields = [
+            (DEPENDENCIES_META, &importer.dependencies_meta),
+            (LINK_DIRECTORY, &importer.link_directory),
+            (PUBLISH_DIRECTORY, &importer.publish_directory),
+        ];
+        let fields: BTreeMap<_, _> = fields
+            .into_iter()
+            .filter_map(|(name, value)| Some((name.to_string(), value.clone()?)))
+            .collect();
+        if !fields.is_empty() {
+            workspace_extra_fields.insert(importer_path.to_string(), fields);
         }
 
         importers.insert(importer_path.to_string(), deps);
@@ -1573,7 +1588,7 @@ pub(crate) fn parse_str(
         trusted_dependencies: None,
         runtimes,
         extra_fields: BTreeMap::new(),
-        workspace_extra_fields: BTreeMap::new(),
+        workspace_extra_fields,
         required_peers: BTreeMap::new(),
     };
     let lockfile_dir = path.parent().unwrap_or_else(|| Path::new("."));

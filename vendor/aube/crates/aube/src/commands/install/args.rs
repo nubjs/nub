@@ -249,27 +249,29 @@ impl InstallArgs {
     }
 
     /// Resolve this CLI arg set into a full `InstallOptions`,
-    /// consulting the workspace config for `preferFrozenLockfile`
-    /// when no CLI flag forces it. Takes a pre-built `cli_flags` bag
-    /// so the caller can reuse a single `to_cli_flag_bag` call for
-    /// both the early `ResolveCtx` (used to read
-    /// `preferFrozenLockfile`) and the `InstallOptions.cli_flags`
-    /// field that threads the same values into `install::run`.
+    /// taking the mode the settings have `configured`
+    /// ([`FrozenOverride::configured`]) when no CLI flag forces it. Takes
+    /// a pre-built `cli_flags` bag so the caller can reuse a single
+    /// `to_cli_flag_bag` call for both the early `ResolveCtx` (used to
+    /// read those settings) and the `InstallOptions.cli_flags` field
+    /// that threads the same values into `install::run`.
     pub fn into_options(
         self,
         global: Option<FrozenOverride>,
-        yaml_prefer_frozen: Option<bool>,
+        configured: Option<FrozenOverride>,
         cli_flags: Vec<(String, String)>,
         env_snapshot: Vec<(String, String)>,
     ) -> InstallOptions {
         let force = self.force;
+        let chosen = FrozenOverride::chosen(global, configured);
+        let frozen = chosen == Some(FrozenOverride::Frozen);
         let mode = if self.fix_lockfile {
             FrozenMode::Fix
-        } else if force && global.is_none() {
+        } else if force && global.is_none() && !frozen {
             // `--force` without an explicit frozen mode re-resolves.
             FrozenMode::No
         } else {
-            FrozenMode::from_override(global, yaml_prefer_frozen, self.lockfile_only)
+            FrozenMode::from_override(chosen, self.lockfile_only)
         };
         let network_mode = if self.offline {
             aube_registry::NetworkMode::Offline
@@ -278,10 +280,10 @@ impl InstallArgs {
         } else {
             aube_registry::NetworkMode::Online
         };
-        // pnpm parity: explicit `--frozen-lockfile` errors on a missing
+        // pnpm parity: `--frozen-lockfile` and its setting error on a missing
         // lockfile (ERR_PNPM_NO_LOCKFILE), but the auto-CI default does
         // not — CI without a lockfile just does a regular resolve + write.
-        let strict_no_lockfile = matches!(global, Some(FrozenOverride::Frozen));
+        let strict_no_lockfile = mode == FrozenMode::Frozen && frozen;
         InstallOptions {
             project_dir: None,
             register_in_store: true,

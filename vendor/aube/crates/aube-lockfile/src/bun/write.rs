@@ -131,6 +131,7 @@ pub(crate) fn render(
         pairs.extend(
             unknown
                 .filter(|(k, _)| !modelled.contains(&k.as_str()))
+                .filter(|(k, _)| !crate::pnpm::PROJECT_FIELDS.contains(&k.as_str()))
                 .map(|(k, v)| (k.clone(), v.clone())),
         );
         pairs

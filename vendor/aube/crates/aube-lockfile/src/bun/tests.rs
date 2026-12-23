@@ -2679,7 +2679,7 @@ fn a_projects_peers_are_written_from_its_package_json() {
 }"#,
     );
 
-    let graph = parse(&lock_path).unwrap();
+    let mut graph = parse(&lock_path).unwrap();
     let manifest = aube_manifest::PackageJson::from_path(&manifest).unwrap();
     let app = project.path().join("packages/app/package.json");
     let app = aube_manifest::PackageJson::from_path(&app).unwrap();
@@ -2688,6 +2688,12 @@ fn a_projects_peers_are_written_from_its_package_json() {
         ("packages/app".to_string(), app),
     ];
     assert!(!records_peers(&graph, &manifests));
+    // What a graph read from a pnpm lockfile has stays there.
+    let app_fields = graph
+        .workspace_extra_fields
+        .get_mut("packages/app")
+        .unwrap();
+    app_fields.insert("publishDirectory".to_string(), "dist".into());
     write(&lock_path, &graph, &manifests[0].1).unwrap();
     let graph = parse(&lock_path).unwrap();
     assert!(records_peers(&graph, &manifests));

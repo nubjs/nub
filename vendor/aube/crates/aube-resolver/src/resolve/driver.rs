@@ -40,6 +40,7 @@ use crate::{
     Resolver, WorkspacePkgNotFoundDetails, WorkspaceVersionMismatchDetails, error,
     is_deprecation_allowed, is_supported, override_rule,
 };
+use aube_lockfile::pnpm::linked_dir;
 use aube_lockfile::{DepType, DirectDep, LocalSource, LockedPackage, LockfileGraph};
 use aube_manifest::PackageJson;
 use aube_registry::NetworkMode;
@@ -233,6 +234,9 @@ pub(crate) struct ResolveDriver<'a> {
     /// Derived from the same `manifests` slice the importer seed walks,
     /// so the two can never disagree about the member set.
     workspace_member_importers: BTreeMap<String, String>,
+    /// The importer path of each project of this resolve → where a link to it
+    /// leads; see [`Self::member_dir`].
+    linked_dirs: BTreeMap<String, String>,
 
     /// The current task's name and range, when a member meets them and
     /// [`PlainRanges::Registry`] leaves it unlinked.
@@ -455,6 +459,11 @@ impl<'a> ResolveDriver<'a> {
         workspace_member_importers.extend(workspace.manifests.iter().filter_map(
             |(importer_path, manifest)| Some((manifest.name.clone()?, importer_path.clone())),
         ));
+        let linked_dirs = workspace
+            .manifests
+            .iter()
+            .map(|(path, manifest)| (path.clone(), linked_dir(path, manifest)))
+            .collect();
         // ISO-8601 UTC cutoff string. npm's registry `time` map uses
         // `Z`-suffixed UTC timestamps throughout, which sort
         // lexicographically — so a raw `String` doubles as a
@@ -559,6 +568,7 @@ impl<'a> ResolveDriver<'a> {
             existing,
             workspace_packages: workspace.packages,
             workspace_member_importers,
+            linked_dirs,
             unlinked_sibling: None,
             importer_member_links: BTreeMap::new(),
             misplaced: FxHashSet::default(),
@@ -3442,7 +3452,6 @@ impl<'a> ResolveDriver<'a> {
                 },
             )));
         }
-        // A member is an importer, so its directory IS its importer path.
         // Missing would mean `workspace_packages` and `manifests`
         // disagreed about the member set, which the caller builds from
         // one source.
@@ -3452,7 +3461,8 @@ impl<'a> ResolveDriver<'a> {
         if !task.is_root && !task.range_from_override {
             return Ok(Some(target.to_string()));
         }
-        let rel = aube_lockfile::link_from_importer(&task.importer, member_importer);
+        let dir = self.member_dir(member_importer);
+        let rel = aube_lockfile::link_from_importer(&task.importer, &dir);
         tracing::trace!(
             "workspace alias: {} {} -> link:{}",
             task.name,
@@ -3461,6 +3471,19 @@ impl<'a> ResolveDriver<'a> {
         );
         task.range = format!("link:{rel}");
         Ok(None)
+    }
+
+    /// Where a link to the member at `importer` leads. A caller that resolves part of
+    /// the workspace passes only the paths of the other members.
+    fn member_dir(&self, importer: &str) -> String {
+        if let Some(dir) = self.linked_dirs.get(importer) {
+            return dir.clone();
+        }
+        let path = self.resolver.project_root.join(importer);
+        match PackageJson::from_path(&path.join("package.json")) {
+            Ok(manifest) => linked_dir(importer, &manifest),
+            Err(_) => importer.to_string(),
+        }
     }
 
     /// Build the "names a package this workspace does not have" error,
@@ -3498,7 +3521,7 @@ impl<'a> ResolveDriver<'a> {
             .is_none_or(|parent| parent.local_source.is_none());
         self.workspace_member_importers
             .iter()
-            .find(|(_, dir)| from_project_root && *dir == path)
+            .find(|(_, dir)| from_project_root && (*dir == path || self.member_dir(dir) == path))
             .map(|(member, _)| member)
             .or_else(|| Some(self.workspace_packages.get_key_value(&task.name)?.0))
             .cloned()
@@ -3565,41 +3588,43 @@ impl<'a> ResolveDriver<'a> {
             .get(member)
             .cloned()
             .unwrap_or_default();
-        match self.workspace_member_importers.get(member).cloned() {
-            // A member is an importer and has no package entry, so a package's
-            // edge to it lands on the `link:` package pnpm records there.
-            Some(dir) if !task.is_root => {
-                let local = LocalSource::Link(dir.into());
-                let key = local.dep_path(&task.name);
-                let tail = key
-                    .strip_prefix(&format!("{}@", task.name))
-                    .unwrap_or(&key)
-                    .to_string();
-                self.resolved
-                    .entry(key.clone())
-                    .or_insert_with(|| LockedPackage {
-                        name: task.name.clone(),
-                        version,
-                        dep_path: key,
-                        local_source: Some(local),
-                        ..Default::default()
-                    });
-                self.link_to_existing_version(&task, &tail);
-            }
-            Some(dir) if member != task.name => {
-                let rel = aube_lockfile::link_from_importer(&task.importer, &dir);
-                task.range = format!("link:{rel}");
-                return self.handle_local_source_task(task).await;
-            }
-            Some(dir) => {
-                self.importer_member_links
-                    .entry(task.importer.clone())
-                    .or_default()
-                    .insert(task.name.clone(), (dir, version.clone()));
-                self.link_to_existing_version(&task, &version);
-            }
-            None => self.link_to_existing_version(&task, &version),
+        let Some(importer) = self.workspace_member_importers.get(member).cloned() else {
+            self.link_to_existing_version(&task, &version);
+            return Ok(());
+        };
+        let dir = self.member_dir(&importer);
+        if task.is_root && member != task.name {
+            let rel = aube_lockfile::link_from_importer(&task.importer, &dir);
+            task.range = format!("link:{rel}");
+            return self.handle_local_source_task(task).await;
         }
+        if task.is_root && dir == importer {
+            self.importer_member_links
+                .entry(task.importer.clone())
+                .or_default()
+                .insert(task.name.clone(), (dir, version.clone()));
+            self.link_to_existing_version(&task, &version);
+            return Ok(());
+        }
+        // A member is an importer and has no package entry, so a package's edge to
+        // it lands on the `link:` package pnpm records there. So does a project's
+        // that leads elsewhere than to the member's own folder.
+        let local = LocalSource::Link(dir.into());
+        let key = local.dep_path(&task.name);
+        let tail = key
+            .strip_prefix(&format!("{}@", task.name))
+            .unwrap_or(&key)
+            .to_string();
+        self.resolved
+            .entry(key.clone())
+            .or_insert_with(|| LockedPackage {
+                name: task.name.clone(),
+                version,
+                dep_path: key,
+                local_source: Some(local),
+                ..Default::default()
+            });
+        self.link_to_existing_version(&task, &tail);
         Ok(())
     }
 

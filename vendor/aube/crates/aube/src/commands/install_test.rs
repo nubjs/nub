@@ -42,8 +42,7 @@ pub async fn run(script_args: ScriptArgs) -> miette::Result<Option<i32>> {
         let env = aube_settings::values::capture_env();
         let ctx = files.ctx(&raw_ws, &env, &[]);
         let mode = install::FrozenMode::from_override(
-            None,
-            aube_settings::resolved::prefer_frozen_lockfile(&ctx),
+            install::FrozenOverride::chosen(None, install::FrozenOverride::configured(&ctx)),
             // `install-test` is not lockfile-only; it behaves like
             // argumentless `aube install`, so the CI-frozen default applies.
             false,

@@ -57,7 +57,6 @@ const NOT_READ: &[(&str, &[&str])] = &[
             "aggregateOutput",
             "bail",
             "failIfNoMatch",
-            "frozenLockfile",
             "gitChecks",
             "gitTagVersion",
             "ignoreWorkspace",

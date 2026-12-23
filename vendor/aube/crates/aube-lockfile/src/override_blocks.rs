@@ -31,7 +31,10 @@ impl LockfileGraph {
             let member = |dep_path: &String| {
                 let package = self.packages.get(dep_path);
                 match package.and_then(|package| package.local_source.as_ref()) {
-                    Some(link @ LocalSource::Link(_)) => paths.get(&link.path_posix()).copied(),
+                    Some(link @ LocalSource::Link(_)) => {
+                        let project = self.project_at(&link.path_posix())?;
+                        paths.get(&project.to_string()).copied()
+                    }
                     _ => members.get(split_name_spec(dep_path).0),
                 }
             };

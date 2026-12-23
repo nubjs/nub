@@ -1,20 +1,41 @@
 //! `excludeLinksFromLockfile`: which links a lockfile leaves out, and how a reader
 //! gets them back.
 
-use crate::{DirectDep, LocalSource, LockedPackage, LockfileGraph, Projects, SectionPrecedence};
+use crate::{
+    CatalogEntry, DirectDep, LocalSource, LockedPackage, LockfileGraph, Projects, SectionPrecedence,
+};
 use aube_manifest::PackageJson;
 use aube_manifest::catalogs::CatalogMap;
 use aube_util::overrides::{Above, Blocks};
 use aube_util::path::normalize_lexical;
 use aube_util::pkg::PlainRanges;
 use std::cell::LazyCell;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// Whether pnpm records a linked dependency declared as `specifier`
+/// Whether pnpm records a linked dependency on `name` declared as `specifier`
 /// (`shouldLockDirectDependency`). A `workspace:` one stays, since its target is in
-/// the lockfile too.
-pub(super) fn is_recorded(specifier: &str) -> bool {
-    specifier.starts_with("workspace:")
+/// the lockfile too, and pnpm looks for that in the catalog as well.
+pub(super) fn is_recorded(catalogs: &Catalogs, name: &str, specifier: &str) -> bool {
+    in_catalog(specifier, |catalog| {
+        Some(&catalogs.get(catalog)?.get(name)?.specifier)
+    })
+    .starts_with("workspace:")
+}
+
+type Catalogs = BTreeMap<String, BTreeMap<String, CatalogEntry>>;
+
+/// What `specifier` asks for: the range that `entry` has in the catalog it names, or
+/// itself.
+fn in_catalog<'a>(specifier: &'a str, entry: impl FnOnce(&str) -> Option<&'a String>) -> &'a str {
+    let entry = specifier.strip_prefix("catalog:").and_then(|catalog| {
+        entry(if catalog.is_empty() {
+            "default"
+        } else {
+            catalog
+        })
+    });
+    entry.map_or(specifier, String::as_str)
 }
 
 /// The workspace of a lockfile. One that a project has of its own lists that project
@@ -79,15 +100,15 @@ impl Workspace {
         crate::link_from_importer(&self.lockfile_dir, path)
     }
 
-    /// The folder of the project an install links to `range`: a published package has a
+    /// Where an install links `range` of the project `name`: a published package has a
     /// row in the lockfile.
-    fn linked(&self, name: &str, range: &str, links: PlainRanges) -> Option<&str> {
+    fn linked(&self, name: &str, range: &str, links: PlainRanges) -> Option<String> {
         let mut projects = self.projects.iter();
         let (dir, project) = projects
             .find(|(dir, it)| links.link(dir == ".") && it.name.as_deref() == Some(name))?;
         let version = project.version.as_deref().unwrap_or("0.0.0");
         (range.is_empty() || range == "*" || crate::yarn::version_satisfies(version, range))
-            .then_some(dir.as_str())
+            .then(|| super::linked_dir(dir, project))
     }
 }
 
@@ -124,18 +145,6 @@ pub(super) fn restore(graph: &mut LockfileGraph, lockfile_dir: &Path, plain_rang
     let catalogs: LazyCell<CatalogMap, _> = LazyCell::new(|| {
         aube_manifest::catalogs::discover_catalogs(lockfile_dir).unwrap_or_default()
     });
-    // What `catalog:` stands for, or `specifier` itself.
-    let declared_range = |name: &str, specifier: &str| -> String {
-        let entry = specifier.strip_prefix("catalog:").and_then(|catalog| {
-            let catalog = if catalog.is_empty() {
-                "default"
-            } else {
-                catalog
-            };
-            catalogs.get(catalog)?.get(name).cloned()
-        });
-        entry.unwrap_or_else(|| specifier.to_string())
-    };
     let outside = Blocks::default();
 
     for (importer, manifest) in &manifests {
@@ -151,7 +160,7 @@ pub(super) fn restore(graph: &mut LockfileGraph, lockfile_dir: &Path, plain_rang
             if deps.iter().any(|dep| dep.name == *name) {
                 continue;
             }
-            let range = declared_range(name, specifier);
+            let range = in_catalog(specifier, |catalog| catalogs.get(catalog)?.get(name));
             let above = Above {
                 parents: project.as_slice(),
                 blocks: if nested {
@@ -162,7 +171,7 @@ pub(super) fn restore(graph: &mut LockfileGraph, lockfile_dir: &Path, plain_rang
             };
             let replacement = selections
                 .iter()
-                .find_map(|it| it.pick(&overrides, name, specifier, &range, above));
+                .find_map(|it| it.pick(&overrides, name, specifier, range, above));
             // An override's path starts at the root, a manifest's at its project.
             let (target, specifier) = if let Some(value) = replacement {
                 let Some(path) = value.strip_prefix("link:") else {
@@ -174,8 +183,8 @@ pub(super) fn restore(graph: &mut LockfileGraph, lockfile_dir: &Path, plain_rang
                 (target.into(), format!("link:{link}"))
             } else if let Some(path) = specifier.strip_prefix("link:") {
                 (Path::new(importer).join(path), specifier.clone())
-            } else if let Some(dir) = workspace.linked(name, &range, plain_ranges) {
-                (workspace.seen_from_lockfile(dir).into(), specifier.clone())
+            } else if let Some(dir) = workspace.linked(name, range, plain_ranges) {
+                (workspace.seen_from_lockfile(&dir).into(), specifier.clone())
             } else {
                 continue;
             };

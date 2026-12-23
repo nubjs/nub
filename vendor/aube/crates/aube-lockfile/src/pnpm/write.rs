@@ -3,6 +3,7 @@ use super::dep_path::{
     rewrite_peer_suffix, version_to_dep_path, with_patch_hash,
 };
 use super::format::to_pnpm_yaml;
+use super::project_fields::{DEPENDENCIES_META, LINK_DIRECTORY, PUBLISH_DIRECTORY};
 use crate::patch_groups::PatchResolveError;
 use crate::{
     DepType, Error, LocalSource, LockedPackage, LockfileGraph, LockfileSettings, link_from_importer,
@@ -257,7 +258,16 @@ pub(super) fn build(
     let mut catalog_versions = BTreeMap::new();
     let exclude_links = graph.settings.exclude_links_from_lockfile;
     for (importer_path, deps) in &graph.importers {
-        let mut importer = WritableImporter::default();
+        let field = |name: &str| {
+            let fields = graph.workspace_extra_fields.get(importer_path)?;
+            fields.get(name).filter(|_| native_pnpm_aliases).cloned()
+        };
+        let mut importer = WritableImporter {
+            dependencies_meta: field(DEPENDENCIES_META),
+            link_directory: field(LINK_DIRECTORY),
+            publish_directory: field(PUBLISH_DIRECTORY),
+            ..Default::default()
+        };
         // pnpm records a project's link to itself as a bare `link:`.
         let link_to = |dir: &str| match link_from_importer(importer_path, dir).as_str() {
             "." => "link:".to_string(),
@@ -336,7 +346,7 @@ pub(super) fn build(
                 catalog_versions.insert((catalog, dep.name.as_str()), version);
             }
             if exclude_links
-                && !super::excluded_links::is_recorded(specifier)
+                && !super::excluded_links::is_recorded(&graph.catalogs, &dep.name, specifier)
                 && (workspace_link_dir.is_some()
                     || matches!(
                         graph
@@ -1226,9 +1236,15 @@ struct WritableImporter {
     #[serde(skip_serializing_if = "Option::is_none")]
     dependencies: Option<BTreeMap<String, WritableDepSpec>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    dependencies_meta: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     dev_dependencies: Option<BTreeMap<String, WritableDepSpec>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    link_directory: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     optional_dependencies: Option<BTreeMap<String, WritableDepSpec>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    publish_directory: Option<serde_json::Value>,
     /// Optionals the resolver intentionally skipped on this importer's
     /// platform — round-tripped so drift detection can distinguish
     /// "previously skipped" from "newly added". Aube-specific extension

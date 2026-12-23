@@ -238,14 +238,14 @@ pub fn set_pre_summary_hook(hook: PreSummaryHook) {
     let _ = PRE_SUMMARY_HOOK.set(hook);
 }
 
-/// Resolve `preferFrozenLockfile` for the current project, the way the engine's
-/// own CLI does before [`InstallArgs::into_options`].
+/// Resolve [`FrozenOverride::configured`] for the current project, the way the
+/// engine's own CLI does before [`InstallArgs::into_options`].
 ///
 /// The embedder seam for a host that builds `InstallOptions` itself: the
 /// resolution needs a `ResolveCtx`, which needs `commands::FileSources`, and
-/// that is crate-private — so an embedder had no way to reach this setting and
+/// that is crate-private — so an embedder had no way to reach these settings and
 /// passed `None`, silently defaulting every project to the env-aware mode
-/// whatever its config said. Returns `None` when no source sets the setting,
+/// whatever its config said. Returns `None` when no source sets one,
 /// which is [`FrozenMode::from_override`]'s "fall back to the default" input, so
 /// an unset project resolves exactly as before.
 ///
@@ -253,7 +253,7 @@ pub fn set_pre_summary_hook(hook: PreSummaryHook) {
 /// call site: the workspace yaml lives there rather than in the member. A tree
 /// with no root at all reads from the cwd instead of failing — a config lookup
 /// must never be what ends a command.
-pub fn resolve_prefer_frozen_lockfile() -> Option<bool> {
+pub fn resolve_configured_frozen() -> Option<FrozenOverride> {
     let cwd = match crate::dirs::workspace_or_project_root() {
         Ok(root) => root,
         Err(_) => std::env::current_dir().ok()?,
@@ -262,7 +262,7 @@ pub fn resolve_prefer_frozen_lockfile() -> Option<bool> {
     let raw_ws = aube_manifest::workspace::load_raw(&cwd).unwrap_or_default();
     let env = aube_settings::values::capture_env();
     let ctx = files.ctx(&raw_ws, &env, &[]);
-    aube_settings::resolved::prefer_frozen_lockfile(&ctx)
+    FrozenOverride::configured(&ctx)
 }
 
 /// `rebuild`'s counterpart of the install's unreviewed-builds report:
@@ -1307,17 +1307,16 @@ async fn run_inner(
 
     // `--lockfile-only` short-circuit. Resolves (or reuses a fresh
     // lockfile), writes the new lockfile, and exits before any tarball
-    // fetch / link / lifecycle work. Runs *before* the FrozenMode match
-    // so lockfile-only bypasses drift hard-errors entirely — pnpm's
-    // `--lockfile-only` regenerates regardless of frozen mode, and we'd
-    // otherwise be preempted by the auto-CI Frozen default.
-    // `enableModulesDir=false` follows the same short-circuit so
-    // projects that persistently disable node_modules materialization
-    // share the exact same control flow. `--dry-run` reuses the resolve
-    // and report path without writing the lockfile; unlike
-    // `--lockfile-only`, explicit frozen mode still validates drift.
+    // fetch / link / lifecycle work. `enableModulesDir=false` follows the
+    // same short-circuit so projects that persistently disable node_modules
+    // materialization share the exact same control flow. `--dry-run` reuses
+    // the resolve and report path without writing the lockfile. A frozen run
+    // of any of them checks the lockfile like an install and stops there. The
+    // frozen default of CI has no say over `--lockfile-only`
+    // (`FrozenMode::default_for_env`), nor over a dry run.
     if lockfile_only_effective || opts.dry_run {
-        if opts.dry_run && opts.strict_no_lockfile && matches!(mode, FrozenMode::Frozen) {
+        let mut vetted = None;
+        if matches!(mode, FrozenMode::Frozen) && (opts.strict_no_lockfile || !opts.dry_run) {
             match resolve::select_lockfile_result(resolve::SelectLockfileInput {
                 lockfile_enabled,
                 mode,
@@ -1360,9 +1359,11 @@ async fn run_inner(
             })?
             .lockfile
             {
-                Ok((graph, _)) => {
-                    super::refuse_misplaced_packages(&cwd, &graph, opts.network_mode).await?;
+                Ok(found) => {
+                    super::refuse_misplaced_packages(&cwd, &found.0, opts.network_mode).await?;
+                    vetted = Some(found);
                 }
+                Err(aube_lockfile::Error::NotFound(_)) if !opts.strict_no_lockfile => {}
                 Err(aube_lockfile::Error::NotFound(_)) => {
                     return Err(miette!(
                         "no lockfile found and --frozen-lockfile is set\n\
@@ -1395,7 +1396,8 @@ async fn run_inner(
             named_registries: &named_registries,
             settings_ctx: &settings_ctx,
             dependency_policy: &dependency_policy,
-            lockfile_pre_parse: lockfile_pre_parse.as_ref(),
+            lockfile_pre_parse: vetted.as_ref().or(lockfile_pre_parse.as_ref()),
+            vetted: vetted.is_some(),
             lockfile_conflicted,
             revalidate_release_policy,
             locked_policy: &locked_policy,

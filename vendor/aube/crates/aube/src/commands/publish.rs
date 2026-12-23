@@ -486,8 +486,10 @@ async fn publish_one(
     // complete target afterward and recheck the registry if it changed.
     let scripts = LifecycleScripts::for_cwd(pkg_dir, args.ignore_scripts);
     run_publish_lifecycle_pre(scripts, pkg_dir, &manifest).await?;
-    let manifest = super::pack::read_root_manifest(pkg_dir)?;
-    let target = resolve_publish_target(&manifest, pkg_dir, config, args, registry_override)?;
+    let project = super::pack::read_root_manifest(pkg_dir)?;
+    let packed_dir = super::pack::packed_dir(pkg_dir)?;
+    let manifest = super::pack::read_root_manifest(&packed_dir)?;
+    let target = resolve_publish_target(&manifest, &packed_dir, config, args, registry_override)?;
 
     // Pre-flight: ask the registry whether `name@version` is already
     // there. In fanout mode a hit is a silent skip (so `-r publish` is
@@ -519,10 +521,10 @@ async fn publish_one(
     // The tarball build only happens now that we know we're actually
     // going to PUT. A recursive no-op publish still avoids file
     // collection, gzip, and body hashing.
-    let (archive, manifest) = build_archive_for_publish(pkg_dir)?;
+    let (archive, manifest) = build_archive_for_publish(&packed_dir)?;
     super::pack::run_pack_lifecycle_post(scripts, pkg_dir).await?;
 
-    let lifecycle = Some((scripts, pkg_dir));
+    let lifecycle = Some((scripts, pkg_dir, &project));
     publish_archive(archive, manifest, target, client, args, lifecycle).await
 }
 
@@ -552,7 +554,7 @@ async fn publish_archive(
     target: PublishTarget,
     client: &RegistryClient,
     args: &PublishArgs,
-    lifecycle: Option<(LifecycleScripts, &Path)>,
+    lifecycle: Option<(LifecycleScripts, &Path, &PackageJson)>,
 ) -> miette::Result<PublishOutcome> {
     if args.dry_run {
         // Verify ambient OIDC availability without contacting Fulcio/Rekor,
@@ -651,8 +653,8 @@ async fn publish_archive(
         Err(failure) => return Err(publish_failure_report(failure)),
     }
 
-    if let Some((scripts, pkg_dir)) = lifecycle {
-        run_publish_lifecycle_post(scripts, pkg_dir, &manifest).await?;
+    if let Some((scripts, pkg_dir, project)) = lifecycle {
+        run_publish_lifecycle_post(scripts, pkg_dir, project).await?;
     }
 
     Ok(PublishOutcome {

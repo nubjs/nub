@@ -998,6 +998,30 @@ impl PackageJson {
         out
     }
 
+    /// The `dependenciesMeta` field.
+    pub fn dependencies_meta(&self) -> Option<&serde_json::Map<String, serde_json::Value>> {
+        self.extra.get("dependenciesMeta")?.as_object()
+    }
+
+    /// The directory pnpm packs, publishes and links in place of the project's own
+    /// folder: `publishConfig.directory`.
+    pub fn publish_directory(&self) -> Option<&str> {
+        let directory = self
+            .extra
+            .get("publishConfig")?
+            .get("directory")?
+            .as_str()?;
+        Some(directory).filter(|directory| !directory.is_empty())
+    }
+
+    /// [`Self::publish_directory`], unless `publishConfig.linkDirectory` keeps the
+    /// links to this project at its own folder.
+    pub fn linked_directory(&self) -> Option<&str> {
+        let link = self.extra.get("publishConfig")?.get("linkDirectory");
+        let follows = link != Some(&serde_json::Value::Bool(false));
+        self.publish_directory().filter(|_| follows)
+    }
+
     /// Return the set of dependency names marked
     /// `dependenciesMeta.<name>.injected = true`. When present, pnpm
     /// installs a hard copy of the resolved package (typically a
@@ -1008,11 +1032,7 @@ impl PackageJson {
     /// top-level symlink to point at a freshly materialized copy
     /// under `.aube/<name>@<version>+inject_<hash>/node_modules/<name>`.
     pub fn dependencies_meta_injected(&self) -> BTreeSet<String> {
-        let Some(meta) = self
-            .extra
-            .get("dependenciesMeta")
-            .and_then(|v| v.as_object())
-        else {
+        let Some(meta) = self.dependencies_meta() else {
             return BTreeSet::new();
         };
         meta.iter()
@@ -1034,11 +1054,7 @@ impl PackageJson {
     /// `BuildPolicy` denylist. `dependenciesMeta` is a neutral
     /// package.json field, so this applies for every incumbent.
     pub fn dependencies_meta_built_false(&self) -> BTreeSet<String> {
-        let Some(meta) = self
-            .extra
-            .get("dependenciesMeta")
-            .and_then(|v| v.as_object())
-        else {
+        let Some(meta) = self.dependencies_meta() else {
             return BTreeSet::new();
         };
         meta.iter()

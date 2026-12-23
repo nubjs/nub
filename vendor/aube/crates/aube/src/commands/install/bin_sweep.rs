@@ -275,7 +275,7 @@ mod tests {
 
         /// `replace_packages` runs where the linker does its work.
         fn link(&self, deps: &[&str], hoisted: bool, replace_packages: impl FnOnce()) {
-            let (importers, packages) = deps
+            let (importers, mut packages): (Vec<_>, BTreeMap<_, _>) = deps
                 .iter()
                 .map(|name| {
                     let dep_path = format!("{name}@1.0.0");
@@ -294,6 +294,7 @@ mod tests {
                     (dep, (dep_path, package))
                 })
                 .unzip();
+            packages.retain(|_, package| !self.ws_dirs.contains_key(&package.name));
             let graph = LockfileGraph {
                 importers: BTreeMap::from([(".".to_string(), importers)]),
                 packages,

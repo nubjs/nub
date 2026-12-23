@@ -2864,6 +2864,7 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         c.plain_ranges = plain_ranges;
         c.member_pick = member_pick;
         c.checks_locked_versions = pnpm_v11_incumbent;
+        c.ci_freezes_preferred_lockfile = pnpm_v11_incumbent;
         c.npmrc_settings_allowlist = npmrc_settings_allowlist;
         c.npmrc_lossy_env = npmrc_lossy_env;
         c.peer_hoisting = peer_hoisting;
