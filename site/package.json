@@ -1,35 +1,31 @@
 {
-  "name": "nub-site",
+  "name": "nub-docs",
   "version": "0.0.0",
   "private": true,
+  "type": "module",
   "scripts": {
-    "dev": "next dev",
-    "build": "next build",
-    "start": "next start",
-    "typecheck": "tsc --noEmit",
-    "postinstall": "fumadocs-mdx"
+    "dev": "vite",
+    "build": "node darjeeling/sync.mjs . --check && tsc --noEmit && vite build && darjeeling-check-links build/client --ignore /blog --ignore /schema --ignore /install.sh --ignore /install.ps1 --ignore /start.md --ignore /skill.md --ignore /og --ignore /llms --ignore /stars.svg && darjeeling-check-routes build/client --lock routes.lock --vercel vercel.json",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@vercel/analytics": "^2.0.1",
-    "fumadocs-core": "^16.9.3",
-    "fumadocs-mdx": "^15.0.10",
-    "fumadocs-ui": "^16.9.3",
-    "next": "^16.4.5",
-    "react": "^19.2.0",
-    "react-dom": "^19.2.0",
-    "zod": "^4.4.3"
+    "darjeeling": "file:./darjeeling",
+    "react": "19.2.8",
+    "react-dom": "19.2.8",
+    "shiki": "4.4.3",
+    "zod": "4.6.7"
   },
   "devDependencies": {
-    "@shikijs/types": "^4.1.0",
-    "@tailwindcss/postcss": "^4.3.0",
-    "@types/hast": "^3.0.4",
-    "@types/mdx": "^2.0.13",
-    "@types/node": "^22.10.0",
-    "@types/react": "^19.2.0",
-    "@types/react-dom": "^19.2.0",
-    "github-slugger": "2.0.0",
-    "postcss": "^8.4.49",
-    "tailwindcss": "^4.3.0",
-    "typescript": "^5.7.2"
+    "@shikijs/types": "4.4.3",
+    "@tailwindcss/vite": "4.3.3",
+    "@types/hast": "3.0.4",
+    "@types/mdx": "2.0.14",
+    "@types/node": "22.10.0",
+    "@types/react": "19.2.18",
+    "@types/react-dom": "19.2.5",
+    "tailwindcss": "4.3.3",
+    "typescript": "5.9.3",
+    "vite": "8.3.8"
   }
 }
