@@ -30,7 +30,8 @@ pub use error::{
 };
 pub use local_drift::{LocalArchives, LocalDependencyContext, local_dependency_drift};
 pub use local_source::{
-    LocalManifest, read_local_manifest, read_tarball_package_json, resolve_exec_script_path,
+    LocalManifest, fetch_tarball_package_json, read_local_manifest, read_tarball_package_json,
+    resolve_exec_script_path,
 };
 pub use npm_links::{LinkedDirectories, npm_linked_directories};
 pub use package_ext::is_deprecation_allowed;

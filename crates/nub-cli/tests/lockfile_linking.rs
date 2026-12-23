@@ -1223,6 +1223,41 @@ fn add_treats_a_dependency_the_project_has_as_its_package_manager_does() {
     assert_eq!(child["name"], "other");
 }
 
+/// npm, pnpm and Bun save the URL as typed, under the name in the archive.
+#[test]
+fn add_takes_a_tarball_s_url() {
+    let registry = Registry::start(&["child@1.0.0", "child@1.1.0"].map(|spec| Package {
+        spec,
+        ..Default::default()
+    }));
+    let url = format!("{}child/-/child-1.0.0.tgz", registry.url);
+    for package_manager in ["npm@11.20.0", "pnpm@11.29.1", "nub@0.12.0", "bun@1.4.0"] {
+        let project = registry.project();
+        let manifest = json!({
+            "name": "app", "version": "1.0.0", "private": true,
+            "packageManager": package_manager,
+            "devDependencies": { "child": "1.1.0" },
+        });
+        project.write("package.json", &manifest.to_string());
+        project.nub(&["install", "--no-frozen-lockfile"]);
+        project.nub(&["add", &url, &format!("@acme/alias@{url}")]);
+
+        let read = |file: &str| -> Value {
+            let file = std::fs::read(project.dir.join(file)).unwrap();
+            serde_json::from_slice(&file).unwrap()
+        };
+        let written = read("package.json");
+        assert_eq!(written["devDependencies"], json!({ "child": url }));
+        assert_eq!(written["dependencies"], json!({ "@acme/alias": url }));
+        std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+        project.nub(&["install", "--frozen-lockfile"]);
+        for name in ["child", "@acme/alias"] {
+            let installed = read(&format!("node_modules/{name}/package.json"));
+            assert_eq!(installed["version"], "1.0.0", "{package_manager}, {name}");
+        }
+    }
+}
+
 /// Yarn 2+ records no tarball integrity, and pnpm refuses an entry without one.
 #[test]
 fn a_converted_berry_lockfile_records_every_integrity() {

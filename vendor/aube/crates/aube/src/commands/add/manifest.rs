@@ -1,6 +1,6 @@
 use super::AddArgs;
 use super::request::{Request, is_from_registry, place};
-use super::spec::{ParsedPkgSpec, parse_pkg_spec};
+use super::spec::{ParsedPkgSpec, local_path, parse_pkg_spec};
 use crate::commands::catalogs::{
     CatalogRewrite, CatalogUpsert, decide_add_rewrite, range_compatible,
 };
@@ -122,20 +122,33 @@ pub(super) fn flag_pair(on: bool, off: bool) -> Option<bool> {
 /// under this; the path's basename is only the fallback for a package with
 /// no readable name. `cwd` is the directory the spec is relative to.
 fn local_package_name(cwd: &Path, spec: &str) -> Option<String> {
-    let path = spec
-        .strip_prefix("file:")
-        .or_else(|| spec.strip_prefix("link:"))?;
-    let path = cwd.join(path);
+    let path = cwd.join(local_path(spec));
     let manifest = if path.is_dir() {
         std::fs::read(path.join("package.json")).ok()?
     } else {
         aube_resolver::read_tarball_package_json(&std::fs::read(path).ok()?).ok()?
     };
-    let name = serde_json::from_slice::<serde_json::Value>(&manifest).ok()?;
-    name["name"]
-        .as_str()
-        .filter(|n| !n.is_empty())
-        .map(String::from)
+    declared_name(&manifest)
+}
+
+/// The name the package in the tarball at `url` declares.
+async fn remote_package_name(
+    client: &aube_registry::client::RegistryClient,
+    url: &str,
+) -> miette::Result<String> {
+    let manifest = aube_resolver::fetch_tarball_package_json(url, client)
+        .await
+        .map_err(miette::Report::new)?;
+    declared_name(&manifest).ok_or_else(|| {
+        let url = aube_util::url::redact_url(url);
+        miette!("the package at {url} has no name; give it one: `my-name@{url}`")
+    })
+}
+
+fn declared_name(package_json: &[u8]) -> Option<String> {
+    let manifest = serde_json::from_slice::<serde_json::Value>(package_json).ok()?;
+    let name = manifest["name"].as_str()?;
+    (!name.is_empty()).then(|| name.to_string())
 }
 
 /// DefinitelyTyped's name for `name`: `@scope/pkg` → `@types/scope__pkg`.
@@ -315,17 +328,19 @@ pub(super) async fn update_manifest_for_add(
             if !spec.has_explicit_range && default_tag != "latest" {
                 spec.range = default_tag.clone();
             }
-            if spec.alias.is_none()
-                && let Some(name) = spec
-                    .local_spec
-                    .as_deref()
-                    .and_then(|local| local_package_name(cwd, local))
-            {
-                spec.name = name;
-            }
             Ok::<_, miette::Report>(request)
         })
         .collect::<miette::Result<Vec<_>>>()?;
+    for Request { spec, .. } in &mut parsed {
+        let Some(source) = spec.local_spec.as_deref().filter(|_| spec.alias.is_none()) else {
+            continue;
+        };
+        if aube_lockfile::LocalSource::looks_like_remote_tarball_url(source) {
+            spec.name = remote_package_name(&client, source).await?;
+        } else if let Some(name) = local_package_name(cwd, source) {
+            spec.name = name;
+        }
+    }
 
     // `linkWorkspacePackages=true` (or the `--save-workspace-protocol`
     // flag) makes `aube add <name>` look the package up in the local
@@ -566,9 +581,7 @@ pub(super) async fn update_manifest_for_add(
             continue;
         }
 
-        // `file:` / `link:` local-path specs are handled the same way
-        // as git: skip the registry, write the verbatim spec, let the
-        // resolver dispatch the local branch on next install.
+        // Any other source is handled the same way.
         if let Some(verbatim) = spec.local_spec.as_deref() {
             save_verbatim(&mut manifest, pkg_name_for_manifest, verbatim, &opts);
             continue;
