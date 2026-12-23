@@ -38,23 +38,22 @@ use serde_json::Value;
 
 #[derive(Debug, usage_rs::Args)]
 pub struct UnpublishArgs {
-    /// Don't talk to the registry; print what the command would do.
+    /// Print what would be removed without removing it.
     #[usage(long)]
     pub dry_run: bool,
-    /// Required for whole-package unpublish (no `@version` in the spec).
+    /// Allow removing every version of the package.
     ///
     /// Single-version unpublish works without it — matching npm,
     /// which is more permissive about dropping one version than
     /// nuking every version in one call.
     #[usage(short, long)]
     pub force: bool,
-    /// One-time password for registries that require 2FA.
+    /// One-time password for two-factor authentication.
     ///
     /// Sent verbatim as the `npm-otp` header.
     #[usage(long, value_name = "CODE")]
     pub otp: Option<String>,
-    /// Package spec: `name`, `name@version`, or omitted to use the
-    /// current project's `package.json`.
+    /// Package or version to remove. Defaults to the current package.
     pub spec: Option<String>,
     #[usage(flatten)]
     pub network: crate::cli_args::NetworkArgs,

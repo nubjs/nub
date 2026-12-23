@@ -29,6 +29,10 @@ fn pm_tmpdir(tag: &str) -> PathBuf {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    // macOS's temp dir is a link, `/var` to `/private/var`, and Nub prints and records
+    // real paths. Not on Windows, where a real path starts with `\\?\`.
+    #[cfg(unix)]
+    let dir = dir.canonicalize().unwrap();
     dir
 }
 
@@ -445,6 +449,68 @@ fn a_blank_registry_is_not_read_from_or_stands_for_npms() {
             assert!(as_expected, "{manager} {command:?}: {seen:?}\n{stderr}");
         }
     }
+}
+
+/// Bun and Yarn 1 read from npm's registry where `registry` is set to nothing. What would
+/// change something there stops, as `publish` does, unless the scope has its own.
+#[test]
+fn a_blank_registry_is_not_written_to_as_npms() {
+    let own = registry();
+    let user = format!(
+        "registry=https://registry.example.com/\n@acme:registry={}\n",
+        own.0
+    );
+    for manager in ["bun@1.3.14", "yarn@1.22.22"] {
+        let manifest = serde_json::json!({ "name": "app", "packageManager": manager });
+        let ctx = Ctx::new("registry-blank-write", &manifest.to_string());
+        std::fs::write(ctx.home.join(".npmrc"), &user).unwrap();
+        std::fs::write(ctx.project.join(".npmrc"), "registry=\n").unwrap();
+        let (proxy, seen) = registry();
+        let env = [("HTTPS_PROXY", &*proxy), ("npm_config_fetch_retries", "0")];
+        for command in [
+            "dist-tag add dep@1.0.0 next",
+            "dist-tag rm dep next",
+            "owner add dep octocat",
+            "owner rm dep octocat",
+            // Stops before it waits for a password.
+            "token create",
+            "token revoke abcdef",
+            "deprecate dep old",
+            "undeprecate dep",
+            "unpublish dep@1.0.0",
+            "login",
+        ] {
+            let args: Vec<&str> = command.split(' ').collect();
+            let (_, stderr, code) = ctx.run_env(&args, &env);
+            assert_ne!(code, 0, "{manager} {command}\n{stderr}");
+            let stopped = stderr.contains("the `registry` setting is empty");
+            assert!(stopped, "{manager} {command}\n{stderr}");
+        }
+        assert_eq!(*seen.lock().unwrap(), [""; 0], "{manager}");
+
+        let (_, stderr, code) = ctx.run(&["dist-tag", "add", "@acme/ui@1.0.0", "next"]);
+        assert_eq!(code, 0, "{manager}\n{stderr}");
+        let written = std::mem::take(&mut *own.1.lock().unwrap());
+        assert_eq!(
+            written,
+            ["PUT /-/package/@acme%2Fui/dist-tags/next"],
+            "{manager}"
+        );
+    }
+}
+
+/// One without a scheme has the login first, where nothing else takes it out.
+#[test]
+fn a_proxy_that_is_no_address_is_named_without_its_login() {
+    let ctx = Ctx::new("proxy-no-address", MANIFEST);
+    let npmrc = format!(
+        "registry={}\nhttps-proxy=octocat:hunter2@proxy.example.com:port\n",
+        registry().0
+    );
+    std::fs::write(ctx.home.join(".npmrc"), npmrc).unwrap();
+    let (_, stderr, _) = ctx.run(&["view", "dep"]);
+    let named = stderr.contains("ignoring https-proxy \"proxy.example.com:port\"");
+    assert!(named && !stderr.contains("hunter2"), "{stderr}");
 }
 
 /// A registry set for a scope, by the package or by the configuration, says where

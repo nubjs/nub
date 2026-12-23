@@ -9,7 +9,7 @@
 use aube_registry::RegistryPackage;
 use miette::miette;
 
-use crate::commands::make_client;
+use crate::commands::{make_client, make_writing_client};
 
 #[derive(Debug, usage_rs::Args)]
 pub struct OwnerArgs {
@@ -26,25 +26,25 @@ pub struct OwnerArgs {
 
 #[derive(Debug, usage_rs::Subcommands)]
 pub enum OwnerCommand {
-    /// List the maintainers of a package.
+    /// List a package's maintainers.
     #[usage(alias = "list")]
     Ls {
-        /// The package name.
+        /// Package to list maintainers for.
         package: String,
     },
-    /// Add a maintainer to a package.
+    /// Add a maintainer.
     Add {
-        /// The package name.
+        /// Package to change.
         package: String,
-        /// The npm user to add.
+        /// npm user to add.
         user: String,
     },
-    /// Remove a maintainer from a package.
+    /// Remove a maintainer.
     #[usage(alias = "remove")]
     Rm {
-        /// The package name.
+        /// Package to change.
         package: String,
-        /// The npm user to remove.
+        /// npm user to remove.
         user: String,
     },
 }
@@ -70,6 +70,7 @@ pub async fn run(args: OwnerArgs) -> miette::Result<()> {
             }
         }
         OwnerCommand::Add { package, user } => {
+            let client = make_writing_client(&cwd, Some(&package))?;
             client
                 .change_owner(&package, &user, true, otp)
                 .await
@@ -84,6 +85,7 @@ pub async fn run(args: OwnerArgs) -> miette::Result<()> {
             println!("+{user}: {package}");
         }
         OwnerCommand::Rm { package, user } => {
+            let client = make_writing_client(&cwd, Some(&package))?;
             client
                 .change_owner(&package, &user, false, otp)
                 .await

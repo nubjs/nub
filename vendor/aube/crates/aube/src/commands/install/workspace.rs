@@ -1,6 +1,6 @@
 use crate::commands::workspace_importer_path;
 use aube_lockfile::{ParseOptions, ProjectFold};
-use miette::{Context, miette};
+use miette::Context;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -123,34 +123,6 @@ pub(super) fn discover_workspace_plan(
     })
 }
 
-/// The importers a `--filter` install links: the root, the selection, and the
-/// [`relinked_importers`].
-pub(super) fn workspace_selection_importers(
-    workspace_root: &std::path::Path,
-    workspace_packages: &[std::path::PathBuf],
-    graph: &aube_lockfile::LockfileGraph,
-    filters: &aube_workspace::selector::EffectiveFilter,
-    relinked: &std::collections::BTreeSet<String>,
-) -> miette::Result<std::collections::BTreeSet<String>> {
-    let selected =
-        crate::commands::select_projects(workspace_root, workspace_packages, filters, "install")?;
-    if selected.is_empty() {
-        return Err(miette!(
-            "{}: filter {filters:?} did not match any workspace package",
-            aube_util::cmd("install")
-        ));
-    }
-    let mut keep_importers = std::collections::BTreeSet::new();
-    if graph.importers.contains_key(".") {
-        keep_importers.insert(".".to_string());
-    }
-    for pkg in selected {
-        keep_importers.insert(workspace_importer_path(workspace_root, &pkg.dir)?);
-    }
-    keep_importers.extend(relinked.iter().cloned());
-    Ok(keep_importers)
-}
-
 /// The importers an install that links part of the workspace links besides
 /// the ones it was asked for. Under the hoisted linker every member's
 /// packages share the root `node_modules`, and the link removes whatever its
@@ -185,7 +157,7 @@ pub(super) fn relinked_importers(
 /// lockfiles — it does not create or rewrite the workspace root's
 /// lockfile (nor unrelated members') as a side effect of a scoped
 /// command. The link pass still keeps the root importer for its own
-/// dependencies (see [`workspace_selection_importers`]), but the
+/// dependencies (see [`linked_workspace_selection`]), but the
 /// lockfile write must stay scoped to exactly what the selector matched,
 /// so the root's lockfile is only written when the root itself is
 /// selected (`select_workspace_packages` adds it only on a matching
@@ -214,8 +186,7 @@ pub(super) fn per_project_write_selection(
 
 /// The importers an install links, recorded in the install state as
 /// [`crate::state::InstallState::workspace_selection`]: the root and the
-/// selection for a `--filter` install
-/// ([`workspace_selection_importers`]), the root alone for an
+/// selection for a `--filter` install, the root alone for an
 /// unfiltered one under `recursiveInstall=false`, each with the
 /// [`relinked_importers`], and `None` when it links every importer.
 pub(super) fn linked_workspace_selection(

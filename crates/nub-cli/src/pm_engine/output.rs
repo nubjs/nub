@@ -100,8 +100,8 @@ pub enum LogLevel {
 // rustdoc comment here would clobber the flattened command's about-text.)
 #[derive(Debug, Default, Clone, Copy, usage_rs::Args)]
 pub struct OutputFlags {
-    /// Output format: `default`, `append-only`, or `silent`. `nub run` has `ndjson`
-    /// too.
+    /// Progress display: `default`, `silent`, or `append-only`, which prints plain
+    /// lines with no live updates.
     // Refused rather than ignored: whatever asks for JSON would be given text.
     #[usage(
         long,
@@ -113,12 +113,11 @@ pub struct OutputFlags {
     )]
     pub reporter: Option<Reporter>,
 
-    /// Suppress all output except errors (alias for `--reporter=silent`).
+    /// Print nothing except errors, as `--reporter=silent` does.
     #[usage(short = 's', long)]
     pub silent: bool,
 
-    /// Log level: logs at or above this level are shown. One of `debug`,
-    /// `info`, `warn`, `error`, `silent`.
+    /// Lowest severity of message to print.
     #[usage(long, value_name = "LEVEL", value_enum)]
     pub loglevel: Option<LogLevel>,
 }

@@ -35,7 +35,7 @@ Examples:
 
 #[derive(Debug, usage_rs::Args)]
 pub struct IgnoredBuildsArgs {
-    /// Operate on globally-installed packages instead of the current project.
+    /// List skipped builds of globally installed packages.
     #[usage(short = 'g', long)]
     pub global: bool,
 }

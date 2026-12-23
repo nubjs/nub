@@ -248,7 +248,8 @@ fn add_then_remove_round_trips_manifest_lockfile_and_node_modules() {
 /// Run twice: in the default layout, and with the package ejected from the
 /// global virtual store. An ejected package is a real `.store/<dep>`
 /// directory whose name no patch changes, and `patch-commit` used to record
-/// its patch as applied while leaving those files unpatched.
+/// its patch as applied while leaving those files unpatched. The second run
+/// also passes `--silent`, which must leave only the edit dir `patch` prints.
 #[test]
 fn patch_workflow_round_trips_through_commit_and_remove() {
     if registry_or_skip().is_none() {
@@ -256,7 +257,10 @@ fn patch_workflow_round_trips_through_commit_and_remove() {
     }
     let ejected =
         r#"{"install":{"linker":{"strategy":"global-virtual-store","eject":["is-positive"]}}}"#;
-    for (layout, nub_jsonc) in [("default", None), ("ejected", Some(ejected))] {
+    for (layout, nub_jsonc, silent) in [
+        ("default", None, None),
+        ("ejected", Some(ejected), Some("--silent")),
+    ] {
         let dir = pm_tmpdir("patchwf");
         std::fs::write(
             dir.join("package.json"),
@@ -269,6 +273,16 @@ fn patch_workflow_round_trips_through_commit_and_remove() {
         let (data, cache) = (pm_tmpdir("patchwf-data"), pm_tmpdir("patchwf-cache"));
         let install = run_nub_with(&dir, &["install"], &data, &cache);
         assert_eq!(install.code, 0, "{layout} install: {}", install.stderr);
+        let run_verb = |verb: &str, operand: &str| {
+            let args: Vec<&str> = [verb].into_iter().chain(silent).chain([operand]).collect();
+            let run = run_nub_with(&dir, &args, &data, &cache);
+            assert_eq!(run.code, 0, "{layout} {verb}: {}", run.stderr);
+            run.assert_brand_clean();
+            if silent.is_some() {
+                assert_eq!(run.stderr, "", "{verb} --silent must print no report");
+            }
+            run
+        };
         let linked = dir.join("node_modules/is-positive/index.js");
         let read_linked = || std::fs::read_to_string(&linked).unwrap();
         let original = read_linked();
@@ -294,9 +308,7 @@ fn patch_workflow_round_trips_through_commit_and_remove() {
             );
         }
 
-        let patch = run_nub_with(&dir, &["patch", "is-positive@3.1.0"], &data, &cache);
-        assert_eq!(patch.code, 0, "{layout} stderr: {}", patch.stderr);
-        patch.assert_brand_clean();
+        let patch = run_verb("patch", "is-positive@3.1.0");
         assert!(
             patch.stdout.contains("nub patch-commit"),
             "the follow-up hint must be rebranded: {}",
@@ -315,9 +327,7 @@ fn patch_workflow_round_trips_through_commit_and_remove() {
         let edited = Path::new(edit_dir).join("index.js");
         std::fs::write(&edited, "module.exports = () => 'patched';\n").unwrap();
 
-        let commit = run_nub_with(&dir, &["patch-commit", edit_dir], &data, &cache);
-        assert_eq!(commit.code, 0, "{layout} stderr: {}", commit.stderr);
-        commit.assert_brand_clean();
+        let commit = run_verb("patch-commit", edit_dir);
         assert!(
             dir.join("patches/is-positive@3.1.0.patch").is_file(),
             "patch-commit must write the patch file: {}",
@@ -337,9 +347,7 @@ fn patch_workflow_round_trips_through_commit_and_remove() {
             "{layout}: the chained install must materialize the patched content"
         );
 
-        let remove = run_nub_with(&dir, &["patch-remove", "is-positive@3.1.0"], &data, &cache);
-        assert_eq!(remove.code, 0, "{layout} stderr: {}", remove.stderr);
-        remove.assert_brand_clean();
+        run_verb("patch-remove", "is-positive@3.1.0");
         assert!(
             !dir.join("patches/is-positive@3.1.0.patch").exists(),
             "patch-remove must delete the patch file"

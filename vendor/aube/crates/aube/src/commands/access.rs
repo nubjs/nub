@@ -1,6 +1,6 @@
 //! `aube access` — manage package visibility and team access on an npm registry.
 
-use crate::commands::{make_client, split_name_spec};
+use crate::commands::{make_client, make_writing_client, split_name_spec};
 use miette::{IntoDiagnostic, miette};
 
 #[derive(Debug, usage_rs::Args)]
@@ -171,6 +171,7 @@ pub async fn run(args: AccessArgs) -> miette::Result<()> {
                             ));
                         }
                     };
+                    let client = make_writing_client(&cwd, Some(&package))?;
                     client
                         .access_set_status(&package, access, args.otp.as_deref())
                         .await
@@ -192,6 +193,7 @@ pub async fn run(args: AccessArgs) -> miette::Result<()> {
                             ));
                         }
                     };
+                    let client = make_writing_client(&cwd, Some(&package))?;
                     client
                         .access_set_mfa(&package, publish_requires_tfa, args.otp.as_deref())
                         .await
@@ -221,6 +223,7 @@ pub async fn run(args: AccessArgs) -> miette::Result<()> {
                 ));
             }
             let (scope, team_name) = split_team(&team)?;
+            let client = make_writing_client(&cwd, Some(&package))?;
             client
                 .access_grant(
                     &package,
@@ -240,6 +243,7 @@ pub async fn run(args: AccessArgs) -> miette::Result<()> {
         AccessCommand::Revoke { team, package } => {
             let package = bare_package(&package)?;
             let (scope, team_name) = split_team(&team)?;
+            let client = make_writing_client(&cwd, Some(&package))?;
             client
                 .access_revoke(&package, scope, team_name, args.otp.as_deref())
                 .await

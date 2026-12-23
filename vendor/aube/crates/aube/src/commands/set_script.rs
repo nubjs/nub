@@ -14,15 +14,14 @@ use super::property_path;
 
 #[derive(Debug, usage_rs::Args)]
 pub struct SetScriptArgs {
-    /// Script name (the key under `scripts`).
+    /// Name of the script.
     pub name: String,
 
-    /// The command the script runs. Remaining args are joined with spaces.
+    /// Command the script runs.
     #[usage(arg, required, double_dash = "automatic")]
     pub command: Vec<String>,
 
-    /// Operate on the package.json in this directory (default: the
-    /// nearest project root, or the cwd).
+    /// Run as if started in this directory.
     #[usage(short = 'C', long, value_name = "DIR")]
     pub dir: Option<std::path::PathBuf>,
 }

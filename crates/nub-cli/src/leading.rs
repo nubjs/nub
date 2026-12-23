@@ -524,9 +524,9 @@ mod tests {
             let _ = crate::pm_engine::dispatch_verb(verb, verb.canonical, &[], "pnpm");
             let parsed = ROOT_PROBE.take().expect("the probe was set");
             let named = verb.table.map(|table| table());
-            let same = match (parsed.first(), named) {
+            let same = match (parsed.first().map(|spec| spec.root.cmd), named) {
                 (None, None) => true,
-                (Some(&root), Some(named)) => {
+                (Some(root), Some(named)) => {
                     std::ptr::eq(root, named)
                         || root.subcommands.iter().any(|sub| std::ptr::eq(*sub, named))
                 }

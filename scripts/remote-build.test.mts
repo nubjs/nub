@@ -404,10 +404,13 @@ void test("the bake compiles every cargo command that a job runs", () => {
   for (const job of ["clippy", "test", "adhoc"]) {
     const lines = cargoLines(jobScript(job, "fast"));
     assert.ok(lines.length >= 2, `parse broke: found only ${lines.join(", ") || "nothing"} in ${job}`);
-    for (const cmd of lines) assert.ok(WARMED.some((w) => w === cmd || w === `${cmd} --no-run`), `the bake doesn't warm the ${job} job's \`${cmd}\``);
+    for (const cmd of lines) assert.ok(WARMED.some((w) => w.replace(" --no-run", "") === cmd), `the bake doesn't warm the ${job} job's \`${cmd}\``);
   }
   const bake = bakeScript("0".repeat(40));
-  for (const cmd of WARMED) assert.ok(bake.includes(`\n${cmd}\n`), `the bake script lacks \`${cmd}\``);
+  for (const cmd of WARMED) {
+    assert.ok(bake.includes(`\n${cmd}\n`), `the bake script lacks \`${cmd}\``);
+    assert.doesNotMatch(cmd, / -- .*--no-run/, "Cargo doesn't see a flag that comes after `--`");
+  }
 });
 
 // The settings are the bake's as much as the jobs': the vendored-runtime grant, the umask and the

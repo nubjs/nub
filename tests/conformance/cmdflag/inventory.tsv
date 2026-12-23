@@ -17,8 +17,9 @@
 #   args      the argv passed to nub (after the binary). May be empty.
 #
 # The surface is enumerated authoritatively from crates/nub-cli/src/cli.rs
-# (the clap Command enum + NodeCommand) and crates/nub-cli/src/pm_engine/mod.rs
-# (ENGINE_VERBS, restricted to the WIRED match arms in each *_family.rs).
+# (the Command enum), crates/nub-cli/src/command_groups.rs (nub node/pm/agent)
+# and crates/nub-cli/src/pm_engine/mod.rs (ENGINE_VERBS, restricted to the WIRED
+# match arms in each *_family.rs).
 # Stubbed/unwired verbs are NOT listed — they intentionally error.
 #
 # ── meta: version / help (no project) ───────────────────────────────────────

@@ -28,11 +28,11 @@ content-addressable store.";
 
 #[derive(Debug, usage_rs::Args)]
 pub struct PruneArgs {
-    /// Remove devDependencies from node_modules
+    /// Also remove `devDependencies`.
     #[usage(long, long = "production", short = 'P')]
     pub prod: bool,
 
-    /// Also remove optionalDependencies
+    /// Also remove `optionalDependencies`.
     #[usage(long)]
     pub no_optional: bool,
 }

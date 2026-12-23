@@ -42,9 +42,10 @@ permissions: {}
 # nightly is the one run guaranteed to refresh every trunk-scoped cache key.
 # The label suffix keeps a label this workflow ignores out of the group. A `labeled` run
 # whose jobs all skip still cancels the run in progress, so tagging a pull request `bug`
-# would otherwise kill its CI.
+# would otherwise kill its CI. `ci` has a group of its own, or asking for it would cancel
+# a `ci-full` run and its macOS legs, which the new run leaves out.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}${{ github.event.label.name != 'ci' && github.event.label.name != 'ci-full' && github.event.label.name || '' }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}${{ github.event.label.name != 'ci-full' && github.event.label.name || '' }}
   cancel-in-progress: true
 
 env:
@@ -54,9 +55,9 @@ jobs:
   # Emit the os × node matrices for the `test` and `pnp` jobs, varying by event:
   #   pull_request → Linux legs (full Node-version tier matrix) + ONE windows-latest
   #                  representative (the only place cfg(windows) PM-shim / PnP-path
-  #                  code compiles + runs). macOS is dropped from PRs entirely — it
+  #                  code compiles + runs). macOS is left out for the `ci` label — it
   #                  is the macOS-5-concurrent bottleneck.
-  #   push:main / schedule (nightly) / any other event → the FULL matrix: ubuntu +
+  #   `ci-full` / push:main / schedule (nightly) / any other event → the FULL matrix: ubuntu +
   #                  windows-latest + macos-15 on the current Node line, plus the
   #                  Linux-only tier representatives. This is where cross-OS (incl.
   #                  macOS) coverage is proven.
@@ -113,13 +114,17 @@ jobs:
               - 'tests/**'
               - 'runtime/**'
               - '.github/workflows/**'
-              # Two site assets are Rust test inputs, so a change confined to
-              # site/** would otherwise skip the tests that check them on a PR
+              # Four docs files are Rust test inputs, so a change confined to
+              # site/** or docs/** would otherwise skip the tests that check them on a PR
               # and redden main instead: project_config.rs compares the
               # published nub.jsonc schema against the parser's key set, and
               # agent/mod.rs embeds skill.md and checks its required pointers.
               - 'site/public/schema/**'
               - 'site/public/skill.md'
+              # cli_reference.rs compares the CLI reference with the parser, and
+              # leaves out a command whose own page is unpublished.
+              - 'docs/content/docs/cli.mdx'
+              - 'docs/content/docs/compile.mdx'
             site:
               - 'site/**'
               - 'docs/**'
@@ -169,13 +174,16 @@ jobs:
           echo "run_rust=$run_rust run_site=$run_site run_types=$run_types run_governor=$run_governor (event=${{ github.event_name }})"
       - id: plan
         shell: bash
+        env:
+          LABEL: ${{ github.event.label.name }}
         run: |
           set -euo pipefail
           # The Linux Node-version tier legs are common to PR and trunk (compat
           # divergences are runtime-version-specific, not OS-specific). The
-          # current-line cross-OS legs differ: PR keeps ubuntu + ONE windows;
-          # trunk/nightly adds macos-15.
-          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+          # current-line cross-OS legs differ: `ci` keeps ubuntu + ONE windows;
+          # `ci-full` and trunk/nightly add macos-15, so that a green `ci-full` says
+          # what trunk's tests will say after the merge.
+          if [[ "${{ github.event_name }}" == "pull_request" && "$LABEL" != "ci-full" ]]; then
             test_os='[{"os":"ubuntu-latest","node":"24"},{"os":"windows-latest","node":"24"}]'
             pnp_os='[{"os":"ubuntu-latest","node":"24"},{"os":"windows-latest","node":"24"}]'
           else
@@ -541,7 +549,7 @@ jobs:
           cp target/release/nub.exe "$d/nub.exe"
           cp crates/nub-alias/target/release/nub-alias.exe "$d/nubx.exe"
           cp crates/nub-alias/target/release/nub-alias.exe "$d/nubr.exe"
-          "$d/nubx.exe" --help | grep -q 'node_modules/.bin' \
+          "$d/nubx.exe" --help | grep -q 'Usage: nubx ' \
             || { echo "::error::nubx.exe did not dispatch to the nubx grammar"; exit 1; }
           want="$(node -p 'require("./npm/nub/package.json").version')"
           got="$("$d/nubr.exe" --version)"
@@ -1116,13 +1124,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.matrix-plan.outputs.test) }}
-      # The matrix is computed by the matrix-plan job. On pull_request: ubuntu
-      # (full Node-version tier matrix) + ONE windows-latest representative;
-      # macOS is dropped from PRs (the macOS-5 concurrency bottleneck). On
-      # push:main / nightly schedule: the FULL matrix adds macos-15.
+      # The matrix is computed by the matrix-plan job. On pull_request with `ci`:
+      # ubuntu (full Node-version tier matrix) + ONE windows-latest representative,
+      # without macOS (the macOS-5 concurrency bottleneck). With `ci-full`, on
+      # push:main and nightly: the FULL matrix adds macos-15.
       #
       # macos-15 is Apple Silicon (arm64) — the primary dev platform and the
-      # darwin-arm64 release target (A24). It runs on trunk/nightly only.
+      # darwin-arm64 release target (A24).
       # darwin-x64 is built in release.yml but not yet exercised here; add
       # macos-15-intel if x64 coverage is wanted later.
       #
@@ -1346,7 +1354,7 @@ jobs:
         # unparseable. GitHub then produced runs named `.github/workflows/ci.yml`
         # with ZERO jobs — which read as "CI ran and failed" in `gh run list`
         # while nothing had actually executed.
-        run: "cargo test -p nub-cli --features compile --bin nub compile::"
+        run: "cargo test -p nub-cli --features compile --bin nub -- compile:: cli_reference::"
       # The compiled process topology is OS-sensitive: in particular, Node SEA's
       # cluster argv shape differs on Windows. So is what keeps a running program's
       # unpacked files from another program's cleanup. Build the actual launcher and run
@@ -1496,9 +1504,9 @@ jobs:
       # Matrix computed by the matrix-plan job. Cross-OS coverage on the current
       # Node line matters here because PnP's zipfs fs patch, path handling, and
       # `findPnpApi` differ by OS (Windows backslashes especially), which the host
-      # (macOS) + Docker (Linux) legs can't fully cover. On pull_request: ubuntu +
+      # (macOS) + Docker (Linux) legs can't fully cover. With `ci`: ubuntu +
       # ONE windows-latest representative (the Windows-path divergence is the real
-      # cross-OS risk); macos-15 runs on push:main / nightly schedule only.
+      # cross-OS risk); macos-15 runs with `ci-full`, on push:main and nightly.
       # Plus two Linux tier representatives on PR and trunk alike: 22.15 = fast-tier
       # floor (sync registerHooks), 18.19 = compat-tier floor (async loader worker).
       # Tiers are runtime-version specific, not OS-specific, so they run on Linux

@@ -46,20 +46,20 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, usage_rs::Args)]
 pub struct PackArgs {
-    /// Don't write the tarball; print what would be packed
+    /// List what would be packed without writing the tarball.
     #[usage(long)]
     pub dry_run: bool,
-    /// Skip `prepack` / `prepare` / `postpack` lifecycle scripts.
+    /// Skip pack lifecycle scripts.
     #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
     pub ignore_scripts: Option<bool>,
-    /// Print the result as a JSON object
+    /// Print JSON.
     #[usage(long)]
     pub json: bool,
-    /// Directory to write the tarball into (default: current directory)
+    /// Directory to write the tarball to. Defaults to the current one.
     #[usage(long, value_name = "DIR")]
     pub pack_destination: Option<PathBuf>,
     #[usage(flatten)]
-    pub network: crate::cli_args::NetworkArgs,
+    pub network: crate::cli_args::HiddenNetworkArgs,
 }
 
 #[derive(Debug, Serialize)]

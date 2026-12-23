@@ -44,7 +44,7 @@ pub(super) struct GlobalAddOptions {
 pub(super) async fn run_global(
     packages: &[String],
     options: GlobalAddOptions,
-    lockfile: crate::cli_args::LockfileArgs,
+    lockfile: crate::cli_args::HiddenLockfileArgs,
     network: crate::cli_args::NetworkArgs,
     virtual_store: crate::cli_args::VirtualStoreArgs,
 ) -> miette::Result<()> {
@@ -148,7 +148,7 @@ async fn run_global_inner(
     options: GlobalAddOptions,
     layout: &crate::commands::global::GlobalLayout,
     install_dir: &std::path::Path,
-    lockfile: crate::cli_args::LockfileArgs,
+    lockfile: crate::cli_args::HiddenLockfileArgs,
     network: crate::cli_args::NetworkArgs,
     virtual_store: crate::cli_args::VirtualStoreArgs,
     replaced_bins: &mut Vec<aube_linker::SavedBinShim>,

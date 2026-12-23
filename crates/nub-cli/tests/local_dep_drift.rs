@@ -894,6 +894,49 @@ fn a_filtered_frozen_install_checks_only_its_members_archives() {
     fixture.succeeds("app", &["install", "--frozen-lockfile", "--filter", "a"]);
 }
 
+/// An archive for another platform is installed where something requires it. What an
+/// install leaves out requires nothing: a project that only has the archive as an
+/// optional dependency goes without it, and a frozen install passes it rebuilt.
+#[test]
+fn an_archive_for_another_platform_that_only_the_left_out_part_requires_is_left_alone() {
+    let other = if cfg!(windows) { "linux" } else { "win32" };
+    let fixture = Fixture::new();
+    fixture.write(
+        "app/package.json",
+        r#"{"name":"app","version":"1.0.0","private":true,"workspaces":["packages/*"]}"#,
+    );
+    for (project, section) in [("a", "optionalDependencies"), ("b", "devDependencies")] {
+        fixture.write(
+            &format!("app/packages/{project}/package.json"),
+            &format!(
+                r#"{{"name":"{project}","version":"1.0.0","{section}":{{"dep":"file:../../dep.tgz"}}}}"#
+            ),
+        );
+    }
+    fixture.write(
+        "dep/package.json",
+        &format!(r#"{{"name":"dep","version":"1.0.0","os":["{other}"]}}"#),
+    );
+    let archive = fixture.root.join("app/dep.tgz");
+    std::fs::write(&archive, fixture.pack("module.exports = 'QZ'\n")).unwrap();
+    fixture.succeeds("app", &["install"]);
+    let linked = |project: &str| {
+        let dep = format!("app/packages/{project}/node_modules/dep/index.js");
+        fixture.root.join(dep).is_file()
+    };
+    assert!(linked("a") && linked("b"), "`b` requires the archive");
+
+    fixture.rebuild("app/dep.tgz", &fixture.pack("module.exports = 'ZQ'\n"));
+    fixture.frozen_refuses();
+    for selection in [&["--filter", "a"][..], &["--prod"]] {
+        fixture.succeeds(
+            "app",
+            &[&["install", "--frozen-lockfile"], selection].concat(),
+        );
+        assert!(!linked("a"), "{selection:?} linked the archive");
+    }
+}
+
 /// Every install of a Yarn 1 project is a frozen one, since Nub doesn't write
 /// `yarn.lock`. Yarn too checks the archive against the lockfile in each install.
 #[test]

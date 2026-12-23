@@ -71,7 +71,6 @@ use std::sync::OnceLock;
 use anyhow::Result;
 use aube::commands::audit::FixMode;
 use aube_lockfile::LockfileKind;
-use aube_workspace::selector::EffectiveFilter;
 
 use super::publish_family::{Parsed, separate_value_flags, verb_cli};
 use super::{VerbSpec, present, stub_error};
@@ -114,87 +113,35 @@ pub(crate) fn run_verb(
 //
 // Thin usage-rs roots: the engine's own `Args` struct (flattened, so flags and
 // help stay byte-compatible with upstream), plus `-C/--dir` (aube's global)
-// and `FilterFlags` on the verbs whose engine `run` takes an
+// and `WorkspaceFilterFlags` on the verbs whose engine `run` takes an
 // `EffectiveFilter`. Doc comments here become `--help` text — keep them
 // engine-neutral. The command NAME is the spelling the user typed; see
 // `publish_family`'s module doc for how the runtime identity is published.
 
-// The workspace-scope globals aube hangs on its top-level `Cli`, re-homed
-// per-verb (nub's engine verbs bypass nub's own top-level parser). Mirrors
-// `vendor/aube/crates/aube/src/lib.rs::Cli` + `startup.rs::
-// compute_effective_filter`. aube's global `--workspace-root` spelling is
-// deliberately absent: it would collide with `outdated`'s own
-// `-w/--workspace-root`, and root inclusion is reachable via
-// `--include-workspace-root`. (Plain `//` comments: a rustdoc comment on a
-// flattened `Args` struct becomes the command's `--help` about-text.)
-#[derive(Debug, usage_rs::Args)]
-struct FilterFlags {
-    /// Scope to workspace packages matching PATTERN (repeatable).
-    ///
-    /// Supports exact names, globs (`@scope/*`), paths (`./packages/api`),
-    /// graph selectors (`pkg...`, `...pkg`), git-ref selectors
-    /// (`[origin/main]`), and exclusions (`!pkg`).
-    #[usage(short = 'F', long, value_name = "PATTERN")]
-    filter: Vec<String>,
-
-    /// Run across every workspace package (same as `--filter=*`).
-    #[usage(short = 'r', long)]
-    recursive: bool,
-
-    /// Production-only variant of `--filter`: graph walks skip
-    /// devDependencies.
-    #[usage(long, value_name = "PATTERN")]
-    filter_prod: Vec<String>,
-
-    /// Error when a workspace selector matches no packages (default: warn
-    /// and exit 0).
-    #[usage(long)]
-    fail_if_no_match: bool,
-
-    /// Include the workspace root alongside the selected packages.
-    #[usage(long)]
-    include_workspace_root: bool,
-}
-
-/// Mirror of `compute_effective_filter`: `-r` is sugar for `--filter=*`,
-/// no-op when an explicit `--filter`/`--filter-prod` already scopes the run.
-fn effective_filter(flags: &FilterFlags) -> EffectiveFilter {
-    let mut filters = flags.filter.clone();
-    let recursive = flags.recursive && filters.is_empty() && flags.filter_prod.is_empty();
-    if recursive {
-        filters.push("*".to_string());
-    }
-    EffectiveFilter {
-        filters,
-        filter_prods: flags.filter_prod.clone(),
-        fail_if_no_match: flags.fail_if_no_match,
-        include_workspace_root: flags.include_workspace_root,
-        recursive,
-    }
-}
-
 /// The family's wrapper shape, on top of the shared root stamper: the engine
 /// args, optionally the selector flags, and `-C/--dir`.
 macro_rules! info_cli {
-    ($name:ident, $spec:tt, $engine:ty) => {
+    ($(#[$($doc:tt)*])* $name:ident, $spec:tt, $engine:ty) => {
         crate::pm_engine::publish_family::verb_cli! {
+            $(#[$($doc)*])*
             $name, $spec, {
                 #[usage(flatten)]
                 args: $engine,
-                /// Change to directory before running.
+                /// Run as if started in this directory.
                 #[usage(short = 'C', long = "dir", value_name = "DIR")]
                 dir: Option<PathBuf>,
             }
         }
     };
-    ($name:ident, $spec:tt, $engine:ty, filter) => {
+    ($(#[$($doc:tt)*])* $name:ident, $spec:tt, $engine:ty, filter) => {
         crate::pm_engine::publish_family::verb_cli! {
+            $(#[$($doc)*])*
             $name, $spec, {
                 #[usage(flatten)]
                 args: $engine,
                 #[usage(flatten)]
-                filter: FilterFlags,
-                /// Change to directory before running.
+                filter: super::WorkspaceFilterFlags,
+                /// Run as if started in this directory.
                 #[usage(short = 'C', long = "dir", value_name = "DIR")]
                 dir: Option<PathBuf>,
             }
@@ -202,35 +149,50 @@ macro_rules! info_cli {
     };
 }
 
-info_cli!(ListCli, "nub list", aube::commands::list::ListArgs, filter);
-info_cli!(WhyCli, "nub why", aube::commands::why::WhyArgs, filter);
-info_cli!(
-    OutdatedCli,
-    "nub outdated",
-    aube::commands::outdated::OutdatedArgs,
-    filter
-);
-info_cli!(
-    QueryCli,
-    "nub query",
-    aube::commands::query::QueryArgs,
-    filter
-);
-info_cli!(AuditCli, "nub audit", aube::commands::audit::AuditArgs);
-info_cli!(
-    LicensesCli,
-    "nub licenses",
-    aube::commands::licenses::LicensesArgs
-);
-info_cli!(
-    DeprecationsCli,
-    "nub deprecations",
-    aube::commands::deprecations::DeprecationsArgs
-);
-info_cli!(ViewCli, "nub view", aube::commands::view::ViewArgs);
-info_cli!(CheckCli, "nub check", aube::commands::check::CheckArgs);
-info_cli!(BinCli, "nub bin", aube::commands::bin::BinArgs);
-info_cli!(RootCli, "nub root", aube::commands::root::RootArgs);
+info_cli! {
+    /// List the project's dependencies.
+    ListCli, "nub list", aube::commands::list::ListArgs, filter
+}
+info_cli! {
+    /// Show why a package is installed.
+    WhyCli, "nub why", aube::commands::why::WhyArgs, filter
+}
+info_cli! {
+    /// List dependencies that have a newer version.
+    OutdatedCli, "nub outdated", aube::commands::outdated::OutdatedArgs, filter
+}
+info_cli! {
+    /// Find packages in the dependency graph with a selector.
+    QueryCli, "nub query", aube::commands::query::QueryArgs, filter
+}
+info_cli! {
+    /// Check dependencies for known vulnerabilities.
+    AuditCli, "nub audit", aube::commands::audit::AuditArgs
+}
+info_cli! {
+    /// List the licenses of dependencies.
+    LicensesCli, "nub licenses", aube::commands::licenses::LicensesArgs
+}
+info_cli! {
+    /// List deprecated dependencies.
+    DeprecationsCli, "nub deprecations", aube::commands::deprecations::DeprecationsArgs
+}
+info_cli! {
+    /// Show a package's registry metadata.
+    ViewCli, "nub view", aube::commands::view::ViewArgs
+}
+info_cli! {
+    /// Check that every installed package can resolve its dependencies.
+    CheckCli, "nub check", aube::commands::check::CheckArgs
+}
+info_cli! {
+    /// Print the project's `node_modules/.bin` directory.
+    BinCli, "nub bin", aube::commands::bin::BinArgs
+}
+info_cli! {
+    /// Print the project's `node_modules` directory.
+    RootCli, "nub root", aube::commands::root::RootArgs
+}
 
 // `peers` is the family's one subcommand-bearing engine type, and usage
 // refuses to flatten a group that declares subcommands (the parent's tables
@@ -238,10 +200,11 @@ info_cli!(RootCli, "nub root", aube::commands::root::RootArgs);
 // rebuilds `PeersArgs` at dispatch, so the flag surface still comes from
 // upstream.
 verb_cli! {
+    /// Check that every peer dependency is satisfied.
     PeersCli, "nub peers", {
         #[usage(subcommand)]
         command: aube::commands::peers::PeersCommand,
-        /// Change to directory before running.
+        /// Run as if started in this directory.
         #[usage(short = 'C', long = "dir", value_name = "DIR", global)]
         dir: Option<PathBuf>,
     }
@@ -284,7 +247,7 @@ fn run_list(typed: &str, args: &[String], force_long: bool) -> Result<i32> {
     } else {
         super::engine_session_quiet(cli.dir.as_deref())?
     };
-    let filter = effective_filter(&cli.filter);
+    let filter = cli.filter.effective_filter();
     finish(
         session
             .runtime
@@ -298,7 +261,7 @@ fn run_why(typed: &str, args: &[String]) -> Result<i32> {
         Parsed::Exit(code) => return Ok(code),
     };
     let session = super::engine_session_quiet(cli.dir.as_deref())?;
-    let filter = effective_filter(&cli.filter);
+    let filter = cli.filter.effective_filter();
     finish(
         session
             .runtime
@@ -316,7 +279,7 @@ fn run_outdated(typed: &str, args: &[String]) -> Result<i32> {
     } else {
         super::engine_session_quiet(cli.dir.as_deref())?
     };
-    let filter = effective_filter(&cli.filter);
+    let filter = cli.filter.effective_filter();
     finish_code(
         session
             .runtime
@@ -330,7 +293,7 @@ fn run_query(typed: &str, args: &[String]) -> Result<i32> {
         Parsed::Exit(code) => return Ok(code),
     };
     let session = super::engine_session_quiet(cli.dir.as_deref())?;
-    let filter = effective_filter(&cli.filter);
+    let filter = cli.filter.effective_filter();
     finish(
         session
             .runtime
@@ -620,28 +583,6 @@ mod tests {
             matches!(bad, Parsed::Exit(code) if code != 0),
             "an unknown subcommand positional must stay a usage error"
         );
-    }
-
-    #[test]
-    fn effective_filter_mirrors_the_engine_compute() {
-        let flags = |recursive, filter: &[&str], prod: &[&str]| FilterFlags {
-            filter: filter.iter().map(|s| s.to_string()).collect(),
-            recursive,
-            filter_prod: prod.iter().map(|s| s.to_string()).collect(),
-            fail_if_no_match: false,
-            include_workspace_root: false,
-        };
-        // `-r` alone is `--filter=*`.
-        assert_eq!(effective_filter(&flags(true, &[], &[])).filters, ["*"]);
-        // An explicit selector wins; `-r` becomes a no-op.
-        assert_eq!(
-            effective_filter(&flags(true, &["app"], &[])).filters,
-            ["app"]
-        );
-        // `--filter-prod` alone also suppresses the wildcard.
-        let f = effective_filter(&flags(true, &[], &["lib"]));
-        assert!(f.filters.is_empty());
-        assert_eq!(f.filter_prods, ["lib"]);
     }
 
     /// Every wired verb's rendered help is fully engine-brand-free under the

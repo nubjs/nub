@@ -29,21 +29,21 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, usage_rs::Args)]
 pub struct PatchArgs {
-    /// Package spec, `<name>@<version>`.
+    /// Installed package to patch, such as `react@19.2.0`.
     ///
     /// The package must already be installed in `node_modules` (aube
     /// copies the files install linked, not a fresh registry download,
     /// so the layout matches what install would later patch).
     pub package: String,
 
-    /// Directory to extract the writable copy into.
+    /// Directory to extract into. Defaults to a temporary one.
     ///
     /// When omitted, `aube` picks a fresh temp dir under the system
     /// tmpdir.
     #[usage(long, value_name = "DIR")]
     pub edit_dir: Option<PathBuf>,
 
-    /// Ignore any existing patch entry for this package.
+    /// Start from the original files, without the package's current patch.
     ///
     /// Starts the edit copy from the package's original files instead
     /// of applying the existing patch first, so the committed patch

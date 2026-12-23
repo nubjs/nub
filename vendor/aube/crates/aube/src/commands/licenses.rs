@@ -47,23 +47,23 @@ pub struct LicensesArgs {
     #[usage(arg, choices("ls"), hide)]
     pub subcommand: Option<String>,
 
-    /// Show only devDependencies
+    /// List only `devDependencies`.
     #[usage(short = 'D', long, conflicts = "--prod")]
     pub dev: bool,
 
-    /// Emit a JSON array keyed by package instead of the default table
+    /// Print JSON.
     #[usage(long)]
     pub json: bool,
 
-    /// Include the resolved path on disk for each package
+    /// Also show each package's path.
     #[usage(long)]
     pub long: bool,
 
-    /// Show only production dependencies (skip devDependencies)
+    /// Skip `devDependencies`.
     #[usage(short = 'P', long, long = "production", conflicts = "--dev")]
     pub prod: bool,
     #[usage(flatten)]
-    pub network: crate::cli_args::NetworkArgs,
+    pub network: crate::cli_args::HiddenNetworkArgs,
 }
 
 #[derive(Debug, Serialize)]

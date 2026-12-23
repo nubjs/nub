@@ -562,6 +562,10 @@ fn tmpdir() -> PathBuf {
         SEQ.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&dir).unwrap();
+    // macOS's temp dir is a link, `/var` to `/private/var`, and Nub prints and records
+    // real paths. Not on Windows, where a real path starts with `\\?\`.
+    #[cfg(unix)]
+    let dir = dir.canonicalize().unwrap();
     dir
 }
 
@@ -3093,6 +3097,17 @@ fn a_login_in_a_locked_address_does_not_make_it_another_address() {
     assert_eq!(project.load("dep"), "dep");
 }
 
+/// The version of `loglevel` beside the package at `from` in the store, where that
+/// package's import finds it.
+fn loglevel_beside(project: &Project, from: &str) -> Option<String> {
+    let package = project.dir.join("node_modules").join(from);
+    let package = std::fs::canonicalize(package).unwrap();
+    let linked = package.parent().unwrap().join("loglevel/package.json");
+    let manifest = std::fs::read_to_string(linked).ok()?;
+    let manifest: Value = serde_json::from_str(&manifest).unwrap();
+    Some(manifest["version"].as_str().unwrap().to_string())
+}
+
 /// `loglevel-plugin-prefix` imports `loglevel` and names it nowhere, which the
 /// compatibility database makes up for. No package manager knows of that link, so no
 /// lockfile gets it, and every install makes it, whoever wrote the lockfile.
@@ -3121,15 +3136,7 @@ fn a_link_from_the_compatibility_database_is_in_the_tree_and_in_no_lockfile() {
         },
     ]);
     let specs = ["loglevel-plugin-prefix@0.8.4", "loglevel@1.9.2"];
-    // What lies beside the package in the store, where its import finds it.
-    let linked = |project: &Project, from: &str| {
-        let package = project.dir.join("node_modules").join(from);
-        let package = std::fs::canonicalize(package).unwrap();
-        let linked = package.parent().unwrap().join("loglevel/package.json");
-        let manifest = std::fs::read_to_string(linked).ok()?;
-        let manifest: Value = serde_json::from_str(&manifest).unwrap();
-        Some(manifest["version"].as_str().unwrap().to_string())
-    };
+    let linked = loglevel_beside;
     let prefix = "loglevel-plugin-prefix";
 
     for (manager, lockfile) in [
@@ -3215,6 +3222,70 @@ fn a_link_from_the_compatibility_database_is_in_the_tree_and_in_no_lockfile() {
         .join(prefix)
         .join("node_modules");
     assert!(!copies.exists());
+}
+
+/// An install names its entries in the shared store while the downloads run, and links
+/// them once more when they are done. A `loglevel` that only another platform installs is
+/// a provider for neither pass. Were it one for the first, the second would put its link
+/// into the entry that a project without any `loglevel` uses.
+#[test]
+fn a_package_for_another_platform_gets_no_link_from_the_compatibility_database() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "loglevel-plugin-prefix@0.8.4",
+            ..Default::default()
+        },
+        Package {
+            spec: "loglevel@1.9.2",
+            os: &["aix"],
+            ..Default::default()
+        },
+        Package {
+            spec: "loglevel@1.8.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "holder@1.0.0",
+            dependencies: &["loglevel-plugin-prefix@0.8.4", "loglevel@1.8.0"],
+            ..Default::default()
+        },
+    ]);
+    let prefix = "loglevel-plugin-prefix";
+    let manifest = |dependencies: &[&str], optional: &[&str]| {
+        let manifest = json!({
+            "name": "app", "version": "1.0.0",
+            "dependencies": ranges(dependencies),
+            "optionalDependencies": ranges(optional),
+        });
+        manifest.to_string()
+    };
+    for shared_store in [true, false] {
+        let install = |project: &Project, args: &[&str]| match shared_store {
+            true => project.nub_shared_store(args),
+            false => drop(project.nub(args)),
+        };
+        let without = registry.project();
+        without.write(
+            "package.json",
+            &manifest(&["loglevel-plugin-prefix@0.8.4"], &[]),
+        );
+        let with = registry.project();
+        let dependencies = ["loglevel-plugin-prefix@0.8.4", "holder@1.0.0"];
+        with.write(
+            "package.json",
+            &manifest(&dependencies, &["loglevel@1.9.2"]),
+        );
+
+        install(&with, &["install", "--no-frozen-lockfile"]);
+        let locked = with.read("nub.lock");
+        assert!(locked.contains("loglevel@1.9.2"), "{locked}");
+        let found = loglevel_beside(&with, prefix);
+        assert_eq!(found.as_deref(), Some("1.8.0"), "shared: {shared_store}");
+
+        install(&without, &["install", "--no-frozen-lockfile"]);
+        let found = loglevel_beside(&without, prefix);
+        assert_eq!(found, None, "shared: {shared_store}");
+    }
 }
 
 /// A yarn.lock written before Yarn 1.10 records no `integrity`, and Yarn 1
@@ -4341,6 +4412,35 @@ fn a_yarn_1_lockfile_missing_an_entry_gets_it_from_the_registry() {
         pnpm.contains(&registry.integrity["child@1.0.0"]),
         "no child@1.0.0 in\n{pnpm}"
     );
+}
+
+/// That resolve holds to the release age `nub import` is given.
+#[test]
+fn import_fills_a_yarn_1_lockfile_within_the_release_age() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "parent@1.0.0",
+            dependencies: &["child@1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "child@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    let manifest = json!({
+        "name": "app", "version": "1.0.0", "private": true,
+        "dependencies": ranges(&["parent@1.0.0"]),
+    });
+    let project = registry.yarn_project(manifest, &["parent@1.0.0"]);
+    let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+    project.write(".npmrc", &format!("{npmrc}minimumReleaseAgeStrict=true\n"));
+    // A century: the registry dates every package 2020.
+    let import = ["import", "--minimum-release-age", "5200w"];
+    let stderr = project.nub_fails(&import);
+    assert!(stderr.contains("child@1.0.0"), "{stderr}");
+    let exempt = ["--minimum-release-age-exclude", "child"];
+    project.nub(&[&import[..], &exempt].concat());
 }
 
 /// npm installs a workspace member's package without a dependency that has no entry,
@@ -14197,6 +14297,7 @@ fn a_command_that_keeps_a_younger_version_changes_nothing() {
         assert!(stderr.contains("fresh@1.1.0, published"), "{stderr}");
         assert_eq!(files.map(|file| project.read(file)), before, "{args:?}");
         assert!(!project.dir.join("node_modules/old").exists(), "{args:?}");
+        project.nub(&[args, &["--trust-lockfile"]].concat());
     }
     for args in [&["update", "fresh"][..], &["update"], &["remove", "fresh"]] {
         let project = registry.locked_unchecked("pnpm@11.29.1", ONE_DAY, &["fresh", "old"]);
@@ -16209,6 +16310,61 @@ fn a_dependency_loads_its_own_package_beside_an_alias_of_the_same_name() {
         let needed = install(manager, &project, &both);
         assert_eq!(needed, later, "{manager:?}, added later");
         assert_eq!(project.load("aliases"), "other", "{manager:?}");
+    }
+}
+
+/// An override changes what a project's own dependency is without a word in the manifest's
+/// range.
+#[test]
+fn a_projects_own_dependency_follows_its_override() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "core@1.1.0",
+            source: "module.exports = 'core';",
+            ..Default::default()
+        },
+        Package {
+            spec: "other@1.5.0",
+            source: "module.exports = 'other';",
+            ..Default::default()
+        },
+        Package {
+            spec: "third@1.7.0",
+            source: "module.exports = 'third';",
+            ..Default::default()
+        },
+    ]);
+    let dependencies = json!({ "core": "^1.0.0" });
+    for (manager, lockfile) in [("bun@1.5.0", "bun.lock"), ("nub@0.12.0", "nub.lock")] {
+        for asks in ["core", "./member"] {
+            let project = registry.project();
+            for (overrides, wanted) in [
+                (json!({}), "core"),
+                (json!({ "core": "npm:other@^1.0.0" }), "other"),
+                (json!({ "core": "npm:third@^1.0.0" }), "third"),
+                (json!({}), "core"),
+            ] {
+                let case = format!("{manager}, {asks} under {overrides}");
+                let mut root = json!({ "name": "app", "version": "1.0.0", "private": true,
+                    "packageManager": manager, "overrides": overrides });
+                if asks == "core" {
+                    root["dependencies"] = dependencies.clone();
+                } else {
+                    root["workspaces"] = json!(["member"]);
+                    let member = json!({ "name": "member", "version": "1.0.0",
+                        "dependencies": dependencies });
+                    project.write("member/package.json", &member.to_string());
+                    project.write("member/index.js", "module.exports = require('core');");
+                }
+                project.write("package.json", &root.to_string());
+                project.nub_outside_ci(&["install"]);
+                assert_eq!(project.load(asks), wanted, "{case}");
+                let locked = project.read(lockfile);
+                project.nub(&["install", "--frozen-lockfile"]);
+                assert_eq!(project.load(asks), wanted, "{case}, frozen");
+                assert_eq!(project.read(lockfile), locked, "{case}");
+            }
+        }
     }
 }
 

@@ -5,10 +5,9 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, usage_rs::Args)]
 pub struct UnlinkArgs {
-    /// Package name to unlink (omit to unlink all linked dependencies)
+    /// Package to unlink. Defaults to every linked package.
     pub package: Option<String>,
-    /// Operate on the global link registry instead of the current
-    /// project.
+    /// Remove a package from the global link registry, this one by default.
     ///
     /// `aube unlink -g` removes the current package's entry from the
     /// `global-links` directory under the cache directory;

@@ -29,7 +29,7 @@ The token that is sent is always the one of the registry the package goes to.
 
 `unpublish` takes the project's own package from the registry it is published to, as npm and pnpm 10 do. pnpm 11 and 12 read only `.npmrc` there. With `--registry`, Nub takes it from the registry that is named, so that a version published to the wrong place can be removed. `dist-tag` and `deprecate` read `publishConfig` in no tool.
 
-A `registry` that is empty or isn't an address stops `publish` and `unpublish`, dry runs included, unless `--registry` or `publishConfig` names another. The usual cause is `registry=${VAR}` with the variable missing, and npm and pnpm stop there too. What reads from it, such as an install, stops as well, except in a Bun or Yarn 1 project, where it asks npm's registry as those tools do. An empty `@acme:registry` only takes back the one of an earlier file, as in npm.
+A `registry` that is empty or isn't an address stops `publish` and `unpublish`, dry runs included, unless `--registry` or `publishConfig` names another. The usual cause is `registry=${VAR}` with the variable missing, and npm and pnpm stop there too. What reads from it, such as an install, stops as well, except in a Bun or Yarn 1 project, where it asks npm's registry as those tools do. What changes something there, such as `dist-tag add`, `deprecate` or `token revoke`, and `login`, stops in those too. An empty `@acme:registry` only takes back the one of an earlier file, as in npm.
 
 ## The dist-tag
 

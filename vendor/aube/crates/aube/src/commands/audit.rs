@@ -52,40 +52,39 @@ Examples:
 
 #[derive(Debug, usage_rs::Args)]
 pub struct AuditArgs {
-    /// Only print advisories at or above this severity.
+    /// Lowest severity to report.
     ///
     /// One of: `info`, `low`, `moderate`, `high`, `critical`.
     /// Defaults to `audit.level` (or legacy `auditLevel`), then `low`.
-    #[usage(long, value_enum)]
+    #[usage(long, value_name = "LEVEL", value_enum)]
     pub audit_level: Option<Severity>,
 
-    /// Only audit `devDependencies`.
+    /// Check only `devDependencies`.
     #[usage(short = 'D', long, conflicts = "--prod")]
     pub dev: bool,
 
-    /// Fix advisories.
+    /// Fix vulnerable packages, with overrides or a lockfile update.
     ///
     /// Bare `--fix` writes overrides where the project's package manager reads
     /// them; `--fix=update` refreshes the lockfile without writing overrides.
-    #[usage(long, value_enum, default_missing = "override")]
+    #[usage(long, value_name = "HOW", value_enum, default_missing = "override")]
     pub fix: Option<FixMode>,
 
-    /// Drop advisories whose ID matches one of these values.
+    /// Leave out this advisory, by npm or GitHub ID.
     ///
-    /// Matches against the numeric npm advisory `id`,
-    /// `github_advisory_id` (`GHSA-…`), and any entry in `cves[]`
-    /// (case-insensitive). Repeatable; comma-separated values are also
-    /// accepted.
+    /// Takes npm's number or a `GHSA-…` ID, and a `CVE-…` ID where the
+    /// registry sends one. Repeat it or separate IDs with commas to leave out
+    /// more.
     #[usage(long, value_name = "ID", delimiter = ',')]
     pub ignore: Vec<String>,
 
-    /// Use exit code 0 if the registry responds with an error.
+    /// Succeed when the registry returns an error.
     ///
     /// Useful when audit checks run in CI and the registry has a hiccup.
     #[usage(long)]
     pub ignore_registry_errors: bool,
 
-    /// Drop advisories that have no non-vulnerable upgrade.
+    /// Leave out advisories that have no fixed version.
     ///
     /// Filters out advisories for which no non-vulnerable version is
     /// available in the package's packument. Same "best non-vulnerable"
@@ -94,11 +93,11 @@ pub struct AuditArgs {
     #[usage(long)]
     pub ignore_unfixable: bool,
 
-    /// Pick which advisories to fix interactively.
+    /// Choose which advisories to fix from a list.
     #[usage(short = 'i', long)]
     pub interactive: bool,
 
-    /// Emit the report as JSON (pnpm-compatible shape) instead of a table.
+    /// Print JSON.
     #[usage(long)]
     pub json: bool,
 
@@ -106,7 +105,7 @@ pub struct AuditArgs {
     #[usage(long)]
     pub no_optional: bool,
 
-    /// Only audit `dependencies` and `optionalDependencies`.
+    /// Skip `devDependencies`.
     #[usage(short = 'P', long, long = "production", conflicts = "--dev")]
     pub prod: bool,
     #[usage(flatten)]

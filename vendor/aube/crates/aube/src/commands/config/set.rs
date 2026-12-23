@@ -6,17 +6,17 @@ use miette::miette;
 
 #[derive(Debug, usage_rs::Args)]
 pub struct SetArgs {
-    /// Setting key (canonical name or `.npmrc` alias).
+    /// Setting to write.
     pub key: String,
 
-    /// Value to write. Stored verbatim after `key=`.
+    /// Value to write.
     pub value: String,
 
-    /// Use the user configuration instead of the project configuration.
+    /// Change your user settings instead of the project's.
     #[usage(short = 'g', long, conflicts = "--local")]
     pub global: bool,
 
-    /// Use the project configuration (the default).
+    /// Change the project's settings (the default, except for credentials).
     #[usage(long, conflicts = "--global")]
     pub local: bool,
 }
