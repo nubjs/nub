@@ -530,7 +530,7 @@ fn write_project_workspace_yaml_into_scratch(
 ) -> miette::Result<()> {
     let dir = crate::dirs::find_workspace_yaml_root(root).unwrap_or_else(|| root.to_path_buf());
     let mut config = aube_manifest::workspace::load_raw(&dir)
-        .into_diagnostic()
+        .map_err(miette::Report::new)
         .wrap_err("failed to load workspace config")?;
     config.retain(|key, _| {
         matches!(key.as_str(), "catalog" | "catalogs")

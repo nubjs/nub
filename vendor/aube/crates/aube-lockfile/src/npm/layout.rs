@@ -1,4 +1,4 @@
-use crate::{DirectDep, Error, LocalSource, LockedPackage, LockfileGraph, LockfileKind};
+use crate::{DirectDep, Error, LocalSource, LockedPackage, LockfileGraph};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 
@@ -423,16 +423,15 @@ pub(crate) fn canonical_child<V>(
 }
 
 /// Stop at a dependency the file would leave out because the writer finds no package
-/// for it in `canonical`, by the rule a reader's hole goes by: an install would miss the
-/// package without a word.
+/// for it in `canonical`: an install would miss the package without a word. So it would
+/// one that only a workspace member leads to, which npm's own lockfiles may lack.
 pub(crate) fn check_edges(
     path: &Path,
     graph: &LockfileGraph,
-    kind: LockfileKind,
     canonical: &BTreeMap<String, &LockedPackage>,
 ) -> Result<(), Error> {
     let has_entry = |name: &str, tail: &str| canonical_child(canonical, name, tail).is_some();
-    let missing = graph.required_edges_without_entry(kind, has_entry);
+    let missing = graph.required_edges_without_entry(false, has_entry);
     let Some((dep_path, name, tail)) = missing.first() else {
         return Ok(());
     };

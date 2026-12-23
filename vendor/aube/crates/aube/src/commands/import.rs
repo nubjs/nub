@@ -1,4 +1,4 @@
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 
 #[derive(Debug, usage_rs::Args)]
 pub struct ImportArgs {
@@ -80,7 +80,7 @@ pub async fn run(args: ImportArgs) -> miette::Result<()> {
 
     let pkg_count = graph.packages.len();
     aube_lockfile::write_lockfile(&cwd, &graph, &manifest)
-        .into_diagnostic()
+        .map_err(miette::Report::new)
         .wrap_err_with(|| format!("failed to write {aube_lock_name}"))?;
 
     eprintln!(

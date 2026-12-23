@@ -1,4 +1,4 @@
-use miette::{IntoDiagnostic, WrapErr, miette};
+use miette::{WrapErr, miette};
 use std::path::Path;
 
 /// Reject empty values for the allow-build flag with pnpm's
@@ -100,12 +100,12 @@ pub(super) fn apply_allow_build_flags(cwd: &Path, values: &[String]) -> miette::
     let as_owned = |names: Vec<&str>| names.into_iter().map(str::to_string).collect::<Vec<_>>();
     if !allowed.is_empty() {
         aube_manifest::workspace::add_to_allow_builds(cwd, &as_owned(allowed))
-            .into_diagnostic()
+            .map_err(miette::Report::new)
             .wrap_err("failed to write --allow-build entries")?;
     }
     if !denied.is_empty() {
         aube_manifest::workspace::set_allow_builds(cwd, &as_owned(denied), false)
-            .into_diagnostic()
+            .map_err(miette::Report::new)
             .wrap_err("failed to write --allow-build entries")?;
     }
     Ok(())
@@ -145,7 +145,7 @@ fn recorded_denials(cwd: &Path) -> miette::Result<std::collections::BTreeSet<Str
 /// to the project's `allowBuilds` map, overwriting any prior value.
 pub(super) fn apply_deny_build_flags(cwd: &Path, names: &[String]) -> miette::Result<()> {
     aube_manifest::workspace::set_allow_builds(cwd, names, false)
-        .into_diagnostic()
+        .map_err(miette::Report::new)
         .wrap_err("failed to write --deny-build entries")?;
     Ok(())
 }

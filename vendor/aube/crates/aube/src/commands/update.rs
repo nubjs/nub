@@ -1164,27 +1164,31 @@ impl<'a> Update<'a> {
             manifests.push((project.importer.clone(), project.asks.clone()));
         }
         // Every other importer is carried over as locked (see
-        // `carry_over_other_importers`), but for two kinds, which resolve here
+        // `carry_over_other_importers`), but for three kinds, which resolve here
         // with the rest of their trees still locked.
         //
-        // One binds a peer to a dependency of the root that moves: that was
-        // decided against the old version. `<indirect>@<spec>` is out of `reused`
-        // graph-wide, so a direct dependency such a project has on it is pinned to
-        // its locked version for this resolve, and its range restored afterwards.
+        // One has a package whose dependency the lockfile lacks: a copy of it can't be
+        // written, and a resolve adds the entry. One binds a peer to a dependency of
+        // the root that moves: that was decided against the old version.
+        // `<indirect>@<spec>` is out of `reused` graph-wide, so a direct dependency such
+        // a project has on it is pinned to its locked version for this resolve, and its
+        // range restored afterwards.
         let mut member_pins: Vec<(String, Vec<(String, String)>)> = Vec::new();
         let root_project = projects.iter().find(|project| project.importer == ".");
-        if let (Some(root), Some(locked), Some(reused)) =
-            (root_project, &self.lockfile, &mut reused)
-        {
-            let moving: BTreeSet<&str> = locked
-                .importers
-                .get(".")
-                .into_iter()
-                .flatten()
-                .filter(|dep| (root.unlocked)(&dep.name, &[]))
-                .map(|dep| dep.dep_path.as_str())
-                .collect();
-            for importer in unbind_peers_on_unlocked(locked, reused, &moving) {
+        if let (Some(locked), Some(reused)) = (&self.lockfile, &mut reused) {
+            let mut again = importers_lacking_an_entry(locked);
+            if let Some(root) = root_project {
+                let moving: BTreeSet<&str> = locked
+                    .importers
+                    .get(".")
+                    .into_iter()
+                    .flatten()
+                    .filter(|dep| (root.unlocked)(&dep.name, &[]))
+                    .map(|dep| dep.dep_path.as_str())
+                    .collect();
+                again.extend(unbind_peers_on_unlocked(locked, reused, &moving));
+            }
+            for importer in again {
                 if manifests.iter().any(|(updated, _)| *updated == importer) {
                     continue;
                 }
@@ -1202,7 +1206,7 @@ impl<'a> Update<'a> {
                 manifests.push((importer, manifest));
             }
         }
-        // The other asks for a catalog entry that changes, and moves with it.
+        // The third asks for a catalog entry that changes, and moves with it.
         let changing: BTreeSet<(&str, &str)> = projects
             .iter()
             .flat_map(|project| &project.catalog_targets)
@@ -1679,7 +1683,7 @@ pub(super) fn workspace_members(
 )> {
     let workspace_root = crate::dirs::find_workspace_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
     let workspace_packages = aube_workspace::find_workspace_packages(&workspace_root)
-        .into_diagnostic()
+        .map_err(miette::Report::new)
         .wrap_err("failed to discover workspace packages")?;
     let mut versions = HashMap::new();
     let mut dirs = BTreeMap::new();
@@ -2569,6 +2573,18 @@ fn expand_patterns(
         }
     }
     expanded
+}
+
+/// The projects with a package whose required dependency `locked` has no entry for.
+fn importers_lacking_an_entry(locked: &LockfileGraph) -> BTreeSet<String> {
+    let holes = locked.required_edges_without_entry(false, |_, _| true);
+    let holes: BTreeSet<&str> = holes.iter().map(|(owner, _, _)| owner.as_str()).collect();
+    let importers = locked.importers.keys().filter(|importer| {
+        !holes.is_empty()
+            && importer_packages(locked, importer, |_| true)
+                .any(|package| holes.contains(package.dep_path.as_str()))
+    });
+    importers.cloned().collect()
 }
 
 /// Drop, from `filtered`, every locked peer edge that points at a package the

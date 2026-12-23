@@ -4308,6 +4308,121 @@ fn a_switch_adds_an_entry_the_lockfile_lacks() {
     }
 }
 
+/// So does an update of another project, which copies what it leaves alone.
+#[test]
+fn an_update_adds_the_entry_another_projects_package_lacks() {
+    let package = |spec| Package {
+        spec,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        Package {
+            dependencies: &["child@1.0.0"],
+            source: "module.exports = require('child')",
+            ..package("parent@1.0.0")
+        },
+        Package {
+            source: "module.exports = 'child 1.0.0'",
+            ..package("child@1.0.0")
+        },
+        package("tool@1.0.0"),
+        package("tool@1.1.0"),
+    ]);
+    let root = registry.project();
+    let app = Project {
+        dir: root.dir.join("app"),
+        home: root.home.clone(),
+    };
+    let manifest = |tool: &str| {
+        let manifest = json!({
+            "name": "root", "version": "1.0.0", "private": true,
+            "packageManager": "npm@11.21.3", "workspaces": ["app"],
+            "dependencies": { "tool": tool },
+        });
+        root.write("package.json", &manifest.to_string());
+    };
+    manifest("1.0.0");
+    let dependencies = json!({ "parent": "1.0.0", "tool": "^1.0.0" });
+    let member = json!({ "name": "app", "version": "1.0.0", "dependencies": dependencies });
+    app.write("package.json", &member.to_string());
+    root.nub(&["install", "--lockfile-only"]);
+    let mut lock: Value = serde_json::from_str(&root.read("package-lock.json")).unwrap();
+    let packages = lock["packages"].as_object_mut().unwrap();
+    packages.retain(|path, _| !path.ends_with("node_modules/child"));
+    packages[""]["dependencies"]["tool"] = "^1.0.0".into();
+    root.write("package-lock.json", &lock.to_string());
+    manifest("^1.0.0");
+
+    root.nub_outside_ci(&["update", "tool"]);
+    let lock = root.read("package-lock.json");
+    assert!(lock.contains(&registry.integrity["child@1.0.0"]), "{lock}");
+    assert_eq!(app.load("parent"), "child 1.0.0");
+    let tool = |project: &Project| version_at(&found_from(&project.dir, "tool"));
+    assert_eq!([tool(&root), tool(&app)], ["1.1.0", "1.0.0"], "{lock}");
+}
+
+/// A lockfile that can't be written ends every command that writes one with the same code,
+/// help and exit status.
+#[test]
+fn a_lockfile_that_cannot_be_written_keeps_its_error_code() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "a@1.0.0",
+            dependencies: &["b@1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "b@1.0.0",
+            dependencies: &["a@2.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "a@2.0.0",
+            dependencies: &["b@2.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "b@2.0.0",
+            dependencies: &["a@1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "bun@1.5.0",
+            runs: true,
+            ..Default::default()
+        },
+    ]);
+    let commands: [(&str, &[&str], &[&str]); 6] = [
+        ("bun@1.5.0", &["a@1.0.0"], &["install"]),
+        ("bun@1.5.0", &["a@1.0.0"], &["install", "--lockfile-only"]),
+        ("bun@1.5.0", &[], &["add", "a@1.0.0"]),
+        ("bun@1.5.0", &["a@1.0.0"], &["dedupe"]),
+        ("bun@1.5.0", &["a@1.0.0"], &["update"]),
+        ("npm@11.21.3", &["a@1.0.0"], &["pm", "use", "bun@1.5.0"]),
+    ];
+    for (manager, dependencies, args) in commands {
+        let project = registry.project();
+        let manifest = json!({
+            "name": "app", "version": "1.0.0", "private": true,
+            "packageManager": manager, "dependencies": ranges(dependencies),
+        });
+        project.write("package.json", &manifest.to_string());
+        if manager.starts_with("npm") {
+            project.nub(&["install", "--lockfile-only"]);
+        }
+        let out = project.command(args).env("CI", "false").output();
+        let out = out.expect("spawn nub");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(95), "nub {args:?}:\n{stderr}");
+        for part in [
+            "ERR_NUB_LOCKFILE_DEPENDENCY_CYCLE",
+            "`overrides` in package.json",
+        ] {
+            assert!(stderr.contains(part), "nub {args:?}:\n{stderr}");
+        }
+    }
+}
+
 /// npm links a `file:` folder and installs its dependencies in it; the others copy it.
 /// A `link:` folder is a link to all of them but npm, which can't read one. A switched
 /// lockfile has each folder as a first install by the new package manager writes it.

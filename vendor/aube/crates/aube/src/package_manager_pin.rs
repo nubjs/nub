@@ -353,7 +353,7 @@ pub async fn record_pnpm_env_lockfile(
         &closure,
         &closure_manifest,
     )
-    .into_diagnostic()?;
+    .map_err(miette::Report::new)?;
     let main = aube_lockfile::pnpm::split_env_document(&content).1;
     let combined = aube_lockfile::pnpm::compose_with_env_document(&env, main);
     // As pnpm writes its lockfile: all of it or, when the rename is refused,
@@ -450,7 +450,10 @@ async fn resolve(
             accept_all: true,
             ..Default::default()
         });
-    let mut graph = resolver.resolve(manifest, None).await.into_diagnostic()?;
+    let mut graph = resolver
+        .resolve(manifest, None)
+        .await
+        .map_err(miette::Report::new)?;
     crate::commands::prepare_resolved_graph_for_lockfile_write(&mut graph);
     Ok(graph)
 }

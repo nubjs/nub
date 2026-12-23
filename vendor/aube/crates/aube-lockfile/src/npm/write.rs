@@ -407,7 +407,7 @@ pub(crate) fn render(
             .entry(super::canonical_key_from_dep_path(&pkg.dep_path))
             .or_insert(pkg);
     }
-    super::check_edges(path, graph, crate::LockfileKind::Npm, &canonical)?;
+    super::check_edges(path, graph, &canonical)?;
 
     // Resolve each workspace member's identity (name/version/peers).
     // A `LocalSource::Link` package exists only when the graph was

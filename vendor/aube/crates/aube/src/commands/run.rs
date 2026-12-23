@@ -1087,7 +1087,7 @@ pub(crate) fn load_manifest(cwd: &Path) -> miette::Result<PackageJson> {
 fn configure_script_settings_for_project(cwd: &Path) -> miette::Result<bool> {
     let files = crate::commands::FileSources::load(cwd);
     let (_, raw_workspace) = aube_manifest::workspace::load_both(cwd)
-        .into_diagnostic()
+        .map_err(miette::Report::new)
         .wrap_err("failed to load workspace config")?;
     let env_snapshot = aube_settings::values::capture_env();
     let ctx = files.ctx(&raw_workspace, &env_snapshot, &[]);

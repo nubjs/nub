@@ -244,7 +244,7 @@ pub(crate) fn write_and_log_lockfile(
         g
     };
     let written_path = aube_lockfile::write_lockfile_as(cwd, graph, manifest, kind)
-        .into_diagnostic()
+        .map_err(miette::Report::new)
         .wrap_err("failed to write lockfile")?;
     eprintln!(
         "Wrote {}",

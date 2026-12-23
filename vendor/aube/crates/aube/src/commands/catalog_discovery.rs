@@ -1,5 +1,5 @@
 use aube_util::NamedRegistries;
-use miette::{Context, IntoDiagnostic};
+use miette::Context;
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -19,7 +19,7 @@ pub(crate) use aube_manifest::catalogs::{CatalogMap, top_level_catalogs};
 /// any `catalog:` dep with `UnknownCatalog(Entry)`.
 pub(crate) fn discover_catalogs(project_root: &std::path::Path) -> miette::Result<CatalogMap> {
     aube_manifest::catalogs::discover_catalogs(project_root)
-        .into_diagnostic()
+        .map_err(miette::Report::new)
         .wrap_err("failed to load workspace config")
 }
 
@@ -29,7 +29,7 @@ pub(crate) fn discover_catalogs_for_install(
     project_root: &std::path::Path,
 ) -> miette::Result<CatalogMap> {
     let (catalogs, left_over) = aube_manifest::catalogs::discover(project_root)
-        .into_diagnostic()
+        .map_err(miette::Report::new)
         .wrap_err("failed to load workspace config")?;
     if let Some(dir) = left_over {
         tracing::warn!(

@@ -1,4 +1,4 @@
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 
@@ -88,7 +88,7 @@ async fn rebuild_with(
     };
     let files = crate::commands::FileSources::load(&cwd);
     let (workspace, raw_workspace) = aube_manifest::workspace::load_both(&cwd)
-        .into_diagnostic()
+        .map_err(miette::Report::new)
         .wrap_err("failed to load workspace config")?;
     let env_snapshot = aube_settings::values::capture_env();
     let settings_ctx = files.ctx(&raw_workspace, &env_snapshot, &[]);

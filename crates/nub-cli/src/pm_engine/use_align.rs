@@ -24,6 +24,8 @@ use aube_util::NamedRegistries;
 use aube_util::pkg::{NpmSpec, parse_npm_spec};
 use aube_util::url::is_same_registry;
 
+use super::present::carry;
+
 /// Nub's own lockfile name under nub identity (the two-mode model): the
 /// engine's canonical-lockfile slot under nub's own basename — `nub.lock`,
 /// whose format-agnostic `.lock` extension survives a future serialization
@@ -362,7 +364,7 @@ impl Alignment {
             return Ok(alignment);
         }
         let manifest = aube_manifest::PackageJson::from_path(&root.join("package.json"))
-            .map_err(|e| anyhow::anyhow!("{e}"))
+            .map_err(carry)
             .context("reading package.json for the lockfile conversion")?;
         let blank = locks_nothing(from);
         let mut graph = match parse_source_graph(from, source_kind(from), &manifest) {
@@ -376,9 +378,8 @@ impl Alignment {
             Err(e) => return Err(e),
         };
         if per_project {
-            let engine = |e| anyhow::anyhow!("{}", super::present::rewrite(&format!("{e:#}")));
             let missing =
-                aube::commands::install::projects_missing_from(root, &graph).map_err(engine)?;
+                aube::commands::install::projects_missing_from(root, &graph).map_err(carry)?;
             for dir in missing {
                 let plan = plan_alignment(&dir, target, berry)
                     .with_context(|| format!("in {}", shown(root, &dir)))?;
@@ -390,7 +391,7 @@ impl Alignment {
                 };
                 if converts && !locks_nothing(own) {
                     aube::commands::install::fold_project_lockfile(root, &dir, &mut graph)
-                        .map_err(engine)?;
+                        .map_err(carry)?;
                 }
                 before.add_lockfiles(&dir);
                 alignment.projects.push((dir, plan));
@@ -535,8 +536,8 @@ fn adapt_renamed(
     registries: &NamedRegistries,
 ) -> Result<Vec<&'static str>> {
     let (path, kind) = (dir.join(lockfile_name(target)), target_kind(target));
-    let manifest = aube_manifest::PackageJson::from_path(&dir.join("package.json"))
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let manifest =
+        aube_manifest::PackageJson::from_path(&dir.join("package.json")).map_err(carry)?;
     // A lockfile that is renamed goes on as it is, broken or not.
     let Ok(mut graph) = parse_source_graph(&path, kind, &manifest) else {
         return Ok(Vec::new());
@@ -548,8 +549,7 @@ fn adapt_renamed(
         changed.push("addresses");
     }
     let recorded = graph.overrides.clone();
-    aube::commands::install::record_overrides(&mut graph, kind, root, dir)
-        .map_err(|e| anyhow::anyhow!("{}", super::present::rewrite(&format!("{e:#}"))))?;
+    aube::commands::install::record_overrides(&mut graph, kind, root, dir).map_err(carry)?;
     if graph.overrides != recorded {
         changed.push("overrides");
     }
@@ -560,7 +560,7 @@ fn adapt_renamed(
     }
     if !changed.is_empty() {
         aube_lockfile::rewrite_lockfile_as(dir, &graph, &manifest, kind)
-            .map_err(|e| anyhow::anyhow!("{}", super::present::rewrite(&e.to_string())))
+            .map_err(carry)
             .with_context(|| format!("writing {}", shown(root, &path)))?;
     }
     Ok(changed)
@@ -603,14 +603,14 @@ fn git_directory_package(graph: &LockfileGraph) -> Option<String> {
 /// names a registry. No target gets a repository's root for a dependency that asks for a
 /// package in it by its workspace name.
 fn refuse_unconvertible(root: &Path, target: &str, graph: &LockfileGraph) -> Result<()> {
-    aube_resolver::refuse_locked_git_workspace_names(graph, root)?;
+    aube_resolver::refuse_locked_git_workspace_names(graph, root).map_err(carry)?;
     let registries = &aube_util::engine_context().named_registries;
     if let Some(pkg) = graph.undeclared_packages(registries).next() {
         let error = aube_registry::Error::MissingNamedRegistry {
             package: pkg.registry_name().to_string(),
             alias: pkg.named_registry().unwrap_or_default().to_string(),
         };
-        bail!("{error}");
+        return Err(carry(error));
     }
     if matches!(target, "pnpm" | "nub") {
         return Ok(());
@@ -657,8 +657,7 @@ pub(crate) fn refuse_unreadable_project(root: &Path, target: &str) -> Result<()>
         "yarn" => "yarn v1",
         _ => return Ok(()),
     };
-    let listed = aube_workspace::find_workspace_packages(root)
-        .map_err(|e| anyhow::anyhow!("{}", super::present::rewrite(&e.to_string())))?;
+    let listed = aube_workspace::find_workspace_packages(root).map_err(carry)?;
     const SHOWN: usize = 20;
     let ranges = unreadable_ranges(root, target, &listed);
     if ranges.is_empty() {
@@ -690,14 +689,12 @@ pub(crate) fn refuse_unreadable_project(root: &Path, target: &str) -> Result<()>
 fn refuse_for_yarn_1(root: &Path, listed: &[PathBuf]) -> Result<()> {
     const OTHERS: &str =
         "before `nub pm use yarn`, or pick another manager: nub pm use npm | pnpm | bun | nub.";
-    let engine = |e: String| anyhow::anyhow!("{}", super::present::rewrite(&e));
-    let patterns =
-        aube_manifest::workspace::workspace_patterns(root).map_err(|e| engine(e.to_string()))?;
+    let patterns = aube_manifest::workspace::workspace_patterns(root).map_err(carry)?;
     if patterns.iter().all(|it| matches!(it.as_str(), "." | "./")) {
         return Ok(());
     }
-    let manifest = aube_manifest::PackageJson::from_path(&root.join("package.json"))
-        .map_err(|e| engine(e.to_string()))?;
+    let manifest =
+        aube_manifest::PackageJson::from_path(&root.join("package.json")).map_err(carry)?;
     if manifest.extra.get("private") != Some(&true.into()) {
         bail!(
             "yarn v1 refuses a workspace whose root is not private. Add \"private\": true to \
@@ -705,8 +702,7 @@ fn refuse_for_yarn_1(root: &Path, listed: &[PathBuf]) -> Result<()> {
         );
     }
     let read = aube_manifest::workspace::yarn_1_patterns(&patterns);
-    let read = aube_workspace::packages_matching(root, &read, Default::default())
-        .map_err(|e| engine(e.to_string()))?;
+    let read = aube_workspace::packages_matching(root, &read, Default::default()).map_err(carry)?;
     let more: Vec<_> = read
         .iter()
         .filter(|dir| !listed.contains(dir))
@@ -781,7 +777,7 @@ fn parse_source_graph(
         LockfileKind::Yarn | LockfileKind::YarnBerry => aube_lockfile::yarn::parse(from, manifest),
         LockfileKind::Bun => aube_lockfile::bun::parse(from),
     }
-    .map_err(|e| anyhow::anyhow!("{}", super::present::rewrite(&e.to_string())))
+    .map_err(carry)
     .with_context(|| format!("parsing {}", from.display()))
 }
 
@@ -801,7 +797,7 @@ fn write_converted(
     target: &str,
 ) -> Result<PathBuf> {
     let manifest = aube_manifest::PackageJson::from_path(&root.join("package.json"))
-        .map_err(|e| anyhow::anyhow!("{e}"))
+        .map_err(carry)
         .context("reading package.json for the lockfile conversion")?;
     let to_kind = target_kind(target);
     super::backfill_imported_graph(&mut graph, from_kind, to_kind, root)?;
@@ -815,7 +811,7 @@ fn write_converted(
         graph
     };
     let written = aube_lockfile::write_lockfile_as(root, &graph, &manifest, to_kind)
-        .map_err(|e| anyhow::anyhow!("{}", super::present::rewrite(&e.to_string())))
+        .map_err(carry)
         .with_context(|| format!("writing {}", lockfile_name(target)))?;
     Ok(written)
 }

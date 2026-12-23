@@ -44,6 +44,37 @@ pub(crate) fn emit_report(report: &miette::Report) -> i32 {
     exit_code(report)
 }
 
+/// An engine error in a function that returns `anyhow`. As text it would lose its code,
+/// its help and its exit code, so it goes whole to [`carried`].
+pub(crate) fn carry(error: impl Into<miette::Report>) -> anyhow::Error {
+    Carried(error.into()).into()
+}
+
+#[derive(Debug)]
+struct Carried(miette::Report);
+
+impl std::fmt::Display for Carried {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&rewrite(&format!("{:#}", self.0)))
+    }
+}
+
+impl std::error::Error for Carried {}
+
+/// The engine error that [`carry`] took along, under the context it got on its way. Any
+/// other error comes back.
+pub(crate) fn carried(error: anyhow::Error) -> anyhow::Result<miette::Report> {
+    let context = error.chain().take_while(|it| !it.is::<Carried>());
+    let context: Vec<String> = context.map(ToString::to_string).collect();
+    let Carried(report) = error.downcast()?;
+    Ok(context.into_iter().rfold(report, miette::Report::wrap_err))
+}
+
+/// [`emit_report`] for a [`carried`] error.
+pub(crate) fn emit_error(error: anyhow::Error) -> anyhow::Result<i32> {
+    Ok(emit_report(&carried(error)?))
+}
+
 /// Resolve a report's exit code the way the engine's own `cli_main` does: a
 /// failed lifecycle script exits with the script's own code, anything else
 /// looks its `code()` up in `aube_codes::exit::EXIT_TABLE`, and no code or
@@ -494,5 +525,15 @@ mod tests {
             exit_code(&script.wrap_err("root postinstall script failed")),
             3
         );
+    }
+
+    #[test]
+    fn a_carried_error_keeps_its_code_and_its_context() {
+        let engine = miette::miette!(code = aube_codes::errors::ERR_AUBE_NO_LOCKFILE, "engine");
+        let error = carry(engine).context("inner").context("outer");
+        let report = carried(error).unwrap();
+        assert_eq!(format!("{report:#}"), "outer: inner: engine");
+        assert_eq!(exit_code(&report), 10);
+        assert!(carried(anyhow::anyhow!("nub's own").context("outer")).is_err());
     }
 }

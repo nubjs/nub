@@ -73,7 +73,7 @@ pub(crate) fn render(
             entries.entry(pkg.dep_path.clone()).or_insert(pkg);
         }
     }
-    crate::npm::check_edges(path, graph, crate::LockfileKind::Bun, &entries)?;
+    crate::npm::check_edges(path, graph, &entries)?;
 
     let name = manifest.name.clone().unwrap_or_default();
     let root = LockedPackage {

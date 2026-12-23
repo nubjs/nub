@@ -119,7 +119,7 @@ fn run_project(cwd: &Path, all: bool, packages: Vec<String>) -> miette::Result<V
         let entries = selected_entries(&ignored, &denied);
         let keys = dedupe(denied);
         let written = aube_manifest::workspace::set_allow_builds(cwd, &keys, false)
-            .into_diagnostic()
+            .map_err(miette::Report::new)
             .wrap_err("failed to update workspace yaml")?;
         let rel = written
             .strip_prefix(cwd)
@@ -172,7 +172,7 @@ fn run_project(cwd: &Path, all: bool, packages: Vec<String>) -> miette::Result<V
     }
 
     let written = aube_manifest::workspace::add_to_allow_builds(cwd, &approval_keys)
-        .into_diagnostic()
+        .map_err(miette::Report::new)
         .wrap_err("failed to update workspace yaml")?;
 
     let rel = written
@@ -268,7 +268,7 @@ fn run_global(args: ApproveBuildsArgs) -> miette::Result<()> {
     let mut written_dirs = 0usize;
     for (install_dir, approval_keys) in selected {
         let written = aube_manifest::workspace::add_to_allow_builds(&install_dir, &approval_keys)
-            .into_diagnostic()
+            .map_err(miette::Report::new)
             .wrap_err("failed to update global install workspace yaml")?;
         written_dirs += 1;
         approved += approval_keys.len();

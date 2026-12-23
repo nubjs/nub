@@ -10,7 +10,7 @@
 
 use aube_manifest::PackageJson;
 use aube_registry::config::{NpmConfig, normalize_registry_url_pub};
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -303,7 +303,7 @@ impl WorkspaceMembers {
             });
         };
         let member_dirs = aube_workspace::find_workspace_packages(&root)
-            .into_diagnostic()
+            .map_err(miette::Report::new)
             .wrap_err("failed to discover workspace packages")?;
         let mut versions: HashMap<String, Option<String>> = HashMap::new();
         for dir in std::iter::once(root.clone()).chain(member_dirs) {

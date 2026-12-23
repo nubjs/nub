@@ -1791,6 +1791,42 @@ fn test_write_filters_missing_canonical_deps() {
     );
 }
 
+/// npm installs a member's package without a dependency that its lockfile has no entry for,
+/// so such a file is read. Written, it would leave the dependency out of the package too.
+#[test]
+fn test_write_refuses_a_dependency_without_an_entry_below_any_project() {
+    let parent = LockedPackage {
+        name: "parent".to_string(),
+        version: "1.0.0".to_string(),
+        dep_path: "parent@1.0.0".to_string(),
+        dependencies: BTreeMap::from([("child".to_string(), "1.0.0".to_string())]),
+        ..Default::default()
+    };
+    let asks = DirectDep {
+        name: "parent".to_string(),
+        dep_path: "parent@1.0.0".to_string(),
+        dep_type: DepType::Production,
+        specifier: None,
+    };
+    for importer in [".", "app"] {
+        let mut graph = LockfileGraph::default();
+        let package = (parent.dep_path.clone(), parent.clone());
+        graph.packages.extend([package]);
+        graph.importers.insert(".".to_string(), Vec::new());
+        let row = (importer.to_string(), vec![asks.clone()]);
+        graph.importers.extend([row]);
+        let read = graph.check_required_entries(LockfileKind::Npm);
+        assert_eq!(read == DriftStatus::Fresh, importer == "app");
+        let out = tempfile::NamedTempFile::new().unwrap();
+        let error = write(out.path(), &graph, &test_manifest()).unwrap_err();
+        assert!(
+            matches!(&error, Error::MissingDependency { package, dependency, .. }
+                if package == "parent@1.0.0" && dependency == "child"),
+            "{importer}: {error}"
+        );
+    }
+}
+
 /// Regression for the shadow-nesting bug: if an intermediate
 /// ancestor carries the *wrong* version of a dep, Node's
 /// runtime walk stops there and never reaches a correct entry

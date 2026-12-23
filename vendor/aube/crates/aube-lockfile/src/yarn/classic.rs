@@ -1283,7 +1283,7 @@ pub(crate) fn render_classic(
     manifest: &aube_manifest::PackageJson,
 ) -> Result<String, Error> {
     let root = path.parent().unwrap_or_else(|| Path::new("."));
-    let canonical = super::canonical_packages(path, graph, crate::LockfileKind::Yarn)?;
+    let canonical = super::canonical_packages(path, graph)?;
 
     // The lookups yarn makes, from the projects down, and the entry that answers each. A
     // pattern has one version, so where two dependents got different ones the first

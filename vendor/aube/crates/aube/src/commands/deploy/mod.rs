@@ -64,7 +64,7 @@ mod staging;
 use crate::commands::install::{self, FrozenMode, InstallOptions};
 use aube_manifest::PackageJson;
 use filtering::{dep_selection_for_args, keep_dep_for_args};
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 use staging::{StagedDeploy, stage_one};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -573,7 +573,7 @@ fn seed_target_lockfile(
         .wrap_err("deploy: failed to re-read rewritten target package.json")?;
 
     aube_lockfile::write_lockfile_as(target, &subset, &target_manifest, kind)
-        .into_diagnostic()
+        .map_err(miette::Report::new)
         .wrap_err("deploy: failed to write subset lockfile into target")?;
     Ok(true)
 }

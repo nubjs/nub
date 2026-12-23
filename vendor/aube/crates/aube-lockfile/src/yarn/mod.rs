@@ -154,7 +154,6 @@ pub(super) fn discover_workspace_members(
 fn canonical_packages<'g>(
     path: &Path,
     graph: &'g LockfileGraph,
-    kind: crate::LockfileKind,
 ) -> Result<BTreeMap<String, &'g crate::LockedPackage>, Error> {
     let mut canonical = BTreeMap::new();
     for (dep_path, pkg) in &graph.packages {
@@ -164,7 +163,7 @@ fn canonical_packages<'g>(
         };
         canonical.entry(key).or_insert(pkg);
     }
-    crate::npm::check_edges(path, graph, kind, &canonical)?;
+    crate::npm::check_edges(path, graph, &canonical)?;
     Ok(canonical)
 }
 

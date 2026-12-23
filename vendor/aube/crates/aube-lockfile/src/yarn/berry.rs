@@ -1385,7 +1385,7 @@ pub(crate) fn render_berry(
     graph: &LockfileGraph,
     manifest: &aube_manifest::PackageJson,
 ) -> Result<String, Error> {
-    let canonical = super::canonical_packages(path, graph, crate::LockfileKind::YarnBerry)?;
+    let canonical = super::canonical_packages(path, graph)?;
 
     // Berry's `patch:` protocol keys resolutions by the concrete
     // `name@version`, but the declared patch keys may be ranges / `*` /

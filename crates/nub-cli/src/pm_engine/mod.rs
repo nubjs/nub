@@ -4089,7 +4089,7 @@ fn backfill_imported_graph(
         .block_on(aube::commands::install::backfill_imported_graph(
             graph, kind, target, root,
         ))
-        .map_err(|e| anyhow::anyhow!("{}", present::rewrite(&format!("{e:#}"))))
+        .map_err(present::carry)
 }
 
 /// Lower the parallel build-script process count (aube's `child_concurrency`,
