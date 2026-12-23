@@ -284,17 +284,16 @@ pub(crate) fn render(
         // bun's `bun.lock.zig`), so emit the platform filters before
         // `bin` — otherwise a package carrying both round-trips to a
         // different byte sequence than bun produces.
-        if !pkg.os.is_empty() {
-            let arr: Vec<Value> = pkg.os.iter().map(|s| Value::String(s.clone())).collect();
-            meta.insert("os".to_string(), Value::Array(arr));
-        }
-        if !pkg.cpu.is_empty() {
-            let arr: Vec<Value> = pkg.cpu.iter().map(|s| Value::String(s.clone())).collect();
-            meta.insert("cpu".to_string(), Value::Array(arr));
-        }
-        if !pkg.libc.is_empty() {
-            let arr: Vec<Value> = pkg.libc.iter().map(|s| Value::String(s.clone())).collect();
-            meta.insert("libc".to_string(), Value::Array(arr));
+        //
+        // Bun itself has them for registry packages alone. It would go by them on a
+        // folder, an archive or a git dependency too, and leave out a required one.
+        if pkg.local_source.is_none() || pkg.optional {
+            for (key, values) in [("os", &pkg.os), ("cpu", &pkg.cpu), ("libc", &pkg.libc)] {
+                if !values.is_empty() {
+                    let arr = values.iter().map(|s| Value::String(s.clone())).collect();
+                    meta.insert(key.to_string(), Value::Array(arr));
+                }
+            }
         }
         // Preserve the full `bin:` map — bun's meta block records
         // executables by name so `bun install --frozen-lockfile` can

@@ -48,6 +48,20 @@ impl Default for ParseOptions {
     }
 }
 
+/// What becomes of a required package that is made for another machine, by its `os`,
+/// `cpu` and `libc`. An optional one is always left out.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RequiredElsewhere {
+    /// As pnpm does.
+    #[default]
+    Installed,
+    /// As Yarn 2 and later do.
+    LeftOut,
+    /// Where `os` or `cpu` rules it out and it is from a registry: Bun knows of no
+    /// other package where it runs, and goes by `libc` for optional ones alone.
+    LeftOutAsInBun,
+}
+
 impl LockfileKind {
     /// Every kind, for a test that has to cover them all.
     pub const ALL: [LockfileKind; 7] = [
@@ -135,6 +149,21 @@ impl LockfileKind {
             | LockfileKind::Npm
             | LockfileKind::NpmShrinkwrap => true,
             LockfileKind::Yarn | LockfileKind::YarnBerry | LockfileKind::Bun => false,
+        }
+    }
+
+    /// What an install does with a package that something requires and that
+    /// doesn't run on this machine. npm and Yarn 1 refuse to install one, which
+    /// no install here does. Exhaustive, so a new kind has to answer.
+    pub fn required_elsewhere(self) -> RequiredElsewhere {
+        match self {
+            LockfileKind::Aube
+            | LockfileKind::Pnpm
+            | LockfileKind::Npm
+            | LockfileKind::NpmShrinkwrap
+            | LockfileKind::Yarn => RequiredElsewhere::Installed,
+            LockfileKind::YarnBerry => RequiredElsewhere::LeftOut,
+            LockfileKind::Bun => RequiredElsewhere::LeftOutAsInBun,
         }
     }
 

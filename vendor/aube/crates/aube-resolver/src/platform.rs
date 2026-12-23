@@ -22,7 +22,7 @@
 //! [`OptionalFilter`], which trims a finished graph to what this host installs.
 
 use crate::FxHashSet;
-use aube_lockfile::{DepType, LockedPackage, LockfileGraph, resolve_dep_edge};
+use aube_lockfile::{DepType, LockedPackage, LockfileGraph, RequiredElsewhere, resolve_dep_edge};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// User-declared override for the host triple used when filtering
@@ -234,15 +234,17 @@ pub fn is_supported(
     false
 }
 
-/// Which optional dependencies an install leaves out of `node_modules`. The
-/// lockfile records them all the same, for the hosts that can run them.
+/// Which dependencies an install leaves out of `node_modules`: optional ones,
+/// and in a Bun or Yarn project required ones too. The lockfile records them all
+/// the same, for the hosts that can run them.
 ///
 /// Every pass over one install's graph takes the same filter: a shared-store
 /// entry is named for the packages under it, so two passes that disagree on
-/// one optional package would store its dependents twice.
+/// one package would store its dependents twice.
 #[derive(Debug, Clone, Default)]
 pub struct OptionalFilter {
     pub supported: SupportedArchitectures,
+    pub required: RequiredElsewhere,
     /// `ignoredOptionalDependencies`.
     pub ignored: BTreeSet<String>,
     /// The Node a package's `engines.node` has to admit, or `None` not to ask.
@@ -262,8 +264,19 @@ impl OptionalFilter {
             && self.node_answer(engines).is_none_or(|(_, met)| met)
     }
 
-    fn fits_package(&self, pkg: &LockedPackage) -> bool {
-        self.fits(&pkg.os, &pkg.cpu, &pkg.libc, &pkg.engines)
+    /// Whether a dependency on `pkg` brings it into `node_modules`.
+    fn installs(&self, pkg: &LockedPackage, optional: bool) -> bool {
+        if optional {
+            return self.fits(&pkg.os, &pkg.cpu, &pkg.libc, &pkg.engines);
+        }
+        let libc: &[String] = match (self.required, &pkg.local_source) {
+            (RequiredElsewhere::Installed, _) | (RequiredElsewhere::LeftOutAsInBun, Some(_)) => {
+                return true;
+            }
+            (RequiredElsewhere::LeftOut, _) => &pkg.libc,
+            (RequiredElsewhere::LeftOutAsInBun, None) => &[],
+        };
+        is_supported(&pkg.os, &pkg.cpu, libc, &self.supported)
     }
 
     /// The Node range a package asks for, and whether the Node here meets it.
@@ -274,12 +287,12 @@ impl OptionalFilter {
     }
 }
 
-/// Drop the optional dependencies `filter` leaves out, and everything only
-/// they needed.
+/// Drop the dependencies `filter` leaves out, and everything only they needed.
 ///
-/// A package that doesn't fit is installed anyway once an installed package
-/// requires it, and every link to it then stays, as in pnpm 11 and 12. npm
-/// would sooner drop the whole optional branch the requirement sits in.
+/// Under [`RequiredElsewhere::Installed`] a package that doesn't fit is installed
+/// anyway once an installed package requires it, and every link to it then stays,
+/// as in pnpm 11 and 12. npm would sooner drop the whole optional branch the
+/// requirement sits in.
 ///
 /// Returns every `engines.node` range an optional dependency was checked
 /// against, and whether the Node met it. A Node that answers one of them
@@ -302,14 +315,15 @@ pub fn filter_graph(graph: &mut LockfileGraph, filter: &OptionalFilter) -> BTree
 
     let installed = installed_packages(graph, filter);
     let mut answers = BTreeMap::new();
-    let mut leaves_out = |name: &str, key: &str| {
-        if filter.ignored.contains(name) {
+    let mut leaves_out = |name: &str, key: &str, optional: bool| {
+        if optional && filter.ignored.contains(name) {
             return true;
         }
         let Some(pkg) = graph.packages.get(key) else {
             return false;
         };
-        if is_supported(&pkg.os, &pkg.cpu, &pkg.libc, &filter.supported)
+        if optional
+            && is_supported(&pkg.os, &pkg.cpu, &pkg.libc, &filter.supported)
             && let Some((range, met)) = filter.node_answer(&pkg.engines)
         {
             answers.insert(range.to_string(), met);
@@ -317,15 +331,17 @@ pub fn filter_graph(graph: &mut LockfileGraph, filter: &OptionalFilter) -> BTree
         !installed.contains(key)
     };
     for deps in graph.importers.values_mut() {
-        deps.retain(|dep| {
-            dep.dep_type != DepType::Optional || !leaves_out(&dep.name, &dep.dep_path)
-        });
+        deps.retain(|dep| !leaves_out(&dep.name, &dep.dep_path, dep.dep_type == DepType::Optional));
     }
     let mut dropped: Vec<(String, String)> = Vec::new();
     for key in &installed {
-        for (name, tail) in &graph.packages[key].optional_dependencies {
+        for (name, tail, optional) in edges(&graph.packages[key]) {
+            // Then every required one stays, and most are required.
+            if !optional && filter.required == RequiredElsewhere::Installed {
+                continue;
+            }
             let child = resolve_dep_edge(name, tail, |k| graph.packages.contains_key(k));
-            if leaves_out(name, child.as_deref().unwrap_or_default()) {
+            if leaves_out(name, child.as_deref().unwrap_or_default(), optional) {
                 dropped.push((key.clone(), name.clone()));
             }
         }
@@ -342,8 +358,18 @@ pub fn filter_graph(graph: &mut LockfileGraph, filter: &OptionalFilter) -> BTree
     answers
 }
 
-/// Every package reached from an importer, where an optional edge reaches only
-/// a package that fits and a required one reaches any.
+/// What a package depends on, and whether each is optional.
+fn edges(pkg: &LockedPackage) -> impl Iterator<Item = (&String, &String, bool)> {
+    let required = pkg
+        .dependencies
+        .iter()
+        .filter(|(name, _)| !pkg.optional_dependencies.contains_key(*name))
+        .map(|(name, tail)| (name, tail, false));
+    let optional = pkg.optional_dependencies.iter();
+    required.chain(optional.map(|(name, tail)| (name, tail, true)))
+}
+
+/// Every package reached from an importer over the edges that `filter` follows.
 fn installed_packages(graph: &LockfileGraph, filter: &OptionalFilter) -> FxHashSet<String> {
     let mut installed = FxHashSet::default();
     let mut reached: Vec<(String, bool)> = graph
@@ -357,20 +383,13 @@ fn installed_packages(graph: &LockfileGraph, filter: &OptionalFilter) -> FxHashS
         let Some(pkg) = graph.packages.get(&key) else {
             continue;
         };
-        if installed.contains(&key) || (optional && !filter.fits_package(pkg)) {
+        if installed.contains(&key) || !filter.installs(pkg, optional) {
             continue;
         }
-        let required = pkg
-            .dependencies
-            .iter()
-            .filter(|(name, _)| !pkg.optional_dependencies.contains_key(*name))
-            .map(|edge| (edge, false));
-        let optional = pkg
-            .optional_dependencies
-            .iter()
-            .filter(|(name, _)| !filter.ignored.contains(*name))
-            .map(|edge| (edge, true));
-        for ((name, tail), optional) in required.chain(optional) {
+        for (name, tail, optional) in edges(pkg) {
+            if optional && filter.ignored.contains(name) {
+                continue;
+            }
             if let Some(child) = resolve_dep_edge(name, tail, |k| graph.packages.contains_key(k)) {
                 reached.push((child, optional));
             }
@@ -1244,6 +1263,79 @@ snapshots:
             let mut unchecked = everything.clone();
             assert!(filter_graph(&mut unchecked, &OptionalFilter::default()).is_empty());
             assert!(!left_out("old") || unchecked.packages.contains_key("old@1.0.0"));
+        }
+    }
+
+    /// What Bun 1.3.14 and 1.5.0 and Yarn 3.8.7 and 4.19.0 install where pnpm installs
+    /// everything, on a glibc host.
+    #[test]
+    fn a_required_package_for_another_host_goes_by_the_kind_of_project() {
+        let everything = [
+            "arm", "folder", "foreign", "holder", "musl", "newer", "plain", "under",
+        ];
+        let cases: [(RequiredElsewhere, &[&str]); 3] = [
+            (RequiredElsewhere::Installed, &everything),
+            (RequiredElsewhere::LeftOut, &["holder", "newer", "plain"]),
+            (
+                RequiredElsewhere::LeftOutAsInBun,
+                &["folder", "holder", "musl", "newer", "plain"],
+            ),
+        ];
+        for (required, installed) in cases {
+            let direct = ["arm", "folder", "foreign", "holder", "musl", "newer"];
+            let mut graph = LockfileGraph::default();
+            for (importer, kind) in [(".", DepType::Production), ("a", DepType::Dev)] {
+                let rows = direct.map(|name| dep(name, kind));
+                graph.importers.insert(importer.to_string(), rows.into());
+            }
+            graph.packages.extend([
+                pkg("arm", &[], &[]),
+                pkg("folder", &[], &[]),
+                pkg("foreign", &["under"], &[]),
+                pkg("holder", &["foreign", "musl", "plain"], &[]),
+                pkg("musl", &[], &[]),
+                pkg("newer", &[], &[]),
+                pkg("plain", &[], &[]),
+                pkg("under", &[], &[]),
+            ]);
+            let mut limit = |name: &str, os: &[&str], cpu: &[&str], libc: &[&str]| {
+                let pkg = graph.packages.get_mut(&format!("{name}@1.0.0")).unwrap();
+                (pkg.os, pkg.cpu, pkg.libc) = (s(os).into(), s(cpu).into(), s(libc).into());
+            };
+            limit("folder", &["!linux"], &[], &[]);
+            limit("foreign", &["!linux"], &[], &[]);
+            limit("arm", &[], &["arm"], &[]);
+            limit("musl", &["linux"], &[], &["musl"]);
+            let folder = graph.packages.get_mut("folder@1.0.0").unwrap();
+            folder.local_source = Some(aube_lockfile::LocalSource::Directory("folder".into()));
+            let newer = graph.packages.get_mut("newer@1.0.0").unwrap();
+            newer.engines.insert("node".into(), ">=99".into());
+
+            let supported = SupportedArchitectures {
+                os: s(&["linux"]),
+                cpu: s(&["x64"]),
+                libc: s(&["glibc"]),
+                ..Default::default()
+            };
+            let filter = OptionalFilter {
+                required,
+                // Leaves an optional dependency out, never a required one.
+                ignored: ["plain".to_string()].into(),
+                ..on(supported)
+            };
+            filter_graph(&mut graph, &filter);
+            let names: Vec<&str> = graph.packages.values().map(|p| p.name.as_str()).collect();
+            assert_eq!(names, installed, "{required:?}");
+            for (importer, rows) in &graph.importers {
+                let rows: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
+                let kept = direct.into_iter().filter(|name| installed.contains(name));
+                assert_eq!(rows, kept.collect::<Vec<_>>(), "{required:?}, {importer}");
+            }
+            let below = &graph.packages["holder@1.0.0"].dependencies;
+            for name in ["foreign", "musl", "plain"] {
+                let linked = below.contains_key(name);
+                assert_eq!(linked, installed.contains(&name), "{required:?}, {name}");
+            }
         }
     }
 

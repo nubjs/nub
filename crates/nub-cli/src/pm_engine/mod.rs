@@ -3020,6 +3020,13 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         ConfigSurface::NonPnpmCompat { role: "yarn", dir } => yarn_surface_is_classic(dir),
         _ => false,
     };
+    let yarn_links_as_pnpm = match &surface {
+        ConfigSurface::NonPnpmCompat { role: "yarn", dir } => {
+            effective_yarn_node_linker(dir, cwd.as_deref().unwrap_or(dir), false).as_deref()
+                == Some("pnpm")
+        }
+        _ => false,
+    };
     let bunfig = match &surface {
         ConfigSurface::NonPnpmCompat { role: "bun", dir } => {
             let project = root.as_deref().unwrap_or(dir);
@@ -3098,6 +3105,7 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         c.read_pnpm_config_env_registry = read_pnpm_config_env_registry;
         c.read_yarn_config = read_yarn_config;
         c.yarn_is_classic = yarn_is_classic;
+        c.yarn_links_as_pnpm = yarn_links_as_pnpm;
         c.read_bun_config = read_bun_config;
         c.read_manifest_root_config = read_manifest_root_config;
         c.pnpmfile_default_enabled = pnpmfile_default_enabled;

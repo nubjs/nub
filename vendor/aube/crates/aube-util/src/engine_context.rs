@@ -502,6 +502,11 @@ pub struct EngineContext {
     /// assigns no policy.
     pub yarn_is_classic: bool,
 
+    /// Whether the project's Yarn installs with its `pnpm` linker, which unlike the one
+    /// for `node_modules` keeps a required package that doesn't run on this machine. The
+    /// setting has no say in the layout here.
+    pub yarn_links_as_pnpm: bool,
+
     /// Whether aube honors Bun's `BUN_CONFIG_REGISTRY` / `BUN_CONFIG_TOKEN`
     /// install/registry environment variables, translating them onto the
     /// existing npmrc-shaped registry/token settings. `false` (default)
@@ -812,6 +817,7 @@ impl Default for EngineContext {
             invocation_dir: None,
             read_yarn_config: false,
             yarn_is_classic: false,
+            yarn_links_as_pnpm: false,
             read_bun_config: false,
             read_manifest_root_config: false,
             pnpmfile_default_enabled: true,
