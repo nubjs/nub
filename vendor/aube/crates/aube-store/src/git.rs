@@ -320,14 +320,14 @@ pub fn git_ls_first_remote(
 /// in the history takes a clone. Otherwise `commit` as it is.
 pub fn git_expand_commit(remotes: &[String], commit: &str, network: NetworkMode) -> String {
     let refs = git_ls_first_remote(remotes, network).map(|(_, refs)| refs);
-    let mut full = refs
-        .iter()
-        .flat_map(|refs| refs.lines())
-        .filter_map(|line| {
-            let sha = line.split('\t').next()?;
-            sha.starts_with(commit).then(|| sha.to_string())
-        });
-    full.next().unwrap_or_else(|| commit.to_string())
+    let full = refs.ok().and_then(|refs| advertised_id(&refs, commit));
+    full.unwrap_or_else(|| commit.to_string())
+}
+
+/// The id in `git ls-remote` output that starts with `digits`.
+fn advertised_id(refs: &str, digits: &str) -> Option<String> {
+    let mut ids = refs.lines().filter_map(|line| line.split('\t').next());
+    ids.find(|id| id.starts_with(digits)).map(str::to_string)
 }
 
 /// Resolve a git ref (branch name, tag, or partial commit) to a full
@@ -346,6 +346,7 @@ pub fn git_expand_commit(remotes: &[String], commit: &str, network: NetworkMode)
 pub fn git_resolve_ref(
     remotes: &[String],
     committish: Option<&str>,
+    tag_id: TagId,
     network: NetworkMode,
 ) -> Result<String, Error> {
     for url in remotes {
@@ -386,7 +387,7 @@ pub fn git_resolve_ref(
         }
     }
     if let Some(want) = committish {
-        if let Some(sha) = find_ref(&stdout, want) {
+        if let Some(sha) = find_ref(&stdout, want, tag_id) {
             return Ok(sha);
         }
         // ls-remote only advertises branches and tags, so an
@@ -404,7 +405,10 @@ pub fn git_resolve_ref(
         let looks_hex =
             want.len() >= 7 && want.len() < 40 && want.chars().all(|c| c.is_ascii_hexdigit());
         if looks_hex {
-            return Ok(want.to_ascii_lowercase());
+            let want = want.to_ascii_lowercase();
+            // A clone would lead from a tag's own id to its commit.
+            let full = (tag_id == TagId::Own).then(|| advertised_id(&stdout, &want));
+            return Ok(full.flatten().unwrap_or(want));
         }
         Err(Error::Git(format!(
             "git ls-remote {}: no ref matched {want}",
@@ -423,11 +427,19 @@ pub fn git_resolve_ref(
     }
 }
 
+/// Which id an annotated tag has: the commit it points at, which a checkout lands
+/// on, or its own, by which GitHub names the archive of a tag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TagId {
+    Commit,
+    Own,
+}
+
 /// The commit `want` names in `git ls-remote` output, looked up in
 /// pnpm's order: the ref exactly as advertised (`HEAD`,
 /// `refs/heads/main`), then under `refs/` (`pull/1/head`), then a tag,
 /// then a branch.
-pub(crate) fn find_ref(refs: &str, want: &str) -> Option<String> {
+pub(crate) fn find_ref(refs: &str, want: &str, tag_id: TagId) -> Option<String> {
     let advertised = |name: &str| {
         refs.lines().find_map(|line| {
             let (sha, advertised) = line.split_once('\t')?;
@@ -435,8 +447,10 @@ pub(crate) fn find_ref(refs: &str, want: &str) -> Option<String> {
         })
     };
     // An annotated tag is advertised as the tag object, then as `<ref>^{}`
-    // the commit it points at, which is what a checkout lands on.
-    let lookup = |name: &str| advertised(&format!("{name}^{{}}")).or_else(|| advertised(name));
+    // the commit it points at.
+    let peeled =
+        |name: &str| (tag_id == TagId::Commit).then(|| advertised(&format!("{name}^{{}}")));
+    let lookup = |name: &str| peeled(name).flatten().or_else(|| advertised(name));
     lookup(want)
         .or_else(|| lookup(&format!("refs/{want}")))
         .or_else(|| lookup(&format!("refs/tags/{want}")))

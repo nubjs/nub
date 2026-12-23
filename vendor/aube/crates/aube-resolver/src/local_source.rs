@@ -1,8 +1,10 @@
 use crate::{Error, ResolveTask};
 use aube_lockfile::{
-    GitSource, LocalSource, LockedPackage, git_commits_match, git_remote_urls, parse_hosted_git,
+    GitSource, HostedGitHost, LocalSource, LockedPackage, git_commits_match, git_remote_urls,
+    parse_hosted_git,
 };
 use aube_registry::{NetworkMode, client::RegistryClient};
+use aube_store::TagId;
 use aube_util::path::{normalize_dep_path, normalize_lexical};
 use aube_util::pkg::{WorkspaceSpec, parse_workspace_spec};
 use std::collections::BTreeMap;
@@ -755,6 +757,16 @@ pub(crate) async fn resolve_git_source(
         None => git.url.clone(),
     };
 
+    // Bun clones over SSH and with a login.
+    let archived = hosted
+        .as_ref()
+        .is_some_and(|hosted| hosted.host == HostedGitHost::GitHub && hosted.login.is_empty())
+        && !git.url.starts_with("ssh://");
+    let tag_id = match archived && aube_util::engine_context().pins_github_tag_ids {
+        true => TagId::Own,
+        false => TagId::Commit,
+    };
+
     // Resolve the committish to a 40-char SHA. `git_resolve_ref`
     // short-circuits on a SHA and shells `git ls-remote` for branch /
     // tag / HEAD. Trying the rewritten HTTPS URL first means hosted
@@ -778,7 +790,7 @@ pub(crate) async fn resolve_git_source(
             });
         }
         let wanted = committish_for_ref.as_deref();
-        let seed = aube_store::git_resolve_ref(&remotes_for_ref, wanted, network)
+        let seed = aube_store::git_resolve_ref(&remotes_for_ref, wanted, tag_id, network)
             .map_err(|e| Error::Registry(name_for_ref.clone(), e.to_string()))?;
         // Only full SHAs survive — abbreviated user-written prefixes
         // come back unchanged from `git_resolve_ref` and need to fall
@@ -955,7 +967,7 @@ pub(crate) async fn resolve_git_source(
     let name_for_clone = name.to_string();
     let declared_url = git.url.clone();
     let (local, manifest) = tokio::task::spawn_blocking(move || -> Result<_, Error> {
-        let (clone_dir, resolved) =
+        let (clone_dir, head) =
             aube_store::git_shallow_clone(&remotes, &resolved_sha_for_clone, shallow, network)
                 .map_err(|e| {
                     let (name, message) = (name_for_clone.clone(), e.to_string());
@@ -966,6 +978,10 @@ pub(crate) async fn resolve_git_source(
                         _ => Error::Registry(name, message),
                     }
                 })?;
+        let resolved = match tag_id {
+            TagId::Own if resolved_sha_for_clone.len() == 40 => resolved_sha_for_clone,
+            _ => head,
+        };
         let pkg_root = match &subpath_for_clone {
             Some(sub) => clone_dir.join(sub),
             None => clone_dir.clone(),

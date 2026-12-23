@@ -11,7 +11,7 @@ mod phantom_hook;
 mod tarball;
 
 pub use git::{
-    CachedCheckout, cached_checkout, extract_codeload_tarball, extract_codeload_tarball_at,
+    CachedCheckout, TagId, cached_checkout, extract_codeload_tarball, extract_codeload_tarball_at,
     git_clone_remote, git_expand_commit, git_host_in_list, git_is_installed, git_ls_first_remote,
     git_ls_remote, git_resolve_ref, git_shallow_clone, git_url_host,
 };
@@ -751,7 +751,7 @@ mod tests {
                     4444444\trefs/tags/v1.0.0\n\
                     5555555\trefs/tags/v1.0.0^{}\n\
                     6666666\trefs/heads/v1.0.0\n";
-        let find = |want| crate::git::find_ref(refs, want);
+        let find = |want| crate::git::find_ref(refs, want, TagId::Commit);
         assert_eq!(find("HEAD").as_deref(), Some("1111111"));
         assert_eq!(find("refs/heads/main").as_deref(), Some("2222222"));
         assert_eq!(find("pull/7/head").as_deref(), Some("3333333"));
@@ -761,6 +761,9 @@ mod tests {
             assert_eq!(find(want).as_deref(), Some("5555555"), "{want}");
         }
         assert_eq!(find("main").as_deref(), Some("2222222"));
+        let own = |want| crate::git::find_ref(refs, want, TagId::Own);
+        assert_eq!(own("v1.0.0").as_deref(), Some("4444444"));
+        assert_eq!(own("main").as_deref(), Some("2222222"));
         // A full ref name reaches the branch the same-named tag shadows.
         assert_eq!(find("refs/heads/v1.0.0").as_deref(), Some("6666666"));
         assert_eq!(find("missing"), None);
@@ -2293,8 +2296,13 @@ mod tests {
     fn test_git_resolve_ref_rejects_dash_prefixed_url() {
         // Must refuse before ever spawning `git ls-remote`. Confirms
         // the validation runs at the public entry point.
-        let err =
-            git_resolve_ref(&["--upload-pack=/tmp/evil".to_string()], None, Online).unwrap_err();
+        let err = git_resolve_ref(
+            &["--upload-pack=/tmp/evil".to_string()],
+            None,
+            TagId::Commit,
+            Online,
+        )
+        .unwrap_err();
         assert!(matches!(err, Error::Git(_)));
     }
 
@@ -2341,15 +2349,21 @@ mod tests {
         let (untagged, _) = fixture_repo(tmp.path(), "untagged", None);
         let missing = tmp.path().join("missing").display().to_string();
 
-        let resolved =
-            git_resolve_ref(&[missing.clone(), tagged.clone()], Some("v1.0.0"), Online).unwrap();
+        let resolved = git_resolve_ref(
+            &[missing.clone(), tagged.clone()],
+            Some("v1.0.0"),
+            TagId::Commit,
+            Online,
+        )
+        .unwrap();
         assert_eq!(resolved, sha);
-        let err = git_resolve_ref(&[untagged, tagged], Some("v1.0.0"), Online).unwrap_err();
+        let err = git_resolve_ref(&[untagged, tagged], Some("v1.0.0"), TagId::Commit, Online)
+            .unwrap_err();
         assert!(
             matches!(err, Error::Git(ref m) if m.contains("no ref matched")),
             "{err}"
         );
-        let err = git_resolve_ref(&[missing], Some("v1.0.0"), Online).unwrap_err();
+        let err = git_resolve_ref(&[missing], Some("v1.0.0"), TagId::Commit, Online).unwrap_err();
         assert!(
             matches!(err, Error::Git(ref m) if m.contains("ls-remote")),
             "{err}"
@@ -2404,7 +2418,7 @@ mod tests {
         };
         for missing in [
             clone(&remotes).map(|_| ()),
-            git_resolve_ref(&remotes, Some("v1.0.0"), Offline).map(|_| ()),
+            git_resolve_ref(&remotes, Some("v1.0.0"), TagId::Commit, Offline).map(|_| ()),
             git_ls_first_remote(&remotes, Offline).map(|_| ()),
         ] {
             let err = missing.unwrap_err();
@@ -2413,7 +2427,7 @@ mod tests {
         assert_eq!(git_expand_commit(&remotes, &sha[..7], Offline), sha[..7]);
 
         let local = [local];
-        let tagged = git_resolve_ref(&local, Some("v1.0.0"), Offline).unwrap();
+        let tagged = git_resolve_ref(&local, Some("v1.0.0"), TagId::Commit, Offline).unwrap();
         assert_eq!(tagged, sha);
         let (checkout, _) = clone(&local).unwrap();
         std::fs::remove_dir_all(&local[0]).unwrap();
@@ -2434,6 +2448,28 @@ mod tests {
         assert_eq!(git_expand_commit(&repo, other, Online), other);
         let unreachable = [tmp.path().join("missing").display().to_string()];
         assert_eq!(git_expand_commit(&unreachable, &sha[..7], Online), sha[..7]);
+    }
+
+    /// Bun pins an annotated tag by its own id, however few digits of it a project asks
+    /// for. Elsewhere those digits lead to the commit, which only a clone tells.
+    #[test]
+    fn a_tags_shortened_id_is_completed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, sha) = fixture_repo(tmp.path(), "repo", None);
+        let git = |args: &[&str]| {
+            let git = git_command().args(args).current_dir(&repo).output();
+            String::from_utf8(git.unwrap().stdout).unwrap()
+        };
+        let user = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+        git(&[&user[..], &["tag", "-am", "a release", "v1.0.0"]].concat());
+        let tag = git(&["rev-parse", "v1.0.0"]).trim().to_string();
+        assert_ne!(tag, sha);
+        let resolve = |digits: &str, tag_id| {
+            git_resolve_ref(std::slice::from_ref(&repo), Some(digits), tag_id, Online).unwrap()
+        };
+        assert_eq!(resolve(&tag[..7], TagId::Own), tag);
+        assert_eq!(resolve(&sha[..7].to_uppercase(), TagId::Own), sha);
+        assert_eq!(resolve(&tag[..7], TagId::Commit), tag[..7]);
     }
 
     /// The remotes share one scratch clone, so a tag an earlier one left there
@@ -2514,6 +2550,7 @@ mod tests {
         let resolved = git_resolve_ref(
             &["https://example.invalid/missing.git".to_string()],
             Some(sha),
+            TagId::Commit,
             Online,
         )
         .unwrap();

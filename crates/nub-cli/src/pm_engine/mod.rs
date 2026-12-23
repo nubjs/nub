@@ -3003,6 +3003,8 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         c.peer_hoisting = peer_hoisting;
         c.takes_deprecated_latest = takes_deprecated_latest;
         c.records_ssh_git_remote = !pnpm_12_or_newer;
+        c.pins_github_tag_ids =
+            matches!(&surface, ConfigSurface::NonPnpmCompat { role: "bun", .. });
         c.declared_pnpm = declared_pnpm;
         c.ignored_pnpmfile_keeps_checksum = !pnpm_10_or_older;
         c.patches_record_path = !pnpm_v11_incumbent;

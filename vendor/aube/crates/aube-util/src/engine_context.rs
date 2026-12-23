@@ -343,6 +343,11 @@ pub struct EngineContext {
     /// leaves SSH to Git's `insteadOf`; an embedder mirroring it sets it `false`.
     pub records_ssh_git_remote: bool,
 
+    /// Whether the lockfile pins an annotated tag of a GitHub repository by the tag's
+    /// own id, as Bun does: it fetches the archive by the tag's name, and GitHub names
+    /// the root folder by that id. A clone lands on the commit, as everywhere else.
+    pub pins_github_tag_ids: bool,
+
     /// The pnpm the project declares, a version or a range, which decides what
     /// its workspace yaml may hold: pnpm 12 added `permissions`, `include` and
     /// `catalog.entries` release by release. `None` reads all of them.
@@ -724,6 +729,7 @@ impl Default for EngineContext {
             peer_hoisting: PeerHoisting::Pnpm11,
             takes_deprecated_latest: false,
             records_ssh_git_remote: true,
+            pins_github_tag_ids: false,
             declared_pnpm: None,
             ignored_pnpmfile_keeps_checksum: true,
             patches_record_path: true,
