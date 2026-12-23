@@ -544,8 +544,8 @@ enum ShellInvocation {
     Args {
         program: PathBuf,
         args: Vec<String>,
-        /// See [`aube_util::ScriptShell::restore_env_casing`].
-        restore_env_casing: bool,
+        /// See [`aube_util::ScriptShell::busybox`].
+        busybox: bool,
     },
     /// `cmd.exe /d /s /c "<body>"`, built with `raw_arg` — see
     /// [`spawn_shell`].
@@ -560,14 +560,14 @@ fn resolve_shell(settings: &ScriptSettings) -> ShellInvocation {
         return ShellInvocation::Args {
             program: shell.to_path_buf(),
             args: vec!["-c".to_string()],
-            restore_env_casing: false,
+            busybox: false,
         };
     }
     if let Some(spec) = &settings.default_shell {
         return ShellInvocation::Args {
             program: spec.program.clone(),
             args: spec.args.clone(),
-            restore_env_casing: spec.restore_env_casing,
+            busybox: spec.busybox,
         };
     }
     #[cfg(windows)]
@@ -579,7 +579,7 @@ fn resolve_shell(settings: &ScriptSettings) -> ShellInvocation {
         ShellInvocation::Args {
             program: PathBuf::from("sh"),
             args: vec!["-c".to_string()],
-            restore_env_casing: false,
+            busybox: false,
         }
     }
 }
@@ -682,7 +682,7 @@ pub fn spawn_shell(script_cmd: &str) -> tokio::process::Command {
 
 /// [`spawn_shell`] for a caller that sets more environment before it spawns.
 /// Build the command with this, set the environment, then add the body with
-/// [`append_shell_body`], so a casing-restoring shell re-binds those names too.
+/// [`append_shell_body`], so the bundled busybox re-binds those names too.
 pub fn shell_without_body() -> tokio::process::Command {
     shell_command(&script_settings())
 }
@@ -764,19 +764,16 @@ fn shell_command(settings: &ScriptSettings) -> tokio::process::Command {
 }
 
 /// Put the script body on `cmd` as its last argument. Call it after every `env`
-/// call: a casing-restoring shell gets a prologue built from the environment set
-/// on `cmd` at this point.
+/// call: the bundled busybox gets a prologue built from the environment set on
+/// `cmd` at this point.
 fn append_script_body(
     cmd: &mut tokio::process::Command,
     settings: &ScriptSettings,
     script_cmd: &str,
 ) {
     match resolve_shell(settings) {
-        ShellInvocation::Args {
-            restore_env_casing: true,
-            ..
-        } => {
-            let prologue = lowercase_env_prologue(cmd.as_std());
+        ShellInvocation::Args { busybox: true, .. } => {
+            let prologue = busybox_prologue(cmd.as_std(), script_cmd);
             cmd.arg(format!("{prologue}{script_cmd}"));
         }
         ShellInvocation::Args { .. } => {
@@ -793,8 +790,20 @@ fn append_script_body(
     }
 }
 
-/// Re-bind, at the head of a script body, the lowercase environment names set
-/// on `command`. Shared by nub's `nub run` and the lifecycle spawn here.
+/// What goes in front of every script body the bundled busybox-w32 runs. Shared by
+/// nub's `nub run` and the lifecycle spawn here.
+///
+/// First, `ping` stays Windows' own. busybox runs its applets before the programs on
+/// `PATH`, and the `ping` it gained in FRP-6354 takes none of Windows' flags and never
+/// stops by itself, so `ping -n 3 127.0.0.1`, how a Windows script waits, would fail.
+/// A name behind the `;` is an applet only where no such program exists. A value the
+/// user set stays.
+///
+/// Then the temp dir gets the two names a POSIX script knows. `$TMPDIR` is Windows'
+/// `%TEMP%`. `/tmp` is a folder at the root of the project's drive, created only for a
+/// body that names it. A drive root nobody may write to is left alone.
+///
+/// Last, it re-binds the lowercase environment names set on `command`.
 ///
 /// busybox-w32's shell UP-CASES every name when it loads the Windows environment,
 /// so a script body sees `NPM_PACKAGE_NAME` and `$npm_package_name` expands to
@@ -830,7 +839,7 @@ fn append_script_body(
 /// undo a shell's documented behavior. It also keeps the prologue small: measured
 /// at 15 exportable names and 741 bytes for `nub run` against a 32767-byte command
 /// line, because `get_envs` sees only what was set rather than what was inherited.
-pub fn lowercase_env_prologue(command: &std::process::Command) -> String {
+pub fn busybox_prologue(command: &std::process::Command, body: &str) -> String {
     let mut names: Vec<&str> = command
         .get_envs()
         // A `None` value is a REMOVAL, and re-exporting one would put the name back.
@@ -846,14 +855,19 @@ pub fn lowercase_env_prologue(command: &std::process::Command) -> String {
         .collect();
     names.sort_unstable();
     names.dedup();
-    names
-        .iter()
-        .map(|name| {
-            let upper = name.to_ascii_uppercase();
-            format!("export {name}=\"${{{name}-${upper}}}\"; ")
-        })
-        .collect()
+    let mut prologue = String::from(BUSYBOX_ENV);
+    if body.contains("/tmp") {
+        prologue.push_str("[ -d /tmp ] || mkdir /tmp 2>/dev/null; ");
+    }
+    for name in names {
+        let upper = name.to_ascii_uppercase();
+        prologue.push_str(&format!("export {name}=\"${{{name}-${upper}}}\"; "));
+    }
+    prologue
 }
+
+const BUSYBOX_ENV: &str =
+    "export BB_OVERRIDE_APPLETS=\"${BB_OVERRIDE_APPLETS-;ping}\" TMPDIR=\"${TMPDIR-$TEMP}\"; ";
 
 #[cfg(target_os = "macos")]
 fn sbpl_escape(s: &str) -> String {
@@ -3088,7 +3102,7 @@ mod shell_resolution_tests {
         aube_util::ScriptShell {
             program: PathBuf::from(r"C:\nub\busybox.exe"),
             args: vec!["sh".to_string(), "-c".to_string()],
-            restore_env_casing: true,
+            busybox: true,
         }
     }
 
@@ -3168,7 +3182,7 @@ mod shell_resolution_tests {
                 default_shell: Some(aube_util::ScriptShell {
                     program: PathBuf::from(r"D:\other\place\busybox.exe"),
                     args: vec!["sh".to_string(), "-c".to_string()],
-                    restore_env_casing: true,
+                    busybox: true,
                 }),
                 ..Default::default()
             })),
@@ -3212,7 +3226,7 @@ mod shell_resolution_tests {
             shell_id(&ShellInvocation::Args {
                 program: PathBuf::from("sh"),
                 args: vec!["-c".to_string()],
-                restore_env_casing: false,
+                busybox: false,
             }),
             "sh"
         );
@@ -3237,10 +3251,10 @@ mod shell_resolution_tests {
         // A REMOVAL. Re-exporting it would resurrect the name.
         command.env_remove("npm_lifecycle_event");
 
-        let prologue = lowercase_env_prologue(&command);
+        let prologue = busybox_prologue(&command, "echo $npm_package_name");
 
         assert_eq!(
-            prologue,
+            prologue.strip_prefix(BUSYBOX_ENV).unwrap(),
             "export npm_config_user_agent=\"${npm_config_user_agent-$NPM_CONFIG_USER_AGENT}\"; \
              export npm_package_name=\"${npm_package_name-$NPM_PACKAGE_NAME}\"; ",
             "only lowercase, exportable, still-set names belong in the prologue"
@@ -3264,7 +3278,7 @@ mod shell_resolution_tests {
     fn the_casing_prologue_reads_the_name_in_either_spelling() {
         let mut spawn = std::process::Command::new("sh");
         spawn.env("npm_package_name", "acme");
-        let prologue = lowercase_env_prologue(&spawn);
+        let prologue = busybox_prologue(&spawn, "");
         for arrived in ["npm_package_name", "NPM_PACKAGE_NAME"] {
             let out = std::process::Command::new("sh")
                 .arg("-c")
@@ -3363,7 +3377,7 @@ mod shell_resolution_tests {
             default_shell: Some(aube_util::ScriptShell {
                 program: PathBuf::from("/usr/bin/env"),
                 args: vec!["sh".to_string(), "-c".to_string()],
-                restore_env_casing: false,
+                busybox: false,
             }),
             ..Default::default()
         };

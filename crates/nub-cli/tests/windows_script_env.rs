@@ -1,10 +1,14 @@
 //! A script body on Windows runs under the bundled busybox-w32 `sh`, whose `ash`
 //! rewrites `\` to `/` in every variable it imports unless started with `-X`. The
-//! programs a script starts inherit what the shell holds, so both checks here read the
+//! programs a script starts inherit what the shell holds, so two checks here read the
 //! environment of a `node` the script starts: a path keeps its backslashes, as under
 //! npm and pnpm, and Nub's preload appears in `NODE_OPTIONS` once. A rewritten
 //! `NODE_OPTIONS` no longer matches the re-entrancy key, so that `node` augmented a
 //! second time and its `NODE_OPTIONS` carried the preload twice.
+//!
+//! busybox also runs its own programs before the ones on `PATH`, and its `ping` takes
+//! none of Windows' flags, so a script gets Windows' `ping`. Windows has neither
+//! `$TMPDIR` nor `/tmp`, so a script gets both.
 //!
 //! CI points `__NUB_BUSYBOX_EXE` at the vendored busybox for the Windows test leg.
 #![cfg(windows)]
@@ -14,9 +18,9 @@ use std::process::Command;
 
 const PROBE_PATH: &str = r"C:\nub-probe\dir";
 
-/// Writes what its `node` saw to the file named by its argument.
+/// Writes what its `node` saw to `seen.json`.
 const PROBE: &str = r#"const o = process.env.NODE_OPTIONS || "";
-require("fs").writeFileSync(process.argv[2], JSON.stringify({
+require("fs").writeFileSync("seen.json", JSON.stringify({
   path: process.env.ENV_PROBE_PATH,
   preloads: (o.match(/preload\.[cm]js/g) || []).length,
   nodeOptions: o,
@@ -27,8 +31,8 @@ fn nub_binary() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_nub"))
 }
 
-/// An offline project whose `dump` script and `postinstall` both run the probe.
-fn fixture(name: &str) -> PathBuf {
+/// An offline project whose `probe` script and `postinstall` both run `body`.
+fn fixture(name: &str, body: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("nub-win-env-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -41,13 +45,15 @@ fn fixture(name: &str) -> PathBuf {
     std::fs::write(dir.join("probe.cjs"), PROBE).unwrap();
     std::fs::write(
         dir.join("package.json"),
-        r#"{"name":"app","version":"1.0.0","packageManager":"nub@0.0.1","scripts":{"dump":"node probe.cjs run.json","postinstall":"node probe.cjs install.json"}}"#,
+        format!(
+            r#"{{"name":"app","version":"1.0.0","packageManager":"nub@0.0.1","scripts":{{"probe":"{body}","postinstall":"{body}"}}}}"#
+        ),
     )
     .unwrap();
     dir
 }
 
-fn run_and_read(dir: &Path, args: &[&str], output: &str) -> serde_json::Value {
+fn nub(dir: &Path, args: &[&str]) {
     let out = Command::new(nub_binary())
         .args(args)
         .current_dir(dir)
@@ -65,13 +71,11 @@ fn run_and_read(dir: &Path, args: &[&str], output: &str) -> serde_json::Value {
         out.status.success(),
         "nub {args:?} failed\nstdout: {stdout}\nstderr: {stderr}"
     );
-    let text = std::fs::read_to_string(dir.join(output)).unwrap_or_else(|_| {
-        panic!("the script's `node` wrote no {output}\nstdout: {stdout}\nstderr: {stderr}")
-    });
-    serde_json::from_str(&text).unwrap()
 }
 
-fn assert_unchanged(seen: &serde_json::Value, surface: &str) {
+fn assert_unchanged(dir: &Path, surface: &str) {
+    let seen = std::fs::read_to_string(dir.join("seen.json")).expect("the script's `node` ran");
+    let seen: serde_json::Value = serde_json::from_str(&seen).unwrap();
     assert_eq!(
         seen["path"], PROBE_PATH,
         "a `node` started by {surface} must see the environment as Windows set it; \
@@ -86,14 +90,32 @@ fn assert_unchanged(seen: &serde_json::Value, surface: &str) {
 
 #[test]
 fn a_script_hands_its_programs_the_environment_unchanged() {
-    let dir = fixture("run");
-    let seen = run_and_read(&dir, &["run", "dump"], "run.json");
-    assert_unchanged(&seen, "`nub run`");
+    let dir = fixture("run", "node probe.cjs");
+    nub(&dir, &["run", "probe"]);
+    assert_unchanged(&dir, "`nub run`");
 }
 
 #[test]
 fn a_lifecycle_script_hands_its_programs_the_environment_unchanged() {
-    let dir = fixture("install");
-    let seen = run_and_read(&dir, &["install"], "install.json");
-    assert_unchanged(&seen, "a `postinstall`");
+    let dir = fixture("install", "node probe.cjs");
+    nub(&dir, &["install"]);
+    assert_unchanged(&dir, "a `postinstall`");
+}
+
+#[test]
+fn a_script_and_a_lifecycle_script_get_windows_own_ping() {
+    // `-n <count>` is Windows' flag: busybox's `ping` takes the 1 for a second host and fails.
+    let dir = fixture("ping", "ping -n 1 127.0.0.1");
+    nub(&dir, &["run", "probe"]);
+    nub(&dir, &["install"]);
+}
+
+#[test]
+fn a_script_and_a_lifecycle_script_have_a_temp_dir() {
+    let dir = fixture(
+        "tmp",
+        "cp probe.cjs ${TMPDIR:?}/nub-probe.cjs && mv $TMPDIR/nub-probe.cjs /tmp/ && rm /tmp/nub-probe.cjs",
+    );
+    nub(&dir, &["run", "probe"]);
+    nub(&dir, &["install"]);
 }
