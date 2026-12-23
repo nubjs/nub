@@ -17,19 +17,30 @@ use yaml_serde::{Mapping, Value};
 /// file with none of them already reads as its settings.
 const MARKS: [&str; 5] = ["include", "entries", "rules", "path", "permissions"];
 
-/// Whether the project's pnpm reads the shapes this module is for. An older one
-/// ignores `permissions` and `include`, and so would run fewer builds.
+/// The pnpm release that began to read each shape. An older one refuses or
+/// passes over it, so acting on it there would run builds that pnpm does not.
+type Release = (u64, u64, u64);
+const PERMISSIONS: Release = (12, 11, 0);
+const INCLUDE: Release = (12, 15, 0);
+const GROUPS: Release = (12, 24, 0);
+const PATCH_DETAILS: Release = (12, 30, 0);
+
+fn reads(shape: Release) -> bool {
+    aube_util::engine_context().pnpm_reaches(shape)
+}
+
+/// Whether the project's pnpm reads any of them.
 fn enabled() -> bool {
-    aube_util::engine_context().read_pnpm_12_settings
+    reads(PERMISSIONS)
 }
 
 /// Settings that can hold their packages one level down, beside a policy for
 /// the ones nothing uses, and the key that level has.
-const SECTIONS: [(&str, &str); 4] = [
-    ("catalog", "entries"),
-    ("overrides", "rules"),
-    ("patchedDependencies", "rules"),
-    ("permissions", "rules"),
+const SECTIONS: [(&str, &str, Release); 4] = [
+    ("catalog", "entries", GROUPS),
+    ("overrides", "rules", GROUPS),
+    ("patchedDependencies", "rules", PATCH_DETAILS),
+    ("permissions", "rules", GROUPS),
 ];
 
 /// Settings that are one path, or a list of them.
@@ -154,7 +165,7 @@ impl Document {
                     .to_string(),
             )
         };
-        let include = root.merged.get("include").filter(|_| enabled());
+        let include = root.merged.get("include").filter(|_| reads(INCLUDE));
         let include = match include.cloned().unwrap_or(Value::Null) {
             Value::Mapping(include) => include,
             Value::Null => Mapping::new(),
@@ -394,14 +405,14 @@ fn text(text: &str) -> Value {
 
 /// The key `setting` has its packages under, when they sit one level down.
 fn level(settings: &Mapping, setting: &str) -> Option<&'static str> {
-    let (_, field) = SECTIONS.iter().find(|(name, _)| *name == setting)?;
+    let (_, field, since) = SECTIONS.iter().find(|(name, ..)| *name == setting)?;
     let section = settings.get(setting)?.as_mapping()?;
     let packages = section.get(*field)?.as_mapping()?;
     // Here `rules` can also be a package, with permissions of its own.
     let is_section = setting != "permissions"
         || packages.values().all(Value::is_mapping)
             && section.keys().all(|key| key == "rules" || key == "unused");
-    is_section.then_some(*field)
+    (is_section && reads(*since)).then_some(*field)
 }
 
 /// The packages of `setting`, whichever shape it is in.
@@ -419,7 +430,7 @@ fn fold(mut settings: Mapping) -> Mapping {
     if !enabled() {
         return settings;
     }
-    for (setting, _) in SECTIONS {
+    for (setting, ..) in SECTIONS {
         if level(&settings, setting).is_none() {
             continue;
         }
@@ -443,7 +454,9 @@ fn fold(mut settings: Mapping) -> Mapping {
             _ => {}
         }
     }
-    if let Some(Value::Mapping(patches)) = settings.get_mut("patchedDependencies") {
+    if let Some(Value::Mapping(patches)) = settings.get_mut("patchedDependencies")
+        && reads(PATCH_DETAILS)
+    {
         for (_, patch) in patches.iter_mut() {
             if let Some(path) = patch.get("path").cloned() {
                 *patch = path;
@@ -505,7 +518,7 @@ fn check_permissions(file: &File) -> Result<(), crate::Error> {
     }
     let rules = permissions.get("rules").and_then(Value::as_mapping);
     let split = |rules: &Mapping| !rules.is_empty() && rules.values().all(Value::is_mapping);
-    if section.is_none() && rules.is_some_and(split) {
+    if section.is_none() && rules.is_some_and(split) && reads(GROUPS) {
         return Err(file.error("`permissions.rules` must hold every package".to_string()));
     }
     Ok(())
@@ -514,8 +527,7 @@ fn check_permissions(file: &File) -> Result<(), crate::Error> {
 /// What `settings`, a workspace yaml, says to no effect in the shapes pnpm 12
 /// added. Some of it is meant to restrict a package, so each is worth a warning.
 pub fn unenforced_settings(settings: &BTreeMap<String, Value>) -> Vec<String> {
-    let new = |setting: &str| settings.get(setting).filter(|_| enabled());
-    let packages = new("permissions");
+    let packages = settings.get("permissions").filter(|_| enabled());
     let mut unenforced = Vec::new();
     for (package, allowed) in packages.and_then(Value::as_mapping).into_iter().flatten() {
         let name = package.as_str().unwrap_or_default();
@@ -533,7 +545,8 @@ pub fn unenforced_settings(settings: &BTreeMap<String, Value>) -> Vec<String> {
             }
         }
     }
-    let sources = new("include").and_then(Value::as_mapping);
+    let sources = settings.get("include").filter(|_| reads(INCLUDE));
+    let sources = sources.and_then(Value::as_mapping);
     let sources = sources.into_iter().flat_map(Mapping::keys);
     unenforced.extend(
         sources
@@ -558,7 +571,9 @@ fn unfold(settings: &mut Mapping, key: &Value, mut value: Option<Value>) {
     {
         let written = packages(settings, setting).cloned().unwrap_or_default();
         for (package, patch) in patches.iter_mut() {
-            if let Some(Value::Mapping(detailed)) = written.get(package) {
+            if let Some(Value::Mapping(detailed)) = written.get(package)
+                && patch.is_string()
+            {
                 let mut detailed = detailed.clone();
                 detailed.insert(text("path"), patch.clone());
                 *patch = Value::Mapping(detailed);

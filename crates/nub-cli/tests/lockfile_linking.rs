@@ -2051,8 +2051,9 @@ fn a_pnpm_12_project_keeps_its_settings_where_pnpm_12_lets_it() {
     );
 }
 
-/// `permissions` outranks `allowBuilds` in pnpm 12, and pnpm 11 ignores it, so
-/// a project gets the builds its own pnpm would run.
+/// `permissions` outranks `allowBuilds` in pnpm 12, which began to read it, its
+/// `rules` and `include` in different releases. A project gets no build that its
+/// own pnpm would not run.
 #[test]
 fn permissions_decide_a_build_where_the_pinned_pnpm_reads_them() {
     let registry = Registry::start(&[Package {
@@ -2060,11 +2061,20 @@ fn permissions_decide_a_build_where_the_pinned_pnpm_reads_them() {
         builds: true,
         ..Default::default()
     }]);
-    for (pin, allowed, permitted, builds) in [
-        ("pnpm@12.30.1", None, true, true),
-        ("pnpm@12.30.1", Some(true), false, false),
-        ("pnpm@11.29.1", None, true, false),
-        ("pnpm@11.29.1", Some(true), false, true),
+    let permit = "permissions:\n  addon:\n    build: true\n";
+    let deny = "allowBuilds:\n  addon: true\npermissions:\n  addon:\n    build: false\n";
+    let rules = "permissions:\n  rules:\n    addon:\n      build: true\n";
+    let include = "include:\n  ./builds.yaml: [allowBuilds]\n";
+    for (pin, settings, builds) in [
+        ("pnpm@12.30.1", permit, true),
+        ("pnpm@12.30.1", deny, false),
+        ("pnpm@11.29.1", permit, false),
+        ("pnpm@11.29.1", deny, true),
+        ("pnpm@12.10.0", permit, false),
+        ("pnpm@12.14.0", include, false),
+        ("pnpm@12.15.0", include, true),
+        ("pnpm@12.23.0", rules, false),
+        ("pnpm@12.24.0", rules, true),
     ] {
         let project = registry.project();
         project.write(
@@ -2075,19 +2085,16 @@ fn permissions_decide_a_build_where_the_pinned_pnpm_reads_them() {
             })
             .to_string(),
         );
-        let allowed = allowed.map(|allow| format!("allowBuilds:\n  addon: {allow}\n"));
+        project.write("builds.yaml", "allowBuilds:\n  addon: true\n");
         project.write(
             "pnpm-workspace.yaml",
-            &format!(
-                "strictDepBuilds: false\n{}permissions:\n  addon:\n    build: {permitted}\n",
-                allowed.as_deref().unwrap_or_default()
-            ),
+            &format!("strictDepBuilds: false\n{settings}"),
         );
         project.nub(&["install"]);
         assert_eq!(
             project.dir.join("node_modules/addon/built").exists(),
             builds,
-            "{pin}, allowBuilds {allowed:?}, permissions {permitted}"
+            "{pin}\n{settings}"
         );
     }
 }

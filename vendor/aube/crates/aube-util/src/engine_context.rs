@@ -290,10 +290,10 @@ pub struct EngineContext {
     /// leaves SSH to Git's `insteadOf`; an embedder mirroring it sets it `false`.
     pub records_ssh_git_remote: bool,
 
-    /// Whether a workspace yaml may keep settings in other files (`include`)
-    /// and in the shapes pnpm 12 added (`permissions`, `catalog.entries`). pnpm
-    /// 11 reads neither, and an embedder mirroring one sets it `false`.
-    pub read_pnpm_12_settings: bool,
+    /// The pnpm the project declares, a version or a range, which decides what
+    /// its workspace yaml may hold: pnpm 12 added `permissions`, `include` and
+    /// `catalog.entries` release by release. `None` reads all of them.
+    pub declared_pnpm: Option<aube_semver::Range>,
 
     /// Whether a run that skips the pnpmfile (`ignorePnpmfile`) leaves the
     /// lockfile's recorded `pnpmfileChecksum` standing, as pnpm 11 does. pnpm
@@ -674,7 +674,7 @@ impl Default for EngineContext {
             peer_hoisting: PeerHoisting::Pnpm11,
             takes_deprecated_latest: false,
             records_ssh_git_remote: true,
-            read_pnpm_12_settings: true,
+            declared_pnpm: None,
             ignored_pnpmfile_keeps_checksum: true,
             global_pnpmfile_duplicate_hashed: true,
             list_covers_workspace: true,
@@ -707,6 +707,18 @@ impl Default for EngineContext {
             enforce_package_extensions_checksum: false,
             default_script_shell: None,
         }
+    }
+}
+
+impl EngineContext {
+    /// Whether the project's pnpm can be `release` or a later one, which it can
+    /// be where the project declares none.
+    pub fn pnpm_reaches(&self, (major, minor, patch): (u64, u64, u64)) -> bool {
+        let Some(declared) = &self.declared_pnpm else {
+            return true;
+        };
+        aube_semver::Range::parse(&format!(">={major}.{minor}.{patch}"))
+            .is_some_and(|from| declared.intersects(&from))
     }
 }
 
@@ -750,6 +762,25 @@ pub fn update_engine_context(f: impl FnOnce(&mut EngineContext)) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_range_reaches_the_newest_pnpm_it_admits() {
+        for (declared, reaches) in [
+            (None, true),
+            (Some("12.14.0"), false),
+            (Some("12.15.0"), true),
+            (Some("^12.10.0"), true),
+            (Some("~12.14.0"), false),
+            (Some(">=12.12.0 <12.15.0"), false),
+            (Some("11 || 12"), true),
+        ] {
+            let context = EngineContext {
+                declared_pnpm: declared.and_then(aube_semver::Range::parse),
+                ..EngineContext::default()
+            };
+            assert_eq!(context.pnpm_reaches((12, 15, 0)), reaches, "{declared:?}");
+        }
+    }
 
     /// With nothing set, every field is upstream-neutral. This is the
     /// behavior-neutrality contract: an embedder that sets nothing gets aube.
