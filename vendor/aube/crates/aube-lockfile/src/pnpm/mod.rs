@@ -4,6 +4,7 @@ mod env;
 mod excluded_links;
 mod format;
 pub mod hook_view;
+mod project_fields;
 mod raw;
 mod read;
 mod subset;
@@ -17,6 +18,8 @@ pub use env::{
     EnvDependency, EnvLockfile, compose_with_env_document, has_main_document,
     preserved_env_document, read_env_document, render_package_manager_env, split_env_document,
 };
+pub(crate) use project_fields::PROJECT_FIELDS;
+pub use project_fields::linked_dir;
 pub(crate) use read::parse_str;
 pub use read::{parse, parse_with_options};
 pub(crate) use write::render;

@@ -113,9 +113,9 @@
 //!   edit parent is on-disk temp state, never printed.
 //!
 //! KNOWN APPROXIMATIONS (install/ci, from slice 2):
-//! - (resolved) `preferFrozenLockfile` from `.npmrc` / workspace yaml is now
-//!   consulted when defaulting the frozen mode, through the fork's
-//!   `install::resolve_prefer_frozen_lockfile` seam (`FileSources` is still
+//! - (resolved) `frozenLockfile` and `preferFrozenLockfile` from `.npmrc` /
+//!   workspace yaml are consulted when defaulting the frozen mode, through the
+//!   `install::resolve_configured_frozen` seam (`FileSources` is still
 //!   crate-private; the seam builds the `ResolveCtx` engine-side). An unset
 //!   project still falls back to aube's env-aware default (CI ⇒ frozen, else
 //!   prefer-frozen), so only a project that sets the key changes behavior.
@@ -127,7 +127,9 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use anyhow::Result;
-use aube::commands::install::{DepSelection, FrozenMode, InstallArgs, InstallOptions};
+use aube::commands::install::{
+    DepSelection, FrozenMode, FrozenOverride, InstallArgs, InstallOptions,
+};
 use aube_lockfile::LockfileKind;
 use aube_workspace::selector::EffectiveFilter;
 use miette::{IntoDiagnostic as _, WrapErr as _, miette};
@@ -1647,19 +1649,19 @@ pub fn run_install(flags: InstallFlags) -> Result<i32> {
     let global_frozen = args.lockfile.frozen_override();
     let cli_flags = args.to_cli_flag_bag(global_frozen, args.virtual_store.flags());
 
-    // `preferFrozenLockfile` from the project's own config, and `None` — no
-    // source sets it — is the same env-aware default this used to pass
+    // The project's own `frozenLockfile` or `preferFrozenLockfile`, and `None` —
+    // no source sets one — is the same env-aware default this used to pass
     // unconditionally. Resolved lazily because the resolution is real file I/O
-    // (`FileSources::load` plus the workspace yaml) and `from_override` ignores
-    // the value outright once a CLI override exists — which is the common CI
-    // shape, where `--frozen-lockfile` is passed on every run.
-    let prefer_frozen = global_frozen
-        .is_none()
-        .then(aube::commands::install::resolve_prefer_frozen_lockfile)
-        .flatten();
+    // (`FileSources::load` plus the workspace yaml) and either of the flags for
+    // `frozenLockfile` itself settles it — which is the common CI shape, where
+    // `--frozen-lockfile` is passed on every run.
+    let configured_frozen = match global_frozen {
+        Some(FrozenOverride::Frozen | FrozenOverride::No) => None,
+        _ => aube::commands::install::resolve_configured_frozen(),
+    };
     let mut opts = args.into_options(
         global_frozen,
-        prefer_frozen,
+        configured_frozen,
         cli_flags,
         super::env_snapshot(),
     );

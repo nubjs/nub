@@ -414,6 +414,22 @@ fn write_lockfile_with(
         let trusted = trusted_now(&graph, project_dir, manifest);
         graph.to_mut().trusted_dependencies = trusted;
     }
+    if kind == LockfileKind::Pnpm {
+        let importers = graph.importers.keys();
+        let manifests: Vec<_> = importers
+            .filter_map(|importer| {
+                let own = manifest_of(importer, project_dir, manifest)?;
+                Some((importer.clone(), own.into_owned()))
+            })
+            .collect();
+        let projects = crate::Projects {
+            root: project_dir,
+            manifests: &manifests,
+            read: &|path: &Path| aube_manifest::PackageJson::from_path(path).ok(),
+        };
+        let graph = graph.to_mut();
+        graph.record_project_fields(projects, existing.as_ref());
+    }
     // With the line, pnpm takes every link in the file for good. Without it, its next
     // install adds the copies again that a resolve here replaced with links.
     let keeps_copies = |existing: &LockfileGraph| {
@@ -709,6 +725,7 @@ fn records_same_config(kind: LockfileKind, a: &LockfileGraph, b: &LockfileGraph)
         trusted_dependencies,
         patched_dependencies,
         patched_dependency_hashes,
+        workspace_extra_fields,
         // Read as if it had been right, `b` has to be written.
         unlinked_members: _,
         // The identity hash covers these.
@@ -720,7 +737,6 @@ fn records_same_config(kind: LockfileKind, a: &LockfileGraph, b: &LockfileGraph)
         bun_config_version: _,
         bun_lockfile_version: _,
         extra_fields: _,
-        workspace_extra_fields: _,
         required_peers: _,
     } = a;
     match kind {
@@ -752,6 +768,7 @@ fn records_same_config(kind: LockfileKind, a: &LockfileGraph, b: &LockfileGraph)
                 && *ignored_optional_dependencies == b.ignored_optional_dependencies
                 && *catalogs == b.catalogs
                 && *runtimes == b.runtimes
+                && *workspace_extra_fields == b.workspace_extra_fields
                 // A patch is recorded by selector and hash. Its path is not read back.
                 && *patched_dependency_hashes == b.patched_dependency_hashes
         }

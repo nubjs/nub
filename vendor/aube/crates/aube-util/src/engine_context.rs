@@ -220,6 +220,10 @@ pub struct EngineContext {
     /// is taken as it is.
     pub checks_locked_versions: bool,
 
+    /// Whether CI freezes the lockfile under `preferFrozenLockfile: true` as well.
+    /// pnpm 11 and 12 do, since that is their default. pnpm 10 only prefers it.
+    pub ci_freezes_preferred_lockfile: bool,
+
     /// Whether aube reads pnpm's GLOBAL / user-scope pnpm-named config files:
     /// `<configDir>/config.yaml` (pnpm v11's global settings file) and
     /// `<configDir>/auth.ini` (pnpm's global auth file). `true` (default)
@@ -693,6 +697,7 @@ impl Default for EngineContext {
             plain_ranges: PlainRanges::Members,
             member_pick: MemberPick::Member,
             checks_locked_versions: false,
+            ci_freezes_preferred_lockfile: false,
             read_pnpm_global_config: true,
             read_layout_from_workspace_yaml: true,
             read_pnpm_config_env_registry: false,

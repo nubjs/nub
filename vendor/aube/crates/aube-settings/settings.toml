@@ -1698,6 +1698,21 @@ sources.npmrc = ["lockfile-dir", "lockfileDir"]
 sources.workspaceYaml = ["lockfileDir"]
 examples = ["aube install --lockfile-dir .."]
 
+[frozenLockfile]
+description = "Fail when the lockfile is missing or out of date, instead of updating it."
+type = "bool"
+default = "undefined"
+docs = """
+The setting form of `--frozen-lockfile`, with `false` for
+`--no-frozen-lockfile`. When unset, an install in CI fails on a lockfile
+that is out of date, and `preferFrozenLockfile` decides elsewhere.
+"""
+sources.cli = ["frozen-lockfile"]
+sources.env = ["npm_config_frozen_lockfile", "NPM_CONFIG_FROZEN_LOCKFILE", "AUBE_FROZEN_LOCKFILE"]
+sources.npmrc = ["frozen-lockfile"]
+sources.workspaceYaml = ["frozenLockfile"]
+examples = ["aube install --frozen-lockfile"]
+
 [preferFrozenLockfile]
 description = "Perform a headless install if the lockfile already satisfies `package.json`."
 type = "bool"

@@ -90,6 +90,16 @@ Keeping what every copy agrees on matters because the two tools do not always bi
 
 A pnpm lockfile writes a resolved peer among the dependencies, so an edge can also be a dependency the package declares under the same name. The package's manifest is read for an edge that would go with nothing in range to replace it, and for an optional peer about to be replaced. The package's own optional dependency stays. Another dependency stays under pnpm 11 while the lockfile records it as one: an optional peer that took its place is recorded as an optional dependency and bound again, which pnpm 10 does either way. What stays is held to the range the manifest gives it, since the recorded copy can be one another package provided. That takes the manifest of one version, from the bundled metadata or one small request, and not the package's history. Where it cannot be read, the section the lockfile records decides. The manifest is also read to tell a peer named only in `peerDependenciesMeta`, and for a package Nub's compatibility database names a peer of. Releases before 0.11 recorded those as the package's own optional peers, and one the manifest does not declare is dropped.
 
+## Injected projects
+
+With `dependenciesMeta.<name>.injected` a project gets a copy of another project of the workspace instead of a link, so that the copy sees the peers of whoever asked for it.
+
+pnpm resolves such a copy like a package with peers. The lockfile has it as `file:ui(react@18.3.1)`, one for each set of peers, and as `link:../ui` where its peers come out the same as in the project itself (`dedupeInjectedDeps`). Nub locks a link in either case and makes the copy when it links `node_modules`.
+
+A frozen install in pnpm compares the `dependenciesMeta` of each project with the lockfile, and a plain one resolves again only for a difference. With the field on record next to Nub's link, pnpm would therefore keep that link for good. [[vendor/aube/crates/aube-lockfile/src/pnpm/project_fields.rs]] leaves the field out where the linked project has peers of its own, and pnpm's next plain install adds the copy. It stays where pnpm chose the link itself.
+
+The same file handles `publishConfig.directory`. A link to such a project leads to that directory, and pnpm 10, 11 and 12 record it as `publishDirectory`. pnpm 11 and 12 also record `linkDirectory: false`, which turns it off.
+
 ## Projects npm, Bun and Yarn manage
 
 A lockfile that npm, Bun or Yarn wrote says where its packages go, so none of pnpm's rules apply to its peers. A resolve with no lockfile binds them as that package manager does.
@@ -134,3 +144,4 @@ Revision history.
 - 2026-11-05 — Initial publication.
 - 2026-12-22 — Added what a resolve from an existing lockfile does with the peers it records, the rules by package manager, and what npm, Bun and Yarn load.
 - 2026-12-22 — Added what happens to a name that is a package's own dependency and its peer.
+- 2026-12-22 — Added injected projects, and links to the directory a project is published from.

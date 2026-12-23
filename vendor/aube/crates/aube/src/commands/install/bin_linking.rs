@@ -480,9 +480,13 @@ fn link_importer_dep_bins(
 
     let mut claims = BinClaims::default();
     for dep in deps {
-        if let Some(ws_dir) = ws_dirs.and_then(|m| m.get(&dep.name)) {
-            claim_bins_from_dir(&mut claims, ws_cache, ws_dir, &dep.name)?;
-        } else if let Some(dir) = symlinked_dep_dir(graph, &dep.dep_path, project_dir) {
+        // As in the linker, a dependency that shares a project's name is that
+        // project only while the graph has no package for it.
+        let sibling = || {
+            let dir = ws_dirs?.get(&dep.name)?;
+            (!graph.packages.contains_key(&dep.dep_path)).then(|| dir.clone())
+        };
+        if let Some(dir) = symlinked_dep_dir(graph, &dep.dep_path, project_dir).or_else(sibling) {
             claim_bins_from_dir(&mut claims, ws_cache, &dir, &dep.name)?;
         } else {
             claim_bins_for_dep(

@@ -120,6 +120,16 @@ impl ProjectFold {
         &self.graph
     }
 
+    /// Take over the header of `project`, or what both have of it after the first. It is
+    /// for a workspace whose root has no lockfile.
+    pub fn share_header(&mut self, project: &LockfileGraph) {
+        if self.graph.importers.is_empty() {
+            self.graph = project.header();
+        } else {
+            self.graph.keep_shared_header(project);
+        }
+    }
+
     /// Add `project`, its importers under the names they have in this graph, with what its
     /// own lockfile has for them.
     pub fn add(&mut self, mut project: LockfileGraph) {
@@ -144,6 +154,7 @@ impl ProjectFold {
             catalogs,
             times,
             mut skipped_optional_dependencies,
+            workspace_extra_fields,
             // One for the workspace, which this graph has.
             settings: _,
             overrides: _,
@@ -158,12 +169,14 @@ impl ProjectFold {
             // Stay in the project's lockfile, and the next write takes them from it.
             runtimes: _,
             extra_fields: _,
-            workspace_extra_fields: _,
             bun_config_version: _,
             bun_lockfile_version: _,
         } = project;
         self.graph.importers.extend(importers);
         self.graph.required_peers.extend(required_peers);
+        self.graph
+            .workspace_extra_fields
+            .extend(workspace_extra_fields);
         for (key, pkg) in packages {
             self.graph.packages.entry(key).or_insert(pkg);
         }

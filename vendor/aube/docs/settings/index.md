@@ -77,6 +77,7 @@ aube generates this page from [`settings.toml`](https://github.com/aubepkg/aube/
 | [`defaultLockfileFormat`](#setting-defaultlockfileformat) | `"aube" \| "pnpm"` | Lockfile format to create when a project has no supported lockfile. |
 | [`lockfile.includeResolutionSettings`](#setting-lockfile-includeresolutionsettings) | `bool` | Record the settings that decide a resolution in the lockfile's header. |
 | [`lockfileDir`](#setting-lockfiledir) | `path` | Directory the lockfile is written to and read from. |
+| [`frozenLockfile`](#setting-frozenlockfile) | `bool` | Fail when the lockfile is missing or out of date, instead of updating it. |
 | [`preferFrozenLockfile`](#setting-preferfrozenlockfile) | `bool` | Perform a headless install if the lockfile already satisfies `package.json`. |
 | [`lockfileIncludeTarballUrl`](#setting-lockfileincludetarballurl) | `bool` | Add the full tarball URL to each lockfile entry. |
 | [`excludeLinksFromLockfile`](#setting-excludelinksfromlockfile) | `bool` | Skip local `link:` dependencies when writing the lockfile. |
@@ -1652,6 +1653,25 @@ resolved against the project root, not the current working directory.
 Examples:
 
 - `aube install --lockfile-dir ..`
+
+### `frozenLockfile` {#setting-frozenlockfile}
+
+Fail when the lockfile is missing or out of date, instead of updating it.
+
+- Type: `bool`
+- Default: `undefined`
+- CLI flags: `frozen-lockfile`
+- Environment: `npm_config_frozen_lockfile`, `NPM_CONFIG_FROZEN_LOCKFILE`, `AUBE_FROZEN_LOCKFILE`
+- .npmrc keys: `frozen-lockfile`, `frozenLockfile`
+- Workspace YAML keys: `frozenLockfile`
+
+The setting form of `--frozen-lockfile`, with `false` for
+`--no-frozen-lockfile`. When unset, an install in CI fails on a lockfile
+that is out of date, and `preferFrozenLockfile` decides elsewhere.
+
+Examples:
+
+- `aube install --frozen-lockfile`
 
 ### `preferFrozenLockfile` {#setting-preferfrozenlockfile}
 

@@ -37,6 +37,38 @@ impl FrozenOverride {
         }
     }
 
+    /// What the project's settings ask for where no flag does: `frozenLockfile`,
+    /// or else `preferFrozenLockfile`. The first is pnpm's, and npm, Yarn and Bun
+    /// don't read it from an `.npmrc`.
+    pub fn configured(ctx: &aube_settings::ResolveCtx<'_>) -> Option<Self> {
+        let pnpm = aube_util::engine_context().read_branded_pnpm_config;
+        let frozen = pnpm.then(|| aube_settings::resolved::frozen_lockfile(ctx));
+        match frozen.flatten() {
+            Some(true) => Some(Self::Frozen),
+            Some(false) => Some(Self::No),
+            None => {
+                let prefer = aube_settings::resolved::prefer_frozen_lockfile(ctx)?;
+                Some(if prefer { Self::Prefer } else { Self::No })
+            }
+        }
+    }
+
+    /// What an install goes by, from its flag and what is [`configured`](Self::configured).
+    /// `None` is the default for the environment.
+    ///
+    /// A preference gives way to pnpm's `frozenLockfile: true`. It is the default in
+    /// pnpm 11 and 12, so there CI freezes the lockfile with it as well, unless a
+    /// setting says no.
+    pub fn chosen(flag: Option<Self>, configured: Option<Self>) -> Option<Self> {
+        let chosen = match (flag, configured) {
+            (Some(Self::Prefer), Some(Self::Frozen)) => configured,
+            _ => flag.or(configured),
+        };
+        let is_default = aube_util::engine_context().ci_freezes_preferred_lockfile
+            && configured != Some(Self::No);
+        chosen.filter(|it| !(is_default && *it == Self::Prefer))
+    }
+
     /// `(setting_name, "true"|"false")` entry to thread this override
     /// into the `ResolveCtx::cli` bag. `--no-frozen-lockfile` is the
     /// `frozen-lockfile=false` side of the same setting.
@@ -87,28 +119,18 @@ impl GlobalVirtualStoreFlags {
 }
 
 impl FrozenMode {
-    /// Resolve the user's flag combination to a single mode. If no CLI
-    /// override is given, honor `preferFrozenLockfile` from the
-    /// workspace config; otherwise fall back to the env-aware default.
+    /// The mode a flag or a setting ([`FrozenOverride::chosen`]) asks for,
+    /// or the env-aware default.
     ///
     /// `lockfile_only` gates only the CI-auto-frozen default (see
-    /// [`Self::default_for_env`]); it is irrelevant when an explicit CLI
-    /// override or `preferFrozenLockfile` decides the mode, so callers
-    /// that always pass an override may pass `false`.
-    pub fn from_override(
-        cli: Option<FrozenOverride>,
-        yaml_prefer_frozen: Option<bool>,
-        lockfile_only: bool,
-    ) -> Self {
-        match cli {
+    /// [`Self::default_for_env`]), so callers that always pass an override
+    /// may pass `false`.
+    pub fn from_override(chosen: Option<FrozenOverride>, lockfile_only: bool) -> Self {
+        match chosen {
             Some(FrozenOverride::Frozen) => Self::Frozen,
             Some(FrozenOverride::No) => Self::No,
             Some(FrozenOverride::Prefer) => Self::Prefer,
-            None => match yaml_prefer_frozen {
-                Some(true) => Self::Prefer,
-                Some(false) => Self::No,
-                None => Self::default_for_env(lockfile_only),
-            },
+            None => Self::default_for_env(lockfile_only),
         }
     }
 
@@ -132,21 +154,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cli_frozen_beats_yaml() {
-        let m = FrozenMode::from_override(Some(FrozenOverride::Frozen), Some(false), false);
-        assert!(matches!(m, FrozenMode::Frozen));
-    }
-
-    #[test]
-    fn yaml_prefer_true_maps_to_prefer() {
-        let m = FrozenMode::from_override(None, Some(true), false);
-        assert!(matches!(m, FrozenMode::Prefer));
-    }
-
-    #[test]
-    fn yaml_prefer_false_maps_to_no() {
-        let m = FrozenMode::from_override(None, Some(false), false);
-        assert!(matches!(m, FrozenMode::No));
+    fn a_setting_stands_in_for_the_flags() {
+        for (frozen, prefer, expected) in [
+            (Some("true"), Some("false"), Some(FrozenOverride::Frozen)),
+            (Some("false"), Some("true"), Some(FrozenOverride::No)),
+            (None, Some("true"), Some(FrozenOverride::Prefer)),
+            (None, Some("false"), Some(FrozenOverride::No)),
+            (None, None, None),
+        ] {
+            let set = |key: &str, value: Option<&str>| {
+                value.map(|value| (key.to_string(), value.to_string()))
+            };
+            let npmrc: Vec<_> = set("frozen-lockfile", frozen)
+                .into_iter()
+                .chain(set("prefer-frozen-lockfile", prefer))
+                .collect();
+            let workspace = Default::default();
+            let ctx = aube_settings::ResolveCtx::files_only(&npmrc, &workspace);
+            assert_eq!(FrozenOverride::configured(&ctx), expected);
+        }
     }
 
     // `default_for_env` reads the ambient `CI` env var live, so the
@@ -163,7 +189,7 @@ mod tests {
             FrozenMode::Prefer
         ));
         assert!(matches!(
-            FrozenMode::from_override(None, None, true),
+            FrozenMode::from_override(None, true),
             FrozenMode::Prefer
         ));
     }

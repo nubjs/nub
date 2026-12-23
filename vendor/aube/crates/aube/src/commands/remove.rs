@@ -680,7 +680,7 @@ fn prune_sidecar_entries_json(obj: &mut serde_json::Map<String, serde_json::Valu
         }
     }
 
-    for top_key in ["overrides", "resolutions"] {
+    for top_key in ["overrides", "resolutions", "dependenciesMeta"] {
         let remove_top = if let Some(top) = obj.get_mut(top_key).and_then(|v| v.as_object_mut()) {
             top.shift_remove(name);
             top.is_empty()
@@ -730,8 +730,8 @@ fn allow_key_targets(key: &str, name: &str) -> bool {
 /// Prune aube/pnpm sidecar metadata entries that reference `name`.
 /// Covers pnpm.allowBuilds, pnpm.onlyBuiltDependencies,
 /// pnpm.neverBuiltDependencies, pnpm.overrides, aube.* mirrors,
-/// top-level overrides, yarn resolutions, and the manifest-root build
-/// allowlist. Also removes the whole
+/// top-level overrides, yarn resolutions, dependenciesMeta, and the
+/// manifest-root build allowlist. Also removes the whole
 /// namespace block if its last entry was the one we just dropped.
 /// Safe no-op if the manifest has none of these fields.
 fn prune_sidecar_entries(manifest: &mut aube_manifest::PackageJson, name: &str) {
@@ -789,26 +789,18 @@ fn prune_sidecar_entries(manifest: &mut aube_manifest::PackageJson, name: &str) 
             manifest.extra.remove(ns_key);
         }
     }
-    // Top-level `overrides` (npm + pnpm both accept it here).
-    if let Some(top) = manifest
-        .extra
-        .get_mut("overrides")
-        .and_then(|v| v.as_object_mut())
-    {
-        top.remove(name);
-        if top.is_empty() {
-            manifest.extra.remove("overrides");
-        }
-    }
-    // yarn `resolutions` at top level.
-    if let Some(top) = manifest
-        .extra
-        .get_mut("resolutions")
-        .and_then(|v| v.as_object_mut())
-    {
-        top.remove(name);
-        if top.is_empty() {
-            manifest.extra.remove("resolutions");
+    // Top-level `overrides` (npm and pnpm), yarn `resolutions`, and what a
+    // project says about how it depends on a package.
+    for top_key in ["overrides", "resolutions", "dependenciesMeta"] {
+        if let Some(top) = manifest
+            .extra
+            .get_mut(top_key)
+            .and_then(|v| v.as_object_mut())
+        {
+            top.remove(name);
+            if top.is_empty() {
+                manifest.extra.remove(top_key);
+            }
         }
     }
     // The manifest-root build allowlist, for the same reason as above: a grant

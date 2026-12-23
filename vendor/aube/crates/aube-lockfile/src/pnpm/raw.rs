@@ -335,12 +335,15 @@ pub(super) fn link_workspace_packages(plain_ranges: PlainRanges) -> Value {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct RawImporter {
     pub(super) dependencies: Option<BTreeMap<String, RawDepSpec>>,
+    pub(super) dependencies_meta: Option<Value>,
     pub(super) dev_dependencies: Option<BTreeMap<String, RawDepSpec>>,
+    pub(super) link_directory: Option<Value>,
     pub(super) optional_dependencies: Option<BTreeMap<String, RawDepSpec>>,
+    pub(super) publish_directory: Option<Value>,
     pub(super) skipped_optional_dependencies: Option<BTreeMap<String, RawDepSpec>>,
 }
 

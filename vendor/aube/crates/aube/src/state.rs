@@ -211,8 +211,8 @@ pub struct InstallState {
     /// then credits it with the root alone, which every install links.
     #[serde(default)]
     pub workspace_selection_recorded: bool,
-    /// The install took a `--frozen-lockfile` that a plain install would update
-    /// for a local package, a Bun project's `trustedDependencies` or an
+    /// The install took a `--frozen-lockfile` that a plain install would update,
+    /// say for a local package, a field that earlier versions didn't write, or an
     /// [unlinked member](aube_lockfile::UnlinkedMember). The next one must not
     /// warm-skip, so that it does.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

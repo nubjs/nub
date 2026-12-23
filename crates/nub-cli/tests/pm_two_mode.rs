@@ -728,7 +728,7 @@ fn a_changed_pnpmfile_outdates_a_frozen_lockfile() {
         "a hook added after the lockfile: {}",
         run1.1
     );
-    let (code, out) = install(&["--prefer-frozen-lockfile"]);
+    let (code, out) = install(&["--no-frozen-lockfile"]);
     assert_eq!(code, 0, "{out}");
     let first = recorded().expect("a plain install records the checksum");
     let (code, out) = install(&["--frozen-lockfile"]);

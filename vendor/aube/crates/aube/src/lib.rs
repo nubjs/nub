@@ -1531,8 +1531,8 @@ async fn run_install_command(
     let env = aube_settings::values::capture_env();
     let cli_flags = args.to_cli_flag_bag(global_frozen, global_gvs);
     let ctx = files.ctx(&raw_ws, &env, &cli_flags);
-    let yaml_prefer_frozen = aube_settings::resolved::prefer_frozen_lockfile(&ctx);
-    let mut opts = args.into_options(global_frozen, yaml_prefer_frozen, cli_flags, env);
+    let configured = commands::install::FrozenOverride::configured(&ctx);
+    let mut opts = args.into_options(global_frozen, configured, cli_flags, env);
     opts.workspace_filter = filter;
     commands::install::run(opts).await?;
     Ok(())
