@@ -777,7 +777,7 @@ pub const ALL: &[CodeMeta] = &[
     CodeMeta {
         name: WARN_AUBE_PACKAGE_FROM_WRONG_REGISTRY,
         category: category::SUPPLY_CHAIN,
-        description: "The lockfile held a package from the configured registry for a dependency that asks one of the `namedRegistries` for it. It was resolved again from the registry that the dependency names. An install that ran before may have put the wrong package into `node_modules`.",
+        description: "The lockfile held a package from the configured registry for a dependency that asks one of the `namedRegistries` for it. It was resolved again from the registry that the dependency names. Or an npm workspace had a registry's package, in the lockfile or in `node_modules`, for one of its members, which was linked instead. An install that ran before may have put the wrong package into `node_modules`.",
         exit_code: None,
     },
     // Linker

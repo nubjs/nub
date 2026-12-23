@@ -250,6 +250,7 @@ impl Resolver {
         let canonical = LockfileGraph {
             importers,
             packages: resolved,
+            unlinked_members: Default::default(),
             settings: aube_lockfile::LockfileSettings {
                 auto_install_peers: self.auto_install_peers,
                 exclude_links_from_lockfile: self.exclude_links_from_lockfile,
