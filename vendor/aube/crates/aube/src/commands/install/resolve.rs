@@ -239,6 +239,7 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
                         ),
                         DriftStatus::Fresh
                     )
+                    && matches!(misplaced_package_drift(cwd, g), DriftStatus::Fresh)
                     && config_drift.is_none()
         );
     if fresh {
@@ -573,6 +574,23 @@ fn pnpmfile_drift(
             graph.check_pnpmfile_drift(checksum.as_deref())
         }
         _ => DriftStatus::Fresh,
+    }
+}
+
+/// Drift between the registry a dependency names and the one its locked package
+/// is taken from: see [`aube_resolver::MisplacedPackage`]. The lockfile's specifier reads the
+/// same for both.
+fn misplaced_package_drift(cwd: &Path, graph: &LockfileGraph) -> DriftStatus {
+    match crate::commands::misplaced_packages(cwd, graph).first() {
+        Some(it) => DriftStatus::Stale {
+            reason: format!(
+                "{} is not from {}, which {} asks for it",
+                it.locked.dep_path,
+                aube_util::url::redact_url(&it.registry),
+                it.specifier
+            ),
+        },
+        None => DriftStatus::Fresh,
     }
 }
 
@@ -964,6 +982,10 @@ fn select_lockfile(
                                 }
                                 stale => stale,
                             },
+                            stale => stale,
+                        };
+                        let drift = match drift {
+                            DriftStatus::Fresh => misplaced_package_drift(cwd, graph),
                             stale => stale,
                         };
                         match drift {

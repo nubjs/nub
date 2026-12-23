@@ -1382,7 +1382,9 @@ async fn run_inner(
             })?
             .lockfile
             {
-                Ok(_) => {}
+                Ok((graph, _)) => {
+                    super::refuse_misplaced_packages(&cwd, &graph, opts.network_mode).await?;
+                }
                 Err(aube_lockfile::Error::NotFound(_)) => {
                     return Err(miette!(
                         "no lockfile found and --frozen-lockfile is set\n\
@@ -1642,6 +1644,11 @@ async fn run_inner(
         },
         read_manifest: &read_for_drift,
     })?;
+    if mode == FrozenMode::Frozen
+        && let Ok((graph, _)) = &lockfile_result
+    {
+        super::refuse_misplaced_packages(&cwd, graph, opts.network_mode).await?;
+    }
 
     // Deprecation messages from freshly-resolved packages. Only the
     // no-lockfile branch below populates this; the lockfile-reuse branch

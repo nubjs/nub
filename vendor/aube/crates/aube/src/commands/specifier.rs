@@ -1,28 +1,53 @@
 //! The range a command saves in `package.json` for a version it picked, as pnpm
 //! 12 saves it.
 
-/// The package and the range `npm:<name>[@<range>]` stands for.
-fn alias(spec: &str) -> Option<(&str, &str)> {
-    let (name, range) = aube_util::pkg::split_name_spec(spec.strip_prefix("npm:")?);
-    Some((name, range.unwrap_or_default()))
+/// `<protocol>[<name>@]<range>` taken apart. The protocol is `npm:`, or in a
+/// pnpm project the name of one of its `namedRegistries`.
+fn parts(spec: &str) -> (&str, Option<&str>, &str) {
+    let split = spec.split_once(':').filter(|(protocol, rest)| {
+        *protocol == "npm"
+            || (aube_util::engine_context().named_registries_enabled
+                && aube_resolver::is_registry_alias(protocol)
+                && !rest.starts_with(['/', '\\']))
+    });
+    let Some((protocol, rest)) = split else {
+        return ("", None, spec);
+    };
+    let protocol = &spec[..=protocol.len()];
+    if protocol != "npm:" && aube_semver::parse_range(rest).is_ok() {
+        return (protocol, None, rest);
+    }
+    let (name, range) = aube_util::pkg::split_name_spec(rest);
+    (protocol, Some(name), range.unwrap_or_default())
 }
 
 /// The package a dependency declared as `key: spec` installs.
 pub(crate) fn real_name<'a>(key: &'a str, spec: &'a str) -> &'a str {
-    alias(spec).map_or(key, |(name, _)| name)
+    match parts(spec) {
+        // `work:beta` is a tag of a scoped package.
+        (protocol, Some(name), _)
+            if protocol != "npm:" && key.starts_with('@') && !name.starts_with('@') =>
+        {
+            key
+        }
+        (_, name, _) => name.unwrap_or(key),
+    }
 }
 
-/// The range `spec` declares, past any `npm:<name>@`.
+/// The range `spec` declares, past any `npm:<name>@` or registry.
 pub(crate) fn range_of(spec: &str) -> &str {
-    alias(spec).map_or(spec, |(_, range)| range)
+    parts(spec).2
 }
 
-/// `spec` declaring `range` instead, behind the `npm:` alias it had.
+/// `spec` declaring `range` instead, for the same package of the same registry.
 pub(crate) fn with_range(spec: &str, real_name: &str, range: &str) -> String {
-    if spec.starts_with("npm:") {
-        format!("npm:{real_name}@{range}")
+    let (protocol, name, _) = parts(spec);
+    // Behind a registry a tag alone reads as a package.
+    let tag = !protocol.is_empty() && aube_semver::parse_range(range).is_err();
+    if name == Some(real_name) || tag {
+        format!("{protocol}{real_name}@{range}")
     } else {
-        range.to_string()
+        format!("{protocol}{range}")
     }
 }
 
