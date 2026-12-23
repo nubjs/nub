@@ -9488,16 +9488,16 @@ fn a_direct_peer_cycle_is_named_bare_from_outside_it_too() {
     assert_ne!(resolver, "resolver@1.0.0", "the edge keeps the full key");
 }
 
-// A `file:` peer shows its manifest version in a suffix, which is also the key
+// A `portal:` peer shows its manifest version in a suffix, which is also the key
 // of a registry copy elsewhere in the workspace. Expanding that segment must not
 // look the registry copy up: the local member keeps its own `a` variant, linked
-// to the `file:` copy of `b`.
+// to the `portal:` copy of `b`.
 #[test]
-fn a_file_peer_segment_is_not_expanded_from_a_registry_namesake() {
+fn a_portal_peer_segment_is_not_expanded_from_a_registry_namesake() {
     let a = mk_locked("a", "1.0.0", &[], &[("b", "^1")]);
     let mut local_b = mk_locked("b", "1.0.0", &[], &[]);
-    local_b.dep_path = "b@file:vendor/b".to_string();
-    local_b.local_source = Some(LocalSource::Directory(std::path::PathBuf::from("vendor/b")));
+    local_b.dep_path = "b@portal:vendor/b".to_string();
+    local_b.local_source = Some(LocalSource::Portal(std::path::PathBuf::from("vendor/b")));
     let mut registry_b = mk_locked("b", "1.0.0", &[("x", "1.0.0")], &[("c", "^1")]);
     registry_b.peer_dependencies_meta.insert(
         "c".to_string(),
@@ -9515,7 +9515,7 @@ fn a_file_peer_segment_is_not_expanded_from_a_registry_namesake() {
         importers: BTreeMap::from([
             (
                 "local".to_string(),
-                vec![dep("a", "a@1.0.0"), dep("b", "b@file:vendor/b")],
+                vec![dep("a", "a@1.0.0"), dep("b", "b@portal:vendor/b")],
             ),
             (
                 "registry".to_string(),
@@ -9548,12 +9548,12 @@ fn a_file_peer_segment_is_not_expanded_from_a_registry_namesake() {
     };
     assert_eq!(
         b_edge_of_a("local"),
-        "file:vendor/b",
+        "portal:vendor/b",
         "got {:?}",
         out.packages.keys().collect::<Vec<_>>()
     );
     assert!(
-        !b_edge_of_a("registry").starts_with("file:"),
+        !b_edge_of_a("registry").starts_with("portal:"),
         "got {:?}",
         out.packages.keys().collect::<Vec<_>>()
     );

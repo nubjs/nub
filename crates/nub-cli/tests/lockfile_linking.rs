@@ -6087,3 +6087,100 @@ fn a_pnpm_lockfile_keeps_the_line_for_injected_projects_until_a_copy_is_lost() {
     project.nub_shared_store(&["install"]);
     assert_eq!(lockfile(), fresh);
 }
+
+/// pnpm keys a local package by the name in its own `package.json`, and lists the
+/// peers below each package whether or not something above provides them. A
+/// lockfile that did neither came back rewritten from the next `pnpm install`.
+#[test]
+fn a_pnpm_lockfile_names_local_packages_and_peers_as_pnpm_does() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "core@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "plugin@1.0.0",
+            peers: &["core@1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "preset@1.0.0",
+            dependencies: &["plugin@1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "bundler-plugin@1.0.0",
+            peers: &["bundler@1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "model@1.0.0",
+            peers: &["db@1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "loader@1.0.0",
+            peers: &["packed@1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "left@1.0.0",
+            peers: &["other@1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "right@1.0.0",
+            peers: &["left@1.0.0"],
+            ..Default::default()
+        },
+    ]);
+    let tarball = |name: &str| format!("{}{name}/-/{name}-1.0.0.tgz", registry.url);
+    let (plugin, right) = (tarball("plugin"), tarball("right"));
+    let project = registry.project();
+    std::fs::create_dir_all(project.dir.join("packages/database")).unwrap();
+    project.write(
+        "packages/database/package.json",
+        r#"{"name":"@acme/database","version":"1.0.0","bin":"cli.js","engines":{"node":">=10"}}"#,
+    );
+    project.write("packages/database/index.js", "module.exports = 'db'");
+    let mut dependencies = ranges(&[
+        "core@1.0.0",
+        "preset@1.0.0",
+        "bundler-plugin@1.0.0",
+        "model@1.0.0",
+        "loader@1.0.0",
+        "left@1.0.0",
+    ]);
+    dependencies.insert("db".to_string(), json!("file:./packages/database"));
+    dependencies.insert("packed".to_string(), json!(plugin));
+    dependencies.insert("other".to_string(), json!(right));
+    dependencies.insert("bundler".to_string(), json!("npm:core@1.0.0"));
+    let manifest = json!({
+        "name": "app", "version": "1.0.0", "private": true, "packageManager": "pnpm@11.29.1",
+        "dependencies": dependencies,
+    });
+    project.write("package.json", &manifest.to_string());
+
+    project.nub(&["install", "--no-frozen-lockfile"]);
+    let lockfile = std::fs::read_to_string(project.dir.join("pnpm-lock.yaml")).unwrap();
+    for part in [
+        "        version: '@acme/database@file:packages/database'\n",
+        "  '@acme/database@file:packages/database':\n    resolution: {directory: packages/database, type: directory}\n    engines: {node: '>=10'}\n    hasBin: true\n",
+        "  preset@1.0.0(core@1.0.0):\n    dependencies:\n      plugin: 1.0.0(core@1.0.0)\n    transitivePeerDependencies:\n      - core\n",
+        "  bundler-plugin@1.0.0(core@1.0.0):\n    dependencies:\n      bundler: core@1.0.0\n",
+        "  model@1.0.0(@acme/database@file:packages/database):\n    dependencies:\n      db: '@acme/database@file:packages/database'\n",
+        &format!(
+            "  loader@1.0.0(plugin@{plugin}(core@1.0.0)):\n    dependencies:\n      packed: plugin@{plugin}(core@1.0.0)\n"
+        ),
+        // On a cycle, the source without the peers of `right`.
+        &format!("  left@1.0.0(right@{right}):\n    dependencies:\n      other: right@{right}"),
+    ] {
+        assert!(lockfile.contains(part), "lacks {part}\n{lockfile}");
+    }
+
+    // What the file says is what a fresh resolve finds, and it installs.
+    project.nub(&["dedupe", "--check"]);
+    std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+    project.nub(&["install", "--frozen-lockfile"]);
+    assert_eq!(project.load("db"), "db");
+}

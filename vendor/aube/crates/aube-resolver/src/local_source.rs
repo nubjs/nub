@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 /// would.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LocalManifest {
+    pub name: Option<String>,
     pub version: String,
     pub dependencies: BTreeMap<String, String>,
     pub optional_dependencies: BTreeMap<String, String>,
@@ -25,6 +26,7 @@ pub struct LocalManifest {
     pub os: Vec<String>,
     pub cpu: Vec<String>,
     pub libc: Vec<String>,
+    pub engines: BTreeMap<String, String>,
     pub bin: BTreeMap<String, String>,
 }
 
@@ -85,6 +87,7 @@ impl LocalManifest {
             })
             .unwrap_or_default();
         Self {
+            name: pj.name,
             version: pj.version.unwrap_or_else(|| "0.0.0".to_string()),
             dependencies: pj.dependencies,
             optional_dependencies: pj.optional_dependencies,
@@ -94,6 +97,7 @@ impl LocalManifest {
             os,
             cpu,
             libc,
+            engines: (*pj.engines).clone(),
             bin,
         }
     }
@@ -103,6 +107,7 @@ impl LocalManifest {
         let bundled = meta.bundled_dependencies.as_ref();
         let peers = meta.peer_dependencies_meta.iter();
         Self {
+            name: Some(meta.name.clone()),
             version: meta.version.clone(),
             dependencies: meta.dependencies.clone(),
             optional_dependencies: meta.optional_dependencies.clone(),
@@ -122,6 +127,7 @@ impl LocalManifest {
             os: meta.os.clone(),
             cpu: meta.cpu.clone(),
             libc: meta.libc.clone(),
+            engines: meta.engines.clone(),
             bin: meta.bin.clone(),
         }
     }

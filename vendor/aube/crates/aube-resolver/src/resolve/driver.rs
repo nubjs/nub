@@ -2657,6 +2657,7 @@ impl<'a> ResolveDriver<'a> {
             (local, manifest, integrity)
         };
         let LocalManifest {
+            name,
             version: real_version,
             dependencies: mut target_deps,
             optional_dependencies: mut target_optional_deps,
@@ -2666,6 +2667,7 @@ impl<'a> ResolveDriver<'a> {
             os,
             cpu,
             libc,
+            engines,
             bin,
         } = manifest;
         // Same platform rule as a registry package: an optional that
@@ -2700,6 +2702,11 @@ impl<'a> ResolveDriver<'a> {
             );
         }
         attach_integrity_to_git_source(&mut local, integrity.as_deref());
+        // `"db": "file:./packages/database"` installs `@acme/database` as `db`.
+        // The package keeps its name, as one behind an `npm:` alias does. A
+        // `link:` target is no package of this lockfile.
+        let alias_of =
+            name.filter(|name| *name != task.name && !matches!(local, LocalSource::Link(_)));
         // Apply `packageExtensions` to non-registry packages too. The
         // registry path applies them to the picked VersionMetadata; git /
         // remote-tarball / directory packages resolve through this path
@@ -2708,7 +2715,7 @@ impl<'a> ResolveDriver<'a> {
         // runtime) is dropped and never linked as a sibling under the
         // global virtual store.
         apply_local_manifest_rules(
-            &task.name,
+            alias_of.as_deref().unwrap_or(&task.name),
             &real_version,
             &mut target_deps,
             &mut target_optional_deps,
@@ -2796,6 +2803,7 @@ impl<'a> ResolveDriver<'a> {
                 dep_path.clone(),
                 LockedPackage {
                     name: linked_name.clone(),
+                    alias_of: alias_of.clone(),
                     version: real_version.clone(),
                     integrity: integrity.clone(),
                     dep_path: dep_path.clone(),
@@ -2806,6 +2814,7 @@ impl<'a> ResolveDriver<'a> {
                     os: os.clone(),
                     cpu: cpu.clone(),
                     libc: libc.clone(),
+                    engines: engines.clone(),
                     bin,
                     bundled_dependencies,
                     declared_dependencies: declared,
@@ -2827,16 +2836,12 @@ impl<'a> ResolveDriver<'a> {
                         version: real_version.clone(),
                         integrity: integrity.clone(),
                         tarball_url: None,
-                        // local_source deps aren't aliased —
-                        // `file:`/`link:` specifiers go through the
-                        // local-source branch, not the `npm:`
-                        // rewrite.
-                        alias_of: None,
+                        alias_of: alias_of.clone(),
                         local_source: Some(local.clone()),
                         os,
                         cpu,
                         libc,
-                        engines: BTreeMap::new(),
+                        engines,
                         deprecated: None,
                         unpacked_size: None,
                         pending,

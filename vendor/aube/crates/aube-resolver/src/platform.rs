@@ -457,108 +457,74 @@ pub fn optional_only_packages(
         .collect()
 }
 
-/// Populate each package's `transitive_peer_dependencies` the way pnpm
-/// does: a snapshot lists every peer name that some package in its
-/// dependency subtree declares but leaves unresolved (the peers that
-/// "bubble up" to be provided by a consumer). A peer that *was* resolved
-/// is mirrored into the declaring package's `dependencies` (pnpm and aube
-/// both do this — e.g. `@babel/core` lands in
-/// `@babel/helper-module-transforms`'s deps), so `peer_dependencies` minus
-/// `dependencies` is exactly the unresolved set. Those unresolved names are
-/// propagated to every ancestor; a package never lists its own peers.
+/// Populate each package's `transitive_peer_dependencies` as pnpm does: the
+/// peers that packages below it declare and that the package doesn't provide,
+/// whether something above provides them (they are in the package's peer suffix
+/// too) or nothing does. A package never lists a peer of its own.
 ///
 /// Runs on the final, peer-contextualized graph (after `apply_peer_contexts`
-/// and the dedupe passes) so dep-path tails carry their peer suffixes.
+/// and the dedupe passes), where a package's `dependencies` hold the peers it
+/// found beside the dependencies it owns. Only an owned dependency passes its
+/// peers up: pnpm satisfies the peer of an eslint plugin from the consumer, so
+/// the plugin takes on nothing from below `eslint`.
 pub fn mark_transitive_peer_dependencies(graph: &mut aube_lockfile::LockfileGraph) {
     use crate::FxHashMap;
 
-    // Reverse edges (child dep_path -> the parents that depend on it) plus
-    // each package's unresolved declared peers.
-    let mut parents: FxHashMap<String, Vec<String>> = FxHashMap::default();
-    let mut unresolved: FxHashMap<String, Vec<String>> = FxHashMap::default();
+    let own_peers: FxHashMap<&str, BTreeMap<String, String>> = graph
+        .packages
+        .iter()
+        .map(|(key, pkg)| (key.as_str(), pkg.peer_dependencies_with_meta_defaults()))
+        .collect();
+    let owned = |pkg: &'_ aube_lockfile::LockedPackage, key: &str, name: &str| {
+        !own_peers[key].contains_key(name)
+            && (pkg.dependencies.contains_key(name) || pkg.optional_dependencies.contains_key(name))
+    };
 
-    for (dep_path, pkg) in &graph.packages {
-        for (name, tail) in pkg
-            .dependencies
-            .iter()
-            .chain(pkg.optional_dependencies.iter())
-        {
-            // Skip resolved-peer edges. A dependency the package also
-            // declares as a peer (e.g. `eslint` inside an eslint plugin) is
-            // an injected peer, not an owned dependency — pnpm satisfies it
-            // from the consumer's context and does not bubble that peer's
-            // own transitive peers through the edge. Mirroring that keeps a
-            // plugin from inheriting `supports-color`/`typescript` purely
-            // because its injected `eslint`/`typescript` peer transitively
-            // depends on them.
-            if pkg.peer_dependencies.contains_key(name)
-                || pkg.peer_dependencies_meta.contains_key(name)
-            {
+    // Child -> the packages that own a dependency on it.
+    let mut parents: FxHashMap<String, Vec<&str>> = FxHashMap::default();
+    for (key, pkg) in &graph.packages {
+        for (name, tail) in pkg.dependencies.iter().chain(&pkg.optional_dependencies) {
+            if !owned(pkg, key, name) {
                 continue;
             }
-            // Match `filter_graph`'s child-key convention (incl. the
-            // git/remote-tarball `name@url+<hash>` form) so peers bubble
-            // through git/tarball edges too.
+            // An edge out of the graph (a workspace `link:`, a child this
+            // platform leaves out) has no peers to pass on.
             if let Some(child) =
                 aube_lockfile::resolve_dep_edge(name, tail, |k| graph.packages.contains_key(k))
             {
-                parents.entry(child).or_default().push(dep_path.clone());
-            } else {
-                // Edge points outside the resolved graph (workspace
-                // `link:`/`file:` deps, or a child pruned by platform
-                // filtering). It has no snapshot to bubble peers through,
-                // so dropping it is correct — log at debug for anyone
-                // chasing a missing `transitivePeerDependencies` entry.
-                tracing::debug!(
-                    parent = %dep_path,
-                    dep = %name,
-                    tail = %tail,
-                    "transitive-peer pass: dependency edge has no graph node, skipping"
-                );
+                parents.entry(child).or_default().push(key);
             }
-        }
-        // Declared peers plus pnpm's meta-only peers (the optional
-        // `peerDependenciesMeta` keys, folded in as `*` by the helper —
-        // e.g. debug's `supports-color`). A resolved peer is mirrored into
-        // `dependencies` (pnpm does the same for active optionals too, so
-        // only `dependencies` needs checking — never `optional_dependencies`),
-        // so subtracting `dependencies` keys leaves exactly the unresolved
-        // set that bubbles up.
-        let own: BTreeSet<String> = pkg
-            .peer_dependencies_with_meta_defaults()
-            .into_keys()
-            .filter(|p| !pkg.dependencies.contains_key(p))
-            .collect();
-        if !own.is_empty() {
-            unresolved.insert(dep_path.clone(), own.into_iter().collect());
         }
     }
 
-    // Bubble each package's unresolved peers up to every ancestor. The
-    // originating package is pre-marked visited, so it never collects its
-    // own peers even inside a dependency cycle.
-    let mut acc: FxHashMap<String, BTreeSet<String>> = FxHashMap::default();
-    for (origin, peers) in &unresolved {
-        let mut visited: FxHashSet<String> = FxHashSet::default();
-        visited.insert(origin.clone());
-        let mut stack: Vec<String> = parents.get(origin).cloned().unwrap_or_default();
-        while let Some(node) = stack.pop() {
-            if !visited.insert(node.clone()) {
+    // Pass each peer up from the package that declares it. It stops at one that
+    // owns a dependency of that name, or that is the peer itself.
+    let mut listed: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut seen: FxHashSet<(&str, &str)> = FxHashSet::default();
+    let mut queue: Vec<(&str, &str)> = Vec::new();
+    for (key, peers) in &own_peers {
+        queue.extend(peers.keys().map(|peer| (*key, peer.as_str())));
+    }
+    while let Some((key, peer)) = queue.pop() {
+        if !seen.insert((key, peer)) {
+            continue;
+        }
+        for parent in parents.get(key).into_iter().flatten() {
+            let pkg = &graph.packages[*parent];
+            if owned(pkg, parent, peer) || pkg.registry_name() == peer {
                 continue;
             }
-            let entry = acc.entry(node.clone()).or_default();
-            entry.extend(peers.iter().cloned());
-            if let Some(ps) = parents.get(&node) {
-                stack.extend(ps.iter().cloned());
+            if !own_peers[parent].contains_key(peer) {
+                let list = listed.entry((*parent).to_string()).or_default();
+                list.insert(peer.to_string());
             }
+            queue.push((parent, peer));
         }
     }
 
-    for (dep_path, pkg) in graph.packages.iter_mut() {
-        pkg.transitive_peer_dependencies = acc
-            .get(dep_path)
-            .map(|s| s.iter().cloned().collect())
-            .unwrap_or_default();
+    for (key, pkg) in graph.packages.iter_mut() {
+        let list = listed.remove(key).unwrap_or_default();
+        pkg.transitive_peer_dependencies = list.into_iter().collect();
     }
 }
 
@@ -899,57 +865,59 @@ mod tests {
         (key, p)
     }
 
-    #[test]
-    fn transitive_peer_dependencies_bubble_unresolved_peers() {
+    fn transitive_peers(
+        packages: impl IntoIterator<Item = (String, aube_lockfile::LockedPackage)>,
+    ) -> std::collections::BTreeMap<String, String> {
         let mut graph = aube_lockfile::LockfileGraph::default();
-        graph.packages.extend([
-            pkg("app", &["host", "mid"], &[]),
-            // `host` declares `core` as a peer AND resolves it (core is in
-            // deps, mirrored like pnpm), so nothing bubbles from host.
-            pkg_with_peers("host", &["core"], &["core"]),
-            pkg("core", &[], &[]),
-            // `mid` -> `leaf`, and `leaf` peers on an unresolved
-            // `supports-color` (not in its deps): it must bubble to ancestors.
+        graph.packages.extend(packages);
+        mark_transitive_peer_dependencies(&mut graph);
+        let list = |pkg: aube_lockfile::LockedPackage| pkg.transitive_peer_dependencies.join(" ");
+        let packages = graph.packages.into_iter();
+        packages.map(|(key, pkg)| (key, list(pkg))).collect()
+    }
+
+    #[test]
+    fn transitive_peer_dependencies_reach_the_package_that_provides_them() {
+        let listed = transitive_peers([
+            pkg("app", &["core", "mid", "plugin"], &[]),
             pkg("mid", &["leaf"], &[]),
-            pkg_with_peers("leaf", &["ms"], &["supports-color"]),
-            pkg("ms", &[], &[]),
+            // Its own peers are `core`, which it found, and `color`, which nothing has.
+            pkg_with_peers("leaf", &["core", "ms"], &["core", "color"]),
+            pkg_with_peers("ms", &["host"], &["host"]),
+            // Takes nothing from below `mid`, which it has as a peer.
+            pkg_with_peers("plugin", &["mid"], &["mid"]),
+            pkg("core", &[], &[]),
+            pkg("host", &[], &[]),
         ]);
 
-        mark_transitive_peer_dependencies(&mut graph);
-
-        let tp = |k: &str| graph.packages[k].transitive_peer_dependencies.clone();
-        // Unresolved peer bubbles to every ancestor of `leaf`.
-        assert_eq!(tp("app@1.0.0"), vec!["supports-color".to_string()]);
-        assert_eq!(tp("mid@1.0.0"), vec!["supports-color".to_string()]);
-        // `leaf` declares the peer itself → not in its OWN transitive list.
-        assert!(tp("leaf@1.0.0").is_empty());
-        assert!(tp("ms@1.0.0").is_empty());
-        // `host` resolves its `core` peer → nothing unresolved to bubble.
-        assert!(tp("host@1.0.0").is_empty());
-        assert!(tp("core@1.0.0").is_empty());
+        assert_eq!(listed["leaf@1.0.0"], "host");
+        assert_eq!(listed["mid@1.0.0"], "color core host");
+        // `app` provides `core` itself.
+        assert_eq!(listed["app@1.0.0"], "color host");
+        for none in ["core", "host", "ms", "plugin"] {
+            assert_eq!(listed[&format!("{none}@1.0.0")], "", "{none}");
+        }
     }
 
     #[test]
     fn transitive_peer_dependencies_handle_cycles_without_self() {
-        let mut graph = aube_lockfile::LockfileGraph::default();
-        // a <-> b dependency cycle, each with a distinct unresolved peer.
-        graph.packages.extend([
-            pkg_with_peers("a", &["b"], &["pa"]),
-            pkg_with_peers("b", &["a"], &["pb"]),
+        // `a` and `b` depend on each other, and each declares `both` and a peer
+        // of its own, which only the other one lists.
+        let listed = transitive_peers([
+            pkg_with_peers("a", &["b"], &["pa", "both"]),
+            pkg_with_peers("b", &["a"], &["pb", "both"]),
         ]);
+        assert_eq!(listed["a@1.0.0"], "pb");
+        assert_eq!(listed["b@1.0.0"], "pa");
 
-        mark_transitive_peer_dependencies(&mut graph);
-
-        // Each node collects the other's peer through the cycle but never its
-        // own — `a` doesn't list `pa`, `b` doesn't list `pb`.
-        assert_eq!(
-            graph.packages["a@1.0.0"].transitive_peer_dependencies,
-            vec!["pb".to_string()]
-        );
-        assert_eq!(
-            graph.packages["b@1.0.0"].transitive_peer_dependencies,
-            vec!["pa".to_string()]
-        );
+        // A peer on the package that brings it in.
+        let listed = transitive_peers([
+            pkg("host", &["mid"], &[]),
+            pkg("mid", &["plugin"], &[]),
+            pkg_with_peers("plugin", &["host"], &["host"]),
+        ]);
+        assert_eq!(listed["mid@1.0.0"], "host");
+        assert_eq!(listed["host@1.0.0"], "");
     }
 
     #[test]

@@ -329,7 +329,12 @@ pub(super) async fn import_local_source(
                     if !scripts.ignored()
                         && checkout_needs_build(manifest, |p| pkg_root.join(p).exists()) =>
                 {
-                    checkout_build_allowed(inherited_build_policy.as_deref(), local, manifest)?
+                    checkout_build_allowed(
+                        inherited_build_policy.as_deref(),
+                        local,
+                        pkg_name,
+                        manifest,
+                    )?
                 }
                 _ => false,
             };
@@ -412,7 +417,12 @@ pub(super) async fn import_local_source(
                 Some(manifest)
                     if checkout_needs_build(manifest, |p| archive_has_path(&index, p)) =>
                 {
-                    checkout_build_allowed(inherited_build_policy.as_deref(), local, manifest)?
+                    checkout_build_allowed(
+                        inherited_build_policy.as_deref(),
+                        local,
+                        pkg_name,
+                        manifest,
+                    )?
                 }
                 _ => false,
             };
