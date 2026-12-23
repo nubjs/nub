@@ -61,6 +61,11 @@ pub(super) fn try_install_fast_path(
         tracing::debug!("install warm path skipped: the locked versions are unchecked");
         return Ok(None);
     }
+    if let Some(copy) = super::super::inject::stale_copy(cwd, &snapshot.injected_copies) {
+        let copy = copy.display();
+        tracing::debug!("install warm path skipped: the project copied to {copy} has changed");
+        return Ok(None);
+    }
     opts.control.check_cancelled()?;
     let total = snapshot
         .package_count

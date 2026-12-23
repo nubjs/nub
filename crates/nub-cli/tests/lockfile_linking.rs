@@ -12644,6 +12644,7 @@ fn an_injected_copy_follows_the_scripts_of_its_member() {
         fs.writeFileSync('dist/package.json', '{ "name": "ui", "version": "1.0.0" }');
         fs.rmSync('old.js', { force: true });
     "#;
+    let up_to_date = "Already up to date";
     for directory in [false, true] {
         let scripts = json!({ "prepare": "node build.js", "build": "node build.js" });
         let mut ui = json!({ "main": "dist/index.js", "scripts": scripts });
@@ -12681,6 +12682,16 @@ fn an_injected_copy_follows_the_scripts_of_its_member() {
         project.nub(&["--filter", "ui", "run", "build"]);
         let loaded = project.load("./packages/app/node_modules/ui");
         assert_eq!(loaded, "three", "publishConfig.directory: {directory}");
+        assert!(project.nub_outside_ci(&["install"]).contains(up_to_date));
+        // One that replaces the file reaches it with the next install.
+        project.write("packages/ui/src.txt", "four");
+        std::fs::remove_dir_all(project.dir.join("packages/ui/dist")).unwrap();
+        project.nub(&["--filter", "ui", "run", "build"]);
+        let installed = project.nub_outside_ci(&["install"]);
+        assert!(!installed.contains(up_to_date), "{installed}");
+        let loaded = project.load("./packages/app/node_modules/ui");
+        assert_eq!(loaded, "four", "publishConfig.directory: {directory}");
+        assert!(project.nub_outside_ci(&["install"]).contains(up_to_date));
     }
 }
 

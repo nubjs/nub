@@ -228,6 +228,10 @@ pub struct InstallState {
     /// an install that has to check them doesn't stop at an unchanged tree.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub locked_versions_checked: bool,
+    /// The copies of injected projects. What a project builds reaches its copies only
+    /// through an install, so the next one compares them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub injected_copies: crate::commands::inject::Copies,
     /// Each `engines.node` range an optional dependency asked for, and whether
     /// the Node met it, which decided whether the package is in this tree.
     /// `None` when nothing was checked: no Node could be named yet, or the state
@@ -1523,6 +1527,8 @@ pub struct WriteStateInput<'a> {
     pub lockfile_behind: bool,
     /// See [`InstallState::locked_versions_checked`].
     pub locked_versions_checked: bool,
+    /// See [`InstallState::injected_copies`].
+    pub injected_copies: crate::commands::inject::Copies,
     /// See [`InstallState::optional_engines`].
     pub optional_engines: Option<BTreeMap<String, bool>>,
 }
@@ -1543,6 +1549,7 @@ pub fn write_state(project_dir: &Path, input: WriteStateInput<'_>) -> Result<(),
         workspace_selection,
         lockfile_behind,
         locked_versions_checked,
+        injected_copies,
         optional_engines,
     } = input;
 
@@ -1622,6 +1629,7 @@ pub fn write_state(project_dir: &Path, input: WriteStateInput<'_>) -> Result<(),
         workspace_selection_recorded: true,
         lockfile_behind,
         locked_versions_checked,
+        injected_copies,
         optional_engines,
         local_archive_integrity: Some(local_archive_integrity),
         git_prepare_forced,
@@ -1824,6 +1832,8 @@ pub struct StartupStateSnapshot {
     pub advisory_vetting_owed: bool,
     /// See [`InstallState::locked_versions_checked`].
     pub locked_versions_checked: bool,
+    /// See [`InstallState::injected_copies`].
+    pub injected_copies: crate::commands::inject::Copies,
 }
 
 pub fn read_state_startup_snapshot(project_dir: &Path) -> Option<StartupStateSnapshot> {
@@ -1834,6 +1844,7 @@ pub fn read_state_startup_snapshot(project_dir: &Path) -> Option<StartupStateSna
             .then_some(state.package_content_hashes.len()),
         advisory_vetting_owed: state.advisory_vetting_owed,
         locked_versions_checked: state.locked_versions_checked,
+        injected_copies: state.injected_copies,
     })
 }
 
@@ -3773,6 +3784,7 @@ mod tests {
             workspace_selection_recorded: true,
             lockfile_behind: false,
             locked_versions_checked: false,
+            injected_copies: BTreeMap::new(),
             optional_engines: Some(BTreeMap::new()),
             local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
@@ -4437,6 +4449,7 @@ mod tests {
             workspace_selection_recorded: true,
             lockfile_behind: false,
             locked_versions_checked: false,
+            injected_copies: BTreeMap::new(),
             optional_engines: Some(BTreeMap::new()),
             local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
@@ -4498,6 +4511,7 @@ mod tests {
             workspace_selection_recorded: true,
             lockfile_behind: false,
             locked_versions_checked: false,
+            injected_copies: BTreeMap::new(),
             optional_engines: Some(BTreeMap::new()),
             local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
@@ -4554,6 +4568,7 @@ mod tests {
             workspace_selection_recorded: true,
             lockfile_behind: false,
             locked_versions_checked: false,
+            injected_copies: BTreeMap::new(),
             optional_engines: Some(BTreeMap::new()),
             local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
@@ -4877,6 +4892,7 @@ mod tests {
             workspace_selection_recorded: true,
             lockfile_behind: false,
             locked_versions_checked: false,
+            injected_copies: BTreeMap::new(),
             optional_engines: Some(BTreeMap::new()),
             local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
@@ -5312,6 +5328,7 @@ mod tests {
                     workspace_selection: None,
                     lockfile_behind: false,
                     locked_versions_checked: false,
+                    injected_copies: BTreeMap::new(),
                     optional_engines: Some(BTreeMap::new()),
                 },
             )

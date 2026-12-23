@@ -3647,6 +3647,7 @@ async fn run_inner(
         current_subtree_hashes,
         patch_hashes,
         managed_bin_links,
+        injected_copies,
     } = link::run_link_phase(link::LinkPhaseInput {
         cwd: &cwd,
         after_unfinished: tree_change.after_unfinished(),
@@ -3754,6 +3755,7 @@ async fn run_inner(
         ),
         lockfile_behind,
         locked_versions_checked: opts.locked_versions_checked || locked_policy.checks(),
+        injected_copies,
         optional_engines: (optional_filter.node_version.is_some()
             || !write_kind.skips_optional_by_engine())
         .then_some(optional_engines),
