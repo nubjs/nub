@@ -3,6 +3,7 @@ use crate::{
     dep_type_label,
 };
 use aube_util::overrides::{Above, Blocks, OverrideMap};
+use aube_util::pkg::is_path_spec;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What the check of one project takes from the workspace around it.
@@ -44,7 +45,7 @@ impl LockfileGraph {
             .filter(|dep| {
                 dep.specifier
                     .as_deref()
-                    .is_some_and(|spec| spec.starts_with("file:"))
+                    .is_some_and(|spec| spec.starts_with("file:") || is_path_spec(spec))
             })
             .filter_map(|dep| self.link_importer(dep))
             .filter(|importer| *importer != ".")
@@ -933,7 +934,8 @@ impl LockfileGraph {
                     .map(|(k, v)| (k, v, true, DepType::Optional)),
             )
             // Yarn never installs an importer's own peers, so a yarn.lock has
-            // no row for one to be missing from.
+            // no row for one to be missing from. A missing optional one is no
+            // drift either: older versions of this tool wrote no row for it.
             .chain(
                 (self.settings.auto_install_peers
                     && kind.is_none_or(LockfileKind::records_importer_peers))
@@ -972,18 +974,17 @@ impl LockfileGraph {
             // What the project's pnpm records for this dependency when an
             // override replaces it, for each way it may have selected one.
             let range = catalog_range(spec, name, workspace_catalogs).unwrap_or(spec);
-            let overridden = selections
-                .iter()
-                .map(|selection| selection.pick(&override_rules, name, spec, range, above));
+            let mut overridden = selections.iter().map(|selection| {
+                let value = selection.pick(&override_rules, name, spec, range, above);
+                (selection, value)
+            });
             // A lockfile written under another selection may keep a declaration
             // that every way this project selects one replaces or removes.
             if matches!(kind, Some(LockfileKind::Aube | LockfileKind::Pnpm))
                 && resolved.contains_key(name.as_str())
                 && lockfile_specs_by_section.get(&(name.as_str(), section)) == Some(&spec)
-                && overridden.clone().all(|value| {
-                    value.is_some_and(|value| {
-                        !aube_util::overrides::records_override(spec, value, importer_path)
-                    })
+                && overridden.clone().all(|(selection, value)| {
+                    value.is_some_and(|value| !selection.records(spec, value, importer_path))
                 })
             {
                 return DriftStatus::Stale {
@@ -1012,7 +1013,7 @@ impl LockfileGraph {
             match lockfile_specs.get(name.as_str()) {
                 None => {
                     // An override of `-` removes the dependency.
-                    if overridden.flatten().any(|value| value == "-") {
+                    if overridden.any(|(_, value)| value == Some("-")) {
                         continue;
                     }
                     // A *missing* optional dep is only "fresh" if the
@@ -1054,8 +1055,10 @@ impl LockfileGraph {
                     // for this dependency under these overrides —
                     // otherwise any lockfile with overrides reads stale
                     // on every frozen install.
-                    if overridden.flatten().any(|value| {
-                        aube_util::overrides::records_override(locked_spec, value, importer_path)
+                    if overridden.any(|(selection, value)| {
+                        value.is_some_and(|value| {
+                            selection.records(locked_spec, value, importer_path)
+                        })
                     }) {
                         continue;
                     }
@@ -1561,14 +1564,8 @@ fn catalog_range<'a>(
     package: &str,
     workspace_catalogs: &'a BTreeMap<String, BTreeMap<String, String>>,
 ) -> Option<&'a str> {
-    let catalog = spec.strip_prefix("catalog:")?;
-    let catalog = if catalog.is_empty() {
-        "default"
-    } else {
-        catalog
-    };
     workspace_catalogs
-        .get(catalog)?
+        .get(aube_util::pkg::catalog_name(spec)?)?
         .get(package)
         .map(String::as_str)
 }
@@ -1717,6 +1714,7 @@ fn is_local_source_spec(spec: &str) -> bool {
         || spec.starts_with("file:")
         || spec.starts_with("portal:")
         || spec.starts_with("exec:")
+        || is_path_spec(spec)
 }
 
 #[cfg(test)]
@@ -3187,7 +3185,7 @@ mod drift_tests {
             settings: LockfileSettings {
                 auto_install_peers: false,
                 exclude_links_from_lockfile: true,
-                lockfile_include_tarball_url: false,
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -3421,6 +3419,7 @@ mod drift_tests {
                 auto_install_peers: false,
                 exclude_links_from_lockfile: true,
                 lockfile_include_tarball_url: true,
+                ..Default::default()
             },
             ..Default::default()
         };

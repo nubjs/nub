@@ -453,6 +453,20 @@ pub(crate) fn npmrc_scalar_value(root: &Path, key: &str, include_global: bool) -
     npmrc_value_in(&npmrc_paths_inner(root, include_global), key)
 }
 
+/// A setting from the YAML files an install of the pnpm project at `dir` reads,
+/// for the commands that start without the engine: its `pnpm-workspace.yaml`,
+/// then, from pnpm 11 on, the user's `config.yaml`. Both are pnpm's, and the
+/// config policy keeps them closed in any other project.
+pub(crate) fn pnpm_yaml_setting(dir: &Path, key: &str) -> Option<serde_json::Value> {
+    super::ensure_engine_config_policy();
+    aube_manifest::workspace::find_workspace_yaml_root(dir)
+        .and_then(|root| aube_manifest::workspace::load_key(&root, key).ok()?)
+        .or_else(|| {
+            let user = aube::commands::load_global_config_yaml().remove(key)?;
+            serde_json::to_value(user).ok()
+        })
+}
+
 fn npmrc_bool_set_in(paths: &[PathBuf], key: &str) -> bool {
     npmrc_value_in(paths, key).is_some_and(|v| {
         let v = v.trim();
@@ -625,7 +639,7 @@ mod tests {
     /// set→use→restore window must be held under a lock or it races sibling
     /// tests — every `scan_unsupported_config` call reads
     /// `dirs_next::home_dir()`. Poison-recovering, matching the crate's other
-    /// process-global seams (`RELEASE_ENV_LOCK`, `CWD_LOCK`).
+    /// process-global seams (`env_lock`, `CWD_LOCK`).
     static HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// [`npm_omit_include`]'s read for `project`, with an empty temp dir as the

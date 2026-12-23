@@ -107,4 +107,6 @@ pub struct RegistryClient {
     /// rather than `Mutex` because the map is read on every fetch but written
     /// only once per named-registry spec.
     named_routes: std::sync::RwLock<BTreeMap<String, String>>,
+    /// See [`RegistryClient::with_named_registries`].
+    named_registries: Vec<String>,
 }

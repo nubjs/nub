@@ -40,6 +40,8 @@ pub(crate) enum NpmrcSource {
     /// [`synthetic_project_npmrc_entries`](aube_util::EngineContext::synthetic_project_npmrc_entries),
     /// to `Project` what `UserSynthetic` is to `User`.
     ProjectSynthetic,
+    /// The workspace yaml, committed like `Project` and as little trusted.
+    WorkspaceYaml,
     /// A file pointed at by a user/global `npmrc-auth-file` setting.
     /// Trusted because the user chose the file location.
     UserNpmrcAuthFile,
@@ -74,7 +76,10 @@ impl NpmrcSource {
     pub(super) fn is_project_controlled(self) -> bool {
         matches!(
             self,
-            Self::Project | Self::ProjectSynthetic | Self::ProjectNpmrcAuthFile
+            Self::Project
+                | Self::ProjectSynthetic
+                | Self::WorkspaceYaml
+                | Self::ProjectNpmrcAuthFile
         )
     }
 }

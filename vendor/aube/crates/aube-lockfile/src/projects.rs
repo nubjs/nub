@@ -2,15 +2,19 @@
 //!
 //! With `sharedWorkspaceLockfile: false` every project has a lockfile of its own, and
 //! two of them can lock different dependencies under the same package version. A graph
-//! has one entry for a key, so the second gets a key that says what it depends on:
-//! `wrap@1.0.0(deps=…)` beside the first project's `wrap@1.0.0`. The mark is a suffix in
-//! parentheses because a peer context is one, and whatever wants the plain version of
-//! a key cuts it at the first of them. No lockfile ever holds a mark: a project taken out
-//! of the graph has the keys it was locked under.
+//! has one entry for a key, so there each gets a key that says what it is:
+//! `wrap@1.0.0(deps=…)`. The mark is a suffix in parentheses because a peer context is
+//! one, and whatever wants the plain version of a key cuts it at the first of them. No
+//! lockfile ever holds a mark: a project taken out of the graph has the keys it was locked
+//! under.
+//!
+//! A store folder is named after the key. So the plain key is for a package that every
+//! project locked alike, and no project keeps it where they disagree: an install of one
+//! project would put its own copy in the folder that another one's links lead to.
 
 use crate::graph_hash::dependency_cycles;
 use crate::{DirectDep, LockedPackage, LockfileGraph, resolve_dep_edge};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 const MARK: &str = "(deps=";
 
@@ -20,12 +24,8 @@ pub fn locked_key(key: &str) -> &str {
     key.rfind(MARK).map_or(key, |at| &key[..at])
 }
 
-/// Sorts the importer paths of a workspace into the order its projects are folded in: the
-/// root, whose lockfile is read first, then by path. The first project to lock a version
-/// keeps the plain key, and a store folder is named after the key, so every command has
-/// to fold in one order.
-pub fn fold_order(importer: &str) -> (bool, &str) {
-    (importer != ".", importer)
+fn unmark(key: &mut String) {
+    key.truncate(locked_key(key).len());
 }
 
 /// What sets two entries of one key apart: the edges, and the content they lead away
@@ -44,89 +44,190 @@ fn locked_content(
     )
 }
 
-impl LockfileGraph {
+/// The mark of each package of `graph`: a hash of all it depends on, so a package has one
+/// mark in every workspace, whatever the other projects lock. A cycle has one for all of it.
+fn marks(graph: &LockfileGraph) -> HashMap<String, String> {
+    let mut marks: HashMap<String, String> = HashMap::new();
+    for mut component in dependency_cycles(graph) {
+        component.sort_by(|a, b| locked_key(a).cmp(locked_key(b)));
+        let edges = |edges: &BTreeMap<String, String>| -> Vec<(String, String, Option<String>)> {
+            let edges = edges.iter().map(|(name, edge)| {
+                let target = resolve_dep_edge(name, edge, |key| graph.packages.contains_key(key));
+                let mark = target.and_then(|key| marks.get(&key).cloned());
+                (name.clone(), locked_key(edge).to_string(), mark)
+            });
+            edges.collect()
+        };
+        let content: Vec<_> = component
+            .iter()
+            .map(|key| {
+                let pkg = &graph.packages[key];
+                let deps = [&pkg.dependencies, &pkg.optional_dependencies].map(edges);
+                (locked_key(key), deps, &pkg.integrity)
+            })
+            .collect();
+        let content = serde_json::to_vec(&content).expect("strings serialize");
+        let mark = format!("{MARK}{})", &blake3::hash(&content).to_hex()[..16]);
+        marks.extend(component.into_iter().map(|key| (key, mark.clone())));
+    }
+    marks
+}
+
+/// Give every key of `graph`, and every edge and direct dependency that leads to one, the
+/// mark of its package.
+fn mark(graph: &mut LockfileGraph) {
+    let marks = marks(graph);
+    let packages = std::mem::take(&mut graph.packages);
+    for (key, mut pkg) in packages {
+        for edges in [&mut pkg.dependencies, &mut pkg.optional_dependencies] {
+            for (name, edge) in edges {
+                let target = resolve_dep_edge(name, edge, |key| marks.contains_key(key));
+                unmark(edge);
+                edge.push_str(target.map_or("", |key| marks[&key].as_str()));
+            }
+        }
+        pkg.dep_path = format!("{}{}", locked_key(&pkg.dep_path), marks[&key]);
+        let key = format!("{}{}", locked_key(&key), marks[&key]);
+        graph.packages.insert(key, pkg);
+    }
+    for dep in graph.importers.values_mut().flatten() {
+        if let Some(mark) = marks.get(&dep.dep_path) {
+            unmark(&mut dep.dep_path);
+            dep.dep_path.push_str(mark);
+        }
+    }
+}
+
+/// The projects of a workspace on their way into one graph.
+pub struct ProjectFold {
+    graph: LockfileGraph,
+    /// Two projects disagree, and until [`Self::finish`] every key has its mark.
+    marked: bool,
+}
+
+impl ProjectFold {
+    /// Start with `graph`, which has what the workspace has once, and may have projects.
+    pub fn onto(mut graph: LockfileGraph) -> Self {
+        let marked = graph.projects_disagree();
+        if marked {
+            mark(&mut graph);
+        }
+        Self { graph, marked }
+    }
+
+    /// The projects so far, with a mark on every key once two of them disagree.
+    pub fn so_far(&self) -> &LockfileGraph {
+        &self.graph
+    }
+
     /// Add `project`, its importers under the names they have in this graph, with what its
-    /// own lockfile has for them. A package that is locked differently here already gets a
-    /// key of its own, and so does what depends on it. Projects that agree share their
-    /// packages.
-    pub fn fold_project(&mut self, mut project: LockfileGraph) {
-        for (catalog, entries) in std::mem::take(&mut project.catalogs) {
-            let held = self.catalogs.entry(catalog).or_default();
+    /// own lockfile has for them.
+    pub fn add(&mut self, mut project: LockfileGraph) {
+        if !self.marked {
+            let mut packages = project.packages.iter();
+            self.marked = packages.any(|(key, pkg)| {
+                let held = self.graph.packages.get(key);
+                held.is_some_and(|held| locked_content(held) != locked_content(pkg))
+            });
+            if self.marked {
+                mark(&mut self.graph);
+            }
+        }
+        if self.marked {
+            mark(&mut project);
+        }
+        // Exhaustive, so that a field added to the graph is sorted here as well.
+        let LockfileGraph {
+            importers,
+            packages,
+            catalogs,
+            times,
+            mut skipped_optional_dependencies,
+            // One for the workspace, which this graph has.
+            settings: _,
+            overrides: _,
+            package_extensions_checksum: _,
+            pnpmfile_checksum: _,
+            ignored_optional_dependencies: _,
+            patched_dependencies: _,
+            patched_dependency_hashes: _,
+            trusted_dependencies: _,
+            // Of a workspace, which `project` isn't.
+            unlinked_members: _,
+            // Stay in the project's lockfile, and the next write takes them from it.
+            runtimes: _,
+            extra_fields: _,
+            workspace_extra_fields: _,
+            bun_config_version: _,
+            bun_lockfile_version: _,
+        } = project;
+        self.graph.importers.extend(importers);
+        for (key, pkg) in packages {
+            self.graph.packages.entry(key).or_insert(pkg);
+        }
+        for (catalog, entries) in catalogs {
+            let held = self.graph.catalogs.entry(catalog).or_default();
             for (name, entry) in entries {
                 held.entry(name).or_insert(entry);
             }
         }
-        for (key, time) in std::mem::take(&mut project.times) {
-            self.times.entry(key).or_insert(time);
+        for (key, time) in times {
+            self.graph.times.entry(key).or_insert(time);
         }
-        self.skipped_optional_dependencies
-            .append(&mut project.skipped_optional_dependencies);
-
-        let locked_apart = |(key, pkg): (&String, &LockedPackage)| {
-            let held = self.packages.get(key);
-            held.is_some_and(|held| locked_content(held) != locked_content(pkg))
-        };
-        if !project.packages.iter().any(locked_apart) {
-            self.importers.extend(project.importers);
-            for (key, pkg) in project.packages {
-                self.packages.entry(key).or_insert(pkg);
-            }
-            return;
-        }
-
-        let components = dependency_cycles(&project);
-        let LockfileGraph {
-            importers,
-            mut packages,
-            ..
-        } = project;
-        let keys: HashSet<String> = packages.keys().cloned().collect();
-        let mut marks: HashMap<String, String> = HashMap::new();
-        for component in components {
-            let mut members: Vec<(String, LockedPackage)> = component
-                .into_iter()
-                .filter_map(|key| packages.remove_entry(&key))
-                .collect();
-            members.sort_by(|a, b| a.0.cmp(&b.0));
-            for (_, pkg) in &mut members {
-                mark_edges(pkg, &keys, &marks);
-            }
-            let keeps_its_key = members.iter().all(|(key, pkg)| {
-                let held = self.packages.get(key);
-                held.is_none_or(|held| locked_content(held) == locked_content(pkg))
-            });
-            if !keeps_its_key {
-                let content: Vec<_> = members
-                    .iter()
-                    .map(|(key, pkg)| (key, locked_content(pkg)))
-                    .collect();
-                let content = serde_json::to_vec(&content).expect("strings serialize");
-                let mark = format!("{MARK}{})", &blake3::hash(&content).to_hex()[..16]);
-                let own: HashMap<String, String> = members
-                    .iter()
-                    .map(|(key, _)| (key.clone(), mark.clone()))
-                    .collect();
-                for (key, pkg) in &mut members {
-                    mark_edges(pkg, &keys, &own);
-                    key.push_str(&mark);
-                    pkg.dep_path.push_str(&mark);
-                }
-                marks.extend(own);
-            }
-            for (key, pkg) in members {
-                self.packages.entry(key).or_insert(pkg);
-            }
-        }
-        for (importer, mut deps) in importers {
-            for dep in &mut deps {
-                if let Some(mark) = marks.get(&dep.dep_path) {
-                    dep.dep_path.push_str(mark);
-                }
-            }
-            self.importers.insert(importer, deps);
-        }
+        self.graph
+            .skipped_optional_dependencies
+            .append(&mut skipped_optional_dependencies);
     }
 
+    /// The graph of all of them. A package has its mark where two projects disagree on
+    /// it, and nowhere else.
+    pub fn finish(self) -> LockfileGraph {
+        let mut graph = self.graph;
+        if !self.marked {
+            return graph;
+        }
+        let packages = std::mem::take(&mut graph.packages);
+        let mut variants: HashMap<String, usize> = HashMap::new();
+        for key in packages.keys() {
+            *variants.entry(locked_key(key).to_string()).or_default() += 1;
+        }
+        let apart = |key: &str| variants.get(locked_key(key)).is_some_and(|n| *n > 1);
+        // An edge of a package that every project locked alike stays as its lockfile has
+        // it. Another holds a key, what follows the name in one, or the URL of a git or
+        // tarball package, which can't carry a suffix.
+        let lead = |name: &str, edge: &mut String| {
+            let mark = edge.split_off(locked_key(edge).len());
+            let target = resolve_dep_edge(name, edge, |key| variants.contains_key(key));
+            if let Some(target) = target.filter(|key| !mark.is_empty() && apart(key)) {
+                if *edge != target {
+                    let tail = target
+                        .strip_prefix(name)
+                        .and_then(|it| it.strip_prefix('@'));
+                    *edge = tail.unwrap_or(&target).to_string();
+                }
+                edge.push_str(&mark);
+            }
+        };
+        for (mut key, mut pkg) in packages {
+            for edges in [&mut pkg.dependencies, &mut pkg.optional_dependencies] {
+                edges.iter_mut().for_each(|(name, edge)| lead(name, edge));
+            }
+            if !apart(&key) {
+                unmark(&mut key);
+                unmark(&mut pkg.dep_path);
+            }
+            graph.packages.insert(key, pkg);
+        }
+        for dep in graph.importers.values_mut().flatten() {
+            if !apart(&dep.dep_path) {
+                unmark(&mut dep.dep_path);
+            }
+        }
+        graph
+    }
+}
+
+impl LockfileGraph {
     /// Whether two projects of this graph locked one package version differently.
     pub fn projects_disagree(&self) -> bool {
         self.packages.keys().any(|key| key.contains(MARK))
@@ -149,13 +250,12 @@ impl LockfileGraph {
             packages: std::mem::take(&mut self.packages),
             ..Default::default()
         };
-        let mut order: Vec<&str> = projects.importers.keys().map(String::as_str).collect();
-        order.sort_by_key(|importer| fold_order(importer));
-        for project in order {
+        let mut together = ProjectFold::onto(self);
+        for project in projects.importers.keys() {
             let project = projects.project(project).expect("an importer of the graph");
-            self.fold_project(pass(project)?);
+            together.add(pass(project)?);
         }
-        Ok(self)
+        Ok(together.finish())
     }
 
     /// The direct dependencies `deps` of one project and what they reach, under the keys
@@ -167,57 +267,19 @@ impl LockfileGraph {
         let reached = self.transitive_closure(deps.iter().map(|dep| dep.dep_path.as_str()));
         let mut packages = self.packages_restricted_to(&reached);
         if packages.keys().any(|key| key.contains(MARK)) {
-            // The marked ones last: an edge that leads nowhere in the project's own
-            // lockfile can reach another project's entry of the same key.
-            let (marked, plain): (Vec<_>, Vec<_>) = std::mem::take(&mut packages)
-                .into_iter()
-                .partition(|(key, _)| key.contains(MARK));
-            for (key, mut pkg) in plain.into_iter().chain(marked) {
-                for edge in pkg
-                    .dependencies
-                    .values_mut()
-                    .chain(pkg.optional_dependencies.values_mut())
-                {
-                    edge.truncate(locked_key(edge).len());
+            for (mut key, mut pkg) in std::mem::take(&mut packages) {
+                for edges in [&mut pkg.dependencies, &mut pkg.optional_dependencies] {
+                    edges.values_mut().for_each(unmark);
                 }
-                pkg.dep_path.truncate(locked_key(&pkg.dep_path).len());
-                packages.insert(locked_key(&key).to_string(), pkg);
+                unmark(&mut pkg.dep_path);
+                unmark(&mut key);
+                packages.insert(key, pkg);
             }
             for dep in &mut deps {
-                dep.dep_path.truncate(locked_key(&dep.dep_path).len());
+                unmark(&mut dep.dep_path);
             }
         }
         (deps, packages)
-    }
-}
-
-/// Lead the edges of `pkg`, a package of the project that has `keys`, to the marked key of
-/// each target in `marks`.
-fn mark_edges(pkg: &mut LockedPackage, keys: &HashSet<String>, marks: &HashMap<String, String>) {
-    if marks.is_empty() {
-        return;
-    }
-    for (name, edge) in pkg
-        .dependencies
-        .iter_mut()
-        .chain(pkg.optional_dependencies.iter_mut())
-    {
-        let target = resolve_dep_edge(name, edge, |key| keys.contains(key));
-        let Some((target, mark)) = target.and_then(|key| {
-            let mark = marks.get(&key)?;
-            Some((key, mark))
-        }) else {
-            continue;
-        };
-        // An edge holds a key, what follows the name in one, or the URL of a git or
-        // tarball package, which can't carry a suffix.
-        if *edge != target {
-            let tail = target
-                .strip_prefix(name.as_str())
-                .and_then(|rest| rest.strip_prefix('@'));
-            *edge = tail.unwrap_or(&target).to_string();
-        }
-        edge.push_str(mark);
     }
 }
 
@@ -260,11 +322,11 @@ mod tests {
     }
 
     fn fold(projects: &[&LockfileGraph]) -> LockfileGraph {
-        let mut together = LockfileGraph::default();
+        let mut together = ProjectFold::onto(LockfileGraph::default());
         for project in projects {
-            together.fold_project((*project).clone());
+            together.add((*project).clone());
         }
-        together
+        together.finish()
     }
 
     /// Every package `importer` loads, as its plain key.
@@ -308,6 +370,24 @@ mod tests {
             assert_comes_back(&graph, importer, locked);
         }
 
+        // An install of one project leaves the store folders of the others to them: a key
+        // is the same whichever project comes first and whatever another one locks, and
+        // the plain one, which they had while they agreed, is taken by none.
+        let key = |graph: &LockfileGraph, importer: &str| {
+            let deps = &graph.importers[importer];
+            deps[0].dep_path.clone()
+        };
+        let other = fold(&[&c, &of("a", "dep@1.2.0"), &b]);
+        assert_eq!(key(&graph, "b"), key(&other, "b"));
+        assert_ne!(key(&graph, "a"), key(&other, "a"));
+        assert!(!graph.packages.contains_key("top@1.0.0"));
+        // One more project, or each of them alone, goes into a graph that has the others.
+        let mut again = ProjectFold::onto(graph.clone());
+        again.add(of("d", "dep@1.0.0"));
+        let again = again.finish();
+        assert_eq!(again.packages.len(), 6, "{:?}", again.packages.keys());
+        assert_eq!(key(&again, "d"), key(&graph, "a"));
+
         // In the shared store the copies have folders of their own, and each has the
         // name it has in a workspace where the other isn't.
         let folder = |graph: &LockfileGraph, importer: &str| {
@@ -327,6 +407,15 @@ mod tests {
         let graph = fold(&[&a, &b]);
         assert!(!graph.projects_disagree());
         assert_eq!(graph.packages.len(), 2);
+
+        // So they do where another project locks something else apart.
+        let packages: &[(&str, &[&str])] = &[("x@1.0.0", &["dep@1.0.0"]), packages[0]];
+        let other: &[(&str, &[&str])] = &[("x@1.0.0", &["dep@1.1.0"]), ("dep@1.1.0", &[])];
+        let c = lockfile("c", &["x@1.0.0"], packages);
+        let d = lockfile("d", &["x@1.0.0"], other);
+        let graph = fold(&[&a, &c, &d, &b]);
+        assert_eq!(graph.importers["a"][0].dep_path, "wrap@1.0.0");
+        assert_eq!(graph.packages.len(), 5, "{:?}", graph.packages.keys());
     }
 
     #[test]
@@ -393,5 +482,20 @@ mod tests {
             let deps: Vec<_> = loads.iter().filter(|it| it.starts_with("dep@")).collect();
             assert_eq!(deps, [dep], "{importer} loads {loads:?}");
         }
+
+        // Where the projects agree on the tarball, the edge stays as it is.
+        let lib = |importer: &str, dep: &str| {
+            let mut graph = of(importer, "dep@1.0.0");
+            let version = dep.rsplit_once('@').unwrap().1;
+            let mut own = graph.packages["dep@1.0.0"].clone();
+            own.name = "own".into();
+            own.dep_path = "own@1.0.0".into();
+            own.dependencies = [("x".to_string(), version.to_string())].into();
+            graph.packages.insert(own.dep_path.clone(), own);
+            graph
+        };
+        let graph = fold(&[&lib("a", "x@1.0.0"), &lib("b", "x@1.1.0")]);
+        assert!(graph.projects_disagree());
+        assert_eq!(graph.packages["wrap@1.0.0"].dependencies["lib"], url);
     }
 }

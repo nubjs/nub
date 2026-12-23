@@ -1,18 +1,21 @@
 //! Ported from pnpm 12's `workspace-projects-filter` crate (`glob.rs`)
-//! with its tests.
+//! with its tests, plus the extended globs npm and pnpm 11 read.
 //!
-//! Path glob matcher for directory selectors, covering the
-//! `micromatch.isMatch(dir, pattern, { format })` call upstream uses for
-//! `useGlobDirFiltering` selections.
+//! The one path glob of a workspace: a `--filter` directory selector
+//! ([`DirGlob`], upstream's `micromatch.isMatch(dir, pattern)`) and the
+//! patterns that name its members ([`PathGlob`]).
 //!
 //! Four wildcards are supported: `*` matches any run of characters within
 //! a single path segment, `**` matches any number of whole segments
 //! (including zero), `?` matches exactly one character, and `[abc]` /
-//! `[a-c]` matches one character from a set. A leading `^` negates a set;
-//! a leading `!` does not, because micromatch's picomatch backend reads it
-//! as an ordinary member. A candidate equal to the pattern always matches,
-//! which is how picomatch keeps a directory whose name contains `[`, `{`
-//! or another metacharacter selectable by its own path.
+//! `[a-c]` matches one character from a set. `@(a|b)`, `?(a|b)`, `*(a|b)`,
+//! `+(a|b)` and `!(a|b)` match one, at most one, any number, at least one
+//! and anything but one of their alternatives, within a segment.
+//!
+//! A leading `^` negates a set; a leading `!` does not, because micromatch's
+//! picomatch backend reads it as an ordinary member. A candidate equal to the
+//! pattern always matches, which is how picomatch keeps a directory whose name
+//! contains `[`, `{` or another metacharacter selectable by its own path.
 //!
 //! `{a,b}` selects either alternative. Alternatives nest, may span `/`,
 //! and combine with the wildcards above. Braces holding no top-level comma
@@ -20,18 +23,17 @@
 //! class `[x-y]` rather than expanding a range. A `..` anywhere in a group
 //! makes the whole of it one class: every endpoint joins, and so does each
 //! comma, as a member of its own. Only single characters are read that way,
-//! so `{foo..bar}` stays text where upstream reads `{ab..cd}` as a class.
-//! An alternative opening with `**` is matched as an ordinary globstar
-//! segment; picomatch drops its leading-dot guard and its match-nothing
-//! case in that one position.
+//! so `{foo..bar}` stays text where upstream reads `{ab..cd}` as a class, and
+//! `{../a,b}` holds two alternatives. An alternative opening with `**` is
+//! matched as an ordinary globstar segment; picomatch drops its leading-dot
+//! guard and its match-nothing case in that one position.
 //!
-//! A wildcard does not match a segment's leading `.`, matching micromatch's
-//! default `dot: false`. A character class is exempt, as it is upstream:
+//! What matches a segment's leading `.` is the caller's to say ([`Dots`]); no
+//! wildcard ever stands for `.` or `..`. A directory selector follows
+//! micromatch's default `dot: false`, which exempts a character class:
 //! `[.]hidden` and `[a-z.]hidden` select `.hidden`, `?hidden` does not.
 //! Upstream drops that guard for a wildcard written inside a brace
-//! alternative, so `{*,x}` selects `.hidden` there and not here. A project
-//! directory whose name begins with a dot is outside what workspace globs
-//! pick up anyway.
+//! alternative, so `{*,x}` selects `.hidden` there and not here.
 //!
 //! Both the pattern and the candidate are normalized the same way before
 //! matching: backslashes become `/` and a trailing `/` is stripped. This
@@ -41,42 +43,86 @@
 //! backslashes by [`PathBuf::to_string_lossy`](std::path::PathBuf) still
 //! matches.
 
+use std::collections::BTreeSet;
+
+/// What in a pattern matches a name's leading `.`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Dots {
+    /// A `.` and nothing else, as in npm and pnpm 12.
+    Spelled,
+    /// A character class too, as in micromatch.
+    SpelledOrClass,
+    /// Any wildcard.
+    Match,
+}
+
+/// A path pattern with no braces left in it.
+pub(crate) struct PathGlob {
+    pub(crate) segments: Vec<Segment>,
+}
+
+impl PathGlob {
+    /// One glob per brace alternative of `pattern`, and none when a `{` is
+    /// left open, which picomatch compiles to a pattern matching nothing.
+    pub(crate) fn alternatives(pattern: &str) -> Vec<PathGlob> {
+        if has_unmatched_open_brace(pattern) {
+            return Vec::new();
+        }
+        expand_braces(pattern)
+            .iter()
+            .map(|alternative| PathGlob::new(alternative))
+            .collect()
+    }
+
+    /// `pattern` read with its braces already expanded. A `/` inside a
+    /// character class, as in `[^/]*`, separates nothing.
+    pub(crate) fn new(pattern: &str) -> PathGlob {
+        let names = match pattern {
+            "" => Vec::new(),
+            pattern => split_top_level(pattern, &['/']),
+        };
+        PathGlob {
+            segments: names.iter().map(|name| Segment::parse(name)).collect(),
+        }
+    }
+
+    pub(crate) fn is_match(&self, candidate: &str, dots: Dots) -> bool {
+        match_segments(&self.segments, &parts(candidate), dots)
+    }
+}
+
+/// The names in a path, none for the empty one.
+fn parts(path: &str) -> Vec<&str> {
+    if path.is_empty() {
+        return Vec::new();
+    }
+    path.split('/').collect()
+}
+
 /// A directory glob parsed once and matched against many candidate paths.
 /// The [module documentation](self) describes the syntax it accepts.
-pub struct DirGlob {
+pub(crate) struct DirGlob {
     normalized: String,
-    /// One segment list per brace alternative, so `{a,b}` is matched as
-    /// the two patterns it stands for.
-    alternatives: Vec<Vec<Segment>>,
+    alternatives: Vec<PathGlob>,
 }
 
 impl DirGlob {
-    pub fn new(pattern: &str) -> Self {
+    pub(crate) fn new(pattern: &str) -> Self {
         let normalized = normalize(pattern);
-        let alternatives = if has_unmatched_open_brace(&normalized) {
-            Vec::new()
-        } else {
-            expand_braces(&normalized)
-                .iter()
-                .map(|alternative| alternative.split('/').map(Segment::parse).collect())
-                .collect()
-        };
         DirGlob {
+            alternatives: PathGlob::alternatives(&normalized),
             normalized,
-            alternatives,
         }
     }
 
     /// Whether `candidate` matches this glob.
-    pub fn is_match(&self, candidate: &str) -> bool {
+    pub(crate) fn is_match(&self, candidate: &str) -> bool {
         let candidate = normalize(candidate);
-        if candidate == self.normalized {
-            return true;
-        }
-        let candidate_segments: Vec<&str> = candidate.split('/').collect();
-        self.alternatives
-            .iter()
-            .any(|segments| match_segments(segments, &candidate_segments))
+        candidate == self.normalized
+            || self
+                .alternatives
+                .iter()
+                .any(|glob| glob.is_match(&candidate, Dots::SpelledOrClass))
     }
 }
 
@@ -111,7 +157,7 @@ const MAX_BRACE_DEPTH: usize = 32;
 /// Expand `{a,b}` alternatives into the patterns they stand for. A pattern
 /// without an expandable group, or one whose expansion is refused by
 /// [`expand_alternatives`], yields itself.
-fn expand_braces(pattern: &str) -> Vec<String> {
+pub(crate) fn expand_braces(pattern: &str) -> Vec<String> {
     expand_alternatives(pattern).unwrap_or_else(|| vec![pattern.to_string()])
 }
 
@@ -229,10 +275,10 @@ fn brace_alternatives(content: &str) -> Option<Vec<String>> {
     }
     // picomatch builds the class only from members it can order. One of
     // several characters would leave the rest as stray members of a class
-    // that selects them one at a time, so it keeps the group as text, as
-    // does a group naming no member at all.
+    // that selects them one at a time, so it is no range: the group splits at
+    // its commas, as npm reads `{../a,b}`, and without one it stays text.
     if members.is_empty() || members.iter().any(|member| member.chars().count() != 1) {
-        return None;
+        return (alternatives.len() > 1).then_some(alternatives);
     }
     members.sort();
     // A `^` first in the class would negate it and a `]` would close it
@@ -320,9 +366,12 @@ fn brace_spans(chars: &[char]) -> BraceSpans {
 }
 
 /// One `/`-delimited part of a pattern.
-enum Segment {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Segment {
     /// `**`, which spans whole segments rather than characters.
     Globstar,
+    /// A name with no wildcard in it, `.` and `..` included.
+    Literal(String),
     Tokens(Vec<Token>),
 }
 
@@ -332,37 +381,123 @@ impl Segment {
             return Segment::Globstar;
         }
         let chars: Vec<char> = segment.chars().collect();
-        let brackets = next_close_brackets(&chars);
-        let mut tokens = Vec::with_capacity(chars.len());
-        let mut index = 0;
-        while let Some(&character) = chars.get(index) {
-            index += 1;
-            tokens.push(match character {
-                '*' => Token::Star,
-                '?' => Token::Char(CharPattern::Any),
-                '[' => match CharClass::parse(&chars, &brackets, index) {
-                    Some((class, next)) => {
-                        index = next;
-                        Token::Char(CharPattern::Class(class))
-                    }
-                    None => Token::Char(CharPattern::Literal('[')),
-                },
-                literal => Token::Char(CharPattern::Literal(literal)),
-            });
+        let tokens = parse_tokens(&chars);
+        if tokens
+            .iter()
+            .all(|token| matches!(token, Token::Char(CharPattern::Literal(_))))
+        {
+            return Segment::Literal(segment.to_string());
         }
         Segment::Tokens(tokens)
     }
+
+    /// Whether this segment, `**` aside, matches the one name `name`.
+    pub(crate) fn matches(&self, name: &str, dots: Dots) -> bool {
+        match self {
+            Segment::Globstar => false,
+            Segment::Literal(literal) => literal == name,
+            Segment::Tokens(tokens) => tokens_match(tokens, name, dots),
+        }
+    }
+}
+
+fn parse_tokens(chars: &[char]) -> Vec<Token> {
+    let brackets = next_close_brackets(chars);
+    let mut tokens = Vec::with_capacity(chars.len());
+    let mut index = 0;
+    while let Some(&character) = chars.get(index) {
+        if let Some((group, next)) = Token::parse_group(chars, &brackets, index) {
+            tokens.push(group);
+            index = next;
+            continue;
+        }
+        index += 1;
+        tokens.push(match character {
+            '*' => Token::Star,
+            '?' => Token::Char(CharPattern::Any),
+            '[' => match CharClass::parse(chars, &brackets, index) {
+                Some((class, next)) => {
+                    index = next;
+                    Token::Char(CharPattern::Class(class))
+                }
+                None => Token::Char(CharPattern::Literal('[')),
+            },
+            literal => Token::Char(CharPattern::Literal(literal)),
+        });
+    }
+    tokens
 }
 
 /// One element of a parsed pattern segment.
-enum Token {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Token {
     /// `*`: any (possibly empty) run of characters.
     Star,
     Char(CharPattern),
+    /// An extended glob, `@(a|b)` and its kin.
+    Group(GroupKind, Vec<Vec<Token>>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GroupKind {
+    One,
+    AtMostOne,
+    AnyNumber,
+    AtLeastOne,
+    AnythingBut,
+}
+
+impl Token {
+    /// The extended glob opening at `start` and the index past its `)`.
+    /// `None` when there is none, or its `)` is missing and the text stands
+    /// for itself.
+    fn parse_group(
+        chars: &[char],
+        brackets: &[Option<usize>],
+        start: usize,
+    ) -> Option<(Token, usize)> {
+        let kind = match chars[start] {
+            '@' => GroupKind::One,
+            '?' => GroupKind::AtMostOne,
+            '*' => GroupKind::AnyNumber,
+            '+' => GroupKind::AtLeastOne,
+            '!' => GroupKind::AnythingBut,
+            _ => return None,
+        };
+        if chars.get(start + 1) != Some(&'(') {
+            return None;
+        }
+        let mut depth = 0;
+        let mut alternatives = Vec::new();
+        let mut from = start + 2;
+        let mut index = from;
+        while let Some(&character) = chars.get(index) {
+            match character {
+                '[' => {
+                    index = bracket_end(chars, brackets, index + 1).unwrap_or(index + 1);
+                    continue;
+                }
+                '(' => depth += 1,
+                ')' if depth == 0 => {
+                    alternatives.push(parse_tokens(&chars[from..index]));
+                    return Some((Token::Group(kind, alternatives), index + 1));
+                }
+                ')' => depth -= 1,
+                '|' if depth == 0 => {
+                    alternatives.push(parse_tokens(&chars[from..index]));
+                    from = index + 1;
+                }
+                _ => {}
+            }
+            index += 1;
+        }
+        None
+    }
 }
 
 /// A pattern element that consumes exactly one character.
-enum CharPattern {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CharPattern {
     /// `?`
     Any,
     Literal(char),
@@ -380,11 +515,13 @@ impl CharPattern {
 }
 
 /// A `[...]` bracket expression.
-struct CharClass {
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CharClass {
     negated: bool,
     members: Vec<ClassMember>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum ClassMember {
     Char(char),
     Range(char, char),
@@ -475,60 +612,107 @@ fn bracket_end(
         .map(|close| close + 1)
 }
 
-fn match_segments(pattern: &[Segment], candidate: &[&str]) -> bool {
-    match pattern.split_first() {
-        None => candidate.is_empty(),
-        Some((Segment::Globstar, rest)) => (0..=candidate.len())
-            .take_while(|&skip| skip == 0 || !candidate[skip - 1].starts_with('.'))
-            .any(|skip| match_segments(rest, &candidate[skip..])),
-        Some((Segment::Tokens(tokens), rest)) => match candidate.split_first() {
-            Some((head, tail)) if segment_match(tokens, head) => match_segments(rest, tail),
-            _ => false,
-        },
+/// Whether a `**` may stand for a directory called `name`.
+pub(crate) fn globstar_spans(name: &str, dots: Dots) -> bool {
+    match dots {
+        Dots::Spelled | Dots::SpelledOrClass => !name.starts_with('.'),
+        Dots::Match => !matches!(name, "." | ".."),
     }
 }
 
-/// Match a single pattern segment against a single candidate segment. Uses
-/// the classic iterative wildcard match with backtracking so multiple `*`
-/// in one segment (`a*b*c`) match correctly.
-fn segment_match(pattern: &[Token], text: &str) -> bool {
-    let leading_wildcard = matches!(
-        pattern.first(),
-        Some(Token::Star | Token::Char(CharPattern::Any))
-    );
-    if leading_wildcard && text.starts_with('.') {
-        return false;
+fn match_segments(pattern: &[Segment], candidate: &[&str], dots: Dots) -> bool {
+    match pattern.split_first() {
+        None => candidate.is_empty(),
+        Some((Segment::Globstar, rest)) => (0..=candidate.len())
+            .take_while(|&skip| skip == 0 || globstar_spans(candidate[skip - 1], dots))
+            .any(|skip| match_segments(rest, &candidate[skip..], dots)),
+        Some((segment, rest)) => candidate.split_first().is_some_and(|(head, tail)| {
+            segment.matches(head, dots) && match_segments(rest, tail, dots)
+        }),
     }
-    let text: Vec<char> = text.chars().collect();
-    let (mut pat, mut txt) = (0usize, 0usize);
-    // The last `*` seen and the text position it was matched against, so
-    // a failed match can backtrack and let the `*` consume one more char.
-    let mut backtrack: Option<(usize, usize)> = None;
+}
 
-    while txt < text.len() {
-        match pattern.get(pat) {
-            Some(Token::Star) => {
-                backtrack = Some((pat, txt));
-                pat += 1;
-            }
-            Some(Token::Char(char_pattern)) if char_pattern.matches(text[txt]) => {
-                pat += 1;
-                txt += 1;
-            }
-            _ => match backtrack {
-                Some((star_pat, star_txt)) => {
-                    pat = star_pat + 1;
-                    txt = star_txt + 1;
-                    backtrack = Some((star_pat, txt));
-                }
-                None => return false,
+/// Match a single pattern segment against a single name, by the set of
+/// positions each token can end at: one pass however many `*` and nested
+/// groups the segment holds, with nothing to backtrack over.
+fn tokens_match(pattern: &[Token], name: &str, dots: Dots) -> bool {
+    let name = Name {
+        chars: name.chars().collect(),
+        hidden: !globstar_spans(name, dots),
+        class_opens: dots == Dots::SpelledOrClass,
+    };
+    name.ends(pattern, &BTreeSet::from([0]))
+        .contains(&name.chars.len())
+}
+
+struct Name {
+    chars: Vec<char>,
+    /// The name's leading `.` must be spelled out.
+    hidden: bool,
+    /// A character class may stand for that `.` as well.
+    class_opens: bool,
+}
+
+impl Name {
+    /// Where `tokens` can end, started from any of `starts`.
+    fn ends(&self, tokens: &[Token], starts: &BTreeSet<usize>) -> BTreeSet<usize> {
+        tokens.iter().fold(starts.clone(), |starts, token| {
+            self.token_ends(token, &starts)
+        })
+    }
+
+    fn token_ends(&self, token: &Token, starts: &BTreeSet<usize>) -> BTreeSet<usize> {
+        let len = self.chars.len();
+        // A wildcard cannot even stand beside a dot it may not match.
+        let open = |at: &usize| *at > 0 || !self.hidden;
+        match token {
+            Token::Star => match starts.iter().find(|at| open(at)) {
+                Some(&first) => (first..=len).collect(),
+                None => BTreeSet::new(),
             },
+            Token::Char(pattern) => starts
+                .iter()
+                .filter(|&&at| at < len && pattern.matches(self.chars[at]))
+                .filter(|&at| match pattern {
+                    CharPattern::Literal(_) => true,
+                    CharPattern::Class(_) => self.class_opens || open(at),
+                    CharPattern::Any => open(at),
+                })
+                .map(|at| at + 1)
+                .collect(),
+            Token::Group(GroupKind::AnythingBut, alternatives) => starts
+                .iter()
+                .filter(|&at| open(at))
+                .flat_map(|&at| {
+                    let refused = self.any_ends(alternatives, &BTreeSet::from([at]));
+                    (at..=len).filter(move |end| !refused.contains(end))
+                })
+                .collect(),
+            Token::Group(kind, alternatives) => {
+                let mut ends = self.any_ends(alternatives, starts);
+                if matches!(kind, GroupKind::AnyNumber | GroupKind::AtLeastOne) {
+                    loop {
+                        let more = self.any_ends(alternatives, &ends);
+                        if more.is_subset(&ends) {
+                            break;
+                        }
+                        ends.extend(more);
+                    }
+                }
+                if matches!(kind, GroupKind::AnyNumber | GroupKind::AtMostOne) {
+                    ends.extend(starts);
+                }
+                ends
+            }
         }
     }
-    while matches!(pattern.get(pat), Some(Token::Star)) {
-        pat += 1;
+
+    fn any_ends(&self, alternatives: &[Vec<Token>], starts: &BTreeSet<usize>) -> BTreeSet<usize> {
+        alternatives
+            .iter()
+            .flat_map(|tokens| self.ends(tokens, starts))
+            .collect()
     }
-    pat == pattern.len()
 }
 
 #[cfg(test)]

@@ -35,8 +35,8 @@ pub struct InstallArgs {
     /// Force reinstall, ignoring lockfile/state freshness.
     ///
     /// Bypasses the `node_modules/.aube-state` freshness check and
-    /// re-resolves the lockfile even when nothing has drifted. Mirrors
-    /// pnpm's `install --force`.
+    /// resolves again even when nothing has drifted, keeping the versions
+    /// the lockfile has. Mirrors pnpm's `install --force`.
     #[usage(long)]
     pub force: bool,
     /// Add a global pnpmfile that runs before the local one.

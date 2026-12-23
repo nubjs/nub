@@ -4,8 +4,9 @@
 //! `resolutions` / `pnpm.overrides`, catalogs, workspace membership) carry
 //! different support across package managers. npm honors top-level
 //! `overrides` but ignores `resolutions`; yarn is the mirror image; pnpm
-//! honors `resolutions` and its own `pnpm.overrides` but ignores top-level
-//! `overrides`; bun honors both. Applying *every* field universally —
+//! through 10 honors `resolutions` and its own `pnpm.overrides` but ignores
+//! top-level `overrides`, and from 11 reads its workspace file alone; bun
+//! honors both. Applying *every* field universally —
 //! which is what aube does by default — over-applies a pin where the
 //! project's active PM would ignore it, and that breaks the lockfile
 //! round-trip: `nub install` pins a dep the next `pnpm install` leaves
@@ -217,12 +218,12 @@ fn honors_overrides(role: Role, major: Option<u64>, minor: Option<u64>) -> bool 
 
 /// Does the active PM honor top-level yarn-style `resolutions`?
 ///
-/// Matrix: pnpm@5+, yarn (all), and bun honor it; npm (all) ignores it.
-/// nub identity honors it. pnpm<5 predates `resolutions` support; an
-/// undeclared pnpm is assumed modern.
+/// Matrix: pnpm 5 through 10, yarn (all), and bun honor it; npm (all) ignores
+/// it. nub identity honors it. pnpm<5 predates `resolutions` support, and
+/// pnpm 11 dropped it with its own `package.json` settings.
 fn honors_resolutions(role: Role, major: Option<u64>) -> bool {
     match role {
-        Role::Pnpm => major.is_none_or(|m| m >= 5),
+        Role::Pnpm => major.is_none_or(|m| m >= 5) && reads_pnpm_manifest_settings(major),
         Role::Yarn => true,
         Role::Bun => true,
         Role::Nub => true,
@@ -230,11 +231,28 @@ fn honors_resolutions(role: Role, major: Option<u64>) -> bool {
     }
 }
 
+/// The field a new override goes in, one that [`scope_overrides`] keeps.
+pub(crate) fn overrides_home(role: Role) -> aube_util::OverridesHome {
+    use aube_util::OverridesHome;
+    match role {
+        Role::Npm | Role::Bun | Role::Nub => OverridesHome::Overrides,
+        Role::Yarn => OverridesHome::Resolutions,
+        Role::Pnpm => OverridesHome::PnpmSettings,
+    }
+}
+
 /// Does the active PM honor the branded `pnpm.overrides` namespace? Only
 /// pnpm itself — and crucially NOT nub identity, which is brand-symmetric:
 /// nub never adopts another PM's branded config.
-fn honors_namespaced_overrides(role: Role) -> bool {
-    role == Role::Pnpm
+fn honors_namespaced_overrides(role: Role, major: Option<u64>) -> bool {
+    role == Role::Pnpm && reads_pnpm_manifest_settings(major)
+}
+
+/// Does this major of pnpm read settings from `package.json`? pnpm 11 moved
+/// the `pnpm` object and `resolutions` to `pnpm-workspace.yaml`. An undeclared
+/// pnpm follows pnpm 10, as everywhere else.
+pub(crate) fn reads_pnpm_manifest_settings(major: Option<u64>) -> bool {
+    major.is_none_or(|m| m <= 10)
 }
 
 /// Does the active PM honor Bun's top-level `trustedDependencies` (the
@@ -246,6 +264,8 @@ fn honors_namespaced_overrides(role: Role) -> bool {
 pub(crate) fn honors_trusted_dependencies(role: Role) -> bool {
     role == Role::Bun
 }
+
+const PNPM_11_OVERRIDES_FIX: &str = "move these pins to `overrides` in `pnpm-workspace.yaml`";
 
 /// One graph-shaping field nub dropped because the active PM ignores it,
 /// with the fix nub recommends. Rendered as a single dim warning line.
@@ -273,6 +293,9 @@ pub(crate) struct IgnoredField {
 /// surviving source that's a straight key→value map; for bun (both
 /// `overrides` and `resolutions` honored) top-level `overrides` wins, which
 /// is exactly bun's documented precedence and aube's fold rank.
+///
+/// [`pnpm_manifest_settings_ignored`] reports `pnpm.overrides` under a pnpm that
+/// no longer reads it, with the rest of its object.
 pub(crate) fn scope_overrides(
     role: Role,
     major: Option<u64>,
@@ -282,7 +305,7 @@ pub(crate) fn scope_overrides(
     let keep = |src: OverrideSource| match src {
         OverrideSource::Overrides => honors_overrides(role, major, minor),
         OverrideSource::Resolutions => honors_resolutions(role, major),
-        OverrideSource::NamespacedOverrides => honors_namespaced_overrides(role),
+        OverrideSource::NamespacedOverrides => honors_namespaced_overrides(role, major),
     };
 
     // Only npm's `overrides` nests. pnpm fails on an object, and Bun skips one
@@ -307,16 +330,22 @@ pub(crate) fn scope_overrides(
     if present(OverrideSource::Overrides) && !honors_overrides(role, major, minor) {
         ignored.push(IgnoredField {
             field: "overrides",
-            // pnpm/yarn want the pins in `resolutions` (or, for pnpm, its
-            // branded `pnpm.overrides`); both honor `resolutions`.
-            fix: "move these pins to `resolutions`".to_string(),
+            // pnpm 10 and yarn both honor `resolutions`.
+            fix: match role {
+                Role::Pnpm if !reads_pnpm_manifest_settings(major) => PNPM_11_OVERRIDES_FIX,
+                _ => "move these pins to `resolutions`",
+            }
+            .to_string(),
         });
     }
     if present(OverrideSource::Resolutions) && !honors_resolutions(role, major) {
-        // Only npm ignores `resolutions`; npm wants `overrides`.
         ignored.push(IgnoredField {
             field: "resolutions",
-            fix: "move these pins to `overrides`".to_string(),
+            fix: match role {
+                Role::Pnpm => PNPM_11_OVERRIDES_FIX,
+                _ => "move these pins to `overrides`",
+            }
+            .to_string(),
         });
     }
 
@@ -363,6 +392,7 @@ pub(crate) fn scope_overrides(
 /// by the engine and is unaffected — only the top-level manifest read leaks.
 pub(crate) fn scope_package_extensions(
     role: Role,
+    major: Option<u64>,
     manifest: &PackageJson,
 ) -> (BTreeMap<String, serde_json::Value>, Option<IgnoredField>) {
     let object = |v: &serde_json::Value| v.as_object().cloned();
@@ -378,7 +408,9 @@ pub(crate) fn scope_package_extensions(
         // nub identity: the top-level home is nub's neutral surface.
         Role::Nub => top_level.as_ref(),
         // pnpm compat: mirror pnpm — its branded home, never the top-level one.
-        Role::Pnpm => pnpm_ns.as_ref(),
+        Role::Pnpm => pnpm_ns
+            .as_ref()
+            .filter(|_| reads_pnpm_manifest_settings(major)),
         // npm/yarn/bun: no manifest packageExtensions home to mirror.
         Role::Npm | Role::Yarn | Role::Bun => None,
     };
@@ -399,16 +431,97 @@ pub(crate) fn scope_package_extensions(
             .any(|(k, v)| effective.get(k) != Some(v))
             .then(|| IgnoredField {
                 field: "packageExtensions",
-                fix: package_extensions_fix(role),
+                fix: package_extensions_fix(role, major),
             }),
     };
 
     (effective, ignored)
 }
 
+/// The settings in `package.json`'s `pnpm` object that pnpm 11 and later no
+/// longer read, as one line naming the keys. The lists of approved and refused
+/// builds are left out: the engine still takes those from here.
+pub(crate) fn pnpm_manifest_settings_ignored(
+    role: Role,
+    major: Option<u64>,
+    manifest: &PackageJson,
+    workspace: &impl Fn(&str) -> Option<serde_json::Value>,
+) -> Option<IgnoredField> {
+    const KEYS: [&str; 15] = [
+        "allowUnusedPatches",
+        "allowedDeprecatedVersions",
+        "audit",
+        "auditConfig",
+        "configDependencies",
+        "executionEnv",
+        "ignoredOptionalDependencies",
+        "overrides",
+        "packageExtensions",
+        "patchedDependencies",
+        "peerDependencyRules",
+        "requiredScripts",
+        "supportedArchitectures",
+        "update",
+        "updateConfig",
+    ];
+    if role != Role::Pnpm || reads_pnpm_manifest_settings(major) {
+        return None;
+    }
+    let settings = manifest.extra.get("pnpm")?.as_object()?;
+    let dead: Vec<String> = KEYS
+        .into_iter()
+        .filter(|key| {
+            let value = settings.get(*key);
+            value.is_some_and(|value| !is_covered(value, workspace(key).as_ref()))
+        })
+        .map(|key| format!("`{key}`"))
+        .collect();
+    (!dead.is_empty()).then(|| IgnoredField {
+        field: "pnpm",
+        fix: format!("move {} to `pnpm-workspace.yaml`", dead.join(", ")),
+    })
+}
+
+/// Drop the warning about a field whose every entry the project's
+/// `pnpm-workspace.yaml` repeats: ignoring it changes nothing.
+pub(crate) fn drop_fields_the_workspace_repeats(
+    ignored: &mut Vec<IgnoredField>,
+    manifest: &PackageJson,
+    workspace: &impl Fn(&str) -> Option<serde_json::Value>,
+) {
+    ignored.retain(|ignored| {
+        let key = match ignored.field {
+            "resolutions" => "overrides",
+            field => field,
+        };
+        let value = manifest.extra.get(ignored.field);
+        value.is_none_or(|value| !is_covered(value, workspace(key).as_ref()))
+    });
+}
+
+/// Whether `other` holds everything `value` does.
+fn is_covered(value: &serde_json::Value, other: Option<&serde_json::Value>) -> bool {
+    use serde_json::Value;
+    match value {
+        Value::Object(entries) => entries
+            .iter()
+            .all(|(key, value)| is_covered(value, other.and_then(|other| other.get(key)))),
+        Value::Array(items) => {
+            let other = other.and_then(Value::as_array);
+            items
+                .iter()
+                .all(|item| other.is_some_and(|other| other.contains(item)))
+        }
+        value => Some(value) == other,
+    }
+}
+
 /// The fix clause for a dropped top-level `packageExtensions`, per active PM.
-fn package_extensions_fix(role: Role) -> String {
+fn package_extensions_fix(role: Role, major: Option<u64>) -> String {
     match role {
+        Role::Pnpm if !reads_pnpm_manifest_settings(major) => {
+            "move it to `packageExtensions` in `pnpm-workspace.yaml`".to_string()
+        }
         Role::Pnpm => "move it to `pnpm.packageExtensions`".to_string(),
         Role::Yarn => "move it to `.yarnrc.yml` `packageExtensions`".to_string(),
         // npm and bun have no package-extensions feature.
@@ -558,6 +671,70 @@ mod tests {
     }
 
     #[test]
+    fn pnpm_11_reads_no_settings_from_package_json() {
+        let json = r#"{
+            "name": "app",
+            "resolutions": {"a": "1.0.0"},
+            "overrides": {"c": "3.0.0"},
+            "pnpm": {
+                "overrides": {"b": "2.0.0"},
+                "packageExtensions": {"x": {"dependencies": {"y": "1"}}},
+                "onlyBuiltDependencies": ["esbuild"],
+                "supportedArchitectures": {"os": []}
+            }
+        }"#;
+        let m = manifest(json);
+        let tagged = gather_tagged_overrides(&m);
+        let empty = |_: &str| None;
+        for major in [Some(10), None] {
+            let (eff, _) = scope_overrides(Role::Pnpm, major, None, &tagged);
+            assert_eq!(eff.len(), 2, "pnpm {major:?}");
+            let (extensions, _) = scope_package_extensions(Role::Pnpm, major, &m);
+            assert_eq!(extensions.len(), 1, "pnpm {major:?}");
+            assert_eq!(
+                pnpm_manifest_settings_ignored(Role::Pnpm, major, &m, &empty),
+                None
+            );
+        }
+
+        let (eff, mut ignored) = scope_overrides(Role::Pnpm, Some(11), None, &tagged);
+        assert!(eff.is_empty());
+        let fields: Vec<_> = ignored.iter().map(|f| f.field).collect();
+        assert_eq!(fields, ["overrides", "resolutions"]);
+        assert!(
+            ignored
+                .iter()
+                .all(|f| f.fix.contains("pnpm-workspace.yaml"))
+        );
+        assert!(
+            scope_package_extensions(Role::Pnpm, Some(11), &m)
+                .0
+                .is_empty()
+        );
+        assert_eq!(
+            pnpm_manifest_settings_ignored(Role::Pnpm, Some(11), &m, &empty)
+                .unwrap()
+                .fix,
+            "move `overrides`, `packageExtensions` to `pnpm-workspace.yaml`"
+        );
+
+        // What the workspace file repeats changes nothing, so nothing is said.
+        let repeated = |key: &str| {
+            (key == "overrides")
+                .then(|| serde_json::json!({"a": "1.0.0", "b": "2.0.0", "d": "4.0.0"}))
+        };
+        drop_fields_the_workspace_repeats(&mut ignored, &m, &repeated);
+        assert_eq!(ignored.len(), 1);
+        assert_eq!(ignored[0].field, "overrides");
+        assert_eq!(
+            pnpm_manifest_settings_ignored(Role::Pnpm, Some(12), &m, &repeated)
+                .unwrap()
+                .fix,
+            "move `packageExtensions` to `pnpm-workspace.yaml`"
+        );
+    }
+
+    #[test]
     fn npm_below_8_3_does_not_honor_overrides() {
         assert!(!honors_overrides(Role::Npm, Some(8), Some(2)));
         assert!(honors_overrides(Role::Npm, Some(8), Some(3)));
@@ -585,7 +762,7 @@ mod tests {
         let m = manifest(
             r#"{"name":"t","packageExtensions":{"foo@*":{"dependencies":{"bar":"1.0.0"}}}}"#,
         );
-        let (eff, ignored) = scope_package_extensions(Role::Nub, &m);
+        let (eff, ignored) = scope_package_extensions(Role::Nub, None, &m);
         assert!(eff.contains_key("foo@*"), "nub honors the top-level home");
         assert!(ignored.is_none(), "nothing dropped under nub identity");
     }
@@ -599,7 +776,7 @@ mod tests {
                 "pnpm":{"packageExtensions":{"baz@*":{"peerDependencies":{"qux":"2.0.0"}}}}
             }"#,
         );
-        let (eff, ignored) = scope_package_extensions(Role::Pnpm, &m);
+        let (eff, ignored) = scope_package_extensions(Role::Pnpm, None, &m);
         assert!(eff.contains_key("baz@*"), "pnpm keeps its branded home");
         assert!(!eff.contains_key("foo@*"), "pnpm drops the top-level home");
         let f = ignored.expect("dropped top-level warns");
@@ -612,7 +789,7 @@ mod tests {
         let m = manifest(
             r#"{"name":"t","packageExtensions":{"foo@*":{"dependencies":{"bar":"1.0.0"}}}}"#,
         );
-        let (eff, ignored) = scope_package_extensions(Role::Npm, &m);
+        let (eff, ignored) = scope_package_extensions(Role::Npm, None, &m);
         assert!(eff.is_empty(), "npm has no packageExtensions home");
         let f = ignored.expect("dropped top-level warns");
         assert_eq!(f.field, "packageExtensions");
@@ -628,7 +805,7 @@ mod tests {
         let m = manifest(&format!(
             r#"{{"name":"t","packageExtensions":{ext},"pnpm":{{"packageExtensions":{ext}}}}}"#
         ));
-        let (eff, ignored) = scope_package_extensions(Role::Pnpm, &m);
+        let (eff, ignored) = scope_package_extensions(Role::Pnpm, None, &m);
         assert!(eff.contains_key("foo@*"));
         assert!(ignored.is_none(), "mirrored extension drop stays silent");
     }

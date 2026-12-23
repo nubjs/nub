@@ -21,6 +21,24 @@ pub(crate) fn discover_catalogs(project_root: &std::path::Path) -> miette::Resul
         .wrap_err("failed to load workspace config")
 }
 
+/// [`discover_catalogs`] for an install, which says when it takes an entry from
+/// the `.yarnrc.yml` of a project that no longer is Yarn's.
+pub(crate) fn discover_catalogs_for_install(
+    project_root: &std::path::Path,
+) -> miette::Result<CatalogMap> {
+    let (catalogs, left_over) = aube_manifest::catalogs::discover(project_root)
+        .into_diagnostic()
+        .wrap_err("failed to load workspace config")?;
+    if let Some(dir) = left_over {
+        tracing::warn!(
+            code = aube_codes::warnings::WARN_AUBE_CATALOG_IN_YARNRC,
+            "{} has catalog entries, which only Yarn reads. `nub pm use nub` or `nub pm use bun` moves them to package.json; `nub pm use pnpm` moves them to pnpm-workspace.yaml.",
+            dir.join(".yarnrc.yml").display()
+        );
+    }
+    Ok(catalogs)
+}
+
 /// Convenience alias preserved for existing call sites; forwards to
 /// [`discover_catalogs`] so every command sees the same merged view.
 pub(crate) fn load_workspace_catalogs(cwd: &std::path::Path) -> miette::Result<CatalogMap> {

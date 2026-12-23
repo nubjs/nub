@@ -21,7 +21,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "cd \"$CLAUDE_PROJECT_DIR\" && node scripts/host-guard-hook.mjs"
+            "command": "cd \"$CLAUDE_PROJECT_DIR\" && sh scripts/host-guard-hook.sh"
           }
         ]
       }

@@ -1,14 +1,12 @@
 //! `excludeLinksFromLockfile`: which links a lockfile leaves out, and how a reader
 //! gets them back.
 
-use crate::{
-    DirectDep, LocalSource, LockedPackage, LockfileGraph, PlainRangeLinks, Projects,
-    SectionPrecedence,
-};
+use crate::{DirectDep, LocalSource, LockedPackage, LockfileGraph, Projects, SectionPrecedence};
 use aube_manifest::PackageJson;
 use aube_manifest::catalogs::CatalogMap;
 use aube_util::overrides::{Above, Blocks};
 use aube_util::path::normalize_lexical;
+use aube_util::pkg::PlainRanges;
 use std::cell::LazyCell;
 use std::path::{Path, PathBuf};
 
@@ -83,15 +81,10 @@ impl Workspace {
 
     /// The folder of the project an install links to `range`: a published package has a
     /// row in the lockfile.
-    fn linked(&self, name: &str, range: &str, links: PlainRangeLinks) -> Option<&str> {
-        let (dir, project) = self.projects.iter().find(|(dir, it)| {
-            let links = match links {
-                PlainRangeLinks::Never => false,
-                PlainRangeLinks::Members => dir != ".",
-                PlainRangeLinks::Every => true,
-            };
-            links && it.name.as_deref() == Some(name)
-        })?;
+    fn linked(&self, name: &str, range: &str, links: PlainRanges) -> Option<&str> {
+        let mut projects = self.projects.iter();
+        let (dir, project) = projects
+            .find(|(dir, it)| links.link(dir == ".") && it.name.as_deref() == Some(name))?;
         let version = project.version.as_deref().unwrap_or("0.0.0");
         (range.is_empty() || range == "*" || crate::yarn::version_satisfies(version, range))
             .then_some(dir.as_str())
@@ -101,11 +94,7 @@ impl Workspace {
 /// Adds the links the lockfile leaves out, from the manifests of the projects under
 /// `lockfile_dir`, as if it had recorded them. pnpm adds them to a frozen install the
 /// same way (`addLinkedDependenciesToLockfile`).
-pub(super) fn restore(
-    graph: &mut LockfileGraph,
-    lockfile_dir: &Path,
-    plain_range_links: PlainRangeLinks,
-) {
+pub(super) fn restore(graph: &mut LockfileGraph, lockfile_dir: &Path, plain_ranges: PlainRanges) {
     if !graph.settings.exclude_links_from_lockfile {
         return;
     }
@@ -185,7 +174,7 @@ pub(super) fn restore(
                 (target.into(), format!("link:{link}"))
             } else if let Some(path) = specifier.strip_prefix("link:") {
                 (Path::new(importer).join(path), specifier.clone())
-            } else if let Some(dir) = workspace.linked(name, &range, plain_range_links) {
+            } else if let Some(dir) = workspace.linked(name, &range, plain_ranges) {
                 (workspace.seen_from_lockfile(dir).into(), specifier.clone())
             } else {
                 continue;

@@ -112,7 +112,7 @@ fn prune(cwd: &Path, args: &PruneArgs, selected: Option<&BTreeSet<String>>) -> m
     // encoder the linker uses, so the directory names on disk match
     // what we're comparing against here.
     let max_length = super::resolve_virtual_store_dir_max_length_for_cwd(cwd);
-    let allowed_dep_paths: HashSet<String> = filtered
+    let mut allowed_dep_paths: HashSet<String> = filtered
         .packages
         .keys()
         .map(|dp| dep_path_to_filename(dp, max_length))
@@ -228,6 +228,20 @@ fn prune(cwd: &Path, args: &PruneArgs, selected: Option<&BTreeSet<String>>) -> m
             .collect()
     };
     if aube_dir.is_dir() {
+        // Where each project has a lockfile, what a package's entry is called depends on
+        // them all, and a project that wasn't installed since another one's changed still
+        // has the entries it had.
+        if super::install::per_project_lockfile_root(cwd).is_some() {
+            let links = allowed_top_level.iter().flat_map(|(importer, allowed)| {
+                let stays = |name: &String| !is_selected(importer) || allowed.contains(name);
+                let links = super::install::packages_in(&modules_dir_of(importer));
+                links
+                    .into_iter()
+                    .filter_map(move |(name, link)| stays(&name).then_some(link))
+            });
+            let linked = super::install::linked_entries(&aube_dir, links.collect());
+            allowed_dep_paths.extend(linked);
+        }
         prune_aube_store(&aube_dir, &allowed_dep_paths, &mut stats)?;
     }
 

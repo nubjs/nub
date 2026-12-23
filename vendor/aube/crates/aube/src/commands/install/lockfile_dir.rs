@@ -44,6 +44,23 @@ pub(super) fn parse_lockfile_dir_remapped_with_kind_and_options(
     Ok((graph, kind))
 }
 
+/// [`aube_lockfile::merge_conflicted_lockfile`], with the importer key
+/// remapped as [`parse_lockfile_dir_remapped_with_kind_and_options`] does.
+pub(super) fn merge_conflicted_lockfile_dir_remapped(
+    lockfile_dir: &std::path::Path,
+    importer_key: &str,
+    manifest: &aube_manifest::PackageJson,
+    options: aube_lockfile::ParseOptions,
+) -> Option<Result<(aube_lockfile::LockfileGraph, aube_lockfile::LockfileKind), aube_lockfile::Error>>
+{
+    aube_lockfile::merge_conflicted_lockfile(lockfile_dir, manifest, options).map(|merged| {
+        merged.map(|(mut graph, kind)| {
+            graph.rename_importer(importer_key, ".");
+            (graph, kind)
+        })
+    })
+}
+
 /// Refuse to operate on a `--lockfile-dir` lockfile that already
 /// records other importers besides the current project. This PR
 /// scopes `--lockfile-dir` to single-project relocation; multi-
