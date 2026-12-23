@@ -683,9 +683,10 @@ pub(crate) fn keep_github_entries(graph: &mut LockfileGraph, prior: &LockfileGra
         let Some(git) = git_source(pkg) else {
             continue;
         };
+        // GitHub finds a repository whatever the capitals.
         let entry = recorded.iter().find(|(entry, source)| {
             entry.name == pkg.name
-                && source.url == git.url
+                && source.url.eq_ignore_ascii_case(&git.url)
                 && crate::git_commits_match(&source.resolved, &git.resolved)
         });
         if let Some((entry, _)) = entry {

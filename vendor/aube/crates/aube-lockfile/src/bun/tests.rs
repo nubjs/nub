@@ -2653,11 +2653,14 @@ fn a_cloned_git_repository_is_tagged_with_its_commit() {
 
     let gitlab = "https://gitlab.com/org/dep.git";
     let gitlab_ssh = "ssh://git@gitlab.com/org/dep.git";
+    let subgroup = "https://gitlab.com/org/sub/dep.git";
+    let subgroup_ssh = "ssh://git@gitlab.com/org/sub/dep.git";
     let other = "https://git.example.com/org/dep.git";
     for (declared, url, recorded) in [
         ("git+https://git.example.com/org/dep.git#v1", other, other),
         ("https://gitlab.com/org/dep.git#v1", gitlab, gitlab),
         ("gitlab:org/dep#v1", gitlab, gitlab_ssh),
+        ("gitlab:org/sub/dep#v1", subgroup, subgroup_ssh),
     ] {
         let source = LocalSource::Git(crate::GitSource {
             url: url.to_string(),
@@ -2766,10 +2769,11 @@ fn a_github_entry_is_kept_while_its_commit_is_the_same() {
         std::fs::read_to_string(&path).unwrap()
     };
     let resolved = |commit: &str, declared: &str| {
+        let repository = declared
+            .strip_prefix("github:")
+            .unwrap_or("whiskeysockets/libsignal-node");
         let source = LocalSource::RemoteTarball(crate::RemoteTarballSource {
-            url: format!(
-                "https://codeload.github.com/whiskeysockets/libsignal-node/tar.gz/{commit}"
-            ),
+            url: format!("https://codeload.github.com/{repository}/tar.gz/{commit}"),
             integrity: fake_sri('r'),
             git_hosted: true,
         });
@@ -2798,8 +2802,13 @@ fn a_github_entry_is_kept_while_its_commit_is_the_same() {
     std::fs::write(&path, &old).unwrap();
     let read = parse(&path).unwrap();
     let same = "1c6264b795492e8fdecbc82cb8802fcfbfc08d26";
-    for graph in [read, resolved(same, shorthand)] {
-        let written = write_over_old(&graph, shorthand);
+    let respelled = "github:WhiskeySockets/libsignal-node";
+    for (graph, declared) in [
+        (read, shorthand),
+        (resolved(same, shorthand), shorthand),
+        (resolved(same, respelled), respelled),
+    ] {
+        let written = write_over_old(&graph, declared);
         assert!(written.contains(&entry), "expected {entry} in:\n{written}");
     }
 
