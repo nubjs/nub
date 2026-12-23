@@ -444,12 +444,19 @@ fn fold(mut settings: Mapping) -> Mapping {
                 if let Some(mode) = policy("mode") {
                     settings.insert(text("catalogMode"), mode.clone());
                 }
+                if let Some(target) = policy("defaultSaveTarget") {
+                    settings.insert(text("saveCatalogName"), target.clone());
+                }
                 if let Some(unused) = unused {
                     settings.insert(text("catalogPrune"), Value::Bool(unused == "prune"));
                 }
             }
             ("patchedDependencies", Some(unused)) => {
                 settings.insert(text("allowUnusedPatches"), Value::Bool(unused != "error"));
+            }
+            // For `unenforced_settings`: no older setting says it of both.
+            ("overrides" | "permissions", Some("warn")) => {
+                settings.insert(text(&format!("{setting}.unused")), text("warn"));
             }
             _ => {}
         }
@@ -543,6 +550,13 @@ pub fn unenforced_settings(settings: &BTreeMap<String, Value>) -> Vec<String> {
                     "`permissions['{name}'].{what}` is not enforced; only `build` is"
                 )),
             }
+        }
+    }
+    for policy in ["overrides.unused", "permissions.unused"] {
+        if settings.contains_key(policy) {
+            unenforced.push(format!(
+                "`{policy}: warn` is not enforced; an entry that matches no dependency gets no warning"
+            ));
         }
     }
     let sources = settings.get("include").filter(|_| reads(INCLUDE));

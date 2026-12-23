@@ -23,11 +23,11 @@ fn yaml(text: &str) -> Value {
 fn a_new_shape_reads_as_the_settings_it_stands_for() {
     for (written, meant) in [
         (
-            "catalog: { mode: strict, unused: prune, entries: { a: ^1.0.0 } }",
-            "{ catalog: { a: ^1.0.0 }, catalogMode: strict, catalogPrune: true }",
+            "catalog: { mode: strict, unused: prune, defaultSaveTarget: x, entries: { a: ^1.0.0 } }",
+            "{ catalog: { a: ^1.0.0 }, catalogMode: strict, catalogPrune: true, saveCatalogName: x }",
         ),
         (
-            "overrides: { unused: warn, rules: { a: 1.0.0 } }",
+            "overrides: { unused: ignore, rules: { a: 1.0.0 } }",
             "{ overrides: { a: 1.0.0 } }",
         ),
         (
@@ -183,7 +183,7 @@ fn an_include_pnpm_refuses_is_an_error() {
 fn settings_that_would_not_hold_are_said() {
     let dir = workspace(&[(
         "pnpm-workspace.yaml",
-        "{ include: { '@acme/config': [audit] }, permissions: { a: { build: false, skills: false, network: false }, '@acme/*': { build: false }, rules: { a: false } } }",
+        "{ include: { '@acme/config': [audit] }, overrides: { unused: warn, rules: {} }, permissions: { a: { build: false, skills: false, network: false }, '@acme/*': { build: false }, rules: { a: false } } }",
     )]);
     assert_eq!(
         unenforced_settings(&load_raw(dir.path()).unwrap()),
@@ -191,6 +191,7 @@ fn settings_that_would_not_hold_are_said() {
             "`permissions['a'].network` is not enforced; only `build` is",
             "`permissions` takes package names, so `@acme/*` matches no package",
             "`permissions['rules'].a` is not enforced; only `build` is",
+            "`overrides.unused: warn` is not enforced; an entry that matches no dependency gets no warning",
             "the settings `include` takes from the package `@acme/config` are not read",
         ]
     );
