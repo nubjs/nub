@@ -1,0 +1,8 @@
+{
+  "name": "@overrides/a",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "semver": "^7.0.0"
+  }
+}

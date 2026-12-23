@@ -87,7 +87,8 @@ enum AlignPlan {
     /// The pnpm ↔ nub pair: same bytes (`nub.lock` IS pnpm-v9 format under
     /// a generic name), different filename — a rename, never a parse/rewrite,
     /// so the file stays byte-identical and the real PM's `--frozen-lockfile`
-    /// acceptance is preserved exactly.
+    /// acceptance is preserved exactly. Except where the target would refuse
+    /// those bytes ([`adapt_renamed`]).
     Rename { from: PathBuf, remove: Vec<PathBuf> },
 }
 
@@ -355,6 +356,14 @@ impl Alignment {
         }
     }
 
+    /// Whether a lockfile gets what the target reads from the project's config.
+    pub(crate) fn records_config(&self) -> bool {
+        matches!(
+            self.plan,
+            AlignPlan::Convert { .. } | AlignPlan::Rename { .. }
+        )
+    }
+
     /// Carry it out, and print what happens to each file.
     pub(crate) fn apply(self, root: &Path, target: &str) -> Result<()> {
         let converts = self.converts_from().is_some();
@@ -383,15 +392,22 @@ fn align(
     source: Option<LockfileGraph>,
 ) -> Result<()> {
     let name = lockfile_name(target);
-    let rename = |from: &Path| -> Result<()> {
+    let rename = |from: &Path, to_another_manager: bool| -> Result<()> {
         let to = dir.join(name);
         std::fs::rename(from, &to)
             .with_context(|| format!("renaming {} to {name}", from.display()))?;
-        println!(
-            "  {}: renamed from {} (bytes unchanged)",
-            shown(root, &to),
-            shown(dir, from)
-        );
+        let changed = if to_another_manager {
+            adapt_renamed(root, dir, target)?
+        } else {
+            Vec::new()
+        };
+        let how = if changed.is_empty() {
+            "bytes unchanged".to_string()
+        } else {
+            format!("with the {} {target} reads", changed.join(" and "))
+        };
+        let (to, from) = (shown(root, &to), shown(dir, from));
+        println!("  {to}: renamed from {from} ({how})");
         Ok(())
     };
     match plan {
@@ -403,7 +419,7 @@ fn align(
             let mut authoritative = shown(root, &kept);
             // `use nub` leaves the project on the current name.
             if kept.ends_with(NUB_LEGACY_LOCKFILE) {
-                rename(&kept)?;
+                rename(&kept, false)?;
                 authoritative = name.to_string();
             } else {
                 println!("  {authoritative}: kept (already {target}'s format)");
@@ -412,7 +428,7 @@ fn align(
             remove_files(root, &remove, &why)?;
         }
         AlignPlan::Rename { from, remove } => {
-            rename(&from)?;
+            rename(&from, true)?;
             remove_files(root, &remove, "migrated")?;
         }
         AlignPlan::Convert {
@@ -433,6 +449,40 @@ fn align(
         }
     }
     Ok(())
+}
+
+/// Write the lockfile renamed for `target` in `dir`, a project of `root`, anew where
+/// `target` would refuse its bytes, and return what is different. pnpm 11+ doesn't read
+/// `resolutions`, and has no nested overrides. And a `nub.lock` keys an alias by the
+/// name it is installed under, which pnpm would look up in the registry.
+fn adapt_renamed(root: &Path, dir: &Path, target: &str) -> Result<Vec<&'static str>> {
+    let (path, kind) = (dir.join(lockfile_name(target)), target_kind(target));
+    let manifest = aube_manifest::PackageJson::from_path(&dir.join("package.json"))
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    // A lockfile that is renamed goes on as it is, broken or not.
+    let Ok(mut graph) = parse_source_graph(&path, kind, &manifest) else {
+        return Ok(Vec::new());
+    };
+    let mut changed = Vec::new();
+    if dir == root {
+        let recorded = graph.overrides.clone();
+        aube::commands::install::record_overrides(&mut graph, kind, root)
+            .map_err(|e| anyhow::anyhow!("{}", super::present::rewrite(&format!("{e:#}"))))?;
+        if graph.overrides != recorded {
+            changed.push("overrides");
+        }
+    }
+    let text = std::fs::read_to_string(&path)?;
+    let mut fields = text.lines().map(str::trim_start);
+    if target == "pnpm" && fields.any(|line| line.starts_with("aliasOf: ")) {
+        changed.push("aliases");
+    }
+    if !changed.is_empty() {
+        aube_lockfile::rewrite_lockfile_as(dir, &graph, &manifest, kind)
+            .map_err(|e| anyhow::anyhow!("{}", super::present::rewrite(&e.to_string())))
+            .with_context(|| format!("writing {}", shown(root, &path)))?;
+    }
+    Ok(changed)
 }
 
 fn remove_files(root: &Path, paths: &[PathBuf], why: &str) -> Result<()> {
@@ -836,6 +886,54 @@ mod tests {
             err.contains(NUB_LOCKFILE) && err.contains("package-lock.json"),
             "ambiguity must name nub.lock and package-lock.json, got: {err}"
         );
+    }
+
+    #[test]
+    fn a_renamed_lockfile_keeps_its_bytes_while_the_overrides_are_the_same() {
+        // Not the version the override asks for, and not this change's to correct.
+        let lockfile = "lockfileVersion: '9.0'\n\noverrides:\n  leaf: 2.0.0\n\nimporters:\n\n  \
+                        .:\n    dependencies:\n      leaf:\n        specifier: 2.0.0\n        \
+                        version: 1.0.0\n\npackages:\n\n  leaf@1.0.0:\n    resolution: \
+                        {integrity: sha512-AAAA}\n\nsnapshots:\n\n  leaf@1.0.0: {}\n\n# end\n";
+        let manifest =
+            r#"{"name":"app","dependencies":{"leaf":"^1.0.0"},"overrides":{"leaf":"2.0.0"}}"#;
+        let files = [("package.json", manifest), ("pnpm-lock.yaml", lockfile)];
+        let dir = root("same-overrides", &files);
+        for target in ["nub", "pnpm"] {
+            let alignment = Alignment::plan(&dir, target, false).unwrap();
+            alignment.apply(&dir, target).unwrap();
+            let renamed = std::fs::read_to_string(dir.join(lockfile_name(target))).unwrap();
+            assert_eq!(renamed, lockfile, "{target}");
+        }
+    }
+
+    #[test]
+    fn a_renamed_lockfile_has_the_aliases_pnpm_reads() {
+        let dir = root("aliases", &[]);
+        let project = dir.join("a");
+        std::fs::create_dir(&project).unwrap();
+        for (dir, more) in [(&dir, r#","workspaces":["a"]"#), (&project, "")] {
+            let manifest =
+                format!(r#"{{"name":"p","dependencies":{{"two":"npm:one@^1.0.0"}}{more}}}"#);
+            std::fs::write(dir.join("package.json"), manifest).unwrap();
+            let lockfile = "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      \
+                            two:\n        specifier: npm:one@^1.0.0\n        version: 1.0.0\n\n\
+                            packages:\n\n  two@1.0.0:\n    resolution: {integrity: sha512-AAAA}\n    \
+                            aliasOf: one\n\nsnapshots:\n\n  two@1.0.0: {}\n";
+            std::fs::write(dir.join(NUB_LOCKFILE), lockfile).unwrap();
+        }
+        let switch = |target: &str| {
+            let alignment = Alignment::plan(&dir, target, false).unwrap();
+            alignment.apply(&dir, target).unwrap();
+            [&dir, &project].map(|it| std::fs::read_to_string(it.join(lockfile_name(target))))
+        };
+        let written = switch("pnpm").map(|it| it.unwrap());
+        for text in &written {
+            assert!(!text.contains("aliasOf"), "{text}");
+            assert!(text.contains("        version: one@1.0.0\n"), "{text}");
+            assert_eq!(text.matches("\n  one@1.0.0:").count(), 2, "{text}");
+        }
+        assert_eq!(switch("nub").map(|it| it.unwrap()), written);
     }
 
     #[test]

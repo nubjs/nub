@@ -11103,17 +11103,38 @@ fn run_pm_use(name: &str, spec: &str, cwd: &Path) -> Result<i32> {
             "  package.json: devEngines.packageManager = {{ name: \"{name}\", version: \"{range}\", onFail: \"warn\" }}"
         );
     }
+    // The config goes where the pinned package manager reads it, by the rules of that
+    // one, before the lockfile is converted: the overrides and the projects a lockfile
+    // records come from there.
+    let records_config = alignment.records_config();
+    if records_config {
+        crate::pm_engine::engine_brand_preflight();
+    }
     if let Some(workspace) = &workspace {
         workspace.write_manifest(&root)?;
     }
-    if alignment.converts_from().is_some() {
-        // The engine's writers read project state, under the package manager the
-        // pin names now.
-        crate::pm_engine::engine_brand_preflight();
+    match name {
+        "bun" => crate::pm_engine::use_nub::add_yarnrc_catalogs_to_manifest(&root, true)?,
+        // `use pnpm` regenerates pnpm-workspace.yaml from the nub-mode package.json
+        // homes (workspaces + catalogs, top-level overrides/patchedDependencies/
+        // allowScripts) — the reverse of `use nub`'s migration, plus a legacy
+        // `auditConfig` a pre-drop conversion may have left behind. No-op on a
+        // project that never carried them.
+        "pnpm" => {
+            if from_bun {
+                resolve::edit_root_manifest(&root, |obj| {
+                    crate::pm_engine::use_nub::nest_bun_catalogs(obj);
+                })?;
+            }
+            for line in crate::pm_engine::use_nub::regenerate_workspace_yaml(&root)? {
+                println!("  {line}");
+            }
+        }
+        _ => {}
     }
-    // First, because a bun.lock records every entry that package.json declares.
-    let catalogs =
-        name == "bun" && crate::pm_engine::use_nub::add_yarnrc_catalogs_to_manifest(&root, true)?;
+    if records_config {
+        crate::pm_engine::scope_config_to_pin(&root)?;
+    }
     alignment.apply(&root, name)?;
     if let Some(workspace) = workspace {
         if name == "yarn" && resolve::yarn_range_major(&version).is_some_and(|major| major < 2) {
@@ -11124,25 +11145,16 @@ fn run_pm_use(name: &str, spec: &str, cwd: &Path) -> Result<i32> {
         workspace.clear_yaml(&root, name)?;
     }
 
-    if catalogs {
-        crate::pm_engine::use_nub::remove_yarnrc_catalogs(&root)?;
-        println!("  .yarnrc.yml: catalogs moved to package.json#workspaces");
+    let catalogs_home = match name {
+        "bun" => Some("package.json#workspaces"),
+        "pnpm" => Some("pnpm-workspace.yaml"),
+        _ => None,
+    };
+    if let Some(home) = catalogs_home {
+        crate::pm_engine::use_nub::remove_yarnrc_catalogs(&root, home)?;
     }
 
-    // `use pnpm` regenerates pnpm-workspace.yaml from the nub-mode package.json
-    // homes (workspaces + catalogs, top-level overrides/patchedDependencies/
-    // allowScripts) — the reverse of `use nub`'s migration, plus a legacy
-    // `auditConfig` a pre-drop conversion may have left behind. No-op on a
-    // project that never carried them.
     if name == "pnpm" {
-        if from_bun {
-            resolve::edit_root_manifest(&root, |obj| {
-                crate::pm_engine::use_nub::nest_bun_catalogs(obj);
-            })?;
-        }
-        for line in crate::pm_engine::use_nub::regenerate_workspace_yaml(&root)? {
-            println!("  {line}");
-        }
         // pnpm 11+ refuses a frozen install of a lockfile that does not record
         // the pinned pnpm, and every alignment above writes only the project
         // document. A failure (offline) leaves it to the next install.

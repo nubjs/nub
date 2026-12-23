@@ -1,0 +1,17 @@
+{
+  "name": "conversion-overrides",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": [
+    "packages/*"
+  ],
+  "dependencies": {
+    "make-dir": "^4.0.0"
+  },
+  "overrides": {
+    "semver": "7.5.3"
+  },
+  "resolutions": {
+    "semver": "7.5.3"
+  }
+}

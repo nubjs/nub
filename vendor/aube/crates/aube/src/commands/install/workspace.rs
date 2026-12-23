@@ -759,7 +759,8 @@ pub fn fold_project_lockfile(
     let manifest =
         aube_manifest::PackageJson::from_path(&dir.join("package.json")).into_diagnostic()?;
     let mut project = parse_member_lockfile(root, &importer, &manifest)
-        .map_err(|e| miette!("{importer}: {e}"))?;
+        .map_err(miette::Report::new)
+        .wrap_err_with(|| format!("failed to read the lockfile of {importer}"))?;
     let edges = |pkg: &aube_lockfile::LockedPackage| {
         (pkg.dependencies.clone(), pkg.optional_dependencies.clone())
     };

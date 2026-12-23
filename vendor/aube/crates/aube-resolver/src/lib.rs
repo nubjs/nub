@@ -1,5 +1,6 @@
 mod builder;
 mod catalog;
+mod conversion;
 mod direct_dep_info;
 mod error;
 mod git_workspace;

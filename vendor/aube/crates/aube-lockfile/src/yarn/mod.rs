@@ -128,11 +128,19 @@ pub fn is_berry_path(path: &Path) -> bool {
         .any(|(i, w)| w == needle && (i == 0 || buf[i - 1] == b'\n'))
 }
 
-/// The importer keys of the workspace members `patterns` names on disk. Neither
-/// format records which projects depend on what: classic holds no member at all,
-/// and Berry merges a member's `dependencies` and `devDependencies`.
-pub(super) fn discover_workspace_members(project_dir: &Path, patterns: &[String]) -> Vec<String> {
-    let found = aube_workspace::packages_matching(project_dir, patterns, Default::default());
+/// The importer keys of the workspace's members on disk. `patterns` are yarn's, of
+/// `package.json`; without them another package manager's list counts, since `import`
+/// reads a lockfile the project has left behind. Neither format records which projects
+/// depend on what: classic holds no member at all, and Berry merges a member's
+/// `dependencies` and `devDependencies`.
+pub(super) fn discover_workspace_members(
+    project_dir: &Path,
+    patterns: Option<Vec<String>>,
+) -> Vec<String> {
+    let found = match patterns {
+        Some(yarn) => aube_workspace::packages_matching(project_dir, &yarn, Default::default()),
+        None => aube_workspace::find_workspace_packages(project_dir),
+    };
     let found = found.unwrap_or_default();
     let keys = found
         .iter()

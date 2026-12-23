@@ -140,20 +140,20 @@ pub(super) fn parse_berry_str(
     let project_dir = path.parent().unwrap_or_else(|| Path::new("."));
     let mut member_versions: BTreeMap<String, String> = BTreeMap::new();
     let mut member_manifests: Vec<(String, aube_manifest::PackageJson)> = Vec::new();
-    if let Some(workspaces) = &manifest.workspaces {
-        for member_dir in super::discover_workspace_members(project_dir, workspaces.patterns()) {
-            let member_pj_path = project_dir.join(&member_dir).join("package.json");
-            let Ok(member_pj) = aube_manifest::PackageJson::from_path(&member_pj_path) else {
-                continue;
-            };
-            if let Some(name) = &member_pj.name {
-                member_versions.insert(
-                    name.clone(),
-                    member_pj.version.clone().unwrap_or_else(|| "0.0.0".into()),
-                );
-            }
-            member_manifests.push((member_dir, member_pj));
+    let workspaces = manifest.workspaces.as_ref();
+    let patterns = workspaces.map(|it| it.patterns().to_vec());
+    for member_dir in super::discover_workspace_members(project_dir, patterns) {
+        let member_pj_path = project_dir.join(&member_dir).join("package.json");
+        let Ok(member_pj) = aube_manifest::PackageJson::from_path(&member_pj_path) else {
+            continue;
+        };
+        if let Some(name) = &member_pj.name {
+            member_versions.insert(
+                name.clone(),
+                member_pj.version.clone().unwrap_or_else(|| "0.0.0".into()),
+            );
         }
+        member_manifests.push((member_dir, member_pj));
     }
 
     for (key, block) in blocks {
@@ -385,12 +385,14 @@ pub(super) fn parse_berry_str(
             .map(parse_conditions)
             .unwrap_or_default();
 
-        // Declared ranges — same source as `raw_deps` / `optional_deps`
-        // but kept as the bare range string (no `name@` prefix) so
-        // writers can slot them straight back into the output.
+        // The ranges as the package declares them. Yarn 4 puts its default
+        // protocol before each (`npm:^1.0.0`), which only yarn tells from an
+        // alias (`npm:other@^1.0.0`).
         let mut declared: BTreeMap<String, String> = BTreeMap::new();
         for (n, v) in raw_deps.iter().chain(optional_deps.iter()) {
-            declared.insert(n.clone(), v.clone());
+            let range = v.strip_prefix("npm:");
+            let range = range.filter(|it| aube_util::pkg::split_name_spec(it).1.is_none());
+            declared.insert(n.clone(), range.unwrap_or(v).to_string());
         }
 
         let raw_deps_specs: BTreeMap<String, String> = raw_deps

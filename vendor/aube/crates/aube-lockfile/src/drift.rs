@@ -2,7 +2,7 @@ use crate::{
     DepType, DirectDep, LocalSource, LockfileGraph, LockfileKind, Projects, SectionPrecedence,
     dep_type_label,
 };
-use aube_util::overrides::{Above, Blocks, OverrideMap};
+use aube_util::overrides::{Above, Blocks, OverrideMap, target_name};
 use aube_util::pkg::is_path_spec;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1246,6 +1246,32 @@ impl LockfileGraph {
             if self.importers.contains_key(&aube_util::path::normalize_dep_path(&link.path_posix())))
     }
 
+    /// What `package` has for its dependency on `name`.
+    pub fn dependency(
+        &self,
+        package: &crate::LockedPackage,
+        name: &str,
+    ) -> Option<&crate::LockedPackage> {
+        let edges = [&package.dependencies, &package.optional_dependencies];
+        let tail = edges.iter().find_map(|edges| edges.get(name))?;
+        let key = crate::resolve_dep_edge(name, tail, |key| self.packages.contains_key(key))?;
+        self.packages.get(&key)
+    }
+
+    /// Whether `range` could have picked `package`. What names no version, a tag or a
+    /// path, could have picked anything.
+    pub fn may_be_pick(&self, package: &crate::LockedPackage, range: &str) -> bool {
+        let (real, range) = match range.strip_prefix("npm:") {
+            Some(alias) => aube_util::pkg::split_name_spec(alias),
+            None => (package.name.as_str(), Some(range)),
+        };
+        if package.local_source.is_some() && !self.is_project(package) {
+            return range.is_some_and(|range| aube_semver::parse_range(range).is_err());
+        }
+        real == package.registry_name()
+            && range.is_none_or(|range| may_admit(range, &package.version))
+    }
+
     /// Name the package each dependency leads to by its key here. pnpm's lockfile
     /// names a repository or an archive by its URL, which yarn's writer doesn't
     /// find. The range such a dependency declares is that package's own, until the
@@ -1278,31 +1304,19 @@ impl LockfileGraph {
 
     /// Give each dependency of a package that is locked outside the range it is declared
     /// with that very version for its range. An override put it there, and a tool
-    /// without that override takes nothing the range excludes.
+    /// without that override takes nothing the range excludes. One that `overrides`
+    /// still names keeps its range.
     pub fn pin_excluded_versions(&mut self) {
-        let answers = |package: &crate::LockedPackage, range: &str| {
-            let (real, range) = match range.strip_prefix("npm:") {
-                Some(alias) => aube_util::pkg::split_name_spec(alias),
-                None => (package.name.as_str(), Some(range)),
-            };
-            if package.local_source.is_some() && !self.is_project(package) {
-                return range.is_some_and(|range| aube_semver::parse_range(range).is_err());
-            }
-            real == package.registry_name()
-                && range.is_none_or(|range| may_admit(range, &package.version))
-        };
+        let targets = self.overrides.keys().filter_map(|key| target_name(key));
+        let overridden: BTreeSet<String> = targets.collect();
         let mut pins = Vec::new();
         for (key, package) in &self.packages {
             for (name, range) in &package.declared_dependencies {
-                let edges = [&package.dependencies, &package.optional_dependencies];
-                let locked = edges
-                    .iter()
-                    .find_map(|edges| edges.get(name))
-                    .and_then(|tail| {
-                        crate::resolve_dep_edge(name, tail, |key| self.packages.contains_key(key))
-                    })
-                    .and_then(|key| self.packages.get(&key));
-                if let Some(locked) = locked.filter(|locked| !answers(locked, range)) {
+                if overridden.contains(name) {
+                    continue;
+                }
+                let locked = self.dependency(package, name);
+                if let Some(locked) = locked.filter(|locked| !self.may_be_pick(locked, range)) {
                     pins.push((key.clone(), name.clone(), locked.exact_range()));
                 }
             }
@@ -1517,7 +1531,7 @@ fn resolve_catalog_refs_in_overrides(
     overrides
         .iter()
         .map(|(k, v)| {
-            let resolved = aube_util::overrides::target_name(k)
+            let resolved = target_name(k)
                 .and_then(|package_name| catalog_range(v, &package_name, workspace_catalogs))
                 .unwrap_or(v);
             (k.clone(), resolved.to_string())
@@ -4353,11 +4367,17 @@ mod unasked_version_tests {
                     ("leaf@locked".to_string(), locked),
                 ]),
                 importers: BTreeMap::from([("packages/leaf".to_string(), Vec::new())]),
+                overrides: OverrideMap::from([("parent>leaf".to_string(), "2".to_string())]),
                 ..Default::default()
             };
+            let pinned = |graph: &LockfileGraph| {
+                graph.packages["parent@1.0.0"].declared_dependencies["leaf"].clone()
+            };
             graph.pin_excluded_versions();
-            let pinned = &graph.packages["parent@1.0.0"].declared_dependencies["leaf"];
-            assert_eq!(pinned, expected, "{range}");
+            assert_eq!(pinned(&graph), range, "an override explains it");
+            graph.overrides.clear();
+            graph.pin_excluded_versions();
+            assert_eq!(pinned(&graph), expected, "{range}");
         }
     }
 

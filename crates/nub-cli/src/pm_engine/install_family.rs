@@ -1194,6 +1194,7 @@ fn import_to_pnpm_lock(force: bool) -> miette::Result<String> {
     let manifest = aube_manifest::PackageJson::from_path(&root.join("package.json"))
         .map_err(miette::Report::new)
         .wrap_err("failed to read package.json")?;
+    super::scope_config_to_import(&root).map_err(|e| miette!("{e:#}"))?;
 
     // pnpm-lock.yaml is the *target*, never a source. An existing one is
     // moved aside for the parse (so detection falls through to the foreign
