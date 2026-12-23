@@ -37,6 +37,11 @@
 #
 # Offline is tried first because it is fast on a warm cache (~0.2s per workspace)
 # and needs no network; the online retry only runs when offline could not answer.
+#
+# Cargo waits without a limit while another cargo holds the package cache, and the
+# pre-push hook runs this after git has opened its connection: GitHub closed one
+# after 20 minutes of that. So every call here has a time limit, and running out of
+# it is `unverified` too, for the locks after it as well.
 set -u
 
 root=$(git rev-parse --show-toplevel 2>/dev/null) || {
@@ -73,21 +78,28 @@ trap 'exit 130' INT TERM
 # because every other failure also exits 101.
 stale_msg='cannot update the lock file'
 
-# Verify one directory. Echoes the verdict; returns 0 ok, 1 stale, 2 unverified.
+# cargo_within <seconds> <args…>: `cargo <args…>`, ended by SIGALRM (142) at the limit.
+cargo_within() {
+  if command -v perl >/dev/null 2>&1; then
+    perl -e 'alarm shift; exec @ARGV or exit 127' "$1" cargo $2
+  else
+    cargo $2
+  fi
+}
+
+# Verify one directory. Returns 0 ok, 1 stale, 2 unverified, 3 out of time.
 verify() {
   # `--format-version 1` silences cargo's "please specify" warning, which would
   # otherwise land in the captured stderr and muddy the match below.
-  if (cd "$1" && cargo metadata --locked --offline --format-version 1) >/dev/null 2>"$err"; then
-    return 0
-  fi
+  (cd "$1" && cargo_within 30 "metadata --locked --offline --format-version 1") >/dev/null 2>"$err"
+  case $? in 0) return 0 ;; 142) return 3 ;; esac
   if grep -qF "$stale_msg" "$err"; then
     return 1
   fi
   # Offline could not answer — almost always an unpopulated crate cache. Ask
   # again with the network before saying anything about this lock.
-  if (cd "$1" && cargo metadata --locked --format-version 1) >/dev/null 2>"$err"; then
-    return 0
-  fi
+  (cd "$1" && cargo_within 120 "metadata --locked --format-version 1") >/dev/null 2>"$err"
+  case $? in 0) return 0 ;; 142) return 3 ;; esac
   if grep -qF "$stale_msg" "$err"; then
     return 1
   fi
@@ -96,7 +108,12 @@ verify() {
 
 status=0
 unverified=0
+out_of_time=0
 for d in $dirs; do
+  if [ "$out_of_time" = 1 ]; then
+    printf '  unverified  %s (not tried)\n' "$d"
+    continue
+  fi
   verify "$d"
   case $? in
     0) printf '  ok          %s\n' "$d" ;;
@@ -114,6 +131,12 @@ for d in $dirs; do
         status=1
       fi
       ;;
+    3)
+      printf '  unverified  %s (cargo gave no answer in time — not a staleness claim)\n' "$d"
+      grep -v 'Alarm clock' "$err" | sed 's/^/                /' | head -3
+      unverified=1
+      out_of_time=1
+      ;;
     *)
       printf '  unverified  %s (no crate cache and no network — not a staleness claim)\n' "$d"
       sed 's/^/                /' "$err" | head -3
@@ -130,7 +153,7 @@ if [ "$status" = 1 ]; then
 elif [ "$unverified" = 1 ]; then
   echo
   echo "Some locks could not be checked. That is not a failure of the tree; re-run"
-  echo "with a crate cache or network access to get an answer."
+  echo "with a crate cache or network access, and no other cargo at work, for an answer."
 fi
 
 exit "$status"
