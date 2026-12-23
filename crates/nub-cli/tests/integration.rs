@@ -3653,6 +3653,7 @@ function identity() {
     execArgv: process.execArgv,
     bootstrap,
     bootstrapCount: process.execArgv.filter((arg) => arg === bootstrap).length,
+    gc: typeof globalThis.gc,
   };
 }
 
@@ -3758,6 +3759,22 @@ async function main() {
   const selfLine = self.stdout.split(/\r?\n/).find((line) => line.startsWith("SELF:"));
   if (selfLine === undefined) throw new Error(`self-spawn emitted no identity: ${self.stdout}`);
 
+  // Arguments that may be the program's own start the program, `-p` and all; its own path
+  // after Node flags starts it with them.
+  const again = (...args) => {
+    const child = spawnSync(process.execPath, args, {
+      env: { ...process.env, COMPILE_SELF_CHILD: "1" },
+      encoding: "utf8",
+      timeout: 10000,
+    });
+    const line = child.stdout.split(/\r?\n/).find((text) => text.startsWith("SELF:"));
+    if (line === undefined) throw new Error(`${args}: status=${child.status} ${child.stderr}`);
+    const { execPath, argv, gc } = JSON.parse(line.slice("SELF:".length));
+    return { execPath, args: argv.slice(2), gc };
+  };
+  const selfPort = again("-p", "3000");
+  const selfFlags = again("--expose-gc", process.argv[1], "-p", "3000");
+
   const noArgs = await forkProbe(() => fork(forkChildPath), "no-args");
   const argsInput = ["args-shape"];
   const argsSnapshot = JSON.stringify(argsInput);
@@ -3814,6 +3831,8 @@ async function main() {
       redirectedBuiltin: redirectedModule.redirected === true,
     },
     self: JSON.parse(selfLine.slice("SELF:".length)),
+    selfPort,
+    selfFlags,
     forks: {
       noArgs,
       args,
@@ -3971,6 +3990,17 @@ if (process.env.COMPILE_SELF_CHILD === "1") {
         );
         let args = compiled_json_string_array(&identity["execArgv"]);
         assert_eq!(args, root_args, "{context} must retain honest Node flags");
+    }
+
+    for (name, gc) in [("selfPort", "undefined"), ("selfFlags", "function")] {
+        let child = &result[name];
+        assert_compile_path_eq(
+            child["execPath"].as_str().unwrap_or_default(),
+            &expected_artifact_path,
+            &format!("{name} must be the program"),
+        );
+        assert_eq!(child["args"], serde_json::json!(["-p", "3000"]), "{name}");
+        assert_eq!(child["gc"], gc, "{name}");
     }
 
     let forks = &result["forks"];

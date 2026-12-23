@@ -150,9 +150,20 @@ For a launcher artifact that process is the launcher's own after `exec` on Unix,
 
 A module that asks whether it is the program compares its own location with `process.argv[1]`, and bundling would answer wrongly in both containers: a chunk of a single-executable artifact is at a virtual path, and an extracted entry's chunk holds other modules too. So where a module can make that comparison, the entry reports the program's path as its `import.meta.url`, `import.meta.filename` or `__filename`, and another module in the program's own chunk reports a file of its own name beside it. An `import.meta.url` that a file is resolved against, `import.meta.dirname` and `__dirname` keep the chunk's place. `require.main === module` and `import.meta.main` are answered at build time. A CommonJS entry is also `process.mainModule`, with the `id` and `filename` Node gives it, for a program or a dependency that reads `require.main`.
 
-In a launcher artifact the compile preamble rewrites `process.execPath` and `process.argv[0]`, while `process.argv0` and the initial process title retain Node's native values. A single-executable artifact needs no rewrite of those: Node's native values already name the artifact, because it is the Node. Node leaves `process.argv[1]` as the command was typed, so the loader makes it the artifact's path. Directly spawning `process.execPath` runs the compiled application again either way.
+In a launcher artifact the compile preamble rewrites `process.execPath` and `process.argv[0]`, while `process.argv0` and the initial process title retain Node's native values. A single-executable artifact needs no rewrite of those: Node's native values already name the artifact, because it is the Node. Node leaves `process.argv[1]` as the command was typed, so the loader makes it the artifact's path.
 
-The `process.execArgv` array truthfully exposes the flags passed to the underlying Node, including the version-dependent flags and, when it is preloaded, the private bootstrap. It is runtime plumbing rather than a stable API. Combining the outer `process.execPath` with those underlying Node flags is not a plain-Node re-execution recipe; a caller that needs plain Node must discover and pass a Node executable.
+Code written for Node starts `process.execPath` to run Node. Rollup asks it for a report with `-p` on Windows, and `update-notifier` starts its check script in the background a day after the first run. The program in Node's place would repeat the call in its own copy, and that one in the next, without end. `child_process.spawn`, `spawnSync`, `execFile` and `execFileSync` therefore read the arguments when a program names its own executable:
+
+| Arguments | What starts |
+| --- | --- |
+| `-e` or `-p` with source that calls something or reads `process.`, or `--v8-options` | the underlying Node |
+| the absolute path of a `.js`, `.cjs` or `.mjs` file, or of a file with a Node shebang | the underlying Node |
+| the program's own path from `process.argv[1]`, then any arguments | the program, with those arguments |
+| anything else | the program, with every argument |
+
+Node's own options may come first in the first three. A bare `-p 3000`, a relative path and an option Node does not have stay the program's, because a program may take them itself. A command line that goes through a shell is not read. A limit on how often a program can start itself was not used: it would refuse a daemon that restarts itself, after months, on a start like any other.
+
+The `process.execArgv` array truthfully exposes the flags passed to the underlying Node, including the version-dependent flags and, when it is preloaded, the private bootstrap. It is runtime plumbing rather than a stable API. Combining the outer `process.execPath` with those underlying Node flags alone is not a plain-Node re-execution recipe.
 
 ## Forks and workers
 
