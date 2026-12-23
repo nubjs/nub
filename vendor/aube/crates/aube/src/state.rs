@@ -2315,12 +2315,8 @@ pub fn linked_graph(
             Some(pkg) => pkg.clone(),
             None => {
                 let (name, path) = linked.link?;
-                aube_lockfile::LockedPackage {
-                    name,
-                    version: "0.0.0".to_string(),
-                    local_source: Some(aube_lockfile::LocalSource::Link(path.into())),
-                    ..Default::default()
-                }
+                let source = aube_lockfile::LocalSource::Link(path.into());
+                aube_lockfile::LockedPackage::without_version(&name, source)
             }
         };
         pkg.dep_path.clone_from(&key);

@@ -198,14 +198,8 @@ pub(super) fn restore(graph: &mut LockfileGraph, lockfile_dir: &Path, plain_rang
             });
             graph
                 .packages
-                .entry(dep_path.clone())
-                .or_insert_with(|| LockedPackage {
-                    name: name.clone(),
-                    version: "0.0.0".to_string(),
-                    dep_path,
-                    local_source: Some(link),
-                    ..Default::default()
-                });
+                .entry(dep_path)
+                .or_insert_with(|| LockedPackage::without_version(name, link));
         }
     }
 }

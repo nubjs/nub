@@ -614,7 +614,7 @@ pub(super) fn build(
                 directory: None,
                 tarball: None,
                 commit: Some(g.resolved.clone()),
-                repo: Some(g.url.clone()),
+                repo: Some(pnpm_repo(&g.url)),
                 type_: Some("git".to_string()),
                 // pnpm v9 emits `path: /<sub>` (with leading `/`) on
                 // the resolution block when a git dep was installed
@@ -687,28 +687,20 @@ pub(super) fn build(
             }),
             None => None,
         };
-        // Mirror pnpm: emit `version:` alongside the resolution block
-        // for URL-keyed transitive entries so tooling that matches
-        // packages by (name, version) still has a handle on the real
-        // semver. Ordinary registry entries skip this — the key already
-        // carries the version, and adding a field would diverge from
-        // byte-for-byte pnpm output.
-        //
-        // Freshly-resolved remote tarballs (codeload hosted-git deps,
-        // pkg.pr.new, etc.) key their `packages:` entry by the URL via
-        // `specifier()`, but their internal `dep_path` is the hashed
-        // `url+<hash>` form, so `url_keyed` is false. pnpm still records
-        // the real semver in a `version:` field next to the codeload
-        // resolution (`node-expat@https://codeload…: { …, version: 2.4.3 }`),
-        // so emit it for `RemoteTarball` too — otherwise a fresh resolve
-        // drops the field and drifts from a re-read lockfile (and pnpm).
-        let write_version = match pkg.local_source {
-            Some(LocalSource::RemoteTarball(_) | LocalSource::Tarball(_)) => true,
-            // `0.0.0` stands for one that the lockfile it was read from left out.
-            Some(LocalSource::Git(_)) => pkg.version != "0.0.0",
-            _ => url_keyed,
-        }
-        .then(|| pkg.version.clone());
+        // Mirror pnpm (`shouldRecordVersion`): an entry whose key is a
+        // source rather than a version records the package's own `version:`,
+        // a directory excepted. Registry entries skip it, since the key
+        // already carries the version. A lockfile an earlier release wrote
+        // has git entries without one, and those stay as they are.
+        let write_version = if url_keyed
+            || matches!(
+                pkg.local_source,
+                Some(LocalSource::Git(_) | LocalSource::RemoteTarball(_) | LocalSource::Tarball(_))
+            ) {
+            pkg.recorded_version().map(str::to_string)
+        } else {
+            None
+        };
         packages.insert(
             canonical,
             WritablePackageInfo {
@@ -1067,6 +1059,17 @@ pub(super) fn build(
         lockfile,
         snapshot_keys,
     })
+}
+
+/// The `repo:` of a git package. pnpm goes through hosted-git-info for the
+/// hosts it knows, which spells an SSH clone `git@host:owner/repo.git`. An
+/// install takes only the host and path from it
+/// ([`git_remote_urls`](crate::git_remote_urls)).
+fn pnpm_repo(url: &str) -> String {
+    match crate::parse_hosted_git(url) {
+        Some(hosted) if url.starts_with("ssh://") => hosted.scp_url(),
+        _ => url.to_string(),
+    }
 }
 
 fn registry_tarball_url_is_not_derivable(

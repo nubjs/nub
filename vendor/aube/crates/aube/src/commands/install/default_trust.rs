@@ -441,10 +441,8 @@ pub(crate) fn decide_with_floor(
     }
 }
 
-/// The policy's decision on `pkg`'s dependency build, under every name and
-/// every spelling of its exact source key (Nub's lockfile key, and pnpm's
-/// `name@git+…#sha` for a Git clone): a denial under any wins, then an
-/// approval under any.
+/// The policy's decision on `pkg`'s dependency build, under every name a rule
+/// can give it: a denial under any wins, then an approval under any.
 pub(crate) fn decide_package_build(
     policy: &aube_scripts::BuildPolicy,
     pkg: &aube_lockfile::LockedPackage,
@@ -454,18 +452,15 @@ pub(crate) fn decide_package_build(
     };
     let mut decided = AllowDecision::Unspecified;
     for name in pkg.build_rule_names() {
-        let git_repository_key = source.git_repository_approval_key(name);
-        for source_key in source.source_approval_keys(name) {
-            match policy.decide_package_with_git_repository(
-                name,
-                &pkg.version,
-                Some(&source_key),
-                git_repository_key.as_deref(),
-            ) {
-                AllowDecision::Deny => return AllowDecision::Deny,
-                AllowDecision::Allow => decided = AllowDecision::Allow,
-                AllowDecision::Unspecified => {}
-            }
+        match policy.decide_package_with_git_repository(
+            name,
+            &pkg.version,
+            Some(&source.source_approval_key(name)),
+            source.git_repository_approval_key(name).as_deref(),
+        ) {
+            AllowDecision::Deny => return AllowDecision::Deny,
+            AllowDecision::Allow => decided = AllowDecision::Allow,
+            AllowDecision::Unspecified => {}
         }
     }
     decided
@@ -500,7 +495,193 @@ pub(crate) fn dep_build_scripts_may_run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aube_lockfile::LockedPackage;
     use aube_manifest::AllowBuildRaw;
+
+    fn git_source(url: &str) -> aube_lockfile::LocalSource {
+        aube_lockfile::LocalSource::Git(aube_lockfile::GitSource {
+            url: url.into(),
+            committish: None,
+            resolved: "0123456789012345678901234567890123456789".into(),
+            integrity: None,
+            subpath: None,
+        })
+    }
+
+    fn package(source: aube_lockfile::LocalSource) -> aube_lockfile::LockedPackage {
+        aube_lockfile::LockedPackage {
+            name: "dep".into(),
+            version: "1.0.0".into(),
+            dep_path: source.dep_path("dep"),
+            local_source: Some(source),
+            ..Default::default()
+        }
+    }
+
+    fn decide(rule: &str, value: bool, allow_all: bool, pkg: &LockedPackage) -> AllowDecision {
+        let map = [(rule.to_string(), AllowBuildRaw::Bool(value))].into();
+        let (policy, warnings) = aube_scripts::BuildPolicy::from_config(&map, &[], &[], allow_all);
+        assert!(warnings.is_empty(), "{rule}: {warnings:?}");
+        decide_package_build(&policy, pkg)
+    }
+
+    /// The key Nub prints and writes for a source-backed package is one the
+    /// policy reads: `true` allows its build and `false` denies it.
+    #[test]
+    fn every_source_approval_key_decides_the_build() {
+        use aube_lockfile::{LocalSource, RemoteTarballSource};
+        for source in [
+            git_source("https://me:token@h.example/o/r.git"),
+            git_source("git://h.example/o/r.git"),
+            git_source("file:///srv/r.git"),
+            LocalSource::Directory("dep".into()),
+            LocalSource::Tarball("dep.tgz".into()),
+            LocalSource::Portal("dep".into()),
+            LocalSource::Exec("gen.js".into()),
+            LocalSource::RemoteTarball(RemoteTarballSource {
+                url: "https://h.example/dep.tgz".into(),
+                integrity: String::new(),
+                git_hosted: false,
+            }),
+        ] {
+            let pkg = package(source);
+            let key = pkg.source_approval_key().unwrap();
+            assert_eq!(
+                decide(&key, true, false, &pkg),
+                AllowDecision::Allow,
+                "{key}"
+            );
+            assert_eq!(
+                decide(&key, false, true, &pkg),
+                AllowDecision::Deny,
+                "{key}"
+            );
+        }
+    }
+
+    /// A person writes the rule and each lockfile format spells the address its
+    /// own way, so a rule holds for the repository, not for a spelling: on the
+    /// first install, and once the lockfile is read back. A denial lost in between
+    /// would run the script.
+    #[test]
+    fn a_build_rule_holds_for_a_repository_however_it_is_spelled() {
+        use aube_lockfile::{DepType, DirectDep, LockfileGraph, LockfileKind};
+        const COMMIT: &str = "0123456789012345678901234567890123456789";
+        let read_back = |fresh: &LockedPackage, url: &str, kind: LockfileKind| {
+            let graph = LockfileGraph {
+                importers: [(
+                    ".".to_string(),
+                    vec![DirectDep {
+                        name: "dep".into(),
+                        dep_path: fresh.dep_path.clone(),
+                        dep_type: DepType::Production,
+                        specifier: Some(url.into()),
+                    }],
+                )]
+                .into(),
+                packages: [(fresh.dep_path.clone(), fresh.clone())].into(),
+                ..Default::default()
+            };
+            let mut manifest = aube_manifest::PackageJson::default();
+            manifest.dependencies.insert("dep".into(), url.into());
+            let dir = tempfile::tempdir().unwrap();
+            let file =
+                aube_lockfile::write_lockfile_as(dir.path(), &graph, &manifest, kind).unwrap();
+            let text = std::fs::read_to_string(file).unwrap();
+            let read = aube_lockfile::parse_lockfile(dir.path(), &manifest).unwrap();
+            let pkg = read.packages.into_values().find(|pkg| pkg.name == "dep");
+            (pkg.unwrap_or_else(|| panic!("no dep in {text}")), text)
+        };
+        for (host, short) in [
+            ("github.com", Some("github")),
+            ("gitlab.com", Some("gitlab")),
+            ("bitbucket.org", Some("bitbucket")),
+            ("h.example", None),
+        ] {
+            let hosted = short.is_some();
+            let ssh = [
+                format!("git+ssh://git@{host}/acme/dep"),
+                format!("ssh://git@{host}/acme/dep"),
+                format!("git@{host}:acme/dep"),
+            ];
+            let https: Vec<String> = [format!("git+https://{host}/acme/dep")]
+                .into_iter()
+                .chain(short.map(|short| format!("{short}:acme/dep")))
+                .collect();
+            for (url, own, other) in [
+                (
+                    format!("ssh://git@{host}/acme/dep.git"),
+                    &ssh[..],
+                    &https[..],
+                ),
+                (format!("https://{host}/acme/dep.git"), &https[..], &ssh[..]),
+            ] {
+                let fresh = package(git_source(&url));
+                for kind in [
+                    LockfileKind::Pnpm,
+                    LockfileKind::Aube,
+                    LockfileKind::Npm,
+                    LockfileKind::Yarn,
+                    LockfileKind::YarnBerry,
+                    LockfileKind::Bun,
+                ] {
+                    let (read, text) = read_back(&fresh, &url, kind);
+                    if matches!(kind, LockfileKind::Pnpm | LockfileKind::Aube) {
+                        let short = hosted && url.starts_with("ssh:");
+                        assert_eq!(
+                            text.contains(&format!("repo: git@{host}:")),
+                            short,
+                            "{text}"
+                        );
+                    }
+                    // Bun keeps seven digits of a commit whose archive it takes.
+                    let archive = host == "github.com" && url.starts_with("https:");
+                    let cut = archive && matches!(kind, LockfileKind::Bun);
+                    let read_commit = if cut { &COMMIT[..7] } else { COMMIT };
+                    for (pkg, commit) in [(&fresh, COMMIT), (&read, read_commit)] {
+                        let check = |rule: &str, allows: bool, denies: bool| {
+                            for (value, allow_all) in [(true, false), (false, false), (false, true)]
+                            {
+                                let expected = match (value, allow_all) {
+                                    (true, _) if allows => AllowDecision::Allow,
+                                    (false, _) if denies => AllowDecision::Deny,
+                                    (_, true) => AllowDecision::Allow,
+                                    (_, false) => AllowDecision::Unspecified,
+                                };
+                                assert_eq!(
+                                    decide(rule, value, allow_all, pkg),
+                                    expected,
+                                    "{rule}: {value}, allow all: {allow_all}, for {:?} in {text}",
+                                    pkg.local_source
+                                );
+                            }
+                        };
+                        for (addresses, holds) in [(own, true), (other, hosted)] {
+                            for address in addresses {
+                                for end in ["", ".git"] {
+                                    let rule = format!("dep@{address}{end}");
+                                    // `acme/dep` can be another repository than the
+                                    // package's `acme/dep.git` on an unknown host.
+                                    let named = hosted || end == ".git";
+                                    check(&rule, holds && named, holds);
+                                    check(&format!("{rule}#{commit}"), holds, holds);
+                                    let moved = commit.replace('5', "6");
+                                    let elsewhere = rule.replace("acme/dep", "other/dep");
+                                    for other in [
+                                        elsewhere,
+                                        format!("{rule}#{moved}"),
+                                        format!("{rule}#path:/packages/dep"),
+                                    ] {
+                                        check(&other, false, false);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     /// A pick resolved into a graph read from the lockfile is a new pick:
     /// the live advisory gate runs, the floor inherits nothing for it, and
@@ -664,22 +845,27 @@ mod tests {
     /// package from outside the registry.
     #[test]
     fn a_renamed_source_is_decided_under_either_name() {
-        let mut pkg = listed_pkg();
-        pkg.name = "db".to_string();
-        pkg.alias_of = Some("@acme/database".to_string());
-        pkg.local_source = Some(aube_lockfile::LocalSource::Directory(
-            "packages/database".into(),
-        ));
-        for name in ["db", "@acme/database"] {
-            let source = format!("{name}@file:packages/database");
-            for (rule, allow_all, expected) in [
-                ((name, false), true, AllowDecision::Deny),
-                ((source.as_str(), false), true, AllowDecision::Deny),
-                ((source.as_str(), true), false, AllowDecision::Allow),
-                ((name, true), false, AllowDecision::Unspecified),
-            ] {
-                let policy = policy_from(&[rule], allow_all);
-                assert_eq!(decide_package_build(&policy, &pkg), expected, "{rule:?}");
+        let folder = aube_lockfile::LocalSource::Directory("packages/database".into());
+        let clone = git_source("ssh://git@github.com/acme/database.git");
+        for (source, spelled) in [
+            (folder, "file:packages/database"),
+            (clone, "git@github.com:acme/database"),
+        ] {
+            let mut pkg = listed_pkg();
+            pkg.name = "db".to_string();
+            pkg.alias_of = Some("@acme/database".to_string());
+            pkg.local_source = Some(source);
+            for name in ["db", "@acme/database"] {
+                let source = format!("{name}@{spelled}");
+                for (rule, allow_all, expected) in [
+                    ((name, false), true, AllowDecision::Deny),
+                    ((source.as_str(), false), true, AllowDecision::Deny),
+                    ((source.as_str(), true), false, AllowDecision::Allow),
+                    ((name, true), false, AllowDecision::Unspecified),
+                ] {
+                    let policy = policy_from(&[rule], allow_all);
+                    assert_eq!(decide_package_build(&policy, &pkg), expected, "{rule:?}");
+                }
             }
         }
     }

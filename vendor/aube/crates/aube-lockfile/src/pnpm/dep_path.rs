@@ -110,7 +110,7 @@ pub(super) fn peer_references(dep_path: &str) -> Vec<&str> {
 /// opposite directions:
 ///
 /// * writer: hashed `request@url+<hash>` → spec `request@https://…/tar.gz/<sha>`
-///   (a `graph.packages` lookup yields the target's `local_source.specifier()`).
+///   (a `graph.packages` lookup yields the target's `local_source.pnpm_specifier()`).
 /// * reader: spec → hashed (`shared_local_dep_path` re-derives the dep_path),
 ///   keeping the in-memory graph FS-safe so a round-trip matches a fresh
 ///   resolve byte-for-byte.

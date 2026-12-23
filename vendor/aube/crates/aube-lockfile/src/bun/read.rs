@@ -371,6 +371,7 @@ pub(crate) fn parse_str(path: &Path, raw_content: String) -> Result<LockfileGrap
             .map(|n| (n.clone(), PeerDepMeta { optional: true }))
             .collect();
 
+        let version_unrecorded = local_source.is_some();
         packages.insert(
             dep_path.clone(),
             LockedPackage {
@@ -393,6 +394,8 @@ pub(crate) fn parse_str(path: &Path, raw_content: String) -> Result<LockfileGrap
                 // registry on the next resolve. Empty/default → None.
                 tarball_url: entry.registry_url.clone(),
                 bun_git_tag: entry.git_tag.clone(),
+                // `version` is the ident's tail then (`github:owner/repo#<commit>`).
+                version_unrecorded,
                 declared_dependencies: declared,
                 declared_dependencies_known: true,
                 bin: bin_map,

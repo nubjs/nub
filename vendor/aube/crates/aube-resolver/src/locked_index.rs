@@ -243,7 +243,7 @@ impl<'a> LockedIndex<'a> {
                     local_sources_match_for_integrity(old, local)
                         && (pkg.version == version
                             || matches!((old, local), (LocalSource::Git(_), LocalSource::Git(_)))
-                                && pkg.version == "0.0.0")
+                                && pkg.recorded_version().is_none())
                 })
             })
             .and_then(|pkg| pkg.integrity.clone())
@@ -541,6 +541,7 @@ mod tests {
                 LockedPackage {
                     name: "dep".to_string(),
                     version: "0.0.0".to_string(),
+                    version_unrecorded: true,
                     integrity: Some("sha512-old".to_string()),
                     local_source: Some(old_source),
                     ..Default::default()

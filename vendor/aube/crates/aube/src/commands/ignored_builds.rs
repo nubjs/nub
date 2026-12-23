@@ -226,15 +226,16 @@ pub(super) fn collect_ignored(project_dir: &std::path::Path) -> miette::Result<V
     // makes the warning and this command agree by construction.
     let recorded_source_builds: BTreeSet<String> =
         crate::state::read_state_unreviewed_builds(project_dir)
-            .into_iter()
+            .iter()
+            .map(|key| aube_scripts::normalize_source_key(key).into_owned())
             .collect();
 
-    // `(registry_name, version)` → the `out` index that reported it, or
-    // `None` when that pair was examined and deliberately skipped. Both
-    // states must be remembered: a later package sharing the pair has
-    // already been decided for, and a collapsed one still contributes its
-    // own graph node to `graph_names`.
-    let mut seen: BTreeMap<(String, String), Option<usize>> = BTreeMap::new();
+    // `registry_name@version`, or a source-backed package's approval key →
+    // the `out` index that reported it, or `None` when it was examined and
+    // deliberately skipped. Both states must be remembered: a later package
+    // sharing the key has already been decided for, and a collapsed one still
+    // contributes its own graph node to `graph_names`.
+    let mut seen: BTreeMap<String, Option<usize>> = BTreeMap::new();
     let mut out: Vec<IgnoredEntry> = Vec::new();
 
     for pkg in graph.packages.values() {
@@ -253,7 +254,10 @@ pub(super) fn collect_ignored(project_dir: &std::path::Path) -> miette::Result<V
         // would misclassify every aliased registry package. Deduping here also
         // collapses an alias and the real package into the one build they are.
         let report_name = pkg.registry_name();
-        let key = (report_name.to_string(), pkg.version.clone());
+        let source_key = pkg.source_approval_key();
+        let key = source_key
+            .clone()
+            .unwrap_or_else(|| format!("{report_name}@{}", pkg.version));
         if let Some(slot) = seen.get(&key) {
             // Already decided. If it produced an entry, this package is a
             // second graph node behind the same build (two aliases of one
@@ -274,10 +278,12 @@ pub(super) fn collect_ignored(project_dir: &std::path::Path) -> miette::Result<V
         // dep's materialized manifest, which this pure lockfile read avoids.
         // A stale recorded set is self-correcting — the policy check above
         // drops an already-approved dep before it reaches here.
-        let (approval_key, suspicions) = match pkg.source_approval_key() {
-            Some(source_key) if recorded_source_builds.contains(&source_key) => {
-                (source_key, Vec::new())
-            }
+        // Compared as the policy compares: state an earlier release saved names a
+        // git clone without pnpm's `git+`.
+        let recorded =
+            |key: &str| recorded_source_builds.contains(&*aube_scripts::normalize_source_key(key));
+        let (approval_key, suspicions) = match source_key {
+            Some(source_key) if recorded(&source_key) => (source_key, Vec::new()),
             Some(_) => {
                 seen.insert(key, None);
                 continue;

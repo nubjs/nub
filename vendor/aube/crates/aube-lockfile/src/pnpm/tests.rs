@@ -3779,7 +3779,9 @@ snapshots:
     let mut links = Vec::new();
     for (importer, deps) in &graph.importers {
         for dep in deps {
-            if let Some(target) = &graph.packages[&dep.dep_path].local_source {
+            let pkg = &graph.packages[&dep.dep_path];
+            if let Some(target) = &pkg.local_source {
+                assert_eq!(pkg.recorded_version(), None, "{}", dep.name);
                 let (specifier, target) = (dep.specifier.as_deref().unwrap(), target.path_posix());
                 links.push(format!("{importer} {} {specifier} -> {target}", dep.name));
             }
@@ -6380,50 +6382,72 @@ fn git_resolution_integrity_roundtrips() {
     assert_eq!(git.integrity.as_deref(), Some(integrity));
 }
 
+/// pnpm 10.34.10 on a private GitHub repository: `gitHosted` marks only a
+/// host's archive, and `repo:` takes hosted-git-info's SSH spelling.
 #[test]
-fn a_cloned_repository_is_not_marked_as_an_archive() {
-    let dir = tempfile::tempdir().unwrap();
-    let lockfile_path = dir.path().join("pnpm-lock.yaml");
-    let dep_path =
-        "demo@git+ssh://git@github.com/acme/demo.git#abcdef0123456789abcdef0123456789abcdef01";
-    let graph = LockfileGraph {
-        packages: BTreeMap::from([(
-            dep_path.to_string(),
-            LockedPackage {
-                name: "demo".to_string(),
-                version: "1.0.0".to_string(),
-                integrity: Some("sha512-hosted".to_string()),
-                dep_path: dep_path.to_string(),
-                local_source: Some(LocalSource::Git(GitSource {
-                    url: "git+ssh://git@github.com/acme/demo.git".to_string(),
-                    committish: Some("main".to_string()),
-                    resolved: "abcdef0123456789abcdef0123456789abcdef01".to_string(),
-                    integrity: None,
-                    subpath: None,
-                })),
-                ..Default::default()
-            },
-        )]),
-        importers: BTreeMap::from([(
-            ".".to_string(),
-            vec![DirectDep {
-                name: "demo".to_string(),
-                dep_path: dep_path.to_string(),
-                dep_type: DepType::Production,
-                specifier: Some("github:acme/demo".to_string()),
-            }],
-        )]),
-        ..Default::default()
-    };
-    let mut manifest = PackageJson::default();
-    manifest
-        .dependencies
-        .insert("demo".to_string(), "github:acme/demo".to_string());
+fn a_cloned_hosted_repository_is_recorded_as_pnpm_records_it() {
+    let sha = "fe067b148fe2a2f845895081e4bef082c7bc871f";
+    for (url, repo) in [
+        (
+            "ssh://git@github.com/acme/demo.git",
+            "git@github.com:acme/demo.git",
+        ),
+        (
+            "https://gitlab.com/acme/demo.git",
+            "https://gitlab.com/acme/demo.git",
+        ),
+        (
+            "ssh://git@h.example/acme/demo.git",
+            "ssh://git@h.example/acme/demo.git",
+        ),
+    ] {
+        let source = LocalSource::Git(GitSource {
+            url: url.to_string(),
+            committish: Some("main".to_string()),
+            resolved: sha.to_string(),
+            integrity: None,
+            subpath: None,
+        });
+        let dep_path = source.dep_path("demo");
+        let graph = LockfileGraph {
+            packages: BTreeMap::from([(
+                dep_path.clone(),
+                LockedPackage {
+                    name: "demo".to_string(),
+                    version: "1.0.0".to_string(),
+                    dep_path: dep_path.clone(),
+                    local_source: Some(source),
+                    ..Default::default()
+                },
+            )]),
+            importers: BTreeMap::from([(
+                ".".to_string(),
+                vec![DirectDep {
+                    name: "demo".to_string(),
+                    dep_path,
+                    dep_type: DepType::Production,
+                    specifier: Some(format!("git+{url}#main")),
+                }],
+            )]),
+            ..Default::default()
+        };
+        let mut manifest = PackageJson::default();
+        manifest
+            .dependencies
+            .insert("demo".to_string(), format!("git+{url}#main"));
 
-    write(&lockfile_path, &graph, &manifest).unwrap();
-    let yaml = std::fs::read_to_string(&lockfile_path).unwrap();
-    assert!(!yaml.contains("gitHosted"), "{yaml}");
-    assert!(yaml.contains("integrity: sha512-hosted"), "{yaml}");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pnpm-lock.yaml");
+        write(&path, &graph, &manifest).unwrap();
+        let entry = format!(
+            "  demo@git+{url}#{sha}:\n    resolution: {{commit: {sha}, repo: {repo}, type: git}}\n    version: 1.0.0\n"
+        );
+        let fresh = std::fs::read_to_string(&path).unwrap();
+        assert!(fresh.contains(&entry), "{fresh}");
+
+        write(&path, &parse(&path).unwrap(), &manifest).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), fresh);
+    }
 }
 
 #[test]
@@ -6484,6 +6508,48 @@ snapshots:
         "{yaml}"
     );
     assert!(yaml.contains("integrity: sha512-hosted"), "{yaml}");
+}
+
+/// A fork has the commits of the repository it came from. Each member of a workspace keeps
+/// the one it names, where that has only the first digits of the commit too.
+#[test]
+fn members_keep_their_own_repositories_at_one_commit() {
+    let commit = "abcdef0123456789abcdef0123456789abcdef01";
+    for pinned in [commit, &commit[..7]] {
+        let mut lockfile = "lockfileVersion: '9.0'\n\nimporters:\n".to_string();
+        let owners = ["acme", "octocat"];
+        for owner in owners {
+            let url = format!("git+https://git.example.com/{owner}/leaf.git");
+            lockfile += &format!(
+                "  packages/{owner}:\n    dependencies:\n      leaf:\n\
+                 \x20       specifier: {url}\n        version: {url}#{pinned}\n"
+            );
+        }
+        lockfile += "\npackages:\n";
+        for owner in owners {
+            let url = format!("https://git.example.com/{owner}/leaf.git");
+            lockfile += &format!(
+                "  leaf@git+{url}#{commit}:\n\
+                 \x20   resolution: {{commit: {commit}, repo: {url}, type: git}}\n\
+                 \x20   version: 1.0.0\n"
+            );
+        }
+        lockfile += "\nsnapshots:\n";
+        for owner in owners {
+            let url = format!("https://git.example.com/{owner}/leaf.git");
+            lockfile += &format!("  leaf@git+{url}#{commit}: {{}}\n");
+        }
+        let path = Path::new("pnpm-lock.yaml");
+        let graph = super::read::parse_str(path, lockfile, ParseOptions::default()).unwrap();
+        for owner in owners {
+            let dep = &graph.importers[&format!("packages/{owner}")][0];
+            let Some(LocalSource::Git(git)) = &graph.packages[&dep.dep_path].local_source else {
+                panic!("{owner} has no git package");
+            };
+            let url = format!("https://git.example.com/{owner}/leaf.git");
+            assert_eq!(git.url, url, "pinned at {pinned}");
+        }
+    }
 }
 
 #[test]
@@ -7731,5 +7797,139 @@ fn local_paths_are_written_normalized() {
              packages:\n\n  ldir@file:ldir:\n    resolution: {{directory: ldir, type: directory}}\n\n\
              snapshots:\n\n  ldir@file:ldir: {{}}\n"
         )
+    );
+}
+
+/// pnpm 10.34.10's own file for a git package that records every field and
+/// depends on a second one. Reading and writing it changes nothing.
+#[test]
+fn git_packages_round_trip_as_pnpm_writes_them() {
+    let pnpm = r#"lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .:
+    dependencies:
+      full-dep:
+        specifier: git+ssh://git@h.example/group/full.git#v2.1.0
+        version: git+ssh://git@h.example/group/full.git#01297cc235dc614e65d474c16725e70acd846629
+
+packages:
+
+  full-dep@git+ssh://git@h.example/group/full.git#01297cc235dc614e65d474c16725e70acd846629:
+    resolution: {commit: 01297cc235dc614e65d474c16725e70acd846629, repo: ssh://git@h.example/group/full.git, type: git}
+    version: 2.1.0
+    engines: {node: '>=18'}
+    cpu: [x64, arm64]
+    os: [linux, darwin, win32]
+    hasBin: true
+    peerDependencies:
+      is-buffer: ^2.0.0
+    peerDependenciesMeta:
+      is-buffer:
+        optional: true
+
+  is-number@6.0.0:
+    resolution: {integrity: sha512-Wu1VHeILBK8KAWJUAiSZQX94GmOE45Rg6/538fKwiloUu21KncEkYGPqob2oSZ5mUT73vLGrHQjKw3KMPwfDzg==}
+    engines: {node: '>=0.10.0'}
+
+  is-number@7.0.0:
+    resolution: {integrity: sha512-41Cifkg6e8TylSpdtTpeLVMqvSBEVzTttHvERD741+pnZ8ANv0004MRL43QKPDlK9cGvNp6NZWZUBlbGXYxxng==}
+    engines: {node: '>=0.12.0'}
+
+  is-odd@3.0.1:
+    resolution: {integrity: sha512-CQpnWPrDwmP1+SMHXZhtLtJv90yiyVfluGsX5iNCVkrhQtU3TQHsUWPG9wkdk9Lgd5yNpAg9jQEo90CBaXgWMA==}
+    engines: {node: '>=4'}
+
+  leaf-dep@git+ssh://git@h.example/group/leaf.git#fe067b148fe2a2f845895081e4bef082c7bc871f:
+    resolution: {commit: fe067b148fe2a2f845895081e4bef082c7bc871f, repo: ssh://git@h.example/group/leaf.git, type: git}
+    version: 1.0.0
+
+snapshots:
+
+  full-dep@git+ssh://git@h.example/group/full.git#01297cc235dc614e65d474c16725e70acd846629:
+    dependencies:
+      is-number: 7.0.0
+      leaf-dep: git+ssh://git@h.example/group/leaf.git#fe067b148fe2a2f845895081e4bef082c7bc871f
+
+  is-number@6.0.0: {}
+
+  is-number@7.0.0: {}
+
+  is-odd@3.0.1:
+    dependencies:
+      is-number: 6.0.0
+
+  leaf-dep@git+ssh://git@h.example/group/leaf.git#fe067b148fe2a2f845895081e4bef082c7bc871f:
+    dependencies:
+      is-odd: 3.0.1
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pnpm-lock.yaml");
+    std::fs::write(&path, pnpm).unwrap();
+    let graph = parse(&path).unwrap();
+    assert_eq!(graph.packages.len(), 5, "one package per entry");
+    let mut manifest = PackageJson::default();
+    manifest.dependencies.insert(
+        "full-dep".to_string(),
+        "git+ssh://git@h.example/group/full.git#v2.1.0".to_string(),
+    );
+    write(&path, &graph, &manifest).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), pnpm);
+}
+
+/// Earlier releases keyed a git package without pnpm's `git+` and recorded no
+/// `version:`. Such a file still reads, and a rewrite takes pnpm's spelling
+/// without inventing the version it does not know.
+#[test]
+fn a_git_entry_from_an_earlier_release_reads_and_takes_pnpms_key() {
+    let old = r#"lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .:
+    dependencies:
+      leaf:
+        specifier: git+ssh://git@h.example/leaf.git#v1
+        version: ssh://git@h.example/leaf.git#fe067b148fe2a2f845895081e4bef082c7bc871f
+
+packages:
+
+  dep@1.0.0:
+    resolution: {integrity: sha512-dep}
+
+  leaf@ssh://git@h.example/leaf.git#fe067b148fe2a2f845895081e4bef082c7bc871f:
+    resolution: {commit: fe067b148fe2a2f845895081e4bef082c7bc871f, repo: ssh://git@h.example/leaf.git, type: git}
+
+snapshots:
+
+  dep@1.0.0: {}
+
+  leaf@ssh://git@h.example/leaf.git#fe067b148fe2a2f845895081e4bef082c7bc871f:
+    dependencies:
+      dep: 1.0.0
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pnpm-lock.yaml");
+    std::fs::write(&path, old).unwrap();
+    let graph = parse(&path).unwrap();
+    let mut manifest = PackageJson::default();
+    manifest.dependencies.insert(
+        "leaf".to_string(),
+        "git+ssh://git@h.example/leaf.git#v1".to_string(),
+    );
+    write(&path, &graph, &manifest).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        old.replace("version: ssh:", "version: git+ssh:")
+            .replace("leaf@ssh:", "leaf@git+ssh:")
     );
 }

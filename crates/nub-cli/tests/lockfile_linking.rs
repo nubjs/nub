@@ -7800,11 +7800,11 @@ fn a_private_repository_is_recorded_as_the_projects_pnpm_does() {
     );
     let (https, ssh, login) = (
         "https://github.com/acme/leaf.git",
-        "ssh://git@github.com/acme/leaf.git",
+        "git@github.com:acme/leaf.git",
         "https://me:token@github.com/acme/leaf.git",
     );
     let corp = "https://github.com/corp/leaf.git";
-    let both = "ssh://git@github.com/both/leaf.git";
+    let both = "git@github.com:both/leaf.git";
     for (pnpm, declared, address) in [
         ("11.29.1", "github:acme/leaf", ssh),
         ("12.30.1", "github:acme/leaf", https),

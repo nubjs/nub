@@ -276,31 +276,26 @@ pub(super) fn checkout_build_allowed(
     let policy = policy.unwrap_or(&deny_all);
     let name = manifest.name.as_deref().unwrap_or("");
     let source = local.specifier();
-    let decided = |name: &str, decision: aube_scripts::AllowDecision| {
-        let repository_key = local.git_repository_approval_key(name);
-        local.source_approval_keys(name).iter().any(|key| {
-            policy.decide_package_with_git_repository(
-                name,
-                &source,
-                Some(key),
-                repository_key.as_deref(),
-            ) == decision
-        })
+    let decided = |name: &str| {
+        policy.decide_package_with_git_repository(
+            name,
+            &source,
+            Some(&local.source_approval_key(name)),
+            local.git_repository_approval_key(name).as_deref(),
+        )
     };
-    if [name, installed_as]
-        .iter()
-        .any(|name| decided(name, aube_scripts::AllowDecision::Deny))
-    {
+    let decision = decided(name);
+    if [decision, decided(installed_as)].contains(&aube_scripts::AllowDecision::Deny) {
         return Ok(false);
     }
-    if decided(name, aube_scripts::AllowDecision::Allow) {
+    if decision == aube_scripts::AllowDecision::Allow {
         return Ok(true);
     }
     let version = manifest.version.as_deref().unwrap_or("");
     let field = aube_manifest::allow_scripts_field_name();
-    let source_keys = local.source_approval_keys(name);
+    let source_key = local.source_approval_key(name);
     // The keys hold no login; a token in the URL's query stays out of CI logs.
-    let key = aube_util::url::redact_url(source_keys.first().unwrap_or(&source));
+    let key = aube_util::url::redact_url(&source_key);
     let example = if field == aube_manifest::ROOT_ALLOW_SCRIPTS_KEY {
         format!(
             "Add the package to \"{field}\" in your project's package.json to allow it to run scripts. For example:\n\"{field}\": {{ \"{key}\": true }}"
@@ -761,7 +756,10 @@ mod tests {
                 "{rules:?} neither allows nor denies: {err:?}"
             );
             let help = err.help().map(|h| h.to_string()).unwrap_or_default();
-            assert!(help.contains(&exact), "the remedy names the key: {help}");
+            assert!(
+                help.contains(&pnpm_exact),
+                "the remedy names the key: {help}"
+            );
         }
     }
 

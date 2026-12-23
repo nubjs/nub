@@ -209,6 +209,10 @@ pub(super) fn parse_classic_str(
                     LockedPackage {
                         name: name.clone(),
                         version: version.clone(),
+                        version_unrecorded: super::stands_in_for_a_version(
+                            local_source.as_ref(),
+                            &version,
+                        ),
                         integrity: integrity.clone(),
                         tarball_url,
                         // Store raw "name@range" pairs for now; resolve below.

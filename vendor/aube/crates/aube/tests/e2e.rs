@@ -556,6 +556,37 @@ fn rebuild_and_ignored_builds_honor_a_workspace_members_approval() {
 }
 
 #[test]
+fn ignored_builds_reads_what_an_earlier_release_saved_of_a_git_package() {
+    // The install state named a clone by the address in the lockfile, without
+    // the `git+` that approvals are written with.
+    let _guard = e2e_lock();
+    let sbx = Sandbox::new();
+    let repo = "https://git.example.com/acme/dep.git";
+    let sha = "0123456789012345678901234567890123456789";
+    sbx.write_manifest(&format!(
+        r#"{{"name":"e2e-saved-git-build","version":"0.0.0","dependencies":{{"dep":"git+{repo}"}}}}"#
+    ));
+    sbx.write_file(
+        "aube-lock.yaml",
+        &format!(
+            "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      dep:\n        specifier: git+{repo}\n        version: {repo}#{sha}\n\npackages:\n\n  dep@{repo}#{sha}:\n    resolution: {{commit: {sha}, repo: {repo}, type: git}}\n\nsnapshots:\n\n  dep@{repo}#{sha}: {{}}\n"
+        ),
+    );
+    sbx.write_file(
+        "node_modules/.aube-state/state.json",
+        &format!(
+            r#"{{"lockfile_hash":"","package_json_hashes":{{}},"aube_version":"0.0.0","unreviewed_builds":["dep@{repo}#{sha}"]}}"#
+        ),
+    );
+
+    sbx.cmd()
+        .arg("ignored-builds")
+        .assert()
+        .success()
+        .stdout(predicates::str::contains(format!("dep@git+{repo}#{sha}")));
+}
+
+#[test]
 fn remove_runs_postuninstall_before_reporting_an_unapproved_build() {
     // pnpm 12 runs `postuninstall` inside a remove's install and raises
     // `ERR_PNPM_IGNORED_BUILDS` only after it.
@@ -1517,6 +1548,50 @@ fn git_dep_prepare_is_refused_unless_the_allowlist_names_its_source() {
             && !installed.join("dist").exists(),
         "a denied build installs the unbuilt checkout's packed files, as pnpm does"
     );
+}
+
+/// A git dependency's own manifest is all pnpm has to describe it, so the
+/// lockfile entry carries what a registry package's would, plus the version
+/// its key leaves out.
+#[test]
+fn git_dep_is_locked_with_what_its_manifest_declares() {
+    let _guard = e2e_lock();
+    let sbx = Sandbox::new();
+    let url = git_repo(
+        &sbx,
+        &[
+            (
+                "package.json",
+                r#"{ "name": "locked", "version": "1.2.0", "bin": "cli.js", "engines": { "node": ">=18" } }"#,
+            ),
+            ("cli.js", "#!/usr/bin/env node\n"),
+        ],
+    );
+    sbx.write_manifest(&format!(
+        r#"{{ "name": "consumer", "version": "0.0.0", "dependencies": {{ "locked": "{url}" }} }}"#
+    ));
+
+    sbx.cmd().arg("install").assert().success();
+    let head = std::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(sbx.home.join("prep-repo"))
+        .output()
+        .unwrap();
+    let sha = String::from_utf8(head.stdout).unwrap();
+    let sha = sha.trim();
+    let repo = url.strip_prefix("git+").unwrap();
+    let entry = format!(
+        "  locked@{url}#{sha}:\n    resolution: {{commit: {sha}, repo: {repo}, type: git}}\n    version: 1.2.0\n    engines: {{node: '>=18'}}\n    hasBin: true\n"
+    );
+    let lock = fs::read_to_string(sbx.project.join("aube-lock.yaml")).unwrap();
+    assert!(lock.contains(&entry), "{lock}");
+
+    fs::remove_dir_all(sbx.project.join("node_modules")).unwrap();
+    sbx.cmd()
+        .args(["install", "--frozen-lockfile"])
+        .assert()
+        .success();
+    assert!(sbx.project.join("node_modules/locked/cli.js").is_file());
 }
 
 /// Yarn Berry pins a git dependency on an annotated tag by the tag object's

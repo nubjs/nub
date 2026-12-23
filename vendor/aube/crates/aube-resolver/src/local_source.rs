@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 /// acts on — the same fields the registry path reads off a packument
 /// version, so a git / tarball / directory package gets its optional
 /// deps, peers, bundled deps and platform constraints honored, and its
-/// commands recorded, exactly like the registry copy of the same package
-/// would.
+/// `engines` and commands recorded, exactly like the registry copy of the
+/// same package would.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LocalManifest {
     pub name: Option<String>,

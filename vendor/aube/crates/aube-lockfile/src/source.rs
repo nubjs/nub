@@ -107,6 +107,17 @@ pub struct GitSource {
     pub subpath: Option<String>,
 }
 
+impl GitSource {
+    /// Whether both are at one commit of one repository, however its address is spelled.
+    /// A fork has the commits of the repository it came from.
+    pub fn same_commit(&self, other: &Self) -> bool {
+        let identity = |git: &Self| {
+            git_source_identity(&format!("{}#{}", pnpm_git_url(&git.url), other.resolved))
+        };
+        git_commits_match(&self.resolved, &other.resolved) && identity(self) == identity(other)
+    }
+}
+
 pub fn git_commits_match(left: &str, right: &str) -> bool {
     if left.eq_ignore_ascii_case(right) {
         return true;
@@ -212,50 +223,35 @@ impl LocalSource {
             .unwrap_or_default()
     }
 
-    /// The exact `allowBuilds` keys that name this source for package
-    /// `name`, the lockfile's own spelling first. A git clone is also
-    /// accepted under pnpm's `<name>@git+<url>#<commit>` spelling, the key
-    /// pnpm prints and writes, so a project's existing pnpm approval
-    /// matches here too.
-    ///
-    /// A `file:` or `link:` source is named as pnpm names it (`dep@file:dep`),
-    /// which is also how the lockfile hands it back. `BuildPolicy` normalizes
-    /// the keys it is configured with, so any spelling of the path matches, and
-    /// a key that holds a login, which none of these does.
-    pub fn source_approval_keys(&self, name: &str) -> Vec<String> {
+    /// The exact `allowBuilds` key that names this source for package `name`, as
+    /// pnpm spells it: `dep@file:dep`, `dep@git+<url>#<commit>`. It holds no login.
+    /// `BuildPolicy` compares what a key names, so a rule that spells it another
+    /// way matches too.
+    pub fn source_approval_key(&self, name: &str) -> String {
         let specifier = self.pnpm_specifier();
-        let specifier = aube_util::url::without_login(&specifier);
-        let mut keys = vec![format!("{name}@{specifier}")];
-        if matches!(self, LocalSource::Git(_)) && !specifier.starts_with("git+") {
-            keys.push(format!("{name}@git+{specifier}"));
-        }
-        keys
+        format!("{name}@{}", aube_util::url::without_login(&specifier))
     }
 
     /// The commit-free `<name>@git+<repository>` key that approves every
-    /// commit of one repository. A hosted-git archive keys as the
-    /// repository it was cut from, so one rule covers the dependency
-    /// whether it was cloned or downloaded, as pnpm's does.
+    /// commit of one repository, which is [`Self::pnpm_specifier`] without the
+    /// commit. A hosted-git archive keys as the repository it was cut from, so
+    /// one rule covers the dependency whether it was cloned or downloaded, as
+    /// pnpm's does.
     pub fn git_repository_approval_key(&self, name: &str) -> Option<String> {
         let url = match self {
             LocalSource::Git(g) => g.url.clone(),
             LocalSource::RemoteTarball(t) => t.as_hosted_git_source()?.url,
             _ => return None,
         };
-        let url = aube_util::url::without_login(&url);
-        Some(format!(
-            "{name}@git+{}",
-            url.strip_prefix("git+").unwrap_or(&url)
-        ))
+        let url = pnpm_git_url(&url);
+        Some(format!("{name}@{}", aube_util::url::without_login(&url)))
     }
 
-    /// Canonical specifier string as pnpm writes it in the `packages:`
-    /// and `snapshots:` keys (post-`<name>@` part). For `file:` /
-    /// `link:` this is `file:./vendor/foo` / `link:../sibling`. For
-    /// `git`, pnpm uses the resolved form `<url>#<commit>` (no
-    /// `git+` prefix) because the lockfile pins to the exact commit
-    /// regardless of what the user wrote. Always emits POSIX
-    /// separators so the resulting lockfile is portable.
+    /// The source as one string: `file:./vendor/foo`, `link:../sibling`, a
+    /// tarball's URL, or a git clone's `<url>#<commit>`, which pins the exact
+    /// commit regardless of what the user wrote. Always emits POSIX
+    /// separators so the resulting lockfile is portable. A pnpm lockfile
+    /// spells some of these differently: see [`Self::pnpm_specifier`].
     pub fn specifier(&self) -> String {
         match self {
             LocalSource::Git(g) => match &g.subpath {
@@ -280,15 +276,20 @@ impl LocalSource {
         aube_util::path::normalize_dep_path(&path.to_string_lossy())
     }
 
-    /// [`Self::specifier`] with the path as [`Self::pnpm_path`] gives it: how
-    /// a local package is written to a lockfile and named to the user, so a
-    /// fresh resolve and a read of its lockfile agree on its identity.
-    /// `specifier` itself stays as spelled, for looking up the lockfile's own
-    /// keys.
+    /// [`Self::specifier`] as pnpm spells it: a path as [`Self::pnpm_path`]
+    /// gives it, and a git clone as `git+<url>#<commit>`, with an scp-style
+    /// `user@host:path` turned into an `ssh://` URL (pnpm's
+    /// `createGitHostedPkgId`). This is how a source is written to a lockfile
+    /// and named to the user, so a fresh resolve and a read of its lockfile
+    /// agree on its identity. `specifier` itself stays as spelled.
     pub fn pnpm_specifier(&self) -> String {
         match self {
             LocalSource::Directory(_) | LocalSource::Tarball(_) | LocalSource::Link(_) => {
                 format!("{}:{}", self.kind_str(), self.pnpm_path())
+            }
+            LocalSource::Git(git) => {
+                let specifier = self.specifier();
+                format!("{}{}", pnpm_git_url(&git.url), &specifier[git.url.len()..])
             }
             _ => self.specifier(),
         }
@@ -601,6 +602,86 @@ pub fn parse_git_spec(spec: &str) -> Option<(String, Option<String>, Option<Stri
     ))
 }
 
+/// `user@host:path` as the `ssh://user@host/path` it is short for, on any host.
+fn scp_as_ssh_url(address: &str) -> Option<String> {
+    let (login, path) = address.split_once(':')?;
+    login.contains('@').then(|| format!("ssh://{login}/{path}"))
+}
+
+/// A clone URL as pnpm names the repository: behind `git+`, and an SSH address
+/// as a URL.
+fn pnpm_git_url(url: &str) -> String {
+    let url = url.strip_prefix("git+").unwrap_or(url);
+    match scp_as_ssh_url(url) {
+        Some(url) => format!("git+{url}"),
+        None => format!("git+{}", correct_scp_like_ssh_url(url)),
+    }
+}
+
+/// `url` with its host in lower case: host names don't differ by case, and the
+/// rest of a URL can. An absolute path on an SSH server gets one slash, since
+/// `host:/srv/dep` as a URL is `host//srv/dep`.
+fn normalized_address(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let (login, host) = split_login(authority);
+    let path = if scheme.ends_with("ssh") {
+        Cow::Owned(path.replace("//", "/"))
+    } else {
+        Cow::Borrowed(path)
+    };
+    format!("{scheme}://{login}{}{path}", host.to_ascii_lowercase())
+}
+
+/// The git repository `source` names, with the ref and the folder it names there,
+/// as `git+<repository>[#<ref>[&path:/<folder>]]`. `None` for a source that isn't
+/// git.
+///
+/// One repository has one identity, whichever way it is spelled. A build rule is
+/// compared with a package by this, because the two are spelled by different
+/// hands: a person writes the rule, and each lockfile format has its own address
+/// for what it cloned. A denial that missed a spelling would let the script run.
+///
+/// GitHub, GitLab and Bitbucket serve a repository over HTTPS and SSH and as an
+/// archive of a commit, whatever the case of its name and with or without `.git`,
+/// and an install picks among those, so none of it is part of the identity. On
+/// another host all of it is: `dep` and `dep.git` can be two repositories there.
+/// Only with a commit is `.git` left out, as one commit is the same in both.
+pub fn git_source_identity(source: &str) -> Option<String> {
+    let (address, pin) = source.split_at(source.find('#').unwrap_or(source.len()));
+    let bare = address.strip_prefix("git+").unwrap_or(address);
+    // SSH serves nothing but git, so these need no `git+` or `.git` to tell.
+    let source = if bare.starts_with("ssh://") || scp_as_ssh_url(bare).is_some() {
+        normalized_address(&pnpm_git_url(bare)) + pin
+    } else {
+        normalized_address(address) + pin
+    };
+    let (url, commit, folder) = match parse_hosted_git_tarball(&source) {
+        Some((hosted, commit)) => (hosted.https_url(), Some(commit), None),
+        None => parse_git_spec(&source)?,
+    };
+    let hosted = parse_hosted_git(&url).map(|hosted| hosted.https_url().to_ascii_lowercase());
+    let either_name = hosted.is_some() || commit.is_some();
+    let url = hosted.unwrap_or(url);
+    let url = aube_util::url::without_login(&url);
+    let repository = if either_name {
+        strip_dot_git(&url)
+    } else {
+        &url
+    };
+    let pin: Vec<String> = commit
+        .into_iter()
+        .chain(folder.as_deref().map(subpath_fragment))
+        .collect();
+    Some(if pin.is_empty() {
+        format!("git+{repository}")
+    } else {
+        format!("git+{repository}#{}", pin.join("&"))
+    })
+}
+
 /// The clone URL a git package is keyed under: [`parse_git_spec`]'s spelling,
 /// re-parsed until it settles. A lockfile edge names the package by a URL that
 /// [`shared_local_dep_path`] parses before keying, and a stored URL can be one
@@ -859,6 +940,13 @@ impl HostedGit {
     pub fn ssh_url(&self) -> String {
         let host = self.host.host_domain();
         format!("ssh://git@{host}/{}/{}.git", self.owner, self.repo)
+    }
+
+    /// `git@github.com:<owner>/<repo>.git`, how pnpm records a repository on
+    /// one of these hosts that it reached over SSH.
+    pub fn scp_url(&self) -> String {
+        let host = self.host.host_domain();
+        format!("git@{host}:{}/{}.git", self.owner, self.repo)
     }
 
     /// `https://codeload.github.com/<owner>/<repo>/tar.gz/<sha>` (or

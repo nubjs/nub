@@ -409,6 +409,7 @@ name = "aube-scripts"
 version = "2.2.9"
 dependencies = [
  "aube-codes",
+ "aube-lockfile",
  "aube-manifest",
  "aube-util",
  "blake3",
