@@ -1,7 +1,7 @@
 use crate::progress::InstallProgress;
-use aube_lockfile::{DriftStatus, LocalSource, LockfileGraph, LockfileKind};
+use aube_lockfile::{DriftStatus, LocalSource, LockfileGraph, LockfileKind, UnlinkedMember};
 use miette::{Context, IntoDiagnostic, miette};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 use super::frozen::FrozenMode;
@@ -579,8 +579,13 @@ fn pnpmfile_drift(
 
 /// Drift between the registry a dependency names and the one its locked package
 /// is taken from: see [`aube_resolver::MisplacedPackage`]. The lockfile's specifier reads the
-/// same for both.
+/// same for both. So it does for an [`UnlinkedMember`].
 fn misplaced_package_drift(cwd: &Path, graph: &LockfileGraph) -> DriftStatus {
+    if let Some(member) = graph.unlinked_members.first() {
+        return DriftStatus::Stale {
+            reason: format!("{} is not linked to {}", member.name, member.dir),
+        };
+    }
     match crate::commands::misplaced_packages(cwd, graph).first() {
         Some(it) => DriftStatus::Stale {
             reason: format!(
@@ -591,6 +596,40 @@ fn misplaced_package_drift(cwd: &Path, graph: &LockfileGraph) -> DriftStatus {
             ),
         },
         None => DriftStatus::Fresh,
+    }
+}
+
+/// Name the workspace members that this install links and that a registry's package
+/// stood for: in `installed`, or in the npm lockfile, which a frozen install keeps.
+pub(super) fn warn_unlinked_members(
+    installed: &BTreeSet<UnlinkedMember>,
+    lockfile: Option<&(LockfileGraph, LockfileKind)>,
+    frozen: bool,
+) {
+    let none = BTreeSet::new();
+    let (locked, lockfile) = match lockfile {
+        Some((graph, kind)) => (&graph.unlinked_members, kind.filename()),
+        None => (&none, ""),
+    };
+    for member in installed.union(locked) {
+        let UnlinkedMember { name, version, dir } = member;
+        let place = if installed.contains(member) {
+            "node_modules"
+        } else {
+            lockfile
+        };
+        let hint = if frozen && locked.contains(member) {
+            format!(
+                ". Run `{}` to correct {lockfile}",
+                aube_util::cmd("install")
+            )
+        } else {
+            String::new()
+        };
+        tracing::warn!(
+            code = aube_codes::warnings::WARN_AUBE_PACKAGE_FROM_WRONG_REGISTRY,
+            "{name}@{version} is the workspace member {dir}, but {place} had a registry's package for it: linked the member{hint}",
+        );
     }
 }
 
@@ -913,6 +952,7 @@ fn select_lockfile(
                 }
                 *local_drift_accepted =
                     frozen_local_drift(graph, kind, &local_project, install_selection)?
+                        || !graph.unlinked_members.is_empty()
                         || super::bun_project_trusts(kind, graph, manifests)
                             && !aube_lockfile::records_trusted_dependencies(
                                 graph,

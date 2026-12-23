@@ -3262,6 +3262,199 @@ fn an_entry_no_importer_reaches_is_neither_installed_nor_built() {
     }
 }
 
+/// An npm workspace whose member `app`, with these dependency sections, has the
+/// member `lib` in `packages/library` as a peer or gets it for one of `plugin`.
+fn npm_workspace_with_a_member_as_peer(registry: &Registry, sections: &Value) -> Project {
+    let project = registry.project();
+    let mut app = json!({ "name": "app", "version": "1.0.0" });
+    let sections = sections.as_object().unwrap().clone();
+    app.as_object_mut().unwrap().extend(sections);
+    project.write(
+        "package.json",
+        &json!({
+            "name": "root", "private": true, "packageManager": "npm@11.20.0",
+            "workspaces": ["packages/*"],
+        })
+        .to_string(),
+    );
+    for (dir, manifest) in [
+        ("app", app),
+        ("library", json!({ "name": "lib", "version": "1.0.5" })),
+    ] {
+        std::fs::create_dir_all(project.dir.join("packages").join(dir)).unwrap();
+        project.write(
+            &format!("packages/{dir}/package.json"),
+            &manifest.to_string(),
+        );
+    }
+    project.write("packages/library/index.js", "module.exports = 'member'");
+    project
+}
+
+/// A registry that has `lib` too, and `plugin` with it as a peer.
+fn registry_with_the_name_of_a_member() -> Registry {
+    Registry::start(&[
+        Package {
+            spec: "lib@1.0.5",
+            source: "module.exports = 'registry'",
+            ..Default::default()
+        },
+        Package {
+            spec: "plugin@1.0.0",
+            peers: &["lib@^1.0.0"],
+            source: "module.exports = require('lib')",
+            ..Default::default()
+        },
+    ])
+}
+
+/// npm links every workspace member, and so its lockfile has each as a link, one
+/// that is a peer of another member or of a package included.
+#[test]
+fn an_npm_lockfile_links_a_member_that_is_a_peer() {
+    let registry = registry_with_the_name_of_a_member();
+    let lib = json!({ "lib": "^1.0.0" });
+    for (sections, loads) in [
+        (json!({ "peerDependencies": lib }), "lib"),
+        (
+            json!({ "peerDependencies": lib, "devDependencies": lib }),
+            "lib",
+        ),
+        (json!({ "dependencies": { "plugin": "1.0.0" } }), "plugin"),
+    ] {
+        let project = npm_workspace_with_a_member_as_peer(&registry, &sections);
+        let app = Project {
+            dir: project.dir.join("packages/app"),
+            home: project.home.clone(),
+        };
+        project.nub(&["install"]);
+        let text = std::fs::read_to_string(project.dir.join("package-lock.json")).unwrap();
+        let lockfile: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            lockfile["packages"]["node_modules/lib"],
+            json!({ "resolved": "packages/library", "link": true }),
+            "{sections}"
+        );
+        std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+        project.nub(&["install", "--frozen-lockfile"]);
+        assert_eq!(app.load(loads), "member", "{sections}");
+    }
+}
+
+/// Nub 0.11.5 to 0.11.7 wrote such a member as a package without an address, and
+/// installed the registry's from that. The member is linked instead: by a frozen
+/// install, which leaves the lockfile, by a plain one, which corrects it, and by the
+/// first over a tree with the registry's package. Each names it, once.
+#[test]
+fn a_member_that_an_npm_lockfile_has_as_a_package_is_linked() {
+    let registry = registry_with_the_name_of_a_member();
+    let sections = json!({
+        "dependencies": { "plugin": "1.0.0" },
+        "peerDependencies": { "lib": "^1.0.0" },
+    });
+    for linker in ["isolated", "hoisted"] {
+        let project = npm_workspace_with_a_member_as_peer(&registry, &sections);
+        let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+        project.write(".npmrc", &format!("{npmrc}node-linker={linker}\n"));
+        let app = Project {
+            dir: project.dir.join("packages/app"),
+            home: project.home.clone(),
+        };
+        let loads = || [app.load("lib"), app.load("plugin")];
+        let modules = project.dir.join("node_modules");
+        let lockfile = project.dir.join("package-lock.json");
+        let locked = || std::fs::read_to_string(&lockfile).unwrap();
+        let frozen = || {
+            let out = project.run(&["install", "--frozen-lockfile"]);
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(out.status.success(), "{linker}: {stderr}");
+            stderr
+        };
+        let warns = |stderr: &str, place: &str| {
+            let named = format!(
+                "lib@1.0.5 is the workspace member packages/library, but {place} had a registry's package for it"
+            );
+            let codes = stderr
+                .matches("WARN_NUB_PACKAGE_FROM_WRONG_REGISTRY")
+                .count();
+            assert_eq!(codes, 1, "{linker}: {stderr}");
+            assert!(stderr.contains(&named), "{linker}: {stderr}");
+        };
+        let quiet = |stderr: &str| {
+            assert!(!stderr.contains("WARN_NUB"), "{linker}: {stderr}");
+        };
+
+        project.nub(&["install"]);
+        let right = locked();
+        let with_entry = |entry: Value| {
+            let mut json: Value = serde_json::from_str(&right).unwrap();
+            json["packages"]["node_modules/lib"] = entry;
+            json.to_string()
+        };
+
+        let older = with_entry(json!({ "version": "1.0.5" }));
+        std::fs::write(&lockfile, &older).unwrap();
+        std::fs::remove_dir_all(&modules).unwrap();
+        let stderr = frozen();
+        warns(&stderr, "package-lock.json");
+        assert!(stderr.contains("Run `nub install` to correct"), "{stderr}");
+        assert_eq!(loads(), ["member"; 2], "{linker}");
+        assert_eq!(locked(), older, "{linker}");
+
+        warns(&project.nub_outside_ci(&["install"]), "package-lock.json");
+        assert_eq!(locked(), right, "{linker}");
+        assert_eq!(loads(), ["member"; 2], "{linker}");
+        quiet(&project.nub_outside_ci(&["install"]));
+
+        // The state of an install by the older version, with the lockfile it wrote.
+        let linked_by_the_older_version = || {
+            let written = std::fs::metadata(&lockfile).unwrap();
+            let since = written.modified().unwrap();
+            let since = since.duration_since(std::time::UNIX_EPOCH).unwrap();
+            let state = modules.join(".store/.nub-state");
+            for file in ["fresh.json", "state.json"] {
+                let Ok(text) = std::fs::read_to_string(state.join(file)) else {
+                    continue;
+                };
+                let mut json: Value = serde_json::from_str(&text).unwrap();
+                json["layout"]["links_revision"] = 4.into();
+                json["lockfile_meta"] = json!({
+                    "size": written.len(),
+                    "mtime_secs": since.as_secs(),
+                    "mtime_nanos": since.subsec_nanos(),
+                });
+                std::fs::write(state.join(file), json.to_string()).unwrap();
+            }
+        };
+
+        // Its first install linked the member and wrote the entry.
+        std::fs::write(&lockfile, &older).unwrap();
+        linked_by_the_older_version();
+        warns(&project.nub_outside_ci(&["install"]), "package-lock.json");
+        assert_eq!(locked(), right, "{linker}");
+        quiet(&project.nub_outside_ci(&["install"]));
+
+        // Its next one installed the registry's package, and the lockfile has been
+        // corrected since.
+        let address = format!("{}lib/-/lib-1.0.5.tgz", registry.url);
+        let integrity = &registry.integrity["lib@1.0.5"];
+        std::fs::write(
+            &lockfile,
+            with_entry(json!({ "version": "1.0.5", "resolved": address, "integrity": integrity })),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&modules).unwrap();
+        quiet(&frozen());
+        assert_eq!(loads(), ["registry"; 2], "{linker}");
+        std::fs::write(&lockfile, &right).unwrap();
+        linked_by_the_older_version();
+        warns(&project.nub_outside_ci(&["install"]), "node_modules");
+        assert_eq!(loads(), ["member"; 2], "{linker}");
+        assert_eq!(locked(), right, "{linker}");
+        quiet(&project.nub_outside_ci(&["install"]));
+    }
+}
+
 /// Yarn installs none of a workspace member's own peers, but it links every
 /// workspace and hoists packages to the root, so the member reaches a peer that
 /// a workspace or the lockfile provides. The install links those into the

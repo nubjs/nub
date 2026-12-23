@@ -212,8 +212,9 @@ pub struct InstallState {
     #[serde(default)]
     pub workspace_selection_recorded: bool,
     /// The install took a `--frozen-lockfile` that a plain install would update
-    /// for a local package or a Bun project's `trustedDependencies`. The next one
-    /// must not warm-skip, so that it does.
+    /// for a local package, a Bun project's `trustedDependencies` or an
+    /// [unlinked member](aube_lockfile::UnlinkedMember). The next one must not
+    /// warm-skip, so that it does.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub local_drift_accepted: bool,
     /// The checksum each `file:` tarball was installed at, keyed like
@@ -554,12 +555,12 @@ const LINKS_REVISION: u32 = 5;
 
 /// Whether a tree an older version linked is out of date: `kind` is the root
 /// lockfile's, `None` when only the members have lockfiles, and
-/// `asks_a_named_registry` says it of the project.
+/// `holds_wrong_packages` says it of the project.
 fn links_outdated(
     project_dir: &Path,
     kind: Option<aube_lockfile::LockfileKind>,
     layout: &InstallLayoutState,
-    asks_a_named_registry: impl FnOnce() -> bool,
+    holds_wrong_packages: impl FnOnce() -> bool,
 ) -> bool {
     let revision = layout.links_revision;
     // 1: every format that leaves out peer contexts goes through one peer
@@ -574,8 +575,8 @@ fn links_outdated(
         return true;
     }
     // 5: a package that the project asks a named registry for could be the
-    // configured registry's.
-    if revision < 5 && asks_a_named_registry() {
+    // configured registry's, and a member of an npm workspace a package.
+    if revision < 5 && holds_wrong_packages() {
         return true;
     }
     // 2: a package in the shared store is linked to the optional peers it
@@ -603,6 +604,47 @@ fn names_a_registry(lockfile: &str, registries: &BTreeMap<String, String>) -> bo
         let scheme = value.trim_start_matches(['\'', '"']).split_once(':');
         scheme.is_some_and(|(name, _)| registries.contains_key(name))
     })
+}
+
+/// The members of an npm workspace for which a tree linked before revision 5
+/// holds a registry's package of the same name and version.
+pub(crate) fn members_installed_as_packages(
+    project_dir: &Path,
+) -> BTreeSet<aube_lockfile::UnlinkedMember> {
+    let (_, state_path) = resolve_paths(project_dir);
+    let linked_before = read_or_migrate_fresh_state(&state_path)
+        .and_then(|state| state.layout)
+        .is_some_and(|layout| layout.links_revision < 5);
+    if !linked_before || npm_lockfile(project_dir).is_none() {
+        return BTreeSet::new();
+    }
+    let members = aube_workspace::find_workspace_packages(project_dir).unwrap_or_default();
+    if members.is_empty() {
+        return BTreeSet::new();
+    }
+    let installed = read_state_package_content_hashes(project_dir).unwrap_or_default();
+    let installed: BTreeSet<&str> = installed
+        .keys()
+        .map(|key| key.split('(').next().unwrap_or(key))
+        .collect();
+    let member = |dir: &PathBuf| {
+        let manifest = aube_manifest::PackageJson::from_path(&dir.join("package.json")).ok()?;
+        let member = aube_lockfile::UnlinkedMember {
+            name: manifest.name?,
+            version: manifest.version.unwrap_or_else(|| "0.0.0".to_string()),
+            dir: relative_path_or_original(dir, project_dir),
+        };
+        let key = format!("{}@{}", member.name, member.version);
+        installed.contains(key.as_str()).then_some(member)
+    };
+    members.iter().filter_map(member).collect()
+}
+
+/// The project's lockfile when it is npm's.
+fn npm_lockfile(project_dir: &Path) -> Option<PathBuf> {
+    use aube_lockfile::LockfileKind;
+    let (path, kind) = aube_lockfile::lockfile_to_read(project_dir)?;
+    matches!(kind, LockfileKind::Npm | LockfileKind::NpmShrinkwrap).then_some(path)
 }
 
 /// Whether the installed packages live in the shared store, read from the
@@ -635,7 +677,7 @@ fn outdated_links_lockfile(
             asks_a_named_registry(
                 project_dir,
                 lockfile.as_ref().map(|(path, _)| path.as_path()),
-            )
+            ) || !members_installed_as_packages(project_dir).is_empty()
         },
     )
     .then(|| {
@@ -760,6 +802,16 @@ fn check_needs_install_compute(
         return Some(format!(
             "node_modules was linked from {linked_from} by an older version"
         ));
+    }
+    // Only an install writes the lockfile again. One that links such a member and
+    // leaves the lockfile alone records it as `local_drift_accepted`.
+    if cli_flags.is_some()
+        && let Some(layout) = &state.layout
+        && layout.links_revision < 5
+        && let Some(path) = npm_lockfile(project_dir)
+        && aube_lockfile::npm::unlinked_members(&path).is_ok_and(|members| !members.is_empty())
+    {
+        return Some("the lockfile has a workspace member as a registry package".into());
     }
     let (lockfile_name, lockfile_path) = active_lockfile(project_dir);
     let mut lockfile_missing = false;
