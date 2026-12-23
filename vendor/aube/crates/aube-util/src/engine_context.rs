@@ -325,6 +325,11 @@ pub struct EngineContext {
     /// embedder mirroring a pnpm 9 or 10 incumbent sets it `false`.
     pub ignored_pnpmfile_keeps_checksum: bool,
 
+    /// Whether a `pnpm-lock.yaml` names a patch's file beside its hash, as pnpm 9
+    /// and 10 write and require it. pnpm 11 reads that and writes the hash alone;
+    /// an embedder mirroring it sets it `false`.
+    pub patches_record_path: bool,
+
     /// Whether `pnpmfileChecksum` covers a project pnpmfile that is also the
     /// global one, as pnpm 11 does. pnpm 10 loads such a file once, as the
     /// global, and leaves it out; an embedder mirroring a pnpm 9 or 10
@@ -686,6 +691,7 @@ impl Default for EngineContext {
             records_ssh_git_remote: true,
             declared_pnpm: None,
             ignored_pnpmfile_keeps_checksum: true,
+            patches_record_path: true,
             global_pnpmfile_duplicate_hashed: true,
             list_covers_workspace: true,
             frozen_accepts_local_drift: false,

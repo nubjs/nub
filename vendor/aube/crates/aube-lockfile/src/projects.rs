@@ -250,6 +250,8 @@ impl LockfileGraph {
         let projects = LockfileGraph {
             importers: std::mem::take(&mut self.importers),
             packages: std::mem::take(&mut self.packages),
+            // The length of a peer suffix counts them.
+            patched_dependency_hashes: self.patched_dependency_hashes.clone(),
             ..Default::default()
         };
         let mut together = ProjectFold::onto(self);

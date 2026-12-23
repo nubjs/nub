@@ -1626,8 +1626,8 @@ fn scope_map_from_deps(
 /// True when `s` is a single hashed peer suffix `(<32 lowercase hex>)`
 /// as emitted by [`effective_peer_suffix`] once a suffix exceeds
 /// `peersSuffixMaxLength`. The hashed form discards the textual peer
-/// set, so the propagation pass recognizes such keys and leaves them
-/// untouched (their per-peer contribution can't be recovered). A real
+/// set, so the propagation pass recognizes such keys and takes the peers
+/// from the package's edges. A real
 /// peer segment always contains `@`, so the all-hex check can't
 /// false-positive on a `(name@version)` group.
 pub(crate) fn is_hashed_peer_suffix(s: &str) -> bool {
@@ -1965,6 +1965,23 @@ impl PeerSegment {
     }
 }
 
+/// A key, or a segment of one, as the graph spells it, and with the patch hashes
+/// that pnpm has in it.
+#[derive(Clone)]
+struct PropagatedKey {
+    plain: String,
+    patched: String,
+}
+
+impl PropagatedKey {
+    fn unpatched(key: String) -> Self {
+        Self {
+            patched: key.clone(),
+            plain: key,
+        }
+    }
+}
+
 /// Walk the resolved graph from each node and accumulate the union of
 /// peer-suffix segments contributed by self + every reachable
 /// descendant — for *every* node, regardless of whether it declares
@@ -2193,15 +2210,11 @@ fn propagate_peer_suffixes_to_ancestors(
     // segments, so when a package's cumulative is identical to its
     // self set the rewrite is a no-op and we skip it.
     //
-    // Hashed-suffix keys (`name@version(<short-hash>)`, produced when a
-    // package's own peer suffix exceeded `peersSuffixMaxLength`) are
-    // left untouched: pnpm's parity gap in that regime is bounded by the
-    // hash collision space. Under `dedupe-peers` they are rewritten, since
-    // the shorter suffix may well fit.
-    //
-    // If the propagated suffix itself exceeds the cap, hash it the
-    // same way `visit_peer_context` does for self suffixes — keeps
-    // dep_path keys bounded across the whole graph.
+    // A suffix over `peersSuffixMaxLength` is replaced by its hash here, for
+    // this is where it is whole. A hash that `visit_peer_context` put on a
+    // package stands for its own peers alone, so it is made anew. pnpm measures
+    // and hashes the suffix with the patch hashes of the packages it names; the
+    // graph's keys leave those out, so each key is spelled both ways.
     //
     // A segment naming another package is that package's own propagated
     // key, as pnpm builds every key bottom-up: `storybook`'s propagated
@@ -2226,32 +2239,32 @@ fn propagate_peer_suffixes_to_ancestors(
     fn propagated_key(
         key: &str,
         graph: &LockfileGraph,
+        patches: &BTreeMap<&str, &str>,
         segments_of: &BTreeMap<String, BTreeMap<String, PeerSegment>>,
         options: &PeerContextOptions,
         on_cycle: &BTreeSet<String>,
-        memo: &mut BTreeMap<String, String>,
-    ) -> String {
+        memo: &mut BTreeMap<String, PropagatedKey>,
+    ) -> PropagatedKey {
         if let Some(done) = memo.get(key) {
             return done.clone();
         }
         let (Some(pkg), Some(segments)) = (graph.packages.get(key), segments_of.get(key)) else {
-            return key.to_string();
+            return PropagatedKey::unpatched(key.to_string());
         };
         let canonical = canonical_tail(key);
         if pkg
             .local_source
             .as_ref()
             .is_some_and(|s| s.is_globally_shareable())
-            || (is_hashed_peer_suffix(&key[canonical.len()..]) && !options.dedupe_peers)
         {
-            return key.to_string();
+            return PropagatedKey::unpatched(key.to_string());
         }
-        let suffix = join_peer_segments(segments.values().map(|seg| {
+        let named = segments.values().map(|seg| {
             if options.dedupe_peers {
-                return seg.without_nested(graph);
+                return PropagatedKey::unpatched(seg.without_nested(graph));
             }
             let Some(provider) = &seg.provider else {
-                return seg.text.clone();
+                return PropagatedKey::unpatched(seg.text.clone());
             };
             // A package on a peer cycle is named without its own peers in
             // every key that names it: pnpm settles each dep path on a cycle to
@@ -2261,19 +2274,44 @@ fn propagate_peer_suffixes_to_ancestors(
             // contextualized keys: two contexts of one `name@version` on an
             // acyclic chain both expand.
             if on_cycle.contains(provider) {
-                return seg.without_nested(graph);
+                return PropagatedKey::unpatched(seg.without_nested(graph));
             }
-            let peer_key = propagated_key(provider, graph, segments_of, options, on_cycle, memo);
+            let peer = propagated_key(
+                provider,
+                graph,
+                patches,
+                segments_of,
+                options,
+                on_cycle,
+                memo,
+            );
             // pnpm names the package, not the alias it is installed under.
-            let renamed = graph.packages.get(provider).and_then(|peer| {
-                let name = peer.alias_of.as_ref()?;
-                let version = peer_key.strip_prefix(&peer.name)?;
-                Some(format!("({name}{version})"))
-            });
-            renamed.unwrap_or_else(|| format!("({peer_key})"))
-        }));
-        let effective_suffix = effective_peer_suffix(&suffix, options.peers_suffix_max_length);
-        let new_key = format!("{canonical}{effective_suffix}");
+            let segment = |peer_key: String| {
+                let renamed = graph.packages.get(provider).and_then(|peer| {
+                    let name = peer.alias_of.as_ref()?;
+                    let version = peer_key.strip_prefix(&peer.name)?;
+                    Some(format!("({name}{version})"))
+                });
+                renamed.unwrap_or_else(|| format!("({peer_key})"))
+            };
+            PropagatedKey {
+                plain: segment(peer.plain),
+                patched: segment(peer.patched),
+            }
+        });
+        let (plain, patched): (Vec<_>, Vec<_>) = named.map(|it| (it.plain, it.patched)).unzip();
+        let whole = join_peer_segments(patched.into_iter());
+        let patched_suffix = effective_peer_suffix(&whole, options.peers_suffix_max_length);
+        let suffix = if patched_suffix == whole {
+            join_peer_segments(plain.into_iter())
+        } else {
+            patched_suffix.clone()
+        };
+        let patch = patches.get(key).map(|hash| format!("(patch_hash={hash})"));
+        let new_key = PropagatedKey {
+            plain: format!("{canonical}{suffix}"),
+            patched: format!("{canonical}{}{patched_suffix}", patch.unwrap_or_default()),
+        };
         memo.insert(key.to_string(), new_key.clone());
         new_key
     }
@@ -2304,10 +2342,21 @@ fn propagate_peer_suffixes_to_ancestors(
         .map(|(key, _)| key.clone())
         .collect();
     let segments_of = with_cyclic_peer_contexts(&graph, &pkg_keys, &cumulative, &on_cycle);
+    // Whoever records the patches on the finished graph reports a bad selector.
+    let patches = aube_lockfile::patch_groups::patch_hashes(&graph).unwrap_or_default();
     let mut rewrite: BTreeMap<String, String> = BTreeMap::new();
-    let mut memo: BTreeMap<String, String> = BTreeMap::new();
+    let mut memo: BTreeMap<String, PropagatedKey> = BTreeMap::new();
     for key in &pkg_keys {
-        let new_key = propagated_key(key, &graph, &segments_of, options, &on_cycle, &mut memo);
+        let new_key = propagated_key(
+            key,
+            &graph,
+            &patches,
+            &segments_of,
+            options,
+            &on_cycle,
+            &mut memo,
+        )
+        .plain;
         if new_key != *key {
             rewrite.insert(key.clone(), new_key);
         }
@@ -2688,11 +2737,11 @@ fn visit_peer_context<'g>(
         };
         format!("({n}@{display_v})")
     }));
-    // pnpm's `peersSuffixMaxLength`: when the suffix body exceeds the
-    // cap, `effective_peer_suffix` replaces the whole suffix with a
-    // parenthesized short hash `(<hash>)` so the lockfile key stays
-    // bounded and byte-compatible with pnpm's `createPeerDepGraphHash`.
-    let effective_suffix = effective_peer_suffix(&suffix, options.peers_suffix_max_length);
+    // This only bounds the keys while the passes run, so a shorter
+    // `peersSuffixMaxLength` waits for `propagate_peer_suffixes_to_ancestors`:
+    // a hash doesn't show the cycle that `cycles_back` looks for.
+    let max_length = options.peers_suffix_max_length.max(1000);
+    let effective_suffix = effective_peer_suffix(&suffix, max_length);
     let contextualized = format!("{canonical_base}{effective_suffix}");
 
     if out_packages.contains_key(&contextualized) || visiting.contains(&contextualized) {

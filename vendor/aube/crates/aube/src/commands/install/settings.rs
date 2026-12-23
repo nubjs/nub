@@ -1364,6 +1364,8 @@ pub(crate) fn configure_resolver(
     let auto_install_peers = resolve_auto_install_peers(settings_ctx);
     let exclude_links_from_lockfile = resolve_exclude_links_from_lockfile(settings_ctx);
     let peers_suffix_max_length = resolve_peers_suffix_max_length(settings_ctx);
+    // A patch that can't be read is reported when the graph gets its patches.
+    let (_, patch_hashes) = crate::patches::effective_patch_config(cwd).unwrap_or_default();
     let dedupe_peer_dependents = resolve_dedupe_peer_dependents(settings_ctx);
     let dedupe_peers = resolve_dedupe_peers(settings_ctx);
     let resolve_peers_from_workspace_root_opt = resolve_peers_from_workspace_root(settings_ctx);
@@ -1477,6 +1479,7 @@ pub(crate) fn configure_resolver(
                 .is_some_and(aube_lockfile::LockfileKind::records_optional_importer_peers),
         )
         .with_peers_suffix_max_length(peers_suffix_max_length)
+        .with_patch_hashes(patch_hashes)
         .with_exclude_links_from_lockfile(exclude_links_from_lockfile)
         .with_dedupe_peer_dependents(dedupe_peer_dependents)
         .with_dedupe_peers(dedupe_peers)

@@ -8811,6 +8811,96 @@ fn an_update_that_a_patch_refuses_changes_no_file() {
     }
 }
 
+/// The hash of a patched package goes wherever its peers are spelled out, in the
+/// suffix of what has it as a peer too, and the entry has the shape that the
+/// project's pnpm writes.
+#[test]
+fn a_patched_peer_is_recorded_as_the_projects_pnpm_records_it() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "core@1.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "dom@1.0.0",
+            peers: &["core@1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "form@1.0.0",
+            peers: &["dom@1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "page@1.0.0",
+            peers: &["screen@1.0.0"],
+            ..Default::default()
+        },
+    ]);
+    for manager in ["pnpm@10.34.10", "pnpm@11.29.1", "pnpm@12.30.1"] {
+        let project = registry.project();
+        let root = json!({ "name": "root", "private": true, "packageManager": manager,
+            "dependencies": { "core": "1.0.0", "dom": "1.0.0", "form": "1.0.0",
+                "page": "1.0.0", "screen": "npm:dom@1.0.0" } });
+        project.write("package.json", &root.to_string());
+        project.write(
+            "pnpm-workspace.yaml",
+            "patchedDependencies:\n  dom@1.0.0: patches/dom.patch\n",
+        );
+        project.write(
+            "patches/dom.patch",
+            "--- /dev/null\n+++ b/patched.txt\n@@ -0,0 +1 @@\n+patched\n",
+        );
+        project.nub(&["install"]);
+
+        let lockfile = project.read("pnpm-lock.yaml");
+        let (_, rest) = lockfile.split_once("(patch_hash=").unwrap();
+        let hash = rest.split(')').next().unwrap();
+        let dom = format!("dom@1.0.0(patch_hash={hash})(core@1.0.0)");
+        for package in ["form", "page"] {
+            assert!(
+                lockfile.contains(&format!("  {package}@1.0.0({dom}):")),
+                "{manager}:\n{lockfile}"
+            );
+        }
+        assert!(
+            !lockfile.contains("dom@1.0.0(core"),
+            "{manager}:\n{lockfile}"
+        );
+        let entry = match manager {
+            "pnpm@10.34.10" => {
+                format!("  dom@1.0.0:\n    hash: {hash}\n    path: patches/dom.patch")
+            }
+            _ => format!("  dom@1.0.0: {hash}\n"),
+        };
+        assert!(
+            lockfile.contains(&format!("patchedDependencies:\n{entry}")),
+            "{manager}:\n{lockfile}"
+        );
+        project.nub(&["install", "--frozen-lockfile"]);
+
+        // pnpm replaces a suffix over the limit by its hash, with the patch hash in
+        // both. `dom@1.0.0(core@1.0.0)` alone would fit.
+        let yaml = project.read("pnpm-workspace.yaml") + "peersSuffixMaxLength: 90\n";
+        for shared in [true, false] {
+            let yaml = format!("{yaml}sharedWorkspaceLockfile: {shared}\n");
+            project.write("pnpm-workspace.yaml", &yaml);
+            std::fs::remove_file(project.dir.join("pnpm-lock.yaml")).unwrap();
+            project.nub_outside_ci(&["install"]);
+            let lockfile = project.read("pnpm-lock.yaml");
+            for package in ["form", "page"] {
+                assert!(
+                    lockfile.contains(&format!(
+                        "  {package}@1.0.0(e1d8f2ed7a511e76519265aca4625dfa):"
+                    )),
+                    "{manager}, one lockfile for all: {shared}\n{lockfile}"
+                );
+            }
+            project.nub(&["install", "--frozen-lockfile"]);
+        }
+    }
+}
+
 #[test]
 fn an_update_leaves_what_the_project_ignores_by_pattern() {
     let registry = two_releases_of_each();

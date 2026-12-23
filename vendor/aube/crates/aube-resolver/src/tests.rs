@@ -7439,6 +7439,111 @@ fn peer_suffix_is_hashed_when_exceeding_cap() {
     );
 }
 
+// The keys that pnpm 10.34.4, 11.29.1 and 12.30.1 write under a short
+// `peersSuffixMaxLength`. They measure and hash the whole suffix: with the peers
+// that come up from a dependency (`both` depends on `form`), a peer on a cycle
+// without its own peers, and the patch hash of a patched peer.
+#[test]
+fn a_long_suffix_is_hashed_as_pnpm_hashes_it() {
+    let any = |names: &[&'static str]| names.iter().map(|n| (*n, "*")).collect::<Vec<_>>();
+    let graph = root_graph(
+        vec![
+            mk_locked("react", "19.0.0", &[], &[]),
+            mk_locked("dom", "1.0.0", &[], &[]),
+            mk_locked("form", "1.0.0", &[], &any(&["dom"])),
+            mk_locked("both", "1.0.0", &[("form", "1.0.0")], &any(&["react"])),
+            mk_locked("loop-a", "1.0.0", &[], &any(&["loop-b"])),
+            mk_locked("loop-b", "1.0.0", &[], &any(&["loop-a"])),
+            mk_locked("usesloop", "1.0.0", &[], &any(&["loop-a"])),
+        ],
+        &[
+            ("react", "19.0.0"),
+            ("dom", "1.0.0"),
+            ("both", "1.0.0"),
+            ("loop-a", "1.0.0"),
+            ("loop-b", "1.0.0"),
+            ("usesloop", "1.0.0"),
+        ],
+    );
+    let patch = "3f606e201d91d1fafbe9196b57055918b97c66c3e7beab9cd1860aa26d17492e";
+    let short_loop = [
+        "loop-a@1.0.0(loop-b@1.0.0)",
+        "loop-b@1.0.0(loop-a@1.0.0)",
+        "usesloop@1.0.0(loop-a@1.0.0)",
+    ];
+    for (max_length, patched, expected) in [
+        (
+            20,
+            false,
+            [
+                "both@1.0.0(bad21fdda0939413b2beebee8062632c)",
+                "form@1.0.0(dom@1.0.0)",
+            ],
+        ),
+        (
+            5,
+            false,
+            [
+                "both@1.0.0(bad21fdda0939413b2beebee8062632c)",
+                "form@1.0.0(4752a8ab70d47ba937e9c52de6bd243b)",
+            ],
+        ),
+        (
+            20,
+            true,
+            [
+                "both@1.0.0(b6d6d3467c439063564dbea93b037bec)",
+                "form@1.0.0(9e3b9d5cee0ff9ed1557dc79e8c30f7d)",
+            ],
+        ),
+        // `dom@1.0.0(patch_hash=…)` has 86 characters. The graph's keys leave the
+        // hash out; the writer puts it in.
+        (
+            85,
+            true,
+            [
+                "both@1.0.0(b6d6d3467c439063564dbea93b037bec)",
+                "form@1.0.0(9e3b9d5cee0ff9ed1557dc79e8c30f7d)",
+            ],
+        ),
+        (
+            86,
+            true,
+            [
+                "both@1.0.0(b6d6d3467c439063564dbea93b037bec)",
+                "form@1.0.0(dom@1.0.0)",
+            ],
+        ),
+    ] {
+        let mut graph = graph.clone();
+        if patched {
+            let hashes = &mut graph.patched_dependency_hashes;
+            hashes.insert("dom@1.0.0".to_string(), patch.to_string());
+        }
+        let options = PeerContextOptions {
+            peers_suffix_max_length: max_length,
+            ..PeerContextOptions::default()
+        };
+        let out = apply_peer_contexts(graph, &options).expect("test graph should converge");
+        let on_a_cycle = match max_length {
+            5 => [
+                "loop-a@1.0.0(4773b226db72a89b85d0e52302078a1e)",
+                "loop-b@1.0.0(a8464c1eedb1da6f9dbdd57d574e0e98)",
+                "usesloop@1.0.0(a8464c1eedb1da6f9dbdd57d574e0e98)",
+            ],
+            _ => short_loop,
+        };
+        let keys: Vec<_> = out
+            .packages
+            .keys()
+            .filter(|key| key.contains('('))
+            .collect();
+        let expected: Vec<_> = expected.into_iter().chain(on_a_cycle).collect();
+        assert_eq!(keys, expected, "{max_length}, patched: {patched}");
+        assert_edges_resolve(&out);
+    }
+}
+
 // Default cap leaves the nested form byte-identical to pre-cap output.
 // Regression guard: the wiring must not change behavior when the cap
 // isn't hit — which is the overwhelmingly common case.

@@ -23,6 +23,7 @@ use std::collections::BTreeMap;
 use aube_manifest::PackageJson;
 use serde_json::{Map, Value};
 
+use super::dep_path::remove_suffix;
 use crate::{Error, LockfileGraph, LockfileSettings};
 
 /// pnpm's own `LOCKFILE_VERSION` for the v9 schema, mirrored here so the
@@ -254,16 +255,6 @@ fn revert_importers(root: &mut Map<String, Value>) {
             importer.insert(block.to_string(), Value::Object(flat));
         }
         importer.insert("specifiers".to_string(), Value::Object(specifiers));
-    }
-}
-
-/// pnpm's `removeSuffix`: a dep path's identity ends at the first
-/// top-level `(`, whether that opens a `(patch_hash=…)` marker or a
-/// peer-suffix segment.
-fn remove_suffix(dep_path: &str) -> &str {
-    match dep_path.find('(') {
-        Some(i) => &dep_path[..i],
-        None => dep_path,
     }
 }
 

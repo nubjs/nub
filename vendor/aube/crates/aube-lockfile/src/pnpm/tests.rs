@@ -5208,6 +5208,156 @@ snapshots:
     );
 }
 
+/// pnpm repeats a peer's whole dep path in the suffix of what it was resolved
+/// with, the patch hash included, and refuses a frozen install without it. A
+/// peer that a cycle cut down to `name@version` carries none.
+#[test]
+fn pnpm_patch_hash_decorates_every_peer_reference() {
+    let hash = "2751a3a2f303ad21752038085e2b8c5f98ecff61a2e4ebbd43506a941725be80";
+    let dom = format!("dom@1.0.0(patch_hash={hash})(react@19.0.0)");
+    let git = "git-dom@https://codeload.github.com/acme/git-dom/tar.gz/4a6d2f1b7c3e8d905162738495a6b7c8d9e0f1a2";
+    let kit = format!("@acme/kit@file:packages/kit({dom})");
+    let yaml = format!(
+        r#"lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+patchedDependencies:
+  dom@1.0.0:
+    hash: {hash}
+  loop-a@1.0.0:
+    hash: {hash}
+
+importers:
+
+  .:
+    dependencies:
+      '@acme/kit':
+        specifier: file:packages/kit
+        version: file:packages/kit({dom})
+      dom:
+        specifier: 1.0.0
+        version: 1.0.0(patch_hash={hash})(react@19.0.0)
+      form:
+        specifier: 1.0.0
+        version: 1.0.0({dom})({git})
+      loop-a:
+        specifier: 1.0.0
+        version: 1.0.0(patch_hash={hash})(loop-b@1.0.0)
+      page:
+        specifier: 1.0.0
+        version: 1.0.0(form@1.0.0({dom})({git}))
+      panel:
+        specifier: 1.0.0
+        version: 1.0.0({kit})
+
+packages:
+
+  '@acme/kit@file:packages/kit':
+    resolution: {{directory: packages/kit, type: directory}}
+    peerDependencies:
+      dom: '*'
+
+  dom@1.0.0:
+    resolution: {{integrity: sha512-dom}}
+    peerDependencies:
+      react: '*'
+
+  form@1.0.0:
+    resolution: {{integrity: sha512-form}}
+    peerDependencies:
+      dom: '*'
+      git-dom: '*'
+
+  {git}:
+    resolution: {{gitHosted: true, integrity: sha512-git, tarball: {tarball}}}
+    version: 1.0.0
+
+  loop-a@1.0.0:
+    resolution: {{integrity: sha512-a}}
+    peerDependencies:
+      loop-b: '*'
+
+  loop-b@1.0.0:
+    resolution: {{integrity: sha512-b}}
+    peerDependencies:
+      loop-a: '*'
+
+  page@1.0.0:
+    resolution: {{integrity: sha512-page}}
+    peerDependencies:
+      form: '*'
+
+  panel@1.0.0:
+    resolution: {{integrity: sha512-panel}}
+    peerDependencies:
+      '@acme/kit': '*'
+
+  react@19.0.0:
+    resolution: {{integrity: sha512-react}}
+
+snapshots:
+
+  '{kit}':
+    dependencies:
+      dom: 1.0.0(patch_hash={hash})(react@19.0.0)
+
+  dom@1.0.0(patch_hash={hash})(react@19.0.0):
+    dependencies:
+      react: 19.0.0
+
+  form@1.0.0({dom})({git}):
+    dependencies:
+      dom: 1.0.0(patch_hash={hash})(react@19.0.0)
+      git-dom: {tarball}
+
+  {git}: {{}}
+
+  loop-a@1.0.0(patch_hash={hash})(loop-b@1.0.0):
+    dependencies:
+      loop-b: 1.0.0(loop-a@1.0.0)
+
+  loop-b@1.0.0(loop-a@1.0.0):
+    dependencies:
+      loop-a: 1.0.0(patch_hash={hash})(loop-b@1.0.0)
+
+  page@1.0.0(form@1.0.0({dom})({git})):
+    dependencies:
+      form: 1.0.0({dom})({git})
+
+  panel@1.0.0({kit}):
+    dependencies:
+      '@acme/kit': file:packages/kit({dom})
+
+  react@19.0.0: {{}}
+"#,
+        tarball = &git["git-dom@".len()..],
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pnpm-lock.yaml");
+    std::fs::write(&path, &yaml).unwrap();
+    let graph = parse(&path).unwrap();
+    assert!(graph.packages.keys().all(|key| !key.contains("patch_hash")));
+    let manifest = PackageJson {
+        dependencies: [
+            ("@acme/kit", "file:packages/kit"),
+            ("dom", "1.0.0"),
+            ("form", "1.0.0"),
+            ("loop-a", "1.0.0"),
+            ("page", "1.0.0"),
+            ("panel", "1.0.0"),
+        ]
+        .map(|(name, spec)| (name.to_string(), spec.to_string()))
+        .into(),
+        ..Default::default()
+    };
+    write(&path, &graph, &manifest).unwrap();
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(written, yaml, "{written}");
+}
+
 #[test]
 fn write_pnpm_lockfile_uses_native_alias_shape() {
     let dir = tempfile::tempdir().unwrap();
