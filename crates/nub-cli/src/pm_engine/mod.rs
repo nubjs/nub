@@ -1821,6 +1821,11 @@ fn predates_pnpm_11_28_7(version: &str) -> bool {
     )
 }
 
+/// Whether an exact Bun pin is older than 1.4.
+fn predates_bun_1_4(version: &str) -> bool {
+    node_semver::Version::parse(version).is_ok_and(|bun| (bun.major, bun.minor) < (1, 4))
+}
+
 /// How the exact pnpm pin `version` selects among overlapping overrides, or
 /// `None` for a range, which pins no one release.
 fn override_selections_of(version: &str) -> Option<&'static [OverrideSelection]> {
@@ -2720,6 +2725,13 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         }
         _ => bun_config::BunfigNpmrcEntries::default(),
     };
+    // Bun 1.4 turned the order around: every `bunfig.toml` outranks every
+    // `.npmrc`, the project's included. Only an exact older pin has it the old way.
+    let bunfig_wins = read_bun_config_for_surface(&surface)
+        && !cwd
+            .as_deref()
+            .and_then(|cwd| nub_core::pm::resolve::declared_pm_version(cwd, "bun"))
+            .is_some_and(|version| predates_bun_1_4(&version));
     let read_manifest_root_config = matches!(surface, ConfigSurface::NubIdentity(_));
     let pnpmfile_default_enabled = matches!(surface, ConfigSurface::PnpmOrFresh);
     // Honor Bun's `BUN_CONFIG_REGISTRY` / `BUN_CONFIG_TOKEN` only under a Bun
@@ -2773,6 +2785,7 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         c.pnpmfile_default_enabled = pnpmfile_default_enabled;
         c.synthetic_user_npmrc_entries = bunfig.user;
         c.synthetic_project_npmrc_entries = bunfig.project;
+        c.synthetic_npmrc_wins = bunfig_wins;
         c.npm_save_prefix_on_bare_exact = npm_save_prefix_on_bare_exact;
         // pnpm's `namedRegistries` alias routing is a pnpm-compat surface, so it
         // engages under the same posture as the pnpm-branded config reads

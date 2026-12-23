@@ -75,6 +75,8 @@ Run `bun install --save-text-lockfile` once to migrate.
 
 Nub reads the install settings from the project `bunfig.toml` and the global `.bunfig.toml` in `XDG_CONFIG_HOME`, or `HOME` when that is unset. Project config wins.
 
+Their registries and credentials outrank every `.npmrc`, except in a project pinned to Bun older than 1.4, where `.npmrc` wins.
+
 - `[install].registry` — a URL string, or a `{ url, token, username, password }` object
 - `[install.scopes]` — scoped registries, in either form
 - `[install].cafile`, `[install].ca` — the same TLS trust as the `.npmrc` `cafile` and `ca` keys
