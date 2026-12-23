@@ -1,5 +1,6 @@
 use crate::semver_util::version_satisfies;
 use crate::{CatalogDetails, Error, Resolver};
+use aube_manifest::catalogs::catalog_range;
 use std::collections::BTreeMap;
 
 impl Resolver {
@@ -17,17 +18,11 @@ impl Resolver {
         task_name: &str,
         spec: &str,
     ) -> Result<Option<(String, String)>, Error> {
-        let Some(catalog_name) = spec.strip_prefix("catalog:").map(|n| {
-            if n.is_empty() {
-                "default".to_string()
-            } else {
-                n.to_string()
-            }
-        }) else {
+        let Some(catalog_name) = aube_util::pkg::catalog_name(spec).map(str::to_string) else {
             return Ok(None);
         };
         match self.catalogs.get(&catalog_name) {
-            Some(catalog) => match catalog.get(task_name) {
+            Some(catalog) => match catalog_range(spec, task_name, &self.catalogs) {
                 Some(real_range) => {
                     // Catch `catalog:` pointing at another `catalog:`
                     // value. Before this guard, the rewrite ran once
@@ -54,10 +49,10 @@ impl Resolver {
                                  reference, catalogs cannot chain)"
                             ),
                             available: Vec::new(),
-                            chained_value: Some(real_range.clone()),
+                            chained_value: Some(real_range.to_string()),
                         })));
                     }
-                    Ok(Some((catalog_name, real_range.clone())))
+                    Ok(Some((catalog_name, real_range.to_string())))
                 }
                 None => Err(Error::UnknownCatalogEntry(Box::new(CatalogDetails {
                     name: task_name.to_string(),
