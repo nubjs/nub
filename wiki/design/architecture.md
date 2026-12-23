@@ -131,6 +131,12 @@ A script that starts something with `&` ends right away, while Nub still reads t
 
 If Ctrl+C killed the program, Nub dies of SIGINT too instead of exiting with 130. A shell ends its loop or script only when the command died of the signal.
 
+### The files a program gets on macOS
+
+A program gets the files Nub was started with and none of Nub's own. macOS opens a pipe first and marks it as not inherited second, so a program that another thread starts in between would keep it.
+
+Whatever reads that pipe would then wait until the program ends, and a daemon that a lifecycle script leaves running may never end. [[crates/nub-given-files/src/lib.rs#only]] marks everything else in the new process, just before it becomes the program. `nub run` and the package manager both start programs through it. Linux and Windows have no such gap.
+
 ## Turning it off
 
 Both `--node` and a truthy `NODE_COMPAT` disable runtime augmentation — no hooks, no preload, no injected flags, no path shim. They compose, and they differ in reach.

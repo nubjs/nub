@@ -1017,6 +1017,7 @@ dependencies = [
  "hex",
  "libc",
  "liblzma",
+ "nub-given-files",
  "nub-host-guard",
  "num_cpus",
  "regex",
@@ -1034,6 +1035,13 @@ dependencies = [
  "tracing",
  "windows-sys 0.61.2",
  "zip",
+]
+
+[[package]]
+name = "nub-given-files"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

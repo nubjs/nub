@@ -252,11 +252,7 @@ impl ChildGuard {
     }
 }
 
-/// Call before nub opens files of its own ([`super::unix_child::given_files`]).
-#[cfg(target_os = "macos")]
-pub fn remember_given_files() {
-    super::unix_child::given_files();
-}
+pub use nub_given_files::remember as remember_given_files;
 
 /// `cmd.status()` for a program nub runs for the user, so that the two act as one
 /// ([`spawn_tracked`]).
