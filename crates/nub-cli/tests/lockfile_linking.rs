@@ -46,6 +46,13 @@ struct Package {
     /// What the registry has on who published it: `publisher`, `provenance` and
     /// `approver`.
     evidence: &'static [&'static str],
+    /// Its `package.json` starts with a byte order mark.
+    marked: bool,
+}
+
+/// `text` as Windows PowerShell and some Windows editors write it.
+fn marked(text: &str) -> String {
+    format!("\u{feff}{text}")
 }
 
 /// A publish time that no limit is short enough for.
@@ -125,7 +132,9 @@ impl Registry {
                 manifest["scripts"] = json!({ "postinstall": "node build.js" });
                 std::fs::write(src.join("build.js"), pkg.postinstall).unwrap();
             }
-            std::fs::write(src.join("package.json"), manifest.to_string()).unwrap();
+            let text = manifest.to_string();
+            let text = if pkg.marked { marked(&text) } else { text };
+            std::fs::write(src.join("package.json"), text).unwrap();
             std::fs::write(src.join("index.js"), pkg.source).unwrap();
             let status = Command::new("tar")
                 .args(["-czf", "package.tgz", "package"])
@@ -9995,6 +10004,7 @@ fn an_update_leaves_what_the_project_ignores_by_pattern() {
     project.nub(&["update"]);
     assert_eq!(project.load("direct"), "1.1.0,1.0.0");
 }
+
 /// The registry stays with the dependency, like its section: another version comes
 /// from the same place unless the command names another.
 #[test]
@@ -11231,4 +11241,107 @@ fn a_switch_in_an_unlisted_project_stays_there() {
     );
     x.nub(&["install", "--frozen-lockfile"]);
     assert_eq!(x.load("leaf"), "x");
+}
+
+/// npm, pnpm, Yarn and Bun read past a byte order mark at the start of any
+/// `package.json`, and write the file back without one when they edit it.
+#[test]
+fn a_byte_order_mark_is_no_part_of_a_package_json() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "dep@1.0.0",
+            dependencies: &["other@1.0.0"],
+            source: "module.exports = 'dep with ' + require('other');",
+            runs: true,
+            marked: true,
+            ..Default::default()
+        },
+        Package {
+            spec: "other@1.0.0",
+            source: "module.exports = 'other';",
+            ..Default::default()
+        },
+    ]);
+    let lockfiles = [
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "bun.lock",
+        "nub.lock",
+    ];
+    for (manager, lockfile) in [
+        ("npm@11.0.0", lockfiles[0]),
+        ("pnpm@11.0.0", lockfiles[1]),
+        ("bun@1.3.0", lockfiles[2]),
+        ("", lockfiles[3]),
+    ] {
+        let uses = json!({ "dependencies": { "dep": "1.0.0", "local": "file:./local" } });
+        let member = json!({ "dependencies": { "dep": "1.0.0" } });
+        let project = registry.workspace(manager, &uses, &[("member", member)]);
+        let local = json!({ "name": "local", "version": "1.0.0", "bin": "index.js",
+            "dependencies": { "other": "1.0.0" } });
+        project.write("local/package.json", &marked(&local.to_string()));
+        project.write("local/index.js", "module.exports = require('other');");
+        let manifest = marked(&project.read("package.json"));
+        project.write("package.json", &manifest);
+        let member = "packages/member/package.json";
+        project.write(member, &marked(&project.read(member)));
+
+        project.nub(&["install"]);
+        let written = lockfiles.map(|file| project.dir.join(file).exists());
+        assert_eq!(written, lockfiles.map(|file| file == lockfile), "{manager}");
+        if !manager.is_empty() {
+            assert_eq!(project.read("package.json"), manifest, "{manager}");
+        }
+        assert_eq!(project.load("dep"), "dep with other", "{manager}");
+        assert_eq!(project.load("local"), "other", "{manager}");
+        assert_eq!(project.commands(), ["dep", "local"], "{manager}");
+        assert_eq!(
+            project.member("member").load("dep"),
+            "dep with other",
+            "{manager}"
+        );
+
+        for args in [
+            &["add", "-w", "other@1.0.0"][..],
+            &["remove", "-w", "other"],
+            &["pkg", "set", "description=x"],
+            &["version", "patch", "--no-git-tag-version"],
+        ] {
+            let text = project.read("package.json").replace('\u{feff}', "");
+            project.write("package.json", &marked(&text));
+            project.nub(args);
+            let edited = project.read("package.json");
+            let edited = serde_json::from_str::<Value>(&edited)
+                .unwrap_or_else(|e| panic!("{manager} {args:?} wrote {edited:?}: {e}"));
+            assert_eq!(edited["name"], "app", "{manager} {args:?}");
+        }
+        let edited: Value = serde_json::from_str(&project.read("package.json")).unwrap();
+        assert_eq!(edited["version"], "1.0.1", "{manager}");
+        assert_eq!(edited["description"], "x", "{manager}");
+        assert_eq!(edited["dependencies"], uses["dependencies"], "{manager}");
+    }
+}
+
+/// A `package.json` that is no JSON says nothing about the project's package manager,
+/// and so nothing about which lockfile to write.
+#[test]
+fn an_install_with_a_broken_package_json_writes_no_lockfile() {
+    let registry = two_releases_of_each();
+    for manager in ["npm@11.0.0", "pnpm@11.0.0"] {
+        let project = registry.project();
+        project.depend(manager, &["direct"]);
+        let broken = project.read("package.json").replace('}', ",}");
+        project.write("package.json", &broken);
+        for args in [&["install"][..], &["add", "left"]] {
+            let stderr = project.nub_fails(args);
+            assert!(
+                stderr.contains("package.json"),
+                "{manager} {args:?}: {stderr}"
+            );
+        }
+        assert_eq!(project.read("package.json"), broken, "{manager}");
+        for file in ["nub.lock", "package-lock.json", "pnpm-lock.yaml"] {
+            assert!(!project.dir.join(file).exists(), "{manager} wrote {file}");
+        }
+    }
 }

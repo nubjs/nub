@@ -482,6 +482,7 @@ dependencies = [
  "libc",
  "node-semver",
  "nub-host-guard",
+ "nub-package-json",
  "reflink-copy",
  "reqwest",
  "rustc-hash",
@@ -2790,6 +2791,7 @@ dependencies = [
  "liblzma",
  "nub-given-files",
  "nub-host-guard",
+ "nub-package-json",
  "num_cpus",
  "regex",
  "reqwest",
@@ -2838,6 +2840,15 @@ name = "nub-json-guard"
 version = "0.1.0"
 
 [[package]]
+name = "nub-package-json"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "nub-phantom-core"
 version = "0.1.0"
 dependencies = [
@@ -2852,6 +2863,7 @@ dependencies = [
 name = "nub-phantom-scan"
 version = "0.11.8"
 dependencies = [
+ "nub-package-json",
  "nub-phantom-core",
  "serde",
  "serde_json",

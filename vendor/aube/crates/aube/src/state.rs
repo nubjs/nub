@@ -385,7 +385,7 @@ impl ManifestRead {
     pub fn read(path: &Path) -> std::io::Result<(Vec<u8>, Self)> {
         let meta = FileMeta::capture(path);
         let bytes = std::fs::read(path)?;
-        let shape = serde_json::from_slice::<serde_json::Value>(&bytes)
+        let shape = aube_util::package_json::parse::<serde_json::Value>(&bytes)
             .ok()
             .map(|parsed| hex::encode(aube_util::hash::manifest_install_shape_digest(&parsed)));
         let read = Self {
@@ -1183,11 +1183,7 @@ fn package_jsons_stale(project_dir: &Path, state: &FreshnessState) -> Option<Str
         let Some(stored_shape) = state.package_json_shape_digests.get(rel) else {
             return Some(stale_reason());
         };
-        let Ok(content) = std::fs::read(&path) else {
-            return Some(stale_reason());
-        };
-        let parsed: Result<serde_json::Value, _> = serde_json::from_slice(&content);
-        let Ok(parsed) = parsed else {
+        let Ok(parsed) = aube_util::package_json::load::<serde_json::Value>(&path) else {
             return Some(stale_reason());
         };
         let current_shape = hex::encode(aube_util::hash::manifest_install_shape_digest(&parsed));
@@ -2900,14 +2896,11 @@ struct InstalledManifest {
 fn read_installed_package_manifest(
     path: &Path,
 ) -> Result<Option<InstalledManifest>, std::io::Error> {
-    let content = match std::fs::read_to_string(path) {
-        Ok(content) => content,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err),
-    };
-    let parsed = serde_json::from_str(&content)
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-    Ok(Some(parsed))
+    match aube_util::package_json::load(path) {
+        Ok(manifest) => Ok(Some(manifest)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 /// What the state records for each importer's manifest: `.` for the root,

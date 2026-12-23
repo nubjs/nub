@@ -586,6 +586,7 @@ dependencies = [
  "napi-derive",
  "nub-cache-key",
  "nub-data-formats",
+ "nub-package-json",
  "nub-phantom-core",
  "nub-tsconfig",
  "oxc",
@@ -593,6 +594,14 @@ dependencies = [
  "oxc_sourcemap",
  "oxc_traverse",
  "rustc-hash",
+ "serde_json",
+]
+
+[[package]]
+name = "nub-package-json"
+version = "0.1.0"
+dependencies = [
+ "serde",
  "serde_json",
 ]
 

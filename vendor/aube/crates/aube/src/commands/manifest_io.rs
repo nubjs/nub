@@ -41,11 +41,11 @@ pub(crate) fn update_manifest_json_object<F>(path: &Path, update: F) -> miette::
 where
     F: FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> miette::Result<()>,
 {
-    let content = std::fs::read_to_string(path)
+    let content = aube_util::package_json::read(path)
         .into_diagnostic()
         .wrap_err("failed to read package.json")?;
     let style = aube_manifest::detect_json_style(&content);
-    let mut json: serde_json::Value = serde_json::from_str(&content)
+    let mut json: serde_json::Value = aube_util::package_json::parse(&content)
         .into_diagnostic()
         .wrap_err("failed to parse package.json")?;
     let serde_json::Value::Object(obj) = &mut json else {

@@ -172,8 +172,7 @@ enum Plan {
 }
 
 fn read_manifest(dir: &Path) -> Option<Value> {
-    let raw = std::fs::read_to_string(dir.join("package.json")).ok()?;
-    serde_json::from_str(&raw).ok()
+    aube_util::package_json::load(dir.join("package.json")).ok()
 }
 
 fn plan(manifest: &Value, existing: Option<&EnvLockfile>, target: Option<&str>) -> Plan {

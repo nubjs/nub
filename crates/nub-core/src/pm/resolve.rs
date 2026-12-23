@@ -741,8 +741,7 @@ fn manifest_at(dir: &Path, project: &Project) -> Option<std::sync::Arc<serde_jso
         if dir == project.root {
             return Some(project.manifest.clone());
         }
-        let content = std::fs::read_to_string(&path).ok()?;
-        serde_json::from_str(crate::strip_utf8_bom(&content)).ok()
+        crate::package_json::load(&path).ok()
     })
 }
 
@@ -1086,15 +1085,11 @@ fn edit_manifest(
         );
     }
 
-    let raw =
-        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    // Strip a leading BOM before both format-sniffing and parsing; the rewrite
-    // is emitted BOM-free (npm/pnpm write without one), which is the desired
-    // normalization rather than round-tripping the BOM.
-    let content = crate::strip_utf8_bom(&raw);
-    let format = detect_format(content);
-    let mut manifest: serde_json::Value =
-        serde_json::from_str(content).with_context(|| format!("parsing {}", path.display()))?;
+    let content =
+        crate::package_json::read(&path).with_context(|| format!("reading {}", path.display()))?;
+    let format = detect_format(&content);
+    let mut manifest: serde_json::Value = crate::package_json::parse(&content)
+        .with_context(|| format!("parsing {}", path.display()))?;
 
     let obj = manifest
         .as_object_mut()

@@ -473,9 +473,8 @@ fn run_global(args: &ListArgs) -> miette::Result<()> {
             let manifest = super::project_modules_dir(&pkg.install_dir)
                 .join(alias)
                 .join("package.json");
-            let version = std::fs::read_to_string(&manifest)
+            let version = aube_util::package_json::load::<serde_json::Value>(&manifest)
                 .ok()
-                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
                 .and_then(|v| {
                     v.get("version")
                         .and_then(|x| x.as_str())

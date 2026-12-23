@@ -185,8 +185,7 @@ fn package_target(candidate: &str) -> Option<PackageTarget> {
     }
     let pkg_dir: PathBuf = components[..name_end].iter().collect();
     let package_json = pkg_dir.join("package.json");
-    let text = std::fs::read_to_string(&package_json).ok()?;
-    let manifest: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let manifest: serde_json::Value = nub_package_json::load(&package_json).ok()?;
     // `"exports": null` is no exports map to Node, here as there.
     if manifest
         .get("exports")
@@ -282,8 +281,7 @@ fn resolve_bare_subpath(
 /// [`resolve_bare_subpath`] in one installed package.
 fn probe_package(pkg_dir: &str, subpath: &str, preserve_symlinks: bool) -> Option<String> {
     let pkg_json = Path::new(pkg_dir).join("package.json");
-    let text = std::fs::read_to_string(&pkg_json).ok()?;
-    let manifest: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let manifest: serde_json::Value = nub_package_json::load(&pkg_json).ok()?;
     // The mere PRESENCE of the key hands the package its own subpath map. Note
     // `"exports": null` is the deliberate "export nothing" form, not an absent
     // map — so this tests presence, never truthiness.
@@ -412,10 +410,8 @@ fn package_paths(
     };
     let mut paths = Vec::new();
     for pkg_dir in pkg_dirs {
-        let manifest = std::fs::read_to_string(Path::new(&pkg_dir).join("package.json"))
-            .ok()
-            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-            .unwrap_or(serde_json::Value::Null);
+        let manifest: serde_json::Value =
+            nub_package_json::load(Path::new(&pkg_dir).join("package.json")).unwrap_or_default();
         if manifest.get("exports").is_some() {
             break;
         }
@@ -736,8 +732,7 @@ fn read_package_main(dir: &str) -> Option<String> {
     if !pkg_path.is_file() {
         return None;
     }
-    let text = std::fs::read_to_string(&pkg_path).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let value: serde_json::Value = nub_package_json::load(&pkg_path).ok()?;
     let main = value.get("main")?.as_str()?;
     if main.trim().is_empty() {
         None

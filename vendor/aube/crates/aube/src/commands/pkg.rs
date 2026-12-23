@@ -62,10 +62,8 @@ pub async fn run(args: PkgArgs) -> miette::Result<()> {
 }
 
 fn read_value(manifest_path: &std::path::Path) -> miette::Result<Value> {
-    let content = std::fs::read_to_string(manifest_path)
-        .map_err(|e| miette!("failed to read {}: {e}", manifest_path.display()))?;
-    serde_json::from_str(&content)
-        .map_err(|e| miette!("failed to parse {}: {e}", manifest_path.display()))
+    aube_util::package_json::load(manifest_path)
+        .map_err(|e| miette!("failed to read {}: {e}", manifest_path.display()))
 }
 
 fn pkg_get(manifest_path: &std::path::Path, keys: &[String], json: bool) -> miette::Result<()> {

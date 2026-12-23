@@ -579,10 +579,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "610a5acd306ec67f907abe5567859a3c693fb9886eb1f012ab8f2a47bef3db51"
 
 [[package]]
+name = "nub-package-json"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nub-phantom"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "nub-package-json",
  "nub-phantom-scan",
  "reqwest",
  "serde",
@@ -605,6 +614,7 @@ dependencies = [
 name = "nub-phantom-scan"
 version = "0.11.8"
 dependencies = [
+ "nub-package-json",
  "nub-phantom-core",
  "serde",
  "serde_json",

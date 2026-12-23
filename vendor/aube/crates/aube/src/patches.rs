@@ -540,7 +540,7 @@ fn remove_bun_patched_dependency(cwd: &Path, key: &str) -> Result<bool> {
     if !path.exists() {
         return Ok(false);
     }
-    let raw = std::fs::read_to_string(&path)
+    let raw = aube_util::package_json::read(&path)
         .into_diagnostic()
         .map_err(|e| miette!("failed to read {}: {e}", path.display()))?;
     let style = aube_manifest::detect_json_style(&raw);

@@ -371,10 +371,7 @@ pub fn pin(spec: &str, cwd: &Path) -> Result<PinResult> {
 /// entry named `node`. An unreadable or non-JSON manifest counts as no entry, so
 /// `pin` falls back to the pin file rather than failing on someone else's syntax.
 fn dev_engines_node_entry(manifest: &Path) -> bool {
-    let Ok(raw) = std::fs::read_to_string(manifest) else {
-        return false;
-    };
-    let Ok(json) = serde_json::from_str::<serde_json::Value>(crate::strip_utf8_bom(&raw)) else {
+    let Ok(json) = crate::package_json::load::<serde_json::Value>(manifest) else {
         return false;
     };
     match json.get("devEngines").and_then(|d| d.get("runtime")) {

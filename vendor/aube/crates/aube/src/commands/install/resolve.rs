@@ -1784,8 +1784,8 @@ fn stored_manifest(
 ) -> Option<aube_resolver::LocalManifest> {
     let key = read_keys.get(pkg)?;
     let index = store.load_index(pkg.registry_name(), &pkg.version, Some(&key))?;
-    let bytes = std::fs::read(&index.get("package.json")?.store_path).ok()?;
-    let manifest = aube_manifest::PackageJson::from_slice(&bytes).ok()?;
+    let manifest =
+        aube_manifest::PackageJson::from_path(&index.get("package.json")?.store_path).ok()?;
     Some(aube_resolver::LocalManifest::from_package_json(manifest))
 }
 

@@ -567,8 +567,7 @@ async fn fetch_remote_tarball(
 fn index_manifest(index: &aube_store::PackageIndex) -> Option<aube_manifest::PackageJson> {
     index
         .get("package.json")
-        .and_then(|stored| std::fs::read(&stored.store_path).ok())
-        .and_then(|bytes| aube_manifest::PackageJson::from_slice(&bytes).ok())
+        .and_then(|stored| aube_manifest::PackageJson::from_path(&stored.store_path).ok())
 }
 
 /// Build a git dep's source checkout and import what it would publish.

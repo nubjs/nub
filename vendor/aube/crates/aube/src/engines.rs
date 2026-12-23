@@ -304,7 +304,7 @@ pub fn collect_dep_mismatches(
                     .join("package.json")
             });
             let read = match &materialized {
-                Some(path) => std::fs::read_to_string(path),
+                Some(path) => aube_util::package_json::read(path),
                 None => Err(std::io::ErrorKind::NotFound.into()),
             };
             let content = match read {
@@ -325,7 +325,7 @@ pub fn collect_dep_mismatches(
                         // top-level `package.json`.
                         return Ok(None);
                     };
-                    match std::fs::read_to_string(&stored.store_path) {
+                    match aube_util::package_json::read(&stored.store_path) {
                         Ok(s) => s,
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                         Err(e) => {
@@ -350,13 +350,14 @@ pub fn collect_dep_mismatches(
             // Parse errors propagate. A truncated or corrupted
             // `package.json` is the kind of thing a user genuinely
             // wants to see, not an excuse to skip the check.
-            let parsed: serde_json::Value = serde_json::from_str(&content).map_err(|e| {
-                miette!(
-                    "failed to parse `package.json` for {}@{}: {e}",
-                    pkg.name,
-                    pkg.version
-                )
-            })?;
+            let parsed: serde_json::Value =
+                aube_util::package_json::parse(&content).map_err(|e| {
+                    miette!(
+                        "failed to parse `package.json` for {}@{}: {e}",
+                        pkg.name,
+                        pkg.version
+                    )
+                })?;
             let Some(engines) = parsed.get("engines").and_then(|v| v.as_object()) else {
                 return Ok(None);
             };

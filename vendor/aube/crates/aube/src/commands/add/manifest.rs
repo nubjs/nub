@@ -126,7 +126,9 @@ pub(super) fn flag_pair(on: bool, off: bool) -> Option<bool> {
 fn local_package_name(cwd: &Path, spec: &str) -> Option<String> {
     let path = cwd.join(local_path(spec));
     let manifest = if path.is_dir() {
-        std::fs::read(path.join("package.json")).ok()?
+        aube_util::package_json::read(path.join("package.json"))
+            .ok()?
+            .into_bytes()
     } else {
         aube_resolver::read_tarball_package_json(&std::fs::read(path).ok()?).ok()?
     };
@@ -148,7 +150,7 @@ async fn remote_package_name(
 }
 
 fn declared_name(package_json: &[u8]) -> Option<String> {
-    let manifest = serde_json::from_slice::<serde_json::Value>(package_json).ok()?;
+    let manifest = aube_util::package_json::parse::<serde_json::Value>(package_json).ok()?;
     let name = manifest["name"].as_str()?;
     (!name.is_empty()).then(|| name.to_string())
 }
