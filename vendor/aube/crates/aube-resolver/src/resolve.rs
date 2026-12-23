@@ -21,6 +21,19 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 impl Resolver {
+    /// Whether pnpm leaves a dependency that its package also declares as an optional peer
+    /// to the peer, provided or not. 11.28 and 12.7 stopped that.
+    fn optional_peer_replaces_dependency(&self) -> bool {
+        self.peer_hoisting == PeerHoisting::Pnpm10
+            || aube_util::engine_context().optional_peer_replaces_dependency()
+    }
+
+    /// Whether pnpm goes back to a dependency that a peer of its package has replaced once
+    /// nothing provides the peer.
+    pub(crate) fn restores_dependency(&self, optional: bool) -> bool {
+        !self.auto_install_peers || (optional && !self.optional_peer_replaces_dependency())
+    }
+
     /// Resolve all dependencies from a package.json.
     ///
     /// Uses batch-parallel BFS: each "wave" drains the queue, identifies
@@ -390,8 +403,7 @@ impl Resolver {
             peers_suffix_max_length: self.peers_suffix_max_length,
             hoisting: self.peer_hoisting,
             auto_install_peers: self.auto_install_peers,
-            optional_peer_replaces_dependency: self.peer_hoisting == PeerHoisting::Pnpm10
-                || aube_util::engine_context().optional_peer_replaces_dependency(),
+            optional_peer_replaces_dependency: self.optional_peer_replaces_dependency(),
             parent_replaces_dependency: false,
         };
 

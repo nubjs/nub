@@ -46,6 +46,7 @@ use crate::{
 use aube_lockfile::pnpm::linked_dir;
 use aube_lockfile::{
     AskedPackage, DepType, DirectDep, GitSource, LocalSource, LockedPackage, LockfileGraph,
+    without_peers,
 };
 use aube_manifest::PackageJson;
 use aube_registry::client::RegistryClient;
@@ -296,6 +297,8 @@ pub(crate) struct ResolveDriver<'a> {
     deferred_peers: Vec<RecordedPeer>,
     /// The versions importers depend on directly, by name, for [`Self::deferred_peers`].
     importer_versions: Option<FxHashMap<String, Vec<String>>>,
+    /// See [`Self::lost_provider`], by name.
+    lost_providers: FxHashMap<String, bool>,
     /// The versions [`Self::deferred_peers`] took from the lockfile because nothing
     /// resolved was in range, by name.
     lockfile_only_versions: FxHashMap<String, FxHashSet<String>>,
@@ -559,6 +562,7 @@ impl<'a> ResolveDriver<'a> {
             deferred_database_edges: Vec::new(),
             deferred_peers: Vec::new(),
             importer_versions: None,
+            lost_providers: FxHashMap::default(),
             lockfile_only_versions: FxHashMap::default(),
             published_by,
             time_cutoff: None,
@@ -4434,6 +4438,30 @@ impl<'a> ResolveDriver<'a> {
             range,
             binding,
         } = peer;
+        // The peer can have replaced a dependency of the package's own, which is back once
+        // nothing provides the peer. As that depends on where the package is, it goes to
+        // the peer pass, as on a fresh resolve. A peer alone is bound again.
+        let optional = self.parent_names_optional_peer(&edge);
+        if self.resolver.restores_dependency(optional) && self.lost_provider(&edge.name) {
+            match self.own_dependency(&edge).await? {
+                OwnDependency::Range(dep_type, range) => {
+                    self.queue_own_dependency(edge, dep_type, range);
+                    return Ok(());
+                }
+                // pnpm installs nothing for such a peer, whether the lockfile has it or not.
+                OwnDependency::No if !self.resolver.auto_install_peers => return Ok(()),
+                OwnDependency::No if binding.is_kept() => {
+                    let binding = RecordedBinding::Replace(edge.range.clone());
+                    self.defer_peer(RecordedPeer {
+                        edge,
+                        range,
+                        binding,
+                    });
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
         match binding {
             // An edge in range outranks an importer's own version out of range, which
             // pnpm binds, so it goes when an importer has one.
@@ -4511,11 +4539,14 @@ impl<'a> ResolveDriver<'a> {
     /// Queue `edge` as the dependency its package declares, at the recorded version when
     /// that is in range. The variant it was read from can hold another package's copy.
     fn queue_own_dependency(&mut self, mut edge: ResolveTask, dep_type: DepType, range: String) {
-        if dep_type == DepType::Optional
-            && let Some(parent) = edge.parent.as_ref().and_then(|p| self.resolved.get_mut(p))
-        {
-            parent.peer_dependencies.remove(&edge.name);
-            parent.peer_dependencies_meta.remove(&edge.name);
+        if let Some(parent) = edge.parent.as_ref().and_then(|p| self.resolved.get_mut(p)) {
+            if dep_type == DepType::Optional {
+                parent.peer_dependencies.remove(&edge.name);
+                parent.peer_dependencies_meta.remove(&edge.name);
+            }
+            // Beside a required peer, only the declaration tells the peer pass what this is.
+            let declared = &mut parent.declared_dependencies;
+            declared.insert(edge.name.clone(), range.clone());
         }
         edge.dep_type = dep_type;
         if !version_satisfies(plain_version(&edge.range), &range) {
@@ -4536,6 +4567,29 @@ impl<'a> ResolveDriver<'a> {
             .as_ref()
             .and_then(|parent| self.resolved.get(parent))
             .is_some_and(|parent| peer_is_optional(parent, &edge.name))
+    }
+
+    /// Whether a project or a package that depends on `name` in the lockfile no longer does,
+    /// so that a peer of that name can have lost what provided it.
+    fn lost_provider(&mut self, name: &str) -> bool {
+        if let Some(lost) = self.lost_providers.get(name) {
+            return *lost;
+        }
+        let lost = self.existing.is_some_and(|locked| {
+            let mut projects = locked.importers.iter();
+            let mut packages = locked.packages.values();
+            projects.any(|(path, deps)| {
+                let declared = self.importer_declared_dep_names.get(path);
+                deps.iter().any(|dep| dep.name == name)
+                    && !declared.is_some_and(|names| names.contains(name))
+            }) || packages.any(|locked| {
+                let now = self.resolved.get(without_peers(&locked.dep_path));
+                locked.is_own_dependency(name)
+                    && !now.is_some_and(|package| package.dependencies.contains_key(name))
+            })
+        });
+        self.lost_providers.insert(name.to_string(), lost);
+        lost
     }
 
     fn importer_versions(&mut self) -> &FxHashMap<String, Vec<String>> {
@@ -4567,7 +4621,7 @@ impl<'a> ResolveDriver<'a> {
     /// nested override gave it. Where the package was reached from then can have
     /// changed with every override as it was.
     fn held_nested_override(&self, locked_pkg: &LockedPackage, name: &str) -> bool {
-        let held = aube_lockfile::without_peers(&locked_pkg.dep_path);
+        let held = without_peers(&locked_pkg.dep_path);
         self.previous_override_rules
             .iter()
             .filter(|rule| rule.target.name == name)

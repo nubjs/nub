@@ -15325,6 +15325,19 @@ fn a_dependency_that_is_also_an_optional_peer_loads_as_the_projects_manager_has_
             assert_eq!(project.load(package), expected, "{case}, frozen");
         }
     }
+
+    // The dependency is back when the project drops what provided the peer. It is a
+    // regular one, which an install without optional dependencies has too.
+    let project = registry.project();
+    for dependencies in [&["core@2.0.0", "formats@1.0.0"][..], &["formats@1.0.0"]] {
+        let manifest = json!({ "name": "app", "version": "1.0.0",
+            "packageManager": "pnpm@11.29.1", "dependencies": ranges(dependencies) });
+        project.write("package.json", &manifest.to_string());
+        project.nub_outside_ci(&["install"]);
+    }
+    std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+    project.nub(&["install", "--frozen-lockfile", "--no-optional"]);
+    assert_eq!(project.load("formats"), "own");
 }
 
 /// To pnpm a package behind an alias is the one it is, whoever has it. npm goes by the
