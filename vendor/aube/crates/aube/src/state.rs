@@ -609,10 +609,14 @@ fn links_outdated(
     // 7: a git dependency in a directory of its repository was read from some
     // lockfiles as the repository's root, and one asked for by its workspace name
     // always was the root. A package at an absolute path was recorded there, which
-    // the next install corrects in the lockfile.
+    // the next install corrects in the lockfile. And where a lockfile leaves out peer
+    // contexts, nothing says under which key a git package was linked.
+    let peerless = kind.is_some_and(|kind| !kind.records_peer_contexts());
     revision < 7
         && some_lockfile(project_dir, member_lockfiles, |text| {
-            aube_lockfile::names_git_subpath(text) || aube_lockfile::names_absolute_path(text)
+            aube_lockfile::names_git_subpath(text)
+                || aube_lockfile::names_absolute_path(text)
+                || peerless && aube_lockfile::names_git_commit(text)
         })
 }
 
@@ -2246,11 +2250,18 @@ struct LinkedPackage {
     /// package for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     link: Option<(String, String)>,
-    /// The name and commit of a git package. The lockfile can hold it under another
-    /// key: a first install downloads the archive of a commit that the lockfile then
-    /// names by its repository, and `bun.lock` cuts the commit to seven digits.
+    /// A git package. The lockfile can hold it under another key: a first install
+    /// downloads the archive of a commit that the lockfile then names by its
+    /// repository, and `bun.lock` cuts the commit to seven digits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    git: Option<(String, String)>,
+    git: Option<LinkedGit>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct LinkedGit {
+    name: String,
+    url: String,
+    commit: String,
 }
 
 /// Record `graph` as what this install linked. A `--prod`, `--dev` or
@@ -2297,7 +2308,11 @@ pub fn write_linked_graph(
                     dependencies: pkg.dependencies.clone(),
                     optional_dependencies: pkg.optional_dependencies.clone(),
                     link,
-                    git: git_commit(pkg).map(|commit| (pkg.name.clone(), commit)),
+                    git: git_source(pkg).map(|git| LinkedGit {
+                        name: pkg.name.clone(),
+                        url: git.url,
+                        commit: git.resolved,
+                    }),
                 };
                 (key.clone(), linked)
             })
@@ -2310,9 +2325,9 @@ pub fn write_linked_graph(
     aube_util::fs_atomic::atomic_write(&state_path.join(LINKED_GRAPH_FILE_NAME), &json)
 }
 
-fn git_commit(pkg: &aube_lockfile::LockedPackage) -> Option<String> {
+fn git_source(pkg: &aube_lockfile::LockedPackage) -> Option<aube_lockfile::GitSource> {
     let git = pkg.local_source.as_ref()?.git_prepared_source()?;
-    Some(git.into_owned().resolved)
+    Some(git.into_owned())
 }
 
 fn lockfile_name(path: &Path) -> String {
@@ -2344,11 +2359,17 @@ pub fn linked_graph(
     for (key, linked) in linked.packages {
         let canonical = key.split('(').next().unwrap_or(&key);
         let recorded = graph.packages.get(canonical).or_else(|| {
-            let (name, commit) = linked.git.as_ref()?;
+            let linked = linked.git.as_ref()?;
+            let source = aube_lockfile::GitSource {
+                url: linked.url.clone(),
+                committish: None,
+                resolved: linked.commit.clone(),
+                integrity: None,
+                subpath: None,
+            };
             graph.packages.values().find(|pkg| {
-                pkg.name == *name
-                    && git_commit(pkg)
-                        .is_some_and(|held| aube_lockfile::git_commits_match(&held, commit))
+                pkg.name == linked.name
+                    && git_source(pkg).is_some_and(|locked| locked.same_commit(&source))
             })
         });
         let mut pkg = match recorded {
@@ -2359,10 +2380,10 @@ pub fn linked_graph(
                 aube_lockfile::LockedPackage::without_version(&name, source)
             }
         };
-        if let (Some(aube_lockfile::LocalSource::Git(git)), Some((_, commit))) =
+        if let (Some(aube_lockfile::LocalSource::Git(git)), Some(linked)) =
             (&mut pkg.local_source, linked.git)
         {
-            git.resolved = commit;
+            git.resolved = linked.commit;
         }
         pkg.dep_path.clone_from(&key);
         pkg.dependencies = linked.dependencies;
@@ -3519,6 +3540,55 @@ mod tests {
         }
     }
 
+    /// A fork has the commits of the repository it came from. A package of either is found
+    /// as the one it is.
+    #[test]
+    fn a_linked_git_package_is_found_in_its_own_repository() {
+        use aube_lockfile::{
+            GitSource, LocalSource, LockedPackage, LockfileGraph, RemoteTarballSource,
+        };
+        const COMMIT: &str = "0123456789012345678901234567890123456789";
+        let owners = ["acme", "octocat"];
+        let graph = |source: fn(&str) -> LocalSource| {
+            let packages = owners.map(|owner| {
+                let source = source(owner);
+                let key = source.dep_path("dep");
+                let mut pkg = LockedPackage::without_version("dep", source);
+                pkg.dep_path.clone_from(&key);
+                (key, pkg)
+            });
+            LockfileGraph {
+                packages: packages.into(),
+                ..Default::default()
+            }
+        };
+        let archive = |owner: &str| {
+            LocalSource::RemoteTarball(RemoteTarballSource {
+                url: format!("https://codeload.github.com/{owner}/dep/tar.gz/{COMMIT}"),
+                integrity: String::new(),
+                git_hosted: true,
+            })
+        };
+        let locked = graph(|owner| {
+            LocalSource::Git(GitSource {
+                url: format!("https://github.com/{owner}/dep.git"),
+                committish: None,
+                resolved: COMMIT[..7].to_string(),
+                integrity: None,
+                subpath: None,
+            })
+        });
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("bun.lock"), "{}").unwrap();
+        write_linked_graph(dir.path(), &graph(archive)).unwrap();
+        let linked = linked_graph(dir.path(), locked).expect("both are in the lockfile");
+        for owner in owners {
+            let pkg = &linked.packages[&archive(owner).dep_path("dep")];
+            let rule = pkg.source_approval_key().unwrap();
+            assert!(rule.contains(&format!("/{owner}/")), "{owner}: {rule}");
+        }
+    }
+
     #[test]
     fn relative_path_helper_keeps_original_path_when_diff_fails() {
         let original = Path::new("/tmp/aube-test/package.json");
@@ -3761,6 +3831,19 @@ mod tests {
             }
             std::fs::remove_file(project_dir.join(path)).expect("lockfile should remove");
         }
+        // And the key of a git package that such a lockfile doesn't give away.
+        for specifier in [
+            "dep@github:acme/dep#0123456",
+            "git+ssh://git@github.com/acme/dep.git#0123456789012345678901234567890123456789",
+            "dep@https://github.com/acme/dep.git#commit=0123456789012345678901234567890123456789",
+        ] {
+            lock("bun.lock", specifier);
+            assert!(outdated(Some(LockfileKind::Bun), &layout), "{specifier}");
+            assert!(!outdated(Some(LockfileKind::Pnpm), &layout), "{specifier}");
+        }
+        lock("bun.lock", "1.0.0");
+        assert!(!outdated(Some(LockfileKind::Bun), &layout));
+        std::fs::remove_file(project_dir.join("bun.lock")).expect("lockfile should remove");
 
         // Revision 3 changed only what is installed from a bun.lock.
         layout.links_revision = 2;

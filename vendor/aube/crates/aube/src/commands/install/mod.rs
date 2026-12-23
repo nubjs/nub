@@ -60,7 +60,7 @@ pub use control::{
 pub(crate) use default_trust::{DefaultTrustFloor, complete_commits, decide_with_floor};
 pub use dep_selection::DepSelection;
 pub(super) use fetch::fetch_packages;
-use fetch::{fetch_packages_with_root, import_local_source, version_from_dep_path};
+use fetch::{fetch_packages_with_root, import_local_source, version_from_dep_path, whole_commits};
 pub use frozen::{FrozenMode, FrozenOverride, GlobalVirtualStoreFlags};
 pub use git_prepare::{CheckoutPreparer, GitCheckout, prepare_checkout, set_checkout_preparer};
 pub(crate) use gvs::detect_existing_global_virtual_store;
@@ -1228,13 +1228,16 @@ async fn run_inner(
     // every member manifest, so each install re-resolved the members from
     // scratch and dropped their locked versions.
     let member_lockfiles = !shared_workspace_lockfile && has_workspace;
-    let lockfile_pre_parse = if member_lockfiles && reads_lockfile {
+    let mut lockfile_pre_parse = if member_lockfiles && reads_lockfile {
         // A member left out for a config mismatch keeps the graph stale.
         let options = lockfile_parse_options;
         fold_member_lockfiles(lockfile_pre_parse, write_kind, &cwd, &manifests, options).0
     } else {
         lockfile_pre_parse
     };
+    if let Some((graph, _)) = &mut lockfile_pre_parse {
+        complete_commits(&build_policy, graph);
+    }
     // An embedder may require active release-age policy to be re-applied when
     // this install has already missed the unchanged-tree fast path. Prefer mode
     // then takes a fresh-metadata resolver path; explicit Frozen remains
@@ -1816,7 +1819,7 @@ async fn run_inner(
             if !missing.is_empty() {
                 locked_gate.pass(None).await?;
             }
-            let graph = loop {
+            let mut graph = loop {
                 // The resolver's inline filter never runs on this path, so this
                 // one, before any tarball is fetched, is what makes a
                 // cross-platform lockfile installable.
@@ -1914,14 +1917,14 @@ async fn run_inner(
             // decide what gets linked, so they decide what gets fetched too:
             // a production install must not download devDependencies into
             // the store (#1120). The progress total follows the same set.
-            let lock_install_graph = std::sync::Arc::new(filter_graph_for_install(
+            let mut lock_install_graph = filter_graph_for_install(
                 &cwd,
                 &workspace_packages,
                 &graph,
                 &opts,
                 &link_scope,
                 false,
-            )?);
+            )?;
             aube_resolver::refuse_locked_git_workspace_names(&lock_install_graph, &cwd)?;
 
             // Lockfile path: the total is known upfront, so seed the overall
@@ -1938,6 +1941,25 @@ async fn run_inner(
             // each package's ancestor path.
             crate::dep_chain::set_active(&graph);
             aube_registry::slow_metadata::flush_summary();
+            // Ahead of the store plan, as a package's place in the store goes by its commit.
+            let commits = whole_commits(
+                &lock_install_graph.packages,
+                &build_policy,
+                || make_client(&cwd).with_network_mode(opts.network_mode),
+                &resolve_git_shallow_hosts(&settings_ctx),
+            )
+            .await?;
+            for (key, commit) in &commits {
+                for graph in [&mut graph, &mut lock_install_graph] {
+                    let pkg = graph.packages.get_mut(key);
+                    if let Some(aube_lockfile::LocalSource::Git(git)) =
+                        pkg.and_then(|pkg| pkg.local_source.as_mut())
+                    {
+                        git.resolved.clone_from(commit);
+                    }
+                }
+            }
+            let lock_install_graph = std::sync::Arc::new(lock_install_graph);
 
             // Post-resolve OSV `MAL-*` routing — lockfile-found
             // branch. `fresh_resolution = false` here because the

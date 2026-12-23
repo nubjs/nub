@@ -8290,8 +8290,12 @@ fn a_bun_project_pins_an_annotated_tag_as_bun_does() {
     let commit = git(&repo, &gitconfig, "rev-parse HEAD");
     let tag = &git(&repo, &gitconfig, "rev-parse v1")[..7];
     assert!(!commit.starts_with(tag));
-    // Refuses the tunnel to the host's archive.
-    project.write(".npmrc", &format!("https-proxy={}\n", registry.url));
+    let nub = |args: &[&str]| {
+        let mut command = registry.command_without_archives(&project, args);
+        let out = command.env("CI", "true").output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "nub {args:?} failed:\n{stderr}");
+    };
 
     let archived = format!(r#""leaf@github:acme/leaf#{tag}", {{}}, "acme-leaf-{tag}""#);
     let cloned =
@@ -8311,7 +8315,7 @@ fn a_bun_project_pins_an_annotated_tag_as_bun_does() {
         );
         let _ = std::fs::remove_file(project.dir.join("bun.lock"));
         let lockfile = || std::fs::read_to_string(project.dir.join("bun.lock")).unwrap();
-        project.nub(&["install"]);
+        nub(&["install"]);
         let written = lockfile();
         assert!(written.contains(entry), "{declared}: {entry} in\n{written}");
 
@@ -8320,7 +8324,7 @@ fn a_bun_project_pins_an_annotated_tag_as_bun_does() {
             false => entry.clone(),
         };
         project.write("bun.lock", &written.replace(entry, &kept));
-        project.nub(&["update"]);
+        nub(&["update"]);
         let updated = lockfile();
         assert!(updated.contains(&kept), "{declared}: {kept} in\n{updated}");
     }
@@ -8791,60 +8795,124 @@ fn a_locked_git_dependency_by_workspace_name_is_refused() {
     assert!(err.contains("#workspace=ui"), "{err}");
 }
 
-/// `bun.lock` keeps seven digits of a GitHub commit, and a first install links the
-/// package by the whole one. A rule names the whole one too, and it holds for what is
-/// linked and for what a later install has from the lockfile.
-#[test]
-fn a_bun_project_keeps_its_build_rule_for_a_github_package() {
-    for shared_store in [false, true] {
-        let registry = Registry::start(&[]);
-        let project = registry.project();
+impl Registry {
+    /// A project whose git finds `github.com/acme/<name>` in this registry's folder.
+    fn github_project(&self) -> Project {
+        let project = self.project();
         std::fs::create_dir_all(&project.home).unwrap();
-        let served = registry.root.to_string_lossy().replace('\\', "/");
+        let served = self.root.to_string_lossy().replace('\\', "/");
         let served = served.trim_start_matches('/');
-        let gitconfig = project.home.join(".gitconfig");
         let config = format!(
             "[user]\n name = t\n email = t@example.com\n\
              [url \"file:///{served}/acme/\"]\n insteadOf = https://github.com/acme/\n"
         );
-        std::fs::write(&gitconfig, config).unwrap();
+        std::fs::write(project.home.join(".gitconfig"), config).unwrap();
+        project
+    }
+
+    /// Commits a package with an install script to `github.com/acme/<name>`, and returns
+    /// the commit.
+    fn publish_to_github(&self, project: &Project, name: &str) -> String {
+        let repo = self.root.join(format!("acme/{name}.git"));
+        std::fs::create_dir_all(&repo).unwrap();
         let postinstall = "node -e \"require('fs').writeFileSync('built', '')\"";
-        let publish = |name: &str| {
-            let repo = registry.root.join(format!("acme/{name}.git"));
-            std::fs::create_dir_all(&repo).unwrap();
-            let manifest = json!({ "name": name, "version": "1.0.0",
-                "scripts": { "postinstall": postinstall } });
-            std::fs::write(repo.join("package.json"), manifest.to_string()).unwrap();
-            let git = |args: &[&str]| {
-                let out = Command::new("git")
-                    .args(args)
-                    .current_dir(&repo)
-                    .env("GIT_CONFIG_NOSYSTEM", "1")
-                    .env("GIT_CONFIG_GLOBAL", &gitconfig)
-                    .output()
-                    .unwrap();
-                assert!(out.status.success(), "git {args:?}");
-                String::from_utf8(out.stdout).unwrap().trim().to_string()
-            };
-            git(&["init", "-q"]);
-            git(&["add", "-A"]);
-            git(&["commit", "-qm", "init"]);
-            git(&["rev-parse", "HEAD"])
-        };
-        publish("trusted");
-        let commit = publish("leaf");
+        let manifest = json!({ "name": name, "version": "1.0.0",
+            "scripts": { "postinstall": postinstall } });
+        std::fs::write(repo.join("package.json"), manifest.to_string()).unwrap();
+        let gitconfig = project.home.join(".gitconfig");
+        for args in ["init -q", "add -A", "commit -qm init"] {
+            git(&repo, &gitconfig, args);
+        }
+        git(&repo, &gitconfig, "rev-parse HEAD")
+    }
+
+    /// [`Project::command`], for which a proxy refuses the tunnel to GitHub's archives.
+    fn command_without_archives(&self, project: &Project, args: &[&str]) -> Command {
+        let mut command = project.command(args);
+        command
+            .env("HTTPS_PROXY", &self.url)
+            .env("NO_PROXY", "127.0.0.1");
+        command
+    }
+}
+
+/// A rebuild for one project moves what another one has built, as the path of a package
+/// names what it depends on. It is built again there.
+#[test]
+fn a_filtered_rebuild_builds_what_it_moves_for_other_projects() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "native@1.0.0",
+            builds: true,
+            ..Default::default()
+        },
+        Package {
+            spec: "wrap@1.0.0",
+            dependencies: &["native@1.0.0"],
+            builds: true,
+            ..Default::default()
+        },
+    ]);
+    let project = registry.github_project();
+    registry.publish_to_github(&project, "leaf");
+    let approve = |rules: Value| {
+        let root = json!({ "name": "root", "private": true, "packageManager": "npm@11.6.0",
+            "workspaces": ["packages/*"], "allowScripts": rules });
+        project.write("package.json", &root.to_string());
+    };
+    for (name, dependencies) in [
+        (
+            "a",
+            json!({ "native": "1.0.0", "leaf": "github:acme/leaf" }),
+        ),
+        ("b", json!({ "wrap": "1.0.0" })),
+    ] {
+        let member = json!({ "name": name, "version": "1.0.0", "dependencies": dependencies });
+        project.write(
+            &format!("packages/{name}/package.json"),
+            &member.to_string(),
+        );
+    }
+    let nub = |args: &[&str]| {
+        let mut command = registry.command_without_archives(&project, args);
+        let out = command.env_remove("CI").output().unwrap();
+        let output = [out.stdout, out.stderr].concat();
+        let built = |path: &str| project.dir.join(path).join("built").exists();
+        let [native, wrap] = [
+            "packages/a/node_modules/native",
+            "packages/b/node_modules/wrap",
+        ];
+        let output = String::from_utf8_lossy(&output).into_owned();
+        ([built(native), built(wrap)], output)
+    };
+
+    approve(json!({ "wrap": true }));
+    let (built, output) = nub(&["install"]);
+    assert_eq!(built, [false, true], "{output}");
+    approve(json!({ "wrap": true, "native": true }));
+    let (built, output) = nub(&["rebuild", "--filter", "a"]);
+    assert_eq!(built, [true, true], "{output}");
+}
+
+/// `bun.lock` keeps seven digits of a GitHub commit. A rule names the whole one, whether
+/// the install that asked for it had the package from there or not, and it holds for
+/// what is linked and for what a later install has from the lockfile.
+#[test]
+fn a_bun_project_keeps_its_build_rule_for_a_github_package() {
+    for shared_store in [false, true] {
+        let registry = Registry::start(&[]);
+        let project = registry.github_project();
+        registry.publish_to_github(&project, "trusted");
+        let commit = registry.publish_to_github(&project, "leaf");
 
         let npmrc = project.read(".npmrc");
         let mut manifest = json!({ "name": "app", "packageManager": "bun@1.3.14",
             "dependencies": { "leaf": "github:acme/leaf", "trusted": "github:acme/trusted" },
             "allowScripts": { "trusted@github:acme/trusted": true } });
         project.write("package.json", &manifest.to_string());
-        // The proxy refuses the tunnel to the host's archive.
+        let built = project.dir.join("node_modules/leaf/built");
         let nub = |args: &[&str]| {
-            let mut command = project.command(args);
-            command
-                .env("HTTPS_PROXY", &registry.url)
-                .env("NO_PROXY", "127.0.0.1");
+            let mut command = registry.command_without_archives(&project, args);
             if shared_store {
                 command.env_remove("CI");
             } else {
@@ -8858,7 +8926,7 @@ fn a_bun_project_keeps_its_build_rule_for_a_github_package() {
                 leaf.join("package.json").exists(),
                 "{args:?}, shared store {shared_store}: leaf is gone\n{output}"
             );
-            (leaf.join("built").exists(), output)
+            (built.exists(), output)
         };
         let check = |args: &[&str], built: bool| {
             let (is_built, output) = nub(args);
@@ -8888,6 +8956,19 @@ fn a_bun_project_keeps_its_build_rule_for_a_github_package() {
         check(&["prune"], true);
         reinstall(true);
 
+        // A rule can have the lockfile's digits.
+        project.write("package.json", &approved.replace(&commit, &commit[..7]));
+        reinstall(true);
+        std::fs::remove_file(&built).unwrap();
+        check(&["rebuild"], true);
+
+        // One with the whole commit that is added by hand is there for the next rebuild.
+        project.write("package.json", &manifest.to_string());
+        reinstall(false);
+        project.write("package.json", &approved);
+        check(&["rebuild"], true);
+        reinstall(true);
+
         project.write("package.json", &approved.replace("true", "false"));
         project.write(
             ".npmrc",
@@ -8900,6 +8981,11 @@ fn a_bun_project_keeps_its_build_rule_for_a_github_package() {
         project.write(".npmrc", &npmrc);
         project.write("package.json", &manifest.to_string());
         reinstall(false);
+        check(&["approve-builds", "--all"], true);
+        assert_eq!(project.read("package.json"), approved);
+        reinstall(true);
+        project.write("package.json", &manifest.to_string());
+        reinstall(false);
         let rules: Value = serde_json::from_str(&approved).unwrap();
         manifest["allowScripts"] = rules["allowScripts"].clone();
         manifest["dependencies"]["folder"] = "link:./folder".into();
@@ -8910,6 +8996,60 @@ fn a_bun_project_keeps_its_build_rule_for_a_github_package() {
         check(&["install", "--no-frozen-lockfile"], true);
         assert!(project.read("bun.lock").contains(&digits), "{digits}");
     }
+}
+
+/// A commit that no branch has any longer is still found by its whole id. The approval
+/// has that, where `bun.lock` has seven digits.
+#[test]
+fn a_bun_project_keeps_an_approved_commit_that_its_branch_lost() {
+    let registry = Registry::start(&[Package {
+        spec: "extra@1.0.0",
+        ..Default::default()
+    }]);
+    let project = registry.github_project();
+    let commit = registry.publish_to_github(&project, "leaf");
+    let gitconfig = project.home.join(".gitconfig");
+    let repo = registry.root.join("acme/leaf.git");
+    git(&repo, &gitconfig, "commit --amend -qm rewritten");
+    git(&repo, &gitconfig, &format!("branch before {commit}"));
+
+    let manifest = json!({ "name": "app", "packageManager": "bun@1.3.14",
+        "dependencies": { "leaf": "github:acme/leaf#before", "extra": "1.0.0" },
+        "allowScripts": { format!("leaf@github:acme/leaf#{commit}"): true } });
+    project.write("package.json", &manifest.to_string());
+    let nub = |args: &[&str]| {
+        let mut command = registry.command_without_archives(&project, args);
+        let out = command.env("CI", "true").output().unwrap();
+        let output = [out.stdout, out.stderr].concat();
+        let output = String::from_utf8_lossy(&output);
+        assert!(out.status.success(), "{args:?}\n{output}");
+    };
+    nub(&["install"]);
+    let lockfile = project.read("bun.lock");
+    assert!(
+        lockfile.contains(&format!("#{}\"", &commit[..7])),
+        "{lockfile}"
+    );
+
+    git(&repo, &gitconfig, "branch -D before");
+    for args in [
+        &["install", "--frozen-lockfile"][..],
+        &["install", "--no-frozen-lockfile"],
+        &["dedupe"],
+        &["update", "extra"],
+        &["remove", "extra"],
+        &["add", "extra@1.0.0"],
+    ] {
+        for dir in [project.home.join("cache"), project.dir.join("node_modules")] {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+        nub(args);
+        assert!(
+            project.dir.join("node_modules/leaf/built").exists(),
+            "{args:?}"
+        );
+    }
+    assert_eq!(project.read("bun.lock"), lockfile);
 }
 
 /// A package that the project asks a named registry for never comes from the

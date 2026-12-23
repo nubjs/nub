@@ -59,6 +59,7 @@
 //! `aube rebuild` runs no gate of its own. It trusts what the project's
 //! last install did ([`DefaultTrustFloor::rebuilding`]).
 
+use aube_lockfile::LocalSource;
 use aube_scripts::AllowDecision;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -443,23 +444,52 @@ pub(crate) fn decide_package_build(
     policy: &aube_scripts::BuildPolicy,
     pkg: &aube_lockfile::LockedPackage,
 ) -> AllowDecision {
-    let Some(source) = &pkg.local_source else {
-        return policy.decide(pkg.registry_name(), &pkg.version);
-    };
+    match &pkg.local_source {
+        Some(source) => decide_source_build(policy, source, pkg.build_rule_names(), &pkg.version),
+        None => policy.decide(pkg.registry_name(), &pkg.version),
+    }
+}
+
+/// [`decide_package_build`] for what comes from `source` and goes by `names`. A rule can
+/// name an annotated tag's own id, which Bun and Yarn Berry pin, or the commit it leads to.
+pub(super) fn decide_source_build<'a>(
+    policy: &aube_scripts::BuildPolicy,
+    source: &LocalSource,
+    names: impl IntoIterator<Item = &'a str>,
+    version: &str,
+) -> AllowDecision {
+    let tagged = at_tagged_commit(source);
     let mut decided = AllowDecision::Unspecified;
-    for name in pkg.build_rule_names() {
-        match policy.decide_package_with_git_repository(
-            name,
-            &pkg.version,
-            Some(&source.source_approval_key(name)),
-            source.git_repository_approval_key(name).as_deref(),
-        ) {
-            AllowDecision::Deny => return AllowDecision::Deny,
-            AllowDecision::Allow => decided = AllowDecision::Allow,
-            AllowDecision::Unspecified => {}
+    for name in names {
+        for source in std::iter::once(source).chain(&tagged) {
+            match policy.decide_package_with_git_repository(
+                name,
+                version,
+                Some(&source.source_approval_key(name)),
+                source.git_repository_approval_key(name).as_deref(),
+            ) {
+                AllowDecision::Deny => return AllowDecision::Deny,
+                AllowDecision::Allow => decided = AllowDecision::Allow,
+                AllowDecision::Unspecified => {}
+            }
         }
     }
     decided
+}
+
+/// `source` at the commit that the annotated tag it is pinned by leads to. Only a checkout
+/// tells. The decisions that count come after the fetch, when the git cache has it: a git
+/// package's place in the shared store is computed again with its content.
+fn at_tagged_commit(source: &LocalSource) -> Option<LocalSource> {
+    let git = source.git_prepared_source()?;
+    let url = aube_lockfile::git_remote_urls(&git.url).swap_remove(0);
+    let checkout = aube_store::cached_checkout(&url, &git.resolved, None)?;
+    (checkout.tag? == git.resolved).then(|| {
+        LocalSource::Git(aube_lockfile::GitSource {
+            resolved: checkout.commit,
+            ..git.into_owned()
+        })
+    })
 }
 
 /// Give each git package whose commit the lockfile cuts short the whole one that an

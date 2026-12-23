@@ -169,6 +169,41 @@ pub(super) fn approvals_dir(project_dir: &std::path::Path) -> std::path::PathBuf
         .unwrap_or_else(|| project_dir.to_path_buf())
 }
 
+/// What the settings in `approvals_dir` say about builds. These are the install's own
+/// policy inputs, member manifests and the allow-all setting included.
+fn build_policy(approvals_dir: &std::path::Path) -> miette::Result<aube_scripts::BuildPolicy> {
+    let manifest = super::load_manifest_or_default(approvals_dir)?;
+    let workspace = aube_manifest::WorkspaceConfig::load(approvals_dir)
+        .into_diagnostic()
+        .wrap_err("failed to load workspace config")?;
+    let (manifests, allow_all) = super::with_settings_ctx(approvals_dir, |ctx| {
+        Ok::<_, miette::Report>((
+            super::install::build_policy_manifests(approvals_dir, &manifest, ctx)?,
+            aube_settings::resolved::dangerously_allow_all_builds(ctx),
+        ))
+    })?;
+    let (policy, _warnings) =
+        super::install::build_policy_from_manifest_sources(manifests.iter(), &workspace, allow_all);
+    Ok(policy)
+}
+
+/// [`super::install::complete_commits`] of the lockfile that a command outside an install
+/// resolves `project_dir` from.
+pub(super) fn complete_approved_commits(
+    project_dir: &std::path::Path,
+    graph: &mut aube_lockfile::LockfileGraph,
+) -> miette::Result<()> {
+    let cut_short = |pkg: &aube_lockfile::LockedPackage| {
+        matches!(&pkg.local_source, Some(aube_lockfile::LocalSource::Git(git))
+            if git.resolved.len() < 40)
+    };
+    if graph.packages.values().any(cut_short) {
+        let policy = build_policy(&approvals_dir(project_dir))?;
+        super::install::complete_commits(&policy, graph);
+    }
+    Ok(())
+}
+
 /// Load the lockfile and build policy for `project_dir`, then return the
 /// sorted, deduplicated list of `(name, version)` pairs that declare a
 /// dep-lifecycle hook and are not allowed by the policy.
@@ -188,23 +223,7 @@ pub(super) fn collect_ignored(project_dir: &std::path::Path) -> miette::Result<V
     // which has the settings, the approvals and the install state.
     let root = approvals_dir(project_dir);
     let project_dir = root.as_path();
-    let manifest = super::load_manifest_or_default(project_dir)?;
-    let workspace = aube_manifest::WorkspaceConfig::load(project_dir)
-        .into_diagnostic()
-        .wrap_err("failed to load workspace config")?;
-    // The install's own policy inputs: member manifests and the allow-all
-    // setting included, so this lists exactly what an install skipped.
-    let (policy_manifests, allow_all) = super::with_settings_ctx(project_dir, |ctx| {
-        Ok::<_, miette::Report>((
-            super::install::build_policy_manifests(project_dir, &manifest, ctx)?,
-            aube_settings::resolved::dangerously_allow_all_builds(ctx),
-        ))
-    })?;
-    let (policy, _warnings) = super::install::build_policy_from_manifest_sources(
-        policy_manifests.iter(),
-        &workspace,
-        allow_all,
-    );
+    let policy = build_policy(project_dir)?;
 
     let store = super::open_store(project_dir)?;
     // Resolve a no-integrity package's index by its URL-keyed

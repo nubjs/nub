@@ -56,6 +56,16 @@ pub(super) async fn rebuild_project(
     packages: &[String],
     importers: Option<&[String]>,
 ) -> miette::Result<()> {
+    rebuild_with(project_dir, packages, importers, &BTreeSet::new()).await
+}
+
+/// [`rebuild_project`], and what is at the dep paths `moved` as well.
+async fn rebuild_with(
+    project_dir: &Path,
+    packages: &[String],
+    importers: Option<&[String]>,
+    moved: &BTreeSet<String>,
+) -> miette::Result<()> {
     let selected = if packages.is_empty() {
         None
     } else {
@@ -137,10 +147,11 @@ pub(super) async fn rebuild_project(
             .packages
             .iter()
             .filter(|(dep_path, pkg)| {
-                selected
-                    .as_ref()
-                    .is_none_or(|names| names.contains(&pkg.name))
-                    && closure.as_ref().is_none_or(|only| only.contains(*dep_path))
+                moved.contains(*dep_path)
+                    || selected
+                        .as_ref()
+                        .is_none_or(|names| names.contains(&pkg.name))
+                        && closure.as_ref().is_none_or(|only| only.contains(*dep_path))
             })
             .map(|(dep_path, _)| dep_path.clone())
             .collect();
@@ -279,21 +290,17 @@ pub(super) async fn rebuild_project(
                             .map_err(miette::Report::new)
                             .wrap_err("failed to parse lockfile")?;
                     if !relinked.packages.keys().eq(graph.packages.keys()) {
-                        let mut names = packages.to_vec();
-                        // As below, one that was built and moved along with a target.
-                        if selected.is_some() {
-                            let was_built: HashSet<&str> = built_before
-                                .iter()
-                                .map(|dep_path| graph.packages[dep_path].name.as_str())
-                                .collect();
-                            for dep_path in builds(&relinked, false)? {
-                                let name = &relinked.packages[&dep_path].name;
-                                if was_built.contains(name.as_str()) {
-                                    names.push(name.clone());
-                                }
-                            }
-                        }
-                        return Box::pin(rebuild_project(project_dir, &names, importers)).await;
+                        // As below, what was built and moved along with a target.
+                        let was_built: HashSet<&str> = built_before
+                            .iter()
+                            .map(|dep_path| graph.packages[dep_path].name.as_str())
+                            .collect();
+                        let mut moved = builds(&relinked, false)?;
+                        moved.retain(|dep_path| {
+                            was_built.contains(relinked.packages[dep_path].name.as_str())
+                        });
+                        return Box::pin(rebuild_with(project_dir, packages, importers, &moved))
+                            .await;
                     }
                     if let Some(pkg) = misplaced(&targets) {
                         return Err(miette!(

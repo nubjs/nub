@@ -71,6 +71,8 @@ pub struct CachedCheckout {
     pub integrity: Option<String>,
     /// Whether the files come from an archive.
     pub archived: bool,
+    /// The own id of the annotated tag at `commit` that it was asked for by.
+    pub tag: Option<String>,
 }
 
 /// What an earlier install left of `commit`, in full or abbreviated, from the
@@ -86,21 +88,32 @@ pub(crate) fn cached_checkout_at(
     commit: &str,
     integrity: Option<&str>,
 ) -> Option<CachedCheckout> {
-    let (dir, commit) = if integrity.is_some() {
-        codeload_cache_paths(git_root, url, commit, integrity)?
+    let (dir, commit, tag) = if integrity.is_some() {
+        let (dir, commit) = codeload_cache_paths(git_root, url, commit, integrity)?;
+        (dir, commit, None)
     } else {
-        noted_checkout(git_root, url, commit).or_else(|| unnoted_checkout(git_root, url, commit))?
+        noted_checkout(git_root, url, commit).or_else(|| {
+            let (dir, commit) = unnoted_checkout(git_root, url, commit)?;
+            Some((dir, commit, None))
+        })?
     };
-    dir.is_dir().then(|| checkout_at(dir, commit))
+    dir.is_dir().then(|| CachedCheckout {
+        tag,
+        ..checkout_at(dir, commit)
+    })
 }
 
-fn noted_checkout(git_root: &Path, url: &str, commit: &str) -> Option<(PathBuf, String)> {
+/// The checkout, its commit, and the annotated tag's id that it was asked for by.
+fn noted_checkout(
+    git_root: &Path,
+    url: &str,
+    commit: &str,
+) -> Option<(PathBuf, String, Option<String>)> {
     let note = std::fs::read_to_string(checkout_note_path(git_root, url, commit)).ok()?;
-    let (commit, entry) = note.split_once(' ')?;
-    Some((
-        git_root.join(Path::new(entry).file_name()?),
-        commit.to_string(),
-    ))
+    let mut fields = note.split(' ');
+    let (commit, entry) = (fields.next()?.to_string(), fields.next()?);
+    let dir = git_root.join(Path::new(entry).file_name()?);
+    Some((dir, commit, fields.next().map(str::to_string)))
 }
 
 /// What a Nub that wrote no notes (0.11.7 and earlier) left of `commit`. An entry's name
@@ -145,6 +158,7 @@ fn checkout_at(dir: PathBuf, commit: String) -> CachedCheckout {
         archived: entry.starts_with(&codeload_entry_prefix()),
         dir,
         commit,
+        tag: None,
     }
 }
 
@@ -154,16 +168,25 @@ fn checkout_note_path(git_root: &Path, url: &str, commit: &str) -> PathBuf {
     git_root.join(format!("{}-commit-{key}", aube_util::prog()))
 }
 
-/// Notes that `dir` holds `commit`, asked for as `asked`. An entry's own name
-/// takes the full commit, and an archive's its hash too, while npm's lockfile
-/// records the commit alone and Bun's seven digits of it.
+/// Notes that `dir` holds `commit`, asked for as `asked`.
 fn note_checkout(git_root: &Path, url: &str, asked: &str, commit: &str, dir: &Path) {
+    note_id(git_root, url, commit, commit, dir);
+    note_id(git_root, url, asked, commit, dir);
+}
+
+/// Notes that `dir` is what `id` names, and holds `commit`. An entry's own name
+/// takes the full id, and an archive's its hash too, while npm's lockfile
+/// records the commit alone and Bun's seven digits of it. Bun and Yarn Berry
+/// pin an annotated tag by the tag's own id, which the note has as well.
+fn note_id(git_root: &Path, url: &str, id: &str, commit: &str, dir: &Path) {
     let Some(entry) = dir.file_name().and_then(|name| name.to_str()) else {
         return;
     };
-    let note = format!("{commit} {entry}");
-    let names = std::collections::BTreeSet::from([asked, commit, &commit[..7.min(commit.len())]]);
-    for name in names {
+    let mut note = format!("{commit} {entry}");
+    if id.len() >= 40 && !id.eq_ignore_ascii_case(commit) {
+        note = format!("{note} {id}");
+    }
+    for name in [id, id.get(..7).unwrap_or(id)] {
         let path = checkout_note_path(git_root, url, name);
         if std::fs::read(&path).is_ok_and(|held| held == note.as_bytes()) {
             continue;
@@ -656,7 +679,7 @@ fn clone_into_cache(
             && out.status.success()
         {
             let head = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if names_commit(&dir, commit, &head) {
+            if named_id(&dir, commit, &head).is_some() {
                 return Ok((dir, head));
             }
         }
@@ -775,7 +798,7 @@ fn clone_into_cache(
             )));
         }
         let actual = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !names_commit(&scratch, commit, &actual) {
+        if named_id(&scratch, commit, &actual).is_none() {
             return Err(Error::Git(format!(
                 "git clone HEAD {actual} does not match requested commit {commit}"
             )));
@@ -810,7 +833,7 @@ fn clone_into_cache(
                 && out.status.success()
             {
                 let head = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if names_commit(&target, commit, &head) {
+                if named_id(&target, commit, &head).is_some() {
                     let _ = std::fs::remove_dir_all(&scratch);
                     return Ok((
                         canonicalize_clone_dir(&target, commit, &head, git_root, url),
@@ -833,6 +856,51 @@ fn clone_into_cache(
             ))
         }
     }
+}
+
+/// The full id of the abbreviated `commit` that `checkout` was made from: an annotated
+/// tag's own where that is what `commit` names. A clone has the tag. An archive doesn't,
+/// and then the repository at `remotes` is asked, unless the tag is known. The checkout is
+/// found by the id from now on.
+pub fn git_full_id(
+    remotes: &[String],
+    commit: &str,
+    checkout: &CachedCheckout,
+    network: NetworkMode,
+) -> Option<String> {
+    git_full_id_at(&git_cache_dir(), remotes, commit, checkout, network)
+}
+
+pub(crate) fn git_full_id_at(
+    git_root: &Path,
+    remotes: &[String],
+    commit: &str,
+    checkout: &CachedCheckout,
+    network: NetworkMode,
+) -> Option<String> {
+    let (url, head) = (&remotes[0], &checkout.commit);
+    if let Some(tag) = &checkout.tag
+        && tag.starts_with(commit)
+    {
+        return Some(tag.clone());
+    }
+    let id = if checkout.archived && !git_commit_matches(head, commit) {
+        let (_, refs) = git_ls_first_remote(remotes, network).ok()?;
+        tag_at(&refs, commit, head)?.to_string()
+    } else {
+        named_id(&checkout.dir, commit, head)?
+    };
+    note_checkout(git_root, url, &id, head, &checkout.dir);
+    Some(id)
+}
+
+/// The id of the annotated tag at `commit` among `refs` that starts with `short`.
+pub(crate) fn tag_at<'a>(refs: &'a str, short: &str, commit: &str) -> Option<&'a str> {
+    let refs = || refs.lines().filter_map(|line| line.split_once('\t'));
+    let leads_to_commit =
+        |tag: &str| refs().any(|(id, name)| id == commit && name.strip_suffix("^{}") == Some(tag));
+    let mut tags = refs().filter(|(id, name)| id.starts_with(short) && leads_to_commit(name));
+    tags.next().map(|(id, _)| id)
 }
 
 /// The remote that served a checkout [`git_shallow_clone`] returned, which
@@ -977,7 +1045,16 @@ pub fn extract_codeload_tarball_at(
     if read_codeload_integrity(&dir).is_none() {
         let _ = std::fs::write(codeload_integrity_path(&dir), codeload_integrity(bytes));
     }
-    note_checkout(git_root, url, commit, &head_sha, &dir);
+    // The archive for an annotated tag's id says which commit the tag leads to. The one
+    // for that commit has another hash.
+    let held = archive_commit(bytes).ok().flatten();
+    note_id(
+        git_root,
+        url,
+        commit,
+        held.as_ref().unwrap_or(&head_sha),
+        &dir,
+    );
     Ok((dir, head_sha))
 }
 
@@ -1025,8 +1102,11 @@ fn archive_commit(bytes: &[u8]) -> Result<Option<String>, Error> {
     };
     for record in records {
         let record = record.map_err(tar)?;
-        if let (Ok("comment"), Ok(commit)) = (record.key(), record.value()) {
-            return Ok(Some(commit.to_string()));
+        if let (Ok("comment"), Ok(commit)) = (record.key(), record.value())
+            && commit.len() == 40
+            && commit.chars().all(|c| c.is_ascii_hexdigit())
+        {
+            return Ok(Some(commit.to_ascii_lowercase()));
         }
     }
     Ok(None)
@@ -1227,14 +1307,14 @@ fn link_stays_inside(rel: &Path, target: &Path) -> bool {
     })
 }
 
-/// Whether `head`, checked out at `dir`, is the commit `requested` names: the
-/// commit itself or an annotated tag object pointing at it, in full or
-/// abbreviated. A git dependency on an annotated tag is pinned by the tag
+/// The full id that `requested` names, in full or abbreviated, if `head`, checked
+/// out at `dir`, is its commit: that of the commit itself or of an annotated tag
+/// object pointing at it. A git dependency on an annotated tag is pinned by the tag
 /// object's id in Yarn Berry's lockfile, and by seven digits of it in Bun's.
 /// Checking that id out lands on the tagged commit. The id is expanded with
 /// `--disambiguate`, which looks at objects alone: `rev-parse` reads a short
 /// hex string as a ref name first.
-pub(crate) fn names_commit(dir: &Path, requested: &str, head: &str) -> bool {
+pub(crate) fn named_id(dir: &Path, requested: &str, head: &str) -> Option<String> {
     let rev_parse = |args: &[&str]| {
         git_command()
             .arg("rev-parse")
@@ -1245,14 +1325,17 @@ pub(crate) fn names_commit(dir: &Path, requested: &str, head: &str) -> bool {
             .filter(|out| out.status.success())
             .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
     };
-    git_commit_matches(head, requested)
-        || (requested.len() >= 7
-            && rev_parse(&[&format!("--disambiguate={requested}")]).is_some_and(|objects| {
-                objects.lines().any(|id| {
-                    let commit = format!("{id}^{{commit}}");
-                    rev_parse(&["--verify", "--quiet", &commit]).as_deref() == Some(head)
-                })
-            }))
+    if git_commit_matches(head, requested) {
+        return Some(head.to_string());
+    }
+    let objects = (requested.len() >= 7)
+        .then(|| rev_parse(&[&format!("--disambiguate={requested}")]))
+        .flatten()?;
+    let mut tags = objects.lines().filter(|id| {
+        let commit = format!("{id}^{{commit}}");
+        rev_parse(&["--verify", "--quiet", &commit]).as_deref() == Some(head)
+    });
+    tags.next().map(str::to_string)
 }
 
 pub(crate) fn git_commit_matches(actual: &str, requested: &str) -> bool {
