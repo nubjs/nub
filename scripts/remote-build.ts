@@ -81,10 +81,13 @@ export function readProject(root: string): string {
 // ZONE_RESOURCE_POOL_EXHAUSTED (STOCKOUT) for a specific shape in a specific zone, and
 // spot capacity is exactly where that bites. A 10-way fanout asks for ten instances at
 // once, so this is a routine occurrence, not an edge case — it took out the first bake.
-// Candidates are tried in order until one is admitted. c3 first (fastest measured), then
-// progressively more commodity shapes that are almost always available.
+// Candidates are tried in order until one is admitted: the cheapest per job, then larger and
+// progressively more commodity shapes that are almost always available. Measured 2026-12-22 from
+// boot to delete at spot prices: on c3d-standard-4 the test job took 9.9 min and 0.8 cents, and an
+// ad hoc job of six builds 6.0 min and 0.5; on c3d-standard-8, 7.9 min and 1.2, and 5.2 min and
+// 0.8. The builds left 12.9 of the smaller one's 16 GB of memory free.
 const ZONES = ["us-central1-a", "us-central1-b", "us-central1-c", "us-central1-f"];
-const MACHINE_FALLBACKS = ["c3-standard-8", "n2-standard-8", "n2d-standard-8", "e2-standard-8"];
+const MACHINE_FALLBACKS = ["c3d-standard-4", "c3d-standard-8", "c3-standard-8", "n2-standard-8", "n2d-standard-8", "e2-standard-8"];
 // Quota shows up as prose ("Quota 'C3_CPUS' exceeded"), not a token — and a --fanout 10 of
 // 8-vCPU shapes asks for 80 vCPUs at once, which is a realistic way to trip a per-FAMILY
 // regional limit. Falling through to another machine family is exactly the right response.
@@ -98,13 +101,18 @@ const EX_STILL_RUNNING = 75;
 // `--attach` refused because another process already owns the VM (sysexits' EX_UNAVAILABLE).
 const EX_OWNED = 69;
 const LABEL = "nub-builder";
-// Ubuntu 24.04 is the base for the golden image; c3-standard-8 matches the box the
-// cross-build was proven on. 50 GB is a floor, not a preference: the dev-loop target dir
-// alone is 10 GB, and the standing 4-vCPU box hit ENOSPC mid-`cargo test` on 30 GB.
+// Ubuntu 24.04 is the base for the golden image.
 const BASE_IMAGE_FAMILY = "ubuntu-2404-lts-amd64";
 const BASE_IMAGE_PROJECT = "ubuntu-os-cloud";
-const MACHINE_TYPE = "c3-standard-8";
-const DISK_GB = "50";
+const MACHINE_TYPE = MACHINE_FALLBACKS[0];
+// A bake compiles for 20 minutes here and 40 on half the cores, at the same cost.
+const BAKE_MACHINE = "c3d-standard-16";
+// An image takes 22 GB, and the fixtures of some jobs filled the 26 GB that a 50 GB disk left. A job
+// that fills its disk is lost, and 30 GB more costs under a twentieth of a cent on most jobs.
+const DISK_GB = "80";
+// The bake's stays at what launchers from before 2026-12-22 ask for: an image needs a disk at least
+// as large as the one it was made from.
+const BAKE_DISK_GB = "50";
 const NODE_MAJOR = "26";
 const SSH_USER = "nub";
 // One throwaway key per VM, made when the VM is created and deleted with it. Nothing else can
@@ -112,15 +120,28 @@ const SSH_USER = "nub";
 // Older launchers sweep every directory under keys/ on --reap. Keep project
 // state outside that tree, even when multiple checkouts share the same home.
 const PROJECTS_ROOT = join(homedir(), ".cache", "nub", "remote-build", "projects");
-// Server-side backstop (layer 2). Generous enough for a cold release build (~7 min) plus
-// sync and toolchain, tight enough that a stray cannot bill for hours.
-const MAX_RUN = "45m";
+// Server-side backstop (layer 2), for a job that hangs: one that has ended powers its VM off
+// (IDLE_MINUTES). A job still running at the limit loses everything, and at 45m one VM in sixty got there, so
+// it is as long as it can be under the 90 minutes after which --reap calls a VM a stray.
+const MAX_RUN = "75m";
 // The bake is longer (apt + rustup + cargo-install + a cold dependency compile) and must not
 // be DELETEd — it stops the instance and images the disk. STOP is a valid termination action
 // for --max-run-duration (gcloud documents it for "automatic instance termination", not only
 // spot preemption), and stopping is exactly what the bake does next anyway. So layer 2 covers
 // EVERY instance this tool creates; there is no exception to maintain.
 const BAKE_MAX_RUN = "90m";
+const UPKEEP_DIR = join(homedir(), ".cache", "nub", "remote-build", "upkeep");
+const BAKE_STATE = join(UPKEEP_DIR, "bake.json");
+const LAST_SWEEP = join(UPKEEP_DIR, "swept");
+const SWEEP_EVERY_MINUTES = 30;
+const BAKE_EVERY_HOURS = 6;
+// A bake that failed, as one does while main's clippy is red, waits this long before the next.
+const BAKE_RETRY_HOURS = 1;
+const CANDIDATE_FAMILY = `${IMAGE_FAMILY}-candidate`;
+const IMAGES_KEPT = 3;
+// The most of a job's disk that an image and one run of its own commands may take: half of what an
+// older launcher asks for, since a script that builds a second tree fills 20 GB.
+const IMAGE_USED_GB = 24;
 
 const HELP = `remote-build — run a nub CI gate on an ephemeral GCE spot VM
 
@@ -128,20 +149,22 @@ Usage:
   nub scripts/remote-build.ts [--job clippy|test] [options]
   nub scripts/remote-build.ts --job adhoc --script <file>   # build nub on the VM, run your script
   nub scripts/remote-build.ts --fanout <n>        # n concurrent builders + local-load sampling
-  nub scripts/remote-build.ts --build-image       # bake the golden image (once, ~10 min)
+  nub scripts/remote-build.ts --build-image       # bake the golden image
   nub scripts/remote-build.ts --reap              # delete stray builder VMs
 
 Jobs:
   clippy   the full CI clippy gate (default)
   test     the whole-workspace test suite
-  adhoc    build the nub binary + real addon, then run YOUR --script at the synced repo
-           root with NUB_BIN naming the built binary. NUB_BIN carries DEFAULT features
+  adhoc    build the real addon, then run YOUR --script at the synced repo root with
+           NUB_BIN naming a nub built from the tree: a dev build, whose compile a cargo
+           test in the script shares, or a fast one when the script says \`fast\`. A script
+           that never names NUB_BIN doesn't wait for one. NUB_BIN carries DEFAULT features
            only, so a probe of a feature-gated command (\`nub compile\`) must build its
-           own: \`cargo build -p nub-cli --features compile --profile fast\` and then
-           \$CARGO_TARGET_DIR/fast/nub -- never \$PWD/target, which this job never uses.
-           For fixture probes and ad-hoc e2e
-           sweeps (the ad-hoc-test loop) that need no macOS-specific behavior. The image
-           carries Node ${NODE_MAJOR} + npm; a script installs any other reference tool itself.
+           own: \`cargo build -p nub-cli --features compile\` and then
+           \$CARGO_TARGET_DIR/debug/nub -- never \$PWD/target, which this job never uses.
+           For fixture probes and ad-hoc e2e sweeps (the ad-hoc-test loop) that need no
+           macOS-specific behavior. The image carries Node ${NODE_MAJOR} + npm; a script
+           installs any other reference tool itself.
 
 For a macOS BINARY use scripts/mac-build.ts, which builds natively on a real macOS
 runner. This tool is Linux-native gates only.
@@ -149,20 +172,25 @@ runner. This tool is Linux-native gates only.
 Options:
   --job <j>          Job to run (default: clippy).
   --script <file>    The local script an adhoc job runs on the VM (required for --job adhoc).
-  --no-build         With --job adhoc: run the script without building nub first. It gets no
-                     NUB_BIN, and runtime/addons holds a placeholder. For a script that only
-                     runs cargo, above all when nub does not compile yet. Cargo with
-                     --all-features also needs NUB_ALLOW_INCOMPLETE_RUNTIME=1 in the script.
+  --no-build         With --job adhoc: run the script with nothing built first, not even the addon.
+                     It gets no NUB_BIN, and runtime/addons holds a placeholder. For a tree
+                     where the addon does not compile yet. Cargo with --all-features also needs
+                     NUB_ALLOW_INCOMPLETE_RUNTIME=1 in the script.
   --fanout <n>       Run n builders concurrently; samples local CPU/load throughout.
   --source <dir>     Worktree to build (default: the git root of the cwd).
-  --machine <type>   GCE machine type (default: ${MACHINE_TYPE}).
+  --machine <type>   GCE machine type (default: ${MACHINE_TYPE}, or ${BAKE_MACHINE} to bake).
+  --image-family <f> The image family a job boots from or a bake adds to (default: ${IMAGE_FAMILY}).
+                     Try a changed bake in a family of its own, such as ${IMAGE_FAMILY}-next.
   --on-demand        Use on-demand rather than spot provisioning.
   --keep             Do not delete the VM on exit (debugging; it still self-deletes at ${MAX_RUN}).
   --full-sync        Send the whole tree from this machine rather than fetching its base from GitHub.
   --self-test        Check the sync here, with no VM and nothing sent, then exit. Run it after
                      changing the sync.
-  --build-image      Bake the golden image, then exit.
-  --reap             Delete builder VMs older than 90m (definitionally stray), then exit.
+  --build-image      Bake the golden image from --source, try a job on it, add it to its family, then exit.
+  --upkeep           Bake origin/main if its build inputs have changed since the last bake and that
+                     was over ${BAKE_EVERY_HOURS} hours ago; otherwise say so. Reaps too. Runs here until it is
+                     done, about 30 minutes for a bake.
+  --reap             Delete builder VMs older than 90m, or powered off for 30m, then exit.
   --reap-all         Delete EVERY builder VM, including live ones owned by other agents.
   --detach           Provision, sync, start the job on the VM, then EXIT (prints the name).
   --attach <name>    Stream + poll a --detach'd job; deletes the VM when it finishes.
@@ -179,23 +207,25 @@ Project: set the target once per clone with \`git config --local nub.gcloudProje
 Auth: every gcloud call runs as \`keyward --reason … -- gcloud …\`.
 Each VM gets its own SSH key under ${PROJECTS_ROOT}/<project>, deleted with the VM.
 
-Cost: spot c3-standard-8 is a few cents per build. A stray cannot outlive ${MAX_RUN}.
+Cost: spot ${MACHINE_TYPE} is about a cent per build. A stray cannot outlive ${MAX_RUN}.
 `;
 
 export function parseArgs(argv: string[]) {
   const a = {
     job: "clippy",
-    profile: "fast",
+    profile: "",
     fanout: 1,
     source: "",
     script: "",
     build: true,
-    machine: MACHINE_TYPE,
+    machine: argv.includes("--build-image") ? BAKE_MACHINE : MACHINE_TYPE,
+    imageFamily: IMAGE_FAMILY,
     onDemand: false,
     keep: false,
     fullSync: false,
     selfTest: false,
     buildImage: false,
+    upkeep: false,
     reap: false,
     reapAll: false,
     detach: false,
@@ -213,11 +243,13 @@ export function parseArgs(argv: string[]) {
     else if (v === "--script") a.script = argv[++i];
     else if (v === "--no-build") a.build = false;
     else if (v === "--machine") a.machine = argv[++i];
+    else if (v === "--image-family") a.imageFamily = argv[++i];
     else if (v === "--on-demand") a.onDemand = true;
     else if (v === "--keep") a.keep = true;
     else if (v === "--full-sync") a.fullSync = true;
     else if (v === "--self-test") a.selfTest = true;
     else if (v === "--build-image") a.buildImage = true;
+    else if (v === "--upkeep") a.upkeep = true;
     else if (v === "--reap") a.reap = true;
     else if (v === "--reap-all") a.reapAll = true;
     else if (v === "--detach") a.detach = true;
@@ -255,7 +287,11 @@ export function parseArgs(argv: string[]) {
   // Without this, `--machine` as the final argv element silently becomes the STRING
   // "undefined" and every create fails with `--machine-type undefined`.
   if (!a.machine || !/^[a-z0-9]+-[a-z0-9]+-\d+$/.test(a.machine)) {
-    process.stderr.write(`remote-build: --machine must be a GCE machine type (e.g. c3-standard-8)\n`);
+    process.stderr.write(`remote-build: --machine must be a GCE machine type (e.g. ${MACHINE_TYPE})\n`);
+    process.exit(2);
+  }
+  if (!a.imageFamily || !/^nub-builder(-[a-z0-9]+)*$/.test(a.imageFamily)) {
+    process.stderr.write(`remote-build: --image-family must be ${IMAGE_FAMILY} or start with ${IMAGE_FAMILY}-\n`);
     process.exit(2);
   }
   // `--attach` as the FINAL argv element leaves `argv[++i]` undefined, so `a.attach` is falsy
@@ -266,8 +302,8 @@ export function parseArgs(argv: string[]) {
     process.stderr.write(`remote-build: --attach needs an instance name (e.g. --attach nub-builder-ms84mnyn-1-sfkm)\n`);
     process.exit(2);
   }
-  if (!["fast", "release"].includes(a.profile)) {
-    process.stderr.write(`remote-build: --profile must be fast|release\n`);
+  if (!["", "dev", "fast", "release"].includes(a.profile)) {
+    process.stderr.write(`remote-build: --profile must be dev|fast|release\n`);
     process.exit(2);
   }
   if (!Number.isInteger(a.fanout) || a.fanout < 1) {
@@ -426,12 +462,7 @@ export function claimVm(dir: string): Promise<VmOwnership | { heldBy: string } |
   });
 }
 
-async function instanceIp(name: string, zone: string) {
-  return await gcloud(`look up the address of ${name}`, [
-    "compute", "instances", "describe", name, "--zone", zone,
-    "--format=value(networkInterfaces[0].accessConfigs[0].natIP)",
-  ]);
-}
+const ADDRESS = "networkInterfaces[0].accessConfigs[0].natIP";
 
 // A RUNNING status does not mean sshd is up — especially right after create. Poll the
 // real thing (a successful command) rather than the status field, and surface the serial
@@ -441,11 +472,13 @@ async function waitForSsh(name: string, zone: string, ip: string, key: string, t
   let lastErr = "";
   while (Date.now() < deadline) {
     try {
-      await execFileAsync("ssh", [...sshArgs(key), `${SSH_USER}@${ip}`, "true"], { timeout: 20_000 });
+      // ssh keeps the first value it is given: a VM still booting drops the connection, and waiting
+      // the usual time out on it costs more than the boot has left.
+      await execFileAsync("ssh", ["-o", "ConnectTimeout=3", ...sshArgs(key), `${SSH_USER}@${ip}`, "true"], { timeout: 20_000 });
       return;
     } catch (e: any) {
       lastErr = String(e?.stderr || e?.message || e);
-      await new Promise((r) => setTimeout(r, 5000));
+      await new Promise((r) => setTimeout(r, 1000));
     }
   }
   let serial = "";
@@ -463,13 +496,13 @@ async function waitForSsh(name: string, zone: string, ip: string, key: string, t
 export function instanceCreateArgs(
   name: string,
   pubKey: string,
-  opts: { project: string; machine: string; zone: string; onDemand: boolean; fromImage: boolean; terminate: "DELETE" | "STOP" },
+  opts: { project: string; machine: string; zone: string; onDemand: boolean; imageFamily: string; terminate: "DELETE" | "STOP" },
 ) {
   const args = [
     "compute", "instances", "create", name,
     "--zone", opts.zone,
     "--machine-type", opts.machine,
-    "--boot-disk-size", `${DISK_GB}GB`,
+    "--boot-disk-size", `${opts.terminate === "STOP" ? BAKE_DISK_GB : DISK_GB}GB`,
     "--boot-disk-type", "pd-balanced",
     "--labels", `${LABEL}=1`,
     // Only this key. A builder gets a public IP on the default network (which ships
@@ -480,6 +513,7 @@ export function instanceCreateArgs(
     // metadata server. It also means creating one needs no `iam.serviceAccounts.actAs`: the
     // default compute account is what would otherwise be attached.
     "--no-service-account", "--no-scopes",
+    "--format", `value(${ADDRESS})`,
   ];
   // Layer 2: GCE terminates the VM server-side no matter what happens to this process —
   // the only layer a SIGKILL cannot defeat. Builders DELETE (a merely-stopped VM still bills
@@ -488,7 +522,7 @@ export function instanceCreateArgs(
     "--max-run-duration", opts.terminate === "STOP" ? BAKE_MAX_RUN : MAX_RUN,
     "--instance-termination-action", opts.terminate,
   );
-  if (opts.fromImage) args.push("--image-family", IMAGE_FAMILY, "--image-project", opts.project);
+  if (opts.imageFamily) args.push("--image-family", opts.imageFamily, "--image-project", opts.project);
   else args.push("--image-family", BASE_IMAGE_FAMILY, "--image-project", BASE_IMAGE_PROJECT);
   if (!opts.onDemand) args.push("--provisioning-model", "SPOT");
   return args;
@@ -499,7 +533,10 @@ export function instanceCreateArgs(
 // stockout/quota errors advance the grid — any other failure is a real error and rethrows
 // immediately rather than burning through every combination.
 export function placementCandidates(preferredMachine: string) {
-  const machines = [preferredMachine, ...MACHINE_FALLBACKS.filter((m) => m !== preferredMachine)];
+  // Not fewer cores than asked for, up to the 8 that every other family has here: a bake on 4 would
+  // run into its time limit.
+  const cores = (m: string) => Number(m.split("-").at(-1));
+  const machines = [preferredMachine, ...MACHINE_FALLBACKS.filter((m) => m !== preferredMachine && cores(m) >= Math.min(8, cores(preferredMachine)))];
   const out: Array<{ zone: string; machine: string }> = [];
   for (const machine of machines) for (const zone of ZONES) out.push({ zone, machine });
   return out;
@@ -515,7 +552,7 @@ export function bootReason(a: { job: string; onDemand: boolean }) {
 // deleteInstance takes it with the instance.
 async function createInstance(
   name: string,
-  opts: { why: string; machine: string; onDemand: boolean; fromImage: boolean; terminate: "DELETE" | "STOP" },
+  opts: { why: string; machine: string; onDemand: boolean; imageFamily: string; terminate: "DELETE" | "STOP" },
   log: (s: string) => void = () => {},
 ) {
   const key = makeVmKey(name);
@@ -526,8 +563,9 @@ async function createInstance(
       try {
         // A long budget: the first disk made from an image that has sat unused took over five
         // minutes, and giving up early leaves a VM booting with its key already deleted.
-        await gcloud(`${opts.why} (${name}, ${machine} in ${zone})`, instanceCreateArgs(name, pubKey, { ...opts, project, machine, zone }), 480_000);
-        return { zone, machine, key };
+        const ip = await gcloud(`${opts.why} (${name}, ${machine} in ${zone})`, instanceCreateArgs(name, pubKey, { ...opts, project, machine, zone }), 480_000);
+        writeFileSync(join(vmDir(project, name), "where"), JSON.stringify({ zone, ip }));
+        return { zone, machine, key, ip };
       } catch (e: any) {
         const msg = String(e?.stderr || e?.message || e);
         if (!STOCKOUT.test(msg)) throw e;
@@ -612,21 +650,39 @@ const UPLOAD_KIBPS = 96;
 const UPLOAD_SLOTS = 4;
 const UPLOAD_SLOT_DIR = join(homedir(), ".cache", "remote-build-upload-slots");
 // What every sync sends first, from the plan's `up` directory into the VM's $HOME.
-const SYNC_CONTROL = ["sync/sync.sh", "sync/manifest.mjs", "sync/deleted"];
+const SYNC_CONTROL = ["sync/sync.sh", "sync/manifest.mjs", "sync/times.mjs", "sync/deleted"];
+
+// WHY A WARM IMAGE CANNOT HIDE AN EDIT. Cargo calls a crate of this repository, and a build script
+// that watches a file, up to date when the file is no newer than the compiled output. An rsynced
+// file keeps this machine's time, so one edited before a bake and sent after it would look older
+// than the baked output, and the job would test the baked code and pass. So no time that reaches
+// cargo is a real one:
+//   - The bake dates everything it compiled BAKED_TIME, decades before any edit. A tree whose files
+//     carry real times is then newer throughout, and every crate of this repository compiles again.
+//     That is what a launcher from before this file set times gets, and it is safe.
+//   - The bake keeps the manifest of the tree it compiled. After a sync proves the VM's tree,
+//     TIMES_MJS dates each file by CONTENT: one the bake compiled is SOURCE_TIME, older than the
+//     output, and any other is now. Only what differs from the baked tree compiles.
+// An image with no manifest dates every file now. Both dates are past 1980, zip's first year, and
+// before 1985, the date npm gives every file it packs.
+export const SOURCE_TIME = "1980-01-02T00:00:00Z";
+const BAKED_TIME = "1981-01-01T00:00:00Z";
 
 // The VM's half of a sync, run from $HOME. src/ is the tree; sync/ holds what this machine sent.
 export const SYNC_SH = String.raw`#!/usr/bin/env bash
 # base <commit> <url>: check the commit out into src/ from a shallow fetch into base.git/, outside
 # the tree, then delete what sync/deleted lists and the directories that leaves empty. Prints
 # base, or nobase (and leaves src/ empty) when the fetch fails.
-# verify: print the hash of src/'s manifest, and write the manifest to sync/vm-manifest.txt.
+# verify: print the hash of src/'s manifest, write the manifest to sync/vm-manifest.txt, and date
+# src/'s files by it.
 set -euo pipefail
 cd "$HOME"
 case "$1" in
   base)
     rm -rf src base.git base.index
     mkdir src
-    git init -q --bare base.git
+    # The image holds the commit it was baked from, so the fetch brings only what differs from it.
+    if [ -d baked/base.git ]; then cp -r baked/base.git base.git; else git init -q --bare base.git; fi
     limit=""
     if command -v timeout > /dev/null; then limit="timeout 300"; fi
     if ! $limit git --git-dir=base.git fetch -q --depth=1 --no-tags "$3" "$2" 2> sync/fetch.log; then
@@ -646,6 +702,7 @@ case "$1" in
     ;;
   verify)
     node sync/manifest.mjs src sync/vm-manifest.txt
+    node sync/times.mjs
     ;;
 esac
 `;
@@ -678,6 +735,58 @@ const lines = [...new Set(paths)].sort().map((p) => {
 const text = lines.join("\n") + "\n";
 writeFileSync(out, text);
 process.stdout.write(sha(text) + "\n");
+`;
+
+// Run in $HOME by the VM after its manifest is written: dates src/ by content, as the comment on
+// SOURCE_TIME says. A deleted path leaves nothing to date, so its nearest directory is dated now,
+// which is what a build script watching that directory looks at.
+//
+// It also puts back what the bake generated inside src/, which git ignores and no sync carries:
+// aube-resolver's package data, which its build script otherwise fetches from the npm registry on
+// every job, and the placeholder addon. The script stamps the data's file time into the crate as
+// the data's age, so the data is dated SOURCE_TIME only when nothing that could run the script
+// again has changed, and keeps its own time otherwise. A changed generator generates afresh.
+export const TIMES_MJS = String.raw`import { copyFileSync, existsSync, lstatSync, lutimesSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync } from "node:fs";
+import { dirname, join } from "node:path";
+const SOURCE_TIME = new Date("${SOURCE_TIME}");
+const now = new Date();
+const parse = (file) => new Map(readFileSync(file, "utf8").split("\n").filter(Boolean).map((l) => [l.slice(l.indexOf(" ", 2) + 1), l.slice(0, l.indexOf(" ", 2))]));
+const tree = parse("sync/vm-manifest.txt");
+const baked = existsSync("baked/manifest.txt") ? parse("baked/manifest.txt") : undefined;
+const times = new Map();
+for (const [path, content] of tree) {
+  times.set(path, baked?.get(path) === content ? SOURCE_TIME : now);
+  for (let dir = dirname(path); dir !== "."; dir = dirname(dir)) if (!times.has(dir)) times.set(dir, baked ? SOURCE_TIME : now);
+}
+const changed = new Set([...tree.keys(), ...(baked?.keys() ?? [])].filter((p) => tree.get(p) !== baked?.get(p)));
+for (const path of changed) {
+  if (tree.has(path)) continue;
+  let dir = dirname(path);
+  while (dir !== "." && !existsSync(join("src", dir))) dir = dirname(dir);
+  times.set(dir, now);
+}
+const RESOLVER = "vendor/aube/crates/aube-resolver/";
+const generators = [RESOLVER + "build.rs", RESOLVER + "src/primer_schema.rs", "vendor/aube/scripts/generate-primer.mjs"];
+const scriptRunsAgain = [...changed].some((p) => p.startsWith(RESOLVER) || /(^|\/)(Cargo\.(toml|lock)|config\.toml)$/.test(p));
+const generated = baked && existsSync("baked/generated") ? readdirSync("baked/generated", { recursive: true, withFileTypes: true }) : [];
+for (const entry of generated) {
+  if (!entry.isFile()) continue;
+  const from = join(entry.parentPath, entry.name);
+  const path = from.slice("baked/generated/".length);
+  const data = path.startsWith(RESOLVER);
+  if (existsSync(join("src", path)) || (data && generators.some((p) => changed.has(p)))) continue;
+  mkdirSync(join("src", dirname(path)), { recursive: true });
+  copyFileSync(from, join("src", path));
+  times.set(path, data && scriptRunsAgain ? lstatSync(from).mtime : SOURCE_TIME);
+  for (let dir = dirname(path); dir !== "."; dir = dirname(dir)) if (!times.has(dir)) times.set(dir, SOURCE_TIME);
+}
+for (const [path, time] of times) {
+  const full = join("src", path);
+  (lstatSync(full).isSymbolicLink() ? lutimesSync : utimesSync)(full, time, time);
+}
+// From here on the compiled output is this tree's rather than the bake's, so a second sync into the
+// VM must find no bake to match and date every file now.
+rmSync("baked/manifest.txt", { force: true });
 `;
 
 export type SyncPlan = { base: string; why: string; files: string[]; send: string[]; deleted: string[]; filesBytes: number; sendBytes: number; hash: string };
@@ -752,6 +861,7 @@ export function planSync(source: string, dir: string, up: string, mode: "delta" 
   writeFileSync(join(up, "sync", "deleted"), deleted.map((f) => `${f}\0`).join(""));
   writeFileSync(join(up, "sync", "sync.sh"), SYNC_SH);
   writeFileSync(join(up, "sync", "manifest.mjs"), MANIFEST_MJS);
+  writeFileSync(join(up, "sync", "times.mjs"), TIMES_MJS);
   const hash = execFileSync(process.execPath, [join(up, "sync", "manifest.mjs"), source, join(dir, "manifest.txt"), join(dir, "files.z")], {
     encoding: "utf8",
     maxBuffer: 64 * 1024 * 1024,
@@ -910,22 +1020,69 @@ mkdir -p runtime/addons
 [ -d node_modules ] || npm install --no-audit --no-fund --loglevel=error
 `;
 
+// Every command a job compiles with, once: the jobs run these and the bake warms these. Cargo
+// reuses an artifact only for the same driver, profile, features and package selection, so a warm-up
+// that merely resembles a job's command leaves the job cold and says nothing.
+//
+// They mirror .github/workflows/ci.yml, which scripts/remote-build.test.mts holds them to. The root
+// clippy does NOT cover nub-native or nub-launcher, workspaces of their own, and `--profile fast` is
+// what CI's clippy runs.
+const CLIPPY = [
+  "cargo clippy --all-targets --all-features --profile fast -- -D warnings",
+  "(cd crates/nub-native && cargo clippy --all-features --profile fast -- -D warnings)",
+  "(cd crates/nub-launcher && cargo clippy --locked --all-targets -- -D warnings && cargo build --locked && cargo test --locked)",
+];
+const ADDON = "(cd crates/nub-native && cargo build)";
+const LAUNCHER = "(cd crates/nub-launcher && cargo build --locked)";
+const TESTS = "cargo test --no-fail-fast";
+const COMPILE_TESTS = "cargo test -p nub-cli --features compile --bin nub compile::";
+const COMPILE_INTEGRATION = "cargo test -p nub-cli --features compile --test integration";
+const binary = (profile: string) => `cargo build -p nub-cli --profile ${profile}`;
+const binaryPath = (profile: string) => `$CARGO_TARGET_DIR/${profile === "dev" ? "debug" : profile}/nub`;
+// What ad hoc scripts run that no job does. A `-p nub-cli` selection unifies features apart from the
+// whole workspace's. The engine is a workspace of its own, in the target dir AGENTS.md names for it.
+const ENGINE_TARGET = "$HOME/aubet";
+const engine = (cmd: string) => `(cd vendor/aube && CARGO_TARGET_DIR="${ENGINE_TARGET}" ${cmd})`;
+const SCRIPTS_RUN = [
+  "cargo test -p nub-cli --no-run",
+  "cargo test -p nub-core --no-run",
+  "cargo clippy --all-targets",
+  `${binary("fast")} --features compile`,
+  engine("cargo test --workspace --no-run"),
+  ...["aube", "aube-resolver", "aube-lockfile"].map((p) => engine(`cargo test -p ${p} --no-run`)),
+  engine("cargo clippy --workspace --lib --tests -- -D warnings"),
+];
+// In the order the bake compiles them.
+export const WARMED = [...CLIPPY, binary("fast"), binary("dev"), ADDON, `${TESTS} --no-run`, `${COMPILE_TESTS} --no-run`, LAUNCHER, `${COMPILE_INTEGRATION} --no-run`, ...SCRIPTS_RUN];
+
+// Which nub an ad hoc script gets as NUB_BIN, read off its text, since on a branch that touches the
+// engine each profile's build is the longest step of a job. A `cargo test` in the script shares the
+// dev profile's. A script that says `fast` may build that profile again and expect NUB_BIN to be the
+// result, so it keeps it. One that never names the binary gets NUB_ON_DEMAND instead of a build.
+export function adhocBinary(script: string) {
+  const code = script.replace(/\b(unset|cargo\s+clippy)\b[^\n;&|]*/g, "");
+  const named = /\bNUB_BIN\b|\bfast\/|\/fast\b/.test(code);
+  return { named, profile: named && /\bfast\b/.test(code) ? "fast" : "dev" };
+}
+
+// NUB_BIN when the script never names it: a file it runs still may, such as a harness under tests/.
+// The first use builds nub, apart from whatever HOME and environment the caller has set up. Only a
+// build that fails prints anything, since the caller may be reading what nub prints.
+const NUB_ON_DEMAND = `mkdir -p "$HOME/nub-on-demand"
+cat > "$HOME/nub-on-demand/nub" <<STUB
+#!/usr/bin/env bash
+if [ ! -f "$HOME/nub-on-demand/built" ]; then
+  log=\\$(cd "$HOME/src" && env -i HOME="$HOME" PATH="$PATH" CARGO_TARGET_DIR="$CARGO_TARGET_DIR" ${binary("dev")} 2>&1) || { echo "\\$log" >&2; exit 1; }
+  touch "$HOME/nub-on-demand/built"
+fi
+exec -a "\\$0" "${binaryPath("dev")}" "\\$@"
+STUB
+chmod +x "$HOME/nub-on-demand/nub"`;
+
 export function jobScript(job: string, profile: string, adhocB64 = "", build = true) {
-  // Mirror .github/workflows/ci.yml EXACTLY. The root clippy does NOT cover nub-native —
-  // it is its own workspace (panic=unwind cdylib), `exclude`d from the root — so a
-  // root-only run goes green on code CI then rejects. The brand lints are cheap greps.
+  // The brand lints are cheap greps, and CI's clippy job runs both.
   if (job === "clippy") {
-    // `--profile fast` is part of mirroring ci.yml (lines 220/226), not an optimisation:
-    // omitting it drove a whole SECOND dependency build under `dev`, so the bake's warm
-    // `--profile fast` artifacts were never reused and every remote clippy was fully cold.
-    //
-    // FOUR legs, not three: `check-path-literals.sh` (ci.yml:237) joined `check-env-reads.sh`
-    // and this mirror never picked it up, so a remote clippy could go green on a path-literal
-    // violation that CI then rejects — the same class of false green the nub-native leg exists
-    // to prevent. Keep this list in lockstep with ci.yml's clippy job.
-    return `${PREPARE}cargo clippy --all-targets --all-features --profile fast -- -D warnings
-(cd crates/nub-native && cargo clippy --all-features --profile fast -- -D warnings)
-(cd crates/nub-launcher && cargo clippy --locked --all-targets -- -D warnings && cargo build --locked && cargo test --locked)
+    return `${PREPARE}${CLIPPY.join("\n")}
 tests/brand-lint/check-env-reads.sh
 tests/brand-lint/check-path-literals.sh`;
   }
@@ -947,7 +1104,7 @@ tests/brand-lint/check-path-literals.sh`;
     // the side Nodes are the same story: without them, the cases that need them
     // passed by skipping themselves. scripts/remote-build.test.mts holds this job
     // to ci.yml's.
-    return `${PREPARE}(cd crates/nub-native && cargo build)
+    return `${PREPARE}${ADDON}
 cp "$CARGO_TARGET_DIR/debug/libnub_native.so" runtime/addons/nub-native.node
 unset NUB_ALLOW_INCOMPLETE_RUNTIME
 (cd tests/registry && npm ci --no-audit --no-fund --loglevel=error)
@@ -955,11 +1112,11 @@ source tests/registry/start.bash
 trap stop_registry EXIT
 tests/lib/side-nodes.sh "$HOME/side-nodes" > "$HOME/side-nodes.env"
 set -a; . "$HOME/side-nodes.env"; set +a
-cargo test --no-fail-fast
-cargo test -p nub-cli --features compile --bin nub compile::
-(cd crates/nub-launcher && cargo build --locked)
+${TESTS}
+${COMPILE_TESTS}
+${LAUNCHER}
 export __NUB_LAUNCHER_TEMPLATE="$CARGO_TARGET_DIR/debug/nub-launcher"
-cargo test -p nub-cli --features compile --test integration`;
+${COMPILE_INTEGRATION}`;
   }
   // The caller's script RUNS the binary, which the gates never do — two consequences. The
   // placeholder addon PREPARE staged must be overwritten with the real one (a non-embedded
@@ -967,16 +1124,18 @@ cargo test -p nub-cli --features compile --test integration`;
   // job), and NUB_ALLOW_INCOMPLETE_RUNTIME must not leak into the script's environment (a
   // spawned nub child must see the environment a user's would). The payload ships INSIDE
   // this script as base64 and lands on disk before running, for the stdin-truncation reason
-  // remoteJobCommand documents. Contract: cwd is the synced repo root, NUB_BIN names the
-  // built binary, and the payload's exit code is the job's rc (PREPARE's `set -e`).
+  // remoteJobCommand documents. Contract: cwd is the synced repo root, NUB_BIN names a nub built
+  // from it, and the payload's exit code is the job's rc (PREPARE's `set -e`).
   if (job === "adhoc") {
+    const read = adhocBinary(Buffer.from(adhocB64, "base64").toString("utf8"));
+    const now = profile || (read.named ? read.profile : "");
     const nubBuild = build
-      ? `(cd crates/nub-native && cargo build)
+      ? `${ADDON}
 cp "$CARGO_TARGET_DIR/debug/libnub_native.so" runtime/addons/nub-native.node
-cargo build -p nub-cli --profile ${profile}
+${now ? binary(now) : NUB_ON_DEMAND}
 `
       : "";
-    const nubBin = build ? `NUB_BIN="$CARGO_TARGET_DIR/${profile}/nub" ` : "";
+    const nubBin = build ? `NUB_BIN="${now ? binaryPath(now) : "$HOME/nub-on-demand/nub"}" ` : "";
     return `${PREPARE}${nubBuild}printf %s '${adhocB64}' | base64 -d > "$HOME/adhoc-job.sh"
 unset NUB_ALLOW_INCOMPLETE_RUNTIME
 ${nubBin}bash "$HOME/adhoc-job.sh"`;
@@ -1037,6 +1196,11 @@ async function runJob(ip: string, key: string, script: string, onLine: (s: strin
 const JOB_SH = "$HOME/remote-build-job.sh";
 const JOB_LOG = "$HOME/remote-build-job.log";
 const JOB_RC = "$HOME/remote-build-job.rc";
+// Every poll touches this. A VM whose job has ended and that nobody has polled for IDLE_MINUTES
+// powers off, since a caller that never comes back would otherwise pay for it until MAX_RUN; an
+// --attach starts it again to read its log. Off, it bills only its disk, until a sweep deletes it.
+const JOB_POLLED = "$HOME/remote-build-polled";
+const IDLE_MINUTES = 5;
 // Deliberately well UNDER the harness's 10-minute hard cap rather than near it: the deadline
 // is only checked after both ssh calls, each of which can burn its own 60s timeout, so a
 // window set close to the cap overruns it. Measured — an 8-minute window was SIGKILLed at 10
@@ -1071,21 +1235,44 @@ async function startDetachedJob(ip: string, key: string, script: string) {
     ip,
     key,
     `printf %s '${b64}' | base64 -d > ${JOB_SH} && rm -f ${JOB_LOG} ${JOB_RC} && ` +
-      `(setsid nohup bash -c 'bash ${JOB_SH} > ${JOB_LOG} 2>&1; echo $? > ${JOB_RC}' ` +
+      `(setsid nohup bash -c 'bash ${JOB_SH} > ${JOB_LOG} 2>&1; echo $? > ${JOB_RC}; touch ${JOB_POLLED}; ` +
+      `while [ -n "$(find ${JOB_POLLED} -mmin -${IDLE_MINUTES})" ]; do sleep 15; done; sudo poweroff' ` +
       `</dev/null >/dev/null 2>&1 &) && sleep 1 && echo detached`,
   );
 }
 
-async function findZone(name: string) {
-  const z = await gcloud(`find the VM ${name} to collect its job`, [
-    "compute", "instances", "list", "--filter", `name=${name}`, "--format", "value(zone)",
+async function findVm(name: string) {
+  const found = await gcloud(`find the VM ${name} to collect its job`, [
+    "compute", "instances", "list", "--filter", `name=${name}`, "--format", `value(zone.basename(),status,${ADDRESS})`,
   ]);
-  if (!z) {
+  if (!found) {
     // Gone server-side (its TTL, a preemption, or a reap), so its key has nothing left to open.
     dropVmKey(name);
-    throw new Error(`remote-build: no instance named ${name} — already reclaimed, or wrong name.`);
+    throw new Error(`remote-build: no instance named ${name} — wrong name, or already deleted, as a VM is whose job still runs after ${MAX_RUN}.`);
   }
-  return z.split("\n")[0].trim();
+  const [zone, status, ip] = found.split("\n")[0].trim().split(/\s+/);
+  return { zone, status, ip };
+}
+
+// What to do about a VM that failed a poll: nothing if it is up, and start it again if it powered
+// itself off (JOB_POLLED). One that has gone altogether throws from findVm.
+async function wake(name: string, key: string) {
+  let vm = await findVm(name);
+  // Google goes on calling a VM that is powering off RUNNING for some seconds.
+  if (vm.status === "RUNNING") {
+    await new Promise((r) => setTimeout(r, 10_000));
+    vm = await findVm(name);
+  }
+  if (vm.status === "RUNNING") return undefined;
+  for (let i = 0; vm.status !== "TERMINATED" && i < 24; i++) {
+    await new Promise((r) => setTimeout(r, 5000));
+    vm = await findVm(name);
+  }
+  process.stdout.write(`remote-build: ${name} powered off after its job ended uncollected; starting it to read the log\n`);
+  await gcloud(`start ${name} again to collect its job`, ["compute", "instances", "start", name, "--zone", vm.zone]);
+  vm = await findVm(name);
+  await waitForSsh(name, vm.zone, vm.ip, key, 240_000);
+  return vm;
 }
 
 // What `--attach` exits with once the job's rc file reads `rc`: the job's own code, except that
@@ -1097,11 +1284,13 @@ export function finishedJobExitCode(rc: string) {
   return code === EX_STILL_RUNNING ? 1 : code;
 }
 
-// One connection per poll, since each is a handshake on the same upload link the sync spares.
+// One connection per poll, since each is a handshake on the same upload link the sync spares. The
+// wait between polls is on the VM, which sees the job end at once: a finished VM bills until its
+// delete.
 // The rc file is read BEFORE the log, and the job writes it only after closing the log, so a
 // poll that sees an rc has read the whole log.
 export function pollCommand(seen: number) {
-  return `printf 'rc=%s\\n' "$(cat ${JOB_RC} 2>/dev/null)"; tail -n +${seen + 1} ${JOB_LOG} 2>/dev/null || true`;
+  return `touch ${JOB_POLLED}; for i in 1 2 3 4 5 6 7 8 9 10; do [ -s ${JOB_RC} ] && break; sleep 1; done; printf 'rc=%s\\n' "$(cat ${JOB_RC} 2>/dev/null)"; tail -n +${seen + 1} ${JOB_LOG} 2>/dev/null || true`;
 }
 
 // The log lines a poll may print, and the job's rc ("" while it runs). While the job runs, the
@@ -1149,8 +1338,10 @@ async function collectJob(a: ReturnType<typeof parseArgs>, name: string, hold: W
   // releasing the VM to whoever attaches next rather than collecting for nobody.
   const parent = process.ppid;
   const key = vmKeyPath(project, name);
-  const zone = await findZone(name);
-  const ip = await instanceIp(name, zone);
+  // The launch wrote where the VM is, which spares a lookup while it bills. A VM that has gone since
+  // fails its first poll, and the lookup then says so.
+  const whereFile = join(vmDir(project, name), "where");
+  let { zone, ip } = existsSync(whereFile) ? { zone: "", ip: "", ...JSON.parse(readFileSync(whereFile, "utf8")) } : await findVm(name);
   const t0 = Date.now();
   // The offset must survive the PROCESS, not just the loop. Re-running `--attach` is the
   // normal path, not the exception: the window below is deliberately shorter than the harness
@@ -1161,7 +1352,19 @@ async function collectJob(a: ReturnType<typeof parseArgs>, name: string, hold: W
   const seenFile = join(vmDir(project, name), "seen");
   let seen = (existsSync(seenFile) && Number(readFileSync(seenFile, "utf8").trim())) || 0;
   for (;;) {
-    const { rc, lines } = parsePoll(await ssh(ip, key, pollCommand(seen)));
+    const poll = () => ssh(ip, key, pollCommand(seen));
+    let polled = await poll().catch(() => undefined);
+    if (polled === undefined) {
+      const vm = await wake(name, key);
+      if (!vm) {
+        process.stdout.write(`remote-build: ${name} is up but this machine can't reach it; its job goes on. Attach again.\n`);
+        return EX_STILL_RUNNING;
+      }
+      ({ zone, ip } = vm);
+      writeFileSync(whereFile, JSON.stringify({ zone, ip }));
+      polled = await poll();
+    }
+    const { rc, lines } = parsePoll(polled);
     for (const l of lines) process.stdout.write(`[r] ${l}\n`);
     seen += lines.length;
     writeFileSync(seenFile, String(seen));
@@ -1178,6 +1381,7 @@ async function collectJob(a: ReturnType<typeof parseArgs>, name: string, hold: W
       // it has to reach THIS delete too, or `--attach <name> --keep` destroys the very box
       // the operator asked to preserve.
       if (!a.keep) await deleteInstance(name, zone, hold);
+      else await ssh(ip, key, `touch -d "+1 day" ${JOB_POLLED}`);
       // A kept VM doesn't need its offset once the job has finished.
       rmSync(seenFile, { force: true });
       return exit;
@@ -1193,7 +1397,6 @@ async function collectJob(a: ReturnType<typeof parseArgs>, name: string, hold: W
       );
       return EX_STILL_RUNNING;
     }
-    await new Promise((r) => setTimeout(r, 10_000));
   }
 }
 
@@ -1205,10 +1408,10 @@ async function startDetached(a: ReturnType<typeof parseArgs>, source: string, li
   log(`creating ${name} (${a.machine}${a.onDemand ? "" : ", spot"})`);
   const placement = await createInstance(
     name,
-    { why: bootReason(a), machine: a.machine, onDemand: a.onDemand, fromImage: true, terminate: "DELETE" },
+    { why: bootReason(a), machine: a.machine, onDemand: a.onDemand, imageFamily: a.imageFamily, terminate: "DELETE" },
     log,
   );
-  const { zone, key } = placement;
+  const { zone, key, ip } = placement;
   live.add(`${name}|${zone}`);
   // `live` is drained only by the SIGNAL handlers, so a plain throw between here and the job
   // starting reaches `main().catch` → `process.exit(1)` with the instance still running,
@@ -1216,7 +1419,6 @@ async function startDetached(a: ReturnType<typeof parseArgs>, source: string, li
   // window. Deliberately a catch, not a finally: on SUCCESS the VM must survive — that is
   // what --detach is for.
   try {
-    const ip = await instanceIp(name, zone);
     await waitForSsh(name, zone, ip, key, 240_000);
     log(`ssh up at ${ip} on ${zone}/${placement.machine} (${since()})`);
     await syncSource(name, source, ip, key, a.fullSync ? "full" : "delta", log);
@@ -1234,6 +1436,7 @@ async function startDetached(a: ReturnType<typeof parseArgs>, source: string, li
     `remote-build: detached job=${a.job} on ${name} (${zone})\n` +
       `remote-build: collect with: node scripts/remote-build.ts --attach ${name}\n`,
   );
+  return name;
 }
 
 async function oneBuild(
@@ -1254,17 +1457,16 @@ async function oneBuild(
     // instance can exist server-side before gcloud returns.
     const placement = await createInstance(
       name,
-      { why: bootReason(a), machine: a.machine, onDemand: a.onDemand, fromImage: true, terminate: "DELETE" },
+      { why: bootReason(a), machine: a.machine, onDemand: a.onDemand, imageFamily: a.imageFamily, terminate: "DELETE" },
       log,
     );
     zone = placement.zone;
-    const key = placement.key;
+    const { key, ip } = placement;
     // The create window itself is NOT covered by layer 1 — the instance can exist
     // server-side before gcloud returns, and the placement walk can span several zones.
     // Builders are covered there by layer 2 (the server-side TTL); --reap catches the rest.
     live.add(`${name}|${zone}`);
     created = true;
-    const ip = await instanceIp(name, zone);
     await waitForSsh(name, zone, ip, key, 240_000);
     log(`ssh up at ${ip} on ${zone}/${placement.machine} (+${((Date.now() - t0) / 1000).toFixed(0)}s)`);
 
@@ -1329,11 +1531,11 @@ export function isStray(creationTimestamp: string, now: number, maxAgeMs: number
   return now - created > maxAgeMs;
 }
 
-async function reap(all: boolean) {
+async function reap(all: boolean, quiet = false) {
   const list = await gcloud(all ? "list every builder VM to delete them all" : "list builder VMs to find strays", [
     "compute", "instances", "list",
     "--filter", `labels.${LABEL}=1`,
-    "--format=value(name,zone.basename(),creationTimestamp)",
+    "--format=value(name,zone.basename(),creationTimestamp,status,lastStopTimestamp)",
   ]);
   const rows = list.split("\n").filter(Boolean).map((r) => r.split(/\s+/));
   // A VM younger than the bake TTL may be a SIBLING AGENT'S live build, or a running image
@@ -1343,7 +1545,9 @@ async function reap(all: boolean) {
   // anything older than that is genuinely abandoned.
   const maxAgeMs = 90 * 60_000;
   const now = Date.now();
-  const targets = all ? rows : rows.filter((r) => isStray(r[2], now, maxAgeMs));
+  // A builder that powered itself off (JOB_POLLED) goes sooner. A stopped bake may be being imaged.
+  const off = (r: string[]) => r[0].startsWith("nub-builder-") && r[3] === "TERMINATED" && isStray(r[4], now, 30 * 60_000);
+  const targets = all ? rows : rows.filter((r) => isStray(r[2], now, maxAgeMs) || off(r));
   // Keys whose VM no longer exists: a --keep run, or a launcher killed before its delete. The
   // same age gate applies, because a sibling's key exists a little before its VM is listed.
   // Only VM state under PROJECTS_ROOT. The upload slots' lock files live elsewhere and nothing
@@ -1360,25 +1564,25 @@ async function reap(all: boolean) {
     owner?.release();
   }
   const skipped = rows.length - targets.length;
-  if (skipped) {
+  if (skipped && !quiet) {
     process.stdout.write(
       `remote-build: skipping ${skipped} builder VM(s) younger than 90m — they may be live ` +
         `builds owned by another agent. Use --reap-all to force.\n`,
     );
   }
   if (!targets.length) {
-    process.stdout.write("remote-build: no stray builder VMs.\n");
+    if (!quiet) process.stdout.write("remote-build: no stray builder VMs.\n");
     return { deleted: 0, failed: 0 };
   }
   let deleted = 0;
   let failed = 0;
-  for (const [name, zone] of targets) {
+  const remove = async ([name, zone]: string[]) => {
     // A VM an --attach here owns is that collector's to delete: a second delete is what
     // ownership exists to prevent. Only this machine's VMs have a state directory to own.
     const owner = await claimVm(vmDir(project, name));
     if (owner && "heldBy" in owner) {
       process.stdout.write(`remote-build: skipping ${name}: an --attach owns it (${owner.heldBy})\n`);
-      continue;
+      return;
     }
     process.stdout.write(`remote-build: deleting stray ${name} (${zone})\n`);
     try {
@@ -1387,30 +1591,101 @@ async function reap(all: boolean) {
     } finally {
       owner?.release();
     }
-  }
+  };
+  // Eight at a time: each waits half a minute for Google.
+  for (let i = 0; i < targets.length; i += 8) await Promise.all(targets.slice(i, i + 8).map(remove));
   return { deleted, failed };
 }
 
-// The golden image is what makes this a go-to tool rather than a ceremony: a bare Ubuntu
-// needs rustup + clippy + Node before it can do anything,
-// and cargo-zigbuild itself is a multi-minute source build. Baking that once turns per-build
-// setup into boot time. The registry warm-up additionally pre-fetches every crate so a cold
-// builder does not re-download the index on every run.
+// A builder that powered itself off bills its disk, about a cent an hour, until something deletes it.
+// So a launch reaps once its own job has started, unless one has in the last SWEEP_EVERY_MINUTES.
+async function sweep() {
+  if (Date.now() - (statSync(LAST_SWEEP, { throwIfNoEntry: false })?.mtimeMs ?? 0) < SWEEP_EVERY_MINUTES * 60_000) return;
+  mkdirSync(UPKEEP_DIR, { recursive: true });
+  writeFileSync(LAST_SWEEP, "");
+  await reap(false, true).catch((e) => process.stdout.write(`remote-build: could not look for finished builders: ${String(e?.message || e).split("\n")[0]}\n`));
+}
+
+// Compiles every command of WARMED in the synced tree, then dates it all as SOURCE_TIME's comment
+// says and compiles again, until a pass finds nothing to do. That last pass is the proof that a job
+// on the same tree compiles nothing, so a bake that never reaches it fails and publishes no image,
+// as one with a failing command does. The first repeat is expected to compile a little: a build
+// script that names no file it watches is keyed on its package's newest file time, which the
+// dating moves.
+export function bakeScript(commit: string) {
+  const data = "vendor/aube/crates/aube-resolver/data";
+  return `${PREPARE}cargo fetch
+# Dropped as soon as they are written: they would be a third of the image, and they save nothing on a
+# branch a few commits away from it.
+export INCREMENTAL="$CARGO_TARGET_DIR/*/incremental ${ENGINE_TARGET}/*/incremental"
+cat > "$HOME/warm.sh" <<'EOF'
+set -euo pipefail
+cd "$HOME/src"
+${WARMED.join("\nrm -rf $INCREMENTAL\n")}
+EOF
+settle() {
+  # -u, so that the copy keeps the time the data was generated: later passes find it dated SOURCE_TIME.
+  mkdir -p "$HOME/baked/generated"
+  cp --parents -pu runtime/addons/nub-native.node ${data}/*.json ${data}/*.zst "$HOME/baked/generated/"
+  find "$HOME/src" "$HOME/.cargo/registry/src" -exec touch -h -d ${SOURCE_TIME} {} +
+  find "$CARGO_TARGET_DIR" "${ENGINE_TARGET}" -exec touch -h -d ${BAKED_TIME} {} +
+}
+mkdir -p "$HOME/baked"
+cp "$HOME/sync/vm-manifest.txt" "$HOME/baked/manifest.txt"
+find "$HOME/src" -exec touch -h -d ${SOURCE_TIME} {} +
+warm=""
+for pass in 1 2 3 4; do
+  bash "$HOME/warm.sh" 2>&1 | tee "$HOME/warm.log"
+  compiled=$(grep -cE '^ +(Compiling|Checking) ' "$HOME/warm.log" || true)
+  echo "remote-build: bake pass $pass compiled $compiled crates"
+  settle
+  if [ "$compiled" = 0 ]; then warm=1; break; fi
+done
+[ -n "$warm" ] || { echo "remote-build: the bake never settled: a job on the baked tree would compile again" >&2; exit 1; }
+echo "${commit} $(rustc --version)" > "$HOME/baked/stamp"
+# Room for what a job compiles and unpacks on the 50 GB disk of an older launcher. Debug info is nine
+# tenths of a test executable, and a job that edits anything under one links it again. One link of
+# each file, since cargo hard-links its binaries.
+find "$CARGO_TARGET_DIR" "${ENGINE_TARGET}" -type f -perm /111 -size +64k ! -name '*.rlib' -printf '%i %p\\0' |
+  sort -zu -k1,1 | cut -zd' ' -f2- | xargs -0 -P 8 -n 16 strip --strip-debug --preserve-dates || true
+# The finished binaries, debug/nub and its like, are links to the build cache that cargo puts back
+# when a job builds them. Until then a script that runs one must fail, not run the bake's.
+find "$CARGO_TARGET_DIR"/* "${ENGINE_TARGET}"/* -maxdepth 1 -type f -perm /111 -delete
+# The ref is what tells GitHub which commit a job's fetch already has.
+if [ -d "$HOME/base.git" ]; then git --git-dir="$HOME/base.git" update-ref refs/heads/baked FETCH_HEAD; mv "$HOME/base.git" "$HOME/baked/"; fi
+rm -rf "$HOME/src" "$HOME/sync" "$HOME/warm.sh" "$HOME/warm.log"
+echo "warm target dirs: $(du -sh "$CARGO_TARGET_DIR" "${ENGINE_TARGET}" | tr '\\n' ' ')"
+sudo sync`;
+}
+
+// What a new image runs before jobs boot from it: every command the bake warmed, on the tree it was
+// baked from, which must find nothing to compile. An ad hoc job has built the real addon over the
+// placeholder the bake linted against, and nub-core's build script reads it.
+export const TRIAL = `set -euo pipefail
+"$NUB_BIN" --version
+export NUB_ALLOW_INCOMPLETE_RUNTIME=1
+cp "$HOME/baked/generated/runtime/addons/nub-native.node" runtime/addons/
+touch -d ${SOURCE_TIME} runtime/addons/nub-native.node
+${WARMED.join("\n")}
+[ "$(grep -cE '^ +(Compiling|Checking) ' "$HOME/remote-build-job.log" || true)" = 0 ] || { echo "the image compiles its own tree again"; exit 1; }
+used=$(( $(df --output=used -k / | tail -1) / 1048576 ))
+[ "$used" -le ${IMAGE_USED_GB} ] || { echo "the image takes \${used} GB of a job's disk, over the ${IMAGE_USED_GB} it may"; exit 1; }`;
+
+// The golden image is what makes this a go-to tool rather than a ceremony: it turns the toolchain,
+// the registry's crates and the compile of everything a tree has in common with main into boot time.
 async function buildImage(a: ReturnType<typeof parseArgs>, source: string, live: Set<string>) {
   const name = `nub-image-bake-${Date.now().toString(36)}`;
-  process.stdout.write(`remote-build: baking image family ${IMAGE_FAMILY} on ${name}\n`);
-  // On-demand (a preemption mid-bake wastes the whole run) and NO self-destruct (the
-  // bake stops the instance and images its disk; a server-side DELETE would destroy it).
-  const { zone, key } = await createInstance(
+  const say = (l: string) => process.stdout.write(`  ${l}\n`);
+  process.stdout.write(`remote-build: baking image family ${a.imageFamily} on ${name}\n`);
+  // Stopped at its time limit rather than deleted, since its disk is what the bake is for.
+  const { zone, key, ip } = await createInstance(
     name,
-    { why: "boot an on-demand VM to bake the nub-builder image", machine: a.machine, onDemand: true, fromImage: false, terminate: "STOP" },
-    (l) => process.stdout.write(`  ${l}\n`),
+    { why: `boot a VM to bake the ${a.imageFamily} image`, machine: a.machine, onDemand: a.onDemand, imageFamily: "", terminate: "STOP" },
+    say,
   );
-  // The bake is the ONE instance with no server-side self-destruct, so layer 1 is all that
-  // stands between a Ctrl-C and an on-demand VM billing indefinitely. Register it.
   live.add(`${name}|${zone}`);
+  const image = `${IMAGE_FAMILY}-${Date.now().toString(36)}`;
   try {
-    const ip = await instanceIp(name, zone);
     await waitForSsh(name, zone, ip, key, 300_000);
     const provision = `set -euxo pipefail
 export DEBIAN_FRONTEND=noninteractive
@@ -1423,97 +1698,124 @@ curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolcha
 . "$HOME/.cargo/env"
 rustup component add clippy
 echo '. "$HOME/.cargo/env"' >> ~/.bashrc
+# No job uses them, and every job waits for them at boot.
+sudo apt-get purge -y -qq snapd pollinate plymouth
+sudo rm -rf /snap /var/snap /var/lib/snapd
+sudo apt-get clean
 `;
-    await runJob(ip, key, provision, (l) => process.stdout.write(`  ${l}\n`));
-
-    // Warm the crate registry + dependency artifacts from a real checkout so a booted
-    // builder starts with the expensive dependency graph already compiled. Provisioning has
-    // installed git and node by now, so the bake takes the delta sync too.
-    await syncSource(name, source, ip, key, a.fullSync ? "full" : "delta", (l) => process.stdout.write(`  ${l}\n`));
-    // CARGO_TARGET_DIR must live OUTSIDE ~/src, which this step deletes at the end — that
-    // is the entire point of warming it — and must match PREPARE's, or builders silently
-    // start cold against an image that advertises warm artifacts.
-    const warm = `set -euxo pipefail
-. "$HOME/.cargo/env"
-export CARGO_TARGET_DIR="$HOME/.cargo-shared-target"
-cd ~/src
-mkdir -p runtime/addons && printf 'placeholder' > runtime/addons/nub-native.node
-# Must match PREPARE's grant. Without it the warm-up clippy below fails the vendored-runtime
-# check, and because those lines are deliberately best-effort the bake would publish a
-# silently COLD image — the exact failure the warning banner below exists to prevent.
-export NUB_ALLOW_INCOMPLETE_RUNTIME=1
-npm install --no-audit --no-fund --loglevel=error
-cargo fetch
-# Best-effort: a warm-up failure still leaves a usable image (toolchain + registry), so it
-# must not abort the bake — but it must not be SILENT either, or a cold-building image is
-# indistinguishable from a warm one. Warn loudly rather than \`|| true\`.
-# ESCAPE EVERY BACKTICK IN THIS BLOCK. A raw one closes the template literal, and the rest
-# of the block rides an ||-short-circuited tagged template that never evaluates — so the
-# SHIPPED script silently ends at the raw backtick while the source reads complete. This
-# comment once held || true in raw backticks: cargo fetch ran, nothing compiled, and the
-# bake would have imaged a cold builder as warm. A unit test now scans this block for raw
-# backticks. (A darwin-stubs copy also lived here after its cross-build was removed; once
-# the stubs left the tree it killed every bake at that line under set -e. Darwin artifacts
-# come from scripts/mac-build.ts on a real macOS runner — nothing darwin belongs in the bake.)
-#
-# Warm with the EXACT invocations jobScript() runs, not an approximation of them. Cargo
-# fingerprints on the command shape, so \`cargo build -p nub-cli --profile fast\` warmed
-# artifacts that the clippy job could not reuse for FOUR independent reasons: build vs
-# clippy is a different driver, \`fast\` vs the default \`dev\` is a different target directory
-# entirely, one package vs the whole workspace, and no --all-features. Only \`cargo fetch\`
-# carried over, so every remote clippy recompiled the entire graph from scratch — which is
-# why a run could not fit the driving harness's ceiling and the tool never completed a job.
-# Keep these lines in lockstep with jobScript() or the image silently goes cold again.
-cargo clippy --all-targets --all-features --profile fast -- -D warnings || echo "WARM-WARN: clippy warm-up failed; builders will cold-compile"
-(cd crates/nub-native && cargo clippy --all-features --profile fast -- -D warnings) || echo "WARM-WARN: addon clippy warm-up failed"
-(cd crates/nub-launcher && cargo clippy --locked --all-targets -- -D warnings && cargo build --locked && cargo test --locked) || echo "WARM-WARN: launcher warm-up failed; the clippy job will cold-compile it"
-# jobScript("adhoc")'s build, verbatim. Nothing above warms it: clippy is a different
-# driver and --all-features a different feature set, so the plain nub-cli binary the adhoc
-# job runs would cold-compile on every builder without this line.
-cargo build -p nub-cli --profile fast || echo "WARM-WARN: nub-cli warm-up failed; adhoc jobs will cold-compile"
-# The test job runs on the DEFAULT profile (matching ci.yml), a separate artifact universe
-# from \`fast\`. --no-run stops at link, which is all the warming needs.
-cargo test --workspace --no-run || echo "WARM-WARN: test warm-up failed; the test job will cold-compile"
-# jobScript("test")'s SECOND cargo line. \`compile\` is not a default feature, so the
-# --workspace line above warms a different feature set and none of its artifacts are
-# reusable here — cargo rebuilds nub-cli and its graph from scratch without this.
-cargo test -p nub-cli --features compile --bin nub compile:: --no-run || echo "WARM-WARN: compile-feature test warm-up failed; the test job will cold-compile it"
-# jobScript("test")'s launcher and the integration tests it builds the launcher for.
-(cd crates/nub-launcher && cargo build --locked) || echo "WARM-WARN: launcher build warm-up failed; the test job will cold-compile it"
-cargo test -p nub-cli --features compile --test integration --no-run || echo "WARM-WARN: compile-feature integration warm-up failed; the test job will cold-compile it"
-# nub-native is an EXCLUDED workspace (panic=unwind cdylib), so --workspace never reaches it,
-# and the clippy line above is both a different profile directory and a different driver. Its
-# heavy deps (oxc with features=["full"], napi 3, oxc_napi, oxc_sourcemap[napi]) are declared
-# only in crates/nub-native/Cargo.toml, so nothing in the root workspace warms them. This is
-# jobScript("test")'s FIRST command, verbatim — without it the test job cold-compiles that
-# whole graph.
-(cd crates/nub-native && cargo build) || echo "WARM-WARN: addon warm-up failed"
-# The sync's base clone and helpers go with the tree: a builder's sync makes its own.
-rm -rf ~/src ~/base.git ~/sync
-# Fail the bake if the warm compile produced nothing. Without this a truncated or skipped
-# warm step publishes a cold image that looks identical to a warm one until every builder
-# is mysteriously slow.
-echo "warm target dir: $(du -sh "$CARGO_TARGET_DIR" | cut -f1)"
-`;
-    await runJob(ip, key, warm, (l) => process.stdout.write(`  ${l}\n`));
+    await runJob(ip, key, provision, say);
+    await syncSource(name, source, ip, key, a.fullSync ? "full" : "delta", say);
+    await runJob(ip, key, bakeScript(git(source, ["rev-parse", "HEAD"]).trim()), say);
 
     process.stdout.write("remote-build: stopping instance for imaging\n");
     await gcloud(`stop ${name} so its disk can be imaged`, ["compute", "instances", "stop", name, "--zone", zone]);
-    const image = `${IMAGE_FAMILY}-${Date.now().toString(36)}`;
     // Imaging a 50 GB disk routinely exceeds the helper's 180s default — measured
     // 2026-09-01: the default killed the client mid-create while the image finished
     // server-side, so the bake reported failure on a bake that had worked AND the
     // `finally` deleted the bake VM under a live create. gcloud blocks until the image
     // is READY, so a real budget here is the whole fix.
-    await gcloud(`image the disk of ${name} into the ${IMAGE_FAMILY} family`, [
+    await gcloud(`image the disk of ${name}`, [
       "compute", "images", "create", image,
       "--source-disk", name, "--source-disk-zone", zone,
-      "--family", IMAGE_FAMILY,
+      "--family", CANDIDATE_FAMILY, "--labels", `${LABEL}=1`,
     ], 20 * 60_000);
-    process.stdout.write(`remote-build: image ${image} created in family ${IMAGE_FAMILY}\n`);
   } finally {
     await deleteInstance(name, zone);
     live.delete(`${name}|${zone}`);
+  }
+  // Every thread's next job boots from the family's newest image, so an image earns its place there.
+  const trial = parseArgs(["--job", "adhoc", "--script", "-", "--image-family", CANDIDATE_FAMILY]);
+  const vm = await startDetached(trial, source, live, Buffer.from(TRIAL).toString("base64"));
+  let rc = EX_STILL_RUNNING;
+  while (rc === EX_STILL_RUNNING) rc = await attachToJob(trial, vm);
+  if (rc !== 0) throw new Error(`the new image ${image} failed its trial job (exit ${rc}); it stays out of ${a.imageFamily}`);
+  await gcloud(`put the image ${image} into the ${a.imageFamily} family`, ["compute", "images", "update", image, "--family", a.imageFamily]);
+  process.stdout.write(`remote-build: image ${image} is in family ${a.imageFamily}\n`);
+  if (a.imageFamily !== IMAGE_FAMILY) return;
+  writeBakeState({ created: Date.now(), inputs: buildInputs(source, "HEAD") });
+  // Older ones are kept to step back to: deprecate or delete a bad image and jobs boot from the one
+  // before. A candidate left over is one whose trial never passed.
+  const images = await gcloud("list the builder images", [
+    "compute", "images", "list", "--no-standard-images", "--filter", `labels.${LABEL}=1`,
+    "--sort-by=~creationTimestamp", "--format=value(name,family)",
+  ]);
+  for (const old of imagesToDelete(images)) {
+    await gcloud(`delete the old image ${old}`, ["compute", "images", "delete", old]);
+    process.stdout.write(`remote-build: deleted the old image ${old}\n`);
+  }
+}
+
+// From `name<TAB>family` lines, newest first.
+export function imagesToDelete(list: string) {
+  const of = (family: string) => list.split("\n").map((l) => l.split(/\s+/)).filter((r) => r[1] === family).map((r) => r[0]);
+  return [...of(IMAGE_FAMILY).slice(IMAGES_KEPT), ...of(CANDIDATE_FAMILY)];
+}
+
+// UPKEEP: bakes a new image when one is due.
+//
+// A job compiles whatever differs from the tree the image was baked from, so an image ages with
+// every merge to main, not with the calendar. One went three months unbaked, and every job compiled
+// 233 crates before it started. A bake costs a few cents. So one is due when main's build inputs
+// have changed since the last and that was over BAKE_EVERY_HOURS ago.
+//
+// It runs in the foreground of whoever calls it, and no launch starts it: a bake makes gcloud calls
+// for half an hour, each of which may ask a person for a fingerprint, and a process that outlived
+// its launch would be nobody's to stop. It holds a VM's ownership lock (claimVm) on UPKEEP_DIR, so
+// one runs at a time and a dead one frees it.
+export type BakeState = { created?: number; inputs?: string; started?: number };
+
+export function bakeIsDue(s: BakeState, inputs: string, now: number) {
+  const hours = (since = 0) => (now - since) / 3_600_000;
+  return s.inputs !== inputs && hours(s.created) >= BAKE_EVERY_HOURS && hours(s.started) >= BAKE_RETRY_HOURS;
+}
+
+// What the compiled output of a commit depends on, as git's hashes of it.
+function buildInputs(source: string, commit: string) {
+  return git(source, ["rev-parse", ...["crates", "vendor", "runtime", "Cargo.toml", "Cargo.lock", ".cargo"].map((p) => `${commit}:${p}`)]).trim().replaceAll("\n", " ");
+}
+
+function readBakeState(): BakeState {
+  try {
+    return JSON.parse(readFileSync(BAKE_STATE, "utf8"));
+  } catch {
+    return {};
+  }
+}
+
+function writeBakeState(s: BakeState) {
+  mkdirSync(UPKEEP_DIR, { recursive: true });
+  writeFileSync(BAKE_STATE, JSON.stringify({ ...readBakeState(), ...s }));
+}
+
+async function upkeep(live: Set<string>) {
+  mkdirSync(UPKEEP_DIR, { recursive: true });
+  const owner = await claimVm(UPKEEP_DIR);
+  if (!owner || "heldBy" in owner) {
+    process.stdout.write(`remote-build: another upkeep is running${owner ? ` (${owner.heldBy})` : ""}\n`);
+    process.exitCode = EX_OWNED;
+    return;
+  }
+  const root = resolve(git(fileURLToPath(new URL(".", import.meta.url)), ["rev-parse", "--path-format=absolute", "--git-common-dir"]).trim(), "..");
+  const tree = join(homedir(), ".cache", "nub", "worktrees", "builder-bake");
+  const drop = () => spawnSync("git", ["worktree", "remove", "--force", tree], { cwd: root, stdio: "ignore" });
+  try {
+    await reap(false);
+    // By its public URL: origin may be an SSH remote, whose key asks a person before it signs.
+    git(root, ["fetch", "--quiet", REPO_URL, "+refs/heads/main:refs/remotes/origin/main"]);
+    const state = readBakeState();
+    const inputs = buildInputs(root, "refs/remotes/origin/main");
+    if (!bakeIsDue(state, inputs, Date.now())) {
+      const why = state.inputs === inputs ? "main's build inputs are the image's" : `a bake waits ${BAKE_EVERY_HOURS}h after the last, or ${BAKE_RETRY_HOURS}h after one that failed`;
+      process.stdout.write(`remote-build: no bake is due: ${why}\n`);
+      return;
+    }
+    writeBakeState({ started: Date.now() });
+    drop();
+    git(root, ["worktree", "add", "--quiet", "--detach", tree, "refs/remotes/origin/main"]);
+    await buildImage(parseArgs(["--build-image"]), tree, live);
+  } finally {
+    drop();
+    owner.release();
   }
 }
 
@@ -1722,17 +2024,18 @@ async function main() {
     process.exitCode = r.failed ? 1 : 0;
     return;
   }
-  if (a.buildImage) {
-    await buildImage(a, source, live);
-    return;
-  }
+  if (a.buildImage) return buildImage(a, source, live);
+  if (a.upkeep) return upkeep(live);
   // Collect-only: no provisioning, no local sampling — just stream and poll.
   if (a.attach) {
     process.exitCode = await attachToJob(a, a.attach);
     return;
   }
+  const { created } = readBakeState();
+  if (created && a.imageFamily === IMAGE_FAMILY) process.stdout.write(`remote-build: the builder image's last bake was ${((Date.now() - created) / 3_600_000).toFixed(0)}h ago\n`);
   if (a.detach) {
     await startDetached(a, source, live, scriptB64);
+    await sweep();
     return;
   }
 

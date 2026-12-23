@@ -10,11 +10,11 @@
 //      were real bugs during development.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { appendFileSync, chmodSync, copyFileSync, cpSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { appendFileSync, chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { parseArgs, jobScript as rawJobScript, instanceCreateArgs, filterSourceFiles, rsyncPushArgs, placementCandidates, isStray, remoteJobCommand, sshArgs, sshCommand, vmKeyPath, bootReason, finishedJobExitCode, readProject, planSync, parsePoll, pollCommand, claimVm, execHeld } from "./remote-build.ts";
+import { parseArgs, adhocBinary, jobScript as rawJobScript, instanceCreateArgs, filterSourceFiles, rsyncPushArgs, placementCandidates, isStray, remoteJobCommand, sshArgs, sshCommand, vmKeyPath, bootReason, finishedJobExitCode, readProject, planSync, parsePoll, pollCommand, claimVm, execHeld, WARMED, bakeIsDue, bakeScript, imagesToDelete, SYNC_SH, MANIFEST_MJS, TIMES_MJS, SOURCE_TIME } from "./remote-build.ts";
 
 void test("builders require exactly one valid project ID in the clone's local config", (t) => {
   const cwd = mkdtempSync(join(tmpdir(), "nub-builder-"));
@@ -56,6 +56,7 @@ void test("placement tries the preferred machine first, then falls back across z
   assert.ok(new Set(c.map((x) => x.machine)).size > 1, "must span multiple machine types");
   const seen = c.map((x) => `${x.zone}/${x.machine}`);
   assert.equal(new Set(seen).size, seen.length, "candidates must not repeat");
+  assert.ok(!c.some((x) => x.machine.endsWith("-4")), "a fallback must not have half the cores asked for");
 });
 
 void test("placement does not duplicate the preferred machine when it is also a fallback", () => {
@@ -212,16 +213,16 @@ void test("side-nodes.sh installs every Node version that a test names", () => {
 // remoteJobCommand documents), and NUB_ALLOW_INCOMPLETE_RUNTIME must be unset before it
 // runs, or every nub the payload spawns sees a NUB_* var a user's never would.
 void test("jobScript(adhoc) builds the real binary and runs the payload from a file with NUB_BIN", () => {
-  const b64 = Buffer.from("echo probe").toString("base64");
-  const s = jobScript("adhoc", "fast", b64);
+  const b64 = Buffer.from('"$NUB_BIN" --version').toString("base64");
+  const s = jobScript("adhoc", "", b64);
   assert.match(s, /crates\/nub-native && cargo build/, "the placeholder addon would be dlopen'd for real");
   assert.match(s, /cp "\$CARGO_TARGET_DIR\/debug\/libnub_native\.so" runtime\/addons\/nub-native\.node/);
-  assert.match(s, /\ncargo build -p nub-cli --profile fast\n/, "the payload needs a binary to run");
+  assert.match(s, /\ncargo build -p nub-cli --profile dev\n/, "the payload needs a binary to run");
   assert.ok(s.includes(b64), "the payload must ship inside the job script");
   assert.match(s, /base64 -d > "\$HOME\/adhoc-job\.sh"/, "the payload must land on disk, never stdin");
   assert.match(
     s,
-    /unset NUB_ALLOW_INCOMPLETE_RUNTIME\nNUB_BIN="\$CARGO_TARGET_DIR\/fast\/nub" bash "\$HOME\/adhoc-job\.sh"/,
+    /unset NUB_ALLOW_INCOMPLETE_RUNTIME\nNUB_BIN="\$CARGO_TARGET_DIR\/debug\/nub" bash "\$HOME\/adhoc-job\.sh"/,
     "the payload must see NUB_BIN and must not inherit the runtime opt-out",
   );
   assert.doesNotMatch(s, /cargo clippy/);
@@ -238,6 +239,57 @@ void test("--no-build runs the adhoc payload without building nub or naming a bi
   assert.doesNotMatch(s, /cargo build|NUB_BIN/);
   assert.ok(s.includes(b64), "the payload must ship inside the job script");
   assert.match(s, /unset NUB_ALLOW_INCOMPLETE_RUNTIME\nbash "\$HOME\/adhoc-job\.sh"$/);
+});
+
+// A script handed a nub it did not expect tests the wrong binary, so every doubt builds one: only a
+// script that names neither NUB_BIN nor the fast profile's directory starts without it.
+void test("an adhoc script gets the nub its text asks for", () => {
+  const cases: [string, boolean, string][] = [
+    ['cp "$NUB_BIN" /tmp/nub-after', true, "dev"],
+    ['cargo test -p nub-cli --test pm_verbs; "$NUB_BIN" --version', true, "dev"],
+    ['cargo build -p nub-cli --profile fast; "$NUB_BIN" --version', true, "fast"],
+    ['P=fast; cargo build --profile $P; $NUB_BIN x', true, "fast"],
+    ["$CARGO_TARGET_DIR/fast/nub --version", true, "fast"],
+    ["T=$CARGO_TARGET_DIR/fast; $T/nub --version", true, "fast"],
+    ['cargo clippy --profile fast -- -D warnings; "$NUB_BIN" --version', true, "dev"],
+    ["cd vendor/aube && cargo test -p aube-lockfile", false, "dev"],
+    ["unset NUB_ALLOW_INCOMPLETE_RUNTIME NUB_BIN; cargo test", false, "dev"],
+  ];
+  for (const [script, named, profile] of cases) assert.deepEqual(adhocBinary(script), { named, profile }, script);
+  const s = jobScript("adhoc", "", Buffer.from("tests/pnp/run-pnp-matrix.sh").toString("base64"));
+  assert.doesNotMatch(s, /\ncargo build -p nub-cli/, "a script that never names nub must not wait for one");
+  assert.match(s, /NUB_BIN="\$HOME\/nub-on-demand\/nub" bash/, "a harness it runs still finds one");
+});
+
+// The stand-in must be nub to its caller: the same name, arguments and exit code, and no output of
+// the build's unless that fails. Here cargo is a stub that fails once, then installs a fake nub.
+void test("NUB_BIN on demand builds nub at its first use, then is that nub", () => {
+  const home = mkdtempSync(join(tmpdir(), "nub-on-demand-"));
+  try {
+    mkdirSync(join(home, "src"));
+    mkdirSync(join(home, "bin"));
+    writeFileSync(join(home, "bin", "cargo"), `#!/bin/bash
+echo "cargo $* HOME=$HOME leaked=\${LEAK:-}" | tee -a "$HOME/builds"
+[ "$(wc -l < "$HOME/builds")" -gt 1 ] || exit 101
+mkdir -p "$CARGO_TARGET_DIR/debug"
+printf '#!/bin/bash\\necho "nub got $*"\\nexit 7\\n' > "$CARGO_TARGET_DIR/debug/nub"
+chmod +x "$CARGO_TARGET_DIR/debug/nub"
+`, { mode: 0o755 });
+    const job = jobScript("adhoc", "", Buffer.from("true").toString("base64"))!;
+    const stub = job.slice(job.indexOf('mkdir -p "$HOME/nub-on-demand"'), job.indexOf("\nprintf %s"));
+    const env = { HOME: home, PATH: `${join(home, "bin")}:/usr/bin:/bin`, CARGO_TARGET_DIR: join(home, "target") };
+    execFileSync("bash", ["-c", stub], { env });
+    const nub = () => {
+      const r = spawnSync(join(home, "nub-on-demand", "nub"), ["run", "a b"], { env: { PATH: "/usr/bin:/bin", HOME: "/elsewhere", LEAK: "yes" }, encoding: "utf8" });
+      return { status: r.status, stdout: r.stdout, stderr: r.stderr };
+    };
+    const build = `cargo build -p nub-cli --profile dev HOME=${home} leaked=\n`;
+    assert.deepEqual(nub(), { status: 1, stdout: "", stderr: build }, "a build that fails says why");
+    for (let i = 0; i < 2; i++) assert.deepEqual(nub(), { status: 7, stdout: "nub got run a b\n", stderr: "" });
+    assert.equal(readFileSync(join(home, "builds"), "utf8"), build.repeat(2), "built once after the failure");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });
 
 // The bake compiles the dependency graph then `rm -rf ~/src`. A target dir inside ~/src
@@ -293,7 +345,7 @@ void test("filterSourceFiles drops entries missing from the worktree and de-dupe
 for (const [label, terminate, spot] of [["builder", "DELETE", true], ["image bake", "STOP", false]] as const) {
   void test(`the ${label} VM terminates server-side, so a SIGKILLed launcher cannot orphan it`, () => {
     const args = instanceCreateArgs("v1", "ssh-ed25519 KEY", {
-      project: "example-builds", machine: "c3-standard-8", zone: "us-central1-a", onDemand: !spot, fromImage: spot, terminate,
+      project: "example-builds", machine: "c3-standard-8", zone: "us-central1-a", onDemand: !spot, imageFamily: spot ? "nub-builder" : "", terminate,
     });
     assert.ok(args.includes("--max-run-duration"), "missing the server-side TTL");
     const idx = args.indexOf("--instance-termination-action");
@@ -311,8 +363,8 @@ for (const [label, terminate, spot] of [["builder", "DELETE", true], ["image bak
 // because the very next thing it does is image that disk.
 void test("a builder deletes itself but the bake only stops, so its disk survives imaging", () => {
   const target = { project: "example-builds", machine: "c3-standard-8", zone: "z" };
-  const b = instanceCreateArgs("b", "K", { ...target, onDemand: false, fromImage: true, terminate: "DELETE" });
-  const k = instanceCreateArgs("k", "K", { ...target, onDemand: true, fromImage: false, terminate: "STOP" });
+  const b = instanceCreateArgs("b", "K", { ...target, onDemand: false, imageFamily: "nub-builder", terminate: "DELETE" });
+  const k = instanceCreateArgs("k", "K", { ...target, onDemand: true, imageFamily: "", terminate: "STOP" });
   assert.equal(b[b.indexOf("--image-project") + 1], target.project);
   assert.equal(k[k.indexOf("--image-project") + 1], "ubuntu-os-cloud");
   assert.equal(b[b.indexOf("--instance-termination-action") + 1], "DELETE");
@@ -322,6 +374,9 @@ void test("a builder deletes itself but the bake only stops, so its disk survive
     k[k.indexOf("--max-run-duration") + 1],
     "the bake needs a longer TTL than a build",
   );
+  const disk = (args: string[]) => parseInt(args[args.indexOf("--boot-disk-size") + 1]);
+  assert.equal(disk(k), 50, "an image from a larger disk would fail every launcher that creates 50 GB ones");
+  assert.ok(disk(b) > disk(k));
 });
 
 // --reap is layer 3, the safety net. With ~20 agents sharing one GCP project, a reap with no
@@ -341,106 +396,24 @@ void test("filterSourceFiles drops the node-suite submodule and keeps everything
 });
 
 
-// THE DRIFT THIS TOOL ALREADY PAID FOR, now mechanically enforced. The bake warmed
-// `cargo build -p nub-cli --profile fast` while the clippy job ran
-// `cargo clippy --all-targets --all-features --profile fast`. Cargo fingerprints on the command
-// shape, so those artifacts were unusable for four independent reasons at once — different
-// driver, different profile directory, different package scope, different feature set — and the
-// image advertised warm while every builder cold-compiled. Three separate comments asked the
-// next person to keep these in lockstep; none of them could fail. This can.
-//
-// Reads the bake block out of the SOURCE rather than importing it: the warm script is a
-// template literal local to `buildImage`, and extracting it into an exported function means
-// re-emitting a body that contains escaped backticks — which silently truncated it when tried.
-// Prefix matching, not equality: the bake may warm MORE than the job runs, and `cargo test` is
-// deliberately warmed as `cargo test --workspace --no-run`, which stops at link.
-void test("the bake warms every cargo invocation the jobs actually run", () => {
-  const src = readFileSync(new URL("./remote-build.ts", import.meta.url), "utf8");
-  const from = src.indexOf("const warm = `set -euxo pipefail");
-  const to = src.indexOf('echo "warm target dir', from);
-  assert.ok(from > 0 && to > from, "could not locate the bake's warm block in the source");
-  const bake = src.slice(from, to);
-
-  const cargoLines = (script: string) =>
-    script
-      .split("\n")
-      .map((l) => l.trim())
-      .filter((l) => !l.startsWith("#") && !l.startsWith("//") && /(^|\W)cargo\s/.test(l))
-      .map((l) => l.split("||")[0].trim());
-
-  const warmed = cargoLines(bake);
-  assert.ok(warmed.length >= 4, `only found ${warmed.length} cargo lines in the bake — parse broke`);
-
-  // Prefix alone is not enough: a bake-side flag that changes the artifact universe still
-  // prefix-matches. `cargo test --release --workspace --no-run` satisfies `cargo test` while
-  // targeting a different directory entirely — the exact class this test exists to catch — so
-  // the profile is compared explicitly. Absent flags mean cargo's default, `dev`.
-  // The tails matter: two of the four bake legs are subshells, so a flag can be followed by
-  // `)` rather than whitespace or end-of-string. A `(\s|$)` probe reads
-  // `(cd crates/nub-native && cargo build --release)` as profile "dev" and waves it through.
-  const profileOf = (cmd: string) =>
-    /(^|\s)--release([\s)]|$)/.test(cmd) ? "release" : (cmd.match(/--profile\s+([^\s)]+)/)?.[1] ?? "dev");
-
+// A command the bake doesn't warm compiles cold on every builder, and nothing else would say so: the
+// clippy job once shared not one artifact with the image. The bake warms a `cargo test` with `--no-run`.
+void test("the bake compiles every cargo command that a job runs", () => {
+  const cargoLines = (script: string) => script.split("\n").filter((l) => /^\(?(cd [^&]+&& )?cargo /.test(l));
   for (const job of ["clippy", "test", "adhoc"]) {
-    for (const line of cargoLines(jobScript(job, "fast"))) {
-      // --no-fail-fast changes which tests run, never what cargo compiles.
-      const cmd = line.replace(" --no-fail-fast", "");
-      const match = warmed.find((w) => w.startsWith(cmd));
-      assert.ok(
-        match,
-        `bake does not warm jobScript(${job})'s \`${cmd}\` — builders will cold-compile it. ` +
-          `Bake warms:\n  ${warmed.join("\n  ")}`,
-      );
-      assert.equal(
-        profileOf(match),
-        profileOf(cmd),
-        `bake warms \`${match}\` but jobScript(${job}) runs \`${cmd}\` — different profile, ` +
-          `so different target directory, so the warmed artifacts are unusable`,
-      );
-    }
+    const lines = cargoLines(jobScript(job, "fast"));
+    assert.ok(lines.length >= 2, `parse broke: found only ${lines.join(", ") || "nothing"} in ${job}`);
+    for (const cmd of lines) assert.ok(WARMED.some((w) => w === cmd || w === `${cmd} --no-run`), `the bake doesn't warm the ${job} job's \`${cmd}\``);
   }
+  const bake = bakeScript("0".repeat(40));
+  for (const cmd of WARMED) assert.ok(bake.includes(`\n${cmd}\n`), `the bake script lacks \`${cmd}\``);
 });
 
-// The lockstep test above reads the SOURCE, so it validates warm lines whether or not they
-// ship. An UNESCAPED backtick inside the warm template literal closes it early; the rest of
-// the block rides an ||-short-circuited tagged template that never evaluates, so `warm`
-// silently ships only the prefix — cargo fetch ran, no warm-up compiled, and the bake would
-// have imaged a cold builder as warm. Found live 2026-09-01: a comment's || true in raw
-// backticks truncated the block at the exact line that says "must not be SILENT".
-void test("the bake's warm block contains no raw backtick to truncate the shipped script", () => {
-  const src = readFileSync(new URL("./remote-build.ts", import.meta.url), "utf8");
-  const opener = "const warm = `set -euxo pipefail";
-  const from = src.indexOf(opener);
-  const to = src.indexOf('echo "warm target dir', from);
-  assert.ok(from > 0 && to > from, "could not locate the bake's warm block in the source");
-  const body = src.slice(from + opener.length, to);
-  const raw = body.match(/(?<!\\)`/g) || [];
-  assert.equal(raw.length, 0, "a raw backtick inside the warm template literal truncates the shipped script at that point");
-});
-
-// The command lockstep above says nothing about the ENVIRONMENT those commands run in, and
-// the bake carries its own prep rather than reusing PREPARE. `--all-features` turns on
-// `embed-runtime`, whose build.rs rejects a runtime staged without the vendored node_modules,
-// so a grant present in one prep and absent from the other fails the bake's warm-up legs —
-// which are deliberately best-effort, so the bake would publish a silently COLD image.
-void test("the bake and the job prep both grant the vendored-runtime opt-out", () => {
-  const src = readFileSync(new URL("./remote-build.ts", import.meta.url), "utf8");
-  const from = src.indexOf("const warm = `set -euxo pipefail");
-  const to = src.indexOf('echo "warm target dir', from);
-  assert.ok(from > 0 && to > from, "could not locate the bake's warm block in the source");
-
-  const GRANT = "export NUB_ALLOW_INCOMPLETE_RUNTIME=1";
-  assert.match(
-    src.slice(from, to),
-    new RegExp(GRANT.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")),
-    "the bake's warm block does not grant NUB_ALLOW_INCOMPLETE_RUNTIME — its --all-features " +
-      "warm-up legs will fail the vendored-runtime check and bake a cold image, silently",
-  );
-  assert.ok(
-    jobScript("clippy", "fast").includes(GRANT),
-    "jobScript(clippy) does not carry NUB_ALLOW_INCOMPLETE_RUNTIME — the remote gate will " +
-      "panic in build.rs instead of linting",
-  );
+// The settings are the bake's as much as the jobs': the vendored-runtime grant, the umask and the
+// disposable-host marker all come with PREPARE, and a bake that set its own once lost one of them.
+void test("the bake prepares the tree as a job does", () => {
+  const prepare = jobScript("clippy", "fast").split("\ncargo clippy")[0];
+  assert.ok(bakeScript("0".repeat(40)).startsWith(prepare));
 });
 
 void test("the same VM name in another project has independent state", () => {
@@ -578,6 +551,63 @@ void test("a delta applied as a VM applies it hashes as a full sync does, and a 
   assert.deepEqual(execFileSync("ls", ["-A", join(home, "src")], { encoding: "utf8" }), "");
 });
 
+// Cargo trusts file times, so the times a sync leaves are what stands between a warm image and a job
+// that tests the image's code instead of the caller's. An edit made before the bake and sent after it
+// carries a time older than the bake, and must still be dated now.
+void test("a synced file is dated old only when the image compiled the same content", (t) => {
+  const home = mkdtempSync(join(tmpdir(), "nub-times-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const put = (path: string, body: string) => {
+    mkdirSync(dirname(join(home, path)), { recursive: true });
+    writeFileSync(join(home, path), body);
+    utimesSync(join(home, path), new Date("2026-01-01"), new Date("2026-01-01"));
+  };
+  const resolver = "vendor/aube/crates/aube-resolver";
+  mkdirSync(join(home, "sync"));
+  writeFileSync(join(home, "sync/sync.sh"), SYNC_SH);
+  writeFileSync(join(home, "sync/manifest.mjs"), MANIFEST_MJS);
+  writeFileSync(join(home, "sync/times.mjs"), TIMES_MJS);
+  const verify = () => execFileSync("bash", ["sync/sync.sh", "verify"], { cwd: home, env: { ...process.env, HOME: home } });
+  const dated = (path: string) => {
+    const { mtimeMs } = lstatSync(join(home, "src", path));
+    return mtimeMs === Date.parse(SOURCE_TIME) ? "source" : Date.now() - mtimeMs < 60_000 ? "now" : new Date(mtimeMs).toISOString();
+  };
+
+  for (const f of ["same.rs", "edited.toml", "dir/gone.rs", "dir/kept.rs", `${resolver}/build.rs`]) put(`src/${f}`, f);
+  verify();
+  assert.equal(dated("same.rs"), "now", "with no bake to match, every file is new");
+
+  mkdirSync(join(home, "baked"));
+  copyFileSync(join(home, "sync/vm-manifest.txt"), join(home, "bake.txt"));
+  const freshVm = () => copyFileSync(join(home, "bake.txt"), join(home, "baked/manifest.txt"));
+  freshVm();
+  put(`baked/generated/${resolver}/data/primer.zst`, "generated");
+  put("src/edited.toml", "an edit older than the bake");
+  put("src/added.rs", "an untracked file");
+  rmSync(join(home, "src/dir/gone.rs"));
+  verify();
+  assert.deepEqual(
+    Object.fromEntries(["same.rs", "edited.toml", "added.rs", "dir/kept.rs", "dir", `${resolver}/data/primer.zst`].map((f) => [f, dated(f)])),
+    { "same.rs": "source", "edited.toml": "now", "added.rs": "now", "dir/kept.rs": "source", dir: "now", [`${resolver}/data/primer.zst`]: "source" },
+  );
+  put("src/edited.toml", "edited.toml");
+  verify();
+  assert.equal(dated("edited.toml"), "now", "a second sync that restores a file must compile it: the output is the edited one's");
+
+  // Its build script stamps the data's own time into the crate, so whatever runs that script again
+  // must find the real time; and a changed generator must generate.
+  rmSync(join(home, "src", resolver, "data"), { recursive: true });
+  put("src/Cargo.lock", "a dependency moved");
+  freshVm();
+  verify();
+  assert.equal(dated(`${resolver}/data/primer.zst`), "2026-01-01T00:00:00.000Z");
+  rmSync(join(home, "src", resolver, "data"), { recursive: true });
+  put(`src/${resolver}/build.rs`, "a new generator");
+  freshVm();
+  verify();
+  assert.ok(!existsSync(join(home, "src", resolver, "data")), "data the changed generator didn't write");
+});
+
 void test("a sync with no base GitHub has sends the whole tree", (t) => {
   const repo = mkdtempSync(join(tmpdir(), "nub-sync-"));
   t.after(() => rmSync(repo, { recursive: true, force: true }));
@@ -690,4 +720,20 @@ void test("a delete started by a VM's owner keeps it owned until the delete retu
   writeFileSync(done, "");
   await deleting;
   (await claimWithin(dir)).release();
+});
+
+void test("a published bake leaves the newest images to step back to and no candidate, and touches no other family", () => {
+  const list = ["c1 nub-builder-candidate", "i4 nub-builder", "n1 nub-builder-next", "i3 nub-builder", "i2 nub-builder", "c0 nub-builder-candidate", "i1 nub-builder", ""];
+  assert.deepEqual(imagesToDelete(list.join("\n").replaceAll(" ", "\t")), ["i1", "c1", "c0"]);
+  assert.deepEqual(imagesToDelete(""), []);
+});
+
+void test("a bake is due once main's build inputs changed and the last one is hours old", () => {
+  const now = Date.parse("2026-12-22T12:00:00Z");
+  const ago = (hours: number) => now - hours * 3_600_000;
+  assert.equal(bakeIsDue({}, "b", now), true, "no bake on record");
+  assert.equal(bakeIsDue({ created: ago(7), inputs: "a" }, "b", now), true);
+  assert.equal(bakeIsDue({ created: ago(700), inputs: "b" }, "b", now), false, "nothing to compile has changed");
+  assert.equal(bakeIsDue({ created: ago(1), inputs: "a" }, "b", now), false, "the last is recent");
+  assert.equal(bakeIsDue({ created: ago(7), inputs: "a", started: ago(0.5) }, "b", now), false, "one that started and never finished holds the next back");
 });
