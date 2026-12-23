@@ -1,12 +1,12 @@
 //! The publish-time view of a `package.json`, shared by `pack` and `publish`.
 //!
-//! A workspace member's manifest carries specifiers only the workspace can
-//! resolve (`workspace:`, `catalog:`) and fields meant for local development
+//! A manifest carries specifiers that not every installer can resolve
+//! (`workspace:`, `catalog:`, `jsr:`) and fields meant for local development
 //! that `publishConfig` replaces at publish time. A tarball or packument that
 //! ships them verbatim is uninstallable from a registry, so both commands
 //! rewrite the manifest first. This mirrors pnpm's `createExportableManifest`
-//! (`@pnpm/exportable-manifest`): catalog first, then workspace, then the
-//! `publishConfig` field overrides.
+//! (`@pnpm/exportable-manifest`): catalog first, then workspace, then JSR, then
+//! the `publishConfig` field overrides.
 
 use aube_manifest::PackageJson;
 use aube_registry::config::{NpmConfig, normalize_registry_url_pub};
@@ -46,6 +46,17 @@ const PUBLISH_CONFIG_OVERRIDES: &[&str] = &[
     "typesVersions",
 ];
 
+/// The scripts that run while a package is packed or published, and in none of
+/// its installs from a registry: pnpm's `PREPUBLISH_SCRIPTS`.
+const PUBLISH_SCRIPTS: [&str; 6] = [
+    "prepublishOnly",
+    "prepack",
+    "prepare",
+    "postpack",
+    "publish",
+    "postpublish",
+];
+
 /// Rewrite `manifest_json` (the parsed `package.json` of `project_dir`) into
 /// the manifest that gets published. Returns whether anything changed, so a
 /// caller can keep the original bytes when nothing did.
@@ -54,11 +65,74 @@ pub(crate) fn export_manifest(
     manifest_json: &mut serde_json::Value,
 ) -> miette::Result<bool> {
     // Catalog before workspace: a catalog entry may itself be a
-    // `workspace:` spec, which the second pass then resolves.
+    // `workspace:` or `jsr:` spec, which the later passes then resolve.
     let catalogs = super::pack::rewrite_catalog_dependencies(project_dir, manifest_json)?;
     let workspace = rewrite_workspace_dependencies(project_dir, manifest_json)?;
+    let jsr = rewrite_jsr_dependencies(project_dir, manifest_json)?;
+    let own = drop_own_fields(project_dir, manifest_json);
     let publish_config = apply_publish_config_overrides(manifest_json);
-    Ok(catalogs || workspace || publish_config)
+    Ok(catalogs || workspace || jsr || own || publish_config)
+}
+
+/// In a pnpm project, take out what serves only the project's own checkout. npm
+/// publishes these fields as written, and so does Nub everywhere else.
+fn drop_own_fields(project_dir: &Path, manifest_json: &mut serde_json::Value) -> bool {
+    let Some(root) = manifest_json.as_object_mut() else {
+        return false;
+    };
+    if !aube_util::engine_context().read_branded_pnpm_config {
+        return false;
+    }
+    let mut changed = root.shift_remove("pnpm").is_some();
+    if super::with_settings_ctx(
+        project_dir,
+        aube_settings::resolved::skip_manifest_obfuscation,
+    ) {
+        return changed;
+    }
+    changed |= root.shift_remove("packageManager").is_some();
+    if let Some(scripts) = root.get_mut("scripts").and_then(|v| v.as_object_mut()) {
+        let before = scripts.len();
+        scripts.retain(|name, _| !PUBLISH_SCRIPTS.contains(&name.as_str()));
+        changed |= scripts.len() != before;
+    }
+    changed
+}
+
+/// Rewrite every `jsr:` specifier into the alias of the npm package that JSR
+/// serves it as, which any installer can read.
+fn rewrite_jsr_dependencies(
+    project_dir: &Path,
+    manifest_json: &mut serde_json::Value,
+) -> miette::Result<bool> {
+    let mut changed = false;
+    for field in DEP_FIELDS {
+        let Some(deps) = manifest_json
+            .get_mut(field)
+            .and_then(serde_json::Value::as_object_mut)
+        else {
+            continue;
+        };
+        for (key, value) in deps.iter_mut() {
+            let Some(spec) = value.as_str() else {
+                continue;
+            };
+            let parsed = aube_registry::jsr::parse_jsr_spec(key, spec).map_err(|reason| {
+                miette!(
+                    "{} declares `{key}` in `{field}`, which cannot be published: {reason}",
+                    project_dir.join("package.json").display(),
+                )
+            })?;
+            let Some(jsr) = parsed else {
+                continue;
+            };
+            let range = jsr.range.map(|range| format!("@{range}"));
+            let exported = format!("npm:{}{}", jsr.npm_name, range.unwrap_or_default());
+            *value = serde_json::Value::String(exported);
+            changed = true;
+        }
+    }
+    Ok(changed)
 }
 
 /// The name `manifest` is published under.
@@ -529,6 +603,46 @@ mod tests {
             message.contains("`missing: workspace:*`")
                 && message.contains("not a package in the workspace"),
             "unexpected error: {message}"
+        );
+    }
+
+    #[test]
+    fn jsr_specs_become_aliases_of_their_npm_packages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(
+            &root.join("pnpm-workspace.yaml"),
+            "catalog:\n  '@std/path': jsr:^1.1.0\n",
+        );
+        let out = export(
+            root,
+            serde_json::json!({
+                "name": "app",
+                "dependencies": {"@std/fs": "jsr:^1.0.0", "@std/path": "catalog:", "left": "1"},
+                "devDependencies": {"yaml": "jsr:@std/yaml"},
+                "optionalDependencies": {"toml": "jsr:@std/toml@next"},
+                "peerDependencies": {"@std/fs": "jsr:1"},
+            }),
+        );
+        assert_eq!(
+            out.unwrap(),
+            serde_json::json!({
+                "name": "app",
+                "dependencies": {
+                    "@std/fs": "npm:@jsr/std__fs@^1.0.0",
+                    "@std/path": "npm:@jsr/std__path@^1.1.0",
+                    "left": "1",
+                },
+                "devDependencies": {"yaml": "npm:@jsr/std__yaml"},
+                "optionalDependencies": {"toml": "npm:@jsr/std__toml@next"},
+                "peerDependencies": {"@std/fs": "npm:@jsr/std__fs@1"},
+            })
+        );
+        let unscoped = serde_json::json!({"name": "app", "dependencies": {"fs": "jsr:^1.0.0"}});
+        let error = export(root, unscoped).unwrap_err().to_string();
+        assert!(
+            error.contains("`fs` in `dependencies`") && error.contains("jsr:@scope/name"),
+            "unexpected error: {error}"
         );
     }
 

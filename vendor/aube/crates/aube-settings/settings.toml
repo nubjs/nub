@@ -1698,6 +1698,23 @@ sources.npmrc = ["lockfile-dir", "lockfileDir"]
 sources.workspaceYaml = ["lockfileDir"]
 examples = ["aube install --lockfile-dir .."]
 
+[skipManifestObfuscation]
+description = "Keep the publish scripts and `packageManager` in a published `package.json`."
+type = "bool"
+default = "false"
+docs = """
+In a pnpm project, `aube pack` and `aube publish` take `packageManager` and
+the scripts that run while a package is packed or published out of the
+`package.json` that is sent: `prepublishOnly`, `prepack`, `prepare`,
+`postpack`, `publish` and `postpublish`. This setting keeps them. The `pnpm`
+field is taken out in either case.
+"""
+sources.cli = []
+sources.env = ["npm_config_skip_manifest_obfuscation", "NPM_CONFIG_SKIP_MANIFEST_OBFUSCATION", "AUBE_SKIP_MANIFEST_OBFUSCATION"]
+sources.npmrc = ["skip-manifest-obfuscation"]
+sources.workspaceYaml = ["skipManifestObfuscation"]
+examples = []
+
 [frozenLockfile]
 description = "Fail when the lockfile is missing or out of date, instead of updating it."
 type = "bool"
@@ -2983,10 +3000,14 @@ sources.workspaceYaml = ["saveWorkspaceProtocol"]
 examples = []
 
 [tag]
-description = "Default dist-tag used by `aube add` without a version."
+description = "Default dist-tag used by `aube add` without a version, and by `aube publish`."
 type = "string"
 default = "\"latest\""
-docs = "Used by `aube add` when no version or dist-tag is specified."
+docs = """
+`aube add` resolves it when no version or dist-tag is specified. `aube publish`
+sets it on the version it publishes, unless `--tag` or `publishConfig.tag`
+names another.
+"""
 sources.cli = []
 sources.env = ["npm_config_tag", "NPM_CONFIG_TAG", "AUBE_TAG"]
 sources.npmrc = ["tag"]

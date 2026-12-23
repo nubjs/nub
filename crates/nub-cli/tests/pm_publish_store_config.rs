@@ -229,6 +229,58 @@ fn an_injected_workspace_member_is_bundled_like_a_linked_one() {
     assert_eq!(packed(true), expected);
 }
 
+/// What serves only a project's own checkout stays out of the package where pnpm
+/// takes it out, which is in no other project.
+#[test]
+fn a_pnpm_project_is_packed_without_its_own_scripts_and_settings() {
+    let source = serde_json::json!({
+        "name": "acme-lib",
+        "version": "1.0.0",
+        "packageManager": "",
+        "scripts": {
+            "prepublish": "node 1", "prepublishOnly": "node 1", "prepack": "node -v",
+            "prepare": "node -v", "postpack": "node -v", "publish": "node 1",
+            "postpublish": "node 1", "postinstall": "node -v", "build": "node 1",
+        },
+        "pnpm": { "overrides": {} },
+    });
+    let packed = |manager: &str, yaml: &str| {
+        let mut manifest = source.clone();
+        manifest["packageManager"] = manager.into();
+        let ctx = Ctx::new("pack-own", &manifest.to_string());
+        if !yaml.is_empty() {
+            std::fs::write(ctx.project.join("pnpm-workspace.yaml"), yaml).unwrap();
+        }
+        let (stdout, stderr, code) = ctx.run(&["pack"]);
+        assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+        let sent = Command::new("tar")
+            .args(["-xzOf", "acme-lib-1.0.0.tgz", "package/package.json"])
+            .current_dir(&ctx.project)
+            .output()
+            .unwrap();
+        let sent: serde_json::Value = serde_json::from_slice(&sent.stdout).unwrap();
+        (manifest, sent)
+    };
+
+    for manager in ["pnpm@10.34.4", "pnpm@11.29.1", "pnpm@12.30.1"] {
+        let (mut expected, sent) = packed(manager, "");
+        let fields = expected.as_object_mut().unwrap();
+        fields.remove("packageManager");
+        fields.remove("pnpm");
+        fields["scripts"] = serde_json::json!({
+            "prepublish": "node 1", "postinstall": "node -v", "build": "node 1",
+        });
+        assert_eq!(sent, expected, "{manager}");
+    }
+
+    let (mut expected, sent) = packed("pnpm@11.29.1", "skipManifestObfuscation: true\n");
+    expected.as_object_mut().unwrap().remove("pnpm");
+    assert_eq!(sent, expected, "with skipManifestObfuscation");
+
+    let (expected, sent) = packed("npm@12.2.3", "");
+    assert_eq!(sent, expected, "npm");
+}
+
 /// `nub publish --dry-run` runs the full pre-publish chain (archive build
 /// included) without any network and exits 0; nothing is uploaded, no
 /// tarball is left behind.
@@ -248,7 +300,7 @@ fn publish_dry_run_stays_offline_and_exits_clean() {
 }
 
 /// A registry that has no package and takes every one: its url, and the method,
-/// path and token of each request.
+/// path, token and dist-tag of each request.
 fn registry() -> (String, Arc<Mutex<Vec<String>>>) {
     registry_with(None)
 }
@@ -278,13 +330,17 @@ fn registry_with(packument: Option<serde_json::Value>) -> (String, Arc<Mutex<Vec
                     },
                 }
             }
-            stream.read_exact(&mut vec![0; length]).unwrap();
+            let mut body = vec![0; length];
+            stream.read_exact(&mut body).unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let tags = body["dist-tags"].as_object().into_iter().flatten();
+            let tag: String = tags.map(|(tag, _)| format!(" as {tag}")).collect();
             let (status, answer) = match (request.starts_with("GET"), &packument) {
                 (true, Some(packument)) => ("200 OK", packument.to_string()),
                 (true, None) => ("404 Not Found", "{}".to_string()),
                 (false, _) => ("201 Created", "{}".to_string()),
             };
-            log.lock().unwrap().push(format!("{request}{token}"));
+            log.lock().unwrap().push(format!("{request}{token}{tag}"));
             let head = format!(
                 "content-type: application/json\r\ncontent-length: {}\r\nconnection: close",
                 answer.len()
@@ -348,7 +404,7 @@ fn a_scoped_package_goes_to_the_registry_of_its_scope() {
             assert_eq!(code, 0, "{place}, {args:?}\n{stderr}");
             let sent = own.1.lock().unwrap().clone();
             assert!(
-                sent.contains(&"PUT /@acme%2Fui with own".to_string()),
+                sent.contains(&"PUT /@acme%2Fui with own as latest".to_string()),
                 "{place}, {args:?}: {sent:?}\n{stderr}"
             );
             let reason = format!("not to `--registry`, because `@acme:registry` is set in {place}");
@@ -467,7 +523,7 @@ fn a_packed_folder_says_where_its_package_is() {
     let (stdout, stderr, code) = ctx.run(&["publish", "-r", "--no-git-checks"]);
     assert_eq!(code, 0, "{stdout}\n{stderr}");
     let sent = own.1.lock().unwrap().clone();
-    let put = "PUT /@acme%2Fui with t";
+    let put = "PUT /@acme%2Fui with t as latest";
     assert!(
         sent.iter().any(|request| request == put),
         "{sent:?}\n{stdout}"
@@ -533,6 +589,50 @@ fn a_packed_folder_says_where_its_package_is() {
         !default.1.lock().unwrap().iter().any(deleted),
         "the other registry lost a version"
     );
+}
+
+/// `--tag`, then the package's own, then the project's setting, which each
+/// package manager keeps in its own file. An unwanted `latest` reaches everybody.
+#[test]
+fn a_publish_takes_its_dist_tag_from_the_nearest_place_that_names_one() {
+    let (url, seen) = registry();
+    let (npm, p10, p11) = ("npm@12.2.3", "pnpm@10.34.4", "pnpm@11.29.1");
+    for (manager, own, npmrc, yaml, typed, expected) in [
+        (npm, None, "", "", None, "latest"),
+        (npm, None, "tag=beta", "", None, "beta"),
+        (npm, Some("next"), "tag=beta", "", None, "next"),
+        (npm, Some("next"), "tag=beta", "", Some("rc"), "rc"),
+        (p10, None, "tag=beta", "", None, "beta"),
+        (p11, None, "tag=beta", "", None, "latest"),
+        (p11, None, "", "tag: beta\n", None, "beta"),
+        (p11, Some("next"), "", "tag: beta\n", None, "next"),
+    ] {
+        let mut manifest = serde_json::json!({
+            "name": "acme-lib", "version": "1.0.0", "packageManager": manager,
+        });
+        if let Some(own) = own {
+            manifest["publishConfig"] = serde_json::json!({ "tag": own });
+        }
+        let ctx = Ctx::new("publish-tag", &manifest.to_string());
+        let token = format!("{}:_authToken=t", &url["http:".len()..]);
+        let npmrc = format!("registry={url}\n{token}\n{npmrc}\n");
+        std::fs::write(ctx.project.join(".npmrc"), &npmrc).unwrap();
+        if !yaml.is_empty() {
+            std::fs::write(ctx.project.join("pnpm-workspace.yaml"), yaml).unwrap();
+        }
+        let mut args = vec!["publish", "--no-git-checks"];
+        args.extend(typed.iter().flat_map(|tag| ["--tag", tag]));
+        seen.lock().unwrap().clear();
+        let (_, stderr, code) = ctx.run(&args);
+        let case = format!("{manager}, {own:?}, {npmrc:?}, {yaml:?}, {typed:?}");
+        assert_eq!(code, 0, "{case}\n{stderr}");
+        let sent = seen.lock().unwrap().clone();
+        assert_eq!(
+            sent.last().map(String::as_str),
+            Some(format!("PUT /acme-lib with t as {expected}").as_str()),
+            "{case}: {sent:?}"
+        );
+    }
 }
 
 /// A recursive publish takes a package's own siblings first, so the registry

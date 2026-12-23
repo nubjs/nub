@@ -78,6 +78,7 @@ Install-time behavior: store layout, filter grammar, and which of pnpm's branded
 - [[gvs-in-ci]] — why the global virtual store stays disabled under CI
 - [[pnpm-filter-grammar]] — the pnpm filter grammar and its resolution algorithm
 - [[pnpm-peer-copies]] — what keeps pnpm's count of a package's copies low, and how the compatibility database stays out of it
+- [[publishing]] — the registry, dist-tag and `package.json` that npm and pnpm publish with, and which of them Nub follows
 - [[npm-config-user-agent]] — what the user-agent string carries, and the scaffolder gap it opens
 - [[nub-field-write-vs-detection]] — whether a version range in the manifest survives five package-manager detectors
 - [[package-json-byte-order-mark]] — what each package manager does with a manifest that starts with a byte order mark
