@@ -6880,6 +6880,222 @@ fn a_project_reads_the_lockfile_it_shares() {
     assert!(installed("packages/b/node_modules/peer"));
 }
 
+/// An installed project with files of its own where `patch` could write.
+fn patchable_project(registry: &Registry) -> Project {
+    let project = registry.project();
+    project.write(
+        "package.json",
+        r#"{ "name": "app", "version": "1.0.0", "dependencies": { "x": "1.0.0" } }"#,
+    );
+    for dir in ["src", "work/user", "work/source"] {
+        std::fs::create_dir_all(project.dir.join(dir)).unwrap();
+        project.write(&format!("{dir}/mine.txt"), "mine");
+    }
+    project.nub_outside_ci(&["install"]);
+    project
+}
+
+/// Every file under `dir` and its text, without `node_modules`.
+fn files_of(dir: &Path) -> BTreeMap<PathBuf, String> {
+    let mut files = BTreeMap::new();
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if entry.file_name() != "node_modules" {
+                files.extend(files_of(&path));
+            }
+        } else {
+            let text = std::fs::read(&path).unwrap();
+            files.insert(path, String::from_utf8_lossy(&text).into_owned());
+        }
+    }
+    files
+}
+
+/// `--edit-dir` names a directory of the user's. One with files in it is refused,
+/// and none of them is touched.
+#[test]
+fn patch_refuses_an_edit_dir_that_has_files() {
+    let registry = Registry::start(&[Package {
+        spec: "x@1.0.0",
+        ..Default::default()
+    }]);
+    let project = patchable_project(&registry);
+    let before = files_of(&project.dir);
+    let absolute = project.dir.join("work");
+    for dir in [".", "work", "work/user", absolute.to_str().unwrap()] {
+        let error = project.nub_fails(&["patch", "x@1.0.0", "--edit-dir", dir]);
+        assert!(error.contains("ERR_NUB_PATCH_FAILED"), "{error}");
+        assert_eq!(files_of(&project.dir), before, "patch --edit-dir {dir}");
+    }
+}
+
+/// The package's files go into the directory itself, and `patch-commit` leaves
+/// it and everything beside it in place.
+#[test]
+fn a_patch_is_edited_in_the_directory_the_user_names() {
+    let registry = Registry::start(&[Package {
+        spec: "x@1.0.0",
+        source: "module.exports = 'original';",
+        ..Default::default()
+    }]);
+    let project = patchable_project(&registry);
+    let read = |file: &str| std::fs::read_to_string(project.dir.join(file)).unwrap();
+    let missing = |before: &BTreeMap<PathBuf, String>| {
+        let after = files_of(&project.dir);
+        let gone = before.keys().filter(|file| !after.contains_key(*file));
+        gone.cloned().collect::<Vec<_>>()
+    };
+
+    let before = files_of(&project.dir);
+    let out = project.nub(&["patch", "x@1.0.0", "--edit-dir", "work/x"]);
+    let named = format!("work{}x", std::path::MAIN_SEPARATOR);
+    assert!(out.contains(&named), "{out}");
+    assert!(read("work/x/index.js").contains("original"));
+    assert_eq!(missing(&before), Vec::<PathBuf>::new(), "after the patch");
+
+    // An install between the two keeps what `patch-commit` compares with.
+    project.write("work/x/index.js", "module.exports = 'patched';");
+    project.nub_outside_ci(&["install"]);
+    let before = files_of(&project.dir);
+    project.nub_outside_ci(&["patch-commit", "work/x"]);
+    assert_eq!(project.load("x"), "patched");
+    assert_eq!(missing(&before), Vec::<PathBuf>::new(), "after the commit");
+
+    // The next one starts from the patch, in a directory that is there already.
+    std::fs::create_dir_all(project.dir.join("next")).unwrap();
+    project.nub(&["patch", "x@1.0.0", "--edit-dir", "next"]);
+    assert!(read("next/index.js").contains("patched"));
+}
+
+/// `patch-commit` is often run where the edits are made. The nearest `package.json`
+/// there is the package's own, so the project is the one that `patch` was run in, with
+/// its own settings. A clean install between the two deletes nothing the commit needs.
+#[test]
+fn a_patch_is_committed_from_inside_its_edit_directory() {
+    let registry = Registry::start(&[Package {
+        spec: "x@1.0.0",
+        source: "module.exports = 'original';",
+        ..Default::default()
+    }]);
+    for (manager, settings) in [
+        ("", "package.json"),
+        ("pnpm@11.29.1", "pnpm-workspace.yaml"),
+    ] {
+        let project = registry.project();
+        project.depend(manager, &["x"]);
+        project.nub_outside_ci(&["install"]);
+        project.nub(&["patch", "x@1.0.0", "--edit-dir", "work/x"]);
+        project.write("work/x/index.js", "module.exports = 'patched';");
+        project.nub(&["ci"]);
+        let edits = Project {
+            dir: project.dir.join("work/x"),
+            home: project.home.clone(),
+        };
+        edits.nub_outside_ci(&["patch-commit", "."]);
+        assert_eq!(project.load("x"), "patched", "{manager}");
+        let settings = project.read(settings);
+        assert!(
+            settings.contains("patches/x@1.0.0.patch"),
+            "{manager}: {settings}"
+        );
+    }
+}
+
+/// Nub 0.11.8 and earlier kept everything in the directory the user names, as
+/// `<dir>/user`, `<dir>/source` and a state file. Such a patch can still be
+/// committed, and nothing in the directory is deleted.
+#[test]
+fn a_patch_from_an_earlier_version_is_committed_in_place() {
+    let registry = Registry::start(&[Package {
+        spec: "x@1.0.0",
+        source: "module.exports = 'original';",
+        ..Default::default()
+    }]);
+    let project = patchable_project(&registry);
+    let state = json!({ "name": "x", "version": "1.0.0", "project": project.dir,
+        "replaces_patch": true });
+    project.write("work/.nub_patch_state.json", &state.to_string());
+    for (dir, code) in [("source", "original"), ("user", "patched")] {
+        let code = format!("module.exports = '{code}';");
+        project.write(&format!("work/{dir}/index.js"), &code);
+    }
+    let work = project.dir.join("work");
+    let before = files_of(&work);
+
+    let error = project.nub_fails(&["patch", "x@1.0.0", "--edit-dir", "work"]);
+    let edits = format!("work{}user", std::path::MAIN_SEPARATOR);
+    assert!(error.contains("nub patch-commit"), "{error}");
+    assert!(error.contains(&edits), "{error}");
+
+    project.nub_outside_ci(&["patch-commit", "work/user"]);
+    assert_eq!(project.load("x"), "patched");
+    assert_eq!(files_of(&work), before);
+}
+
+/// An install and `prune` delete what they don't know in `modulesDir` and
+/// `virtualStoreDir`. The user's files stay if a setting names a directory that
+/// holds them, and an empty setting is none.
+#[test]
+fn a_folder_setting_that_holds_the_project_deletes_nothing() {
+    let registry = Registry::start(&[Package {
+        spec: "x@1.0.0",
+        ..Default::default()
+    }]);
+    let prepare = |setting: &str| {
+        let project = registry.project();
+        for dir in ["app/src", "beside"] {
+            std::fs::create_dir_all(project.dir.join(dir)).unwrap();
+            project.write(&format!("{dir}/mine.txt"), "mine");
+        }
+        project.write(
+            "app/package.json",
+            r#"{ "name": "app", "version": "1.0.0", "dependencies": { "x": "1.0.0" } }"#,
+        );
+        let app = Project {
+            dir: project.dir.join("app"),
+            home: project.home,
+        };
+        let npmrc = format!("registry={}\nfetch-retries=0\n", registry.url);
+        app.write(".npmrc", &npmrc);
+        app.nub_shared_store(&["install"]);
+        app.write(".npmrc", &format!("{npmrc}{setting}\n"));
+        (app, project.dir)
+    };
+    for setting in [
+        "modules-dir=.",
+        "modules-dir=..",
+        "modules-dir=../beside",
+        "modules-dir=none/../src/..",
+        "virtual-store-dir=.",
+        "virtual-store-dir=..",
+    ] {
+        let (app, root) = prepare(setting);
+        let before = files_of(&root);
+        let remedy = match setting.starts_with("modules-dir") {
+            true => "Remove `modulesDir`",
+            false => "Remove `virtualStoreDir`",
+        };
+        for command in ["prune", "ci", "install"] {
+            let error = app.nub_fails(&[command]);
+            let words = error.split_whitespace().collect::<Vec<_>>().join(" ");
+            for expected in ["ERR_NUB_UNSAFE_MODULES_DIR", remedy] {
+                assert!(words.contains(expected), "{setting}, {command}:\n{error}");
+            }
+            assert_eq!(files_of(&root), before, "{setting}, {command}");
+        }
+    }
+    for setting in ["modules-dir=", "virtual-store-dir="] {
+        let (app, root) = prepare(setting);
+        let before = files_of(&root);
+        for command in ["prune", "ci", "install"] {
+            app.nub_shared_store(&[command]);
+            assert_eq!(files_of(&root), before, "{setting}, {command}");
+            assert!(app.dir.join("node_modules/x/package.json").exists());
+        }
+    }
+}
+
 #[test]
 fn a_project_reviews_and_reruns_the_builds_of_its_lockfile() {
     let registry = Registry::start(&["native-a@1.0.0", "native-b@1.0.0"].map(|spec| Package {
