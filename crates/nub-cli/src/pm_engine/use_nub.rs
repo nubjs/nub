@@ -1278,7 +1278,13 @@ pub(crate) fn regenerate_workspace_yaml(root: &Path) -> Result<Vec<String>> {
         ("allowBuilds", allow_builds),
         ("auditConfig", audit_config),
     ] {
-        if let Some(value) = value {
+        if let Some(mut value) = value {
+            // A denial the manifest does not repeat has to outlast the switch.
+            if let ("allowBuilds", Some(new), Some(Value::Object(held))) =
+                (key, value.as_object_mut(), yaml.get(key))
+            {
+                fill_in(new, held);
+            }
             yaml.insert(key.into(), value);
             moved.push(key);
         }
@@ -1292,10 +1298,21 @@ pub(crate) fn regenerate_workspace_yaml(root: &Path) -> Result<Vec<String>> {
         }
     }
 
-    let yaml_path = root.join("pnpm-workspace.yaml");
-    let body = serde_yaml::to_string(&serde_json::Value::Object(yaml))
+    let changed = moved
+        .iter()
+        .map(|key| {
+            Ok((
+                serde_yaml::Value::from(*key),
+                serde_yaml::to_value(&yaml[*key])?,
+            ))
+        })
+        .collect::<Result<serde_yaml::Mapping, serde_yaml::Error>>()
         .context("serializing pnpm-workspace.yaml")?;
-    std::fs::write(&yaml_path, body).with_context(|| format!("writing {}", yaml_path.display()))?;
+    aube_manifest::workspace::edit_workspace_yaml(&root.join("pnpm-workspace.yaml"), |settings| {
+        settings.extend(changed);
+        Ok(())
+    })
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
 
     nub_core::pm::resolve::edit_root_manifest(root, |obj| {
         // Only what moved leaves `workspaces`. A key the yaml did not take, such
@@ -1823,6 +1840,31 @@ mod tests {
             moved,
             json!({ "workspaces": { "packages": ["a"], "catalog": catalog } })
         );
+    }
+
+    #[test]
+    fn regenerate_adds_to_a_yaml_that_includes_other_files() {
+        // What the yaml may hold depends on the pnpm a sibling test declared.
+        let _guard = crate::pm_engine::ENGINE_GLOBAL_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        aube_util::update_engine_context(|c| c.declared_pnpm = None);
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| dir.path().join(name);
+        let manifest = r#"{ "overrides": { "a": "1.0.0" }, "allowScripts": { "b": true } }"#;
+        std::fs::write(file("package.json"), manifest).unwrap();
+        let yaml = "# settings\ninclude:\n  ./versions.yaml: [catalog]\npermissions:\n  c:\n    build: false\n";
+        std::fs::write(file("pnpm-workspace.yaml"), yaml).unwrap();
+        let versions = "# versions\ncatalog:\n  react: ^18.0.0\n";
+        std::fs::write(file("versions.yaml"), versions).unwrap();
+
+        regenerate_workspace_yaml(dir.path()).unwrap();
+        let read = |name: &str| std::fs::read_to_string(file(name)).unwrap();
+        assert_eq!(
+            read("pnpm-workspace.yaml"),
+            format!("{yaml}  b:\n    build: true\noverrides:\n  a: 1.0.0\n")
+        );
+        assert_eq!(read("versions.yaml"), versions);
     }
 
     #[test]
