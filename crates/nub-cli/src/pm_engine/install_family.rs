@@ -77,12 +77,6 @@
 //!   exactly there: no child processes and no progress UI. `approve-builds`
 //!   is not captured: it runs build scripts in-process (see
 //!   `run_approve_builds`).
-//! - **`patch` defaults its edit dir at the nub layer** (`nub-patch-…`
-//!   under the system tmpdir): unlike `dlx`'s never-printed scratch dir,
-//!   the engine's `aube-patch-…` fallback path is *printed* in the success
-//!   message, and the rewrite policy preserves on-disk names — so nub names
-//!   the directory itself instead of letting an engine-branded path become
-//!   user-facing output. An explicit `--edit-dir` is honored unchanged.
 //!
 //! # KNOWN GAPS / residuals (documented, deliberate)
 //!
@@ -1076,12 +1070,8 @@ fn run_create(typed: &str, args: &[String]) -> Result<i32> {
 // ───────────────────────── patch workflow ──────────────────────────
 
 fn run_patch(typed: &str, args: &[String]) -> Result<i32> {
-    let (globals, mut verb) = parse_or_return!(PatchCli, typed, args);
+    let (globals, verb) = parse_or_return!(PatchCli, typed, args);
     let session = super::engine_session(globals.dir.as_deref())?;
-    // Default the edit dir nub-side: the engine's fallback tempdir is
-    // `aube-patch-…` and that path IS the success output (module doc).
-    verb.edit_dir
-        .get_or_insert_with(|| nub_patch_edit_parent(&verb.package));
     // The success message ends with `` run "aube patch-commit '<dir>'" `` via
     // raw println; capture + rewrite (no children, no progress UI here).
     let (result, captured) = super::with_fd_captured(1, || {
@@ -1089,25 +1079,6 @@ fn run_patch(typed: &str, args: &[String]) -> Result<i32> {
     });
     print!("{}", present::rewrite(&captured));
     finish(result)
-}
-
-/// nub-named default edit parent for `nub patch`, mirroring the engine's
-/// `<tmp>/<tool>-patch-<name>-<version>-<pid>/` shape (pid-suffixed so
-/// concurrent patches don't collide). The spec is sanitized rather than
-/// parsed — an invalid spec errors in the engine with its own diagnostic,
-/// and the unused empty dir costs nothing.
-fn nub_patch_edit_parent(spec: &str) -> PathBuf {
-    let safe: String = spec
-        .chars()
-        .map(|c| {
-            if c.is_alphanumeric() || matches!(c, '.' | '-' | '_') {
-                c
-            } else {
-                '+'
-            }
-        })
-        .collect();
-    std::env::temp_dir().join(format!("nub-patch-{safe}-{}", std::process::id()))
 }
 
 fn run_patch_commit(typed: &str, args: &[String]) -> Result<i32> {
@@ -2655,20 +2626,6 @@ mod tests {
             ["tanstack", "--help"],
             "the positional bin + its args still ride params[0..]"
         );
-    }
-
-    /// The nub-side default edit parent is nub-named (the engine's fallback
-    /// would print an `aube-patch-…` path — module doc) and survives scoped
-    /// package specs.
-    #[test]
-    fn patch_edit_parent_is_nub_named_and_filesystem_safe() {
-        let dir = nub_patch_edit_parent("@scope/pkg@1.0.0");
-        let leaf = dir.file_name().unwrap().to_string_lossy().into_owned();
-        assert!(
-            leaf.starts_with("nub-patch-+scope+pkg+1.0.0-"),
-            "scoped spec must sanitize into the nub-named parent: {leaf}"
-        );
-        assert!(!leaf.contains('/') && !leaf.contains('@'), "{leaf}");
     }
 
     /// The nub-honored global flags ride every engine verb and merge into
