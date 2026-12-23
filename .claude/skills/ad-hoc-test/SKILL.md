@@ -14,10 +14,9 @@ description: >-
   systematically miss the silent wrong answer — the resolution that returns a
   different module with no error — which only a fixture run can catch, by
   checking WHICH file answered rather than that something did. The loop, as ONE
-  script on the builder VM (never the dev Mac for anything that installs
-  packages, runs another PM, or touches global/PATH/profile state): create
-  fixtures under a sandboxed HOME+XDG, run the built `nub`, and diff every
-  result three ways — plain node, a build of your branch's MERGE-BASE, and your
+  script on the builder VM (never on the dev Mac): create fixtures under a
+  sandboxed HOME+XDG, run the built `nub`, and diff every result three ways —
+  plain node, a build of your branch's MERGE-BASE, and your
   build. Use the merge-base, NEVER the shipped release: the release can trail
   `main` by dozens of unrelated commits, so a difference against it is not
   attributable to your change and every "pre-existing, not mine" verdict resting
@@ -34,9 +33,9 @@ A green `cargo test` does not prove the *feature works when a user runs it*. Bui
 
 The highest-yield bug-finding shape is a **differential fixture**: one minimal fixture isolating ONE behavior, run against `nub` AND the reference tool it claims parity with (npm/pnpm/yarn/bun/node) on identical input. Always compare against the thing you assert parity with.
 
-**Where it runs: the builder VM, and for third-party code ONLY the builder or CI.** Write the whole loop below as ONE script and dispatch it with `nub scripts/remote-build.ts --job adhoc --script <file> --detach`, then `--attach <vm-name>` (the `remote-build` skill). The script runs at the synced repo root with `NUB_BIN` naming a fresh `--profile fast` build of your tree, real addon staged, and `__NUB_DISPOSABLE_HOST=1` exported so the host guard lets it fetch; the image carries Node 26 + npm, and the script installs pnpm/bun itself when a differential needs them. Batch a sweep into one script, not one VM per fixture. The merge-base control build rides a second dispatch with `--source <merge-base-worktree>`. Real macOS or Windows behavior goes to `ci-adhoc-test`.
+**Where it runs: the builder VM.** Write the whole loop below as ONE script and dispatch it with `nub scripts/remote-build.ts --job adhoc --script <file> --detach`, then `--attach <vm-name>` (the `remote-build` skill). The script runs at the synced repo root with `NUB_BIN` naming a fresh `--profile fast` build of your tree, real addon staged, and `__NUB_DISPOSABLE_HOST=1` exported so the host guard lets it fetch; the image carries Node 26 + npm, and the script installs pnpm/bun itself when a differential needs them. Batch a sweep into one script, not one VM per fixture. The merge-base control build rides a second dispatch with `--source <merge-base-worktree>`. Real macOS or Windows behavior goes to `ci-adhoc-test`.
 
-**The dev Mac runs a fixture only when it is hand-written, dependency-free and offline, writes nothing persistent, and runs under a sandboxed HOME** — e.g. a transpiler or resolver case over files you wrote, run as `"$NUB" <file>`. A repro of CLI or launcher behavior is not that case, however first-party: a script that builds a fixture tree (`tests/launcher/make-fixture.sh` refuses to run here), generated wrappers, shims or fake binaries, a temporary directory on PATH, or a concurrency or stress loop goes to the builder. Anything that installs packages (registry or Verdaccio), runs lifecycle scripts, runs another PM as the oracle, uses `nubx`/dlx, downloads Node, or exercises a global, PATH or shell-profile verb (`add -g`, `pm shim`, `upgrade`) goes off-host, however tight the loop or macOS-flavored the behavior. A local container or VM does not count. The dev build's host guard refuses those fetches and writes on the Mac anyway; a refusal means "move it", not "work around it". The full rule: AGENTS.md § Third-party code and persistent writes never run on a developer machine.
+**Never on the dev Mac**, not even a hand-written, offline fixture, and not in a container or VM on it: nothing is built or tested there (AGENTS.md § Builds and tests never run on the dev Mac).
 
 ## Two directions — and the second is the one that gets skipped
 
@@ -70,7 +69,7 @@ A green result with no control is not evidence. Run each fixture three ways — 
 
 ## The loop
 
-The steps below are the body of the adhoc script (`probe.sh`). On the builder `NUB_BIN` is already built; step 2's local build applies only to the narrow local case above.
+The steps below are the body of the adhoc script (`probe.sh`). `NUB_BIN` is already built, with the real addon staged.
 
 ### 1. Create a fixture under a sandboxed user environment
 
@@ -79,10 +78,10 @@ Minimal, isolating the ONE behavior you changed — not a whole app. **Every fix
 ```bash
 set -euo pipefail
 . tests/lib/host-guard.sh
-require_disposable_host "ad-hoc fixture probe"    # fails closed on a developer machine; drop it only for the narrow local case
+require_disposable_host "ad-hoc fixture probe"    # fails closed on a developer machine
 FIX=$(mktemp -d)
 sandbox_user_env "$FIX/env"                        # HOME, USERPROFILE, ZDOTDIR, every XDG_*, APPDATA/LOCALAPPDATA, npm global prefix, __NUB_HOST_GUARD=1
-NUB="$NUB_BIN"                                     # local case: derive it as in step 2
+NUB="$NUB_BIN"                                     # the job's fresh build of your tree
 mkdir "$FIX/proj" && cd "$FIX/proj"
 # write only what the behavior needs, e.g.:
 cat > package.json <<'EOF'
@@ -99,24 +98,7 @@ EOF
 > empty, and confirm `node_modules/<dep>/` contents are yours. Never delete the real store under your own
 > home to get a clean run.
 
-### 2. Build the dev `nub` (local case only)
-
-On the builder skip this: use `$NUB_BIN`. For the narrow local case (hand-written, dependency-free, offline fixture under `sandbox_user_env`):
-
-```bash
-# from your worktree:
-scripts/rust-build.sh build -p nub-cli --profile fast
-NUB="$(scripts/rust-build.sh --print-target)/fast/nub"      # DERIVE it; see below
-ls -l "$NUB"                                                # and eyeball the mtime
-```
-
-Call the binary by path; a probe never installs `nub` onto PATH.
-
-**Never hardcode `<worktree>/target/fast/nub`.** The wrapper builds into a content-hashed bucket under `~/.cache/nub/shared-target-<hash>/` AND CoW-seeds the worktree's own `target/` from a warm bucket — so `<worktree>/target/fast/nub` exists, is executable, reports a plausible `--version`, and is not what you just built. There is no error and no warning. Measured 2026-09-05: a probe script read that path for an hour while the real build sat in the bucket, and the stale copy happened to hold an earlier version of the same change, so every run looked plausible; the tell was the sweep finally disagreeing with a unit test. Derive the path from `--print-target` and print its mtime, so a stale read shows up in the output instead of being inferred later. (`cargo test` is immune — it compiles from source.)
-
-If the change touches the runtime/transpiler (the N-API addon), build the addon too: `make addon-fast`. (The builder stages the real addon for you.)
-
-### 3. Run the subcommand against the fixture
+### 2. Run the subcommand against the fixture
 
 ```bash
 cd "$FIX/proj"
@@ -124,7 +106,7 @@ cd "$FIX/proj"
 echo "exit: $?"
 ```
 
-### 4. Verify the INTENDED effect
+### 3. Verify the INTENDED effect
 
 State explicitly what "worked" means before running, then check that exact thing — the effect on disk, the exit code, or the diff vs the reference tool.
 
@@ -140,7 +122,7 @@ cat nub-lock.yaml 2>/dev/null; cat package.json
 npm install --prefix "$FIX/tools" pnpm@<pinned> && "$FIX/tools/node_modules/.bin/pnpm" <equivalent>
 ```
 
-### 5. Probe variants and edge cases
+### 4. Probe variants and edge cases
 
 ```bash
 "$NUB" <cmd> --flag-variant        # each flag/alias you touched
@@ -149,9 +131,9 @@ npm install --prefix "$FIX/tools" pnpm@<pinned> && "$FIX/tools/node_modules/.bin
 "$NUB" <cmd> <malformed-input>      # the failure mode — should error clearly, not panic
 ```
 
-For version-banded runtime behavior, drive nub onto a specific Node by putting that Node first on `PATH`. On the builder, fetch the versions inside the script (or run per-version `node:<ver>` containers there); on the dev Mac, an already-installed nvm Node is fine only for the narrow local case. Clean-machine, global-cache, global-install, PATH/profile and Node-floor behavior always goes off-host, under `sandbox_user_env`.
+For version-banded runtime behavior, drive nub onto a specific Node by putting that Node first on `PATH`. Fetch the versions inside the script, or run per-version `node:<ver>` containers there.
 
-### 6. Clean up
+### 5. Clean up
 
 ```bash
 rm -rf "$FIX"

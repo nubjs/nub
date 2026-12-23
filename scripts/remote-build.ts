@@ -11,14 +11,13 @@
 // Concurrent builds across worktrees contend for one disk, even when CPU is
 // available. Each remote builder gets its own disk.
 //
-// WHAT GOES REMOTE, AND WHAT MUST NOT. Measured on n2-standard-16 vs the Mac:
-//   warm incremental   8.1s remote vs ~5s local   -> STAYS LOCAL, remote loses
-//   cold `release`     7m00s remote vs ~15m local -> remote wins 2x
-//   clippy --all-targets --all-features  35.3s    -> remote
-//   cargo test -p nub-cli   39.4s warm            -> remote, 718 passed / 0 failed
-// The inner loop is deliberately NOT a job type here. Everything else — the CI gates AND
-// ad-hoc fixture runs (`--job adhoc`) — defaults to a VM: only the warm incremental loop
-// and macOS-specific behavior belong on the Mac.
+// WHAT GOES REMOTE: every build and test. Nothing is built or tested on the dev Mac
+// (AGENTS.md). Measured on n2-standard-16:
+//   warm incremental                      8.1s
+//   cold `release`                        7m00s
+//   clippy --all-targets --all-features   35.3s
+//   cargo test -p nub-cli                 39.4s warm, 718 passed / 0 failed
+// There is no job type for a bare compile check: clippy type-checks every target.
 //
 // LINUX-NATIVE ONLY, DELIBERATELY. An earlier version of this tool also cross-compiled
 // `aarch64-apple-darwin` here via cargo-zigbuild plus hand-written Apple framework stub

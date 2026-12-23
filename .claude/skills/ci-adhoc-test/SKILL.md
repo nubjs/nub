@@ -93,6 +93,6 @@ A cross-compile is a necessary pre-flight, never the evidence. If you are un-gat
 
 ## When to reach for this vs the alternatives
 
-- **Builder VM probe** (`ad-hoc-test`, `remote-build --job adhoc`) — the behavior reproduces on Linux. Default for anything not platform-gated. The dev Mac only for a hand-written, dependency-free, offline fixture under a sandboxed HOME.
-- **Containers** (AGENTS.md) — a **Linux** corner: musl/glibc, a Node floor, a clean dependency-free environment, first-run install. Anything that fetches runs them inside a builder script or a CI job, never `docker run` on the dev Mac.
+- **Builder VM probe** (`ad-hoc-test`, `remote-build --job adhoc`) — the behavior reproduces on Linux. Default for anything not platform-gated.
+- **Containers** (AGENTS.md) — a **Linux** corner: musl/glibc, a Node floor, a clean dependency-free environment, first-run install. Run them inside a builder script or a CI job, never `docker run` on the dev Mac.
 - **This skill (CI branch probe)** — a **macOS or Windows** behavior, or a real multi-runner matrix, that the builder cannot show. Harness scripts that fetch or run third-party code call `require_disposable_host` from `tests/lib/host-guard.sh` and sandbox every fixture with `sandbox_user_env`.
