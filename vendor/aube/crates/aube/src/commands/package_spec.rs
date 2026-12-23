@@ -1,3 +1,5 @@
+use miette::miette;
+
 #[derive(Debug, Clone)]
 pub(crate) struct PolicyVersion {
     pub(crate) selected: Option<String>,
@@ -122,8 +124,6 @@ pub(crate) fn wanted_version(
 /// 2. Spec is a dist-tag → `dist-tags[spec]`
 /// 3. Spec is an exact version in `versions` → that version
 /// 4. Spec is a semver range → highest matching version in `versions`
-///
-/// Shared by `aube view` and `aube store add` so fixes land in one place.
 pub(crate) fn resolve_version(packument: &serde_json::Value, spec: Option<&str>) -> Option<String> {
     let dist_tags = packument.get("dist-tags").and_then(|v| v.as_object());
     let versions = packument.get("versions").and_then(|v| v.as_object())?;
@@ -157,6 +157,32 @@ pub(crate) fn resolve_version(packument: &serde_json::Value, spec: Option<&str>)
         })
         .max_by(|a, b| a.1.cmp(&b.1))
         .map(|(raw, _)| raw)
+}
+
+/// The full packument of `name`, and the version in it that `spec` names, as
+/// [`resolve_version`] reads one.
+pub(crate) async fn fetch_version(
+    client: &aube_registry::client::RegistryClient,
+    name: &str,
+    spec: Option<&str>,
+) -> miette::Result<(serde_json::Value, String)> {
+    loop {
+        let packument = client
+            .fetch_packument_full_cached(name, &super::packument_full_cache_dir())
+            .await
+            .map_err(|e| match e {
+                aube_registry::Error::NotFound(n) => miette!("package not found: {n}"),
+                other => miette!("failed to fetch {name}: {other}"),
+            })?;
+        if let Some(version) = resolve_version(&packument, spec) {
+            return Ok((packument, version));
+        }
+        // What the cache holds can be older than the version.
+        if !client.distrust_cached(name) {
+            let spec = spec.unwrap_or("latest");
+            return Err(miette!("no matching version for {name}@{spec}"));
+        }
+    }
 }
 
 /// Split `name[@version]` into the package name and optional version spec.

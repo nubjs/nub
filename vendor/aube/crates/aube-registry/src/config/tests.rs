@@ -87,6 +87,20 @@ fn scoped_registry_lookup_is_case_insensitive() {
 }
 
 #[test]
+fn an_empty_registry_is_none() {
+    let mut cfg = NpmConfig::default();
+    let entry = |key: &str, value: &str| (key.to_string(), value.to_string());
+    cfg.apply(vec![
+        entry("registry", "https://r.example.com"),
+        entry("@acme:registry", "https://acme.example.com"),
+        entry("registry", ""),
+        entry("@acme:registry", " "),
+    ]);
+    assert_eq!(cfg.registry_for("ui"), "https://r.example.com/");
+    assert_eq!(cfg.registry_for("@acme/ui"), "https://r.example.com/");
+}
+
+#[test]
 fn yarnrc_translates_registry_and_scope_auth_but_never_the_layout_linker() {
     let entries = translate_yarnrc_content(
         r#"

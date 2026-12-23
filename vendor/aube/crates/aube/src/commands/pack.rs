@@ -35,6 +35,7 @@ use self::glob::Glob;
 use self::ignore_rules::IgnoreRules;
 use super::LifecycleScripts;
 use aube_manifest::PackageJson;
+use aube_manifest::catalogs::catalog_range;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use miette::{Context, IntoDiagnostic, miette};
@@ -185,6 +186,36 @@ pub(crate) fn packed_dir(project_dir: &Path) -> miette::Result<PathBuf> {
         }
         _ => project_dir.to_path_buf(),
     })
+}
+
+/// The `package.json` in [`packed_dir`], which is the one that is published. Where it
+/// names no registry, the project's own says which: a build that leaves out
+/// `publishConfig` must not send a private package to the default registry.
+pub(crate) fn published_manifest(project_dir: &Path) -> miette::Result<PackageJson> {
+    let packed_dir = packed_dir(project_dir)?;
+    let mut manifest = read_root_manifest(&packed_dir)?;
+    if packed_dir != project_dir && registries(&manifest).is_empty() {
+        let named = registries(&read_root_manifest(project_dir)?);
+        let config = manifest.extra.entry("publishConfig".to_string());
+        if let serde_json::Value::Object(config) = config.or_insert_with(|| serde_json::json!({})) {
+            config.extend(named);
+        }
+    }
+    Ok(manifest)
+}
+
+/// The registries in the `publishConfig` of `manifest`: `registry` and those of a scope.
+fn registries(manifest: &PackageJson) -> serde_json::Map<String, serde_json::Value> {
+    let config = manifest.extra.get("publishConfig");
+    let entries = config
+        .and_then(|config| config.as_object())
+        .into_iter()
+        .flatten();
+    entries
+        .filter(|(key, _)| *key == "registry" || key.ends_with(":registry"))
+        .filter(|(_, url)| url.as_str().is_some_and(|url| !url.is_empty()))
+        .map(|(key, url)| (key.clone(), url.clone()))
+        .collect()
 }
 
 /// Read and parse the root `package.json`. Shared helper so the
@@ -387,21 +418,18 @@ pub(crate) fn rewrite_catalog_dependencies(
             let Some(spec) = spec_value.as_str() else {
                 continue;
             };
-            let Some(catalog_name) = spec
-                .strip_prefix("catalog:")
-                .map(|name| if name.is_empty() { "default" } else { name })
-            else {
+            let Some(catalog_name) = aube_util::pkg::catalog_name(spec) else {
                 continue;
             };
-            let Some(catalog) = catalogs.get(catalog_name) else {
+            if !catalogs.contains_key(catalog_name) {
                 return Err(miette!(
                     code = aube_codes::errors::ERR_AUBE_UNKNOWN_CATALOG,
                     help = "define the catalog in `pnpm-workspace.yaml` or under `pnpm.catalog` / `workspaces.catalog` in `package.json`",
                     "{} declares `{package}: {spec}` but catalog `{catalog_name}` is not defined",
                     manifest_path.display(),
                 ));
-            };
-            let Some(resolved) = catalog.get(package) else {
+            }
+            let Some(resolved) = catalog_range(spec, package, &catalogs) else {
                 return Err(miette!(
                     code = aube_codes::errors::ERR_AUBE_UNKNOWN_CATALOG_ENTRY,
                     "{} declares `{package}: {spec}` but catalog `{catalog_name}` has no entry for {package:?}",
@@ -414,7 +442,7 @@ pub(crate) fn rewrite_catalog_dependencies(
                     "catalog `{catalog_name}` entry for {package:?} is itself a catalog reference ({resolved:?}); catalogs cannot chain",
                 ));
             }
-            *spec_value = serde_json::Value::String(resolved.clone());
+            *spec_value = serde_json::Value::String(resolved.to_string());
         }
     }
     Ok(true)
