@@ -282,6 +282,11 @@ impl Document {
                 continue;
             }
             let at = self.owner(&slot(setting));
+            if setting == "allowBuilds" && new[at].contains_key("permissions") && enabled() {
+                let was = before.get(key).and_then(Value::as_mapping);
+                unfold_builds(&mut new[at], was, value.and_then(Value::as_mapping));
+                continue;
+            }
             let mut value = value.cloned();
             if let Some(value) = &mut value {
                 rebase(setting, value, &root, &self.files[at].dir());
@@ -546,13 +551,6 @@ fn unfold(settings: &mut Mapping, key: &Value, mut value: Option<Value>) {
     }
     let setting = key.as_str().unwrap_or_default();
     let level = level(settings, setting);
-    if setting == "allowBuilds" {
-        let decided = value.as_mut().and_then(Value::as_mapping_mut);
-        let left = unfold_builds(settings, decided);
-        if !left && !settings.contains_key(key) {
-            return;
-        }
-    }
     if setting == "patchedDependencies"
         && let Some(patches) = value.as_mut().and_then(Value::as_mapping_mut)
     {
@@ -576,19 +574,32 @@ fn unfold(settings: &mut Mapping, key: &Value, mut value: Option<Value>) {
     }
 }
 
-/// Move the decisions `permissions` already holds from `decided` to there.
-/// Returns whether any are left for `allowBuilds`.
-fn unfold_builds(settings: &mut Mapping, mut decided: Option<&mut Mapping>) -> bool {
-    for (package, allowed) in packages(settings, "permissions").into_iter().flatten() {
-        let Some(allowed) = allowed.as_mapping_mut() else {
-            continue;
-        };
-        if allowed.contains_key("build") {
-            let build = decided.as_mut().and_then(|d| d.shift_remove(package));
-            set(allowed, &text("build"), build);
+/// Give each package whose build decision changed its new one in `permissions`,
+/// which outranks `allowBuilds`, and there alone, as pnpm does. The builds
+/// nobody has decided on and the patterns stay: [`fold`] leaves them out.
+fn unfold_builds(settings: &mut Mapping, was: Option<&Mapping>, is: Option<&Mapping>) {
+    let mut allowed = match settings.get("allowBuilds") {
+        Some(Value::Mapping(allowed)) => allowed.clone(),
+        _ => Mapping::new(),
+    };
+    for package in changed(was, is) {
+        let mut build = is.and_then(|is| is.get(package)).cloned();
+        if !is_pattern(package)
+            && let Some(permissions) = packages(settings, "permissions")
+        {
+            match (permissions.get_mut(package), build.take()) {
+                (Some(Value::Mapping(allowed)), build) => set(allowed, &text("build"), build),
+                (_, Some(build)) => {
+                    let allowed = Mapping::from_iter([(text("build"), build)]);
+                    permissions.insert(package.clone(), Value::Mapping(allowed));
+                }
+                (_, None) => {}
+            }
         }
+        set(&mut allowed, package, build);
     }
-    decided.is_some_and(|decided| !decided.is_empty())
+    let allowed = (!allowed.is_empty()).then_some(Value::Mapping(allowed));
+    set(settings, &text("allowBuilds"), allowed);
 }
 
 /// Rewrite the relative paths in `value`, the value of `setting`, to count

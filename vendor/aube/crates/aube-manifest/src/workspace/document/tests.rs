@@ -222,7 +222,8 @@ fn an_included_file_is_read_again_once_it_changes() {
 fn a_change_goes_back_where_the_setting_came_from() {
     let root = "# root\ninclude:\n  ./conf/a.yaml: [catalog, catalog.unused, catalogs.x]\n  ./conf/b.yaml: '*'\n";
     let a = "# versions\ncatalog:\n  unused: prune\n  entries:\n    a: ^1.0.0 # kept\n";
-    let b = "permissions:\n  rules:\n    a:\n      build: false\n      skills: true\npatchedDependencies:\n  a:\n    path: ../patches/a.patch\n    fixes: [GHSA-1]\n";
+    // `c` and `p` are undecided, and `q*` is no name.
+    let b = "allowBuilds:\n  c: set this to true or false\n  d: true\npermissions:\n  rules:\n    a:\n      build: false\n      skills: true\n    p:\n      build: set this to true or false\n    q*:\n      build: true\npatchedDependencies:\n  a:\n    path: ../patches/a.patch\n    fixes: [GHSA-1]\n";
     for (setting, value, files) in [
         (
             "catalog",
@@ -245,11 +246,13 @@ fn a_change_goes_back_where_the_setting_came_from() {
         ),
         (
             "allowBuilds",
-            "{ a: true }",
+            "{ a: true, c: false, d: true }",
             [
                 root.to_string(),
                 a.to_string(),
-                b.replace("build: false", "build: true"),
+                b.replace("build: false", "build: true")
+                    .replace("  c: set this to true or false\n", "")
+                    .replace("patched", "    c:\n      build: false\npatched"),
             ],
         ),
         (
