@@ -13,7 +13,7 @@
 //! the user dir.
 //!
 //! `--edit-dir` names the writable copy itself. It is the user's directory:
-//! `source/` and the sidecar go to `node_modules` instead
+//! `source/` and the sidecar go to the cache folder instead
 //! ([`named_edit_dir_state`]), and no command deletes anything in it.
 //!
 //! Like pnpm, both copies come from the store rather than the linked
@@ -73,7 +73,7 @@ pub async fn run(args: PatchArgs) -> Result<()> {
     let cwd = crate::dirs::workspace_or_project_root()?;
     let (spec_name, version) = parse_spec(&args.package)?;
     if let Some(dir) = &args.edit_dir {
-        refuse_used_edit_dir(&cwd, dir)?;
+        refuse_used_edit_dir(dir)?;
     }
 
     // Resolve the spec against the lockfile, as pnpm does. An npm alias
@@ -127,7 +127,7 @@ pub async fn run(args: PatchArgs) -> Result<()> {
                 .into_diagnostic()
                 .map_err(|e| miette!("failed to create {}: {e}", dir.display()))?;
             let dir = std::path::absolute(dir).into_diagnostic()?;
-            (named_edit_dir_state(&cwd, &dir), dir)
+            (named_edit_dir_state(&dir), dir)
         }
         None => {
             let parent = default_edit_parent(&name, &version)?;
@@ -421,12 +421,12 @@ fn parse_spec(input: &str) -> Result<(String, String)> {
 
 /// The package's files are the edit directory's only files, so one that holds
 /// others is refused, as pnpm refuses it.
-fn refuse_used_edit_dir(project: &Path, dir: &Path) -> Result<()> {
+fn refuse_used_edit_dir(dir: &Path) -> Result<()> {
     if !dir.exists() || std::fs::read_dir(dir).is_ok_and(|mut files| files.next().is_none()) {
         return Ok(());
     }
     let has_state = |dir: &Path| dir.join(patch_state_filename()).is_file();
-    let edits = if has_state(&named_edit_dir_state(project, dir)) {
+    let edits = if has_state(&named_edit_dir_state(dir)) {
         Some(dir.to_path_buf())
     } else {
         // From an earlier version, which kept it all in this directory.
@@ -448,13 +448,16 @@ fn refuse_used_edit_dir(project: &Path, dir: &Path) -> Result<()> {
     ))
 }
 
-/// Where `source/` and the sidecar of an `--edit-dir` directory are kept, as
-/// pnpm keeps them in `node_modules/.pnpm_patches`.
-fn named_edit_dir_state(project: &Path, edit_dir: &Path) -> PathBuf {
+/// Where `source/` and the sidecar of an `--edit-dir` directory are kept. The
+/// directory alone says where, as `patch-commit` is often run inside it, where the
+/// package's own `package.json` is the nearest one. `node_modules`, where pnpm keeps
+/// them, is also what a clean install between the two commands deletes.
+fn named_edit_dir_state(edit_dir: &Path) -> PathBuf {
     let real = std::fs::canonicalize(edit_dir).unwrap_or_else(|_| edit_dir.to_path_buf());
     let key = blake3::hash(real.as_os_str().as_encoded_bytes()).to_hex();
-    super::project_modules_dir(project)
-        .join(format!(".{}_patches", aube_util::embedder().name))
+    aube_store::dirs::cache_dir()
+        .unwrap_or_else(|| std::env::temp_dir().join(aube_util::embedder().name))
+        .join("patches")
         .join(&key.as_str()[..16])
 }
 
@@ -473,14 +476,14 @@ fn default_edit_parent(name: &str, version: &str) -> Result<PathBuf> {
 
 /// Read the `.<name>_patch_state.json` sidecar (standalone aube:
 /// `.aube_patch_state.json`) that `patch` writes next to its own `user/`, or
-/// under the project's `node_modules` for an `--edit-dir`.
+/// to [`named_edit_dir_state`] for an `--edit-dir`.
 /// `patch-commit` calls this to recover the package identity (name, version)
 /// and the matching source dir.
 pub fn read_state(edit_dir: &Path) -> Result<PatchState> {
     let edit_dir = std::path::absolute(edit_dir).into_diagnostic()?;
     let state_dir = match edit_dir.parent() {
         Some(parent) if parent.join(patch_state_filename()).is_file() => parent.to_path_buf(),
-        _ => named_edit_dir_state(&crate::dirs::workspace_or_project_root()?, &edit_dir),
+        _ => named_edit_dir_state(&edit_dir),
     };
     let state_path = state_dir.join(patch_state_filename());
     let raw = std::fs::read_to_string(&state_path)
