@@ -37,7 +37,6 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() -> Result<()> {
     // Ahead of everything that opens a file.
-    #[cfg(target_os = "macos")]
     nub_core::node::spawn::remember_given_files();
 
     // Next: a fresh invocation's ambient environment must be restored before

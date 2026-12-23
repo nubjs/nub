@@ -212,6 +212,7 @@ dependencies = [
  "libc",
  "miette",
  "node-semver",
+ "nub-given-files",
  "pathdiff",
  "pluralizer",
  "rayon",
@@ -412,6 +413,7 @@ dependencies = [
  "landlock",
  "libc",
  "miette",
+ "nub-given-files",
  "regex",
  "seccompiler",
  "thiserror 2.0.18",
@@ -2763,6 +2765,7 @@ dependencies = [
  "hex",
  "libc",
  "liblzma",
+ "nub-given-files",
  "nub-host-guard",
  "num_cpus",
  "regex",
@@ -2794,6 +2797,13 @@ dependencies = [
  "serde",
  "toml",
  "yaml-rust2",
+]
+
+[[package]]
+name = "nub-given-files"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

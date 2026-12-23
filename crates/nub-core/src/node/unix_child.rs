@@ -148,8 +148,6 @@ pub(super) fn spawn(cmd: &mut Command) -> io::Result<std::process::Child> {
 fn arrange(cmd: &mut Command, watcher: Option<&Watcher>) {
     let channel = watcher.map(|w| w.channel.as_raw_fd());
     let nub = std::process::id();
-    #[cfg(target_os = "macos")]
-    let given = given_files();
     // SAFETY: async-signal-safe calls. The channel is open until `cmd` has started, and
     // the program does not inherit it.
     unsafe {
@@ -160,12 +158,6 @@ fn arrange(cmd: &mut Command, watcher: Option<&Watcher>) {
             for signal in HEARD {
                 libc::signal(signal, initial_action(signal));
             }
-            #[cfg(target_os = "macos")]
-            each_open_file(|file| {
-                if file > 2 && !given.contains(&file) {
-                    libc::fcntl(file, libc::F_SETFD, libc::FD_CLOEXEC);
-                }
-            });
             let Some(channel) = channel else {
                 return Ok(());
             };
@@ -178,21 +170,7 @@ fn arrange(cmd: &mut Command, watcher: Option<&Watcher>) {
             Ok(())
         });
     }
-}
-
-/// The files nub was started with, which are the only ones its programs get.
-///
-/// macOS cannot open a pipe closed-on-exec in one step. A program that another thread
-/// starts in between would hold on to it, and what reads the pipe would wait until that
-/// program ends: a launch, a script's output, a probe of Node.
-#[cfg(target_os = "macos")]
-pub(super) fn given_files() -> &'static [c_int] {
-    static GIVEN: std::sync::OnceLock<Vec<c_int>> = std::sync::OnceLock::new();
-    GIVEN.get_or_init(|| {
-        let mut given = Vec::new();
-        each_open_file(|file| given.push(file));
-        given
-    })
+    nub_given_files::only(cmd);
 }
 
 /// Call once the child has been reaped. A later signal must not reach whatever
@@ -863,21 +841,6 @@ fn foreground_group() -> pid_t {
     }
 }
 
-/// Async-signal-safe. Returns whether there may be more files than it had room for.
-#[cfg(target_os = "macos")]
-fn each_open_file(mut run: impl FnMut(c_int)) -> bool {
-    // SAFETY: the buffer is plain data, and as large as the call is told.
-    unsafe {
-        let mut files: [libc::proc_fdinfo; 4096] = std::mem::zeroed();
-        let size = std::mem::size_of_val(&files) as c_int;
-        let into = files.as_mut_ptr().cast();
-        let filled = libc::proc_pidinfo(libc::getpid(), libc::PROC_PIDLISTFDS, 0, into, size);
-        let count = filled.max(0) as usize / std::mem::size_of::<libc::proc_fdinfo>();
-        files.iter().take(count).for_each(|file| run(file.proc_fd));
-        count == files.len()
-    }
-}
-
 /// # Safety
 ///
 /// Closes files the rest of the process may use, so only [`watch`] can call it.
@@ -889,7 +852,7 @@ unsafe fn close_all_but_stdin() {
             libc::close(file);
         }
     };
-    while each_open_file(close) {}
+    while nub_given_files::each_open_file(close) {}
 }
 
 /// # Safety

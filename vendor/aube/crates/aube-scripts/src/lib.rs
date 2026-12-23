@@ -1669,6 +1669,8 @@ async fn run_command_killing_descendants(
         cmd.stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
     }
+    // Dependencies' scripts run side by side, and any of them may leave a daemon.
+    nub_given_files::only(cmd.as_std_mut());
     let mut child = cmd
         .spawn()
         .map_err(|e| Error::Spawn(script_name.to_string(), e.to_string()))?;

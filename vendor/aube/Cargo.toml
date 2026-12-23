@@ -217,6 +217,7 @@ aube-semver = { path = "crates/aube-semver", version = "2" }
 aube-npmrc = { path = "crates/aube-npmrc", version = "2" }
 aube-util = { path = "crates/aube-util", version = "2" }
 nub-host-guard = { path = "../../crates/nub-host-guard" }
+nub-given-files = { path = "../../crates/nub-given-files" }
 
 [profile.dev]
 debug = 1
