@@ -52,7 +52,9 @@ use aube_util::overrides::{Above, Blocks};
 use aube_util::pkg::{
     MemberPick, PlainRanges, WorkspaceSpec, parse_workspace_spec, strip_alias_prefix,
 };
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -326,6 +328,10 @@ pub(crate) struct ResolveDriver<'a> {
     /// Checked after the fetch-wait loop to decide skip (optional) vs
     /// propagate (required).
     failed_fetches: FxHashMap<FetchKey, Error>,
+    /// Packages whose packument the registry answered on this run, so it has no newer one.
+    live_packuments: FxHashSet<String>,
+    /// Second fetches that failed, for a package whose cached packument has no match.
+    failed_refetches: FxHashMap<String, Error>,
     /// Manifests fetched one version at a time, by registry name and version. They stay
     /// out of the packument cache, where a pick would take them for the whole history.
     manifests: FxHashMap<(String, String), aube_registry::VersionMetadata>,
@@ -427,6 +433,23 @@ impl<'a> ResolveDriver<'a> {
     ) -> Self {
         let mut queue: VecDeque<ResolveTask> = VecDeque::with_capacity(512);
         let mut importers: BTreeMap<String, Vec<DirectDep>> = BTreeMap::new();
+        // Bun keeps an optional peer of a project that its lockfile has, whoever once
+        // brought it.
+        let bun_rows = existing.filter(|graph| graph.bun_lockfile_version.is_some());
+        let is_recorded = |importer: &str, peer: &str| {
+            let rows = bun_rows.and_then(|graph| graph.importers.get(importer));
+            rows.is_some_and(|rows| rows.iter().any(|row| row.name == peer))
+        };
+        let (auto_install_peers, optional_peers) = (
+            resolver.auto_install_peers,
+            resolver.optional_importer_peers,
+        );
+        let installs_peer = |importer: &str, manifest: &PackageJson, peer: &str| {
+            auto_install_peers
+                && (optional_peers
+                    || !manifest.peer_dependency_is_optional(peer)
+                    || is_recorded(importer, peer))
+        };
         let importer_declared_dep_names: BTreeMap<String, BTreeSet<String>> = manifests
             .iter()
             .map(|(importer_path, manifest)| {
@@ -437,18 +460,9 @@ impl<'a> ResolveDriver<'a> {
                     .chain(manifest.optional_dependencies.keys())
                     .cloned()
                     .collect();
-                if resolver.auto_install_peers {
-                    names.extend(
-                        manifest
-                            .peer_dependencies
-                            .keys()
-                            .filter(|name| {
-                                resolver.optional_importer_peers
-                                    || !manifest.peer_dependency_is_optional(name)
-                            })
-                            .cloned(),
-                    );
-                }
+                let peers = manifest.peer_dependencies.keys();
+                let installed = peers.filter(|peer| installs_peer(importer_path, manifest, peer));
+                names.extend(installed.cloned());
                 (importer_path.clone(), names)
             })
             .collect();
@@ -497,8 +511,7 @@ impl<'a> ResolveDriver<'a> {
             &resolver.ignored_optional_dependencies,
             resolver.section_precedence,
             &resolver.workspace_members,
-            resolver.auto_install_peers,
-            resolver.optional_importer_peers,
+            installs_peer,
             &mut queue,
             &mut importers,
         );
@@ -604,6 +617,8 @@ impl<'a> ResolveDriver<'a> {
             resolved_times: BTreeMap::new(),
             skipped_optional_dependencies: BTreeMap::new(),
             failed_fetches: FxHashMap::default(),
+            live_packuments: FxHashSet::default(),
+            failed_refetches: FxHashMap::default(),
             manifests: FxHashMap::default(),
             trust_histories: FxHashMap::default(),
             trust_repicks: FxHashSet::default(),
@@ -916,6 +931,17 @@ impl<'a> ResolveDriver<'a> {
         );
     }
 
+    fn skip_unfetched_optional(&mut self, task: &ResolveTask) {
+        tracing::debug!(
+            "skipping optional dep {}@{}: registry fetch failed",
+            task.name,
+            task.range,
+        );
+        if task.is_root {
+            self.note_root_done();
+        }
+    }
+
     /// Outer BFS loop. Pops tasks until the queue drains, with a
     /// TimeBased-cutoff trigger at the top that fires once wave 0
     /// completes.
@@ -1069,6 +1095,9 @@ impl<'a> ResolveDriver<'a> {
                     }
                     self.fetcher
                         .note_primer_seeded(name.clone(), super::fetch::PrimerSeed { sparse });
+                }
+                if source == FetchSource::Network {
+                    self.live_packuments.insert(name.clone());
                 }
                 self.record_fetch_result(name, packument, trust_history);
                 self.packument_fetch_count += 1;
@@ -1453,14 +1482,7 @@ impl<'a> ResolveDriver<'a> {
         // sibling tasks that share the same transitive optional dep
         // don't re-fetch and re-fail for each importer.
         if task.dep_type == DepType::Optional && self.failed_fetches.contains_key(&fetch_key) {
-            tracing::debug!(
-                "skipping optional dep {}@{}: registry fetch failed",
-                task.name,
-                task.range,
-            );
-            if task.is_root {
-                self.note_root_done();
-            }
+            self.skip_unfetched_optional(&task);
             return Ok(());
         }
         if let Some(e) = self.failed_fetches.remove(&fetch_key) {
@@ -1791,7 +1813,10 @@ impl<'a> ResolveDriver<'a> {
                     }
                 }
                 // What the cache holds can be older than the version.
-                PickResult::NoMatch if self.resolver.client.distrust_cached(&registry_name) => {
+                PickResult::NoMatch
+                    if !self.live_packuments.contains(&registry_name)
+                        && self.resolver.client.distrust_cached(&registry_name) =>
+                {
                     let start = std::time::Instant::now();
                     let fetched = self.fetcher.fetch_again(&registry_name).await;
                     self.packument_fetch_time += start.elapsed();
@@ -1800,10 +1825,19 @@ impl<'a> ResolveDriver<'a> {
                         Ok((name, packument, ..)) => {
                             self.resolver.cache.insert(name, packument);
                         }
-                        // Skipped below, as when its first fetch fails.
-                        Err(_) if task.dep_type == DepType::Optional => {}
-                        Err(e) => return Err(e),
+                        Err(e) => {
+                            self.failed_refetches.insert(registry_name.clone(), e);
+                        }
                     }
+                }
+                // Whether the version exists is unknown, as when the first fetch fails.
+                PickResult::NoMatch if self.failed_refetches.contains_key(&registry_name) => {
+                    if task.dep_type == DepType::Optional {
+                        self.skip_unfetched_optional(&task);
+                        return Ok(());
+                    }
+                    let error = self.failed_refetches.remove(&registry_name);
+                    return Err(error.expect("checked by the guard"));
                 }
                 // An optional dep whose range matches nothing is skipped
                 // rather than fatal, matching the fetch-failure and
@@ -3218,6 +3252,18 @@ impl<'a> ResolveDriver<'a> {
             .unwrap_or(&NONE)
     }
 
+    /// What is above `task`, by the names an override's selector has for it.
+    fn parents_in_selectors<'t>(&'t self, task: &'t ResolveTask) -> Cow<'t, [(String, String)]> {
+        if task.is_root {
+            let importer = self.importer_idents.get(&task.importer);
+            return importer.map_or(&[][..], std::slice::from_ref).into();
+        }
+        let parent = task.parent.as_ref().and_then(|p| self.resolved.get(p));
+        let real_name = parent.and_then(|parent| parent.alias_of.as_deref());
+        let selection = self.resolver.override_selection;
+        selection.named_parents(&task.ancestors, real_name)
+    }
+
     /// Apply catalog, override, and `npm:`/`jsr:` alias rewrites
     /// in-place on `task`, in that order: an override may replace a
     /// `catalog:` reference, and may itself be an alias.
@@ -3238,24 +3284,17 @@ impl<'a> ResolveDriver<'a> {
             None
         } else {
             let range = catalog.as_ref().map_or(&task.range, |(_, range)| range);
-            let ancestors = if task.is_root {
+            if task.is_root {
                 let blocks = self.importer_blocks.get(&task.importer);
                 task.blocks = blocks.cloned().unwrap_or_default();
-                let importer = self.importer_idents.get(&task.importer);
-                importer.map_or(&[][..], std::slice::from_ref)
-            } else {
-                &task.ancestors[..]
-            };
-            let parent = task.parent.as_ref().and_then(|p| self.resolved.get(p));
-            let real_name = parent.and_then(|parent| parent.alias_of.as_deref());
-            let selection = self.resolver.override_selection;
-            let (picked, below) = selection.enter(
+            }
+            let (picked, below) = self.resolver.override_selection.enter(
                 &self.resolver.override_rules,
                 &task.name,
                 &task.range,
                 range,
                 Above {
-                    parents: &selection.named_parents(ancestors, real_name),
+                    parents: &self.parents_in_selectors(task),
                     blocks: &task.blocks,
                 },
             );
@@ -4100,6 +4139,10 @@ impl<'a> ResolveDriver<'a> {
             range: &task.range,
             overridden: task.range_from_override,
             overrides: &self.recorded_override_rules,
+            above: Above {
+                parents: &self.parents_in_selectors(task),
+                blocks: &task.blocks,
+            },
         });
         commit.map(str::to_string)
     }
@@ -4136,6 +4179,8 @@ impl<'a> ResolveDriver<'a> {
         git: &GitSource,
         commit: &str,
     ) -> Result<(LocalSource, LocalManifest, Option<String>), Error> {
+        let declared = self.declared_repository(task).await?;
+        let git = declared.as_ref().unwrap_or(git);
         let found = self.resolve_git(task, git, None).await?;
         if let Some(now) = git_source(&found.0) {
             tracing::warn!(
@@ -4147,6 +4192,36 @@ impl<'a> ResolveDriver<'a> {
             );
         }
         Ok(found)
+    }
+
+    /// What the registry package that has `task` declares for it. Reused from the
+    /// lockfile, its dependency asks for the locked commit instead.
+    async fn declared_repository(
+        &mut self,
+        task: &ResolveTask,
+    ) -> Result<Option<GitSource>, Error> {
+        let parent = task.parent.as_ref().and_then(|p| self.resolved.get(p));
+        let Some(parent) = parent.filter(|parent| parent.local_source.is_none()) else {
+            return Ok(None);
+        };
+        if task.range_from_override {
+            return Ok(None);
+        }
+        let mut declared = parent.declared_dependencies.get(&task.name).cloned();
+        if declared.is_none() {
+            let (name, version) = (parent.registry_name().to_string(), parent.version.clone());
+            let manifest = self.manifest_of(&name, &version).await?;
+            declared = manifest.and_then(|manifest| {
+                let required = manifest.dependencies.get(&task.name);
+                let optional = || manifest.optional_dependencies.get(&task.name);
+                required.or_else(optional).cloned()
+            });
+        }
+        let source = declared.and_then(|range| LocalSource::parse(&range, Path::new("")));
+        Ok(source.and_then(|source| match source {
+            LocalSource::Git(git) => Some(git),
+            _ => None,
+        }))
     }
 
     fn keep_by_update(&mut self, name: &str, version: &str, pinned: bool) {
