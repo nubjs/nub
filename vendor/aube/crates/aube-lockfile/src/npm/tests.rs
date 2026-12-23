@@ -3,11 +3,26 @@ use super::source::local_git_source_from_resolved;
 use super::*;
 use crate::{
     DepType, DirectDep, DriftStatus, Error, GitSource, LocalSource, LockedPackage, LockfileGraph,
-    LockfileKind,
+    LockfileKind, Projects,
 };
 use aube_util::overrides::OverrideMap;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+fn on_disk<'a>(
+    root: &'a Path,
+    manifests: &'a [(String, aube_manifest::PackageJson)],
+) -> Projects<'a> {
+    Projects {
+        root,
+        manifests,
+        read: &from_disk,
+    }
+}
+
+fn from_disk(path: &Path) -> Option<aube_manifest::PackageJson> {
+    aube_manifest::PackageJson::from_path(path).ok()
+}
 
 /// Test shim shadowing the manifest-taking `read::parse`. Every v2/v3
 /// reader test predates the manifest param (consulted only on the
@@ -15,10 +30,6 @@ use std::path::{Path, PathBuf};
 /// `super::read::parse` with an explicit manifest. A local item beats
 /// the `use super::*` glob import, so this requires no churn at the 30+
 /// existing call sites.
-fn from_disk(path: &Path) -> Option<aube_manifest::PackageJson> {
-    aube_manifest::PackageJson::from_path(path).ok()
-}
-
 fn parse(path: &Path) -> Result<LockfileGraph, Error> {
     super::read::parse(path, &aube_manifest::PackageJson::default())
 }
@@ -386,26 +397,31 @@ fn test_write_canonicalizes_hosted_git_resolved_to_sshurl() {
         "hosted git resolved URL must use npm's canonical sshurl form; got:\n{body}"
     );
 
-    // A non-hosted git URL keeps its stored form — only the three
-    // hosted providers get the sshurl identity.
-    let self_hosted = LocalSource::Git(GitSource {
-        url: "https://git.example.com/owner/repo.git".to_string(),
-        committish: None,
-        resolved: sha.to_string(),
-        integrity: None,
-        subpath: None,
-    });
-    let pkg = LockedPackage {
-        name: "repo".to_string(),
-        version: "1.0.0".to_string(),
-        dep_path: self_hosted.dep_path("repo"),
-        local_source: Some(self_hosted),
-        ..Default::default()
-    };
-    assert_eq!(
-        super::source::npm_resolved_field(&pkg).as_deref(),
-        Some(format!("git+https://git.example.com/owner/repo.git#{sha}").as_str())
-    );
+    // Any other URL keeps its stored form, as does a hosted one with a
+    // login, which npm records too: SSH would lose it.
+    for url in [
+        "https://git.example.com/owner/repo.git",
+        "https://me:token@github.com/owner/repo.git",
+    ] {
+        let source = LocalSource::Git(GitSource {
+            url: url.to_string(),
+            committish: None,
+            resolved: sha.to_string(),
+            integrity: None,
+            subpath: None,
+        });
+        let pkg = LockedPackage {
+            name: "repo".to_string(),
+            version: "1.0.0".to_string(),
+            dep_path: source.dep_path("repo"),
+            local_source: Some(source),
+            ..Default::default()
+        };
+        assert_eq!(
+            super::source::npm_resolved_field(&pkg),
+            Some(format!("git+{url}#{sha}"))
+        );
+    }
 }
 
 #[test]
@@ -4844,11 +4860,10 @@ fn test_parse_npm_file_directories_inside_the_project_are_importers() {
     );
     assert_eq!(
         graph.check_file_link_drift(
-            root,
+            on_disk(root, &[]),
             &manifest,
             &no_overrides,
             &Default::default(),
-            &from_disk
         ),
         DriftStatus::Fresh
     );
@@ -4860,16 +4875,60 @@ fn test_parse_npm_file_directories_inside_the_project_are_importers() {
     assert!(
         matches!(
             graph.check_file_link_drift(
-                root,
+                on_disk(root, &[]),
                 &manifest,
                 &no_overrides,
                 &Default::default(),
-                &from_disk
             ),
             DriftStatus::Stale { .. }
         ),
         "a devDependency dropped from `dep` is drift"
     );
+}
+
+/// A nested override follows the links from its project into a `file:`
+/// directory, whose own `package.json` still has the range it replaced.
+#[test]
+fn a_nested_override_explains_what_a_file_directory_holds() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let lib = r#"{"name":"lib","version":"1.0.0","dependencies":{"leaf":"^1.0.0"}}"#;
+    std::fs::create_dir(root.join("lib")).unwrap();
+    std::fs::write(root.join("lib/package.json"), lib).unwrap();
+    let path = root.join("package-lock.json");
+    std::fs::write(
+        &path,
+        r#"{"name":"app","version":"1.0.0","lockfileVersion":3,"packages":{
+            "":{"name":"app","version":"1.0.0","workspaces":["outer"]},
+            "lib":{"version":"1.0.0","dependencies":{"leaf":"2.0.0"}},
+            "node_modules/leaf":{"version":"2.0.0"},
+            "node_modules/lib":{"resolved":"lib","link":true},
+            "node_modules/outer":{"resolved":"outer","link":true},
+            "outer":{"version":"1.0.0","dependencies":{"lib":"file:../lib"}}}}"#,
+    )
+    .unwrap();
+    let outer = r#"{"name":"outer","version":"1.0.0","dependencies":{"lib":"file:../lib"}}"#;
+    let outer = (
+        "outer".to_string(),
+        aube_manifest::PackageJson::parse(Path::new("package.json"), outer.to_string()).unwrap(),
+    );
+    let drift = |parent: &str| {
+        let app = format!(
+            r#"{{"name":"app","version":"1.0.0","workspaces":["outer"],"overrides":{{"{parent}":{{"leaf":"2.0.0"}}}}}}"#
+        );
+        let app = aube_manifest::PackageJson::parse(Path::new("package.json"), app).unwrap();
+        super::read::parse(&path, &app)
+            .unwrap()
+            .check_file_link_drift(
+                on_disk(root, std::slice::from_ref(&outer)),
+                &app,
+                &OverrideMap::new(),
+                &Default::default(),
+            )
+    };
+    assert_eq!(drift("outer"), DriftStatus::Fresh);
+    assert_eq!(drift("lib"), DriftStatus::Fresh);
+    assert!(matches!(drift("other"), DriftStatus::Stale { .. }));
 }
 
 #[test]
@@ -4918,11 +4977,10 @@ fn test_write_byte_identical_to_native_npm_with_file_directory_flags() {
     let graph = super::read::parse(&path, &manifest).unwrap();
     assert_eq!(
         graph.check_file_link_drift(
-            path.parent().unwrap(),
+            on_disk(path.parent().unwrap(), &[]),
             &manifest,
             &OverrideMap::new(),
             &Default::default(),
-            &from_disk,
         ),
         DriftStatus::Fresh,
         "an optional peer npm records only under peerDependenciesMeta is no drift"
@@ -5060,7 +5118,7 @@ fn test_npm_workspace_root_gaining_its_first_dependency_is_drift() {
     };
     let drift = |root: &str| {
         graph.check_drift_workspace_for_kind(
-            &members(root),
+            Projects::unlinked(&members(root)),
             &OverrideMap::new(),
             &[],
             &Default::default(),

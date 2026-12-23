@@ -334,11 +334,12 @@ fn merge_into(dst: &mut LockfileGraph, src: LockfileGraph, report: &mut MergeRep
             }
         }
     }
-    let mut seen: aube_util::collections::FxSet<String> =
-        dst.trusted_dependencies.iter().cloned().collect();
-    for name in src.trusted_dependencies {
-        if seen.insert(name.clone()) {
-            dst.trusted_dependencies.push(name);
+    if let Some(names) = src.trusted_dependencies {
+        let merged = dst.trusted_dependencies.get_or_insert_default();
+        for name in names {
+            if !merged.contains(&name) {
+                merged.push(name);
+            }
         }
     }
     for (importer_key, entries) in src.skipped_optional_dependencies {
@@ -630,14 +631,12 @@ mod tests {
     #[test]
     fn merge_into_preserves_trusted_dependencies() {
         let mut dst = LockfileGraph::default();
-        let mut src = LockfileGraph::default();
-        src.trusted_dependencies.push("esbuild".into());
+        let src = LockfileGraph {
+            trusted_dependencies: Some(vec!["esbuild".into()]),
+            ..Default::default()
+        };
         let mut report = MergeReport::default();
         merge_into(&mut dst, src, &mut report);
-        assert!(
-            dst.trusted_dependencies.iter().any(|n| n == "esbuild"),
-            "trusted_dependencies was dropped on merge: {:?}",
-            dst.trusted_dependencies
-        );
+        assert_eq!(dst.trusted_dependencies, Some(vec!["esbuild".to_string()]));
     }
 }

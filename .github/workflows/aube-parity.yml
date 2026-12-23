@@ -58,8 +58,10 @@ on:
 # schedule run. rust-cache saves in a post-step that a cancelled job never reaches,
 # and 34 of the last 39 push:main runs were cancelled by the next push — so the
 # nightly is the one run guaranteed to refresh every trunk-scoped cache key.
+# `ci` has a group of its own, or asking for it would cancel a `ci-full` run and its
+# macOS job, which the new run skips.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}${{ github.event.label.name != 'ci' && github.event.label.name != 'ci-full' && github.event.label.name || '' }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}${{ github.event.label.name != 'ci-full' && github.event.label.name || '' }}
   cancel-in-progress: true
 
 permissions: {}
@@ -71,8 +73,6 @@ jobs:
   aube-parity:
     name: aube cargo test (ubuntu)
     if: github.event_name != 'pull_request' || github.event.label.name == 'ci' || github.event.label.name == 'ci-full'
-    # ubuntu-latest only for now; macOS legs come later (10×-billed runners,
-    # same budgeting rationale as release.yml's linux_only debug mode).
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -152,6 +152,31 @@ jobs:
       # committed fixtures the suite asserts against. Must precede checkout.
       - name: Force LF checkout
         run: git config --global core.autocrlf false
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd  # v5.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30  # stable # zizmor: ignore[impostor-commit,ref-version-mismatch] dtolnay force-pushes its version tags, so pinned SHAs go unreachable; commit verified genuine upstream
+      # Trunk writes, pull requests read: a cache saved from a PR ref is visible only to
+      # that pull request but still counts against the repo's 10 GB cache limit.
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6  # v2.9.2
+        with:
+          workspaces: vendor/aube
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Run aube's own test suite
+        working-directory: vendor/aube
+        run: cargo test --workspace --no-fail-fast
+
+  aube-parity-macos:
+    name: aube cargo test (macos)
+    # On `ci-full`, main and the nightly, never plain `ci`: macOS runners are the
+    # scarcest. The linker fills a package with one directory clone here and strips
+    # quarantine flags, code no other leg runs.
+    if: github.event_name != 'pull_request' || github.event.label.name == 'ci-full'
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    timeout-minutes: 45
+    steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd  # v5.0.1
         with:
           persist-credentials: false

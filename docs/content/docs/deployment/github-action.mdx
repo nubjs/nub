@@ -128,37 +128,46 @@ The inputs are listed in [its README](https://github.com/nubjs/nub/tree/main/npm
 
 | Input | Default | Description |
 | --- | --- | --- |
-| `nub-version` | `latest` | Version of Nub to install — any semver range npm understands. |
-| `node-version` | | Provision this version and front it on PATH instead of the project pin. |
-| `node-version-file` | | Read a version from a file and front it on PATH instead of the project pin. |
+| `nub-version` | project's pin, else `latest` | Nub version for the whole job: any version, range, or tag npm understands. |
+| `node-version` | | Provision this Node and run the whole job on it, instead of the project's pin. |
+| `node-version-file` | | Read the Node version for the whole job from a file, instead of the project's pin. |
 | `cache` | auto | Cache Nub's store and provisioned Node toolchains. Auto-enables on a lockfile or `packageManager`/`devEngines`; an explicit value wins. |
 | `package-manager-cache` | `true` | Set false to turn off the automatic caching above. |
 | `cache-dependency-path` | | Lockfile path(s) whose hash keys the cache. |
 | `cache-key-prefix` | | Prefix injected into the cache key to scope or bust caches independently. |
-| `working-directory` | checkout root | Directory to resolve the pin and lockfile from, for monorepo subdirectories. |
+| `working-directory` | checkout root | Directory to resolve the pins and lockfile from, for monorepo subdirectories. |
 | `registry-url` | | Registry to set up for auth; writes a temporary user-level `.npmrc` via `NPM_CONFIG_USERCONFIG`. |
 | `scope` | | Scope for a scoped registry; falls back to the repository owner for GitHub Packages. |
 | `always-auth` | `false` | Write `always-auth=true` into the `.npmrc`, to authenticate on every registry request. |
-| `token` | `github.token` | Token for GitHub-API rate-limit relief when resolving Nub's version range, and for Node downloads on GHES. |
 | `shim` | `false` | Run `nub pm shim` and put the shims first on PATH, so `npm`, `pnpm`, and `yarn` in later steps run the package manager the project pins. |
 | `provision-node` | `true` | Set false to leave Node alone: nothing provisioned, nothing fronted on PATH, and the `node-version` output empty. |
 
 ### `nub-version`
 
+By default, the action installs the version the project [pins in `packageManager`](/docs/pm#pinning-nub-itself), or the latest if there is no exact pin. A version set here replaces the pin for the whole job:
+
 ```yaml
 - uses: nubjs/setup-nub@v0
   with:
-    nub-version: ^0.1.0
+    nub-version: {{NUB_VERSION}}
 ```
 
 ### `node-version`
 
-The action provisions this version and puts it on `PATH`, so bare `node` in later steps is this version. Nub itself still runs the project's pin when invoked as `nub`, and the action warns when the two differ.
+The action provisions this version, and later steps run it whether they call `node` or `nub`. It replaces the project's pin for the whole job:
 
 ```yaml
 - uses: nubjs/setup-nub@v0
   with:
     node-version: {{NODE_VERSION}}
+```
+
+The version reaches Nub as `NODE_EXECUTABLE`, which Turborepo strips from tasks by default. Pass it through in `turbo.json`, or tasks under Nub use the project's pin:
+
+```json title="turbo.json"
+{
+  "globalEnv": ["NODE_EXECUTABLE"]
+}
 ```
 
 ### `node-version-file`
@@ -285,7 +294,7 @@ In a project that pins a package manager through `packageManager` or `devEngines
 ## Differences from setup-node
 
 - The `cache` input is a boolean. A package-manager name (`npm`, `pnpm`, `yarn`, `bun`) is accepted and treated as on, since Nub keeps one store for every package manager.
-- The `check-latest`, `architecture`, `mirror`, and `mirror-token` inputs are accepted and ignored.
+- The `check-latest`, `architecture`, `mirror`, `mirror-token`, and `token` inputs are accepted and ignored.
 - The `version` input is a deprecated alias for `nub-version` and emits a warning.
 
 ## How it works

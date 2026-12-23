@@ -12,6 +12,7 @@ pub mod install_lock;
 pub mod node;
 pub mod pm;
 pub mod pnp;
+pub mod private_path;
 pub mod quarantine;
 pub mod resource_limits;
 #[cfg(any(test, feature = "test-support"))]

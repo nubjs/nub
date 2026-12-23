@@ -1194,7 +1194,10 @@ fn apply_git_spec_to_manifest(
     crate::commands::install::control::output(
         crate::commands::install::InstallOutputLevel::Info,
         None,
-        format!("  + {pkg_name_for_manifest} (specifier: {verbatim_spec})"),
+        format!(
+            "  + {pkg_name_for_manifest} (specifier: {})",
+            aube_util::url::redact_url(verbatim_spec)
+        ),
     );
 
     place_dep_in_manifest(

@@ -888,14 +888,12 @@ pub fn write(
         // `peerDependencies` only, so it is emitted there and nowhere else,
         // an optional one included. A name a package declares in both
         // sections keeps both.
-        let placed_peer = |n: &str| -> bool {
-            pkg.peer_dependencies.contains_key(n) && !pkg.declared_dependencies.contains_key(n)
-        };
         let optional_deps: BTreeMap<&str, &str> = pkg
             .optional_dependencies
             .iter()
             .filter(|(n, value)| {
-                !placed_peer(n) && canonical.contains_key(&super::child_canonical_key(n, value))
+                !pkg.is_peer_edge(n)
+                    && canonical.contains_key(&super::child_canonical_key(n, value))
             })
             .map(|(n, value)| {
                 // Prefer the declared range from the package's own
@@ -916,7 +914,7 @@ pub fn write(
             .iter()
             .filter(|(n, value)| {
                 !pkg.optional_dependencies.contains_key(*n)
-                    && !placed_peer(n)
+                    && !pkg.is_peer_edge(n)
                     && canonical.contains_key(&super::child_canonical_key(n, value))
             })
             .map(|(n, value)| {

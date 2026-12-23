@@ -180,6 +180,7 @@ fn an_override_stands_in_for_the_spec() {
                 root: "/ws".into(),
                 ..Overrides::default()
             },
+            ..Linking::default()
         };
         edges(&projects, &linking, Sections::All)
     };
@@ -206,6 +207,35 @@ fn an_override_stands_in_for_the_spec() {
     assert_eq!(under(&[("app>ui", "workspace:*")]), [app, docs]);
     assert_eq!(under(&[("app@2>ui", "workspace:*")]), [docs]);
     assert_eq!(under(&[("ui@^1.0.0", "2.0.0")]), [""; 0]);
+}
+
+/// npm, Yarn and Bun link the root project to nobody but who asks with `workspace:`.
+#[test]
+fn a_plain_range_names_the_root_only_where_an_install_links_it() {
+    let projects = [
+        (
+            "",
+            r#"{"name":"root","version":"1.0.0","dependencies":{"root":"^1.0.0"}}"#,
+        ),
+        ("app", r#"{"name":"app","dependencies":{"root":"^1.0.0"}}"#),
+        (
+            "docs",
+            r#"{"name":"docs","dependencies":{"root":"workspace:*"}}"#,
+        ),
+    ];
+    let under = |unlinked_root| {
+        let linking = Linking {
+            unlinked_root,
+            overrides: Overrides {
+                root: "/ws".into(),
+                ..Overrides::default()
+            },
+            ..Linking::default()
+        };
+        edges(&projects, &linking, Sections::All)
+    };
+    assert_eq!(under(true), ["docs -> "]);
+    assert_eq!(under(false), [" -> ", "app -> ", "docs -> "]);
 }
 
 #[test]

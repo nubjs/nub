@@ -10,6 +10,7 @@
 //! project manifest names, as pnpm's does.
 
 use super::{install, member_manifests};
+use aube_lockfile::LocalSource;
 use miette::{Context, IntoDiagnostic, miette};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -35,12 +36,7 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
     let cwd = crate::dirs::workspace_or_project_root()?;
     let lock = super::take_project_lock(&cwd)?;
 
-    let manifest = super::load_manifest(&cwd.join("package.json"))?;
-
-    // Read the existing lockfile purely for the diff. We do NOT pass it to
-    // the resolver — passing `None` is what makes this "dedupe" instead of
-    // "install": the resolver won't reuse stale pinned versions.
-    let existing = aube_lockfile::parse_lockfile_with_kind(&cwd, &manifest).ok();
+    let manifest = super::load_manifest_or_default(&cwd)?;
 
     // Discover workspace packages so we resolve every importer, not just
     // the root package.json. Without this, dedupe would produce a graph
@@ -52,40 +48,121 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
 
     let mut manifests: Vec<(String, aube_manifest::PackageJson)> =
         vec![(".".to_string(), manifest.clone())];
-    let (members, ws_package_versions) = member_manifests(&cwd, &workspace_packages)?;
+    let (members, mut ws_package_versions) = member_manifests(&cwd, &workspace_packages)?;
     manifests.extend(members);
+    // A project can depend on the workspace root too.
+    if let Some(name) = &manifest.name {
+        let version = manifest.version.as_deref().unwrap_or("0.0.0");
+        ws_package_versions.insert(name.clone(), version.to_string());
+    }
+
+    // With a lockfile per project, each is deduped on its own versions and its own
+    // project's ranges, as pnpm does: one project's version moves no other's.
+    let per_project = install::per_project_lockfile_root(&cwd).is_some();
+    let lockfiles: Vec<&[(String, aube_manifest::PackageJson)]> = if per_project {
+        let is_project = |importer: &str| importer != "." || cwd.join("package.json").exists();
+        let projects = manifests.chunks(1);
+        projects.filter(|it| is_project(&it[0].0)).collect()
+    } else {
+        vec![&manifests]
+    };
 
     let workspace_catalogs = super::load_workspace_catalogs(&cwd)?;
-    let kind = super::lockfile_kind_for_write(&cwd)?;
-    let mut resolver = super::build_resolver(&cwd, &manifest, workspace_catalogs, None, kind)?;
-    if let Some((locked, kind)) = &existing {
-        resolver = resolver
-            .with_preferred_versions(locked)
-            .with_highest_preferred_version(kind.dedupes_to_highest_version());
-        if !kind.dedupes_to_highest_version() {
-            resolver = resolver.with_manifest_preferences(manifests.iter().map(|(_, m)| m));
+    let mut total = 0;
+    let mut changed = Vec::new();
+    for projects in lockfiles {
+        let (importer, project) = &projects[0];
+        // Read the existing lockfile for the diff and the versions it holds. We do
+        // NOT pass it to the resolver as existing — that is what makes this
+        // "dedupe" instead of "install": the resolver won't reuse stale pins.
+        let existing = if per_project {
+            install::parse_member_lockfile_with_kind(&cwd, importer, project).map(
+                |(mut graph, kind)| {
+                    let deps = graph.importers.remove(".").unwrap_or_default();
+                    graph.importers.insert(importer.clone(), deps);
+                    (graph, kind)
+                },
+            )
+        } else {
+            aube_lockfile::parse_lockfile_with_kind(&cwd, &manifest)
+        }
+        .ok();
+
+        let dir = match per_project {
+            true => install::importer_project_dir(&cwd, importer),
+            false => cwd.clone(),
+        };
+        let kind = super::lockfile_kind_for_write(&dir)?;
+        let mut resolver =
+            super::build_resolver(&cwd, &manifest, workspace_catalogs.clone(), None, kind)?;
+        if per_project {
+            let folders = manifests.iter().filter_map(|(importer, manifest)| {
+                Some((manifest.name.clone()?, importer.clone()))
+            });
+            resolver = resolver.with_workspace_member_importers(folders.collect());
+        }
+        if let Some((locked, kind)) = &existing {
+            resolver = resolver
+                .with_preferred_versions(locked)
+                .with_highest_preferred_version(kind.dedupes_to_highest_version());
+            if !kind.dedupes_to_highest_version() {
+                resolver = resolver.with_manifest_preferences(projects.iter().map(|(_, m)| m));
+            }
+        }
+        let graph = resolver
+            .resolve_workspace(projects, None, &ws_package_versions)
+            .await
+            .map_err(miette::Report::new)
+            .wrap_err("failed to resolve dependencies")?;
+
+        total += graph.packages.len();
+        let existing_graph = existing.as_ref().map(|(g, kind)| (g, *kind));
+        if report_changes(per_project.then_some(importer), existing_graph, &graph) {
+            changed.push((importer, project, graph));
         }
     }
-    let mut graph = resolver
-        .resolve_workspace(&manifests, None, &ws_package_versions)
-        .await
-        .map_err(miette::Report::new)
-        .wrap_err("failed to resolve dependencies")?;
 
-    let existing_graph = existing.as_ref().map(|(g, kind)| (g, *kind));
-    let (removed, added) = diff_graphs(existing_graph, &graph);
-    let moved = moved_bindings(existing_graph, &graph);
-
-    // No changes: report and exit cleanly.
-    if removed.is_empty() && added.is_empty() && moved.is_empty() {
-        eprintln!(
-            "Lockfile is already deduped ({} packages)",
-            graph.packages.len()
-        );
-        return Ok(());
+    if changed.is_empty() {
+        eprintln!("Lockfile is already deduped ({total} packages)");
+        if args.check {
+            return Ok(());
+        }
+        return resync(&lock).await;
     }
 
-    // Changes would happen. Report the diff.
+    if args.check {
+        return Err(miette!("dedupe --check: lockfile is not deduped"));
+    }
+
+    for (importer, project, mut graph) in changed {
+        install::finalize_lockfile_graph(&cwd, &mut graph, &manifest, &Default::default()).await?;
+        if !per_project {
+            super::write_and_log_lockfile(&cwd, &graph, &manifest)?;
+        } else if let Some(graph) =
+            install::project_lockfile_graph(&cwd, &graph, importer, &manifests)
+        {
+            let dir = install::importer_project_dir(&cwd, importer);
+            super::write_and_log_lockfile(&dir, &graph, project)?;
+        }
+    }
+    resync(&lock).await
+}
+
+/// Print what dedupe changes in one lockfile, under the project's path when each
+/// project has its own, and say whether it changes anything.
+fn report_changes(
+    project: Option<&String>,
+    existing: Option<(&aube_lockfile::LockfileGraph, aube_lockfile::LockfileKind)>,
+    graph: &aube_lockfile::LockfileGraph,
+) -> bool {
+    let (removed, added) = diff_graphs(existing, graph);
+    let moved = moved_bindings(existing, graph);
+    if removed.is_empty() && added.is_empty() && moved.is_empty() {
+        return false;
+    }
+    if let Some(project) = project {
+        eprintln!("{project}:");
+    }
     for dep_path in &removed {
         eprintln!("  - {dep_path}");
     }
@@ -106,22 +183,17 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
         added.len(),
         added.len() as i64 - removed.len() as i64,
     );
+    true
+}
 
-    if args.check {
-        return Err(miette!("dedupe --check: lockfile is not deduped"));
-    }
-
-    install::finalize_lockfile_graph(&cwd, &mut graph, &manifest, &Default::default()).await?;
-    super::write_and_log_lockfile(&cwd, &graph, &manifest)?;
-
-    // Resync node_modules against the new lockfile.
+/// Relink node_modules from the lockfile. pnpm does it even when the lockfile was
+/// already deduped, so a deduped project without node_modules gets one.
+async fn resync(lock: &super::project_lock::ProjectLock) -> miette::Result<()> {
     install::run_with_project_lock(
         install::InstallOptions::with_mode(super::chained_frozen_mode(install::FrozenMode::Prefer)),
-        &lock,
+        lock,
     )
-    .await?;
-
-    Ok(())
+    .await
 }
 
 /// Diff two lockfile graphs by dep_path. Returns `(removed, added)` — packages
@@ -155,7 +227,6 @@ fn diff_graphs(
         .filter_map(git_source)
         .collect();
     let serialized_keys = |pkgs: &BTreeMap<String, aube_lockfile::LockedPackage>| {
-        use aube_lockfile::LocalSource;
         pkgs.iter()
             .filter(|(_, pkg)| {
                 !matches!(
@@ -227,6 +298,8 @@ fn git_source(pkg: &aube_lockfile::LockedPackage) -> Option<aube_lockfile::GitSo
 /// keeps elsewhere, which adds and removes no package; pnpm's check diffs every
 /// importer's and every snapshot's dependencies, and Yarn's every descriptor, so
 /// both report it. Only registry targets count, and only an edge both graphs hold.
+/// A direct dependency can also move between a workspace project, shown as `link`,
+/// and a published copy the graph has for another package.
 fn moved_bindings(
     existing: Option<(&aube_lockfile::LockfileGraph, aube_lockfile::LockfileKind)>,
     new: &aube_lockfile::LockfileGraph,
@@ -244,10 +317,16 @@ fn moved_bindings(
                 .filter(|pkg| pkg.local_source.is_none())
                 .map(|pkg| pkg.version.clone())
         };
+        // A project has no package, or a `link:` one.
+        let is_link = |dep_path: &str| {
+            let package = graph.packages.get(dep_path);
+            package.is_none_or(|pkg| matches!(pkg.local_source, Some(LocalSource::Link(_))))
+        };
         let mut bindings: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
         for (importer, deps) in &graph.importers {
             for dep in deps {
-                if let Some(version) = version_of(&dep.dep_path) {
+                let link = || is_link(&dep.dep_path).then(|| "link".to_string());
+                if let Some(version) = version_of(&dep.dep_path).or_else(link) {
                     bindings
                         .entry((importer.clone(), dep.name.clone()))
                         .or_default()
@@ -459,9 +538,12 @@ snapshots:
     #[test]
     fn a_moved_range_counts_where_the_formats_dedupe_moves_it() {
         let bound = |root: &str| {
+            let mut project = pkg("picocolors@link+0", "picocolors", "1.2.0", None);
+            project.local_source = Some(LocalSource::Link("packages/picocolors".into()));
             let mut g = graph(vec![
                 pkg("picocolors@1.0.0", "picocolors", "1.0.0", None),
                 pkg("picocolors@1.1.1", "picocolors", "1.1.1", None),
+                project,
             ]);
             for (importer, dep_path) in [
                 (".", root),
@@ -491,6 +573,20 @@ snapshots:
             );
         }
         assert!(moved_bindings(Some((&parsed, LockfileKind::Npm)), &fresh).is_empty());
+
+        // The project as a lockfile's reader and as a fresh resolve have it.
+        let (linked, project) = (bound("picocolors@link+0"), bound("picocolors@1.2.0"));
+        for (old, new, moved) in [
+            (&linked, &project, None),
+            (&linked, &fresh, Some("link → 1.1.1")),
+            (&fresh, &project, Some("1.1.1 → link")),
+        ] {
+            let moved = moved.map(|moved| format!(".: picocolors {moved}"));
+            assert_eq!(
+                moved_bindings(Some((old, LockfileKind::Pnpm)), new),
+                Vec::from_iter(moved)
+            );
+        }
     }
 
     /// The shape the reader must never hand back: a lingering canonical

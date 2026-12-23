@@ -3543,6 +3543,10 @@ fn a_patch_reverted_after_a_failed_link_is_reverted_in_the_tree() {
     let bar = &indices["bar@2.0.0"]["index.js"].store_path;
     let hidden = dir.path().join("hidden");
     std::fs::rename(bar, &hidden).unwrap();
+    // macOS clones the whole package from here and reads no stored file.
+    if store.trees_dir().exists() {
+        std::fs::remove_dir_all(store.trees_dir()).unwrap();
+    }
     std::fs::remove_dir_all(nm.join(".aube/bar@2.0.0")).unwrap();
     link([("foo@1.0.0".to_string(), patch.to_string())].into()).unwrap_err();
     assert_eq!(foo(), "module.exports = 'patched';");

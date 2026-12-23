@@ -575,8 +575,10 @@ jobs:
       - name: lockfile fixture (no cache input)
         shell: bash
         # A lockfile at the checkout root with NO cache input must auto-enable
-        # caching, mirroring setup-node's default-on behavior.
+        # caching, mirroring setup-node's default-on behavior. This repository's
+        # own nub.lock would turn it on too, so it goes.
         run: |
+          rm nub.lock
           echo '{"name":"d","private":true}' > package.json
           echo '{}' > package-lock.json
       - uses: ./setup-node
@@ -596,6 +598,66 @@ jobs:
         env:
           STEPS_NUB_OUTPUTS_CACHING_ENABLED: ${{ steps.nub.outputs.caching-enabled }}
           STEPS_NUB_OUTPUTS_CACHE_HIT: ${{ steps.nub.outputs.cache-hit }}
+
+  cache-nub-lock:
+    if: github.event_name != 'pull_request' || github.event.label.name == 'ci' || github.event.label.name == 'ci-full'
+    permissions:
+      contents: read
+    name: caching auto-enables by default on a nub.lock project
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd  # v5.0.1
+        with:
+          persist-credentials: false
+      - name: no other lockfile, and no packageManager or devEngines field
+        shell: bash
+        run: |
+          echo '{"name":"l","private":true}' > package.json
+          [ -f nub.lock ] || { echo "::error::this repository has no nub.lock, so the job has no fixture"; exit 1; }
+      - uses: ./setup-node
+        id: nub
+        with:
+          provision-node: false
+      - name: caching is active (caching-enabled output is true)
+        shell: bash
+        run: |
+          set -euo pipefail
+          [ "$CE" = true ] || { echo "::error::caching-enabled is '${CE}' for a project with a nub.lock, expected true"; exit 1; }
+        env:
+          CE: ${{ steps.nub.outputs.caching-enabled }}
+
+  # `nub store path` answers from the project, so a project it refuses fails it.
+  # Nub 0.8.0 to 0.9.0 refused a tsconfig.json whose `extends` was not installed
+  # yet, which every job meets here, before the install.
+  store-path-refused:
+    if: github.event_name != 'pull_request' || github.event.label.name == 'ci' || github.event.label.name == 'ci-full'
+    permissions:
+      contents: read
+    name: a failing nub store path costs the cache, not the job
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd  # v5.0.1
+        with:
+          persist-credentials: false
+      - name: tsconfig.json extends a package not installed yet
+        shell: bash
+        run: |
+          echo '{"name":"refused","private":true}' > package.json
+          echo '{"extends":"@tsconfig/svelte/tsconfig.json"}' > tsconfig.json
+      - uses: ./setup-node
+        id: nub
+        with:
+          nub-version: 0.9.0
+          provision-node: false
+          cache: true
+      - name: nub still refuses, and caching is off
+        shell: bash
+        run: |
+          set -euo pipefail
+          if nub store path; then echo "::error::nub 0.9.0 answered, so this job no longer tests a refusal"; exit 1; fi
+          [ "$CE" = false ] || { echo "::error::caching-enabled is '${CE}', expected false"; exit 1; }
+        env:
+          CE: ${{ steps.nub.outputs.caching-enabled }}
 
   cache-disable:
     if: github.event_name != 'pull_request' || github.event.label.name == 'ci' || github.event.label.name == 'ci-full'
@@ -1321,6 +1383,40 @@ jobs:
           cd tests/action-smoke/install/fixture
           node -e "require('is-number')" || { echo "::error::is-number did not install"; exit 1; }
           echo "OK"
+
+  # Which Nub installs: the one the project pins, or the one the workflow names over it.
+  # npm-ci/ is left out: as npm's stand-in it refuses a project that pins Nub.
+  install-nub-version:
+    if: github.event_name != 'pull_request' || github.event.label.name == 'ci' || github.event.label.name == 'ci-full'
+    permissions:
+      contents: read
+    name: install in a project that pins a Nub (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd  # v5.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          set -euo pipefail
+          cd tests/action-smoke/install/fixture
+          npm pkg set packageManager=nub@0.11.3 scripts.postinstall='node agent.cjs'
+          # `nub install` hands scripts its own version.
+          echo 'require("fs").appendFileSync("agent.txt", process.env.npm_config_user_agent + "\n");' > agent.cjs
+      - uses: ./install
+        id: pinned
+        with: { working-directory: tests/action-smoke/install/fixture, cache: false }
+      - uses: ./install
+        with: { working-directory: tests/action-smoke/install/fixture, cache: false, nub-version: 0.11.4 }
+      - env:
+          PINNED: ${{ steps.pinned.outputs.nub-version }}
+        run: |
+          set -euo pipefail
+          # A wrong Nub would hand over to the pinned one, so agent.txt alone can't tell.
+          [ "$PINNED" = v0.11.3 ] || { echo "::error::the action put $PINNED on PATH, not the pinned v0.11.3"; exit 1; }
+          cd tests/action-smoke/install/fixture
+          got="$(cut -d' ' -f1 agent.txt | tr '\n' ' ')"
+          want="nub/0.11.3 nub/0.11.4 "
+          [ "$got" = "$want" ] || { echo "::error::installed with '$got', expected '$want'"; exit 1; }
 
   # A pnpm lockfile, and the pinned pnpm provisioned for later steps by the
   # shim: no pnpm/action-setup, no corepack.

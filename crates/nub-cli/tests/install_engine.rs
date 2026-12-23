@@ -478,6 +478,11 @@ fn a_reporter_means_the_same_on_either_side_of_a_command() {
             );
         }
     }
+    // The help of each lists what it takes.
+    for (command, json) in [("run", true), ("install", false)] {
+        let (help, _, _) = run_install(&dir, &[command, "--help"]);
+        assert_eq!(help.contains("silent, ndjson]"), json, "{help}");
+    }
     // A command without the option reads the same list.
     for (line, want) in [
         (["--reporter=append-only", "list"], 0),

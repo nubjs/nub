@@ -14,7 +14,7 @@
 //! rule.
 
 use aube_manifest::PackageJson;
-use aube_util::overrides::{OverrideRule, OverrideSelection};
+use aube_util::overrides::{Above, Blocks, OverrideRule, OverrideSelection};
 use aube_util::pkg::{WorkspaceSpec, parse_workspace_spec, range_binds_member, split_name_spec};
 use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -28,6 +28,8 @@ pub type Catalogs = BTreeMap<String, BTreeMap<String, String>>;
 pub struct Linking {
     /// What a `catalog:` dependency on a sibling resolves through.
     pub catalogs: Catalogs,
+    /// A plain range on the root project's name asks for the published package.
+    pub unlinked_root: bool,
     pub overrides: Overrides,
 }
 
@@ -38,7 +40,8 @@ pub struct Linking {
 pub struct Overrides {
     pub rules: Vec<OverrideRule>,
     pub selection: OverrideSelection,
-    /// The workspace root, where a relative `link:` or `file:` value starts.
+    /// The directory of the root project, where a relative `link:` or `file:`
+    /// value starts.
     pub root: PathBuf,
 }
 
@@ -215,7 +218,13 @@ impl Siblings<'_> {
                 Some((manifest.name.clone()?, version))
             })
             .flatten();
-        selection.pick(rules, name, spec, range, parent.as_slice())
+        // Left out: what npm's nested overrides (`{"a": {"b": "1"}}`) give the
+        // projects below a member they name.
+        let above = Above {
+            parents: parent.as_slice(),
+            blocks: &Blocks::default(),
+        };
+        selection.pick(rules, name, spec, range, above)
     }
 
     /// `spec`, or the catalog entry it refers to.
@@ -269,7 +278,12 @@ impl Siblings<'_> {
             aube_semver::Version::parse_loose(version)
         };
         let parsed = LazyCell::new(|| aube_semver::Range::parse_loose(range));
+        let root =
+            (!workspace && self.linking.unlinked_root).then_some(&self.linking.overrides.root);
         let mut met = self.by_name.get(name)?.iter().copied().filter(|&idx| {
+            if root.is_some_and(|root| self.projects[idx].0 == root) {
+                return false;
+            }
             // pnpm links a member without a version from any `workspace:` spec.
             (workspace && self.projects[idx].1.version.is_none())
                 || range_binds_member(range, workspace, |_| {

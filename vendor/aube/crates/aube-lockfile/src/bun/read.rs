@@ -256,6 +256,7 @@ pub fn parse(path: &Path) -> Result<LockfileGraph, Error> {
                 // re-route a scoped/private dep to the default npm
                 // registry on the next resolve. Empty/default → None.
                 tarball_url: entry.registry_url.clone(),
+                bun_git_tag: entry.git_tag.clone(),
                 declared_dependencies: declared,
                 declared_dependencies_known: true,
                 bin: bin_map,
@@ -531,21 +532,17 @@ pub fn parse(path: &Path) -> Result<LockfileGraph, Error> {
         importers,
         packages,
         bun_config_version: Some(raw.config_version),
+        bun_lockfile_version: Some(raw.lockfile_version),
         overrides: raw.overrides,
         patched_dependencies: raw.patched_dependencies,
         // Preserve bun's insertion order verbatim — dedupe to guard
         // against a hand-authored lockfile with repeats but never
         // reorder, so a re-emit is byte-identical to bun's own output.
-        trusted_dependencies: {
+        trusted_dependencies: raw.trusted_dependencies.map(|mut names| {
             let mut seen = BTreeSet::new();
-            let mut out: Vec<String> = Vec::with_capacity(raw.trusted_dependencies.len());
-            for name in raw.trusted_dependencies {
-                if seen.insert(name.clone()) {
-                    out.push(name);
-                }
-            }
-            out
-        },
+            names.retain(|name| seen.insert(name.clone()));
+            names
+        }),
         catalogs: catalogs_map,
         extra_fields: raw.extra,
         workspace_extra_fields,
