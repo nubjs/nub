@@ -3,7 +3,7 @@ use super::request::{NamedRegistry, Project, Request, place};
 use super::spec::{ParsedPkgSpec, local_path};
 use crate::commands::catalog_saving::{CatalogSaving, ToSave, reference};
 use crate::commands::specifier::{self, Asked};
-use aube_resolver::Pick;
+use aube_resolver::{Pick, PickResult, TrustRules, pick_past_downgrade};
 use aube_util::AddConvention;
 use aube_util::pkg::MemberPick;
 use aube_util::pkg::catalog_name;
@@ -235,6 +235,7 @@ pub(super) async fn update_manifest_for_add(
         default_tag,
         default_prefix,
         minimum_release_age,
+        trust_check,
         registry_supports_time,
         cache_dir,
         save_types,
@@ -274,6 +275,13 @@ pub(super) async fn update_manifest_for_add(
         // version here, and a pinned fresh version would sail past
         // the resolver's gate via its lenient exact-range fallback.
         let minimum_release_age = crate::commands::release_age::resolve(ctx, None);
+        // pnpm 10 and 12 pick without the check, and their install refuses it.
+        let trust_check = crate::commands::install::settings::resolve_trust_check(ctx);
+        let trust_check = trust_check.filter(|check| match check.rules {
+            TrustRules::BuiltIn => true,
+            TrustRules::Pnpm10 => false,
+            TrustRules::Pnpm11 => !aube_util::engine_context().pnpm_reaches((12, 0, 0)),
+        });
         let registry_supports_time_field =
             aube_settings::resolved::registry_supports_time_field(ctx);
         let cache_dir = crate::commands::resolved_cache_dir_with_ctx(cwd, ctx);
@@ -286,6 +294,7 @@ pub(super) async fn update_manifest_for_add(
             tag,
             prefix,
             minimum_release_age,
+            trust_check,
             registry_supports_time_field,
             cache_dir,
             save_types,
@@ -484,12 +493,13 @@ pub(super) async fn update_manifest_for_add(
     // registry's. Without these guards the parallel
     // fetch below would 404 on the non-registry name.
     let mut handles = tokio::task::JoinSet::new();
-    // The age gate compares against the packument `time` map, which the
-    // abbreviated (corgi) payload omits — fetch full packuments when the
-    // gate is active. Same needs_time split the resolver makes.
+    // The age gate and the trust check compare against the packument `time`
+    // map, which the abbreviated (corgi) payload omits — fetch full packuments
+    // when one is active. Same needs_time split the resolver makes.
     // `registrySupportsTimeField` keeps the cheaper abbreviated path hot
     // when the registry inlines `time` in corgi payloads.
-    let needs_time = minimum_release_age.is_some() && !registry_supports_time;
+    let needs_time =
+        (minimum_release_age.is_some() || trust_check.is_some()) && !registry_supports_time;
     let corgi_cache_dir = cache_dir.join("packuments-v1");
     let full_cache_dir = cache_dir.join("packuments-full-v1");
     for request in &parsed {
@@ -625,21 +635,37 @@ pub(super) async fn update_manifest_for_add(
                 let locked = locked_versions.get(&spec.name);
                 (highest_admitted(locked, &spec.range), lowest_direct)
             };
-            aube_resolver::pick_direct_version(
+            let limit = minimum_release_age.as_ref();
+            let pick = aube_resolver::pick_direct_version(
                 packument,
                 &spec.name,
                 &spec.range,
-                minimum_release_age.as_ref(),
+                limit,
                 locked,
                 lowest,
-            )
+            );
+            match (pick, &trust_check) {
+                (PickResult::Found(meta), Some(check)) if locked != Some(&meta.version) => {
+                    let another = pick_past_downgrade(
+                        packument,
+                        &spec.name,
+                        &spec.range,
+                        meta,
+                        limit,
+                        lowest,
+                        check,
+                    );
+                    PickResult::Found(another.unwrap_or(meta))
+                }
+                (pick, _) => pick,
+            }
         };
         let outranked = |version: &str| {
             weigh_siblings
                 && packuments.get(&spec.name).is_some_and(|packument| {
                     matches!(
                         registry_pick(packument),
-                        aube_resolver::PickResult::Found(meta)
+                        PickResult::Found(meta)
                             if aube_resolver::is_newer(&meta.version, version)
                     )
                 })
@@ -709,11 +735,11 @@ pub(super) async fn update_manifest_for_add(
         // The resolver's own pick, so `add` and a full resolution agree on
         // dist-tags, `minimumReleaseAgeExclude` and the strict or lenient age gate.
         let resolved_version = match registry_pick(packument) {
-            aube_resolver::PickResult::Found(meta) => meta.version.clone(),
+            PickResult::Found(meta) => meta.version.clone(),
             // The resolver's own refusal, so `add` and a full install report the same
             // failure the same way. `spec.name` is the registry's name, an alias being in
             // `spec.alias`, so it is the one to exclude.
-            aube_resolver::PickResult::AgeGated(cause) => {
+            PickResult::AgeGated(cause) => {
                 let limit = minimum_release_age.as_ref().map(|age| age.limit);
                 return Err(miette::Report::new(aube_resolver::Error::age_gated(
                     &spec.name,
@@ -722,7 +748,7 @@ pub(super) async fn update_manifest_for_add(
                     limit.unwrap_or(aube_resolver::AgeLimit::Minutes(0)),
                 )));
             }
-            aube_resolver::PickResult::NoMatch => {
+            PickResult::NoMatch => {
                 return Err(miette!(
                     "no version of {} matches {}",
                     spec.name,

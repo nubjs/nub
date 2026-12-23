@@ -667,11 +667,14 @@ pub(crate) fn resolve_trust_check(
             rules,
             exclude: TrustExcludeRules::with_defaults_and_user_rules(exclude),
             ignore_after: ignore_after.or(aube_util::embedder().trust_policy_ignore_after_default),
+            needs_times: false,
         },
         TrustRules::Pnpm10 | TrustRules::Pnpm11 => TrustCheck {
             rules,
             exclude,
             ignore_after,
+            needs_times: rules == TrustRules::Pnpm10
+                || !resolved::minimum_release_age_ignore_missing_time(ctx),
         },
     })
 }

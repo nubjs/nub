@@ -60,7 +60,7 @@ pub use semver_util::{
 pub use trust::{
     MissingTimeDetails as MissingTrustTimeDetails, PriorTrustEvidence, TrustCheck, TrustCheckError,
     TrustDowngradeDetails, TrustRules, check_no_downgrade, check_no_downgrade_history,
-    evidence_for, strongest_prior_evidence,
+    evidence_for, pick_past_downgrade, strongest_prior_evidence,
 };
 pub use trust::{PackageVersionPolicy, TrustEvidence, TrustExcludeParseError, TrustExcludeRules};
 pub use types::{

@@ -3457,6 +3457,13 @@ impl Project {
     fn read(&self, file: &str) -> String {
         std::fs::read_to_string(self.dir.join(file)).unwrap()
     }
+
+    /// The version of `name` at the top of its `node_modules`.
+    fn installed(&self, name: &str) -> String {
+        let manifest = self.read(&format!("node_modules/{name}/package.json"));
+        let manifest: Value = serde_json::from_str(&manifest).unwrap();
+        manifest["version"].as_str().unwrap().to_string()
+    }
 }
 
 /// `--no-frozen-lockfile`, `--force` and `preferFrozenLockfile: false` resolve
@@ -12372,19 +12379,120 @@ fn a_trust_policy_means_what_the_projects_pnpm_makes_of_it() {
         .concat(),
     );
     for (manager, yaml, signed, half, staged) in [
-        ("pnpm@10.34.4", NO_DOWNGRADE, "1.0.0", "1.0.0", "1.1.0"),
-        ("pnpm@11.29.1", NO_DOWNGRADE, "1.0.0", "1.1.0", "1.0.0"),
-        ("pnpm@12.30.1", NO_DOWNGRADE, "1.0.0", "1.1.0", "1.0.0"),
-        ("pnpm@11.29.1", "", "1.1.0", "1.1.0", "1.1.0"),
+        ("pnpm@10.34.4", NO_DOWNGRADE, None, None, Some("1.1.0")),
+        (
+            "pnpm@11.29.1",
+            NO_DOWNGRADE,
+            Some("1.0.0"),
+            Some("1.1.0"),
+            Some("1.0.0"),
+        ),
+        (
+            "pnpm@12.30.1",
+            NO_DOWNGRADE,
+            Some("1.0.0"),
+            Some("1.1.0"),
+            Some("1.0.0"),
+        ),
+        (
+            "pnpm@11.29.1",
+            "",
+            Some("1.1.0"),
+            Some("1.1.0"),
+            Some("1.1.0"),
+        ),
     ] {
-        let project = registry.project();
-        project.depend(manager, &["signed", "half", "staged"]);
-        project.write("pnpm-workspace.yaml", yaml);
-        project.nub(&["install"]);
         for (name, version) in [("signed", signed), ("half", half), ("staged", staged)] {
-            let manifest = project.read(&format!("node_modules/{name}/package.json"));
-            let manifest: Value = serde_json::from_str(&manifest).unwrap();
-            assert_eq!(manifest["version"], version, "{name}, {manager}, {yaml:?}");
+            let project = registry.project();
+            project.depend(manager, &[name]);
+            project.write("pnpm-workspace.yaml", yaml);
+            // pnpm 10 has no other version to offer.
+            let Some(version) = version else {
+                let stderr = project.nub_fails(&["install"]);
+                assert!(stderr.contains(&format!("{name}@1.1.0")), "{stderr}");
+                continue;
+            };
+            project.nub(&["install"]);
+            let case = format!("{name}, {manager}, {yaml:?}");
+            assert_eq!(project.installed(name), version, "{case}");
+        }
+    }
+}
+
+/// Without publish times there is no telling which version came first. pnpm 11 and 12
+/// let one pass, unless the project says otherwise, and pnpm 10 never does.
+#[test]
+fn a_trust_policy_needs_publish_times_where_the_project_says_so() {
+    let undated = |spec| Package {
+        spec,
+        published: UNDATED,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        undated("none@1.1.0"),
+        Package {
+            spec: "some@1.0.0",
+            ..Default::default()
+        },
+        undated("some@1.1.0"),
+    ]);
+    // The age limit would pass over what has no time.
+    let policy = format!("{NO_DOWNGRADE}minimumReleaseAge: 0\n");
+    let minds = format!("{policy}minimumReleaseAgeIgnoreMissingTime: false\n");
+    for (manager, yaml, installs) in [
+        ("pnpm@10.34.4", &policy, false),
+        ("pnpm@11.29.1", &policy, true),
+        ("pnpm@11.29.1", &minds, false),
+        ("pnpm@12.30.1", &policy, true),
+        ("pnpm@12.30.1", &minds, false),
+    ] {
+        for name in ["none", "some"] {
+            let project = registry.project();
+            project.depend(manager, &[name]);
+            project.write("pnpm-workspace.yaml", yaml);
+            let out = project.run(&["install"]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let case = format!("{name}, {manager}, {yaml:?}");
+            assert_eq!(out.status.success(), installs, "{case}:\n{stderr}");
+            if installs {
+                assert_eq!(project.installed(name), "1.1.0", "{case}");
+                std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+                project.nub(&["install", "--frozen-lockfile"]);
+            }
+        }
+    }
+}
+
+/// `add` saves the version that the install takes, or none.
+#[test]
+fn add_passes_over_a_version_the_trust_policy_refuses() {
+    let both: &[&str] = &["publisher", "provenance"];
+    let registry = Registry::start(&two_releases(["signed@1.0.0", "signed@1.1.0"], [both, &[]]));
+    for (manager, added) in [
+        ("pnpm@10.34.4", None),
+        ("pnpm@11.29.1", Some("^1.0.0")),
+        ("pnpm@12.30.1", None),
+        ("nub@1.0.0", Some("^1.0.0")),
+    ] {
+        for spec in ["signed", "signed@^1.0.0"] {
+            let project = registry.project();
+            project.depend(manager, &[]);
+            project.write("pnpm-workspace.yaml", NO_DOWNGRADE);
+            // Nub's own check leaves out what is this old.
+            let npmrc = project.read(".npmrc") + "trustPolicyIgnoreAfter=0\n";
+            project.write(".npmrc", &npmrc);
+            let before = project.read("package.json");
+            let Some(saved) = added else {
+                let stderr = project.nub_fails(&["add", spec]);
+                assert!(stderr.contains("signed@1.1.0"), "{stderr}");
+                assert_eq!(project.read("package.json"), before, "{manager}, {spec}");
+                continue;
+            };
+            project.nub(&["add", spec]);
+            let manifest: Value = serde_json::from_str(&project.read("package.json")).unwrap();
+            let case = format!("{manager}, {spec}");
+            assert_eq!(manifest["dependencies"]["signed"], saved, "{case}");
+            assert_eq!(project.installed("signed"), "1.0.0", "{case}");
         }
     }
 }

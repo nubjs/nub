@@ -121,6 +121,9 @@ pub struct TrustCheck {
     pub exclude: TrustExcludeRules,
     /// Minutes after which a version is no longer checked.
     pub ignore_after: Option<u64>,
+    /// Refuse a version of a registry that keeps no publish times to compare by,
+    /// rather than let it pass.
+    pub needs_times: bool,
 }
 
 fn is_approver(v: &serde_json::Value) -> bool {
@@ -160,6 +163,7 @@ fn is_provenance(v: &serde_json::Value) -> bool {
 #[derive(Debug)]
 pub enum TrustCheckError {
     Downgrade(TrustDowngradeDetails),
+    /// The registry doesn't date the version, or no longer has its manifest.
     MissingTime(MissingTimeDetails),
 }
 
@@ -170,6 +174,24 @@ pub struct TrustDowngradeDetails {
     pub current_evidence: Option<TrustEvidence>,
     pub prior_evidence: TrustEvidence,
     pub prior_version: String,
+}
+
+impl TrustDowngradeDetails {
+    /// Says that `version` takes the place of the refused one.
+    pub(crate) fn warn_skipped(&self, version: &str) {
+        let evidence = self.current_evidence;
+        tracing::warn!(
+            code = aube_codes::warnings::WARN_AUBE_TRUST_DOWNGRADE_SKIPPED,
+            "skipped {}@{} (trustPolicy=no-downgrade): earlier published version {} had {} but \
+             this version has {}; resolved to {}@{version} instead",
+            self.name,
+            self.picked_version,
+            self.prior_version,
+            self.prior_evidence.label(),
+            evidence.map_or("no trust evidence", TrustEvidence::label),
+            self.name,
+        );
+    }
 }
 
 #[derive(Debug)]
@@ -254,36 +276,52 @@ pub fn check_no_downgrade(
         &packument.name,
         &packument.time,
         picked_version,
-        check.rules.evidence_for(picked_meta),
+        Some(check.rules.evidence_for(picked_meta)),
         all.map(|(version, meta)| (version, check.rules.evidence_for(meta))),
     )
 }
 
 impl TrustCheck {
-    /// Whether the version goes unchecked because its registry dates none. pnpm
-    /// 11 says so where a project has asked for the check.
-    pub(crate) fn is_unanswered(
-        &self,
-        name: &str,
-        version: &str,
-        time: &BTreeMap<String, String>,
-    ) -> bool {
+    /// Whether the version goes unchecked because its registry keeps no publish
+    /// times. pnpm 11 says so where a project has asked for the check.
+    pub(crate) fn is_unanswered(&self, name: &str, version: &str, packument: &Packument) -> bool {
         self.rules == TrustRules::Pnpm11
-            && !aube_registry::dates_versions(time)
+            && !self.needs_times
+            && !self.dates(&packument.time, packument.versions.keys())
             && !self.exclude.excludes(name, version)
     }
 
+    /// Whether the registry keeps publish times, by what a packument with these
+    /// `versions` says.
+    pub(crate) fn dates<'a>(
+        &self,
+        time: &BTreeMap<String, String>,
+        versions: impl IntoIterator<Item = &'a String>,
+    ) -> bool {
+        match self.rules {
+            TrustRules::Pnpm11 => aube_registry::dates_all_versions(time, versions),
+            TrustRules::BuiltIn | TrustRules::Pnpm10 => aube_registry::dates_versions(time),
+        }
+    }
+
+    /// `picked` is the evidence of the version, `None` without its manifest.
     fn judge<'a>(
         &self,
         name: &str,
         time: &BTreeMap<String, String>,
         picked_version: &str,
-        picked_evidence: Option<TrustEvidence>,
-        all: impl Iterator<Item = (&'a String, Option<TrustEvidence>)>,
+        picked: Option<Option<TrustEvidence>>,
+        all: impl Iterator<Item = (&'a String, Option<TrustEvidence>)> + Clone,
     ) -> Result<(), TrustCheckError> {
         if self.exclude.excludes(name, picked_version) {
             return Ok(());
         }
+        let missing = || {
+            TrustCheckError::MissingTime(MissingTimeDetails {
+                name: name.to_string(),
+                version: picked_version.to_string(),
+            })
+        };
 
         // Registry doesn't publish `time` at all — local Verdaccio fixtures,
         // some private mirrors, ancient registry forks. Without per-version
@@ -292,17 +330,17 @@ impl TrustCheck {
         // protection but preserves install behavior against compliant
         // registries (npmjs.org, JSR, modern Verdaccio). pnpm 10 stops there,
         // which only a project that asked for its policy can want; pnpm 11
-        // skips the check too.
-        if self.rules != TrustRules::Pnpm10 && !aube_registry::dates_versions(time) {
-            return Ok(());
+        // skips the check too, unless `minimumReleaseAgeIgnoreMissingTime` is
+        // off.
+        if !self.dates(time, all.clone().map(|(version, _)| version)) {
+            return if self.needs_times {
+                Err(missing())
+            } else {
+                Ok(())
+            };
         }
 
-        let Some(picked_time) = time.get(picked_version) else {
-            return Err(TrustCheckError::MissingTime(MissingTimeDetails {
-                name: name.to_string(),
-                version: picked_version.to_string(),
-            }));
-        };
+        let picked_time = time.get(picked_version).ok_or_else(missing)?;
         if let Some(minutes) = self.ignore_after
             && minutes > 0
             && let Some(cutoff) = cutoff_iso8601(minutes)
@@ -310,6 +348,7 @@ impl TrustCheck {
         {
             return Ok(());
         }
+        let picked_evidence = picked.ok_or_else(missing)?;
 
         match strongest_before(time, picked_version, all) {
             Some(prior)
@@ -440,6 +479,42 @@ pub(crate) fn repick_past_downgrade<'a>(
     best.or(best_vulnerable).map(|(_, meta)| meta)
 }
 
+/// The version that a resolve takes for `range` in place of `picked`, which
+/// [`pick_direct_version`](crate::pick_direct_version) gave, if the check refuses
+/// that one. `None` if it doesn't, or if no other version will do either.
+pub fn pick_past_downgrade<'a>(
+    packument: &'a Packument,
+    registry_name: &str,
+    range: &str,
+    picked: &VersionMetadata,
+    minimum_release_age: Option<&crate::MinimumReleaseAge>,
+    lowest: bool,
+    check: &TrustCheck,
+) -> Option<&'a VersionMetadata> {
+    let refused = check_no_downgrade(packument, &picked.version, picked, check).err()?;
+    let TrustCheckError::Downgrade(refused) = refused else {
+        return None;
+    };
+    let cutoff = minimum_release_age.and_then(crate::MinimumReleaseAge::cutoff);
+    let another = repick_past_downgrade(
+        packument,
+        registry_name,
+        range,
+        &refused.picked_version,
+        lowest,
+        cutoff.as_deref(),
+        None,
+        minimum_release_age.is_some_and(|limit| limit.strict),
+        check,
+        &BTreeMap::new(),
+        |version, parsed| {
+            minimum_release_age.is_some_and(|age| age.exempts(registry_name, version, parsed))
+        },
+    )?;
+    refused.warn_skipped(&another.version);
+    Some(another)
+}
+
 /// Trust-policy check using the compact history fetched for an exact
 /// dependency. The selected release remains full [`VersionMetadata`]; only
 /// historical releases use the evidence-only representation.
@@ -454,7 +529,7 @@ pub fn check_no_downgrade_compact(
         &packument.name,
         &packument.time,
         picked_version,
-        check.rules.evidence_for(picked_meta),
+        Some(check.rules.evidence_for(picked_meta)),
         compact_evidence(history, check.rules),
     )
 }
@@ -473,7 +548,7 @@ pub fn check_no_downgrade_history(
         name,
         &history.time,
         picked_version,
-        picked.and_then(|meta| check.rules.compact_evidence_for(meta)),
+        picked.map(|meta| check.rules.compact_evidence_for(meta)),
         compact_evidence(&history.versions, check.rules),
     )
 }
@@ -481,7 +556,7 @@ pub fn check_no_downgrade_history(
 fn compact_evidence(
     history: &BTreeMap<String, VersionTrustMetadata>,
     rules: TrustRules,
-) -> impl Iterator<Item = (&String, Option<TrustEvidence>)> {
+) -> impl Iterator<Item = (&String, Option<TrustEvidence>)> + Clone {
     let all = history.iter();
     all.map(move |(version, meta)| (version, rules.compact_evidence_for(meta)))
 }
@@ -984,6 +1059,7 @@ mod tests {
             for (rules, refused) in rules.into_iter().zip(refused) {
                 let check = TrustCheck {
                     rules,
+                    needs_times: rules == TrustRules::Pnpm10,
                     ..Default::default()
                 };
                 let judged =
