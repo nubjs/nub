@@ -101,8 +101,22 @@ pub(crate) enum Asked<'a> {
     Tag,
     /// The version or range in the command.
     Range(&'a str),
-    /// The range the other projects of the workspace declare.
+    /// The range the other projects of the workspace declare, by pnpm 12's rule.
     Agreed(&'a str),
+}
+
+impl<'a> Asked<'a> {
+    /// What the `range` that the other projects declare asks for. pnpm 10 and 11
+    /// save it as if it had been typed, but read `=1.0.0` as no pin before 11.14 and
+    /// as `1.0.0` before 11.19.
+    pub(crate) fn agreed(range: &'a str, engine: &aube_util::EngineContext) -> Self {
+        match range.strip_prefix('=') {
+            _ if engine.pnpm_reaches((12, 0, 0)) => Self::Agreed(range),
+            Some(_) if !engine.pnpm_reaches((11, 14, 0)) => Self::Tag,
+            Some(version) if !engine.pnpm_reaches((11, 19, 0)) => Self::Range(version),
+            _ => Self::Range(range),
+        }
+    }
 }
 
 /// The range `add` saves for the `version` it picked. `declared` is the range the
