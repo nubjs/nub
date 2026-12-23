@@ -112,6 +112,9 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
             ) {
                 resolver = resolver.with_locked_commits(locked);
             }
+            if aube_util::engine_context().npm_release_age {
+                resolver = resolver.with_kept_versions(locked);
+            }
             if !kind.dedupes_to_highest_version() {
                 resolver = resolver.with_manifest_preferences(projects.iter().map(|(_, m)| m));
             }

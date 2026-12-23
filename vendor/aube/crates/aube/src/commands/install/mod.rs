@@ -150,11 +150,11 @@ pub(crate) use settings::PeerDependencyRules;
 pub(crate) use settings::declared_overrides;
 pub(crate) use settings::maybe_cleanup_unused_catalogs;
 pub(crate) use settings::resolve_catalog_prune;
+pub(crate) use settings::resolve_resolution_mode;
 pub(crate) use settings::{
     ResolverConfigInputs, configure_resolver, finalize_lockfile_graph, links_bare_directories,
     resolve_dependency_policy,
 };
-pub(crate) use settings::{resolve_minimum_release_age, resolve_resolution_mode};
 pub(crate) use side_effects_cache::{
     SideEffectsCacheConfig, SideEffectsCacheLocation, build_ended, cached_builds,
     remove_cached_builds, side_effects_cache_root, unused_for,
@@ -1242,7 +1242,7 @@ async fn run_inner(
     let locked_policy = if opts.locked_versions_checked {
         LockedPolicy::Trusted
     } else {
-        LockedPolicy::resolve(&settings_ctx)
+        LockedPolicy::resolve(&settings_ctx)?
     };
     let revalidate_release_policy = release_policy_drift
         && !locked_policy.keeps_versions()
@@ -1759,7 +1759,7 @@ async fn run_inner(
             let as_locked = if kind == aube_lockfile::LockfileKind::Yarn {
                 let holes = graph.edges_without_entry();
                 resolve::fill_missing_entries(&mut graph, kind, holes, &manifest, || {
-                    Ok(configure_resolver(
+                    configure_resolver(
                         aube_resolver::Resolver::new(std::sync::Arc::new(
                             make_client(&cwd).with_network_mode(opts.network_mode),
                         )),
@@ -1777,7 +1777,7 @@ async fn run_inner(
                             cache_full_packuments: true,
                         },
                         None,
-                    ))
+                    )
                 })
                 .await?
             } else {
@@ -2268,7 +2268,7 @@ async fn run_inner(
                     cache_full_packuments: true,
                 },
                 read_package_hook,
-            )
+            )?
             .with_missing_integrity_read(mode == FrozenMode::No)
             .with_picks(opts.picks.clone())
             .with_linked_manifest_reader({
@@ -3583,7 +3583,7 @@ async fn run_inner(
         osv_verdict == AdvisoryVerdict::Vetted,
         lockfile_vetted,
         inherited_picks,
-    );
+    )?;
     // Every pre-link gate has passed: only now is it safe to drop a tree
     // linked under the other virtual-store mode (#841).
     if let Some(reset) = pending_mode_reset {

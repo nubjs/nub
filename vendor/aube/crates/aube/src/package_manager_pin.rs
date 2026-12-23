@@ -431,9 +431,10 @@ async fn resolve(
     let minimum_release_age = honor_release_age
         .then(|| {
             crate::commands::with_settings_ctx(lockfile_dir, |ctx| {
-                crate::commands::install::settings::resolve_minimum_release_age(ctx, None)
+                crate::commands::release_age::resolve(ctx, None)
             })
         })
+        .transpose()?
         .flatten();
     let mut resolver = aube_resolver::Resolver::new(client)
         .with_packument_cache(crate::commands::packument_cache_dir_for_cwd(lockfile_dir))

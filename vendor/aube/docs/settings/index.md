@@ -29,6 +29,9 @@ aube generates this page from [`settings.toml`](https://github.com/aubepkg/aube/
 | [`minimumPackageAge`](#setting-minimumpackageage) | `int` | Challenge newly registered package names during `aube add` (minutes). |
 | [`minimumReleaseAgeExclude`](#setting-minimumreleaseageexclude) | `list<string>` | Packages exempt from the `minimumReleaseAge` requirement. |
 | [`minimumReleaseAgeStrict`](#setting-minimumreleaseagestrict) | `bool` | Fail the install when no version satisfies the `minimumReleaseAge` cutoff. |
+| [`before`](#setting-before) | `string` | npm's `before`: install only versions published by this date. |
+| [`minReleaseAge`](#setting-minreleaseage) | `string` | npm's `min-release-age`: delay installation of newly published versions (days). |
+| [`minReleaseAgeExclude`](#setting-minreleaseageexclude) | `list<string>` | npm's `min-release-age-exclude`: packages exempt from the release-age limit. |
 | [`trustLockfile`](#setting-trustlockfile) | `bool` | Install the versions in the lockfile without checking their age or trust evidence. |
 | [`securityScanner`](#setting-securityscanner) | `string` | Bun-compatible security scanner module. |
 | [`advisoryCheck`](#setting-advisorycheck) | `"on" \| "required" \| "off"` | OSV `MAL-*` advisory check during `aube add` and other fresh-resolution installs. |
@@ -473,6 +476,44 @@ Fail the install when no version satisfies the `minimumReleaseAge` cutoff.
 By default the resolver falls back to the lowest satisfying version when
 every candidate is younger than `minimumReleaseAge`. With this set, the
 resolver fails the install instead.
+
+### `before` {#setting-before}
+
+npm's `before`: install only versions published by this date.
+
+- Type: `string`
+- Default: `undefined`
+- Environment: `npm_config_before`, `pnpm_config_before`, `NPM_CONFIG_BEFORE`, `PNPM_CONFIG_BEFORE`
+- .npmrc keys: `before`
+
+Read in an npm project, where it takes the place of npm's
+`min-release-age` in the same file. A day (`2026-12-01`), or a time
+(`2026-12-01T10:00:00Z`), which is a local one without an offset.
+`minimumReleaseAge` in the same file or a nearer one wins.
+
+### `minReleaseAge` {#setting-minreleaseage}
+
+npm's `min-release-age`: delay installation of newly published versions (days).
+
+- Type: `string`
+- Default: `undefined`
+- Environment: `npm_config_min_release_age`, `pnpm_config_min_release_age`, `NPM_CONFIG_MIN_RELEASE_AGE`, `PNPM_CONFIG_MIN_RELEASE_AGE`
+- .npmrc keys: `min-release-age`, `minReleaseAge`
+
+Read in an npm project, in days as npm does. `0` turns the limit off.
+`minimumReleaseAge` in the same file or a nearer one wins.
+
+### `minReleaseAgeExclude` {#setting-minreleaseageexclude}
+
+npm's `min-release-age-exclude`: packages exempt from the release-age limit.
+
+- Type: `list<string>`
+- Default: `undefined`
+- Environment: `npm_config_min_release_age_exclude`, `pnpm_config_min_release_age_exclude`, `NPM_CONFIG_MIN_RELEASE_AGE_EXCLUDE`, `PNPM_CONFIG_MIN_RELEASE_AGE_EXCLUDE`
+- .npmrc keys: `min-release-age-exclude`, `minReleaseAgeExclude`
+
+Read in an npm project, in addition to `minimumReleaseAgeExclude`. Each
+entry is a name or a glob, in which `*` stops at the `/` of a scope.
 
 ### `trustLockfile` {#setting-trustlockfile}
 

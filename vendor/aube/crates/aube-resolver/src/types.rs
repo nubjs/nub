@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Hook invoked once per resolved package, right after its version has
 /// been picked from the packument and before its dependency set is
@@ -24,15 +24,79 @@ pub trait ReadPackageHook: Send {
     ) -> Pin<Box<dyn Future<Output = Result<aube_registry::VersionMetadata, String>> + Send + 'a>>;
 }
 
-/// Supply-chain mitigation: forbid versions younger than `min_age`
+/// How old a version must be, in the words of the setting that says so.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AgeLimit {
+    /// `minimumReleaseAge`.
+    Minutes(u64),
+    /// npm's `min-release-age`, which can be a fraction.
+    Days(f64),
+    /// npm's `before`.
+    Before(SystemTime),
+}
+
+impl AgeLimit {
+    /// The last moment a version may have been published at, counted from the Unix
+    /// epoch, or `None` where every version may be installed.
+    fn latest(self) -> Option<Duration> {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+        let now = Duration::from_secs(now.as_secs());
+        match self {
+            Self::Minutes(0) => None,
+            Self::Minutes(minutes) => {
+                Some(now.saturating_sub(Duration::from_secs(minutes.saturating_mul(60))))
+            }
+            Self::Days(days) if days <= 0.0 => None,
+            Self::Days(days) => {
+                let age = Duration::try_from_secs_f64(days * 86_400.0).unwrap_or(Duration::MAX);
+                Some(now.saturating_sub(age))
+            }
+            Self::Before(at) => {
+                let at = at.duration_since(UNIX_EPOCH).unwrap_or_default();
+                (at < now).then_some(at)
+            }
+        }
+    }
+
+    /// Whether every version may be installed.
+    pub fn is_off(self) -> bool {
+        self.latest().is_none()
+    }
+
+    /// The limit in whole minutes, rounded up. `0` is none.
+    pub fn minutes(self) -> u64 {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        match (self, self.latest(), now) {
+            (Self::Minutes(minutes), ..) => minutes,
+            (_, Some(latest), Ok(now)) => now.saturating_sub(latest).as_secs().div_ceil(60),
+            _ => 0,
+        }
+    }
+
+    /// What no version does where the limit leaves none, after "no version of X".
+    pub(crate) fn unmet(self) -> String {
+        match self {
+            Self::Minutes(minutes) => {
+                format!("is older than {minutes} minute(s) (minimumReleaseAgeStrict=true)")
+            }
+            Self::Days(days) => format!("is older than {days} day(s) (min-release-age={days})"),
+            Self::Before(_) => {
+                let latest = self.latest().unwrap_or_default();
+                format!("was published by {} (`before`)", format_instant(latest))
+            }
+        }
+    }
+}
+
+/// Supply-chain mitigation: forbid versions younger than `limit`
 /// unless the package (or specific version) is exempted by `exclude`.
 /// Mirrors pnpm's `minimumReleaseAge` / `minimumReleaseAgeExclude` /
 /// `minimumReleaseAgeStrict` triplet. Constructed by the install
 /// command, threaded into [`Resolver::with_minimum_release_age`].
 #[derive(Debug, Clone)]
 pub struct MinimumReleaseAge {
-    /// Minutes a version must have aged in the registry. `0` disables.
-    pub minutes: u64,
+    /// How long a version must have aged in the registry.
+    pub limit: AgeLimit,
     /// Packages exempt from the cutoff. Supports the same syntax pnpm's
     /// `minimumReleaseAgeExclude` does: bare names, `*` name globs (e.g.
     /// `@myorg/*`), and exact-version unions (`pkg@1.2.3 || 1.2.4`).
@@ -50,7 +114,7 @@ impl Default for MinimumReleaseAge {
         // list; the age gate must start with no exemptions, so use the
         // explicitly-empty constructor.
         Self {
-            minutes: 0,
+            limit: AgeLimit::Minutes(0),
             exclude: crate::trust::PackageVersionPolicy::empty(),
             strict: false,
         }
@@ -97,16 +161,25 @@ pub struct PackageExtension {
 
 impl MinimumReleaseAge {
     /// Compute the absolute ISO-8601 UTC cutoff string. Returns `None`
-    /// when the feature is disabled (`minutes == 0`). Format matches
+    /// when the feature is disabled. Format matches
     /// the npm registry's `time` map so a lexicographic compare on the
     /// raw strings doubles as an instant compare.
     pub fn cutoff(&self) -> Option<String> {
-        if self.minutes == 0 {
-            return None;
+        self.limit.latest().map(format_instant)
+    }
+
+    /// Whether `exclude` lets `name@version` past the limit. `parsed` saves parsing
+    /// the version again; one that is no version meets rules for a name alone.
+    pub fn exempts(
+        &self,
+        name: &str,
+        version: &str,
+        parsed: Option<&node_semver::Version>,
+    ) -> bool {
+        match parsed {
+            Some(version) => self.exclude.matches(name, version),
+            None => self.exclude.excludes(name, version),
         }
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
-        let cutoff_secs = now.saturating_sub(self.minutes * 60);
-        Some(format_iso8601_utc(cutoff_secs))
     }
 
     /// True when a *name-only* exclude rule matches `name` — the whole
@@ -138,15 +211,22 @@ impl MinimumReleaseAge {
 /// for the SPDX/CycloneDX writers; that one emits seconds-only
 /// (`...:00Z`) since SBOM consumers don't expect millis. Don't merge
 /// without checking which format each caller needs — the npm registry
-/// `time` map always uses `.000Z`, lex compare relies on it.
+/// `time` map always has milliseconds, lex compare relies on it.
 pub(crate) fn format_iso8601_utc(epoch_secs: u64) -> String {
+    format_instant(Duration::from_secs(epoch_secs))
+}
+
+/// [`format_iso8601_utc`] for a moment between two seconds.
+fn format_instant(since_epoch: Duration) -> String {
+    let epoch_secs = since_epoch.as_secs();
     let days = (epoch_secs / 86_400) as i64;
     let secs_of_day = epoch_secs % 86_400;
     let h = secs_of_day / 3600;
     let m = (secs_of_day % 3600) / 60;
     let s = secs_of_day % 60;
     let (y, mo, d) = civil_from_days(days);
-    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}.000Z")
+    let millis = since_epoch.subsec_millis();
+    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}.{millis:03}Z")
 }
 
 /// Convert a day count from the Unix epoch (1970-01-01) to a

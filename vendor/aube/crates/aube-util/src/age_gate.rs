@@ -29,9 +29,8 @@ static PICKS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 static DOWNGRADES_ARMED: AtomicBool = AtomicBool::new(false);
 static DOWNGRADES: Mutex<Vec<AgeGateDowngrade>> = Mutex::new(Vec::new());
 
-/// A `latest` pick the release-age gate steered downward: `picked` is the
-/// newest release clearing the cutoff, `blocked` the `dist-tags.latest` that
-/// did not.
+/// A dist-tag the release-age gate steered downward: `picked` is the version
+/// that stands for it, `blocked` the one it names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgeGateDowngrade {
     pub name: String,
@@ -48,7 +47,7 @@ pub fn arm_age_gate_downgrade_collection() {
     DOWNGRADES_ARMED.store(true, Ordering::Release);
 }
 
-/// Record a `latest` request the cutoff steered to an older mature release.
+/// Record a dist-tag the cutoff steered to an older mature version.
 /// No-op unless armed.
 pub fn record_age_gate_downgrade(name: &str, picked: &str, blocked: &str) {
     if !DOWNGRADES_ARMED.load(Ordering::Acquire) {

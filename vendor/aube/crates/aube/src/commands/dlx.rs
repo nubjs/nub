@@ -334,8 +334,8 @@ pub async fn run_in(
     Ok(None)
 }
 
-/// The notice for a `latest` request `minimumReleaseAge` steered to an older
-/// release: one line per package, then a single line carrying the remedies.
+/// The notice for a dist-tag the release-age limit steered to an older
+/// version: one line per package, then a single line carrying the remedies.
 ///
 /// Unlike an install, dlx leaves nothing behind to inspect — the scratch
 /// project is deleted the moment the tool exits, and the exclude auto-persist
@@ -350,7 +350,7 @@ fn age_gate_downgrade_lines(downgrades: &[aube_util::AgeGateDowngrade]) -> Vec<S
         .iter()
         .map(|d| {
             format!(
-                "warn: the latest {} release ({}) is younger than minimumReleaseAge; using {} instead",
+                "warn: {}@{} is too new for the release-age limit; using {} instead",
                 d.name, d.blocked, d.picked
             )
         })
@@ -361,7 +361,7 @@ fn age_gate_downgrade_lines(downgrades: &[aube_util::AgeGateDowngrade]) -> Vec<S
         .collect::<Vec<_>>()
         .join(" ");
     lines.push(format!(
-        "help: to take the newest release anyway: `--minimum-release-age=0`, or `{exempt}`"
+        "help: to take the newest version anyway: `--minimum-release-age=0`, or `{exempt}`"
     ));
     lines
 }
@@ -1176,10 +1176,9 @@ mod tests {
         assert_eq!(
             lines,
             vec![
-                "warn: the latest skills release (1.5.22) is younger than minimumReleaseAge; \
-                 using 1.5.21 instead"
+                "warn: skills@1.5.22 is too new for the release-age limit; using 1.5.21 instead"
                     .to_string(),
-                "help: to take the newest release anyway: `--minimum-release-age=0`, or \
+                "help: to take the newest version anyway: `--minimum-release-age=0`, or \
                  `--minimum-release-age-exclude=skills`"
                     .to_string(),
             ]
@@ -1199,7 +1198,7 @@ mod tests {
         assert_eq!(lines.len(), 3, "two warnings and one help line: {lines:?}");
         assert_eq!(
             lines[2],
-            "help: to take the newest release anyway: `--minimum-release-age=0`, or \
+            "help: to take the newest version anyway: `--minimum-release-age=0`, or \
              `--minimum-release-age-exclude=a --minimum-release-age-exclude=b`"
         );
     }

@@ -62,6 +62,7 @@ pub mod publish_provenance;
 pub mod query;
 pub mod rebuild;
 pub mod recursive;
+pub(crate) mod release_age;
 pub mod remove;
 pub mod restart;
 pub mod root;

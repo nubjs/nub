@@ -128,7 +128,7 @@ pub async fn run(args: FetchArgs) -> miette::Result<()> {
     let ctx = files.ctx(&raw_workspace, env, &[]);
     let git_shallow_hosts = aube_settings::resolved::git_shallow_hosts(&ctx);
     let mut locked_gate = LockedGate::start(
-        &LockedPolicy::resolve(&ctx),
+        &LockedPolicy::resolve(&ctx)?,
         &cwd,
         &ctx,
         aube_registry::NetworkMode::Online,

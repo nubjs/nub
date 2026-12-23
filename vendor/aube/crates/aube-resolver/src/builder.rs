@@ -58,6 +58,7 @@ impl Resolver {
             highest_locked_version: false,
             missing_integrity_read: false,
             preferred_versions: BTreeMap::new(),
+            kept_versions: BTreeMap::new(),
             manifest_specifiers: BTreeMap::new(),
             highest_preferred_version: false,
             locked_commits: Default::default(),
@@ -132,6 +133,7 @@ impl Resolver {
                 highest_locked_version: false,
                 missing_integrity_read: false,
                 preferred_versions: BTreeMap::new(),
+                kept_versions: BTreeMap::new(),
                 manifest_specifiers: BTreeMap::new(),
                 highest_preferred_version: false,
                 locked_commits: Default::default(),
@@ -191,9 +193,17 @@ impl Resolver {
     }
 
     /// Configure pnpm v11's `minimumReleaseAge` family of settings.
-    /// Pass `None` (or a config with `minutes == 0`) to disable.
+    /// Pass `None` (or a config whose limit is off) to disable.
     pub fn with_minimum_release_age(mut self, mra: Option<MinimumReleaseAge>) -> Self {
-        self.minimum_release_age = mra.filter(|m| m.minutes > 0);
+        self.minimum_release_age = mra.filter(|m| !m.limit.is_off());
+        self
+    }
+
+    /// Let the versions `graph` holds pass the release-age limit, for a resolve that may
+    /// leave them. npm moves a locked package up or not at all, so there a limit set later
+    /// brings none down.
+    pub fn with_kept_versions(mut self, graph: &aube_lockfile::LockfileGraph) -> Self {
+        add_registry_versions(&mut self.kept_versions, graph);
         self
     }
 
@@ -487,17 +497,7 @@ impl Resolver {
     /// Unlike an existing lockfile, the graph is reused for nothing else: each
     /// package comes from its packument, with the dependencies it declares.
     pub fn with_preferred_versions(mut self, graph: &aube_lockfile::LockfileGraph) -> Self {
-        for pkg in graph.packages.values() {
-            if pkg.local_source.is_none() && !pkg.in_bundle {
-                let versions = self
-                    .preferred_versions
-                    .entry(pkg.registry_name().to_string())
-                    .or_default();
-                if !versions.contains(&pkg.version) {
-                    versions.push(pkg.version.clone());
-                }
-            }
-        }
+        add_registry_versions(&mut self.preferred_versions, graph);
         self
     }
 
@@ -665,5 +665,20 @@ impl Resolver {
     pub fn with_store(mut self, store: aube_store::Store) -> Self {
         self.store = Some(store);
         self
+    }
+}
+
+/// Adds the versions of the registry packages in `graph` to `versions`, by name.
+fn add_registry_versions(
+    versions: &mut BTreeMap<String, Vec<String>>,
+    graph: &aube_lockfile::LockfileGraph,
+) {
+    for pkg in graph.packages.values() {
+        if pkg.local_source.is_none() && !pkg.in_bundle {
+            let versions = versions.entry(pkg.registry_name().to_string()).or_default();
+            if !versions.contains(&pkg.version) {
+                versions.push(pkg.version.clone());
+            }
+        }
     }
 }

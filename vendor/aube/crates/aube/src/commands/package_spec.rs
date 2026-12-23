@@ -344,7 +344,7 @@ mod tests {
             }
         }));
         let minimum_release_age = aube_resolver::MinimumReleaseAge {
-            minutes: 1440,
+            limit: aube_resolver::AgeLimit::Minutes(1440),
             exclude: aube_resolver::PackageVersionPolicy::default(),
             strict: false,
         };

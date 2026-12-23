@@ -348,7 +348,7 @@ async fn check_remaining_versions(
     removed: &[(PathBuf, Vec<String>)],
     save_dev: bool,
 ) -> miette::Result<bool> {
-    let policy = super::with_settings_ctx(root, LockedPolicy::resolve);
+    let policy = super::with_settings_ctx(root, LockedPolicy::resolve)?;
     if !matches!(policy, LockedPolicy::Checked { .. }) {
         return Ok(false);
     }

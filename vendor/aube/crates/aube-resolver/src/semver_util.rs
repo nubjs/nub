@@ -1,4 +1,5 @@
 use aube_registry::Packument;
+use aube_util::TagStandIn;
 pub(crate) use aube_util::pkg::strip_alias_prefix;
 use aube_util::pkg::{NpmSpec, parse_npm_spec};
 
@@ -60,14 +61,8 @@ impl<'a> PickResult<'a> {
 /// `minimum_release_age` to get today's ungated pick (dist-tag preference,
 /// then highest satisfying).
 ///
-/// A gated `latest` is steered to the newest version clearing the cutoff by
-/// [`pick_version`] itself, so `add` and full resolution get that behavior
-/// from one place. `add` used to normalize the range to `*` here at the API
-/// boundary instead; the widening moved down into `pick_version` (#681) both
-/// so the install path gets it — `dlx` synthesizes a literal `latest` range
-/// and had no fallback at all — and because `pick_version` bounds the
-/// fallback at the tagged version, where `*` could reach a HIGHER major the
-/// publisher had already untagged.
+/// A gated dist-tag is steered to an older version by [`pick_version`] itself,
+/// so `add`, `dlx` and full resolution get that behavior from one place.
 pub fn pick_version_for_add<'a>(
     packument: &'a Packument,
     registry_name: &str,
@@ -98,15 +93,8 @@ pub fn pick_direct_version<'a>(
     let cutoff = minimum_release_age.and_then(|m| m.cutoff());
     let range = registry_alias_range(range);
     let strict = minimum_release_age.is_some_and(|m| m.strict);
-    let exclude = minimum_release_age.map(|m| &m.exclude);
     let is_age_exempt = |ver: &str, parsed: Option<&node_semver::Version>| {
-        exclude.is_some_and(|ex| match parsed {
-            Some(v) => ex.matches(registry_name, v),
-            None => match node_semver::Version::parse(ver) {
-                Ok(v) => ex.matches(registry_name, &v),
-                Err(_) => ex.matches_name_only(registry_name),
-            },
-        })
+        minimum_release_age.is_some_and(|age| age.exempts(registry_name, ver, parsed))
     };
     pick_version(
         packument,
@@ -303,62 +291,22 @@ pub(crate) fn pick_version<'a>(
             } else {
                 return PickResult::NoMatch;
             };
-            // A `latest` the cutoff blocks widens from the tagged version's
-            // exact range to everything at or below it, so the scan below can
-            // reach the newest release that *does* clear the cutoff (#681).
-            // Without this the tag narrows to a one-version range and the two
-            // modes fail in opposite directions: strict errors out with a
-            // mature release sitting right there, and lenient re-picks the
-            // very publish the gate blocked — it is the only candidate, so
-            // `fallback_lowest` is it — which is a silent bypass.
-            //
-            // pnpm 11 reaches the same outcome by a different route:
-            // `filterPkgMetadataByPublishDate` strips too-new versions from the
-            // packument and REPOPULATES each dist-tag to the highest surviving
-            // version before the tag lookup runs
-            // (`resolving/registry/pkg-metadata-filter/src/index.ts`). Two
-            // deliberate divergences from it:
-            //
-            // - **Bounded at the tagged version.** pnpm's repopulation scans
-            //   every surviving version for `latest`, so it can land ABOVE the
-            //   tag. `latest` is a pointer the publisher can move backwards —
-            //   ship 3.0.0, find it broken, tag a fresh 2.9.1 as `latest` — and
-            //   there the unbounded scan answers with the 3.0.0 they retracted.
-            //   `<=` keeps the fallback on the line they currently bless.
-            // - **`latest` only, and only when it points at a stable release.**
-            //   pnpm repopulates every tag, constrained to the same major and
-            //   the same prerelease-ness so a channel cannot leak into a stable
-            //   release. Expressing that pair of constraints as a semver range
-            //   is awkward, and the reported case is the unversioned request,
-            //   which is always `latest`. A blocked `foo@next` still fails.
-            //
-            // The remaining conditions are load-bearing:
-            //
-            // - A `latest` that points at a PRERELEASE is a channel pointer
-            //   too, and `<=` leaks straight through it: `<=3.0.0-beta.2`
-            //   admits a stable `2.9.0`, because npm's prerelease rule only
-            //   constrains prerelease CANDIDATES. That drops a full major onto
-            //   a line the publisher has moved off, so only a provably-stable
-            //   tag widens.
-            // - A tag that CLEARS the cutoff keeps the exact pin, so the
-            //   `locked` and dist-tag-preference branches below still see the
-            //   one-version range they always did. Widening unconditionally
-            //   would let a lockfile pin far below `latest` satisfy the range
-            //   and freeze the dep there.
-            // - `pick_lowest` (`resolution-mode=time-based`) is excluded: it
-            //   deliberately takes the FLOOR of the range, so a widened
-            //   `latest` would resolve to the oldest release ever published.
-            let effective_range = if range_str == "latest"
-                && !pick_lowest
-                && cutoff.is_some()
+            // A tag that clears the cutoff keeps the exact version it names, so that
+            // a lockfile's lower one doesn't hold the dependency there. One that
+            // doesn't is no reason to fail while an older version stands for it, nor,
+            // in lenient mode, to install the release the cutoff blocks (#681).
+            if cutoff.is_some()
                 && !passes_cutoff(&effective_range, None)
-                && node_semver::Version::parse(&effective_range)
-                    .is_ok_and(|v| v.pre_release.is_empty())
+                && let Some(meta) = tag_stand_in(
+                    aube_util::engine_context().tag_stand_in,
+                    packument,
+                    range_str,
+                    &effective_range,
+                    |version, parsed| passes_cutoff(version, Some(parsed)),
+                )
             {
-                format!("<={effective_range}")
-            } else {
-                effective_range
-            };
+                return PickResult::Found(meta);
+            }
             match aube_semver::parse_range(normalize_range(&effective_range)) {
                 Ok(r) => r,
                 Err(_) => return PickResult::NoMatch,
@@ -470,6 +418,64 @@ pub(crate) fn pick_version<'a>(
     match gated_cause {
         Some(cause) => PickResult::AgeGated(cause),
         None => PickResult::NoMatch,
+    }
+}
+
+/// The version `tag` stands for while the `named` one is too new.
+pub(crate) fn tag_stand_in<'a>(
+    rule: TagStandIn,
+    packument: &'a Packument,
+    tag: &str,
+    named: &str,
+    clears: impl Fn(&str, &node_semver::Version) -> bool,
+) -> Option<&'a aube_registry::VersionMetadata> {
+    let named = node_semver::Version::parse(named).ok()?;
+    let latest = packument.dist_tags.get("latest");
+    let candidates = packument.versions.iter().filter_map(|(raw, meta)| {
+        let version = node_semver::Version::parse(raw).ok()?;
+        let rank = stand_in_rank(rule, tag, &named, &version, latest == Some(raw))?;
+        clears(raw, &version).then_some(((meta.deprecated.is_none(), rank, version), meta))
+    });
+    let (_, meta) = candidates.max_by(|(a, _), (b, _)| a.cmp(b))?;
+    Some(meta)
+}
+
+/// How well `version` stands for a `tag` that names `named`. The highest version of the
+/// highest rank does; `None` never does.
+fn stand_in_rank(
+    rule: TagStandIn,
+    tag: &str,
+    named: &node_semver::Version,
+    version: &node_semver::Version,
+    is_latest: bool,
+) -> Option<u8> {
+    if version >= named {
+        return None;
+    }
+    let is_release = |version: &node_semver::Version| version.pre_release.is_empty();
+    let same_kind = is_release(version) == is_release(named);
+    let by_major = |prerelease_for_release| match (same_kind, version.major == named.major) {
+        (true, true) => Some(2),
+        (false, true) if is_release(named) && prerelease_for_release => Some(1),
+        (true, false) if tag == "latest" => Some(0),
+        _ => None,
+    };
+    match rule {
+        TagStandIn::Pnpm => by_major(true),
+        TagStandIn::Pnpm10 => by_major(false),
+        TagStandIn::Yarn if tag != "latest" => by_major(false),
+        TagStandIn::Bun => {
+            let same_channel = version.pre_release.first() == named.pre_release.first();
+            (same_kind && same_channel).then_some(0)
+        }
+        TagStandIn::Npm | TagStandIn::Yarn => {
+            let core =
+                |version: &node_semver::Version| (version.major, version.minor, version.patch);
+            // `<=2.0.0-beta.2` admits no prerelease but those of 2.0.0.
+            let admitted =
+                is_release(version) || (!is_release(named) && core(version) == core(named));
+            admitted.then_some(u8::from(is_latest))
+        }
     }
 }
 

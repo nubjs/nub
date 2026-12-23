@@ -103,6 +103,12 @@
       "exit_code": 29
     },
     {
+      "name": "ERR_AUBE_INVALID_RELEASE_AGE",
+      "category": "Resolver",
+      "description": "In an npm project, `min-release-age` isn't a number or `before` isn't a date.",
+      "exit_code": null
+    },
+    {
       "name": "ERR_AUBE_BLOCKED_EXOTIC_SUBDEP",
       "category": "Resolver",
       "description": "Transitive dep used a `git:` / `file:` / `tarball` specifier and `blockExoticSubdeps=true`.",

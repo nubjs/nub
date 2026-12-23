@@ -197,7 +197,9 @@ pub(crate) async fn run_gates(
     if !gated_reputation_names.is_empty() {
         let cutoff = (reputation_policy.minimum_package_age_minutes > 0 && !overrides.new_name)
             .then(|| aube_resolver::MinimumReleaseAge {
-                minutes: reputation_policy.minimum_package_age_minutes,
+                limit: aube_resolver::AgeLimit::Minutes(
+                    reputation_policy.minimum_package_age_minutes,
+                ),
                 ..Default::default()
             })
             .and_then(|age| age.cutoff());
@@ -2573,7 +2575,7 @@ mod tests {
         std::fs::create_dir_all(index.parent().unwrap()).unwrap();
         let synced = |minutes_ago, version| {
             let fetched_at = aube_resolver::MinimumReleaseAge {
-                minutes: minutes_ago,
+                limit: aube_resolver::AgeLimit::Minutes(minutes_ago),
                 ..Default::default()
             }
             .cutoff();

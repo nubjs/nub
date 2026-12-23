@@ -152,9 +152,8 @@ impl UpdateArgs {
 /// candidate differs. Against the registry's `latest` dist-tag it preserves a
 /// prerelease pin the publisher has moved below. Against the release-age
 /// window's own `latest` pick it preserves an installed version the window
-/// would otherwise walk backwards from (#722) — that pick comes from a range
-/// widened to `<=<tag>` and scanned DOWNWARD, so it can land below what is
-/// installed.
+/// would otherwise walk backwards from (#722) — that pick is an older version
+/// standing for the tag, so it can land below what is installed.
 ///
 /// Either pin outranking the candidate is enough: the manifest may carry an
 /// exact pin, the lockfile a resolved version, and neither is authoritative
@@ -657,7 +656,7 @@ impl<'a> Update<'a> {
         // round.
         //
         // NOT gated on `update_all`: `update <pkg> --latest` and `update
-        // <pkg>@latest` reach the same widened range and downgrade identically, so
+        // <pkg>@latest` make the same pick and downgrade identically, so
         // scoping the guard to whole-project `--latest` left two of the three
         // latest-targeting paths unprotected.
         let preserve_pin: BTreeSet<String> = if (args.latest || !explicit_specs.is_empty())
@@ -668,7 +667,7 @@ impl<'a> Update<'a> {
             // which the abbreviated packument does not carry — so a project with a
             // window in effect needs the full document here, exactly as `outdated`
             // does. `None` means no window and the age arm below is skipped.
-            let age_gate = super::outdated::age_gate_for(&self.root);
+            let age_gate = super::outdated::age_gate_for(&self.root)?;
             let full_cache_dir = super::packument_full_cache_dir_for_cwd(&self.root);
             let mut handles = Vec::new();
             for key in &manifest_keys_to_update {
@@ -746,9 +745,8 @@ impl<'a> Update<'a> {
                     let above_latest =
                         pin_outranks(manifest_pin.as_ref(), locked_pin.as_ref(), &parsed_latest);
 
-                    // A blocked `latest` tag widens to `<=<tag>` and the scan walks
-                    // DOWNWARD for a release old enough to clear the window (#681).
-                    // With a window wider than the installed version's own age that
+                    // An older version stands for a blocked `latest` (#681). With a
+                    // window wider than the installed version's own age that
                     // lands BELOW it, and the rewrite path would then install the
                     // downgrade — silently, and rewriting package.json with it.
                     // Preserve the pin instead, matching what the interactive picker
@@ -1121,11 +1119,18 @@ impl<'a> Update<'a> {
                 None => (None, Vec::new()),
             };
         let mut locked_gate = super::with_settings_ctx(&self.root, |ctx| {
-            let policy = LockedPolicy::resolve(ctx);
+            let policy = LockedPolicy::resolve(ctx)?;
             let mode = aube_registry::NetworkMode::Online;
             let locked = self.lockfile.as_ref();
-            LockedGate::start(&policy, &self.root, ctx, mode, locked, |_| None)
-        });
+            Ok::<_, miette::Report>(LockedGate::start(
+                &policy,
+                &self.root,
+                ctx,
+                mode,
+                locked,
+                |_| None,
+            ))
+        })?;
         let mut resolver = super::build_resolver(
             &self.root,
             &self.manifest,
@@ -1133,6 +1138,14 @@ impl<'a> Update<'a> {
             args.ignore_scripts,
             self.lockfile_kind,
         )?;
+        // npm forgets the lockfile where nothing is named, and otherwise moves a
+        // package up or not at all.
+        if aube_util::engine_context().npm_release_age
+            && !args.packages.is_empty()
+            && let Some(locked) = &self.lockfile
+        {
+            resolver = resolver.with_kept_versions(locked);
+        }
         if let Some(host) = read_package_host {
             resolver = resolver
                 .with_read_package_hook(Box::new(host) as Box<dyn aube_resolver::ReadPackageHook>);
@@ -1778,10 +1791,11 @@ async fn pick_update_interactively(
     let client = std::sync::Arc::new(client_for(cwd, specifiers));
     let (minimum_release_age, registry_supports_time) = super::with_settings_ctx(cwd, |ctx| {
         (
-            super::install::resolve_minimum_release_age(ctx, None),
+            super::release_age::resolve(ctx, None),
             aube_settings::resolved::registry_supports_time_field(ctx),
         )
     });
+    let minimum_release_age = minimum_release_age?;
     let needs_time = minimum_release_age.is_some() && !registry_supports_time;
     let cache_dir = if needs_time {
         super::packument_full_cache_dir_for_cwd(cwd)
@@ -1943,7 +1957,7 @@ async fn fetch_packuments(
     // the abbreviated packument does not carry. Callers that gate a pick off
     // these documents need the full one, same as `outdated`; without it a
     // gated pick here silently degrades to the ungated answer.
-    let needs_time = super::outdated::age_gate_for(cwd).is_some();
+    let needs_time = super::outdated::age_gate_for(cwd)?.is_some();
     let full_cache_dir = super::packument_full_cache_dir_for_cwd(cwd);
     let mut set = tokio::task::JoinSet::new();
     for key in registry_keys {
@@ -2053,7 +2067,7 @@ async fn pick_update_rich(
     }
 
     let packuments = fetch_packuments(&registry_keys, specifiers, real_names, cwd).await?;
-    let gate = super::outdated::age_gate_for(cwd);
+    let gate = super::outdated::age_gate_for(cwd)?;
     let mut rows = Vec::new();
     let mut warned = std::collections::HashSet::new();
     for key in &registry_keys {
@@ -3446,8 +3460,8 @@ mod tests {
     /// The `--latest` downgrade guard (#722).
     ///
     /// A release-age window wider than the installed version's own age drives
-    /// the gated `latest` pick BELOW what is installed, because the widened
-    /// `<=<tag>` range is scanned downward for something old enough to clear.
+    /// the gated `latest` pick BELOW what is installed, because an older
+    /// version stands for the tag.
     /// Preserving the pin is what stops `update --latest` installing that.
     mod pin_outranks_tests {
         use super::super::pin_outranks;

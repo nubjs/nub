@@ -1,7 +1,7 @@
-use crate::ResolveTask;
 use crate::git_workspace::GitWorkspaceDetails;
 use crate::semver_util::highest_stable_version;
 use crate::trust::{MissingTimeDetails, TrustDowngradeDetails};
+use crate::{AgeGateCause, AgeLimit, ResolveTask};
 use aube_codes::errors::*;
 use aube_registry::Packument;
 
@@ -10,8 +10,8 @@ pub enum Error {
     #[error("no version of {} matches range `{}`", .0.name, .0.range)]
     NoMatch(Box<NoMatchDetails>),
     #[error(
-        "no version of {} matching {} is older than {} minute(s) (minimumReleaseAgeStrict=true)",
-        .0.name, .0.range, .0.minutes
+        "no version of {} matching {} {}",
+        .0.name, .0.range, .0.limit.unmet()
     )]
     AgeGate(Box<AgeGateDetails>),
     #[error(
@@ -151,7 +151,7 @@ pub struct AgeGateDetails {
     /// prose keeps `name`.
     pub registry_name: String,
     pub range: String,
-    pub minutes: u64,
+    pub limit: AgeLimit,
     pub importer: String,
     pub ancestors: Vec<(String, String)>,
     /// Version strings that satisfied the range, carried a publish time,
@@ -206,6 +206,32 @@ pub struct ExoticSubdepDetails {
     pub parent: String,
     pub ancestors: Vec<(String, String)>,
     pub importer: String,
+}
+
+impl Error {
+    /// The refusal of a version that `add` picks for the project, before any resolve.
+    pub fn age_gated(name: &str, range: &str, cause: AgeGateCause, limit: AgeLimit) -> Self {
+        let (name, range) = (name.to_string(), range.to_string());
+        match cause {
+            AgeGateCause::TooNew => Self::AgeGate(Box::new(AgeGateDetails {
+                registry_name: name.clone(),
+                name,
+                range,
+                limit,
+                importer: String::new(),
+                ancestors: Vec::new(),
+                gated: Vec::new(),
+            })),
+            AgeGateCause::Undeterminable => Self::ReleaseAgeMissingTime(Box::new(UndatedDetails {
+                registry_name: name.clone(),
+                name,
+                range,
+                importer: String::new(),
+                ancestors: Vec::new(),
+                undated: Vec::new(),
+            })),
+        }
+    }
 }
 
 impl miette::Diagnostic for Error {
@@ -452,14 +478,14 @@ fn satisfying_versions(task: &ResolveTask, packument: &Packument) -> (Vec<String
 pub(crate) fn build_age_gate(
     task: &ResolveTask,
     packument: &Packument,
-    minutes: u64,
+    limit: AgeLimit,
 ) -> AgeGateDetails {
     let (dated, _) = satisfying_versions(task, packument);
     AgeGateDetails {
         name: task.name.clone(),
         registry_name: task.registry_name().to_string(),
         range: task.range.clone(),
-        minutes,
+        limit,
         importer: task.importer.clone(),
         ancestors: task.ancestors.to_vec(),
         gated: dated,
@@ -553,9 +579,24 @@ fn format_age_gate_help(d: &AgeGateDetails) -> String {
     // is silently ignored by the matcher.
     s.push_str(&d.registry_name);
     s.push_str("` to exempt just this package\n");
-    s.push_str("to bypass persistently: shorten `minimumReleaseAge` in .npmrc (`0` turns it off), or add `");
-    s.push_str(&d.registry_name);
-    s.push_str("` to `minimumReleaseAgeExclude`");
+    let (loosen, exclusions) = match d.limit {
+        AgeLimit::Minutes(_) => (
+            "shorten `minimumReleaseAge` in .npmrc (`0` turns it off)",
+            "minimumReleaseAgeExclude",
+        ),
+        AgeLimit::Days(_) => (
+            "lower `min-release-age` in .npmrc (`0` turns it off)",
+            "min-release-age-exclude",
+        ),
+        AgeLimit::Before(_) => (
+            "set `before` in .npmrc to a later date",
+            "min-release-age-exclude",
+        ),
+    };
+    s.push_str(&format!(
+        "to bypass persistently: {loosen}, or add `{}` to `{exclusions}`",
+        d.registry_name
+    ));
     s
 }
 

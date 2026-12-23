@@ -77,6 +77,30 @@ pub enum AddConvention {
     Bun,
 }
 
+/// What a dist-tag stands for while the version it names is too new (measured on npm
+/// 10.9 to 12.2, pnpm 10.34 to 12.30, Bun 1.4 and Yarn 4.19). A version that is
+/// deprecated is the last choice everywhere, and none is above the one it names. pnpm 10
+/// goes above it, to a release that `latest` was moved back from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TagStandIn {
+    /// The highest version of the same major, a prerelease for a prerelease. Then, for a
+    /// release, the highest prerelease of its major. Then, for `latest`, the highest of
+    /// a lower major.
+    #[default]
+    Pnpm,
+    /// As [`Self::Pnpm`] without the prerelease for a release: pnpm before 11.28.3.
+    Pnpm10,
+    /// `latest` where it is lower, or else what `<=<the version>` admits. So a release
+    /// can stand for a prerelease.
+    Npm,
+    /// The highest version of any major, a release for a release. For a prerelease one of
+    /// the same channel, which is its first identifier.
+    Bun,
+    /// For `latest` as [`Self::Npm`]. Yarn takes any other tag at once, which would be a
+    /// way around the limit, so those are as [`Self::Pnpm10`].
+    Yarn,
+}
+
 /// Which of a project's settings go along to the install of a git dependency's
 /// checkout, which its `prepare` needs (measured on npm 10.9 to 12.2, pnpm 10.34 to
 /// 12.30 and Yarn 1.22).
@@ -359,6 +383,9 @@ pub struct EngineContext {
     /// Bun before 1.4.4. npm and later releases of both pass such a `latest` over.
     pub takes_deprecated_latest: bool,
 
+    /// What a dist-tag stands for while the version it names is too new.
+    pub tag_stand_in: TagStandIn,
+
     /// Whether the lockfile takes the SSH address of a hosted Git repository
     /// that only SSH reached, as pnpm 9 to 11 do. pnpm 12 records the HTTPS one
     /// for every machine, for a dependency declared by its SSH address too, and
@@ -605,6 +632,11 @@ pub struct EngineContext {
     /// address a lockfile records.
     pub replaces_registry_host: bool,
 
+    /// Whether npm's rules for the age of a release hold: `min-release-age` and `before`
+    /// are read beside `minimumReleaseAge`, and only a version that is newly picked has
+    /// to meet the limit, never one the lockfile has.
+    pub npm_release_age: bool,
+
     /// Whether pnpm's `namedRegistries` alias→URL routing is active — a dep
     /// spec like `"@work/constants": "work:1.x.x"` resolves from the aliased
     /// registry declared in a `namedRegistries` map (plus the built-in `gh:`
@@ -756,6 +788,7 @@ impl Default for EngineContext {
             npmrc_lossy_env: false,
             peer_hoisting: PeerHoisting::Pnpm11,
             takes_deprecated_latest: false,
+            tag_stand_in: TagStandIn::Pnpm,
             records_ssh_git_remote: true,
             pins_github_tag_ids: false,
             declared_pnpm: None,
@@ -788,6 +821,7 @@ impl Default for EngineContext {
             lifecycle_user_agent_product: None,
             add_convention: AddConvention::default(),
             replaces_registry_host: false,
+            npm_release_age: false,
             named_registries_enabled: false,
             embedder_package_extensions: None,
             bundled_package_extensions: None,

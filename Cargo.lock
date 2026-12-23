@@ -209,6 +209,7 @@ dependencies = [
  "glob",
  "hex",
  "is_ci",
+ "jiff",
  "libc",
  "miette",
  "node-semver",

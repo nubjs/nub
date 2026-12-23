@@ -83,7 +83,7 @@ fn build_age_gate_resolves_dist_tag_range() {
         named_registry: false,
         override_decided: false,
     };
-    let d = build_age_gate(&task, &packument, 60);
+    let d = build_age_gate(&task, &packument, AgeLimit::Minutes(60));
     // `latest` → 3.0.0; the exact-version range only matches 3.0.0.
     assert_eq!(d.gated, vec!["3.0.0".to_string()]);
 }
@@ -122,7 +122,7 @@ fn builders_store_the_registry_name_for_an_aliased_task() {
     dated
         .time
         .insert("1.0.0".to_string(), "2026-07-01T00:00:00.000Z".to_string());
-    let d = build_age_gate(&task, &dated, 60);
+    let d = build_age_gate(&task, &dated, AgeLimit::Minutes(60));
     assert_eq!(d.name, "foo", "the readable chain keeps the alias");
     assert_eq!(
         d.registry_name, "real-pkg",
@@ -301,7 +301,7 @@ fn age_gate_help_lists_gated_versions_and_bypass() {
         name: "lodash".into(),
         registry_name: "lodash".into(),
         range: "^4".into(),
-        minutes: 60,
+        limit: AgeLimit::Minutes(60),
         importer: "packages/app".into(),
         ancestors: vec![("parent".into(), "1.0.0".into())],
         gated: vec!["4.17.21".into(), "4.17.20".into()],
@@ -363,7 +363,7 @@ fn exclude_remedies_name_the_registry_identity_not_the_alias() {
         name: "foo".into(),
         registry_name: "real-pkg".into(),
         range: "^1".into(),
-        minutes: 60,
+        limit: AgeLimit::Minutes(60),
         importer: ".".into(),
         ancestors: vec![],
         gated: vec!["1.2.3".into()],
@@ -461,7 +461,10 @@ fn age_gate_lists_only_versions_the_registry_dated() {
         named_registry: false,
         override_decided: false,
     };
-    assert_eq!(build_age_gate(&task, &packument, 1440).gated, ["4.17.20"]);
+    assert_eq!(
+        build_age_gate(&task, &packument, AgeLimit::Minutes(1440)).gated,
+        ["4.17.20"]
+    );
     assert_eq!(
         build_release_age_missing_time(&task, &packument).undated,
         ["4.17.21"]
@@ -1686,7 +1689,7 @@ fn test_pick_version_minimum_release_age_exclude_name_only() {
 #[test]
 fn test_minimum_release_age_cutoff_format() {
     let mra = MinimumReleaseAge {
-        minutes: 60,
+        limit: AgeLimit::Minutes(60),
         ..Default::default()
     };
     let cutoff = mra.cutoff().expect("non-zero minutes produces a cutoff");
@@ -1753,7 +1756,7 @@ async fn minimum_release_age_fetches_full_packument_directly() {
         .with_packument_cache(cache_dir)
         .with_packument_full_cache(full_cache_dir)
         .with_minimum_release_age(Some(MinimumReleaseAge {
-            minutes: 60,
+            limit: AgeLimit::Minutes(60),
             ..Default::default()
         }));
     let mut manifest = PackageJson::default();
@@ -1837,7 +1840,7 @@ async fn highest_mode_with_minimum_release_age_keeps_in_memory_times() {
         .with_packument_cache(cache_dir)
         .with_packument_full_cache(full_cache_dir)
         .with_minimum_release_age(Some(MinimumReleaseAge {
-            minutes: 60,
+            limit: AgeLimit::Minutes(60),
             ..Default::default()
         }));
     assert_eq!(
@@ -1949,7 +1952,7 @@ async fn minimum_release_age_holds_without_full_packument_cache() {
     let mut resolver = Resolver::new(client)
         .with_packument_cache(cache_dir)
         .with_minimum_release_age(Some(MinimumReleaseAge {
-            minutes: 1440,
+            limit: AgeLimit::Minutes(1440),
             strict: true,
             ..Default::default()
         }));
@@ -2056,7 +2059,7 @@ async fn primer_seeded_pick_records_publish_time_for_the_age_floor() {
         .with_packument_full_cache(base.join("packuments-full"))
         .with_force_metadata_primer(true)
         .with_minimum_release_age(Some(MinimumReleaseAge {
-            minutes: 10 * 365 * 24 * 60,
+            limit: AgeLimit::Minutes(10 * 365 * 24 * 60),
             ..Default::default()
         }));
     let mut manifest = PackageJson::default();
@@ -2221,7 +2224,7 @@ async fn primer_serves_frozen_pick_offline_even_on_an_aged_binary() {
                 // against the primer's own time map).
                 .with_registry_supports_time_field(true)
                 .with_minimum_release_age(Some(MinimumReleaseAge {
-                    minutes,
+                    limit: AgeLimit::Minutes(minutes),
                     ..Default::default()
                 }));
             let mut manifest = PackageJson::default();
@@ -2237,7 +2240,7 @@ async fn primer_serves_frozen_pick_offline_even_on_an_aged_binary() {
     // legacy gate wouldn't fire yet — skip honestly rather than assert a
     // false negative.
     let day_ago = MinimumReleaseAge {
-        minutes: 1440,
+        limit: AgeLimit::Minutes(1440),
         ..Default::default()
     }
     .cutoff()
@@ -2580,7 +2583,7 @@ async fn primer_range_miss_heals_past_a_304_on_the_seeded_full_cache() {
         .with_packument_full_cache(base.join("packuments-full"))
         .with_force_metadata_primer(true)
         .with_minimum_release_age(Some(MinimumReleaseAge {
-            minutes: 10 * 365 * 24 * 60,
+            limit: AgeLimit::Minutes(10 * 365 * 24 * 60),
             ..Default::default()
         }));
     let mut manifest = PackageJson::default();
@@ -2807,7 +2810,7 @@ async fn minimum_release_age_compacts_exact_optional_platform_history() {
         .with_packument_cache(base.join("packuments"))
         .with_packument_full_cache(base.join("packuments-full"))
         .with_minimum_release_age(Some(MinimumReleaseAge {
-            minutes: 60,
+            limit: AgeLimit::Minutes(60),
             ..Default::default()
         }));
     let mut manifest = PackageJson::default();
@@ -2883,7 +2886,7 @@ async fn compact_fetch_augments_stale_full_cache_with_exact_optional_version() {
 
     let client = Arc::new(aube_registry::client::RegistryClient::new(&registry));
     let mut resolver = Resolver::new(client).with_minimum_release_age(Some(MinimumReleaseAge {
-        minutes: 60,
+        limit: AgeLimit::Minutes(60),
         ..Default::default()
     }));
     resolver.cache.insert("fresh-optional".to_string(), stale);
@@ -2991,7 +2994,7 @@ async fn resolve_compact_same_name_collision(
 
     let client = Arc::new(aube_registry::client::RegistryClient::new(&registry));
     let mut resolver = Resolver::new(client).with_minimum_release_age(Some(MinimumReleaseAge {
-        minutes: 60,
+        limit: AgeLimit::Minutes(60),
         ..Default::default()
     }));
     let mut manifest = PackageJson::default();
@@ -3133,7 +3136,7 @@ async fn failed_exact_optional_version_does_not_suppress_sibling_version() {
 
     let client = Arc::new(aube_registry::client::RegistryClient::new(&registry));
     let mut resolver = Resolver::new(client).with_minimum_release_age(Some(MinimumReleaseAge {
-        minutes: 60,
+        limit: AgeLimit::Minutes(60),
         ..Default::default()
     }));
     let mut manifest = PackageJson::default();
@@ -3228,7 +3231,7 @@ async fn trust_policy_disables_minimum_release_age_short_circuit() {
         .with_packument_cache(base.join("packuments"))
         .with_packument_full_cache(base.join("packuments-full"))
         .with_minimum_release_age(Some(MinimumReleaseAge {
-            minutes: 60,
+            limit: AgeLimit::Minutes(60),
             ..Default::default()
         }))
         .with_dependency_policy(policy);
@@ -3475,7 +3478,7 @@ async fn trust_policy_no_downgrade_backtracks_to_a_still_trusted_version() {
     let _ = std::fs::remove_dir_all(base);
 }
 
-/// The `latest`-was-steered notice names `minimumReleaseAge` by wording, so a
+/// The `latest`-was-steered notice names the release-age limit, so a
 /// pick the TRUST gate moved must not be reported under it. `bar@1.1.0` is
 /// mature and tagged `latest`; only its missing attestation pushes the resolve
 /// down to 1.0.0, and dlx — the only consumer of this notice — would otherwise
@@ -3547,7 +3550,7 @@ async fn a_trust_repick_is_not_reported_as_an_age_gate_fallback() {
     .with_packument_full_cache(base.join("packuments-full"))
     .with_dependency_policy(policy)
     .with_minimum_release_age(Some(MinimumReleaseAge {
-        minutes: 60,
+        limit: AgeLimit::Minutes(60),
         strict: true,
         ..Default::default()
     }));
@@ -8284,7 +8287,7 @@ fn mra(minutes: u64, strict: bool, exclude: &[&str]) -> MinimumReleaseAge {
     let (exclude, errors) = crate::trust::PackageVersionPolicy::parse_lossy(rules);
     assert!(errors.is_empty(), "test exclude rules must parse");
     MinimumReleaseAge {
-        minutes,
+        limit: AgeLimit::Minutes(minutes),
         exclude,
         strict,
     }
@@ -8348,8 +8351,7 @@ fn pick_version_for_add_without_gate_keeps_latest_preference() {
 #[test]
 fn pick_version_for_add_steers_a_gated_latest_range() {
     // `latest` passed verbatim under an active gate must not resolve to the
-    // fresh publish: pick_version's dist-tag fallback turns it into a range
-    // bounded at the tagged version, whose newest mature member wins.
+    // fresh publish.
     let packument = make_timed_packument("foo", &["1.0.0"], &["1.1.0"], "1.1.0");
     let gate = mra(1440, false, &[]);
     let result = pick_version_for_add(&packument, "foo", "latest", Some(&gate)).unwrap();
@@ -8389,19 +8391,6 @@ fn pick_version_gated_latest_falls_back_to_newest_mature() {
     );
 }
 
-/// The fallback stops at the tagged version. A publisher who ships 3.0.0,
-/// finds it broken and re-points `latest` at 2.0.0 has withdrawn 3.0.0 — an
-/// unbounded fallback would hand the gated user exactly the release the tag
-/// move retracted.
-#[test]
-fn pick_version_gated_latest_fallback_is_bounded_by_the_tag() {
-    let packument = make_timed_packument("foo", &["1.0.0", "3.0.0"], &["2.0.0"], "2.0.0");
-    assert_eq!(
-        pick_gated(&packument, "latest", true).unwrap().version,
-        "1.0.0"
-    );
-}
-
 /// The same narrowing broke lenient mode in the opposite direction: the
 /// blocked publish was the only version in range, so the lowest-satisfying
 /// fallback re-picked it and the gate was bypassed rather than enforced.
@@ -8416,8 +8405,7 @@ fn pick_version_gated_latest_lenient_no_longer_readmits_the_blocked_publish() {
 
 /// A `latest` that CLEARS the cutoff keeps the exact-pin narrowing, so a
 /// lockfile entry far below the tag cannot satisfy the range and freeze the
-/// dependency there. This is why the widening is conditional on the tag
-/// actually being blocked rather than on the cutoff merely being active.
+/// dependency there.
 #[test]
 fn pick_version_mature_latest_keeps_the_exact_tag_pin() {
     let packument = make_timed_packument("foo", &["1.0.0", "1.5.0"], &[], "1.5.0");
@@ -8434,40 +8422,122 @@ fn pick_version_mature_latest_keeps_the_exact_tag_pin() {
     assert_eq!(result.unwrap().version, "1.5.0");
 }
 
-/// Only `latest` widens. A channel tag names a specific release line, so
-/// falling back past it would answer `foo@beta` with a stable 1.9.0.
+/// What a tag stands for while the version it names is too new. Measured on npm 11.20,
+/// pnpm 10.34, 11.29 and 12.30, Bun 1.4 and Yarn 4.19, whose `next` has no limit.
 #[test]
-fn pick_version_gated_channel_tag_does_not_fall_back_across_channels() {
-    let mut packument = make_timed_packument("foo", &["1.9.0"], &["2.0.0-beta.3"], "1.9.0");
-    packument
-        .dist_tags
-        .insert("beta".to_string(), "2.0.0-beta.3".to_string());
-    assert!(matches!(
-        pick_gated(&packument, "beta", true),
-        PickResult::AgeGated(AgeGateCause::TooNew)
-    ));
+fn a_tag_that_is_too_new_stands_for_what_the_package_manager_takes() {
+    use aube_util::TagStandIn::{Bun, Npm, Pnpm, Pnpm10, Yarn};
+    let none = "";
+    // The old versions, the new one that the tag names, and what stands for it. For
+    // `next`, `latest` is 1.1.0.
+    let table: [(&str, &[&str], &str, [&str; 5]); 13] = [
+        (
+            "next",
+            &["1.0.0", "1.1.0", "2.0.0-beta.1"],
+            "2.0.0-beta.2",
+            [
+                "2.0.0-beta.1",
+                "2.0.0-beta.1",
+                "1.1.0",
+                "2.0.0-beta.1",
+                "2.0.0-beta.1",
+            ],
+        ),
+        (
+            "next",
+            &["1.0.0", "1.1.0"],
+            "2.0.0-beta.1",
+            [none, none, "1.1.0", none, none],
+        ),
+        (
+            "next",
+            &["1.0.0", "1.1.0", "2.0.0-beta.1"],
+            "2.0.0",
+            ["2.0.0-beta.1", none, "1.1.0", "1.1.0", none],
+        ),
+        ("next", &["1.0.0", "1.1.0"], "1.2.0", ["1.1.0"; 5]),
+        (
+            "next",
+            &["1.0.0", "1.1.0", "1.5.0"],
+            "2.0.0",
+            [none, none, "1.1.0", "1.5.0", none],
+        ),
+        (
+            "next",
+            &["1.1.0", "2.0.0-alpha.9"],
+            "2.0.0-beta.1",
+            [
+                "2.0.0-alpha.9",
+                "2.0.0-alpha.9",
+                "1.1.0",
+                none,
+                "2.0.0-alpha.9",
+            ],
+        ),
+        (
+            "next",
+            &["1.1.0", "1.9.0-beta.1"],
+            "2.0.0-beta.1",
+            [none, none, "1.1.0", "1.9.0-beta.1", none],
+        ),
+        ("latest", &["1.0.0", "1.1.0"], "1.2.0", ["1.1.0"; 5]),
+        (
+            "latest",
+            &["1.1.0", "2.0.0-beta.1"],
+            "2.0.0-beta.2",
+            ["2.0.0-beta.1"; 5],
+        ),
+        (
+            "latest",
+            &["1.1.0"],
+            "2.0.0-beta.1",
+            [none, none, "1.1.0", none, "1.1.0"],
+        ),
+        (
+            "latest",
+            &["1.1.0", "2.0.0-beta.1"],
+            "2.0.0",
+            ["2.0.0-beta.1", "1.1.0", "1.1.0", "1.1.0", "1.1.0"],
+        ),
+        // Moved back from 2.0.0, which pnpm 10 takes.
+        (
+            "latest",
+            &["1.0.0", "1.1.0", "2.0.0"],
+            "1.1.1",
+            ["1.1.0"; 5],
+        ),
+        ("latest", &[], "1.0.0", [none; 5]),
+    ];
+    let stands_for = |rule, packument: &Packument, tag: &str| {
+        let clears = |version: &str, _: &_| packument.time[version].as_str() < GATE_CUTOFF;
+        crate::semver_util::tag_stand_in(rule, packument, tag, &packument.dist_tags[tag], clears)
+            .map_or(String::new(), |meta| meta.version.clone())
+    };
+    for (tag, old, named, expected) in table {
+        let mut packument = make_timed_packument("foo", old, &[named], "1.1.0");
+        packument
+            .dist_tags
+            .insert(tag.to_string(), named.to_string());
+        let found = [Pnpm, Pnpm10, Npm, Bun, Yarn].map(|rule| stands_for(rule, &packument, tag));
+        assert_eq!(
+            found, expected,
+            "{tag} names {named}, {old:?} are old (pnpm, pnpm 10, npm, Bun, Yarn)"
+        );
+    }
+    let mut packument = make_timed_packument("foo", &["1.0.0", "1.1.0"], &["1.2.0"], "1.2.0");
+    packument.versions.get_mut("1.1.0").unwrap().deprecated = Some("old".to_string());
+    for rule in [Pnpm, Pnpm10, Npm, Bun, Yarn] {
+        assert_eq!(
+            stands_for(rule, &packument, "latest"),
+            "1.0.0",
+            "1.1.0 is deprecated, {rule:?}"
+        );
+    }
 }
 
-/// A `latest` pointing at a PRERELEASE is a channel pointer too, and widening
-/// it crosses exactly the boundary the named-tag case refuses: `<=3.0.0-beta.2`
-/// admits a stable `2.9.0`, because npm's prerelease rule only constrains
-/// prerelease CANDIDATES. Falling back there drops a full major onto a line the
-/// publisher has moved off — and on the `add` path it would be silent, since
-/// the install summary suppresses its `latest` badge for a prerelease tag
-/// (`direct_dep_info::is_prerelease`).
+/// The mode that takes the lowest version of a range takes the same version for a tag.
 #[test]
-fn pick_version_gated_prerelease_latest_does_not_fall_back_to_a_stable_release() {
-    let packument = make_timed_packument("foo", &["2.9.0"], &["3.0.0-beta.2"], "3.0.0-beta.2");
-    assert!(matches!(
-        pick_gated(&packument, "latest", true),
-        PickResult::AgeGated(AgeGateCause::TooNew)
-    ));
-}
-
-/// Time-based resolution takes the FLOOR of the range, so widening a blocked
-/// `latest` there would resolve to the oldest release ever published.
-#[test]
-fn pick_version_gated_latest_does_not_widen_in_lowest_first_mode() {
+fn a_tag_that_is_too_new_stands_for_the_same_version_in_lowest_first_mode() {
     let packument = make_timed_packument("foo", &["1.0.0", "1.5.0"], &["2.0.0"], "2.0.0");
     let result = pick_version(
         &packument,
@@ -8479,7 +8549,7 @@ fn pick_version_gated_latest_does_not_widen_in_lowest_first_mode() {
         true,
         |_, _| false,
     );
-    assert!(matches!(result, PickResult::AgeGated(AgeGateCause::TooNew)));
+    assert_eq!(result.unwrap().version, "1.5.0");
 }
 
 /// The gate still refuses when the fallback finds nothing: a package whose
@@ -8563,7 +8633,7 @@ async fn resolve_records_a_gate_steered_latest_downgrade() {
         .with_packument_cache(cache_dir)
         .with_packument_full_cache(full_cache_dir)
         .with_minimum_release_age(Some(MinimumReleaseAge {
-            minutes: 60,
+            limit: AgeLimit::Minutes(60),
             strict: true,
             ..Default::default()
         }));
@@ -10177,7 +10247,7 @@ fn age_gated_updates_reports_hidden_aliased_direct_release() {
 
     let mut resolver =
         direct_dep_info_resolver().with_minimum_release_age(Some(MinimumReleaseAge {
-            minutes: 1440,
+            limit: AgeLimit::Minutes(1440),
             ..Default::default()
         }));
     resolver.cache.insert("foo".to_string(), packument);

@@ -125,15 +125,15 @@ struct Row {
 
 /// Resolve the project's effective `minimumReleaseAge` configuration.
 ///
-/// `outdated` is a pure read and builds no resolver, so it goes to the same
-/// settings accessor `install`/`add` use rather than standing up a
+/// `outdated` is a pure read and builds no resolver, so it asks the settings as
+/// `install`/`add` do rather than standing up a
 /// [`aube_resolver::Resolver`] it would never resolve with. `None` means no
 /// window is in effect and every pick below stays on today's ungated path.
-pub(super) fn age_gate_for(cwd: &Path) -> Option<aube_resolver::MinimumReleaseAge> {
+pub(super) fn age_gate_for(cwd: &Path) -> miette::Result<Option<aube_resolver::MinimumReleaseAge>> {
     let files = super::FileSources::load(cwd);
     let raw_workspace = super::workspace_yaml_settings(cwd);
     let ctx = files.ctx(&raw_workspace, aube_settings::values::process_env(), &[]);
-    super::install::resolve_minimum_release_age(&ctx, None)
+    super::release_age::resolve(&ctx, None)
 }
 
 /// The `Latest` column: the newest version the window admits, bounded by the
@@ -155,16 +155,16 @@ pub(super) fn latest_pick(
 ) -> Option<String> {
     let tagged = packument.dist_tags.get("latest").cloned();
     tagged.as_ref()?;
-    // Ranged on the tag rather than on `*`: `pick_version` bounds a gated
-    // `latest` at the tagged version (#681), so the fallback can never surface
+    // Ranged on the tag rather than on `*`: what stands for a gated `latest`
+    // is bounded at the tagged version (#681), so the fallback can never surface
     // a higher major the publisher had already untagged.
     // The undeterminable flag is deliberately dropped: it describes the
     // `latest` tag's own candidate set, which no message keys on. See the
     // warning's rationale in `collect_rows`.
     let picked = gated_pick(packument, registry_name, "latest", gate, tagged).0?;
 
-    // Never offer a DOWNGRADE. That same widening walks DOWNWARD looking for a
-    // release old enough to clear the window, so a window wider than the
+    // Never offer a DOWNGRADE. What stands for a gated `latest` is an older
+    // version, so a window wider than the
     // installed version's own age lands below `current` — and the column then
     // advertises an older version as the one to move to, counts as drift, and
     // pins the exit code at 1 with nothing worth installing on offer. That is
@@ -172,7 +172,7 @@ pub(super) fn latest_pick(
     //
     // "worth installing" rather than "installable": the lower release IS
     // reachable — `update --latest` passes the literal `latest` range through
-    // the same widening (`update.rs:634`) and resolves to it.
+    // the same pick and resolves to it.
     //
     // A pick at or below `current` reports `current` instead of dropping to
     // unknown: there genuinely is no upgrade, and saying so is both truer and
@@ -428,7 +428,7 @@ async fn run_global(args: OutdatedArgs) -> miette::Result<Option<i32>> {
             }
         };
         parsed_install = true;
-        let gate = age_gate_for(&info.install_dir);
+        let gate = age_gate_for(&info.install_dir)?;
         let (mut package_rows, matched) = collect_rows(
             &info.install_dir,
             args.clone_for_fanout(),
@@ -504,9 +504,10 @@ async fn run_project(
             PackageNameMatcher::new(super::update::ignored_update_dependencies_from_ctx(
                 ctx, manifest,
             )),
-            super::install::resolve_minimum_release_age(ctx, None),
+            super::release_age::resolve(ctx, None),
         )
     });
+    let gate = gate?;
     let path = super::workspace_importer_path(&root, dir)?;
     let deps = graph.importers.get(&path).map_or(&[][..], Vec::as_slice);
     let deps: Vec<DirectDep> = direct_manifest_deps(deps, manifest)
@@ -804,9 +805,9 @@ async fn collect_rows(
         // data.
         //
         // Keyed on the `wanted` column ALONE. The `latest` column answers a
-        // different question: it resolves the literal `latest` range, which a
-        // gated pick widens to `<=dist-tags.latest` — a candidate set bounded
-        // by the tag and disjoint from the manifest range. Plain `update`
+        // different question: it resolves the literal `latest` range, whose
+        // gated pick is bounded by the tag and disjoint from the manifest
+        // range. Plain `update`
         // resolves the manifest range, so a refusal in the `latest` column is
         // no evidence about it. A stale or rolled-back `latest` tag reaches
         // that state routinely, and folding it in here told the user an update
@@ -1293,7 +1294,7 @@ mod age_gate_tests {
 
     fn gate(strict: bool) -> aube_resolver::MinimumReleaseAge {
         aube_resolver::MinimumReleaseAge {
-            minutes: 1440,
+            limit: aube_resolver::AgeLimit::Minutes(1440),
             exclude: aube_resolver::PackageVersionPolicy::empty(),
             strict,
         }
@@ -1357,26 +1358,32 @@ mod age_gate_tests {
     fn a_dist_tag_specifier_is_gated_and_the_raw_tag_does_not_come_back() {
         let p: Packument = serde_json::from_value(serde_json::json!({
             "name": "pkg",
-            "dist-tags": { "latest": "2.0.0", "beta": "2.0.1" },
+            "dist-tags": { "latest": "2.0.0", "beta": "3.0.0-beta.1" },
             "versions": {
                 "2.0.0": { "name": "pkg", "version": "2.0.0" },
-                "2.0.1": { "name": "pkg", "version": "2.0.1" },
+                "3.0.0-beta.1": { "name": "pkg", "version": "3.0.0-beta.1" },
             },
             "time": {
                 "2.0.0": "2020-01-01T00:00:00.000Z",
-                "2.0.1": "2099-01-01T00:00:00.000Z",
+                "3.0.0-beta.1": "2099-01-01T00:00:00.000Z",
             },
         }))
         .expect("test packument parses");
-        // Guard the premise: only `latest` widens to `<=<tag>`, so a `beta`
-        // the window blocks refuses outright rather than scanning down to
-        // 2.0.0. Without that this case would be testing the widening.
+        // Guard the premise: no release stands for a prerelease, so a `beta`
+        // the window blocks refuses outright rather than going down to 2.0.0.
         assert!(matches!(
             aube_resolver::pick_version_for_add(&p, "pkg", "beta", Some(&gate(true))),
             aube_resolver::PickResult::AgeGated(_)
         ));
         assert_eq!(
-            gated_pick(&p, "pkg", "beta", Some(&gate(true)), Some("2.0.1".into())).0,
+            gated_pick(
+                &p,
+                "pkg",
+                "beta",
+                Some(&gate(true)),
+                Some("3.0.0-beta.1".into())
+            )
+            .0,
             None,
             "the tag fallback is what the window declined, so it must not survive it"
         );
@@ -1526,9 +1533,8 @@ mod age_gate_tests {
 
     /// The `Latest` column must never point BACKWARDS.
     ///
-    /// A window wider than the installed version's own age sends the widened
-    /// `<=dist-tags.latest` scan down PAST `current` to the newest release old
-    /// enough to clear. Reporting that advertises a DOWNGRADE, counts as drift,
+    /// With a window wider than the installed version's own age, a version below
+    /// `current` stands for `latest`. Reporting that advertises a DOWNGRADE, counts as drift,
     /// and holds the exit code at 1 with nothing installable — #722's dead end
     /// reached by another route.
     #[test]

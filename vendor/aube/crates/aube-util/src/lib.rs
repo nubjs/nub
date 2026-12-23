@@ -43,8 +43,8 @@ pub use identity::{
 // counterpart to `Embedder`).
 pub use engine_context::{
     AddConvention, CheckoutSettings, CliSupportedArchitectures, EngineContext, OverridesHome,
-    PeerHoisting, PendingNode, PnpmSettings, ScriptShell, WorkspaceMembership, WorkspaceNpmrc,
-    engine_context, set_engine_context, update_engine_context,
+    PeerHoisting, PendingNode, PnpmSettings, ScriptShell, TagStandIn, WorkspaceMembership,
+    WorkspaceNpmrc, engine_context, set_engine_context, update_engine_context,
 };
 mod network;
 pub mod overrides;
