@@ -417,7 +417,10 @@ pub(super) async fn update_manifest_for_add(
     // As in pnpm, a package the project gets without a version takes the range
     // its workspace already uses. A catalog that lists it has a say first, and so
     // does a sibling from pnpm 12 on. Before, the range is the sibling's to meet.
-    if convention == AddConvention::Pnpm {
+    // pnpm 12 had no such rule until 12.18.
+    let engine = aube_util::engine_context();
+    let shares_ranges = !engine.pnpm_reaches((12, 0, 0)) || engine.pnpm_reaches((12, 18, 0));
+    if convention == AddConvention::Pnpm && shares_ranges {
         let catalog = opts.save_catalog.as_deref().unwrap_or("default");
         let catalog = workspace_catalogs.get(catalog);
         let mut projects = None;
@@ -694,9 +697,8 @@ pub(super) async fn update_manifest_for_add(
 
         let asked = if is_tag(packument) {
             Asked::Tag
-        } else if request.agreed && aube_util::engine_context().pnpm_reaches((12, 0, 0)) {
-            // pnpm 10 and 11 save it as if it had been typed.
-            Asked::Agreed(&spec.range)
+        } else if request.agreed {
+            Asked::agreed(&spec.range, &engine)
         } else {
             Asked::Range(&spec.range)
         };
