@@ -531,6 +531,24 @@ fn pnpm_10_incumbent_still_reads_the_policy_from_npmrc() {
 }
 
 #[test]
+fn pnpm_10_takes_the_workspace_yaml_over_npmrc() {
+    let d = tmp("pnpm10yaml");
+    write(
+        &d.join("package.json"),
+        r#"{"name":"y10","version":"1.0.0","packageManager":"pnpm@10.5.0","scripts":{"build":"echo OK"},"devDependencies":{"typescript":"^5.0.0"}}"#,
+    );
+    write(
+        &d.join("pnpm-workspace.yaml"),
+        "verifyDepsBeforeRun: error\n",
+    );
+    write(&d.join(".npmrc"), "verify-deps-before-run=off\n");
+    let out = run(&d, &["run", "build"], &[]);
+    assert!(out.stderr.contains(STALE), "{}", out.stderr);
+    assert!(!out.stdout.contains("OK"), "{}", out.stdout);
+    assert_ne!(out.code, 0);
+}
+
+#[test]
 fn an_inherited_checked_marker_skips_the_gate() {
     // A `nub <file>`/`nub exec` target that spawns `node` re-enters nub through
     // the PATH shim; nub sets the internal `__NUB_DEPS_CHECKED` marker on that

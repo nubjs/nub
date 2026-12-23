@@ -452,6 +452,14 @@ pub(super) fn parse_berry_str(
             .collect(),
         _ => Vec::new(),
     };
+    // The entry a `catalog:` range names. Yarn keys the package by the entry's
+    // range and records the reference only in the project's own block.
+    let catalogs = aube_manifest::workspace::YarnCatalogs::load(project_dir).by_name();
+    let catalog_entry = |name: &str, range: &str| -> Option<(String, String)> {
+        let catalog = aube_util::pkg::catalog_name(range)?;
+        let entry = catalogs.get(catalog)?.get(name)?;
+        Some((catalog.to_string(), entry.clone()))
+    };
     // The ranges to look an edge up under, likeliest first. Every edge, a
     // manifest's or a package's, goes through this.
     let ranges = |from: Option<(&str, &str)>, name: &str, range: &str| -> Vec<String> {
@@ -462,6 +470,13 @@ pub(super) fn parse_berry_str(
             .into_iter()
             .chain([range.to_string()])
             .chain(other_override.map(str::to_string))
+            .flat_map(|range| {
+                [
+                    catalog_entry(name, &range).map(|(_, range)| range),
+                    Some(range),
+                ]
+            })
+            .flatten()
             .collect()
     };
     for (spec, dep_path) in unqualified_local {
@@ -763,9 +778,40 @@ pub(super) fn parse_berry_str(
         }
     }
 
+    // Other formats record the entries the projects use. Yarn's doesn't, so a
+    // conversion takes them from here.
+    let mut used_catalogs: BTreeMap<String, BTreeMap<String, crate::CatalogEntry>> =
+        BTreeMap::new();
+    let manifests = std::iter::once((".", manifest))
+        .chain(member_manifests.iter().map(|(dir, pj)| (dir.as_str(), pj)));
+    for (dir, pj) in manifests {
+        let declared = crate::declared_dependencies(
+            pj,
+            &no_ignored,
+            crate::SectionPrecedence::YarnBerry,
+            |_| false,
+        );
+        for (name, range, _) in declared {
+            let Some((catalog, specifier)) = catalog_entry(name, range) else {
+                continue;
+            };
+            let mut direct = importers[dir].iter().filter(|dep| dep.name == *name);
+            let Some(locked) = direct.next().and_then(|dep| packages.get(&dep.dep_path)) else {
+                continue;
+            };
+            let entry = crate::CatalogEntry {
+                specifier,
+                version: locked.version.clone(),
+            };
+            let entries = used_catalogs.entry(catalog).or_default();
+            entries.entry(name.clone()).or_insert(entry);
+        }
+    }
+
     Ok(LockfileGraph {
         importers,
         packages,
+        catalogs: used_catalogs,
         patched_dependencies,
         skipped_optional_dependencies: skipped_optional,
         ..Default::default()
@@ -1339,6 +1385,9 @@ pub fn write_berry(
         if !canonical.contains_key(&canonical_key) {
             continue;
         }
+        let entry = aube_util::pkg::catalog_name(range)
+            .and_then(|catalog| graph.catalogs.get(catalog)?.get(&dep.name));
+        let range = entry.map_or(range, |entry| entry.specifier.as_str());
         let manifest_spec = format_berry_spec(&dep.name, range);
         let pkg = canonical.get(&canonical_key).copied().unwrap();
         if patch_spec_matches(&manifest_spec, pkg, &resolved_patched) {

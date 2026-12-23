@@ -100,49 +100,18 @@ pub(crate) fn warn_age_gated_updates(blocked: &std::collections::BTreeMap<String
     );
 }
 
-/// Pick the highest version in the packument satisfying `range_str`, preferring
-/// `dist-tags.latest` when it satisfies the range and a non-deprecated release
-/// over a deprecated one.
-///
-/// Returns the *original packument key* (not a round-tripped `Version`
-/// display string) so string comparisons against the lockfile's
-/// `current` — which also comes from a packument key — stay stable
-/// for versions whose `Display` differs from their original form
-/// (e.g. leading zeros in prerelease identifiers, build metadata
-/// that `Version` drops). Returns `None` for unparseable ranges
-/// (workspace:/file: specs, git URLs, etc.) so callers can fall
-/// back to the locked version.
+/// The version an install picks for `range_str` when nothing is locked and no
+/// release-age window applies. `None` where the registry isn't asked
+/// (`workspace:`, `file:`, a git URL), so callers can fall back to the locked
+/// version.
 pub(crate) fn wanted_version(
     packument: &aube_registry::Packument,
     range_str: &str,
 ) -> Option<String> {
-    let range = aube_semver::parse_range(range_str).ok()?;
-    if let Some(latest) = packument.dist_tags.get("latest")
-        && packument.versions.contains_key(latest)
-        && let Ok(v) = node_semver::Version::parse(latest)
-        && range.satisfies_node(&v)
-    {
-        return Some(latest.clone());
+    match aube_resolver::pick_version_for_add(packument, &packument.name, range_str, None) {
+        aube_resolver::PickResult::Found(meta) => Some(meta.version.clone()),
+        _ => None,
     }
-    let mut best: Option<(&str, node_semver::Version, bool)> = None;
-    for (ver_str, meta) in &packument.versions {
-        let Ok(v) = node_semver::Version::parse(ver_str) else {
-            continue;
-        };
-        if !range.satisfies_node(&v) {
-            continue;
-        }
-        let live = meta.deprecated.is_none();
-        let outranks = match &best {
-            None => true,
-            Some((_, _, best_live)) if live != *best_live => live,
-            Some((_, best_v, _)) => v > *best_v,
-        };
-        if outranks {
-            best = Some((ver_str.as_str(), v, live));
-        }
-    }
-    best.map(|(key, _, _)| key.to_string())
 }
 
 /// Resolve a version spec against a full packument. Returns the concrete
@@ -302,25 +271,24 @@ mod tests {
     }
 
     #[test]
-    fn wanted_keeps_a_deprecated_latest_dist_tag() {
-        // `is-odd@3.0.1` is both deprecated *and* the `latest` tag. The
-        // resolver installs it (pnpm returns the tag before it ever
-        // looks at deprecation), so the report has to agree — otherwise
-        // `outdated` proposes 3.0.1 → 3.0.0, a downgrade to a version
-        // no install would ever pick.
-        let is_odd = packument(serde_json::json!({
-            "name": "is-odd",
-            "dist-tags": { "latest": "3.0.1" },
-            "versions": {
-                "3.0.0": { "name": "is-odd", "version": "3.0.0" },
-                "3.0.1": {
-                    "name": "is-odd",
-                    "version": "3.0.1",
-                    "deprecated": "please use is-even"
+    fn wanted_passes_a_deprecated_latest_while_the_range_admits_another() {
+        let package = |older: serde_json::Value| {
+            packument(serde_json::json!({
+                "name": "is-odd",
+                "dist-tags": { "latest": "3.0.1" },
+                "versions": {
+                    "3.0.0": older,
+                    "3.0.1": { "name": "is-odd", "version": "3.0.1", "deprecated": "use is-even" },
+                    "3.0.2": { "name": "is-odd", "version": "3.0.2", "deprecated": "use is-even" }
                 }
-            }
-        }));
-        assert_eq!(wanted_version(&is_odd, "^3.0.0").as_deref(), Some("3.0.1"));
+            }))
+        };
+        let live = package(serde_json::json!({ "name": "is-odd", "version": "3.0.0" }));
+        assert_eq!(wanted_version(&live, "^3.0.0").as_deref(), Some("3.0.0"));
+        let gone = package(
+            serde_json::json!({ "name": "is-odd", "version": "3.0.0", "deprecated": "use is-even" }),
+        );
+        assert_eq!(wanted_version(&gone, "^3.0.0").as_deref(), Some("3.0.1"));
     }
 
     #[test]

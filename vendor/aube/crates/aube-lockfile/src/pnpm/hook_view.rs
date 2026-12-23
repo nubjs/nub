@@ -85,16 +85,9 @@ pub fn lockfile_object_with_keys(
 /// An empty `importer_ids` falls back to the root importer alone,
 /// which is what a caller with no workspace list to hand over means.
 ///
-/// `peers_suffix_max_length` is the effective resolver cap, passed in
-/// rather than read off [`LockfileSettings`] because it is not a
-/// round-tripped lockfile field: pnpm omits it from the file whenever it
-/// equals the 1000 default, so the READ path legitimately has no value
-/// for it, and only this synthesized object carries one.
-pub fn empty_lockfile_object(
-    importer_ids: &[String],
-    settings: &LockfileSettings,
-    peers_suffix_max_length: u64,
-) -> Value {
+/// The file leaves `peersSuffixMaxLength` out at its default. This object
+/// always carries it, as pnpm's does.
+pub fn empty_lockfile_object(importer_ids: &[String], settings: &LockfileSettings) -> Value {
     let root = [".".to_string()];
     let importer_ids = if importer_ids.is_empty() {
         &root[..]
@@ -122,8 +115,19 @@ pub fn empty_lockfile_object(
     );
     settings_map.insert(
         "peersSuffixMaxLength".to_string(),
-        Value::Number(peers_suffix_max_length.into()),
+        Value::Number(settings.peers_suffix_max_length.into()),
     );
+    for (name, set) in [
+        ("dedupePeers", settings.dedupe_peers),
+        (
+            "injectWorkspacePackages",
+            settings.inject_workspace_packages,
+        ),
+    ] {
+        if set {
+            settings_map.insert(name.to_string(), Value::Bool(true));
+        }
+    }
     Value::Object(Map::from_iter([
         (
             "lockfileVersion".to_string(),
@@ -288,7 +292,6 @@ mod tests {
                 auto_install_peers: true,
                 ..Default::default()
             },
-            1000,
         );
         let root = value.as_object().unwrap();
         assert!(

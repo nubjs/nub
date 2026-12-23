@@ -482,7 +482,7 @@ One of: `info`, `low`, `moderate`, `high`, `critical`. Defaults to `audit.level`
         long_help #"""
 Fix advisories.
 
-Bare `--fix` writes package.json overrides for backwards compatibility. `--fix=update` refreshes the lockfile without writing overrides.
+Bare `--fix` writes overrides where the project's package manager reads them; `--fix=update` refreshes the lockfile without writing overrides.
 """#
         arg "[FIX]" required=#false {
             choices {
@@ -1243,7 +1243,7 @@ Leaves everything else pinned at its locked version. Unchanged specs keep their 
         long_help #"""
 Force reinstall, ignoring lockfile/state freshness.
 
-Bypasses the `node_modules/.aube-state` freshness check and re-resolves the lockfile even when nothing has drifted. Mirrors pnpm's `install --force`.
+Bypasses the `node_modules/.aube-state` freshness check and resolves again even when nothing has drifted, keeping the versions the lockfile has. Mirrors pnpm's `install --force`.
 """#
     }
     flag --global-pnpmfile help="Add a global pnpmfile that runs before the local one." {
@@ -2237,11 +2237,11 @@ Rewrites `package.json` specifiers to match the newly resolved versions (the reg
     }
     flag "-P --prod --production" help="Update only production dependencies." conflicts=--dev
     flag "-w --workspace" help="Update dependencies in the current workspace package."
-    flag --depth help="Dependency traversal depth." {
+    flag --depth help="How far below the project to update." {
         long_help #"""
-Dependency traversal depth.
+How far below the project to update.
 
-Parsed for pnpm compatibility but ignored: aube only ever refreshes direct deps (pnpm's `--depth 0` default). Setting the flag emits a one-line warning pointing at `rm aube-lock.yaml && aube install` for the `--depth Infinity` case.
+`0` updates direct dependencies alone, `1` theirs as well, and so on. The default, `Infinity`, updates the whole tree.
 """#
         arg <DEPTH>
     }

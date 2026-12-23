@@ -76,13 +76,12 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
         // NOT pass it to the resolver as existing — that is what makes this
         // "dedupe" instead of "install": the resolver won't reuse stale pins.
         let existing = if per_project {
-            install::parse_member_lockfile_with_kind(&cwd, importer, project).map(
-                |(mut graph, kind)| {
+            install::parse_member_lockfile_with_kind(&cwd, importer, project, Default::default())
+                .map(|(mut graph, kind)| {
                     let deps = graph.importers.remove(".").unwrap_or_default();
                     graph.importers.insert(importer.clone(), deps);
                     (graph, kind)
-                },
-            )
+                })
         } else {
             aube_lockfile::parse_lockfile_with_kind(&cwd, &manifest)
         }

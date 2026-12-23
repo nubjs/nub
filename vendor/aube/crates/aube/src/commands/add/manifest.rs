@@ -1,5 +1,5 @@
 use super::AddArgs;
-use super::request::{Request, is_from_registry, place};
+use super::request::{NamedRegistry, Project, Request, is_from_registry, place};
 use super::spec::{ParsedPkgSpec, local_path, parse_pkg_spec};
 use crate::commands::catalogs::{
     CatalogRewrite, CatalogUpsert, decide_add_rewrite, range_compatible,
@@ -202,16 +202,6 @@ pub(super) async fn update_manifest_for_add(
     // decides whether a newly-added dep that already lives in the
     // default workspace catalog gets rewritten to `catalog:` (see
     // `commands::catalogs::decide_add_rewrite`).
-    //
-    // The two settings the workspace yaml owns end-to-end
-    // (`linkWorkspacePackages`, `saveWorkspaceProtocol`) read from
-    // the workspace yaml root so a sub-project's `aube add` honors
-    // the workspace-wide policy declared in
-    // `pnpm-workspace.yaml`/`aube-workspace.yaml`. Everything else
-    // (`tag`, `savePrefix`, `catalogMode`) reads from the project's
-    // own dir so a sub-project's `.npmrc` still wins — switching the
-    // entire context to the workspace root would silently drop those
-    // overrides, since `load_npmrc_entries` doesn't walk up.
     let (
         default_tag,
         default_prefix,
@@ -220,7 +210,10 @@ pub(super) async fn update_manifest_for_add(
         registry_supports_time,
         cache_dir,
         save_types,
+        link_workspace_packages,
+        save_workspace_protocol_setting,
         lowest_direct,
+        plain_ranges,
     ) = crate::commands::with_settings_ctx_and_cli(cwd, &opts.setting_overrides, |ctx| {
         let tag = aube_settings::resolved::tag(ctx);
         // `--save-exact` (CLI) OR a resolved `.npmrc`/env `save-exact=true`
@@ -269,34 +262,13 @@ pub(super) async fn update_manifest_for_add(
             registry_supports_time_field,
             cache_dir,
             save_types,
-            lowest_direct,
-        )
-    });
-    let workspace_settings_cwd = crate::dirs::find_workspace_yaml_root(cwd)
-        .or_else(|| crate::dirs::find_workspace_root(cwd))
-        .unwrap_or_else(|| cwd.to_path_buf());
-    let (
-        link_workspace_packages,
-        save_workspace_protocol_setting,
-        root_catalog_mode,
-        root_save_types,
-    ) = crate::commands::with_settings_ctx(&workspace_settings_cwd, |ctx| {
-        (
             aube_settings::resolved::link_workspace_packages(ctx),
             aube_settings::resolved::save_workspace_protocol(ctx),
-            aube_settings::resolved::catalog_mode(ctx),
-            aube_settings::resolved::save_types(ctx),
+            lowest_direct,
+            crate::commands::plain_ranges(ctx),
         )
     });
-    // The workspace yaml is read from the root, so a value set there has to
-    // reach a member; the member's own setting wins only when it turns it on.
-    // The flags beat both.
-    let save_types = opts.save_types.unwrap_or(save_types || root_save_types);
-    let catalog_mode = if matches!(catalog_mode, CatalogMode::Manual) {
-        root_catalog_mode
-    } else {
-        catalog_mode
-    };
+    let save_types = opts.save_types.unwrap_or(save_types);
     // Load the workspace catalog map up front — the resolver needs it
     // later, but `catalogMode` consults the default catalog while we
     // build the specifier below. Pass the same map to the resolver to
@@ -316,11 +288,23 @@ pub(super) async fn update_manifest_for_add(
     // Parse all specs and fetch packuments concurrently.
     let client =
         std::sync::Arc::new(crate::commands::make_client(cwd).with_network_mode(opts.network_mode));
+    let named_registries = crate::commands::discover_named_registries(cwd);
+    let lockfile_kind =
+        crate::commands::lockfile_kind_for_write(&crate::commands::lockfile_project_dir(cwd))?;
+    let project = Project {
+        named_registries: &named_registries,
+        manifest: &manifest,
+        catalogs: &workspace_catalogs,
+        links_directories: crate::commands::install::links_bare_directories(Some(lockfile_kind)),
+    };
     let mut parsed: Vec<_> = packages
         .iter()
         .map(|s| {
-            let mut request = Request::new(&manifest, s, &opts)?;
+            let mut request = Request::new(&project, s, &opts)?;
             let spec = &mut request.spec;
+            if let Some(named) = &request.named {
+                client.record_named_route(spec.name.clone(), named.url.clone());
+            }
             // Replace the implicit default tag with the configured one
             // so that `aube add lodash` respects `tag=next` in .npmrc.
             // Only applies when the user didn't write an explicit version
@@ -347,13 +331,20 @@ pub(super) async fn update_manifest_for_add(
     // workspace before falling back to the registry. Build the
     // (name → version) map once for this invocation and tag any
     // matching specs so the packument-fetch loop skips them and the
-    // manifest-write path branches into the workspace formatter.
-    if !matches!(
-        link_workspace_packages,
-        aube_settings::resolved::LinkWorkspacePackages::False
-    ) || matches!(opts.workspace_protocol_override, Some(true))
+    // manifest-write path branches into the workspace formatter. npm always
+    // looks there first, and saves a plain range.
+    let workspace_versions = collect_workspace_versions(cwd);
+    let links_plain_ranges = plain_ranges.link(false);
+    let as_npm = convention == AddConvention::Npm
+        && links_plain_ranges
+        && !matches!(opts.workspace_protocol_override, Some(true));
+    if as_npm
+        || !matches!(
+            link_workspace_packages,
+            aube_settings::resolved::LinkWorkspacePackages::False
+        )
+        || matches!(opts.workspace_protocol_override, Some(true))
     {
-        let workspace_versions = collect_workspace_versions(cwd);
         for request in &mut parsed {
             let spec = &mut request.spec;
             if request.kept.is_some() || spec.linked_workspace_version.is_some() {
@@ -374,6 +365,7 @@ pub(super) async fn update_manifest_for_add(
                 || spec.git_spec.is_some()
                 || spec.local_spec.is_some()
                 || spec.jsr_name.is_some()
+                || request.named.is_some()
                 || spec.alias.is_some()
             {
                 continue;
@@ -381,6 +373,7 @@ pub(super) async fn update_manifest_for_add(
             let Some(version) = workspace_versions.get(&spec.name) else {
                 continue;
             };
+            let version = version.as_deref().unwrap_or("0.0.0");
             // When the user typed an explicit range
             // (`aube add pkg@^1.2.0`), the sibling's version must
             // satisfy it — otherwise we'd silently link an
@@ -390,7 +383,14 @@ pub(super) async fn update_manifest_for_add(
             // a workspace mismatch). Bare adds (no `@<range>`) carry
             // `range = "latest"` from the parser; the implicit
             // dist-tag never blocks a workspace match.
-            if spec.has_explicit_range
+            if as_npm && spec.has_explicit_range {
+                // A tag is the registry's.
+                if !matches!(spec.range.as_str(), "" | "*")
+                    && !specifier::admits(&spec.range, version)
+                {
+                    continue;
+                }
+            } else if spec.has_explicit_range
                 && let (Ok(parsed_version), Ok(parsed_range)) = (
                     node_semver::Version::parse(version),
                     aube_semver::parse_range(&spec.range),
@@ -399,7 +399,7 @@ pub(super) async fn update_manifest_for_add(
             {
                 continue;
             }
-            spec.linked_workspace_version = Some(version.clone());
+            spec.linked_workspace_version = Some(version.to_string());
         }
     }
 
@@ -592,9 +592,20 @@ pub(super) async fn update_manifest_for_add(
         // pinned) or a registry-form specifier per the resolved
         // `saveWorkspaceProtocol` setting and the per-invocation
         // override; the resolver picks the local copy regardless of
-        // the form because it already prefers workspace siblings on
-        // bare semver ranges.
+        // the form, because the same setting links plain ranges.
         if let Some(version) = spec.linked_workspace_version.as_deref() {
+            if as_npm {
+                let asked = match spec.has_explicit_range {
+                    true => Asked::Range(&spec.range),
+                    false => Asked::Tag,
+                };
+                let saved = match workspace_versions.get(&spec.name) {
+                    Some(None) => "*".to_string(),
+                    _ => specifier::saved(convention, asked, None, version, &default_prefix),
+                };
+                save_verbatim(&mut manifest, pkg_name_for_manifest, &saved, &opts);
+                continue;
+            }
             apply_linked_workspace_to_manifest(
                 &mut manifest,
                 pkg_name_for_manifest,
@@ -751,6 +762,7 @@ pub(super) async fn update_manifest_for_add(
         // `npm:real@range` as typed, npm and pnpm without the prefix.
         let is_jsr = spec.jsr_name.is_some();
         let needs_npm_prefix = !is_jsr
+            && request.named.is_none()
             && (spec
                 .alias
                 .as_deref()
@@ -767,16 +779,20 @@ pub(super) async fn update_manifest_for_add(
                 &resolved_version,
                 &default_prefix,
             );
-            match spec.jsr_name.as_deref() {
-                // The manifest form leaves out the name when the key is the
-                // JSR name. Otherwise the resolver needs it to rebuild the
-                // npm-compat name on its next read.
-                Some(jsr_name) if pkg_name_for_manifest != jsr_name => {
-                    format!("jsr:{jsr_name}@{saved}")
+            if let Some(NamedRegistry { like, .. }) = &request.named {
+                specifier::with_range(like, &spec.name, &saved)
+            } else {
+                match spec.jsr_name.as_deref() {
+                    // The manifest form leaves out the name when the key is the
+                    // JSR name. Otherwise the resolver needs it to rebuild the
+                    // npm-compat name on its next read.
+                    Some(jsr_name) if pkg_name_for_manifest != jsr_name => {
+                        format!("jsr:{jsr_name}@{saved}")
+                    }
+                    Some(_) => format!("jsr:{saved}"),
+                    None if needs_npm_prefix => format!("npm:{}@{saved}", spec.name),
+                    None => saved,
                 }
-                Some(_) => format!("jsr:{saved}"),
-                None if needs_npm_prefix => format!("npm:{}@{saved}", spec.name),
-                None => saved,
             }
         };
         // `--save-catalog` / `--save-catalog-name` short-circuits the
@@ -788,6 +804,7 @@ pub(super) async fn update_manifest_for_add(
         // behavior on workspace deps).
         let exclude_from_catalog = needs_npm_prefix
             || is_jsr
+            || request.named.is_some()
             || aube_util::pkg::is_workspace_spec(&spec.range)
             || aube_util::pkg::is_catalog_spec(&spec.range);
         let (specifier, display_version) = if let Some(target) = opts.save_catalog.as_deref() {
@@ -813,7 +830,7 @@ pub(super) async fn update_manifest_for_add(
                 &spec.range,
                 spec.has_explicit_range,
                 &resolved_version,
-                needs_npm_prefix || is_jsr,
+                needs_npm_prefix || is_jsr || request.named.is_some(),
             ) {
                 CatalogRewrite::Manual => (manual_specifier, resolved_version.clone()),
                 CatalogRewrite::UseDefaultCatalog => {
@@ -866,7 +883,18 @@ pub(super) async fn update_manifest_for_add(
         );
 
         let range_is_typed = matches!((convention, asked), (AddConvention::Bun, Asked::Range(_)));
-        if request.kept.is_none() && !range_is_typed && !aube_util::pkg::is_catalog_spec(&specifier)
+        // The install links a member that meets the range.
+        let is_linked = !as_npm
+            && links_plain_ranges
+            && workspace_versions
+                .get(pkg_name_for_manifest)
+                .is_some_and(|version| {
+                    specifier::admits(&specifier, version.as_deref().unwrap_or("0.0.0"))
+                });
+        if request.kept.is_none()
+            && !range_is_typed
+            && !is_linked
+            && !aube_util::pkg::is_catalog_spec(&specifier)
         {
             picks.insert(pkg_name_for_manifest.to_string(), resolved_version);
         }
@@ -939,7 +967,9 @@ pub(super) async fn update_manifest_for_add(
         // `@types`. A package from the default registry is looked up wherever
         // the `@types` scope points.
         let registry = client.config_registry_for(&name);
-        if registry != default_registry && registry != client.config_registry_for(&types_name) {
+        if client.has_named_route(&name)
+            || registry != default_registry && registry != client.config_registry_for(&types_name)
+        {
             skipped(
                 &types_name,
                 format!("{name} and @types use different registries"),
@@ -1127,7 +1157,9 @@ fn apply_workspace_spec_to_manifest(
 /// every workspace package. Returns an empty map outside a workspace
 /// or when discovery fails — `aube add` falls back to the registry
 /// path in that case, so a partial workspace shouldn't error here.
-pub(super) fn collect_workspace_versions(cwd: &Path) -> std::collections::HashMap<String, String> {
+pub(super) fn collect_workspace_versions(
+    cwd: &Path,
+) -> std::collections::HashMap<String, Option<String>> {
     let workspace_root = match crate::dirs::find_workspace_yaml_root(cwd)
         .or_else(|| crate::dirs::find_workspace_root(cwd))
     {
@@ -1144,7 +1176,7 @@ pub(super) fn collect_workspace_versions(cwd: &Path) -> std::collections::HashMa
             continue;
         };
         if let Some(name) = pkg.name {
-            out.insert(name, pkg.version.unwrap_or_else(|| "0.0.0".to_string()));
+            out.insert(name, pkg.version);
         }
     }
     out
@@ -1214,8 +1246,8 @@ fn highest_admitted<'a>(versions: Option<&'a Vec<String>>, range: &str) -> Optio
 /// - rolling: `workspace:^` (or `~`/`*` per `savePrefix`)
 /// - true: `workspace:<prefix><version>` (e.g. `workspace:^1.2.3`)
 /// - false: `<prefix><version>` (e.g. `^1.2.3`) — the manifest looks
-///   like a registry dep but the resolver still links the local copy
-///   because aube prefers workspace siblings on bare semver ranges.
+///   like a registry dep but the resolver still links the local copy,
+///   because the same setting links plain ranges.
 ///
 /// Mirrors the duplicate-section scrub from the registry path so a
 /// follow-up `aube add` after a previous `--save-dev` add overwrites

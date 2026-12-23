@@ -87,16 +87,7 @@ fn find_workspace_root_uncached(start: &Path) -> Option<PathBuf> {
     aube_manifest::workspace::find_workspace_root(start)
 }
 
-/// Walk upward from `start` looking for the nearest ancestor that
-/// contains `aube-workspace.yaml` or `pnpm-workspace.yaml`. Unlike
-/// [`find_workspace_root`], this ignores `package.json#workspaces`
-/// because it feeds callers that specifically need the yaml file path
-/// (catalog loader, settings loader).
-pub fn find_workspace_yaml_root(start: &Path) -> Option<PathBuf> {
-    aube_util::path::project_ancestors(start)
-        .find(|dir| aube_manifest::workspace::workspace_yaml_existing(dir).is_some())
-        .map(Path::to_path_buf)
-}
+pub use aube_manifest::workspace::find_workspace_yaml_root;
 
 /// Return the nearest project root at or above the cached cwd.
 ///

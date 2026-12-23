@@ -10,6 +10,7 @@ use thiserror::Error;
 
 use super::startup;
 use super::version::{NodeVersion, VersionPin};
+use crate::tool_range::ToolRange;
 
 /// A resolved Node binary: its path on disk and its parsed version.
 /// `pin_source` records where the version was pinned (e.g. `.nvmrc`,
@@ -344,7 +345,7 @@ pub fn discover_node(cwd: &Path) -> Result<ResolvedNode, DiscoveryError> {
             let path_node = shell_path_node(Some(pin_source.clone()));
             if let Ok(node) = &path_node {
                 let node = node.clone();
-                if node.version.satisfies(&parsed_pin) {
+                if active_node_satisfies(&node.version, &pin_str, &parsed_pin, &pin_source) {
                     return Ok(node);
                 }
                 // PATH node doesn't satisfy — try nub's own download store, then nvm.
@@ -369,6 +370,18 @@ pub fn discover_node(cwd: &Path) -> Result<ResolvedNode, DiscoveryError> {
             }
         }
     }
+}
+
+/// Whether a Node that is already active meets the winning pin. `engines` states
+/// what the project runs on rather than which release to fetch, so npm and pnpm
+/// let a prerelease through there: on `27.0.0-nightly`, `>=20` is met. Every other
+/// source, `devEngines.runtime` included, is read as npm reads it, where a
+/// prerelease has to be named.
+fn active_node_satisfies(version: &NodeVersion, raw: &str, pin: &VersionPin, source: &str) -> bool {
+    version.satisfies(pin)
+        || (source == ENGINES_NODE_SOURCE
+            && !version.0.pre.is_empty()
+            && crate::tool_range::engines_admit(raw, &version.0))
 }
 
 /// A NON-SPAWNING, NON-NETWORKING, NON-PROVISIONING variant of [`discover_node`]
@@ -413,7 +426,7 @@ pub fn discover_node_cached(cwd: &Path) -> Option<ResolvedNode> {
             let parsed_pin = concretize_alias(parsed_pin, &pin_str);
             // PATH node, version from cache only — and only if it satisfies the pin.
             if let Some(node) = shell_path_node_cached(Some(pin_source.clone())) {
-                if node.version.satisfies(&parsed_pin) {
+                if active_node_satisfies(&node.version, &pin_str, &parsed_pin, &pin_source) {
                     return Some(node);
                 }
             }
@@ -509,9 +522,9 @@ pub fn discover_or_provision_node(cwd: &Path) -> Result<ResolvedNode, DiscoveryE
                 // A devEngines.runtime / engines.node semver range resolves to
                 // the newest published version satisfying it that starts here
                 // (node-version-management.md §Resolution order).
-                VersionPin::Range(alternatives) => {
+                VersionPin::Range(range) => {
                     use crate::version_management::node_index;
-                    let resolve = |index: &[_]| node_index::resolve_range(alternatives, index);
+                    let resolve = |index: &[_]| node_index::resolve_range(range, index);
                     let choice =
                         node_index::newest_that_starts(&index, startup::lacked_library, resolve);
                     choice.map(|choice| {
@@ -629,8 +642,8 @@ pub(crate) fn why_it_cannot_start(version: &NodeVersion, bin: &Path) -> Option<S
     Some(format_cannot_start(&format!("Node {version}"), &failure))
 }
 
-/// The highest SUPPORTED version in nub's store, ignoring any pin (`*` satisfies
-/// every version). Backs the unpinned store-first path. Sub-floor cached versions
+/// The highest SUPPORTED version in nub's store, ignoring any pin (`*` admits
+/// every release). Backs the unpinned store-first path. Sub-floor cached versions
 /// (e.g. a leftover `nub node pin 16` the user later unpinned) are filtered out so
 /// an unpinned run falls through to downloading `latest` instead of dead-ending on
 /// `Unsupported`. The filter runs before selection: the 19.x / 20.0–20.5 gap sorts
@@ -644,7 +657,7 @@ fn highest_store_node_in(
 ) -> Option<ResolvedNode> {
     nub_store_node_in(
         store,
-        &VersionPin::Range(vec![semver::VersionReq::STAR]),
+        &VersionPin::Range(ToolRange::parse("*").expect("a valid range")),
         |candidate| candidate.version.is_supported() && can_start(candidate),
     )
     .map(|node| ResolvedNode {
@@ -1238,7 +1251,7 @@ pub fn engines_disagreement_warning(cwd: &Path, node: &ResolvedNode) -> Option<S
         // the chain could honor must not be silently un-comparable here.
         && let Ok(pin) = VersionPin::parse_allowing_ranges(&range)
         && !matches!(pin, VersionPin::Alias(_))
-        && !node.version.satisfies(&pin)
+        && !active_node_satisfies(&node.version, &range, &pin, &engines_source)
     {
         warnings.push(format!(
             "Warning: Node {} is pinned via {pin_source}, but {engines_source} requires \

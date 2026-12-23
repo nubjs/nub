@@ -155,6 +155,9 @@ pub(super) async fn rebuild_project(
         for warning in warnings {
             eprintln!("warn: {warning}");
         }
+        for warning in aube_manifest::workspace::unenforced_settings(settings_ctx.workspace_yaml) {
+            eprintln!("warn: {warning}");
+        }
 
         // The generated accessor already reads `nodeLinker` from
         // `raw_workspace`, which is the same map `workspace.node_linker`
@@ -320,7 +323,9 @@ pub(super) async fn rebuild_project(
                         // `rebuild` means "run scripts again"; readonly
                         // cache may not write, but it must not restore and
                         // skip the script work either.
-                        if aube_settings::resolved::side_effects_cache_readonly(&settings_ctx) {
+                        if super::install::settings::resolve_side_effects_cache_readonly(
+                            &settings_ctx,
+                        ) {
                             super::install::SideEffectsCacheConfig::RunAgain {
                                 node_version: node_version.as_deref(),
                             }

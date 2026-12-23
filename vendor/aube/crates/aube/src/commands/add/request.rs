@@ -2,12 +2,22 @@
 //! which may have the dependency already.
 
 use super::manifest::AddManifestOptions;
-use super::spec::{ParsedPkgSpec, parse_pkg_spec};
-use crate::commands::specifier;
+use super::spec::{ParsedPkgSpec, parse_pkg_spec_with};
+use crate::commands::{CatalogMap, specifier};
 use aube_lockfile::DepType;
 use aube_manifest::PackageJson;
 use aube_util::AddConvention;
+use std::collections::BTreeMap;
 use std::path::Path;
+
+/// What a project says about the packages it is given by name.
+pub(super) struct Project<'a> {
+    pub(super) manifest: &'a PackageJson,
+    pub(super) catalogs: &'a CatalogMap,
+    pub(super) named_registries: &'a BTreeMap<String, String>,
+    /// See [`parse_pkg_spec_with`].
+    pub(super) links_directories: bool,
+}
 
 /// One package of the command, as one project takes it.
 pub(super) struct Request {
@@ -20,22 +30,34 @@ pub(super) struct Request {
     pub(super) declared: Option<String>,
     /// Whether the range is the one the rest of the workspace declares.
     pub(super) agreed: bool,
+    /// Set for a package of one of the project's `namedRegistries`, which is then
+    /// the only one to be asked for it.
+    pub(super) named: Option<NamedRegistry>,
+}
+
+pub(super) struct NamedRegistry {
+    pub(super) url: String,
+    /// The declaration that names it, `work:^1.0.0` or `work:tool@^1.0.0`. The one
+    /// to be saved differs in its range alone.
+    pub(super) like: String,
 }
 
 impl Request {
     pub(super) fn new(
-        manifest: &PackageJson,
+        project: &Project,
         typed: &str,
         opts: &AddManifestOptions,
     ) -> miette::Result<Self> {
         let mut request = Self {
             text: typed.to_string(),
-            spec: parse_pkg_spec(typed)?,
+            spec: parse_pkg_spec_with(typed, project.links_directories)?,
             kept: None,
             declared: None,
             agreed: false,
+            named: None,
         };
         let key = request.key().to_string();
+        let manifest = project.manifest;
         let declared = match opts.convention {
             AddConvention::Pnpm => declared(manifest, &key),
             // npm looks only where it saves the package, so `add -D` takes the
@@ -51,26 +73,74 @@ impl Request {
             },
             AddConvention::Bun => None,
         };
-        let Some(declared) = declared else {
-            return Ok(request);
-        };
-        let from_registry = is_from_registry(declared);
-        let range = specifier::range_of(declared);
-        if typed == key {
+        if typed == key
+            && let Some(declared) = declared
+        {
+            let from_registry = is_from_registry(declared);
             if opts.convention == AddConvention::Pnpm || !from_registry {
                 request.kept = Some(declared.clone());
             }
             // An empty range asks for what the name alone does.
             if from_registry && !declared.is_empty() {
                 request.text = format!("{key}@{declared}");
-                request.spec = parse_pkg_spec(&request.text)?;
+                request.spec = parse_pkg_spec_with(&request.text, project.links_directories)?;
             }
-        } else if aube_semver::parse_range(range).is_ok()
+        }
+        request.route(project, typed, &key, declared.map(String::as_str));
+        if typed != key
+            && let Some(declared) = declared
+            && let range = specifier::range_of(declared)
+            && aube_semver::parse_range(range).is_ok()
             && specifier::real_name(&key, declared) == request.spec.name
         {
             request.declared = Some(range.to_string());
         }
         Ok(request)
+    }
+
+    /// Find the registry the package comes from: the one that the command names, or
+    /// else the project's entry or its default catalog's. The default registry can
+    /// have another package of that name.
+    fn route(&mut self, project: &Project, typed: &str, key: &str, declared: Option<&str>) {
+        let parse = |spec: &str| {
+            aube_resolver::parse_named_registry_spec(spec, key, project.named_registries)
+        };
+        let has = declared.unwrap_or("catalog:");
+        let has = match has.strip_prefix("catalog:") {
+            Some(catalog) => {
+                let catalog = Some(catalog).filter(|it| !it.is_empty());
+                let entries = project.catalogs.get(catalog.unwrap_or("default"));
+                entries.and_then(|it| it.get(key)).map(String::as_str)
+            }
+            None => declared,
+        };
+        let (like, wanted) = if parse(&self.spec.range).is_some() {
+            (self.spec.range.clone(), self.spec.range.clone())
+        } else if let Some(like) = has.filter(|spec| parse(spec).is_some())
+            && let Some(asked) = typed.strip_prefix(key)
+            && !asked.contains([':', '/'])
+        {
+            let wanted = if asked.is_empty() {
+                self.kept.get_or_insert_with(|| "catalog:".to_string());
+                like.to_string()
+            } else {
+                let name = specifier::real_name(key, like);
+                specifier::with_range(like, name, &self.spec.range)
+            };
+            (like.to_string(), wanted)
+        } else {
+            return;
+        };
+        let Some((url, package, range)) = parse(&wanted) else {
+            return;
+        };
+        if let Some(package) = package {
+            self.spec.alias = Some(key.to_string());
+            self.spec.name = package;
+        }
+        self.spec.range = range;
+        self.spec.has_explicit_range = true;
+        self.named = Some(NamedRegistry { url, like });
     }
 
     /// The name the package has in `package.json`.
@@ -79,14 +149,15 @@ impl Request {
     }
 }
 
-/// Whether `specifier` is a version, range or tag, behind an `npm:` alias or
-/// not. The others name a folder, a repository, a URL or a protocol.
+/// Whether `specifier` is a version, range or tag, behind an `npm:` alias or the
+/// name of a registry or not. The others name a folder, a repository or a URL.
 pub(super) fn is_from_registry(specifier: &str) -> bool {
     !specifier::range_of(specifier).contains([':', '/'])
 }
 
 /// The specs in `packages` that some project of `dirs` doesn't have as it is, so
-/// their names are worth a check.
+/// their names are worth a check. What npmjs and OSV say about a name is not
+/// about the package of a named registry that shares it.
 pub(super) fn new_to_some<'a>(
     dirs: impl IntoIterator<Item = &'a Path>,
     packages: &[String],
@@ -94,13 +165,20 @@ pub(super) fn new_to_some<'a>(
 ) -> miette::Result<Vec<String>> {
     let mut specs = Vec::new();
     for dir in dirs {
-        let manifest = crate::commands::load_manifest(&dir.join("package.json"))?;
+        let project = Project {
+            manifest: &crate::commands::load_manifest(&dir.join("package.json"))?,
+            catalogs: &crate::commands::load_workspace_catalogs(dir)?,
+            named_registries: &crate::commands::discover_named_registries(dir),
+            // What a path is saved as says nothing about a name.
+            links_directories: true,
+        };
         for typed in packages {
             // A spec that doesn't parse fails when it is added.
-            let Ok(request) = Request::new(&manifest, typed, opts) else {
+            let Ok(request) = Request::new(&project, typed, opts) else {
                 continue;
             };
-            if request.kept.is_none() && !specs.contains(&request.text) {
+            let known = request.kept.is_some() || request.named.is_some();
+            if !known && !specs.contains(&request.text) {
                 specs.push(request.text);
             }
         }
@@ -145,9 +223,16 @@ impl Placement {
     /// A `--save-*` flag names the section. Without one a dependency stays where
     /// the project has it, and a new one goes to `dependencies`.
     fn of(manifest: &PackageJson, name: &str, opts: &AddManifestOptions) -> Self {
-        // `--save-peer` saves a dev dependency too, as in pnpm, so that the
-        // project itself installs the package.
-        let flagged = if opts.save_dev || opts.save_peer {
+        let section = section_of(manifest, name);
+        if opts.save_peer {
+            // pnpm saves a dev dependency too, for the project itself.
+            let dev = opts.convention != AddConvention::Npm || section == Some(DepType::Dev);
+            return Self {
+                section: dev.then_some(DepType::Dev),
+                peer: true,
+            };
+        }
+        let flagged = if opts.save_dev {
             Some(DepType::Dev)
         } else if opts.save_optional {
             Some(DepType::Optional)
@@ -157,10 +242,9 @@ impl Placement {
         if flagged.is_some() {
             return Self {
                 section: flagged,
-                peer: opts.save_peer,
+                peer: false,
             };
         }
-        let section = section_of(manifest, name);
         let is_peer = manifest.peer_dependencies.contains_key(name);
         let updates_peer = match section {
             None => true,
@@ -190,10 +274,10 @@ pub(super) fn place(
             .peer_dependencies
             .insert(name.to_string(), specifier.clone());
     }
-    let Some(section) = section else { return };
     manifest.dependencies.remove(name);
     manifest.dev_dependencies.remove(name);
     manifest.optional_dependencies.remove(name);
+    let Some(section) = section else { return };
     match section {
         DepType::Production => &mut manifest.dependencies,
         DepType::Dev => &mut manifest.dev_dependencies,
@@ -232,6 +316,16 @@ mod tests {
         }
     }
 
+    fn request(manifest: &PackageJson, typed: &str, opts: &AddManifestOptions) -> Request {
+        let project = Project {
+            manifest,
+            catalogs: &CatalogMap::new(),
+            named_registries: &BTreeMap::new(),
+            links_directories: true,
+        };
+        Request::new(&project, typed, opts).unwrap()
+    }
+
     #[test]
     fn npm_goes_by_the_range_of_the_section_it_saves_to() {
         for (had, flag, looked_up) in [
@@ -242,7 +336,7 @@ mod tests {
             ("D", "d", "x"),
             ("O", "d", "x@^2.0.0"),
         ] {
-            let request = Request::new(&manifest(had), "x", &options(flag, Npm)).unwrap();
+            let request = request(&manifest(had), "x", &options(flag, Npm));
             assert_eq!(request.text, looked_up, "{had:?}, flag {flag:?}");
         }
     }
@@ -293,6 +387,9 @@ mod tests {
             (Pnpm, "D", "O", "O", ""),
             (Pnpm, "D", "P", "DP", ""),
             (Pnpm, "d", "P", "DP", ""),
+            (Npm, "", "P", "P", ""),
+            (Npm, "d", "P", "P", ""),
+            (Npm, "D", "P", "DP", ""),
             (Pnpm, "D", "d", "d", ""),
             (Pnpm, "OP", "d", "d", "P"),
         ] {

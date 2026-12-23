@@ -612,9 +612,12 @@ async fn facade_install_preserves_non_utf8_storage_paths() {
 async fn facade_adds_local_package_to_workspace_member() {
     initialize_test_host();
     let (workspace, app) = workspace_fixture();
+    // A host may name the project by a relative path. There is none to another drive.
+    let here = std::env::current_dir().unwrap();
+    let project = pathdiff::diff_paths(app.canonicalize().unwrap(), here).unwrap_or(app.clone());
 
     aube::embed::add(
-        &app,
+        &project,
         &["library@workspace:*".to_string()],
         aube::embed::AddToProjectOptions {
             save_dev: true,
