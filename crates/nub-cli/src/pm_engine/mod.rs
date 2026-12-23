@@ -2807,6 +2807,11 @@ pub(crate) fn ensure_engine_config_policy() {
     }
 }
 
+/// [`ensure_engine_config_policy`] for a global install, which no project shapes.
+pub(crate) fn apply_global_config_policy() {
+    apply_engine_config_policy_for(SessionTarget::Global);
+}
+
 /// The context half of [`engine_brand_preflight`]: registers the identity and
 /// sets the config-surface fields of the engine context for the cwd's project.
 /// Returns the surface for the caller's warnings.

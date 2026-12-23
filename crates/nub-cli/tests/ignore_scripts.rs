@@ -6,6 +6,8 @@ use std::path::PathBuf;
 use std::process::Command;
 
 const OFF: &str = "ignore-scripts=true\n";
+#[cfg(unix)]
+const PNPM_11: &str = r#"{"name":"other","packageManager":"pnpm@11.28.10"}"#;
 const ALL: [&str; 3] = ["preinstall", "build", "postinstall"];
 const NONE: [&str; 0] = [];
 
@@ -181,6 +183,13 @@ fn a_pinned_release_that_reads_only_the_flag_is_handed_it() {
     assert_eq!(
         handed("0.11.5", &lifted, &[], &global),
         "update -g --ignore-scripts"
+    );
+    // pnpm 11 reads no such key from `.npmrc`, which is its own project's rule.
+    let pnpm = [user[0], ("pnpm/package.json", PNPM_11)];
+    let line = ["update", "-g", "--dir", "../pnpm"];
+    assert_eq!(
+        handed("0.11.5", &pnpm, &[], &line),
+        "update -g --dir ../pnpm --ignore-scripts"
     );
     // The command line outranks the setting.
     let lifted = ["install", "--ignore-scripts=false"];

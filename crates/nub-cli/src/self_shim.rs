@@ -299,7 +299,11 @@ fn scripts_off(request: &Request, cwd_override: Option<&Path>) -> bool {
     for dir in [cwd_override, request.dir.as_deref()].into_iter().flatten() {
         let _ = std::env::set_current_dir(dir);
     }
-    crate::pm_engine::ensure_engine_config_policy();
+    if request.global {
+        crate::pm_engine::apply_global_config_policy();
+    } else {
+        crate::pm_engine::ensure_engine_config_policy();
+    }
     let cwd = effective_cwd(None);
     let off = aube::commands::lifecycle_scripts_off(&cwd, request.global, request.ignore_scripts);
     if let Ok(original) = original {
