@@ -123,7 +123,6 @@ const NOT_READ: &[(&str, &[&str])] = &[
             "remoteSideEffectsCache",
             "runtime",
             "skills",
-            "skipManifestObfuscation",
             "storeIndexFormat",
             "syncInjectedDepsAfterScripts",
             "tagVersionPrefix",

@@ -156,7 +156,8 @@ pub async fn run(
         let config = super::load_npm_config(&source);
         let policy = super::resolve_fetch_policy(&source);
         let client = RegistryClient::from_config_with_policy(config.clone(), policy);
-        let outcome = publish_one(&source, &config, &client, &args, false).await?;
+        let tag = default_tag(&source);
+        let outcome = publish_one(&source, &config, &tag, &client, &args, false).await?;
         emit_outcome(&outcome, args.json)?;
         return Ok(());
     }
@@ -179,7 +180,9 @@ pub async fn run(
             .await
             .into_diagnostic()
             .wrap_err_with(|| format!("publish tarball task failed for {}", source.display()))??;
-    let outcome = publish_tarball(archive, manifest, &source, &config, &client, &args).await?;
+    let tag = default_tag(&config_root);
+    let outcome =
+        publish_tarball(archive, manifest, &source, &config, &tag, &client, &args).await?;
     emit_outcome(&outcome, args.json)?;
     Ok(())
 }
@@ -320,6 +323,7 @@ async fn run_recursive(
     // per-package load would silently miss them and every package in
     // the fanout would 401/403 on read or "no auth token" on write.
     let config = super::load_npm_config(source_root);
+    let tag = default_tag(source_root);
     let policy = super::resolve_fetch_policy(source_root);
     let client = RegistryClient::from_config_with_policy(config.clone(), policy);
 
@@ -329,7 +333,7 @@ async fn run_recursive(
         // Each package carries its own display label for error attribution
         // — workspace folder names are usually more stable than package
         // names under refactors, so we lean on the path.
-        match publish_one(pkg_dir, &config, &client, args, true).await {
+        match publish_one(pkg_dir, &config, &tag, &client, args, true).await {
             Ok(outcome) => outcomes.push(outcome),
             Err(e) => failures.push((pkg_dir.display().to_string(), e)),
         }
@@ -422,11 +426,12 @@ enum PublishStatus {
 
 /// Publish a single package rooted at `pkg_dir`. All registry work
 /// lives here so `run` and `run_recursive` share one code path. `config`
-/// is loaded once at the workspace root by the caller so every package
-/// in a fanout sees the same auth/scoped-registry view.
+/// and `default_tag` are loaded once at the workspace root by the caller so
+/// every package in a fanout sees the same settings.
 async fn publish_one(
     pkg_dir: &Path,
     config: &NpmConfig,
+    default_tag: &str,
     client: &RegistryClient,
     args: &PublishArgs,
     fanout: bool,
@@ -439,11 +444,11 @@ async fn publish_one(
     let manifest = PackageJson::from_path(&pkg_dir.join("package.json"))
         .map_err(miette::Report::new)
         .wrap_err_with(|| format!("failed to read {}/package.json", pkg_dir.display()))?;
-    let initial_target = resolve_publish_target(&manifest, pkg_dir, config, args)?;
+    let initial_target = resolve_publish_target(&manifest, pkg_dir, config, default_tag, args)?;
     // The folder that is packed can have a `package.json` that names another
     // registry, which this version may not be on. That one is asked after the hooks.
     let goes_elsewhere = super::pack::published_manifest(pkg_dir)
-        .and_then(|packed| resolve_publish_target(&packed, pkg_dir, config, args))
+        .and_then(|packed| resolve_publish_target(&packed, pkg_dir, config, default_tag, args))
         .is_ok_and(|packed| {
             packed.name != initial_target.name || packed.registry_url != initial_target.registry_url
         });
@@ -472,7 +477,7 @@ async fn publish_one(
     let project = super::pack::read_root_manifest(pkg_dir)?;
     let packed_dir = super::pack::packed_dir(pkg_dir)?;
     let manifest = super::pack::published_manifest(pkg_dir)?;
-    let target = resolve_publish_target(&manifest, &packed_dir, config, args)?;
+    let target = resolve_publish_target(&manifest, &packed_dir, config, default_tag, args)?;
 
     // Pre-flight: ask the registry whether `name@version` is already
     // there. In fanout mode a hit is a silent skip (so `-r publish` is
@@ -514,10 +519,11 @@ async fn publish_tarball(
     manifest: PackageJson,
     tarball_path: &Path,
     config: &NpmConfig,
+    default_tag: &str,
     client: &RegistryClient,
     args: &PublishArgs,
 ) -> miette::Result<PublishOutcome> {
-    let target = resolve_publish_target(&manifest, tarball_path, config, args)?;
+    let target = resolve_publish_target(&manifest, tarball_path, config, default_tag, args)?;
     if !args.dry_run
         && !args.force
         && version_on_registry(client, &target.registry_url, &target.name, &target.version).await
@@ -664,10 +670,16 @@ fn normalize_archive_for_publish(archive: &mut BuiltArchive) {
     archive.filename = tarball_filename(&archive.name, &archive.version);
 }
 
+/// The `tag` setting, `latest` unless the project or the user has one.
+fn default_tag(root: &Path) -> String {
+    super::with_settings_ctx(root, aube_settings::resolved::tag)
+}
+
 fn resolve_publish_target(
     manifest: &PackageJson,
     pkg_dir: &Path,
     config: &NpmConfig,
+    default_tag: &str,
     args: &PublishArgs,
 ) -> miette::Result<PublishTarget> {
     let name = published_name(manifest)
@@ -700,7 +712,7 @@ fn resolve_publish_target(
                 .and_then(|config| config.get("tag"))
                 .and_then(|value| value.as_str())
         })
-        .unwrap_or("latest")
+        .unwrap_or(default_tag)
         .to_string();
 
     Ok(PublishTarget {

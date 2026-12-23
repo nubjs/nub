@@ -3389,35 +3389,13 @@ impl<'a> ResolveDriver<'a> {
         // as the JSR-facing identity and stash the npm-compat
         // name in `real_name`. Only registry IO should see
         // `@jsr/...`.
-        if let Some(rest) = task.range.strip_prefix("jsr:") {
-            let (jsr_name_raw, jsr_range) = if let Some(body) = rest.strip_prefix('@') {
-                match body.rfind('@') {
-                    Some(rel_at) => {
-                        // Indices are relative to `body`; add 1
-                        // for the `@` we just stripped so we
-                        // can slice against the original `rest`.
-                        let at_idx = rel_at + 1;
-                        (rest[..at_idx].to_string(), rest[at_idx + 1..].to_string())
-                    }
-                    None => (rest.to_string(), "latest".to_string()),
-                }
-            } else {
-                // Bare range form — the manifest key carries the
-                // JSR name (e.g. `"@std/collections": "jsr:^1"`).
-                (task.name.clone(), rest.to_string())
-            };
-            let Some(npm_name) = aube_registry::jsr::jsr_to_npm_name(&jsr_name_raw) else {
-                return Err(Error::Registry(
-                    task.name.clone(),
-                    format!(
-                        "invalid jsr: spec `{}` — expected `jsr:@scope/name[@range]`",
-                        task.range,
-                    ),
-                ));
-            };
-            tracing::trace!("jsr: {} -> {}@{}", task.name, npm_name, jsr_range);
-            task.real_name = Some(npm_name);
-            task.range = jsr_range;
+        let jsr = aube_registry::jsr::parse_jsr_spec(&task.name, &task.range)
+            .map_err(|reason| Error::Registry(task.name.clone(), reason))?;
+        if let Some(jsr) = jsr {
+            let range = jsr.range.unwrap_or("latest").to_string();
+            tracing::trace!("jsr: {} -> {}@{}", task.name, jsr.npm_name, range);
+            task.real_name = Some(jsr.npm_name);
+            task.range = range;
         }
 
         // Named-registry protocol (pnpm `namedRegistries`), run LAST so a
