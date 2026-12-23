@@ -553,6 +553,37 @@ fn rebuild_and_ignored_builds_honor_a_workspace_members_approval() {
 }
 
 #[test]
+fn ignored_builds_reads_what_an_earlier_release_saved_of_a_git_package() {
+    // The install state named a clone by the address in the lockfile, without
+    // the `git+` that approvals are written with.
+    let _guard = e2e_lock();
+    let sbx = Sandbox::new();
+    let repo = "https://git.example.com/acme/dep.git";
+    let sha = "0123456789012345678901234567890123456789";
+    sbx.write_manifest(&format!(
+        r#"{{"name":"e2e-saved-git-build","version":"0.0.0","dependencies":{{"dep":"git+{repo}"}}}}"#
+    ));
+    sbx.write_file(
+        "aube-lock.yaml",
+        &format!(
+            "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      dep:\n        specifier: git+{repo}\n        version: {repo}#{sha}\n\npackages:\n\n  dep@{repo}#{sha}:\n    resolution: {{commit: {sha}, repo: {repo}, type: git}}\n\nsnapshots:\n\n  dep@{repo}#{sha}: {{}}\n"
+        ),
+    );
+    sbx.write_file(
+        "node_modules/.aube-state/state.json",
+        &format!(
+            r#"{{"lockfile_hash":"","package_json_hashes":{{}},"aube_version":"0.0.0","unreviewed_builds":["dep@{repo}#{sha}"]}}"#
+        ),
+    );
+
+    sbx.cmd()
+        .arg("ignored-builds")
+        .assert()
+        .success()
+        .stdout(predicates::str::contains(format!("dep@git+{repo}#{sha}")));
+}
+
+#[test]
 fn remove_runs_postuninstall_before_reporting_an_unapproved_build() {
     // pnpm 12 runs `postuninstall` inside a remove's install and raises
     // `ERR_PNPM_IGNORED_BUILDS` only after it.

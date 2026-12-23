@@ -183,6 +183,13 @@ pub fn classic_range<'a>(range: &'a str, dir: &str, root: &Path) -> Cow<'a, str>
     Cow::Owned(format!("{protocol}{dot}{relative}"))
 }
 
+/// Whether `version` is what Yarn writes for a folder it links to, whose own
+/// version it leaves out: `0.0.0` in a v1 lockfile, `0.0.0-use.local` in Berry's.
+pub(super) fn stands_in_for_a_version(source: Option<&crate::LocalSource>, version: &str) -> bool {
+    use crate::LocalSource::{Link, Portal};
+    matches!(source, Some(Link(_) | Portal(_))) && matches!(version, "0.0.0" | "0.0.0-use.local")
+}
+
 /// The package standing for a workspace that a published package depends on.
 /// It carries no version of its own: the tree links to the folder.
 pub(super) fn workspace_link_package(name: &str, dir: &Path) -> crate::LockedPackage {
@@ -190,6 +197,7 @@ pub(super) fn workspace_link_package(name: &str, dir: &Path) -> crate::LockedPac
     crate::LockedPackage {
         name: name.to_string(),
         version: "0.0.0".to_string(),
+        version_unrecorded: true,
         dep_path: source.dep_path(name),
         local_source: Some(source),
         ..Default::default()

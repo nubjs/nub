@@ -266,29 +266,21 @@ pub(super) fn checkout_build_allowed(
     let policy = policy.unwrap_or(&deny_all);
     let name = manifest.name.as_deref().unwrap_or("");
     let source = local.specifier();
-    let repository_key = local.git_repository_approval_key(name);
-    let source_keys = local.source_approval_keys(name);
-    let decisions: Vec<_> = source_keys
-        .iter()
-        .map(|key| {
-            policy.decide_package_with_git_repository(
-                name,
-                &source,
-                Some(key),
-                repository_key.as_deref(),
-            )
-        })
-        .collect();
-    if decisions.contains(&aube_scripts::AllowDecision::Deny) {
-        return Ok(false);
-    }
-    if decisions.contains(&aube_scripts::AllowDecision::Allow) {
-        return Ok(true);
+    let source_key = local.source_approval_key(name);
+    match policy.decide_package_with_git_repository(
+        name,
+        &source,
+        Some(&source_key),
+        local.git_repository_approval_key(name).as_deref(),
+    ) {
+        aube_scripts::AllowDecision::Deny => return Ok(false),
+        aube_scripts::AllowDecision::Allow => return Ok(true),
+        aube_scripts::AllowDecision::Unspecified => {}
     }
     let version = manifest.version.as_deref().unwrap_or("");
     let field = aube_manifest::allow_scripts_field_name();
     // The keys hold no login; a token in the URL's query stays out of CI logs.
-    let key = aube_util::url::redact_url(source_keys.first().unwrap_or(&source));
+    let key = aube_util::url::redact_url(&source_key);
     let example = if field == aube_manifest::ROOT_ALLOW_SCRIPTS_KEY {
         format!(
             "Add the package to \"{field}\" in your project's package.json to allow it to run scripts. For example:\n\"{field}\": {{ \"{key}\": true }}"

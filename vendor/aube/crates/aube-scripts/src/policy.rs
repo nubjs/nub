@@ -560,11 +560,15 @@ fn expand_spec(pattern: &str) -> Result<Vec<String>, BuildPolicyError> {
 
 /// One spelling for a source key, on both sides of a match, so
 /// `dep@file:./dep` and `dep@file:unused/../dep` name the `dep@file:dep` a
-/// lockfile hands back, and an address with a login names what it names without.
+/// lockfile hands back, and a git key names a repository however its address is
+/// written ([`aube_lockfile::git_source_identity`]).
 /// Dropping a denial on a spelling mismatch would let its script run, so this has
 /// to cover every spelling rather than list some.
-fn normalize_source_key(key: &str) -> Cow<'_, str> {
+pub fn normalize_source_key(key: &str) -> Cow<'_, str> {
     let (name, source) = split_name_and_versions(key);
+    if let Some(git) = aube_lockfile::git_source_identity(source) {
+        return Cow::Owned(format!("{name}@{git}"));
+    }
     let Some((kind, path)) = source
         .strip_prefix("file:")
         .map(|path| ("file", path))
@@ -788,7 +792,10 @@ mod tests {
             ("native@url+abc123", true),
             ("gitdep@git+def456", true),
             ("raw-url@https://example.com/pkg.tgz", true),
-            ("raw-git@github:owner/repo", true),
+            (
+                "raw-git@github:owner/repo#0123456789012345678901234567890123456789",
+                true,
+            ),
         ]);
         assert_eq!(
             p.decide_package("native", "1.0.0", Some("native@url+abc123")),
@@ -807,7 +814,13 @@ mod tests {
             AllowDecision::Allow
         );
         assert_eq!(
-            p.decide_package("raw-git", "1.0.0", Some("raw-git@github:owner/repo")),
+            p.decide_package(
+                "raw-git",
+                "1.0.0",
+                Some(
+                    "raw-git@https://codeload.github.com/owner/repo/tar.gz/0123456789012345678901234567890123456789"
+                )
+            ),
             AllowDecision::Allow
         );
     }

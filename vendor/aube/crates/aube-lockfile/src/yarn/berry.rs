@@ -408,6 +408,10 @@ pub(super) fn parse_berry_str(
                 LockedPackage {
                     name: res_name.to_string(),
                     version: version.clone(),
+                    version_unrecorded: super::stands_in_for_a_version(
+                        local_source.as_ref(),
+                        &version,
+                    ),
                     integrity: None,
                     yarn_checksum: block.checksum,
                     dependencies: raw_deps_specs,

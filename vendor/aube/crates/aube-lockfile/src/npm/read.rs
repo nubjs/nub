@@ -282,6 +282,8 @@ pub fn parse(path: &Path, manifest: &aube_manifest::PackageJson) -> Result<Lockf
             LockedPackage {
                 name: install_name,
                 version,
+                // Only a linked folder may record none.
+                version_unrecorded: package_entry.version.is_none(),
                 integrity: package_entry.integrity.clone(),
                 dependencies: deps,
                 peer_dependencies,

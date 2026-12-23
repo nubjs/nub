@@ -31,8 +31,8 @@ pub use merge::{MergeReport, merge_branch_lockfiles};
 pub use override_blocks::{Projects, project_blocks, project_ident, without_peers};
 pub use source::{
     GitSource, HostedGit, HostedGitHost, LocalSource, RemoteTarballSource, git_commits_match,
-    git_remote_urls, parse_git_spec, parse_hosted_git, parse_hosted_git_tarball, resolve_dep_edge,
-    shared_local_dep_path,
+    git_remote_urls, git_source_identity, parse_git_spec, parse_hosted_git,
+    parse_hosted_git_tarball, resolve_dep_edge, shared_local_dep_path,
 };
 
 pub(crate) const EXTRA_PRESERVE_TARBALL_URL: &str = "__aube_preserve_tarball_url";
@@ -773,9 +773,10 @@ pub struct LockedPackage {
     /// the repository. For a GitHub archive it is the root folder, which has the
     /// owner's and the repository's present names, however the specifier spells them.
     pub bun_git_tag: Option<String>,
-    /// Set on a package keyed by its source whose lockfile entry records no
-    /// version. [`Self::version`] is then a stand-in: read it through
-    /// [`Self::recorded_version`] where the package's own is meant.
+    /// Set on a package keyed by its source whose own version the lockfile
+    /// leaves out. [`Self::version`] is then a stand-in, a reader's or Yarn's:
+    /// read it through [`Self::recorded_version`] where the package's own is
+    /// meant.
     pub version_unrecorded: bool,
     /// `engines:` from the package's manifest, round-tripped through
     /// the lockfile so pnpm-style writers can emit the same flow-form
@@ -947,17 +948,8 @@ impl LockedPackage {
     /// approved by their source identity as pnpm records it in
     /// lockfile keys / `allowBuilds` placeholders.
     pub fn source_approval_key(&self) -> Option<String> {
-        self.source_approval_keys().into_iter().next()
-    }
-
-    /// Every exact-source approval key: [`Self::source_approval_key`] first,
-    /// then for a Git clone the same key without pnpm's `git+`. Empty for a
-    /// registry package.
-    pub fn source_approval_keys(&self) -> Vec<String> {
-        self.local_source
-            .as_ref()
-            .map(|source| source.source_approval_keys(self.registry_name()))
-            .unwrap_or_default()
+        let source = self.local_source.as_ref()?;
+        Some(source.source_approval_key(self.registry_name()))
     }
 
     /// Repository-wide approval key for a Git-backed package source.
@@ -1117,7 +1109,10 @@ mod locked_package_tests {
             pkg.source_approval_key(),
             Some("pkg@file:vendor/pkg".to_string())
         );
-        assert_eq!(pkg.source_approval_keys(), ["pkg@file:vendor/pkg"]);
+        assert_eq!(
+            pkg.source_approval_key().as_deref(),
+            Some("pkg@file:vendor/pkg")
+        );
     }
 
     #[test]
@@ -1176,6 +1171,55 @@ mod locked_package_tests {
             });
             let path = subpath.map_or(String::new(), |path| format!("&path:/{path}"));
             assert_eq!(source.pnpm_specifier(), format!("{written}{commit}{path}"));
+            assert_eq!(
+                source.git_repository_approval_key("dep"),
+                Some(format!("dep@{}", written.trim_end_matches('#')))
+            );
+        }
+    }
+
+    /// The folder's manifest has its version. What a reader or Yarn puts in its
+    /// place must not pass for it.
+    #[test]
+    fn no_format_records_a_version_for_a_linked_folder() {
+        for (file, text) in [
+            (
+                "pnpm-lock.yaml",
+                "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      linked:\n        \
+                 specifier: link:./linked\n        version: link:linked\n",
+            ),
+            (
+                "package-lock.json",
+                r#"{ "name": "root", "lockfileVersion": 3, "packages": {
+                    "": { "dependencies": { "linked": "file:linked" } },
+                    "linked": {},
+                    "node_modules/linked": { "resolved": "linked", "link": true }
+                } }"#,
+            ),
+            (
+                "yarn.lock",
+                "# yarn lockfile v1\n\n\n\"linked@link:./linked\":\n  version \"0.0.0\"\n  uid \"\"\n",
+            ),
+            (
+                "yarn.lock",
+                "__metadata:\n  version: 8\n  cacheKey: 10\n\n\"linked@portal:./linked\":\n  \
+                 version: 0.0.0-use.local\n  resolution: \"linked@portal:./linked\"\n  \
+                 languageName: node\n  linkType: soft\n",
+            ),
+            (
+                "bun.lock",
+                r#"{ "lockfileVersion": 1,
+                    "workspaces": { "": { "name": "root", "dependencies": { "linked": "link:linked" } } },
+                    "packages": { "linked": ["linked@link:linked", {}] } }"#,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join(file), text).unwrap();
+            let graph = parse_lockfile(dir.path(), &aube_manifest::PackageJson::default())
+                .unwrap_or_else(|e| panic!("{text}\n{e}"));
+            let linked = graph.packages.values().find(|pkg| pkg.name == "linked");
+            let linked = linked.unwrap_or_else(|| panic!("no package in {text}"));
+            assert_eq!(linked.recorded_version(), None, "{text}");
         }
     }
 
@@ -1219,21 +1263,61 @@ mod locked_package_tests {
     }
 
     #[test]
-    fn git_clone_is_approvable_with_and_without_pnpms_prefix() {
-        let source = LocalSource::Git(GitSource {
-            url: "https://github.com/acme/pkg.git".to_string(),
-            committish: None,
-            resolved: "0123456789012345678901234567890123456789".to_string(),
-            integrity: None,
-            subpath: None,
-        });
-        assert_eq!(
-            source.source_approval_keys("pkg"),
-            [
-                "pkg@git+https://github.com/acme/pkg.git#0123456789012345678901234567890123456789",
-                "pkg@https://github.com/acme/pkg.git#0123456789012345678901234567890123456789",
-            ]
-        );
+    fn a_git_source_has_one_identity_and_nothing_else_has_one() {
+        const COMMIT: &str = "0123456789012345678901234567890123456789";
+        for (source, identity) in [
+            ("git+https://h.example/o/r.git", "git+https://h.example/o/r"),
+            (
+                "https://me:token@h.example/o/r.git",
+                "git+https://h.example/o/r",
+            ),
+            ("ssh://git@h.example/o/r", "git+ssh://git@h.example/o/r"),
+            ("ssh://git@h.example:o/r.git", "git+ssh://git@h.example/o/r"),
+            ("git@h.example:o/r.git", "git+ssh://git@h.example/o/r"),
+            (
+                "ssh://git@h.example:2222/o/r",
+                "git+ssh://git@h.example:2222/o/r",
+            ),
+            ("git://h.example/o/r.git", "git+git://h.example/o/r"),
+            ("file:///srv/r.git", "git+file:///srv/r"),
+            ("github:o/r", "git+https://github.com/o/r"),
+            ("git@gitlab.com:a/b/r.git", "git+https://gitlab.com/a/b/r"),
+        ] {
+            for (pin, pinned) in [
+                (String::new(), String::new()),
+                (format!("#{COMMIT}"), format!("#{COMMIT}")),
+                (
+                    format!("#{COMMIT}&path:/a/b"),
+                    format!("#{COMMIT}&path:/a/b"),
+                ),
+                (
+                    format!("#{COMMIT}&path:a/b"),
+                    format!("#{COMMIT}&path:/a/b"),
+                ),
+            ] {
+                assert_eq!(
+                    git_source_identity(&format!("{source}{pin}")),
+                    Some(format!("{identity}{pinned}")),
+                    "{source}{pin}"
+                );
+            }
+        }
+        for other in [
+            "file:dep",
+            "file:../@scope/dep",
+            "file:../a@b:c",
+            "link:../@scope/dep",
+            "portal:packages/dep",
+            "exec:gen.js",
+            "workspace:packages/dep",
+            "https://h.example/dep.tgz",
+            "https://h.example/o/r",
+            "https://github.com/o/r/archive/refs/tags/v1.tar.gz",
+            "url+0123456789abcdef",
+            "1.0.0",
+        ] {
+            assert_eq!(git_source_identity(other), None, "{other}");
+        }
     }
 
     #[test]
@@ -1250,11 +1334,7 @@ mod locked_package_tests {
         let keys = |source: LocalSource| {
             let mut pkg = pkg();
             pkg.local_source = Some(source);
-            (
-                pkg.source_approval_key(),
-                pkg.source_approval_keys(),
-                pkg.git_repository_approval_key(),
-            )
+            (pkg.source_approval_key(), pkg.git_repository_approval_key())
         };
         assert_eq!(keys(git("me:token@")), keys(git("")));
     }

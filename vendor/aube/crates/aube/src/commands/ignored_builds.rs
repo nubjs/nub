@@ -226,7 +226,8 @@ pub(super) fn collect_ignored(project_dir: &std::path::Path) -> miette::Result<V
     // makes the warning and this command agree by construction.
     let recorded_source_builds: BTreeSet<String> =
         crate::state::read_state_unreviewed_builds(project_dir)
-            .into_iter()
+            .iter()
+            .map(|key| aube_scripts::normalize_source_key(key).into_owned())
             .collect();
 
     // `registry_name@version`, or a source-backed package's approval key →
@@ -277,15 +278,12 @@ pub(super) fn collect_ignored(project_dir: &std::path::Path) -> miette::Result<V
         // dep's materialized manifest, which this pure lockfile read avoids.
         // A stale recorded set is self-correcting — the policy check above
         // drops an already-approved dep before it reaches here.
-        // Any accepted spelling counts: state an earlier release saved names a
+        // Compared as the policy compares: state an earlier release saved names a
         // git clone without pnpm's `git+`.
-        let recorded = || {
-            pkg.source_approval_keys()
-                .iter()
-                .any(|key| recorded_source_builds.contains(key))
-        };
+        let recorded =
+            |key: &str| recorded_source_builds.contains(&*aube_scripts::normalize_source_key(key));
         let (approval_key, suspicions) = match source_key {
-            Some(source_key) if recorded() => (source_key, Vec::new()),
+            Some(source_key) if recorded(&source_key) => (source_key, Vec::new()),
             Some(_) => {
                 seen.insert(key, None);
                 continue;

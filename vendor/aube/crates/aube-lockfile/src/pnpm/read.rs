@@ -618,10 +618,9 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
             // conversion writer (yarn's `version "x.y.z"`, bun's `name@x.y.z`
             // for non-git tarballs) emits the real version instead of
             // `0.0.0` — which yarn frozen-rejects on a git dep.
-            match pkg_info.map(|info| info.version.as_ref()) {
-                Some(Some(version)) => local_pkg.version = version.clone(),
-                Some(None) => recorded.version_unrecorded = true,
-                None => {}
+            match pkg_info.and_then(|info| info.version.as_ref()) {
+                Some(version) => local_pkg.version = version.clone(),
+                None => recorded.version_unrecorded = true,
             }
             *local_pkg = LockedPackage {
                 name: std::mem::take(&mut local_pkg.name),
@@ -770,46 +769,10 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
         // and comparing a URL to the tarball's declared `2.4.1` would
         // fail every github override'd package.
         //
-        // A remote tarball also needs `tarball_url`, which is where its URL
-        // is recovered from at write time. A git clone's comes from
-        // `resolution: {type: git, commit, repo}`. A git entry that records no
-        // version keeps the URL.
+        // An entry that records none keeps the URL or the path, which is then no
+        // version of the package's.
         let version_is_http_url = version.starts_with("http://") || version.starts_with("https://");
         let dep_path_git_commit = git_commit_from_dep_path_version(&version).map(str::to_string);
-        let is_git_clone = pkg_info
-            .and_then(|p| p.resolution.as_ref())
-            .is_some_and(|r| r.repo.is_some() && r.commit.is_some());
-        let keyed_by_source = is_git_clone || (version_is_http_url && tarball_url.is_some());
-        let recorded_version = pkg_info.and_then(|p| p.version.clone());
-        let version_unrecorded = keyed_by_source && recorded_version.is_none();
-        let version = match recorded_version {
-            Some(recorded) if keyed_by_source => recorded,
-            _ => version,
-        };
-
-        let snapshot = raw.snapshots.get(&dep_path);
-        let mut optional_dependencies = snapshot
-            .and_then(|s| s.optional_dependencies.clone())
-            .unwrap_or_default();
-        let mut dependencies = snapshot
-            .and_then(|s| s.dependencies.clone())
-            .unwrap_or_default();
-        rewrite_snapshot_alias_deps(&mut dependencies, &mut alias_remaps);
-        rewrite_snapshot_alias_deps(&mut optional_dependencies, &mut alias_remaps);
-        dependencies.extend(optional_dependencies.clone());
-        let mut recorded = RawPackageInfo::recorded(pkg_info, snapshot);
-        recorded.version_unrecorded = version_unrecorded;
-        if tarball_url
-            .as_deref()
-            .is_some_and(tarball_url_needs_preserve)
-        {
-            recorded.extra_meta.insert(
-                crate::EXTRA_PRESERVE_TARBALL_URL.to_string(),
-                serde_json::Value::Bool(true),
-            );
-        }
-        // Not an alias when it names the package itself.
-        recorded.alias_of = recorded.alias_of.filter(|real| *real != name);
         // Reclassify transitive URL-keyed entries — github forks,
         // pkg.pr.new, `file:` targets — so they round-trip with the
         // right `local_source`. Without this, the install path sees
@@ -834,6 +797,35 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
             Some(LocalSource::RemoteTarball(_)) if !version_is_http_url => None,
             other => other,
         };
+        let recorded_version = pkg_info
+            .filter(|_| local_source.is_some())
+            .and_then(|p| p.version.clone());
+        let version_unrecorded = local_source.is_some() && recorded_version.is_none();
+        let version = recorded_version.unwrap_or(version);
+
+        let snapshot = raw.snapshots.get(&dep_path);
+        let mut optional_dependencies = snapshot
+            .and_then(|s| s.optional_dependencies.clone())
+            .unwrap_or_default();
+        let mut dependencies = snapshot
+            .and_then(|s| s.dependencies.clone())
+            .unwrap_or_default();
+        rewrite_snapshot_alias_deps(&mut dependencies, &mut alias_remaps);
+        rewrite_snapshot_alias_deps(&mut optional_dependencies, &mut alias_remaps);
+        dependencies.extend(optional_dependencies.clone());
+        let mut recorded = RawPackageInfo::recorded(pkg_info, snapshot);
+        recorded.version_unrecorded = version_unrecorded;
+        if tarball_url
+            .as_deref()
+            .is_some_and(tarball_url_needs_preserve)
+        {
+            recorded.extra_meta.insert(
+                crate::EXTRA_PRESERVE_TARBALL_URL.to_string(),
+                serde_json::Value::Bool(true),
+            );
+        }
+        // Not an alias when it names the package itself.
+        recorded.alias_of = recorded.alias_of.filter(|real| *real != name);
         if options.strict_store_integrity
             && integrity.is_none()
             && resolution_requires_integrity(
@@ -1085,6 +1077,7 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
                         .or_insert_with(|| LockedPackage {
                             name: dep_name.clone(),
                             version: "0.0.0".to_string(),
+                            version_unrecorded: true,
                             dep_path: key,
                             local_source: Some(local),
                             ..Default::default()

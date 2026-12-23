@@ -212,41 +212,28 @@ impl LocalSource {
             .unwrap_or_default()
     }
 
-    /// The exact `allowBuilds` keys that name this source for package
-    /// `name`, pnpm's spelling first. A git clone is also accepted without
-    /// pnpm's `git+`, the key earlier releases wrote.
-    ///
-    /// A `file:` or `link:` source is named as pnpm names it (`dep@file:dep`),
-    /// which is also how the lockfile hands it back. `BuildPolicy` normalizes
-    /// the keys it is configured with, so any spelling of the path matches, and
-    /// a key that holds a login, which none of these does.
-    pub fn source_approval_keys(&self, name: &str) -> Vec<String> {
-        let key = |specifier: &str| format!("{name}@{}", aube_util::url::without_login(specifier));
-        let mut keys = vec![key(&self.pnpm_specifier())];
-        if matches!(self, LocalSource::Git(_)) {
-            let bare = key(&self.specifier());
-            if bare != keys[0] {
-                keys.push(bare);
-            }
-        }
-        keys
+    /// The exact `allowBuilds` key that names this source for package `name`, as
+    /// pnpm spells it: `dep@file:dep`, `dep@git+<url>#<commit>`. It holds no login.
+    /// `BuildPolicy` compares what a key names, so a rule that spells it another
+    /// way matches too.
+    pub fn source_approval_key(&self, name: &str) -> String {
+        let specifier = self.pnpm_specifier();
+        format!("{name}@{}", aube_util::url::without_login(&specifier))
     }
 
     /// The commit-free `<name>@git+<repository>` key that approves every
-    /// commit of one repository. A hosted-git archive keys as the
-    /// repository it was cut from, so one rule covers the dependency
-    /// whether it was cloned or downloaded, as pnpm's does.
+    /// commit of one repository, which is [`Self::pnpm_specifier`] without the
+    /// commit. A hosted-git archive keys as the repository it was cut from, so
+    /// one rule covers the dependency whether it was cloned or downloaded, as
+    /// pnpm's does.
     pub fn git_repository_approval_key(&self, name: &str) -> Option<String> {
         let url = match self {
             LocalSource::Git(g) => g.url.clone(),
             LocalSource::RemoteTarball(t) => t.as_hosted_git_source()?.url,
             _ => return None,
         };
-        let url = aube_util::url::without_login(&url);
-        Some(format!(
-            "{name}@git+{}",
-            url.strip_prefix("git+").unwrap_or(&url)
-        ))
+        let url = pnpm_git_url(&url);
+        Some(format!("{name}@{}", aube_util::url::without_login(&url)))
     }
 
     /// The source as one string: `file:./vendor/foo`, `link:../sibling`, a
@@ -291,14 +278,7 @@ impl LocalSource {
             }
             LocalSource::Git(git) => {
                 let specifier = self.specifier();
-                let pin = &specifier[git.url.len()..];
-                let url = git.url.strip_prefix("git+").unwrap_or(&git.url);
-                match url.split_once(':') {
-                    Some((host, path)) if !url.contains("://") && host.contains('@') => {
-                        format!("git+ssh://{host}/{path}{pin}")
-                    }
-                    _ => format!("git+{url}{pin}"),
-                }
+                format!("{}{}", pnpm_git_url(&git.url), &specifier[git.url.len()..])
             }
             _ => self.specifier(),
         }
@@ -603,6 +583,62 @@ pub fn parse_git_spec(spec: &str) -> Option<(String, Option<String>, Option<Stri
         committish,
         subpath,
     ))
+}
+
+/// `user@host:path` as the `ssh://user@host/path` it is short for, on any host.
+fn scp_as_ssh_url(address: &str) -> Option<String> {
+    let (login, path) = address.split_once(':')?;
+    login.contains('@').then(|| format!("ssh://{login}/{path}"))
+}
+
+/// A clone URL as pnpm names the repository: behind `git+`, and an SSH address
+/// as a URL.
+fn pnpm_git_url(url: &str) -> String {
+    let url = url.strip_prefix("git+").unwrap_or(url);
+    match scp_as_ssh_url(url) {
+        Some(url) => format!("git+{url}"),
+        None => format!("git+{}", correct_scp_like_ssh_url(url)),
+    }
+}
+
+/// The git repository `source` names, and the commit and folder when it pins
+/// them, as `git+<repository>[#<commit>[&path:/<folder>]]`. `None` for a source
+/// that isn't git.
+///
+/// One repository has one identity, whichever way it is spelled. A build rule is
+/// compared with a package by this, because the two are spelled by different
+/// hands: a person writes the rule, and each lockfile format has its own address
+/// for what it cloned. A denial that missed a spelling would let the script run.
+///
+/// GitHub, GitLab and Bitbucket serve a repository over HTTPS and SSH and as an
+/// archive of a commit, and an install picks among those, so none of them is part
+/// of the identity. On another host the protocol is.
+pub fn git_source_identity(source: &str) -> Option<String> {
+    let (url, commit, folder) = match parse_hosted_git_tarball(source) {
+        Some((hosted, commit)) => (hosted.https_url(), Some(commit), None),
+        None => {
+            let (address, pin) = source.split_at(source.find('#').unwrap_or(source.len()));
+            let bare = address.strip_prefix("git+").unwrap_or(address);
+            // SSH serves nothing but git, so these need no `git+` or `.git` to tell.
+            if bare.starts_with("ssh://") || scp_as_ssh_url(bare).is_some() {
+                parse_git_spec(&format!("{}{pin}", pnpm_git_url(bare)))?
+            } else {
+                parse_git_spec(source)?
+            }
+        }
+    };
+    let url = parse_hosted_git(&url).map_or(url, |hosted| hosted.https_url());
+    let mut identity = format!(
+        "git+{}",
+        strip_dot_git(&aube_util::url::without_login(&url))
+    );
+    if let Some(commit) = commit {
+        identity += &format!("#{commit}");
+        if let Some(folder) = folder {
+            identity += &format!("&{}", subpath_fragment(&folder));
+        }
+    }
+    Some(identity)
 }
 
 /// The clone URL a git package is keyed under: [`parse_git_spec`]'s spelling,

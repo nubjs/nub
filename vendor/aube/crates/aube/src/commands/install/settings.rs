@@ -1964,6 +1964,82 @@ mod peer_dependency_rules_tests {
 }
 
 #[cfg(test)]
+mod unmet_peers_from_lockfile_tests {
+    use super::*;
+
+    /// Whether a strict install fails on `ui`, which wants `react@^18.0.0` and
+    /// gets it from `edge`, with `entry` for it under `packages:`.
+    fn is_unmet(edge: &str, entry: Option<&str>, direct: bool) -> bool {
+        let mut yaml = format!(
+            "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      ui:\n        \
+             specifier: ^1.0.0\n        version: 1.0.0(react@{edge})\n"
+        );
+        if direct {
+            yaml += &format!("      react:\n        specifier: {edge}\n        version: {edge}\n");
+        }
+        yaml += "\npackages:\n\n  ui@1.0.0:\n    resolution: {integrity: sha512-ui}\n    \
+                 peerDependencies:\n      react: ^18.0.0\n";
+        if let Some(entry) = entry {
+            yaml += &format!("\n  react@{edge}:\n    {entry}\n");
+        }
+        yaml += &format!(
+            "\nsnapshots:\n\n  ui@1.0.0(react@{edge}):\n    dependencies:\n      react: {edge}\n"
+        );
+        if entry.is_some() {
+            yaml += &format!("\n  react@{edge}: {{}}\n");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("pnpm-lock.yaml"), &yaml).unwrap();
+        let manifest = aube_manifest::PackageJson::default();
+        let graph = aube_lockfile::parse_lockfile(dir.path(), &manifest).unwrap();
+        assert_eq!(graph.packages.len(), 2, "{yaml}");
+        check_unmet_peers(&graph, &PeerDependencyRules::default()).is_err()
+    }
+
+    /// A lockfile records no version for a linked or copied folder, and an older
+    /// one none for a git package. The version the reader puts there instead says
+    /// nothing about the peer, so it can't fail an install. A recorded one can.
+    #[test]
+    fn only_a_recorded_version_can_leave_a_peer_unmet() {
+        const COMMIT: &str = "0123456789012345678901234567890123456789";
+        let git = format!("git+ssh://git@h.example/react.git#{COMMIT}");
+        let git_entry = format!(
+            "resolution: {{commit: {COMMIT}, repo: ssh://git@h.example/react.git, type: git}}"
+        );
+        let folder = "resolution: {directory: react, type: directory}".to_string();
+        let archive = "resolution: {integrity: sha512-react, tarball: file:react.tgz}".to_string();
+        let remote = "resolution: {integrity: sha512-react, tarball: https://h.example/react.tgz}"
+            .to_string();
+        let at = |entry: &str, version: &str| Some(format!("{entry}\n    version: {version}"));
+        for (edge, entry, unmet) in [
+            ("link:react", None, false),
+            ("file:react", Some(folder), false),
+            ("file:react.tgz", Some(archive.clone()), false),
+            ("file:react.tgz", at(&archive, "18.2.0"), false),
+            ("file:react.tgz", at(&archive, "17.0.2"), true),
+            ("https://h.example/react.tgz", Some(remote.clone()), false),
+            ("https://h.example/react.tgz", at(&remote, "17.0.2"), true),
+            (git.as_str(), Some(git_entry.clone()), false),
+            (git.as_str(), at(&git_entry, "18.2.0"), false),
+            (git.as_str(), at(&git_entry, "17.0.2"), true),
+            (
+                "17.0.2",
+                Some("resolution: {integrity: sha512-react}".to_string()),
+                true,
+            ),
+        ] {
+            for direct in [true, false] {
+                assert_eq!(
+                    is_unmet(edge, entry.as_deref(), direct),
+                    unmet,
+                    "{edge}, direct: {direct}, {entry:?}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod finalize_lockfile_graph_tests {
     use super::*;
 
