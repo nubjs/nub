@@ -2225,6 +2225,11 @@ struct LinkedPackage {
     /// package for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     link: Option<(String, String)>,
+    /// The name and commit of a git package. The lockfile can hold it under another
+    /// key: a first install downloads the archive of a commit that the lockfile then
+    /// names by its repository, and `bun.lock` cuts the commit to seven digits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    git: Option<(String, String)>,
 }
 
 /// Record `graph` as what this install linked. A `--prod`, `--dev` or
@@ -2271,6 +2276,7 @@ pub fn write_linked_graph(
                     dependencies: pkg.dependencies.clone(),
                     optional_dependencies: pkg.optional_dependencies.clone(),
                     link,
+                    git: git_commit(pkg).map(|commit| (pkg.name.clone(), commit)),
                 };
                 (key.clone(), linked)
             })
@@ -2281,6 +2287,11 @@ pub fn write_linked_graph(
     std::fs::create_dir_all(&state_path)?;
     let json = serde_json::to_vec(&linked)?;
     aube_util::fs_atomic::atomic_write(&state_path.join(LINKED_GRAPH_FILE_NAME), &json)
+}
+
+fn git_commit(pkg: &aube_lockfile::LockedPackage) -> Option<String> {
+    let git = pkg.local_source.as_ref()?.git_prepared_source()?;
+    Some(git.into_owned().resolved)
 }
 
 fn lockfile_name(path: &Path) -> String {
@@ -2311,7 +2322,15 @@ pub fn linked_graph(
     let mut packages = BTreeMap::new();
     for (key, linked) in linked.packages {
         let canonical = key.split('(').next().unwrap_or(&key);
-        let mut pkg = match graph.packages.get(canonical) {
+        let recorded = graph.packages.get(canonical).or_else(|| {
+            let (name, commit) = linked.git.as_ref()?;
+            graph.packages.values().find(|pkg| {
+                pkg.name == *name
+                    && git_commit(pkg)
+                        .is_some_and(|held| aube_lockfile::git_commits_match(&held, commit))
+            })
+        });
+        let mut pkg = match recorded {
             Some(pkg) => pkg.clone(),
             None => {
                 let (name, path) = linked.link?;
@@ -2319,6 +2338,11 @@ pub fn linked_graph(
                 aube_lockfile::LockedPackage::without_version(&name, source)
             }
         };
+        if let (Some(aube_lockfile::LocalSource::Git(git)), Some((_, commit))) =
+            (&mut pkg.local_source, linked.git)
+        {
+            git.resolved = commit;
+        }
         pkg.dep_path.clone_from(&key);
         pkg.dependencies = linked.dependencies;
         pkg.optional_dependencies = linked.optional_dependencies;
@@ -3413,15 +3437,65 @@ mod tests {
         InstallLayoutMode, InstallLayoutState, InstallState, InstalledPackageState, LINKS_REVISION,
         WriteStateInput, WriteStateLayout, deferred_dep_builds_stale, empty_blake3_hash,
         fresh_state_file, gvs_nested_links_are_current, hash_file, hash_release_age_settings,
-        hash_release_policy, hash_settings, install_state_file, links_outdated,
+        hash_release_policy, hash_settings, install_state_file, linked_graph, links_outdated,
         member_lockfiles_stale, names_a_registry, new_workspace_member, outdated_links_lockfile,
         package_json_reads, preview_list, read_hoisted_placements, read_or_migrate_fresh_state,
         read_state, read_state_startup_snapshot, relative_path_or_original,
         release_policy_changed_since_last_run, remove_state, state_dir, verify_install_layout,
-        write_hoisted_placements, write_state,
+        write_hoisted_placements, write_linked_graph, write_state,
     };
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
+
+    /// A first install downloads the archive of a GitHub commit. A lockfile names the
+    /// repository, and `bun.lock` seven digits of the commit, so what is linked has
+    /// another key than the package it is.
+    #[test]
+    fn a_linked_git_package_is_found_in_every_lockfile() {
+        use aube_lockfile::{
+            DepType, DirectDep, LocalSource, LockedPackage, LockfileGraph, LockfileKind,
+            RemoteTarballSource,
+        };
+        const COMMIT: &str = "0123456789012345678901234567890123456789";
+        let source = LocalSource::RemoteTarball(RemoteTarballSource {
+            url: format!("https://codeload.github.com/acme/dep/tar.gz/{COMMIT}"),
+            integrity: String::new(),
+            git_hosted: true,
+        });
+        let key = source.dep_path("dep");
+        let fresh = LockedPackage {
+            name: "dep".into(),
+            version: "1.0.0".into(),
+            dep_path: key.clone(),
+            local_source: Some(source),
+            ..Default::default()
+        };
+        let direct = DirectDep {
+            name: "dep".into(),
+            dep_path: key.clone(),
+            dep_type: DepType::Production,
+            specifier: Some("github:acme/dep".into()),
+        };
+        let graph = LockfileGraph {
+            importers: [(".".to_string(), vec![direct])].into(),
+            packages: [(key.clone(), fresh)].into(),
+            ..Default::default()
+        };
+        let mut manifest = aube_manifest::PackageJson::default();
+        let spec = "github:acme/dep".to_string();
+        manifest.dependencies.insert("dep".into(), spec);
+        let kinds = LockfileKind::ALL.into_iter();
+        for kind in kinds.filter(|kind| !kind.records_peer_contexts()) {
+            let dir = tempfile::tempdir().unwrap();
+            aube_lockfile::write_lockfile_as(dir.path(), &graph, &manifest, kind).unwrap();
+            write_linked_graph(dir.path(), &graph).unwrap();
+            let read = aube_lockfile::parse_lockfile(dir.path(), &manifest).unwrap();
+            let linked = linked_graph(dir.path(), read)
+                .unwrap_or_else(|| panic!("{kind:?} has no package for {key}"));
+            let rule = linked.packages[&key].source_approval_key().unwrap();
+            assert!(rule.contains(COMMIT), "{kind:?}: {rule}");
+        }
+    }
 
     #[test]
     fn relative_path_helper_keeps_original_path_when_diff_fails() {
