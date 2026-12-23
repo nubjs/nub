@@ -113,8 +113,8 @@ pub(super) fn load_node_extra_ca_certs() -> Vec<reqwest::Certificate> {
 /// *open*, so the `MAL-*` gate silently stops running on a host that
 /// is configured correctly and online.
 pub(crate) fn probe_client_builder() -> reqwest::ClientBuilder {
-    let mut builder = aube_util::http::with_webpki_root_fallback(reqwest::Client::builder())
-        .dns_resolver(aube_util::http::dns::shared());
+    let mut builder =
+        aube_util::http::client_builder().dns_resolver(aube_util::http::dns::shared());
     for cert in load_node_extra_ca_certs() {
         builder = builder.add_root_certificate(cert);
     }
@@ -179,7 +179,7 @@ fn build_http_client_inner(
     // native-tls feature, reqwest's default silently becomes native-tls,
     // which would mismatch the rustls `Identity` built below and the
     // session-ticket wiring in the aube binary.
-    let mut builder = aube_util::http::with_webpki_root_fallback(reqwest::Client::builder())
+    let mut builder = aube_util::http::client_builder()
         .use_rustls_tls()
         .user_agent(user_agent)
         // Wire-level decompression for packument JSON. Tarball
@@ -612,7 +612,7 @@ mod tests {
 
     /// A throwaway CA plus a loopback HTTPS listener whose leaf chains
     /// only to it. Neither the OS trust store nor the webpki bundle
-    /// `with_webpki_root_fallback` merges in issued this chain, so a
+    /// `aube_util::http::client_builder` merges in issued this chain, so a
     /// completed handshake against the listener is proof that the CA
     /// reached the client through `NODE_EXTRA_CA_CERTS`.
     struct PrivateCaServer {

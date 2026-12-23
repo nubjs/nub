@@ -15,7 +15,7 @@
 
 use miette::miette;
 
-use crate::commands::make_client;
+use crate::commands::{make_client, make_writing_client};
 use aube_registry::client::TokenInfo;
 
 #[derive(Debug, usage_rs::Args)]
@@ -79,6 +79,7 @@ pub async fn run(args: TokenArgs) -> miette::Result<()> {
             read_only,
             cidr,
         } => {
+            let client = make_writing_client(&cwd, None)?;
             let password = match password {
                 Some(p) => p,
                 None => read_password_from_stdin()?,
@@ -98,6 +99,7 @@ pub async fn run(args: TokenArgs) -> miette::Result<()> {
             }
         }
         TokenCommand::Revoke { key } => {
+            let client = make_writing_client(&cwd, None)?;
             let tokens = match client.list_tokens().await {
                 Ok(tokens) => tokens,
                 // A registry can delete tokens and have no list of them.
