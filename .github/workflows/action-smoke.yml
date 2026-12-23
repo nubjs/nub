@@ -184,7 +184,7 @@ jobs:
         timeout-minutes: 8
         with:
           nub-version: 0.11.4
-          provision-node: false
+          node-version: "20"
           cache: false
           shim: false
       - name: three attempts, then nub from npm
@@ -196,6 +196,7 @@ jobs:
           [ "$attempts" = 3 ] || { echo "::error::expected 3 attempts at the archive, saw ${attempts}"; exit 1; }
           echo "nub is $(command -v nub)"
           [ "$(nub --version 2>/dev/null)" = v0.11.4 ] || { echo "::error::nub is not the version asked for"; exit 1; }
+          [[ "$(node --version)" == v20.* ]] || { echo "::error::node is $(node --version), expected v20"; exit 1; }
 
   # Differential PATH parity: after setup-node with an explicit node-version, bare
   # node/npm/npx/corepack in a LATER step must resolve to that version — the
@@ -400,6 +401,55 @@ jobs:
         env:
           STEPS_NUB_OUTPUTS_NODE_VERSION: ${{ steps.nub.outputs.node-version }}
 
+  # An explicit node-version holds for the whole job, over the project's pin: for
+  # `node`, for nub, and for the package manager the shims start.
+  node-version-over-pin:
+    if: github.event_name != 'pull_request' || github.event.label.name == 'ci' || github.event.label.name == 'ci-full'
+    permissions:
+      contents: read
+    name: node-version over the project's pin, for nub and the shims too (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd  # v5.0.1
+        with:
+          persist-credentials: false
+      - name: a project that pins Node 22 and an npm
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir pinned && cd pinned
+          echo 22 > .node-version
+          echo '{ "name": "pinned", "private": true, "packageManager": "npm@10.9.2", "scripts": { "ver": "node ver.cjs run", "postinstall": "node ver.cjs install" } }' > package.json
+          echo 'require("fs").appendFileSync("seen.txt", process.argv[2] + " " + process.versions.node.split(".")[0] + "\n");' > ver.cjs
+          cat > look.sh <<'SH'
+          set -euo pipefail
+          rm -rf seen.txt node_modules
+          nub ver.cjs file; nub run ver; nub install
+          # The pinned npm, which only the shim runs: every Node brings an npm of its own.
+          npm="$(npm version --json | node -p 'const v = JSON.parse(require("fs").readFileSync(0,"utf8")); v.npm + " on " + v.node.split(".")[0]')"
+          got="$(tr '\n' ' ' < seen.txt)npm $npm node $(node -p 'process.versions.node.split(".")[0]')"
+          want="file $1 run $1 install $1 npm 10.9.2 on $1 node $1"
+          [ "$got" = "$want" ] || { echo "::error::ran on '$got', expected '$want'"; exit 1; }
+          echo "$got"
+          SH
+      - uses: ./setup-node
+        with: { working-directory: pinned, node-version: "20", cache: false }
+      - run: bash look.sh 20
+        shell: bash
+        working-directory: pinned
+      # A second version replaces the first, and a call without one keeps it.
+      - uses: ./setup-node
+        with: { working-directory: pinned, node-version: "24", cache: false }
+      - uses: ./setup-node
+        with: { working-directory: pinned, cache: false }
+      - run: bash look.sh 24
+        shell: bash
+        working-directory: pinned
+
   eager-provision:
     if: github.event_name != 'pull_request' || github.event.label.name == 'ci' || github.event.label.name == 'ci-full'
     permissions:
@@ -432,6 +482,8 @@ jobs:
           [[ "$nv" == 20.* ]] || { echo "::error::bare node is $nv, expected the fronted pin 20.x"; exit 1; }
           echo "node-version output: ${STEPS_NUB_OUTPUTS_NODE_VERSION}"
           [[ "${STEPS_NUB_OUTPUTS_NODE_VERSION}" == v20* ]] || { echo "::error::expected resolved pin v20.x, got ${STEPS_NUB_OUTPUTS_NODE_VERSION}"; exit 1; }
+          # Only an explicit version overrides the project's pin.
+          [ -z "${NODE_EXECUTABLE:-}" ] || { echo "::error::NODE_EXECUTABLE is set without a node-version: '${NODE_EXECUTABLE}'"; exit 1; }
         env:
           STEPS_NUB_OUTPUTS_NODE_VERSION: ${{ steps.nub.outputs.node-version }}
 

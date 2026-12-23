@@ -283,21 +283,13 @@ pub fn compute_graph_hashes_full(
 /// the sorted `node_hash` `BTreeMap`, and importer edges are serialized
 /// from `BTreeMap`/sorted `Vec`s, so re-parsing a lockfile whose entries
 /// landed in a different on-disk order yields the same digest.
+///
+/// Patches are left out. They are project config, and each lockfile format
+/// records them its own way.
 pub fn graph_identity_hash(graph: &LockfileGraph, allow_build: AllowBuildFn<'_>) -> [u8; 32] {
-    graph_identity_hash_with_patches(graph, allow_build, &|_, _| None)
-}
-
-/// [`graph_identity_hash`] variant that folds per-package patch
-/// fingerprints into each node's identity, so a re-patched package
-/// counts as a graph change (matching the delta path's treatment).
-pub fn graph_identity_hash_with_patches(
-    graph: &LockfileGraph,
-    allow_build: AllowBuildFn<'_>,
-    patch_hash: PatchHashFn<'_>,
-) -> [u8; 32] {
     // Engine-agnostic: the recorded lockfile identity must not depend
     // on the host's os/arch/node-major.
-    let hashes = compute_graph_hashes_with_patches(graph, allow_build, None, patch_hash);
+    let hashes = compute_graph_hashes_with_patches(graph, allow_build, None, &|_, _| None);
 
     // Canonical, order-independent serialization of the parts that
     // define the graph: every package's identity hash, plus every

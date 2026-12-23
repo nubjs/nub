@@ -562,12 +562,7 @@ fn test_write_byte_identical_to_native_bun() {
 /// one depends on.
 #[test]
 fn test_write_byte_identical_for_a_workspace() {
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    let original = std::fs::read_to_string(fixture.join("bun-native-workspace.lock"))
-        .unwrap()
-        .replace("\r\n", "\n")
-        // Nub writes the first version that has the format.
-        .replace("\"lockfileVersion\": 2", "\"lockfileVersion\": 1");
+    let original = written_by_bun("bun-native-workspace.lock");
 
     // The lockfile records what each `package.json` declares.
     let project = tempfile::tempdir().unwrap();
@@ -595,15 +590,86 @@ fn test_write_byte_identical_for_a_workspace() {
     ] {
         assert_eq!(version(project, "semver"), semver, "{project}");
     }
+    assert_writes_back(project.path(), &graph, &original);
+}
 
-    let manifest =
-        aube_manifest::PackageJson::from_path(&project.path().join("package.json")).unwrap();
-    write(&lock_path, &graph, &manifest).unwrap();
+fn written_by_bun(fixture: &str) -> String {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    std::fs::read_to_string(fixtures.join(fixture))
+        .unwrap()
+        .replace("\r\n", "\n")
+        // Nub writes the first version that has the format.
+        .replace("\"lockfileVersion\": 2", "\"lockfileVersion\": 1")
+}
+
+fn assert_writes_back(project: &Path, graph: &LockfileGraph, original: &str) {
+    let lock_path = project.join("bun.lock");
+    let manifest = aube_manifest::PackageJson::from_path(&project.join("package.json")).unwrap();
+    write(&lock_path, graph, &manifest).unwrap();
     let written = std::fs::read_to_string(&lock_path).unwrap();
     assert!(
         written == original,
         "--- expected ---\n{original}\n--- got ---\n{written}"
     );
+}
+
+/// Bun 1.5.0's lockfile for a root and a member with the same declarations, at
+/// another version in each section. An optional declaration replaces one of the
+/// others in the root alone. The member shares the version of the range that
+/// counts with the root, and has an entry of its own for the version of another of
+/// its sections. That one is what Bun's frozen install gives it.
+#[test]
+fn a_name_in_several_sections_is_read_and_written_as_bun_does() {
+    let original = written_by_bun("bun-native-repeated-names.lock");
+    let project = tempfile::tempdir().unwrap();
+    let mut manifests = Vec::new();
+    for (importer, head) in [
+        (".", r#""name":"x","workspaces":["packages/*"]"#),
+        ("packages/a", r#""name":"a","version":"1.0.0""#),
+    ] {
+        let manifest = format!(
+            r#"{{{head},
+            "dependencies": {{"is-number": "5.0.0", "ms": "2.0.0", "picocolors": "1.0.0"}},
+            "devDependencies": {{"is-number": "6.0.0", "isarray": "1.0.0", "ms": "2.1.2"}},
+            "optionalDependencies": {{"is-number": "7.0.0", "isarray": "2.0.5", "picocolors": "1.1.1"}}}}"#
+        );
+        let dir = project.path().join(importer);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("package.json"), &manifest).unwrap();
+        manifests.push((
+            importer.to_string(),
+            serde_json::from_str::<aube_manifest::PackageJson>(&manifest).unwrap(),
+        ));
+    }
+    let lock_path = project.path().join("bun.lock");
+    std::fs::write(&lock_path, &original).unwrap();
+
+    let graph = parse(&lock_path).unwrap();
+    for (importer, expected) in [
+        (".", ["6.0.0", "2.0.5", "2.1.2", "1.1.1"]),
+        ("packages/a", ["7.0.0", "1.0.0", "2.0.0", "1.0.0"]),
+    ] {
+        let installed: BTreeMap<&str, &str> = graph.importers[importer]
+            .iter()
+            .map(|dep| {
+                let version = graph.packages[&dep.dep_path].version.as_str();
+                (dep.name.as_str(), version)
+            })
+            .collect();
+        let names = ["is-number", "isarray", "ms", "picocolors"];
+        let expected = BTreeMap::from_iter(names.into_iter().zip(expected));
+        assert_eq!(installed, expected, "{importer}");
+    }
+    let drift = graph.check_drift_workspace_for_kind(
+        crate::Projects::unlinked(&manifests),
+        &Default::default(),
+        &[],
+        &BTreeMap::new(),
+        true,
+        crate::LockfileKind::Bun,
+    );
+    assert_eq!(drift, crate::DriftStatus::Fresh);
+    assert_writes_back(project.path(), &graph, &original);
 }
 
 /// RT-1: the top-level metadata blocks must round-trip
@@ -637,7 +703,10 @@ fn test_write_byte_identical_top_level_block_order() {
       }},
     }},
   }},
-  "trustedDependencies": ["esbuild", "sharp"],
+  "trustedDependencies": [
+    "esbuild",
+    "sharp",
+  ],
   "patchedDependencies": {{
     "lodash@4.17.21": "patches/lodash@4.17.21.patch",
   }},
@@ -929,6 +998,14 @@ fn test_write_roundtrips_config_version() {
         written.contains("\"configVersion\": 42,"),
         "configVersion must round-trip verbatim, got:\n{written}"
     );
+
+    // Bun reads and writes a lockfile from before the field as 0.
+    let older = written.replace("  \"configVersion\": 42,\n", "");
+    std::fs::write(&lock_path, older).unwrap();
+    let graph = parse(&lock_path).unwrap();
+    write(&lock_path, &graph, &manifest).unwrap();
+    let written = std::fs::read_to_string(&lock_path).unwrap();
+    assert!(written.contains("\"configVersion\": 0,"), "{written}");
 }
 
 /// Hand-authored bun.lock with two workspace entries (root and
@@ -2517,6 +2594,44 @@ fn git_sourced_packages_are_emitted_with_bun_git_tuple_shape() {
     };
     assert_eq!(git.url, "https://github.com/vercel/ms.git");
     assert_eq!(git.resolved, short);
+}
+
+/// The `github:` form has no room for a login, so bun clones the address itself,
+/// at the whole commit.
+#[test]
+fn a_git_address_bun_clones_is_written_as_bun_writes_it() {
+    let sha = "1c6264b795492e8fdecbc82cb8802fcfbfc08d26";
+    for url in [
+        "https://me:token@github.com/vercel/ms.git",
+        "ssh://git@github.com/vercel/ms.git",
+    ] {
+        let entry = format!(r#""ms": ["ms@git+{url}#{sha}", {{}}, "{sha}"]"#);
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            tmp.path(),
+            format!(
+                r#"{{ "lockfileVersion": 1, "workspaces": {{ "": {{ "dependencies": {{ "ms": "git+{url}#2.1.3" }} }} }}, "packages": {{ {entry} }} }}"#
+            ),
+        )
+        .unwrap();
+        let mut graph = parse(tmp.path()).unwrap();
+        let mut manifest = aube_manifest::PackageJson::default();
+        manifest
+            .dependencies
+            .insert("ms".to_string(), format!("git+{url}#2.1.3"));
+        let written = |graph: &LockfileGraph| {
+            write(tmp.path(), graph, &manifest).unwrap();
+            std::fs::read_to_string(tmp.path()).unwrap()
+        };
+        let body = written(&graph);
+        assert!(body.contains(&entry), "read back: {body}");
+        // A resolve knows the package's own version instead of bun's ident.
+        for pkg in graph.packages.values_mut() {
+            pkg.version = "2.1.3".to_string();
+        }
+        let body = written(&graph);
+        assert!(body.contains(&entry), "resolved: {body}");
+    }
 }
 
 // A bun-authored git entry (short-sha ident, bun's own pack integrity)

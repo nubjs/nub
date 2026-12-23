@@ -1,5 +1,5 @@
 use super::projects::{self, Projects};
-use crate::{Error, LocalSource, LockedPackage, LockfileGraph};
+use crate::{DepType, Error, LocalSource, LockedPackage, LockfileGraph};
 use aube_util::path::{normalize_dep_path, normalize_lexical};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -57,6 +57,7 @@ pub fn write(
         canonical.insert(key.clone(), project);
     }
     let tree = crate::npm::build_hoist_tree(&canonical, &all_roots, None);
+    let asked_over_ssh = asked_over_ssh(graph);
 
     // Build the `workspaces[path]` object for each importer.
     //
@@ -89,11 +90,17 @@ pub fn write(
                 pairs.push(("bin".to_string(), bin.clone()));
             }
         }
-        if !pj.dependencies.is_empty() {
-            pairs.push(("dependencies".to_string(), json!(pj.dependencies)));
-        }
-        if !pj.dev_dependencies.is_empty() {
-            pairs.push(("devDependencies".to_string(), json!(pj.dev_dependencies)));
+        for (section, field, declared) in [
+            (DepType::Production, "dependencies", &pj.dependencies),
+            (DepType::Dev, "devDependencies", &pj.dev_dependencies),
+        ] {
+            let kept: BTreeMap<_, _> = declared
+                .iter()
+                .filter(|(name, _)| !(is_root && crate::replaced_by_optional(pj, name, section)))
+                .collect();
+            if !kept.is_empty() {
+                pairs.push((field.to_string(), json!(kept)));
+            }
         }
         if !pj.optional_dependencies.is_empty() {
             pairs.push((
@@ -192,7 +199,7 @@ pub fn write(
         let mut opt_deps_obj = serde_json::Map::new();
         for (dep_name, dep_value) in &pkg.dependencies {
             let key = crate::npm::child_canonical_key(dep_name, dep_value);
-            if !canonical.contains_key(&key) || is_peer_only_edge(pkg, dep_name) {
+            if !canonical.contains_key(&key) || pkg.is_peer_edge(dep_name) {
                 continue;
             }
             let rendered = pkg
@@ -364,14 +371,29 @@ pub fn write(
             } else {
                 git.resolved.clone()
             };
-            let commit = if commit.len() == 40 && commit.chars().all(|c| c.is_ascii_hexdigit()) {
+            // bun has the host's archive for a plain address, and clones one
+            // with a login or over SSH, by its URL and whole commit.
+            let hosted = crate::parse_hosted_git(&git.url);
+            let cloned = hosted.as_ref().and_then(|hosted| {
+                if !hosted.login.is_empty() {
+                    Some(hosted.https_url())
+                } else {
+                    asked_over_ssh
+                        .contains(canonical_key)
+                        .then(|| hosted.ssh_url())
+                }
+            });
+            let is_sha = commit.len() == 40 && commit.chars().all(|c| c.is_ascii_hexdigit());
+            let commit = if is_sha && cloned.is_none() {
                 commit[..7].to_string()
             } else {
                 commit
             };
             let ident_tail = if version_is_git_ident {
                 pkg.version.clone()
-            } else if let Some(hosted) = crate::parse_hosted_git(&git.url) {
+            } else if let Some(url) = &cloned {
+                format!("git+{url}#{commit}")
+            } else if let Some(hosted) = &hosted {
                 let shorthand = match hosted.host {
                     crate::HostedGitHost::GitHub => "github",
                     crate::HostedGitHost::GitLab => "gitlab",
@@ -390,7 +412,8 @@ pub fn write(
                 .rsplit_once('#')
                 .map(|(_, c)| c.to_string())
                 .unwrap_or(commit);
-            let repo_tag = match crate::parse_hosted_git(&git.url) {
+            let repo_tag = match hosted {
+                _ if cloned.is_some() => tag_commit,
                 Some(hosted) => format!("{}-{}-{tag_commit}", hosted.owner, hosted.repo),
                 None => {
                     let stem = git
@@ -540,8 +563,7 @@ pub fn write(
                 .unwrap_or_else(|| {
                     crate::npm::dep_value_as_version(dep_name, dep_value).to_string()
                 });
-            if pkg.optional_dependencies.contains_key(dep_name) && !is_peer_only_edge(pkg, dep_name)
-            {
+            if pkg.optional_dependencies.contains_key(dep_name) && !pkg.is_peer_edge(dep_name) {
                 opt_deps_obj.insert(dep_name.clone(), Value::String(rendered));
             } else {
                 deps_obj.insert(dep_name.clone(), Value::String(rendered));
@@ -579,9 +601,9 @@ pub fn write(
         .map(|(segs, entry)| (segs.join("/"), entry))
         .collect();
 
-    // Echo back the parsed `configVersion` (default 1 for older v1.1
-    // lockfiles that predate the field) so a bun-bumped value round-
-    // trips instead of silently downgrading on re-emit.
+    // Echo back the parsed `configVersion` so a bun-bumped value round-
+    // trips instead of silently downgrading on re-emit. A lockfile written
+    // for the first time gets Bun's current one.
     let config_version = graph.bun_config_version.unwrap_or(1);
 
     // Collect top-level blocks bun understands natively. Overrides /
@@ -671,6 +693,27 @@ pub fn write(
     );
     crate::atomic_write_lockfile(path, body.as_bytes(), crate::LockfileKind::Bun)?;
     Ok(())
+}
+
+/// Canonical keys of the packages some dependent asks for over SSH.
+fn asked_over_ssh(graph: &LockfileGraph) -> BTreeSet<String> {
+    let direct = graph.importers.values().flatten().filter_map(|dep| {
+        let key = crate::npm::canonical_key_from_dep_path(&dep.dep_path);
+        Some((key, dep.specifier.as_ref()?))
+    });
+    let transitive = graph.packages.values().flat_map(|pkg| {
+        pkg.dependencies.iter().filter_map(|(name, value)| {
+            let key = crate::npm::child_canonical_key(name, value);
+            Some((key, pkg.declared_dependencies.get(name)?))
+        })
+    });
+    direct
+        .chain(transitive)
+        .filter(|(_, range)| {
+            crate::parse_git_spec(range).is_some_and(|(url, ..)| url.starts_with("ssh://"))
+        })
+        .map(|(key, _)| key)
+        .collect()
 }
 
 /// Hand-written JSONC emitter matching bun 1.2's `bun.lock` style.
@@ -793,6 +836,14 @@ fn format_bun_lockfile(
                     }
                 }
                 out.push_str("  },\n");
+            }
+            // Bun writes this list a name per line.
+            serde_json::Value::Array(names) if k == "trustedDependencies" && !names.is_empty() => {
+                out.push_str(&format!("  {key_str}: [\n"));
+                for name in names {
+                    out.push_str(&format!("    {},\n", inline_json(name, 0)));
+                }
+                out.push_str("  ],\n");
             }
             serde_json::Value::Object(map) if !map.is_empty() => {
                 out.push_str(&format!("  {key_str}: {{\n"));
@@ -923,19 +974,4 @@ fn bun_local_ident_tail(
                 local.pnpm_path()
             }
         })
-}
-
-/// Whether a package's edge to `dep_name` exists only because it declares
-/// `dep_name` as a peer.
-///
-/// bun records such a peer in `peerDependencies` / `optionalPeers` and
-/// writes no edge for it, required or optional; an install from that
-/// lockfile (bun's or Nub's) links the peer from the declaration. Telling
-/// it apart from a dependency that is also a peer needs the package's
-/// declared ranges, which the pnpm and nub.lock readers never record, so
-/// without them the edge is kept and an optional one stays optional.
-fn is_peer_only_edge(pkg: &LockedPackage, dep_name: &str) -> bool {
-    pkg.declared_dependencies_known
-        && pkg.peer_dependencies.contains_key(dep_name)
-        && !pkg.declared_dependencies.contains_key(dep_name)
 }

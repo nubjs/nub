@@ -1799,6 +1799,7 @@ fn a_rebuild_of_a_package_that_builds_by_default_follows_the_last_install() {
             "package.json",
             r#"{ "name": "esbuild", "version": "1.0.0", "scripts": { "postinstall": "node -v >> ran.txt" } }"#,
         )],
+        &[],
     );
     let (registry, _) = serve_flaky_registry("esbuild", tarball, Default::default());
     // Without the age gate nothing builds by default.
@@ -1921,10 +1922,19 @@ fn turning_deploy_all_files_on_or_off_reinstalls_a_file_directory() {
 }
 
 /// A gzipped tarball shaped like a codeload archive: every entry under one
-/// `<owner>-<repo>-<sha>/` wrapper dir.
-fn codeload_tarball(wrapper: &str, files: &[(&str, &str)]) -> Vec<u8> {
+/// `<owner>-<repo>-<sha>/` wrapper dir, `links` before the files.
+fn codeload_tarball(wrapper: &str, files: &[(&str, &str)], links: &[(&str, &str)]) -> Vec<u8> {
     let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     let mut builder = tar::Builder::new(gz);
+    for (path, target) in links {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_size(0);
+        header.set_mode(0o777);
+        builder
+            .append_link(&mut header, format!("{wrapper}/{path}"), target)
+            .unwrap();
+    }
     for (path, contents) in files {
         let mut header = tar::Header::new_gnu();
         header.set_size(contents.len() as u64);
@@ -1981,6 +1991,20 @@ fn serve_through_proxy(
     (addr, requests)
 }
 
+fn install_through_proxy(sbx: &Sandbox, proxy: std::net::SocketAddr) -> Command {
+    let mut cmd = sbx.cmd();
+    cmd.arg("install")
+        .env_remove("https_proxy")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("no_proxy")
+        .env_remove("NO_PROXY")
+        .env_remove("http_proxy")
+        // Last: Windows env names are case-insensitive, so removing
+        // `http_proxy` after this would remove it too.
+        .env("HTTP_PROXY", format!("http://{proxy}/"));
+    cmd
+}
+
 /// A hosted git dependency pinned to a commit is fetched and recorded as
 /// its codeload archive rather than as a git clone, and that route used
 /// to skip the `prepare` build the clone route runs: the install exited 0
@@ -2010,6 +2034,7 @@ fn hosted_git_tarball_dep_runs_its_prepare_script() {
                  require('fs').writeFileSync('dist/index.js', 'module.exports = 7;\\n');\n",
             ),
         ],
+        &[],
     );
     let (proxy, requests) = serve_through_proxy(tarball);
     let url = format!("http://codeload.github.com/acme/demo/tar.gz/{sha}");
@@ -2021,18 +2046,7 @@ fn hosted_git_tarball_dep_runs_its_prepare_script() {
     };
     let install = |args: &[&str]| {
         let _ = fs::remove_dir_all(sbx.project.join("node_modules"));
-        sbx.cmd()
-            .arg("install")
-            .args(args)
-            .env_remove("https_proxy")
-            .env_remove("HTTPS_PROXY")
-            .env_remove("no_proxy")
-            .env_remove("NO_PROXY")
-            .env_remove("http_proxy")
-            // Last: Windows env names are case-insensitive, so removing
-            // `http_proxy` after this would remove it too.
-            .env("HTTP_PROXY", format!("http://{proxy}/"))
-            .assert()
+        install_through_proxy(&sbx, proxy).args(args).assert()
     };
 
     manifest("");
@@ -2082,6 +2096,65 @@ fn hosted_git_tarball_dep_runs_its_prepare_script() {
     manifest(r#""demo@git+https://github.com/acme/demo.git": false"#);
     install(&[]).success();
     unbuilt("a denied build");
+}
+
+/// The archive holds the links the repository tracks, and a `prepare` reads
+/// through them as it does in a clone. The package it packs has none.
+#[cfg(unix)]
+#[test]
+fn a_hosted_git_dep_prepare_reads_through_a_tracked_link() {
+    let _guard = e2e_lock();
+    let sbx = Sandbox::new();
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let manifest = r#"{
+        "name": "demo", "version": "1.0.0", "main": "dist/index.js",
+        "scripts": { "prepare": "mkdir -p dist && cat build/shared/value.js > dist/index.js" }
+    }"#;
+    let tarball = codeload_tarball(
+        &format!("acme-demo-{sha}"),
+        &[
+            ("package.json", manifest),
+            ("src/shared/value.js", "module.exports = 7;\n"),
+        ],
+        &[("build/shared", "../src/shared"), ("home", "/etc")],
+    );
+    let (proxy, requests) = serve_through_proxy(tarball);
+    sbx.write_manifest(&format!(
+        r#"{{ "name": "consumer", "version": "0.0.0",
+             "dependencies": {{ "demo": "http://codeload.github.com/acme/demo/tar.gz/{sha}" }},
+             "pnpm": {{ "allowBuilds": {{ "demo@git+https://github.com/acme/demo.git": true }} }} }}"#
+    ));
+    let installed = sbx.project.join("node_modules/demo");
+    let is_built_without_links = |when: &str| {
+        assert_eq!(
+            fs::read_to_string(installed.join("dist/index.js")).unwrap(),
+            "module.exports = 7;\n",
+            "{when}"
+        );
+        for link in ["build/shared", "home"] {
+            assert!(
+                fs::symlink_metadata(installed.join(link)).is_err(),
+                "{link} {when}"
+            );
+        }
+    };
+    install_through_proxy(&sbx, proxy).assert().success();
+    is_built_without_links("on the first install");
+
+    // A CI runner restores the store and nothing else.
+    fs::remove_dir_all(sbx.project.join("node_modules")).unwrap();
+    fs::remove_dir_all(&sbx.cache).unwrap();
+    requests.lock().unwrap().clear();
+    install_through_proxy(&sbx, proxy)
+        .arg("--frozen-lockfile")
+        .assert()
+        .success();
+    is_built_without_links("from the store alone");
+    assert!(
+        requests.lock().unwrap().is_empty(),
+        "the store has the archive: {:?}",
+        requests.lock().unwrap()
+    );
 }
 
 /// A member's lockfile records a `file:` dep relative to the member, which
@@ -2279,6 +2352,7 @@ fn a_tarball_download_cut_off_mid_body_is_retried() {
             ("package.json", r#"{ "name": "flaky", "version": "1.0.0" }"#),
             ("index.js", "module.exports = 7;\n"),
         ],
+        &[],
     );
     let cut = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (registry, requests) = serve_flaky_registry("flaky", tarball, cut.clone());

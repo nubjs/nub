@@ -46,34 +46,89 @@ pub struct LocalDependencyContext<'a> {
     pub ignored_optional: &'a BTreeSet<String>,
     /// Workspace member names, which a plain range may link instead of resolving.
     pub workspace_packages: &'a BTreeSet<String>,
-    /// A `--frozen-lockfile` comparison, where an optional dependency the lockfile lacks is
-    /// accepted: one that failed to resolve is never recorded.
-    pub frozen: bool,
+    /// What a `--frozen-lockfile` install links, when the comparison is for one. It accepts an
+    /// optional dependency the lockfile lacks, since one that failed to resolve is never recorded.
+    pub frozen: Option<&'a LockfileGraph>,
 }
 
-/// Why a `file:` tarball and the checksum the lockfile records for it disagree. Kept apart
-/// from the manifest comparison: every pnpm refuses a changed archive under
-/// `--frozen-lockfile`. An entry with no checksum passes a frozen install, and is stale to
-/// one that may rewrite the lockfile, so that it gets one.
-pub fn local_archive_drift(
-    graph: &LockfileGraph,
-    project_root: &Path,
-    frozen: bool,
-) -> Option<String> {
-    graph.packages.values().find_map(|pkg| {
-        let Some(local @ LocalSource::Tarball(path)) = &pkg.local_source else {
-            return None;
-        };
-        // A missing archive fails the fetch with its own error.
-        let bytes = std::fs::read(project_root.join(path)).ok()?;
-        let reason = match pkg.integrity.as_deref() {
-            Some(integrity) => aube_store::verify_integrity(&bytes, integrity)
-                .is_err()
-                .then_some("the archive changed"),
-            None => (!frozen).then_some("the lockfile records no checksum for the archive"),
-        };
-        reason.map(|reason| format!("{} ({}): {reason}", pkg.name, local.specifier()))
-    })
+/// Each `file:` tarball a lockfile holds, hashed once and compared with the
+/// checksum its entry records. Every verdict an install draws about the archives
+/// reads this one value: a frozen install's own, and whether a plain install
+/// would still update the lockfile.
+pub struct LocalArchives(Vec<LocalArchive>);
+
+struct LocalArchive {
+    dep_path: String,
+    /// The package and its specifier, as a reason names it.
+    label: String,
+    state: ArchiveState,
+}
+
+#[derive(Clone, Copy)]
+enum ArchiveState {
+    Matches,
+    Changed,
+    Unrecorded,
+}
+
+impl LocalArchives {
+    pub fn read(graph: &LockfileGraph, project_root: &Path) -> Self {
+        // Peer-context copies of one package share its archive and checksum.
+        let mut read: BTreeMap<(&Path, Option<&str>), Option<ArchiveState>> = BTreeMap::new();
+        let mut archives = Vec::new();
+        for (dep_path, pkg) in &graph.packages {
+            let Some(local @ LocalSource::Tarball(path)) = &pkg.local_source else {
+                continue;
+            };
+            let integrity = pkg.integrity.as_deref();
+            let state = *read.entry((path.as_path(), integrity)).or_insert_with(|| {
+                let path = project_root.join(path);
+                // A missing archive fails the fetch with its own error.
+                match integrity {
+                    Some(integrity) => aube_store::local_archive_matches(&path, integrity)
+                        .ok()
+                        .map(|matches| {
+                            if matches {
+                                ArchiveState::Matches
+                            } else {
+                                ArchiveState::Changed
+                            }
+                        }),
+                    None => path.is_file().then_some(ArchiveState::Unrecorded),
+                }
+            });
+            if let Some(state) = state {
+                archives.push(LocalArchive {
+                    dep_path: dep_path.clone(),
+                    label: format!("{} ({})", pkg.name, local.specifier()),
+                    state,
+                });
+            }
+        }
+        Self(archives)
+    }
+
+    /// Why the archives and the lockfile disagree. Kept apart from the
+    /// manifest comparison: every pnpm refuses a changed archive under
+    /// `--frozen-lockfile`. `frozen` is what such an install links: it
+    /// answers for no other archive, and passes an entry with no checksum. An
+    /// install that may rewrite the lockfile updates every entry, and gives
+    /// each a checksum.
+    pub fn drift(&self, frozen: Option<&LockfileGraph>) -> Option<String> {
+        self.0.iter().find_map(|archive| {
+            if frozen.is_some_and(|linked| !linked.packages.contains_key(&archive.dep_path)) {
+                return None;
+            }
+            let reason = match archive.state {
+                ArchiveState::Changed => "the archive changed",
+                ArchiveState::Unrecorded if frozen.is_none() => {
+                    "the lockfile records no checksum for the archive"
+                }
+                ArchiveState::Unrecorded | ArchiveState::Matches => return None,
+            };
+            Some(format!("{}: {reason}", archive.label))
+        })
+    }
 }
 
 /// Why a local package's locked dependencies no longer match its manifest, if they don't.
@@ -83,15 +138,25 @@ pub fn local_dependency_drift(
 ) -> Option<String> {
     let overridden: BTreeSet<String> = crate::override_rule::compile(context.overrides)
         .into_iter()
+        .filter(|rule| rule.replacement.is_some())
         .map(|rule| rule.target.name)
         .collect();
-    graph.packages.values().find_map(|pkg| {
+    graph.packages.iter().find_map(|(dep_path, pkg)| {
         let local = pkg.local_source.as_ref()?;
         // A `link:` package's dependencies are not recorded, so there is nothing to compare.
         if !matches!(
             local,
             LocalSource::Directory(_) | LocalSource::Tarball(_) | LocalSource::Portal(_)
         ) {
+            return None;
+        }
+        // A frozen install refuses an archive that differs from its recorded checksum
+        // ([`LocalArchives::drift`]), and one that matches can only declare what was locked. One
+        // with no checksum is compared where the install links it.
+        if matches!(local, LocalSource::Tarball(_))
+            && let Some(linked) = context.frozen
+            && (pkg.integrity.is_some() || !linked.packages.contains_key(dep_path))
+        {
             return None;
         }
         // A missing or unreadable target fails the fetch with its own error.
@@ -177,7 +242,7 @@ fn package_drift(
             None if spec.starts_with("workspace:")
                 || may_be_member
                 || *name == pkg.name
-                || (context.frozen && optional) => {}
+                || (context.frozen.is_some() && optional) => {}
             None => return Some(format!("manifest adds {name}@{spec}")),
         }
     }
@@ -360,7 +425,7 @@ mod tests {
             overrides: &overrides,
             ignored_optional: &BTreeSet::new(),
             workspace_packages: &workspace.iter().map(ToString::to_string).collect(),
-            frozen: false,
+            frozen: None,
         };
         let result = local_dependency_drift(&graph, &context);
         std::fs::remove_dir_all(&root).unwrap();

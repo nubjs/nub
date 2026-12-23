@@ -6,6 +6,8 @@
 //! - version-pinned target: `lodash@<4.17.21`, `@scope/pkg@^1`
 //! - pnpm parent chain: `foo>bar`, `foo@1>bar@<2`, `a>b>c`
 //! - yarn wildcard / ancestor: `**/foo`, `parent/foo`, `@scope/parent/foo`
+//! - npm nesting, `{"foo": {"bar": "1"}}` as the manifest layer writes it:
+//!   `foo>**>bar`, whose `foo` is a *block* that holds the rule
 //!
 //! Invalid or unparseable keys are silently dropped at parse time so
 //! the resolver hot loop never has to deal with them.
@@ -29,11 +31,15 @@ pub type OverrideMap = IndexMap<String, String>;
 /// matching can walk them against a task's parent chain in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverrideRule {
+    /// The nested objects that hold the rule, outermost first; see [`Blocks`].
+    pub block: Vec<Segment>,
     pub parents: Vec<Segment>,
     pub target: Segment,
-    pub replacement: String,
+    /// `None` for a package that holds an object and is itself left alone.
+    pub replacement: Option<String>,
     /// The raw selector key, preserved for debug tracing / error
-    /// messages. Never used for matching.
+    /// messages. Never used for matching. Empty where [`compile`] adds a rule
+    /// for the package that holds an object.
     pub raw_key: String,
 }
 
@@ -41,7 +47,7 @@ pub struct OverrideRule {
 /// semver range. The `**` wildcard is represented by an empty `name`;
 /// matching treats it as "absorb any number of ancestors" (including
 /// zero) during parent-chain evaluation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Segment {
     pub name: String,
     pub version_req: Option<String>,
@@ -101,10 +107,29 @@ impl Segment {
 }
 
 impl OverrideRule {
-    /// Whether the selector names `name` under `ancestors`, whatever range the
-    /// dependency declares.
-    pub fn claims(&self, name: &str, ancestors: &[AncestorFrame<'_>]) -> bool {
-        self.target.name == name && match_parent_chain(&self.parents, ancestors)
+    /// Whether the selector names `name` under `ancestors` and `blocks`,
+    /// whatever range the dependency declares.
+    pub fn claims(&self, name: &str, ancestors: &[AncestorFrame<'_>], blocks: &Blocks) -> bool {
+        blocks
+            .each()
+            .any(|block| self.claims_in(name, ancestors, block))
+    }
+
+    fn claims_in(&self, name: &str, ancestors: &[AncestorFrame<'_>], block: &[Segment]) -> bool {
+        self.target.name == name
+            && block.starts_with(&self.block)
+            && match_parent_chain(&self.parents, ancestors)
+    }
+
+    /// The block below a dependency this rule decides: the one its package
+    /// holds, or else the one that holds the rule.
+    fn block_below(&self, rules: &[OverrideRule]) -> Vec<Segment> {
+        let mut below = self.block.clone();
+        below.push(self.target.clone());
+        if !rules.iter().any(|rule| rule.block.starts_with(&below)) {
+            below.pop();
+        }
+        below
     }
 
     fn named_parents(&self) -> impl Iterator<Item = &Segment> {
@@ -121,29 +146,111 @@ impl OverrideRule {
     }
 }
 
+/// npm's nested overrides in force on a path, as npm's `OverrideSet` tracks
+/// them. In `{"a": {"b": "1"}}` the object is `a`'s *block*. A path enters it at
+/// a dependency the key `a` decides, and it holds from there down, until a rule
+/// outside it decides one.
+///
+/// Each block is given by the packages that hold it, outermost first, and the
+/// blocks around it hold too. There are several where paths meet at a package:
+/// that resolves its dependencies once, so it takes the overrides of each path.
+/// None is what a path starts from, with the rules no object holds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Blocks(Vec<Vec<Segment>>);
+
+impl Blocks {
+    fn new(mut blocks: Vec<Vec<Segment>>) -> Self {
+        blocks.sort();
+        blocks.dedup();
+        let all = blocks.clone();
+        blocks.retain(|block| {
+            let around = |other: &Vec<Segment>| other != block && other.starts_with(block);
+            !block.is_empty() && !all.iter().any(around)
+        });
+        Self(blocks)
+    }
+
+    pub fn join(&self, other: &Self) -> Self {
+        Self::new([&self.0[..], &other.0].concat())
+    }
+
+    fn each(&self) -> impl Iterator<Item = &[Segment]> {
+        let outside = self.0.is_empty().then_some(&[][..]);
+        self.0.iter().map(Vec::as_slice).chain(outside)
+    }
+}
+
+/// What an override's selector is matched against above a dependency.
+#[derive(Debug, Clone, Copy)]
+pub struct Above<'a> {
+    /// Names and versions, outermost first. A direct dependency has its importer.
+    pub parents: &'a [(String, String)],
+    pub blocks: &'a Blocks,
+}
+
 /// Compile a map of raw selector keys → replacement specs into a list
 /// of `OverrideRule`s, in declaration order. Keys that don't parse are
 /// logged at trace level and dropped.
 pub fn compile(raw: &OverrideMap) -> Vec<OverrideRule> {
-    let mut out = Vec::with_capacity(raw.len());
+    let mut out: Vec<OverrideRule> = Vec::with_capacity(raw.len());
     for (k, v) in raw {
-        match parse_key(k) {
-            Some((parents, target)) => out.push(OverrideRule {
-                parents,
-                target,
-                replacement: v.clone(),
-                raw_key: k.clone(),
-            }),
-            None => {
-                tracing::trace!("ignoring unparseable override selector {k:?}");
+        let Some((block, parents, target)) = parse_key(k) else {
+            tracing::trace!("ignoring unparseable override selector {k:?}");
+            continue;
+        };
+        // `{"a@1": {"b": "2"}}` overrides `a` as well, to the range its key gives.
+        for depth in 0..block.len() {
+            let holder = &block[depth];
+            let known = |rule: &OverrideRule| {
+                rule.block == block[..depth] && rule.parents.is_empty() && rule.target == *holder
+            };
+            if !out.iter().any(known) {
+                let range = holder.version_req.as_ref().filter(|req| {
+                    req.as_str() != "*" && aube_semver::Range::parse(req.as_str()).is_some()
+                });
+                out.push(OverrideRule {
+                    block: block[..depth].to_vec(),
+                    parents: Vec::new(),
+                    target: holder.clone(),
+                    replacement: range.cloned(),
+                    raw_key: String::new(),
+                });
             }
+        }
+        let rule = OverrideRule {
+            block,
+            parents,
+            target,
+            replacement: Some(v.clone()),
+            raw_key: k.clone(),
+        };
+        let added = |other: &&mut OverrideRule| {
+            other.raw_key.is_empty()
+                && (&other.block, &other.parents, &other.target)
+                    == (&rule.block, &rule.parents, &rule.target)
+        };
+        match out.iter_mut().find(added) {
+            Some(added) => *added = rule,
+            None => out.push(rule),
         }
     }
     out
 }
 
-/// Parse one selector key into (parents, target).
-fn parse_key(key: &str) -> Option<(Vec<Segment>, Segment)> {
+/// Parse one selector key into (block, parents, target).
+fn parse_key(key: &str) -> Option<(Vec<Segment>, Vec<Segment>, Segment)> {
+    let (block, key) = match key.rsplit_once(">**>") {
+        Some((holders, key)) => {
+            let holders = holders.split(">**>").map(parse_segment);
+            (holders.collect::<Option<_>>()?, key)
+        }
+        None => (Vec::new(), key),
+    };
+    let (parents, target) = parse_selector(key)?;
+    Some((block, parents, target))
+}
+
+fn parse_selector(key: &str) -> Option<(Vec<Segment>, Segment)> {
     if key.is_empty() {
         return None;
     }
@@ -356,7 +463,8 @@ pub fn ancestor_frames(ancestors: &[(String, String)]) -> Vec<AncestorFrame<'_>>
 }
 
 /// Which override applies when several match one dependency. Under every order
-/// a rule that names parents outranks one that does not.
+/// a rule in an inner block goes ahead of one further out, and then one that
+/// names parents ahead of one that does not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelectionOrder {
     /// The first declared, as npm and Yarn pick.
@@ -437,26 +545,134 @@ impl OverrideSelection {
     }
 
     /// The replacement for a dependency `name` declared as `spec`. `range` is
-    /// `spec`, or for a `catalog:` reference the catalog's range. A direct
-    /// dependency's one ancestor is its importer.
+    /// `spec`, or for a `catalog:` reference the catalog's range.
     pub fn pick<'a>(
         self,
         rules: &'a [OverrideRule],
         name: &str,
         spec: &str,
         range: &str,
-        ancestors: &[(String, String)],
+        above: Above<'_>,
     ) -> Option<&'a str> {
+        self.enter(rules, name, spec, range, above).0
+    }
+
+    /// What [`Self::pick`] gives, with the blocks in force below the dependency.
+    /// A key's range replaces no directory, such as a linked workspace project.
+    pub fn enter<'a>(
+        self,
+        rules: &'a [OverrideRule],
+        name: &str,
+        spec: &str,
+        range: &str,
+        above: Above<'_>,
+    ) -> (Option<&'a str>, Blocks) {
         let declared = if self.catalog_ranges { range } else { spec };
-        let matching = most_named_parents(rules, ancestors, |r, frames| {
-            r.claims(name, frames)
-                && if self.npm_ranges && !crate::pkg::is_catalog_spec(declared) {
-                    r.target.claims_range_as_npm(declared)
-                } else {
-                    r.target.claims_range(declared)
-                }
+        let (rule, below) = self.decide(rules, name, above, |rule| {
+            if self.npm_ranges && !crate::pkg::is_catalog_spec(declared) {
+                rule.target.claims_range_as_npm(declared)
+            } else {
+                rule.target.claims_range(declared)
+            }
         });
-        self.order.pick(&matching).map(|r| r.replacement.as_str())
+        let directory = crate::pkg::is_link_spec(spec)
+            || crate::pkg::is_file_spec(spec)
+            || crate::pkg::is_workspace_spec(spec);
+        let value = rule
+            .filter(|rule| !directory || !rule.raw_key.is_empty())
+            .and_then(|rule| rule.replacement.as_deref());
+        (value, below)
+    }
+
+    /// The blocks in force below a package of which a lockfile holds only the
+    /// version. `None` where they hang on the range that was declared for it:
+    /// `{"a@1": {".": "2.0.0", "b": "1"}}` moves an `a` declared as `^1` to a
+    /// version another dependent may have declared.
+    pub fn enter_installed(
+        self,
+        rules: &[OverrideRule],
+        name: &str,
+        installed: &str,
+        above: Above<'_>,
+    ) -> Option<Blocks> {
+        let version = installed.rsplit('@').next().unwrap_or(installed);
+        let frames = ancestor_frames(above.parents);
+        let always = |rule: &OverrideRule| rule.target.version_req.is_none();
+        let in_key = |rule: &OverrideRule| {
+            let key = rule.target.version_req.as_ref();
+            key.is_none_or(|key| version_in_req(version, key))
+        };
+        let gives = |rule: &OverrideRule| {
+            let value = rule.replacement.as_deref();
+            value.is_none_or(|value| {
+                let value = crate::pkg::strip_alias_prefix(value);
+                aube_semver::parse_range(value).is_err() || version_in_req(version, value)
+            })
+        };
+        let mut below = Vec::new();
+        for block in above.blocks.each() {
+            let decides = |claims: &dyn Fn(&OverrideRule) -> bool| {
+                self.deciding(rules, name, &frames, block, claims)
+            };
+            // Either the declared range holds the version, and so meets every key
+            // that does, or a rule that gives this version claimed another range.
+            let declared = decides(&in_key);
+            let named = rules.iter().filter(|rule| rule.target.name == name);
+            let moved = named.filter(|rule| {
+                let claims = |other: &OverrideRule| std::ptr::eq(other, *rule) || always(other);
+                let decided = decides(&claims);
+                decided.is_some_and(|decided| std::ptr::eq(decided, *rule)) && gives(rule)
+            });
+            let mut reached = std::iter::once(declared)
+                .filter(|rule| rule.is_none_or(gives))
+                .chain(moved.map(Some))
+                .map(|rule| rule.map_or_else(|| block.to_vec(), |rule| rule.block_below(rules)));
+            let first = reached.next()?;
+            if reached.any(|other| other != first) {
+                return None;
+            }
+            below.push(first);
+        }
+        Some(Blocks::new(below))
+    }
+
+    fn decide<'a>(
+        self,
+        rules: &'a [OverrideRule],
+        name: &str,
+        above: Above<'_>,
+        claims: impl Fn(&OverrideRule) -> bool,
+    ) -> (Option<&'a OverrideRule>, Blocks) {
+        let frames = ancestor_frames(above.parents);
+        let mut decided: Vec<&OverrideRule> = Vec::new();
+        let mut below = Vec::new();
+        for block in above.blocks.each() {
+            let rule = self.deciding(rules, name, &frames, block, &claims);
+            below.push(rule.map_or_else(|| block.to_vec(), |rule| rule.block_below(rules)));
+            decided.extend(rule);
+        }
+        // Paths that meet here and disagree take the first declared.
+        let first = rules.iter().find(|rule| {
+            rule.replacement.is_some() && decided.iter().any(|one| std::ptr::eq(*one, *rule))
+        });
+        (first, Blocks::new(below))
+    }
+
+    /// The rule that decides `name` in `block`, of those that claim its range.
+    fn deciding<'a>(
+        self,
+        rules: &'a [OverrideRule],
+        name: &str,
+        frames: &[AncestorFrame<'_>],
+        block: &[Segment],
+        claims: &dyn Fn(&OverrideRule) -> bool,
+    ) -> Option<&'a OverrideRule> {
+        let rank = |rule: &OverrideRule| (rule.block.len(), rule.named_parents().count());
+        let claiming = |rule: &&OverrideRule| rule.claims_in(name, frames, block) && claims(rule);
+        let mut matching: Vec<_> = rules.iter().filter(claiming).collect();
+        let first = matching.iter().map(|rule| rank(rule)).max();
+        matching.retain(|rule| Some(rank(rule)) == first);
+        self.order.pick(&matching)
     }
 }
 
@@ -508,21 +724,6 @@ impl SelectionOrder {
     }
 }
 
-/// The matching rules that name the most parents, in declaration order.
-fn most_named_parents<'a>(
-    rules: &'a [OverrideRule],
-    ancestors: &[(String, String)],
-    is_match: impl Fn(&OverrideRule, &[AncestorFrame<'_>]) -> bool,
-) -> Vec<&'a OverrideRule> {
-    let frames = ancestor_frames(ancestors);
-    let matching: Vec<&OverrideRule> = rules.iter().filter(|r| is_match(r, &frames)).collect();
-    let most = matching.iter().map(|r| r.named_parents().count()).max();
-    matching
-        .into_iter()
-        .filter(|r| Some(r.named_parents().count()) == most)
-        .collect()
-}
-
 /// Whether the specifier `recorded` for a dependency of the importer at
 /// `importer_path` is the override value `value`. An override takes a relative
 /// `file:` or `link:` path from the project root, and pnpm records it from the
@@ -545,7 +746,7 @@ pub fn records_override(recorded: &str, value: &str, importer_path: &str) -> boo
 /// The package an override key targets, ancestor chains included
 /// (`parent>foo`, `**/foo` and `parent/foo@^1` all target `foo`).
 pub fn target_name(key: &str) -> Option<String> {
-    parse_key(key).map(|(_, target)| target.name)
+    parse_key(key).map(|(_, _, target)| target.name)
 }
 
 #[cfg(test)]
@@ -564,7 +765,15 @@ mod tests {
         declared: &str,
         ancestors: &[AncestorFrame<'_>],
     ) -> bool {
-        rule.claims(name, ancestors) && rule.target.claims_range(declared)
+        rule.claims(name, ancestors, &Blocks::default()) && rule.target.claims_range(declared)
+    }
+
+    fn below(parents: &[(String, String)]) -> Above<'_> {
+        const OUTSIDE: &Blocks = &Blocks(Vec::new());
+        Above {
+            parents,
+            blocks: OUTSIDE,
+        }
     }
 
     fn anc(name: &str, version: &str) -> AncestorFrame<'static> {
@@ -824,8 +1033,13 @@ mod tests {
                 (4, (12, 22, 0)),
             ] {
                 assert_eq!(
-                    OverrideSelection::of_pnpm(release)[0]
-                        .pick(&rules, "semver", spec, range, &parent),
+                    OverrideSelection::of_pnpm(release)[0].pick(
+                        &rules,
+                        "semver",
+                        spec,
+                        range,
+                        below(&parent)
+                    ),
                     want[column],
                     "pnpm {release:?}, {spec}, {overrides:?}"
                 );
@@ -839,7 +1053,7 @@ mod tests {
         );
         let picks: Vec<_> = OverrideSelection::of_pnpm((10, 34, 4))
             .iter()
-            .map(|selection| selection.pick(&rules, "semver", "^7", "^7", &[]))
+            .map(|selection| selection.pick(&rules, "semver", "^7", "^7", below(&[])))
             .collect();
         assert_eq!(picks, [Some("narrow"), Some("bare")]);
     }
@@ -867,7 +1081,7 @@ mod tests {
         ] {
             let rules = compile(&overrides.map(|(k, v)| (k.into(), v.into())).into());
             let range = if spec == "catalog:" { "^7" } else { spec };
-            let pick = |by: OverrideSelection| by.pick(&rules, "semver", spec, range, &[]);
+            let pick = |by: OverrideSelection| by.pick(&rules, "semver", spec, range, below(&[]));
             assert_eq!(
                 pick(OverrideSelection::NPM),
                 npm,
@@ -990,10 +1204,178 @@ mod tests {
 
     #[test]
     fn wildcard_in_parent_chain_absorbs_skipped_ancestors() {
-        // `a>**>c` matches when a is somewhere above c, regardless
+        // `a/**/c` matches when a is somewhere above c, regardless
         // of what sits between them.
-        let r = rule("a>**>c", "1.0.0");
+        let r = rule("a/**/c", "1.0.0");
         let ancestors = [anc("a", "1.0.0"), anc("x", "1.0.0"), anc("b", "1.0.0")];
         assert!(matches(&r, "c", "^1", &ancestors));
+    }
+
+    /// Walks paths of `name@declared` through npm's nested form, to where they
+    /// meet above `leaf`.
+    #[test]
+    fn a_block_holds_below_the_dependency_that_enters_it() {
+        let walk = |overrides: &[(&str, &str)], paths: &[&[&str]]| {
+            let raw = overrides
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()));
+            let rules = compile(&raw.collect());
+            let mut met = Blocks(Vec::new());
+            for path in paths {
+                let mut blocks = Blocks::default();
+                for step in *path {
+                    let (name, range) = step.split_once('@').unwrap();
+                    let above = Above {
+                        parents: &[],
+                        blocks: &blocks,
+                    };
+                    blocks = OverrideSelection::NPM
+                        .enter(&rules, name, range, range, above)
+                        .1;
+                }
+                met = met.join(&blocks);
+            }
+            let above = Above {
+                parents: &[],
+                blocks: &met,
+            };
+            OverrideSelection::NPM
+                .pick(&rules, "leaf", "^1", "^1", above)
+                .map(str::to_string)
+        };
+        let both = [("a>**>b>**>leaf", "ab"), ("b>**>a>**>leaf", "ba")];
+        for (overrides, paths, want) in [
+            (&[("a>**>leaf", "a")][..], &[&["a@^1"][..]][..], Some("a")),
+            (
+                &[("a>**>leaf", "a")],
+                &[&["a@^1", "x@^1", "y@^1"]],
+                Some("a"),
+            ),
+            (&[("a>**>leaf", "a")], &[&["x@^1"]], None),
+            (
+                &[("a>**>leaf", "a"), ("leaf", "top")],
+                &[&["a@^1"]],
+                Some("a"),
+            ),
+            (
+                &[("a>**>leaf", "a"), ("leaf", "top")],
+                &[&["x@^1"]],
+                Some("top"),
+            ),
+            // The range a dependency declares enters a block, not the version
+            // that the block's own override may move it to.
+            (
+                &[("a@1", "2"), ("a@1>**>leaf", "a")],
+                &[&["a@^1"]],
+                Some("a"),
+            ),
+            (&[("a@1", "2"), ("a@1>**>leaf", "a")], &[&["a@^2"]], None),
+            // The first rule to claim a dependency is the only one.
+            (&[("a", "1"), ("a@1>**>leaf", "a")], &[&["a@^1"]], None),
+            (
+                &[("a>**>leaf", "a"), ("x", "1")],
+                &[&["a@^1", "x@^1"]],
+                None,
+            ),
+            (
+                &[("a>**>leaf", "a"), ("b>**>leaf", "b")],
+                &[&["a@^1", "b@^1"]],
+                Some("b"),
+            ),
+            (&both, &[&["a@^1", "b@^1"]], Some("ab")),
+            (&both, &[&["b@^1", "a@^1"]], Some("ba")),
+            // A shared package takes the overrides of each path, and only those.
+            (&both, &[&["a@^1", "x@^1"], &["b@^1", "x@^1"]], None),
+            (
+                &[("a>**>leaf", "a")],
+                &[&["x@^1"], &["a@^1", "x@^1"]],
+                Some("a"),
+            ),
+            (
+                &[("a>**>leaf", "a"), ("b>**>leaf", "b")],
+                &[&["b@^1"], &["a@^1"]],
+                Some("a"),
+            ),
+        ] {
+            let paths: Vec<Vec<&str>> = paths.iter().map(|path| path.to_vec()).collect();
+            let paths: Vec<&[&str]> = paths.iter().map(Vec::as_slice).collect();
+            assert_eq!(
+                walk(overrides, &paths).as_deref(),
+                want,
+                "{overrides:?}, {paths:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_locked_version_enters_a_block_unless_the_range_declared_for_it_decides() {
+        let moved = &[("a@1", "2.0.0"), ("a@1>**>b", "1")][..];
+        let elsewhere = &[("a@1", "1.5.0"), ("a@1>**>b", "1"), ("a@2", "1.2.0")][..];
+        for (overrides, installed, enters) in [
+            (&[("a>**>b", "1")][..], "3.0.0", Some(true)),
+            (&[("a@1>**>b", "1")], "1.5.0", Some(true)),
+            (&[("a@1>**>b", "1")], "2.0.0", Some(false)),
+            (moved, "2.0.0", None),
+            (moved, "2.1.0", Some(false)),
+            (&[("a@1>**>b", "1"), ("a", "1.5.0")], "1.5.0", None),
+            (&[("a", "1.5.0"), ("a@1>**>b", "1")], "1.5.0", Some(false)),
+            (elsewhere, "1.2.0", Some(false)),
+        ] {
+            let raw = overrides
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()));
+            let above = Above {
+                parents: &[],
+                blocks: &Blocks::default(),
+            };
+            let rules = compile(&raw.collect());
+            let below = OverrideSelection::NPM.enter_installed(&rules, "a", installed, above);
+            let entered = below.map(|blocks| blocks != Blocks::default());
+            assert_eq!(entered, enters, "{overrides:?}, {installed}");
+        }
+    }
+
+    #[test]
+    fn a_package_that_holds_an_object_is_overridden_to_the_range_its_key_names() {
+        let compiled = |keys: &[(&str, &str)]| {
+            let raw = keys.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+            let rules = compile(&raw.collect()).into_iter();
+            rules
+                .map(|rule| (rule.block.len(), rule.target.name, rule.replacement))
+                .collect::<Vec<_>>()
+        };
+        let one = |depth, name: &str, value: Option<&str>| {
+            (depth, name.to_string(), value.map(str::to_string))
+        };
+        assert_eq!(
+            compiled(&[("a@^1>**>b>**>c", "3"), ("a@^1", "2")]),
+            [
+                one(0, "a", Some("2")),
+                one(1, "b", None),
+                one(2, "c", Some("3"))
+            ]
+        );
+        assert_eq!(
+            compiled(&[("a@^1>**>c", "3")]),
+            [one(0, "a", Some("^1")), one(1, "c", Some("3"))]
+        );
+        // Where that is a directory, it stays, and what is below it is overridden.
+        let raw = OverrideMap::from([("a@1>**>c".to_string(), "3".to_string())]);
+        let rules = compile(&raw);
+        let outside = Above {
+            parents: &[],
+            blocks: &Blocks::default(),
+        };
+        let npm = OverrideSelection::NPM;
+        for (declared, value) in [("^1.2.0", Some("1")), ("link:a", None), ("^2.0.0", None)] {
+            let (picked, below) = npm.enter(&rules, "a", declared, declared, outside);
+            assert_eq!(picked, value, "{declared}");
+            let below = Above {
+                blocks: &below,
+                ..outside
+            };
+            let held = npm.pick(&rules, "c", "*", "*", below).is_some();
+            assert_eq!(held, declared != "^2.0.0", "{declared}");
+        }
     }
 }

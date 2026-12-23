@@ -5,9 +5,8 @@
 //! `ci` have their own file (`install_engine.rs`).
 //!
 //! Registry tests whose packages are seeded in the offline test registry run
-//! against it and self-skip when `NUB_TEST_REGISTRY` is unset (`source
-//! tests/registry/start.bash`). The other network tests are `#[ignore]` per the
-//! provisioning-test convention — run via
+//! against it (`source tests/registry/start.bash`). The other network tests are
+//! `#[ignore]` per the provisioning-test convention — run via
 //! `cargo test -p nub-cli --test pm_verbs -- --ignored` — and self-skip when
 //! the registry is unreachable. Everything else is offline by construction
 //! (gate pre-flights, lockfile conversion, symlink plumbing).
@@ -20,6 +19,9 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+mod registry;
+use registry::{apply_test_registry, registry_or_skip};
 
 fn nub_binary() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_nub"))
@@ -66,38 +68,6 @@ impl Output {
 /// the given roots — pass the same pair across spawns that must share engine
 /// state (the CAS store rides `XDG_DATA_HOME`; the packument cache and the
 /// global-links registry ride `XDG_CACHE_HOME`).
-/// The Verdaccio offline test registry URL (set by `tests/registry/start.bash`
-/// via `NUB_TEST_REGISTRY`). When set, tests run against the pre-seeded
-/// offline registry instead of registry.npmjs.org.
-fn test_registry() -> Option<String> {
-    std::env::var("NUB_TEST_REGISTRY")
-        .ok()
-        .filter(|s| !s.is_empty())
-}
-
-/// Point a `Command` at the offline Verdaccio registry when
-/// `NUB_TEST_REGISTRY` is set: writes a project `.npmrc` + bypasses any
-/// inherited HTTP_PROXY for localhost. No-op when the env var is unset.
-fn apply_test_registry(cmd: &mut Command, dir: &Path) {
-    if let Some(registry) = test_registry() {
-        let npmrc = dir.join(".npmrc");
-        let existing = std::fs::read_to_string(&npmrc).unwrap_or_default();
-        if !existing
-            .lines()
-            .any(|l| l.trim_start().starts_with("registry="))
-        {
-            let prefix = if existing.is_empty() || existing.ends_with('\n') {
-                ""
-            } else {
-                "\n"
-            };
-            std::fs::write(&npmrc, format!("{existing}{prefix}registry={registry}\n")).unwrap();
-        }
-        cmd.env("NO_PROXY", "localhost,127.0.0.1")
-            .env("no_proxy", "localhost,127.0.0.1");
-    }
-}
-
 fn run_nub_with(dir: &Path, args: &[&str], xdg_data: &Path, xdg_cache: &Path) -> Output {
     let mut cmd = Command::new(nub_binary());
     cmd.args(args)
@@ -224,8 +194,7 @@ const PEER_DEP_PACKAGE_LOCK: &str = r#"{
 /// remove strips the dep from the manifest again. Both outputs brand-clean.
 #[test]
 fn add_then_remove_round_trips_manifest_lockfile_and_node_modules() {
-    if test_registry().is_none() {
-        eprintln!("skipping: NUB_TEST_REGISTRY not set — run: source tests/registry/start.bash");
+    if registry_or_skip().is_none() {
         return;
     }
     let dir = pm_tmpdir("addrm");
@@ -282,8 +251,7 @@ fn add_then_remove_round_trips_manifest_lockfile_and_node_modules() {
 /// its patch as applied while leaving those files unpatched.
 #[test]
 fn patch_workflow_round_trips_through_commit_and_remove() {
-    if test_registry().is_none() {
-        eprintln!("skipping: NUB_TEST_REGISTRY not set — run: source tests/registry/start.bash");
+    if registry_or_skip().is_none() {
         return;
     }
     let ejected =
@@ -562,8 +530,7 @@ fn update_rejects_non_semver_specs_without_touching_the_manifest() {
 /// pre-fix `add` rejected outright (`unexpected argument '--lockfile-only'`).
 #[test]
 fn add_lockfile_only_writes_lockfile_without_linking_node_modules() {
-    if test_registry().is_none() {
-        eprintln!("skipping: NUB_TEST_REGISTRY not set — run: source tests/registry/start.bash");
+    if registry_or_skip().is_none() {
         return;
     }
     let dir = pm_tmpdir("addlockonly");
@@ -756,8 +723,7 @@ fn dedupe_ignores_workspace_links_and_check_passes() {
 /// registry: dedupe's whole job is a fresh resolve.
 #[test]
 fn dedupe_ignores_npm_alias_targets_and_check_passes() {
-    if test_registry().is_none() {
-        eprintln!("skipping: NUB_TEST_REGISTRY not set — run: source tests/registry/start.bash");
+    if registry_or_skip().is_none() {
         return;
     }
     let dir = pm_tmpdir("dedupe-alias");

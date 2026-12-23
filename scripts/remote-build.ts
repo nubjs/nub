@@ -884,6 +884,9 @@ export CARGO_TARGET_DIR="$HOME/.cargo-shared-target"
 # npm-registry crawl that only release.yml's dedicated \`primer\` job performs. This is why
 # the tool had never completed a clippy or test run.
 cd ~/src
+# As on CI's runners. Ubuntu's 002 makes every directory group-writable, and nub's launcher
+# keeps no cache in one, so tests that look for its files there fail.
+umask 022
 # A builder is disposable: a fresh spot VM with no developer credentials and no user files.
 # Debug nub builds refuse to download packages or runtimes unless the host says so
 # (crates/nub-host-guard), so the test suite and ad-hoc scripts need this marker here, and
@@ -928,16 +931,26 @@ tests/brand-lint/check-path-literals.sh`;
     // sees ZERO `NUB_*` vars, and cargo passes its own environment straight through. The one
     // failure aborted the run at `tests/integration.rs`, so every suite after it
     // alphabetically was silently never reached by ANY remote test job.
-    // The `compile` line is ci.yml:1080 and it is NOT optional padding: `compile`
-    // is not a default feature, so the bare `cargo test` above runs ZERO compile
-    // tests and still exits 0. This job reported green for a pull request whose
-    // every change was under `compile/`, and the PR was merged on that green.
-    // Keep both lines in lockstep with ci.yml's test job.
+    // The `compile` lines are NOT optional padding: `compile` is not a default
+    // feature, so the bare `cargo test` above runs ZERO compile tests and still
+    // exits 0. This job reported green for a pull request whose every change was
+    // under `compile/`, and the PR was merged on that green. The registry and
+    // the side Nodes are the same story: without them, the cases that need them
+    // passed by skipping themselves. scripts/remote-build.test.mts holds this job
+    // to ci.yml's.
     return `${PREPARE}(cd crates/nub-native && cargo build)
 cp "$CARGO_TARGET_DIR/debug/libnub_native.so" runtime/addons/nub-native.node
 unset NUB_ALLOW_INCOMPLETE_RUNTIME
+(cd tests/registry && npm ci --no-audit --no-fund --loglevel=error)
+source tests/registry/start.bash
+trap stop_registry EXIT
+tests/lib/side-nodes.sh "$HOME/side-nodes" > "$HOME/side-nodes.env"
+set -a; . "$HOME/side-nodes.env"; set +a
 cargo test --no-fail-fast
-cargo test -p nub-cli --features compile --bin nub compile::`;
+cargo test -p nub-cli --features compile --bin nub compile::
+(cd crates/nub-launcher && cargo build --locked)
+export __NUB_LAUNCHER_TEMPLATE="$CARGO_TARGET_DIR/debug/nub-launcher"
+cargo test -p nub-cli --features compile --test integration`;
   }
   // The caller's script RUNS the binary, which the gates never do — two consequences. The
   // placeholder addon PREPARE staged must be overwritten with the real one (a non-embedded
@@ -1452,6 +1465,9 @@ cargo test --workspace --no-run || echo "WARM-WARN: test warm-up failed; the tes
 # --workspace line above warms a different feature set and none of its artifacts are
 # reusable here — cargo rebuilds nub-cli and its graph from scratch without this.
 cargo test -p nub-cli --features compile --bin nub compile:: --no-run || echo "WARM-WARN: compile-feature test warm-up failed; the test job will cold-compile it"
+# jobScript("test")'s launcher and the integration tests it builds the launcher for.
+(cd crates/nub-launcher && cargo build --locked) || echo "WARM-WARN: launcher build warm-up failed; the test job will cold-compile it"
+cargo test -p nub-cli --features compile --test integration --no-run || echo "WARM-WARN: compile-feature integration warm-up failed; the test job will cold-compile it"
 # nub-native is an EXCLUDED workspace (panic=unwind cdylib), so --workspace never reaches it,
 # and the clippy line above is both a different profile directory and a different driver. Its
 # heavy deps (oxc with features=["full"], napi 3, oxc_napi, oxc_sourcemap[napi]) are declared

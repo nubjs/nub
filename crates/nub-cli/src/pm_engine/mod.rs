@@ -2673,6 +2673,8 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
     };
     let pnpm_10_or_older =
         read_branded_pnpm_config && declared_pnpm_major().is_some_and(|major| major <= 10);
+    let pnpm_12_or_newer =
+        read_branded_pnpm_config && declared_pnpm_major().is_some_and(|major| major >= 12);
     // Only a declared pnpm 9/10 pin selects the older pnpm rules, so an unpinned
     // project keeps the current ones.
     let peer_hoisting = match &surface {
@@ -2742,6 +2744,7 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         c.npmrc_settings_allowlist = npmrc_settings_allowlist;
         c.npmrc_lossy_env = npmrc_lossy_env;
         c.peer_hoisting = peer_hoisting;
+        c.records_ssh_git_remote = !pnpm_12_or_newer;
         c.ignored_pnpmfile_keeps_checksum = !pnpm_10_or_older;
         c.global_pnpmfile_duplicate_hashed = !pnpm_10_or_older;
         // pnpm 11.28.7 began failing `--frozen-lockfile` when a `file:`
@@ -3720,12 +3723,14 @@ fn build_runtime() -> Result<tokio::runtime::Runtime> {
         .context("failed to build the install engine's tokio runtime")
 }
 
-/// Fill in what a lockfile being converted doesn't record (a yarn v1 one has
-/// no peers or platforms, a yarn 2+ one no integrity), from the engine's store
-/// and registry, and refuse one that lacks an entry it needs.
+/// Fill in what a lockfile being converted doesn't record and its `target` needs
+/// (a yarn v1 one has no peers or platforms, a yarn 2+ one no integrity, a pnpm
+/// one no archive URLs), from the engine's store and registry, and refuse one
+/// that lacks an entry it needs.
 fn backfill_imported_graph(
     graph: &mut aube_lockfile::LockfileGraph,
     kind: aube_lockfile::LockfileKind,
+    target: aube_lockfile::LockfileKind,
     root: &Path,
 ) -> Result<()> {
     tokio::runtime::Builder::new_current_thread()
@@ -3733,7 +3738,7 @@ fn backfill_imported_graph(
         .build()
         .context("failed to build the lockfile conversion's tokio runtime")?
         .block_on(aube::commands::install::backfill_imported_graph(
-            graph, kind, root,
+            graph, kind, target, root,
         ))
         .map_err(|e| anyhow::anyhow!("{}", present::rewrite(&format!("{e:#}"))))
 }

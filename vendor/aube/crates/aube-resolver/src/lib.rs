@@ -28,7 +28,7 @@ pub use error::{
     AgeGateDetails, CatalogDetails, Error, ExoticSubdepDetails, NoMatchDetails, UndatedDetails,
     WorkspacePkgNotFoundDetails, WorkspaceVersionMismatchDetails,
 };
-pub use local_drift::{LocalDependencyContext, local_archive_drift, local_dependency_drift};
+pub use local_drift::{LocalArchives, LocalDependencyContext, local_dependency_drift};
 pub use local_source::{
     LocalManifest, read_local_manifest, read_tarball_package_json, resolve_exec_script_path,
 };
@@ -101,7 +101,7 @@ use aube_lockfile::DepType;
 use aube_registry::Packument;
 use aube_registry::client::RegistryClient;
 use aube_util::PeerHoisting;
-use aube_util::overrides::OverrideMap;
+use aube_util::overrides::{Blocks, OverrideMap};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -357,6 +357,9 @@ pub(crate) struct ResolveTask {
     /// bump instead of a full deep clone (clone cost scaled with graph
     /// edges × depth before this).
     pub(crate) ancestors: Arc<[(String, String)]>,
+    /// The nested overrides in force: above this dependency until its own
+    /// override is decided, and below it from then on.
+    pub(crate) blocks: Blocks,
     /// `true` when an override rewrote `range` to a `link:`/`file:`
     /// path. Override paths are anchored at the project root (where the
     /// override is declared), not at the consuming workspace package or
@@ -410,6 +413,7 @@ impl ResolveTask {
             lockfile_override_specifier: None,
             real_name: None,
             ancestors: Arc::from([]),
+            blocks: Blocks::default(),
             range_from_override: false,
             override_decided: false,
         }
@@ -417,7 +421,7 @@ impl ResolveTask {
 
     /// Construct a transitive (non-root) task discovered by walking a
     /// parent package's dependency map. Carries the parent dep_path
-    /// and inherited ancestor chain for overrides.
+    /// and what an override's selector sees above it.
     fn transitive(
         name: String,
         range: String,
@@ -425,6 +429,7 @@ impl ResolveTask {
         parent: String,
         importer: String,
         ancestors: Arc<[(String, String)]>,
+        blocks: Blocks,
     ) -> Self {
         Self {
             name,
@@ -437,6 +442,7 @@ impl ResolveTask {
             lockfile_override_specifier: None,
             real_name: None,
             ancestors,
+            blocks,
             range_from_override: false,
             override_decided: false,
         }
