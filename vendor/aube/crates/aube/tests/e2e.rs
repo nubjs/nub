@@ -1477,12 +1477,7 @@ fn an_offline_install_has_only_the_cache_for_a_git_dependency() {
             "{:?}, {lacks}: {said}",
             lockfile.map(|(name, _)| name)
         );
-        // The error of a resolve goes by the package it is about.
-        assert_eq!(
-            said.contains("ERR_AUBE_OFFLINE"),
-            lockfile.is_some(),
-            "{said}"
-        );
+        assert!(said.contains("ERR_AUBE_OFFLINE"), "{lacks}: {said}");
     }
 
     // Git replaces the start of a URL as its user has configured it.

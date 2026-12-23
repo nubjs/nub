@@ -6,6 +6,7 @@ use super::update_picker;
 use aube_linker::PackageNameMatcher;
 use aube_lockfile::{DepType, LocalSource, LockedPackage, LockfileGraph};
 use aube_manifest::PackageJson;
+use aube_registry::NetworkMode;
 use aube_settings::resolved::CatalogMode;
 use aube_util::pkg::catalog_name;
 use aube_workspace::selector::glob_match;
@@ -128,6 +129,8 @@ pub struct UpdateArgs {
     #[usage(long, value_name = "PATH")]
     pub pnpmfile: Option<std::path::PathBuf>,
     #[usage(flatten)]
+    pub cache: crate::cli_args::OfflineArgs,
+    #[usage(flatten)]
     pub lockfile: crate::cli_args::LockfileArgs,
     #[usage(flatten)]
     pub network: crate::cli_args::NetworkArgs,
@@ -183,6 +186,7 @@ async fn run_inner(
             "--lockfile-only cannot be combined with --frozen-lockfile"
         ));
     }
+    args.cache.install_overrides();
     args.network.install_overrides();
     args.lockfile.install_overrides();
     args.virtual_store.install_overrides();
@@ -709,6 +713,7 @@ impl<'a> Update<'a> {
                 let key_owned = key.clone();
                 let client = client.clone();
                 let age_gate = age_gate.clone();
+                let cache_dir = super::packument_cache_dir_for_cwd(&self.root);
                 let full_cache_dir = full_cache_dir.clone();
                 handles.push(tokio::spawn(async move {
                     // A fetch failure here would silently fall through to the
@@ -724,7 +729,10 @@ impl<'a> Update<'a> {
                             .fetch_packument_with_time_cached(&real_name, &full_cache_dir)
                             .await
                     } else {
-                        client.fetch_packument(&real_name).await
+                        match client.network_mode() {
+                            NetworkMode::Online => client.fetch_packument(&real_name).await,
+                            _ => client.fetch_packument_cached(&real_name, &cache_dir).await,
+                        }
                     };
                     let packument = match fetched {
                         Ok(p) => p,
@@ -1123,7 +1131,7 @@ impl<'a> Update<'a> {
             };
         let mut locked_gate = super::with_settings_ctx(&self.root, |ctx| {
             let policy = LockedPolicy::resolve(ctx)?;
-            let mode = aube_registry::NetworkMode::Online;
+            let mode = super::global_network_mode();
             let locked = self.lockfile.as_ref();
             Ok::<_, miette::Report>(LockedGate::start(
                 &policy,

@@ -10,6 +10,7 @@ pub(super) struct GlobalAddOptions {
     pub(super) allow_low_downloads: bool,
     pub(super) dangerously_allow_all_builds: Option<bool>,
     pub(super) deny_build: Vec<String>,
+    pub(super) cache: crate::cli_args::OfflineArgs,
     /// An explicitly named pnpmfile survives the hop into the throwaway
     /// global install dir. Only the cwd-DEFAULT discovery is meaningless
     /// there — a path the user named is a path the user meant, and pnpm
@@ -158,6 +159,7 @@ async fn run_global_inner(
         allow_similar_name,
         allow_new_name,
         allow_low_downloads,
+        cache,
         dangerously_allow_all_builds,
         deny_build,
         pnpmfile,
@@ -271,6 +273,7 @@ async fn run_global_inner(
         // same values rather than wiping them — `set_registry_override`
         // backs an RwLock that always overwrites, unlike the OnceLock
         // siblings, so a `Default` here would silently drop `--registry`.
+        cache,
         lockfile,
         network,
         virtual_store,

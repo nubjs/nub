@@ -37,7 +37,7 @@ pub(crate) fn fetch_failure(e: &aube_registry::Error, message: String) -> miette
 }
 
 /// `message` with the code of `error`, which decides the exit status.
-fn coded(error: &dyn miette::Diagnostic, message: String) -> miette::MietteDiagnostic {
+pub(crate) fn coded(error: &dyn miette::Diagnostic, message: String) -> miette::MietteDiagnostic {
     let report = miette::MietteDiagnostic::new(message);
     match error.code() {
         Some(code) => report.with_code(code.to_string()),

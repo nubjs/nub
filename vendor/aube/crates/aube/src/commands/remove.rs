@@ -27,6 +27,8 @@ pub struct RemoveArgs {
     #[usage(short = 'w', long, conflicts = "--global")]
     pub workspace: bool,
     #[usage(flatten)]
+    pub cache: crate::cli_args::OfflineArgs,
+    #[usage(flatten)]
     pub lockfile: crate::cli_args::LockfileArgs,
     #[usage(flatten)]
     pub network: crate::cli_args::NetworkArgs,
@@ -38,6 +40,7 @@ pub async fn run(
     args: RemoveArgs,
     filter: aube_workspace::selector::EffectiveFilter,
 ) -> miette::Result<()> {
+    args.cache.install_overrides();
     args.network.install_overrides();
     args.lockfile.install_overrides();
     args.virtual_store.install_overrides();
@@ -315,11 +318,9 @@ async fn remove_from_project(args: RemoveArgs, filtered: Option<bool>) -> miette
                     |local| local.path().is_some(),
                 )
             });
-        opts.network_mode = if fully_cached {
-            aube_registry::NetworkMode::Offline
-        } else {
-            aube_registry::NetworkMode::Online
-        };
+        if fully_cached {
+            opts.network_mode = aube_registry::NetworkMode::Offline;
+        }
     }
     // The follow-up install runs frozen after a prune, which skips recording
     // the pnpm pin, so record it first.
@@ -383,7 +384,7 @@ async fn check_remaining_versions(
     }
     for (home, graph) in remaining {
         let reachable = graph.filter_deps(|_| true);
-        check_locked_versions(home, aube_registry::NetworkMode::Online, &reachable).await?;
+        check_locked_versions(home, super::global_network_mode(), &reachable).await?;
     }
     Ok(true)
 }

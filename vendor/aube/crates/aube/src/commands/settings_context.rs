@@ -16,6 +16,7 @@ use super::{CatalogMap, config, install};
 /// context struct through every command signature.
 static GLOBAL_FROZEN: OnceLock<Option<install::FrozenOverride>> = OnceLock::new();
 static GLOBAL_VIRTUAL_STORE: OnceLock<install::GlobalVirtualStoreFlags> = OnceLock::new();
+static GLOBAL_NETWORK_MODE: OnceLock<aube_registry::NetworkMode> = OnceLock::new();
 static SKIP_AUTO_INSTALL_ON_PM_MISMATCH: AtomicBool = AtomicBool::new(false);
 pub(crate) const GVS_REGISTRY_NAMESPACE_VERSION: &str = "v1";
 
@@ -124,6 +125,15 @@ pub(crate) fn load_npm_config(dir: &std::path::Path) -> NpmConfig {
 /// process from `async_main`.
 pub(crate) fn set_global_frozen_override(flags: Option<install::FrozenOverride>) {
     let _ = GLOBAL_FROZEN.set(flags);
+}
+
+pub(crate) fn set_global_network_mode(mode: aube_registry::NetworkMode) {
+    let _ = GLOBAL_NETWORK_MODE.set(mode);
+}
+
+/// What `--offline` and `--prefer-offline` ask of this process.
+pub(crate) fn global_network_mode() -> aube_registry::NetworkMode {
+    GLOBAL_NETWORK_MODE.get().copied().unwrap_or_default()
 }
 
 pub(crate) fn set_global_virtual_store_flags(flags: install::GlobalVirtualStoreFlags) {
@@ -646,6 +656,7 @@ pub(crate) fn make_client(cwd: &std::path::Path) -> aube_registry::client::Regis
     }
     let policy = resolve_fetch_policy(cwd);
     aube_registry::client::RegistryClient::from_config_with_policy(config, policy)
+        .with_network_mode(global_network_mode())
         .with_named_registries(super::discover_named_registries(cwd).into_values())
 }
 
@@ -861,8 +872,9 @@ pub(crate) fn build_resolver(
             // and these commands need to observe `latest` exactly as
             // it stands right now (pnpm_update.bats simulates this by
             // mutating `dist-tags` between commands). The abbreviated
-            // cache stays on either way.
-            cache_full_packuments: false,
+            // cache stays on either way. `--offline` and `--prefer-offline`
+            // ask for what the cache has.
+            cache_full_packuments: global_network_mode() != aube_registry::NetworkMode::Online,
         },
         None,
     )
