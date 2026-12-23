@@ -26,9 +26,9 @@ const DOCUMENT_SEPARATOR: &str = "\n---\n";
 
 /// Split `content` into its env document and the main document that follows,
 /// by the rule of pnpm's `extract_env_document` / `extract_main_document`: a
-/// file that opens with a `---` line has an env document up to the next one.
-/// Without a next one it is an env document alone if it looks like one, and
-/// otherwise a main document with a `---` above it, which pnpm doesn't read.
+/// file that opens with a `---` line has an env document up to the next one, or
+/// up to its end. With nothing behind it, the first document has to look like
+/// one: pnpm drops a project's that merely opens with `---`, and here it counts.
 pub fn split_env_document(content: &str) -> (Option<&str>, &str) {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let is_marker = |line: &str| line.trim_end_matches(['\r', '\n']) == "---";
@@ -37,24 +37,23 @@ pub fn split_env_document(content: &str) -> (Option<&str>, &str) {
         return (None, content);
     };
     let rest = &content[start.len()..];
+    let (mut env, mut main) = (rest, "");
     let mut at = 0;
     for line in lines {
         if is_marker(line) {
-            return match without_newline(&rest[..at]) {
-                "" => (None, content),
-                env => (Some(env), &rest[at + line.len()..]),
-            };
+            (env, main) = (&rest[..at], &rest[at + line.len()..]);
+            break;
         }
         at += line.len();
     }
+    let env = without_newline(env);
     // Every env document opens its root importer with this key.
-    let mut root = rest.lines().skip_while(|line| *line != "  .:").skip(1);
-    match root.next() {
-        Some(key) if key.starts_with("    configDependencies:") => {
-            (Some(without_newline(rest)), "")
-        }
-        _ => (None, content),
+    let mut root = env.lines().skip_while(|line| *line != "  .:").skip(1);
+    let is_env = |key: &str| key.starts_with("    configDependencies:");
+    if env.is_empty() || is_blank(main) && !root.next().is_some_and(is_env) {
+        return (None, content);
     }
+    (Some(env), main)
 }
 
 fn without_newline(text: &str) -> &str {
@@ -66,8 +65,13 @@ fn without_newline(text: &str) -> &str {
 /// without one is no lockfile. It writes such a file when the first install of a
 /// project fails after recording the pnpm it runs.
 pub fn has_main_document(content: &str) -> bool {
-    let mut lines = split_env_document(content).1.lines().map(str::trim);
-    lines.any(|line| !(line.is_empty() || line.starts_with('#') || matches!(line, "---" | "...")))
+    !is_blank(split_env_document(content).1)
+}
+
+/// Whether there is no document in `text`, or only empty ones.
+fn is_blank(text: &str) -> bool {
+    let mut lines = text.lines().map(str::trim);
+    lines.all(|line| line.is_empty() || line.starts_with('#') || matches!(line, "---" | "..."))
 }
 
 /// The env document of a lockfile, read line by line and abandoned at the
@@ -211,7 +215,8 @@ pub fn render_package_manager_env(
 ) -> Result<String, Error> {
     let path = Path::new("pnpm-lock.yaml");
     let built = super::write::build(path, closure, manifest)?.lockfile;
-    let value = yaml_serde::to_value(&built).map_err(|e| Error::parse(path, e.to_string()))?;
+    let value =
+        aube_manifest::to_yaml_value(&built).map_err(|e| Error::parse(path, e.to_string()))?;
     let section = |key: &str| -> BTreeMap<String, yaml_serde::Value> {
         value
             .get(key)

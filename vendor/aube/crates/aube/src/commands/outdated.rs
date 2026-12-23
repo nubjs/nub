@@ -15,7 +15,7 @@
 //! Pure read: no state changes, no `node_modules/` writes, no project lock.
 
 use super::package_query::NamePatterns;
-use super::{DepFilter, make_client, packument_cache_dir, packument_full_cache_dir};
+use super::{DepFilter, make_client_for, packument_cache_dir, packument_full_cache_dir};
 use aube_linker::PackageNameMatcher;
 use aube_lockfile::{DepType, DirectDep, dep_type_label};
 use aube_registry::Packument;
@@ -635,7 +635,10 @@ async fn collect_rows(
         return Ok((Vec::new(), false));
     }
 
-    let client = std::sync::Arc::new(make_client(cwd));
+    let declared = roots
+        .iter()
+        .filter_map(|dep| Some((dep.name.as_str(), dep.specifier.as_deref()?)));
+    let client = std::sync::Arc::new(make_client_for(cwd, declared));
     let cache_dir = packument_cache_dir();
     // The age gate needs per-version publish times, and npmjs's abbreviated
     // (corgi) packument carries none — its document-level `modified` only

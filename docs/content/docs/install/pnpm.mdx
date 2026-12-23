@@ -38,15 +38,15 @@ Nub mirrors pnpm most closely: the CLI, the isolated `node_modules` layout, and 
     { feature: <><code>optionalDependencies</code></>, status: 'yes' },
     { feature: <><code>peerDependencies</code> / <code>peerDependenciesMeta</code></>, status: 'yes' },
     { feature: <><code>dependenciesMeta.injected</code></>, status: 'yes' },
-    { feature: <><code>pnpm.overrides</code></>, status: 'yes', note: 'pnpm 10 and unpinned projects; pnpm 11+ reads pnpm-workspace.yaml.' },
-    { feature: <><code>pnpm.packageExtensions</code></>, status: 'yes', note: 'pnpm 10 and unpinned projects; pnpm 11+ reads pnpm-workspace.yaml.' },
-    { feature: <><code>pnpm.patchedDependencies</code></>, status: 'yes', note: 'pnpm 10 and unpinned projects; pnpm 11+ reads pnpm-workspace.yaml.' },
-    { feature: <><code>pnpm.supportedArchitectures</code></>, status: 'yes', note: 'pnpm 10 / unpinned (pnpm 11+: pnpm-workspace.yaml); also --os / --cpu / --libc.' },
-    { feature: <><code>resolutions</code></>, status: 'yes', note: 'pnpm 10 and unpinned projects; pnpm 11+ reads pnpm-workspace.yaml.' },
-    { feature: <><code>onlyBuiltDependencies</code> / <code>ignoredBuiltDependencies</code> / <code>neverBuiltDependencies</code></>, status: 'yes' },
+    { feature: <><code>pnpm.overrides</code></>, status: 'yes' },
+    { feature: <><code>pnpm.packageExtensions</code></>, status: 'yes' },
+    { feature: <><code>pnpm.patchedDependencies</code></>, status: 'yes' },
+    { feature: <><code>pnpm.supportedArchitectures</code></>, status: 'yes', note: 'Also settable per-invocation with --os / --cpu / --libc.' },
+    { feature: <><code>resolutions</code></>, status: 'yes' },
+    { feature: <><code>onlyBuiltDependencies</code> / <code>neverBuiltDependencies</code></>, status: 'yes' },
     { feature: <><code>packageManager</code> / <code>engines</code></>, status: 'yes' },
     // ── Workspaces ────────────────────────────────────────────────────
-    { feature: <><code>workspaces</code> / <code>pnpm-workspace.yaml</code></>, status: 'yes', note: 'Workspace and pnpm settings; layout, proxy, and TLS keys are not read.' },
+    { feature: <><code>workspaces</code> / <code>pnpm-workspace.yaml</code></>, status: 'yes', note: 'Workspace and resolution settings; layout keys are not read.' },
     { feature: <><code>catalog:</code> / <code>catalogs:</code></>, status: 'yes' },
     { feature: <><code>workspace:</code> protocol</>, status: 'yes' },
     { feature: <><code>namedRegistries</code></>, status: 'yes', note: 'Alias-to-registry map; built-in gh: alias for GitHub Packages.' },
@@ -99,7 +99,7 @@ Run `pnpm install` once under pnpm 9 or later to upgrade the lockfile, then `nub
 
 ## `pnpm-workspace.yaml`
 
-Nub reads `packages:`, `catalog:`, `catalogs:`, `namedRegistries`, and pnpm's workspace settings (including save, registry, network, script, and build settings). Layout keys are [not read](#install-behavior), and a committed file cannot set proxies or disable TLS checks.
+Nub reads the `packages:` globs, the `catalog:` and `catalogs:` maps, `namedRegistries`, and pnpm 11's resolution settings. Layout keys are [not read](#install-behavior).
 
 ```yaml title="pnpm-workspace.yaml"
 packages:
@@ -124,12 +124,12 @@ Read the [full docs](https://pnpm.io/settings) on pnpm.io.
 
 ## `package.json`
 
-Under pnpm 10 and earlier (or when no pnpm version is declared), Nub reads pnpm's settings from the `pnpm` object:
+Nub reads pnpm's settings from the `pnpm` object:
 
 - `pnpm.overrides` — version pins, written to the lockfile
 - `pnpm.packageExtensions` — dependency metadata repairs
 - `pnpm.patchedDependencies` — patch files, managed by `nub patch`
-- `pnpm.onlyBuiltDependencies`, `pnpm.allowBuilds`, `pnpm.ignoredBuiltDependencies`, `pnpm.neverBuiltDependencies` — [build-script policy](#install-behavior)
+- `pnpm.onlyBuiltDependencies`, `pnpm.allowBuilds`, `pnpm.neverBuiltDependencies` — [build-script policy](#install-behavior)
 - `pnpm.supportedArchitectures` — which platforms' optional dependencies install
 
 ```json title="package.json"
@@ -138,15 +138,7 @@ Under pnpm 10 and earlier (or when no pnpm version is declared), Nub reads pnpm'
 }
 ```
 
-These settings can also live in `pnpm-workspace.yaml`, and top-level `resolutions` applies under pnpm 10 too. When both files define the same setting under pnpm 10, `package.json` wins alone—except for the build-script lists, which apply from both files. Top-level `overrides` is npm and Bun's field, so Nub ignores it with a warning.
-
-When the project pins pnpm 11 or 12 in `packageManager` or `devEngines`, Nub ignores `pnpm` and `resolutions` here and warns which keys to move:
-
-```text wide
-nub: `pnpm` ignored — this project uses pnpm 11, which doesn't apply it. move `overrides` to `pnpm-workspace.yaml`.
-```
-
-The four build-script lists under `pnpm` are the one exception, so approvals written by earlier Nub versions still apply. New approvals and patches go to `pnpm-workspace.yaml`, created if missing.
+The `overrides`, `packageExtensions`, and `patchedDependencies` settings can also live in `pnpm-workspace.yaml`, as pnpm allows. Top-level `resolutions` applies too, as it does in pnpm. Top-level `overrides` is npm and Bun's field, so Nub ignores it here with a warning.
 
 Running `nub pm use nub` moves the project to Nub and migrates these pins to the top-level `overrides` and `patchedDependencies` fields.
 
@@ -179,9 +171,7 @@ Nub does not read `nodeLinker` or the hoisting keys from `pnpm-workspace.yaml` o
 Read the [full docs](https://pnpm.io/settings/node-modules#nodelinker) on pnpm.io.
 </Callout>
 
-Dependency build scripts are skipped by default, and an install that skips one fails with [`ERR_NUB_IGNORED_BUILDS`](/docs/install#unapproved-build-scripts), as pnpm 11 and later do (`strictDepBuilds`). A package builds when it is listed in `pnpm.onlyBuiltDependencies` or `pnpm.allowBuilds`, or when the [default-trust floor](/docs/install#default-trust-floor) admits it. Running `nub approve-builds` adds the entry and builds the package in the same invocation.
-
-A package in `pnpm.neverBuiltDependencies` never builds, whatever allows it. A package in `pnpm.ignoredBuiltDependencies` is skipped by the default-trust floor, though an explicit approval still outranks it.
+Dependency build scripts are skipped by default, and an install that skips one fails with [`ERR_NUB_IGNORED_BUILDS`](/docs/install#unapproved-build-scripts), as pnpm 11 and later do (`strictDepBuilds`). A package builds when it is listed in `pnpm.onlyBuiltDependencies` or `pnpm.allowBuilds`, or when the [default-trust floor](/docs/install#default-trust-floor) admits it. Running `nub approve-builds` adds the entry and builds the package in the same invocation. A package in `pnpm.neverBuiltDependencies` never builds, whatever allows it.
 
 ## Gaps
 

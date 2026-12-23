@@ -189,7 +189,8 @@ pub fn drop_optional_overlap(
 /// (`user:pass@`) is dropped.
 ///
 /// This is the ONE host-comparison key the resolver's tarball-URL persistence
-/// gate and the frozen-install verify-skip gate must share. They decide the
+/// gate and the frozen-install verify-skip gate must share, through
+/// [`client::RegistryClient::is_pinned_elsewhere`]. They decide the
 /// same question at different phases — "does this package's tarball host match
 /// its config-derived registry host?" — and if they extracted the host
 /// differently (case, userinfo, port) a mixed-case named-registry host
@@ -202,6 +203,22 @@ pub fn registry_host_key(url: &str) -> Option<String> {
         Some(port) => format!("{host}:{port}"),
         None => host,
     })
+}
+
+/// How much of `url` is the address of `registry`, or `None` outside it. Where
+/// registries share a host, each under its own path, `url` belongs to the one
+/// that has the most of it.
+pub fn registry_share(url: &str, registry: &str) -> Option<usize> {
+    if registry_host_key(url)? != registry_host_key(registry)? {
+        return None;
+    }
+    let (url, registry) = (
+        reqwest::Url::parse(url).ok()?,
+        reqwest::Url::parse(registry).ok()?,
+    );
+    let root = registry.path().trim_end_matches('/');
+    let rest = url.path().strip_prefix(root)?;
+    (rest.is_empty() || rest.starts_with('/')).then_some(root.len())
 }
 
 /// Controls whether the registry client is allowed to hit the network.

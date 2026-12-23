@@ -416,7 +416,7 @@ pub fn extend_pnpm_setting<'a>(
             edit_workspace_yaml(&path, |map| {
                 let submap = workspace_yaml_submap(map, name, &path)?;
                 for (key, value) in entries {
-                    let value = yaml_serde::to_value(value)
+                    let value = crate::to_yaml_value(&value)
                         .map_err(|e| crate::Error::YamlParse(path.clone(), e.to_string()))?;
                     submap.insert(key.into(), value);
                 }

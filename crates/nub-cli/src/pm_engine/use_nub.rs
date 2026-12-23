@@ -1304,7 +1304,7 @@ pub(crate) fn regenerate_workspace_yaml(root: &Path) -> Result<Vec<String>> {
         .map(|key| {
             Ok((
                 serde_yaml::Value::from(*key),
-                serde_yaml::to_value(&yaml[*key])?,
+                aube_manifest::to_yaml_value(&yaml[*key])?,
             ))
         })
         .collect::<Result<serde_yaml::Mapping, serde_yaml::Error>>()
@@ -1787,6 +1787,30 @@ mod tests {
 
         // Idempotent rerun: nothing left to move.
         assert!(regenerate_workspace_yaml(dir.path()).unwrap().is_empty());
+    }
+
+    /// A setting already in the yaml is rewritten as it was, a number as a
+    /// number under the serde_json `arbitrary_precision` every build has.
+    #[test]
+    fn regenerate_keeps_a_numeric_setting_a_number() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("package.json"),
+            json!({ "name": "app", "workspaces": ["packages/*"] }).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("pnpm-workspace.yaml"),
+            "minimumReleaseAge: 1440\n",
+        )
+        .unwrap();
+
+        regenerate_workspace_yaml(dir.path()).unwrap();
+
+        let text = std::fs::read_to_string(dir.path().join("pnpm-workspace.yaml")).unwrap();
+        let yaml: serde_yaml::Value = serde_yaml::from_str(&text).unwrap();
+        assert_eq!(yaml["minimumReleaseAge"], 1440, "{text}");
+        assert_eq!(yaml["packages"][0], "packages/*", "{text}");
     }
 
     #[test]

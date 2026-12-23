@@ -145,10 +145,10 @@ fn plan_alignment(root: &Path, target: &str, berry: bool) -> Result<AlignPlan> {
         }
         return Ok(AlignPlan::Keep { kept, remove });
     }
-    if berry && let Some((from, _)) = foreign.first() {
-        if locks_nothing(from) {
-            return Ok(AlignPlan::Fresh { remove });
-        }
+    if berry
+        && let Some((from, _)) = foreign.first()
+        && !locks_nothing(from)
+    {
         let file = from.file_name().unwrap_or_default().to_string_lossy();
         bail!(
             "nub can't convert {file} to Yarn 2+'s lockfile format. Delete {file} and \
@@ -289,7 +289,7 @@ impl Alignment {
             let missing =
                 aube::commands::install::projects_missing_from(root, &graph).map_err(engine)?;
             for dir in missing {
-                let plan = plan_alignment(&dir, target, false)
+                let plan = plan_alignment(&dir, target, berry)
                     .with_context(|| format!("in {}", shown(root, &dir)))?;
                 let own = match &plan {
                     AlignPlan::Fresh { .. } => continue,
@@ -305,7 +305,7 @@ impl Alignment {
             }
         }
         if blank
-            && alignment.projects.is_empty()
+            && graph.importers.len() == 1
             && let AlignPlan::Convert { remove, .. } = &alignment.plan
         {
             let remove = remove.clone();
@@ -868,6 +868,9 @@ mod tests {
         std::fs::create_dir(dir.join("a")).unwrap();
         std::fs::write(dir.join("a/package.json"), &manifest).unwrap();
         std::fs::write(dir.join("a/pnpm-lock.yaml"), own).unwrap();
+        let refused = Alignment::plan(&dir, "yarn", true).err().unwrap();
+        let refused = format!("{refused:#}");
+        assert!(refused.contains("in a: nub can't convert"), "{refused}");
         let [pnpm, npm, _] = switch(&dir, "npm", false);
         let npm = npm.unwrap();
         assert!(

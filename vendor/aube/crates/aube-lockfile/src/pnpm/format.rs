@@ -19,7 +19,7 @@ const MAX_IMPLICIT_KEY: usize = 1024;
 /// Render a lockfile document the way pnpm does.
 pub(super) fn to_pnpm_yaml<T: Serialize>(document: &T) -> Result<String, yaml_serde::Error> {
     let mut out = String::new();
-    match yaml_serde::to_value(document)? {
+    match aube_manifest::to_yaml_value(document)? {
         Value::Mapping(map) if !map.is_empty() => write_block_map(&mut out, &map, 0, true, true),
         other => write_flow(&mut out, &other),
     }

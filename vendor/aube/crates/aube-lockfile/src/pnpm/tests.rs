@@ -4228,6 +4228,7 @@ fn a_file_without_a_project_document_is_no_lockfile() {
         format!("{env_alone}{project}---\n"),
         format!("{env_alone}---\n{project}"),
         format!("---\n{project}"),
+        format!("---\n{project}---\n"),
         format!("{project}---\n"),
     ] {
         let graph = read(&text).unwrap_or_else(|e| panic!("{e}:\n{text}"));
