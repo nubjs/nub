@@ -76,13 +76,15 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
     let (removed, added) = diff_graphs(existing_graph, &graph);
     let moved = moved_bindings(existing_graph, &graph);
 
-    // No changes: report and exit cleanly.
     if removed.is_empty() && added.is_empty() && moved.is_empty() {
         eprintln!(
             "Lockfile is already deduped ({} packages)",
             graph.packages.len()
         );
-        return Ok(());
+        if args.check {
+            return Ok(());
+        }
+        return resync(&lock).await;
     }
 
     // Changes would happen. Report the diff.
@@ -113,15 +115,17 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
 
     install::finalize_lockfile_graph(&cwd, &mut graph, &manifest, &Default::default()).await?;
     super::write_and_log_lockfile(&cwd, &graph, &manifest)?;
+    resync(&lock).await
+}
 
-    // Resync node_modules against the new lockfile.
+/// Relink node_modules from the lockfile. pnpm does it even when the lockfile was
+/// already deduped, so a deduped project without node_modules gets one.
+async fn resync(lock: &super::project_lock::ProjectLock) -> miette::Result<()> {
     install::run_with_project_lock(
         install::InstallOptions::with_mode(super::chained_frozen_mode(install::FrozenMode::Prefer)),
-        &lock,
+        lock,
     )
-    .await?;
-
-    Ok(())
+    .await
 }
 
 /// Diff two lockfile graphs by dep_path. Returns `(removed, added)` — packages

@@ -3629,6 +3629,225 @@ fn audit_covers_every_project_of_a_shared_lockfile() {
     project.nub(&["audit"]);
 }
 
+/// A workspace whose members `a` and `b` share a devDependency and each have one
+/// of their own, `a` depending on `b` too. The root has another version of the
+/// shared one.
+fn filterable_workspace(registry: &Registry) -> Project {
+    let project = registry.project();
+    project.write(
+        "package.json",
+        &json!({
+            "name": "root", "version": "1.0.0", "private": true, "workspaces": ["packages/*"],
+            "dependencies": { "shared": "2.0.0" },
+        })
+        .to_string(),
+    );
+    for (name, deps) in [("a", json!({ "b": "workspace:*" })), ("b", json!({}))] {
+        std::fs::create_dir_all(project.dir.join("packages").join(name)).unwrap();
+        let own = format!("only-{name}");
+        project.write(
+            &format!("packages/{name}/package.json"),
+            &json!({
+                "name": name, "version": "1.0.0", "dependencies": deps,
+                "devDependencies": { "shared": "1.0.0", own: "1.0.0" },
+            })
+            .to_string(),
+        );
+    }
+    project
+}
+
+fn filterable_registry() -> Registry {
+    Registry::start(
+        &[
+            "shared@1.0.0",
+            "shared@2.0.0",
+            "only-a@1.0.0",
+            "only-b@1.0.0",
+        ]
+        .map(|spec| Package {
+            spec,
+            runs: true,
+            ..Default::default()
+        }),
+    )
+}
+
+/// `--filter` limits `prune` to the projects it selects: the others keep all they
+/// installed, commands included, and a package leaves the store or the shared tree
+/// only when none of them depends on it.
+#[test]
+fn prune_trims_only_the_filtered_projects() {
+    let registry = filterable_registry();
+    for linker in ["isolated", "shamefully-hoist", "hoisted"] {
+        let project = filterable_workspace(&registry);
+        if linker == "shamefully-hoist" {
+            let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+            project.write(".npmrc", &format!("{npmrc}shamefully-hoist=true\n"));
+            project.nub(&["install"]);
+        } else {
+            project.nub(&["install", "--node-linker", linker]);
+        }
+        for dir in ["", "packages/a/", "packages/b/"] {
+            let nm = project.dir.join(format!("{dir}node_modules"));
+            std::fs::create_dir_all(nm.join("stray")).unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink("../gone/cli.js", nm.join(".bin/broken")).unwrap();
+        }
+        let has = |path: &str| project.dir.join(path).symlink_metadata().is_ok();
+
+        project.nub(&["prune", "--prod", "--filter", "nobody"]);
+        assert!(has("packages/a/node_modules/stray"), "{linker}");
+
+        project.nub(&["prune", "--prod", "--filter", "a"]);
+        assert!(!has("packages/a/node_modules/stray"), "{linker}");
+        for kept in ["node_modules/stray", "packages/b/node_modules/stray"] {
+            assert!(has(kept), "{linker}: {kept} is outside the selection");
+        }
+        let commands = |project: &str| {
+            ["broken", "only-a", "only-b"]
+                .map(|name| has(&format!("packages/{project}/node_modules/.bin/{name}")))
+        };
+        assert_eq!(commands("a"), [false; 3], "{linker}");
+        assert_eq!(commands("b"), [cfg!(unix), false, true], "{linker}");
+        // A hoisted tree has the root's `shared` at the top, so each project has a copy
+        // of its own.
+        let (gone, kept): (&[&str], &[&str]) = match linker {
+            "hoisted" => (
+                &["node_modules/only-a", "packages/a/node_modules/shared"],
+                &["node_modules/only-b", "packages/b/node_modules/shared"],
+            ),
+            _ => (
+                &[
+                    "packages/a/node_modules/only-a",
+                    "packages/a/node_modules/shared",
+                    "node_modules/.store/only-a@1.0.0",
+                ],
+                &[
+                    "packages/b/node_modules/only-b",
+                    "packages/b/node_modules/shared",
+                    "node_modules/.store/shared@1.0.0",
+                ],
+            ),
+        };
+        for gone in gone {
+            assert!(!has(gone), "{linker}: {gone} must be pruned");
+        }
+        for kept in kept {
+            assert!(has(kept), "{linker}: b still needs {kept}");
+        }
+
+        project.nub(&["-r", "prune", "--prod"]);
+        assert!(!has(kept[0]) && !has("node_modules/stray"), "{linker}");
+    }
+}
+
+/// `unlink` undoes links in the filtered projects alone, and never the links the
+/// install made between projects.
+#[test]
+fn unlink_undoes_only_the_filtered_projects_links() {
+    let registry = filterable_registry();
+    let project = filterable_workspace(&registry);
+    project.nub(&["install"]);
+    std::fs::create_dir(project.dir.join("ext")).unwrap();
+    project.write("ext/package.json", r#"{"name":"ext","version":"1.0.0"}"#);
+    let fork = project.dir.join("fork");
+    std::fs::create_dir(&fork).unwrap();
+    project.write(
+        "fork/package.json",
+        r#"{"name":"shared","version":"9.0.0"}"#,
+    );
+    let member = |name: &str| Project {
+        dir: project.dir.join("packages").join(name),
+        home: project.home.clone(),
+    };
+    let (a, b) = (member("a"), member("b"));
+    let link = |member: &Project, name: &str| member.dir.join("node_modules").join(name);
+    for member in [&a, &b] {
+        member.nub(&["link", "../../ext"]);
+        member.nub(&["link", "../../fork"]);
+    }
+
+    project.nub(&["unlink", "ext", "--filter", "nobody"]);
+    assert!(link(&a, "ext").exists());
+    project.nub(&["unlink", "ext", "--filter", "a"]);
+    assert!(!link(&a, "ext").exists());
+    assert!(link(&b, "ext").exists(), "b is outside the selection");
+    // `a` has no such link any more, which is nothing to undo.
+    project.nub(&["unlink", "ext", "--filter", "a"]);
+
+    project.nub(&["-r", "unlink"]);
+    assert!(!link(&b, "ext").exists());
+    for (member, own) in [(&a, "only-a"), (&b, "only-b")] {
+        assert!(
+            !link(member, "shared").exists(),
+            "a registry dependency linked by hand must be unlinked"
+        );
+        assert!(
+            link(member, own).exists(),
+            "the install linked {own} from the store at the workspace root"
+        );
+    }
+    // Left from before the projects shared one, when `b` was somewhere else.
+    let old = "\
+lockfileVersion: '9.0'
+importers:
+  .:
+    dependencies:
+      b:
+        specifier: link:../old
+        version: link:../old
+";
+    project.write("packages/a/nub.lock", old);
+    project.nub(&["-r", "unlink", "b"]);
+    assert!(link(&a, "b").exists(), "the install linked b into a");
+    for installed in ["only-a", "b"] {
+        let refused = a.nub_fails(&["unlink", installed]);
+        assert!(refused.contains("is not a linked package"), "{refused}");
+    }
+
+    // A link by hand in the place of an installed one goes, whatever its name.
+    project.write("fork/package.json", r#"{"name":"b","version":"9.0.0"}"#);
+    a.nub(&["link", "../../fork"]);
+    a.nub(&["unlink"]);
+    assert!(!link(&a, "b").exists());
+
+    // A project beside the workspace root shares its store as well.
+    let manifest = std::fs::read_to_string(project.dir.join("package.json")).unwrap();
+    let mut manifest: Value = serde_json::from_str(&manifest).unwrap();
+    manifest["workspaces"] = json!(["packages/*", "../beside"]);
+    project.write("package.json", &manifest.to_string());
+    let beside = Project {
+        dir: project.dir.with_file_name("beside"),
+        home: project.home.clone(),
+    };
+    std::fs::create_dir(&beside.dir).unwrap();
+    let manifest = r#"{"name":"beside","version":"1.0.0","dependencies":{"only-a":"1.0.0"}}"#;
+    beside.write("package.json", manifest);
+    project.nub(&["install", "--no-frozen-lockfile"]);
+    assert!(link(&beside, "only-a").exists());
+    project.nub(&["-r", "unlink"]);
+    assert!(link(&beside, "only-a").exists(), "the install linked it");
+}
+
+/// A lockfile with nothing to dedupe still gets its `node_modules`, as pnpm's
+/// dedupe gives it. `--check` writes nothing.
+#[test]
+fn dedupe_links_a_project_that_is_already_deduped() {
+    let registry = filterable_registry();
+    let project = registry.project();
+    let manifest = json!({ "name": "app", "version": "1.0.0", "private": true,
+        "dependencies": ranges(&["shared@1.0.0"]) });
+    project.write("package.json", &manifest.to_string());
+    project.nub(&["install"]);
+    let nm = project.dir.join("node_modules");
+    std::fs::remove_dir_all(&nm).unwrap();
+    project.nub(&["dedupe", "--check"]);
+    assert!(!nm.exists(), "--check must write nothing");
+    project.nub(&["dedupe"]);
+    assert!(nm.join("shared/package.json").exists());
+}
+
 /// pnpm clones the address its lockfile records. pnpm 11 records one that works:
 /// SSH's where only SSH reaches the repository or the project asks for it, HTTPS's
 /// otherwise. pnpm 12 always records HTTPS's. Either ends in `.git` however the
