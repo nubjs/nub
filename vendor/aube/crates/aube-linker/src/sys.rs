@@ -642,20 +642,12 @@ fn relative_bin_target(base_dir: &Path, target: &Path) -> String {
 /// faces, since a shim resolves `$basedir/<rel>` lexically from `argv[0]`.
 ///
 /// - Anchoring on the SURFACE `link_parent` is right whenever `.bin/`
-///   sits where it appears to: every root `.bin/`, and per-dep `.bin/`
-///   dirs materialized inside the project.
-/// - A per-dep `.bin/` in a store-shared package is reached through a
-///   `.store/<name>@<ver>` symlink into the global virtual store, whose
-///   entries carry a `-<hash>` suffix the surface names lack. The
-///   surface-anchored path dangles there. When the target is store-
-///   resident too, the physical form is additionally project-INDEPENDENT,
-///   which matters more than portability in a shared directory: an
-///   absolute target wrote one project's path into a directory every
-///   project shares, so the next install silently repointed the earlier
-///   project's bin, and deleting that project left it dangling. A target
-///   that resolves back into the project (a `diskMaterializePackages`
-///   dep) still yields a project-specific entry — no worse than the
-///   absolute form it replaces, but not fixed by this either.
+///   sits where it appears to, and in a store-shared package's per-dep
+///   `.bin/`, whose targets go through the links beside the package and
+///   so never leave the directory that projects share.
+/// - A directory that is itself a link to one at another depth (a global
+///   bin directory, a workspace member) makes the surface form dangle.
+///   The physical form holds there.
 ///
 /// Falls back to the absolute target when nothing resolves — a bin whose
 /// target does not exist yet keeps the pre-fix behavior rather than
