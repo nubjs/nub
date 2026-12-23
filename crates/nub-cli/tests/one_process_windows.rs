@@ -91,8 +91,6 @@ fn nub(exe: &Path, dir: &Path, args: &[&str]) -> Command {
     command
         .args(args)
         .current_dir(dir)
-        .env_remove("NODE_OPTIONS")
-        .env_remove("NODE_COMPAT")
         .env("NUB_SELF_SHIM", "0")
         // Open and silent, as a terminal is, so a prompt nobody answers hangs.
         .stdin(Stdio::piped());

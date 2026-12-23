@@ -148,9 +148,7 @@ fn command(program: &str, dir: &Path) -> Command {
     let mut command = scratch::command(program);
     command
         .current_dir(dir)
-        .envs(scratch::home_env(&dir.join("home")))
-        .env_remove("NODE_OPTIONS")
-        .env_remove("NODE_COMPAT");
+        .envs(scratch::home_env(&dir.join("home")));
     command
 }
 

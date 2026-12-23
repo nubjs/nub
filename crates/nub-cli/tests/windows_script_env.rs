@@ -78,8 +78,6 @@ fn run(mut nub: Command, dir: &Path, args: &[&str]) {
         .args(args)
         .current_dir(dir)
         .env("ENV_PROBE_PATH", PROBE_PATH)
-        .env_remove("NODE_OPTIONS")
-        .env_remove("NODE_COMPAT")
         .env("NUB_SELF_SHIM", "0")
         .output()
         .expect("failed to spawn nub");

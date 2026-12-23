@@ -78,8 +78,6 @@ fn run_nub(root: &Path, path: &[PathBuf], args: &[&str]) -> std::process::Output
         .args(args)
         .current_dir(root)
         .env("PATH", path)
-        .env_remove("NODE_COMPAT")
-        .env_remove("NODE_OPTIONS")
         .output()
         .expect("spawn nub")
 }
@@ -251,8 +249,6 @@ fn a_shim_serving_a_different_node_per_project_is_asked_again_in_each() {
                 "PATH",
                 std::env::join_paths([shim_dir.clone(), "/usr/bin".into(), "/bin".into()]).unwrap(),
             )
-            .env_remove("NODE_COMPAT")
-            .env_remove("NODE_OPTIONS")
             .output()
             .expect("spawn nub")
     };

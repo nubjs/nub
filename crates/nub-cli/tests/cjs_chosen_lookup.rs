@@ -95,7 +95,6 @@ fn answers(runtime: &Runtime, root: &Path, entry: &str, node_options: &str) -> A
         .env("FIXTURE", root)
         .env("NODE_OPTIONS", node_options)
         .env("NODE_PATH", format!("{0}/g1:{0}/g2", root.display()))
-        .env_remove("NODE_COMPAT")
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -118,7 +117,6 @@ fn answers(runtime: &Runtime, root: &Path, entry: &str, node_options: &str) -> A
 fn node_prints(expr: &str) -> String {
     let out = scratch::command("node")
         .args(["-p", expr])
-        .env_remove("NODE_OPTIONS")
         .output()
         .unwrap();
     String::from_utf8_lossy(&out.stdout).trim().to_string()

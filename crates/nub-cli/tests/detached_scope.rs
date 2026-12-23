@@ -195,7 +195,6 @@ fn nub_command(project: &Path, home: &Path, args: &[&str]) -> Command {
         .args(args)
         .current_dir(project)
         .env("CI", "false")
-        .env_remove("NODE_COMPAT")
         .envs(scratch::home_env(home))
         .env("SHELL", "/bin/sh")
         .env("NUB_SELF_SHIM", "0");

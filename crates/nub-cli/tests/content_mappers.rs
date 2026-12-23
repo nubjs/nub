@@ -102,8 +102,6 @@ fn nub(cwd: &Path, args: &[&str]) -> Command {
     command
         .args(args)
         .current_dir(cwd)
-        .env_remove("NODE_COMPAT")
-        .env_remove("NODE_OPTIONS")
         .env_remove("__NUB_RUNTIME_CONFIG");
     command
 }

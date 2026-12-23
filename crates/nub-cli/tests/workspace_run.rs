@@ -43,9 +43,6 @@ fn run_nub(dir: &Path, args: &[&str]) -> (String, String, i32) {
     let out = scratch::nub()
         .args(args)
         .current_dir(dir)
-        // Either one skips the pre-run freshness gate, whatever the shell has.
-        .env_remove("NODE_COMPAT")
-        .env_remove("npm_lifecycle_event")
         .output()
         .expect("failed to spawn nub");
     (

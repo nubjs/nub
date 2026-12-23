@@ -50,8 +50,6 @@ fn nub(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> (String, String) {
     let out = scratch::nub()
         .args(args)
         .current_dir(dir)
-        .env_remove("NODE_COMPAT")
-        .env_remove("NODE_OPTIONS")
         .envs(envs.iter().copied())
         .output()
         .expect("failed to spawn nub");
@@ -672,7 +670,6 @@ await import("./a.mjs");
         let plain = scratch::command("node")
             .args(args)
             .current_dir(&dir)
-            .env_remove("NODE_OPTIONS")
             .output()
             .expect("failed to spawn node");
         let plain = String::from_utf8_lossy(&plain.stdout).trim().to_string();

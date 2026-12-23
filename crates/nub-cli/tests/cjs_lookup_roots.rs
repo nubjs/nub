@@ -22,12 +22,7 @@ fn link(target: &str, at: &Path) {
 }
 
 fn hermetic(mut command: Command, cwd: &Path) -> String {
-    let out: Output = command
-        .current_dir(cwd)
-        .env_remove("NODE_COMPAT")
-        .env_remove("NODE_OPTIONS")
-        .output()
-        .unwrap();
+    let out: Output = command.current_dir(cwd).output().unwrap();
     assert!(
         out.status.success(),
         "{command:?} exited {:?}: {}",
@@ -62,7 +57,6 @@ fn node(cwd: &Path, preload: Option<&str>, entry: &str) -> String {
 fn has_register_hooks() -> bool {
     let out = scratch::command("node")
         .args(["-p", "typeof require('node:module').registerHooks"])
-        .env_remove("NODE_OPTIONS")
         .output()
         .unwrap();
     String::from_utf8_lossy(&out.stdout).trim() == "function"

@@ -58,10 +58,19 @@ pub fn nub() -> Command {
 /// Start any other program, which can be Nub by another name or start Nub itself.
 pub fn command(program: impl AsRef<OsStr>) -> Command {
     let mut command = Command::new(program);
-    // What the caller set for a package manager or for Nub outranks the files in `home`.
+    // What the caller set for Node, a package manager, or Nub outranks the files in `home`
+    // or changes what the program does.
     for (name, _) in std::env::vars_os() {
         let lower = name.to_string_lossy().to_ascii_lowercase();
-        let prefixes = ["npm_config_", "pnpm_", "yarn_", "bun_", "corepack_", "nub_"];
+        let prefixes = [
+            "node_",
+            "npm_",
+            "pnpm_",
+            "yarn_",
+            "bun_",
+            "corepack_",
+            "nub_",
+        ];
         if prefixes.iter().any(|prefix| lower.starts_with(prefix)) {
             command.env_remove(name);
         }

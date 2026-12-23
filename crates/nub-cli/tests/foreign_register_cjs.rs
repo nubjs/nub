@@ -21,8 +21,6 @@ fn write(root: &Path, name: &str, body: &str) {
 fn without_nub_env(mut command: Command, root: &Path) -> Output {
     command
         .current_dir(root)
-        .env_remove("NODE_COMPAT")
-        .env_remove("NODE_OPTIONS")
         .env_remove("__NUB_RUNTIME_CONFIG")
         .output()
         .unwrap()

@@ -632,7 +632,6 @@ impl Project {
             .args(args)
             .current_dir(&self.dir)
             .envs(scratch::home_env(&self.home))
-            .env_remove("NODE_COMPAT")
             .env("NUB_SELF_SHIM", "0");
         command
     }

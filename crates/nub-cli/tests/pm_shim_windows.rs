@@ -71,8 +71,6 @@ fn fake_pm_cmd(dir: &Path, name: &str, code: i32) -> PathBuf {
 fn run(program: &Path, args: &[&str], cwd: &Path, env: &[(&str, &str)]) -> (String, String, i32) {
     let mut cmd = scratch::command(program);
     cmd.args(args).current_dir(cwd);
-    // A PM-launched test runner can't skew the nesting assertions.
-    cmd.env_remove("npm_execpath");
     for (k, v) in env {
         cmd.env(k, v);
     }

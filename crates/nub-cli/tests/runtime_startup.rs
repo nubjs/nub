@@ -86,7 +86,6 @@ fn preloads_compile_typescript_without_require_esm() {
             .arg(repo_file(preload))
             .arg(&entry)
             .current_dir(entry.parent().unwrap())
-            .env_remove("NODE_OPTIONS")
             .output()
             .expect("failed to spawn node");
         let stderr = String::from_utf8_lossy(&output.stderr);

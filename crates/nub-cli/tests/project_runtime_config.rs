@@ -2019,10 +2019,7 @@ process.exit(child.status ?? 1);
 
     let command = |program: &Path| {
         let mut command = scratch::command(program);
-        command
-            .current_dir(&root)
-            .env_remove("NODE_COMPAT")
-            .stdin(Stdio::null());
+        command.current_dir(&root).stdin(Stdio::null());
         command
     };
     let nub = scratch::nub_binary();
@@ -2095,7 +2092,7 @@ impl NodeExecutableFixture {
 
     fn command_in(&self, cwd: &Path) -> Command {
         let mut command = scratch::nub();
-        command.current_dir(cwd).env_remove("NODE_EXECUTABLE");
+        command.current_dir(cwd);
         command
     }
 

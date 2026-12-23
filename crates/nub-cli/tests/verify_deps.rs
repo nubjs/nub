@@ -75,8 +75,7 @@ fn run_as(binary: &Path, dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Ou
         // Windows and only there: it resolves through `dirs_next::home_dir()`,
         // which is `SHGetKnownFolderPath` on that platform and reads no
         // environment variable at all.
-        .env_remove(CHECKED_MARKER)
-        .env_remove("npm_lifecycle_event");
+        .env_remove(CHECKED_MARKER);
     for (k, v) in envs {
         cmd.env(k, v);
     }

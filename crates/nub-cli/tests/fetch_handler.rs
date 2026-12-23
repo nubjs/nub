@@ -456,7 +456,6 @@ export async function load(url, context, next) {
         "setInterval(() => {}, 1000);\nexport default { fetch: () => new Response('mylang') };\n";
     let worker = scratch::command("node")
         .args(["-p", "typeof require('node:module').registerHooks"])
-        .env_remove("NODE_OPTIONS")
         .output()
         .map(|out| String::from_utf8_lossy(&out.stdout).trim() != "function")
         .unwrap();

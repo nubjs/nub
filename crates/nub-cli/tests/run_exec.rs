@@ -32,8 +32,6 @@ fn run_nub(dir: &Path, args: &[&str]) -> (String, String, i32) {
     let out = scratch::nub()
         .args(args)
         .current_dir(dir)
-        .env_remove("NODE_COMPAT")
-        .env_remove("npm_lifecycle_event")
         // The status-line assertions match the uncolored prefix.
         .env_remove("FORCE_COLOR")
         .output()

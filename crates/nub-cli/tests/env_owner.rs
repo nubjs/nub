@@ -131,8 +131,6 @@ fn run_args(dir: &Path, args: &[&str]) -> Run {
         .current_dir(dir)
         .env("PATH", &node_dir)
         .env_remove("APP_ENV")
-        .env_remove("NODE_ENV")
-        .env_remove("NODE_OPTIONS")
         .output()
         .expect("spawn nub");
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -318,7 +316,6 @@ fn nub_watch_also_puts_the_loader_in_front_of_node() {
         .args(["watch", "probe.mjs"])
         .current_dir(dir.path())
         .env("PATH", which_node_dir())
-        .env_remove("NODE_OPTIONS")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -364,7 +361,6 @@ fn a_watcher_inside_the_loader_still_honours_declared_sources() {
         .current_dir(dir.path())
         .env("PATH", which_node_dir())
         .env("__VARLOCK_ENV", resolved_blob(dir.path()))
-        .env_remove("NODE_OPTIONS")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -464,7 +460,6 @@ fn a_nested_nub_behind_the_loader_does_not_load_env_files() {
         // The blob carries the resolved project's root, so a nested nub can tell
         // "this project is already behind the loader" from "some other one is".
         .env("__VARLOCK_ENV", resolved_blob(dir.path()))
-        .env_remove("NODE_OPTIONS")
         .output()
         .expect("spawn nub");
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -505,7 +500,6 @@ fn a_declared_but_missing_loader_is_fatal() {
         .arg("probe.mjs")
         .current_dir(dir.path())
         .env("PATH", &node_dir)
-        .env_remove("NODE_OPTIONS")
         .output()
         .expect("spawn nub");
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -547,7 +541,6 @@ fn a_schema_without_any_loader_is_fatal() {
         .arg("probe.mjs")
         .current_dir(dir.path())
         .env("PATH", &node_dir)
-        .env_remove("NODE_OPTIONS")
         .output()
         .expect("spawn nub");
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -658,7 +651,6 @@ fn a_different_project_inside_the_wrap_still_wraps_its_own() {
             resolved_blob(Path::new("/somewhere/else/entirely")),
         )
         .env("PATH", &node_dir)
-        .env_remove("NODE_OPTIONS")
         .output()
         .expect("spawn nub");
     let run = Run {
@@ -683,8 +675,6 @@ fn try_run(dir: &Path, args: &[&str]) -> (bool, String, String) {
         .current_dir(dir)
         .env("PATH", &node_dir)
         .env_remove("APP_ENV")
-        .env_remove("NODE_ENV")
-        .env_remove("NODE_OPTIONS")
         .output()
         .expect("spawn nub");
     (
@@ -882,7 +872,6 @@ fn a_global_env_file_displaces_a_project_schema() {
             .arg("probe.mjs")
             .current_dir(dir)
             .env("PATH", which_node_dir())
-            .env_remove("NODE_OPTIONS")
             .output()
             .expect("spawn nub");
         Run {
@@ -969,7 +958,6 @@ fn a_script_that_runs_the_loader_itself_gets_one_resolution() {
         .args(["run", "go"])
         .current_dir(dir.path())
         .env("PATH", path)
-        .env_remove("NODE_OPTIONS")
         .output()
         .expect("spawn nub run");
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();

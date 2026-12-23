@@ -118,7 +118,6 @@ fn run(dir: &Path, args: &[&str]) -> Run {
         .args(args)
         .current_dir(dir)
         .env("PATH", test_path())
-        .env_remove("NODE_OPTIONS")
         .output()
         .expect("spawn nub");
     Run {
@@ -238,7 +237,6 @@ fn nub_watch_puts_the_prefix_in_front_of_node() {
         .args(["watch", "probe.mjs"])
         .current_dir(dir.path())
         .env("PATH", test_path())
-        .env_remove("NODE_OPTIONS")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()

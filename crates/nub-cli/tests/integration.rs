@@ -4298,7 +4298,6 @@ fn the_entry_tsconfig_check_follows_the_real_path_and_skips_dependencies() {
             .args(args)
             .envs(env.iter().copied())
             .current_dir(&dir)
-            .env_remove("NODE_COMPAT")
             .output()
             .expect("failed to spawn nub");
         (
@@ -5061,7 +5060,6 @@ fn version_flag_never_spawns_node_even_when_node_is_slow() {
         .current_dir(&proj)
         .env("PATH", &bin) // ONLY the fake node is reachable
         .env("XDG_CACHE_HOME", &cache)
-        .env_remove("NODE_EXECUTABLE")
         .output()
         .expect("failed to spawn nub");
 
@@ -9876,9 +9874,8 @@ fn watch_delivers_auto_env_values_on_every_supported_node() {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::from(stderr_file));
     remove_ambient_watch_control_vars(&mut cmd);
-    // The mode selectors decide which `.env.[mode]` slots load; clear both so an
-    // ambient value on the developer's machine cannot change the cascade.
-    cmd.env_remove("APP_ENV").env_remove("NODE_ENV");
+    // It decides which `.env.[mode]` slots load, as `NODE_ENV` does.
+    cmd.env_remove("APP_ENV");
     let mut child = spawn_watch_probe(&mut cmd);
 
     let snapshot_text =
@@ -9927,12 +9924,7 @@ fn watch_drops_dotenv_node_env_but_keeps_the_ambient_one() {
             .stderr(std::process::Stdio::from(stderr_file));
         remove_ambient_watch_control_vars(&mut cmd);
         cmd.env_remove("APP_ENV");
-        match ambient {
-            Some(value) => cmd.env("NODE_ENV", value),
-            // `.env.production` never exists here, so clearing this only removes
-            // an inherited value — it does not change which files load.
-            None => cmd.env_remove("NODE_ENV"),
-        };
+        cmd.envs(ambient.map(|value| ("NODE_ENV", value)));
         let mut child = spawn_watch_probe(&mut cmd);
 
         let expected = format!("ok|{}", ambient.unwrap_or("unset"));
@@ -11703,10 +11695,7 @@ fn dotenv_node_env_stripped_and_app_env_selects_env_file() {
         cmd.arg(proj.join("print.mjs").to_str().unwrap())
             .current_dir(&proj)
             .env_remove("APP_ENV");
-        match node_env {
-            Some(v) => cmd.env("NODE_ENV", v),
-            None => cmd.env_remove("NODE_ENV"),
-        };
+        cmd.envs(node_env.map(|v| ("NODE_ENV", v)));
         if let Some(v) = app_env {
             cmd.env("APP_ENV", v);
         }
@@ -12586,7 +12575,7 @@ fn node_compat_env_forces_vanilla_tree_wide() {
     // Drive the file run two ways: the hijacked `node` symlink, and `nub` itself.
     let run = |bin: &std::path::Path, args: &[&str], compat: Option<&str>| {
         let mut cmd = scratch::command(bin);
-        cmd.args(args).current_dir(&proj).env_remove("NODE_COMPAT");
+        cmd.args(args).current_dir(&proj);
         if let Some(v) = compat {
             cmd.env("NODE_COMPAT", v);
         }
@@ -12724,7 +12713,6 @@ process.exit(child.status ?? 1);
             .args(args)
             .current_dir(&proj)
             .env("PATH", &path)
-            .env_remove("NODE_COMPAT")
             .output()
             .expect("spawn");
         assert_eq!(
@@ -14006,7 +13994,6 @@ fn node_which_names_a_pin_file_holding_a_range() {
         .current_dir(&proj)
         .env("NVM_DIR", &empty_nvm)
         .env("PATH", "")
-        .env_remove("NODE_EXECUTABLE")
         .output()
         .expect("spawn nub node which");
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -14044,7 +14031,6 @@ fn a_node_that_cannot_start_is_a_warning_to_install_and_an_error_to_run() {
             .env("XDG_CACHE_HOME", work.join("cache"))
             .env("NVM_DIR", work.join("empty-nvm"))
             .env("PATH", "")
-            .env_remove("NODE_EXECUTABLE")
             .output()
             .expect("spawn nub");
         let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
@@ -14097,7 +14083,6 @@ fn unpinned_status_reports_the_newest_cached_node() {
             .env("XDG_CACHE_HOME", work.join("cache"))
             .env("NVM_DIR", work.join("empty-nvm"))
             .env("PATH", "")
-            .env_remove("NODE_EXECUTABLE")
             .output()
             .expect("spawn nub");
         (
@@ -14181,8 +14166,6 @@ fn run_with_a_range_in_nvmrc_warns_and_uses_the_store() {
         .env("XDG_CACHE_HOME", work.join("cache"))
         .env("NVM_DIR", work.join("empty-nvm"))
         .env("PATH", "")
-        .env_remove("NODE_EXECUTABLE")
-        .env_remove("NODE_COMPAT")
         .output()
         .expect("spawn nub app.js");
     let stdout = String::from_utf8_lossy(&out.stdout);

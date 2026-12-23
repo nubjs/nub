@@ -50,8 +50,6 @@ fn check(run: &Run) -> Option<String> {
     let out = command
         .arg("main.ts")
         .current_dir(&run.root)
-        .env_remove("NODE_COMPAT")
-        .env_remove("NODE_OPTIONS")
         .env_remove("__NUB_RUNTIME_CONFIG")
         .env_remove("__NUB_TSCONFIG_REPORTED")
         .output()

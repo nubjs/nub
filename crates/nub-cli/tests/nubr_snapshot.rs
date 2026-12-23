@@ -21,7 +21,6 @@ fn nubr(dir: &Path) -> PathBuf {
 
 fn run(cmd: &mut Command, stdin: &str) -> Output {
     let mut child = cmd
-        .env_remove("NODE_COMPAT")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

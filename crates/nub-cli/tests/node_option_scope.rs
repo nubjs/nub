@@ -24,8 +24,6 @@ fn run_nub(dir: &std::path::Path, args: &[&str]) -> (String, String, i32) {
     let out = scratch::nub()
         .args(args)
         .current_dir(dir)
-        .env_remove("NODE_COMPAT")
-        .env_remove("NODE_OPTIONS")
         .output()
         .expect("failed to spawn nub");
     (
@@ -103,7 +101,6 @@ fn only_a_permission_switch_node_acts_on_gets_nubs_refusal() {
         let out = scratch::nub()
             .arg("probe.js")
             .current_dir(&dir)
-            .env_remove("NODE_COMPAT")
             .env("NODE_OPTIONS", "--permission")
             .output()
             .expect("failed to spawn nub");
@@ -129,10 +126,7 @@ fn a_permission_switch_turned_off_again_is_not_refused() {
     }
     let run = |node_options: Option<&str>, args: &[&str]| {
         let mut cmd = scratch::nub();
-        cmd.args(args)
-            .current_dir(&dir)
-            .env_remove("NODE_COMPAT")
-            .env_remove("NODE_OPTIONS");
+        cmd.args(args).current_dir(&dir);
         if let Some(value) = node_options {
             cmd.env("NODE_OPTIONS", value);
         }

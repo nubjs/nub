@@ -264,9 +264,6 @@ fn launching_a_real_node_clears_the_count() {
         .current_dir(&root)
         .env("PATH", path)
         .env("__NUB_NESTING", (MAX_DEPTH - 1).to_string())
-        .env_remove("NODE_COMPAT")
-        .env_remove("NODE_OPTIONS")
-        .env_remove("NODE_EXECUTABLE")
         .output()
         .expect("spawn nub");
     assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
@@ -324,9 +321,6 @@ fn a_real_node_that_re_execs_itself_through_nubs_node_stays_on_that_node() {
         .arg("reexec.js")
         .current_dir(&root)
         .env("PATH", path)
-        .env_remove("NODE_COMPAT")
-        .env_remove("NODE_OPTIONS")
-        .env_remove("NODE_EXECUTABLE")
         .env_remove("__NUB_NESTING")
         .output()
         .expect("spawn nub");
@@ -377,7 +371,6 @@ fn an_explicit_node_executable_that_starts_nub_is_refused_by_name() {
         .arg("run.js")
         .current_dir(&fx.root)
         .env("NODE_EXECUTABLE", fx.bin.join("node"))
-        .env_remove("NODE_COMPAT")
         .env_remove("__NUB_NESTING")
         .output()
         .unwrap();

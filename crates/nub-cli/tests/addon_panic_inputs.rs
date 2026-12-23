@@ -38,7 +38,6 @@ fn a_query_after_a_js_extension_falls_through_to_node_instead_of_aborting() {
     let out = scratch::nub()
         .arg("main.ts")
         .current_dir(dir.path())
-        .env_remove("NODE_COMPAT")
         .output()
         .expect("failed to spawn nub");
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -79,7 +78,6 @@ fn an_overlapping_paths_pattern_is_skipped_and_the_next_alias_resolves() {
     let out = scratch::nub()
         .arg("main.ts")
         .current_dir(dir.path())
-        .env_remove("NODE_COMPAT")
         .output()
         .expect("failed to spawn nub");
     let stderr = String::from_utf8_lossy(&out.stderr);

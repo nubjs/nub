@@ -76,8 +76,6 @@ impl Fixture {
         let output = scratch::command(binary)
             .args(args)
             .current_dir(&self.project)
-            .env_remove("NODE_OPTIONS")
-            .env_remove("NODE_V8_COVERAGE")
             .output()
             .unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);

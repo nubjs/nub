@@ -104,7 +104,6 @@ impl Fixture {
             .current_dir(self.dir.join(sub))
             .envs(scratch::home_env(&self.home))
             .env("LC_LOG", &self.log)
-            .env_remove("NODE_COMPAT")
             .env("CI", "false");
         command
     }

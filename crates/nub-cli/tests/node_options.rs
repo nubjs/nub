@@ -65,7 +65,6 @@ fn the_runtime_reads_node_options_as_node_does() {
         .args(["--expose-internals", "--no-warnings", "-e", SCRIPT])
         .arg(&grammar)
         .arg(&vectors)
-        .env_remove("NODE_OPTIONS")
         .output()
         .expect("node runs");
     assert!(

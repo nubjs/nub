@@ -17,11 +17,8 @@ fn write(root: &Path, rel: &str, body: &str) {
 fn hermetic(mut command: Command, cwd: &Path) -> Output {
     command
         .current_dir(cwd)
-        .env_remove("NODE_COMPAT")
-        .env_remove("NODE_OPTIONS")
         .env_remove("__NUB_RUNTIME_CONFIG")
         .env_remove("__NUB_TSCONFIG_REPORTED")
-        .env_remove("npm_lifecycle_event")
         .output()
         .unwrap()
 }

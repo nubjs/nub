@@ -57,9 +57,6 @@ fn a_hard_link_of_nub_named_node_is_skipped_for_the_next_node_on_path() {
         .current_dir(&root)
         .env("PATH", std::env::join_paths(path).unwrap())
         .env("__NUB_NESTING", (MAX_DEPTH - 4).to_string())
-        .env_remove("NODE_COMPAT")
-        .env_remove("NODE_OPTIONS")
-        .env_remove("NODE_EXECUTABLE")
         .output()
         .expect("spawn nub");
     let stderr = String::from_utf8_lossy(&out.stderr);

@@ -77,13 +77,10 @@ fn holds_nub_shim(dir: &Path) -> bool {
 
 /// Replace the inherited inputs that can make Nub pick a different Node than the
 /// fixture sets up: PATH becomes [`host_path`] (a test's own `PATH` in `env` still
-/// wins), and an explicit binary, the caller's nvm installs and compat mode are
-/// dropped.
+/// wins), and the caller's nvm installs are dropped.
 fn strip_node_redirects(cmd: &mut Command) {
     cmd.env("PATH", host_path());
-    for key in ["NODE_EXECUTABLE", "NVM_DIR", "NODE_COMPAT"] {
-        cmd.env_remove(key);
-    }
+    cmd.env_remove("NVM_DIR");
 }
 
 /// `program args…` with `env` on top of the test's own environment. A `HOME` in
@@ -96,9 +93,6 @@ fn command(program: &Path, args: &[&str], cwd: &Path, env: &[(&str, &str)]) -> C
     }
     // Unset, as in most shells, so the shims land in `~/.local/share/nub/shims`.
     cmd.env_remove("XDG_DATA_HOME");
-    // A package manager that launched the suite would make every shim a nested one.
-    // The nested-re-entry tests set it back EXPLICITLY via `env`.
-    cmd.env_remove("npm_execpath");
     strip_node_redirects(&mut cmd);
     cmd.envs(env.iter().copied());
     cmd

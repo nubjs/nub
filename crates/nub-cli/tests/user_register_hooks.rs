@@ -29,8 +29,6 @@ fn run(program: &Path, node_dir: Option<&Path>, root: &Path, args: &[&str]) -> O
     command
         .args(args)
         .current_dir(root)
-        .env_remove("NODE_COMPAT")
-        .env_remove("NODE_OPTIONS")
         .env_remove("__NUB_RUNTIME_CONFIG");
     if let Some(dir) = node_dir {
         let mut path = vec![dir.to_path_buf()];
@@ -56,7 +54,6 @@ fn nodes() -> Vec<(String, Option<PathBuf>)> {
 fn node_version(node: &Path) -> [u32; 2] {
     let out = scratch::command(node)
         .args(["-p", "process.versions.node"])
-        .env_remove("NODE_OPTIONS")
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout);

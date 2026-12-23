@@ -41,7 +41,6 @@ impl Fixture {
             .current_dir(self.root.join(dir))
             .envs(scratch::home_env(&self.root.join("home")))
             .env("CI", "false")
-            .env_remove("NODE_COMPAT")
             .env("NUB_SELF_SHIM", "0");
         command
     }

@@ -39,8 +39,6 @@ fn run(root: &Path, node_dir: Option<&Path>, standalone: bool, entry: &str) -> O
     command
         .arg(entry)
         .current_dir(root)
-        .env_remove("NODE_COMPAT")
-        .env_remove("NODE_OPTIONS")
         .env_remove("__NUB_RUNTIME_CONFIG")
         .env_remove("__NUB_TSCONFIG_REPORTED");
     command.output().unwrap()

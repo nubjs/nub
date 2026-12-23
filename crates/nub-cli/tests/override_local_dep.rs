@@ -165,7 +165,6 @@ fn install_with(project: &Path, home: &Path, flags: &[&str]) {
         .envs(scratch::home_env(home))
         // `CI` is what turns the shared store off.
         .env("CI", "false")
-        .env_remove("NODE_COMPAT")
         .env("NUB_SELF_SHIM", "0")
         .output()
         .expect("spawn nub install");

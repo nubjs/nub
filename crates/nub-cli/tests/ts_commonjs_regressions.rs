@@ -200,8 +200,6 @@ fn check(job: &Job<'_>) -> Option<String> {
         .current_dir(&job.root)
         .env("PATH", path_with(job.leg.dir.as_deref()))
         .env("PORT", "0")
-        .env_remove("NODE_COMPAT")
-        .env_remove("NODE_OPTIONS")
         .env_remove("__NUB_RUNTIME_CONFIG")
         .env_remove("__NUB_TSCONFIG_REPORTED");
     if let Some(env) = job.case["env"].as_object() {

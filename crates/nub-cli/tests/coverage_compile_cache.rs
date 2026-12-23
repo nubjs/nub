@@ -71,10 +71,6 @@ fn coverage_children_count_like_the_host_node_after_a_warm_run() {
             .args(args)
             .current_dir(&dir)
             .env("COV_DIR", &cov)
-            .env_remove("NODE_OPTIONS")
-            .env_remove("NODE_COMPILE_CACHE")
-            .env_remove("NODE_DISABLE_COMPILE_CACHE")
-            .env_remove("NODE_V8_COVERAGE")
             .output()
             .unwrap();
         assert!(

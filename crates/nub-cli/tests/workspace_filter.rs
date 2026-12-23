@@ -60,7 +60,6 @@ fn nub(dir: &Path, args: &[&str]) -> String {
     let out = scratch::nub()
         .args(args)
         .current_dir(dir)
-        .env_remove("NODE_COMPAT")
         .env("CI", "false")
         .output()
         .expect("failed to spawn nub");
