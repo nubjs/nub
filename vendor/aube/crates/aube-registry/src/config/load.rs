@@ -406,7 +406,7 @@ pub fn yaml_registries(raw: &BTreeMap<String, yaml_serde::Value>) -> Vec<(String
     {
         entries.push(("registry".to_string(), url.to_string()));
     }
-    // `<scope>: <url>`, or pnpm 12's `<url>: { scopes: [<scope>] }`.
+    // `<scope>: <url>`, or pnpm 11.23's `<url>: { scopes: [<scope>] }`.
     if let Some(yaml_serde::Value::Mapping(registries)) = raw.get("registries") {
         let registry_key = |scope: &str| match scope {
             "default" | "@" => "registry".to_string(),

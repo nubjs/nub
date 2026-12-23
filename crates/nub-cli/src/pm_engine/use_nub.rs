@@ -190,6 +190,9 @@ const NPMRC_KEYS: &[&str] = &[
     "diskMaterializePackages",
 ];
 
+/// Only a pnpm project can name registries.
+const NAMED_REGISTRIES: &str = "named registry aliases are not implemented — inline the URLs as registry= / @scope:registry= in .npmrc";
+
 /// Keys the engine has zero implementation for: warn-drop, naming each and
 /// carrying the remedy/context note in the summary. (Plain
 /// `dependenciesMeta.injected` deps ARE supported — the engine materializes
@@ -206,10 +209,7 @@ const ENGINE_UNSUPPORTED: &[(&str, &str)] = &[
         "packageConfigs",
         "per-project setting override sets (pnpm v11) are not implemented",
     ),
-    (
-        "namedRegistries",
-        "named registry aliases are not implemented — inline the URLs as registry= / @scope:registry= in .npmrc",
-    ),
+    ("namedRegistries", NAMED_REGISTRIES),
     (
         "injectWorkspacePackages",
         "repo-wide auto-injection of every workspace dependency is not implemented — per-dependency dependenciesMeta.injected is honored",
@@ -466,16 +466,24 @@ pub(crate) fn plan_migration(source: &Map<String, Value>) -> Result<YamlMigratio
             // registry map explodes into individual npmrc keys; ${VAR} refs
             // survive verbatim (both engines env-substitute at read time).
             "registries" => {
-                if let Some(map) = value.as_object() {
-                    for (scope, url) in map {
-                        let k = if scope == "default" {
-                            "registry".to_string()
-                        } else if scope.starts_with('@') {
-                            format!("{scope}:registry")
-                        } else {
-                            format!("@{scope}:registry")
-                        };
-                        m.npmrc.push((k, npmrc_value(url)));
+                let key = |scope: &str| match scope {
+                    "default" | "@" => "registry".to_string(),
+                    scope if scope.starts_with('@') => format!("{scope}:registry"),
+                    scope => format!("@{scope}:registry"),
+                };
+                for (name, entry) in value.as_object().into_iter().flatten() {
+                    // pnpm 11.23's `<url>: { scopes: [<scope>], prefix: <name> }`.
+                    let Some(entry) = entry.as_object() else {
+                        m.npmrc.push((key(name), npmrc_value(entry)));
+                        continue;
+                    };
+                    let scopes = entry.get("scopes").and_then(Value::as_array);
+                    for scope in scopes.into_iter().flatten().filter_map(Value::as_str) {
+                        m.npmrc.push((key(scope), name.clone()));
+                    }
+                    if entry.contains_key("prefix") {
+                        m.dropped
+                            .push(format!("registries.prefix — {NAMED_REGISTRIES}"));
                     }
                 }
             }
@@ -1711,10 +1719,16 @@ mod tests {
         let m = plan_migration(&src(json!({
             "registries": {
                 "default": "https://registry.example.com/",
-                "@acme": "https://npm.acme.dev/"
+                "@acme": "https://npm.acme.dev/",
+                "https://own.example/": { "scopes": ["@own", "@other"], "prefix": "own" }
             }
         })))
         .unwrap();
+        assert!(
+            m.dropped[0].starts_with("registries.prefix"),
+            "{:?}",
+            m.dropped
+        );
         let npmrc: std::collections::BTreeMap<_, _> = m.npmrc.iter().cloned().collect();
         assert_eq!(
             npmrc.get("registry").map(String::as_str),
@@ -1724,6 +1738,10 @@ mod tests {
             npmrc.get("@acme:registry").map(String::as_str),
             Some("https://npm.acme.dev/")
         );
+        for scope in ["@own:registry", "@other:registry"] {
+            let url = npmrc.get(scope).map(String::as_str);
+            assert_eq!(url, Some("https://own.example/"));
+        }
 
         let err = plan_migration(&src(json!({ "onlyBuiltDependenciesFile": "builds.json" })))
             .unwrap_err()

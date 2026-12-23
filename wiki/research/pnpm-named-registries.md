@@ -16,7 +16,9 @@ With `namedRegistries: { work: 'https://npm.example.com/' }`, a project can ask 
 | `"tool": "work:tool"` | `tool` | the `latest` tag |
 | `"renamed": "work:tool@^1.0.0"` | `tool` | `^1.0.0` |
 
-A catalog entry and an override can say the same, and `gh:` is there without a declaration.
+A catalog entry and an override can say the same. `gh:` (GitHub Packages) is there without a declaration, and from 11.20 on so is `npmjs:`, which stays with the public registry when the project uses a mirror.
+
+pnpm 11.23 moved the names into `registries`, where the entry of an address has a `prefix` beside its `scopes`. `namedRegistries` still counts for names that no entry has.
 
 ## What the lockfile holds
 

@@ -9875,6 +9875,44 @@ fn a_package_of_a_named_registry_keeps_its_address_in_another_format() {
     }
 }
 
+/// pnpm 11.23 took `namedRegistries` into `registries`, where a registry has its
+/// name beside the scopes that go to it.
+#[test]
+fn a_registry_can_get_its_name_from_its_entry() {
+    let package = |spec, source| Package {
+        spec,
+        source,
+        ..Default::default()
+    };
+    let public = Registry::start(&[package("tool@1.0.0", "module.exports = 'public';")]);
+    let own = Registry::start(&[
+        package("tool@1.0.0", "module.exports = 'own';"),
+        package("@own/lib@1.0.0", "module.exports = 'own';"),
+    ]);
+    let project = public.project();
+    let manifest = json!({ "name": "app", "packageManager": "pnpm@11.29.1",
+        "dependencies": { "tool": "work:^1.0.0", "@own/lib": "^1.0.0", "public": "npm:tool@^1.0.0" } });
+    project.write("package.json", &manifest.to_string());
+    let yaml = format!(
+        "registries:\n  {}: {{ prefix: work, scopes: ['@own'] }}\n",
+        own.url
+    );
+    project.write("pnpm-workspace.yaml", &yaml);
+    project.nub(&["install"]);
+    for (name, gets) in [("tool", "own"), ("@own/lib", "own"), ("public", "public")] {
+        assert_eq!(project.load(name), gets, "{name}");
+    }
+    let lockfile = project.read("pnpm-lock.yaml");
+    for key in [
+        "\n  tool@work:1.0.0:",
+        "\n  tool@1.0.0:",
+        "\n  '@own/lib@1.0.0':",
+    ] {
+        assert!(lockfile.contains(key), "{key}\n{lockfile}");
+    }
+    assert!(!lockfile.contains("/tool/-/"), "{lockfile}");
+}
+
 /// An override that doesn't apply to a dependency says nothing about its registry,
 /// and each project of a workspace gets the package it asks for.
 #[test]
