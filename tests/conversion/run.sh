@@ -64,7 +64,10 @@ HAVE_NPM=0;  command -v npm  >/dev/null 2>&1 && HAVE_NPM=1
 HAVE_PNPM=0; command -v pnpm >/dev/null 2>&1 && HAVE_PNPM=1
 HAVE_YARN=0; command -v yarn >/dev/null 2>&1 && [ "${SKIP_YARN:-0}" != "1" ] && HAVE_YARN=1
 HAVE_YARN4=0; [ -n "${YARN4:-}" ] && HAVE_YARN4=1
-[ "$HAVE_YARN4" -eq 0 ] || [ -x "$YARN4" ] || { echo "error: YARN4 is not executable: $YARN4" >&2; exit 2; }
+if [ "$HAVE_YARN4" -eq 1 ]; then
+  [ -x "$YARN4" ] || { echo "error: YARN4 is not executable: $YARN4" >&2; exit 2; }
+  YARN4="$(cd "$(dirname "$YARN4")" && pwd)/$(basename "$YARN4")"
+fi
 HAVE_BUN=0;  command -v bun  >/dev/null 2>&1 && [ "${SKIP_BUN:-0}"  != "1" ] && HAVE_BUN=1
 
 NPM_VERSION="$(npm   --version 2>/dev/null || echo MISSING)"
@@ -244,14 +247,24 @@ leg() {
   # ── Step 1: source PM writes its lockfile ─────────────────────────────────
   # A fixture's `older/` holds manifests that pin older releases. The lockfile keeps
   # those under the real ranges, so a target that picks versions afresh shows.
-  if [ -d "$HERE/fixtures/$fixture/older" ]; then
+  local older=0
+  [ ! -d "$HERE/fixtures/$fixture/older" ] || older=1
+  if [ "$older" -eq 1 ]; then
     cp -R "$HERE/fixtures/$fixture/older/." "$proj/"
     list_projects_for "$src_pm" "$proj"
     source_install "$src_pm" "$proj" "$log" || return 1
     copy_fixture "$fixture" "$proj" "$src_pm"
+    # Either Yarn looks a range up afresh when its lockfile has no entry for it.
+    case "$src_pm" in
+      yarn*) node "$HERE/older-pins.mjs" hold "$HERE/fixtures/$fixture" "$proj/yarn.lock" >>"$log" 2>&1 || return 1 ;;
+    esac
   fi
   source_install "$src_pm" "$proj" "$log" || return 1
   node "$HERE/../lib/declared-versions.mjs" "$proj" >"$log.locked" 2>&1 || true
+  if [ "$older" -eq 1 ]; then
+    node "$HERE/older-pins.mjs" check "$HERE/fixtures/$fixture" "$log.locked" >>"$log" 2>&1 \
+      || { echo "FAILED: $src_pm locked other releases than older/ pins, so this leg proves nothing" >>"$log"; return 1; }
+  fi
 
   # ── Step 2: nub pm use <target> converts the lockfile ─────────────────────
   local nub_pm_arg
