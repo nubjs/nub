@@ -446,6 +446,16 @@ fn database_entry(selector: &str, peer: &str, range: &str) -> DependencyPolicy {
     }
 }
 
+/// `graph` as an install links it.
+fn linked(graph: LockfileGraph, policy: &DependencyPolicy) -> LockfileGraph {
+    let peers = crate::DatabasePeers {
+        extensions: &policy.package_extensions,
+        resolve_from_workspace_root: true,
+        lockfile_per_project: false,
+    };
+    peers.link(graph, std::path::Path::new("nowhere"))
+}
+
 fn typescript() -> (String, Packument) {
     let packument = make_packument("typescript", &["5.8.3", "5.9.3"], "5.9.3");
     ("typescript".to_string(), packument)
@@ -455,8 +465,9 @@ fn typescript() -> (String, Packument) {
 /// produce a second copy pnpm would not install.
 #[tokio::test]
 async fn a_database_peer_does_not_split_members_on_different_versions() {
+    let policy = database_entry("types@*", "typescript", "*");
     let mut resolver = resolver([pkg("types", "1.0.0", &[], &[]), typescript()])
-        .with_dependency_policy(database_entry("types@*", "typescript", "*"));
+        .with_dependency_policy(policy.clone());
     let graph = members(
         &mut resolver,
         &[
@@ -466,6 +477,12 @@ async fn a_database_peer_does_not_split_members_on_different_versions() {
     )
     .await;
 
+    assert_eq!(copies(&graph, "types"), ["types@1.0.0"]);
+    assert!(
+        graph.packages["types@1.0.0"].dependencies.is_empty(),
+        "a lockfile gets nothing that pnpm wouldn't write"
+    );
+    let graph = linked(graph, &policy);
     assert_eq!(copies(&graph, "types"), ["types@1.0.0"]);
     let types = &graph.packages["types@1.0.0"];
     assert_eq!(
@@ -484,8 +501,7 @@ async fn a_database_peer_does_not_split_members_on_different_versions() {
 /// a declared optional peer collapses, and `a`'s copy resolves the same target.
 #[tokio::test]
 async fn a_database_peer_does_not_split_a_member_without_the_target() {
-    let mut resolver = resolver([pkg("types", "1.0.0", &[], &[]), typescript()])
-        .with_dependency_policy(database_entry("types@*", "typescript", "*"));
+    let mut resolver = resolver([pkg("types", "1.0.0", &[], &[]), typescript()]);
     let graph = members(
         &mut resolver,
         &[
@@ -494,6 +510,7 @@ async fn a_database_peer_does_not_split_a_member_without_the_target() {
         ],
     )
     .await;
+    let graph = linked(graph, &database_entry("types@*", "typescript", "*"));
 
     assert_eq!(copies(&graph, "types"), ["types@1.0.0"]);
     assert_eq!(
@@ -511,22 +528,81 @@ async fn a_database_peer_does_not_bind_a_target_only_a_cousin_holds() {
         pkg("types", "1.0.0", &[], &[]),
         pkg("runner", "1.0.0", &[], &[("typescript", "5.9.3")]),
         typescript(),
-    ])
-    .with_dependency_policy(database_entry("types@*", "typescript", "*"));
+    ]);
     let graph = members(
         &mut resolver,
         &[("packages/a", &[("runner", "1.0.0"), ("types", "1.0.0")])],
     )
     .await;
+    let graph = linked(graph, &database_entry("types@*", "typescript", "*"));
 
     assert!(graph.packages["types@1.0.0"].dependencies.is_empty());
 }
 
+/// The nearest provider on each path to the package counts, and the highest of those.
+#[tokio::test]
+async fn a_database_peer_is_what_the_paths_to_its_package_provide() {
+    let types = ("types", "1.0.0");
+    let older = ("typescript", "5.8.3");
+    let newer = ("typescript", "5.9.3");
+    let wrap = ("wrap", "1.0.0");
+    let holder = ("holder", "1.0.0");
+    type Projects<'a> = &'a [(&'a str, &'a [(&'a str, &'a str)])];
+    let cases: &[(Projects, Option<&str>)] = &[
+        // `wrap` holds `types` alone, `holder` holds `typescript` 5.8.3 beside it.
+        (&[(".", &[wrap, newer])], Some("5.9.3")),
+        (&[(".", &[holder, newer])], Some("5.8.3")),
+        (&[(".", &[holder, types, newer])], Some("5.9.3")),
+        (&[(".", &[holder, wrap])], Some("5.8.3")),
+        // The root provides what a member doesn't have, and the member's own comes first.
+        (&[(".", &[newer]), ("a", &[wrap])], Some("5.9.3")),
+        (&[(".", &[newer]), ("a", &[wrap, older])], Some("5.8.3")),
+        (&[(".", &[]), ("a", &[wrap]), ("b", &[newer])], None),
+    ];
+    for (projects, expected) in cases {
+        let mut resolver = resolver([
+            pkg("types", "1.0.0", &[], &[]),
+            pkg("wrap", "1.0.0", &[], &[types]),
+            pkg("holder", "1.0.0", &[], &[types, older]),
+            typescript(),
+        ]);
+        let graph = members(&mut resolver, projects).await;
+        let graph = linked(graph, &database_entry("types@*", "typescript", "*"));
+        let types = &graph.packages["types@1.0.0"];
+        let found = types.dependencies.get("typescript").map(String::as_str);
+        assert_eq!(found, *expected, "{projects:?}");
+    }
+}
+
+/// Projects with a lockfile each are linked alone, as each of them installs.
+#[tokio::test]
+async fn a_database_peer_is_the_projects_own_with_a_lockfile_per_project() {
+    let mut resolver = resolver([pkg("types", "1.0.0", &[], &[]), typescript()]);
+    let projects: &[(&str, &[(&str, &str)])] = &[
+        ("a", &[("types", "1.0.0"), ("typescript", "5.8.3")]),
+        ("b", &[("types", "1.0.0"), ("typescript", "5.9.3")]),
+    ];
+    let graph = members(&mut resolver, projects).await;
+    let policy = database_entry("types@*", "typescript", "*");
+    let peers = crate::DatabasePeers {
+        extensions: &policy.package_extensions,
+        resolve_from_workspace_root: false,
+        lockfile_per_project: true,
+    };
+    let graph = peers.link(graph, std::path::Path::new("nowhere"));
+    for (project, deps) in projects {
+        let direct = &graph.importers[*project];
+        let types = direct.iter().find(|dep| dep.name == "types").unwrap();
+        let types = &graph.packages[&types.dep_path];
+        assert_eq!(types.dependencies["typescript"], deps[1].1, "{project}");
+    }
+}
+
 #[tokio::test]
 async fn a_database_peer_binds_nothing_when_the_graph_lacks_the_target() {
-    let mut resolver = resolver([pkg("types", "1.0.0", &[], &[])])
-        .with_dependency_policy(database_entry("types@*", "typescript", "*"));
+    let mut resolver = resolver([pkg("types", "1.0.0", &[], &[])]);
     let graph = members(&mut resolver, &[("packages/a", &[("types", "1.0.0")])]).await;
+    let graph = linked(graph, &database_entry("types@*", "typescript", "*"));
 
     assert!(graph.packages["types@1.0.0"].dependencies.is_empty());
 }
@@ -536,8 +612,7 @@ async fn a_peer_the_package_declares_outranks_a_database_entry_for_it() {
     let mut resolver = resolver([
         pkg("types", "1.0.0", &[("typescript", "*")], &[]),
         typescript(),
-    ])
-    .with_dependency_policy(database_entry("types@*", "typescript", "*"));
+    ]);
     let graph = members(
         &mut resolver,
         &[
@@ -546,8 +621,14 @@ async fn a_peer_the_package_declares_outranks_a_database_entry_for_it() {
         ],
     )
     .await;
+    let linked = linked(graph.clone(), &database_entry("types@*", "typescript", "*"));
 
     assert_eq!(copies(&graph, "types").len(), 2);
+    let edges = |graph: &LockfileGraph| -> Vec<_> {
+        let packages = graph.packages.values();
+        packages.map(|pkg| pkg.dependencies.clone()).collect()
+    };
+    assert_eq!(edges(&linked), edges(&graph));
 }
 
 /// A lockfile's edge is what the last resolve chose, not a pin: an upgraded
@@ -579,8 +660,9 @@ async fn a_lockfile_does_not_pin_a_database_peer() {
         .packages
         .insert("typescript@5.8.3".to_string(), typescript_pkg("5.8.3"));
 
+    let policy = database_entry("types@*", "typescript", "*");
     let mut resolver = resolver([pkg("types", "1.0.0", &[], &[]), typescript()])
-        .with_dependency_policy(database_entry("types@*", "typescript", "*"));
+        .with_dependency_policy(policy.clone());
     let graph = resolver
         .resolve(
             &manifest(&[("types", "1.0.0"), ("typescript", "5.9.3")]),
@@ -588,6 +670,7 @@ async fn a_lockfile_does_not_pin_a_database_peer() {
         )
         .await
         .expect("resolve failed");
+    let graph = linked(graph, &policy);
 
     assert_eq!(
         graph.packages["types@1.0.0"].dependencies["typescript"],
@@ -625,6 +708,8 @@ async fn a_relock_drops_a_database_peer_an_older_release_recorded_as_a_peer() {
     )
     .await;
     assert_eq!(copies(&graph, "types"), ["types@1.0.0"]);
+    assert!(graph.packages["types@1.0.0"].dependencies.is_empty());
+    let graph = linked(graph, &policy());
     assert_eq!(
         graph.packages["types@1.0.0"].dependencies["typescript"], "5.8.3",
         "the repair still links the package"
@@ -829,8 +914,7 @@ async fn a_database_edge_changes_no_peer_binding_in_its_targets_subtree() {
             "color".to_string(),
             make_packument("color", &["7.0.0", "8.0.0"], "8.0.0"),
         ),
-    ])
-    .with_dependency_policy(database_entry("atool@*", "js", "*"));
+    ]);
     let graph = members(
         &mut resolver,
         &[(
@@ -839,6 +923,7 @@ async fn a_database_edge_changes_no_peer_binding_in_its_targets_subtree() {
         )],
     )
     .await;
+    let graph = linked(graph, &database_entry("atool@*", "js", "*"));
 
     assert_eq!(copies(&graph, "dbg"), ["dbg@1.0.0(color@8.0.0)"]);
     assert_eq!(copies(&graph, "atool"), ["atool@1.0.0"]);

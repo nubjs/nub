@@ -189,6 +189,16 @@ pub enum WorkspaceMembership {
     ListedByAny,
 }
 
+/// An embedder's list of `packageExtensions`, `selector -> body` with npm's and
+/// Yarn's camelCase bodies.
+#[derive(Clone, Copy, Debug)]
+pub struct BundledPackageExtensions {
+    /// Its text, which tells one release of the list from another.
+    pub source: &'static str,
+    /// Parses it, which an install that finds its tree up to date never does.
+    pub entries: fn() -> &'static BTreeMap<String, serde_json::Value>,
+}
+
 /// Per-invocation values an embedder computes and hands to aube.
 ///
 /// Every field defaults to aube's upstream behavior, so an unset context is
@@ -684,14 +694,12 @@ pub struct EngineContext {
     /// the checksum, drift every existing lockfile, and abort
     /// `--frozen-lockfile` under `enforce_package_extensions_checksum`. This
     /// field is read ONLY by `resolve_dependency_policy`, never by the checksum
-    /// path — so a bundled-list update is a no-op for existing lockfiles (it
-    /// only affects freshly-resolved packages). Same shape as the replacement
-    /// seam (`selector -> body`, npm/yarn camelCase bodies).
-    ///
-    /// A function rather than the map, so that only a resolve parses it.
+    /// path — so a bundled-list update is a no-op for existing lockfiles. Its
+    /// optional peers are in no lockfile: every install links them, and an
+    /// install by another release of the list links again.
     ///
     /// [`embedder_package_extensions`]: Self::embedder_package_extensions
-    pub bundled_package_extensions: Option<fn() -> &'static BTreeMap<String, serde_json::Value>>,
+    pub bundled_package_extensions: Option<BundledPackageExtensions>,
 
     /// Whether the embedder treats `packageExtensions` as a checksummed,
     /// drift-enforced config like pnpm does. `false` (default) preserves

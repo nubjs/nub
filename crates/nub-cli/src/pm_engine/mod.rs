@@ -3121,10 +3121,10 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         // and since extensions merge per DEPENDENCY NAME rather than per
         // selector, an entry this database extends beyond Yarn's still lands.
         //
-        // Read only when resolving a package, never by the lockfile checksum, so
-        // refreshing the dataset cannot drift an existing lockfile. Gated with
+        // Never read by the lockfile checksum, so refreshing the dataset cannot
+        // drift an existing lockfile. Gated with
         // the vendored catalogs by the one `ignoreCompatibilityDb` escape hatch.
-        c.bundled_package_extensions = Some(compat_db::bundled_package_extensions);
+        c.bundled_package_extensions = Some(compat_db::DATABASE);
     });
     // pnpm's global config can name registries too, so this reads by the policy above.
     let named_registries = match &cwd {

@@ -5511,11 +5511,19 @@ async fn resolve_member_beside_registry_copy(react_spec: &str) -> LockfileGraph 
         .expect("resolve failed")
 }
 
-// A compatibility-database peer is repaired with an edge after the peer pass. It has
-// to land on what the importer chose, with or without a registry copy at the member's
+// A compatibility-database peer is an edge of the graph that gets linked. It has to
+// land on what the importer chose, with or without a registry copy at the member's
 // version, and the member has to survive as a package for that edge to reach.
 #[tokio::test]
 async fn a_database_peer_lands_on_what_the_importer_chose() {
+    let workspace = tempfile::tempdir().unwrap();
+    let member = workspace.path().join("packages/react");
+    std::fs::create_dir_all(&member).unwrap();
+    std::fs::write(
+        member.join("package.json"),
+        r#"{ "name": "react", "version": "18.2.0" }"#,
+    )
+    .unwrap();
     for (react_spec, with_registry_copy, lands_on_member) in [
         ("workspace:*", false, true),
         ("workspace:*", true, true),
@@ -5531,14 +5539,7 @@ async fn a_database_peer_lands_on_what_the_importer_chose() {
         let client = Arc::new(aube_registry::client::RegistryClient::new(
             "http://127.0.0.1:0",
         ));
-        let mut resolver = Resolver::new(client).with_dependency_policy(crate::DependencyPolicy {
-            package_extensions: vec![crate::PackageExtension {
-                selector: "repaired@*".to_string(),
-                database_peers: [("react".to_string(), "*".to_string())].into(),
-                ..Default::default()
-            }],
-            ..Default::default()
-        });
+        let mut resolver = Resolver::new(client);
         resolver.cache.insert(
             RegistryPackage::configured("repaired"),
             make_packument("repaired", &["1.0.0"], "1.0.0"),
@@ -5584,6 +5585,17 @@ async fn a_database_peer_lands_on_what_the_importer_chose() {
             )
             .await
             .expect("resolve failed");
+        let entry = crate::PackageExtension {
+            selector: "repaired@*".to_string(),
+            database_peers: [("react".to_string(), "*".to_string())].into(),
+            ..Default::default()
+        };
+        let peers = crate::DatabasePeers {
+            extensions: &[entry],
+            resolve_from_workspace_root: true,
+            lockfile_per_project: false,
+        };
+        let graph = peers.link(graph, workspace.path());
 
         let repaired = &graph.packages["repaired@1.0.0"];
         let target =
