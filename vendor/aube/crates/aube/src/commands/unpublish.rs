@@ -92,7 +92,7 @@ pub async fn run(args: UnpublishArgs) -> miette::Result<()> {
         .filter(|manifest| published_name(manifest).is_ok_and(|name| name == target.name));
     let registry_url = match args.network.registry.as_deref() {
         Some(typed) => normalize_registry_url_pub(typed),
-        None => publish_registry(own.as_ref(), &target.name, None, &config),
+        None => publish_registry(own.as_ref(), &target.name, None, &config).url,
     };
 
     if args.dry_run {

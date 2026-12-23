@@ -119,12 +119,15 @@ impl NpmConfig {
 
     /// Get the registry URL for a given package name.
     pub fn registry_for(&self, package_name: &str) -> &str {
-        if let Some(scope) = package_scope(package_name)
-            && let Some(url) = self.scoped_registries.get(&scope.to_lowercase())
-        {
-            return url;
-        }
-        &self.registry
+        package_scope(package_name)
+            .and_then(|scope| self.scoped_registry(scope))
+            .unwrap_or(&self.registry)
+    }
+
+    /// The registry that is configured for `scope`, which starts with its `@`.
+    pub fn scoped_registry(&self, scope: &str) -> Option<&str> {
+        let url = self.scoped_registries.get(&scope.to_lowercase())?;
+        Some(url)
     }
 
     /// True when `package_name` resolves through the public
