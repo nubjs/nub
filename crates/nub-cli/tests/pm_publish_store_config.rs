@@ -1763,6 +1763,94 @@ fn registry_verbs_are_native_not_npm_only_fallbacks() {
     }
 }
 
+/// `logout` edits the user's `.npmrc` and nothing else. It says where a login for the same
+/// registry is left that the next request would send.
+#[test]
+fn logout_names_the_logins_it_leaves() {
+    let user = "registry=https://npm.example.com/\n//npm.example.com/:_authToken=secret\n";
+    let token = "//npm.example.com/:_authToken=secret\n";
+    let scoped = "//npm.example.com/:@acme:_authToken=secret\n";
+    let yaml = "npmRegistries:\n  //npm.example.com:\n    npmAuthToken: secret\n";
+    let toml = "[install.registry]\nurl = \"https://npm.example.com/\"\ntoken = \"secret\"\n";
+    let auth_ini = "home/xdg-config/pnpm/auth.ini";
+    let (npmrc, own) = ("project/.npmrc", "home/.npmrc");
+    let basic = &*format!("{user}_auth=c2VjcmV0\n");
+    let [all, acme]: [&[&str]; 2] = [&["logout"], &["logout", "--scope=@acme"]];
+    // The file, what it says, and what `logout` calls it if it is to name it.
+    for (pm, args, file, content, named) in [
+        ("pnpm@11.29.1", all, auth_ini, token, Some(auth_ini)),
+        ("pnpm@11.29.1", all, auth_ini, scoped, Some(auth_ini)),
+        ("pnpm@10.34.10", all, auth_ini, token, None),
+        ("npm@11.21.3", all, npmrc, token, Some(npmrc)),
+        (
+            "npm@11.21.3",
+            all,
+            npmrc,
+            "//npm.example.org/:_authToken=secret\n",
+            None,
+        ),
+        ("npm@11.21.3", all, own, basic, Some(own)),
+        ("npm@11.21.3", acme, npmrc, scoped, Some(npmrc)),
+        ("npm@11.21.3", acme, npmrc, token, None),
+        (
+            "yarn@4.18.0",
+            all,
+            "home/.yarnrc.yml",
+            yaml,
+            Some("home/.yarnrc.yml"),
+        ),
+        ("npm@11.21.3", all, "home/.yarnrc.yml", yaml, None),
+        (
+            "bun@1.5.0",
+            all,
+            "project/bunfig.toml",
+            toml,
+            Some("bunfig.toml"),
+        ),
+    ] {
+        let manifest = format!(r#"{{ "name": "app", "packageManager": "{pm}" }}"#);
+        let ctx = Ctx::new("logout", &manifest);
+        let path = |name: &str| {
+            let parts = |name: &str| name.split('/').collect::<PathBuf>();
+            match name.split_once('/') {
+                Some(("home", name)) => ctx.home.join(parts(name)),
+                Some((_, name)) => ctx.project.join(parts(name)),
+                None => name.into(),
+            }
+        };
+        std::fs::write(ctx.home.join(".npmrc"), format!("{user}{scoped}")).unwrap();
+        std::fs::create_dir_all(path(file).parent().unwrap()).unwrap();
+        std::fs::write(path(file), content).unwrap();
+        let registry = "--registry=https://npm.example.com/";
+        let (_, stderr, code) = ctx.run(&[args, &[registry]].concat());
+        let row = format!("{pm} {args:?} {file}: {stderr}");
+        assert_eq!(code, 0, "{row}");
+        assert!(!stderr.contains("secret"), "{row}");
+        let left: Vec<&str> = stderr.lines().filter(|it| it.contains("still")).collect();
+        let place = named.map(|name| path(name).display().to_string());
+        let says = place.map(|place| {
+            format!(
+                "There is still a login for https://npm.example.com/ in {place}. \
+                 Remove it there to log out."
+            )
+        });
+        assert_eq!(left, says.iter().collect::<Vec<_>>(), "{row}");
+        assert_eq!(stderr.contains("Logged out of"), named.is_none(), "{row}");
+        let kept = read(&ctx.home.join(".npmrc"));
+        assert!(
+            !kept.contains(if args == all { ":_authToken" } else { "@acme" }),
+            "{row}"
+        );
+    }
+
+    let ctx = Ctx::new("logout-env", MANIFEST);
+    let env = [("npm_config_//npm.example.com/:_authToken", "secret")];
+    let args = ["logout", "--registry=https://npm.example.com/"];
+    let (_, stderr, code) = ctx.run_env(&args, &env);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stderr.contains(" in the environment. "), "{stderr}");
+}
+
 /// A `nub.jsonc` field round-trips through `set` and `get`, lands typed (not as
 /// the shell's string), and stays out of `.npmrc`. The reverse direction is the
 /// other half of the boundary: a setting key that is not a field must not

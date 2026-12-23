@@ -158,6 +158,21 @@ impl NpmConfig {
             .and_then(|auth| auth.auth_token.as_deref())
     }
 
+    /// Whether a request to `registry_url` is sent with a login, or one of `scope` is.
+    pub(super) fn has_login(&self, registry_url: &str, scope: Option<&str>) -> bool {
+        let uri_key = registry_uri_key(registry_url);
+        let in_scope = |owner: &str| scope.is_none_or(|scope| owner.eq_ignore_ascii_case(scope));
+        let mut by_scope = self.scoped_auth_by_uri.iter();
+        by_scope.any(|(prefix, by_scope)| {
+            let mut logins = by_scope.iter();
+            uri_key_matches_prefix(&uri_key, prefix)
+                && logins.any(|(owner, auth)| in_scope(owner) && has_credential_material(auth))
+        }) || scope.is_none()
+            && self
+                .registry_config_for(registry_url)
+                .is_some_and(has_credential_material)
+    }
+
     pub fn token_helper_for(&self, registry_url: &str) -> Option<&str> {
         self.registry_config_for(registry_url)
             .and_then(|auth| auth.token_helper.as_deref())
