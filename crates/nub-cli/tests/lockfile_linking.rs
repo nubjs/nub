@@ -3089,6 +3089,130 @@ fn a_login_in_a_locked_address_does_not_make_it_another_address() {
     assert_eq!(project.load("dep"), "dep");
 }
 
+/// `loglevel-plugin-prefix` imports `loglevel` and names it nowhere, which the
+/// compatibility database makes up for. No package manager knows of that link, so no
+/// lockfile gets it, and every install makes it, whoever wrote the lockfile.
+#[test]
+fn a_link_from_the_compatibility_database_is_in_the_tree_and_in_no_lockfile() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "loglevel-plugin-prefix@0.8.4",
+            source: "module.exports = 'prefix'",
+            ..Default::default()
+        },
+        Package {
+            spec: "loglevel@1.9.2",
+            source: "module.exports = 'loglevel'",
+            ..Default::default()
+        },
+        Package {
+            spec: "loglevel@1.8.0",
+            source: "module.exports = 'older'",
+            ..Default::default()
+        },
+        Package {
+            spec: "holder@1.0.0",
+            dependencies: &["loglevel-plugin-prefix@0.8.4", "loglevel@1.8.0"],
+            ..Default::default()
+        },
+    ]);
+    let specs = ["loglevel-plugin-prefix@0.8.4", "loglevel@1.9.2"];
+    // What lies beside the package in the store, where its import finds it.
+    let linked = |project: &Project, from: &str| {
+        let package = project.dir.join("node_modules").join(from);
+        let package = std::fs::canonicalize(package).unwrap();
+        let linked = package.parent().unwrap().join("loglevel/package.json");
+        let manifest = std::fs::read_to_string(linked).ok()?;
+        let manifest: Value = serde_json::from_str(&manifest).unwrap();
+        Some(manifest["version"].as_str().unwrap().to_string())
+    };
+    let prefix = "loglevel-plugin-prefix";
+
+    for (manager, lockfile) in [
+        (None, "nub.lock"),
+        (Some("pnpm@10.34.10"), "pnpm-lock.yaml"),
+        (Some("npm@11.21.3"), "package-lock.json"),
+        (Some("bun@1.5.0"), "bun.lock"),
+    ] {
+        let project = registry.project();
+        let mut manifest = json!({ "name": "app", "version": "1.0.0" });
+        manifest["dependencies"] = ranges(&specs).into();
+        if let Some(manager) = manager {
+            manifest["packageManager"] = manager.into();
+        }
+        project.write("package.json", &manifest.to_string());
+        project.nub_outside_ci(&["install"]);
+        assert_eq!(
+            linked(&project, prefix).as_deref(),
+            Some("1.9.2"),
+            "{lockfile}"
+        );
+        let written = project.read(lockfile);
+        assert!(!written.contains("optionalDependencies"), "{written}");
+
+        // Only the install state knows of the database, as no file changes with it.
+        let again = project.nub_outside_ci(&["install"]);
+        assert!(again.contains("Already up to date"), "{lockfile}: {again}");
+        let mut without = project.command(&["install"]);
+        without.env("npm_config_ignore_compatibility_db", "true");
+        let out = without.env("CI", "false").output().unwrap();
+        assert!(out.status.success(), "{lockfile}: {out:?}");
+        assert_eq!(linked(&project, prefix), None, "{lockfile}");
+        assert_eq!(project.read(lockfile), written);
+
+        std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+        project.nub(&["install", "--frozen-lockfile"]);
+        assert_eq!(
+            linked(&project, prefix).as_deref(),
+            Some("1.9.2"),
+            "{lockfile}"
+        );
+    }
+
+    for kind in [LockfileKind::Npm, LockfileKind::Pnpm, LockfileKind::Yarn] {
+        let project = registry.project();
+        let manifest = json!({ "name": "app", "version": "1.0.0", "dependencies": ranges(&specs) });
+        project.write("package.json", &manifest.to_string());
+        project.write(kind.filename(), &registry.lockfile(kind, &specs, &specs));
+        project.nub(&["install", "--frozen-lockfile"]);
+        assert_eq!(
+            linked(&project, prefix).as_deref(),
+            Some("1.9.2"),
+            "{kind:?}"
+        );
+    }
+
+    let project = registry.project();
+    let manifest = json!({
+        "name": "app", "version": "1.0.0",
+        "dependencies": ranges(&["holder@1.0.0"]),
+        "devDependencies": ranges(&["loglevel@1.9.2", "loglevel-plugin-prefix@0.8.4"]),
+    });
+    project.write("package.json", &manifest.to_string());
+    project.nub(&["install", "--no-frozen-lockfile"]);
+    assert_eq!(linked(&project, prefix).as_deref(), Some("1.9.2"));
+
+    // Without the project's own `loglevel` the one beside the package's owner is left.
+    std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+    project.nub(&["install", "--frozen-lockfile", "--prod"]);
+    let store = std::fs::read_dir(project.dir.join("node_modules/.store")).unwrap();
+    let store = store.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+    let store: Vec<String> = store.filter(|name| name.starts_with("loglevel@")).collect();
+    assert_eq!(store, ["loglevel@1.8.0"]);
+    let nested = format!(".store/{prefix}@0.8.4/node_modules/{prefix}");
+    assert_eq!(linked(&project, &nested).as_deref(), Some("1.8.0"));
+
+    // In a flat tree the package finds what npm would give it, and gets no copy.
+    std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+    project.nub(&["install", "--frozen-lockfile", "--node-linker", "hoisted"]);
+    let copies = project
+        .dir
+        .join("node_modules")
+        .join(prefix)
+        .join("node_modules");
+    assert!(!copies.exists());
+}
+
 /// A yarn.lock written before Yarn 1.10 records no `integrity`, and Yarn 1
 /// checks such a tarball against the SHA-1 after `#` in `resolved`. With
 /// neither, the tarball goes in unchecked, and the warning names the lockfile.

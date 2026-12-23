@@ -44,8 +44,8 @@ pub use named_registry::misplaced_packages;
 pub use npm_links::{LinkedDirectories, linked_directory_path, npm_linked_directories};
 pub use package_ext::{is_deprecation_allowed, unapplied_extension};
 pub use peer_context::{
-    AutoInstalledPeers, PeerContextOptions, UnmetPeer, apply_peer_contexts, detect_unmet_peers,
-    hoist_auto_installed_peers, hoist_missing_peers, peer_pass_for_import,
+    AutoInstalledPeers, DatabasePeers, PeerContextOptions, UnmetPeer, apply_peer_contexts,
+    detect_unmet_peers, hoist_auto_installed_peers, hoist_missing_peers, peer_pass_for_import,
     remove_auto_installed_peers, resolve_lockfile_peers,
 };
 pub use platform::{OptionalFilter, SupportedArchitectures, is_supported};

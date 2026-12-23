@@ -16,33 +16,32 @@
 //!   miss, from the versions the graph already holds.
 //! * [`take_own_peers`] — takes out the peers that a package's own dependency stands
 //!   for, until [`restore_own_peers`] puts them back.
-//! * [`bind_database_peers`] — wires an embedder database's optional peers as
-//!   plain optional edges, after the passes they must not reach.
 //! * [`apply_peer_contexts`] — gives a package one copy per set of peers its
 //!   subtree binds ([`bind`]) and names each with pnpm's `(peer@ver)` suffixes
 //!   ([`name`]). Drives the sibling-symlink wiring in `aube-linker` so each subtree
 //!   that pins different peer versions gets its own virtual-store entry.
+//! * [`DatabasePeers`] — links an embedder database's optional peers, in the graph an
+//!   install links and in no other.
 //!
 //! [`detect_unmet_peers`] reports what the passes above couldn't wire
 //! up, so the CLI can surface warnings.
 //!
 //! Call order from `Resolver::resolve`: `hoist_auto_installed_peers`
-//! (fresh resolves only) → `take_own_peers` → `database_peer_targets` →
-//! `hoist_missing_peers` → `apply_peer_contexts` → `remove_auto_installed_peers` →
-//! `restore_own_peers` → `bind_database_peers` → `detect_unmet_peers`.
+//! (fresh resolves only) → `take_own_peers` → `hoist_missing_peers` →
+//! `apply_peer_contexts` → `remove_auto_installed_peers` → `restore_own_peers` →
+//! `detect_unmet_peers`.
 
 mod bind;
+mod database;
 mod name;
 mod own;
 
-use crate::package_ext::database_peers_by_package;
 use crate::satisfies_peer;
-use crate::{FxHashMap, FxHashSet, PackageExtension};
-use aube_lockfile::{
-    DepType, DirectDep, LocalSource, LockedPackage, LockfileGraph, LockfileKind, PeerDepMeta,
-};
+use crate::{FxHashMap, FxHashSet};
+use aube_lockfile::{DepType, DirectDep, LocalSource, LockedPackage, LockfileGraph, LockfileKind};
 use aube_util::PeerHoisting;
 use bind::{Binding, Reached};
+pub use database::DatabasePeers;
 use own::OwnDependency;
 pub(crate) use own::{restore_own_peers, take_own_peers};
 use std::collections::{BTreeMap, BTreeSet};
@@ -338,124 +337,6 @@ pub fn hoist_auto_installed_peers(
         }
     }
     (graph, hoisted_names)
-}
-
-/// What each package's `database_peers` point at: `package key -> peer -> target
-/// key`, all canonical. See [`database_peer_targets`].
-pub(crate) type DatabasePeerTargets = BTreeMap<String, BTreeMap<String, String>>;
-
-/// The highest version of each `database_peers` target any context of the package
-/// holds on its path. A context is what the peer-context pass visits, so this
-/// finds what an optional peer would, from the same places: a target nothing on
-/// the path provides stays unbound, and the package's phantom eject still decides
-/// how its import resolves.
-///
-/// One target per package, whatever its consumers depend on, is what keeps a
-/// database entry from splitting the package. As a peer it gives two workspace
-/// members on different versions of the target two copies where pnpm, which has
-/// no such entry, installs one. pnpm's answer to the same import is likewise one
-/// copy resolving one hoisted target.
-///
-/// `link_members` stands in the workspace members importers chose, which the graph
-/// holds no package for yet, so a target can be one of them.
-pub(crate) fn database_peer_targets(
-    graph: &LockfileGraph,
-    auto_installed: &AutoInstalledPeers,
-    extensions: &[PackageExtension],
-    options: &PeerContextOptions,
-    link_members: impl FnOnce(&mut LockfileGraph),
-) -> DatabasePeerTargets {
-    let declared = database_peers_by_package(graph, extensions);
-    if declared.is_empty() {
-        return DatabasePeerTargets::new();
-    }
-    let mut linked = LockfileGraph {
-        importers: graph.importers.clone(),
-        packages: graph.packages.clone(),
-        ..Default::default()
-    };
-    link_members(&mut linked);
-    for (key, peers) in &declared {
-        let Some(pkg) = linked.packages.get_mut(key) else {
-            continue;
-        };
-        for (peer, range) in peers {
-            pkg.peer_dependencies.insert(peer.clone(), range.clone());
-            pkg.peer_dependencies_meta
-                .insert(peer.clone(), PeerDepMeta { optional: true });
-        }
-    }
-
-    let binding = Binding::new(&linked, auto_installed, &options.rules());
-    let mut candidates: BTreeMap<(&str, &str), Vec<&LockedPackage>> = BTreeMap::new();
-    for copy in binding.reached().flat_map(|(_, copies)| copies) {
-        let Some((key, peers)) = declared.get_key_value(copy.key()) else {
-            continue;
-        };
-        for peer in peers.keys() {
-            if let Some(Some(target)) = copy.provider(peer) {
-                candidates
-                    .entry((key.as_str(), peer.as_str()))
-                    .or_default()
-                    .push(target);
-            }
-        }
-    }
-    let mut targets = DatabasePeerTargets::new();
-    for ((key, peer), bucket) in candidates {
-        if let Some(target) = highest_version(bucket.into_iter(), |_| true) {
-            targets
-                .entry(key.to_string())
-                .or_default()
-                .insert(peer.to_string(), target.dep_path.clone());
-        }
-    }
-    targets
-}
-
-/// Wire each package's [`database_peer_targets`] as an optional edge, once the
-/// peer-context pass is over. An edge in that pass would be a path pnpm does not
-/// have, carrying the package's dependencies into its target's subtree as peer
-/// providers and the target's peers back into the package's own key.
-///
-/// A target with several variants offers its largest, ties going to the greater
-/// key, the variant `dedupe-peer-dependents` would keep.
-pub(crate) fn bind_database_peers(graph: &mut LockfileGraph, targets: &DatabasePeerTargets) {
-    if targets.is_empty() {
-        return;
-    }
-    let mut largest: BTreeMap<&str, &LockedPackage> = BTreeMap::new();
-    for (key, pkg) in &graph.packages {
-        // Ascending key order makes the later of two equal sizes the greater key.
-        let canonical = canonical_tail(key);
-        if largest
-            .get(canonical)
-            .is_none_or(|other| pkg.dependencies.len() >= other.dependencies.len())
-        {
-            largest.insert(canonical, pkg);
-        }
-    }
-    let mut edges: Vec<(String, String, String)> = Vec::new();
-    for key in graph.packages.keys() {
-        let Some(peers) = targets.get(canonical_tail(key)) else {
-            continue;
-        };
-        for (peer, target) in peers {
-            if let Some(variant) = largest.get(target.as_str()) {
-                let tail = variant
-                    .dep_path
-                    .strip_prefix(&format!("{peer}@"))
-                    .unwrap_or(&variant.version);
-                edges.push((key.clone(), peer.clone(), tail.to_string()));
-            }
-        }
-    }
-    for (key, peer, tail) in edges {
-        if let Some(pkg) = graph.packages.get_mut(&key) {
-            pkg.optional_dependencies.insert(peer.clone(), tail.clone());
-            pkg.dependencies.insert(peer, tail);
-        }
-    }
 }
 
 /// The packages that can stand in for a missing peer, by the name they are installed under.
@@ -919,7 +800,8 @@ pub fn resolve_lockfile_peers(
         hoisting: PeerHoisting::Placed,
         ..*options
     };
-    let importer_member_links = crate::resolve::lockfile_member_links(&graph, project_dir);
+    let importer_member_links =
+        crate::resolve::lockfile_member_links(&graph, project_dir, |_| true);
     let mut member_links = BTreeMap::new();
     let mut bind_peers = |mut graph: LockfileGraph| {
         let own_peers = take_own_peers(&mut graph, &AutoInstalledPeers::new(), options);
@@ -1041,6 +923,7 @@ pub(crate) fn effective_peer_suffix(suffix: &str, max_length: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aube_lockfile::PeerDepMeta;
 
     fn locked(name: &str, deps: &[(&str, &str)]) -> LockedPackage {
         LockedPackage {

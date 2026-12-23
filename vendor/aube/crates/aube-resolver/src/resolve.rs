@@ -439,15 +439,6 @@ impl Resolver {
                 &auto_installed_peers,
                 &peer_options,
             );
-            let database_peers = crate::peer_context::database_peer_targets(
-                &graph,
-                &auto_installed_peers,
-                &self.dependency_policy.package_extensions,
-                &peer_options,
-                |graph| {
-                    link_workspace_members(graph, importer_member_links);
-                },
-            );
             // Gated as pnpm gates it (`hoistPeers`): either setting asks for it.
             let mut hoisted = if self.auto_install_peers || self.dedupe_peer_dependents {
                 crate::hoist_missing_peers(graph, &mut auto_installed_peers, &peer_options)
@@ -462,7 +453,6 @@ impl Resolver {
             );
             crate::remove_auto_installed_peers(&mut contextualized, &auto_installed_peers);
             crate::peer_context::restore_own_peers(&mut contextualized, &own_peers);
-            crate::peer_context::bind_database_peers(&mut contextualized, &database_peers);
             contextualized
         };
         let mut contextualized = if self.lockfile_per_project {
@@ -470,7 +460,6 @@ impl Resolver {
         } else {
             bind_peers(hoisted)
         };
-        // After the repairs, which may be all that still reaches a linked member.
         unlink_workspace_members(&mut contextualized, &member_links);
         drop(_diag_peer);
         tracing::debug!(
@@ -560,11 +549,12 @@ pub(crate) fn link_workspace_members(
 pub(crate) fn lockfile_member_links(
     graph: &LockfileGraph,
     project_dir: &Path,
+    wanted: impl Fn(&str) -> bool,
 ) -> ImporterMemberLinks {
     let mut members: Option<BTreeMap<String, String>> = None;
     let mut importer_member_links = ImporterMemberLinks::new();
     for (importer, deps) in &graph.importers {
-        for dep in deps {
+        for dep in deps.iter().filter(|dep| wanted(&dep.name)) {
             let Some(version) = dep
                 .dep_path
                 .strip_prefix(dep.name.as_str())

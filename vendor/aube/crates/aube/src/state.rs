@@ -3163,6 +3163,14 @@ fn hash_settings(project_dir: &Path, cli_flags: &[(String, String)]) -> String {
     // third linker has to opt in rather than inherit the salt by default.
     if matches!(node_linker, aube_settings::resolved::NodeLinker::Isolated) {
         hasher.update(b"hidden_hoist_algo=1\0");
+        // The compatibility database links packages too, and no lockfile says so.
+        if !aube_settings::resolved::ignore_compatibility_db(&ctx)
+            && let Some(bundled) = aube_util::engine_context().bundled_package_extensions
+        {
+            hasher.update(b"compatibility_db=");
+            hasher.update(bundled.source.as_bytes());
+            hasher.update(b"\0");
+        }
     }
     let dedupe_direct_deps = aube_settings::resolved::dedupe_direct_deps(&ctx);
     hasher.update(format!("dedupe_direct_deps={dedupe_direct_deps}\0").as_bytes());

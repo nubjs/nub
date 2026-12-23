@@ -1406,6 +1406,7 @@ async fn run_inner(
                             link::resolve_node_linker(&settings_ctx)?,
                             &manifests,
                         ),
+                        database_peers: None,
                     };
                     let mut linked =
                         selected_for_install(&cwd, &workspace_packages, graph, &opts, &scope)?;
@@ -1529,6 +1530,11 @@ async fn run_inner(
     let link_scope = LinkScope {
         root_only: has_workspace && !link_all_workspace_importers,
         relinked_importers: relinked_importers.clone(),
+        database_peers: settings::resolve_database_peers(
+            &settings_ctx,
+            resolved_node_linker,
+            &dependency_policy,
+        ),
     };
     // A package in the shared store can't see the project's hidden hoist, so
     // it is linked to what the hoist would have shown it for the optional
@@ -4028,11 +4034,14 @@ mod engine_fold_agreement_tests {
 
 /// What an install links beyond its dependency selection, the same for every
 /// graph it derives for fetching, materializing and linking.
-struct LinkScope {
+struct LinkScope<'a> {
     /// Only the root importer, under `recursiveInstall=false`.
     root_only: bool,
     /// See [`workspace::relinked_importers`].
     relinked_importers: std::collections::BTreeSet<String>,
+    /// `None` for a layout where a package finds what its manifest doesn't name without
+    /// them, as under npm.
+    database_peers: Option<aube_resolver::DatabasePeers<'a>>,
 }
 
 /// The part of `graph` that the sections and projects this install selects
@@ -4042,7 +4051,7 @@ fn selected_for_install(
     workspace_packages: &[std::path::PathBuf],
     graph: &aube_lockfile::LockfileGraph,
     opts: &InstallOptions,
-    scope: &LinkScope,
+    scope: &LinkScope<'_>,
 ) -> miette::Result<aube_lockfile::LockfileGraph> {
     if !opts.dep_selection.is_filtered() && opts.workspace_filter.is_empty() && !scope.root_only {
         return Ok(graph.clone());
@@ -4055,7 +4064,7 @@ fn filter_graph_for_install(
     workspace_packages: &[std::path::PathBuf],
     graph: &aube_lockfile::LockfileGraph,
     opts: &InstallOptions,
-    scope: &LinkScope,
+    scope: &LinkScope<'_>,
     log_dropped_packages: bool,
 ) -> miette::Result<aube_lockfile::LockfileGraph> {
     let selected = if opts.dep_selection.is_filtered() {
@@ -4085,6 +4094,12 @@ fn filter_graph_for_install(
         selected
     } else {
         graph.clone()
+    };
+    // Before the projects are selected, or which of them an install names would decide what
+    // a package that they share is linked to.
+    let selected = match &scope.database_peers {
+        Some(peers) => peers.link(selected, cwd),
+        None => selected,
     };
 
     // A `file:` directory npm links is not a project of its own: it is

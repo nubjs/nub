@@ -20,11 +20,12 @@
 //! (Yarn PnP with no fallback, pnpm with hoisting off). `ignoreCompatibilityDb`
 //! declines the whole thing, both layers together.
 //!
-//! Those optional peers are the one place the divergence stops short: nub wires
-//! each as an optional edge to the highest version on the package's paths, after
-//! the peer pass, so no entry here changes how many copies of a package pnpm would
-//! install. Other tools reading the published `@nubjs/extensions` take them as
-//! ordinary peers. The engine's `database_peer_targets` has the reasoning.
+//! Those optional peers are the one place the divergence stops short: an install
+//! links each to the highest version on the package's paths, in the tree and not in
+//! the lockfile, so no entry here changes how many copies of a package pnpm would
+//! install or what it would write. Other tools reading the published
+//! `@nubjs/extensions` take them as ordinary peers. The engine's `DatabasePeers` has
+//! the reasoning.
 //!
 //! # Why a snapshot rather than a fetch
 //!
@@ -35,9 +36,9 @@
 //! reviewable commit — `node scripts/sync-package-extensions.mjs`.
 //!
 //! Refreshing is safe for existing projects: this feeds
-//! `EngineContext::bundled_package_extensions`, which is read only when
-//! resolving a package and never by the lockfile `packageExtensionsChecksum`,
-//! so a bump cannot drift a lockfile or abort a frozen install.
+//! `EngineContext::bundled_package_extensions`, which the lockfile
+//! `packageExtensionsChecksum` never reads, so a bump cannot drift a lockfile or
+//! abort a frozen install. The next install links the optional peers again.
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -46,11 +47,17 @@ use std::sync::OnceLock;
 /// diffs as the rules that changed rather than as the scan's iteration order.
 const BUNDLED: &str = include_str!("../../assets/bundled-package-extensions.json");
 
+pub(crate) const DATABASE: aube_util::BundledPackageExtensions =
+    aube_util::BundledPackageExtensions {
+        source: BUNDLED,
+        entries: bundled_package_extensions,
+    };
+
 /// The bundled `selector -> extension body` map, parsed once.
 ///
 /// Parsed once, on first use, rather than eagerly: only a command that resolves
-/// packages pays for it.
-pub(crate) fn bundled_package_extensions() -> &'static BTreeMap<String, serde_json::Value> {
+/// or links packages pays for it.
+fn bundled_package_extensions() -> &'static BTreeMap<String, serde_json::Value> {
     static PARSED: OnceLock<BTreeMap<String, serde_json::Value>> = OnceLock::new();
     PARSED.get_or_init(|| {
         // The asset is vendored and gated by the test below, so a parse failure

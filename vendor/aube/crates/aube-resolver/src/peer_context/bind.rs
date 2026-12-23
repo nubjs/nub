@@ -851,10 +851,6 @@ pub(super) struct Reached<'b, 'g> {
 }
 
 impl<'g> Reached<'_, 'g> {
-    pub fn key(self) -> &'g str {
-        self.binding.packages[self.binding.copies[self.copy].package].key
-    }
-
     pub fn package(self) -> &'g LockedPackage {
         self.binding.packages[self.binding.copies[self.copy].package].locked
     }

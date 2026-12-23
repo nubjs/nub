@@ -200,15 +200,17 @@ pnpm's rule for optional peers would therefore move them in a project Bun or Yar
 
 ## A repair pnpm does not know about
 
-An optional peer from Nub's compatibility database repairs an undeclared import, and pnpm has no such entry, so it must not add a copy pnpm would not install.
+An optional peer from Nub's compatibility database repairs an undeclared import, and pnpm has no such entry. So it adds no copy that pnpm would not install, and no lockfile holds it.
 
-Applied as a peer it would: two members on `typescript` 5.8.3 and 5.9.3 would split `@typescript-eslint/types` in two, and neither hoisting nor collapsing helps, because the versions genuinely differ. So [[vendor/aube/crates/aube-resolver/src/peer_context.rs#database_peer_targets]] takes these entries out of the peer set. It runs the path binding once to see which targets each context of the package holds, and the highest of them becomes an optional edge. The package keeps one identity, and the target is a sibling exactly where a peer would have made it one.
+Applied as a peer it would split packages: two members on `typescript` 5.8.3 and 5.9.3 would get two copies of `@typescript-eslint/types`, and neither hoisting nor collapsing helps, because the versions genuinely differ. So these entries are no part of a resolve. [[vendor/aube/crates/aube-resolver/src/peer_context/database.rs#DatabasePeers]] adds them to the graph an install is about to link, as an optional edge that no one writes down. The package keeps one identity, and the target is a sibling exactly where a peer would have made it one.
 
-The edge is added after the peer pass. In the pass it would be a path pnpm does not have: `nx` holds `supports-color` 7 and has an entry for `@nx/js`, so `debug` under `@nx/js` would bind 7 while every other `debug` binds the 8 the hoist chose.
+Every install takes this step, on a graph it resolved and on one from a lockfile, whichever package manager wrote that. `loglevel-plugin-prefix` finds `loglevel` after a frozen install from a `package-lock.json` as it does after a fresh one. The database belongs to the running Nub and not to the project, so the install state holds its hash: a Nub with other entries links again.
 
-Binding from the path rather than from anywhere in the graph is deliberate. An edge to a target that only sits on a cousin's path stops the package's phantom eject, which takes the target's `@types` package out of reach: `gradient-string` importing `tinycolor2` goes from resolved to TS7016. It also revives packages platform filtering would drop, such as `@img/sharp-wasm32` under `next`. Removing the database's type-only entries does not reach copies split by a package's own optional peers, and it grows the set of ejected packages.
+The target is what the paths to the package provide, and the highest version of those. Binding from the path rather than from anywhere in the graph is deliberate. An edge to a target that only sits on a cousin's path stops the package's phantom eject, which takes the target's `@types` package out of reach: `gradient-string` importing `tinycolor2` goes from resolved to TS7016.
 
-A lockfile cannot say whether an optional edge is this repair or a dependency the package declares, since both are written the same way. When an entry names the edge's target, the edge stays while the target stays in the graph. Otherwise the package's manifest decides: an undeclared edge is the repair going stale, and it is bound again from the path.
+The step comes after the peer pass. In the pass the edge would be a path pnpm does not have: `nx` holds `supports-color` 7 and has an entry for `@nx/js`, so `debug` under `@nx/js` would bind 7 while every other `debug` binds the 8 the hoist chose. It also comes after the platform and `--prod` filters, since an edge would revive what they drop, such as `@img/sharp-wasm32` under `next`. A hoisted tree gets no edges: there the import finds what npm's layout gives it.
+
+Older Nubs wrote the edge into the lockfile, and a lockfile cannot say whether an optional edge is this repair or a dependency the package declares, since both are written the same way. When an entry names the edge's target, the edge stays while the target stays in the graph. Otherwise the package's manifest decides, and an edge it does not declare goes.
 
 An edge like this moves without changing the package's key, so a store directory an earlier install left is not current just because it exists. The linker brings its dependency links in line with the graph when it reuses the directory.
 
@@ -233,3 +235,4 @@ Revision history.
 - 2026-12-23 — Added when a package behind an alias is a candidate for a missing peer.
 - 2026-12-23 — Added what happens to a peer in the lockfile when what provided it goes.
 - 2026-12-23 — Added which version and which optional peers Bun keeps, and what a conversion does with them.
+- 2026-12-23 — The compatibility database's edges are added to the tree of every install and to no lockfile. The page had them added to the resolved graph, and so written into the lockfile.

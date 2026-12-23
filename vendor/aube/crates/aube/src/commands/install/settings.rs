@@ -548,6 +548,21 @@ pub(super) fn resolve_lockfile_per_project(ctx: &aube_settings::ResolveCtx<'_>) 
     !aube_settings::resolved::shared_workspace_lockfile(ctx)
 }
 
+/// The compatibility database's optional peers for a layout that needs them. Under the
+/// hoisted one a package finds what a package of npm's would, and a link could only place
+/// another copy.
+pub(super) fn resolve_database_peers<'a>(
+    ctx: &aube_settings::ResolveCtx<'_>,
+    linker: aube_linker::NodeLinker,
+    policy: &'a aube_resolver::DependencyPolicy,
+) -> Option<aube_resolver::DatabasePeers<'a>> {
+    (linker == aube_linker::NodeLinker::Isolated).then(|| aube_resolver::DatabasePeers {
+        extensions: &policy.package_extensions,
+        resolve_from_workspace_root: resolve_peers_from_workspace_root(ctx),
+        lockfile_per_project: resolve_lockfile_per_project(ctx),
+    })
+}
+
 /// Resolve `registrySupportsTimeField` from `.npmrc` / workspace
 /// yaml. When true, aube keeps the abbreviated-packument fetch on
 /// the hot path under `resolutionMode=time-based` and
@@ -599,7 +614,9 @@ pub(crate) fn resolve_dependency_policy(
             // Bundled extensions are embedder-supplied data, not user config.
             // A malformed entry should warn and be skipped, not abort the install
             // with an error naming a selector the user never wrote.
-            extensions.extend(parse_bundled_package_extensions(bundled().clone()));
+            extensions.extend(parse_bundled_package_extensions(
+                (bundled.entries)().clone(),
+            ));
         }
     }
     policy.package_extensions = extensions;

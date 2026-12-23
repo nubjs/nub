@@ -289,8 +289,8 @@ pub(crate) struct ResolveDriver<'a> {
     parked_peers_checked: Option<usize>,
     /// A lockfile's optional edges that a database entry names, parked until
     /// the other versions in the graph are known. A lockfile cannot say whether
-    /// such an edge is that repair, which `database_peer_targets` recomputes, or
-    /// an optional dependency the package declares. Decided at the drain site.
+    /// such an edge is that repair, as an older Nub wrote it, or an optional
+    /// dependency the package declares. Decided at the drain site.
     deferred_database_edges: Vec<ResolveTask>,
     /// Peers a reused package recorded in a pnpm-style lockfile, decided at the
     /// drain site, once every importer's own versions are known.
@@ -928,7 +928,7 @@ impl<'a> ResolveDriver<'a> {
                     continue;
                 }
                 // The edge stays while its target does. Otherwise it may be the
-                // repair going stale, for `database_peer_targets` to rebind, or a
+                // repair going stale, which each install makes anew, or a
                 // dependency the package declares, which takes its manifest to
                 // tell. Asking only here keeps an unchanged graph from fetching.
                 if let Some(edge) = self.deferred_database_edges.pop() {
