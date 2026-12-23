@@ -2494,11 +2494,6 @@ async fn merge_update_graph_into_workspace_lockfile(
     root_graph
         .patched_dependencies
         .extend(pkg_graph.patched_dependencies);
-    for trusted in pkg_graph.trusted_dependencies {
-        if !root_graph.trusted_dependencies.contains(&trusted) {
-            root_graph.trusted_dependencies.push(trusted);
-        }
-    }
     root_graph.extra_fields.extend(pkg_graph.extra_fields);
 
     let mut root_graph = root_graph.filter_deps(|_| true);

@@ -1938,6 +1938,46 @@ fn a_bun_workspace_may_keep_its_catalogs_at_the_top_level() {
     assert!(stderr.contains("ERR_NUB_UNKNOWN_CATALOG"), "{stderr}");
 }
 
+/// Any `trustedDependencies` in `bun.lock` passes a frozen install, so a changed list
+/// is no drift. Every other install records it, as `bun install` does.
+#[test]
+fn an_install_records_what_a_bun_project_trusts_now() {
+    let registry = Registry::start(&["leaf@1.0.0", "other@1.0.0"].map(|spec| Package {
+        spec,
+        ..Default::default()
+    }));
+    let project = registry.project();
+    let prefer = "install --prefer-frozen-lockfile";
+    let lockfile_only = format!("{prefer} --lockfile-only");
+    for (trusted, command, recorded) in [
+        (
+            json!(["leaf"]),
+            "install --no-frozen-lockfile",
+            Some("leaf"),
+        ),
+        (json!(["other"]), "install --frozen-lockfile", Some("leaf")),
+        (json!(["other"]), prefer, Some("other")),
+        (json!(null), &lockfile_only, None),
+        (json!([]), prefer, Some("")),
+        (json!(["leaf", "gone"]), prefer, Some("leaf")),
+        (json!(null), prefer, None),
+    ] {
+        let manifest = json!({
+            "name": "app", "version": "1.0.0", "private": true,
+            "packageManager": "bun@1.5.0",
+            "dependencies": ranges(&["leaf@1.0.0", "other@1.0.0"]),
+            "trustedDependencies": trusted,
+        });
+        project.write("package.json", &manifest.to_string());
+        project.nub(&command.split(' ').collect::<Vec<_>>());
+        let lockfile = std::fs::read_to_string(project.dir.join("bun.lock")).unwrap();
+        let list = lockfile.split_once("\"trustedDependencies\": [");
+        let names = list.map(|(_, rest)| rest.split(']').next().unwrap());
+        let name = names.map(|names| names.trim().trim_matches(&['"', ','][..]));
+        assert_eq!(name, recorded, "{trusted}, {command}:\n{lockfile}");
+    }
+}
+
 const APP_WITH_ADDON: &str = r#"{
     "name": "app", "version": "1.0.0", "private": true,
     "dependencies": { "addon": "1.0.0" }, "allowScripts": { "addon": true }

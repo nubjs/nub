@@ -598,8 +598,6 @@ fn written_by_bun(fixture: &str) -> String {
     std::fs::read_to_string(fixtures.join(fixture))
         .unwrap()
         .replace("\r\n", "\n")
-        // Nub writes the first version that has the format.
-        .replace("\"lockfileVersion\": 2", "\"lockfileVersion\": 1")
 }
 
 fn assert_writes_back(project: &Path, graph: &LockfileGraph, original: &str) {
@@ -2101,7 +2099,7 @@ fn test_roundtrip_top_level_metadata() {
     );
     assert_eq!(
         graph.trusted_dependencies,
-        vec!["sharp".to_string(), "esbuild".to_string()],
+        Some(vec!["sharp".to_string(), "esbuild".to_string()]),
         "trustedDependencies must preserve bun's original order on parse"
     );
     assert_eq!(graph.catalogs["default"]["react"].specifier, "^18.2.0");

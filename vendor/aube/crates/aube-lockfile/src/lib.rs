@@ -22,8 +22,9 @@ pub use io::{
     Error, LockfileKind, ParseOptions, PlainRangeLinks, active_lockfile_has_conflict_markers,
     aube_lock_filename, build_canonical_map, detect_existing_lockfile_kind, lockfile_to_read,
     parse_for_import, parse_json, parse_lockfile, parse_lockfile_with_kind,
-    parse_lockfile_with_kind_and_options, pnpm_lock_filename, read_lockfile, rewrite_lockfile_as,
-    write_lockfile, write_lockfile_as, write_lockfile_preserving_existing,
+    parse_lockfile_with_kind_and_options, pnpm_lock_filename, read_lockfile,
+    records_trusted_dependencies, rewrite_lockfile_as, sync_trusted_dependencies, write_lockfile,
+    write_lockfile_as, write_lockfile_preserving_existing,
 };
 pub(crate) use io::{atomic_write_lockfile, current_git_branch};
 pub use merge::{MergeReport, merge_branch_lockfiles};
@@ -126,6 +127,10 @@ pub struct LockfileGraph {
     /// (e.g. from `2` back to `1`) when bun bumps it in a future
     /// release.
     pub bun_config_version: Option<u32>,
+    /// The `lockfileVersion` of the `bun.lock` this was read from. Bun keeps it, 1 or
+    /// 2. Version 2 has the same content and stricter checks: Bun then refuses a
+    /// package that comes from outside the registry without an integrity.
+    pub bun_lockfile_version: Option<u32>,
     /// Top-level `patchedDependencies:` block mirrored by bun 1.1+ and
     /// pnpm 9+. Key: selector (`lodash@4.17.21`); value is the relative
     /// patch path for bun/fresh resolution or pnpm's patch-content hash
@@ -143,16 +148,16 @@ pub struct LockfileGraph {
     /// form for those instead of inventing a hash.
     pub patched_dependency_hashes: BTreeMap<String, String>,
     /// Top-level `trustedDependencies:` block (bun) — a package-name
-    /// allowlist for lifecycle script execution. Preserved so
-    /// re-emitting a bun.lock doesn't strip the allowlist and cause
-    /// subsequent installs to skip scripts the user explicitly
-    /// approved.
+    /// allowlist for lifecycle script execution. A record of what the
+    /// projects' `package.json` say, which is where Bun looks when it
+    /// decides about a script.
     ///
-    /// Kept as a `Vec` (not a set) so bun's original order round-trips
-    /// byte-identically; bun emits the list in insertion order. The
+    /// Kept as a `Vec` (not a set) so bun's original order, which is its
+    /// hash table's, round-trips byte-identically. The
     /// parser is responsible for deduping if the source lockfile
-    /// carried a duplicate.
-    pub trusted_dependencies: Vec<String>,
+    /// carried a duplicate. `None` and an empty list differ: only without a
+    /// list does Bun trust its own default names.
+    pub trusted_dependencies: Option<Vec<String>>,
     /// Pinned runtimes (pnpm 10.14+ `devEngines.runtime` recording): the
     /// importer that declares them, then the runtime's name (`node`), as
     /// each project of a workspace may pin its own. pnpm models a pinned
@@ -1640,6 +1645,7 @@ impl LockfileGraph {
             skipped_optional_dependencies: self.skipped_optional_dependencies.clone(),
             catalogs: self.catalogs.clone(),
             bun_config_version: self.bun_config_version,
+            bun_lockfile_version: self.bun_lockfile_version,
             patched_dependencies: self.patched_dependencies.clone(),
             patched_dependency_hashes: self.patched_dependency_hashes.clone(),
             trusted_dependencies: self.trusted_dependencies.clone(),
@@ -1712,6 +1718,7 @@ impl LockfileGraph {
             skipped_optional_dependencies,
             catalogs: self.catalogs.clone(),
             bun_config_version: self.bun_config_version,
+            bun_lockfile_version: self.bun_lockfile_version,
             patched_dependencies: self.patched_dependencies.clone(),
             patched_dependency_hashes: self.patched_dependency_hashes.clone(),
             trusted_dependencies: self.trusted_dependencies.clone(),
@@ -1859,16 +1866,15 @@ impl LockfileGraph {
                 pkg.bundled_dependencies = prior_pkg.bundled_dependencies.clone();
             }
         }
-        if self.bun_config_version.is_none() {
-            self.bun_config_version = prior.bun_config_version;
-        }
+        self.bun_config_version = self.bun_config_version.or(prior.bun_config_version);
+        self.bun_lockfile_version = self.bun_lockfile_version.or(prior.bun_lockfile_version);
         // `patched_dependencies` (+ its hash sidecar) is deliberately
         // NOT carried forward: the patch config in the manifest /
         // workspace yaml is authoritative, and the CLI's
         // record-patches pass re-stamps it on every write path. A
         // carry-forward would resurrect entries the user just
         // `patch-remove`d.
-        if self.trusted_dependencies.is_empty() {
+        if self.trusted_dependencies.is_none() {
             self.trusted_dependencies = prior.trusted_dependencies.clone();
         }
         // Runtime pins can't be recovered from a fresh package resolve

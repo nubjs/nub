@@ -811,10 +811,13 @@ fn member_config_mismatch(
             }
         }
     }
-    // Earlier writers copied the root's pin into every member's lockfile.
+    // Earlier writers copied the root's pin into every member's lockfile. It
+    // says nothing about a member that declares no such runtime.
     let mut runtimes = member.runtimes.clone();
     if let (Some(own), Some(root)) = (runtimes.get_mut("."), graph.runtimes.get(".")) {
-        own.retain(|name, pin| root.get(name) != Some(pin));
+        own.retain(|name, pin| {
+            root.get(name) != Some(pin) || manifest.recorded_runtime(name, pin.dev).is_some()
+        });
     }
     let own = aube_lockfile::LockfileGraph {
         runtimes,
@@ -1760,7 +1763,7 @@ mod member_graph_merge_tests {
 
     fn runtime_manifest(version: &str) -> aube_manifest::PackageJson {
         serde_json::from_str(&format!(
-            r#"{{"name":"a","version":"1.0.0","devEngines":{{"runtime":{{"name":"node","version":"{version}"}}}}}}"#
+            r#"{{"name":"a","version":"1.0.0","devEngines":{{"runtime":{{"name":"node","version":"{version}","onFail":"download"}}}}}}"#
         ))
         .unwrap()
     }
@@ -1798,6 +1801,10 @@ mod member_graph_merge_tests {
             merge_member_lockfile_graphs(root.path(), &mut graph, &manifests[1..]),
             None
         );
+        // A copy is still the member's own pin where it asks for the runtime.
+        let moved = vec![("packages/a".to_string(), runtime_manifest(">=24"))];
+        let mismatch = merge_member_lockfile_graphs(root.path(), &mut graph, &moved);
+        assert!(mismatch.is_some_and(|reason| reason.contains("24.4.0 → >=24")));
 
         let full = LockfileGraph {
             importers: BTreeMap::from([("packages/b".to_string(), Vec::new())]),

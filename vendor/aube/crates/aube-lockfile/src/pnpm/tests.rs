@@ -6535,17 +6535,19 @@ fn runtime_pin_drift_detection() {
         "removed devEngines must be stale"
     );
 
-    // Entry still names node but drops the version: no concrete
-    // range to contradict the pin — must stay fresh (a hard frozen
-    // failure here would fire on a field that changes nothing).
-    let versionless: PackageJson =
-        serde_json::from_str(r#"{"name": "t", "devEngines": {"runtime": {"name": "node"}}}"#)
-            .unwrap();
-    assert_eq!(
-        graph.check_drift(&versionless, &empty, &[], &empty_catalogs),
-        DriftStatus::Fresh,
-        "version-less devEngines entry must not read as a removed pin"
-    );
+    // pnpm records what it downloads, so an entry that names node and has
+    // nothing downloaded doesn't hold the pin.
+    for entry in [
+        r#"{"name": "node", "version": "^24.4.0", "onFail": "warn"}"#,
+        r#"{"name": "node", "version": "^24.4.0"}"#,
+        r#"{"name": "node", "onFail": "download"}"#,
+        r#"[{"name": "node", "version": "22"}, {"name": "node", "version": "^24.4.0", "onFail": "download"}]"#,
+    ] {
+        let json = format!(r#"{{"name": "t", "devEngines": {{"runtime": {entry}}}}}"#);
+        let manifest: PackageJson = serde_json::from_str(&json).unwrap();
+        let status = graph.check_drift(&manifest, &empty, &[], &empty_catalogs);
+        assert!(matches!(status, DriftStatus::Stale { .. }), "{entry}");
+    }
 
     // No pin recorded + devEngines present → not drift (the install
     // driver records the pin on formats that support it).

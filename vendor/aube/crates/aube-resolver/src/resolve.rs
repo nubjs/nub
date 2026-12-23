@@ -266,12 +266,13 @@ impl Resolver {
             // defaults `configVersion` to 1 when emitting a fresh
             // lockfile.
             bun_config_version: None,
+            bun_lockfile_version: None,
             // Fresh resolves don't carry over unknown blocks; the
             // install-side merge (`overlay_metadata_from`) copies
             // them back from the prior lockfile when round-tripping.
             patched_dependencies: BTreeMap::new(),
             patched_dependency_hashes: BTreeMap::new(),
-            trusted_dependencies: Vec::new(),
+            trusted_dependencies: None,
             runtimes: BTreeMap::new(),
             extra_fields: BTreeMap::new(),
             workspace_extra_fields: BTreeMap::new(),

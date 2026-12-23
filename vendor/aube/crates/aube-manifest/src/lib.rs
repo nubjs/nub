@@ -479,15 +479,25 @@ static PACKAGE_JSON_CACHE: aube_util::cache::ProcessCache<PathBuf, PackageJson> 
     aube_util::cache::ProcessCache::new();
 
 impl PackageJson {
-    /// What this project asks of the runtime `name`: in `devEngines.runtime`,
-    /// which pnpm records as a dev dependency, or in `engines.runtime`.
-    pub fn runtime(&self, name: &str, dev: bool) -> Option<&DevEngineDependency> {
+    /// The range pnpm records for the runtime `name`: from `devEngines.runtime`
+    /// as a dev dependency, from `engines.runtime` as an ordinary one.
+    ///
+    /// pnpm records the runtimes it downloads, so the entry has to say
+    /// `onFail: download`, unless
+    /// [`runtime_downloads`](aube_util::EngineContext::runtime_downloads) decides
+    /// for all of them. Only the first entry of a name counts.
+    pub fn recorded_runtime(&self, name: &str, dev: bool) -> Option<&str> {
         let entries = match &self.dev_engines {
             _ if !dev => &self.engines.runtime,
             Some(engines) => &engines.runtime,
             None => return None,
         };
-        entries.iter().find(|r| r.name == name)
+        let entry = entries.iter().find(|r| r.name == name)?;
+        let own = entry.on_fail == Some(OnFail::Download);
+        if !aube_util::engine_context().runtime_downloads.unwrap_or(own) {
+            return None;
+        }
+        entry.version.as_deref().map(str::trim)
     }
 
     pub fn from_path(path: &Path) -> Result<Self, Error> {
@@ -713,15 +723,16 @@ impl PackageJson {
         if !aube_util::engine_context().trusted_dependencies_honored {
             return Vec::new();
         }
+        self.declared_trust().unwrap_or_default()
+    }
+
+    /// `trustedDependencies` as written, whichever package manager is active.
+    /// An empty list trusts nothing, where Bun without a list trusts its own.
+    pub fn declared_trust(&self) -> Option<Vec<String>> {
+        let list = self.extra.get("trustedDependencies")?.as_array()?;
         let mut out = Vec::new();
-        if let Some(arr) = self
-            .extra
-            .get("trustedDependencies")
-            .and_then(|v| v.as_array())
-        {
-            push_unique_strs(&mut out, arr);
-        }
-        out
+        push_unique_strs(&mut out, list);
+        Some(out)
     }
 
     /// pnpm-compatible `npm_package_*` environment pairs for lifecycle
@@ -2086,14 +2097,14 @@ mod tests {
     #[test]
     fn a_runtime_is_asked_for_in_either_engines_field() {
         let p = parse(
-            r#"{"engines":{"node":">=18","runtime":{"name":"node","version":"22.1.0"}},
-                "devEngines":{"runtime":[{"name":"deno"},{"name":"node","version":"^24"}]}}"#,
+            r#"{"engines":{"node":">=18","runtime":{"name":"node","version":"22.1.0","onFail":"download"}},
+                "devEngines":{"runtime":[{"name":"deno","version":"2.1.0","onFail":"download"},
+                    {"name":"node","version":" ^24 ","onFail":"download"}]}}"#,
         );
-        let version = |name, dev| p.runtime(name, dev)?.version.as_deref();
-        assert_eq!(version("node", true), Some("^24"));
-        assert_eq!(version("node", false), Some("22.1.0"));
-        assert!(p.runtime("deno", true).is_some());
-        assert!(p.runtime("deno", false).is_none());
+        assert_eq!(p.recorded_runtime("node", true), Some("^24"));
+        assert_eq!(p.recorded_runtime("node", false), Some("22.1.0"));
+        assert_eq!(p.recorded_runtime("deno", true), Some("2.1.0"));
+        assert_eq!(p.recorded_runtime("deno", false), None);
         assert_eq!(p.engines["node"], ">=18");
     }
 
