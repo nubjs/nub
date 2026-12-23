@@ -592,12 +592,13 @@ impl RegistryClient {
         &self,
         label: &str,
         cap: u64,
+        retries: u32,
         build: F,
     ) -> Result<(bytes::Bytes, std::time::Duration), Error>
     where
         F: Fn() -> reqwest::RequestBuilder,
     {
-        let max_attempts = self.fetch_policy.retries.saturating_add(1);
+        let max_attempts = retries.saturating_add(1);
         let mut timeout_retries: u32 = 0;
         for attempt in 0..max_attempts {
             let is_last = attempt + 1 >= max_attempts;

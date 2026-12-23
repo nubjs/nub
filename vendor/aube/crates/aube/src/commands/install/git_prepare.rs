@@ -3,6 +3,14 @@ use miette::{Context, IntoDiagnostic, miette};
 use super::{FrozenMode, InstallOptions, run};
 use crate::commands::LifecycleScripts;
 
+/// What an install hands down to the one that builds a git dependency.
+pub(super) struct OuterInstall {
+    pub(super) scripts: LifecycleScripts,
+    pub(super) network_mode: aube_registry::NetworkMode,
+    pub(super) git_prepare_depth: u32,
+    pub(super) build_policy: Option<std::sync::Arc<aube_scripts::BuildPolicy>>,
+}
+
 /// Unique-per-call scratch directory that `rm -rf`s itself on drop.
 /// Used to run a git dep's `prepare` script without mutating the
 /// shared `git_shallow_clone` cache under `<cache>/git/<tool>-git-*`.
@@ -328,10 +336,14 @@ const GIT_PREPARE_MAX_DEPTH: u32 = 4;
 pub(super) async fn run_git_dep_prepare(
     clone_dir: &std::path::Path,
     spec: &str,
-    scripts: LifecycleScripts,
-    depth: u32,
-    inherited_build_policy: Option<std::sync::Arc<aube_scripts::BuildPolicy>>,
+    outer: OuterInstall,
 ) -> miette::Result<()> {
+    let OuterInstall {
+        scripts,
+        network_mode,
+        git_prepare_depth: depth,
+        build_policy,
+    } = outer;
     if depth >= GIT_PREPARE_MAX_DEPTH {
         return Err(miette!(
             "git dep {spec}: `prepare` nesting exceeded {GIT_PREPARE_MAX_DEPTH} levels"
@@ -349,7 +361,8 @@ pub(super) async fn run_git_dep_prepare(
     opts.project_dir = Some(clone_dir.to_path_buf());
     opts.set_ignore_scripts(scripts.nested_flag());
     opts.git_prepare_depth = depth + 1;
-    opts.inherited_build_policy = inherited_build_policy;
+    opts.inherited_build_policy = build_policy;
+    opts.network_mode = network_mode;
     // Override the chained-call default: this nested install's "root" IS
     // the git dep itself, and running its `prepare` (plus
     // pre/post-install) is the entire point of git-dep preparation.

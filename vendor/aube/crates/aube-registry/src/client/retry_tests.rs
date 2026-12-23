@@ -393,6 +393,25 @@ async fn retries_on_429_rate_limit() {
     assert_eq!(requests.len(), 2);
 }
 
+/// A clone brings what the archive of a commit does, so a host that asks for a wait
+/// before it serves the archive is not asked again.
+#[tokio::test]
+async fn a_commits_archive_is_tried_once() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "60"))
+        .mount(&server)
+        .await;
+    let client = client_with(&server, FetchPolicy::default());
+    let url = format!("{}/tool-sha.tar.gz", server.uri());
+    let archive = client.fetch_commit_archive(&url);
+    let fetched = tokio::time::timeout(std::time::Duration::from_secs(20), archive).await;
+    fetched
+        .expect("no wait")
+        .expect_err("the host served nothing");
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
 #[tokio::test]
 async fn tarball_fetch_requests_identity_encoding() {
     let server = MockServer::start().await;

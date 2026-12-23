@@ -2,7 +2,7 @@ use crate::{Error, ResolveTask};
 use aube_lockfile::{
     GitSource, LocalSource, LockedPackage, git_commits_match, git_remote_urls, parse_hosted_git,
 };
-use aube_registry::client::RegistryClient;
+use aube_registry::{NetworkMode, client::RegistryClient};
 use aube_util::path::{normalize_dep_path, normalize_lexical};
 use aube_util::pkg::{WorkspaceSpec, parse_workspace_spec};
 use std::collections::BTreeMap;
@@ -742,9 +742,10 @@ pub(crate) async fn resolve_git_source(
     git: &aube_lockfile::GitSource,
     locked_commit: Option<&str>,
     shallow: bool,
-    client: Option<&RegistryClient>,
+    client: &RegistryClient,
     locked_tarball: impl FnOnce(&str) -> Option<(LocalSource, LocalManifest)>,
 ) -> Result<(LocalSource, LocalManifest, Option<String>), Error> {
+    let network = client.network_mode();
     let committish = git.committish.clone();
     let subpath = git.subpath.clone();
     let hosted = aube_lockfile::parse_hosted_git(&git.url);
@@ -767,7 +768,7 @@ pub(crate) async fn resolve_git_source(
             .as_deref()
             .and_then(|c| c.strip_prefix("semver:"))
         {
-            let (url, refs) = aube_store::git_ls_first_remote(&remotes_for_ref)
+            let (url, refs) = aube_store::git_ls_first_remote(&remotes_for_ref, network)
                 .map_err(|e| Error::Registry(name_for_ref.clone(), e.to_string()))?;
             return pick_semver_tag(&refs, range).map_err(|e| {
                 Error::Registry(
@@ -776,7 +777,8 @@ pub(crate) async fn resolve_git_source(
                 )
             });
         }
-        let seed = aube_store::git_resolve_ref(&remotes_for_ref, committish_for_ref.as_deref())
+        let wanted = committish_for_ref.as_deref();
+        let seed = aube_store::git_resolve_ref(&remotes_for_ref, wanted, network)
             .map_err(|e| Error::Registry(name_for_ref.clone(), e.to_string()))?;
         // Only full SHAs survive — abbreviated user-written prefixes
         // come back unchanged from `git_resolve_ref` and need to fall
@@ -784,13 +786,19 @@ pub(crate) async fn resolve_git_source(
         // expand them.
         Ok(seed)
     };
-    let resolved_sha = match locked_commit {
+    // An annotated tag is locked by its own id, which a clone's commit isn't.
+    let expanded = locked_commit.filter(|commit| commit.len() < 40);
+    let expanded = expanded.and_then(|short| {
+        let cached = aube_store::cached_checkout(&url, short, None)?;
+        cached.commit.starts_with(short).then_some(cached.commit)
+    });
+    let resolved_sha = match expanded.as_deref().or(locked_commit) {
         Some(commit) if commit.len() == 40 => commit.to_string(),
         locked => {
             let short = locked.map(str::to_string);
             let remotes = remotes.clone();
             let look_up = move || match short {
-                Some(commit) => Ok(aube_store::git_expand_commit(&remotes, &commit)),
+                Some(commit) => Ok(aube_store::git_expand_commit(&remotes, &commit, network)),
                 None => resolve_ref(),
             };
             tokio::task::spawn_blocking(look_up).await.map_err(|e| {
@@ -820,18 +828,15 @@ pub(crate) async fn resolve_git_source(
 
     // Cache hit fast path: skip the HTTPS round-trip when a prior call
     // (the resolver's earlier visit to this dep, or a previous install)
-    // already populated the codeload cache. Mirrors `git_shallow_clone`'s
-    // top-of-function reuse check.
+    // already fetched the archive.
     if codeload_url.is_some()
-        && git.integrity.is_some()
-        && let Some((clone_dir, _head_sha)) =
-            aube_store::codeload_cache_lookup(&url, &resolved_sha, git.integrity.as_deref())
+        && let Some(cached) =
+            aube_store::cached_checkout(&url, &resolved_sha, git.integrity.as_deref())
+        && let Some(integrity) = cached.integrity
     {
-        let integrity =
-            aube_store::codeload_cache_integrity(&url, &resolved_sha, git.integrity.as_deref());
         let pkg_root = match &subpath {
-            Some(sub) => clone_dir.join(sub),
-            None => clone_dir.clone(),
+            Some(sub) => cached.dir.join(sub),
+            None => cached.dir,
         };
         let manifest = read_git_package_manifest(
             name,
@@ -845,19 +850,17 @@ pub(crate) async fn resolve_git_source(
                 committish,
                 resolved_sha,
                 subpath,
-                git.integrity.clone(),
+                Some(integrity.clone()),
                 codeload_url.as_deref(),
             ),
             manifest,
-            integrity,
+            Some(integrity),
         ));
     }
 
-    // Try the codeload fast path when applicable. `client` is None for
-    // resolve paths that don't have a registry client wired up
-    // (`aube import`'s lockfile-only flow); those just fall through.
-    if let (Some(c), Some(url_to_fetch)) = (client, codeload_url.as_deref()) {
-        match c.fetch_tarball_bytes(url_to_fetch).await {
+    // Try the codeload fast path when applicable.
+    if let Some(url_to_fetch) = codeload_url.as_deref() {
+        match client.fetch_commit_archive(url_to_fetch).await {
             Ok(bytes) => {
                 // Extract into the commit-keyed cache and read the
                 // (possibly subpath-scoped) `package.json` like the
@@ -953,8 +956,8 @@ pub(crate) async fn resolve_git_source(
     let declared_url = git.url.clone();
     let (local, manifest) = tokio::task::spawn_blocking(move || -> Result<_, Error> {
         let (clone_dir, resolved) =
-            aube_store::git_shallow_clone(&remotes, &resolved_sha_for_clone, shallow).map_err(
-                |e| {
+            aube_store::git_shallow_clone(&remotes, &resolved_sha_for_clone, shallow, network)
+                .map_err(|e| {
                     let (name, message) = (name_for_clone.clone(), e.to_string());
                     match e {
                         aube_store::Error::GitCommitMissing { .. } => {
@@ -962,8 +965,7 @@ pub(crate) async fn resolve_git_source(
                         }
                         _ => Error::Registry(name, message),
                     }
-                },
-            )?;
+                })?;
         let pkg_root = match &subpath_for_clone {
             Some(sub) => clone_dir.join(sub),
             None => clone_dir.clone(),
@@ -976,14 +978,16 @@ pub(crate) async fn resolve_git_source(
         )?;
         // pnpm and Bun clone the recorded URL alone, so it has to work: SSH's
         // where HTTPS failed, or where the project asks for SSH and it answers.
-        // A declared login stays, as it may be the only way in elsewhere.
+        // A declared login stays, as it may be the only way in elsewhere, and so does
+        // SSH offline, where nothing answers.
         let url = match hosted.filter(|hosted| hosted.login.is_empty()) {
             Some(hosted) if aube_util::engine_context().records_ssh_git_remote => {
                 let ssh = [hosted.ssh_url()];
                 let served = aube_store::git_clone_remote(&clone_dir);
                 let asked = || {
                     declared_url.starts_with("ssh://")
-                        && aube_store::git_ls_first_remote(&ssh).is_ok()
+                        && (network == NetworkMode::Offline
+                            || aube_store::git_ls_first_remote(&ssh, network).is_ok())
                 };
                 if served.as_ref() == Some(&ssh[0]) || asked() {
                     ssh[0].clone()

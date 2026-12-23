@@ -630,6 +630,9 @@ pub(crate) fn format_registry_help_for(
             s.push_str(&aube_util::agent_sandbox::network_denied_help_for(sandbox));
             return s;
         }
+        RegistryErrorKind::Offline => {
+            "`--offline` uses only what earlier installs left in the cache — run the command once without it"
+        }
         RegistryErrorKind::Tarball => {
             "tarball download or integrity check failed — try `aube store prune` to clear the cache; if the lockfile references a tarball that moved, delete the lockfile entry for this package and re-resolve"
         }
@@ -772,6 +775,9 @@ pub(crate) enum RegistryErrorKind {
     /// The registry client's own verdict (`aube_registry::Error::NetworkDenied`):
     /// the socket was refused by policy, so no retry and no credential fixes it.
     NetworkDenied,
+    /// `--offline`, and the cache lacks it. The message names a tarball, a
+    /// packument or a repository that nothing is wrong with.
+    Offline,
     Tarball,
     Fetch,
     Git,
@@ -788,6 +794,9 @@ pub(crate) enum RegistryErrorKind {
 /// message without plumbing a new enum through every call site.
 pub(crate) fn classify_registry_error(msg: &str) -> RegistryErrorKind {
     let lower = msg.to_ascii_lowercase();
+    if lower.contains("offline: ") {
+        return RegistryErrorKind::Offline;
+    }
     // Specific-prefix branches (git, hook, local-spec) must run before
     // the generic `http` / `tarball` substring checks: each of those
     // error payloads can itself embed an https:// URL or a tarball
