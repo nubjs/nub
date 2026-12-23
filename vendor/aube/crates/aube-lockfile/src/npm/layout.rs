@@ -172,11 +172,16 @@ pub(crate) fn build_hoist_tree(
                 cycle: [cycle, &cycle[..1]].concat().join(" > "),
             });
         }
+        // What `bun.lock` has of the package's tarball is beneath it from the start.
+        for bundled in &pkg.bun_bundled {
+            let segs = [parent_segs.as_slice(), &bundled.path].concat();
+            placed.insert(segs, bundled.package.clone());
+        }
         let mut child_entries: Vec<(String, String)> = Vec::new();
         for (child_name, child_value) in &pkg.dependencies {
             // The copy its tarball ships meets a bundled dependency, so
             // nothing is placed for it here.
-            if pkg.bundled_dependencies.contains(child_name) {
+            if pkg.bundled_dependencies.contains(child_name) || pkg.bun_bundles(child_name) {
                 continue;
             }
             if let Some(child_key) = canonical_child(canonical, child_name, child_value) {
@@ -185,7 +190,25 @@ pub(crate) fn build_hoist_tree(
         }
 
         for (child_name, child_key) in child_entries {
-            match ancestor_resolution(&parent_segs, &child_name, &child_key, &placed) {
+            let mut hit = ancestor_resolution(&parent_segs, &child_name, &child_key, &placed);
+            // Bun never hoists a folder that it copies: whatever depends on one has it right
+            // below. Only a peer is met from above, and so is the folder inside itself.
+            let is_copied = |child: &&LockedPackage| {
+                matches!(child.local_source, Some(LocalSource::Directory(_)))
+            };
+            let is_inside_itself = || {
+                (0..parent_segs.len()).any(|at| {
+                    parent_segs[at] == child_name
+                        && placed.get(&parent_segs[..=at]) == Some(&child_key)
+                })
+            };
+            if canonical.get(&child_key).is_some_and(is_copied)
+                && pkg.declares_dependency(&child_name)
+                && !is_inside_itself()
+            {
+                hit = AncestorHit::Shadowed;
+            }
+            match hit {
                 AncestorHit::Match => continue,
                 AncestorHit::Shadowed => {
                     // An intermediate ancestor carries a *different*

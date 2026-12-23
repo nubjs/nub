@@ -958,6 +958,10 @@ pub struct LockedPackage {
     /// the repository. For a GitHub archive it is the root folder, which has the
     /// owner's and the repository's present names, however the specifier spells them.
     pub bun_git_tag: Option<String>,
+    /// What this package's tarball ships, as `bun.lock` records it. Only a `bun.lock`
+    /// says so, and only its writer uses this. It decides nothing about an install: a
+    /// Nub before this field marked other copies of such a package too.
+    pub bun_bundled: Vec<BunBundled>,
     /// Set on a package keyed by its source whose own version the lockfile
     /// leaves out. [`Self::version`] is then a stand-in, a reader's or Yarn's:
     /// read it through [`Self::recorded_version`] where the package's own is
@@ -1082,6 +1086,18 @@ pub struct BundledPackage {
     /// `devOptional`, `peer`, `inBundle`): the writer adds those from where
     /// the bundling package lands.
     pub entry: serde_json::Map<String, serde_json::Value>,
+}
+
+/// The entry `bun.lock` has for a package shipped inside another package's tarball.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BunBundled {
+    /// Its name below the package that ships it, after the names of those it is
+    /// nested in.
+    pub path: Vec<String>,
+    /// `name@version`, as [`LockedPackage::spec_key`] spells it.
+    pub package: String,
+    /// The entry as Bun wrote it.
+    pub entry: serde_json::Value,
 }
 
 impl LockedPackage {
@@ -1300,6 +1316,13 @@ impl LockedPackage {
         !self.declared_dependencies_known || self.declared_dependencies.contains_key(name)
     }
 
+    /// Whether `bun.lock` has an entry for a copy of `name` right in this package's
+    /// tarball.
+    pub(crate) fn bun_bundles(&self, name: &str) -> bool {
+        let mut bundled = self.bun_bundled.iter();
+        bundled.any(|it| it.path.len() == 1 && it.path[0] == name)
+    }
+
     /// Whether a package manager that reads the manifest links `name` from
     /// this package: a dependency it declares, or a peer it names. The
     /// resolver links others it never sees: a peer a repair added
@@ -1394,6 +1417,7 @@ mod locked_package_tests {
             alias_of: None,
             yarn_checksum: None,
             bun_git_tag: None,
+            bun_bundled: Vec::new(),
             version_unrecorded: false,
             engines: Default::default(),
             bin: BTreeMap::new(),
@@ -2735,6 +2759,9 @@ impl LockfileGraph {
                 pkg.in_bundle |= prior_pkg.in_bundle;
                 if pkg.bundled_packages.is_empty() {
                     pkg.bundled_packages = prior_pkg.bundled_packages.clone();
+                }
+                if pkg.bun_bundled.is_empty() {
+                    pkg.bun_bundled = prior_pkg.bun_bundled.clone();
                 }
             }
         }

@@ -1066,6 +1066,109 @@ fn an_archives_platforms_are_recorded_only_if_it_is_optional() {
     }
 }
 
+/// Bun lists what a package's tarball ships below the package, and marks what its
+/// `bundleDependencies` name. It installs none of that, but would anywhere else.
+#[test]
+fn what_a_tarball_ships_stays_below_its_package() {
+    let sri = fake_sri('a');
+    let lock = |entries: &[(&str, &str)]| {
+        let entries = entries.iter().map(|(key, meta)| {
+            let (key, version) = key.split_once(' ').unwrap();
+            let name = super::source::bun_key_to_alias_name(key);
+            format!(r#"    "{key}": ["{name}@{version}", "", {meta}, "{sri}"],"#)
+        });
+        let entries: Vec<String> = entries.collect();
+        format!(
+            r#"{{
+  "lockfileVersion": 1,
+  "configVersion": 1,
+  "workspaces": {{
+    "": {{
+      "name": "root",
+      "dependencies": {{
+        "bundler": "1.0.0",
+        "deep": "1.1.0",
+        "y": "2.0.0",
+        "z": "2.0.0",
+      }},
+    }},
+  }},
+  "packages": {{
+{}
+  }}
+}}
+"#,
+            entries.join("\n\n")
+        )
+    };
+    const LISTS_ALL: &str =
+        r#"{ "dependencies": { "@s/in": "^1.0.0", "deep": "^1.0.0", "z": "^1.0.0" } }"#;
+    const NEEDS_Y: &str = r#"{ "dependencies": { "y": "^1.0.0" } }"#;
+    const NEEDS_Y_2: &str = r#"{ "dependencies": { "y": "^2.0.0" } }"#;
+    let of_bun = [
+        ("bundler 1.0.0", LISTS_ALL),
+        ("deep 1.1.0", NEEDS_Y),
+        ("y 2.0.0", "{}"),
+        ("z 2.0.0", "{}"),
+        (
+            "bundler/@s/in 1.0.0",
+            r#"{ "bundled": true, "bin": { "in": "in.js" } }"#,
+        ),
+        (
+            "bundler/deep 1.1.0",
+            r#"{ "dependencies": { "y": "^1.0.0" }, "bundled": true }"#,
+        ),
+        ("bundler/y 1.0.0", "{}"),
+        ("bundler/z 1.0.0", NEEDS_Y_2),
+        ("deep/y 1.0.0", "{}"),
+        ("bundler/z/y 2.0.0", "{}"),
+    ];
+    let manifest = json!({
+        "name": "root",
+        "dependencies": { "bundler": "1.0.0", "deep": "1.1.0", "y": "2.0.0", "z": "2.0.0" },
+    });
+    let read = |text: &str| {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), text).unwrap();
+        parse(file.path()).unwrap()
+    };
+    let bun_s = lock(&of_bun);
+    let mut graph = read(&bun_s);
+    assert_eq!(written(&graph, manifest.clone()), bun_s, "read and written");
+
+    let mut marked_elsewhere = of_bun;
+    marked_elsewhere[1].1 = r#"{ "dependencies": { "y": "^1.0.0" }, "bundled": true }"#;
+    assert_eq!(
+        written(&read(&lock(&marked_elsewhere)), manifest.clone()),
+        bun_s,
+        "with a mark that Nub once put on the project's own copy"
+    );
+
+    // As a resolve has it, which knows the names and reaches none of the packages.
+    let bundler = graph.packages.get_mut("bundler@1.0.0").unwrap();
+    for name in ["@s/in", "deep"] {
+        bundler.dependencies.remove(name).unwrap();
+        bundler.bundled_dependencies.push(name.to_string());
+    }
+    bundler.bun_bundled.clear();
+    graph.packages.remove("@s/in@1.0.0").unwrap();
+    let unrecorded = [
+        ("bundler 1.0.0", r#"{ "dependencies": { "z": "^1.0.0" } }"#),
+        ("deep 1.1.0", NEEDS_Y),
+        ("y 2.0.0", "{}"),
+        ("z 2.0.0", "{}"),
+        ("bundler/z 1.0.0", NEEDS_Y_2),
+        ("deep/y 1.0.0", "{}"),
+    ];
+    assert_eq!(
+        written(&graph, manifest.clone()),
+        lock(&unrecorded),
+        "without Bun's entries nothing names what is shipped"
+    );
+    graph.overlay_metadata_from(&read(&bun_s));
+    assert_eq!(written(&graph, manifest), bun_s, "over Bun's lockfile");
+}
+
 /// `configVersion` must echo back whatever was parsed, not a
 /// hardcoded `1`. Regression guard for a future bun release that
 /// bumps the field — without this, aube would silently downgrade
@@ -1735,12 +1838,16 @@ fn test_write_places_what_projects_ask_for_as_bun_does() {
         }
         for (dep_path, dependencies) in packages {
             let (name, version) = dep_path.split_once('@').unwrap();
-            let archive = version.strip_prefix("file:");
+            let source = match version.split_once(':') {
+                Some(("dir", path)) => Some(LocalSource::Directory(path.into())),
+                Some((_, path)) => Some(LocalSource::Tarball(path.into())),
+                None => None,
+            };
             let package = LockedPackage {
                 name: name.to_string(),
-                version: archive.map_or(version, |_| "1.0.0").to_string(),
+                version: source.as_ref().map_or(version, |_| "1.0.0").to_string(),
                 dep_path: dep_path.to_string(),
-                local_source: archive.map(|path| LocalSource::Tarball(path.into())),
+                local_source: source,
                 dependencies: { dependencies.iter() }
                     .map(|(name, version)| (name.to_string(), version.to_string()))
                     .collect(),
@@ -1863,6 +1970,35 @@ fn test_write_places_what_projects_ask_for_as_bun_does() {
         archives,
         [&expected[..], &["c/foo: foo@../../two.tgz"]].concat()
     );
+
+    // A folder is below each that depends on it, but not inside itself. What it depends on
+    // is hoisted.
+    let folders = place(
+        &[
+            (
+                ".",
+                r#"{"dependencies":{"one":"file:./one"}}"#,
+                &[("one", "dir:one")],
+            ),
+            (
+                "a",
+                r#"{"name":"a","dependencies":{"one":"file:../one"}}"#,
+                &[("one", "dir:one")],
+            ),
+        ],
+        &[
+            ("leaf@1.0.0", &[]),
+            ("one@dir:one", &[("leaf", "1.0.0"), ("two", "dir:two")]),
+            ("two@dir:two", &[("one", "dir:one")]),
+        ],
+    );
+    let expected = [
+        "leaf: leaf@1.0.0",
+        "one: one@file:one",
+        "a/one: one@file:one",
+    ];
+    let below = ["one/two: two@file:two", "a/one/two: two@file:two"];
+    assert_eq!(folders, [&expected[..], &below].concat());
 }
 
 /// When a workspace directory path (e.g. `packages/app`) happens
@@ -2227,7 +2363,7 @@ fn test_write_renders_a_fresh_local_package_in_buns_form() {
 
     let written = std::fs::read_to_string(&lock_path).unwrap();
     for entry in [
-        r#""out-dir": ["out-dir@file:../outside/out-dir", {}]"#,
+        r#""a/out-dir": ["out-dir@file:../outside/out-dir", {}]"#,
         r#""tar": ["tar@../../vendor/tar-1.0.0.tgz", {}]"#,
         r#""peer-tar": ["peer-tar@./peer-tar-1.0.0.tgz", {}]"#,
     ] {

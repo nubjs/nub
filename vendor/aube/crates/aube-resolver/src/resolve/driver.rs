@@ -3851,6 +3851,7 @@ impl<'a> ResolveDriver<'a> {
                 alias_of: locked_pkg.alias_of.clone(),
                 yarn_checksum: locked_pkg.yarn_checksum.clone(),
                 bun_git_tag: locked_pkg.bun_git_tag.clone(),
+                bun_bundled: locked_pkg.bun_bundled.clone(),
                 version_unrecorded: locked_pkg.version_unrecorded,
                 engines: locked_pkg.engines.clone(),
                 bin: locked_pkg.bin.clone(),

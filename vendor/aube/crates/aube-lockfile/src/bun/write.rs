@@ -169,8 +169,22 @@ pub(crate) fn render(
         ));
     }
 
+    let mut bundled: BTreeMap<Vec<String>, &Value> = BTreeMap::new();
+    for (segs, canonical_key) in &tree {
+        if let Some(pkg) = canonical.get(canonical_key)
+            && !bundled.contains_key(segs)
+        {
+            let entries = pkg.bun_bundled.iter();
+            bundled.extend(entries.map(|it| ([segs.as_slice(), &it.path].concat(), &it.entry)));
+        }
+    }
+
     let mut package_entries: Vec<(Vec<String>, Value)> = Vec::new();
     for (segs, canonical_key) in &tree {
+        if let Some(entry) = bundled.get(segs) {
+            package_entries.push((segs.clone(), (*entry).clone()));
+            continue;
+        }
         let Some(pkg) = canonical.get(canonical_key).copied() else {
             continue;
         };
@@ -224,10 +238,9 @@ pub(crate) fn render(
         //
         // bun copies the manifest, as npm does: neither a peer edge nor a
         // repair's (`LockedPackage::manifest_peers`) is listed.
-        let mut deps_obj = serde_json::Map::new();
-        let mut opt_deps_obj = serde_json::Map::new();
+        let mut listed: BTreeMap<&String, (String, bool)> = BTreeMap::new();
         for (dep_name, dep_value) in &pkg.dependencies {
-            if !pkg.declares_dependency(dep_name) {
+            if !pkg.declares_dependency(dep_name) || pkg.bundled_dependencies.contains(dep_name) {
                 continue;
             }
             let Some(key) = crate::npm::canonical_child(&entries, dep_name, dep_value) else {
@@ -235,11 +248,26 @@ pub(crate) fn render(
             };
             let declared = pkg.declared_dependencies.get(dep_name).cloned();
             let rendered = declared.unwrap_or_else(|| entries[&key].exact_range());
-            if pkg.optional_dependencies.contains_key(dep_name) {
-                opt_deps_obj.insert(dep_name.clone(), Value::String(rendered));
-            } else {
-                deps_obj.insert(dep_name.clone(), Value::String(rendered));
+            let optional = pkg.optional_dependencies.contains_key(dep_name);
+            listed.insert(dep_name, (rendered, optional));
+        }
+        // bun lists what the tarball ships too, and has an entry for each. Without those
+        // it is left out: bun stops at a dependency that has no entry.
+        for (dep_name, range) in &pkg.declared_dependencies {
+            if pkg.bun_bundles(dep_name) {
+                let optional = pkg.declared_optional.contains(dep_name);
+                let edge = listed.entry(dep_name);
+                edge.or_insert_with(|| (range.clone(), optional));
             }
+        }
+        let mut deps_obj = serde_json::Map::new();
+        let mut opt_deps_obj = serde_json::Map::new();
+        for (dep_name, (range, optional)) in listed {
+            let section = match optional {
+                true => &mut opt_deps_obj,
+                false => &mut deps_obj,
+            };
+            section.insert(dep_name.clone(), Value::String(range));
         }
         let mut meta = serde_json::Map::new();
         if !deps_obj.is_empty() {
