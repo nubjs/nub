@@ -228,6 +228,18 @@ void test("jobScript(adhoc) builds the real binary and runs the payload from a f
   assert.doesNotMatch(s, /\ncargo test/, "an adhoc job runs the payload, not the gates");
 });
 
+// A script that only compiles something must reach its first line on a tree where nub itself
+// does not build, which is the state an engine bump is in until its last compile error is fixed.
+void test("--no-build runs the adhoc payload without building nub or naming a binary", () => {
+  const a = parseArgs(["--job", "adhoc", "--script", "/tmp/probe.sh", "--no-build"]);
+  assert.equal(a.build, false);
+  const b64 = Buffer.from("echo probe").toString("base64");
+  const s = jobScript(a.job, a.profile, b64, a.build);
+  assert.doesNotMatch(s, /cargo build|NUB_BIN/);
+  assert.ok(s.includes(b64), "the payload must ship inside the job script");
+  assert.match(s, /unset NUB_ALLOW_INCOMPLETE_RUNTIME\nbash "\$HOME\/adhoc-job\.sh"$/);
+});
+
 // The bake compiles the dependency graph then `rm -rf ~/src`. A target dir inside ~/src
 // would be destroyed with it, so every builder would pay a full cold compile while the
 // image claimed to carry warm artifacts. Both sides must agree on the path.

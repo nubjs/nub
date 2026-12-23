@@ -28,7 +28,7 @@ scripts/rust-build.sh test  -p nub-cli --test integration
 NUB_ALLOW_INCOMPLETE_RUNTIME=1 scripts/rust-build.sh clippy --all-targets --all-features -- -D warnings
 ```
 
-Where these run is AGENTS.md's call, not this wrapper's: tests run only inside a `remote-build` job or CI, and the command hook refuses the second line on the dev Mac. That third line needs a staged `runtime/` first, and opts out of the vendored-deps half because a lint ships nothing. The "`--all-features` needs a staged addon AND the vendored runtime deps" section below has the placeholder recipe and the two failure modes.
+**None of these runs on the dev Mac** (AGENTS.md § Builds and tests never run on the dev Mac). The wrapper is for a machine where Nub may be built, such as a cloud box or a contributor's own; a `remote-build` job already has a warm target dir. The third line needs a staged `runtime/` first, and opts out of the vendored-deps half because a lint ships nothing. The "`--all-features` needs a staged addon AND the vendored runtime deps" section below has the placeholder recipe and the two failure modes.
 
 It prints which target dir it chose and why, then execs `cargo` with `CARGO_TARGET_DIR` set. Two default-on contention controls ride along:
 
@@ -118,7 +118,7 @@ Do not unify them: moving `cargo test` onto `fast` diverges from CI, and droppin
 | `cargo test` | test harness binaries under `target/debug/` | **no** |
 | `cargo build -p nub-cli --profile fast` | the linked CLI | yes |
 
-So `fmt` + `clippy` + `test` can all be green while `target/fast/nub` is hours stale or absent — and it fails in the worst direction, because the old behavior usually still works, so the probe reads as a clean pass. Add an explicit `build` step whenever a gate run is followed by running the thing.
+So `fmt` + `clippy` + `test` can all be green while `target/fast/nub` is hours stale or absent — and it fails in the worst direction, because the old behavior usually still works, so the probe reads as a clean pass. Add an explicit `build` step whenever a gate run is followed by running the thing, and derive its path from `$(scripts/rust-build.sh --print-target)/fast/nub`: a worktree's own `target/fast/nub` can be a runnable older copy seeded from a warm bucket.
 
 **Bind the artifact to the source before trusting a fixture result.** An mtime newer than your last edit is necessary and not sufficient — a concurrent build can overwrite the path mid-run. Prove it positively by exercising a behavior only your change produces, and re-hash afterwards (or copy the binary aside and probe the copy).
 
