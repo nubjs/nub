@@ -1195,6 +1195,9 @@ impl LockfileGraph {
             // Production for the dep-type drift check, or a valid pnpm 11
             // lockfile reads stale on the optional-peer row. Upstream
             // classifies only the non-optional half.
+            //
+            // Bun's reader gives an optional peer that its lockfile holds a row of its
+            // own among the optional dependencies.
             for name in manifest.peer_dependencies.keys() {
                 if manifest.dependencies.contains_key(name)
                     || manifest.dev_dependencies.contains_key(name)
@@ -1202,7 +1205,11 @@ impl LockfileGraph {
                 {
                     continue;
                 }
-                declare_dep_type(&mut manifest_dep_types, name.as_str(), DepType::Production);
+                let section = match manifest.own_optional_peer(name) {
+                    Some(_) if bun => DepType::Optional,
+                    _ => DepType::Production,
+                };
+                declare_dep_type(&mut manifest_dep_types, name.as_str(), section);
             }
         }
         for dep in importer_deps {
@@ -1291,6 +1298,9 @@ impl LockfileGraph {
                 continue;
             }
             if records_peer_override(locked_name, locked_spec) {
+                continue;
+            }
+            if bun && manifest.own_optional_peer(locked_name) == Some(*locked_spec) {
                 continue;
             }
             let workspace_link = importer_path == "."

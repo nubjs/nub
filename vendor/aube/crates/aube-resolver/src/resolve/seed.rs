@@ -1,5 +1,5 @@
-use crate::ResolveTask;
-use aube_lockfile::{DepType, DirectDep, SectionPrecedence};
+use crate::{ResolveTask, Unlocked};
+use aube_lockfile::{DepType, DirectDep, LockedPackage, LockfileGraph, SectionPrecedence};
 use aube_manifest::PackageJson;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -15,7 +15,7 @@ pub(super) fn seed_direct_deps(
     ignored_optional_dependencies: &BTreeSet<String>,
     precedence: SectionPrecedence,
     workspace_members: &BTreeMap<String, String>,
-    installs_peer: impl Fn(&str, &PackageJson, &str) -> bool,
+    installs_peer: impl Fn(&PackageJson, &str) -> bool,
     queue: &mut VecDeque<ResolveTask>,
     importers: &mut BTreeMap<String, Vec<DirectDep>>,
 ) {
@@ -64,7 +64,7 @@ pub(super) fn seed_direct_deps(
             }
         }
         for (name, range) in &manifest.peer_dependencies {
-            if !installs_peer(importer_path, manifest, name)
+            if !installs_peer(manifest, name)
                 || manifest.dependencies.contains_key(name)
                 || manifest.dev_dependencies.contains_key(name)
                 || manifest.optional_dependencies.contains_key(name)
@@ -82,4 +82,38 @@ pub(super) fn seed_direct_deps(
             ));
         }
     }
+}
+
+/// The optional peers that `locked` has a row for in one of the projects, if it is a
+/// `bun.lock`. Bun goes on installing such a peer, whoever once brought it, and keeps its
+/// version whatever range the project has now.
+pub(super) fn kept_optional_peers(
+    manifests: &[(String, PackageJson)],
+    locked: &LockfileGraph,
+    unlocked: &BTreeMap<String, Unlocked>,
+) -> Vec<ResolveTask> {
+    let mut kept = Vec::new();
+    if locked.bun_lockfile_version.is_none() {
+        return kept;
+    }
+    for (importer, manifest) in manifests {
+        let moves = |name: &str| unlocked.get(importer).is_some_and(|moves| moves(name, &[]));
+        let mut names = BTreeSet::new();
+        for row in locked.importers.get(importer).into_iter().flatten() {
+            let Some(range) = manifest.own_optional_peer(&row.name) else {
+                continue;
+            };
+            if !names.insert(&row.name) {
+                continue;
+            }
+            let package = locked.packages.get(&row.dep_path);
+            let package = package.filter(|it| it.local_source.is_none() && !moves(&row.name));
+            let asked = package.map_or_else(|| range.to_string(), LockedPackage::exact_range);
+            let mut task =
+                ResolveTask::root(row.name.clone(), asked, DepType::Optional, importer.clone());
+            task.original_specifier = Some(range.to_string());
+            kept.push(task);
+        }
+    }
+    kept
 }

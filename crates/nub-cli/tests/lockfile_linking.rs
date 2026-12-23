@@ -5975,69 +5975,121 @@ fn a_frozen_install_goes_by_the_peers_in_the_package_json_of_a_bun_project() {
     }
 }
 
-/// Bun keeps a project's own optional peer in `bun.lock` once the dependency that
-/// brought it is gone, and goes on installing it, for a member as for the root. So do an
-/// install, `--prod` included, and an `add` that resolves the project again.
+/// Bun 1.3 keeps a project's own optional peer in `bun.lock` once the dependency that
+/// brought it is gone, whatever range the project has for it or none, and goes on
+/// installing that version where it runs, for a member as for the root. So do an install,
+/// `--prod` included, and an `add` that resolves the project again.
 #[test]
-fn a_bun_project_keeps_the_optional_peer_its_lockfile_has() {
+fn a_bun_project_keeps_the_optional_peers_its_lockfile_has() {
+    let package = |spec| Package {
+        spec,
+        ..Default::default()
+    };
+    let manager = |spec| Package {
+        runs: true,
+        ..package(spec)
+    };
     let registry = Registry::start(&[
         Package {
-            spec: "bringer@1.0.0",
             dependencies: &["peer@1.0.0"],
-            ..Default::default()
+            optional: &["foreign@1.0.0"],
+            ..package("bringer@1.0.0")
         },
+        package("peer@1.0.0"),
+        package("peer@2.0.0"),
         Package {
-            spec: "peer@1.0.0",
-            ..Default::default()
+            os: &["aix"],
+            ..package("foreign@1.0.0")
         },
-        Package {
-            spec: "other@1.0.0",
-            ..Default::default()
-        },
+        package("other@1.0.0"),
+        manager("npm@11.21.3"),
+        manager("pnpm@11.29.1"),
     ]);
-    for importer in ["", "a/"] {
+    let ranges = [Some("^1.0.0"), Some("^2.0.0"), None];
+    for (importer, range) in ["", "a/"]
+        .iter()
+        .flat_map(|it| ranges.map(|range| (it, range)))
+    {
+        let case = format!("{importer:?}, {range:?}");
         let project = registry.project();
         let member = project.dir.join(importer);
         std::fs::create_dir_all(&member).unwrap();
         if !importer.is_empty() {
-            let root = r#"{ "name": "root", "workspaces": ["a"], "packageManager": "bun@1.5.0" }"#;
+            let root = r#"{ "name": "root", "workspaces": ["a"], "packageManager": "bun@1.3.14" }"#;
             project.write("package.json", root);
         }
-        let manifest = |dependencies: &str| {
-            format!(
-                r#"{{ "name": "app", "packageManager": "bun@1.5.0", "dependencies": {{{dependencies}}},
-                "peerDependencies": {{ "peer": "^1.0.0" }},
-                "peerDependenciesMeta": {{ "peer": {{ "optional": true }} }} }}"#
-            )
-        };
+        let mut manifest = json!({
+            "name": "app", "packageManager": "bun@1.3.14",
+            "dependencies": { "bringer": "1.0.0" },
+            "peerDependenciesMeta": {
+                "foreign": { "optional": true }, "peer": { "optional": true },
+            },
+        });
+        if let Some(range) = range {
+            manifest["peerDependencies"] = json!({ "foreign": "1", "peer": range });
+        }
         let declared = format!("{importer}package.json");
-        project.write(&declared, &manifest(r#""bringer": "1.0.0""#));
+        project.write(&declared, &manifest.to_string());
         project.nub(&["install"]);
         let lock = project.read("bun.lock");
         let without = lock.lines().filter(|line| !line.contains(r#""bringer":"#));
         let without = without.collect::<Vec<_>>().join("\n") + "\n";
         project.write("bun.lock", &without);
-        project.write(&declared, &manifest(""));
+        manifest["dependencies"] = json!({});
+        project.write(&declared, &manifest.to_string());
 
-        let peer = member.join("node_modules/peer/package.json");
-        for prod in [&[][..], &["--prod"]] {
+        let installed = || {
+            let has = |name| member.join("node_modules").join(name).exists();
+            ["peer", "foreign", "other"].map(has)
+        };
+        for args in [
+            &["--frozen-lockfile"][..],
+            &["--frozen-lockfile", "--prod"],
+            &[],
+        ] {
             let _ = std::fs::remove_dir_all(project.dir.join("node_modules"));
             let _ = std::fs::remove_dir_all(member.join("node_modules"));
-            project.nub(&[&["install", "--frozen-lockfile"], prod].concat());
-            assert!(peer.exists(), "{importer}, {prod:?}");
-            assert_eq!(project.read("bun.lock"), without, "{importer}, {prod:?}");
+            project.nub_outside_ci(&[&["install"], args].concat());
+            assert_eq!(installed(), [true, false, false], "{case}, {args:?}");
+            assert_eq!(project.read("bun.lock"), without, "{case}, {args:?}");
         }
-        let dir = member.to_str().unwrap();
-        project.nub(&["-C", dir, "add", "other"]);
+        project.nub(&["-C", member.to_str().unwrap(), "add", "other"]);
+        assert_eq!(installed(), [true, false, true], "{case}");
         let lock = project.read("bun.lock");
-        let entry = without
-            .lines()
-            .find(|line| line.contains(r#"["peer@1.0.0""#));
-        assert!(lock.contains(entry.unwrap()), "{importer}:\n{lock}");
-        assert!(
-            peer.exists() && lock.contains(r#"["other@1.0.0""#),
-            "{lock}"
-        );
+        let packages = |lock: &str| -> Vec<String> {
+            let entry = |line: &&str| line.contains("@1.0.0\"") || line.contains("@2.0.0\"");
+            let entries = lock.lines().filter(entry);
+            entries
+                .filter(|it| !it.contains("other@"))
+                .map(str::to_string)
+                .collect()
+        };
+        assert_eq!(packages(&lock).len(), 2, "{case}:\n{lock}");
+        assert_eq!(packages(&lock), packages(&without), "{case}");
+        assert!(lock.contains(r#"["other@1.0.0""#), "{case}:\n{lock}");
+
+        // Of the others, only pnpm installs a project's optional peer, and one that has a
+        // range, wherever it runs.
+        let files = ["package.json", &declared].map(|file| (file, project.read(file)));
+        let asks = range.is_some();
+        for (to, installs) in [
+            ("npm@11.21.3", false),
+            ("pnpm@11.29.1", asks),
+            ("nub", false),
+        ] {
+            for (file, text) in &files {
+                project.write(file, text);
+            }
+            project.write("bun.lock", &lock);
+            project.nub(&["pm", "use", to]);
+            let _ = std::fs::remove_dir_all(project.dir.join("node_modules"));
+            let _ = std::fs::remove_dir_all(member.join("node_modules"));
+            project.nub(&["install", "--frozen-lockfile"]);
+            assert_eq!(installed(), [installs, installs, true], "{case}, {to}");
+            for written in ["package-lock.json", "pnpm-lock.yaml", "pnpm-workspace.yaml"] {
+                let _ = std::fs::remove_file(project.dir.join(written));
+            }
+        }
     }
 }
 

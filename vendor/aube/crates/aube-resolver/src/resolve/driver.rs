@@ -18,7 +18,7 @@
 
 use super::ImporterMemberLinks;
 use super::fetch::{FetchKey, FetchScheduler, FetchSource, TrustHistory};
-use super::seed::seed_direct_deps;
+use super::seed::{kept_optional_peers, seed_direct_deps};
 use super::vulnerable::{is_vulnerable, prefer_non_vulnerable_pick};
 use crate::git_workspace::GitWorkspaceDetails;
 use crate::local_drift::apply_local_manifest_rules;
@@ -355,22 +355,18 @@ impl<'a> ResolveDriver<'a> {
     ) -> Self {
         let mut queue: VecDeque<ResolveTask> = VecDeque::with_capacity(512);
         let mut importers: BTreeMap<String, Vec<DirectDep>> = BTreeMap::new();
-        // Bun keeps an optional peer of a project that its lockfile has, whoever once
-        // brought it.
-        let bun_rows = existing.filter(|graph| graph.bun_lockfile_version.is_some());
-        let is_recorded = |importer: &str, peer: &str| {
-            let rows = bun_rows.and_then(|graph| graph.importers.get(importer));
-            rows.is_some_and(|rows| rows.iter().any(|row| row.name == peer))
-        };
         let (auto_install_peers, optional_peers) = (
             resolver.auto_install_peers,
             resolver.optional_importer_peers,
         );
-        let installs_peer = |importer: &str, manifest: &PackageJson, peer: &str| {
-            auto_install_peers
-                && (optional_peers
-                    || !manifest.peer_dependency_is_optional(peer)
-                    || is_recorded(importer, peer))
+        let installs_peer = |manifest: &PackageJson, peer: &str| {
+            auto_install_peers && (optional_peers || !manifest.peer_dependency_is_optional(peer))
+        };
+        let kept_peers = match existing {
+            Some(locked) if auto_install_peers => {
+                kept_optional_peers(manifests, locked, &resolver.unlocked)
+            }
+            _ => Vec::new(),
         };
         let importer_declared_dep_names: BTreeMap<String, BTreeSet<String>> = manifests
             .iter()
@@ -383,8 +379,10 @@ impl<'a> ResolveDriver<'a> {
                     .cloned()
                     .collect();
                 let peers = manifest.peer_dependencies.keys();
-                let installed = peers.filter(|peer| installs_peer(importer_path, manifest, peer));
-                names.extend(installed.cloned());
+                names.extend(peers.filter(|peer| installs_peer(manifest, peer)).cloned());
+                let kept = kept_peers.iter();
+                let kept = kept.filter(|task| task.importer == *importer_path);
+                names.extend(kept.map(|task| task.name.clone()));
                 (importer_path.clone(), names)
             })
             .collect();
@@ -437,6 +435,7 @@ impl<'a> ResolveDriver<'a> {
             &mut queue,
             &mut importers,
         );
+        queue.extend(kept_peers);
 
         // Adaptive packument concurrency. Loaded from the cross-run
         // persistent store when available so the limiter resumes the

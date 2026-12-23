@@ -589,6 +589,19 @@ impl PackageJson {
             .unwrap_or(false)
     }
 
+    /// The range of an optional peer that no other section declares. bun takes any
+    /// version for one that only `peerDependenciesMeta` names.
+    pub fn own_optional_peer(&self, name: &str) -> Option<&str> {
+        let declared = [
+            &self.dependencies,
+            &self.dev_dependencies,
+            &self.optional_dependencies,
+        ];
+        let is_only_a_peer = declared.iter().all(|section| !section.contains_key(name));
+        (is_only_a_peer && self.peer_dependency_is_optional(name))
+            .then(|| self.peer_dependencies.get(name).map_or("*", String::as_str))
+    }
+
     /// Iterate over non-optional `peerDependencies` entries.
     pub fn non_optional_peer_dependencies(&self) -> impl Iterator<Item = (&String, &String)> + '_ {
         self.peer_dependencies
