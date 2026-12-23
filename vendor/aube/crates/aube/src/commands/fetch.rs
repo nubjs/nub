@@ -84,6 +84,8 @@ pub async fn run(args: FetchArgs) -> miette::Result<()> {
         ));
     }
 
+    super::refuse_misplaced_packages(&cwd, &graph, aube_registry::NetworkMode::Online).await?;
+
     let total_packages = graph.packages.len();
 
     // Pick which packages to fetch based on --prod / --dev.

@@ -278,7 +278,7 @@ On macOS and Linux the shell is the system `/bin/sh`. Windows has no POSIX shell
 
 The shell is POSIX `sh`, not bash. Bash-only syntax such as `[[ … ]]`, arrays, and `${VAR^^}` is not guaranteed. That is the same contract `npm` gives, whose `sh -c` is dash on Debian and Ubuntu.
 
-To pin a different shell, set `script-shell` in `.npmrc` (in pnpm projects, `scriptShell` in `pnpm-workspace.yaml`—the only file pnpm 11 and 12 read), or pass `--script-shell` for one run:
+To pin a different shell, set `script-shell` in `.npmrc`, or pass `--script-shell` for one run:
 
 ```ini title=".npmrc"
 script-shell = /bin/bash
@@ -303,7 +303,7 @@ Run `nub install`.
 
 The check reads a tree from any installer, and it also runs before `nub <file>`, `nub exec`, and `nubx`.
 
-Set the policy with `verify-deps-before-run` in `.npmrc`, or `verifyDepsBeforeRun` in `pnpm-workspace.yaml` for pnpm projects (the only file pnpm 11 and 12 read):
+Set the policy with `verify-deps-before-run` in `.npmrc`:
 
 ```ini title=".npmrc"
 verify-deps-before-run = warn
