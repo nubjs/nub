@@ -19,6 +19,18 @@ use std::sync::Arc;
 /// The first pnpm that writes the registry into a key.
 const NAMES_REGISTRIES: (u64, u64, u64) = (11, 20, 0);
 
+/// Whether a key names a registry by its address: the same name whichever a dependency
+/// says, also for a scope that the configuration sends there. Before pnpm 11.28.9 and
+/// 12.16 it has the name that the dependency says, or none. Without a declared pnpm that
+/// is the lockfile's to say, by the `registries_in_keys` that it has.
+pub fn keys_go_by_address(registries_in_keys: bool) -> bool {
+    let context = aube_util::engine_context();
+    match &context.declared_pnpm {
+        Some(_) => context.pnpm_has_change((28, 9), (16, 0)),
+        None => registries_in_keys,
+    }
+}
+
 /// A locked package that a dependency asks a named registry for.
 #[derive(Debug, Clone)]
 pub struct AskedPackage<'a> {
@@ -201,21 +213,55 @@ impl LockfileGraph {
     /// Put the registry that `from` has for a name and version into the key of each such
     /// package that has none there.
     pub fn take_from(&mut self, from: &BTreeMap<(String, String), String>) {
-        let mut heads = BTreeMap::new();
-        for pkg in self.packages.values() {
+        let heads = self.heads_from(|pkg| {
             let (name, version) = pkg.identity();
-            if pkg.local_source.is_none()
-                && pkg.named_registry().is_none()
-                && let Some(alias) = from.get(&(name.to_string(), version.to_string()))
-            {
-                // A peer suffix names an aliased package by its own name.
-                for name in [name, &pkg.name] {
-                    let head = format!("{name}@{version}");
-                    heads.insert(head, format!("{name}@{alias}:{version}"));
-                }
+            let named = || from.get(&(name.to_string(), version.to_string()));
+            let has = pkg.named_registry().map(str::to_string);
+            has.or_else(|| named().cloned())
+        });
+        self.respell_heads(&heads);
+    }
+
+    /// This graph with the registry that `named` has for each package in its key. `None`
+    /// if each has it there already.
+    pub fn with_registries(
+        &self,
+        named: impl Fn(&LockedPackage) -> Option<String>,
+    ) -> Option<LockfileGraph> {
+        let heads = self.heads_from(named);
+        (!heads.is_empty()).then(|| {
+            let mut graph = self.clone();
+            graph.respell_heads(&heads);
+            graph
+        })
+    }
+
+    /// The `name@version` of each package that isn't from the registry `named` has for it,
+    /// and what it is with that one.
+    fn heads_from(
+        &self,
+        named: impl Fn(&LockedPackage) -> Option<String>,
+    ) -> BTreeMap<String, String> {
+        let mut heads = BTreeMap::new();
+        let registry = self
+            .packages
+            .values()
+            .filter(|it| it.local_source.is_none());
+        for (pkg, registry) in registry.map(|pkg| (pkg, named(pkg))) {
+            if registry.as_deref() == pkg.named_registry() {
+                continue;
+            }
+            let version = match registry {
+                Some(alias) => format!("{alias}:{}", pkg.version),
+                None => pkg.version.clone(),
+            };
+            // A peer suffix names an aliased package by its own name.
+            for name in [pkg.registry_name(), &pkg.name] {
+                let head = format!("{name}@{}", pkg.version_in_key());
+                heads.insert(head, format!("{name}@{version}"));
             }
         }
-        self.respell_heads(&heads);
+        heads
     }
 
     /// Let one package stand for each name and version, as a lockfile without registries

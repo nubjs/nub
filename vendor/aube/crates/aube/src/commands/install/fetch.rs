@@ -1317,7 +1317,13 @@ where
                     let host_matches = !client
                         .is_pinned_elsewhere(&registry_name, Some(lockfile_url))
                         && (url == lockfile_url || integrity.is_none());
+                    // The reader takes the address of a package from a named registry out
+                    // of its key, so there is nothing recorded to check.
+                    let is_from_its_key = package.registry().is_some_and(|it| {
+                        it.address_of(package.name(), &version) == lockfile_url
+                    });
                     match locked_tarball_url_action(host_matches, integrity.is_some()) {
+                        LockedTarballUrlAction::Verify if is_from_its_key => {}
                         LockedTarballUrlAction::Verify => {
                             verify_lockfile_tarball_url(
                                 &client,
@@ -1688,7 +1694,10 @@ fn locked_tarball_url_action(host_matches: bool, has_integrity: bool) -> LockedT
     }
 }
 
+/// Whether both addresses lead to the same archive. A login in one says how to reach it.
 fn lockfile_tarball_url_matches_metadata(lockfile_url: &str, expected_url: &str) -> bool {
+    let lockfile_url = &*aube_util::url::without_login(lockfile_url);
+    let expected_url = &*aube_util::url::without_login(expected_url);
     lockfile_url == expected_url
         || (is_public_npm_registry_tarball(lockfile_url)
             && tarball_url_path(lockfile_url)
@@ -1755,6 +1764,17 @@ mod tests {
         let url = "https://private.example.com/is-odd/-/is-odd-3.0.1.tgz";
 
         assert!(lockfile_tarball_url_matches_metadata(url, url));
+    }
+
+    #[test]
+    fn tarball_url_match_leaves_out_the_login() {
+        let bare = "https://private.example.com/is-odd/-/is-odd-3.0.1.tgz";
+        let with_login = "https://user:secret@private.example.com/is-odd/-/is-odd-3.0.1.tgz";
+        let other = "https://user:secret@private.example.com/is-even/-/is-even-1.0.0.tgz";
+
+        assert!(lockfile_tarball_url_matches_metadata(with_login, bare));
+        assert!(lockfile_tarball_url_matches_metadata(bare, with_login));
+        assert!(!lockfile_tarball_url_matches_metadata(other, bare));
     }
 
     #[test]

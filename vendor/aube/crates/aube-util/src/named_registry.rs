@@ -2,7 +2,7 @@
 //! that ask one of them for a package (`work:^1.0.0`), and the versions in the keys of a
 //! lockfile that say which of them gave it (`tool@work:1.1.0`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// What a specifier or the version in a key can start with that is no registry's name.
@@ -82,7 +82,11 @@ pub struct RegistryRequest {
 
 /// The project's `namedRegistries` by their names. Empty where the project isn't pnpm's.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct NamedRegistries(BTreeMap<String, Arc<NamedRegistry>>);
+pub struct NamedRegistries {
+    by_name: BTreeMap<String, Arc<NamedRegistry>>,
+    /// The names that a project has without giving them to a registry.
+    builtin: BTreeSet<String>,
+}
 
 impl<A: Into<String>, U: Into<String>> FromIterator<(A, U)> for NamedRegistries {
     fn from_iter<T: IntoIterator<Item = (A, U)>>(entries: T) -> Self {
@@ -90,21 +94,42 @@ impl<A: Into<String>, U: Into<String>> FromIterator<(A, U)> for NamedRegistries 
             let (alias, url) = (alias.into(), url.into());
             (alias.clone(), Arc::new(NamedRegistry { alias, url }))
         });
-        Self(entries.collect())
+        Self {
+            by_name: entries.collect(),
+            builtin: BTreeSet::new(),
+        }
     }
 }
 
 impl NamedRegistries {
+    /// These, and each of `builtin` whose name none of them has.
+    pub fn with_builtin(mut self, builtin: &[(&str, &str)]) -> Self {
+        for (alias, url) in builtin {
+            if !self.by_name.contains_key(*alias) {
+                let (alias, url) = (alias.to_string(), url.to_string());
+                self.builtin.insert(alias.clone());
+                self.by_name
+                    .insert(alias.clone(), Arc::new(NamedRegistry { alias, url }));
+            }
+        }
+        self
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.by_name.is_empty()
     }
 
     pub fn get(&self, alias: &str) -> Option<&Arc<NamedRegistry>> {
-        self.0.get(alias)
+        self.by_name.get(alias)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Arc<NamedRegistry>> {
-        self.0.values()
+        self.by_name.values()
+    }
+
+    /// The ones that the project itself gives a name to, in the order of their names.
+    pub fn declared(&self) -> impl Iterator<Item = &Arc<NamedRegistry>> {
+        self.iter().filter(|it| !self.builtin.contains(&it.alias))
     }
 
     /// What `spec`, the specifier of `dependency`, asks one of these registries for. As in

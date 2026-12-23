@@ -947,6 +947,8 @@ mod help_tests {
     }
 }
 
+pub(crate) use npmrc_first::npmrc_set;
+
 /// The npmrc-first write routing for non-shared keys. See the module doc
 /// for the policy; this module owns the predicate (mirrored from the
 /// engine's `is_npm_shared_key`, which is crate-private at the pinned
@@ -1215,7 +1217,12 @@ mod npmrc_first {
     /// a missing key goes after the other settings. A `[section]` and every
     /// line after it is left alone, since no reader takes a key there. (The engine's `NpmrcEdit` is crate-private
     /// at the pinned API.)
-    fn npmrc_set(path: &Path, sweep: &[String], write_key: &str, value: &str) -> Result<()> {
+    pub(crate) fn npmrc_set(
+        path: &Path,
+        sweep: &[String],
+        write_key: &str,
+        value: &str,
+    ) -> Result<()> {
         // Only a missing file is empty, as in the engine's `NpmrcEdit::load`:
         // reading an unreadable file (UTF-16, say) as empty would replace it.
         let original = match std::fs::read_to_string(path) {

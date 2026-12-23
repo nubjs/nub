@@ -99,6 +99,8 @@ impl Resolver {
             None
         };
         let manifests = hooked_manifests.as_deref().unwrap_or(manifests);
+        let respelled = existing.and_then(|it| crate::named_registry::by_address(it, &self.client));
+        let existing = respelled.as_ref().or(existing);
         if let Some(locked) = existing
             && self.lockfile_per_project
             && locked.projects_disagree()
@@ -325,8 +327,12 @@ impl Resolver {
         registries_in_keys: bool,
     ) -> Result<LockfileGraph, Error> {
         let registries = self.client.named_registries();
+        let by_address = aube_lockfile::keys_go_by_address(registries_in_keys);
         let resolved_catalogs =
-            catalog::materialize_catalog_picks(catalog_picks, resolved_versions, registries);
+            catalog::materialize_catalog_picks(catalog_picks, resolved_versions, |name, spec| {
+                let named = self.named_request(name, spec, by_address);
+                named.unwrap_or_else(|| (self.plain_package(name, by_address), spec.to_string()))
+            });
         let mut canonical = LockfileGraph {
             importers,
             packages: resolved,

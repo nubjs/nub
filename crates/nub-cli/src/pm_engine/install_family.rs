@@ -1082,8 +1082,15 @@ fn run_patch(typed: &str, args: &[String]) -> Result<i32> {
 }
 
 fn run_patch_commit(typed: &str, args: &[String]) -> Result<i32> {
-    let (globals, verb) = parse_or_return!(PatchCommitCli, typed, args);
-    let session = super::engine_session(globals.dir.as_deref())?;
+    let (globals, mut verb) = parse_or_return!(PatchCommitCli, typed, args);
+    // The project is the one that `patch` recorded. Where this runs can be another
+    // one: the edit directory itself has the package's own `package.json`.
+    super::identity::register();
+    let from = globals.dir.clone().unwrap_or_default();
+    verb.edit_dir = std::path::absolute(from.join(&verb.edit_dir))?;
+    let recorded = aube::commands::patch::read_state(&verb.edit_dir).ok();
+    let project = recorded.and_then(|state| state.project).or(globals.dir);
+    let session = super::engine_session(project.as_deref())?;
     patch_chained_install_yarn_gate(typed, &session)?;
     finish(
         session
