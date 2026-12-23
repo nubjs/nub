@@ -675,9 +675,8 @@ fn settle_runtime_pins(
             if range == pin.specifier {
                 return true;
             }
-            pin.specifier = range.to_string();
             let keeps =
-                aube_semver::Range::parse(range).is_some_and(|r| r.satisfies_str(&pin.version));
+                aube_semver::Range::parse(&range).is_some_and(|r| r.satisfies_str(&pin.version));
             if !keeps {
                 tracing::warn!(
                     code = aube_codes::warnings::WARN_AUBE_RUNTIME_PIN_NOT_RECORDED,
@@ -686,6 +685,7 @@ fn settle_runtime_pins(
                     project_dir.join(importer).join("package.json").display(),
                 );
             }
+            pin.specifier = range;
             keeps
         });
         !pins.is_empty()

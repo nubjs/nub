@@ -768,14 +768,14 @@ pub(super) fn build(
                     let filtered: BTreeMap<String, String> = pkg
                         .engines
                         .iter()
-                        .filter(|(_, v)| v.as_str() != "*")
-                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .filter(|(_, v)| *v != "*")
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
                         .collect();
                     (!filtered.is_empty()).then_some(filtered)
                 },
-                cpu: pkg.cpu.to_vec(),
-                os: pkg.os.to_vec(),
-                libc: pkg.libc.to_vec(),
+                cpu: pkg.cpu.declared().map(std::borrow::Cow::into_owned),
+                os: pkg.os.declared().map(std::borrow::Cow::into_owned),
+                libc: pkg.libc.declared().map(std::borrow::Cow::into_owned),
                 deprecated: pkg
                     .extra_meta
                     .get("deprecated")
@@ -850,9 +850,9 @@ pub(super) fn build(
                 }),
                 version: Some(pin.version.clone()),
                 engines: None,
-                cpu: Vec::new(),
-                os: Vec::new(),
-                libc: Vec::new(),
+                cpu: None,
+                os: None,
+                libc: None,
                 deprecated: None,
                 has_bin: pin.has_bin,
                 peer_dependencies: None,
@@ -1442,13 +1442,15 @@ struct WritablePackageInfo {
     // pnpm v9 emits `cpu`, then `os`, then `libc` after `engines` and
     // before `hasBin` (see pnpm's `sortLockfileKeys` ORDERED_KEYS:
     // cpu=6, os=7, libc=8). Keep this order to stay byte-identical with
-    // pnpm-written lockfiles for native packages.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    cpu: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    os: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    libc: Vec<String>,
+    // pnpm-written lockfiles for native packages. As the package declares
+    // them, which pnpm copies: `os: darwin` stays a string and napi-rs's
+    // `libc: [null]` is kept.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cpu: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    os: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    libc: Option<serde_json::Value>,
     /// Registry deprecation reason. pnpm emits `deprecated: <reason>`
     /// right after `cpu`/`os`/`libc` and before `hasBin` (verified
     /// against pnpm v11 output for `request` / `coffee-script` /

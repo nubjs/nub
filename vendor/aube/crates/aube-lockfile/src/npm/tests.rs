@@ -1987,8 +1987,12 @@ fn test_parse_npm_preserves_platform_optional_metadata() {
 /// `"libc": "glibc"`). Verbatim-roundtripped into package-lock.json,
 /// the field stays scalar — accept both shapes the same way the
 /// pnpm + bun parsers already do.
+/// npm copies `os`, `cpu` and `libc` from a package's `package.json` as
+/// declared, so a package that publishes `"os": "linux"` keeps a string in
+/// the lockfile, which a rewrite must keep, while platform checks read it as
+/// the one-entry list it means.
 #[test]
-fn parse_npm_package_platform_fields_accept_scalar_strings() {
+fn npm_package_platform_fields_keep_scalar_strings_through_a_rewrite() {
     let tmp = tempfile::NamedTempFile::new().unwrap();
     let content = r#"{
             "name": "scalar-platform-root",
@@ -2006,7 +2010,7 @@ fn parse_npm_package_platform_fields_accept_scalar_strings() {
                     "integrity": "sha512-native",
                     "cpu": "arm",
                     "os": "linux",
-                    "libc": "glibc"
+                    "libc": [null]
                 }
             }
         }"#;
@@ -2014,18 +2018,30 @@ fn parse_npm_package_platform_fields_accept_scalar_strings() {
 
     let graph = parse(tmp.path()).unwrap();
     let pkg = &graph.packages["sass-embedded-linux-arm@1.99.0"];
-    assert_eq!(
-        pkg.os.iter().map(String::as_str).collect::<Vec<_>>(),
-        vec!["linux"]
+    assert_eq!(pkg.os.as_slice(), ["linux"]);
+    assert_eq!(pkg.cpu.as_slice(), ["arm"]);
+    assert!(
+        pkg.libc.is_empty(),
+        "a null entry names no libc: {:?}",
+        pkg.libc
     );
-    assert_eq!(
-        pkg.cpu.iter().map(String::as_str).collect::<Vec<_>>(),
-        vec!["arm"]
-    );
-    assert_eq!(
-        pkg.libc.iter().map(String::as_str).collect::<Vec<_>>(),
-        vec!["glibc"]
-    );
+
+    let manifest = aube_manifest::PackageJson {
+        name: Some("scalar-platform-root".to_string()),
+        version: Some("1.0.0".to_string()),
+        dependencies: [("sass-embedded-linux-arm".to_string(), "1.99.0".to_string())]
+            .into_iter()
+            .collect(),
+        ..Default::default()
+    };
+    let out = tempfile::NamedTempFile::new().unwrap();
+    write(out.path(), &graph, &manifest).unwrap();
+    let json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(out.path()).unwrap()).unwrap();
+    let entry = &json["packages"]["node_modules/sass-embedded-linux-arm"];
+    assert_eq!(entry["cpu"], "arm", "entry: {entry}");
+    assert_eq!(entry["os"], "linux", "entry: {entry}");
+    assert_eq!(entry["libc"], serde_json::json!([null]), "entry: {entry}");
 }
 
 #[test]
@@ -2335,10 +2351,8 @@ fn legacy_v1_empty_lockfile_parses() {
 
 /// Pre-npm-2.x packages (e.g. `ansi-html-community@0.0.8`) ship
 /// `"engines": ["node >= 0.8.0"]` as an array; npm preserves that
-/// shape verbatim in v2/v3 lockfiles. Without tolerant parsing, a
-/// single such entry blows up the whole `aube ci`. Normalize to an
-/// empty map (matches what modern npm does for engine-strict on
-/// the array shape) so the install proceeds.
+/// shape verbatim in v2/v3 lockfiles, and one such entry must not fail
+/// the whole read.
 #[test]
 fn test_parse_legacy_array_engines() {
     let tmp = tempfile::NamedTempFile::new().unwrap();
@@ -2363,10 +2377,12 @@ fn test_parse_legacy_array_engines() {
 
     let graph = parse(tmp.path()).unwrap();
     let pkg = &graph.packages["ansi-html-community@0.0.8"];
-    // Array shape gets normalized to an empty map — same as the
-    // manifest parser, and same as what modern npm honors for the
-    // engine-strict check on the array form.
-    assert!(pkg.engines.is_empty());
+    // The array is kept for the rewrite, and constrains nothing, as in npm.
+    assert_eq!(
+        pkg.engines.declared(),
+        Some(&serde_json::json!(["node >= 0.8.0"]))
+    );
+    assert_eq!(pkg.engines.iter().count(), 0);
 }
 
 /// npm writes `"h3-v2": "npm:h3@..."` aliases as a packages entry
@@ -3515,10 +3531,7 @@ fn test_parse_workspace_links_undeclared_in_root_deps() {
 /// npm copies `funding:` verbatim from each package's
 /// `package.json`, so all three registry-permitted shapes (bare
 /// string, `{url}` object, mixed array of either) appear in real
-/// lockfiles. The pre-fix parser only accepted the object form
-/// and would hard-fail on any project pulling in `htmlparser2`,
-/// `@csstools/*`, etc. Aube only carries one URL per package, so
-/// the contract is "first URL wins, no shape rejected".
+/// lockfiles. Every shape parses and is kept as npm records it.
 #[test]
 fn test_parse_funding_all_shapes() {
     let tmp = tempfile::NamedTempFile::new().unwrap();
@@ -3573,32 +3586,29 @@ fn test_parse_funding_all_shapes() {
     std::fs::write(tmp.path(), content).unwrap();
 
     let graph = parse(tmp.path()).unwrap();
+    let funding = |name: &str| graph.packages[name].funding.declared().cloned();
     assert_eq!(
-        graph.packages["string-funding@1.0.0"]
-            .funding_url
-            .as_deref(),
-        Some("https://example.com/sponsor"),
+        funding("string-funding@1.0.0"),
+        Some(serde_json::json!({ "url": "https://example.com/sponsor" })),
+    );
+    // Every other shape is kept as recorded, each sponsor of an array
+    // included, so a rewrite writes back what npm wrote.
+    assert_eq!(
+        funding("object-funding@1.0.0"),
+        Some(serde_json::json!({ "type": "github", "url": "https://github.com/sponsors/foo" })),
     );
     assert_eq!(
-        graph.packages["object-funding@1.0.0"]
-            .funding_url
-            .as_deref(),
-        Some("https://github.com/sponsors/foo"),
+        funding("mixed-array-funding@1.0.0"),
+        Some(serde_json::json!([
+            "https://github.com/fb55/htmlparser2?sponsor=1",
+            { "type": "github", "url": "https://github.com/sponsors/fb55" }
+        ])),
     );
-    // Array form: aube collapses to the first URL.
     assert_eq!(
-        graph.packages["array-funding@1.0.0"].funding_url.as_deref(),
-        Some("https://github.com/sponsors/csstools"),
+        funding("array-funding@1.0.0").map(|f| f.as_array().map(Vec::len)),
+        Some(Some(2))
     );
-    // Mixed array (bare string + object): first element is a
-    // string, so its value is the URL.
-    assert_eq!(
-        graph.packages["mixed-array-funding@1.0.0"]
-            .funding_url
-            .as_deref(),
-        Some("https://github.com/fb55/htmlparser2?sponsor=1"),
-    );
-    assert!(graph.packages["no-funding@1.0.0"].funding_url.is_none());
+    assert_eq!(funding("no-funding@1.0.0"), None);
 }
 
 /// Real-world `package-lock.json` entries can carry the legacy
@@ -3661,27 +3671,32 @@ fn test_parse_license_all_shapes() {
 
     let graph = parse(tmp.path()).unwrap();
     assert_eq!(
-        graph.packages["string-license@1.0.0"].license.as_deref(),
+        graph.packages["string-license@1.0.0"].license.summary(),
         Some("MIT"),
     );
     assert_eq!(
-        graph.packages["object-license@1.0.0"].license.as_deref(),
+        graph.packages["object-license@1.0.0"].license.summary(),
         Some("ISC"),
     );
-    // Array form: aube collapses to the first license type.
+    // A list names its first license and is kept whole, as npm copies it.
+    let array = &graph.packages["array-license@1.0.0"].license;
+    assert_eq!(array.summary(), Some("Public Domain"));
     assert_eq!(
-        graph.packages["array-license@1.0.0"].license.as_deref(),
-        Some("Public Domain"),
+        array
+            .declared()
+            .and_then(|list| list.as_array())
+            .map(Vec::len),
+        Some(2)
     );
     // Mixed array (bare string + object): first element is a
     // string, so its value is the license.
     assert_eq!(
         graph.packages["mixed-array-license@1.0.0"]
             .license
-            .as_deref(),
+            .summary(),
         Some("MIT"),
     );
-    assert!(graph.packages["no-license@1.0.0"].license.is_none());
+    assert!(graph.packages["no-license@1.0.0"].license.is_unset());
 }
 
 /// A multi-member `workspaces` monorepo resolved fresh from package.json
@@ -6270,6 +6285,297 @@ fn test_an_entry_at_a_member_s_name_without_an_address_is_its_link() {
 
 /// Rewriting the npm lockfile at `path`, and writing it from nothing out of the
 /// graph a resolve builds, both reproduce it.
+/// `npm-native-funding-engines.json`, written by npm 11.20.0: registry
+/// packages whose `funding` is a string, an object with a `type`, or an
+/// array of sponsors, and `ansi-html-community`'s legacy array `engines`.
+/// npm copies both fields as declared, and each sorts by its JSON type.
+#[test]
+fn test_write_keeps_funding_and_engines_as_declared() {
+    let (_tmp, path, manifest) = file_link_project(
+        "npm-native-funding-engines.json",
+        &[(
+            ".",
+            r#"{"name":"app","version":"1.0.0","dependencies":{"safe-buffer":"5.2.1","ajv":"8.17.1","escape-string-regexp":"5.0.0","function-bind":"1.1.2","postcss":"8.4.49","ansi-html-community":"0.0.8"}}"#,
+        )],
+    );
+    assert_writes_native_npm(&path, &manifest);
+}
+
+/// `npm-native-manifest-metadata.json`, written by npm 11.20.0: the root, a
+/// workspace member and a `file:` directory each get the same fields copied
+/// from their `package.json`, `funding` and `engines` in every shape.
+#[test]
+fn test_write_copies_a_directory_package_s_metadata_as_npm_does() {
+    let (_tmp, path, manifest) = file_link_project(
+        "npm-native-manifest-metadata.json",
+        &[
+            (
+                ".",
+                r#"{"name":"app","version":"1.0.0","license":"MIT","funding":"https://example.com/app","engines":["node >= 0.8.0"],"os":"darwin","bin":{"app":"./cli.js"},"workspaces":["packages/*"],"dependencies":{"local":"file:./local"}}"#,
+            ),
+            (
+                "packages/a",
+                r#"{"name":"a","version":"1.0.0","license":"ISC","funding":["https://example.com/a",{"url":"https://example.com/b","type":"github","extra":1}],"engines":"node >= 4","os":["darwin","linux"],"cpu":"arm64","deprecated":"use b","scripts":{"postinstall":"node setup.js"},"peerDependencies":{"ms":"*"},"peerDependenciesMeta":{"ms":{"optional":true}}}"#,
+            ),
+            (
+                "local",
+                r#"{"name":"local","version":"1.0.0","license":{"type":"BSD-3-Clause"},"funding":{"url":"https://example.com/l","type":"opencollective"},"engines":{"npm":3,"node":">=4"},"hasInstallScript":true}"#,
+            ),
+        ],
+    );
+    assert_writes_native_npm(&path, &manifest);
+}
+
+/// A re-resolve whose packuments lacked them keeps the license list and the
+/// `NpmOnly` fields the prior lockfile recorded for the same package.
+#[test]
+fn overlay_keeps_what_only_npm_records() {
+    let license: aube_manifest::License =
+        serde_json::from_value(serde_json::json!(["MIT", "BSD"])).unwrap();
+    let npm_only: aube_manifest::NpmOnly =
+        serde_json::from_value(serde_json::json!({"workspaces": ["packages/*"]})).unwrap();
+    let mut prior = LockfileGraph::default();
+    prior.packages.insert(
+        "full@1.0.0".to_string(),
+        LockedPackage {
+            name: "full".to_string(),
+            version: "1.0.0".to_string(),
+            dep_path: "full@1.0.0".to_string(),
+            license: license.clone(),
+            npm_only: npm_only.clone(),
+            ..Default::default()
+        },
+    );
+    let mut graph = prior.clone();
+    let fresh = graph.packages.get_mut("full@1.0.0").unwrap();
+    fresh.license = Default::default();
+    fresh.npm_only = Default::default();
+    graph.overlay_metadata_from(&prior);
+    assert_eq!(graph.packages["full@1.0.0"].license, license);
+    assert_eq!(graph.packages["full@1.0.0"].npm_only, npm_only);
+}
+
+/// One version can be that of a registry's package, a repository, an archive, a folder, and
+/// of what an alias names. None of them gets what another had.
+#[test]
+fn overlay_keeps_to_the_same_package() {
+    type Kind = (
+        Option<&'static str>,
+        Option<&'static str>,
+        Option<LocalSource>,
+    );
+    let git = |commit: &str| {
+        LocalSource::Git(crate::GitSource {
+            url: "https://example.com/a.git".to_string(),
+            committish: None,
+            resolved: commit.repeat(40),
+            integrity: None,
+            subpath: None,
+        })
+    };
+    let hosted = LocalSource::RemoteTarball(crate::RemoteTarballSource {
+        url: "https://example.com/a.tgz".to_string(),
+        integrity: "sha512-one".to_string(),
+        git_hosted: false,
+    });
+    let kinds: [Kind; 8] = [
+        (None, Some("sha512-one"), None),
+        (None, Some("sha512-two"), None),
+        (Some("d"), Some("sha512-one"), None),
+        (None, Some("sha512-one"), Some(hosted)),
+        (None, None, Some(LocalSource::Tarball("a.tgz".into()))),
+        (None, None, Some(LocalSource::Directory("a".into()))),
+        (None, None, Some(git("1"))),
+        (None, None, Some(git("2"))),
+    ];
+    let license: aube_manifest::License = serde_json::from_value("MIT".into()).unwrap();
+    let locked = |(alias_of, integrity, source): &Kind, license: aube_manifest::License| {
+        let package = LockedPackage {
+            name: "a".to_string(),
+            version: "1.1.0".to_string(),
+            dep_path: "a@1.1.0".to_string(),
+            alias_of: alias_of.map(str::to_string),
+            integrity: integrity.map(str::to_string),
+            local_source: source.clone(),
+            license,
+            ..Default::default()
+        };
+        LockfileGraph {
+            packages: BTreeMap::from([(package.dep_path.clone(), package)]),
+            ..Default::default()
+        }
+    };
+    let carries = |prior: &Kind, fresh: &Kind| {
+        let mut graph = locked(fresh, Default::default());
+        graph.overlay_metadata_from(&locked(prior, license.clone()));
+        graph.packages["a@1.1.0"].license == license
+    };
+    for (at, prior) in kinds.iter().enumerate() {
+        for (to, fresh) in kinds.iter().enumerate() {
+            assert_eq!(carries(prior, fresh), at == to, "{prior:?} to {fresh:?}");
+        }
+    }
+    let unhashed = (None, None, None);
+    assert!(carries(&unhashed, &kinds[0]) && carries(&kinds[0], &unhashed));
+}
+
+/// Arborist's `pkgMetaKeys` (`shrinkwrap.js`), `_integrity` written as
+/// `integrity`: what npm copies from a package's manifest into its entry.
+const NPM_PKG_META_KEYS: [&str; 18] = [
+    "version",
+    "dependencies",
+    "peerDependencies",
+    "peerDependenciesMeta",
+    "optionalDependencies",
+    "bundleDependencies",
+    "acceptDependencies",
+    "funding",
+    "engines",
+    "os",
+    "cpu",
+    "libc",
+    "integrity",
+    "license",
+    "hasInstallScript",
+    "bin",
+    "deprecated",
+    "workspaces",
+];
+
+/// A registry package declaring every field npm copies keeps each one, as
+/// declared, through a rewrite of npm's lockfile and a write from nothing,
+/// and the root gets every one its `package.json` declares (bar
+/// `integrity`, which a directory has none of).
+#[test]
+fn test_write_copies_every_field_npm_copies_from_a_manifest() {
+    let mut declared = serde_json::json!({
+        "funding": [{"url": "https://example.com/a"}, "https://example.com/b"],
+        "engines": {"node": ">=18"},
+        "os": "linux",
+        "cpu": ["x64"],
+        "libc": ["glibc"],
+        "license": [{"type": "BSD", "url": "https://example.com/BSD"}, "MIT"],
+        "deprecated": "use other",
+        "peerDependencies": {"peer": "*"},
+        "peerDependenciesMeta": {"peer": {"optional": false}, "meta-only": {"optional": true}}
+    });
+    for key in aube_manifest::NpmOnly::KEYS {
+        declared[key] = serde_json::json!([format!("{key}/*")]);
+    }
+    let mut full = declared.as_object().unwrap().clone();
+    for (key, value) in [
+        ("version", serde_json::json!("1.0.0")),
+        (
+            "resolved",
+            serde_json::json!("https://registry.npmjs.org/full/-/full-1.0.0.tgz"),
+        ),
+        ("integrity", serde_json::json!("sha512-full")),
+        (
+            "dependencies",
+            serde_json::json!({"bundled": "^1.0.0", "dep": "^1.0.0"}),
+        ),
+        ("optionalDependencies", serde_json::json!({"opt": "^1.0.0"})),
+        ("bundleDependencies", serde_json::json!(["bundled"])),
+        ("hasInstallScript", serde_json::json!(true)),
+        ("bin", serde_json::json!({"full": "cli.js"})),
+    ] {
+        full.insert(key.to_string(), value);
+    }
+    let registry = |name: &str| {
+        serde_json::json!({
+            "version": "1.0.0",
+            "resolved": format!("https://registry.npmjs.org/{name}/-/{name}-1.0.0.tgz"),
+            "integrity": format!("sha512-{name}")
+        })
+    };
+    let mut opt = registry("opt");
+    opt["optional"] = serde_json::json!(true);
+    let mut peer = registry("peer");
+    peer["peer"] = serde_json::json!(true);
+    let lockfile = serde_json::json!({
+        "name": "app",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": {
+            "": {"name": "app", "version": "1.0.0", "dependencies": {"full": "1.0.0"}},
+            "node_modules/full": full,
+            "node_modules/full/node_modules/bundled": {"version": "1.0.0", "inBundle": true},
+            "node_modules/dep": registry("dep"),
+            "node_modules/opt": opt,
+            "node_modules/peer": peer
+        }
+    });
+    let mut root = declared.as_object().unwrap().clone();
+    root.insert("name".into(), "app".into());
+    root.insert("version".into(), "1.0.0".into());
+    root.insert("dependencies".into(), serde_json::json!({"full": "1.0.0"}));
+    root.insert(
+        "optionalDependencies".into(),
+        serde_json::json!({"opt": "1.0.0"}),
+    );
+    root.insert("bin".into(), serde_json::json!({"app": "cli.js"}));
+    root.insert(
+        "scripts".into(),
+        serde_json::json!({"postinstall": "node setup.js"}),
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("package-lock.json");
+    std::fs::write(
+        tmp.path().join("package.json"),
+        serde_json::to_string(&root).unwrap(),
+    )
+    .unwrap();
+    let manifest = aube_manifest::PackageJson::from_path(&tmp.path().join("package.json")).unwrap();
+    std::fs::write(&path, serde_json::to_string(&lockfile).unwrap()).unwrap();
+    let graph = super::read::parse(&path, &manifest).unwrap();
+
+    for fresh in [false, true] {
+        let graph = if fresh {
+            // A resolve lists a peer named only in `peerDependenciesMeta`
+            // with a `*` range, as pnpm records it.
+            let mut graph = as_resolved(&graph);
+            let full = graph.packages.get_mut("full@1.0.0").unwrap();
+            full.peer_dependencies
+                .insert("meta-only".to_string(), "*".to_string());
+            full.meta_only_peers.insert("meta-only".to_string());
+            graph
+        } else {
+            graph.clone()
+        };
+        write(&path, &graph, &manifest).unwrap();
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let entry = &written["packages"]["node_modules/full"];
+        for key in NPM_PKG_META_KEYS {
+            assert!(
+                entry.get(key).is_some(),
+                "registry entry lost `{key}` (fresh write: {fresh}): {entry}"
+            );
+        }
+        assert_eq!(
+            entry, &lockfile["packages"]["node_modules/full"],
+            "fresh write: {fresh}"
+        );
+        let root_entry = &written["packages"][""];
+        for key in NPM_PKG_META_KEYS {
+            if key != "integrity" && key != "bundleDependencies" {
+                assert!(
+                    root_entry.get(key).is_some(),
+                    "root entry lost `{key}` (fresh write: {fresh}): {root_entry}"
+                );
+            }
+        }
+        for (key, value) in declared.as_object().unwrap() {
+            assert_eq!(
+                &root_entry[key], value,
+                "root `{key}` (fresh write: {fresh})"
+            );
+        }
+    }
+}
+
 fn assert_writes_native_npm(path: &Path, manifest: &aube_manifest::PackageJson) {
     assert_writes_native_npm_unless_fresh(path, manifest, false);
 }

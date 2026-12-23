@@ -2,9 +2,24 @@ use crate::Packument;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+/// Bump when the parse of a [`Packument`] field changes what an
+/// abbreviated-tier entry keeps; the full tier stores the registry's JSON
+/// and re-parses it on every read. An entry from an older parse is never
+/// trusted while the registry can be asked, and is refetched without
+/// validators: a 304 carries no body, so revalidating would keep the old
+/// parse for as long as the registry's copy is unchanged. `--offline` still
+/// serves it, after anything current. 2: `funding`, `engines`, `license`
+/// and `os`/`cpu`/`libc` as declared, and npm's `workspaces` and
+/// `acceptDependencies`. 3: `bin` and `directories.bin` as declared.
+pub const PACKUMENT_CACHE_FORMAT: u32 = 3;
+
 /// Disk-cached packument with revalidation metadata.
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct CachedPackument {
+    /// The [`PACKUMENT_CACHE_FORMAT`] that wrote the entry; 1 for entries
+    /// written before the field existed.
+    #[serde(default = "first_cache_format")]
+    pub(super) format: u32,
     pub(super) etag: Option<String>,
     pub(super) last_modified: Option<String>,
     /// Unix epoch seconds when this entry was written
@@ -32,6 +47,10 @@ pub(super) struct CachedFullPackument {
 pub struct CachedPackumentLookup {
     pub packument: Option<Packument>,
     pub stale: bool,
+    /// `packument` is from an entry an older parse wrote
+    /// ([`PACKUMENT_CACHE_FORMAT`]), served only because the registry
+    /// cannot be asked: anything current should answer first.
+    pub outdated: bool,
     pub(super) cached: Option<CachedPackumentLookupEntry>,
 }
 
@@ -157,12 +176,27 @@ pub(super) fn registry_origin_segment(registry_url: &str) -> String {
     format!("origin-{}", &digest.as_str()[..16])
 }
 
+fn first_cache_format() -> u32 {
+    1
+}
+
+impl CachedPackument {
+    pub(super) fn is_outdated(&self) -> bool {
+        self.format < PACKUMENT_CACHE_FORMAT
+    }
+}
+
 pub(super) fn read_cached_packument(path: &Path) -> Option<CachedPackument> {
     // sonic-rs is faster than serde_json on packument-shape JSON and,
     // unlike simd-json, takes an immutable `&[u8]` so the file content
     // doesn't need to be kept mutable for the parse to be zero-copy.
     let content = std::fs::read(path).ok()?;
-    sonic_rs::from_slice(&content).ok()
+    let mut cached: CachedPackument = sonic_rs::from_slice(&content).ok()?;
+    if cached.is_outdated() {
+        cached.etag = None;
+        cached.last_modified = None;
+    }
+    Some(cached)
 }
 
 /// Serialize a cache entry that reaches a `serde_json::Value`.
@@ -176,13 +210,10 @@ pub(super) fn read_cached_packument(path: &Path) -> Option<CachedPackument> {
 /// `{"$serde_json::private::Number":"27353961"}` on disk, and the next read
 /// fails the typed parse with `invalid type: map, expected u64`.
 ///
-/// This is neither hypothetical nor opt-in. Cargo unifies features per build,
-/// so one dependency anywhere in the binary turns it on for the whole graph
-/// (`nub compile` pulls `rolldown_common`, which requires it). The packument
-/// cache is shared by every build on the machine, so such a build poisons it
-/// for the released binary — and the damage is self-perpetuating, because a
-/// poisoned entry reads back as a plain map and ETag revalidation rewrites it
-/// verbatim, so it never heals.
+/// Every build has the feature: the workspace dependency turns it on, as the
+/// release build's bundler (`rolldown_common`) requires. The damage is
+/// self-perpetuating, because a poisoned entry reads back as a plain map and
+/// ETag revalidation rewrites it verbatim, so it never heals.
 ///
 /// Only the WRITE side is affected: deserializing into a `Value` has no
 /// equivalent hazard, so the read path stays on sonic-rs, which is where the
@@ -192,7 +223,8 @@ fn to_cache_bytes<T: Serialize>(entry: &T) -> std::io::Result<Vec<u8>> {
 }
 
 pub(super) fn write_cached_packument(path: &Path, cached: &CachedPackument) -> std::io::Result<()> {
-    // [`Packument`] reaches `serde_json::Value` through
+    // [`Packument`] reaches `serde_json::Value` through the fields it keeps as
+    // declared (`engines`, `funding`, `license`, `os`, ...) and through
     // `dist.attestations.provenance`, `_npmUser.trustedPublisher` and
     // `approver`. Those three are trust-policy evidence, so a corrupted one
     // degrades a security decision silently rather than failing a parse.
@@ -284,12 +316,14 @@ pub(super) fn read_cached_full_packument_typed_lookup(
         return CachedPackumentLookup {
             packument: None,
             stale: true,
+            outdated: false,
             cached: Some(CachedPackumentLookupEntry::Full(typed)),
         };
     }
     CachedPackumentLookup {
         packument: Some(typed.packument),
         stale: false,
+        outdated: false,
         cached: None,
     }
 }
@@ -342,19 +376,65 @@ mod tests {
         packument: &'a RawValue,
     }
 
+    /// A JSON number in a cache entry is written as a number, under the
+    /// `arbitrary_precision` every build has, where a serializer other than
+    /// serde_json's writes it as a map.
+    #[test]
+    fn every_cache_writer_writes_a_json_number_as_a_number() {
+        let version = serde_json::json!({
+            "name": "pkg", "version": "1.0.0", "engines": {"node": 18},
+            "_npmUser": {"trustedPublisher": {"id": "github", "n": 7}}
+        });
+        let packument = serde_json::json!({"name": "pkg", "versions": {"1.0.0": version.clone()}});
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        write_cached_packument(
+            &at("abbreviated"),
+            &CachedPackument {
+                format: PACKUMENT_CACHE_FORMAT,
+                etag: None,
+                last_modified: None,
+                fetched_at: 0,
+                max_age_secs: None,
+                packument: serde_json::from_value(packument.clone()).unwrap(),
+            },
+        )
+        .unwrap();
+        write_cached_full_packument(&at("full"), None, None, 0, None, &packument).unwrap();
+        write_cached_trust_history(
+            &at("trust"),
+            &CachedTrustHistory {
+                etag: None,
+                last_modified: None,
+                fetched_at: 0,
+                max_age_secs: None,
+                history: serde_json::from_value(serde_json::json!({
+                    "versions": {"1.0.0": version}
+                }))
+                .unwrap(),
+            },
+        )
+        .unwrap();
+        for (name, number) in [
+            ("abbreviated", r#""node":18"#),
+            ("abbreviated", r#""n":7"#),
+            ("full", r#""node":18"#),
+            ("trust", r#""n":7"#),
+        ] {
+            let written = std::fs::read_to_string(at(name)).unwrap();
+            assert!(
+                written.contains(number),
+                "the {name} cache must hold {number} as JSON: {written}"
+            );
+        }
+    }
+
     /// The cache writer must be a serializer that honors serde_json's private
     /// tokens, because the entries it writes reach `serde_json::Value`.
     ///
-    /// Exercised through `RawValue` rather than through the number token that
-    /// actually broke: serde_json emits the number token only under
-    /// `arbitrary_precision`, and intercepts it under the same `cfg`, so in a
-    /// default-feature build neither half exists and no assertion can tell the
-    /// serializers apart. `raw_value` is on by default, which makes it the
-    /// testable instance of the same invariant — a serializer that mishandles
-    /// one mishandles the other. The number-token failure itself is only
-    /// reproducible in a build that unifies `arbitrary_precision` in, and
-    /// enabling that here would change the code under test relative to the code
-    /// that ships.
+    /// Exercised through `RawValue`, whose token every build has;
+    /// `every_cache_writer_writes_a_json_number_as_a_number` covers the number
+    /// token.
     #[test]
     fn cache_writer_honors_serde_json_private_tokens() {
         let raw = RawValue::from_string(r#"{"unpackedSize":27353961}"#.to_string())

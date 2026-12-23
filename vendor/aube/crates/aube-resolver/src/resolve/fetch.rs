@@ -39,7 +39,7 @@ pub(super) struct FetchScheduler {
     force_metadata_primer: bool,
     /// Whether the bundled primer may answer for a package it holds.
     primer_answers: bool,
-    needs_time: bool,
+    full_packuments: bool,
 }
 
 /// What the fetch task knows about a packument it served from the primer.
@@ -98,7 +98,7 @@ fn primer_covers_cutoff() -> bool {
 }
 
 impl FetchScheduler {
-    pub(super) fn new(resolver: &Resolver, sem: Arc<AdaptiveLimit>, needs_time: bool) -> Self {
+    pub(super) fn new(resolver: &Resolver, sem: Arc<AdaptiveLimit>, full_packuments: bool) -> Self {
         Self {
             in_flight: JoinSet::new(),
             active_fetches: FxHashSet::default(),
@@ -116,7 +116,7 @@ impl FetchScheduler {
                     &resolver.dependency_policy.trust_check,
                     Some(check) if check.rules != crate::TrustRules::BuiltIn
                 ),
-            needs_time,
+            full_packuments,
         }
     }
 
@@ -142,7 +142,7 @@ impl FetchScheduler {
             primer_answers: self.primer_answers,
             force_metadata_primer: self.force_metadata_primer,
             sem: self.sem.clone(),
-            needs_time: self.needs_time,
+            full_packuments: self.full_packuments,
             force_refresh,
         }
     }
@@ -279,9 +279,9 @@ struct FetchInputs {
     /// to the active registry).
     force_metadata_primer: bool,
     sem: Arc<AdaptiveLimit>,
-    /// True when the caller needs the packument's `time:` map and
-    /// must therefore use the full-packument path.
-    needs_time: bool,
+    /// Read the full packument: the caller needs its `time:` map, or a
+    /// field the abbreviated document leaves out.
+    full_packuments: bool,
     /// Ignore an apparently fresh full-packument disk entry because a newer
     /// compact response proved that it is incomplete.
     force_refresh: bool,
@@ -313,7 +313,7 @@ async fn fetch_one_packument(inputs: FetchInputs) -> Result<FetchResult, Error> 
         full_cache_dir,
         force_metadata_primer,
         sem,
-        needs_time,
+        full_packuments,
         force_refresh,
         ..
     } = inputs;
@@ -322,7 +322,7 @@ async fn fetch_one_packument(inputs: FetchInputs) -> Result<FetchResult, Error> 
         aube_util::diag::Span::new(aube_util::diag::Category::Resolver, "packument_fetch")
             .with_meta_fn(|| format!(r#"{{"name":{}}}"#, aube_util::diag::jstr(name)));
     let _diag_inflight = aube_util::diag::inflight(aube_util::diag::Slot::Pack);
-    let cache_lookup_dir = if needs_time {
+    let cache_lookup_dir = if full_packuments {
         full_cache_dir.clone()
     } else {
         cache_dir.clone()
@@ -336,10 +336,10 @@ async fn fetch_one_packument(inputs: FetchInputs) -> Result<FetchResult, Error> 
         let lookup = package.clone();
         tokio::task::spawn_blocking(move || {
             let _cache_io_permit = cache_io_permit;
-            if force_refresh && needs_time {
+            if force_refresh && full_packuments {
                 lookup_client.invalidate_full_packument_cache(&lookup, &cache_lookup_dir);
             }
-            if needs_time {
+            if full_packuments {
                 lookup_client.cached_full_packument_lookup(&lookup, &cache_lookup_dir)
             } else {
                 lookup_client.cached_packument_lookup(&lookup, &cache_lookup_dir)
@@ -349,6 +349,13 @@ async fn fetch_one_packument(inputs: FetchInputs) -> Result<FetchResult, Error> 
         .map_err(|e| Error::Registry(name.to_string(), format!("packument cache lookup: {e}")))?
     } else {
         Default::default()
+    };
+    // An entry an older parse wrote (`--offline` only) answers after the
+    // primer.
+    let last_resort = if cached.outdated {
+        cached.packument.take()
+    } else {
+        None
     };
     if let Some(packument) = cached.packument.take() {
         aube_util::diag::instant_lazy(
@@ -397,7 +404,7 @@ async fn fetch_one_packument(inputs: FetchInputs) -> Result<FetchResult, Error> 
         // the one in play whenever the age gate is off or
         // `registry-supports-time-field` is set, and it was seeded WITH the
         // validators until this was fixed.
-        if needs_time {
+        if full_packuments {
             if let Some(dir) = full_cache_dir.as_ref() {
                 client.seed_full_packument_cache(&package, dir, &packument, None, None, false);
             }
@@ -424,6 +431,10 @@ async fn fetch_one_packument(inputs: FetchInputs) -> Result<FetchResult, Error> 
             None,
         ));
     }
+    if let Some(packument) = last_resort {
+        tracing::debug!("{name}: only an entry an older parse wrote is cached");
+        return Ok((package, packument, FetchSource::Disk, None));
+    }
     // The adaptive limit models registry capacity. Local metadata does not
     // consume that capacity and must not queue behind slow HTTP requests.
     let permit_wait = std::time::Instant::now();
@@ -439,7 +450,7 @@ async fn fetch_one_packument(inputs: FetchInputs) -> Result<FetchResult, Error> 
     }
     aube_util::diag::attribute_wait(aube_util::diag::Slot::Pack, name, permit_wait_ms);
     let _holder_guard = aube_util::diag::register_holder(aube_util::diag::Slot::Pack, name);
-    let fetch_outcome = if needs_time {
+    let fetch_outcome = if full_packuments {
         match full_cache_dir.as_ref() {
             Some(dir) => {
                 client

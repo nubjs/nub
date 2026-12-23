@@ -1364,11 +1364,17 @@ fn set_package_metadata(
     pkg: &mut aube_lockfile::LockedPackage,
     manifest: &aube_resolver::LocalManifest,
 ) {
-    pkg.os = manifest.os.iter().cloned().collect();
-    pkg.cpu = manifest.cpu.iter().cloned().collect();
-    pkg.libc = manifest.libc.iter().cloned().collect();
+    pkg.os = manifest.os.clone();
+    pkg.cpu = manifest.cpu.clone();
+    pkg.libc = manifest.libc.clone();
     pkg.peer_dependencies = manifest.peer_dependencies.clone();
-    pkg.peer_dependencies_meta = manifest.peer_dependencies_meta.clone();
+    let peers = manifest.peer_dependencies_meta.iter();
+    pkg.peer_dependencies_meta = peers
+        .map(|(name, peer)| {
+            let optional = peer.optional;
+            (name.clone(), aube_lockfile::PeerDepMeta { optional })
+        })
+        .collect();
 }
 
 /// [`set_package_metadata`] from every manifest on disk. Returns the keys of the
@@ -1389,6 +1395,7 @@ fn set_declared_ranges(
     pkg.declared_dependencies = manifest.dependencies.clone();
     pkg.declared_dependencies
         .extend(manifest.optional_dependencies.clone());
+    pkg.declared_optional = manifest.optional_dependencies.keys().cloned().collect();
     pkg.declared_dependencies_known = true;
 }
 
@@ -1436,7 +1443,7 @@ async fn fill_from_registry_manifests(
 ) {
     for_each_locked_version(graph, keys, client, packument_cache_dir, |pkg, meta| {
         if describes_locked_artifact(meta, pkg) {
-            set(pkg, &aube_resolver::LocalManifest::from_registry(meta));
+            set(pkg, meta);
         }
     })
     .await;

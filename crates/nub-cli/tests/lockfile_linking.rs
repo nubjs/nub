@@ -35,6 +35,17 @@ struct Package {
     source: &'static str,
     /// Has a `postinstall` that writes a `built` file.
     builds: bool,
+    /// More manifest fields, as a JSON object.
+    manifest: &'static str,
+    /// More files in the tarball, by path under `package/`. A file whose
+    /// text starts with `#!` is executable.
+    files: &'static [(&'static str, &'static str)],
+    /// Packages the tarball ships in its `node_modules`, as `path@version`
+    /// below it (`inner@1.0.0`, `inner/node_modules/deep@2.0.0`). Those at
+    /// the top are its `bundleDependencies` unless `manifest` names them;
+    /// each depends on those directly below it and exports what the first of
+    /// them exports, or its name.
+    bundled: &'static [&'static str],
     /// The program its `postinstall` runs, when that is another one.
     postinstall: &'static str,
     /// Has a command of its own name.
@@ -139,10 +150,57 @@ impl Registry {
                 manifest["scripts"] = json!({ "postinstall": "node build.js" });
                 std::fs::write(src.join("build.js"), pkg.postinstall).unwrap();
             }
+            if !pkg.manifest.is_empty() {
+                let extra: Map<String, Value> = serde_json::from_str(pkg.manifest).unwrap();
+                manifest.as_object_mut().unwrap().extend(extra);
+            }
+            for spec in pkg.bundled {
+                let (path, version) = split(spec);
+                let nested = format!("{path}/node_modules/");
+                let below: Map<String, Value> = pkg
+                    .bundled
+                    .iter()
+                    .filter_map(|spec| {
+                        let (at, version) = split(spec);
+                        let name = at.strip_prefix(&nested)?;
+                        (!name.contains('/')).then(|| (name.to_string(), version.into()))
+                    })
+                    .collect();
+                let name = path.rsplit('/').next().unwrap();
+                let dir = src.join("node_modules").join(path);
+                std::fs::create_dir_all(&dir).unwrap();
+                let exports = match below.keys().next() {
+                    Some(dep) => format!("module.exports = require('{dep}');"),
+                    None => format!("module.exports = '{name}';"),
+                };
+                let bundled = json!({ "name": name, "version": version, "dependencies": below });
+                std::fs::write(dir.join("package.json"), bundled.to_string()).unwrap();
+                std::fs::write(dir.join("index.js"), exports).unwrap();
+            }
+            let bundle_dependencies: Vec<&str> = pkg
+                .bundled
+                .iter()
+                .map(|spec| split(spec).0)
+                .filter(|path| !path.contains('/'))
+                .collect();
+            if !bundle_dependencies.is_empty() && manifest.get("bundleDependencies").is_none() {
+                manifest["bundleDependencies"] = bundle_dependencies.into();
+            }
             let text = manifest.to_string();
             let text = if pkg.marked { marked(&text) } else { text };
             std::fs::write(src.join("package.json"), text).unwrap();
             std::fs::write(src.join("index.js"), pkg.source).unwrap();
+            for (path, text) in pkg.files {
+                let file = src.join(path);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(&file, text).unwrap();
+                #[cfg(unix)]
+                if text.starts_with("#!") {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755))
+                        .unwrap();
+                }
+            }
             let status = scratch::command("tar")
                 .args(["-czf", "package.tgz", "package"])
                 .current_dir(src.parent().unwrap())
@@ -496,10 +554,15 @@ fn serve_one(
         posted = posted_body(&request);
     }
     let headers = String::from_utf8_lossy(&request);
-    let path = headers.split_whitespace().nth(1).unwrap_or("/");
-    let path = &path.replace("%2F", "/");
-    asked.lock().unwrap().push(path.to_string());
-    let (status, body) = match responses.get(path) {
+    // A scoped packument is asked for as `/@scope%2fname`.
+    let path = headers
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("/")
+        .replace("%2f", "/")
+        .replace("%2F", "/");
+    asked.lock().unwrap().push(path.clone());
+    let (status, body) = match responses.get(&path) {
         Some(all) if path == ADVISORIES => ("200 OK", advisories_for(all, posted.unwrap_or(&[]))),
         Some(body) => ("200 OK", body.clone()),
         None => ("404 Not Found", b"not found".to_vec()),
@@ -2402,6 +2465,212 @@ fn a_pnpm_project_asks_the_registry_its_config_yaml_names() {
         let asked = [&npmrcs.url, &globals.url][usize::from(loaded[0] == "2.0.0")];
         assert_eq!(shown.trim(), asked, "{pnpm}, {yaml}{workspace}");
     }
+}
+
+/// A fresh `package-lock.json` copies what npm copies from a registry
+/// package's manifest, each as declared: a list of licenses, `workspaces`,
+/// `acceptDependencies`, a peer's `{"optional": false}`, a legacy
+/// `engines` array, and `peerDependencies` without a peer named only in
+/// `peerDependenciesMeta`.
+#[test]
+fn a_fresh_package_lock_copies_what_npm_copies_from_a_registry_manifest() {
+    const DECLARED: &str = r#"{
+        "license": [{"type": "BSD", "url": "https://example.com/BSD"}, "MIT"],
+        "workspaces": ["packages/*"],
+        "acceptDependencies": {"peerpkg": "^2.0.0"},
+        "peerDependenciesMeta": {
+            "peerpkg": {"optional": false},
+            "supports-color": {"optional": true}
+        },
+        "engines": ["node >= 0.8.0"],
+        "funding": [{"url": "https://example.com/a"}, "https://example.com/b"],
+        "deprecated": "use another"
+    }"#;
+    let registry = Registry::start(&[
+        Package {
+            spec: "full@1.0.0",
+            peers: &["peerpkg@1.0.0"],
+            source: "module.exports = 'full';",
+            manifest: DECLARED,
+            ..Default::default()
+        },
+        Package {
+            spec: "peerpkg@1.0.0",
+            source: "module.exports = 'peerpkg';",
+            ..Default::default()
+        },
+    ]);
+    let declared: Map<String, Value> = serde_json::from_str(DECLARED).unwrap();
+    for args in [&["install"][..], &["install", "--lockfile-only"]] {
+        let project = registry.project();
+        project.write(
+            "package.json",
+            &json!({
+                "name": "app", "version": "1.0.0",
+                "dependencies": { "full": "1.0.0" },
+                "packageManager": "npm@11.6.2",
+            })
+            .to_string(),
+        );
+        project.nub(args);
+        let locked = std::fs::read_to_string(project.dir.join("package-lock.json")).unwrap();
+        let entry =
+            serde_json::from_str::<Value>(&locked).unwrap()["packages"]["node_modules/full"]
+                .clone();
+        for (key, value) in &declared {
+            assert_eq!(&entry[key], value, "nub {args:?} wrote `{key}`:\n{locked}");
+        }
+        assert_eq!(
+            entry["peerDependencies"],
+            json!({ "peerpkg": "1.0.0" }),
+            "nub {args:?} wrote:\n{locked}"
+        );
+    }
+}
+
+/// npm copies the same fields from a package's manifest into its entry
+/// whatever the package's source: the registry, a URL, a `file:` tarball or a
+/// git repository. An alias adds the package's own `name`, and a bare-path
+/// `bin` keeps that name rather than the alias.
+#[test]
+fn a_fresh_package_lock_copies_the_same_manifest_fields_from_every_source() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "full@1.0.0",
+            peers: &["peerpkg@1.0.0"],
+            meta_peers: &["supports-color"],
+            builds: true,
+            source: "module.exports = 'full';",
+            files: &[("cli.js", "#!/usr/bin/env node\n")],
+            manifest: r#"{
+                "license": "MIT",
+                "engines": {"node": ">=18"},
+                "funding": "https://example.com/fund",
+                "bin": "./cli.js",
+                "os": ["darwin", "linux", "win32"],
+                "cpu": ["arm64", "x64"],
+                "workspaces": ["packages/*"],
+                "acceptDependencies": {"peerpkg": "^2.0.0"},
+                "deprecated": "use another"
+            }"#,
+            ..Default::default()
+        },
+        Package {
+            spec: "peerpkg@1.0.0",
+            source: "module.exports = 'peerpkg';",
+            ..Default::default()
+        },
+    ]);
+    let package = registry.root.join("src").join("full@1.0.0");
+    let git = git_repo_of(&registry, "full@1.0.0");
+    let url = format!("{}full/-/full-1.0.0.tgz", registry.url);
+    let entry = |name: &str, spec: &str| {
+        let project = registry.project();
+        std::fs::copy(package.join("package.tgz"), project.dir.join("full.tgz")).unwrap();
+        project.write(
+            "package.json",
+            &json!({
+                "name": "app", "version": "1.0.0",
+                "dependencies": { name: spec },
+                "packageManager": "npm@11.6.2",
+            })
+            .to_string(),
+        );
+        project.nub(&["install", "--lockfile-only"]);
+        let locked = std::fs::read_to_string(project.dir.join("package-lock.json")).unwrap();
+        let mut entry = serde_json::from_str::<Value>(&locked).unwrap()["packages"]
+            [format!("node_modules/{name}")]
+        .take();
+        let entry = entry.as_object_mut().unwrap();
+        for key in ["resolved", "integrity"] {
+            entry.remove(key);
+        }
+        (entry.clone(), locked)
+    };
+
+    let (registry_entry, locked) = entry("full", "1.0.0");
+    for key in [
+        "license",
+        "engines",
+        "funding",
+        "bin",
+        "os",
+        "cpu",
+        "workspaces",
+        "acceptDependencies",
+        "deprecated",
+        "hasInstallScript",
+        "peerDependencies",
+        "peerDependenciesMeta",
+    ] {
+        assert!(
+            registry_entry.contains_key(key),
+            "the registry entry has no `{key}`:\n{locked}"
+        );
+    }
+    for (source, name, spec) in [
+        ("a URL", "full", url.as_str()),
+        ("a file: tarball", "full", "file:full.tgz"),
+        ("a git repository", "full", git.as_str()),
+        ("an aliased URL", "my-full", url.as_str()),
+        ("an aliased file: tarball", "my-full", "file:full.tgz"),
+        ("an aliased git repository", "my-full", git.as_str()),
+    ] {
+        let (mut got, locked) = entry(name, spec);
+        if name != "full" {
+            assert_eq!(
+                got.remove("name"),
+                Some(json!("full")),
+                "{source} under another name:\n{locked}"
+            );
+        }
+        assert_eq!(
+            got, registry_entry,
+            "{source} has the fields of the same package from the registry:\n{locked}"
+        );
+    }
+}
+
+/// A `git+file:` URL of a repository holding the fixture registry's `spec`.
+fn git_repo_of(registry: &Registry, spec: &str) -> String {
+    let repo = registry
+        .root
+        .join(format!("{}-repo", spec.replace('@', "-")));
+    std::fs::create_dir_all(&repo).unwrap();
+    for file in std::fs::read_dir(registry.root.join("src").join(spec).join("package")).unwrap() {
+        let file = file.unwrap();
+        std::fs::copy(file.path(), repo.join(file.file_name())).unwrap();
+    }
+    for args in [
+        &["init", "-q", "--template="][..],
+        &["add", "-A"],
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "init",
+        ],
+    ] {
+        let status = scratch::command("git")
+            .args(args)
+            .current_dir(&repo)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", registry.root.join("gitconfig"))
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
+    }
+    format!(
+        "git+file:///{}",
+        repo.to_string_lossy()
+            .replace('\\', "/")
+            .trim_start_matches('/')
+    )
 }
 
 /// Bun also reads a workspace's catalogs at the top level of its `package.json`.

@@ -258,7 +258,7 @@ impl OptionalFilter {
         os: &[String],
         cpu: &[String],
         libc: &[String],
-        engines: &BTreeMap<String, String>,
+        engines: &aube_manifest::Engines,
     ) -> bool {
         is_supported(os, cpu, libc, &self.supported)
             && self.node_answer(engines).is_none_or(|(_, met)| met)
@@ -280,7 +280,7 @@ impl OptionalFilter {
     }
 
     /// The Node range a package asks for, and whether the Node here meets it.
-    fn node_answer<'a>(&self, engines: &'a BTreeMap<String, String>) -> Option<(&'a str, bool)> {
+    fn node_answer<'a>(&self, engines: &'a aube_manifest::Engines) -> Option<(&'a str, bool)> {
         let range = engines.get("node")?;
         let node = self.node_version.as_deref()?;
         Some((range, aube_semver::meets_engine(node, range)))
@@ -1219,7 +1219,7 @@ snapshots:
             ]);
             for (name, range) in [("old", "<10"), ("garbage", "not a range")] {
                 let pkg = graph.packages.get_mut(&format!("{name}@1.0.0")).unwrap();
-                pkg.engines.insert("node".to_string(), range.to_string());
+                pkg.engines.insert("node", range);
             }
             graph.packages.get_mut("foreign@1.0.0").unwrap().os = s(&["none"]).into();
             graph.retain_reached();
@@ -1309,7 +1309,7 @@ snapshots:
             let folder = graph.packages.get_mut("folder@1.0.0").unwrap();
             folder.local_source = Some(aube_lockfile::LocalSource::Directory("folder".into()));
             let newer = graph.packages.get_mut("newer@1.0.0").unwrap();
-            newer.engines.insert("node".into(), ">=99".into());
+            newer.engines.insert("node", ">=99");
 
             let supported = SupportedArchitectures {
                 os: s(&["linux"]),

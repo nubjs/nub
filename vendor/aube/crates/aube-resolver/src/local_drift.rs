@@ -173,13 +173,13 @@ fn package_drift(
     overridden: &BTreeSet<String>,
     context: &LocalDependencyContext<'_>,
 ) -> Option<String> {
+    let bundled_dependencies = manifest.bundled_names();
     let LocalManifest {
         version,
         mut dependencies,
         mut optional_dependencies,
         peer_dependencies,
         peer_dependencies_meta,
-        bundled_dependencies,
         ..
     } = manifest;
     apply_local_manifest_rules(
@@ -304,7 +304,7 @@ fn is_peer_types(name: &str, peers: &BTreeMap<String, String>) -> bool {
 fn peer_drift(
     pkg: &LockedPackage,
     declared: &BTreeMap<String, String>,
-    meta: &BTreeMap<String, aube_lockfile::PeerDepMeta>,
+    meta: &BTreeMap<String, aube_registry::PeerDepMeta>,
     overridden: &BTreeSet<String>,
     added: impl Fn(&str) -> bool,
 ) -> Option<String> {

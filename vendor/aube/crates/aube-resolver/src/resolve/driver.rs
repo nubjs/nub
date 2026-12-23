@@ -333,6 +333,9 @@ pub(crate) struct ResolveDriver<'a> {
     /// True when the resolver needs the packument's `time:` map (and
     /// must therefore take the full-packument path).
     needs_time: bool,
+    /// True when packuments come from the full document: `needs_time`, or
+    /// [`Resolver::with_full_metadata`].
+    full_packuments: bool,
 
     packument_fetch_count: u32,
     packument_fetch_time: Duration,
@@ -468,10 +471,11 @@ impl<'a> ResolveDriver<'a> {
             || resolver.minimum_release_age.is_some()
             || resolver.dependency_policy.trust_check.is_some())
             && !resolver.registry_supports_time_field;
+        let full_packuments = needs_time || resolver.full_metadata;
 
         let direct_deps_pending = queue.len();
         let cutoff_pending = resolver.resolution_mode == ResolutionMode::TimeBased;
-        let fetcher = FetchScheduler::new(resolver, shared_semaphore, needs_time);
+        let fetcher = FetchScheduler::new(resolver, shared_semaphore, full_packuments);
 
         let existing_names: FxHashSet<&'a str> = existing
             .map(|g| g.packages.values().map(|p| p.name.as_str()).collect())
@@ -569,6 +573,7 @@ impl<'a> ResolveDriver<'a> {
             direct_deps_pending,
             cutoff_pending,
             needs_time,
+            full_packuments,
             packument_fetch_count: 0,
             packument_fetch_time: Duration::ZERO,
             lockfile_reuse_count: 0,
@@ -1608,7 +1613,7 @@ impl<'a> ResolveDriver<'a> {
                     // matching the other heal arms) and fetch live.
                     self.fetcher.take_primer_seeded(&package);
                     let fetch_start = std::time::Instant::now();
-                    let live = if self.needs_time {
+                    let live = if self.full_packuments {
                         match self.resolver.packument_full_cache_dir.as_ref() {
                             Some(dir) => {
                                 self.resolver
@@ -1646,7 +1651,7 @@ impl<'a> ResolveDriver<'a> {
                     if self.fetcher.take_primer_seeded(&package) =>
                 {
                     let fetch_start = std::time::Instant::now();
-                    let live = if self.needs_time {
+                    let live = if self.full_packuments {
                         match self.resolver.packument_full_cache_dir.as_ref() {
                             Some(dir) => {
                                 self.resolver
@@ -2181,9 +2186,9 @@ impl<'a> ResolveDriver<'a> {
                     tarball_url: tarball_url.clone(),
                     alias_of: task.alias_of(),
                     local_source: None,
-                    os: version_meta.os.iter().cloned().collect(),
-                    cpu: version_meta.cpu.iter().cloned().collect(),
-                    libc: version_meta.libc.iter().cloned().collect(),
+                    os: version_meta.os.clone(),
+                    cpu: version_meta.cpu.clone(),
+                    libc: version_meta.libc.clone(),
                     engines: version_meta.engines.clone(),
                     deprecated: deprecated_msg.clone(),
                     unpacked_size: version_meta.dist.as_ref().and_then(|d| d.unpacked_size),
@@ -2192,18 +2197,13 @@ impl<'a> ResolveDriver<'a> {
                 .await;
         }
 
-        let peer_meta = version_meta.peer_dependencies_meta.iter();
-        let peer_meta = peer_meta.map(|(name, meta)| {
-            let optional = meta.optional;
-            (name.clone(), aube_lockfile::PeerDepMeta { optional })
-        });
         // The chain above all that this package declares.
         let mut child_ancestors = task.ancestors.to_vec();
         child_ancestors.push((task.name.clone(), version.clone()));
         let child_ancestors: Arc<[(String, String)]> = child_ancestors.into();
         let peers = self.listed_peers(
             version_meta.peer_dependencies.clone(),
-            peer_meta.collect(),
+            lockfile_peer_meta(&version_meta.peer_dependencies_meta),
             &version_meta.optional_dependencies,
             &child_ancestors,
             task.real_name.as_deref(),
@@ -2220,16 +2220,14 @@ impl<'a> ResolveDriver<'a> {
         // (from lockfile, skipping this code path) also
         // knows to avoid the sibling symlinks — see the
         // `.dependencies` write-through downstream.
-        let bundled_names: Vec<String> = version_meta
-            .bundled_dependencies
-            .as_ref()
-            .map(|b| {
-                b.names(&version_meta.dependencies)
-                    .into_iter()
-                    .map(String::from)
-                    .collect()
-            })
-            .unwrap_or_default();
+        // A bare-path bin is named after the real registry package, not the
+        // alias: `"h3-v2": "npm:h3@…"` links `h3`.
+        let manifest = manifest_fields(
+            version_meta,
+            task.real_name.as_deref().unwrap_or(&task.name),
+        );
+        let bundled_names: FxHashSet<String> =
+            manifest.bundled_dependencies.iter().cloned().collect();
 
         self.resolved.insert(
             dep_path.clone(),
@@ -2237,21 +2235,12 @@ impl<'a> ResolveDriver<'a> {
                 name: task.name.clone(),
                 version: version.clone(),
                 integrity,
-                dependencies: BTreeMap::new(),
-                optional_dependencies: BTreeMap::new(),
                 peer_dependencies: peers.ranges,
                 peer_dependencies_meta: peers.meta,
                 meta_only_peers: peers.meta_only,
                 dep_path: dep_path.clone(),
-                local_source: None,
-                os: version_meta.os.iter().cloned().collect(),
-                cpu: version_meta.cpu.iter().cloned().collect(),
-                libc: version_meta.libc.iter().cloned().collect(),
-                bundled_dependencies: bundled_names.clone(),
                 tarball_url,
                 registry_git_hosted,
-                // Re-derived by finalize_resolved_graph's named-registry pass.
-                force_tarball_url: false,
                 // `name` is the alias for npm-aliased tasks
                 // (`"h3-v2": "npm:h3@..."` → name = "h3-v2"),
                 // so stash the real registry name here. The
@@ -2260,35 +2249,6 @@ impl<'a> ResolveDriver<'a> {
                 // registry, matching how the npm-lockfile
                 // reader populates this field.
                 alias_of: task.alias_of(),
-                yarn_checksum: None,
-                bun_git_tag: None,
-                version_unrecorded: false,
-                engines: version_meta.engines.clone(),
-                // Rehydrate a string-form bin (`"bin": "cli.js"`)
-                // into `{<package_name>: "cli.js"}` — registry
-                // packuments leave the name off, expecting
-                // consumers to default it to the package name.
-                // Doing it here keeps bun's per-entry meta
-                // byte-identical to bun's own output without
-                // pushing the fixup into every writer.
-                bin: {
-                    let mut m = version_meta.bin.clone();
-                    if let Some(path) = m.remove("") {
-                        // String-form `bin` in a packument
-                        // (`"bin": "cli.js"`) is implicitly
-                        // named after the real registry
-                        // package — not the alias. For an
-                        // aliased dep (`"h3-v2": "npm:h3@…"`)
-                        // the bun writer must emit the bin
-                        // under `h3`, not `h3-v2`, or the
-                        // map drifts against bun's own
-                        // output (and the shim install path
-                        // creates the wrong binary name).
-                        let bin_name = task.real_name.as_deref().unwrap_or(&task.name).to_string();
-                        m.insert(bin_name, path);
-                    }
-                    m
-                },
                 // Declared ranges straight from the packument's
                 // `dependencies` / `optionalDependencies`. Fed
                 // back out by npm / yarn / bun writers so
@@ -2302,41 +2262,12 @@ impl<'a> ResolveDriver<'a> {
                     m
                 },
                 declared_dependencies_known: true,
-                license: version_meta.license.clone(),
-                funding_url: version_meta.funding_url.clone(),
-                optional: false,
-                transitive_peer_dependencies: Vec::new(),
-                // Record the registry's deprecation reason so the
-                // pnpm/aube writers can emit the `deprecated:` field
-                // pnpm keeps on package entries. Stored on the generic
-                // meta map rather than a typed slot to match how bun
-                // round-trips it. Uses the raw packument message, not
-                // `deprecated_msg`: that one is gated by
-                // `allowedDeprecatedVersions`, which only silences the
-                // install warning — pnpm still records the field.
-                extra_meta: version_meta
-                    .deprecated
-                    .as_deref()
-                    .map(|msg| {
-                        BTreeMap::from([(
-                            "deprecated".to_string(),
-                            serde_json::Value::String(msg.to_string()),
-                        )])
-                    })
-                    .unwrap_or_default(),
-                // npm's typed per-entry verbatim flags. `has_install_script`
-                // and `deprecated` come straight off the packument so a
-                // fresh resolve (no prior lockfile) still emits npm's
-                // exact `package-lock.json` shape — closing the round-trip
-                // churn the survey caught on every `nub add`. `inBundle`
-                // and `hasShrinkwrap` aren't recoverable from a packument
-                // (they're placement / tarball-shipped properties), so they
-                // default to false here and survive only when carried in
-                // from a parsed npm lockfile.
-                has_install_script: version_meta.has_install_script,
-                has_shrinkwrap: false,
-                in_bundle: false,
-                deprecated: version_meta.deprecated.clone(),
+                declared_optional: version_meta.optional_dependencies.keys().cloned().collect(),
+                // `force_tarball_url` is re-derived by finalize_resolved_graph's
+                // named-registry pass. `inBundle` and `hasShrinkwrap` are
+                // placement / tarball-shipped properties no packument holds:
+                // they survive only from a parsed npm lockfile.
+                ..manifest
             },
         );
 
@@ -2740,10 +2671,8 @@ impl<'a> ResolveDriver<'a> {
                 }
                 resolve_exec_manifest(&task.name, &local, &self.resolver.project_root).await?
             } else {
-                read_local_manifest(&raw_local, &importer_root).unwrap_or_else(|_| LocalManifest {
-                    version: "0.0.0".to_string(),
-                    ..Default::default()
-                })
+                read_local_manifest(&raw_local, &importer_root)
+                    .unwrap_or_else(|_| LocalManifest::from_package_json(Default::default()))
             };
             // pnpm and bun record a `file:` tarball's checksum, which is what tells a
             // rebuilt one apart.
@@ -2755,25 +2684,24 @@ impl<'a> ResolveDriver<'a> {
             };
             (local, manifest, integrity)
         };
+        let own_name = Some(manifest.name.clone()).filter(|name| !name.is_empty());
+        let fields = manifest_fields(&manifest, own_name.as_deref().unwrap_or(&task.name));
         let LocalManifest {
-            name,
             version: real_version,
             dependencies: mut target_deps,
             optional_dependencies: mut target_optional_deps,
             peer_dependencies,
             peer_dependencies_meta,
-            bundled_dependencies,
-            os,
-            cpu,
-            libc,
-            engines,
-            bin,
+            ..
         } = manifest;
+        let peer_dependencies_meta = lockfile_peer_meta(&peer_dependencies_meta);
+        let (os, cpu, libc) = (&fields.os, &fields.cpu, &fields.libc);
+        let bundled_dependencies = &fields.bundled_dependencies;
         // Same platform rule as a registry package: an optional that
         // cannot run here is dropped (a portable lockfile's accept-all
         // set keeps it for the platforms that can), a required one is
         // installed with a warning.
-        if !is_supported(&os, &cpu, &libc, &self.resolver.supported_architectures) {
+        if !is_supported(os, cpu, libc, &self.resolver.supported_architectures) {
             if task.dep_type == DepType::Optional {
                 tracing::debug!(
                     "skipping optional dep {}@{}: unsupported platform (os={os:?} cpu={cpu:?} libc={libc:?})",
@@ -2805,7 +2733,7 @@ impl<'a> ResolveDriver<'a> {
         // The package keeps its name, as one behind an `npm:` alias does. A
         // `link:` target is no package of this lockfile.
         let alias_of =
-            name.filter(|name| *name != task.name && !matches!(local, LocalSource::Link(_)));
+            own_name.filter(|name| *name != task.name && !matches!(local, LocalSource::Link(_)));
         // Apply `packageExtensions` to non-registry packages too. The
         // registry path applies them to the picked VersionMetadata; git /
         // remote-tarball / directory packages resolve through this path
@@ -2818,13 +2746,14 @@ impl<'a> ResolveDriver<'a> {
             &real_version,
             &mut target_deps,
             &mut target_optional_deps,
-            &bundled_dependencies,
+            bundled_dependencies,
             &self.resolver.dependency_policy.package_extensions,
             &self.resolver.ignored_optional_dependencies,
         );
         let bundled: FxHashSet<String> = bundled_dependencies.iter().cloned().collect();
         // The ranges the manifest declared, which the npm / bun / yarn
         // writers emit on a child entry instead of the resolved pin.
+        let declared_optional: BTreeSet<String> = target_optional_deps.keys().cloned().collect();
         let declared: BTreeMap<String, String> = target_deps
             .iter()
             .chain(target_optional_deps.iter())
@@ -2891,9 +2820,8 @@ impl<'a> ResolveDriver<'a> {
         }
 
         if self.visited.insert(std::sync::Arc::from(dep_path.as_str())) {
-            let os: aube_lockfile::PlatformList = os.into_iter().collect();
-            let cpu: aube_lockfile::PlatformList = cpu.into_iter().collect();
-            let libc: aube_lockfile::PlatformList = libc.into_iter().collect();
+            let (os, cpu, libc) = (fields.os.clone(), fields.cpu.clone(), fields.libc.clone());
+            let engines = fields.engines.clone();
             let revisited = self.resolved.insert(
                 dep_path.clone(),
                 LockedPackage {
@@ -2906,15 +2834,10 @@ impl<'a> ResolveDriver<'a> {
                     peer_dependencies: peers.ranges,
                     peer_dependencies_meta: peers.meta,
                     meta_only_peers: peers.meta_only,
-                    os: os.clone(),
-                    cpu: cpu.clone(),
-                    libc: libc.clone(),
-                    engines: engines.clone(),
-                    bin,
-                    bundled_dependencies,
                     declared_dependencies: declared,
                     declared_dependencies_known: true,
-                    ..Default::default()
+                    declared_optional,
+                    ..fields
                 },
             );
             if let Some(ref tx) = self.resolver.resolved_tx
@@ -3972,10 +3895,13 @@ impl<'a> ResolveDriver<'a> {
                     bin: locked_pkg.bin.clone(),
                     declared_dependencies,
                     declared_dependencies_known: locked_pkg.declared_dependencies_known,
+                    declared_optional: locked_pkg.declared_optional.clone(),
                     license: locked_pkg.license.clone(),
-                    funding_url: locked_pkg.funding_url.clone(),
+                    funding: locked_pkg.funding.clone(),
+                    npm_only: locked_pkg.npm_only.clone(),
                     extra_meta: locked_pkg.extra_meta.clone(),
                     has_install_script: locked_pkg.has_install_script,
+                    has_prepare_script: locked_pkg.has_prepare_script,
                     has_shrinkwrap: locked_pkg.has_shrinkwrap,
                     in_bundle: locked_pkg.in_bundle,
                     deprecated: locked_pkg.deprecated.clone(),
@@ -5413,6 +5339,62 @@ fn attach_integrity_to_git_source(local: &mut LocalSource, integrity: Option<&st
     {
         git.integrity = integrity.map(str::to_string);
     }
+}
+
+/// What a package's lockfile entry takes from its manifest besides the
+/// dependencies and peers, which resolution reads and shapes itself: the
+/// same for a registry version and for a git, tarball or directory
+/// package's `package.json` read as one ([`LocalManifest`]). Every source
+/// builds its package on top of this, so a field cannot reach one kind of
+/// package and miss another. `bin_name` names a bare-path `bin`: the real
+/// package's name, never an alias.
+fn manifest_fields(meta: &aube_registry::VersionMetadata, bin_name: &str) -> LockedPackage {
+    LockedPackage {
+        os: meta.os.clone(),
+        cpu: meta.cpu.clone(),
+        libc: meta.libc.clone(),
+        bundled_dependencies: meta.bundled_names(),
+        engines: meta.engines.clone(),
+        bin: meta.bin.commands(bin_name).into_iter().collect(),
+        license: meta.license.clone(),
+        funding: meta.funding.clone(),
+        npm_only: meta.npm_only.clone(),
+        // The slots a bun.lock read fills, so the bun and pnpm writers copy
+        // the manifest's shape: `deprecated` (the raw message: the
+        // `allowedDeprecatedVersions` gate only silences the install
+        // warning, and pnpm still records it), `bin` as declared, or
+        // `directories.bin` as bun's `binDir` where there is no `bin`.
+        extra_meta: meta
+            .deprecated
+            .as_deref()
+            .map(|msg| ("deprecated", serde_json::Value::String(msg.to_string())))
+            .into_iter()
+            .chain(meta.bin.declared().map(|bin| ("bin", bin)))
+            .chain(
+                meta.bin_dir
+                    .clone()
+                    .filter(|_| meta.bin.is_unset())
+                    .map(|dir| ("binDir", serde_json::Value::String(dir))),
+            )
+            .map(|(key, value)| (key.to_string(), value))
+            .collect(),
+        has_install_script: meta.has_install_script,
+        has_prepare_script: meta.has_prepare_script,
+        deprecated: meta.deprecated.clone(),
+        ..Default::default()
+    }
+}
+
+/// A registry `peerDependenciesMeta` in the lockfile's type.
+fn lockfile_peer_meta(
+    meta: &BTreeMap<String, aube_registry::PeerDepMeta>,
+) -> BTreeMap<String, aube_lockfile::PeerDepMeta> {
+    meta.iter()
+        .map(|(name, meta)| {
+            let optional = meta.optional;
+            (name.clone(), aube_lockfile::PeerDepMeta { optional })
+        })
+        .collect()
 }
 
 /// `picked_owned` as the `readPackage` hook returns it, when one is set.

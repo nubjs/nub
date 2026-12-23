@@ -1,4 +1,5 @@
 use crate::{DepType, DirectDep, Error, LocalSource, LockedPackage, LockfileGraph, UnlinkedMember};
+use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -408,17 +409,27 @@ fn build_graph(
                 peer_dependencies_meta,
                 dep_path,
                 local_source,
-                os: package_entry.os.iter().cloned().collect(),
-                cpu: package_entry.cpu.iter().cloned().collect(),
-                libc: package_entry.libc.iter().cloned().collect(),
+                os: package_entry.os.clone(),
+                cpu: package_entry.cpu.clone(),
+                libc: package_entry.libc.clone(),
                 alias_of,
                 tarball_url,
                 declared_dependencies: declared,
                 declared_dependencies_known: true,
+                declared_optional: package_entry
+                    .optional_dependencies
+                    .keys()
+                    .cloned()
+                    .collect(),
                 engines: package_entry.engines.clone(),
                 bin: package_entry.bin.clone(),
-                license: package_entry.license.as_ref().and_then(|l| l.value.clone()),
-                funding_url: package_entry.funding.as_ref().and_then(|f| f.url.clone()),
+                license: package_entry.license.clone(),
+                funding: package_entry.funding.clone(),
+                npm_only: aube_manifest::NpmOnly::from_manifest(|key| match key {
+                    "acceptDependencies" => package_entry.accept_dependencies.as_ref(),
+                    "workspaces" => package_entry.workspaces.as_ref(),
+                    _ => None,
+                }),
                 has_install_script: package_entry.has_install_script,
                 has_shrinkwrap: package_entry.has_shrinkwrap,
                 in_bundle: package_entry.in_bundle,
@@ -803,9 +814,13 @@ pub fn unlinked_members(path: &Path) -> Result<BTreeSet<UnlinkedMember>, Error> 
 /// The patterns of the workspace's members, from the lockfile's own copy of them
 /// where it has one.
 fn member_patterns(raw: &RawNpmLockfile, manifest: &aube_manifest::PackageJson) -> Vec<String> {
-    raw.packages
+    let recorded = raw
+        .packages
         .get("")
         .and_then(|root| root.workspaces.as_ref())
+        .and_then(|declared| aube_manifest::Workspaces::deserialize(declared).ok());
+    recorded
+        .as_ref()
         .or(manifest.workspaces.as_ref())
         .map(|workspaces| workspaces.patterns().to_vec())
         .unwrap_or_default()

@@ -48,15 +48,12 @@ pub(crate) const EXTRA_PRESERVE_TARBALL_URL: &str = "__aube_preserve_tarball_url
 
 use aube_util::overrides::OverrideMap;
 use aube_util::pkg::PlainRanges;
-use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Most npm packages declare zero or one entry in `os`, `cpu`,
-/// `libc`. Two inline `SmallVec` slots cover empty on construction
-/// (zero heap alloc) and one-entry push (still zero heap) for ~99%
-/// of lockfile entries.
-pub type PlatformList = SmallVec<[String; 2]>;
+/// A package's `os`, `cpu` or `libc`: the string entries a platform check
+/// reads, and the declared value npm's lockfile copies.
+pub type PlatformList = aube_manifest::Platform;
 
 /// Represents a resolved dependency graph from any lockfile format.
 #[derive(Debug, Clone, Default)]
@@ -783,10 +780,9 @@ pub struct LockedPackage {
     /// resolved from an npm registry, where `integrity` is the full
     /// record of where the bits came from.
     pub local_source: Option<LocalSource>,
-    /// `os` / `cpu` / `libc` arrays from the package's manifest. Used
-    /// by the resolver to filter optional deps that can't run on the
-    /// current (or user-overridden) platform. Empty arrays mean no
-    /// constraint.
+    /// `os` / `cpu` / `libc` from the package's manifest. Used by the
+    /// resolver to filter optional deps that can't run on the current
+    /// (or user-overridden) platform. Empty lists mean no constraint.
     pub os: PlatformList,
     pub cpu: PlatformList,
     pub libc: PlatformList,
@@ -863,11 +859,10 @@ pub struct LockedPackage {
     /// meant. An address there has no credentials, since versions are printed
     /// and saved: [`Self::local_source`] has the whole one.
     pub version_unrecorded: bool,
-    /// `engines:` from the package's manifest, round-tripped through
-    /// the lockfile so pnpm-style writers can emit the same flow-form
-    /// `engines: {node: '>=8'}` line pnpm writes. Empty map means
-    /// "no engines declared" — the writer skips the field entirely.
-    pub engines: BTreeMap<String, String>,
+    /// `engines:` from the package's manifest, as declared: npm's lockfile
+    /// copies it verbatim, a legacy array included, and pnpm's writes the
+    /// string ranges of the object form (`engines: {node: '>=8'}`).
+    pub engines: aube_manifest::Engines,
     /// `bin:` map from the package's manifest, normalized to
     /// `name → path`. An empty map means "no bins declared".
     ///
@@ -901,16 +896,23 @@ pub struct LockedPackage {
     /// that drop a peer-only edge need it to tell a package that declares
     /// no dependencies from one whose declarations were never recorded.
     pub declared_dependencies_known: bool,
-    /// Package's `license` field, collapsed to the simple string
-    /// form. Round-tripped so npm's lockfile keeps its per-entry
-    /// `"license": "MIT"` line; pnpm / yarn / bun don't record
-    /// licenses and leave this `None` on parse.
-    pub license: Option<String>,
-    /// Package's funding URL, extracted from whatever shape the
-    /// manifest's `funding:` field took (string / object / array).
-    /// Round-tripped so npm's lockfile keeps its per-entry
-    /// `"funding": {"url": "…"}` block.
-    pub funding_url: Option<String>,
+    /// The names in [`Self::declared_dependencies`] the package declares
+    /// under `optionalDependencies`. An edge says which section a resolved
+    /// dependency came from; npm needs it too for one no edge reaches, a
+    /// bundled one.
+    pub declared_optional: BTreeSet<String>,
+    /// Package's `license` as npm's lockfile records it (an old
+    /// `{type, url}` object becomes its `type`; a list of licenses is kept
+    /// whole), with [`aube_manifest::License::summary`] for reports. pnpm /
+    /// yarn / bun don't record licenses and leave it unset on parse.
+    pub license: aube_manifest::License,
+    /// Package's `funding:` as npm's lockfile records it (a URL string
+    /// becomes `{url: …}`; an object or an array of sponsors is kept
+    /// whole). Only npm's lockfile carries it.
+    pub funding: aube_manifest::Funding,
+    /// What only npm's lockfile records of the package's manifest
+    /// (`workspaces`, `acceptDependencies`), as declared.
+    pub npm_only: aube_manifest::NpmOnly,
     /// pnpm `snapshots:` `optional: true` flag, marking a package
     /// reachable only through optional edges (typically platform-
     /// specific binaries like `@reflink/reflink-darwin-arm64`). pnpm
@@ -936,12 +938,13 @@ pub struct LockedPackage {
     /// back on the package-entry meta object, pnpm / yarn / npm
     /// currently ignore them.
     pub extra_meta: BTreeMap<String, serde_json::Value>,
-    /// npm `hasInstallScript: true` — set when the package declares an
-    /// install / preinstall / postinstall script. npm writes it on
-    /// every such entry; round-tripped verbatim so a parse → re-emit
-    /// cycle keeps it. `false` outside the npm parse/write path (other
-    /// formats don't record it).
+    /// The package declares a `preinstall`, `install` or `postinstall`
+    /// script, or its registry says it has one (`hasInstallScript`). npm's
+    /// and bun's lockfiles record it; pnpm's does not.
     pub has_install_script: bool,
+    /// A non-registry package declares a `prepare`-family script, which
+    /// bun's lockfile also records as `hasInstallScript`.
+    pub has_prepare_script: bool,
     /// npm `hasShrinkwrap: true` — set when the package ships its own
     /// `npm-shrinkwrap.json`. Verbatim round-trip; `false` elsewhere.
     pub has_shrinkwrap: bool,
@@ -1166,16 +1169,19 @@ mod locked_package_tests {
             yarn_checksum: None,
             bun_git_tag: None,
             version_unrecorded: false,
-            engines: BTreeMap::new(),
+            engines: Default::default(),
             bin: BTreeMap::new(),
             declared_dependencies: BTreeMap::new(),
             declared_dependencies_known: false,
-            license: None,
-            funding_url: None,
+            declared_optional: BTreeSet::new(),
+            license: Default::default(),
+            npm_only: Default::default(),
+            funding: Default::default(),
             optional: false,
             transitive_peer_dependencies: Vec::new(),
             extra_meta: BTreeMap::new(),
             has_install_script: false,
+            has_prepare_script: false,
             has_shrinkwrap: false,
             in_bundle: false,
             deprecated: None,
@@ -2393,33 +2399,37 @@ impl LockfileGraph {
     }
 
     /// Overlay per-package metadata fields from `prior` onto `self`
-    /// for every `(name, version)` that survives in both graphs.
-    /// Carries forward only fields the abbreviated packument (npm
-    /// corgi) doesn't ship — `license`, `funding_url`, and the
-    /// bun-format `configVersion` — so a fresh re-resolve against
-    /// the same spec set doesn't lose them.
+    /// for every package that survives in both graphs.
+    /// Carries forward fields a fresh resolve may not have — `license`,
+    /// `funding` and the `NpmOnly` fields, which the abbreviated packument
+    /// (npm corgi) doesn't ship, and the bun-format `configVersion` — so a
+    /// re-resolve against the same spec set doesn't lose them.
     ///
     /// Keyed by canonical `name@version`, so a peer-context rewrite
-    /// between the old and new graph still lines up. `self`'s own
-    /// values win when set (fresh registry data is authoritative);
-    /// `prior`'s fill in only the `None` / empty slots. Safe to call
-    /// on any pair of graphs — parsing the old lockfile is the
-    /// caller's concern.
+    /// between the old and new graph still lines up. Another package
+    /// under that key ([`LockedPackage::is_same_package`]) gets nothing.
+    /// `self`'s own values win when set (fresh registry data is
+    /// authoritative); `prior`'s fill in only the `None` / empty slots.
+    /// Safe to call on any pair of graphs — parsing the old lockfile is
+    /// the caller's concern.
     pub fn overlay_metadata_from(&mut self, prior: &LockfileGraph) {
         // Build a canonical `name@version → prior pkg` lookup once so
         // repeated peer-context variants in `self.packages` all hit
         // the same prior entry.
         let prior_index = build_canonical_map(prior);
         for pkg in self.packages.values_mut() {
-            let key = pkg.source_key();
-            let Some(prior_pkg) = prior_index.get(&key) else {
+            let prior_pkg = prior_index.get(&pkg.source_key());
+            let Some(prior_pkg) = prior_pkg.filter(|prior| pkg.is_same_package(prior)) else {
                 continue;
             };
-            if pkg.license.is_none() && prior_pkg.license.is_some() {
+            if pkg.license.is_unset() && !prior_pkg.license.is_unset() {
                 pkg.license = prior_pkg.license.clone();
             }
-            if pkg.funding_url.is_none() && prior_pkg.funding_url.is_some() {
-                pkg.funding_url = prior_pkg.funding_url.clone();
+            if pkg.funding.is_unset() && !prior_pkg.funding.is_unset() {
+                pkg.funding = prior_pkg.funding.clone();
+            }
+            if pkg.npm_only.is_unset() && !prior_pkg.npm_only.is_unset() {
+                pkg.npm_only = prior_pkg.npm_only.clone();
             }
             // Per-entry extras (`deprecated`, `optionalPeers`,
             // format-specific fields bun/npm/yarn wrote into the

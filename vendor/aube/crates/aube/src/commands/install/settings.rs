@@ -1522,6 +1522,10 @@ pub(crate) fn configure_resolver(
         .with_git_shallow_hosts(git_shallow_hosts)
         .with_npm_links(links_file_directories(target_lockfile_kind))
         .with_linked_paths(links_bare_directories(target_lockfile_kind))
+        .with_full_metadata(matches!(
+            target_lockfile_kind,
+            Some(aube_lockfile::LockfileKind::Npm | aube_lockfile::LockfileKind::NpmShrinkwrap)
+        ))
         .with_highest_locked_version(
             target_lockfile_kind
                 .is_some_and(aube_lockfile::LockfileKind::reuses_highest_locked_version),

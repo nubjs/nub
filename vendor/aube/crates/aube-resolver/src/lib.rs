@@ -341,6 +341,8 @@ pub struct Resolver {
     /// active, since the abbreviated path is already the only one
     /// running.
     registry_supports_time_field: bool,
+    /// See [`Resolver::with_full_metadata`].
+    full_metadata: bool,
     /// Use the bundled metadata primer even when the configured
     /// registry is not npmjs.org. Intended for npm-compatible mirrors
     /// and controlled benchmarks; tarball URLs are rewritten to the

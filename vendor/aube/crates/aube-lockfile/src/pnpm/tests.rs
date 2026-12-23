@@ -348,8 +348,12 @@ snapshots:
     );
 }
 
+/// pnpm copies `os`, `cpu` and `libc` from a package as declared, so
+/// `os: linux` stays a string and napi-rs's `libc: [null]` is kept; a
+/// rewrite writes them back that way, while platform checks read the string
+/// entries.
 #[test]
-fn parse_package_platform_fields_accept_scalar_strings() {
+fn package_platform_fields_keep_their_declared_shape_through_a_rewrite() {
     let dir = tempfile::tempdir().unwrap();
     let lockfile_path = dir.path().join("pnpm-lock.yaml");
     std::fs::write(
@@ -360,11 +364,20 @@ lockfileVersion: '9.0'
 importers:
   .:
     dependencies:
+      binding-win32:
+        specifier: 1.0.0
+        version: 1.0.0
       sass-embedded-linux-arm64:
         specifier: 1.99.0
         version: 1.99.0
 
 packages:
+  binding-win32@1.0.0:
+    resolution: {integrity: sha512-binding}
+    cpu: [x64]
+    os: [win32]
+    libc: [null]
+
   sass-embedded-linux-arm64@1.99.0:
     resolution: {integrity: sha512-native}
     engines: {node: '>=14.0.0'}
@@ -373,19 +386,46 @@ packages:
     libc: glibc
 
 snapshots:
+  binding-win32@1.0.0: {}
   sass-embedded-linux-arm64@1.99.0: {}
 "#,
     )
     .unwrap();
 
     let graph = parse(&lockfile_path).unwrap();
-    let pkg = graph
-        .packages
-        .get("sass-embedded-linux-arm64@1.99.0")
-        .unwrap();
-    assert_eq!(pkg.os.as_slice(), &["linux".to_string()]);
-    assert_eq!(pkg.cpu.as_slice(), &["arm64".to_string()]);
-    assert_eq!(pkg.libc.as_slice(), &["glibc".to_string()]);
+    let sass = &graph.packages["sass-embedded-linux-arm64@1.99.0"];
+    assert_eq!(sass.os.as_slice(), ["linux"]);
+    assert_eq!(sass.cpu.as_slice(), ["arm64"]);
+    assert_eq!(sass.libc.as_slice(), ["glibc"]);
+    let binding = &graph.packages["binding-win32@1.0.0"];
+    assert!(binding.libc.is_empty(), "{:?}", binding.libc);
+
+    let manifest = PackageJson {
+        name: Some("root".to_string()),
+        version: Some("0.0.0".to_string()),
+        dependencies: [
+            ("binding-win32".to_string(), "1.0.0".to_string()),
+            (
+                "sass-embedded-linux-arm64".to_string(),
+                "1.99.0".to_string(),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+        ..PackageJson::default()
+    };
+    let out_path = dir.path().join("round-trip.yaml");
+    write(&out_path, &graph, &manifest).unwrap();
+    let written = std::fs::read_to_string(&out_path).unwrap();
+    for expected in [
+        "    cpu: arm64\n    os: linux\n    libc: glibc\n",
+        "    cpu: [x64]\n    os: [win32]\n    libc: [null]\n",
+    ] {
+        assert!(
+            written.contains(expected),
+            "missing {expected:?} in:\n{written}"
+        );
+    }
 }
 
 #[test]
@@ -431,13 +471,15 @@ snapshots:
     assert!(
         graph.packages["cordova-plugin-inappbrowser@6.0.0"]
             .engines
-            .is_empty(),
+            .iter()
+            .next()
+            .is_none(),
         "nested cordovaDependencies map must be dropped from engines"
     );
     // ...while an ordinary string-valued engines map is preserved intact.
     assert_eq!(
         graph.packages["lodash@4.17.21"].engines.get("node"),
-        Some(&">=8".to_string()),
+        Some(">=8"),
     );
 }
 
@@ -2372,27 +2414,22 @@ fn engines_star_values_are_dropped_like_pnpm() {
     // Round-trip: the fully-dropped entry stays empty, survivors reparse.
     let reparsed = parse(&out).unwrap();
     assert!(
-        reparsed.packages["starnode@1.0.0"].engines.is_empty(),
+        reparsed.packages["starnode@1.0.0"].engines.is_unset(),
         "starnode must round-trip with no engines"
     );
     assert_eq!(
-        reparsed.packages["starplusnpm@1.0.0"]
-            .engines
-            .get("npm")
-            .map(String::as_str),
+        reparsed.packages["starplusnpm@1.0.0"].engines.get("npm"),
         Some(">=6")
     );
     assert!(
-        !reparsed.packages["starplusnpm@1.0.0"]
+        reparsed.packages["starplusnpm@1.0.0"]
             .engines
-            .contains_key("node"),
+            .get("node")
+            .is_none(),
         "node:'*' must not come back on reparse"
     );
     assert_eq!(
-        reparsed.packages["arrayform@1.0.0"]
-            .engines
-            .get("0")
-            .map(String::as_str),
+        reparsed.packages["arrayform@1.0.0"].engines.get("0"),
         Some("node >=0.6.0")
     );
 }
@@ -2409,10 +2446,12 @@ fn text_that_looks_like_yaml_survives_a_write() {
         version: "5.3.6".to_string(),
         integrity: Some("sha512-terser".to_string()),
         dep_path: dep_path.clone(),
-        engines: BTreeMap::from([
-            ("node".to_string(), "^10.0.0,^11.0.0,>=14.0.0".to_string()),
-            ("npm".to_string(), "6.x, 7.x || [8]".to_string()),
-        ]),
+        engines: [
+            ("node", "^10.0.0,^11.0.0,>=14.0.0"),
+            ("npm", "6.x, 7.x || [8]"),
+        ]
+        .into_iter()
+        .collect(),
         os: ["linux, darwin".to_string()].into_iter().collect(),
         extra_meta: BTreeMap::from([("deprecated".to_string(), deprecated.into())]),
         ..Default::default()
