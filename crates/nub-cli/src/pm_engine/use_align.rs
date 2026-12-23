@@ -8,12 +8,12 @@
 //! rather than delete-and-regenerating.
 //!
 //! The yarn asterisk: `use yarn` converts only to *classic* (v1) yarn.lock,
-//! the writer proven against real yarn. A Berry yarn.lock under a classic pin,
-//! another manager's lockfile under a Berry pin, or a graph with a range npm or
-//! yarn v1 can't read, is refused before any write — a pin-only half-switch would
-//! leave the declaration and the artifacts disagreeing. So is a switch to npm,
-//! yarn v1 or bun of a graph with a directory inside a git repository, which none
-//! of them can install.
+//! the writer proven against real yarn. A Berry yarn.lock under a classic pin, or
+//! another manager's lockfile under a Berry pin, is refused before any write — a
+//! pin-only half-switch would leave the declaration and the artifacts disagreeing.
+//! So is a switch to npm, yarn v1 or bun of a graph with a directory inside a git
+//! repository, which none of them can install, and one to npm or yarn v1 of
+//! [a project they can't read](refuse_unreadable_project).
 
 use std::path::{Path, PathBuf};
 
@@ -259,21 +259,18 @@ fn plan_alignment(root: &Path, target: &str, berry: bool) -> Result<AlignPlan> {
     })
 }
 
-/// The ranges in the projects of `graph` that `target`, npm or yarn v1, can't read:
-/// `workspace:*`, `catalog:` and `npm:^1.0.0`, each with its file and field. Neither fails on one it
-/// never looks at. For yarn v1 that is any peer; for npm, a root dependency that names
-/// a project, which it links whatever the range says.
-fn unreadable_ranges(root: &Path, target: &str, graph: &LockfileGraph) -> Vec<String> {
-    let projects: Vec<_> = graph
-        .importers
-        .keys()
-        .filter_map(|project| {
-            let file = match project.as_str() {
-                "." => "package.json".to_string(),
-                dir => format!("{dir}/package.json"),
-            };
-            let manifest = aube_manifest::PackageJson::from_path(&root.join(&file)).ok()?;
-            Some((file, manifest))
+/// The ranges in the project at `root` and in those it `listed` that `target`, npm or
+/// yarn v1, can't read: `workspace:*`, `catalog:` and `npm:^1.0.0`, each with its file
+/// and field. Neither fails on one it never looks at. For yarn v1 that is any peer; for
+/// npm, a root dependency that names a project, which it links whatever the range says.
+fn unreadable_ranges(root: &Path, target: &str, listed: &[PathBuf]) -> Vec<String> {
+    let members = listed.iter().filter(|dir| *dir != root);
+    let projects: Vec<_> = std::iter::once(root)
+        .chain(members.map(PathBuf::as_path))
+        .filter_map(|dir| {
+            let path = dir.join("package.json");
+            let manifest = aube_manifest::PackageJson::from_path(&path).ok()?;
+            Some((shown(root, &path), manifest))
         })
         .collect();
     let is_project = |name: &str| {
@@ -396,6 +393,11 @@ impl Alignment {
             AlignPlan::Convert { from_kind, .. } => Some(from_kind),
             _ => None,
         }
+    }
+
+    /// Whether the target already has its lockfile here.
+    pub(crate) fn keeps(&self) -> bool {
+        matches!(self.plan, AlignPlan::Keep { .. })
     }
 
     /// Whether a lockfile gets what the target reads from the project's config.
@@ -560,10 +562,8 @@ fn git_directory_package(graph: &LockfileGraph) -> Option<String> {
 
 /// Reject a conversion for a package manager that can't install `graph`, before the
 /// manifest is touched. npm, yarn and bun can't install a [`git_directory_package`].
-/// And npm and yarn v1 know neither `workspace:` nor `catalog:`, and no `npm:` without
-/// a package's name: npm fails, and yarn v1 installs only as long as nothing has to be
-/// resolved. No target gets a repository's root for a dependency that asks for a
-/// package in it by its workspace name.
+/// No target gets a repository's root for a dependency that asks for a package in it by
+/// its workspace name.
 fn refuse_unconvertible(root: &Path, target: &str, graph: &LockfileGraph) -> Result<()> {
     aube_resolver::refuse_locked_git_workspace_names(graph, root)?;
     if !matches!(target, "pnpm" | "nub")
@@ -576,15 +576,28 @@ fn refuse_unconvertible(root: &Path, target: &str, graph: &LockfileGraph) -> Res
              manager: nub pm use pnpm | nub."
         );
     }
+    Ok(())
+}
+
+/// Reject npm or yarn v1 for a project at `root` that it can't install, lockfile or not,
+/// before the manifest is touched. Neither knows `workspace:` or `catalog:`, nor `npm:`
+/// without a package's name: npm fails, and yarn v1 installs only as long as nothing has
+/// to be resolved. And yarn v1 [has its own idea](refuse_for_yarn_1) of a workspace.
+pub(crate) fn refuse_unreadable_project(root: &Path, target: &str) -> Result<()> {
     let manager = match target {
         "npm" => "npm",
         "yarn" => "yarn v1",
         _ => return Ok(()),
     };
+    let listed = aube_workspace::find_workspace_packages(root)
+        .map_err(|e| anyhow::anyhow!("{}", super::present::rewrite(&e.to_string())))?;
     const SHOWN: usize = 20;
-    let ranges = unreadable_ranges(root, target, graph);
+    let ranges = unreadable_ranges(root, target, &listed);
     if ranges.is_empty() {
-        return Ok(());
+        return match target {
+            "yarn" => refuse_for_yarn_1(root, &listed),
+            _ => Ok(()),
+        };
     }
     let mut list = ranges[..ranges.len().min(SHOWN)].join("\n  ");
     if ranges.len() > SHOWN {
@@ -595,6 +608,45 @@ fn refuse_unconvertible(root: &Path, target: &str, graph: &LockfileGraph) -> Res
          Replace them with version ranges before `nub pm use {target}`, or pick another \
          manager: nub pm use pnpm | bun | nub."
     )
+}
+
+/// Reject yarn v1 for the workspace at `root` with the projects `listed`, where it would
+/// install none of them, or others too. It takes a workspace only in a private root, and
+/// reads no `!` pattern: what one leaves out it installs without a lockfile entry,
+/// `--frozen-lockfile` included.
+fn refuse_for_yarn_1(root: &Path, listed: &[PathBuf]) -> Result<()> {
+    const OTHERS: &str =
+        "before `nub pm use yarn`, or pick another manager: nub pm use npm | pnpm | bun | nub.";
+    let engine = |e: String| anyhow::anyhow!("{}", super::present::rewrite(&e));
+    let patterns =
+        aube_manifest::workspace::workspace_patterns(root).map_err(|e| engine(e.to_string()))?;
+    if patterns.iter().all(|it| matches!(it.as_str(), "." | "./")) {
+        return Ok(());
+    }
+    let manifest = aube_manifest::PackageJson::from_path(&root.join("package.json"))
+        .map_err(|e| engine(e.to_string()))?;
+    if manifest.extra.get("private") != Some(&true.into()) {
+        bail!(
+            "yarn v1 refuses a workspace whose root is not private. Add \"private\": true to \
+             package.json {OTHERS}"
+        );
+    }
+    let read = aube_manifest::workspace::yarn_1_patterns(&patterns);
+    let read = aube_workspace::packages_matching(root, &read, Default::default())
+        .map_err(|e| engine(e.to_string()))?;
+    let more: Vec<_> = read
+        .iter()
+        .filter(|dir| !listed.contains(dir))
+        .map(|dir| shown(root, dir))
+        .collect();
+    if !more.is_empty() {
+        bail!(
+            "yarn v1 ignores workspace patterns that start with `!`, so it would install these \
+             folders as projects too: {}. List the projects without such a pattern {OTHERS}",
+            more.join(", ")
+        );
+    }
+    Ok(())
 }
 
 /// Whether `path` is pnpm's lockfile, or Nub's, and has nothing about the project
@@ -1014,12 +1066,6 @@ mod tests {
             }
             assert!(dir.join("c/pnpm-lock.yaml").is_file(), "{target}");
         }
-        // What yarn 1 can't read counts wherever it is written down.
-        let Err(err) = Alignment::plan(&dir, "yarn", false) else {
-            panic!("`a` uses the `workspace:` protocol");
-        };
-        let named = "a/package.json: dependencies.b (workspace:*)";
-        assert!(err.to_string().contains(named), "{err}");
     }
 
     #[test]
@@ -1177,16 +1223,10 @@ mod tests {
 
     #[test]
     fn a_range_the_target_cannot_read_is_refused_before_touching_the_manifest() {
-        let lockfile = "lockfileVersion: '9.0'\n\nimporters:\n\n  .: {}\n\n  packages/a:\n    \
-                        dependencies:\n      b:\n        specifier: workspace:*\n        \
-                        version: link:../b\n\n  packages/b: {}\n";
-        let files = [
-            (
-                "package.json",
-                r#"{"private":true,"devDependencies":{"b":"workspace:*","c":"catalog:old"}}"#,
-            ),
-            ("pnpm-lock.yaml", lockfile),
-        ];
+        let files = [(
+            "package.json",
+            r#"{"workspaces":["packages/*"],"devDependencies":{"b":"workspace:*","c":"catalog:old"}}"#,
+        )];
         let dir = root("unreadable-range", &files);
         for (project, manifest) in [
             (
@@ -1207,13 +1247,34 @@ mod tests {
             ("npm", [catalog, member, peer]),
             ("yarn", [linked, catalog, member]),
         ] {
-            let Err(err) = Alignment::plan(&dir, target, false) else {
-                panic!("{target} can't read them");
-            };
+            let err = refuse_unreadable_project(&dir, target).unwrap_err();
             let listed = format!(":\n  {}\nReplace", listed.join("\n  "));
             assert!(err.to_string().contains(&listed), "{target}: {err}");
         }
-        assert!(Alignment::plan(&dir, "bun", false).is_ok());
+        assert!(refuse_unreadable_project(&dir, "bun").is_ok());
+    }
+
+    #[test]
+    fn yarn_1_is_refused_where_it_reads_another_workspace() {
+        for (list, private, expected) in [
+            (r#"["packages/*","!packages/b"]"#, true, "too: packages/b."),
+            (r#"["packages/*","!**/test/**"]"#, true, ""),
+            (r#"["packages/*"]"#, false, r#""private": true"#),
+            (r#"["."]"#, false, ""),
+        ] {
+            let manifest = format!(r#"{{"private":{private},"workspaces":{list}}}"#);
+            let dir = root("yarn-1-workspace", &[("package.json", &manifest)]);
+            for name in ["packages/a", "packages/b"] {
+                std::fs::create_dir_all(dir.join(name)).unwrap();
+                std::fs::write(dir.join(name).join("package.json"), "{}").unwrap();
+            }
+            let told = refuse_unreadable_project(&dir, "yarn").map_err(|err| err.to_string());
+            match expected {
+                "" => assert_eq!(told, Ok(()), "{list}"),
+                _ => assert!(told.unwrap_err().contains(expected), "{list}"),
+            }
+            assert!(refuse_unreadable_project(&dir, "npm").is_ok(), "{list}");
+        }
     }
 
     #[test]

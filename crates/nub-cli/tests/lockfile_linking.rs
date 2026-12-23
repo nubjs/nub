@@ -5764,6 +5764,62 @@ fn a_lockfile_converted_from_pnpm_lists_what_each_package_declares() {
     }
 }
 
+/// A workspace the new package manager can't install is refused before anything is
+/// written, a project that has no lockfile yet included.
+#[test]
+fn a_switch_that_could_not_be_installed_changes_nothing() {
+    let package = |spec| Package {
+        spec,
+        runs: true,
+        ..Package::default()
+    };
+    let registry = Registry::start(&[package("npm@11.21.3"), package("yarn@1.22.22")]);
+    for (target, list, private, range, told) in [
+        (
+            "npm@11.21.3",
+            "'packages/*'",
+            true,
+            "workspace:*",
+            "dependencies.b (workspace:*)",
+        ),
+        (
+            "yarn@1.22.22",
+            "'packages/*'",
+            false,
+            "1.0.0",
+            "\"private\": true",
+        ),
+        (
+            "yarn@1.22.22",
+            "'packages/*', '!packages/c'",
+            true,
+            "1.0.0",
+            "too: packages/c.",
+        ),
+    ] {
+        let members = [
+            ("a", json!({ "dependencies": { "b": range } })),
+            ("b", json!({})),
+            ("c", json!({})),
+        ];
+        let project = registry.workspace("pnpm@11.29.1", &json!({ "private": private }), &members);
+        project.write("pnpm-workspace.yaml", &format!("packages: [{list}]\n"));
+        let files = || {
+            let mut names: Vec<_> = std::fs::read_dir(&project.dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            names.sort();
+            let written = ["package.json", "pnpm-workspace.yaml"].map(|name| project.read(name));
+            (names, written)
+        };
+        let before = files();
+        let said = project.nub_fails(&["pm", "use", target]);
+        assert!(said.contains(told), "{target}: {said}");
+        assert_eq!(files(), before, "{target}: {told}");
+    }
+}
+
 /// With `sharedWorkspaceLockfile: false` pnpm keeps a lockfile per project, and the
 /// root's lists the root alone. npm and Yarn have one for all of them, and find them
 /// in `package.json`, where pnpm looks for none.
