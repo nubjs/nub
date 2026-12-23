@@ -3119,13 +3119,16 @@ impl<'a> ResolveDriver<'a> {
             } else {
                 &task.ancestors[..]
             };
-            let (picked, below) = self.resolver.override_selection.enter(
+            let parent = task.parent.as_ref().and_then(|p| self.resolved.get(p));
+            let real_name = parent.and_then(|parent| parent.alias_of.as_deref());
+            let selection = self.resolver.override_selection;
+            let (picked, below) = selection.enter(
                 &self.resolver.override_rules,
                 &task.name,
                 &task.range,
                 range,
                 Above {
-                    parents: ancestors,
+                    parents: &selection.named_parents(ancestors, real_name),
                     blocks: &task.blocks,
                 },
             );
@@ -3561,8 +3564,10 @@ impl<'a> ResolveDriver<'a> {
         let unlocked = self
             .unlocked_edges(task, locked_pkg, &child_ancestors)
             .await?;
+        let selection = self.resolver.override_selection;
+        let parents = selection.named_parents(&child_ancestors, locked_pkg.alias_of.as_deref());
         let above = Above {
-            parents: &child_ancestors,
+            parents: &parents,
             blocks: &task.blocks,
         };
         let Some(edges) = self.reused_edges(locked_pkg, above, &unlocked) else {

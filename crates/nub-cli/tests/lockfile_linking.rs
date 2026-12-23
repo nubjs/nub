@@ -4693,6 +4693,159 @@ fn a_bun_dependency_repeated_in_another_section_installs_under_buns_range() {
     project.nub(&["install", "--frozen-lockfile"]);
 }
 
+/// Bun 1.4 and later apply an override to the dependencies of one parent, or to
+/// one range, and nest it in `bun.lock`. An older one applies it to nothing and
+/// fails on a nested lockfile. Both record the catalogs and an override's reference
+/// to one as `package.json` has them, and a command that changes nothing leaves the
+/// file alone.
+#[test]
+fn a_bun_override_with_a_parent_or_a_range_applies_and_is_recorded_as_buns() {
+    let child = |spec| Package {
+        spec,
+        source: "module.exports = require('./package.json').version",
+        ..Default::default()
+    };
+    let parent = |spec| Package {
+        spec,
+        dependencies: &["child@1.0.0"],
+        source: "module.exports = require('child')",
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        child("child@1.0.0"),
+        child("child@2.0.0"),
+        child("child@3.0.0"),
+        parent("one@1.0.0"),
+        parent("two@1.0.0"),
+    ]);
+    let catalogs = r#"  "catalog": {
+    "child": "3.0.0",
+  },
+  "catalogs": {
+    "default": {
+      "unused": "1.0.0",
+    },
+  },
+"#;
+    let nested = r#"  "overrides": {
+    "child@1.0.0": {
+      ".": "catalog:",
+    },
+    "one": {
+      "child": "2.0.0",
+    },
+  },
+"#;
+    let flat = r#"  "overrides": {
+    "child@1.0.0": "catalog:",
+  },
+"#;
+    for (manager, recorded, loaded) in [
+        ("bun@1.5.0", nested, ["2.0.0", "3.0.0", "2.0.0"]),
+        ("bun@1.3.14", flat, ["1.0.0", "1.0.0", "1.0.0"]),
+    ] {
+        let project = registry.project();
+        let mut dependencies = ranges(&["one@1.0.0", "two@1.0.0"]);
+        // An override goes by the parent's own name.
+        dependencies.insert("renamed".into(), "npm:one@1.0.0".into());
+        let manifest = json!({
+            "name": "app", "version": "1.0.0", "private": true, "packageManager": manager,
+            "dependencies": dependencies,
+            "workspaces": {
+                "packages": [],
+                "catalog": { "child": "3.0.0" },
+                "catalogs": { "default": { "unused": "1.0.0" } },
+            },
+            "overrides": { "one": { "child": "2.0.0" }, "child@1.0.0": "catalog:" },
+        });
+        project.write("package.json", &manifest.to_string());
+        let out = project.run(&["install"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{manager}:\n{stderr}");
+        let warned = stderr.contains(r#"`overrides["one"]["child"]` ignored"#);
+        assert_eq!(warned, manager == "bun@1.3.14", "{manager}:\n{stderr}");
+
+        let lock = std::fs::read_to_string(project.dir.join("bun.lock")).unwrap();
+        let recorded = format!("{recorded}{catalogs}");
+        assert!(lock.contains(&recorded), "{manager}:\n{lock}");
+        std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+        project.nub(&["install", "--frozen-lockfile"]);
+        assert_eq!(
+            ["one", "two", "renamed"].map(|name| project.load(name)),
+            loaded
+        );
+
+        let marked = format!("{lock}\n");
+        project.write("bun.lock", &marked);
+        project.nub(&["update"]);
+        let read = || std::fs::read_to_string(project.dir.join("bun.lock")).unwrap();
+        assert_eq!(read(), marked, "{manager}");
+
+        // As Nub wrote them before it knew Bun's groups.
+        let older = r#"  "overrides": {
+    "child@1.0.0": "catalog:",
+    "one>child": "2.0.0",
+  },
+"#;
+        let older = lock.replace(nested, older);
+        let older = older.replace("\"lockfileVersion\": 3", "\"lockfileVersion\": 1");
+        assert_eq!(older == lock, manager == "bun@1.3.14", "{lock}");
+        project.write("bun.lock", &older);
+        project.nub(&["install", "--no-frozen-lockfile"]);
+        assert_eq!(read(), lock, "{manager}");
+    }
+}
+
+/// An override with a parent goes by the parent's own name when a package is taken
+/// from the lockfile too.
+#[test]
+fn an_override_added_or_removed_later_reaches_a_parent_under_an_alias() {
+    let child = |spec| Package {
+        spec,
+        source: "module.exports = require('./package.json').version",
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        child("child@1.0.0"),
+        child("child@2.0.0"),
+        Package {
+            spec: "one@1.0.0",
+            dependencies: &["child@1.0.0"],
+            source: "module.exports = require('child')",
+            ..Default::default()
+        },
+    ]);
+    for (manager, field, added) in [
+        (
+            "bun@1.5.0",
+            "overrides",
+            json!({ "one": { "child": "2.0.0" } }),
+        ),
+        (
+            "pnpm@10.34.9",
+            "pnpm",
+            json!({ "overrides": { "one>child": "2.0.0" } }),
+        ),
+    ] {
+        let project = registry.project();
+        for (overrides, installed) in [(json!({}), "1.0.0"), (added, "2.0.0"), (json!({}), "1.0.0")]
+        {
+            let manifest = json!({
+                "name": "app", "version": "1.0.0", "private": true, "packageManager": manager,
+                "dependencies": { "renamed": "npm:one@1.0.0" },
+                field: overrides,
+            });
+            project.write("package.json", &manifest.to_string());
+            project.nub(&["install", "--prefer-frozen-lockfile"]);
+            assert_eq!(
+                project.load("renamed"),
+                installed,
+                "{manager} with {manifest}"
+            );
+        }
+    }
+}
+
 /// Yarn 1 records a dependency that `resolutions` sends to a local folder
 /// under the dependency's own pattern, with no tarball. The install links the
 /// folder instead of fetching version 0.0.0 from the registry.
@@ -7396,7 +7549,8 @@ fn catalog_prune_keeps_what_an_override_or_a_peer_refers_to() {
 
 /// Yarn keys a package by the range of its catalog entry and never by the
 /// `catalog:` reference. A frozen install finds it by that, in the Yarn project
-/// and after a switch, and gets the locked version.
+/// and after a switch, and gets the locked version. Bun records an entry that
+/// nothing uses as well.
 #[test]
 fn a_yarn_lockfile_keeps_the_versions_of_its_catalogs() {
     let specs = ["bun@1.3.0", "pnpm@10.34.9", "lib@1.0.0", "lib@1.1.0"];
@@ -7418,10 +7572,14 @@ fn a_yarn_lockfile_keeps_the_versions_of_its_catalogs() {
         let project = registry.project();
         project.write("package.json", &manifest.to_string());
         project.write("yarn.lock", &lockfile);
-        let yarnrc = "nodeLinker: node-modules\ncatalogs:\n  old:\n    lib: ^1.0.0\n";
+        let yarnrc = "nodeLinker: node-modules\ncatalog:\n  lib: ^2.0.0\ncatalogs:\n  old:\n    lib: ^1.0.0\n";
         project.write(".yarnrc.yml", yarnrc);
         if target != "yarn" {
             project.nub(&["pm", "use", target]);
+        }
+        if target.starts_with("bun") {
+            let written = std::fs::read_to_string(project.dir.join("bun.lock")).unwrap();
+            assert!(written.contains("\"lib\": \"^2.0.0\""), "{written}");
         }
         project.nub(&["install", "--frozen-lockfile"]);
         assert_eq!(project.load("lib"), "1.0.0", "{target}");
@@ -7873,6 +8031,24 @@ fn an_audit_fix_goes_where_the_project_reads_overrides() {
     let manifest = std::fs::read_to_string(project.dir.join("package.json")).unwrap();
     let manifest: Value = serde_json::from_str(&manifest).unwrap();
     assert_eq!(manifest["resolutions"], json!({ "lib": "1.1.0" }));
+
+    // Bun reads `resolutions` only as long as there is no `overrides`.
+    let project = registry.project();
+    let manifest = json!({
+        "name": "app", "version": "1.0.0", "private": true,
+        "packageManager": "bun@1.5.0", "dependencies": { "parent": "1.0.0" },
+        "resolutions": { "other": "1.0.0" },
+    });
+    project.write("package.json", &manifest.to_string());
+    project.nub(&["install"]);
+    project.nub(&["audit", "--fix"]);
+    let manifest = std::fs::read_to_string(project.dir.join("package.json")).unwrap();
+    let manifest: Value = serde_json::from_str(&manifest).unwrap();
+    let resolutions = json!({ "other": "1.0.0", "lib": "1.1.0" });
+    assert_eq!(manifest["resolutions"], resolutions);
+    assert_eq!(manifest.get("overrides"), None);
+    project.nub(&["install", "--no-frozen-lockfile"]);
+    assert_eq!(project.load("parent"), "patched");
 }
 
 /// A project with a lockfile of its own takes its overrides from the workspace,

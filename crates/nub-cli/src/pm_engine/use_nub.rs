@@ -826,9 +826,11 @@ fn fill_in(into: &mut Map<String, Value>, from: &Map<String, Value>) {
     }
 }
 
-/// Move `.yarnrc.yml`'s catalogs to `workspaces` in `package.json`, where both
-/// Nub and Bun read them, and say whether there were any.
-pub(crate) fn move_yarnrc_catalogs_to_manifest(root: &Path, to_bun: bool) -> Result<bool> {
+/// Add `.yarnrc.yml`'s catalogs to `workspaces` in `package.json`, where both Nub
+/// and Bun read them, and say whether there were any. [`remove_yarnrc_catalogs`]
+/// completes the move once the lockfile is converted: a switch that failed until
+/// then starts over from a `yarn.lock` that needs them.
+pub(crate) fn add_yarnrc_catalogs_to_manifest(root: &Path, to_bun: bool) -> Result<bool> {
     if yarnrc_catalogs(root, &Map::new()).is_empty() {
         return Ok(false);
     }
@@ -842,13 +844,12 @@ pub(crate) fn move_yarnrc_catalogs_to_manifest(root: &Path, to_bun: bool) -> Res
         fill_in(&mut workspaces, &catalogs);
         manifest.insert("workspaces".into(), Value::Object(workspaces));
     })?;
-    remove_yarnrc_catalogs(root)?;
     Ok(true)
 }
 
 /// Take the moved catalogs out of `.yarnrc.yml`, whose comments and other
 /// settings stay.
-fn remove_yarnrc_catalogs(root: &Path) -> Result<()> {
+pub(crate) fn remove_yarnrc_catalogs(root: &Path) -> Result<()> {
     let path = root.join(".yarnrc.yml");
     aube_manifest::workspace::edit_workspace_yaml(&path, |settings| {
         settings.remove("catalog");
@@ -1055,7 +1056,8 @@ pub(crate) fn run_use_nub(root: &Path, exact_pin: Option<&str>) -> Result<i32> {
             .context("removing pnpm-workspace.yaml")?;
         println!("  pnpm-workspace.yaml: deleted (all keys migrated or named below)");
     }
-    if move_yarnrc_catalogs_to_manifest(root, false)? {
+    if add_yarnrc_catalogs_to_manifest(root, false)? {
+        remove_yarnrc_catalogs(root)?;
         println!("  .yarnrc.yml: catalogs moved to package.json#workspaces");
     }
 
@@ -1858,7 +1860,7 @@ mod tests {
         let manifest = json!({ "workspaces": ["a"], "catalog": { "vue": "^3.0.0" } });
         std::fs::write(file("package.json"), manifest.to_string()).unwrap();
         std::fs::write(file(".yarnrc.yml"), yarnrc).unwrap();
-        assert!(move_yarnrc_catalogs_to_manifest(dir.path(), true).unwrap());
+        assert!(add_yarnrc_catalogs_to_manifest(dir.path(), true).unwrap());
         let moved: Value = serde_json::from_str(&read("package.json")).unwrap();
         let catalog = json!({ "vue": "^3.0.0", "react": "^18.0.0" });
         assert_eq!(

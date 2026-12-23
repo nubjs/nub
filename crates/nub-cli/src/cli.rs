@@ -11130,9 +11130,12 @@ fn run_pm_use(name: &str, spec: &str, cwd: &Path) -> Result<i32> {
         // pin names now.
         crate::pm_engine::engine_brand_preflight();
     }
+    // First, because a bun.lock records every entry that package.json declares.
+    let catalogs =
+        name == "bun" && crate::pm_engine::use_nub::add_yarnrc_catalogs_to_manifest(&root, true)?;
     alignment.apply(&root, name)?;
-
-    if name == "bun" && crate::pm_engine::use_nub::move_yarnrc_catalogs_to_manifest(&root, true)? {
+    if catalogs {
+        crate::pm_engine::use_nub::remove_yarnrc_catalogs(&root)?;
         println!("  .yarnrc.yml: catalogs moved to package.json#workspaces");
     }
 

@@ -352,7 +352,7 @@ fn scan_warn(role: Role, root: &Path) -> Vec<IgnoredField> {
     // re-verification is not — surface it as ignored.
     if role == Role::Yarn && yarnrc_top_level_bool_str(root, "enableHardenedMode") == Some(true) {
         out.push(IgnoredField {
-            field: "enableHardenedMode",
+            field: "enableHardenedMode".into(),
             fix: "nub verifies every tarball's checksum by default; the extra \
                   registry-range re-verification is not applied"
                 .to_string(),
@@ -362,7 +362,7 @@ fn scan_warn(role: Role, root: &Path) -> Vec<IgnoredField> {
     // role that isn't pnpm is dropped silently by the scope filter. Surface it.
     if role != Role::Pnpm && manifest_has_pnpm_overrides(root) {
         out.push(IgnoredField {
-            field: "pnpm.overrides",
+            field: "pnpm.overrides".into(),
             fix: "nub mirrors this project's package manager and does not apply another PM's \
                   branded config; move the pins to `overrides` or `resolutions`"
                 .to_string(),

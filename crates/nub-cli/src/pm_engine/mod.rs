@@ -1560,16 +1560,17 @@ fn apply_config_scope(
     // Fresh, undeclared, no lockfile: nub identity (its un-branded
     // cross-tool fields), matching the brand-symmetric default.
     .unwrap_or(Role::Nub);
-    // A pnpm workspace root can do without a `package.json`.
-    aube_util::update_engine_context(|c| c.overrides_home = config_scope::overrides_home(role));
-
     // The nearest lockfile is the project's own in a workspace that keeps one per
     // project, whose graph-shaping config is still the root's.
     let dir = detected.map(|d| d.dir.as_path()).unwrap_or(cwd);
     let workspace = aube::commands::install::unshared_lockfile_workspace_root(dir);
     let root = workspace.as_deref().unwrap_or(dir);
     let manifest_path = root.join("package.json");
-    let Some(manifest) = cached_aube_manifest(&manifest_path) else {
+    let manifest = cached_aube_manifest(&manifest_path);
+    let overrides_home = config_scope::overrides_home(role, manifest.as_deref());
+    aube_util::update_engine_context(|c| c.overrides_home = overrides_home);
+    // A pnpm workspace root can do without a `package.json`.
+    let Some(manifest) = manifest else {
         return Ok(());
     };
 
@@ -1580,8 +1581,12 @@ fn apply_config_scope(
         .unwrap_or((None, None));
 
     // Scope the override sources to the role's dialect.
-    let tagged = config_scope::gather_tagged_overrides(&manifest);
-    let (effective, ignored) = config_scope::scope_overrides(role, major, minor, &tagged);
+    let (effective, ignored) = if role == Role::Bun {
+        config_scope::scope_bun_overrides(&manifest, bun_scopes_overrides(root))
+    } else {
+        let tagged = config_scope::gather_tagged_overrides(&manifest);
+        config_scope::scope_overrides(role, major, minor, &tagged)
+    };
     // Scope packageExtensions the same way: the top-level home is nub's neutral
     // surface, honored only under nub identity and dropped under a compat role
     // whose incumbent ignores it (see `scope_package_extensions`).
@@ -1870,6 +1875,16 @@ fn override_selections_of(version: &str) -> Option<&'static [OverrideSelection]>
     let version = node_semver::Version::parse(version).ok()?;
     let release = (version.major, version.minor, version.patch);
     Some(OverrideSelection::of_pnpm(release))
+}
+
+/// Whether the Bun of the project at `dir` applies override rules that have a range
+/// or a parent, as 1.4 and later do. Only an exact pin says that it is older, and not
+/// beside a `bun.lock` such a version fails on.
+fn bun_scopes_overrides(dir: &Path) -> bool {
+    let older = nub_core::pm::resolve::declared_pm_version(dir, "bun")
+        .and_then(|version| node_semver::Version::parse(version).ok())
+        .is_some_and(|version| (version.major, version.minor) < (1, 4));
+    !older || aube_lockfile::bun::written_since_1_4(&dir.join("bun.lock"))
 }
 
 /// The declared incumbent pnpm major, or `None` when the project does not
@@ -2788,7 +2803,13 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
             .and_then(override_selections_of)
             .unwrap_or(&OverrideSelection::ALL),
         ConfigSurface::NubIdentity(_) => &[OverrideSelection::CURRENT],
-        ConfigSurface::NonPnpmCompat { role: "bun", .. } => &[OverrideSelection::BUN],
+        ConfigSurface::NonPnpmCompat { role: "bun", dir } => {
+            if bun_scopes_overrides(dir) {
+                &[OverrideSelection::BUN]
+            } else {
+                &[OverrideSelection::BUN_NAMES]
+            }
+        }
         ConfigSurface::NonPnpmCompat { .. } => &[OverrideSelection::NPM],
     };
     let workspace_npmrc = match workspace_npmrc_model(&surface, declared_pnpm_major()) {
@@ -4174,6 +4195,31 @@ mod tests {
         );
         for range in ["11.28.10 || 11.29.1", "^11.28.0", "11.28", "11"] {
             assert_eq!(override_selections_of(range), None, "{range}");
+        }
+    }
+
+    #[test]
+    fn bun_scopes_overrides_unless_an_exact_pin_and_the_lockfile_are_older() {
+        let flat = r#"{"lockfileVersion": 1, "overrides": {"a": "1", "b@^1": "2"},}"#;
+        let grouped = r#"{"lockfileVersion": 1, "overrides": {"a": {"b": "1"}}}"#;
+        let version_2 = r#"{"lockfileVersion": 2}"#;
+        for (pin, lockfile, scoped) in [
+            ("bun@1.3.14", None, false),
+            ("bun@1.3.14", Some(flat), false),
+            ("bun@1.3.14", Some(grouped), true),
+            ("bun@1.3.14", Some(version_2), true),
+            ("bun@1.4.0", Some(flat), true),
+            ("bun@1.3", None, true),
+            ("bun", None, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let manifest = format!(r#"{{"packageManager": "{pin}"}}"#);
+            std::fs::write(dir.path().join("package.json"), manifest).unwrap();
+            if let Some(lockfile) = lockfile {
+                std::fs::write(dir.path().join("bun.lock"), lockfile).unwrap();
+            }
+            let read = bun_scopes_overrides(dir.path());
+            assert_eq!(read, scoped, "{pin} with {lockfile:?}");
         }
     }
 

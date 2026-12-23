@@ -2064,8 +2064,7 @@ fn test_roundtrip_top_level_metadata() {
     "": { "name": "root" }
   },
   "overrides": {
-    "lodash": "^4.17.21",
-    "lodash>debug": "^4.0.0"
+    "lodash": { ".": "^4.17.21", "debug": "^4.0.0" }
   },
   "patchedDependencies": {
     "lodash@4.17.21": "patches/lodash@4.17.21.patch"
@@ -2157,25 +2156,217 @@ fn test_roundtrip_top_level_metadata() {
     assert_eq!(reparsed.catalogs["default"]["react"].specifier, "^18.2.0");
 }
 
-#[test]
-fn overrides_are_written_in_name_order() {
+/// Writes `graph` for the root manifest `manifest` and returns the lockfile.
+fn written(graph: &LockfileGraph, manifest: serde_json::Value) -> String {
     let file = tempfile::NamedTempFile::new().unwrap();
-    let content = r#"{
-  "lockfileVersion": 1,
-  "workspaces": { "": { "name": "root" } },
-  "overrides": { "semver": "7.7.0", "lodash": "4.17.21" },
-  "packages": {}
-}"#;
-    std::fs::write(file.path(), content).unwrap();
-    let graph = parse(file.path()).unwrap();
-    let manifest = aube_manifest::PackageJson {
-        name: Some("root".to_string()),
+    write(
+        file.path(),
+        graph,
+        &serde_json::from_value(manifest).unwrap(),
+    )
+    .unwrap();
+    std::fs::read_to_string(file.path()).unwrap()
+}
+
+/// Blocks that Bun 1.5.0 wrote, with the rules it applies.
+#[test]
+fn overrides_with_a_range_or_a_parent_are_grouped_as_bun_does() {
+    let blocks = [
+        (
+            r#"  "overrides": {
+    "a-first": "1.0.0",
+    "is-even": {
+      "is-odd": "0.1.1",
+    },
+    "is-number@^6.0.0": {
+      ".": "7.0.0",
+    },
+    "is-odd": "3.0.0",
+  },
+"#,
+            vec![
+                ("a-first", "1.0.0"),
+                ("is-even>is-odd", "0.1.1"),
+                ("is-number@^6.0.0", "7.0.0"),
+                ("is-odd", "3.0.0"),
+            ],
+        ),
+        (
+            r#"  "overrides": {
+    "is-odd": {
+      ".": "3.0.0",
+      "is-number": "7.0.0",
+    },
+  },
+"#,
+            vec![("is-odd", "3.0.0"), ("is-odd>is-number", "7.0.0")],
+        ),
+        (
+            r#"  "overrides": {
+    "is-odd": "3.0.0",
+    "is-odd@^3": {
+      "is-number": "7.0.0",
+    },
+  },
+"#,
+            vec![("is-odd@^3>is-number", "7.0.0"), ("is-odd", "3.0.0")],
+        ),
+    ];
+    for (block, rules) in blocks {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let lockfile = format!(
+            "{{\n  \"lockfileVersion\": 3,\n  \"workspaces\": {{ \"\": {{ \"name\": \"fx\" }} }},\n{block}  \"packages\": {{}}\n}}\n"
+        );
+        std::fs::write(file.path(), lockfile).unwrap();
+        let graph = parse(file.path()).unwrap();
+        let rules = rules
+            .into_iter()
+            .map(|(key, spec)| (key.to_string(), spec.to_string()));
+        assert_eq!(
+            graph.overrides,
+            rules.collect::<aube_util::overrides::OverrideMap>()
+        );
+        let written = written(&graph, serde_json::json!({ "name": "fx" }));
+        assert!(written.contains(block), "{written}");
+    }
+}
+
+/// As Bun 1.5.0 does: 3 is for groups alone, and 2 and 3 fail on an archive without a
+/// hash from anywhere but npm's registry.
+#[test]
+fn the_lockfile_version_follows_the_overrides() {
+    let version = |recorded, rule: &str, registry: &str, integrity: Option<&str>| {
+        let pkg = LockedPackage {
+            name: "dep".into(),
+            version: "1.0.0".into(),
+            dep_path: "dep@1.0.0".into(),
+            tarball_url: Some(format!("{registry}/dep/-/dep-1.0.0.tgz")),
+            integrity: integrity.map(str::to_string),
+            ..Default::default()
+        };
+        let dep = DirectDep {
+            name: "dep".into(),
+            dep_path: pkg.dep_path.clone(),
+            dep_type: DepType::Production,
+            specifier: Some("1.0.0".into()),
+        };
+        let graph = LockfileGraph {
+            bun_lockfile_version: recorded,
+            overrides: [(rule.to_string(), "7.0.0".to_string())].into(),
+            importers: BTreeMap::from([(".".to_string(), vec![dep])]),
+            packages: BTreeMap::from([(pkg.dep_path.clone(), pkg)]),
+            ..Default::default()
+        };
+        let manifest = serde_json::json!({ "name": "fx", "dependencies": { "dep": "1.0.0" } });
+        let written = written(&graph, manifest);
+        assert!(written.contains(registry), "{written}");
+        let line = written.lines().nth(1).unwrap();
+        line.trim_start_matches("  \"lockfileVersion\": ")
+            .to_string()
+    };
+    let (npm, own) = ("https://registry.npmjs.org", "https://npm.example.com");
+    let sri = fake_sri('d');
+    for (recorded, rule, registry, integrity, expected) in [
+        (None, "a", npm, Some(sri.as_str()), "1,"),
+        (Some(2), "a", own, None, "2,"),
+        (Some(3), "a", own, Some(&sri), "2,"),
+        (Some(3), "a", own, None, "1,"),
+        (None, "a@^6", own, Some(&sri), "3,"),
+        (Some(2), "b>a", npm, None, "3,"),
+        (Some(3), "b>a", own, None, "1,"),
+    ] {
+        let written = version(recorded, rule, registry, integrity);
+        assert_eq!(
+            written, expected,
+            "{recorded:?} with {rule}, from {registry}: {integrity:?}"
+        );
+    }
+}
+
+/// An override can replace the one dependency that names a catalog entry, and
+/// can take its version from another. Bun records both as declared.
+#[test]
+fn catalogs_are_recorded_as_the_manifest_declares_them() {
+    let is_odd = crate::CatalogEntry {
+        specifier: "3.0.1".to_string(),
+        version: "3.0.1".to_string(),
+    };
+    let used = BTreeMap::from([("is-odd".to_string(), is_odd)]);
+    let graph = LockfileGraph {
+        overrides: [
+            ("is-number".to_string(), "7.0.0".to_string()),
+            ("is-odd>is-buffer".to_string(), "2.0.5".to_string()),
+            ("is-odd>is-even".to_string(), "1.0.0".to_string()),
+        ]
+        .into(),
+        catalogs: BTreeMap::from([("default".to_string(), used)]),
         ..Default::default()
     };
-    write(file.path(), &graph, &manifest).unwrap();
-    let written = std::fs::read_to_string(file.path()).unwrap();
-    let sorted = "\"overrides\": {\n    \"lodash\": \"4.17.21\",\n    \"semver\": \"7.7.0\",\n  },";
-    assert!(written.contains(sorted), "{written}");
+    let written = written(
+        &graph,
+        serde_json::json!({
+            "name": "fx",
+            "dependencies": { "is-even": "catalog:two" },
+            "workspaces": {
+                "packages": [],
+                "catalog": { "is-number": "5.0.0" },
+                "catalogs": {
+                    "default": { "is-odd": "3.0.1" },
+                    "none": {},
+                    "two": { "is-buffer": "2.0.5", "is-even": "1.0.0" },
+                },
+            },
+            "overrides": {
+                "is-number": "7.0.0",
+                "is-odd>is-buffer": "catalog:two",
+                "is-odd>is-even": "$is-even",
+            },
+        }),
+    );
+    let recorded = r#"  "overrides": {
+    "is-number": "7.0.0",
+    "is-odd": {
+      "is-buffer": "catalog:two",
+      "is-even": "catalog:two",
+    },
+  },
+  "catalog": {
+    "is-number": "5.0.0",
+  },
+  "catalogs": {
+    "default": {
+      "is-odd": "3.0.1",
+    },
+    "none": {
+    },
+    "two": {
+      "is-buffer": "2.0.5",
+      "is-even": "1.0.0",
+    },
+  },
+"#;
+    assert!(written.contains(recorded), "{written}");
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn prop_overrides_read_back_as_written(
+        rules in proptest::collection::btree_map(
+            r"((@s/)?[a-c](@(\^1|>=2 <3))?>)?(@s/)?[a-c](@(\^1|>=2 <3|npm:d@\^1|catalog:))?",
+            r"[1-9]\.0\.0",
+            0..8,
+        ),
+    ) {
+        let graph = LockfileGraph {
+            overrides: rules.into_iter().collect(),
+            ..Default::default()
+        };
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), written(&graph, serde_json::json!({}))).unwrap();
+        proptest::prop_assert_eq!(parse(file.path()).unwrap().overrides, graph.overrides);
+    }
 }
 
 /// Non-registry specifier classes (github:, file:, link:, https:,
@@ -2957,14 +3148,14 @@ fn test_parse_accepts_lockfile_version_2() {
     assert!(root.iter().any(|d| d.name == "bar"));
 }
 
-/// Only v1 and v2 are known bun.lock shapes; an unknown version
-/// (a future format, or a corrupt/hand-edited header) must still be
-/// rejected rather than silently mis-parsed against the v1/v2 layout.
+/// v1 to v3 are the known bun.lock shapes; an unknown version (a future
+/// format, or a corrupt/hand-edited header) must still be rejected
+/// rather than silently mis-parsed against their layout.
 #[test]
 fn test_parse_rejects_unsupported_lockfile_version() {
     let tmp = tempfile::NamedTempFile::new().unwrap();
     let content = r#"{
-  "lockfileVersion": 3,
+  "lockfileVersion": 4,
   "workspaces": { "": { "name": "test" } },
   "packages": {}
 }"#;
@@ -2972,7 +3163,7 @@ fn test_parse_rejects_unsupported_lockfile_version() {
     let err = parse(tmp.path()).unwrap_err();
     let msg = err.to_string();
     assert!(
-        msg.contains("lockfileVersion 3") && msg.contains("expected 1 or 2"),
+        msg.contains("lockfileVersion 4") && msg.contains("expected 1, 2 or 3"),
         "unsupported version error should name the version and the supported set, got: {msg}"
     );
 }
