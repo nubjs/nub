@@ -1327,8 +1327,9 @@ fn test_write_preserves_workspace_to_workspace_dep_edge() {
     );
 }
 
-/// What bun 1.5.0 wrote for the folders it links: one in the project, one outside, one that
-/// `bun link` registered under a name, and the workspace's root, on which a member depends.
+/// What bun 1.5.0 wrote for the folders it links, with their commands: one in the project,
+/// one outside that isn't there any more, one that `bun link` registered under a name, and
+/// the workspace's root, on which a member depends.
 #[test]
 fn linked_folders_are_written_as_bun_writes_them() {
     let original = r#"{
@@ -1354,13 +1355,13 @@ fn linked_folders_are_written_as_bun_writes_them() {
   "packages": {
     "app": ["app@root:", { "bin": { "app": "a.js" } }],
 
-    "local": ["local@link:./local", {}],
+    "local": ["local@link:./local", { "bin": "cli.js" }],
 
     "m": ["m@workspace:packages/m"],
 
     "registered": ["registered@link:registered", {}],
 
-    "shared": ["shared@link:../shared", {}],
+    "shared": ["shared@link:../shared", { "binDir": "./bin" }],
   }
 }
 "#;
@@ -1375,6 +1376,9 @@ fn linked_folders_are_written_as_bun_writes_them() {
         }
         std::fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
     }
+    std::fs::create_dir(project.path().join("local")).unwrap();
+    let local = r#"{ "name": "local", "version": "1.0.0", "bin": "cli.js" }"#;
+    std::fs::write(project.path().join("local/package.json"), local).unwrap();
     let lock_path = project.path().join("bun.lock");
     std::fs::write(&lock_path, original).unwrap();
     let mut graph = parse(&lock_path).unwrap();
@@ -1392,6 +1396,9 @@ fn linked_folders_are_written_as_bun_writes_them() {
             if dep.name != "app" {
                 package.version = "1.0.0".to_string();
                 package.dep_path = dep.dep_path.clone();
+                if dep.name == "local" {
+                    package.extra_meta.clear();
+                }
                 graph.packages.insert(dep.dep_path.clone(), package);
             }
         }
