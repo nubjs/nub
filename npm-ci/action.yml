@@ -22,11 +22,10 @@ inputs:
     description: "Prefix for the cache key, to scope or bust caches independently of the lockfile."
     default: ""
   nub-version:
-    description: "Version of Nub to install: any semver range npm understands (0.9.3, ^0.9, latest)."
-    default: "latest"
+    description: "Nub version to install: any version, range, or tag npm understands, such as 0.11.6, ^0.11, or latest. Default: latest."
+    default: ""
   token:
-    description: "GitHub token for rate-limit relief when resolving Nub's version. Defaults to github.token on github.com."
-    default: ${{ github.server_url == 'https://github.com' && github.token || '' }}
+    description: "Accepted so that existing workflows keep working; ignored. Nub isn't looked up through GitHub's API."
 
 outputs:
   nub-version:
@@ -44,7 +43,7 @@ runs:
   steps:
     # Nub on PATH and its store cached; Node is left alone (provision-node:
     # false), so whatever setup-node put on PATH stays there. No shim reaches PATH.
-    - uses: nubjs/setup-nub@a8eb94e57ceb2dd7ea6e17fdcdcd3452f82289d2 # v0.6.4
+    - uses: nubjs/setup-nub@87aa020050aa77053a070a6b66aad61234298d2a # v0.7.0
       id: nub
       with:
         nub-version: ${{ inputs.nub-version }}
@@ -54,7 +53,6 @@ runs:
         cache-key-prefix: ${{ inputs.cache-key-prefix }}
         working-directory: ${{ inputs.working-directory }}
         shim: false
-        token: ${{ inputs.token }}
 
     - name: npm ci on Nub's engine
       id: ci
