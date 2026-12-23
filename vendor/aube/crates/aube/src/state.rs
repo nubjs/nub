@@ -561,7 +561,7 @@ pub(crate) fn install_settings_changed_since_last_run(
 /// Raised when a change to how a lockfile is read links a different tree from
 /// the same bytes. [`links_outdated`] then says which trees it changed, and they
 /// are linked again.
-const LINKS_REVISION: u32 = 6;
+const LINKS_REVISION: u32 = 7;
 
 /// Whether a tree an older version linked is out of date: `kind` is the root
 /// lockfile's, `None` when only the members have lockfiles, and
@@ -571,6 +571,7 @@ fn links_outdated(
     kind: Option<aube_lockfile::LockfileKind>,
     layout: &InstallLayoutState,
     holds_wrong_packages: impl FnOnce() -> bool,
+    member_lockfiles: &BTreeMap<String, String>,
 ) -> bool {
     let revision = layout.links_revision;
     // 1: every format that leaves out peer contexts goes through one peer
@@ -598,7 +599,12 @@ fn links_outdated(
     }
     // 6: a project with a lockfile of its own gets the dependencies and peers it has
     // there, where it got those of the first project that locked the same package.
-    revision < 6 && crate::commands::install::per_project_lockfile_root(project_dir).is_some()
+    if revision < 6 && crate::commands::install::per_project_lockfile_root(project_dir).is_some() {
+        return true;
+    }
+    // 7: a git dependency in a directory of its repository was read from some
+    // lockfiles as the repository's root.
+    revision < 7 && locks_git_subpath(project_dir, member_lockfiles)
 }
 
 /// Whether the project's lockfile [`names_a_registry`]. Taken for granted where
@@ -619,6 +625,17 @@ fn names_a_registry(lockfile: &str, registries: &BTreeMap<String, String>) -> bo
         let scheme = value.trim_start_matches(['\'', '"']).split_once(':');
         scheme.is_some_and(|(name, _)| registries.contains_key(name))
     })
+}
+
+/// Whether the project's lockfile, or one a member has of its own, names a
+/// package inside a git repository.
+fn locks_git_subpath(project_dir: &Path, member_lockfiles: &BTreeMap<String, String>) -> bool {
+    std::iter::once(project_dir.to_path_buf())
+        .chain(member_lockfiles.keys().map(|dir| project_dir.join(dir)))
+        .filter_map(|dir| aube_lockfile::lockfile_to_read(&dir))
+        .any(|(path, _)| {
+            std::fs::read_to_string(path).is_ok_and(|text| aube_lockfile::names_git_subpath(&text))
+        })
 }
 
 /// The members of an npm workspace for which a tree linked before revision 5
@@ -677,6 +694,7 @@ fn installed_in_shared_store(project_dir: &Path) -> bool {
 fn outdated_links_lockfile(
     project_dir: &Path,
     layout: Option<&InstallLayoutState>,
+    member_lockfiles: &BTreeMap<String, String>,
 ) -> Option<String> {
     let layout = layout?;
     // No format requires a revision past the current one.
@@ -694,6 +712,7 @@ fn outdated_links_lockfile(
                 lockfile.as_ref().map(|(path, _)| path.as_path()),
             ) || !members_installed_as_packages(project_dir).is_empty()
         },
+        member_lockfiles,
     )
     .then(|| {
         lockfile.map_or_else(
@@ -742,8 +761,14 @@ pub fn known_linked_importers(project_dir: &Path) -> Option<BTreeSet<String>> {
 /// from the same lockfile, so nothing can match its packages to the graph.
 pub fn installed_links_outdated(project_dir: &Path) -> bool {
     let (_, state_path) = resolve_paths(project_dir);
-    read_or_migrate_fresh_state(&state_path)
-        .is_some_and(|state| outdated_links_lockfile(project_dir, state.layout.as_ref()).is_some())
+    read_or_migrate_fresh_state(&state_path).is_some_and(|state| {
+        outdated_links_lockfile(
+            project_dir,
+            state.layout.as_ref(),
+            &state.member_lockfile_hashes,
+        )
+        .is_some()
+    })
 }
 
 fn check_needs_install_inner(
@@ -813,7 +838,11 @@ fn check_needs_install_compute(
     // "no lockfile found" — see `active_lockfile` for the full resolution
     // order.
     let _diag_lock = aube_util::diag::Span::new(aube_util::diag::Category::Frozen, "lockfile_hash");
-    if let Some(linked_from) = outdated_links_lockfile(project_dir, state.layout.as_ref()) {
+    if let Some(linked_from) = outdated_links_lockfile(
+        project_dir,
+        state.layout.as_ref(),
+        &state.member_lockfile_hashes,
+    ) {
         return Some(format!(
             "node_modules was linked from {linked_from} by an older version"
         ));
@@ -3577,9 +3606,9 @@ mod tests {
     /// A tree linked before the peer pass from a format without peer contexts
     /// must be linked again, one in the shared store before the optional
     /// peer fallback, with or without a root lockfile, one from a bun.lock
-    /// that had no version of a project's own, and one of projects that each have
-    /// a lockfile; a project-local tree from a format that records peer contexts
-    /// must not be.
+    /// that had no version of a project's own, one of projects that each have a
+    /// lockfile, and one whose lockfile names a directory of a git repository; any
+    /// other project-local tree from a format that records peer contexts must not be.
     #[cfg(unix)]
     #[test]
     fn a_tree_from_before_the_links_revision_is_outdated() {
@@ -3588,8 +3617,9 @@ mod tests {
         let mut layout: InstallLayoutState =
             serde_json::from_str(r#"{"linker":"isolated","direct_entries":{},"packages":{}}"#)
                 .expect("a state from before the field");
+        let member_lockfiles = BTreeMap::from([("packages/a".to_string(), String::new())]);
         let outdated = |kind, layout: &InstallLayoutState| {
-            links_outdated(&project_dir, kind, layout, || false)
+            links_outdated(&project_dir, kind, layout, || false, &member_lockfiles)
         };
         for kind in [
             LockfileKind::Yarn,
@@ -3601,6 +3631,25 @@ mod tests {
         }
         assert!(!outdated(Some(LockfileKind::Pnpm), &layout));
         assert!(!outdated(None, &layout));
+
+        // Revision 7 changed only what is read for a git dependency in a
+        // directory, which the project's lockfile or a member's own says.
+        layout.links_revision = 6;
+        let own_lockfiles = ["packages/a/pnpm-lock.yaml", "pnpm-lock.yaml"];
+        std::fs::create_dir_all(project_dir.join("packages/a")).expect("member should write");
+        let lock = |path, specifier| {
+            std::fs::write(project_dir.join(path), format!("specifier: {specifier}\n"))
+                .expect("lockfile should write");
+        };
+        for path in own_lockfiles {
+            lock(path, "github:org/mono#main");
+        }
+        assert!(!outdated(None, &layout));
+        for path in own_lockfiles {
+            lock(path, "github:org/mono#main&path:/packages/ui");
+            assert!(outdated(None, &layout), "{path}");
+            std::fs::remove_file(project_dir.join(path)).expect("lockfile should remove");
+        }
 
         // Revision 3 changed only what is installed from a bun.lock.
         layout.links_revision = 2;
@@ -3624,7 +3673,7 @@ mod tests {
         assert!(outdated(Some(LockfileKind::Bun), &layout));
         assert!(outdated(None, &layout));
         assert_eq!(
-            outdated_links_lockfile(&project_dir, Some(&layout)).as_deref(),
+            outdated_links_lockfile(&project_dir, Some(&layout), &member_lockfiles).as_deref(),
             Some("the members' lockfiles")
         );
 
@@ -3632,7 +3681,10 @@ mod tests {
         layout.links_revision = 4;
         let kind = Some(LockfileKind::Pnpm);
         assert!(!outdated(kind, &layout));
-        assert!(links_outdated(&project_dir, kind, &layout, || true));
+        let asks = |layout: &InstallLayoutState| {
+            links_outdated(&project_dir, kind, layout, || true, &member_lockfiles)
+        };
+        assert!(asks(&layout));
         // Revision 6 changed only trees of projects that each have a lockfile.
         layout.links_revision = 5;
         assert!(!outdated(kind, &layout));
@@ -3640,14 +3692,17 @@ mod tests {
         let settings = "packages: [packages/*]\nsharedWorkspaceLockfile: false\n";
         std::fs::write(projects.join("pnpm-workspace.yaml"), settings)
             .expect("settings should write");
-        assert!(links_outdated(&projects, kind, &layout, || false));
-        assert!(links_outdated(&projects, None, &layout, || false));
+        let each_locked = |kind, layout: &InstallLayoutState| {
+            links_outdated(&projects, kind, layout, || false, &member_lockfiles)
+        };
+        assert!(each_locked(kind, &layout));
+        assert!(each_locked(None, &layout));
 
         layout.links_revision = LINKS_REVISION;
-        assert!(!links_outdated(&project_dir, kind, &layout, || true));
+        assert!(!asks(&layout));
         assert!(!outdated(Some(LockfileKind::Bun), &layout));
         assert!(!outdated(Some(LockfileKind::Pnpm), &layout));
-        assert!(!links_outdated(&projects, None, &layout, || false));
+        assert!(!each_locked(None, &layout));
     }
 
     #[test]

@@ -3016,6 +3016,167 @@ fn a_github_entry_is_kept_while_its_commit_is_the_same() {
     }
 }
 
+// bun's ident names a repository but no directory inside it. The specifier
+// that declared the dependency does, wherever the lockfile keeps it, unless an
+// override replaced it. Two directories of one repository are two packages. An
+// optional peer isn't linked, so its specifier declares nothing.
+#[test]
+fn a_git_directory_is_read_from_the_specifier_that_declares_it() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let content = r#"{
+  "lockfileVersion": 1,
+  "configVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "dirs",
+      "dependencies": {
+        "cataloged": "catalog:",
+        "host": "^1.0.0",
+        "moved": "github:org/mono#main&path:/packages/old",
+        "overridden": "^9.0.0",
+        "root": "github:org/mono#main&path:/packages/replaced",
+        "ui": "github:org/mono#main&path:/packages/ui",
+      },
+      "devDependencies": {
+        "root": "github:org/mono#main",
+      },
+      "peerDependencies": {
+        "peer": "github:org/mono#main&path:/packages/peer",
+      },
+    },
+    "packages/app": {
+      "name": "app",
+      "peerDependencies": {
+        "root": "github:org/mono#main&path:/packages/unused",
+      },
+      "optionalPeers": ["root"],
+    },
+  },
+  "overrides": {
+    "elsewhere>root": "github:org/mono#main&path:/packages/elsewhere",
+    "moved": "github:org/mono#main&path:/packages/moved",
+    "overridden": "github:org/mono#main&path:/packages/overridden",
+  },
+  "catalog": {
+    "cataloged": "github:org/mono#main&path:/packages/cataloged",
+  },
+  "packages": {
+    "cataloged": ["cataloged@github:org/mono#1c6264b", {}, "org-mono-1c6264b"],
+    "host": ["host@1.0.0", "", { "dependencies": { "ui": "github:org/mono#main&path=packages/ui%26examples" } }, "SRI"],
+    "moved": ["moved@github:org/mono#1c6264b", {}, "org-mono-1c6264b"],
+    "overridden": ["overridden@github:org/mono#1c6264b", {}, "org-mono-1c6264b"],
+    "peer": ["peer@github:org/mono#1c6264b", {}, "org-mono-1c6264b"],
+    "root": ["root@github:org/mono#1c6264b", {}, "org-mono-1c6264b"],
+    "ui": ["ui@github:org/mono#1c6264b", {}, "org-mono-1c6264b"],
+    "host/ui": ["ui@github:org/mono#1c6264b", {}, "org-mono-1c6264b"],
+  }
+}"#
+    .replace("SRI", &fake_sri('c'));
+    std::fs::write(tmp.path(), content).unwrap();
+    let graph = parse(tmp.path()).unwrap();
+
+    let directory = |dep_path: &str| {
+        let pkg = &graph.packages[dep_path];
+        assert_eq!(pkg.version, "github:org/mono#1c6264b", "{dep_path}");
+        let Some(LocalSource::Git(git)) = &pkg.local_source else {
+            panic!("{dep_path} must be a git source, got {pkg:?}");
+        };
+        assert_eq!(git.resolved, "1c6264b", "{dep_path}");
+        git.subpath.clone()
+    };
+    let direct: BTreeMap<&str, Option<String>> = graph.importers["."]
+        .iter()
+        .filter(|dep| dep.name != "host")
+        .map(|dep| (dep.name.as_str(), directory(&dep.dep_path)))
+        .collect();
+    assert_eq!(
+        direct,
+        BTreeMap::from([
+            ("cataloged", Some("packages/cataloged".to_string())),
+            ("moved", Some("packages/moved".to_string())),
+            ("overridden", Some("packages/overridden".to_string())),
+            ("peer", Some("packages/peer".to_string())),
+            ("root", None),
+            ("ui", Some("packages/ui".to_string())),
+        ])
+    );
+    let nested = &graph.packages["host@1.0.0"].dependencies["ui"];
+    assert_eq!(
+        directory(&format!("ui@{nested}")).as_deref(),
+        Some("packages/ui&examples")
+    );
+
+    // Writing it back records each directory in its own entry. bun can't
+    // install one, and a tag it can't find stops it installing the root.
+    let manifest = aube_manifest::PackageJson {
+        name: Some("dirs".to_string()),
+        dependencies: graph.importers["."]
+            .iter()
+            .map(|dep| (dep.name.clone(), dep.specifier.clone().unwrap()))
+            .collect(),
+        ..Default::default()
+    };
+    let rewrite = |graph: &LockfileGraph| {
+        let out = tempfile::NamedTempFile::new().unwrap();
+        write(out.path(), graph, &manifest).unwrap();
+        let body = std::fs::read_to_string(out.path()).unwrap();
+        (body, parse(out.path()).unwrap())
+    };
+    let (body, reread) = rewrite(&graph);
+    for (entry, directory) in [
+        ("root", ""),
+        ("ui", "&path:/packages/ui"),
+        ("host/ui", "&path=packages/ui%26examples"),
+    ] {
+        let name = entry.trim_start_matches("host/");
+        let line = format!(
+            "\"{entry}\": [\"{name}@github:org/mono#1c6264b{directory}\", {{}}, \"org-mono-1c6264b{directory}\"]"
+        );
+        assert!(body.contains(&line), "missing {line} in:\n{body}");
+    }
+    assert_eq!(rewrite(&reread).0, body);
+}
+
+// The entry of a directory says nothing about the repository's root at the same
+// commit, nor the other way round.
+#[test]
+fn a_github_entry_is_not_kept_for_another_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bun.lock");
+    let entry = |directory: &str| {
+        format!(
+            r#""ui": ["ui@github:org/mono#1c6264b{directory}", {{}}, "org-mono-1c6264b{directory}"]"#
+        )
+    };
+    let lock = |directory: &str| {
+        let content = format!(
+            r#"{{
+  "lockfileVersion": 1,
+  "workspaces": {{ "": {{ "name": "dirs", "dependencies": {{ "ui": "github:org/mono#main{directory}" }} }} }},
+  "packages": {{ {} }}
+}}"#,
+            entry(directory)
+        );
+        std::fs::write(&path, content).unwrap();
+    };
+    for (old, new) in [("&path:/packages/ui", ""), ("", "&path:/packages/ui")] {
+        lock(new);
+        let graph = parse(&path).unwrap();
+        lock(old);
+        let manifest = aube_manifest::PackageJson {
+            name: Some("dirs".to_string()),
+            dependencies: [("ui".to_string(), format!("github:org/mono#main{new}"))].into(),
+            ..Default::default()
+        };
+        crate::write_lockfile_as(dir.path(), &graph, &manifest, crate::LockfileKind::Bun).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            written.contains(&entry(new)),
+            "{old:?} to {new:?}:\n{written}"
+        );
+    }
+}
+
 // A hosted-git dependency the resolver fetched through a codeload archive
 // arrives as a `RemoteTarball { git_hosted: true }`, NOT a
 // `LocalSource::Git`. The writer must still emit bun's git tuple (git-spec

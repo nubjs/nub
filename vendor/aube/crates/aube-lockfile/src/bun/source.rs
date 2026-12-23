@@ -310,6 +310,20 @@ pub(super) fn resolve_nested_bun(
     }
 }
 
+/// The entry a project's own dependency resolves to: the one under the
+/// project's scope, else the hoisted one.
+pub(super) fn resolve_project_dep(
+    scope: Option<&str>,
+    dep_name: &str,
+    contains: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let nested = scope.map(|scope| format!("{scope}/{dep_name}"));
+    nested
+        .into_iter()
+        .chain([dep_name.to_string()])
+        .find(|key| contains(key))
+}
+
 /// Split a bun ident like `foo@1.2.3` or `@scope/pkg@1.2.3` into `(name, version)`.
 pub(super) fn split_ident(ident: &str) -> Option<(String, String)> {
     if let Some(rest) = ident.strip_prefix('@') {

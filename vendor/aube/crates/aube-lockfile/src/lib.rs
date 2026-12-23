@@ -32,8 +32,8 @@ pub use override_blocks::{Projects, project_blocks, project_ident, without_peers
 pub use projects::{ProjectFold, locked_key};
 pub use source::{
     GitSource, HostedGit, HostedGitHost, LocalSource, RemoteTarballSource, git_commits_match,
-    git_remote_urls, parse_git_spec, parse_hosted_git, parse_hosted_git_tarball, resolve_dep_edge,
-    shared_local_dep_path,
+    git_remote_urls, names_git_subpath, parse_git_spec, parse_hosted_git, parse_hosted_git_tarball,
+    resolve_dep_edge, shared_local_dep_path,
 };
 
 pub(crate) const EXTRA_PRESERVE_TARBALL_URL: &str = "__aube_preserve_tarball_url";

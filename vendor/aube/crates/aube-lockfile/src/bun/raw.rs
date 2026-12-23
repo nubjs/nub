@@ -1,3 +1,4 @@
+use crate::DepType;
 use aube_util::overrides::OverrideMap;
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -88,6 +89,63 @@ pub(super) struct RawBunWorkspace {
     /// authoritative for the importer.
     #[serde(flatten)]
     pub(super) extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl RawBunWorkspace {
+    /// The dependencies bun links into the workspace's `node_modules`. A
+    /// required peer is one of them, so leaving it out would break the imports
+    /// of it. A peer in `optionalPeers` is not: bun links it only when some
+    /// other dependency brings it, and then that one's specifier counts. A peer
+    /// that another section declares as well keeps that section's one row, and
+    /// `LockfileGraph::required_peers` says that a production install has it too.
+    pub(super) fn linked_dependencies(&self) -> Vec<(&str, &str, DepType)> {
+        let mut linked = Vec::new();
+        for (dependencies, dep_type) in [
+            (&self.dependencies, DepType::Production),
+            (&self.dev_dependencies, DepType::Dev),
+            (&self.optional_dependencies, DepType::Optional),
+        ] {
+            linked.extend(
+                dependencies
+                    .iter()
+                    .map(|(name, spec)| (name.as_str(), spec.as_str(), dep_type)),
+            );
+        }
+        let optional_peers: Vec<&str> = self
+            .extra
+            .get("optionalPeers")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        let declared = linked.len();
+        for (name, spec) in self
+            .extra
+            .get("peerDependencies")
+            .and_then(serde_json::Value::as_object)
+            .into_iter()
+            .flatten()
+        {
+            let is_declared = linked[..declared].iter().any(|(other, ..)| other == name);
+            if !is_declared && !optional_peers.contains(&name.as_str()) {
+                let spec = spec.as_str().unwrap_or_default();
+                linked.push((name, spec, DepType::Production));
+            }
+        }
+        linked
+    }
+
+    /// Whether bun installs `name` under the range `section` has for it, when
+    /// others have one too: see [`crate::SectionPrecedence::Bun`].
+    pub(super) fn installs_under(&self, name: &str, section: DepType) -> bool {
+        let in_dev = self.dev_dependencies.contains_key(name);
+        match section {
+            DepType::Dev => true,
+            DepType::Optional => !in_dev,
+            DepType::Production => !in_dev && !self.optional_dependencies.contains_key(name),
+        }
+    }
 }
 
 /// Decoded view of one bun.lock package entry.

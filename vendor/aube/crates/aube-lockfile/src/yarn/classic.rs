@@ -73,9 +73,9 @@ pub(super) fn parse_classic_str(
         // `github:owner/repo#7.0.0` spec resolves to a `…/tar.gz/<sha>`
         // archive) — so the classifier needs it to build a `LocalSource::Git`.
         let resolved = block.fields.get("resolved").map(String::as_str);
-        let sources = installed_specs(block.specs.iter().collect(), &resolution_targets);
-        let mut classic_src = sources
-            .into_iter()
+        let installed = installed_specs(block.specs.iter().collect(), &resolution_targets);
+        let mut classic_src = installed
+            .iter()
             .map(|spec| classic_local_source(spec, &name, resolved))
             .find(|source| *source != ClassicSource::Registry)
             .unwrap_or(ClassicSource::Registry);
@@ -93,7 +93,7 @@ pub(super) fn parse_classic_str(
                 classic_src = classic_local_source(&format!("{name}@{target}"), &name, None);
             }
         }
-        let mut local_source = match classic_src {
+        let local_source = match classic_src {
             ClassicSource::Registry => None,
             ClassicSource::Local(src) => Some(src),
             ClassicSource::Unsupported(protocol) => {
@@ -121,36 +121,47 @@ pub(super) fn parse_classic_str(
             let deps = [&mut block.dependencies, &mut block.optional_dependencies];
             reread_local_ranges(deps, dir, project_dir);
         }
-        // Yarn merges an npm alias into the block of the package it names
-        // (`"string-width-cjs@npm:string-width@^4.2.0", string-width@^4.1.0:`).
-        // Each name in the key gets a package of its own, as the npm and berry
-        // readers give an alias one, so a spec always resolves to a package of
-        // its own name. An alias keeps its name (it keys node_modules/<alias>/)
-        // and carries the registry name in `alias_of`.
-        let mut by_name: Vec<(String, Vec<&String>)> = Vec::new();
-        for spec in &block.specs {
-            let spec_name = parse_spec_name(spec).unwrap_or_else(|| name.clone());
-            match by_name.iter_mut().find(|(n, _)| *n == spec_name) {
-                Some((_, specs)) => specs.push(spec),
-                None => by_name.push((spec_name, vec![spec])),
-            }
-        }
         // What follows `#` in `resolved` is an archive's SHA-1, but a git
         // source's commit.
-        let is_archive = match &local_source {
-            None => true,
-            Some(LocalSource::RemoteTarball(tarball)) => !tarball.git_hosted,
-            Some(_) => false,
+        let (is_archive, in_repository) = match &local_source {
+            None => (true, false),
+            Some(LocalSource::RemoteTarball(tarball)) => (!tarball.git_hosted, tarball.git_hosted),
+            Some(source) => (false, matches!(source, LocalSource::Git(_))),
         };
         let integrity = block.fields.get("integrity").cloned().or_else(|| {
             is_archive
                 .then(|| resolved.and_then(resolved_sha1_integrity))
                 .flatten()
         });
-        if let Some(LocalSource::RemoteTarball(tarball)) = &mut local_source {
-            tarball.integrity = integrity.clone().unwrap_or_default();
+        // Yarn merges an npm alias into the block of the package it names
+        // (`"string-width-cjs@npm:string-width@^4.2.0", string-width@^4.1.0:`).
+        // Each name in the key gets a package of its own, as the npm and berry
+        // readers give an alias one, so a spec always resolves to a package of
+        // its own name. An alias keeps its name (it keys node_modules/<alias>/)
+        // and carries the registry name in `alias_of`. So does each directory of
+        // a git repository, which Yarn merges with the repository's root.
+        let mut packages_of_block: Vec<(String, Option<LocalSource>, Vec<&String>)> = Vec::new();
+        for spec in &block.specs {
+            let spec_name = parse_spec_name(spec).unwrap_or_else(|| name.clone());
+            let mut source = local_source.clone();
+            if in_repository
+                && installed.contains(&spec)
+                && let ClassicSource::Local(own) = classic_local_source(spec, &spec_name, resolved)
+            {
+                source = Some(own);
+            }
+            if let Some(LocalSource::RemoteTarball(tarball)) = &mut source {
+                tarball.integrity = integrity.clone().unwrap_or_default();
+            }
+            match packages_of_block
+                .iter_mut()
+                .find(|(n, s, _)| *n == spec_name && *s == source)
+            {
+                Some((.., specs)) => specs.push(spec),
+                None => packages_of_block.push((spec_name, source, vec![spec])),
+            }
         }
-        for (name, specs) in by_name {
+        for (name, local_source, specs) in packages_of_block {
             let alias_of = installed_specs(specs.clone(), &resolution_targets)
                 .into_iter()
                 .find_map(|s| parse_npm_alias_real_name(s))
@@ -858,7 +869,7 @@ pub(super) fn classic_local_source(
     let git = || {
         classic_git_source(resolved).map_or_else(
             || ClassicSource::Unsupported("git".to_string()),
-            ClassicSource::Local,
+            |source| ClassicSource::Local(crate::source::with_declared_subpath(source, range)),
         )
     };
     match range.split_once(':') {
@@ -1097,10 +1108,20 @@ fn classic_resolved(
         }
         Some(_) => return Ok(None),
     };
+    let name = &pkg.name;
+    if let Some(subpath) = &git.subpath {
+        return Err(Error::parse(
+            path,
+            format!(
+                "dependency `{name}` is the directory `{subpath}` of a git repository, which \
+                 yarn v1 can't install: it would install the repository's root instead. Depend \
+                 on a published version of it before migrating to yarn."
+            ),
+        ));
+    }
     if is_git_range(range) {
         return Ok(yarn_git_resolved(&git, range));
     }
-    let name = &pkg.name;
     Err(Error::parse(
         path,
         format!(

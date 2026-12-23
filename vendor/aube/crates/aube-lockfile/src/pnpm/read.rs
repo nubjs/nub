@@ -1,17 +1,20 @@
 use super::dep_path::{
-    PATCH_HASH_MARKER, dep_path_tail, parse_dep_path, peerless_alias_target,
+    PATCH_HASH_MARKER, dep_path_tail, outer_paren_segments, parse_dep_path, peerless_alias_target,
     registry_name_from_qualified_version, rewrite_peer_suffix, rewrite_snapshot_alias_deps,
-    strip_patch_hash_suffix, version_to_dep_path,
+    split_peer_suffix, strip_patch_hash_suffix, version_to_dep_path,
 };
 use super::raw::{
     RawBinSpec, RawDepSpec, RawPackageInfo, RawPnpmLockfile, RawRuntimeVariant,
     local_source_from_resolution, parse_raw_lockfile,
 };
+use crate::source::{parse_git_fragment, parse_hosted_git_archive, subpath_fragment};
 use crate::{
     CatalogEntry, DepType, DirectDep, Error, LocalSource, LockedPackage, LockfileGraph,
     ParseOptions, PeerDepMeta, RuntimePin, RuntimeTarget, RuntimeVariant, git_commits_match,
+    parse_git_spec,
 };
 use aube_util::path::normalize_lexical;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -120,14 +123,92 @@ pub fn parse(path: &Path) -> Result<LockfileGraph, Error> {
 /// npm-alias synthesis would derive a marked alias key that no later
 /// `<alias>@<version>` lookup reproduces.
 fn strip_patch_hash_markers(raw: &mut RawPnpmLockfile) {
+    respell_dep_paths(raw, |spelling| {
+        spelling
+            .contains(PATCH_HASH_MARKER)
+            .then(|| strip_patch_hash_suffix(spelling))
+    });
+}
+
+/// Read a directory inside a git repository from the key that names it.
+///
+/// pnpm records a directory of a hosted repository as the repository's archive
+/// narrowed by a path, `<archive>#path:/sub`, where the graph keeps
+/// `<repo>#<commit>&path:/sub`, the spelling the writer emits. Read as a plain
+/// tarball it would install the repository's root. The key decides because
+/// pnpm before pnpm/pnpm#12344 could leave `path:` out of the `resolution:`
+/// beside it.
+fn read_git_directories(raw: &mut RawPnpmLockfile) {
+    respell_dep_paths(raw, respell_git_directory);
+    for (key, package) in &mut raw.packages {
+        if let Some(resolution) = &mut package.resolution
+            && key.contains('#')
+            && let Some((_, spec)) = parse_dep_path(key)
+            && let Some((repo, commit, Some(subpath))) = parse_git_spec(&spec)
+        {
+            if resolution.tarball.take().is_some() {
+                resolution.repo = Some(repo);
+                resolution.commit = commit;
+            }
+            resolution.path = Some(subpath);
+        }
+    }
+}
+
+/// The graph's spelling of a dep path that names a directory inside a git
+/// repository, itself or among its peers.
+fn respell_git_directory(spelling: &str) -> Option<String> {
+    let (head, peers) = split_peer_suffix(spelling);
+    let respelled = || {
+        let (repository, fragment) = head.split_once('#')?;
+        let (repository, commit, subpath) = match fragment.strip_prefix("path:") {
+            // The commit can be an abbreviated one, which pnpm 10 kept as it
+            // was declared.
+            Some(subpath) => {
+                let (name, archive) = repository.split_at(repository.find("https://")?);
+                let (hosted, commit) = parse_hosted_git_archive(archive)?;
+                let repository = format!("{name}{}", hosted.https_url());
+                (Cow::Owned(repository), commit, subpath)
+            }
+            None => {
+                let (commit, subpath) = fragment.split_once("&path:")?;
+                (Cow::Borrowed(repository), commit, subpath)
+            }
+        };
+        // pnpm writes the directory as it is, so it is encoded to be parsed.
+        let subpath = subpath_fragment(subpath.trim_start_matches('/'));
+        let subpath = parse_git_fragment(&subpath).1?;
+        Some(format!(
+            "{repository}#{commit}&{}",
+            subpath_fragment(&subpath)
+        ))
+    };
+    let respelled = respelled();
+    if respelled.is_none() && !peers.contains('#') {
+        return None;
+    }
+    let mut out = respelled.unwrap_or_else(|| head.to_string());
+    for peer in outer_paren_segments(peers) {
+        let peer = &peer[1..peer.len() - 1];
+        let respelled = respell_git_directory(peer);
+        out.push('(');
+        out.push_str(respelled.as_deref().unwrap_or(peer));
+        out.push(')');
+    }
+    Some(out)
+}
+
+/// Rewrite every key and dep-path value the graph is built out of for which
+/// `respell` gives another spelling.
+fn respell_dep_paths(raw: &mut RawPnpmLockfile, respell: impl Fn(&str) -> Option<String>) {
     // A key collision can only come from a hand-merged lockfile holding
     // both spellings of one package; first-wins keeps it deterministic.
-    fn rekey<V>(map: &mut BTreeMap<String, V>) {
-        if !map.keys().any(|k| k.contains(PATCH_HASH_MARKER)) {
+    fn rekey<V>(map: &mut BTreeMap<String, V>, respell: impl Fn(&str) -> Option<String>) {
+        if !map.keys().any(|key| respell(key).is_some()) {
             return;
         }
         for (key, value) in std::mem::take(map) {
-            map.entry(strip_patch_hash_suffix(&key)).or_insert(value);
+            map.entry(respell(&key).unwrap_or(key)).or_insert(value);
         }
     }
 
@@ -139,21 +220,21 @@ fn strip_patch_hash_markers(raw: &mut RawPnpmLockfile) {
             &mut importer.skipped_optional_dependencies,
         ];
         for spec in specs.into_iter().flatten().flat_map(BTreeMap::values_mut) {
-            if spec.version.contains(PATCH_HASH_MARKER) {
-                spec.version = strip_patch_hash_suffix(&spec.version);
+            if let Some(version) = respell(&spec.version) {
+                spec.version = version;
             }
         }
     }
-    rekey(&mut raw.packages);
-    rekey(&mut raw.snapshots);
+    rekey(&mut raw.packages, &respell);
+    rekey(&mut raw.snapshots, &respell);
     for snapshot in raw.snapshots.values_mut() {
         let deps = [
             &mut snapshot.dependencies,
             &mut snapshot.optional_dependencies,
         ];
         for value in deps.into_iter().flatten().flat_map(BTreeMap::values_mut) {
-            if value.contains(PATCH_HASH_MARKER) {
-                *value = strip_patch_hash_suffix(value);
+            if let Some(respelled) = respell(value) {
+                *value = respelled;
             }
         }
     }
@@ -185,6 +266,7 @@ pub(crate) fn parse_str(
             .map_err(|e| Error::parse_yaml_err(path, content.clone(), &e))?,
     };
     strip_patch_hash_markers(&mut raw);
+    read_git_directories(&mut raw);
 
     // Version guard before any structural pass: a pre-v9 lockfile is
     // valid YAML that yields zero importers, which would otherwise

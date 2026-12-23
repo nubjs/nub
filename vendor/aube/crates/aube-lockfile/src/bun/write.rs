@@ -329,13 +329,22 @@ pub(crate) fn render(
             let github = hosted.as_ref().filter(|hosted| {
                 hosted.host == crate::HostedGitHost::GitHub && hosted.login.is_empty() && !over_ssh
             });
+            // bun can't install a directory inside a repository, so the ident
+            // and tag then carry the directory: bun reports that it can't
+            // find such a commit, instead of installing the repository root.
+            let directory = git
+                .subpath
+                .as_deref()
+                .map(|subpath| format!("&{}", crate::source::subpath_fragment(subpath)))
+                .unwrap_or_default();
             // A bun-authored lockfile round-trips its raw ident tail via
             // `pkg.version`, while a fresh resolve carries the real semver there
             // and the ident is rebuilt from the git source.
             let recorded = ["github:", "git+", "git://", "git@"]
                 .iter()
                 .find(|prefix| pkg.version.starts_with(**prefix))
-                .is_some_and(|prefix| *prefix != "github:" || github.is_some());
+                .is_some_and(|prefix| *prefix != "github:" || github.is_some())
+                && pkg.version.ends_with(&directory);
             let ident_tail = if recorded {
                 pkg.version.clone()
             } else if let Some(github) = github {
@@ -345,14 +354,14 @@ pub(crate) fn render(
                 // materializes nothing). Non-sha committishes pass through.
                 let is_sha = commit.len() == 40 && commit.chars().all(|c| c.is_ascii_hexdigit());
                 let short = if is_sha { &commit[..7] } else { commit };
-                format!("github:{}/{}#{short}", github.owner, github.repo)
+                format!("github:{}/{}#{short}{directory}", github.owner, github.repo)
             } else {
                 let url = match &hosted {
                     Some(hosted) if over_ssh && hosted.login.is_empty() => hosted.ssh_url(),
                     Some(hosted) => hosted.https_url(),
                     None => git.url.strip_prefix("git+").unwrap_or(&git.url).to_string(),
                 };
-                format!("git+{url}#{commit}")
+                format!("git+{url}#{commit}{directory}")
             };
             // bun requires the tag, which names what it fetches: the root
             // folder of a GitHub archive (`vercel-ms-1c6264b`), and otherwise
@@ -653,6 +662,7 @@ pub(crate) fn keep_github_entries(graph: &mut LockfileGraph, prior: &LockfileGra
             entry.name == pkg.name
                 && source.url.eq_ignore_ascii_case(&git.url)
                 && crate::git_commits_match(&source.resolved, &git.resolved)
+                && source.subpath == git.subpath
         });
         if let Some((entry, _)) = entry {
             pkg.alias_of.clone_from(&entry.alias_of);

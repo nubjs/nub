@@ -28,7 +28,7 @@ pub(super) fn peerless_dep_path(name: &str, value: &str) -> String {
 /// crates can't share it without a public surface neither wants to commit
 /// to. Any change to the paren-balancing algorithm (a new peer-suffix
 /// shape, percent-encoded git URLs, …) must be applied to both copies.
-fn outer_paren_segments(s: &str) -> Vec<&str> {
+pub(super) fn outer_paren_segments(s: &str) -> Vec<&str> {
     let bytes = s.as_bytes();
     let mut segments = Vec::new();
     let mut i = 0;
@@ -62,6 +62,28 @@ fn outer_paren_segments(s: &str) -> Vec<&str> {
         }
     }
     segments
+}
+
+/// Split a dep path as pnpm wrote it from its peer suffix, by pnpm's rule: the
+/// balanced `(…)` groups it ends in. Its head can hold parentheses too, in the
+/// name of a directory inside a git repository.
+pub(super) fn split_peer_suffix(dep_path: &str) -> (&str, &str) {
+    let mut start = dep_path.len();
+    let mut depth = 0;
+    for (i, c) in dep_path.char_indices().rev() {
+        match c {
+            ')' => depth += 1,
+            '(' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    start = i;
+                }
+            }
+            _ if depth == 0 => break,
+            _ => {}
+        }
+    }
+    dep_path.split_at(start)
 }
 
 /// The peer references in a dep_path's own suffix, parens stripped:

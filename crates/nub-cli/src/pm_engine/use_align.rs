@@ -12,7 +12,8 @@
 //! another manager's lockfile under a Berry pin, or a graph using the
 //! `workspace:` protocol yarn v1 cannot express, is refused before any write —
 //! a pin-only half-switch would leave the declaration and the artifacts
-//! disagreeing.
+//! disagreeing. So is a switch to npm, yarn v1 or bun of a graph with a
+//! directory inside a git repository, which none of them can install.
 
 use std::path::{Path, PathBuf};
 
@@ -420,16 +421,43 @@ fn shown(root: &Path, path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
+/// The first package in `graph` that is a directory inside a git repository,
+/// as `name@<repo>#<commit>&path:/dir`. Only pnpm and Nub install one from a
+/// lockfile: npm and yarn v1 install the repository's root in its place, and
+/// bun finds no such commit.
+fn git_directory_package(graph: &LockfileGraph) -> Option<String> {
+    graph
+        .packages
+        .values()
+        .find_map(|pkg| match &pkg.local_source {
+            Some(source @ aube_lockfile::LocalSource::Git(git)) if git.subpath.is_some() => {
+                let specifier = source.pnpm_specifier();
+                let specifier = aube_util::url::without_login(&specifier);
+                Some(format!("{}@{specifier}", pkg.name))
+            }
+            _ => None,
+        })
+}
+
 /// Reject a conversion to a format that can't faithfully represent `graph`,
 /// before the manifest is touched: a half-switch that pins yarn in package.json
 /// but writes no lockfile is exactly what we avoid.
 ///
-/// Today the only such case is `use yarn` over a graph that uses the
-/// `workspace:` protocol: yarn v1 has no `workspace:` support and
-/// hard-rejects a lockfile that needs it ("Couldn't find any versions for
-/// <pkg> that matches workspace:*"). Berry, npm, pnpm, and bun all round-trip the
-/// protocol, so the refusal is classic-yarn-specific.
+/// Two cases need it. npm, yarn and bun can't install a [`git_directory_package`].
+/// And yarn v1 has no `workspace:` protocol and hard-rejects a lockfile that
+/// needs it ("Couldn't find any versions for <pkg> that matches workspace:*").
+/// Berry, npm, pnpm, and bun all round-trip that one.
 fn refuse_unconvertible(target: &str, graph: &LockfileGraph) -> Result<()> {
+    if !matches!(target, "pnpm" | "nub")
+        && let Some(pkg) = git_directory_package(graph)
+    {
+        bail!(
+            "{target} can't install a directory inside a git repository from its \
+             lockfile, and this project depends on one (`{pkg}`). Depend on a \
+             published version of it before `nub pm use {target}`, or pick another \
+             manager: nub pm use pnpm | nub."
+        );
+    }
     if target == "yarn"
         && let Some(pkg) = workspace_protocol_consumer(graph)
     {
@@ -1002,6 +1030,49 @@ mod tests {
 
         // A non-yarn target converts the same graph fine (bun has the protocol).
         assert!(Alignment::plan(&dir, "bun", false).is_ok());
+    }
+
+    #[test]
+    fn use_refuses_a_git_directory_the_target_cannot_install() {
+        let commit = "4ff48cec099f0514c3e9bbca18706c9c21122bfb";
+        let url = format!("git+https://me:token@git.example.com/mono.git#{commit}");
+        let dir = root(
+            "git-directory",
+            &[
+                (
+                    "package.json",
+                    r#"{"name":"app","version":"1.0.0","private":true}"#,
+                ),
+                (
+                    "pnpm-lock.yaml",
+                    &format!(
+                        "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      \
+                         host:\n        specifier: ^1.0.0\n        version: 1.0.0\n\npackages:\n\n  \
+                         host@1.0.0:\n    resolution: {{integrity: sha512-host}}\n\n  \
+                         ui@{url}&path:/packages/ui:\n    resolution: {{commit: \
+                         {commit}, path: /packages/ui, repo: \
+                         https://me:token@git.example.com/mono.git, type: git}}\n    \
+                         version: 1.0.0\n\n\
+                         snapshots:\n\n  host@1.0.0:\n    dependencies:\n      ui: \
+                         {url}&path:/packages/ui\n\n  ui@{url}&path:/packages/ui: {{}}\n"
+                    ),
+                ),
+            ],
+        );
+        let named = format!("https://git.example.com/mono.git#{commit}&path:/packages/ui`");
+        for target in ["npm", "yarn", "bun"] {
+            let err = Alignment::plan(&dir, target, false)
+                .err()
+                .expect("refused")
+                .to_string();
+            assert!(
+                err.starts_with(target) && err.contains(&named),
+                "{target}: {err}"
+            );
+        }
+        for target in ["pnpm", "nub"] {
+            assert!(Alignment::plan(&dir, target, false).is_ok());
+        }
     }
 
     #[test]
