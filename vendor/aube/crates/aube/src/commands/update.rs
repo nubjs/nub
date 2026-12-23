@@ -1,3 +1,4 @@
+use super::catalog_saving::{CatalogSaving, ToSave};
 use super::install;
 use super::locked_versions::{LockedGate, LockedPolicy};
 use super::specifier;
@@ -5,6 +6,8 @@ use super::update_picker;
 use aube_linker::PackageNameMatcher;
 use aube_lockfile::{DepType, LocalSource, LockedPackage, LockfileGraph};
 use aube_manifest::PackageJson;
+use aube_settings::resolved::CatalogMode;
+use aube_util::pkg::catalog_name;
 use aube_workspace::selector::glob_match;
 use miette::{Context, IntoDiagnostic, miette};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -322,6 +325,19 @@ impl ProjectUpdate {
     fn renames_range(&self, key: &str) -> bool {
         self.latest || self.explicit_specs.contains_key(key)
     }
+
+    /// Writes `ranges` to the `package.json`. Returns whether it changed.
+    fn write_ranges(&mut self, ranges: BTreeMap<String, String>) -> miette::Result<bool> {
+        if ranges.is_empty() {
+            return Ok(false);
+        }
+        for (key, range) in ranges {
+            let section = self.declarations[&key].1;
+            section_mut(&mut self.manifest, section).insert(key, range);
+        }
+        super::write_manifest_dep_sections(&self.dir.join("package.json"), &self.manifest)?;
+        Ok(true)
+    }
 }
 
 impl<'a> Update<'a> {
@@ -516,8 +532,8 @@ impl<'a> Update<'a> {
             all_specifiers
                 .iter()
                 .map(|(key, spec)| {
-                    let entry = catalog_name_from_spec(spec)
-                        .and_then(|catalog| self.catalogs.get(catalog)?.get(key));
+                    let entry =
+                        catalog_name(spec).and_then(|catalog| self.catalogs.get(catalog)?.get(key));
                     let spec = entry.unwrap_or(spec);
                     let real_name = specifier::real_name(key, spec).to_string();
                     let range = specifier::range_of(spec).to_string();
@@ -898,7 +914,7 @@ impl<'a> Update<'a> {
                     continue;
                 }
                 let original = all_specifiers.get(key).map(String::as_str).unwrap_or("");
-                let Some(catalog) = catalog_name_from_spec(original) else {
+                let Some(catalog) = catalog_name(original) else {
                     continue;
                 };
                 let Some(original_range) = self
@@ -1189,7 +1205,7 @@ impl<'a> Update<'a> {
                 .iter()
                 .filter(|dep| {
                     let spec = dep.specifier.as_deref();
-                    spec.and_then(catalog_name_from_spec)
+                    spec.and_then(catalog_name)
                         .is_some_and(|catalog| changing.contains(&(catalog, dep.name.as_str())))
                 })
                 .map(|dep| dep.name.clone())
@@ -1257,12 +1273,26 @@ impl<'a> Update<'a> {
         if is_workspace_root(&self.root) {
             install::link_projects_of_update(&self.root, &mut graph)?;
             if let Some(locked) = self.lockfile.clone() {
-                graph = carry_over_other_importers(graph, locked);
+                graph = carry_over_other_importers(graph, locked, self.lockfile_kind);
             }
         }
         // The last things that can refuse the result, so nothing is written yet.
         locked_gate.pass(Some(&graph)).await?;
         crate::patches::record_patches_on_graph(&self.root, &mut graph)?;
+
+        // A `strict` catalog can still refuse one.
+        let mut saving = CatalogSaving::load(
+            &self.root,
+            None,
+            &[],
+            aube_util::engine_context().add_convention,
+        )?;
+        let mut ranges = Vec::new();
+        for (project, overridden) in projects.iter().zip(&overridden) {
+            if !args.no_save {
+                ranges.push(self.new_ranges(project, overridden, &mut graph, &mut saving)?);
+            }
+        }
 
         self.write_catalogs(&projects, &overridden, &mut graph)?;
         for project in &projects {
@@ -1281,8 +1311,11 @@ impl<'a> Update<'a> {
             eprintln!("Skipping package.json update (--no-save)");
         } else {
             let several = projects.len() > 1;
-            for (project, overridden) in projects.iter_mut().zip(&overridden) {
-                if self.write_manifest(project, overridden, &mut graph)? {
+            saving.write(&self.root, || {
+                for (project, ranges) in projects.iter_mut().zip(ranges) {
+                    if !project.write_ranges(ranges)? {
+                        continue;
+                    }
                     match project.importer.as_str() {
                         importer if several && importer != "." => {
                             eprintln!("Updated {importer}/package.json");
@@ -1290,7 +1323,8 @@ impl<'a> Update<'a> {
                         _ => eprintln!("Updated package.json"),
                     }
                 }
-            }
+                Ok(())
+            })?;
         }
 
         let manifest = projects
@@ -1411,17 +1445,18 @@ impl<'a> Update<'a> {
         }
     }
 
-    /// Saves the ranges `project` updated in its `package.json`, keeping the
-    /// operator (`^`, `~`, none) and any `npm:` alias, and records them in `graph`.
-    /// Returns whether the file changed.
-    fn write_manifest(
+    /// The specifiers that `project` saves for what it updated, by name: ranges with
+    /// the operator (`^`, `~`, none) and any `npm:` alias they had, or a catalog's
+    /// reference. `graph` gets them too.
+    fn new_ranges(
         &self,
-        project: &mut ProjectUpdate,
+        project: &ProjectUpdate,
         overridden: &BTreeSet<String>,
         graph: &mut LockfileGraph,
-    ) -> miette::Result<bool> {
+        saving: &mut CatalogSaving,
+    ) -> miette::Result<BTreeMap<String, String>> {
         let asks = self.declared(&project.importer, &project.asks);
-        let mut changed = false;
+        let mut ranges = BTreeMap::new();
         for key in &project.keys {
             let original = &project.specifiers[key];
             // The operator is what a range follows by. Dist-tags, exact pins and
@@ -1449,7 +1484,38 @@ impl<'a> Update<'a> {
                 continue;
             };
             let real_name = &project.real_names[key];
-            let new_spec = rewrite_specifier(original, real_name, &resolved, exact_pin, named);
+            let mut new_spec = rewrite_specifier(original, real_name, &resolved, exact_pin, named);
+            // As in pnpm, a new range moves a dependency into a catalog where
+            // `catalogMode` asks for that. A target alone doesn't, unlike in `add`.
+            if project.renames_range(key)
+                && !overridden.contains(key)
+                && !matches!(saving.mode, CatalogMode::Manual)
+            {
+                let dependency = ToSave {
+                    name: key,
+                    asked: Some(named.map_or("latest", String::as_str)),
+                    declared: Some(original),
+                };
+                let catalog = saving.catalog(&dependency).to_string();
+                let locked = graph.catalogs.get(&catalog).and_then(|of| of.get(key));
+                // Its other projects would have to move, and have resolved already.
+                let has_another = locked.is_some_and(|entry| entry.version != resolved);
+                new_spec = if has_another {
+                    saving.mismatch(&catalog, key, new_spec)?
+                } else {
+                    saving.save(&dependency, new_spec)?
+                };
+                if aube_util::pkg::is_catalog_spec(&new_spec)
+                    && let Some(range) = saving.entry(&catalog, key)
+                {
+                    let entry = aube_lockfile::CatalogEntry {
+                        specifier: range.clone(),
+                        version: resolved.clone(),
+                    };
+                    let entries = graph.catalogs.entry(catalog).or_default();
+                    entries.insert(key.clone(), entry);
+                }
+            }
             // Record the saved range on the importer too, so the lockfile agrees
             // with the manifest it is written beside. Left stale, the install that
             // follows reads it as drift and re-resolves the whole workspace, which
@@ -1469,16 +1535,10 @@ impl<'a> Update<'a> {
                 dep.specifier = Some(new_spec.clone());
             }
             if new_spec != *original {
-                section_mut(&mut project.manifest, project.declarations[key].1)
-                    .insert(key.clone(), new_spec);
-                changed = true;
+                ranges.insert(key.clone(), new_spec);
             }
         }
-        if changed {
-            let path = project.dir.join("package.json");
-            super::write_manifest_dep_sections(&path, &project.manifest)?;
-        }
-        Ok(changed)
+        Ok(ranges)
     }
 }
 
@@ -2120,12 +2180,6 @@ fn dep_bucket(manifest: &aube_manifest::PackageJson, key: &str) -> &'static str 
     }
 }
 
-pub(crate) fn catalog_name_from_spec(specifier: &str) -> Option<&str> {
-    specifier
-        .strip_prefix("catalog:")
-        .map(|name| if name.is_empty() { "default" } else { name })
-}
-
 /// The locked package behind a direct dependency of `importer`, by its own edge.
 /// The name alone doesn't tell: a lockfile can hold several versions of it, one an
 /// importer's `catalog:` entry and another some package's (discussion #623).
@@ -2339,7 +2393,7 @@ fn apply_previous_catalog_choices(
     let mut selected = BTreeSet::new();
     picker_keys.retain(|key| {
         let original = specifiers.get(key).map(String::as_str).unwrap_or("");
-        let Some(catalog) = catalog_name_from_spec(original) else {
+        let Some(catalog) = catalog_name(original) else {
             return true;
         };
         match choices.get(&(catalog.to_string(), key.clone())) {
@@ -2362,7 +2416,7 @@ fn record_recursive_catalog_choices(
 ) {
     for key in shown {
         let original = specifiers.get(key).map(String::as_str).unwrap_or("");
-        let Some(catalog) = catalog_name_from_spec(original) else {
+        let Some(catalog) = catalog_name(original) else {
             continue;
         };
         choices.insert((catalog.to_string(), key.clone()), selected.contains(key));
@@ -2376,11 +2430,18 @@ fn resolve_shared_workspace_lockfile(cwd: &std::path::Path) -> bool {
 /// `updated` (the resolve of the projects an update covers, with its own top-level
 /// metadata) plus every other importer of `previous` with the packages it locks. A
 /// package the update re-resolved wins over the previous entry at the same
-/// key; whatever no importer reaches any more is dropped.
+/// key; whatever no importer reaches or asks for any more is dropped.
 fn carry_over_other_importers(
     mut updated: aube_lockfile::LockfileGraph,
-    previous: aube_lockfile::LockfileGraph,
+    mut previous: aube_lockfile::LockfileGraph,
+    kind: aube_lockfile::LockfileKind,
 ) -> aube_lockfile::LockfileGraph {
+    let resolved = |key: &str| updated.importers.contains_key(key);
+    previous.importers.retain(|key, _| !resolved(key));
+    previous
+        .skipped_optional_dependencies
+        .retain(|key, _| !resolved(key));
+    previous.drop_unasked_catalog_entries(kind);
     let aube_lockfile::LockfileGraph {
         importers,
         packages,
@@ -2391,9 +2452,6 @@ fn carry_over_other_importers(
         ..
     } = previous;
     for (key, deps) in importers {
-        if updated.importers.contains_key(&key) {
-            continue;
-        }
         if let Some(skipped) = skipped_optional_dependencies.get(&key) {
             updated
                 .skipped_optional_dependencies
@@ -2836,6 +2894,45 @@ mod tests {
             picker_range_basis("npm:chalk@4.1.0", false),
             ("4.1.0".to_string(), false)
         );
+    }
+
+    #[test]
+    fn carry_over_keeps_the_catalog_entries_another_project_asks_for() {
+        use aube_lockfile::{CatalogEntry, DepType, DirectDep, LockfileGraph, LockfileKind};
+        let entry = CatalogEntry {
+            specifier: "1.0.0".into(),
+            version: "1.0.0".into(),
+        };
+        let asks = |name: &str| DirectDep {
+            name: name.into(),
+            dep_path: format!("{name}@1.0.0"),
+            dep_type: DepType::Production,
+            specifier: Some("catalog:".into()),
+        };
+        let graph = |importers: &[(&str, Vec<DirectDep>)], entries: &[&str]| {
+            let entries = entries.iter().map(|name| (name.to_string(), entry.clone()));
+            LockfileGraph {
+                importers: importers
+                    .iter()
+                    .map(|(key, deps)| (key.to_string(), deps.clone()))
+                    .collect(),
+                catalogs: [("default".to_string(), entries.collect())].into(),
+                ..Default::default()
+            }
+        };
+        let kept = |kind| {
+            let merged = carry_over_other_importers(
+                graph(&[("a", vec![asks("new")])], &["new"]),
+                graph(
+                    &[("a", vec![asks("gone")]), ("b", vec![asks("shared")])],
+                    &["gone", "shared"],
+                ),
+                kind,
+            );
+            Vec::from_iter(merged.catalogs["default"].keys().cloned())
+        };
+        assert_eq!(kept(LockfileKind::Pnpm), ["new", "shared"]);
+        assert_eq!(kept(LockfileKind::Bun), ["gone", "new", "shared"]);
     }
 
     #[test]

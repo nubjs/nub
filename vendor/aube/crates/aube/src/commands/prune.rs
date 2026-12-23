@@ -8,7 +8,8 @@
 //! - `--filter` trims the selected workspace projects alone. A package leaves
 //!   the store only when no other project depends on it.
 //!
-//! **Does not modify the lockfile.** Only removes files from `node_modules/`.
+//! **Does not modify the lockfile.** Removes files from `node_modules/`, and
+//! under `catalogPrune` the workspace yaml's unused catalog entries.
 //!
 //! The heavy lifting is done by `LockfileGraph::filter_deps`, which runs the
 //! BFS across all workspace importers and returns a reachable-set
@@ -302,6 +303,24 @@ fn prune(cwd: &Path, args: &PruneArgs, selected: Option<&BTreeSet<String>>) -> m
         let mut commands = dangling_in(&nm);
         commands.retain(|(_, path)| !broken_before.contains(path));
         stats.bins += super::install::remove_commands(&nm, &commands);
+    }
+
+    if super::with_settings_ctx(cwd, super::install::resolve_catalog_prune) {
+        let members = aube_workspace::find_workspace_packages(cwd)
+            .into_diagnostic()
+            .wrap_err("failed to discover workspace packages")?;
+        let mut manifests = vec![(".".to_string(), manifest)];
+        manifests.extend(super::member_manifests(cwd, &members)?.0);
+        let declared = super::load_workspace_catalogs(cwd)?;
+        super::with_settings_ctx(cwd, |ctx| {
+            super::install::maybe_cleanup_unused_catalogs(
+                cwd,
+                ctx,
+                &manifests,
+                &declared,
+                &graph.catalogs,
+            )
+        })?;
     }
 
     // Summary

@@ -165,9 +165,10 @@ aube generates this page from [`settings.toml`](https://github.com/aubepkg/aube/
 | [`enablePrePostScripts`](#setting-enableprepostscripts) | `bool` | Run pre/post scripts automatically when a named script is invoked. |
 | [`scriptShell`](#setting-scriptshell) | `path` | Shell used to invoke package scripts. |
 | [`shellEmulator`](#setting-shellemulator) | `bool` | Use a JavaScript bash-like shell to run scripts cross-platform. |
-| [`catalogMode`](#setting-catalogmode) | `"manual" \| "strict" \| "prefer"` | How catalog references in `package.json` are handled by `aube add`. |
+| [`catalogMode`](#setting-catalogmode) | `"manual" \| "strict" \| "prefer"` | Whether `aube add` and `aube update` save dependencies in a catalog. |
 | [`ci`](#setting-ci) | `bool` | Explicitly mark the environment as CI. |
 | [`catalogPrune`](#setting-catalogprune) | `bool` | Remove unused catalog entries during install. |
+| [`saveCatalogName`](#setting-savecatalogname) | `string` | The catalog that `aube add` saves dependencies in. |
 | [`cleanupUnusedCatalogs`](#setting-cleanupunusedcatalogs) | `bool` | Deprecated alias for `catalogPrune`. |
 | [`linkConcurrency`](#setting-linkconcurrency) | `int` | Maximum concurrent package materialization/linking tasks. |
 | [`aubeNoLock`](#setting-aubenolock) | `bool` | Disable aube's project-level advisory lock. |
@@ -3388,7 +3389,7 @@ scripts when the setting is enabled.
 
 ### `catalogMode` {#setting-catalogmode}
 
-How catalog references in `package.json` are handled by `aube add`.
+Whether `aube add` and `aube update` save dependencies in a catalog.
 
 - Type: `"manual" | "strict" | "prefer"`
 - Default: `"manual"`
@@ -3396,20 +3397,21 @@ How catalog references in `package.json` are handled by `aube add`.
 - .npmrc keys: `catalogMode`, `catalog-mode`
 - Workspace YAML keys: `catalogMode`
 
-`manual` (the default) writes whatever range `aube add` resolved, even
-when the package is declared in the default catalog. `prefer` rewrites
-the saved specifier to `catalog:` whenever the added package appears in
-the default catalog and the user's range is compatible with the catalog
-entry (i.e. they didn't ask for something different). `strict` goes
-further: if the package is in the default catalog the manifest *always*
-gets `catalog:` written, and an explicit `aube add pkg@range` whose
-range disagrees with the catalog fails fast instead of silently drifting
-from the catalog.
+With `manual` (the default) `package.json` gets a range. A package that
+the default catalog lists still gets `catalog:` when `aube add` is given
+no version for it.
 
-Named catalogs (`catalog:<name>`) are never auto-picked — users still
-have to opt in by naming the catalog. Specs written as `npm:` aliases
-are also left alone since aliasing and catalog rewrites can't both
-apply cleanly.
+`strict` and `prefer` save every dependency in the default catalog, or the
+one `saveCatalogName` names: `package.json` gets `catalog:`, and a package
+the catalog doesn't list yet gets an entry. `aube update` does so for a
+dependency it gives a new range (`--latest` or `<pkg>@<version>`).
+
+They differ when the catalog has the package in another range than the one
+to save: `strict` fails, `prefer` warns and leaves the range in
+`package.json`. An exact version that the entry admits raises the entry,
+for every project that uses it.
+
+Packages of the workspace and paths stay out of catalogs.
 
 ### `ci` {#setting-ci}
 
@@ -3447,6 +3449,21 @@ stay intact. Pruning only deletes the line carrying
 the entry's `key: value`, so a `# annotation` line above a pruned
 entry is left in place rather than guessed-at; clean those up by
 hand if you don't want orphaned annotations.
+
+### `saveCatalogName` {#setting-savecatalogname}
+
+The catalog that `aube add` saves dependencies in.
+
+- Type: `string`
+- Default: `undefined`
+- Environment: `npm_config_save_catalog_name`, `pnpm_config_save_catalog_name`, `NPM_CONFIG_SAVE_CATALOG_NAME`, `PNPM_CONFIG_SAVE_CATALOG_NAME`, `AUBE_SAVE_CATALOG_NAME`
+- .npmrc keys: `saveCatalogName`, `save-catalog-name`
+- Workspace YAML keys: `saveCatalogName`
+
+Set to `default` or the name of a catalog, `aube add` saves new
+dependencies there, as with `--save-catalog-name`. An entry that has the
+package in another range stays, and the range goes to `package.json`,
+unless `catalogMode` is `strict`.
 
 ### `cleanupUnusedCatalogs` {#setting-cleanupunusedcatalogs}
 

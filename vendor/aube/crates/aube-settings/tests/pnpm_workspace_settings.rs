@@ -72,7 +72,6 @@ const NOT_READ: &[(&str, &[&str])] = &[
             "reporter",
             "reporterHidePrefix",
             "reverse",
-            "saveCatalogName",
             "savePeer",
             "sort",
             "stream",

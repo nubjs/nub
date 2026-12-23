@@ -9212,6 +9212,208 @@ fn a_yarn_project_keeps_its_two_default_catalogs_apart() {
     }
 }
 
+/// Which dependency goes where has its table in the engine's `catalog_saving`.
+#[test]
+fn add_and_update_save_in_the_catalog_that_the_settings_name() {
+    let specs = [
+        "lib@1.0.0",
+        "lib@1.1.0",
+        "lib@1.2.0",
+        "lib@2.0.0",
+        "more@1.0.0",
+        "more@2.0.0",
+    ];
+    let registry = Registry::start(&specs.map(|spec| Package {
+        spec,
+        ..Default::default()
+    }));
+    let project = registry.project();
+    let yaml = |mode: &str, rest: &str| format!("packages: [a, b]\ncatalogMode: {mode}\n{rest}");
+    let write_member = |name: &str, dependencies: Value| {
+        let manifest = json!({ "name": name, "version": "1.0.0", "dependencies": dependencies });
+        project.write(&format!("{name}/package.json"), &manifest.to_string());
+    };
+    let dependencies = |name: &str| {
+        let manifest = project.read(&format!("{name}/package.json"));
+        serde_json::from_str::<Value>(&manifest).unwrap()["dependencies"].clone()
+    };
+    let locked = |name: &str| {
+        let lockfile = project.read("pnpm-lock.yaml");
+        let versions = specs
+            .iter()
+            .filter(|spec| lockfile.contains(&format!("{spec}:\n")));
+        Vec::from_iter(
+            versions
+                .filter_map(|spec| spec.strip_prefix(name))
+                .map(str::to_string),
+        )
+    };
+
+    // Without a version, a listed package takes the entry in every mode.
+    project.write(
+        "package.json",
+        r#"{ "name": "app", "private": true, "packageManager": "pnpm@11.29.1" }"#,
+    );
+    let shared = "# shared\ncatalog:\n  lib: ^1.0.0\n";
+    project.write("pnpm-workspace.yaml", &yaml("manual", shared));
+    write_member("a", json!({}));
+    project.nub(&["--filter", "a", "add", "lib"]);
+    assert_eq!(dependencies("a"), json!({ "lib": "catalog:" }));
+    assert_eq!(project.read("pnpm-workspace.yaml"), yaml("manual", shared));
+
+    // The version named moves the entry, and the other project that uses it.
+    project.write("pnpm-workspace.yaml", &yaml("strict", shared));
+    write_member("a", json!({}));
+    write_member("b", json!({ "lib": "catalog:" }));
+    project.nub(&["install", "--no-frozen-lockfile"]);
+    assert_eq!(locked("lib@"), ["1.2.0"]);
+    project.nub(&["--filter", "a", "add", "lib@1.1.0"]);
+    assert_eq!(dependencies("a"), json!({ "lib": "catalog:" }));
+    let moved = yaml("strict", "# shared\ncatalog:\n  lib: ^1.1.0\n");
+    assert_eq!(project.read("pnpm-workspace.yaml"), moved);
+    assert_eq!(locked("lib@"), ["1.1.0"]);
+    project.nub(&["install", "--frozen-lockfile"]);
+
+    // Another range is refused, or stays out of the catalog.
+    let before = project.read("pnpm-lock.yaml");
+    let out = project.nub_fails(&["--filter", "a", "add", "lib@2.0.0"]);
+    assert!(out.contains("lib@2.0.0"), "{out}");
+    assert_eq!(dependencies("a"), json!({ "lib": "catalog:" }));
+    assert_eq!(project.read("pnpm-workspace.yaml"), moved);
+    assert_eq!(project.read("pnpm-lock.yaml"), before);
+    let prefer = yaml("prefer", "catalog:\n  lib: ^1.1.0\n");
+    project.write("pnpm-workspace.yaml", &prefer);
+    let out = project.run(&["--filter", "a", "add", "lib@2.0.0"]);
+    let out = String::from_utf8_lossy(&out.stderr);
+    assert!(out.contains("default catalog has ^1.1.0"), "{out}");
+    assert_eq!(dependencies("a"), json!({ "lib": "2.0.0" }));
+    assert_eq!(project.read("pnpm-workspace.yaml"), prefer);
+
+    // A package in no catalog gets an entry, but not from `--no-save`.
+    project.nub(&["--filter", "b", "add", "--no-save", "more"]);
+    assert_eq!(project.read("pnpm-workspace.yaml"), prefer);
+    write_member("a", json!({ "more": "^1.0.0" }));
+    project.nub(&["install", "--no-frozen-lockfile"]);
+    for command in [
+        &["--filter", "a", "update", "--latest", "more"][..],
+        &["--filter", "b", "add", "more"],
+    ] {
+        project.nub(command);
+        let saved = yaml("prefer", "catalog:\n  lib: ^1.1.0\n  more: ^2.0.0\n");
+        assert_eq!(project.read("pnpm-workspace.yaml"), saved, "{command:?}");
+        project.nub(&["install", "--frozen-lockfile"]);
+    }
+    assert_eq!(dependencies("a"), json!({ "more": "catalog:" }));
+    assert_eq!(
+        dependencies("b"),
+        json!({ "lib": "catalog:", "more": "catalog:" })
+    );
+    assert_eq!(locked("more@"), ["2.0.0"]);
+
+    // pnpm 12 has the settings and the packages in one section.
+    project.write(
+        "package.json",
+        r#"{ "name": "app", "private": true, "packageManager": "pnpm@12.30.1" }"#,
+    );
+    project.write(
+        "pnpm-workspace.yaml",
+        "packages: [a, b]\ncatalog:\n  defaultSaveTarget: front\n  entries:\n    lib: ^1.1.0\n",
+    );
+    write_member("b", json!({ "lib": "catalog:" }));
+    write_member("a", json!({}));
+    project.nub(&["--filter", "a", "add", "more@1.0.0"]);
+    assert_eq!(dependencies("a"), json!({ "more": "catalog:front" }));
+    assert_eq!(
+        project.read("pnpm-workspace.yaml"),
+        "packages: [a, b]\ncatalog:\n  defaultSaveTarget: front\n  entries:\n    lib: ^1.1.0\n\
+         catalogs:\n  front:\n    more: 1.0.0\n"
+    );
+}
+
+/// `catalogPrune` writes for the commands that prune in pnpm, also when the
+/// lockfile needs no change, and never for one that fails or only checks.
+#[test]
+fn catalog_prune_writes_for_the_commands_that_prune_in_pnpm() {
+    let specs = ["kept@1.0.0", "gone@1.0.0", "stale@1.0.0"];
+    let registry = Registry::start(&specs.map(|spec| Package {
+        spec,
+        ..Default::default()
+    }));
+    let project = registry.project();
+    let write_manifest = |dependencies: serde_json::Value| {
+        let manifest = json!({
+            "name": "app", "version": "1.0.0", "private": true,
+            "packageManager": "pnpm@11.29.1", "dependencies": dependencies,
+        });
+        project.write("package.json", &manifest.to_string());
+    };
+    let catalog = |names: &[&str]| {
+        let entries = names.iter().map(|name| format!("  {name}: 1.0.0\n"));
+        format!(
+            "catalogPrune: true\ncatalog:\n{}",
+            String::from_iter(entries)
+        )
+    };
+    let yaml = || project.read("pnpm-workspace.yaml");
+    let all = catalog(&["kept", "gone", "stale"]);
+    let used = catalog(&["kept", "gone"]);
+    let frozen: [&[&str]; 2] = [
+        &["install", "--frozen-lockfile"],
+        &["install", "--frozen-lockfile", "--lockfile-only"],
+    ];
+
+    write_manifest(json!({ "kept": "catalog:", "gone": "catalog:" }));
+    project.write("pnpm-workspace.yaml", &all);
+    for command in frozen {
+        project.nub_fails(command);
+        assert_eq!(yaml(), all, "{command:?} without a lockfile");
+        assert!(!project.dir.join("pnpm-lock.yaml").exists(), "{command:?}");
+    }
+    project.nub(&["install", "--no-frozen-lockfile"]);
+    let locked = project.read("pnpm-lock.yaml");
+
+    project.write("pnpm-workspace.yaml", &all);
+    project.nub(&["dedupe", "--check"]);
+    assert_eq!(yaml(), all, "dedupe --check");
+    let others: [&[&str]; 4] = [
+        &["install", "--lockfile-only"],
+        &["update", "--lockfile-only"],
+        &["dedupe"],
+        &["prune"],
+    ];
+    for command in frozen.into_iter().chain(others) {
+        project.write("pnpm-workspace.yaml", &all);
+        project.nub(command);
+        assert_eq!(yaml(), used, "{command:?}");
+        assert_eq!(project.read("pnpm-lock.yaml"), locked, "{command:?}");
+    }
+
+    // The last use of an entry goes away. The lockfile still records it, and
+    // is out of date.
+    write_manifest(json!({ "kept": "catalog:" }));
+    for command in frozen {
+        project.nub_fails(command);
+        assert_eq!(yaml(), used, "{command:?} with an outdated lockfile");
+        assert_eq!(project.read("pnpm-lock.yaml"), locked, "{command:?}");
+    }
+    let last_use: [&[&str]; 3] = [
+        &["update"],
+        &["update", "--lockfile-only"],
+        &["remove", "gone"],
+    ];
+    for command in last_use {
+        if command[0] == "remove" {
+            write_manifest(json!({ "kept": "catalog:", "gone": "catalog:" }));
+        }
+        project.write("pnpm-workspace.yaml", &used);
+        project.write("pnpm-lock.yaml", &locked);
+        project.nub(command);
+        assert_eq!(yaml(), catalog(&["kept"]), "{command:?}");
+        let locked = project.read("pnpm-lock.yaml");
+        assert!(!locked.contains("gone"), "{command:?}\n{locked}");
+    }
+}
+
 /// Yarn reads catalogs from `.yarnrc.yml` and Bun from `workspaces`, so
 /// `nub pm use bun` moves them. `nub pm use nub` has its test in
 /// `pm_two_mode.rs`; this switch asks the registry for Bun. No package manager of a

@@ -268,3 +268,13 @@ pub enum Pick {
     /// holds.
     NewestCommit,
 }
+
+/// See [`Resolver::with_picks`](crate::Resolver::with_picks). The inner maps go by the name in `package.json`.
+#[derive(Clone, Debug, Default)]
+pub struct Picks {
+    /// For the dependencies of a project, by its importer path.
+    pub projects: BTreeMap<String, BTreeMap<String, Pick>>,
+    /// For the entries of a catalog, by its name. Every project that refers to
+    /// one installs the pick.
+    pub catalogs: BTreeMap<String, BTreeMap<String, Pick>>,
+}
