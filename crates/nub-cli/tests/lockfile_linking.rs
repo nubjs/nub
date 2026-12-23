@@ -14111,6 +14111,55 @@ fn a_publish_time_that_cannot_be_learned_stops_the_install() {
     project.nub(&["install", "--frozen-lockfile", "--trust-lockfile"]);
 }
 
+/// `dedupe` checks a changed lockfile before it writes one, and `--offline` holds for that
+/// too: it stops at versions that only the registry could say something about.
+#[test]
+fn an_offline_dedupe_asks_the_registry_nothing() {
+    let package = |spec| Package {
+        spec,
+        published: UNDATED,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        Package {
+            dependencies: &["leaf@1.1.0"],
+            ..package("holder@1.0.0")
+        },
+        package("leaf@1.0.0"),
+        package("leaf@1.1.0"),
+    ]);
+    let project = registry.project();
+    let manifest = |leaf: &str| {
+        let manifest = json!({
+            "name": "app", "packageManager": "pnpm@11.29.1",
+            "dependencies": { "holder": "^1.0.0", "leaf": leaf },
+        });
+        project.write("package.json", &manifest.to_string());
+    };
+    manifest("1.0.0");
+    let limit = format!("{ONE_DAY}minimumReleaseAgeStrict: false\n");
+    project.write("pnpm-workspace.yaml", &limit);
+    project.nub(&["install"]);
+    let lock = project.read("pnpm-lock.yaml");
+    assert!(
+        lock.contains("leaf@1.0.0") && lock.contains("leaf@1.1.0"),
+        "{lock}"
+    );
+    manifest("^1.0.0");
+    let widened = lock.replace("specifier: 1.0.0", "specifier: ^1.0.0");
+    project.write("pnpm-lock.yaml", &widened);
+    registry.asked();
+
+    let refused = project.nub_fails(&["dedupe", "--offline"]);
+    assert!(refused.contains("offline: packument for"), "{refused}");
+    assert_eq!(registry.asked(), [""; 0]);
+    assert_eq!(project.read("pnpm-lock.yaml"), widened);
+
+    project.nub(&["dedupe"]);
+    let lock = project.read("pnpm-lock.yaml");
+    assert!(!lock.contains("leaf@1.0.0"), "{lock}");
+}
+
 /// Releases of `name` a year apart, long ago, with this evidence.
 fn two_releases(
     [first, second]: [&'static str; 2],

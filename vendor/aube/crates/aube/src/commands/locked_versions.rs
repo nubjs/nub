@@ -344,9 +344,9 @@ impl LockedGate {
 /// The whole check at once, for a command that goes on to install `locked`.
 pub(crate) async fn check_locked_versions(
     cwd: &Path,
-    network_mode: NetworkMode,
     locked: &LockfileGraph,
 ) -> miette::Result<()> {
+    let network_mode = super::global_network_mode();
     let mut gate = super::with_settings_ctx(cwd, |ctx| {
         let policy = LockedPolicy::resolve(ctx)?;
         let locked = Some(locked);

@@ -384,7 +384,7 @@ async fn check_remaining_versions(
     }
     for (home, graph) in remaining {
         let reachable = graph.filter_deps(|_| true);
-        check_locked_versions(home, super::global_network_mode(), &reachable).await?;
+        check_locked_versions(home, &reachable).await?;
     }
     Ok(true)
 }
