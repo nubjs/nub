@@ -366,6 +366,7 @@ pub async fn run(
             network_mode,
             minimum_release_age_override: None,
             revalidate_release_policy: false,
+            locked_versions_checked: false,
             strict_no_lockfile: false,
             force: false,
             cli_flags: vec![(

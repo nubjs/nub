@@ -4,6 +4,7 @@ mod direct_dep_info;
 mod error;
 mod local_drift;
 mod local_source;
+mod locked_versions;
 mod named_registry;
 mod npm_links;
 // `locked_index` is an internal lockfile-reuse index. It is only `pub` under
@@ -34,6 +35,7 @@ pub use local_source::{
     LocalManifest, fetch_tarball_package_json, is_non_registry_specifier, read_local_manifest,
     read_tarball_package_json, resolve_exec_script_path,
 };
+pub use locked_versions::{LockedCheck, LockedFindings, LockedVersion};
 pub use named_registry::{MisplacedPackage, misplaced_packages};
 pub use npm_links::{LinkedDirectories, npm_linked_directories};
 pub use package_ext::is_deprecation_allowed;

@@ -59,13 +59,23 @@ impl RegistryClient {
     /// install would ask the wrong registry, and without the checksum it refuses
     /// the bytes.
     pub fn is_pinned_elsewhere(&self, name: &str, tarball_url: Option<&str>) -> bool {
-        let configured = self.config.registry_for(name);
         tarball_url.is_some_and(|url| {
-            let share = |registry: &str| crate::registry_share(url, registry);
-            let named = self.named_registries.iter().filter_map(|it| share(it));
+            let configured = self.config.registry_for(name);
             crate::registry_host_key(url) != crate::registry_host_key(configured)
-                || named.max() > share(configured)
+                || self.named_registry_of(name, url).is_some()
         })
+    }
+
+    /// The project's named registry that `tarball_url` is in, unless
+    /// [`Self::config_registry_for`] has more of the address.
+    pub fn named_registry_of(&self, name: &str, tarball_url: &str) -> Option<&str> {
+        let share = |registry: &str| crate::registry_share(tarball_url, registry);
+        let named = self
+            .named_registries
+            .iter()
+            .filter_map(|it| Some((share(it)?, it)));
+        let (most, registry) = named.max_by_key(|(share, _)| *share)?;
+        (Some(most) > share(self.config.registry_for(name))).then_some(registry)
     }
 
     pub(super) fn force_cache(&self) -> bool {

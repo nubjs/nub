@@ -214,6 +214,12 @@ pub struct EngineContext {
     /// the range, unless the project sets `preferWorkspacePackages`.
     pub member_pick: MemberPick,
 
+    /// Whether an install checks the versions its lockfile holds against a
+    /// `minimumReleaseAge` that the project or the user set, as pnpm 11 and 12
+    /// do. Elsewhere the limit applies as a version is picked, and a lockfile
+    /// is taken as it is.
+    pub checks_locked_versions: bool,
+
     /// Whether aube reads pnpm's GLOBAL / user-scope pnpm-named config files:
     /// `<configDir>/config.yaml` (pnpm v11's global settings file) and
     /// `<configDir>/auth.ini` (pnpm's global auth file). `true` (default)
@@ -686,6 +692,7 @@ impl Default for EngineContext {
             pnpm_settings: PnpmSettings::ManifestFirst,
             plain_ranges: PlainRanges::Members,
             member_pick: MemberPick::Member,
+            checks_locked_versions: false,
             read_pnpm_global_config: true,
             read_layout_from_workspace_yaml: true,
             read_pnpm_config_env_registry: false,

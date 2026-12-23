@@ -1,4 +1,5 @@
 use super::install;
+use super::locked_versions::{LockedGate, LockedPolicy};
 use super::specifier;
 use super::update_picker;
 use aube_linker::PackageNameMatcher;
@@ -1103,6 +1104,12 @@ impl<'a> Update<'a> {
                 Some((h, f)) => (Some(h), f),
                 None => (None, Vec::new()),
             };
+        let mut locked_gate = super::with_settings_ctx(&self.root, |ctx| {
+            let policy = LockedPolicy::resolve(ctx);
+            let mode = aube_registry::NetworkMode::Online;
+            let locked = self.lockfile.as_ref();
+            LockedGate::start(&policy, &self.root, ctx, mode, locked, |_| None)
+        });
         let mut resolver = super::build_resolver(
             &self.root,
             &self.manifest,
@@ -1253,7 +1260,8 @@ impl<'a> Update<'a> {
                 graph = carry_over_other_importers(graph, locked);
             }
         }
-        // The last thing that can refuse the result, so nothing is written yet.
+        // The last things that can refuse the result, so nothing is written yet.
+        locked_gate.pass(Some(&graph)).await?;
         crate::patches::record_patches_on_graph(&self.root, &mut graph)?;
 
         self.write_catalogs(&projects, &overridden, &mut graph)?;

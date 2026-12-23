@@ -28,6 +28,7 @@ pub const ERR_AUBE_UNSUPPORTED_NAMED_REGISTRY: &str = "ERR_AUBE_UNSUPPORTED_NAME
 pub const ERR_AUBE_NO_MATCHING_VERSION: &str = "ERR_AUBE_NO_MATCHING_VERSION";
 pub const ERR_AUBE_NO_MATURE_MATCHING_VERSION: &str = "ERR_AUBE_NO_MATURE_MATCHING_VERSION";
 pub const ERR_AUBE_RELEASE_AGE_MISSING_TIME: &str = "ERR_AUBE_RELEASE_AGE_MISSING_TIME";
+pub const ERR_AUBE_MINIMUM_RELEASE_AGE_VIOLATION: &str = "ERR_AUBE_MINIMUM_RELEASE_AGE_VIOLATION";
 pub const ERR_AUBE_REGISTRY_ERROR: &str = "ERR_AUBE_REGISTRY_ERROR";
 pub const ERR_AUBE_UNKNOWN_CATALOG: &str = "ERR_AUBE_UNKNOWN_CATALOG";
 pub const ERR_AUBE_UNKNOWN_CATALOG_ENTRY: &str = "ERR_AUBE_UNKNOWN_CATALOG_ENTRY";
@@ -261,6 +262,12 @@ pub const ALL: &[CodeMeta] = &[
         category: category::RESOLVER,
         description: "The registry served no publish time for any version satisfying the range, so `minimumReleaseAge` could not be evaluated (`minimumReleaseAgeStrict=true`). Distinct from `ERR_AUBE_NO_MATURE_MATCHING_VERSION` so CI tooling can tell a registry serving no `time` metadata from a genuinely too-new release.",
         exit_code: Some(28),
+    },
+    CodeMeta {
+        name: ERR_AUBE_MINIMUM_RELEASE_AGE_VIOLATION,
+        category: category::RESOLVER,
+        description: "The lockfile holds a version that is younger than `minimumReleaseAge`, or whose publish time can't be found. `minimumReleaseAgeExclude` lets a package in, and `trustLockfile` skips the check.",
+        exit_code: Some(29),
     },
     CodeMeta {
         name: ERR_AUBE_BLOCKED_EXOTIC_SUBDEP,

@@ -705,11 +705,13 @@ fn run_remove(typed: &str, args: &[String]) -> Result<i32> {
             &yarn_remedy("remove", &verb.packages),
         ));
     }
+    super::min_release_age::arm();
     let exit = finish_tree_quieted(&globals.output, &session, async {
         aube::commands::remove::run(verb, globals.effective_filter())
             .await
             .map(|()| None)
     });
+    persist_release_age(&session, exit.tree_code() == 0, &globals.output);
     stamp_if_virgin(&session, exit.tree_code());
     record_engine(&session, exit.tree_code());
     Ok(exit.code)
@@ -1672,7 +1674,8 @@ pub fn run_install(flags: InstallFlags) -> Result<i32> {
     // lockfile picks under the effective age gate. The engine only re-resolves
     // when the age policy itself actually moved since the last install — an
     // ordinary catalog or overrides edit keeps normal prefer-frozen reuse.
-    // Explicit frozen modes remain lockfile-as-truth inside the engine.
+    // A frozen install, and a project whose lockfile the engine checks against
+    // the age gate, keep the picks they have.
     opts.revalidate_release_policy = true;
     if flags.npm_lifecycle {
         opts.project_stages = aube::commands::install::ProjectStages::Npm;

@@ -1,3 +1,4 @@
+use crate::commands::locked_versions::{LockedGate, LockedPolicy};
 use crate::progress::InstallProgress;
 use aube_lockfile::{DriftStatus, LocalSource, LockfileGraph, LockfileKind, UnlinkedMember};
 use miette::{Context, IntoDiagnostic, miette};
@@ -94,6 +95,7 @@ pub(super) struct LockfileOnlyInput<'a> {
     /// See [`PreParsedLockfile::conflicted`].
     pub lockfile_conflicted: bool,
     pub revalidate_release_policy: bool,
+    pub locked_policy: &'a LockedPolicy,
     pub existing_for_resolver: Option<&'a LockfileGraph>,
     pub write_kind: LockfileKind,
     pub lockfile_enabled: bool,
@@ -133,6 +135,7 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
         lockfile_pre_parse,
         lockfile_conflicted,
         revalidate_release_policy,
+        locked_policy,
         existing_for_resolver,
         write_kind,
         lockfile_enabled,
@@ -224,7 +227,17 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
                     && matches!(misplaced_package_drift(cwd, g), DriftStatus::Fresh)
                     && config_drift.is_none()
         );
+    let locked = lockfile_pre_parse.map(|(graph, _)| graph);
+    let mut locked_gate = LockedGate::start(
+        locked_policy,
+        cwd,
+        settings_ctx,
+        network_mode,
+        locked,
+        |_| None,
+    );
     if fresh {
+        locked_gate.pass(None).await?;
         tracing::debug!("--lockfile-only: lockfile already up to date");
         if let Some(p) = prog_ref {
             p.finish(true, crate::progress::TtyFinishBehavior::Preserve);
@@ -329,6 +342,7 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
     if let Some((prior, _)) = lockfile_pre_parse {
         graph.overlay_metadata_from(prior);
     }
+    locked_gate.pass(Some(&graph)).await?;
     // Same patch-config recording as the main install branch — keeps
     // `--lockfile-only` output byte-identical to a full install's.
     crate::patches::record_patches_on_graph(cwd, &mut graph)?;

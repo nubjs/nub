@@ -131,7 +131,7 @@ pub(super) fn packument_cache_path(
     Some(cache_dir.join(origin).join(format!("{safe_name}.json")))
 }
 
-fn registry_origin_segment(registry_url: &str) -> String {
+pub(super) fn registry_origin_segment(registry_url: &str) -> String {
     let digest = blake3::hash(registry_url.as_bytes()).to_hex();
     format!("origin-{}", &digest.as_str()[..16])
 }

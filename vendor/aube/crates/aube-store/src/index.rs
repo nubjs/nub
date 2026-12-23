@@ -214,6 +214,12 @@ impl Store {
         sonic_rs::from_slice(&buf).ok()
     }
 
+    /// Whether a package index is cached, without reading it.
+    pub fn has_index(&self, name: &str, version: &str, integrity: Option<&str>) -> bool {
+        self.index_path(name, version, integrity)
+            .is_some_and(|path| path.exists())
+    }
+
     fn load_index_inner(
         &self,
         name: &str,

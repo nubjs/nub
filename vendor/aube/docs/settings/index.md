@@ -29,6 +29,7 @@ aube generates this page from [`settings.toml`](https://github.com/aubepkg/aube/
 | [`minimumPackageAge`](#setting-minimumpackageage) | `int` | Challenge newly registered package names during `aube add` (minutes). |
 | [`minimumReleaseAgeExclude`](#setting-minimumreleaseageexclude) | `list<string>` | Packages exempt from the `minimumReleaseAge` requirement. |
 | [`minimumReleaseAgeStrict`](#setting-minimumreleaseagestrict) | `bool` | Fail the install when no version satisfies the `minimumReleaseAge` cutoff. |
+| [`trustLockfile`](#setting-trustlockfile) | `bool` | Install the versions in the lockfile without checking their age. |
 | [`securityScanner`](#setting-securityscanner) | `string` | Bun-compatible security scanner module. |
 | [`advisoryCheck`](#setting-advisorycheck) | `"on" \| "required" \| "off"` | OSV `MAL-*` advisory check during `aube add` and other fresh-resolution installs. |
 | [`advisoryCheckOnInstall`](#setting-advisorycheckoninstall) | `"on" \| "required" \| "off"` | Local-mirror OSV `MAL-*` advisory check for plain reinstalls. |
@@ -465,6 +466,27 @@ Fail the install when no version satisfies the `minimumReleaseAge` cutoff.
 By default the resolver falls back to the lowest satisfying version when
 every candidate is younger than `minimumReleaseAge`. With this set, the
 resolver fails the install instead.
+
+### `trustLockfile` {#setting-trustlockfile}
+
+Install the versions in the lockfile without checking their age.
+
+- Type: `bool`
+- Default: `false`
+- CLI flags: `--trust-lockfile`
+- Environment: `npm_config_trust_lockfile`, `NPM_CONFIG_TRUST_LOCKFILE`, `AUBE_TRUST_LOCKFILE`
+- .npmrc keys: `trustLockfile`
+- Workspace YAML keys: `trustLockfile`
+- Managed policy: `falseWins`
+
+In a project on pnpm 11 or later that sets `minimumReleaseAge`, an install
+looks up when each version in the lockfile was published, and refuses the ones
+that are too young. Set to `true` where the lockfile has already been checked,
+or comes from someone you trust.
+
+Examples:
+
+- `aube install --trust-lockfile`
 
 ### `securityScanner` {#setting-securityscanner}
 

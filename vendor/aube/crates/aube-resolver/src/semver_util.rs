@@ -190,15 +190,8 @@ pub(crate) fn classify_version_age(
                 AgeVerdict::TooNew
             }
         }
-        // npm's FULL `time` map always carries the `created`/`modified`
-        // bookkeeping keys beside the version keys, so a raw `is_empty()` would
-        // misread a mirror serving only those as "populated, with holes" and
-        // gate every version. Key on any non-bookkeeping entry instead.
         None => {
-            let has_version_times = packument
-                .time
-                .keys()
-                .any(|k| k != "created" && k != "modified");
+            let has_version_times = aube_registry::dates_versions(&packument.time);
             let modified_proves_maturity =
                 !has_version_times && packument.modified.as_deref().is_some_and(|m| m <= c);
             if modified_proves_maturity || !strict {

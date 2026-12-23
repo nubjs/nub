@@ -130,7 +130,6 @@ const NOT_READ: &[(&str, &[&str])] = &[
             "tagVersionPrefix",
             "tasks",
             "testPattern",
-            "trustLockfile",
             "trustPolicyExcludePrune",
             "userAgent",
             "versioning",

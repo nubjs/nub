@@ -92,6 +92,12 @@ pub fn record_age_gated_fallback_pick(name: &str, version: &str) {
     }
 }
 
+/// The picks recorded so far, left in place for the embedder to drain. An
+/// install that follows the resolve in the same run finds them in its lockfile.
+pub fn age_gated_fallback_picks() -> Vec<(String, String)> {
+    PICKS.lock().map(|picks| picks.clone()).unwrap_or_default()
+}
+
 /// Disarm and drain every recorded pick, in record order (the caller dedups).
 /// The embedder calls this once, after the resolve completes.
 pub fn take_age_gated_fallback_picks() -> Vec<(String, String)> {
@@ -118,6 +124,7 @@ mod tests {
         arm_age_gated_fallback_pick_collection();
         record_age_gated_fallback_pick("caniuse-lite", "1.0.30001700");
         record_age_gated_fallback_pick("vite", "6.0.0");
+        assert_eq!(age_gated_fallback_picks().len(), 2);
         assert_eq!(
             take_age_gated_fallback_picks(),
             vec![

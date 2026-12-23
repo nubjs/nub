@@ -301,6 +301,7 @@ impl InstallArgs {
             network_mode,
             minimum_release_age_override: None,
             revalidate_release_policy: false,
+            locked_versions_checked: false,
             strict_no_lockfile,
             force,
             cli_flags,
@@ -443,6 +444,9 @@ pub struct InstallOptions {
     /// leaving unchanged warm installs and explicit frozen installs untouched.
     /// Default `false` preserves standalone aube behavior; embedders opt in.
     pub revalidate_release_policy: bool,
+    /// The command has checked the age of every version that its change leaves
+    /// in the lockfile, so this install doesn't.
+    pub locked_versions_checked: bool,
     /// Error out if no lockfile is present. Matches pnpm's
     /// `ERR_PNPM_NO_LOCKFILE`: set by an explicit `--frozen-lockfile`
     /// flag and by `aube ci` / `aube clean-install`. The auto-CI
@@ -620,6 +624,7 @@ impl InstallOptions {
             network_mode: aube_registry::NetworkMode::Online,
             minimum_release_age_override: None,
             revalidate_release_policy: false,
+            locked_versions_checked: false,
             strict_no_lockfile: false,
             force: false,
             cli_flags: Vec::new(),
