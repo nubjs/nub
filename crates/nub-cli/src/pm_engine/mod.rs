@@ -5209,7 +5209,7 @@ mod tests {
         // breaks. `nuxt` is closure-ejectable at rung 1 ([[nuxt-gvs-unlock]]) so
         // it was dropped; `parcel` was dropped once its real break — a GVS
         // store-dir over-split from the prewarm/link graph mismatch — was fixed at
-        // the source (see `run_gvs_prewarm_materializer`). `next` (Turbopack
+        // the source (see `filter_graph_for_install`). `next` (Turbopack
         // chroot) and `react-native` (bare-RN Metro realpath crawl) remain
         // irreducible store-locality breaks.
         let dir = tempfile::tempdir().unwrap();

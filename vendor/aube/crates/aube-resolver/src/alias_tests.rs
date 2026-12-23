@@ -7,6 +7,7 @@ use super::*;
 use crate::tests::make_packument;
 use aube_lockfile::LockfileGraph;
 use aube_manifest::PackageJson;
+use aube_util::overrides::OverrideSelection;
 use std::collections::HashMap;
 
 type Projects<'a> = &'a [(&'a str, &'a [(&'a str, &'a str)])];
@@ -25,6 +26,11 @@ async fn resolve(
     let overrides = overrides
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_string()));
+    let selection = match rules {
+        PeerHoisting::Npm => OverrideSelection::NPM,
+        PeerHoisting::Bun => OverrideSelection::BUN,
+        _ => OverrideSelection::CURRENT,
+    };
     let mut resolver = resolver([
         versions("inner", &["1.0.0", "1.1.0"]),
         versions("alt", &["1.0.0", "1.5.0"]),
@@ -38,6 +44,7 @@ async fn resolve(
         ),
     ])
     .with_peer_hoisting(rules)
+    .with_override_selection(selection)
     .with_overrides(overrides.collect());
     let mut manifests: Vec<(String, PackageJson)> = vec![(".".to_string(), manifest(&[]))];
     for (path, deps) in projects {
@@ -46,18 +53,30 @@ async fn resolve(
         }
         manifests.push((path.to_string(), manifest(deps)));
     }
-    // pnpm's lockfile keeps no declarations beside a package's edges.
+    // pnpm's lockfile keeps no declarations beside a package's edges, npm's no overrides.
     let locked = locked.cloned().map(|mut graph| {
+        if rules == PeerHoisting::Npm {
+            graph.overrides.clear();
+        }
         for pkg in graph.packages.values_mut().filter(|_| rules.is_pnpm()) {
             pkg.declared_dependencies.clear();
             pkg.declared_dependencies_known = false;
         }
         graph
     });
-    resolver
+    let mut graph = resolver
         .resolve_workspace(&manifests, locked.as_ref(), &HashMap::new())
         .await
-        .unwrap()
+        .unwrap();
+    // Only pnpm's lockfile has an override's value in place of the manifest's range.
+    for (path, deps) in projects.iter().filter(|_| !rules.is_pnpm()) {
+        for (name, range) in *deps {
+            let mut rows = graph.importers.get_mut(*path).unwrap().iter_mut();
+            let row = rows.find(|row| row.name == *name);
+            row.unwrap().specifier = Some(range.to_string());
+        }
+    }
+    graph
 }
 
 /// What `inner` is to each project that has it, and to each package a project has.
@@ -322,5 +341,44 @@ async fn an_alias_comes_and_goes_with_its_override() {
         assert_eq!(inner(&overridden), with);
         let restored = resolve(rules, &[], projects, Some(&overridden)).await;
         assert_eq!(inner(&restored), without, "{overrides:?} taken away");
+    }
+}
+
+/// An override changes what a project's own dependency is without a word in the manifest's
+/// range. npm's lockfile has no overrides, so one that goes leaves its package behind.
+#[tokio::test]
+async fn a_projects_own_dependency_follows_its_override() {
+    type Overrides = &'static [(&'static str, &'static str)];
+    let to_alt: Overrides = &[("inner", "npm:alt@^1.0.0")];
+    let to_third: Overrides = &[("inner", "npm:third@^1.0.0")];
+    let own: Projects = &[(".", &[REAL])];
+    let shared: Projects = &[("a", &[ALIAS]), ("b", &[REAL])];
+    let as_it_was = "a/inner: alt 1.0.0, b/inner: alt 1.0.0";
+    let cases: &[(Projects, Overrides, Overrides, [&str; 2])] = &[
+        (own, &[], to_alt, ["inner: alt 1.5.0"; 2]),
+        (own, to_alt, to_third, ["inner: third 1.7.0"; 2]),
+        (own, to_alt, &[], ["inner: inner 1.1.0", "inner: alt 1.5.0"]),
+        // The range is the same, and yet the override asks for `inner` itself. In npm it
+        // goes for an alias of that name too.
+        (
+            shared,
+            &[],
+            &[("inner", "^1.0.0")],
+            [
+                "a/inner: alt 1.0.0, b/inner: inner 1.1.0",
+                "a/inner: inner 1.1.0, b/inner: inner 1.1.0",
+            ],
+        ),
+        // One that no range here meets.
+        (shared, &[], &[("inner@^2.0.0", "2.0.0")], [as_it_was; 2]),
+    ];
+    for (projects, before, after, expected) in cases {
+        let managers = [PeerHoisting::Bun, PeerHoisting::Npm];
+        for (rules, expected) in managers.into_iter().zip(expected) {
+            let case = format!("{projects:?}, {before:?}, then {after:?} by {rules:?}");
+            let locked = resolve(rules, before, projects, None).await;
+            let graph = resolve(rules, after, projects, Some(&locked)).await;
+            assert_eq!(inner(&graph), *expected, "{case}");
+        }
     }
 }

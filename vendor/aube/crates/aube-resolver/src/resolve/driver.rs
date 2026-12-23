@@ -4877,13 +4877,15 @@ impl<'a> ResolveDriver<'a> {
         let pkg = graph.packages.get(&key)?;
         // The version alone does not identify the package: a retargeted alias
         // (`x` from `npm:old@1` to `npm:new@1`) can keep a satisfying version. npm and
-        // Bun can have bound another project's alias, which holds until the manifest asks
-        // for something else.
+        // Bun can have bound another project's alias, which holds until the manifest or
+        // an override asks for something else.
         let shares_alias = matches!(
             self.resolver.peer_hoisting,
             PeerHoisting::Npm | PeerHoisting::Bun
         ) && task.is_root
-            && specifier == task.original_specifier.as_deref();
+            && specifier == task.original_specifier.as_deref()
+            && self.override_in(&self.previous_override_rules, task)
+                == self.override_in(&self.recorded_override_rules, task);
         (!pkg.in_bundle
             && pkg.local_source.is_none()
             && is_from(&self.resolver.client, pkg, task.registry.as_deref())
@@ -4895,6 +4897,24 @@ impl<'a> ResolveDriver<'a> {
                 &self.resolver.vulnerable_ranges,
             ))
         .then_some(pkg)
+    }
+
+    /// What the override among `rules` that applies to a project's own dependency gives it.
+    fn override_in<'r>(
+        &self,
+        rules: &'r [override_rule::OverrideRule],
+        task: &ResolveTask,
+    ) -> Option<&'r str> {
+        let declared = task.original_specifier.as_deref()?;
+        let catalog = self.resolver.resolve_catalog_spec(&task.name, declared);
+        let catalog = catalog.ok().flatten();
+        let range = catalog.as_ref().map_or(declared, |(_, range)| range);
+        let above = Above {
+            parents: &self.parents_in_selectors(task),
+            blocks: &task.blocks,
+        };
+        let selection = self.resolver.override_selection;
+        selection.pick(rules, &task.name, declared, range, above)
     }
 
     /// Whether a locked package is the one that `task` asks for, and from the registry it

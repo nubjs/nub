@@ -274,7 +274,8 @@ impl RegistryClient {
 
     /// `DELETE {registry}/-/npm/v1/tokens/token/<key>` — revoke a token by
     /// its key, or by the token itself. Requires auth. The address can hold a
-    /// token, so no error and no warning about a retry prints it.
+    /// token, so no error and no warning about a retry prints it, nor what the
+    /// registry answers, which can repeat it.
     pub async fn revoke_token(&self, key: &str) -> Result<(), Error> {
         let registry_url = self.config.registry.clone();
         let url = format!(
@@ -293,10 +294,9 @@ impl RegistryClient {
         }
         let status = resp.status();
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
             return Err(Error::RegistryWrite {
                 status: status.as_u16(),
-                body,
+                body: "the token was not revoked".to_string(),
             });
         }
         Ok(())
@@ -321,9 +321,18 @@ mod tests {
     #[tokio::test]
     async fn an_error_does_not_print_the_token_it_is_about() {
         let without_tokens = MockServer::start().await;
+        let refusing = MockServer::start().await;
+        let refusal = ResponseTemplate::new(403).set_body_string("not yours: npm_secret");
+        let mock = Mock::given(method("DELETE")).respond_with(refusal);
+        mock.mount(&refusing).await;
         // The last two are no addresses.
-        let uri = without_tokens.uri();
-        for registry in [uri.as_str(), "http://127.0.0.1:1/", "localhost:4873/", "/"] {
+        for registry in [
+            without_tokens.uri().as_str(),
+            refusing.uri().as_str(),
+            "http://127.0.0.1:1/",
+            "localhost:4873/",
+            "/",
+        ] {
             let config = NpmConfig {
                 registry: registry.to_string(),
                 ..Default::default()
@@ -336,6 +345,25 @@ mod tests {
             let error = client.revoke_token("npm_secret").await.unwrap_err();
             assert!(!error.to_string().contains("npm_secret"), "{error}");
         }
+    }
+
+    /// The address before the redirect ends in the token.
+    #[tokio::test]
+    async fn a_redirect_does_not_tell_the_next_server_the_token() {
+        let (first, next) = (MockServer::start().await, MockServer::start().await);
+        let moved = ResponseTemplate::new(307).insert_header("location", next.uri());
+        Mock::given(method("DELETE"))
+            .respond_with(moved)
+            .mount(&first)
+            .await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&next)
+            .await;
+        client_for(&first).revoke_token("npm_secret").await.unwrap();
+        let told = next.received_requests().await.unwrap();
+        assert_eq!(told.len(), 1);
+        assert_eq!(told[0].headers.get("referer"), None);
     }
 
     #[tokio::test]

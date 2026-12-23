@@ -19,7 +19,7 @@
 //! touches the lockfile, `node_modules`, or the local store, so it
 //! deliberately bypasses the project lock.
 
-use crate::commands::{make_client, split_name_spec};
+use crate::commands::{make_client, make_writing_client, split_name_spec};
 use miette::{Context, miette};
 
 #[derive(Debug, usage_rs::Args)]
@@ -108,7 +108,7 @@ async fn add(spec: &str, tag: Option<&str>, otp: Option<&str>) -> miette::Result
     let tag = tag.unwrap_or("latest");
 
     let cwd = crate::dirs::project_root_or_cwd().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let client = make_client(&cwd);
+    let client = make_writing_client(&cwd, Some(name))?;
 
     client
         .put_dist_tag(name, tag, version, otp)
@@ -137,7 +137,7 @@ async fn rm(package: &str, tag: &str, otp: Option<&str>) -> miette::Result<()> {
     }
 
     let cwd = crate::dirs::project_root_or_cwd().unwrap_or_else(|_| std::path::PathBuf::from("."));
-    let client = make_client(&cwd);
+    let client = make_writing_client(&cwd, Some(name))?;
 
     client
         .delete_dist_tag(name, tag, otp)

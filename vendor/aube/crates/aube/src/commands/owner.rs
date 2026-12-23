@@ -9,7 +9,7 @@
 use aube_registry::RegistryPackage;
 use miette::miette;
 
-use crate::commands::make_client;
+use crate::commands::{make_client, make_writing_client};
 
 #[derive(Debug, usage_rs::Args)]
 pub struct OwnerArgs {
@@ -70,6 +70,7 @@ pub async fn run(args: OwnerArgs) -> miette::Result<()> {
             }
         }
         OwnerCommand::Add { package, user } => {
+            let client = make_writing_client(&cwd, Some(&package))?;
             client
                 .change_owner(&package, &user, true, otp)
                 .await
@@ -84,6 +85,7 @@ pub async fn run(args: OwnerArgs) -> miette::Result<()> {
             println!("+{user}: {package}");
         }
         OwnerCommand::Rm { package, user } => {
+            let client = make_writing_client(&cwd, Some(&package))?;
             client
                 .change_owner(&package, &user, false, otp)
                 .await
