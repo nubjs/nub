@@ -562,6 +562,10 @@ fn tmpdir() -> PathBuf {
         SEQ.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&dir).unwrap();
+    // macOS's temp dir is a link, `/var` to `/private/var`, and Nub prints and records
+    // real paths. Not on Windows, where a real path starts with `\\?\`.
+    #[cfg(unix)]
+    let dir = dir.canonicalize().unwrap();
     dir
 }
 
@@ -16276,6 +16280,61 @@ fn a_dependency_loads_its_own_package_beside_an_alias_of_the_same_name() {
         let needed = install(manager, &project, &both);
         assert_eq!(needed, later, "{manager:?}, added later");
         assert_eq!(project.load("aliases"), "other", "{manager:?}");
+    }
+}
+
+/// An override changes what a project's own dependency is without a word in the manifest's
+/// range.
+#[test]
+fn a_projects_own_dependency_follows_its_override() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "core@1.1.0",
+            source: "module.exports = 'core';",
+            ..Default::default()
+        },
+        Package {
+            spec: "other@1.5.0",
+            source: "module.exports = 'other';",
+            ..Default::default()
+        },
+        Package {
+            spec: "third@1.7.0",
+            source: "module.exports = 'third';",
+            ..Default::default()
+        },
+    ]);
+    let dependencies = json!({ "core": "^1.0.0" });
+    for (manager, lockfile) in [("bun@1.5.0", "bun.lock"), ("nub@0.12.0", "nub.lock")] {
+        for asks in ["core", "./member"] {
+            let project = registry.project();
+            for (overrides, wanted) in [
+                (json!({}), "core"),
+                (json!({ "core": "npm:other@^1.0.0" }), "other"),
+                (json!({ "core": "npm:third@^1.0.0" }), "third"),
+                (json!({}), "core"),
+            ] {
+                let case = format!("{manager}, {asks} under {overrides}");
+                let mut root = json!({ "name": "app", "version": "1.0.0", "private": true,
+                    "packageManager": manager, "overrides": overrides });
+                if asks == "core" {
+                    root["dependencies"] = dependencies.clone();
+                } else {
+                    root["workspaces"] = json!(["member"]);
+                    let member = json!({ "name": "member", "version": "1.0.0",
+                        "dependencies": dependencies });
+                    project.write("member/package.json", &member.to_string());
+                    project.write("member/index.js", "module.exports = require('core');");
+                }
+                project.write("package.json", &root.to_string());
+                project.nub_outside_ci(&["install"]);
+                assert_eq!(project.load(asks), wanted, "{case}");
+                let locked = project.read(lockfile);
+                project.nub(&["install", "--frozen-lockfile"]);
+                assert_eq!(project.load(asks), wanted, "{case}, frozen");
+                assert_eq!(project.read(lockfile), locked, "{case}");
+            }
+        }
     }
 }
 
