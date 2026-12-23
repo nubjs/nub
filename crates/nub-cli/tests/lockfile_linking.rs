@@ -3036,6 +3036,38 @@ fn an_override_can_name_a_bare_path() {
     }
 }
 
+/// A login in `resolved` says how to reach the archive and not which one it is,
+/// so npm installs such an entry. An address of another archive is refused, and
+/// the message leaves the login out.
+#[test]
+fn a_login_in_a_locked_address_does_not_make_it_another_address() {
+    let registry = Registry::start(&[Package {
+        spec: "dep@1.0.0",
+        source: "module.exports = 'dep'",
+        ..Default::default()
+    }]);
+    let project = registry.project();
+    project.write(
+        "package.json",
+        r#"{"name":"app","version":"1.0.0","dependencies":{"dep":"1.0.0"}}"#,
+    );
+    let lockfile = registry
+        .lockfile(LockfileKind::Npm, &["dep@1.0.0"], &["dep@1.0.0"])
+        .replace("http://", "http://reader:hunter2@");
+
+    project.write(
+        "package-lock.json",
+        &lockfile.replace("/dep/-/", "/other/-/"),
+    );
+    let refused = project.nub_fails(&["install", "--frozen-lockfile"]);
+    assert!(refused.contains("TARBALL_URL_MISMATCH"), "{refused}");
+    assert!(!refused.contains("hunter2"), "{refused}");
+
+    project.write("package-lock.json", &lockfile);
+    project.nub(&["install", "--frozen-lockfile"]);
+    assert_eq!(project.load("dep"), "dep");
+}
+
 /// A yarn.lock written before Yarn 1.10 records no `integrity`, and Yarn 1
 /// checks such a tarball against the SHA-1 after `#` in `resolved`. With
 /// neither, the tarball goes in unchecked, and the warning names the lockfile.
@@ -8156,6 +8188,47 @@ fn a_git_dependency_is_prepared_under_its_own_settings() {
     );
     let error = aged.nub_fails(&["install"]);
     assert!(error.contains("NO_MATURE_MATCHING_VERSION"), "{error}");
+}
+
+/// The scripts that pack a checkout come after its install. They find what `prepare`
+/// finds: the same `node`, and the settings that Nub puts in a script's environment.
+#[test]
+fn a_git_dependencys_publishing_scripts_run_as_its_prepare_does() {
+    let registry = Registry::start(&[]);
+    let record = r#"
+const { env } = process, fs = require('fs'), path = require('path');
+const dirs = env.PATH.split(path.delimiter);
+const node = dirs.find((dir) => ['node', 'node.exe', 'node.cmd'].some((file) => fs.existsSync(path.join(dir, file))));
+const found = [node, env.npm_node_execpath, env.NODE_OPTIONS, env.npm_config_registry, env.npm_command];
+fs.appendFileSync('found.jsonl', JSON.stringify([env.npm_lifecycle_event, ...found]) + '\n');
+"#;
+    let index = r#"
+const lines = require('fs').readFileSync(__dirname + '/found.jsonl', 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+const environments = new Set(lines.map(([, ...found]) => JSON.stringify(found)));
+module.exports = lines.map(([event]) => event).join(', ') + ' in ' + (environments.size === 1 ? 'one environment' : [...environments].join(' or '));
+"#;
+    let run = "node record.cjs";
+    let manifest = json!({
+        "name": "prep", "version": "1.0.0", "packageManager": "pnpm@10.34.10",
+        "scripts": { "prepare": run, "prepublish": run, "prepack": run, "publish": run },
+    });
+    let files = [
+        ("package.json", &*manifest.to_string()),
+        ("record.cjs", record),
+        ("index.js", index),
+    ];
+    let url = registry.repository("prep", &files);
+    let project = registry.project();
+    let manifest = json!({
+        "name": "app", "dependencies": { "prep": url },
+        "allowScripts": { format!("prep@{url}"): true },
+    });
+    project.write("package.json", &manifest.to_string());
+    project.nub(&["install", "--no-frozen-lockfile"]);
+    assert_eq!(
+        project.load("prep"),
+        "prepare, prepublish, prepack, publish in one environment"
+    );
 }
 
 /// npm and pnpm 10 hand a project's settings to the install that prepares a git
