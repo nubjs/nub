@@ -567,6 +567,9 @@ impl Linker {
     /// only existed in the per-project `.aube/` would leave that
     /// sibling symlink dangling — and Node would resolve whatever
     /// unrelated `<name>` it found walking up the tree.
+    ///
+    /// A package on the disk-materialize list gets a real directory in the
+    /// project instead of the link.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn ensure_shared_local_in_global_store(
         &self,
@@ -579,6 +582,37 @@ impl Linker {
         nested_link_targets: Option<&BTreeMap<String, PathBuf>>,
     ) -> Result<(), Error> {
         let local_aube_entry = aube_dir.join(self.aube_dir_entry_name(dep_path));
+        if self.disk_materialize_matches(&pkg.name) {
+            // Ejected, as `gvs_populate_entry` does for a registry package: a real
+            // directory in the project, and a copy in the store for the links of
+            // dependents that are there. The directory is made anew, since its name
+            // doesn't tell one content of the source from another.
+            let mut store_stats = LinkStats::default();
+            self.ensure_in_virtual_store(
+                dep_path,
+                graph,
+                pkg,
+                index,
+                &mut store_stats,
+                nested_link_targets,
+            )?;
+            try_remove_entry(&local_aube_entry);
+            if std::fs::symlink_metadata(&local_aube_entry).is_ok() {
+                return Err(Error::Io(
+                    local_aube_entry,
+                    io::Error::other("failed to remove a stale entry before ejecting the package"),
+                ));
+            }
+            return self.ensure_in_aube_dir(
+                aube_dir,
+                dep_path,
+                graph,
+                pkg,
+                index,
+                stats,
+                nested_link_targets,
+            );
+        }
         let global_entry = self.virtual_store.join(self.virtual_store_subdir(dep_path));
         let state = classify_entry_state(&local_aube_entry, &global_entry);
         if matches!(state, EntryState::Fresh) {

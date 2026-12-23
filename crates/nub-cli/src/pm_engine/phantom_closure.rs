@@ -45,7 +45,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::{LazyLock, PoisonError, RwLock};
 
 use aube_linker::DiskMaterializePlan;
-use aube_lockfile::{LocalSource, LockedPackage, LockfileGraph};
+use aube_lockfile::{LockedPackage, LockfileGraph};
 use rayon::prelude::*;
 
 /// The SINGLE phantom-eject arm — [`crate::dynamic_phantom::enabled`] — shared
@@ -294,18 +294,26 @@ fn label_plan(
         .collect()
 }
 
-/// The dependency of a registry package that only ever materializes per project,
-/// if it has one.
+/// The dependency of a shared package that belongs to one project, if it has one: a
+/// package whose source is a path in that project
+/// ([`aube_lockfile::LocalSource::is_globally_shareable`] is false). A package from the
+/// registry, from git or from a tarball URL is shared.
 ///
-/// The shared store links a package's siblings by global path, and a `file:`,
-/// `portal:` or `exec:` package never reaches that store
-/// ([`aube_lockfile::LocalSource::is_globally_shareable`]), so the link dangles:
-/// a clean install, then `Cannot find module` at runtime. Pointing a transitive
-/// dependency at a local copy with `overrides` is how a registry package gets such
-/// a child. Ejecting the parent puts both sides of the link in the project. `link:`
-/// needs no eject, because its sibling symlink is an absolute path to the target.
+/// Every project on the shared store reads one copy of the parent and of the links
+/// beside it, so none of those links can lead into a project. A `file:`, `portal:`
+/// or `exec:` child never reaches the store and its link dangled: a clean install,
+/// then `Cannot find module`. A `link:` child, which a workspace member is too, got
+/// the absolute path of the project installed last, and every other project loaded
+/// that one's code. `overrides` gives a shared package such a child, and so does a
+/// peer that a workspace member provides. Ejecting the parent puts both sides of the
+/// link in the project.
 fn project_local_child<'a>(pkg: &'a LockedPackage, graph: &LockfileGraph) -> Option<&'a str> {
-    if pkg.local_source.is_some() {
+    let is_local = |pkg: &LockedPackage| {
+        pkg.local_source
+            .as_ref()
+            .is_some_and(|source| !source.is_globally_shareable())
+    };
+    if is_local(pkg) {
         return None;
     }
     pkg.dependencies
@@ -313,9 +321,7 @@ fn project_local_child<'a>(pkg: &'a LockedPackage, graph: &LockfileGraph) -> Opt
         .chain(pkg.optional_dependencies.iter())
         .find_map(|(name, tail)| {
             let key = graph.edge_target(name, tail)?;
-            let source = graph.packages.get(&key)?.local_source.as_ref()?;
-            (!source.is_globally_shareable() && !matches!(source, LocalSource::Link(_)))
-                .then_some(name.as_str())
+            is_local(graph.packages.get(&key)?).then_some(name.as_str())
         })
 }
 
@@ -673,6 +679,7 @@ fn direct_dep_names(root_dep_path: &str, graph: &LockfileGraph) -> HashSet<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aube_lockfile::LocalSource;
 
     /// One test-graph edge: `(dep_path, name, [(child_name, child_tail)])`.
     type Edge<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)]);
@@ -886,9 +893,21 @@ mod tests {
 
     #[test]
     fn registry_parent_of_a_project_local_package_ejects_with_its_importers() {
-        let g = registry_parent_of(LocalSource::Directory("vendor/child".into()));
-        let plan = plan_from_flags(&g, &[], &[]);
-        let planned: HashSet<String> = plan.names.into_iter().collect();
+        for source in [LocalSource::Directory, LocalSource::Link] {
+            let g = registry_parent_of(source("vendor/child".into()));
+            let plan = plan_from_flags(&g, &[], &[]);
+            let planned: HashSet<String> = plan.names.into_iter().collect();
+            assert_eq!(planned, names(&["outer", "parent"]));
+        }
+    }
+
+    #[test]
+    fn a_tarball_parent_of_a_project_local_package_ejects_too() {
+        let mut g = registry_parent_of(LocalSource::Link("vendor/child".into()));
+        g.packages.get_mut("parent@1.0.0").unwrap().local_source =
+            LocalSource::parse("https://example.com/parent.tgz", std::path::Path::new(""));
+        assert!(g.packages["parent@1.0.0"].local_source.is_some());
+        let planned: HashSet<String> = plan_from_flags(&g, &[], &[]).names.into_iter().collect();
         assert_eq!(planned, names(&["outer", "parent"]));
     }
 
@@ -909,10 +928,7 @@ mod tests {
     }
 
     #[test]
-    fn a_link_child_or_a_local_parent_leaves_the_shared_store_alone() {
-        let linked = registry_parent_of(LocalSource::Link("vendor/child".into()));
-        assert!(plan_from_flags(&linked, &[], &[]).names.is_empty());
-
+    fn a_local_parent_of_a_local_package_ejects_nothing() {
         let mut local_parent = graph(&[
             ("parent@local", "parent", &[("child", "local")]),
             ("child@local", "child", &[]),
