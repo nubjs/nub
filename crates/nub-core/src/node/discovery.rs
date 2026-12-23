@@ -934,10 +934,7 @@ const ENGINES_NODE_SOURCE: &str = "package.json#engines.node";
 fn project_manifest(cwd: &Path) -> Option<serde_json::Value> {
     let project = crate::workspace::detect::detect_project(cwd)?;
     match &project.workspace_root {
-        Some(ws) if *ws != project.root => {
-            let content = fs::read_to_string(ws.join("package.json")).ok()?;
-            serde_json::from_str(crate::strip_utf8_bom(&content)).ok()
-        }
+        Some(ws) if *ws != project.root => crate::package_json::load(ws.join("package.json")).ok(),
         _ => Some(project.manifest),
     }
 }

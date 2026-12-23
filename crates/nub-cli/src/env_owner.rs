@@ -306,14 +306,8 @@ impl EnvOwner {
     /// never anything outside the workspace.
     fn declares(&self, dirs: &[PathBuf], packages: &[&str]) -> bool {
         dirs.iter().any(|dir| {
-            let Ok(text) = std::fs::read_to_string(dir.join("package.json")) else {
-                return false;
-            };
-            // Every other manifest reader in the tree strips the BOM first, and a
-            // chain scan makes skipping it worse: one BOM'd manifest anywhere would
-            // read as declaring nothing.
             let Ok(manifest) =
-                serde_json::from_str::<serde_json::Value>(nub_core::strip_utf8_bom(&text))
+                nub_core::package_json::load::<serde_json::Value>(dir.join("package.json"))
             else {
                 return false;
             };

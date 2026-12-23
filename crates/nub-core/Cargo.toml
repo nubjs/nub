@@ -86,6 +86,8 @@ aube-npmrc = { path = "../../vendor/aube/crates/aube-npmrc" }
 nub-host-guard = { path = "../nub-host-guard" }
 # The files a program gets from nub, which the engine's scripts share.
 nub-given-files = { path = "../nub-given-files" }
+# The one reader of every `package.json`, shared with the vendored engine.
+nub-package-json = { path = "../nub-package-json" }
 serde = { version = "1", features = ["derive"] }
 # `preserve_order` makes serde_json::Map keep INSERTION order (IndexMap-backed).
 # Load-bearing for the pin writers in `pm::resolve`: a `package.json` round-trip

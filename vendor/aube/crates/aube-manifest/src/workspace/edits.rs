@@ -42,7 +42,8 @@ pub fn remove_setting_entry(cwd: &Path, key: &str, entry_key: &str) -> Result<bo
     if !path.exists() {
         return Ok(false);
     }
-    let raw = std::fs::read_to_string(&path).map_err(|e| crate::Error::Io(path.clone(), e))?;
+    let raw =
+        aube_util::package_json::read(&path).map_err(|e| crate::Error::Io(path.clone(), e))?;
     let style = crate::detect_json_style(&raw);
     let mut value = crate::parse_json::<serde_json::Value>(&path, raw)?;
     let obj = value.as_object_mut().ok_or_else(|| {
@@ -104,7 +105,8 @@ where
     F: FnOnce(&mut serde_json::Map<String, serde_json::Value>),
 {
     let path = cwd.join("package.json");
-    let raw = std::fs::read_to_string(&path).map_err(|e| crate::Error::Io(path.clone(), e))?;
+    let raw =
+        aube_util::package_json::read(&path).map_err(|e| crate::Error::Io(path.clone(), e))?;
     let style = crate::detect_json_style(&raw);
     let mut value = crate::parse_json::<serde_json::Value>(&path, raw)?;
 
@@ -274,7 +276,8 @@ pub fn add_to_pnpm_only_built_dependencies(
         .unwrap_or("pnpm");
 
     let path = cwd.join("package.json");
-    let raw = std::fs::read_to_string(&path).map_err(|e| crate::Error::Io(path.clone(), e))?;
+    let raw =
+        aube_util::package_json::read(&path).map_err(|e| crate::Error::Io(path.clone(), e))?;
     let style = crate::detect_json_style(&raw);
     let mut value = crate::parse_json::<serde_json::Value>(&path, raw)?;
     let obj = value.as_object_mut().ok_or_else(|| {
@@ -339,7 +342,8 @@ pub fn set_pnpm_allow_builds_entries(
         .unwrap_or("pnpm");
 
     let path = cwd.join("package.json");
-    let raw = std::fs::read_to_string(&path).map_err(|e| crate::Error::Io(path.clone(), e))?;
+    let raw =
+        aube_util::package_json::read(&path).map_err(|e| crate::Error::Io(path.clone(), e))?;
     let style = crate::detect_json_style(&raw);
     let mut json = crate::parse_json::<serde_json::Value>(&path, raw)?;
     let obj = json.as_object_mut().ok_or_else(|| {
@@ -381,7 +385,8 @@ pub fn extend_manifest_map<'a>(
     entries: impl IntoIterator<Item = (&'a str, serde_json::Value)>,
 ) -> Result<PathBuf, crate::Error> {
     let path = project_dir.join("package.json");
-    let raw = std::fs::read_to_string(&path).map_err(|e| crate::Error::Io(path.clone(), e))?;
+    let raw =
+        aube_util::package_json::read(&path).map_err(|e| crate::Error::Io(path.clone(), e))?;
     let style = crate::detect_json_style(&raw);
     let mut json = crate::parse_json::<serde_json::Value>(&path, raw)?;
     let mut at = &mut json;

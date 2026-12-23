@@ -284,12 +284,10 @@ async fn run_global_inner(
     // Re-read the install dir's package.json to get the resolved alias
     // list. Anything in `dependencies` at this point was added by the
     // inner run; we stamp a hash pointer on that set.
-    let manifest_raw = std::fs::read_to_string(install_dir.join("package.json"))
-        .into_diagnostic()
-        .wrap_err("failed to re-read install dir package.json")?;
-    let manifest_json: serde_json::Value = serde_json::from_str(&manifest_raw)
-        .into_diagnostic()
-        .wrap_err("failed to parse install dir package.json")?;
+    let manifest_json: serde_json::Value =
+        aube_util::package_json::load(install_dir.join("package.json"))
+            .into_diagnostic()
+            .wrap_err("failed to re-read install dir package.json")?;
     let aliases: Vec<String> = manifest_json
         .get("dependencies")
         .and_then(|d| d.as_object())

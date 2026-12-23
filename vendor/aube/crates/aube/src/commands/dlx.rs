@@ -707,8 +707,7 @@ fn can_use_local_bin(command: &str) -> bool {
 /// bin-missing error fire.
 fn resolve_bin_from_package(modules_dir: &std::path::Path, pkg_name: &str) -> Option<String> {
     let pkg_json_path = modules_dir.join(pkg_name).join("package.json");
-    let content = std::fs::read_to_string(&pkg_json_path).ok()?;
-    let pkg_json: serde_json::Value = serde_json::from_str(&content).ok()?;
+    let pkg_json: serde_json::Value = aube_util::package_json::load(&pkg_json_path).ok()?;
     let bin = pkg_json.get("bin")?;
     let inferred = pkg_name.rsplit('/').next().unwrap_or(pkg_name);
     match bin {

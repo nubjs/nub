@@ -189,7 +189,7 @@ fn read_materialized_pkg_json(
         placements,
     );
     let pkg_json_path = pkg_dir.join("package.json");
-    let content = match std::fs::read_to_string(&pkg_json_path) {
+    let content = match aube_util::package_json::read(&pkg_json_path) {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
@@ -525,7 +525,7 @@ fn claim_bins_from_dir(
         cached.clone()
     } else {
         let pkg_json_path = pkg_dir.join("package.json");
-        let parsed = match std::fs::read_to_string(&pkg_json_path) {
+        let parsed = match aube_util::package_json::read(&pkg_json_path) {
             Ok(content) => Some(
                 aube_manifest::parse_json::<serde_json::Value>(&pkg_json_path, content)
                     .map_err(miette::Report::new)
@@ -1067,10 +1067,9 @@ fn link_bundled_bins(
     let modules_dir = pkg_dir.join("node_modules");
     let mut claims = BinClaims::default();
     for (name, dir) in packages_in(&modules_dir) {
-        let Ok(content) = std::fs::read_to_string(dir.join("package.json")) else {
-            continue;
-        };
-        let Ok(pkg_json) = serde_json::from_str::<serde_json::Value>(&content) else {
+        let Ok(pkg_json) =
+            aube_util::package_json::load::<serde_json::Value>(dir.join("package.json"))
+        else {
             continue;
         };
         claims.offer_pkg(&dir, &name, &pkg_json)?;

@@ -29,6 +29,8 @@ pub mod workspace;
 /// The host guard, re-exported for crates that reach it only through nub-core
 /// (the launcher).
 pub use nub_host_guard as host_guard;
+/// The one reader of every `package.json`; shared with the vendored engine.
+pub use nub_package_json as package_json;
 
 /// A random suffix for a staging path. `RandomState` is std's only door to the
 /// OS random source, and every instance has its own keys.
@@ -163,20 +165,9 @@ pub fn find_on_path(names: &[&str]) -> Option<std::path::PathBuf> {
     find_on_path_in(std::env::var_os("PATH").as_deref(), names)
 }
 
-/// Strip a leading UTF-8 BOM (U+FEFF, bytes `EF BB BF`) so `serde_json` accepts
-/// the document. Windows PowerShell 5.1 / .NET `Encoding.UTF8` and many Windows
-/// editors write `package.json` with a BOM; npm/pnpm tolerate it, `serde_json`
-/// does not (it rejects the BOM as an unexpected value "at line 1 column 1").
-/// `str::trim`/`trim_start` do NOT remove it (U+FEFF is not ASCII whitespace).
-/// Every nub-side manifest read funnels through this before parsing. (The
-/// vendored aube engine strips the BOM at its own reader independently.)
-pub fn strip_utf8_bom(s: &str) -> &str {
-    s.strip_prefix('\u{feff}').unwrap_or(s)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{PATH_LIST_SEPARATOR, find_on_path_in, strip_utf8_bom};
+    use super::{PATH_LIST_SEPARATOR, find_on_path_in};
     use std::path::PathBuf;
 
     /// Writes `name` into `dir` and makes it executable, so it is a candidate the
@@ -331,18 +322,6 @@ mod tests {
             None,
             "a .vbs cannot be started directly, so it must not satisfy the probe"
         );
-    }
-
-    #[test]
-    fn strip_utf8_bom_removes_only_a_leading_bom() {
-        // Present → removed; the rest is untouched.
-        assert_eq!(strip_utf8_bom("\u{feff}{\"a\":1}"), "{\"a\":1}");
-        // Absent → borrowed through unchanged.
-        assert_eq!(strip_utf8_bom("{\"a\":1}"), "{\"a\":1}");
-        // A BOM that isn't leading is left alone (not our concern; valid JSON
-        // never has one mid-document, and stripping it would corrupt content).
-        assert_eq!(strip_utf8_bom("{}\u{feff}"), "{}\u{feff}");
-        assert_eq!(strip_utf8_bom(""), "");
     }
 
     #[test]

@@ -387,10 +387,8 @@ fn install_anchor(owner: &Path) -> Option<PathBuf> {
 
 fn read_package(root: &Path) -> Result<PackageMeta> {
     let manifest = root.join("package.json");
-    let bytes = fs::read(&manifest)
+    let value: Value = nub_core::package_json::load(&manifest)
         .with_context(|| format!("reading native package metadata {}", manifest.display()))?;
-    let value: Value = serde_json::from_slice(&bytes)
-        .with_context(|| format!("parsing native package metadata {}", manifest.display()))?;
     let object = value
         .as_object()
         .ok_or_else(|| anyhow!("{} is not a JSON object", manifest.display()))?;

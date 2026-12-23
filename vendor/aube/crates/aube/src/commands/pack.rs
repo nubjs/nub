@@ -339,7 +339,7 @@ fn rewritten_package_json(
     rewrite: impl FnOnce(&Path, &mut serde_json::Value) -> miette::Result<bool>,
 ) -> miette::Result<Option<(Vec<u8>, serde_json::Value)>> {
     let manifest_path = project_dir.join("package.json");
-    let raw = std::fs::read_to_string(&manifest_path)
+    let raw = aube_util::package_json::read(&manifest_path)
         .into_diagnostic()
         .wrap_err_with(|| format!("failed to read {}", manifest_path.display()))?;
     let mut manifest_json: serde_json::Value =

@@ -140,8 +140,7 @@ fn manifest_catalog_source(
     catalog: &str,
     package: &str,
 ) -> Option<CatalogSource> {
-    let content = std::fs::read_to_string(path).ok()?;
-    let json: serde_json::Value = serde_json::from_str(&content).ok()?;
+    let json: serde_json::Value = aube_util::package_json::load(path).ok()?;
     let root = json.as_object()?;
     let mut source = None;
     let id = aube_util::embedder();

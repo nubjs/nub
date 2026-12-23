@@ -579,6 +579,7 @@ dependencies = [
  "libc",
  "node-semver",
  "nub-host-guard",
+ "nub-package-json",
  "reflink-copy",
  "reqwest",
  "rustc-hash",
@@ -2799,6 +2800,14 @@ dependencies = [
 [[package]]
 name = "nub-host-guard"
 version = "0.1.0"
+
+[[package]]
+name = "nub-package-json"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "num-bigint"

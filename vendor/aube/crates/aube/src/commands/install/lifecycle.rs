@@ -117,7 +117,7 @@ pub(super) async fn run_link_lifecycle_scripts(
         }
         let target = project_dir.join(path);
         let manifest_path = target.join("package.json");
-        let Ok(content) = std::fs::read_to_string(&manifest_path) else {
+        let Ok(content) = aube_util::package_json::read(&manifest_path) else {
             continue;
         };
         let mut manifest = aube_manifest::PackageJson::parse(&manifest_path, content)
@@ -849,7 +849,7 @@ pub(crate) async fn run_dep_lifecycle_scripts(
         // the user sees the real problem instead of a silently
         // skipped `node-gyp rebuild` or similar.
         let pkg_json_path = readable_dir.join("package.json");
-        let pkg_json_content = match std::fs::read_to_string(&pkg_json_path) {
+        let pkg_json_content = match aube_util::package_json::read(&pkg_json_path) {
             Ok(s) => s,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => {
@@ -1917,7 +1917,7 @@ pub(super) fn unreviewed_dep_builds(
             continue;
         }
         let pkg_json_path = package_dir.join("package.json");
-        let pkg_json_content = match std::fs::read_to_string(&pkg_json_path) {
+        let pkg_json_content = match aube_util::package_json::read(&pkg_json_path) {
             Ok(s) => s,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => {

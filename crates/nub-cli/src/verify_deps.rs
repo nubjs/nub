@@ -552,9 +552,8 @@ fn override_pinned_names(project: &Project) -> HashSet<String> {
         .workspace_root
         .as_deref()
         .filter(|ws| *ws != project.root.as_path())
-        .and_then(|ws| std::fs::read_to_string(ws.join("package.json")).ok())
-        .and_then(|text| {
-            serde_json::from_str::<serde_json::Value>(nub_core::strip_utf8_bom(&text)).ok()
+        .and_then(|ws| {
+            nub_core::package_json::load::<serde_json::Value>(ws.join("package.json")).ok()
         });
     // `pnpm.overrides` is a pnpm-BRANDED field, so it is honored only when pnpm
     // is genuinely the incumbent (AGENTS.md's pnpm-named gate). The free presence
@@ -645,9 +644,8 @@ fn resolve_installed_manifest(start: &Path, name: &str) -> Option<InstalledPkg> 
     while let Some(d) = dir {
         let candidate = d.join("node_modules").join(name).join("package.json");
         if candidate.is_file() {
-            let version = std::fs::read_to_string(&candidate)
+            let version = nub_core::package_json::load::<serde_json::Value>(&candidate)
                 .ok()
-                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
                 .and_then(|j| j.get("version").and_then(|v| v.as_str()).map(String::from));
             return Some(InstalledPkg { version });
         }

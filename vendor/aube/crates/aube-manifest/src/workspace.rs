@@ -228,10 +228,7 @@ fn package_json_has_workspaces(path: &Path) -> bool {
         #[serde(default)]
         workspaces: Option<serde_json::Value>,
     }
-    let Ok(bytes) = std::fs::read(path) else {
-        return false;
-    };
-    serde_json::from_slice::<ShapeOnly>(&bytes).is_ok_and(|s| match s.workspaces {
+    aube_util::package_json::load::<ShapeOnly>(path).is_ok_and(|s| match s.workspaces {
         Some(serde_json::Value::Object(ws)) => ws.contains_key("packages"),
         Some(serde_json::Value::Null) | None => false,
         Some(_) => true,

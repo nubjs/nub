@@ -4437,8 +4437,8 @@ impl TsconfigGate {
         let mut joined = cwd.join(&args[at]);
         let mut real = real_path(&joined);
         // `nub .` runs the directory's `main`, which may sit under a config of its own.
-        let package = std::fs::read(real.join("package.json")).unwrap_or_default();
-        if let Ok(package) = serde_json::from_slice::<serde_json::Value>(&package)
+        if let Ok(package) =
+            nub_core::package_json::load::<serde_json::Value>(real.join("package.json"))
             && let Some(main) = package["main"].as_str()
         {
             real = real_path(&real.join(main));
@@ -5422,10 +5422,8 @@ fn read_members(
         .map(|&idx| {
             let project = &projects[idx];
             let path = project.dir.join("package.json");
-            let content = std::fs::read_to_string(&path)
+            let manifest = nub_core::package_json::load(&path)
                 .with_context(|| format!("failed to read {}", path.display()))?;
-            let manifest = serde_json::from_str(nub_core::strip_utf8_bom(&content))
-                .with_context(|| format!("failed to parse {}", path.display()))?;
             let unnamed = if project.dir == ws_root {
                 "workspace-root"
             } else {
@@ -10300,7 +10298,7 @@ fn check_manifest_json(cwd: &Path) -> Result<()> {
     while let Some(d) = dir {
         let pkg = d.join("package.json");
         if pkg.is_file() {
-            let content = match std::fs::read_to_string(&pkg) {
+            let content = match nub_core::package_json::read(&pkg) {
                 Ok(content) => content,
                 // A package.json that EXISTS but can't be read (most commonly
                 // EACCES — wrong owner/mode in CI or a root-owned tree) otherwise
@@ -10319,9 +10317,7 @@ fn check_manifest_json(cwd: &Path) -> Result<()> {
                     return Err(e).with_context(|| format!("reading {}", pkg.display()));
                 }
             };
-            if let Err(e) =
-                serde_json::from_str::<serde_json::Value>(nub_core::strip_utf8_bom(&content))
-            {
+            if let Err(e) = nub_core::package_json::parse::<serde_json::Value>(&content) {
                 bail!(
                     "{ERR_NUB_MANIFEST_PARSE}: package.json is not valid JSON ({}): {e}",
                     pkg.display()

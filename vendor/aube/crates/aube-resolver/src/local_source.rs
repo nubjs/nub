@@ -336,8 +336,9 @@ pub fn read_local_manifest(
 
     let content = match local {
         LocalSource::Directory(_) | LocalSource::Link(_) | LocalSource::Portal(_) => {
-            std::fs::read(path.join("package.json"))
+            aube_util::package_json::read(path.join("package.json"))
                 .map_err(|e| Error::Registry(local.specifier(), e.to_string()))?
+                .into_bytes()
         }
         LocalSource::Tarball(_) => {
             let bytes = std::fs::read(&path)
@@ -413,13 +414,13 @@ pub(crate) async fn resolve_exec_manifest(
         ));
     }
 
-    let content = std::fs::read(build_dir.join("package.json")).map_err(|e| {
+    let content = aube_util::package_json::read(build_dir.join("package.json")).map_err(|e| {
         Error::Registry(
             name.to_string(),
             format!("read generated package.json for {}: {e}", local.specifier()),
         )
     })?;
-    LocalManifest::parse(&content).map_err(|e| Error::Registry(name.to_string(), e))
+    LocalManifest::parse(content.as_bytes()).map_err(|e| Error::Registry(name.to_string(), e))
 }
 
 pub(crate) fn dep_path_for(name: &str, version: &str) -> String {
@@ -607,8 +608,8 @@ fn read_git_package_manifest(
     }
 
     let manifest_path = pkg_root.join("package.json");
-    let manifest_bytes = match std::fs::read(&manifest_path) {
-        Ok(bytes) => bytes,
+    let content = match aube_util::package_json::read(&manifest_path) {
+        Ok(content) => content,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             tracing::debug!(
                 package = name,
@@ -627,7 +628,7 @@ fn read_git_package_manifest(
             ));
         }
     };
-    LocalManifest::parse(&manifest_bytes).map_err(|e| {
+    LocalManifest::parse(content.as_bytes()).map_err(|e| {
         Error::Registry(
             name.to_string(),
             format!("parse package.json in {location}{where_}: {e}"),
@@ -1084,8 +1085,8 @@ pub(crate) fn cached_remote_tarball(
     tarball: &aube_lockfile::RemoteTarballSource,
 ) -> Option<(LocalSource, LocalManifest)> {
     let index = store.peek_index(&locked.name, &locked.version, Some(&tarball.integrity))?;
-    let bytes = std::fs::read(&index.get("package.json")?.store_path).ok()?;
-    let manifest = LocalManifest::parse(&bytes).ok()?;
+    let content = aube_util::package_json::read(&index.get("package.json")?.store_path).ok()?;
+    let manifest = LocalManifest::parse(content.as_bytes()).ok()?;
     Some((LocalSource::RemoteTarball(tarball.clone()), manifest))
 }
 

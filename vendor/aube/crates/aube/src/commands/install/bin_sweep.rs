@@ -213,8 +213,7 @@ impl Manifests {
 }
 
 fn read_manifest(dir: &Path) -> Option<Manifest> {
-    let content = std::fs::read_to_string(dir.join("package.json")).ok()?;
-    let json: serde_json::Value = serde_json::from_str(&content).ok()?;
+    let json: serde_json::Value = aube_util::package_json::load(dir.join("package.json")).ok()?;
     let name = json.get("name").and_then(|name| name.as_str());
     let commands = declared_bins(dir, name, &json).ok()?;
     Some(Manifest {

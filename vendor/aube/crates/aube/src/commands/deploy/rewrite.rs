@@ -153,10 +153,10 @@ pub(super) fn rewrite_local_refs(
     strip: StripFields,
     root: DeployRoot<'_>,
 ) -> miette::Result<()> {
-    let raw = std::fs::read_to_string(manifest_path)
+    let raw = aube_util::package_json::read(manifest_path)
         .into_diagnostic()
         .wrap_err_with(|| format!("failed to read {}", manifest_path.display()))?;
-    let mut doc: serde_json::Value = serde_json::from_str(&raw)
+    let mut doc: serde_json::Value = aube_util::package_json::parse(&raw)
         .into_diagnostic()
         .wrap_err_with(|| format!("failed to parse {}", manifest_path.display()))?;
 

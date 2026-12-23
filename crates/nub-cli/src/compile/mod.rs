@@ -1993,9 +1993,7 @@ fn nearest_package_metadata(entry_dir: &Path) -> std::collections::BTreeMap<Stri
     let mut dir = Some(entry_dir);
     while let Some(current) = dir {
         let manifest = current.join("package.json");
-        if let Ok(text) = fs::read_to_string(&manifest)
-            && let Ok(json) = serde_json::from_str::<serde_json::Value>(&text)
-        {
+        if let Ok(json) = nub_core::package_json::load::<serde_json::Value>(&manifest) {
             let field = |name: &str| {
                 json.get(name)
                     .and_then(serde_json::Value::as_str)

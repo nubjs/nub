@@ -1046,6 +1046,7 @@ dependencies = [
  "liblzma",
  "nub-given-files",
  "nub-host-guard",
+ "nub-package-json",
  "num_cpus",
  "regex",
  "reqwest",
@@ -1087,6 +1088,14 @@ dependencies = [
  "nub-core",
  "sha2 0.10.9",
  "zstd",
+]
+
+[[package]]
+name = "nub-package-json"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

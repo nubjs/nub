@@ -71,7 +71,7 @@ function readManifest(dir) {
   const file = path.join(dir, "package.json");
   if (!existsSync(file)) return null;
   try {
-    return JSON.parse(readFileSync(file, "utf8"));
+    return JSON.parse(readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
   } catch {
     return null;
   }

@@ -118,8 +118,8 @@ pub struct DeclaredPackageManager {
 /// `None` — manifest parse errors are surfaced by the manifest loader,
 /// not duplicated here.
 pub fn declared_package_manager(project_dir: &Path) -> Option<DeclaredPackageManager> {
-    let raw = std::fs::read_to_string(project_dir.join("package.json")).ok()?;
-    let json: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let json: serde_json::Value =
+        aube_util::package_json::load(project_dir.join("package.json")).ok()?;
     if let Some(spec) = json.get("packageManager").and_then(|v| v.as_str()) {
         // `name@version` (optionally `+sha512.…`); a bare name without
         // a version is tolerated since only the name matters here.
@@ -163,8 +163,8 @@ pub fn declared_package_manager(project_dir: &Path) -> Option<DeclaredPackageMan
 /// pin, still says which version of the lockfile's tool it accepts, whatever
 /// the entries' order.
 pub fn declared_version_for(project_dir: &Path, tool: &str) -> Option<String> {
-    let raw = std::fs::read_to_string(project_dir.join("package.json")).ok()?;
-    let json: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let json: serde_json::Value =
+        aube_util::package_json::load(project_dir.join("package.json")).ok()?;
     let strip = |v: &str| v.split('+').next().unwrap_or_default().to_string();
     if let Some(spec) = json.get("packageManager").and_then(|v| v.as_str()) {
         let (name, version) = spec.split_once('@').unwrap_or((spec, ""));

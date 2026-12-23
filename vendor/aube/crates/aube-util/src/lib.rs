@@ -12,6 +12,8 @@ pub mod env;
 /// The host guard every persistent-environment write and third-party download
 /// in the engine passes through; shared with nub-core so both enforce one rule.
 pub use nub_host_guard as host_guard;
+/// The one reader of every `package.json`; shared with nub-core.
+pub use nub_package_json as package_json;
 
 // Convenience re-exports of the diagnostics public API so binaries can
 // reference `aube_util::DiagConfig` instead of `aube_util::diag::DiagConfig`.

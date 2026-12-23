@@ -828,16 +828,16 @@ fn read_publish_tarball(path: &Path) -> miette::Result<(BuiltArchive, PackageJso
 
 fn build_archive_for_publish(pkg_dir: &Path) -> miette::Result<(BuiltArchive, PackageJson)> {
     let manifest_path = pkg_dir.join("package.json");
-    let manifest_bytes = std::fs::read(&manifest_path)
+    let raw = aube_util::package_json::read(&manifest_path)
         .into_diagnostic()
         .wrap_err_with(|| format!("failed to read {}", manifest_path.display()))?;
-    let manifest = PackageJson::from_slice(&manifest_bytes)
+    let manifest = PackageJson::from_slice(raw.as_bytes())
         .into_diagnostic()
         .wrap_err_with(|| format!("failed to parse {}", manifest_path.display()))?;
     let name = published_name(&manifest)
         .wrap_err_with(|| format!("publish: invalid {}", manifest_path.display()))?;
     let mut manifest_json: serde_json::Value =
-        serde_json::from_slice(&manifest_bytes).into_diagnostic()?;
+        aube_util::package_json::parse(&raw).into_diagnostic()?;
     super::exportable_manifest::export_manifest(pkg_dir, &mut manifest_json)?;
     if let Some(obj) = manifest_json.as_object_mut() {
         obj.insert("name".into(), name.clone().into());

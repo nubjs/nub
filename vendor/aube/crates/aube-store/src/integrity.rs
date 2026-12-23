@@ -333,10 +333,10 @@ pub fn validate_pkg_content(
     let stored = index
         .get("package.json")
         .ok_or_else(|| Error::Tar("package.json missing from tarball".to_string()))?;
-    let bytes =
-        std::fs::read(&stored.store_path).map_err(|e| Error::Io(stored.store_path.clone(), e))?;
-    let v: serde_json::Value = sonic_rs::from_slice(&bytes)
-        .or_else(|_| serde_json::from_slice(&bytes))
+    let text = aube_util::package_json::read(&stored.store_path)
+        .map_err(|e| Error::Io(stored.store_path.clone(), e))?;
+    let v: serde_json::Value = sonic_rs::from_str(&text)
+        .or_else(|_| serde_json::from_str(&text))
         .map_err(|e| Error::Tar(format!("invalid package.json: {e}")))?;
     let actual_name = v.get("name").and_then(|n| n.as_str()).unwrap_or("");
     let actual_version = v.get("version").and_then(|v| v.as_str()).unwrap_or("");

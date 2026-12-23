@@ -516,7 +516,7 @@ impl PackageJson {
                 format!(r#"{{"path":{}}}"#, aube_util::diag::jstr(&display))
             });
         let content =
-            std::fs::read_to_string(path).map_err(|e| Error::Io(path.to_path_buf(), e))?;
+            aube_util::package_json::read(path).map_err(|e| Error::Io(path.to_path_buf(), e))?;
         Self::parse(path, content)
     }
 
@@ -536,7 +536,7 @@ impl PackageJson {
     /// [`Error::Parse`] with the source content and a span so `miette`'s
     /// `fancy` handler renders a pointer at the offending byte.
     pub fn parse(path: &Path, content: String) -> Result<Self, Error> {
-        let json = content.strip_prefix('\u{FEFF}').unwrap_or(&content);
+        let json = aube_util::package_json::text(&content);
         match parse_json_str(path, json) {
             Ok(manifest) => Ok(manifest),
             Err(original) => Self::retry_with_duplicate_keys(json).ok_or(original),
@@ -547,12 +547,13 @@ impl PackageJson {
     /// duplicate-key tolerance as [`Self::parse`]. For call sites that
     /// report their own error and carry no path for a miette span.
     pub fn from_slice(bytes: &[u8]) -> Result<Self, serde_json::Error> {
-        if let Ok(manifest) = sonic_rs::from_slice(bytes) {
+        let json = aube_util::package_json::bytes(bytes);
+        if let Ok(manifest) = sonic_rs::from_slice(json) {
             return Ok(manifest);
         }
-        match serde_json::from_slice(bytes) {
+        match serde_json::from_slice(json) {
             Ok(manifest) => Ok(manifest),
-            Err(original) => match std::str::from_utf8(bytes) {
+            Err(original) => match std::str::from_utf8(json) {
                 Ok(json) => Self::retry_with_duplicate_keys(json).ok_or(original),
                 Err(_) => Err(original),
             },
@@ -566,7 +567,7 @@ impl PackageJson {
     /// reach this only after the fast typed parse has already failed, and keep their own
     /// error on `None`: it alone carries the offset miette renders a pointer from.
     fn retry_with_duplicate_keys(json: &str) -> Option<Self> {
-        let value = serde_json::from_str::<serde_json::Value>(json).ok()?;
+        let value: serde_json::Value = aube_util::package_json::parse(json).ok()?;
         serde_json::from_value(value).ok()
     }
 
@@ -1601,13 +1602,9 @@ pub fn parse_json_str<T: serde::de::DeserializeOwned>(
     path: &Path,
     content: &str,
 ) -> Result<T, Error> {
-    // Strip leading UTF-8 BOM (U+FEFF, bytes EF BB BF). Notepad on
-    // Windows writes BOM by default. VS Code can be configured to do
-    // the same. serde_json does not tolerate BOM, errors at "line 1
-    // column 1". npm and pnpm both tolerate it. Without this strip,
-    // opening package.json in Notepad, saving, then running aube
-    // returns a cryptic parse error. Cheap fix, no downside.
-    let content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
+    // Most of what comes here is a `package.json`; a lockfile may start with the
+    // mark as well.
+    let content = aube_util::package_json::text(content);
     if let Ok(v) = sonic_rs::from_slice(content.as_bytes()) {
         return Ok(v);
     }

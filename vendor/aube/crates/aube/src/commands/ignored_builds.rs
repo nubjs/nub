@@ -336,8 +336,7 @@ fn lifecycle_scripts_with_suspicions(
     // no binding yet simply isn't classified (conservative miss).
     let index = store.load_index(name, version, integrity)?;
     let stored = index.get("package.json")?;
-    let content = std::fs::read_to_string(&stored.store_path).ok()?;
-    let manifest = aube_manifest::PackageJson::from_slice(content.as_bytes()).ok()?;
+    let manifest = aube_manifest::PackageJson::from_path(&stored.store_path).ok()?;
     let has_declared = aube_scripts::DEP_LIFECYCLE_HOOKS
         .iter()
         .any(|h| manifest.scripts.contains_key(h.script_name()));

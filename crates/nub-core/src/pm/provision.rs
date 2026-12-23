@@ -434,8 +434,8 @@ fn record_tag_resolution(pm_store: &Path, registry_base: &str, tag: &str, versio
 /// incomplete version entry from verified staging).
 fn cached_bin(pm_store: &Path, version: &str) -> Option<PathBuf> {
     let pkg_dir = pm_store.join(version).join("package");
-    let raw = std::fs::read_to_string(pkg_dir.join("package.json")).ok()?;
-    let manifest: serde_json::Value = serde_json::from_str(crate::strip_utf8_bom(&raw)).ok()?;
+    let manifest: serde_json::Value =
+        crate::package_json::load(pkg_dir.join("package.json")).ok()?;
     let bin = pkg_dir.join(registry::bin_subpath(&manifest)?);
     bin.is_file().then_some(bin)
 }
