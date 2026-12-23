@@ -202,6 +202,17 @@ struct NamedRegistryRequest {
     registry: String,
 }
 
+/// The workspace around the projects a [`ResolveDriver`] resolves, which can be one of
+/// many.
+#[derive(Clone, Copy)]
+pub(crate) struct Workspace<'a> {
+    pub(crate) manifests: &'a [(String, PackageJson)],
+    /// What every project's lockfile holds.
+    pub(crate) locked: Option<&'a LockfileGraph>,
+    /// Name → version of each project a dependency can link to.
+    pub(crate) packages: &'a HashMap<String, String>,
+}
+
 pub(crate) struct ResolveDriver<'a> {
     resolver: &'a mut Resolver,
     existing: Option<&'a LockfileGraph>,
@@ -390,7 +401,7 @@ impl<'a> ResolveDriver<'a> {
         resolver: &'a mut Resolver,
         manifests: &[(String, PackageJson)],
         existing: Option<&'a LockfileGraph>,
-        workspace_packages: &'a HashMap<String, String>,
+        workspace: Workspace<'a>,
     ) -> Self {
         let mut queue: VecDeque<ResolveTask> = VecDeque::with_capacity(512);
         let mut importers: BTreeMap<String, Vec<DirectDep>> = BTreeMap::new();
@@ -431,7 +442,7 @@ impl<'a> ResolveDriver<'a> {
         // is exactly what it was before.
         let mut workspace_member_importers: BTreeMap<String, String> =
             resolver.workspace_member_importers.clone();
-        workspace_member_importers.extend(manifests.iter().filter_map(
+        workspace_member_importers.extend(workspace.manifests.iter().filter_map(
             |(importer_path, manifest)| Some((manifest.name.clone()?, importer_path.clone())),
         ));
         // ISO-8601 UTC cutoff string. npm's registry `time` map uses
@@ -506,10 +517,12 @@ impl<'a> ResolveDriver<'a> {
             .unwrap_or_default();
         let locked_index = LockedIndex::new(existing);
         let recorded_override_rules = override_rule::compile(&resolver.recorded_overrides());
-        let previous_override_rules = existing
+        let previous_override_rules = workspace
+            .locked
             .map(|graph| override_rule::compile(&graph.overrides))
             .unwrap_or_default();
-        let previously_below = existing
+        let previously_below = workspace
+            .locked
             .into_iter()
             .flat_map(|graph| {
                 let members = &workspace_member_importers;
@@ -529,12 +542,12 @@ impl<'a> ResolveDriver<'a> {
                 Some((path.clone(), ident))
             })
             .collect();
-        let importer_blocks = resolver.project_blocks(manifests);
+        let importer_blocks = resolver.project_blocks(workspace.manifests);
 
         Self {
             resolver,
             existing,
-            workspace_packages,
+            workspace_packages: workspace.packages,
             workspace_member_importers,
             unlinked_sibling: None,
             importer_member_links: BTreeMap::new(),
@@ -2098,6 +2111,7 @@ impl<'a> ResolveDriver<'a> {
         // would 404.
         if let Some(ref tx) = self.resolver.resolved_tx
             && !self.resolved.contains_key(&dep_path)
+            && first_sent(&mut self.resolver.streamed, &dep_path, integrity.as_deref())
         {
             let pending = self.queue.len()
                 + self.fetcher.in_flight_count()
@@ -2860,6 +2874,7 @@ impl<'a> ResolveDriver<'a> {
             );
             if let Some(ref tx) = self.resolver.resolved_tx
                 && revisited.is_none()
+                && first_sent(&mut self.resolver.streamed, &dep_path, integrity.as_deref())
             {
                 let pending = self.queue.len()
                     + self.fetcher.in_flight_count()
@@ -3586,6 +3601,11 @@ impl<'a> ResolveDriver<'a> {
 
             if let Some(ref tx) = self.resolver.resolved_tx
                 && !self.resolved.contains_key(&dep_path)
+                && first_sent(
+                    &mut self.resolver.streamed,
+                    &dep_path,
+                    locked_pkg.integrity.as_deref(),
+                )
             {
                 let pending = self.queue.len()
                     + self.fetcher.in_flight_count()
@@ -4637,6 +4657,15 @@ impl RecordedBinding {
     fn is_kept(&self) -> bool {
         matches!(self, Self::InRange)
     }
+}
+
+/// Whether the package is the first of its key and integrity to go down the stream.
+fn first_sent(
+    sent: &mut FxHashSet<(String, Option<String>)>,
+    dep_path: &str,
+    integrity: Option<&str>,
+) -> bool {
+    sent.insert((dep_path.to_string(), integrity.map(str::to_string)))
 }
 
 /// The version a pnpm-style lockfile edge names, without its peer suffix.

@@ -1,3 +1,4 @@
+pub mod catalogs;
 pub mod dev_engines;
 pub mod workspace;
 mod yaml_value;

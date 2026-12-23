@@ -436,6 +436,9 @@ pub(super) async fn run_gvs_prewarm_materializer(
                 .insert(dep_path.clone());
         }
     }
+    canonical_to_contextualized.retain(|_, dep_paths| {
+        super::index_remap::share_an_archive(dep_paths.iter().map(|it| &graph.packages[it]))
+    });
 
     // Packages whose graph hash folds in a content fingerprint — every
     // globally-shareable source dep (git / remote tarball) plus all of
@@ -630,6 +633,9 @@ async fn run_aube_dir_materializer(
                 .insert(dep_path.clone());
         }
     }
+    canonical_to_contextualized.retain(|_, dep_paths| {
+        super::index_remap::share_an_archive(dep_paths.iter().map(|it| &graph.packages[it]))
+    });
 
     let linker = std::sync::Arc::new(linker);
     /*

@@ -47,9 +47,10 @@ use advisory::resolve_osv_routing_settings;
 pub use args::{EmbedderInstallOverrides, InstallArgs, InstallOptions, ProjectStages};
 pub(crate) use bin_linking::{
     LinkDepBinsInput, ManagedBinLinks, PkgJsonCache, dep_modules_dir_for, link_dep_bins,
-    materialized_pkg_dir, remove_managed_bin_links, remove_unclaimed_preserved_bin_links,
+    materialized_pkg_dir, packages_in, remove_managed_bin_links,
+    remove_unclaimed_preserved_bin_links,
 };
-pub(crate) use bin_sweep::remove_dangling_commands;
+pub(crate) use bin_sweep::{dangling_commands, remove_commands};
 pub use control::{
     INSTALL_OUTPUT_CODE_LIFECYCLE_SCRIPT, InstallControl, InstallEvent, InstallOutputLevel,
     InstallOutputMode, InstallPhase, InstallProgressSnapshot, InstallPrompt, InstallPromptFuture,
@@ -68,6 +69,7 @@ pub(crate) use lifecycle::{
 };
 use lifecycle::{resolve_link_strategy, run_import_on_blocking, run_root_lifecycle_script};
 pub use resolve::backfill_imported_graph;
+pub(crate) use sweep::linked_entries;
 pub use workspace::{
     fold_project_lockfile, import_destinations, projects_missing_from,
     unshared_lockfile_workspace_root, write_imported_lockfile,
@@ -1192,7 +1194,8 @@ async fn run_inner(
     let member_lockfiles = !shared_workspace_lockfile && has_workspace;
     let lockfile_pre_parse = if member_lockfiles && reads_lockfile {
         // A member left out for a config mismatch keeps the graph stale.
-        fold_member_lockfiles(lockfile_pre_parse, write_kind, &cwd, &manifests).0
+        let options = lockfile_parse_options;
+        fold_member_lockfiles(lockfile_pre_parse, write_kind, &cwd, &manifests, options).0
     } else {
         lockfile_pre_parse
     };

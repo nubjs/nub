@@ -4557,11 +4557,9 @@ fn dedupe_peers_keeps_the_copy_nearest_to_a_project() {
     assert_edges_resolve(&out);
 
     // With a lockfile of its own each project keeps its copy.
-    let options = PeerContextOptions {
-        lockfile_per_project: true,
-        ..options
-    };
-    let out = apply_peer_contexts(graph, &options).expect("test graph should converge");
+    let out = graph
+        .map_projects(|project| apply_peer_contexts(project, &options))
+        .expect("test graph should converge");
     assert_edges_resolve(&out);
     let below = |key: &str, name: &str| {
         let tail = &out.packages[key].dependencies[name];
@@ -4604,10 +4602,11 @@ fn dedupe_peers_tells_the_variants_of_separate_projects_apart() {
     };
     let options = PeerContextOptions {
         dedupe_peers: true,
-        lockfile_per_project: true,
         ..PeerContextOptions::default()
     };
-    let out = apply_peer_contexts(graph, &options).expect("test graph should converge");
+    let out = graph
+        .map_projects(|project| apply_peer_contexts(project, &options))
+        .expect("test graph should converge");
     for peer in ["foo", "bar"] {
         let consumer = &out.packages[&out.importers[peer][0].dep_path];
         let bound: Vec<_> = consumer.dependencies.keys().collect();
