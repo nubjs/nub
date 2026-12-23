@@ -21,9 +21,6 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, usage_rs::Args)]
 pub struct PatchCommitArgs {
     /// The edit directory printed by `aube patch`.
-    ///
-    /// The matching source snapshot is read from a sibling `source/`
-    /// dir, located via the `.aube_patch_state.json` sidecar.
     #[usage(arg, name = "DIR")]
     pub edit_dir: PathBuf,
 
