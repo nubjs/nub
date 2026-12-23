@@ -226,6 +226,9 @@ pub(crate) struct ResolveDriver<'a> {
     /// path never burn a tokio spawn. Strictly an optimization — the
     /// wait-for-fetch loop calls `ensure_fetch` unconditionally.
     existing_names: FxHashSet<&'a str>,
+    /// The range each package was first wanted for, which a primer seed is
+    /// judged by when it lands.
+    first_ranges: FxHashMap<String, String>,
     /// By-name index over `existing`'s packages. Collapses the three
     /// per-task `existing.packages.values().find(..)` scans (lockfile
     /// reuse, the `locked_version` hint, local-source integrity) from
@@ -524,6 +527,7 @@ impl<'a> ResolveDriver<'a> {
             importer_member_links: BTreeMap::new(),
             misplaced: FxHashSet::default(),
             existing_names,
+            first_ranges: FxHashMap::default(),
             locked_index,
             importer_declared_dep_names,
             resolved: BTreeMap::new(),
@@ -665,6 +669,9 @@ impl<'a> ResolveDriver<'a> {
                 continue;
             }
             if !self.resolver.cache.contains_key(task.name.as_str()) {
+                self.first_ranges
+                    .entry(task.name.clone())
+                    .or_insert_with(|| task.range.clone());
                 self.fetcher.ensure_fetch(task.name.as_str(), false);
             }
         }
@@ -779,11 +786,14 @@ impl<'a> ResolveDriver<'a> {
     /// Gated *only* on in-flight + cache — callers that want to skip
     /// prefetching names already covered by the lockfile check
     /// `existing_names` explicitly before invoking this.
-    fn ensure_fetch(&mut self, name: &str) {
+    fn ensure_fetch(&mut self, name: &str, range: &str) {
         let force_refresh = self.trust_histories.contains_key(name);
         let needs_full = !self.resolver.cache.contains_key(name) || force_refresh;
         let key = FetchKey::Full(name.to_string());
         if needs_full && !self.failed_fetches.contains_key(&key) {
+            self.first_ranges
+                .entry(name.to_string())
+                .or_insert_with(|| range.to_string());
             self.fetcher.ensure_fetch(name, force_refresh);
         }
     }
@@ -971,6 +981,13 @@ impl<'a> ResolveDriver<'a> {
                         .remove(&FetchKey::Full(exact_name.clone()));
                 }
                 if let FetchSource::Primer { sparse } = source {
+                    if self.primer_seed_will_be_refetched(&name, &packument, sparse) {
+                        // Picks are made one at a time, so a request that waits
+                        // for its pick overlaps with no other.
+                        self.fetcher.ensure_fetch(&name, true);
+                        self.packument_fetch_count += 1;
+                        return Ok(());
+                    }
                     self.fetcher
                         .note_primer_seeded(name.clone(), super::fetch::PrimerSeed { sparse });
                 }
@@ -1116,6 +1133,54 @@ impl<'a> ResolveDriver<'a> {
         }
     }
 
+    /// Whether the pick from a primer seed that just landed will be refetched, going
+    /// by the range the package was first wanted for. When another range is picked
+    /// first, a wrong guess costs time or a request: the pick reads the registry's
+    /// answer, as it does without a primer.
+    fn primer_seed_will_be_refetched(
+        &self,
+        name: &str,
+        packument: &aube_registry::Packument,
+        sparse: bool,
+    ) -> bool {
+        // The other modes' cutoffs and directions, and a locked version, are
+        // known at the pick only.
+        if self.resolver.resolution_mode != ResolutionMode::Highest
+            || self.resolver.client.network_mode() != NetworkMode::Online
+            || self.existing_names.contains(name)
+        {
+            return false;
+        }
+        let Some(range) = self.first_ranges.get(name) else {
+            return false;
+        };
+        let age = self.resolver.minimum_release_age.as_ref();
+        let cutoff = self.published_by.as_deref();
+        let pick = pick_version(
+            packument,
+            range,
+            None,
+            false,
+            cutoff,
+            None,
+            age.is_none_or(|age| age.strict),
+            |version, _| age.is_some_and(|age| age.exclude.excludes(name, version)),
+        );
+        let PickResult::Found(picked) = pick else {
+            return true;
+        };
+        (self.needs_time && !packument.time.contains_key(&picked.version))
+            || self.primer_pick_needs_refetch(
+                packument,
+                &picked.version,
+                range,
+                cutoff,
+                false,
+                None,
+                sparse,
+            )
+    }
+
     /// Drive a single task through preprocess → local-source → workspace-link → sibling-dedupe → lockfile-reuse → fetch-and-pick.
     ///
     /// Returns `Ok(())` whether the task settled on a version, was
@@ -1233,7 +1298,7 @@ impl<'a> ResolveDriver<'a> {
             if let Some(version) = exact_optional_version {
                 self.ensure_exact_optional_fetch(&fetch_name, version);
             } else {
-                self.ensure_fetch(&fetch_name);
+                self.ensure_fetch(&fetch_name, &task.range);
             }
             self.record_next_fetch(&fetch_name).await?;
         }
@@ -2228,7 +2293,7 @@ impl<'a> ResolveDriver<'a> {
                     self.workspace_packages,
                 )
             {
-                self.ensure_fetch(dep_name);
+                self.ensure_fetch(dep_name, dep_range);
             }
             self.queue.push_back(ResolveTask::transitive(
                 dep_name.clone(),
@@ -2272,7 +2337,7 @@ impl<'a> ResolveDriver<'a> {
                     self.workspace_packages,
                 )
             {
-                self.ensure_fetch(dep_name);
+                self.ensure_fetch(dep_name, dep_range);
             }
             self.queue.push_back(ResolveTask::transitive(
                 dep_name.clone(),
@@ -2932,7 +2997,7 @@ impl<'a> ResolveDriver<'a> {
                     self.workspace_packages,
                 )
             {
-                self.ensure_fetch(dep_name);
+                self.ensure_fetch(dep_name, dep_range);
             }
             // Park, don't enqueue: bound only after the main tree drains
             // (see `deferred_auto_peers` / the drain in `bfs_loop`), so the
@@ -4109,7 +4174,7 @@ impl<'a> ResolveDriver<'a> {
             while !self.resolver.cache.contains_key(name)
                 && !self.failed_fetches.contains_key(&full)
             {
-                self.ensure_fetch(name);
+                self.ensure_fetch(name, version);
                 self.record_next_fetch(name).await?;
             }
             let key = FetchKey::Exact(name.to_string(), version.to_string());
