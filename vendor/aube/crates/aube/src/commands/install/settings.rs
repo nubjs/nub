@@ -644,24 +644,35 @@ pub(crate) fn resolve_dependency_policy(
     merge_string_map_setting(ctx, "allowedDeprecatedVersions", &mut allowed_deprecated);
     policy.allowed_deprecated_versions = allowed_deprecated;
 
+    policy.trust_check = resolve_trust_check(ctx);
+    policy.block_exotic_subdeps = aube_settings::resolved::block_exotic_subdeps(ctx);
+
+    Ok(policy)
+}
+
+/// `trustPolicy` with the settings beside it, `None` for `off`.
+pub(crate) fn resolve_trust_check(
+    ctx: &aube_settings::ResolveCtx<'_>,
+) -> Option<aube_resolver::TrustCheck> {
+    use aube_resolver::{TrustCheck, TrustExcludeRules, TrustRules};
+    use aube_settings::resolved;
+
+    let is_on = |ctx: &aube_settings::ResolveCtx<'_>| {
+        matches!(
+            resolved::trust_policy(ctx),
+            resolved::TrustPolicy::NoDowngrade
+        )
+    };
     // `paranoid=true` forces no-downgrade regardless of the explicit
     // `trustPolicy` value — that's the whole point of the bundle switch.
-    let paranoid = aube_settings::resolved::paranoid(ctx);
-    policy.trust_policy = if paranoid {
-        aube_resolver::TrustPolicy::NoDowngrade
-    } else {
-        match aube_settings::resolved::trust_policy(ctx) {
-            aube_settings::resolved::TrustPolicy::NoDowngrade => {
-                aube_resolver::TrustPolicy::NoDowngrade
-            }
-            aube_settings::resolved::TrustPolicy::Off => aube_resolver::TrustPolicy::Off,
-        }
-    };
+    if !is_on(ctx) && !resolved::paranoid(ctx) {
+        return None;
+    }
     // Parse trustPolicyExclude pattern-by-pattern so one malformed entry
     // doesn't drop the rest. Silently dropping every rule on a typo
     // would turn the opt-in into a security regression.
-    let trust_excludes = aube_settings::resolved::trust_policy_exclude(ctx);
-    let (user_rules, parse_errors) = aube_resolver::TrustExcludeRules::parse_lossy(trust_excludes);
+    let (exclude, parse_errors) =
+        TrustExcludeRules::parse_lossy(resolved::trust_policy_exclude(ctx));
     for err in parse_errors {
         tracing::warn!(
             code = aube_codes::warnings::WARN_AUBE_INVALID_TRUST_POLICY,
@@ -669,17 +680,36 @@ pub(crate) fn resolve_dependency_policy(
             "ignoring malformed trustPolicyExclude entry"
         );
     }
-    policy.trust_policy_exclude =
-        aube_resolver::TrustExcludeRules::with_defaults_and_user_rules(user_rules);
-    // An explicit user `trustPolicyIgnoreAfter` wins (including `0`, which
-    // re-enables the full check); when unset, fall back to the embedder-fixed
-    // default — `None` for standalone aube (unchanged: check every version), a
-    // finite window for nub (see `Embedder::trust_policy_ignore_after_default`).
-    policy.trust_policy_ignore_after = aube_settings::resolved::trust_policy_ignore_after(ctx)
-        .or(aube_util::embedder().trust_policy_ignore_after_default);
-    policy.block_exotic_subdeps = aube_settings::resolved::block_exotic_subdeps(ctx);
+    let ignore_after = resolved::trust_policy_ignore_after(ctx);
 
-    Ok(policy)
+    // Where a pnpm project or its user sets the policy, it means what that pnpm
+    // makes of it, without the leniency that lets the check run unasked.
+    let set_by_somebody = aube_settings::ResolveCtx {
+        embedder_defaults: &[("trustPolicy".to_string(), "off".to_string())],
+        ..*ctx
+    };
+    let engine = aube_util::engine_context();
+    let rules = match engine.read_branded_pnpm_config && is_on(&set_by_somebody) {
+        false => TrustRules::BuiltIn,
+        true if engine.checks_locked_versions => TrustRules::Pnpm11,
+        true => TrustRules::Pnpm10,
+    };
+    Some(match rules {
+        // An explicit user `trustPolicyIgnoreAfter` wins (including `0`, which
+        // re-enables the full check); when unset, fall back to the embedder-fixed
+        // default — `None` for standalone aube (unchanged: check every version), a
+        // finite window for nub (see `Embedder::trust_policy_ignore_after_default`).
+        TrustRules::BuiltIn => TrustCheck {
+            rules,
+            exclude: TrustExcludeRules::with_defaults_and_user_rules(exclude),
+            ignore_after: ignore_after.or(aube_util::embedder().trust_policy_ignore_after_default),
+        },
+        TrustRules::Pnpm10 | TrustRules::Pnpm11 => TrustCheck {
+            rules,
+            exclude,
+            ignore_after,
+        },
+    })
 }
 
 /// Assemble the effective `packageExtensions` object — the root

@@ -218,7 +218,7 @@ impl Resolver {
     pub(crate) fn should_keep_in_memory_times(&self) -> bool {
         self.resolution_mode == ResolutionMode::TimeBased
             || self.minimum_release_age.is_some()
-            || self.dependency_policy.trust_policy == crate::TrustPolicy::NoDowngrade
+            || self.dependency_policy.trust_check.is_some()
     }
 
     /// Override the default `auto-install-peers=true` behavior. pnpm reads

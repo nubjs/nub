@@ -43,6 +43,9 @@ struct Package {
     deprecated: bool,
     /// When it was published, if that isn't at the start of 2020.
     published: &'static str,
+    /// What the registry has on who published it: `publisher`, `provenance` and
+    /// `approver`.
+    evidence: &'static [&'static str],
 }
 
 /// A publish time that no limit is short enough for.
@@ -140,6 +143,20 @@ impl Registry {
             manifest["dist"] = json!({ "tarball": format!("{url}{path}"), "integrity": integrity });
             if pkg.deprecated {
                 manifest["deprecated"] = "Gone".into();
+            }
+            for kind in pkg.evidence {
+                match *kind {
+                    "publisher" => {
+                        manifest["_npmUser"]["trustedPublisher"] = json!({ "id": "github" });
+                    }
+                    "approver" => manifest["_npmUser"]["approver"] = json!({ "name": "someone" }),
+                    "provenance" => {
+                        let predicate =
+                            json!({ "predicateType": "https://slsa.dev/provenance/v1" });
+                        manifest["dist"]["attestations"] = json!({ "provenance": predicate });
+                    }
+                    other => panic!("no evidence called {other}"),
+                }
             }
             integrities.insert(pkg.spec, integrity);
             responses.insert(
@@ -9698,4 +9715,95 @@ fn a_publish_time_that_cannot_be_learned_stops_the_install() {
         assert!(!project.dir.join("node_modules/a").exists(), "{args:?}");
     }
     project.nub(&["install", "--frozen-lockfile", "--trust-lockfile"]);
+}
+
+/// Releases of `name` a year apart, long ago, with this evidence.
+fn two_releases(
+    [first, second]: [&'static str; 2],
+    [before, after]: [&'static [&'static str]; 2],
+) -> [Package; 2] {
+    let release = |spec, published, evidence| Package {
+        spec,
+        published,
+        evidence,
+        ..Default::default()
+    };
+    [
+        release(first, "2020-01-01T00:00:00.000Z", before),
+        release(second, "2021-01-01T00:00:00.000Z", after),
+    ]
+}
+
+const NO_DOWNGRADE: &str = "trustPolicy: no-downgrade\n";
+
+/// Where a pnpm project sets `trustPolicy`, evidence counts as in that pnpm,
+/// however old a release is. Unasked, Nub's own check leaves these alone.
+#[test]
+fn a_trust_policy_means_what_the_projects_pnpm_makes_of_it() {
+    let both: &[&str] = &["publisher", "provenance"];
+    let registry = Registry::start(
+        &[
+            two_releases(["signed@1.0.0", "signed@1.1.0"], [both, &[]]),
+            two_releases(["half@1.0.0", "half@1.1.0"], [&["publisher"], &[]]),
+            two_releases(["staged@1.0.0", "staged@1.1.0"], [&["approver"], both]),
+        ]
+        .concat(),
+    );
+    for (manager, yaml, signed, half, staged) in [
+        ("pnpm@10.34.4", NO_DOWNGRADE, "1.0.0", "1.0.0", "1.1.0"),
+        ("pnpm@11.29.1", NO_DOWNGRADE, "1.0.0", "1.1.0", "1.0.0"),
+        ("pnpm@12.30.1", NO_DOWNGRADE, "1.0.0", "1.1.0", "1.0.0"),
+        ("pnpm@11.29.1", "", "1.1.0", "1.1.0", "1.1.0"),
+    ] {
+        let project = registry.project();
+        project.depend(manager, &["signed", "half", "staged"]);
+        project.write("pnpm-workspace.yaml", yaml);
+        project.nub(&["install"]);
+        for (name, version) in [("signed", signed), ("half", half), ("staged", staged)] {
+            let manifest = project.read(&format!("node_modules/{name}/package.json"));
+            let manifest: Value = serde_json::from_str(&manifest).unwrap();
+            assert_eq!(manifest["version"], version, "{name}, {manager}, {yaml:?}");
+        }
+    }
+}
+
+/// pnpm 11 and 12 hold the versions in a lockfile to it too, and pnpm 10 only
+/// the ones it picks.
+#[test]
+fn a_trust_policy_applies_to_the_versions_a_pnpm_11_lockfile_holds() {
+    let both: &[&str] = &["publisher", "provenance"];
+    let registry = Registry::start(&two_releases(["signed@1.0.0", "signed@1.1.0"], [both, &[]]));
+    let and = |more: &str| format!("{NO_DOWNGRADE}{more}\n");
+    let pnpm_11 = "pnpm@11.29.1";
+    for (manager, yaml, installs) in [
+        (pnpm_11, NO_DOWNGRADE.to_string(), false),
+        ("pnpm@12.30.1", NO_DOWNGRADE.to_string(), false),
+        ("pnpm@10.34.4", NO_DOWNGRADE.to_string(), true),
+        (pnpm_11, String::new(), true),
+        (pnpm_11, "trustPolicy: off\n".to_string(), true),
+        (pnpm_11, and(ONE_DAY), false),
+        (pnpm_11, and("trustPolicyExclude: [signed]"), true),
+        (pnpm_11, and("trustPolicyIgnoreAfter: 1440"), true),
+        (pnpm_11, and("trustLockfile: true"), true),
+    ] {
+        for mode in ["--frozen-lockfile", "--no-frozen-lockfile"] {
+            let case = format!("{manager}, {yaml:?}, {mode}");
+            let project = registry.locked_unchecked(manager, &yaml, &["signed"]);
+            let lockfile = project.read("pnpm-lock.yaml");
+            let out = project.run(&["install", mode]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.success(), installs, "{case}:\n{stderr}");
+            let linked = project.dir.join("node_modules/signed").exists();
+            assert_eq!(linked, installs, "{case}: whether it is linked");
+            assert_eq!(project.read("pnpm-lock.yaml"), lockfile, "{case}");
+            let refusal = "signed@1.1.0: no evidence, after trusted publisher on 1.0.0";
+            assert_eq!(stderr.contains(refusal), !installs, "{case}:\n{stderr}");
+        }
+    }
+
+    // The way out that the message names.
+    let project = registry.locked_unchecked(pnpm_11, NO_DOWNGRADE, &["signed"]);
+    project.nub(&["update", "signed"]);
+    project.nub(&["ci"]);
+    assert!(project.read("pnpm-lock.yaml").contains("signed@1.0.0"));
 }

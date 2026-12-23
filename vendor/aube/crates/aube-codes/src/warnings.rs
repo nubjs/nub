@@ -377,7 +377,7 @@ pub const ALL: &[CodeMeta] = &[
     CodeMeta {
         name: WARN_AUBE_RELEASE_AGE_MISSING_TIME,
         category: category::SETTINGS_CONFIG,
-        description: "A registry keeps no publish times, so versions the lockfile takes from it passed `minimumReleaseAge` unchecked.",
+        description: "A registry keeps no publish times, so versions from it passed `minimumReleaseAge` or `trustPolicy` unchecked.",
         exit_code: None,
     },
     CodeMeta {

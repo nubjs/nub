@@ -3223,10 +3223,7 @@ async fn trust_policy_disables_minimum_release_age_short_circuit() {
     std::fs::create_dir_all(base.join("packuments-full")).unwrap();
 
     let client = Arc::new(aube_registry::client::RegistryClient::new(&registry));
-    let policy = crate::DependencyPolicy {
-        trust_policy: crate::TrustPolicy::NoDowngrade,
-        ..crate::DependencyPolicy::default()
-    };
+    let policy = crate::DependencyPolicy::default();
     let mut resolver = Resolver::new(client)
         .with_packument_cache(base.join("packuments"))
         .with_packument_full_cache(base.join("packuments-full"))
@@ -3316,10 +3313,7 @@ async fn trust_policy_no_downgrade_blocks_downgraded_install() {
     std::fs::create_dir_all(base.join("packuments-full")).unwrap();
 
     let client = Arc::new(aube_registry::client::RegistryClient::new(&registry));
-    let policy = crate::DependencyPolicy {
-        trust_policy: crate::TrustPolicy::NoDowngrade,
-        ..crate::DependencyPolicy::default()
-    };
+    let policy = crate::DependencyPolicy::default();
     let mut resolver = Resolver::new(client)
         .with_packument_cache(base.join("packuments"))
         .with_packument_full_cache(base.join("packuments-full"))
@@ -3348,11 +3342,13 @@ async fn trust_policy_no_downgrade_blocks_downgraded_install() {
     }
 
     // Verify the suggested fix path actually unblocks the install.
-    let mut excluded_policy = crate::DependencyPolicy {
-        trust_policy: crate::TrustPolicy::NoDowngrade,
-        ..crate::DependencyPolicy::default()
+    let excluded_policy = crate::DependencyPolicy {
+        trust_check: Some(crate::TrustCheck {
+            exclude: crate::TrustExcludeRules::parse(["foo@3.0.0"]).unwrap(),
+            ..Default::default()
+        }),
+        ..Default::default()
     };
-    excluded_policy.trust_policy_exclude = crate::TrustExcludeRules::parse(["foo@3.0.0"]).unwrap();
     let mut resolver = Resolver::new(Arc::new(aube_registry::client::RegistryClient::new(
         &registry,
     )))
@@ -3445,10 +3441,7 @@ async fn trust_policy_no_downgrade_backtracks_to_a_still_trusted_version() {
         let base = base.clone();
         let range = range.to_string();
         async move {
-            let policy = crate::DependencyPolicy {
-                trust_policy: crate::TrustPolicy::NoDowngrade,
-                ..crate::DependencyPolicy::default()
-            };
+            let policy = crate::DependencyPolicy::default();
             let mut resolver = Resolver::new(Arc::new(aube_registry::client::RegistryClient::new(
                 &registry,
             )))
@@ -3546,10 +3539,7 @@ async fn a_trust_repick_is_not_reported_as_an_age_gate_fallback() {
     std::fs::create_dir_all(base.join("packuments")).unwrap();
     std::fs::create_dir_all(base.join("packuments-full")).unwrap();
 
-    let policy = crate::DependencyPolicy {
-        trust_policy: crate::TrustPolicy::NoDowngrade,
-        ..crate::DependencyPolicy::default()
-    };
+    let policy = crate::DependencyPolicy::default();
     let mut resolver = Resolver::new(Arc::new(aube_registry::client::RegistryClient::new(
         &registry,
     )))
@@ -10953,7 +10943,7 @@ async fn packages_the_primer_cannot_answer_are_fetched_together() {
     let mut resolver = Resolver::new(client)
         .with_force_metadata_primer(true)
         .with_dependency_policy(crate::DependencyPolicy {
-            trust_policy: crate::TrustPolicy::Off,
+            trust_check: None,
             ..Default::default()
         });
     let mut manifest = PackageJson::default();

@@ -1,10 +1,13 @@
-//! `minimumReleaseAge` for the versions a lockfile holds. Another run picked
-//! those, before the limit was set or without it.
+//! `minimumReleaseAge` and `trustPolicy` for the versions a lockfile holds.
+//! Another run picked those, before the settings were there or without them.
 
-use super::install::settings::resolve_minimum_release_age;
+use super::install::settings::{resolve_minimum_release_age, resolve_trust_check};
 use aube_lockfile::{LocalSource, LockedPackage, LockfileGraph};
 use aube_registry::NetworkMode;
-use aube_resolver::{LockedCheck, LockedFindings, LockedVersion, MinimumReleaseAge};
+use aube_resolver::{
+    LockedCheck, LockedFindings, LockedVersion, MinimumReleaseAge, TrustCheck, TrustEvidence,
+    TrustRules,
+};
 use aube_settings::{ResolveCtx, resolved};
 use aube_store::Store;
 use miette::{IntoDiagnostic, miette};
@@ -23,7 +26,10 @@ pub(crate) enum LockedPolicy {
     Unchecked,
     /// Takes them as they are, always.
     Trusted,
-    Checked(MinimumReleaseAge),
+    Checked {
+        limit: Option<MinimumReleaseAge>,
+        trust: Option<TrustCheck>,
+    },
 }
 
 impl LockedPolicy {
@@ -38,13 +44,30 @@ impl LockedPolicy {
             embedder_defaults: &[("minimumReleaseAge".to_string(), "0".to_string())],
             ..*ctx
         };
-        if resolved::minimum_release_age(&set_by_somebody) == 0 {
-            return Self::Unchecked;
-        }
+        let is_limited = resolved::minimum_release_age(&set_by_somebody) != 0;
         if resolved::trust_lockfile(ctx) {
-            return Self::Trusted;
+            return if is_limited {
+                Self::Trusted
+            } else {
+                Self::Unchecked
+            };
         }
-        resolve_minimum_release_age(ctx, None).map_or(Self::Unchecked, Self::Checked)
+        let limit = resolve_minimum_release_age(ctx, None).filter(|_| is_limited);
+        // Nub's own check is for the versions it picks.
+        let trust = resolve_trust_check(ctx).filter(|check| check.rules != TrustRules::BuiltIn);
+        match (&limit, &trust) {
+            (None, None) => Self::Unchecked,
+            _ => Self::Checked { limit, trust },
+        }
+    }
+
+    /// Whether the versions stay after the limit has changed.
+    pub(crate) fn keeps_versions(&self) -> bool {
+        match self {
+            Self::Unchecked => false,
+            Self::Trusted => true,
+            Self::Checked { limit, .. } => limit.is_some(),
+        }
     }
 }
 
@@ -71,7 +94,7 @@ impl LockedGate {
         locked: Option<&LockfileGraph>,
         links: impl FnOnce(&LockfileGraph) -> Option<(Arc<Store>, LockfileGraph)>,
     ) -> Self {
-        let (LockedPolicy::Checked(limit), Some(locked)) = (policy, locked) else {
+        let (LockedPolicy::Checked { limit, trust }, Some(locked)) = (policy, locked) else {
             return Self(None);
         };
         let client = super::make_client(cwd).with_network_mode(network_mode);
@@ -104,6 +127,7 @@ impl LockedGate {
             cache_dir: super::resolved_cache_dir_with_ctx(cwd, ctx),
             store,
             limit: limit.clone(),
+            trust: trust.clone(),
         });
         let (settled, all_pass) = watch::channel(None);
         let findings = check.clone().run(versions);
@@ -155,10 +179,14 @@ impl LockedGate {
         if let Some(done) = lookups.join_next().await {
             *findings = done.into_diagnostic()?;
             if !findings.undated.is_empty() {
+                let policies = match (&check.limit, &check.trust) {
+                    (Some(_), Some(_)) => "minimumReleaseAge and trustPolicy weren't",
+                    (_, None) => "minimumReleaseAge wasn't",
+                    (None, _) => "trustPolicy wasn't",
+                };
                 tracing::warn!(
                     code = aube_codes::warnings::WARN_AUBE_RELEASE_AGE_MISSING_TIME,
-                    "minimumReleaseAge wasn't checked for {}, because the registry keeps no \
-                     publish times",
+                    "{policies} checked for {}, because the registry keeps no publish times",
                     listed(findings.undated.iter().cloned(), ", ")
                 );
             }
@@ -173,14 +201,14 @@ impl LockedGate {
             .collect();
         let kept: Option<BTreeSet<String>> =
             result.map(|graph| registry_packages(graph).map(spec).collect());
-        let held = |spec: &String| {
-            !picked.contains(spec) && kept.as_ref().is_none_or(|kept| kept.contains(spec))
-        };
-        let minutes = check.limit.minutes;
+        let held = |spec: &String| kept.as_ref().is_none_or(|kept| kept.contains(spec));
+        let minutes = check.limit.as_ref().map_or(0, |limit| limit.minutes);
+        let failure = findings.failure.as_ref();
+        let failure = failure.map_or(String::new(), |failure| format!("\n{failure}"));
         let too_young: Vec<_> = findings
             .too_young
             .iter()
-            .filter(|(spec, _)| held(spec))
+            .filter(|(spec, _)| held(spec) && !picked.contains(*spec))
             .collect();
         if !too_young.is_empty() {
             let are = if too_young.len() == 1 { "is" } else { "are" };
@@ -203,14 +231,10 @@ impl LockedGate {
         let unknown: Vec<_> = findings
             .unknown
             .iter()
-            .filter(|spec| held(spec))
+            .filter(|spec| held(spec) && !picked.contains(*spec))
             .cloned()
             .collect();
         if !unknown.is_empty() {
-            let failure = findings
-                .failure
-                .as_ref()
-                .map_or(String::new(), |failure| format!("\n{failure}"));
             return Err(miette!(
                 code = aube_codes::errors::ERR_AUBE_MINIMUM_RELEASE_AGE_VIOLATION,
                 help = "set `trustLockfile: true` to install the lockfile without this check",
@@ -218,6 +242,51 @@ impl LockedGate {
                  because the publish time isn't known:\n  {}{failure}",
                 count(unknown.len()),
                 listed(unknown.into_iter(), "\n  ")
+            ));
+        }
+
+        let downgraded: Vec<_> = findings
+            .downgraded
+            .iter()
+            .filter(|(spec, _)| held(spec))
+            .collect();
+        if !downgraded.is_empty() {
+            let have = if downgraded.len() == 1 { "has" } else { "have" };
+            let lines = downgraded.iter().map(|(spec, found)| {
+                let evidence = found.current_evidence;
+                let evidence = evidence.map_or("no evidence", TrustEvidence::label);
+                let (before, prior) = (&found.prior_version, found.prior_evidence.label());
+                format!("{spec}: {evidence}, after {prior} on {before}")
+            });
+            let update = update_of(downgraded.iter().map(|(spec, _)| *spec));
+            return Err(miette!(
+                code = aube_codes::errors::ERR_AUBE_TRUST_DOWNGRADE,
+                help = format!(
+                    "this can mean that somebody else published it, so look into it first. To \
+                     move to another version, run `{update}`. To keep a version, add it to \
+                     `trustPolicyExclude`, or set `trustLockfile: true` to install the lockfile \
+                     without this check"
+                ),
+                "{} in the lockfile {have} weaker evidence of who published it than an earlier \
+                 release (trustPolicy: no-downgrade):\n  {}",
+                count(downgraded.len()),
+                listed(lines, "\n  ")
+            ));
+        }
+        let unjudged: Vec<_> = findings
+            .unjudged
+            .iter()
+            .filter(|spec| held(spec))
+            .cloned()
+            .collect();
+        if !unjudged.is_empty() {
+            return Err(miette!(
+                code = aube_codes::errors::ERR_AUBE_TRUST_MISSING_TIME,
+                help = "set `trustLockfile: true` to install the lockfile without this check",
+                "can't check trustPolicy for {} in the lockfile, because the publish history \
+                 isn't known:\n  {}{failure}",
+                count(unjudged.len()),
+                listed(unjudged.into_iter(), "\n  ")
             ));
         }
         Ok(())

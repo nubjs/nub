@@ -29,7 +29,7 @@ aube generates this page from [`settings.toml`](https://github.com/aubepkg/aube/
 | [`minimumPackageAge`](#setting-minimumpackageage) | `int` | Challenge newly registered package names during `aube add` (minutes). |
 | [`minimumReleaseAgeExclude`](#setting-minimumreleaseageexclude) | `list<string>` | Packages exempt from the `minimumReleaseAge` requirement. |
 | [`minimumReleaseAgeStrict`](#setting-minimumreleaseagestrict) | `bool` | Fail the install when no version satisfies the `minimumReleaseAge` cutoff. |
-| [`trustLockfile`](#setting-trustlockfile) | `bool` | Install the versions in the lockfile without checking their age. |
+| [`trustLockfile`](#setting-trustlockfile) | `bool` | Install the versions in the lockfile without checking their age or trust evidence. |
 | [`securityScanner`](#setting-securityscanner) | `string` | Bun-compatible security scanner module. |
 | [`advisoryCheck`](#setting-advisorycheck) | `"on" \| "required" \| "off"` | OSV `MAL-*` advisory check during `aube add` and other fresh-resolution installs. |
 | [`advisoryCheckOnInstall`](#setting-advisorycheckoninstall) | `"on" \| "required" \| "off"` | Local-mirror OSV `MAL-*` advisory check for plain reinstalls. |
@@ -469,7 +469,7 @@ resolver fails the install instead.
 
 ### `trustLockfile` {#setting-trustlockfile}
 
-Install the versions in the lockfile without checking their age.
+Install the versions in the lockfile without checking their age or trust evidence.
 
 - Type: `bool`
 - Default: `false`
@@ -479,10 +479,10 @@ Install the versions in the lockfile without checking their age.
 - Workspace YAML keys: `trustLockfile`
 - Managed policy: `falseWins`
 
-In a project on pnpm 11 or later that sets `minimumReleaseAge`, an install
-looks up when each version in the lockfile was published, and refuses the ones
-that are too young. Set to `true` where the lockfile has already been checked,
-or comes from someone you trust.
+In a project on pnpm 11 or later that sets `minimumReleaseAge` or `trustPolicy`,
+an install looks up how each version in the lockfile was published, and refuses
+the ones that don't meet the setting. Set to `true` where the lockfile has
+already been checked, or comes from someone you trust.
 
 Examples:
 
@@ -781,6 +781,12 @@ disable, or use `trustPolicyExclude` to whitelist specific packages or
 versions. This policy validates registry metadata shape; it does not
 cryptographically verify the attached attestation bundle.
 
+A pnpm project that sets the policy itself gets the check of its own pnpm.
+pnpm 10 counts any trusted publisher and any provenance attestation. pnpm 11
+and later count a trusted publisher only with a provenance attestation, and a
+staged publish (`_npmUser.approver`) for more than both. They check the versions
+in the lockfile as well, unless `trustLockfile` is on.
+
 ### `trustPolicyExclude` {#setting-trustpolicyexclude}
 
 Packages exempt from `trustPolicy` checks.
@@ -795,7 +801,8 @@ Packages exempt from `trustPolicy` checks.
 Patterns: `name`, `name@1.0.0`, `name@^1.0.0 || >=2 <3`, `is-*`
 (name glob, no version), `@scope/name@1.0.0`.
 Empty list disables user-provided exclusions; aube still applies its built-in
-exclusions for known registry provenance metadata churn.
+exclusions for known registry provenance metadata churn, except in a pnpm
+project that sets `trustPolicy` itself.
 
 ### `trustPolicyIgnoreAfter` {#setting-trustpolicyignoreafter}
 
@@ -2922,7 +2929,7 @@ its own name to; this setting takes a complete path instead, so
 The global virtual store (`<cacheDir>/virtual-store/`) and cached
 packument metadata (`<cacheDir>/packuments-v1/`,
 `<cacheDir>/packuments-full-v1/`, and the `trustPolicy` trust histories
-in `<cacheDir>/trust-history-v1/`) live under this directory. The
+in `<cacheDir>/trust-history-v2/`) live under this directory. The
 content-addressable store is *not* here — it is `storeDir`, which
 defaults under `$XDG_DATA_HOME` instead. A few smaller caches (the OSV
 advisory mirror, the bootstrapped `node-gyp`, git clones) still follow

@@ -331,6 +331,8 @@ pub(crate) struct ResolveDriver<'a> {
     /// printed once per outcome rather than once per parent that depends on
     /// the package.
     trust_repicks: FxHashSet<String>,
+    /// Packages named in the warning that nothing dates their versions.
+    trust_unanswered: FxHashSet<String>,
     /// Catalog picks gathered as the BFS rewrites `catalog:` task
     /// ranges. Outer key: catalog name. Inner: package name → spec.
     catalog_picks: BTreeMap<String, BTreeMap<String, String>>,
@@ -513,7 +515,7 @@ impl<'a> ResolveDriver<'a> {
         // lets the cheaper abbreviated path stay on the hot path.
         let needs_time = (resolver.resolution_mode == ResolutionMode::TimeBased
             || resolver.minimum_release_age.is_some()
-            || resolver.dependency_policy.trust_policy == crate::TrustPolicy::NoDowngrade)
+            || resolver.dependency_policy.trust_check.is_some())
             && !resolver.registry_supports_time_field;
 
         let direct_deps_pending = queue.len();
@@ -582,6 +584,7 @@ impl<'a> ResolveDriver<'a> {
             manifests: FxHashMap::default(),
             trust_histories: FxHashMap::default(),
             trust_repicks: FxHashSet::default(),
+            trust_unanswered: FxHashSet::default(),
             catalog_picks: BTreeMap::new(),
             deferred_transitives: Vec::new(),
             deferred_auto_peers: Vec::new(),
@@ -1170,9 +1173,7 @@ impl<'a> ResolveDriver<'a> {
             // version pick, BUT the no-downgrade check needs the older
             // trusted neighbors the truncated seed may have dropped —
             // so refetch when that policy is active. Otherwise accept.
-            Regime::SoftFrozen => {
-                self.resolver.dependency_policy.trust_policy == crate::TrustPolicy::NoDowngrade
-            }
+            Regime::SoftFrozen => self.resolver.dependency_policy.trust_check.is_some(),
             // Settled history within the same major: a refetch could
             // never surface a newer satisfying version, and the seed's
             // window covers the relevant neighbors. Always accept.
@@ -1824,22 +1825,31 @@ impl<'a> ResolveDriver<'a> {
         // the prior releases' trust evidence without their dependency
         // metadata, so the check reads it instead of the version-truncated
         // packument that landed with it.
-        if self.resolver.dependency_policy.trust_policy == crate::TrustPolicy::NoDowngrade
+        let trust_check = self.resolver.dependency_policy.trust_check.as_ref();
+        if let Some(check) = trust_check
+            && check.is_unanswered(&registry_name, &picked_ref.version, &packument.time)
+            && self.trust_unanswered.insert(registry_name.clone())
+        {
+            tracing::warn!(
+                code = aube_codes::warnings::WARN_AUBE_RELEASE_AGE_MISSING_TIME,
+                "trustPolicy wasn't checked for {registry_name}, because the registry keeps no \
+                 publish times"
+            );
+        }
+        if let Some(check) = trust_check
             && let Err(err) = match self.trust_histories.get(&registry_name) {
                 Some(history) => crate::trust::check_no_downgrade_compact(
                     packument,
                     &picked_ref.version,
                     picked_ref,
                     history,
-                    &self.resolver.dependency_policy.trust_policy_exclude,
-                    self.resolver.dependency_policy.trust_policy_ignore_after,
+                    check,
                 ),
                 None => crate::trust::check_no_downgrade(
                     packument,
                     &picked_ref.version,
                     picked_ref,
-                    &self.resolver.dependency_policy.trust_policy_exclude,
-                    self.resolver.dependency_policy.trust_policy_ignore_after,
+                    check,
                 ),
             }
         {
@@ -1871,8 +1881,7 @@ impl<'a> ResolveDriver<'a> {
                 cutoff_for_pkg,
                 exempt_cutoff,
                 strict,
-                &self.resolver.dependency_policy.trust_policy_exclude,
-                self.resolver.dependency_policy.trust_policy_ignore_after,
+                check,
                 &self.resolver.vulnerable_ranges,
                 is_age_exempt,
             ) {

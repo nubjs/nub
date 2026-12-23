@@ -37,6 +37,8 @@ pub(super) struct FetchScheduler {
     cache_dir: Option<PathBuf>,
     full_cache_dir: Option<PathBuf>,
     force_metadata_primer: bool,
+    /// Whether the bundled primer may answer for a package it holds.
+    primer_answers: bool,
     needs_time: bool,
 }
 
@@ -102,6 +104,13 @@ impl FetchScheduler {
             cache_dir: resolver.packument_cache_dir.clone(),
             full_cache_dir: resolver.packument_full_cache_dir.clone(),
             force_metadata_primer: resolver.force_metadata_primer,
+            // The primer names no approver and drops old releases, and a pick
+            // that passes for lack of them would be refused from the lockfile.
+            primer_answers: primer_covers_cutoff()
+                && !matches!(
+                    &resolver.dependency_policy.trust_check,
+                    Some(check) if check.rules != crate::TrustRules::BuiltIn
+                ),
             needs_time,
         }
     }
@@ -125,7 +134,7 @@ impl FetchScheduler {
             client: self.client.clone(),
             cache_dir: self.cache_dir.clone(),
             full_cache_dir: self.full_cache_dir.clone(),
-            primer_covers_cutoff: primer_covers_cutoff(),
+            primer_answers: self.primer_answers,
             force_metadata_primer: self.force_metadata_primer,
             sem: self.sem.clone(),
             needs_time: self.needs_time,
@@ -245,10 +254,8 @@ struct FetchInputs {
     client: Arc<RegistryClient>,
     cache_dir: Option<PathBuf>,
     full_cache_dir: Option<PathBuf>,
-    /// Precomputed from the resolver's `minimum_release_age` exclude
-    /// list and `published_by` cutoff — if false, the primer is
-    /// bypassed even when it would otherwise be eligible.
-    primer_covers_cutoff: bool,
+    /// See [`FetchScheduler::primer_answers`].
+    primer_answers: bool,
     /// `force_metadata_primer` from the resolver: when true, use the
     /// primer even for non-default registries (and rewrite tarball URLs
     /// to the active registry).
@@ -267,7 +274,7 @@ impl FetchInputs {
     fn uses_primer(&self) -> bool {
         !self.force_refresh
             && (self.force_metadata_primer || self.client.uses_default_npm_registry_for(&self.name))
-            && self.primer_covers_cutoff
+            && self.primer_answers
     }
 }
 
@@ -612,6 +619,31 @@ mod tests {
         body: Vec<u8>,
     ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
         serve_registry_responses(vec![body]).await
+    }
+
+    /// It names no approver and leaves old releases out, and pnpm's rules count
+    /// both.
+    #[test]
+    fn the_primer_does_not_answer_for_a_trust_policy_that_a_project_sets() {
+        use crate::{DependencyPolicy, TrustCheck, TrustRules};
+        let client = Arc::new(RegistryClient::new("https://registry.npmjs.org"));
+        for (rules, answers) in [
+            (TrustRules::BuiltIn, true),
+            (TrustRules::Pnpm10, false),
+            (TrustRules::Pnpm11, false),
+        ] {
+            let trust_check = Some(TrustCheck {
+                rules,
+                ..Default::default()
+            });
+            let resolver = Resolver::new(client.clone()).with_dependency_policy(DependencyPolicy {
+                trust_check,
+                ..Default::default()
+            });
+            let scheduler = FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), true);
+            let inputs = scheduler.inputs("react", false);
+            assert_eq!(inputs.uses_primer(), answers, "{rules:?}");
+        }
     }
 
     #[tokio::test]
