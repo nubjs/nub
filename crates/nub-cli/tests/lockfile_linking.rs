@@ -1306,6 +1306,38 @@ fn add_treats_a_dependency_the_project_has_as_its_package_manager_does() {
     project.nub(&["install", "--frozen-lockfile"]);
     assert_eq!(installed(&project.dir), "1.1.0", "--lockfile-only");
 
+    // Named alone, a package takes the range that the rest of its workspace declares.
+    // pnpm 10 and 11 save it as if it had been typed, pnpm 12 ignores it until 12.18.
+    for (package_manager, shared, saved) in [
+        ("pnpm@11.29.1", "1.1.0", "1.1.0"),
+        ("pnpm@12.17.0", "1.1.0", "^2.0.0"),
+        ("pnpm@12.18.0", "1.1.0", "^1.1.0"),
+        ("pnpm@12.30.1", "1.1.0", "^1.1.0"),
+        ("pnpm@11.29.1", ">=1", "^2.0.0"),
+        ("pnpm@12.30.1", ">=1", ">=1"),
+        ("pnpm@10.34.10", "=1.1.0", "^1.1.0"),
+        ("pnpm@11.13.1", "=1.1.0", "^1.1.0"),
+        ("pnpm@11.14.0", "=1.1.0", "1.1.0"),
+        ("pnpm@11.18.0", "=1.1.0", "1.1.0"),
+        ("pnpm@11.19.0", "=1.1.0", "=1.1.0"),
+        ("pnpm@12.30.1", "=1.1.0", "^1.1.0"),
+    ] {
+        let project = registry.project();
+        let root = json!({ "name": "root", "private": true, "packageManager": package_manager });
+        project.write("package.json", &root.to_string());
+        project.write("pnpm-workspace.yaml", "packages: ['packages/*']\n");
+        for (name, dependencies) in [("has", json!({ "child": shared })), ("adds", json!({}))] {
+            project.write(
+                &format!("packages/{name}/package.json"),
+                &json!({ "name": name, "dependencies": dependencies }).to_string(),
+            );
+        }
+        project.nub(&["add", "child", "--filter", "adds"]);
+        let written = read(project.dir.join("packages/adds/package.json"));
+        let case = format!("{package_manager}, {shared}");
+        assert_eq!(written["dependencies"]["child"], saved, "{case}");
+    }
+
     // An override has the last word. The package it names may not have the
     // version that was picked.
     let project = registry.project();
