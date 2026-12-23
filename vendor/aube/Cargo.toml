@@ -74,7 +74,6 @@ sonic-rs = "0.5"
 serde_path_to_error = "0.1"
 toml = "1.1"
 toml_edit = "0.25"
-rkyv = "0.8"
 
 # CLI
 usage-rs = { version = "6", features = ["diagnostics", "completions", "validation"] }
