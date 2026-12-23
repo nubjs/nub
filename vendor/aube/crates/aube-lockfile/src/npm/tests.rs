@@ -2776,6 +2776,47 @@ fn test_write_byte_identical_to_native_npm_with_importer_peers() {
     }
 }
 
+/// npm formats a lockfile as it finds the project's `package.json`, whatever
+/// the lockfile it replaces had: with its indentation and line ending, or with
+/// two spaces and `\n` where that is on one line.
+#[test]
+fn test_write_takes_its_format_from_the_manifest() {
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/npm-native-root-peer.json");
+    let graph = parse(&fixture).unwrap();
+    let written = |package_json: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = dir.path().join("package.json");
+        std::fs::write(&manifest, package_json).unwrap();
+        let manifest = aube_manifest::PackageJson::from_path(&manifest).unwrap();
+        let lock = dir.path().join("package-lock.json");
+        std::fs::copy(&fixture, &lock).unwrap();
+        write(&lock, &graph, &manifest).unwrap();
+        std::fs::read_to_string(&lock).unwrap()
+    };
+    let plain = written("{\n  \"name\": \"root-peer\"\n}\n");
+    assert!(
+        plain.starts_with("{\n  \"name\": \"root-peer\",\n"),
+        "{plain}"
+    );
+    let formatted = |indent: &str, eol: &str| -> String {
+        let lines = plain.lines().map(|line| {
+            let text = line.trim_start();
+            indent.repeat((line.len() - text.len()) / 2) + text + eol
+        });
+        lines.collect()
+    };
+    assert_eq!(
+        written("{\n\t\"name\": \"root-peer\"\n}\n"),
+        formatted("\t", "\n")
+    );
+    assert_eq!(
+        written("{\r\n    \"name\": \"root-peer\"\r\n}"),
+        formatted("    ", "\r\n")
+    );
+    assert_eq!(written("{\"name\":\"root-peer\"}"), plain);
+}
+
 /// npm can record a package linked to itself one level down —
 /// puppeteer's lockfile carries `…/browserslist/node_modules/browserslist`
 /// as a `link` back to `…/browserslist`. The registry package must still

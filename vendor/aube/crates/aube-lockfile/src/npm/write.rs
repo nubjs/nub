@@ -904,11 +904,16 @@ pub(crate) fn render(
         packages,
     };
 
-    let mut body =
-        serde_json::to_string_pretty(&doc).map_err(|e| Error::parse(path, e.to_string()))?;
-    // npm writes a trailing newline; match it so diffs stay clean.
-    body.push('\n');
-    Ok(body)
+    // As npm formats it: indented as the project's `package.json` is, with its
+    // line ending, whatever the lockfile it replaces had, and a last newline.
+    let style = aube_util::package_json::read(project_dir.join("package.json"))
+        .map(|manifest| aube_manifest::JsonStyle {
+            trailing_newline: true,
+            ..aube_manifest::detect_json_style(&manifest)
+        })
+        .unwrap_or_default();
+    aube_manifest::serialize_json_with_style(&doc, &style)
+        .map_err(|e| Error::parse(path, e.to_string()))
 }
 
 /// Whether `dep` is a required peer the importer at `importer_path` only
