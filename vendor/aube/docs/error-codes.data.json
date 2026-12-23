@@ -19,16 +19,40 @@
       "exit_code": 12
     },
     {
+      "name": "ERR_AUBE_LOCKFILE_UNSUPPORTED_SOURCE",
+      "category": "Lockfile",
+      "description": "A lockfile entry's dependency source (protocol) can't be resolved from that lockfile — e.g. a git or jsr source in a yarn.lock — so the installed tree would silently diverge from the incumbent's. Install with the original package manager, or remove the dependency.",
+      "exit_code": 14
+    },
+    {
       "name": "ERR_AUBE_RESOLUTION_SHAPE_MISMATCH",
       "category": "Lockfile",
       "description": "A registry-style lockfile dependency path is backed by a git, local directory, or direct tarball resolution.",
       "exit_code": 13
     },
     {
+      "name": "ERR_AUBE_OUTDATED_LOCKFILE",
+      "category": "Lockfile",
+      "description": "A `--frozen-lockfile` install found the lockfile out of date with `package.json` / `pnpm-workspace.yaml` (same condition as pnpm's `ERR_PNPM_OUTDATED_LOCKFILE`).",
+      "exit_code": 16
+    },
+    {
+      "name": "ERR_AUBE_LOCKFILE_DECLARATION_MISMATCH",
+      "category": "Lockfile",
+      "description": "`package.json` declares a package manager (`packageManager` or `devEngines.packageManager`) but the only lockfile(s) on disk belong to other tools. Regenerate the declared tool's lockfile, convert with `aube import`, or fix the declaration.",
+      "exit_code": 17
+    },
+    {
+      "name": "ERR_AUBE_LOCKFILE_AMBIGUOUS",
+      "category": "Lockfile",
+      "description": "Lockfiles from two or more package managers coexist and `package.json` doesn't declare which tool owns the project. Remove the stale lockfile(s) or add a `packageManager` declaration.",
+      "exit_code": 18
+    },
+    {
       "name": "ERR_AUBE_LOCKFILE_CONFIG_MISMATCH",
       "category": "Lockfile",
       "description": "A frozen install found configuration, such as patch-file content, that no longer matches the lockfile.",
-      "exit_code": 14
+      "exit_code": 19
     },
     {
       "name": "ERR_AUBE_UNSUPPORTED_NAMED_REGISTRY",
@@ -40,7 +64,7 @@
       "name": "ERR_AUBE_UNSUPPORTED_PNPM_LOCKFILE_VERSION",
       "category": "Lockfile",
       "description": "A pnpm lockfile aube cannot read: a `lockfileVersion` older than 9 (the pnpm 8.x and earlier formats), a malformed version, or a v9 header over a pre-v9 body.",
-      "exit_code": 16
+      "exit_code": 93
     },
     {
       "name": "ERR_AUBE_NO_MATCHING_VERSION",
@@ -53,6 +77,18 @@
       "category": "Resolver",
       "description": "A version satisfying the range exists but every candidate was younger than `minimumReleaseAge` and `minimumReleaseAgeStrict=true`.",
       "exit_code": 21
+    },
+    {
+      "name": "ERR_AUBE_RELEASE_AGE_MISSING_TIME",
+      "category": "Resolver",
+      "description": "The registry served no publish time for any version satisfying the range, so `minimumReleaseAge` could not be evaluated (`minimumReleaseAgeStrict=true`). Distinct from `ERR_AUBE_NO_MATURE_MATCHING_VERSION` so CI tooling can tell a registry serving no `time` metadata from a genuinely too-new release.",
+      "exit_code": 28
+    },
+    {
+      "name": "ERR_AUBE_MINIMUM_RELEASE_AGE_VIOLATION",
+      "category": "Resolver",
+      "description": "The lockfile holds a version that is younger than `minimumReleaseAge`, or whose publish time can't be found. `minimumReleaseAgeExclude` lets a package in, and `trustLockfile` skips the check.",
+      "exit_code": 29
     },
     {
       "name": "ERR_AUBE_BLOCKED_EXOTIC_SUBDEP",
@@ -93,7 +129,7 @@
     {
       "name": "ERR_AUBE_PEER_CONTEXT_NOT_CONVERGED",
       "category": "Resolver",
-      "description": "Peer-dependency resolution didn't converge after 16 passes — usually mutually-recursive peers.",
+      "description": "No longer emitted. Peer-context resolution used to run in passes and could fail to settle.",
       "exit_code": 27
     },
     {
@@ -195,8 +231,20 @@
     {
       "name": "ERR_AUBE_UNAUTHORIZED",
       "category": "Registry / network",
-      "description": "Registry returned 401/403 — missing or invalid auth. Run `aube login`.",
+      "description": "Registry returned 401 — missing or invalid auth. Run `aube login`.",
       "exit_code": 42
+    },
+    {
+      "name": "ERR_AUBE_METADATA_DECODE",
+      "category": "Registry / network",
+      "description": "A registry response body failed to decode. Carries the package it belongs to and an excerpt of the payload around the offending field.",
+      "exit_code": null
+    },
+    {
+      "name": "ERR_AUBE_FORBIDDEN",
+      "category": "Registry / network",
+      "description": "Registry returned 403 — authenticated but forbidden (insufficient permissions, token scope, or blocked by policy). The registry's message is included.",
+      "exit_code": null
     },
     {
       "name": "ERR_AUBE_WEB_LOGIN_RESPONSE_TOO_LARGE",
@@ -273,7 +321,7 @@
     {
       "name": "ERR_AUBE_SCRIPT_NON_ZERO_EXIT",
       "category": "Scripts / build",
-      "description": "A lifecycle script (`preinstall` / `install` / `postinstall` / a `package.json` script) exited non-zero.",
+      "description": "A lifecycle script (`preinstall` / `install` / `postinstall` / a `package.json` script) exited non-zero. The process exits with the script's own exit code, as `run`, npm and pnpm do; 50 is only the fallback for a report that lost the script's status.",
       "exit_code": 50
     },
     {
@@ -285,19 +333,37 @@
     {
       "name": "ERR_AUBE_BUILD_POLICY_UNSUPPORTED_VALUE",
       "category": "Scripts / build",
-      "description": "An entry in `allowBuilds` had a value that wasn't `true`/`false`.",
+      "description": "An entry in the build allowlist had a value that wasn't `true`/`false`.",
       "exit_code": null
     },
     {
       "name": "ERR_AUBE_BUILD_POLICY_INVALID_VERSION_UNION",
       "category": "Scripts / build",
-      "description": "An `allowBuilds` pattern's version union was unparseable.",
+      "description": "A build-allowlist pattern's version union was unparseable.",
       "exit_code": null
     },
     {
       "name": "ERR_AUBE_BUILD_POLICY_WILDCARD_WITH_VERSION",
       "category": "Scripts / build",
-      "description": "An `allowBuilds` pattern combined a wildcard name with a version union.",
+      "description": "A build-allowlist pattern combined a wildcard name with a version union.",
+      "exit_code": null
+    },
+    {
+      "name": "ERR_AUBE_IGNORED_BUILDS",
+      "category": "Scripts / build",
+      "description": "`strictDepBuilds` is on (the default) and the install, add or rebuild skipped one or more dependency build scripts that nothing approved. The message lists them. `node_modules`, the approved builds and the project's own lifecycle scripts are already in place; approve the packages with `aube approve-builds`, deny them with `false` in `allowBuilds`, or set `strictDepBuilds=false` to skip them with a warning. pnpm's `ERR_PNPM_IGNORED_BUILDS`; exits 1, as pnpm does.",
+      "exit_code": null
+    },
+    {
+      "name": "ERR_AUBE_GIT_DEP_PREPARE_NOT_ALLOWED",
+      "category": "Scripts / build",
+      "description": "A git dependency has to be built before it is installed (a `prepare` script, or a `prepack`-style script with its `main` missing), and the build allowlist neither allows nor denies it. Allow it by its exact source key or its repository key; a bare package name does not approve a git checkout.",
+      "exit_code": null
+    },
+    {
+      "name": "ERR_AUBE_REBUILD_NEEDS_INSTALL",
+      "category": "Scripts / build",
+      "description": "`aube rebuild` was asked to build a package that still shares its directory in the global virtual store with projects that don't build it, and the last install left out the workspace project it is installed for. Nothing was built. Run `aube install`, which gives the package a directory of its own and runs the approved scripts.",
       "exit_code": null
     },
     {
@@ -305,6 +371,24 @@
       "category": "Linker",
       "description": "Applying a `pnpm.patchedDependencies` patch failed.",
       "exit_code": 60
+    },
+    {
+      "name": "ERR_AUBE_PATCH_KEY_CONFLICT",
+      "category": "Linker",
+      "description": "Two `patchedDependencies` version ranges both match one resolved package.",
+      "exit_code": null
+    },
+    {
+      "name": "ERR_AUBE_PATCH_NON_SEMVER_RANGE",
+      "category": "Linker",
+      "description": "A `patchedDependencies` key's version selector is not a valid semver range.",
+      "exit_code": null
+    },
+    {
+      "name": "ERR_AUBE_UNUSED_PATCH",
+      "category": "Linker",
+      "description": "A declared `patchedDependencies` key matched no installed package. Set `allowUnusedPatches` to downgrade it to a warning.",
+      "exit_code": null
     },
     {
       "name": "ERR_AUBE_LINK_FAILED",
@@ -343,6 +427,12 @@
       "exit_code": 71
     },
     {
+      "name": "ERR_AUBE_WORKSPACE_PKG_NOT_FOUND",
+      "category": "Manifest / workspace",
+      "description": "A `workspace:` dependency named a package that is not a member of this workspace.",
+      "exit_code": null
+    },
+    {
       "name": "ERR_AUBE_MANIFEST_YAML_PARSE",
       "category": "Manifest / workspace",
       "description": "A workspace YAML helper file was structurally invalid (no source pointer available).",
@@ -352,6 +442,12 @@
       "name": "ERR_AUBE_INVALID_PACKAGE_EXTENSION",
       "category": "Manifest / workspace",
       "description": "A `packageExtensions` entry had an invalid object shape or non-string dependency range.",
+      "exit_code": null
+    },
+    {
+      "name": "ERR_AUBE_PNPMFILE_NOT_FOUND",
+      "category": "Manifest / workspace",
+      "description": "A pnpmfile named by `--pnpmfile`, `--global-pnpmfile` or the `pnpmfile` / `globalPnpmfile` settings does not exist.",
       "exit_code": null
     },
     {
@@ -421,9 +517,27 @@
       "exit_code": null
     },
     {
+      "name": "ERR_AUBE_CONFIG_SETTING_UNSUPPORTED",
+      "category": "Engine / CLI",
+      "description": "`config set` named a setting the active embedder profile declares it does not consume (`unsupported_settings`), because it does not route the command that reads it. Writing the key would put a value in the user config that nothing will ever read — and, for an engine-branded name, put the engine's brand there under the host's hand. The error names the host's equivalent knob. Unreachable for standalone aube, whose list is empty.",
+      "exit_code": null
+    },
+    {
+      "name": "ERR_AUBE_NO_BRANDED_CONFIG_FILE",
+      "category": "Engine / CLI",
+      "description": "A `config set` write targeted the tool's own user/project config file, but the active embedder profile has no branded config file (`config_namespace = None`) — it keeps settings on the neutral `.npmrc` + environment surface. Set the value in `.npmrc`, `pnpm-workspace.yaml`/`package.json`, or via an environment variable instead. Unreachable for standalone aube, which always has a `~/.config/aube/config.toml`.",
+      "exit_code": null
+    },
+    {
       "name": "ERR_AUBE_CONFLICTING_BUILD_FLAGS",
       "category": "Engine / CLI",
       "description": "`aube add` was passed the same package name in both `--allow-build` and `--deny-build`.",
+      "exit_code": null
+    },
+    {
+      "name": "ERR_AUBE_OVERRIDING_IGNORED_BUILT_DEPENDENCIES",
+      "category": "Engine / CLI",
+      "description": "`aube add --allow-build=<pkg>` named a package the project already denies (`false` in `allowBuilds`, `neverBuiltDependencies`, or `dependenciesMeta.<pkg>.built: false`). A flag does not overturn a recorded denial; change the entry itself. pnpm's `ERR_PNPM_OVERRIDING_IGNORED_BUILT_DEPENDENCIES`.",
       "exit_code": null
     },
     {
@@ -585,12 +699,6 @@
   ],
   "warnings": [
     {
-      "name": "WARN_AUBE_PNPMFILE_NOT_FOUND",
-      "category": "pnpmfile / hooks",
-      "description": "A pnpmfile path (CLI arg, workspace setting, global) pointed at a missing file.",
-      "exit_code": null
-    },
-    {
       "name": "WARN_AUBE_PNPMFILE_STDERR_FORWARDER",
       "category": "pnpmfile / hooks",
       "description": "The background task forwarding pnpmfile stderr panicked.",
@@ -617,7 +725,7 @@
     {
       "name": "WARN_AUBE_HOOK_IDENTITY_REWRITTEN",
       "category": "pnpmfile / hooks",
-      "description": "A pnpmfile hook rewrote a package's `(name, version)` identity; aube reverted the edit.",
+      "description": "A pnpmfile hook edited a package field that is fixed by resolution (`resolution`, `engines`, identity); aube applies only `dependencies` and `peerDependencies` and reverted the rest.",
       "exit_code": null
     },
     {
@@ -627,9 +735,39 @@
       "exit_code": null
     },
     {
+      "name": "WARN_AUBE_HOOK_PRE_RESOLUTION_MUTATED",
+      "category": "pnpmfile / hooks",
+      "description": "A pnpmfile `preResolution` hook edited the lockfile it was handed. pnpm runs the hook in-process, so such an edit reaches the resolver; aube runs it in a child and the edit is discarded. Move the change to `readPackage` or `afterAllResolved`.",
+      "exit_code": null
+    },
+    {
       "name": "WARN_AUBE_IGNORED_BUILD_SCRIPTS",
       "category": "Install lifecycle",
-      "description": "Dep had `preinstall`/`install`/`postinstall` scripts but isn't on the `allowBuilds` allowlist. Run `aube approve-builds`.",
+      "description": "Dep had `preinstall`/`install`/`postinstall` scripts but isn't on the build allowlist. Run `aube approve-builds`.",
+      "exit_code": null
+    },
+    {
+      "name": "WARN_AUBE_DEFAULT_TRUST_BUILDS",
+      "category": "Install lifecycle",
+      "description": "The `defaultTrust` floor let listed packages run build scripts without an explicit build-allowlist entry. Disclosure, not an error — set `defaultTrust=false` or an explicit `false` allowlist entry to opt out.",
+      "exit_code": null
+    },
+    {
+      "name": "WARN_AUBE_BUILD_NOT_ATTEMPTED",
+      "category": "Install lifecycle",
+      "description": "A dependency the build policy allows could not have its build scripts attempted, because its directory in the virtual store was not on disk when the lifecycle phase ran. The install records this so the next one retries instead of reporting the tree up to date; `aube install --force` rebuilds immediately.",
+      "exit_code": null
+    },
+    {
+      "name": "WARN_AUBE_OPTIONAL_BUILD_FAILED",
+      "category": "Install lifecycle",
+      "description": "A package reachable only through `optionalDependencies` failed to build. The install continues without it (npm and pnpm both treat an optional build failure as non-fatal). Anything importing it at runtime will fail — declare it a regular dependency if it is actually required. Emitted by the install that runs the build: a later up-to-date install skips the package and does not repeat this, so run `aube rebuild <pkg>` to attempt the build again.",
+      "exit_code": null
+    },
+    {
+      "name": "WARN_AUBE_NODE_GYP_BOOTSTRAP_FAILED",
+      "category": "Install lifecycle",
+      "description": "Jailed builds were requested but node-gyp could not be prepared for them (a jailed script cannot bootstrap it itself). The install continues: builds that don't use node-gyp are unaffected, and one that does will fail with node-gyp's own error.",
       "exit_code": null
     },
     {
@@ -647,13 +785,19 @@
     {
       "name": "WARN_AUBE_SUSPICIOUS_LIFECYCLE_SCRIPT",
       "category": "Install lifecycle",
-      "description": "A dependency's lifecycle script matched a dangerous-shape heuristic (curl|sh, eval+atob, credential-file read, secret-env exfil, exfil endpoint, bare-IP HTTP). Advisory only; the `allowBuilds` allowlist still gates execution. Inspect the script before approving the build.",
+      "description": "A dependency's lifecycle script matched a dangerous-shape heuristic (curl|sh, eval+atob, credential-file read, secret-env exfil, exfil endpoint, bare-IP HTTP). Advisory only; the build allowlist still gates execution. Inspect the script before approving the build.",
       "exit_code": null
     },
     {
       "name": "WARN_AUBE_WINDOWS_JOB_OBJECT_UNAVAILABLE",
       "category": "Install lifecycle",
       "description": "Windows: couldn't create or assign a kill-on-job-close job object for a lifecycle script. The script still runs, but on abort/failure its grandchildren (node-gyp / MSBuild / node) may be orphaned. Usually caused by a restrictive parent job or enterprise policy.",
+      "exit_code": null
+    },
+    {
+      "name": "WARN_AUBE_ADD_ROLLBACK_FAILED",
+      "category": "Install lifecycle",
+      "description": "An `add` failed and a project file it had changed could not be put back.",
       "exit_code": null
     },
     {
@@ -666,12 +810,6 @@
       "name": "WARN_AUBE_CACHE_WRITE_FAILED",
       "category": "Install lifecycle",
       "description": "Couldn't write a package index to the on-disk cache. Non-fatal.",
-      "exit_code": null
-    },
-    {
-      "name": "WARN_AUBE_CATALOG_IN_YARNRC",
-      "category": "Settings / config",
-      "description": "A project that isn't Yarn's takes a catalog entry from a `.yarnrc.yml`, because no other file has it.",
       "exit_code": null
     },
     {
@@ -717,6 +855,12 @@
       "exit_code": null
     },
     {
+      "name": "WARN_AUBE_QUARANTINE_STRIP_FAILED",
+      "category": "Install lifecycle",
+      "description": "macOS only: `com.apple.quarantine` could not be removed from a materialized native binary, so Gatekeeper may refuse to load or run it.",
+      "exit_code": null
+    },
+    {
       "name": "WARN_AUBE_INVALID_CONCURRENCY",
       "category": "Settings / config validation",
       "description": "`network-concurrency` or `link-concurrency` was 0 (must be ≥ 1).",
@@ -741,6 +885,12 @@
       "exit_code": null
     },
     {
+      "name": "WARN_AUBE_RELEASE_AGE_MISSING_TIME",
+      "category": "Settings / config validation",
+      "description": "A registry keeps no publish times, so versions from it passed `minimumReleaseAge` or `trustPolicy` unchecked.",
+      "exit_code": null
+    },
+    {
       "name": "WARN_AUBE_OVERRIDE_MISSING_DEP",
       "category": "Settings / config validation",
       "description": "An `overrides` `$ref` pointed at a package not in any of the importer's dependency lists.",
@@ -750,6 +900,12 @@
       "name": "WARN_AUBE_OVERRIDE_DOLLAR_REF_DEPRECATED",
       "category": "Settings / config validation",
       "description": "An `overrides` entry used pnpm's deprecated `$` version reference syntax.",
+      "exit_code": null
+    },
+    {
+      "name": "WARN_AUBE_UNUSED_PATCH",
+      "category": "Settings / config validation",
+      "description": "A declared `patchedDependencies` key matched no installed package, downgraded from an error by `allowUnusedPatches`.",
       "exit_code": null
     },
     {
@@ -774,6 +930,18 @@
       "name": "WARN_AUBE_MANAGED_CONFIG_ENFORCED",
       "category": "Settings / config validation",
       "description": "Managed hardening config enforced a stricter value than local config, env, or CLI requested.",
+      "exit_code": null
+    },
+    {
+      "name": "WARN_AUBE_INVALID_NAMED_REGISTRY_URL",
+      "category": "Settings / config validation",
+      "description": "A `namedRegistries` alias mapped to a value that is not a valid http(s) URL. The alias was dropped.",
+      "exit_code": null
+    },
+    {
+      "name": "WARN_AUBE_CATALOG_IN_YARNRC",
+      "category": "Settings / config validation",
+      "description": "A project that isn't Yarn's takes a catalog entry from a `.yarnrc.yml`, because no other file has it.",
       "exit_code": null
     },
     {
@@ -879,6 +1047,12 @@
       "exit_code": null
     },
     {
+      "name": "WARN_AUBE_STORE_FALLBACK",
+      "category": "Linker",
+      "description": "The default store is not writable; using a project-local store under node_modules for this run.",
+      "exit_code": null
+    },
+    {
       "name": "WARN_AUBE_HTTP_RETRY_BODY_READ",
       "category": "Registry HTTP retries",
       "description": "Retrying after a response-body read error (timeout, partial body).",
@@ -951,9 +1125,27 @@
       "exit_code": null
     },
     {
+      "name": "WARN_AUBE_SKIPPED_OPTIONAL_NO_MATCHING_VERSION",
+      "category": "Resolver",
+      "description": "No version of an optional dep matched its range, so the dep was skipped instead of failing the install.",
+      "exit_code": null
+    },
+    {
+      "name": "WARN_AUBE_SKIPPED_OPTIONAL_OFFLINE",
+      "category": "Resolver",
+      "description": "An offline install skipped an optional dep from a yarn v1 lockfile whose files are not in the store, instead of failing the install.",
+      "exit_code": null
+    },
+    {
       "name": "WARN_AUBE_EXOTIC_SUBDEP_SKIPPED",
       "category": "Resolver",
       "description": "An optional or peer dep used an exotic specifier and was skipped under `blockExoticSubdeps=true`.",
+      "exit_code": null
+    },
+    {
+      "name": "WARN_AUBE_TRUST_DOWNGRADE_SKIPPED",
+      "category": "Resolver",
+      "description": "`trustPolicy=no-downgrade` refused the version the range would otherwise resolve to, so an older satisfying version that keeps its trust evidence was installed instead.",
       "exit_code": null
     },
     {
@@ -987,6 +1179,30 @@
       "exit_code": null
     },
     {
+      "name": "WARN_AUBE_LOCKFILE_CONVERSION_INCOMPLETE",
+      "category": "Lockfile",
+      "description": "Converting a lockfile needed what the source one doesn't record (declared ranges, integrity), and neither the store nor the registry had it for some packages.",
+      "exit_code": null
+    },
+    {
+      "name": "WARN_AUBE_GIT_COMMIT_GONE",
+      "category": "Lockfile",
+      "description": "A git dependency's repository no longer has the commit the lockfile holds, as after a force-push. The dependency was resolved again from its declared branch, tag or range.",
+      "exit_code": null
+    },
+    {
+      "name": "WARN_AUBE_YARN_ONE_VERSION_PER_RANGE",
+      "category": "Lockfile",
+      "description": "Converting to a Yarn v1 `yarn.lock` met one range locked to two versions. Yarn v1 locks a range once, so every dependent gets the first.",
+      "exit_code": null
+    },
+    {
+      "name": "WARN_AUBE_LOCKFILE_UNSUPPORTED_SOURCE",
+      "category": "Lockfile",
+      "description": "An OPTIONAL dependency's source (protocol) can't be resolved from the lockfile (e.g. a git or jsr source). It was skipped; the install continues. A non-optional such dependency is a hard error (ERR_AUBE_LOCKFILE_UNSUPPORTED_SOURCE) instead.",
+      "exit_code": null
+    },
+    {
       "name": "WARN_AUBE_LOCKFILE_MALFORMED_PEER_SUFFIX",
       "category": "Lockfile",
       "description": "A pnpm dep_path peer suffix had unbalanced parentheses (a truncated or hand-corrupted lockfile entry). The key is preserved verbatim instead of silently dropping everything after the `(`, so a later install surfaces the bad entry rather than mis-resolving it.",
@@ -996,6 +1212,18 @@
       "name": "WARN_AUBE_GLOBAL_OUTDATED_NO_LOCKFILE",
       "category": "Lockfile",
       "description": "`aube outdated -g` found a global install without a lockfile and skipped that install.",
+      "exit_code": null
+    },
+    {
+      "name": "WARN_AUBE_LOCKFILE_LEGACY_INCOMPLETE_GRAPH",
+      "category": "Lockfile",
+      "description": "A legacy npm lockfile (lockfileVersion 1 / pre-2017 npm-shrinkwrap.json) hoists a package to the top level with no recorded dependency edge — pre-npm-5 shrinkwraps omit the `requires` links that record which package depends on it. The package is unreachable from the project's dependencies and will not be installed. Re-lock with npm 7+ (or `nub install` then commit the regenerated lockfile) for a complete graph.",
+      "exit_code": null
+    },
+    {
+      "name": "WARN_AUBE_PACKAGE_MANAGER_PIN_NOT_RECORDED",
+      "category": "Lockfile",
+      "description": "The project pins pnpm 11 or later (`devEngines.packageManager`, or a v12+ `packageManager` field) but the pinned pnpm could not be resolved, so `pnpm-lock.yaml` does not record it in `packageManagerDependencies`. pnpm's `--frozen-lockfile` refuses such a lockfile; the next install retries.",
       "exit_code": null
     },
     {
@@ -1071,6 +1299,12 @@
       "exit_code": null
     },
     {
+      "name": "WARN_AUBE_BIN_SHIM_NAME_IS_INTERPRETER",
+      "category": "Linker",
+      "description": "A package declares a bin whose name is also the interpreter that bin needs, so no wrapper can be written for it. The bin is skipped; the rest of the package installs normally.",
+      "exit_code": null
+    },
+    {
       "name": "WARN_AUBE_RUNTIME_VERSION_MISMATCH",
       "category": "Node runtime",
       "description": "The active Node.js doesn't satisfy the project's runtime requirement and `onFail: \"warn\"` keeps execution on the unsatisfying version.",
@@ -1085,7 +1319,19 @@
     {
       "name": "WARN_AUBE_RUNTIME_PIN_NOT_RECORDED",
       "category": "Node runtime",
-      "description": "`devEngines.runtime` resolved to an exact Node.js version but the project's lockfile format (npm/yarn/bun) has no runtime entry shape, so the pin wasn't recorded. Subsequent runs re-resolve the range.",
+      "description": "`devEngines.runtime` resolved to an exact Node.js version but the project's lockfile format (npm/yarn/bun) has no runtime entry shape, so the pin wasn't recorded. Subsequent runs re-resolve the range. Also printed when a runtime recorded in the lockfile is dropped, because the project now asks for a range that excludes it.",
+      "exit_code": null
+    },
+    {
+      "name": "WARN_AUBE_BUNDLED_DEPENDENCY_NOT_INSTALLED",
+      "category": "Pack / publish",
+      "description": "`bundleDependencies` names packages that are not installed. The tarball is written without them.",
+      "exit_code": null
+    },
+    {
+      "name": "WARN_AUBE_PUBLISH_REGISTRY_OVERRULED",
+      "category": "Pack / publish",
+      "description": "`publishConfig` or the configuration sets a registry for the package's scope, so `aube publish` sends the package there and not to the one in `--registry`.",
       "exit_code": null
     }
   ],
@@ -1111,6 +1357,7 @@
       "Audit / npmrc",
       "Registry config (trust gates)",
       "Registry HTTP retries",
+      "Linker",
       "Registry caching / perf",
       "Registry TLS / proxy",
       "Resolver",
@@ -1119,7 +1366,8 @@
       "Progress UI",
       "Workspace recursion",
       "Supply chain (add-time)",
-      "Node runtime"
+      "Node runtime",
+      "Pack / publish"
     ]
   }
 }
