@@ -1,6 +1,7 @@
 //! The range a command saves in `package.json` for a version it picked.
 
 use aube_util::AddConvention;
+use aube_util::pkg::{NpmSpec, parse_npm_spec};
 
 /// `<protocol>[<name>@]<range>` taken apart. The protocol is `npm:`, or in a
 /// pnpm project the name of one of its `namedRegistries`.
@@ -15,8 +16,11 @@ fn parts(spec: &str) -> (&str, Option<&str>, &str) {
         return ("", None, spec);
     };
     let protocol = &spec[..=protocol.len()];
-    if protocol != "npm:" && aube_semver::parse_range(rest).is_ok() {
-        return (protocol, None, rest);
+    match parse_npm_spec(spec) {
+        // `npm:` says nothing here, and goes with the next range that is saved.
+        Some(NpmSpec::Range(range)) => return ("", None, range),
+        None if aube_semver::parse_range(rest).is_ok() => return (protocol, None, rest),
+        _ => {}
     }
     let (name, range) = aube_util::pkg::split_name_spec(rest);
     (protocol, Some(name), range.unwrap_or_default())
@@ -183,6 +187,7 @@ mod tests {
             ("npm:semver", "semver", ""),
             ("npm:@types/semver@^7.0.0", "@types/semver", "^7.0.0"),
             ("npm:@types/semver", "@types/semver", ""),
+            ("npm:^7.0.0", "key", "^7.0.0"),
         ] {
             assert_eq!(
                 (real_name("key", spec), range_of(spec)),

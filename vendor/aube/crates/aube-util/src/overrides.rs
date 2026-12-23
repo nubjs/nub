@@ -109,14 +109,28 @@ impl Segment {
         })
     }
 
+    /// [`Self::claims_range`], with the `npm:` that Yarn 2 and later put before a range
+    /// left out. To pnpm such a selector claims nothing, or is an error.
+    fn claims_range_as_nub(&self, declared: &str) -> bool {
+        let plain = |spec| match crate::pkg::parse_npm_spec(spec) {
+            Some(crate::pkg::NpmSpec::Range(range)) => range,
+            _ => spec,
+        };
+        let version_req = self.version_req.as_deref().map(plain);
+        let segment = Segment {
+            name: self.name.clone(),
+            version_req: version_req.map(str::to_string),
+        };
+        segment.claims_range(plain(declared))
+    }
+
     /// Bun's `range_selects`: a selector with a range claims a range it meets,
     /// and one that names an alias or a `catalog:` only another of the same. One
     /// without claims all but an alias.
     fn claims_range_as_bun(&self, declared: &str) -> bool {
-        let alias = |spec| {
-            crate::pkg::is_npm_spec(spec)
-                .then(|| crate::pkg::split_name_spec(&spec["npm:".len()..]).0)
-                .filter(|_| aube_semver::Range::parse(&spec["npm:".len()..]).is_none())
+        let alias = |spec| match crate::pkg::parse_npm_spec(spec)? {
+            crate::pkg::NpmSpec::Alias { name, .. } => Some(name),
+            crate::pkg::NpmSpec::Range(_) => None,
         };
         let Some(req) = self.version_req.as_deref() else {
             return alias(declared).is_none();
@@ -564,6 +578,8 @@ pub struct OverrideSelection {
 pub enum RangeMatching {
     /// What it cannot be compared with, only by the same text.
     Pnpm,
+    /// As `Pnpm`, and a range by itself where Yarn's `npm:` precedes it.
+    Nub,
     /// What it cannot be compared with, always.
     Npm,
     /// Ranges and aliases apart from each other, and nothing else.
@@ -575,6 +591,13 @@ pub enum RangeMatching {
 impl OverrideSelection {
     /// The current pnpm's.
     pub const CURRENT: Self = Self::ALL[0];
+
+    /// That of a project of Nub's own: the current pnpm's, for selectors from
+    /// `resolutions` too.
+    pub const NUB: Self = Self {
+        ranges: RangeMatching::Nub,
+        ..Self::CURRENT
+    };
 
     /// npm's, and Yarn's save that it compares ranges by their text.
     pub const NPM: Self = Self {
@@ -705,6 +728,22 @@ impl OverrideSelection {
         }
     }
 
+    /// Whether `rule`, whose target is the dependency's name, claims the range that
+    /// is `declared` for it.
+    pub fn claims(self, rule: &OverrideRule, declared: &str) -> bool {
+        match self.ranges {
+            RangeMatching::Npm if !crate::pkg::is_catalog_spec(declared) => {
+                rule.target.claims_range_as_npm(declared)
+            }
+            RangeMatching::Npm | RangeMatching::Pnpm => rule.target.claims_range(declared),
+            RangeMatching::Nub => rule.target.claims_range_as_nub(declared),
+            RangeMatching::Bun => rule.target.claims_range_as_bun(declared),
+            RangeMatching::BunNames => {
+                rule.raw_key == rule.target.name && rule.target.claims_range_as_bun(declared)
+            }
+        }
+    }
+
     /// The replacement for a dependency `name` declared as `spec`. `range` is
     /// `spec`, or for a `catalog:` reference the catalog's range.
     pub fn pick<'a>(
@@ -729,16 +768,7 @@ impl OverrideSelection {
         above: Above<'_>,
     ) -> (Option<&'a str>, Blocks) {
         let declared = if self.catalog_ranges { range } else { spec };
-        let (rule, below) = self.decide(rules, name, above, |rule| match self.ranges {
-            RangeMatching::Npm if !crate::pkg::is_catalog_spec(declared) => {
-                rule.target.claims_range_as_npm(declared)
-            }
-            RangeMatching::Npm | RangeMatching::Pnpm => rule.target.claims_range(declared),
-            RangeMatching::Bun => rule.target.claims_range_as_bun(declared),
-            RangeMatching::BunNames => {
-                rule.raw_key == name && rule.target.claims_range_as_bun(declared)
-            }
-        });
+        let (rule, below) = self.decide(rules, name, above, |rule| self.claims(rule, declared));
         let directory = crate::pkg::is_link_spec(spec)
             || crate::pkg::is_file_spec(spec)
             || crate::pkg::is_workspace_spec(spec);
@@ -1292,6 +1322,24 @@ mod tests {
                 by_name.then_some("bare"),
                 "bun before 1.4, {spec}, {overrides:?}"
             );
+        }
+    }
+
+    #[test]
+    fn a_project_of_nubs_own_reads_the_selector_that_yarn_writes() {
+        let rules = compile(&IndexMap::from([(
+            "semver@npm:^7.5.3".into(),
+            "7.5.4".into(),
+        )]));
+        for (selection, declared, picked) in [
+            (OverrideSelection::NUB, "^7.5.3", Some("7.5.4")),
+            (OverrideSelection::NUB, "npm:^7.5.3", Some("7.5.4")),
+            (OverrideSelection::NUB, "^6.0.0", None),
+            (OverrideSelection::NUB, "npm:other@^7.5.3", None),
+            (OverrideSelection::CURRENT, "^7.5.3", None),
+        ] {
+            let pick = selection.pick(&rules, "semver", declared, declared, below(&[]));
+            assert_eq!(pick, picked, "{selection:?}, {declared}");
         }
     }
 

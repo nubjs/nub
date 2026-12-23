@@ -83,7 +83,7 @@ fn a_spec_is_an_edge_when_it_resolves_to_the_sibling() {
 
 #[test]
 fn a_plain_range_is_no_edge_where_linking_is_off() {
-    for spec in ["*", "", "^1.0.0", "npm:ui@^1.0.0"] {
+    for spec in ["*", "", "^1.0.0", "npm:^1.0.0", "npm:ui@^1.0.0"] {
         assert!(!one_under(spec, PlainRanges::Registry), "{spec:?}");
     }
     for spec in ["workspace:^1.0.0", "link:../ui", "file:../ui"] {

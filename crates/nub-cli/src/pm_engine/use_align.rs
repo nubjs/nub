@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use aube_lockfile::{LockfileGraph, LockfileKind};
+use aube_util::pkg::{NpmSpec, parse_npm_spec};
 
 /// Nub's own lockfile name under nub identity (the two-mode model): the
 /// engine's canonical-lockfile slot under nub's own basename — `nub.lock`,
@@ -259,7 +260,7 @@ fn plan_alignment(root: &Path, target: &str, berry: bool) -> Result<AlignPlan> {
 }
 
 /// The ranges in the projects of `graph` that `target`, npm or yarn v1, can't read:
-/// `workspace:*` and `catalog:`, each with its file and field. Neither fails on one it
+/// `workspace:*`, `catalog:` and `npm:^1.0.0`, each with its file and field. Neither fails on one it
 /// never looks at. For yarn v1 that is any peer; for npm, a root dependency that names
 /// a project, which it links whatever the range says.
 fn unreadable_ranges(root: &Path, target: &str, graph: &LockfileGraph) -> Vec<String> {
@@ -294,8 +295,9 @@ fn unreadable_ranges(root: &Path, target: &str, graph: &LockfileGraph) -> Vec<St
                     "npm" => file == "package.json" && is_project(name),
                     _ => field == "peerDependencies",
                 };
-                let is_newer =
-                    range.starts_with("workspace:") || aube_util::pkg::is_catalog_spec(range);
+                let is_newer = range.starts_with("workspace:")
+                    || aube_util::pkg::is_catalog_spec(range)
+                    || matches!(parse_npm_spec(range), Some(NpmSpec::Range(_)));
                 if is_newer && !unread {
                     found.push(format!("{file}: {field}.{name} ({range})"));
                 }
@@ -558,8 +560,8 @@ fn git_directory_package(graph: &LockfileGraph) -> Option<String> {
 
 /// Reject a conversion for a package manager that can't install `graph`, before the
 /// manifest is touched. npm, yarn and bun can't install a [`git_directory_package`].
-/// And npm and yarn v1 know neither `workspace:` nor `catalog:`: npm fails with
-/// EUNSUPPORTEDPROTOCOL, and yarn v1 installs only as long as nothing has to be
+/// And npm and yarn v1 know neither `workspace:` nor `catalog:`, and no `npm:` without
+/// a package's name: npm fails, and yarn v1 installs only as long as nothing has to be
 /// resolved. No target gets a repository's root for a dependency that asks for a
 /// package in it by its workspace name.
 fn refuse_unconvertible(root: &Path, target: &str, graph: &LockfileGraph) -> Result<()> {
@@ -589,7 +591,7 @@ fn refuse_unconvertible(root: &Path, target: &str, graph: &LockfileGraph) -> Res
         list.push_str(&format!("\n  and {} more", ranges.len() - SHOWN));
     }
     bail!(
-        "{manager} can't read these `workspace:` and `catalog:` ranges:\n  {list}\n\
+        "{manager} can't read these ranges:\n  {list}\n\
          Replace them with version ranges before `nub pm use {target}`, or pick another \
          manager: nub pm use pnpm | bun | nub."
     )

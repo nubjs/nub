@@ -7,6 +7,7 @@ use crate::{FxHashMap, FxHashSet};
 use aube_registry::client::RegistryClient;
 use aube_util::PeerHoisting;
 use aube_util::overrides::OverrideMap;
+use aube_util::pkg::{NpmSpec, parse_npm_spec};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -526,11 +527,11 @@ impl Resolver {
                 .chain(&manifest.dev_dependencies)
                 .chain(&manifest.optional_dependencies);
             for (name, spec) in specs {
-                let (name, spec) = spec
-                    .strip_prefix("npm:")
-                    .and_then(|aliased| aliased.rsplit_once('@'))
-                    .filter(|(real, _)| !real.is_empty())
-                    .unwrap_or((name.as_str(), spec.as_str()));
+                let (name, spec) = match parse_npm_spec(spec) {
+                    Some(NpmSpec::Alias { name, range }) => (name, range.unwrap_or_default()),
+                    Some(NpmSpec::Range(range)) => (name.as_str(), range),
+                    None => (name.as_str(), spec.as_str()),
+                };
                 if crate::semver_util::is_semver_range(spec) {
                     self.manifest_specifiers
                         .entry(name.to_string())

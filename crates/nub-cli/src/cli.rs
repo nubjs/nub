@@ -11157,6 +11157,9 @@ fn switch_pm(name: &str, spec: &str, cwd: &Path) -> Result<i32> {
                     crate::pm_engine::use_nub::nest_bun_catalogs(obj);
                 })?;
             }
+            if crate::pm_engine::use_nub::respell_resolutions_for_pnpm(&root)? {
+                println!("  package.json: resolutions written without `npm:` before a range");
+            }
             for line in crate::pm_engine::use_nub::regenerate_workspace_yaml(&root)? {
                 println!("  {line}");
             }

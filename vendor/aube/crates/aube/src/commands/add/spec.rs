@@ -1,4 +1,5 @@
 use aube_lockfile::LocalSource;
+use aube_util::pkg::{NpmSpec, parse_npm_spec};
 use miette::miette;
 use std::path::Path;
 
@@ -52,6 +53,7 @@ pub(super) struct ParsedPkgSpec {
 /// - `@scope/pkg@latest` → name=@scope/pkg, range=latest
 /// - `npm:real-pkg@^4` → name=real-pkg, range=^4 (no alias)
 /// - `my-alias@npm:real-pkg@^4` → alias=my-alias, name=real-pkg, range=^4
+/// - `real-pkg@npm:^4` → name=real-pkg, range=^4, as Yarn writes it
 /// - `jsr:@std/collections@^1` → alias=@std/collections,
 ///   name=@jsr/std__collections, range=^1 (jsr translation)
 /// - `my-alias@jsr:@std/collections@^1` → alias=my-alias,
@@ -136,6 +138,11 @@ pub(super) fn parse_pkg_spec_with(
     if let Some(npm_idx) = spec.find("@npm:") {
         // Everything before @npm: could be empty (bare npm:pkg@range) or an alias name
         let before = &spec[..npm_idx];
+        if let Some(NpmSpec::Range(range)) = parse_npm_spec(&spec[npm_idx + 1..])
+            && !before.is_empty()
+        {
+            return Ok(parse_name_range(&format!("{before}@{range}"), None));
+        }
         let after_npm = &spec[npm_idx + 5..]; // skip the 5-byte "@npm:"
 
         let alias = if before.is_empty() {
@@ -517,6 +524,15 @@ mod tests {
         assert_eq!(s.name, "string-width");
         assert_eq!(s.range, "^4.2.0");
         assert!(s.alias.is_none());
+    }
+
+    #[test]
+    fn a_range_behind_npm_is_that_of_the_name_before_it() {
+        for name in ["semver", "@acme/tool"] {
+            let s = parse_pkg_spec(&format!("{name}@npm:^7.5.3")).unwrap();
+            assert_eq!((s.name.as_str(), s.range.as_str()), (name, "^7.5.3"));
+            assert_eq!(s.alias, None);
+        }
     }
 
     #[test]

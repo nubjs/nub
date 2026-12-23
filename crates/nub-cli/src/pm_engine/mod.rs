@@ -2976,7 +2976,7 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
             .as_deref()
             .and_then(override_selections_of)
             .unwrap_or(&OverrideSelection::ALL),
-        ConfigSurface::NubIdentity(_) => &[OverrideSelection::CURRENT],
+        ConfigSurface::NubIdentity(_) => &[OverrideSelection::NUB],
         ConfigSurface::NonPnpmCompat { role: "bun", dir } => {
             if bun_scopes_overrides(dir) {
                 &[OverrideSelection::BUN]

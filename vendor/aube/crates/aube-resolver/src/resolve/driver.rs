@@ -50,7 +50,8 @@ use aube_util::PeerHoisting;
 use aube_util::adaptive::{AdaptiveLimit, PersistentState};
 use aube_util::overrides::{Above, Blocks};
 use aube_util::pkg::{
-    MemberPick, PlainRanges, WorkspaceSpec, parse_workspace_spec, strip_alias_prefix,
+    MemberPick, NpmSpec, PlainRanges, WorkspaceSpec, parse_npm_spec, parse_workspace_spec,
+    strip_alias_prefix,
 };
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -3357,31 +3358,19 @@ impl<'a> ResolveDriver<'a> {
             }
         }
 
-        if let Some(rest) = task.range.strip_prefix("npm:") {
-            // The separator for a scoped alias is the `@` after
-            // its package name, not the scope sigil. A missing
-            // separator means the alias has no explicit range and
-            // therefore follows npm's `latest` default.
-            let range_separator = if rest.starts_with('@') {
-                rest.find('/').and_then(|slash_idx| {
-                    rest[slash_idx + 1..]
-                        .find('@')
-                        .map(|at_idx| slash_idx + 1 + at_idx)
-                })
-            } else {
-                rest.find('@')
-            };
-            let (real_name, real_range) = match range_separator {
-                Some(at_idx) => (&rest[..at_idx], &rest[at_idx + 1..]),
-                None => (rest, "latest"),
-            };
-            // Keep `task.name` as the user-facing alias; stash
-            // the registry name on `real_name`. Only packument /
-            // tarball fetch sites (via `task.registry_name()`)
-            // hit the real package.
-            tracing::trace!("npm alias: {} -> {}@{}", task.name, real_name, real_range);
-            task.real_name = Some(real_name.to_string());
-            task.range = real_range.to_string();
+        match parse_npm_spec(&task.range) {
+            Some(NpmSpec::Alias { name, range }) => {
+                // Keep `task.name` as the user-facing alias; stash
+                // the registry name on `real_name`. Only packument /
+                // tarball fetch sites (via `task.registry_name()`)
+                // hit the real package.
+                let range = range.unwrap_or("latest");
+                tracing::trace!("npm alias: {} -> {name}@{range}", task.name);
+                task.real_name = Some(name.to_string());
+                task.range = range.to_string();
+            }
+            Some(NpmSpec::Range(range)) => task.range = range.to_string(),
+            None => {}
         }
         // `jsr:<range>` and `jsr:<@scope/name>[@<range>]` both
         // land here. JSR's npm-compat endpoint serves every
