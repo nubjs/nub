@@ -1101,12 +1101,10 @@ fn classic_resolved(
             _ => return Ok(Some(archive.url.clone())),
         },
         Some(archive @ LocalSource::Tarball(_)) => {
-            return Ok(Some(
-                match super::is_path(range) || range.starts_with('.') {
-                    true => range.to_string(),
-                    false => archive.specifier(),
-                },
-            ));
+            return Ok(Some(match super::is_path(range) {
+                true => range.to_string(),
+                false => archive.specifier(),
+            }));
         }
         Some(_) => return Ok(None),
     };
@@ -1145,6 +1143,16 @@ pub fn write_classic(
     graph: &LockfileGraph,
     manifest: &aube_manifest::PackageJson,
 ) -> Result<(), Error> {
+    let text = render_classic(path, graph, manifest)?;
+    crate::atomic_write_lockfile(path, text.as_bytes(), crate::LockfileKind::Yarn)
+}
+
+/// The text [`write_classic`] puts in the file.
+pub(crate) fn render_classic(
+    path: &Path,
+    graph: &LockfileGraph,
+    manifest: &aube_manifest::PackageJson,
+) -> Result<String, Error> {
     let root = path.parent().unwrap_or_else(|| Path::new("."));
     // One package for a registry version, whatever its peers, and one for each source.
     let mut canonical: BTreeMap<String, &LockedPackage> = BTreeMap::new();
@@ -1285,7 +1293,5 @@ pub fn write_classic(
     out.push_str("# yarn lockfile v1\n\n\n");
     let blocks: Vec<String> = blocks.into_values().collect();
     out.push_str(&blocks.join("\n"));
-
-    crate::atomic_write_lockfile(path, out.as_bytes(), crate::LockfileKind::Yarn)?;
-    Ok(())
+    Ok(out)
 }

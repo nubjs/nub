@@ -211,7 +211,9 @@ pub(super) struct SourceIndex {
 impl SourceIndex {
     pub(super) fn load(cwd: &Path, cli: &[(String, String)]) -> Self {
         let npmrc = aube_registry::config::load_npmrc_entries_split(cwd);
-        let raw = aube_manifest::workspace::load_raw(cwd).unwrap_or_default();
+        let raw = aube_manifest::workspace::find_workspace_yaml_root(cwd)
+            .and_then(|root| aube_manifest::workspace::load_raw(&root).ok())
+            .unwrap_or_default();
         // Keep the foreign YAML value local to this loader: nub-cli does not
         // depend on aube's YAML crate, but can still normalize it before this
         // index stores an owned string.
@@ -278,7 +280,7 @@ impl SourceIndex {
                 context.read_bun_config,
             ),
             ci: aube_util::env::is_ci(),
-            project_config: context.project_config_settings,
+            project_config: context.project_config_settings.clone(),
         }
     }
 
@@ -989,7 +991,7 @@ mod tests {
     /// than failing — one real failure would spray unrelated ones and bury which
     /// test actually broke.
     struct EngineGuard {
-        context: aube_util::EngineContext,
+        context: std::sync::Arc<aube_util::EngineContext>,
         _lock: std::sync::MutexGuard<'static, ()>,
     }
 

@@ -344,7 +344,7 @@ impl LocalSource {
     }
 
     /// Classify a user-written `file:` / `link:` specifier against the
-    /// project root. Returns `None` if `spec` isn't a local specifier.
+    /// project root. A bare path counts as `file:`. Returns `None` if `spec` isn't a local specifier.
     /// Resolves the target path relative to `project_root`; a `file:`
     /// target that resolves to a `.tgz` / `.tar.gz` on disk is treated
     /// as a tarball, anything else as a directory.
@@ -383,11 +383,17 @@ impl LocalSource {
             ("link", r)
         } else if let Some(r) = spec.strip_prefix("portal:") {
             ("portal", r)
+        } else if aube_util::pkg::is_path_spec(spec) {
+            ("file", spec)
         } else {
             let r = spec.strip_prefix("exec:")?;
             return Some(LocalSource::Exec(PathBuf::from(r)));
         };
-        let rel = PathBuf::from(rest);
+        let mut rel = aube_util::path::expand_home(rest)?;
+        // npm and pnpm record a path under the home directory from the project.
+        if rest.starts_with('~') && rel.is_absolute() && project_root.is_absolute() {
+            rel = pathdiff::diff_paths(&rel, project_root).unwrap_or(rel);
+        }
         let abs = project_root.join(&rel);
         if kind == "link" {
             return Some(LocalSource::Link(rel));
@@ -633,11 +639,10 @@ fn is_gitlab_file_route(path: &str) -> bool {
 /// The group, with its subgroups, and the repository that a path on gitlab.com
 /// names. One without `.git` can be a file that GitLab serves.
 fn gitlab_repository(path: &str) -> Option<(&str, &str)> {
-    let is_file = path.contains("/-/")
-        || path.contains("/archive.tar.gz")
-        || path.starts_with("api/")
-        || is_gitlab_file_route(path);
-    if is_file && !path.ends_with(".git") {
+    // Names that GitLab gives no project.
+    let reserved = path.contains("/-/") || path.starts_with("api/");
+    let like_a_file = path.contains("/archive.tar.gz") || is_gitlab_file_route(path);
+    if reserved || like_a_file && !path.ends_with(".git") {
         return None;
     }
     path.rsplit_once('/')
@@ -1609,17 +1614,24 @@ mod tests {
     proptest::proptest! {
         // GitLab's own rule for a path, which allows names that look like a file.
         #[test]
-        fn a_gitlab_clone_url_names_its_repository(
+        fn a_gitlab_clone_url_names_its_repository_and_a_file_url_none(
             group in "[a-z0-9_]([a-z0-9._-]{0,9}[a-z0-9])?(/[a-z0-9_]([a-z0-9._-]{0,9}[a-z0-9])?){0,2}",
             repo in "(raw|uploads|archive\\.tar\\.gz)?[a-z0-9_]([a-z0-9._-]{0,9}[a-z0-9_])?",
         ) {
-            proptest::prop_assume!(!repo.ends_with(".git"));
+            proptest::prop_assume!(!repo.ends_with(".git") && group.split('/').next() != Some("api"));
             for url in [
                 format!("https://gitlab.com/{group}/{repo}.git"),
                 format!("git+ssh://git@gitlab.com/{group}/{repo}.git"),
             ] {
                 let hosted = parse_hosted_git(&url).unwrap();
                 proptest::prop_assert_eq!((&hosted.owner, &hosted.repo), (&group, &repo));
+            }
+            for file in [
+                format!("https://gitlab.com/{group}/{repo}/-/raw/main/{repo}.git?inline=false"),
+                format!("https://gitlab.com/{group}/{repo}/-/archive/v1/{repo}-v1.tar.gz"),
+                format!("https://gitlab.com/api/v4/projects/1/repository/files/{repo}.git?ref=main"),
+            ] {
+                proptest::prop_assert!(parse_git_spec(&file).is_none(), "{}", file);
             }
         }
     }

@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 
 use super::download;
 use crate::node::version::NodeVersion;
+use crate::tool_range::ToolRange;
 
 /// Cached index is refetched after this long (a few hours — new releases are
 /// infrequent and a stale index only delays seeing a brand-new patch).
@@ -288,15 +289,10 @@ fn all_digits(s: &str) -> bool {
 /// `engines.node` style) to the newest version in `index` satisfying it —
 /// the resolution rule for range pins per
 /// `internal/runtime/node-version-management.md` §"Resolution order".
-/// `alternatives` carries node-semver `||` branches (OR semantics — the shape
-/// `VersionPin::Range` holds); a plain range is a one-element slice.
-pub(crate) fn resolve_range(
-    alternatives: &[semver::VersionReq],
-    index: &[IndexEntry],
-) -> Option<NodeVersion> {
+pub(crate) fn resolve_range(range: &ToolRange, index: &[IndexEntry]) -> Option<NodeVersion> {
     index
         .iter()
-        .filter(|e| alternatives.iter().any(|req| req.matches(&e.version.0)))
+        .filter(|e| range.matches(&e.version.0))
         .map(|e| e.version.clone())
         .max()
 }
@@ -351,20 +347,17 @@ pub(crate) fn newest_that_starts(
 /// The oldest indexed release satisfying a parsed range. This is intentionally
 /// separate from [`resolve_range`]: normal pin resolution selects newest, while
 /// a smol launcher needs a real, conservative floor.
-pub(crate) fn resolve_lowest_range(
-    alternatives: &[semver::VersionReq],
-    index: &[IndexEntry],
-) -> Option<NodeVersion> {
+pub(crate) fn resolve_lowest_range(range: &ToolRange, index: &[IndexEntry]) -> Option<NodeVersion> {
     index
         .iter()
-        .filter(|e| alternatives.iter().any(|req| req.matches(&e.version.0)))
+        .filter(|e| range.matches(&e.version.0))
         .map(|e| e.version.clone())
         .min()
 }
 
 /// [`resolve_range`] restricted to releases that advertise `artifact_key`.
 pub(crate) fn resolve_range_for_artifact(
-    alternatives: &[semver::VersionReq],
+    range: &ToolRange,
     index: &[IndexEntry],
     artifact_key: &str,
 ) -> Option<NodeVersion> {
@@ -373,13 +366,13 @@ pub(crate) fn resolve_range_for_artifact(
         .filter(|entry| entry.files.iter().any(|file| file == artifact_key))
         .cloned()
         .collect();
-    resolve_range(alternatives, &available)
+    resolve_range(range, &available)
 }
 
 /// [`resolve_lowest_range`] restricted to releases that advertise
 /// `artifact_key`.
 pub(crate) fn resolve_lowest_range_for_artifact(
-    alternatives: &[semver::VersionReq],
+    range: &ToolRange,
     index: &[IndexEntry],
     artifact_key: &str,
 ) -> Option<NodeVersion> {
@@ -388,7 +381,7 @@ pub(crate) fn resolve_lowest_range_for_artifact(
         .filter(|entry| entry.files.iter().any(|file| file == artifact_key))
         .cloned()
         .collect();
-    resolve_lowest_range(alternatives, &available)
+    resolve_lowest_range(range, &available)
 }
 
 #[cfg(test)]
@@ -518,7 +511,7 @@ mod tests {
         let without = |v: &NodeVersion| (v.0.major >= 25).then_some("libatomic.so.1");
         let latest = |index: &[IndexEntry]| resolve_spec("latest", index);
         let choose = |range: &str, lacked: &dyn Fn(&NodeVersion) -> Option<&'static str>| {
-            let range = [range.parse().unwrap()];
+            let range = ToolRange::parse(range).unwrap();
             let choice = newest_that_starts(&index, lacked, |index| resolve_range(&range, index));
             choice.map(|choice| (choice.version.to_string(), choice.note()))
         };
@@ -583,26 +576,21 @@ mod tests {
     #[test]
     fn resolve_range_picks_newest_satisfying() {
         let index = idx();
-        let req = semver::VersionReq::parse(">=20, <23").unwrap();
+        let range = |spec: &str| ToolRange::parse(spec).unwrap();
         assert_eq!(
-            resolve_range(std::slice::from_ref(&req), &index),
+            resolve_range(&range(">=20 <23"), &index),
             Some(NodeVersion::new(22, 13, 0)),
             "newest in-range release wins, not merely any match"
         );
         // `||` alternatives: newest across ALL branches — 22.13.0 (from >=22)
         // beats 18.20.5 (from ^18) even though both branches match something.
-        let or = vec![
-            semver::VersionReq::parse("^18").unwrap(),
-            semver::VersionReq::parse(">=22, <23").unwrap(),
-        ];
         assert_eq!(
-            resolve_range(&or, &index),
+            resolve_range(&range("^18 || >=22 <23"), &index),
             Some(NodeVersion::new(22, 13, 0)),
             "the newest match across || branches wins"
         );
         // Unsatisfiable range → None (surfaces as ProvisionFailed upstream).
-        let none = semver::VersionReq::parse(">=99").unwrap();
-        assert_eq!(resolve_range(std::slice::from_ref(&none), &index), None);
+        assert_eq!(resolve_range(&range(">=99"), &index), None);
     }
 
     #[test]
@@ -618,9 +606,8 @@ mod tests {
         );
         assert_eq!(resolve_lowest_spec("20.18.99", &index), None);
 
-        let strict = semver::VersionReq::parse(">20.18.0, <21").unwrap();
         assert_eq!(
-            resolve_lowest_range(std::slice::from_ref(&strict), &index),
+            resolve_lowest_range(&ToolRange::parse(">20.18.0 <21").unwrap(), &index),
             Some(NodeVersion::new(20, 18, 1)),
             "the floor is the first published version after the strict bound"
         );
@@ -629,15 +616,15 @@ mod tests {
     #[test]
     fn target_artifact_resolution_skips_unavailable_releases() {
         let index = target_idx();
-        let range = semver::VersionReq::parse(">=20.18.0, <21").unwrap();
+        let range = ToolRange::parse(">=20.18.0 <21").unwrap();
 
         assert_eq!(
-            resolve_range_for_artifact(std::slice::from_ref(&range), &index, "linux-x64"),
+            resolve_range_for_artifact(&range, &index, "linux-x64"),
             Some(NodeVersion::new(20, 18, 2)),
             "newest target-available release wins"
         );
         assert_eq!(
-            resolve_lowest_range_for_artifact(std::slice::from_ref(&range), &index, "linux-x64"),
+            resolve_lowest_range_for_artifact(&range, &index, "linux-x64"),
             Some(NodeVersion::new(20, 18, 1)),
             "lowest target-available release wins"
         );

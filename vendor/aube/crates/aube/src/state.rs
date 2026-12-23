@@ -212,10 +212,17 @@ pub struct InstallState {
     #[serde(default)]
     pub workspace_selection_recorded: bool,
     /// The install took a `--frozen-lockfile` that a plain install would update
-    /// for a local package or a Bun project's `trustedDependencies`. The next one
-    /// must not warm-skip, so that it does.
+    /// for a local package, a Bun project's `trustedDependencies` or an
+    /// [unlinked member](aube_lockfile::UnlinkedMember). The next one must not
+    /// warm-skip, so that it does.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub local_drift_accepted: bool,
+    /// Each `engines.node` range an optional dependency asked for, and whether
+    /// the Node met it, which decided whether the package is in this tree.
+    /// `None` when nothing was checked: no Node could be named yet, or the state
+    /// is older than the check and may hold a package this Node rules out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub optional_engines: Option<BTreeMap<String, bool>>,
     /// The checksum each `file:` tarball was installed at, keyed like
     /// `local_directory_hashes`: the integrity the lockfile records for it,
     /// which the install verified or computed. A rebuild can keep the size,
@@ -285,6 +292,9 @@ struct FreshnessState {
     workspace_selection_recorded: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     local_drift_accepted: bool,
+    /// See [`InstallState::optional_engines`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    optional_engines: Option<BTreeMap<String, bool>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     local_archive_integrity: Option<BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -436,6 +446,7 @@ impl From<&InstallState> for FreshnessState {
             workspace_selection: state.workspace_selection.clone(),
             workspace_selection_recorded: state.workspace_selection_recorded,
             local_drift_accepted: state.local_drift_accepted,
+            optional_engines: state.optional_engines.clone(),
             local_archive_integrity: state.local_archive_integrity.clone(),
             git_prepare_forced: state.git_prepare_forced,
         }
@@ -548,16 +559,18 @@ pub(crate) fn install_settings_changed_since_last_run(
 }
 
 /// Raised when a change to how a lockfile is read links a different tree from
-/// the same bytes. [`links_outdated`] then says which formats it
-/// changed, and their installed trees are linked again.
-const LINKS_REVISION: u32 = 5;
+/// the same bytes. [`links_outdated`] then says which trees it changed, and they
+/// are linked again.
+const LINKS_REVISION: u32 = 7;
 
 /// Whether a tree an older version linked is out of date: `kind` is the root
-/// lockfile's, `None` when only the members have lockfiles.
+/// lockfile's, `None` when only the members have lockfiles, and
+/// `holds_wrong_packages` says it of the project.
 fn links_outdated(
     project_dir: &Path,
     kind: Option<aube_lockfile::LockfileKind>,
     layout: &InstallLayoutState,
+    holds_wrong_packages: impl FnOnce() -> bool,
     member_lockfiles: &BTreeMap<String, String>,
 ) -> bool {
     let revision = layout.links_revision;
@@ -572,16 +585,46 @@ fn links_outdated(
     if revision < 3 && kind == Some(aube_lockfile::LockfileKind::Bun) {
         return true;
     }
-    // 5: a git dependency in a directory of its repository was read from some
-    // lockfiles as the repository's root.
-    if revision < 5 && locks_git_subpath(project_dir, member_lockfiles) {
+    // 5: a package that the project asks a named registry for could be the
+    // configured registry's, and a member of an npm workspace a package.
+    if revision < 5 && holds_wrong_packages() {
         return true;
     }
     // 2: a package in the shared store is linked to the optional peers it
     // declares that the lockfile leaves unresolved.
     // 4: a package there that this project builds, and one in a dependency
     // cycle with it, no longer shares its path with a project that does not.
-    revision < 4 && installed_in_shared_store(project_dir)
+    if revision < 4 && installed_in_shared_store(project_dir) {
+        return true;
+    }
+    // 6: a project with a lockfile of its own gets the dependencies and peers it has
+    // there, where it got those of the first project that locked the same package.
+    if revision < 6 && crate::commands::install::per_project_lockfile_root(project_dir).is_some() {
+        return true;
+    }
+    // 7: a git dependency in a directory of its repository was read from some
+    // lockfiles as the repository's root.
+    revision < 7 && locks_git_subpath(project_dir, member_lockfiles)
+}
+
+/// Whether the project's lockfile [`names_a_registry`]. Taken for granted where
+/// only the members have lockfiles.
+fn asks_a_named_registry(project_dir: &Path, lockfile: Option<&Path>) -> bool {
+    let registries = crate::commands::discover_named_registries(project_dir);
+    !registries.is_empty()
+        && lockfile.is_none_or(|path| {
+            std::fs::read_to_string(path).is_ok_and(|text| names_a_registry(&text, &registries))
+        })
+}
+
+/// Whether a specifier, a catalog entry or an override in a pnpm lockfile names
+/// one of `registries`. Read as text, since this can run ahead of every script.
+fn names_a_registry(lockfile: &str, registries: &BTreeMap<String, String>) -> bool {
+    lockfile.lines().any(|line| {
+        let value = line.split_once(": ").map_or("", |(_, value)| value);
+        let scheme = value.trim_start_matches(['\'', '"']).split_once(':');
+        scheme.is_some_and(|(name, _)| registries.contains_key(name))
+    })
 }
 
 /// Whether the project's lockfile, or one a member has of its own, names a
@@ -593,6 +636,47 @@ fn locks_git_subpath(project_dir: &Path, member_lockfiles: &BTreeMap<String, Str
         .any(|(path, _)| {
             std::fs::read_to_string(path).is_ok_and(|text| aube_lockfile::names_git_subpath(&text))
         })
+}
+
+/// The members of an npm workspace for which a tree linked before revision 5
+/// holds a registry's package of the same name and version.
+pub(crate) fn members_installed_as_packages(
+    project_dir: &Path,
+) -> BTreeSet<aube_lockfile::UnlinkedMember> {
+    let (_, state_path) = resolve_paths(project_dir);
+    let linked_before = read_or_migrate_fresh_state(&state_path)
+        .and_then(|state| state.layout)
+        .is_some_and(|layout| layout.links_revision < 5);
+    if !linked_before || npm_lockfile(project_dir).is_none() {
+        return BTreeSet::new();
+    }
+    let members = aube_workspace::find_workspace_packages(project_dir).unwrap_or_default();
+    if members.is_empty() {
+        return BTreeSet::new();
+    }
+    let installed = read_state_package_content_hashes(project_dir).unwrap_or_default();
+    let installed: BTreeSet<&str> = installed
+        .keys()
+        .map(|key| key.split('(').next().unwrap_or(key))
+        .collect();
+    let member = |dir: &PathBuf| {
+        let manifest = aube_manifest::PackageJson::from_path(&dir.join("package.json")).ok()?;
+        let member = aube_lockfile::UnlinkedMember {
+            name: manifest.name?,
+            version: manifest.version.unwrap_or_else(|| "0.0.0".to_string()),
+            dir: relative_path_or_original(dir, project_dir),
+        };
+        let key = format!("{}@{}", member.name, member.version);
+        installed.contains(key.as_str()).then_some(member)
+    };
+    members.iter().filter_map(member).collect()
+}
+
+/// The project's lockfile when it is npm's.
+fn npm_lockfile(project_dir: &Path) -> Option<PathBuf> {
+    use aube_lockfile::LockfileKind;
+    let (path, kind) = aube_lockfile::lockfile_to_read(project_dir)?;
+    matches!(kind, LockfileKind::Npm | LockfileKind::NpmShrinkwrap).then_some(path)
 }
 
 /// Whether the installed packages live in the shared store, read from the
@@ -622,6 +706,12 @@ fn outdated_links_lockfile(
         project_dir,
         lockfile.as_ref().map(|(_, kind)| *kind),
         layout,
+        || {
+            asks_a_named_registry(
+                project_dir,
+                lockfile.as_ref().map(|(path, _)| path.as_path()),
+            ) || !members_installed_as_packages(project_dir).is_empty()
+        },
         member_lockfiles,
     )
     .then(|| {
@@ -756,6 +846,16 @@ fn check_needs_install_compute(
         return Some(format!(
             "node_modules was linked from {linked_from} by an older version"
         ));
+    }
+    // Only an install writes the lockfile again. One that links such a member and
+    // leaves the lockfile alone records it as `local_drift_accepted`.
+    if cli_flags.is_some()
+        && let Some(layout) = &state.layout
+        && layout.links_revision < 5
+        && let Some(path) = npm_lockfile(project_dir)
+        && aube_lockfile::npm::unlinked_members(&path).is_ok_and(|members| !members.is_empty())
+    {
+        return Some("the lockfile has a workspace member as a registry package".into());
     }
     let (lockfile_name, lockfile_path) = active_lockfile(project_dir);
     let mut lockfile_missing = false;
@@ -919,6 +1019,11 @@ fn check_needs_install_compute(
         if current_settings_hash != state.settings_hash {
             return Some("install settings or the active Node version have changed".into());
         }
+        if let Some(reason) =
+            optional_engines_changed(project_dir, cli_flags, state.optional_engines.as_ref())
+        {
+            return Some(reason);
+        }
     }
 
     // No settings_hash check when cli_flags is None. That path feeds
@@ -1007,6 +1112,39 @@ fn check_needs_install_compute(
         );
     }
     None
+}
+
+/// Whether the Node an install would check against now answers one of the
+/// `recorded` ranges differently, so that another set of optional dependencies
+/// belongs in the tree. The settings hash holds only its major, and a range can
+/// turn on less.
+fn optional_engines_changed(
+    project_dir: &Path,
+    cli_flags: &[(String, String)],
+    recorded: Option<&BTreeMap<String, bool>>,
+) -> Option<String> {
+    if recorded.is_some_and(BTreeMap::is_empty) {
+        return None;
+    }
+    let node_version = crate::commands::with_settings_ctx_and_cli(project_dir, cli_flags, |ctx| {
+        crate::engines::effective_node_version(
+            aube_settings::resolved::node_version(ctx).as_deref(),
+        )
+    });
+    let node = node_version.as_deref();
+    let Some(recorded) = recorded else {
+        // Nothing to check until the Node has a name.
+        return node
+            .map(|node| format!("optional dependencies were not checked against Node {node} yet"));
+    };
+    let (range, met) = recorded.iter().find(|(range, met)| {
+        // A Node nobody can name yet leaves nothing out.
+        node.is_none_or(|node| aube_semver::meets_engine(node, range)) != **met
+    })?;
+    let change = if *met { "no longer meets" } else { "now meets" };
+    Some(format!(
+        "the active Node version {change} \"{range}\", which an optional dependency asks for"
+    ))
 }
 
 fn package_jsons_stale(project_dir: &Path, state: &FreshnessState) -> Option<String> {
@@ -1342,6 +1480,8 @@ pub struct WriteStateInput<'a> {
     pub workspace_selection: Option<BTreeSet<String>>,
     /// See [`InstallState::local_drift_accepted`].
     pub local_drift_accepted: bool,
+    /// See [`InstallState::optional_engines`].
+    pub optional_engines: Option<BTreeMap<String, bool>>,
 }
 
 pub fn write_state(project_dir: &Path, input: WriteStateInput<'_>) -> Result<(), std::io::Error> {
@@ -1359,6 +1499,7 @@ pub fn write_state(project_dir: &Path, input: WriteStateInput<'_>) -> Result<(),
         advisory_vetting_owed,
         workspace_selection,
         local_drift_accepted,
+        optional_engines,
     } = input;
 
     let state_path = state_dir(project_dir);
@@ -1436,6 +1577,7 @@ pub fn write_state(project_dir: &Path, input: WriteStateInput<'_>) -> Result<(),
         workspace_selection,
         workspace_selection_recorded: true,
         local_drift_accepted,
+        optional_engines,
         local_archive_integrity: Some(local_archive_integrity),
         git_prepare_forced,
     };
@@ -1846,8 +1988,8 @@ pub fn read_state_dep_build_policy_hash(project_dir: &Path) -> Option<String> {
 /// NOT applied to the versions already in the lockfile, and that same install
 /// records the new hash, so the raise is never retried. Picks sitting between
 /// the old and the new cutoff are kept, and leave the window by aging out
-/// rather than by any check. `--force` re-resolves under the current gate and
-/// is how to apply a raise retroactively. An empty hash cannot establish what
+/// rather than by any check. `update` picks every version again under the
+/// current gate, which applies a raise retroactively. An empty hash cannot establish what
 /// gate, if any, the existing picks once cleared — a lockfile written by
 /// another package manager never saw this gate at all — so no safety argument
 /// is available from the picks themselves.
@@ -1858,7 +2000,7 @@ pub fn read_state_dep_build_policy_hash(project_dir: &Path) -> Option<String> {
 /// major — and revalidation discards the lockfile and re-picks every range at
 /// newest. That is the reported defect this narrowing exists to remove, and it
 /// would survive one full install per project. A deferred gate re-check is
-/// recoverable with one flag; a whole-graph version bump landed in someone's
+/// recoverable with one `update`; a whole-graph version bump landed in someone's
 /// lockfile is not.
 ///
 /// The two arms differ in reachability, not in answer: `read_state` returning
@@ -3035,6 +3177,10 @@ fn hash_settings(project_dir: &Path, cli_flags: &[(String, String)]) -> String {
         }
         hasher.update(b"\x1e");
     }
+    for path in aube_manifest::workspace::included_files(project_dir) {
+        hasher.update(&std::fs::read(&path).unwrap_or_default());
+        hasher.update(b"\x1e");
+    }
     hasher.update(b"\0");
     // Raw `.npmrc` bytes. Resolved settings above only cover the
     // install-shape keys we read. A user swapping `registry=` or
@@ -3119,7 +3265,7 @@ fn hash_settings(project_dir: &Path, cli_flags: &[(String, String)]) -> String {
     // process that never parsed the flags (`ensure_installed`, `verify_deps`)
     // hashes exactly as it did before this existed.
     hasher.update(b"archsel=");
-    let selection = aube_util::engine_context().cli_supported_architectures;
+    let selection = &aube_util::engine_context().cli_supported_architectures;
     for (axis, values) in [
         ("os", &selection.os),
         ("cpu", &selection.cpu),
@@ -3264,9 +3410,9 @@ mod tests {
         WriteStateInput, WriteStateLayout, deferred_dep_builds_stale, empty_blake3_hash,
         fresh_state_file, gvs_nested_links_are_current, hash_file, hash_release_age_settings,
         hash_release_policy, hash_settings, install_state_file, links_outdated,
-        member_lockfiles_stale, new_workspace_member, outdated_links_lockfile, package_json_reads,
-        preview_list, read_hoisted_placements, read_or_migrate_fresh_state, read_state,
-        read_state_startup_snapshot, relative_path_or_original,
+        member_lockfiles_stale, names_a_registry, new_workspace_member, outdated_links_lockfile,
+        package_json_reads, preview_list, read_hoisted_placements, read_or_migrate_fresh_state,
+        read_state, read_state_startup_snapshot, relative_path_or_original,
         release_policy_changed_since_last_run, remove_state, state_dir, verify_install_layout,
         write_hoisted_placements, write_state,
     };
@@ -3400,6 +3546,7 @@ mod tests {
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
+            optional_engines: Some(BTreeMap::new()),
             local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
         };
@@ -3459,9 +3606,9 @@ mod tests {
     /// A tree linked before the peer pass from a format without peer contexts
     /// must be linked again, one in the shared store before the optional
     /// peer fallback, with or without a root lockfile, one from a bun.lock
-    /// that had no version of a project's own, and one whose lockfile names a
-    /// directory of a git repository; any other project-local tree from a
-    /// format that records peer contexts must not be.
+    /// that had no version of a project's own, one of projects that each have a
+    /// lockfile, and one whose lockfile names a directory of a git repository; any
+    /// other project-local tree from a format that records peer contexts must not be.
     #[cfg(unix)]
     #[test]
     fn a_tree_from_before_the_links_revision_is_outdated() {
@@ -3472,7 +3619,7 @@ mod tests {
                 .expect("a state from before the field");
         let member_lockfiles = BTreeMap::from([("packages/a".to_string(), String::new())]);
         let outdated = |kind, layout: &InstallLayoutState| {
-            links_outdated(&project_dir, kind, layout, &member_lockfiles)
+            links_outdated(&project_dir, kind, layout, || false, &member_lockfiles)
         };
         for kind in [
             LockfileKind::Yarn,
@@ -3485,9 +3632,9 @@ mod tests {
         assert!(!outdated(Some(LockfileKind::Pnpm), &layout));
         assert!(!outdated(None, &layout));
 
-        // Revision 5 changed only what is read for a git dependency in a
+        // Revision 7 changed only what is read for a git dependency in a
         // directory, which the project's lockfile or a member's own says.
-        layout.links_revision = 4;
+        layout.links_revision = 6;
         let own_lockfiles = ["packages/a/pnpm-lock.yaml", "pnpm-lock.yaml"];
         std::fs::create_dir_all(project_dir.join("packages/a")).expect("member should write");
         let lock = |path, specifier| {
@@ -3530,9 +3677,47 @@ mod tests {
             Some("the members' lockfiles")
         );
 
+        // Revision 5 concerns only a project that asks a named registry.
+        layout.links_revision = 4;
+        let kind = Some(LockfileKind::Pnpm);
+        assert!(!outdated(kind, &layout));
+        let asks = |layout: &InstallLayoutState| {
+            links_outdated(&project_dir, kind, layout, || true, &member_lockfiles)
+        };
+        assert!(asks(&layout));
+        // Revision 6 changed only trees of projects that each have a lockfile.
+        layout.links_revision = 5;
+        assert!(!outdated(kind, &layout));
+        let projects = temp_project_dir("links-revision-projects");
+        let settings = "packages: [packages/*]\nsharedWorkspaceLockfile: false\n";
+        std::fs::write(projects.join("pnpm-workspace.yaml"), settings)
+            .expect("settings should write");
+        let each_locked = |kind, layout: &InstallLayoutState| {
+            links_outdated(&projects, kind, layout, || false, &member_lockfiles)
+        };
+        assert!(each_locked(kind, &layout));
+        assert!(each_locked(None, &layout));
+
         layout.links_revision = LINKS_REVISION;
+        assert!(!asks(&layout));
         assert!(!outdated(Some(LockfileKind::Bun), &layout));
         assert!(!outdated(Some(LockfileKind::Pnpm), &layout));
+        assert!(!each_locked(None, &layout));
+    }
+
+    #[test]
+    fn a_pnpm_lockfile_names_a_registry_in_a_specifier_a_catalog_or_an_override() {
+        let registries = BTreeMap::from([("work".to_string(), "https://work.test/".to_string())]);
+        for (line, names) in [
+            ("        specifier: work:^1.0.0", true),
+            ("      specifier: 'work:tool@^1.0.0'", true),
+            ("  app>tool: work:^1.0.0", true),
+            ("        specifier: npm:work@^1.0.0", false),
+            ("        version: 1.0.0(work@1.0.0)", false),
+            ("  work: ^1.0.0", false),
+        ] {
+            assert_eq!(names_a_registry(line, &registries), names, "{line}");
+        }
     }
 
     /// If the link symlink itself is gone (not merely its target), the
@@ -3996,6 +4181,7 @@ mod tests {
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
+            optional_engines: Some(BTreeMap::new()),
             local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
         };
@@ -4055,6 +4241,7 @@ mod tests {
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
+            optional_engines: Some(BTreeMap::new()),
             local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
         };
@@ -4109,6 +4296,7 @@ mod tests {
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
+            optional_engines: Some(BTreeMap::new()),
             local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
         };
@@ -4428,6 +4616,7 @@ mod tests {
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
+            optional_engines: Some(BTreeMap::new()),
             local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
         };
@@ -4498,6 +4687,7 @@ mod tests {
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
+            optional_engines: Some(BTreeMap::new()),
             local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
         };
@@ -4583,6 +4773,7 @@ mod tests {
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
+            optional_engines: Some(BTreeMap::new()),
             local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
         };
@@ -4647,6 +4838,7 @@ mod tests {
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
+            optional_engines: Some(BTreeMap::new()),
             local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
         };
@@ -4855,6 +5047,7 @@ mod tests {
                     advisory_vetting_owed: false,
                     workspace_selection: None,
                     local_drift_accepted: false,
+                    optional_engines: Some(BTreeMap::new()),
                 },
             )
             .expect("state should write");
@@ -4969,6 +5162,7 @@ mod tests {
                 workspace_selection: None,
                 workspace_selection_recorded: true,
                 local_drift_accepted: false,
+                optional_engines: Some(BTreeMap::new()),
                 local_archive_integrity: Some(BTreeMap::new()),
                 git_prepare_forced: None,
             }

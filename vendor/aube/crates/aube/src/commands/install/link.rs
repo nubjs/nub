@@ -150,6 +150,52 @@ fn reusable_hoisted_placements(
     aube_linker::ReusableHoisted::new(unchanged, &placements)
 }
 
+/// What an install does with entries of `node_modules` it doesn't place. pnpm
+/// takes out what its last install put there and leaves the rest, such as a
+/// fixture the project has committed. npm and Yarn clear everything, and so does
+/// Bun at times.
+fn unlisted_entries(cwd: &std::path::Path, modules_dir_name: &str) -> aube_linker::Unlisted {
+    let ctx = aube_util::engine_context();
+    if !ctx.read_branded_pnpm_config && !ctx.read_manifest_root_config {
+        return aube_linker::Unlisted::Sweep;
+    }
+    /// What pnpm records about the tree it made.
+    #[derive(Default, serde::Deserialize)]
+    #[serde(rename_all = "camelCase", default)]
+    struct ModulesRecord {
+        node_linker: Option<String>,
+        hoisted_locations: Option<std::collections::BTreeMap<String, Vec<std::path::PathBuf>>>,
+    }
+    let modules = cwd.join(modules_dir_name);
+    let pnpm: ModulesRecord = std::fs::read_to_string(modules.join(".modules.yaml"))
+        .ok()
+        .and_then(|text| yaml_serde::from_str(&text).ok())
+        .unwrap_or_default();
+    let placements = crate::state::read_hoisted_placements(cwd, modules_dir_name);
+    // Where a package that another tool hoisted, or Nub before it recorded
+    // where, looks like a directory of the project's own.
+    let hoisted_by_another = [".package-lock.json", ".yarn-integrity", ".yarn-state.yml"]
+        .iter()
+        .any(|record| modules.join(record).exists());
+    let hoisted = pnpm.node_linker.as_deref() == Some("hoisted")
+        || matches!(
+            crate::state::read_state_layout_linker(cwd),
+            Some(crate::state::InstallLayoutMode::Hoisted)
+        );
+    let unrecorded = hoisted && placements.is_none() && pnpm.hoisted_locations.is_none();
+    if hoisted_by_another || unrecorded {
+        return aube_linker::Unlisted::Sweep;
+    }
+    let by_nub = placements.iter().flat_map(|placements| placements.iter());
+    let by_pnpm = pnpm.hoisted_locations.iter().flatten();
+    let placed = by_nub
+        .map(|(_, dir)| dir.to_path_buf())
+        .chain(by_pnpm.flat_map(|(_, dirs)| dirs.iter().map(|dir| cwd.join(dir))))
+        .map(|dir| aube_util::path::normalize_lexical(&dir))
+        .collect();
+    aube_linker::Unlisted::KeepOwn { placed }
+}
+
 pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPhaseOutput> {
     let LinkPhaseInput {
         cwd,
@@ -251,7 +297,8 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
             cwd,
             graph_for_link.packages.values(),
         ))
-        .with_disk_materialize(&dm_plan.names);
+        .with_disk_materialize(&dm_plan.names)
+        .with_unlisted(unlisted_entries(cwd, modules_dir_name));
     if shared_store {
         linker = linker
             .with_project_local_dep_paths(gvs::legacy_vite_project_local_closure(graph_for_link));

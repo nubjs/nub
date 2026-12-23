@@ -521,7 +521,7 @@ mod tests {
         };
         let snapshot = |name: &str| format!("  '{name}@11.20.0': {{}}\n\n");
         let env = format!(
-            "---\nlockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    packageManagerDependencies:\n{}{}\npackages:\n\n{}{}snapshots:\n\n{}{}---\n",
+            "---\nlockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    configDependencies: {{}}\n    packageManagerDependencies:\n{}{}\npackages:\n\n{}{}snapshots:\n\n{}{}---\n",
             entry("@pnpm/exe"),
             entry("pnpm"),
             record("@pnpm/exe"),

@@ -1,5 +1,6 @@
 use crate::Error;
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 /// Marks a directory that is being built or deleted. Nothing looks packages up
 /// under this prefix, so a tree that carries it may be incomplete.
@@ -250,6 +251,29 @@ pub(crate) enum EntryState {
     Stale,
 }
 
+/// What becomes of an entry at the top of a `node_modules` that the install
+/// doesn't place.
+#[derive(Debug, Clone, Default)]
+pub enum Unlisted {
+    /// It goes: an install put everything there.
+    #[default]
+    Sweep,
+    /// A file or directory may be the project's own, committed there, so it goes
+    /// only when an earlier hoisted install put it in `placed`. A link is always
+    /// an install's.
+    KeepOwn { placed: HashSet<PathBuf> },
+}
+
+impl Unlisted {
+    fn keeps(&self, entry: &std::fs::DirEntry) -> bool {
+        let Self::KeepOwn { placed } = self else {
+            return false;
+        };
+        let is_link = entry.file_type().is_ok_and(|kind| kind.is_symlink());
+        !is_link && !placed.contains(&entry.path())
+    }
+}
+
 /// Sweep stale entries out of a `node_modules/` directory while
 /// preserving everything in `preserve` (bare names like `lodash` and
 /// scope prefixes like `@babel`), dotfiles, and — if set — the
@@ -261,10 +285,11 @@ pub(crate) enum EntryState {
 /// the next install doesn't trip over a phantom scope tombstone.
 pub(crate) fn sweep_stale_top_level_entries(
     nm: &Path,
-    preserve: &std::collections::HashSet<&str>,
+    preserve: &HashSet<&str>,
     aube_dir_leaf: Option<&std::ffi::OsStr>,
+    unlisted: &Unlisted,
 ) {
-    let scope_prefixes: std::collections::HashSet<&str> = preserve
+    let scope_prefixes: HashSet<&str> = preserve
         .iter()
         .filter_map(|n| n.split_once('/').map(|(scope, _)| scope))
         .collect();
@@ -283,7 +308,12 @@ pub(crate) fn sweep_stale_top_level_entries(
         if preserve.contains(name_str.as_ref()) {
             continue;
         }
-        if scope_prefixes.contains(name_str.as_ref()) {
+        // Whose packages a scope holds shows only inside it. A scope that is a
+        // link leads out of `node_modules`, to files no install put there, so
+        // the link goes and nothing behind it.
+        let is_link = entry.file_type().is_ok_and(|kind| kind.is_symlink());
+        let looks_inside = name_str.starts_with('@') && !matches!(unlisted, Unlisted::Sweep);
+        if !is_link && (looks_inside || scope_prefixes.contains(name_str.as_ref())) {
             let scope_dir = entry.path();
             if let Ok(inner) = std::fs::read_dir(&scope_dir) {
                 for inner_entry in inner.flatten() {
@@ -295,7 +325,7 @@ pub(crate) fn sweep_stale_top_level_entries(
                         continue;
                     }
                     let full = format!("{name_str}/{inner_name}");
-                    if !preserve.contains(full.as_str()) {
+                    if !preserve.contains(full.as_str()) && !unlisted.keeps(&inner_entry) {
                         try_remove_entry(&inner_entry.path());
                     }
                 }
@@ -310,7 +340,9 @@ pub(crate) fn sweep_stale_top_level_entries(
             }
             continue;
         }
-        try_remove_entry(&entry.path());
+        if !unlisted.keeps(&entry) {
+            try_remove_entry(&entry.path());
+        }
     }
 }
 
@@ -500,11 +532,68 @@ mod tests {
             std::fs::create_dir_all(scope.join(name)).unwrap();
         }
 
-        sweep_stale_top_level_entries(dir.path(), &["@acme/kept"].into(), None);
+        sweep_stale_top_level_entries(dir.path(), &["@acme/kept"].into(), None, &Unlisted::Sweep);
 
         assert!(scope.join("kept").exists());
         assert!(scope.join(".kept-marker").exists());
         assert!(!scope.join("stale").exists());
+    }
+
+    #[test]
+    fn the_projects_own_files_outlive_a_sweep_that_keeps_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        for name in ["wanted", "own", "placed", "@acme/own", "@acme/placed"] {
+            std::fs::create_dir_all(at(name)).unwrap();
+        }
+        std::fs::write(at("own.js"), "").unwrap();
+        std::fs::create_dir(at("@gone")).unwrap();
+        for name in ["link", "@acme/link", "@gone/link"] {
+            crate::create_dir_link(&at("wanted"), &at(name)).unwrap();
+        }
+        let placed = ["placed", "@acme/placed"].map(at).into();
+
+        sweep_stale_top_level_entries(
+            dir.path(),
+            &["wanted"].into(),
+            None,
+            &Unlisted::KeepOwn { placed },
+        );
+
+        for name in ["wanted", "own", "own.js", "@acme/own"] {
+            assert!(at(name).exists(), "{name} should stay");
+        }
+        for name in ["placed", "link", "@acme/placed", "@acme/link", "@gone"] {
+            assert!(!at(name).exists(), "{name} should go");
+        }
+    }
+
+    #[test]
+    fn a_linked_scope_goes_and_what_it_leads_to_stays() {
+        for unlisted in [
+            Unlisted::Sweep,
+            Unlisted::KeepOwn {
+                placed: HashSet::new(),
+            },
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let outside = dir.path().join("packages");
+            std::fs::create_dir_all(outside.join("dir")).unwrap();
+            std::fs::write(outside.join("file"), "").unwrap();
+            crate::create_dir_link(&outside.join("dir"), &outside.join("link")).unwrap();
+            let nm = dir.path().join("node_modules");
+            std::fs::create_dir(&nm).unwrap();
+            for scope in ["@wanted", "@other"] {
+                crate::create_dir_link(&outside, &nm.join(scope)).unwrap();
+            }
+
+            sweep_stale_top_level_entries(&nm, &["@wanted/lib"].into(), None, &unlisted);
+
+            assert_eq!(std::fs::read_dir(&nm).unwrap().count(), 0, "{unlisted:?}");
+            for name in ["dir", "file", "link"] {
+                assert!(outside.join(name).exists(), "{unlisted:?}: {name}");
+            }
+        }
     }
 
     #[test]
