@@ -313,7 +313,7 @@ fn walk(
     }
     stack.push(Frame {
         name: pkg.name.clone(),
-        version: pkg.version.clone(),
+        version: pkg.version_label(importer).into_owned(),
         dep_path: dep_path.to_string(),
     });
 

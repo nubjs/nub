@@ -653,6 +653,14 @@ async fn collect_rows(
                     || aube_resolver::is_non_registry_specifier(spec)
             })
         })
+        // A plain range can lead to a folder too, by a workspace link or an override.
+        // Its name may be private, and the registry has no newer version of a folder.
+        .filter(|d| {
+            graph
+                .get_package(&d.dep_path)
+                .and_then(|pkg| pkg.local_source.as_ref()?.path())
+                .is_none()
+        })
         .collect();
     if roots.is_empty() {
         return Ok((Vec::new(), false));
