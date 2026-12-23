@@ -2,7 +2,7 @@ use crate::commands::locked_versions::{LockedGate, LockedPolicy};
 use crate::progress::InstallProgress;
 use aube_lockfile::{DriftStatus, LocalSource, LockfileGraph, LockfileKind, UnlinkedMember};
 use aube_registry::RegistryPackage;
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
@@ -417,7 +417,7 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
             lo_write_kind,
             rewrite_lockfile,
         )
-        .into_diagnostic()
+        .map_err(miette::Report::new)
         .wrap_err("failed to write lockfile")?;
         tracing::debug!(
             "--lockfile-only: wrote {}",
@@ -1657,7 +1657,7 @@ pub async fn backfill_imported_graph(
     project_dir: &Path,
 ) -> miette::Result<()> {
     let manifest = aube_manifest::PackageJson::from_path(&project_dir.join("package.json"))
-        .into_diagnostic()?;
+        .map_err(miette::Report::new)?;
     if kind != LockfileKind::Yarn
         && let DriftStatus::Stale { reason } = graph.check_required_entries(kind)
     {
@@ -1667,7 +1667,7 @@ pub async fn backfill_imported_graph(
     let holes = if kind == LockfileKind::Yarn {
         graph.edges_without_entry()
     } else {
-        graph.required_edges_without_entry(target, |_, _| true)
+        graph.required_edges_without_entry(false, |_, _| true)
     };
     // The project's lockfile can still be the old one, so the target says how to resolve.
     fill_missing_entries(graph, kind, holes, &manifest, || {
@@ -1715,7 +1715,7 @@ pub fn record_overrides(
         Some((importer.clone(), own))
     });
     let projects: Vec<_> = importers.collect();
-    let manifest = read(project_dir).into_diagnostic()?;
+    let manifest = read(project_dir).map_err(miette::Report::new)?;
     let catalogs = crate::commands::discover_catalogs(project_dir)?;
     let unmet = crate::commands::build_resolver(project_dir, &manifest, catalogs, None, target)?
         .record_overrides(graph, target, &projects);

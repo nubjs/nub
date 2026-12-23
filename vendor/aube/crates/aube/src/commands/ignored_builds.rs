@@ -14,7 +14,7 @@
 //! project lock (the install-state read may lazily migrate its own
 //! on-disk format, an internal, idempotent housekeeping write).
 
-use miette::{Context, IntoDiagnostic};
+use miette::Context;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const AFTER_LONG_HELP: &str = "\
@@ -170,7 +170,7 @@ pub(super) fn approvals_dir(project_dir: &std::path::Path) -> std::path::PathBuf
 fn build_policy(approvals_dir: &std::path::Path) -> miette::Result<aube_scripts::BuildPolicy> {
     let manifest = super::load_manifest_or_default(approvals_dir)?;
     let workspace = aube_manifest::WorkspaceConfig::load(approvals_dir)
-        .into_diagnostic()
+        .map_err(miette::Report::new)
         .wrap_err("failed to load workspace config")?;
     let (manifests, allow_all) = super::with_settings_ctx(approvals_dir, |ctx| {
         Ok::<_, miette::Report>((

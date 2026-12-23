@@ -653,7 +653,8 @@ impl LockfileGraph {
     /// too (measured on npm 10.8, 10.9 and 11.21). Real lockfiles carry such holes:
     /// usebruno/bruno's has no `csstype` for a member's `@types/react`.
     pub fn check_required_entries(&self, kind: LockfileKind) -> DriftStatus {
-        let missing = self.required_edges_without_entry(kind, |_, _| true);
+        let from_root = matches!(kind, LockfileKind::Npm | LockfileKind::NpmShrinkwrap);
+        let missing = self.required_edges_without_entry(from_root, |_, _| true);
         match missing.first() {
             Some((dep_path, name, tail)) => DriftStatus::Stale {
                 reason: format!(
@@ -665,21 +666,18 @@ impl LockfileGraph {
         }
     }
 
-    /// The edges [`Self::check_required_entries`] objects to, as
-    /// [`Self::edges_without_entry`] has them. `has_entry` can turn down an edge that
+    /// The required edges that name no package, as [`Self::edges_without_entry`] has
+    /// them, below the root alone if `from_root`. `has_entry` can turn down an edge that
     /// does lead to a package.
     pub fn required_edges_without_entry(
         &self,
-        kind: LockfileKind,
+        from_root: bool,
         has_entry: impl Fn(&str, &str) -> bool,
     ) -> Vec<(String, String, String)> {
         let mut queue: Vec<&str> = self
             .importers
             .iter()
-            .filter(|(path, _)| {
-                !matches!(kind, LockfileKind::Npm | LockfileKind::NpmShrinkwrap)
-                    || path.as_str() == "."
-            })
+            .filter(|(path, _)| !from_root || path.as_str() == ".")
             .flat_map(|(_, deps)| deps)
             .filter(|dep| dep.dep_type != DepType::Optional)
             .filter_map(|dep| self.packages.get_key_value(&dep.dep_path))

@@ -894,7 +894,7 @@ async fn write_fix_lockfile_update(
     let mut projects = vec![(".".to_string(), manifest.clone())];
     if graph.importers.len() > 1 {
         let members = aube_workspace::find_workspace_packages(cwd)
-            .into_diagnostic()
+            .map_err(miette::Report::new)
             .wrap_err("failed to discover workspace packages")?;
         projects.extend(super::member_manifests(cwd, &members)?.0);
     }

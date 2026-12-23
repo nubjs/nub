@@ -1536,7 +1536,7 @@ async fn run_install_command(
     let cwd = crate::dirs::workspace_or_project_root()?;
     let files = commands::FileSources::load(&cwd);
     let raw_ws = aube_manifest::workspace::load_raw(&cwd)
-        .into_diagnostic()
+        .map_err(miette::Report::new)
         .wrap_err("failed to load workspace config")?;
     let env = aube_settings::values::capture_env();
     let cli_flags = args.to_cli_flag_bag(global_frozen, global_gvs);

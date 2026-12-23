@@ -1219,7 +1219,7 @@ fn import_to_pnpm_lock(force: bool) -> miette::Result<String> {
     }
 
     super::backfill_imported_graph(&mut graph, kind, LockfileKind::Pnpm, &root)
-        .map_err(|e| miette!("{e:#}"))?;
+        .map_err(|e| present::carried(e).unwrap_or_else(|e| miette!("{e:#}")))?;
 
     // install skips its own peer pass for a pnpm incumbent, assuming a pnpm-lock
     // is already peer-resolved — so a suffix-less source (npm / yarn / bun) has to be

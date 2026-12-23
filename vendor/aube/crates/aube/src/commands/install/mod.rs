@@ -128,7 +128,7 @@ async fn sync_with_manifests(
         sync_package_manager_pin(lockfile_dir, network_mode).await;
     } else if bun_project_trusts(kind, graph, manifests) {
         aube_lockfile::sync_trusted_dependencies(lockfile_dir, manifest)
-            .into_diagnostic()
+            .map_err(miette::Report::new)
             .wrap_err("failed to write lockfile")?;
     }
     Ok(())
@@ -915,7 +915,7 @@ async fn run_inner(
     // views together once the warm path has been ruled out, then use the same
     // raw map for all remaining setting resolution.
     let (ws_config_shared, raw_workspace) = aube_manifest::workspace::load_both(&cwd)
-        .into_diagnostic()
+        .map_err(miette::Report::new)
         .wrap_err("failed to load workspace config")?;
     let settings_ctx = files.ctx(&raw_workspace, &opts.env_snapshot, &opts.cli_flags);
 
@@ -3475,7 +3475,7 @@ async fn run_inner(
                                 write_kind,
                                 false,
                             )
-                            .into_diagnostic()
+                            .map_err(miette::Report::new)
                             .wrap_err("failed to write lockfile with computed integrity")?;
                         } else {
                             write_per_project_lockfiles(

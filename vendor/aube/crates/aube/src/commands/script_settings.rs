@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use aube_util::CheckoutSettings;
-use miette::{Context, IntoDiagnostic};
+use miette::Context;
 
 use super::FileSources;
 
@@ -276,7 +276,7 @@ pub(crate) fn configure_script_settings_for_cwd(
     let files = FileSources::load(cwd);
     let root = crate::dirs::find_workspace_yaml_root(cwd);
     let (_, raw_workspace) = aube_manifest::workspace::load_both(root.as_deref().unwrap_or(cwd))
-        .into_diagnostic()
+        .map_err(miette::Report::new)
         .wrap_err("failed to load workspace config")?;
     let env_snapshot = aube_settings::values::capture_env();
     let ctx = files.ctx(&raw_workspace, &env_snapshot, &[]);

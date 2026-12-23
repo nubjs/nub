@@ -542,7 +542,7 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
             {
                 tracing::debug!("failed to clean up GVS project registration: {cleanup_error}");
             }
-            return Err(error).into_diagnostic().wrap_err(context);
+            return Err(miette::Report::new(error)).wrap_err(context);
         }
     };
     if linker.uses_global_virtual_store() {

@@ -5,7 +5,7 @@ use std::sync::{OnceLock, RwLock};
 use aube_registry::RegistryPackage;
 use aube_registry::client::RegistryClient;
 use aube_registry::config::NpmConfig;
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 
 use super::{CatalogMap, config, install};
 
@@ -291,7 +291,7 @@ pub(crate) fn open_store_with_ctx(
     let store = open_store_for_maintenance_with_ctx(cwd, ctx)?;
     store
         .prepare_for_write()
-        .into_diagnostic()
+        .map_err(miette::Report::new)
         .wrap_err("failed to prepare store for writing")?;
     Ok(store)
 }

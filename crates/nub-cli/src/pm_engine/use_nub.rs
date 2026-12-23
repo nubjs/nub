@@ -37,6 +37,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 
+use super::present;
 use super::use_align::{Alignment, FilesBefore, NUB_LOCKFILE};
 
 /// Yaml/settings keys whose post-migration home is `.npmrc`, per the audit
@@ -816,8 +817,7 @@ pub(crate) fn read_workspace_yaml(root: &Path) -> Result<Option<Map<String, Valu
     if !path.is_file() {
         return Ok(None);
     }
-    let settings =
-        aube_manifest::workspace::read_workspace_yaml(&path).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let settings = aube_manifest::workspace::read_workspace_yaml(&path).map_err(present::carry)?;
     let json = serde_json::to_value(settings)
         .map_err(|e| anyhow::anyhow!("converting {}: {e}", path.display()))?;
     Ok(Some(json.as_object().cloned().unwrap_or_default()))
@@ -887,7 +887,8 @@ pub(crate) fn remove_yarnrc_catalogs(root: &Path, home: &str) -> Result<()> {
         settings.remove("catalogs");
         Ok(())
     })
-    .map_err(|e| anyhow::anyhow!("editing {}: {e}", path.display()))?;
+    .map_err(present::carry)
+    .with_context(|| format!("editing {}", path.display()))?;
     println!("  .yarnrc.yml: catalogs moved to {home}");
     Ok(())
 }
@@ -991,7 +992,8 @@ impl WorkspaceMove {
             });
             Ok(())
         })
-        .map_err(|e| anyhow::anyhow!("editing {}: {e}", path.display()))?;
+        .map_err(present::carry)
+        .with_context(|| format!("editing {}", path.display()))?;
         println!(
             "  pnpm-workspace.yaml: kept, though {target} doesn't read {}",
             self.left.join(", ")
@@ -1463,7 +1465,7 @@ pub(crate) fn regenerate_workspace_yaml(root: &Path) -> Result<Vec<String>> {
         settings.extend(changed);
         Ok(())
     })
-    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    .map_err(present::carry)?;
 
     nub_core::pm::resolve::edit_root_manifest(root, |obj| {
         // Only what moved leaves `workspaces`. A key the yaml did not take, such

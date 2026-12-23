@@ -64,6 +64,6 @@ fn main() -> Result<()> {
     // filter when set. See pm_engine::log.
     pm_engine::log::init();
 
-    let exit_code = cli::run()?;
+    let exit_code = cli::run().or_else(pm_engine::present::emit_error)?;
     nub_core::node::spawn::exit(exit_code)
 }

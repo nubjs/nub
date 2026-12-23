@@ -1,6 +1,6 @@
 use crate::commands::workspace_importer_path;
 use aube_lockfile::{ParseOptions, ProjectFold};
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -24,7 +24,7 @@ pub(super) fn discover_workspace_plan(
     workspace_filter: &aube_workspace::selector::EffectiveFilter,
 ) -> miette::Result<WorkspaceInstallPlan> {
     let workspace_packages = aube_workspace::find_workspace_packages(cwd)
-        .into_diagnostic()
+        .map_err(miette::Report::new)
         .wrap_err("failed to discover workspace packages")?;
     let recursive_install = aube_settings::resolved::recursive_install(settings_ctx);
     let has_workspace = !workspace_packages.is_empty();
@@ -760,7 +760,7 @@ pub fn projects_missing_from(
     root: &Path,
     graph: &aube_lockfile::LockfileGraph,
 ) -> miette::Result<Vec<PathBuf>> {
-    let projects = aube_workspace::find_workspace_packages(root).into_diagnostic()?;
+    let projects = aube_workspace::find_workspace_packages(root).map_err(miette::Report::new)?;
     let mut missing = Vec::new();
     for dir in projects {
         let importer = crate::commands::workspace_importer_path(root, &dir)?;
@@ -782,8 +782,8 @@ pub fn fold_project_lockfile(
     graph: &mut aube_lockfile::LockfileGraph,
 ) -> miette::Result<()> {
     let importer = crate::commands::workspace_importer_path(root, dir)?;
-    let manifest =
-        aube_manifest::PackageJson::from_path(&dir.join("package.json")).into_diagnostic()?;
+    let manifest = aube_manifest::PackageJson::from_path(&dir.join("package.json"))
+        .map_err(miette::Report::new)?;
     let mut project = parse_member_lockfile(root, &importer, &manifest)
         .map_err(miette::Report::new)
         .wrap_err_with(|| format!("failed to read the lockfile of {importer}"))?;
@@ -1011,7 +1011,6 @@ pub(super) fn write_per_project_lockfiles_with(
     write_selection: Option<&std::collections::BTreeSet<String>>,
     rewrite: bool,
 ) -> miette::Result<()> {
-    use miette::IntoDiagnostic;
     let write = if rewrite {
         aube_lockfile::rewrite_lockfile_as
     } else {
@@ -1066,7 +1065,7 @@ pub(super) fn write_per_project_lockfiles_with(
         let write_kind =
             aube_lockfile::detect_existing_lockfile_kind(&pkg_dir).unwrap_or(fallback_kind);
         let written = write(&pkg_dir, &subset, pkg_manifest, write_kind)
-            .into_diagnostic()
+            .map_err(miette::Report::new)
             .wrap_err_with(|| format!("failed to write per-project lockfile at {importer_path}"))?;
         tracing::debug!(
             "sharedWorkspaceLockfile=false: wrote {} for importer {importer_path}",
@@ -1084,7 +1083,8 @@ pub(super) fn write_per_project_lockfiles_with(
 pub fn import_destinations(root: &Path) -> miette::Result<Vec<PathBuf>> {
     let mut dirs = vec![root.to_path_buf()];
     if per_project_lockfile_root(root).is_some_and(|workspace| workspace == root) {
-        let projects = aube_workspace::find_workspace_packages(root).into_diagnostic()?;
+        let projects =
+            aube_workspace::find_workspace_packages(root).map_err(miette::Report::new)?;
         dirs.extend(projects.into_iter().filter(|dir| dir != root));
     }
     Ok(dirs)
@@ -1100,7 +1100,7 @@ pub fn write_imported_lockfile(
 ) -> miette::Result<usize> {
     let write = |dir: &Path, graph: &_, manifest: &_| {
         aube_lockfile::write_lockfile_as(dir, graph, manifest, kind)
-            .into_diagnostic()
+            .map_err(miette::Report::new)
             .wrap_err_with(|| format!("failed to write {}", dir.join(kind.filename()).display()))
     };
     let manifests = destinations

@@ -12,7 +12,7 @@
 use super::{install, member_manifests};
 use aube_lockfile::{LocalSource, LockfileKind};
 use aube_registry::NetworkMode;
-use miette::{Context, IntoDiagnostic, miette};
+use miette::{Context, miette};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, usage_rs::Args)]
@@ -47,7 +47,7 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
     // missing workspace importers, diff would be wrong, and the subsequent
     // `install::run` would see drift and silently re-resolve on top.
     let workspace_packages = aube_workspace::find_workspace_packages(&cwd)
-        .into_diagnostic()
+        .map_err(miette::Report::new)
         .wrap_err("failed to discover workspace packages")?;
 
     let mut manifests: Vec<(String, aube_manifest::PackageJson)> =

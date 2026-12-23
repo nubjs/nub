@@ -307,7 +307,7 @@ fn prune(cwd: &Path, args: &PruneArgs, selected: Option<&BTreeSet<String>>) -> m
 
     if super::with_settings_ctx(cwd, super::install::resolve_catalog_prune) {
         let members = aube_workspace::find_workspace_packages(cwd)
-            .into_diagnostic()
+            .map_err(miette::Report::new)
             .wrap_err("failed to discover workspace packages")?;
         let mut manifests = vec![(".".to_string(), manifest)];
         manifests.extend(super::member_manifests(cwd, &members)?.0);

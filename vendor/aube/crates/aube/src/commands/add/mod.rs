@@ -675,7 +675,7 @@ pub async fn run(
         // YAML) instead of silently letting `add` proceed against what
         // might actually be a workspace root.
         let ws = aube_manifest::WorkspaceConfig::load(&cwd)
-            .into_diagnostic()
+            .map_err(miette::Report::new)
             .wrap_err("failed to read workspace config")?;
         let yaml_has_packages = !ws.packages.is_empty();
         // `package.json` read errors fall through intentionally: the

@@ -995,7 +995,7 @@ fn apply_workspace_spec_to_manifest(
         .or_else(|| crate::dirs::find_workspace_root(cwd))
         .unwrap_or_else(|| cwd.to_path_buf());
     let workspace_pkg_dirs = aube_workspace::find_workspace_packages(&workspace_root)
-        .into_diagnostic()
+        .map_err(miette::Report::new)
         .wrap_err("failed to discover workspace packages")?;
 
     // Match by the `name` field in each workspace package's manifest,
@@ -1098,7 +1098,7 @@ fn locked_versions(
             crate::commands::with_settings_ctx_and_cli(&dir, setting_overrides, |ctx| {
                 crate::commands::install::resolve_active_lockfile_dir(&dir, &manifest, ctx)
             })?;
-        aube_lockfile::parse_lockfile(&lockfile_dir, &manifest).into_diagnostic()
+        aube_lockfile::parse_lockfile(&lockfile_dir, &manifest).map_err(miette::Report::new)
     });
     let mut versions = BTreeMap::<RegistryPackage, Vec<String>>::new();
     for locked in graph.iter().flat_map(|graph| graph.packages.values()) {
