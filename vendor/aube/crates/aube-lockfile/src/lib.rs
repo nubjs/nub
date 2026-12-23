@@ -1282,6 +1282,14 @@ mod locked_package_tests {
             ("git@h.example:o/r.git", "git+ssh://git@h.example/o/r.git"),
             ("git@H.example:@O/r", "git+ssh://git@h.example/@O/r"),
             (
+                "git@h.example:/srv/r.git",
+                "git+ssh://git@h.example/srv/r.git",
+            ),
+            (
+                "ssh://git@h.example/srv/r.git",
+                "git+ssh://git@h.example/srv/r.git",
+            ),
+            (
                 "ssh://git@[2001:DB8::1]:2222/O/r",
                 "git+ssh://git@[2001:db8::1]:2222/O/r",
             ),

@@ -602,13 +602,19 @@ fn pnpm_git_url(url: &str) -> String {
 }
 
 /// `url` with its host in lower case: host names don't differ by case, and the
-/// rest of a URL can.
-fn with_lowercase_host(url: &str) -> String {
+/// rest of a URL can. An absolute path on an SSH server gets one slash, since
+/// `host:/srv/dep` as a URL is `host//srv/dep`.
+fn normalized_address(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
         return url.to_string();
     };
     let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
     let (login, host) = split_login(authority);
+    let path = if scheme.ends_with("ssh") {
+        Cow::Owned(path.replace("//", "/"))
+    } else {
+        Cow::Borrowed(path)
+    };
     format!("{scheme}://{login}{}{path}", host.to_ascii_lowercase())
 }
 
@@ -631,9 +637,9 @@ pub fn git_source_identity(source: &str) -> Option<String> {
     let bare = address.strip_prefix("git+").unwrap_or(address);
     // SSH serves nothing but git, so these need no `git+` or `.git` to tell.
     let source = if bare.starts_with("ssh://") || scp_as_ssh_url(bare).is_some() {
-        with_lowercase_host(&pnpm_git_url(bare)) + pin
+        normalized_address(&pnpm_git_url(bare)) + pin
     } else {
-        with_lowercase_host(address) + pin
+        normalized_address(address) + pin
     };
     let (url, commit, folder) = match parse_hosted_git_tarball(&source) {
         Some((hosted, commit)) => (hosted.https_url(), Some(commit), None),
