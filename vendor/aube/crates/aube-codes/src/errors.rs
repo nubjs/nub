@@ -128,6 +128,7 @@ pub const ERR_AUBE_CONFLICTING_BUILD_FLAGS: &str = "ERR_AUBE_CONFLICTING_BUILD_F
 #[rustfmt::skip] pub const ERR_AUBE_OVERRIDING_IGNORED_BUILT_DEPENDENCIES: &str = "ERR_AUBE_OVERRIDING_IGNORED_BUILT_DEPENDENCIES";
 pub const ERR_AUBE_ACCESS_INVALID_ARGUMENT: &str = "ERR_AUBE_ACCESS_INVALID_ARGUMENT";
 pub const ERR_AUBE_PUBLISH_SOURCE_NOT_FOUND: &str = "ERR_AUBE_PUBLISH_SOURCE_NOT_FOUND";
+pub const ERR_AUBE_INVALID_PUBLISH_DIRECTORY: &str = "ERR_AUBE_INVALID_PUBLISH_DIRECTORY";
 pub const ERR_AUBE_SHIM_CREATE_FAILED: &str = "ERR_AUBE_SHIM_CREATE_FAILED";
 pub const ERR_AUBE_SHIM_EXEC_FAILED: &str = "ERR_AUBE_SHIM_EXEC_FAILED";
 
@@ -761,6 +762,12 @@ pub const ALL: &[CodeMeta] = &[
         name: ERR_AUBE_PUBLISH_SOURCE_NOT_FOUND,
         category: category::ENGINE_CLI,
         description: "`aube publish` was given a package directory or tarball path that doesn't exist.",
+        exit_code: None,
+    },
+    CodeMeta {
+        name: ERR_AUBE_INVALID_PUBLISH_DIRECTORY,
+        category: category::ENGINE_CLI,
+        description: "`publishConfig.directory` is an absolute path. It is read from the project's own directory.",
         exit_code: None,
     },
     CodeMeta {

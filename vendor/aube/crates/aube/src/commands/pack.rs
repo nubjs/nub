@@ -180,12 +180,23 @@ pub(crate) async fn run_pack_lifecycle_post(
 /// project's own, whose scripts build it.
 pub(crate) fn packed_dir(project_dir: &Path) -> miette::Result<PathBuf> {
     let manifest = read_root_manifest(project_dir)?;
-    Ok(match manifest.publish_directory() {
-        Some(directory) if aube_util::engine_context().read_branded_pnpm_config => {
-            aube_util::path::normalize_lexical(&project_dir.join(directory))
-        }
-        _ => project_dir.to_path_buf(),
-    })
+    let directory = manifest
+        .publish_directory()
+        .filter(|_| aube_util::engine_context().read_branded_pnpm_config);
+    let Some(directory) = directory else {
+        return Ok(project_dir.to_path_buf());
+    };
+    if Path::new(directory).has_root() {
+        return Err(miette!(
+            code = aube_codes::errors::ERR_AUBE_INVALID_PUBLISH_DIRECTORY,
+            help = "write it from the directory of the package.json, as in \"dist\"",
+            "`publishConfig.directory` in {} is an absolute path: {directory}",
+            project_dir.join("package.json").display(),
+        ));
+    }
+    Ok(aube_util::path::normalize_lexical(
+        &project_dir.join(directory),
+    ))
 }
 
 /// The `package.json` in [`packed_dir`], which is the one that is published. Where it
