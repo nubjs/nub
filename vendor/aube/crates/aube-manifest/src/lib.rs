@@ -1,8 +1,10 @@
 pub mod dev_engines;
 pub mod workspace;
+mod yaml_value;
 
 pub use dev_engines::{DevEngineDependency, DevEngines, Engines, OnFail, dev_engines_tolerant};
 pub use workspace::{JailBuildPermission, WorkspaceConfig};
+pub use yaml_value::to_yaml_value;
 
 use aube_util::overrides::OverrideMap;
 use serde::{Deserialize, Deserializer, Serialize};
