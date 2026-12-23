@@ -11078,6 +11078,11 @@ fn run_pm_use(name: &str, spec: &str, cwd: &Path) -> Result<i32> {
     crate::pm_engine::engine_brand_preflight();
     let mut alignment = Alignment::plan(&root, name, berry)?;
     let from_bun = aube_util::engine_context().read_bun_config;
+    let from_pnpm = aube_util::engine_context().read_branded_pnpm_config && name != "pnpm";
+    let workspace = match from_pnpm {
+        true => crate::pm_engine::use_nub::WorkspaceMove::plan(&root, name)?,
+        false => None,
+    };
 
     let (version, write) = resolve_provision_declare(name, spec, cwd, true, berry, |pm| {
         // A tag with no major (`yarn@berry`) can land on Yarn 2+: plan again
@@ -11098,6 +11103,9 @@ fn run_pm_use(name: &str, spec: &str, cwd: &Path) -> Result<i32> {
             "  package.json: devEngines.packageManager = {{ name: \"{name}\", version: \"{range}\", onFail: \"warn\" }}"
         );
     }
+    if let Some(workspace) = &workspace {
+        workspace.write_manifest(&root)?;
+    }
     if alignment.converts_from().is_some() {
         // The engine's writers read project state, under the package manager the
         // pin names now.
@@ -11107,6 +11115,15 @@ fn run_pm_use(name: &str, spec: &str, cwd: &Path) -> Result<i32> {
     let catalogs =
         name == "bun" && crate::pm_engine::use_nub::add_yarnrc_catalogs_to_manifest(&root, true)?;
     alignment.apply(&root, name)?;
+    if let Some(workspace) = workspace {
+        if name == "yarn" && resolve::yarn_range_major(&version).is_some_and(|major| major < 2) {
+            for warning in workspace.yarn_1_warnings(&root)? {
+                eprintln!("nub: {warning}");
+            }
+        }
+        workspace.clear_yaml(&root, name)?;
+    }
+
     if catalogs {
         crate::pm_engine::use_nub::remove_yarnrc_catalogs(&root)?;
         println!("  .yarnrc.yml: catalogs moved to package.json#workspaces");

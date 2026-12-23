@@ -113,7 +113,15 @@ pub fn find_workspace_packages_with_options(
     project_dir: &Path,
     options: WorkspaceDiscoveryOptions,
 ) -> Result<Vec<PathBuf>, Error> {
-    let patterns = workspace_patterns(project_dir)?;
+    packages_matching(project_dir, &workspace_patterns(project_dir)?, options)
+}
+
+/// Discover the packages `patterns` name, whether or not a workspace lists them.
+pub fn packages_matching(
+    project_dir: &Path,
+    patterns: &[String],
+    options: WorkspaceDiscoveryOptions,
+) -> Result<Vec<PathBuf>, Error> {
     if patterns.is_empty() {
         return Ok(vec![]);
     }
@@ -129,7 +137,7 @@ pub fn find_workspace_packages_with_options(
         .transpose()?;
     let mut negations = Vec::new();
     let mut positives = Vec::new();
-    for raw in &patterns {
+    for raw in patterns {
         for pattern in member_patterns(raw) {
             validate_workspace_pattern(&definition_path, &pattern.written, options.boundary)?;
             if pattern.negated {
@@ -259,12 +267,22 @@ struct MemberPattern {
     glob: PathGlob,
 }
 
+/// Whether a member pattern takes packages out: `!(a|b)` opens an extended glob, and
+/// is no negation.
+fn excludes(pattern: &str) -> bool {
+    pattern.starts_with('!') && !pattern.starts_with("!(")
+}
+
+/// The member patterns Yarn 1 goes by. It reads no exclusion: the packages that one
+/// takes out for every other package manager are projects to it.
+pub fn yarn_1_patterns(patterns: &[String]) -> Vec<String> {
+    let kept = patterns.iter().filter(|pattern| !excludes(pattern));
+    kept.cloned().collect()
+}
+
 fn member_patterns(raw: &str) -> impl Iterator<Item = MemberPattern> {
-    // `!(a|b)` opens an extended glob, not a negation.
-    let (negated, pattern) = match raw.strip_prefix('!') {
-        Some(rest) if !rest.starts_with('(') => (true, rest),
-        _ => (false, raw),
-    };
+    let negated = excludes(raw);
+    let pattern = &raw[usize::from(negated)..];
     // npm reads `packages\*` as `packages/*`, on every system. pnpm names no
     // member by it, which no workspace can mean. Both read `[!a]` as `[^a]`,
     // which a `--filter` does not.
@@ -390,7 +408,7 @@ fn walk_members(
 
 /// `dir` as written from `project_dir`, `/`-separated: `packages/app`, or
 /// `../sibling` for a member a parent-relative pattern reaches.
-fn relative_key(dir: &Path, project_dir: &Path) -> String {
+pub fn relative_key(dir: &Path, project_dir: &Path) -> String {
     pathdiff::diff_paths(dir, project_dir)
         .unwrap_or_else(|| dir.to_path_buf())
         .to_string_lossy()
@@ -456,11 +474,11 @@ fn package_json_workspace_patterns(project_dir: &Path) -> Result<Vec<String>, Er
             Error::Parse(p, e)
         }
     })?;
-    Ok(pkg
-        .workspaces
-        .as_ref()
-        .map(|w| w.patterns().to_vec())
-        .unwrap_or_default())
+    let patterns = pkg.workspaces.as_ref().map_or(&[][..], |w| w.patterns());
+    Ok(match aube_util::engine_context().yarn_is_classic {
+        true => yarn_1_patterns(patterns),
+        false => patterns.to_vec(),
+    })
 }
 
 #[derive(Debug, thiserror::Error, miette::Diagnostic)]

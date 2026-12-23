@@ -629,62 +629,7 @@ pub(crate) fn apply_manifest_edits(
 
     write_nub_identity_fields(obj, exact_pin, range_version);
 
-    // workspaces: array vs object form.
-    let has_catalogs = m.catalog.is_some() || m.catalogs.is_some();
-    if m.packages.is_some() || has_catalogs {
-        let existing = obj.get("workspaces").cloned();
-        if let Some(prev) = &existing {
-            let prev_packages = match prev {
-                Value::Array(_) => Some(prev.clone()),
-                Value::Object(o) => o.get("packages").cloned(),
-                _ => None,
-            };
-            if let (Some(prev_p), Some(new_p)) = (&prev_packages, &m.packages)
-                && prev_p != new_p
-            {
-                notes.push(
-                    "workspaces: pnpm-workspace.yaml packages replaced a differing \
-                     package.json#workspaces value (the yaml was authoritative under pnpm)"
-                        .into(),
-                );
-            }
-        }
-        let packages = m.packages.clone().or_else(|| {
-            existing.as_ref().and_then(|prev| match prev {
-                Value::Array(_) => Some(prev.clone()),
-                Value::Object(o) => o.get("packages").cloned(),
-                _ => None,
-            })
-        });
-        // An existing object form is the base, so the keys the yaml does not
-        // carry survive: a bun-style `catalog` the yaml lacks, yarn's
-        // `nohoist`. Only the keys the yaml supplies are replaced.
-        let mut ws = match existing {
-            Some(Value::Object(o)) => o,
-            _ => Map::new(),
-        };
-        if let Some(p) = packages {
-            ws.insert("packages".into(), p);
-        }
-        for (key, new) in [("catalog", &m.catalog), ("catalogs", &m.catalogs)] {
-            let Some(new) = new else { continue };
-            if ws.get(key).is_some_and(|prev| prev != new) {
-                notes.push(format!(
-                    "workspaces.{key}: pnpm-workspace.yaml value replaced a differing \
-                     package.json#workspaces.{key} value (the yaml was authoritative under pnpm)"
-                ));
-            }
-            ws.insert(key.into(), new.clone());
-        }
-        // Membership alone keeps the plain array form.
-        let value = if ws.keys().all(|key| key == "packages") {
-            ws.remove("packages")
-                .unwrap_or_else(|| Value::Array(vec![]))
-        } else {
-            Value::Object(ws)
-        };
-        obj.insert("workspaces".into(), value);
-    }
+    set_workspaces(obj, m, &mut notes);
 
     for (key, entries) in [
         ("overrides", &m.overrides),
@@ -715,6 +660,47 @@ pub(crate) fn apply_manifest_edits(
     }
     obj.remove("pnpm");
     notes
+}
+
+/// Write `m`'s projects and catalogs to `workspaces`: a plain array where only
+/// the projects are listed, else the object form.
+fn set_workspaces(obj: &mut Map<String, Value>, m: &YamlMigration, notes: &mut Vec<String>) {
+    let has_catalogs = m.catalog.is_some() || m.catalogs.is_some();
+    if m.packages.is_none() && !has_catalogs {
+        return;
+    }
+    // What is there is the base, so the keys the yaml does not carry survive: a
+    // bun-style `catalog` the yaml lacks, yarn's `nohoist`. Only the keys the yaml
+    // supplies are replaced.
+    let mut ws = take_workspaces(obj);
+    if let Some(packages) = &m.packages
+        && let Some(prev) = ws.insert("packages".into(), packages.clone())
+        && prev != *packages
+    {
+        notes.push(
+            "workspaces: pnpm-workspace.yaml packages replaced a differing \
+             package.json#workspaces value (the yaml was authoritative under pnpm)"
+                .into(),
+        );
+    }
+    for (key, new) in [("catalog", &m.catalog), ("catalogs", &m.catalogs)] {
+        let Some(new) = new else { continue };
+        if ws.get(key).is_some_and(|prev| prev != new) {
+            notes.push(format!(
+                "workspaces.{key}: pnpm-workspace.yaml value replaced a differing \
+                 package.json#workspaces.{key} value (the yaml was authoritative under pnpm)"
+            ));
+        }
+        ws.insert(key.into(), new.clone());
+    }
+    // Membership alone keeps the plain array form.
+    let value = if ws.keys().all(|key| key == "packages") {
+        ws.remove("packages")
+            .unwrap_or_else(|| Value::Array(vec![]))
+    } else {
+        Value::Object(ws)
+    };
+    obj.insert("workspaces".into(), value);
 }
 
 /// Normalized key set of an existing `.npmrc` body — used to skip (and name)
@@ -858,6 +844,132 @@ pub(crate) fn remove_yarnrc_catalogs(root: &Path) -> Result<()> {
     })
     .map_err(|e| anyhow::anyhow!("editing {}: {e}", path.display()))?;
     Ok(())
+}
+
+/// Whether a project pattern names the workspace root, a project in any case.
+fn is_root(pattern: &Value) -> bool {
+    matches!(pattern.as_str(), Some("." | "./"))
+}
+
+/// What `pnpm-workspace.yaml` says about the workspace itself. npm, Yarn and Bun
+/// read that from `workspaces` in `package.json`, so a switch from pnpm moves it
+/// there: the projects, and to Bun the catalogs, which npm and Yarn don't read
+/// from that field.
+pub(crate) struct WorkspaceMove {
+    found: YamlMigration,
+    /// The keys of `found`.
+    moved: Vec<String>,
+    /// The other settings in the file, which only pnpm reads.
+    left: Vec<String>,
+}
+
+impl WorkspaceMove {
+    /// Only for a pnpm project: in any other the file is not read, and may be stale.
+    pub(crate) fn plan(root: &Path, target: &str) -> Result<Option<Self>> {
+        let Some(yaml) = read_workspace_yaml(root)? else {
+            return Ok(None);
+        };
+        let (mut found, mut moved, mut left) = (YamlMigration::default(), vec![], vec![]);
+        for (key, value) in yaml {
+            let slot = match (key.as_str(), &value) {
+                // The root alone is what a project without a list has.
+                ("packages", Value::Array(list)) if list.iter().all(is_root) => continue,
+                ("packages", Value::Array(_)) => &mut found.packages,
+                ("catalog", Value::Object(_)) if target == "bun" => &mut found.catalog,
+                ("catalogs", Value::Object(_)) if target == "bun" => &mut found.catalogs,
+                _ => {
+                    left.push(key);
+                    continue;
+                }
+            };
+            *slot = Some(value);
+            moved.push(key);
+        }
+        Ok(Some(Self { found, moved, left }))
+    }
+
+    /// Add it to `package.json`, before the lockfile is converted: the writers ask
+    /// the new package manager's files for the projects.
+    pub(crate) fn write_manifest(&self, root: &Path) -> Result<()> {
+        if self.moved.is_empty() {
+            return Ok(());
+        }
+        let mut notes = Vec::new();
+        nub_core::pm::resolve::edit_root_manifest(root, |manifest| {
+            set_workspaces(manifest, &self.found, &mut notes);
+        })?;
+        for note in notes {
+            println!("  note: {note}");
+        }
+        Ok(())
+    }
+
+    /// What Yarn 1 makes of the list that pnpm doesn't, once `package.json` has it.
+    pub(crate) fn yarn_1_warnings(&self, root: &Path) -> Result<Vec<String>> {
+        let mut warnings = Vec::new();
+        let Some(Value::Array(list)) = &self.found.packages else {
+            return Ok(warnings);
+        };
+        let manifest = aube_manifest::PackageJson::from_path(&root.join("package.json"))
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        if manifest.extra.get("private") != Some(&Value::Bool(true)) {
+            warnings.push(
+                "Yarn 1 refuses a workspace whose root is not private; \
+                 add \"private\": true to package.json."
+                    .into(),
+            );
+        }
+        let projects = |list: &[String]| {
+            aube_workspace::packages_matching(root, list, Default::default())
+                .map_err(|e| anyhow::anyhow!("{e}"))
+        };
+        let list = list.iter().filter_map(Value::as_str).map(String::from);
+        let list: Vec<String> = list.collect();
+        let listed = projects(&list)?;
+        let more: Vec<_> = projects(&aube_workspace::yarn_1_patterns(&list))?
+            .iter()
+            .filter(|dir| !listed.contains(dir))
+            .map(|dir| super::use_align::shown(root, dir))
+            .collect();
+        if !more.is_empty() {
+            warnings.push(format!(
+                "Yarn 1 ignores workspace patterns that start with `!`, so it also takes \
+                 these folders for projects: {}. `yarn install` adds what they depend on \
+                 to yarn.lock.",
+                more.join(", ")
+            ));
+        }
+        Ok(warnings)
+    }
+
+    /// Take it out of `pnpm-workspace.yaml`, once nothing can fail any more.
+    pub(crate) fn clear_yaml(self, root: &Path, target: &str) -> Result<()> {
+        let path = root.join("pnpm-workspace.yaml");
+        if !self.moved.is_empty() {
+            println!(
+                "  pnpm-workspace.yaml: {} moved to package.json#workspaces",
+                self.moved.join(", ")
+            );
+        }
+        if self.left.is_empty() {
+            std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+            println!("  pnpm-workspace.yaml: removed (nothing left in it)");
+            return Ok(());
+        }
+        aube_manifest::workspace::edit_workspace_yaml(&path, |settings| {
+            settings.retain(|key, _| {
+                key.as_str()
+                    .is_some_and(|key| self.left.iter().any(|it| it == key))
+            });
+            Ok(())
+        })
+        .map_err(|e| anyhow::anyhow!("editing {}: {e}", path.display()))?;
+        println!(
+            "  pnpm-workspace.yaml: kept, though {target} doesn't read {}",
+            self.left.join(", ")
+        );
+        Ok(())
+    }
 }
 
 /// Which config home wins when `package.json#pnpm.*` and `pnpm-workspace.yaml`
@@ -1743,6 +1855,119 @@ mod tests {
             let mut obj = src(ignored.clone());
             assert!(!nest_bun_catalogs(&mut obj));
             assert_eq!(Value::Object(obj), ignored);
+        }
+    }
+
+    #[test]
+    fn leaving_pnpm_moves_the_workspace_into_package_json() {
+        let with = |rest: &str| format!("packages:\n  - 'packages/*'\n{rest}");
+        let (catalog, settings) = (
+            "catalog:\n  ms: ^2.0.0\n",
+            "# trusted\nonlyBuiltDependencies: [esbuild]\n",
+        );
+        let listed = json!(["packages/*"]);
+        for (target, yaml, before, after, left) in [
+            ("npm", with(""), Value::Null, listed.clone(), None),
+            (
+                "npm",
+                with(settings),
+                json!(["libs/*"]),
+                listed.clone(),
+                Some(settings),
+            ),
+            (
+                "yarn",
+                with(catalog),
+                Value::Null,
+                listed.clone(),
+                Some(catalog),
+            ),
+            (
+                "yarn",
+                with(""),
+                json!({"nohoist": ["**/ms"]}),
+                json!({"nohoist": ["**/ms"], "packages": listed}),
+                None,
+            ),
+            (
+                "bun",
+                with(catalog),
+                Value::Null,
+                json!({"packages": listed, "catalog": {"ms": "^2.0.0"}}),
+                None,
+            ),
+            // Neither names a project.
+            (
+                "bun",
+                settings.into(),
+                Value::Null,
+                Value::Null,
+                Some(settings),
+            ),
+            (
+                "npm",
+                "packages: ['.']\n".into(),
+                Value::Null,
+                Value::Null,
+                None,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (manifest, file) = ("package.json", "pnpm-workspace.yaml");
+            let mut package = json!({"name": "root"});
+            if !before.is_null() {
+                package["workspaces"] = before;
+            }
+            std::fs::write(dir.path().join(manifest), package.to_string()).unwrap();
+            std::fs::write(dir.path().join(file), &yaml).unwrap();
+            let workspace = WorkspaceMove::plan(dir.path(), target).unwrap().unwrap();
+            workspace.write_manifest(dir.path()).unwrap();
+            workspace.clear_yaml(dir.path(), target).unwrap();
+            let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).ok();
+            let package: Value = serde_json::from_str(&read(manifest).unwrap()).unwrap();
+            assert_eq!(package["workspaces"], after, "{target}, {yaml}");
+            let kept = read(file);
+            assert_eq!(
+                kept.as_deref().map(str::trim),
+                left.map(str::trim),
+                "{target}, {yaml}"
+            );
+        }
+    }
+
+    #[test]
+    fn yarn_1_reads_the_moved_list_differently() {
+        for (list, private, expected) in [
+            (
+                "['packages/*', '!packages/fixture']",
+                true,
+                "packages/fixture",
+            ),
+            ("['packages/*', '!**/test/**']", true, ""),
+            ("['packages/*']", false, "\"private\": true"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let write = |name: &str, text: String| {
+                let path = dir.path().join(name);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, text).unwrap();
+            };
+            write("package.json", json!({"private": private}).to_string());
+            write("pnpm-workspace.yaml", format!("packages: {list}\n"));
+            for name in ["app", "fixture"] {
+                write(&format!("packages/{name}/package.json"), "{}".into());
+            }
+            let workspace = WorkspaceMove::plan(dir.path(), "yarn").unwrap().unwrap();
+            let warnings = workspace.yarn_1_warnings(dir.path()).unwrap();
+            assert_eq!(
+                warnings.is_empty(),
+                expected.is_empty(),
+                "{list}: {warnings:?}"
+            );
+            assert!(
+                warnings.iter().all(|it| it.contains(expected)),
+                "{warnings:?}"
+            );
         }
     }
 

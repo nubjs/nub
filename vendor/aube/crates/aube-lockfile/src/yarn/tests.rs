@@ -4631,6 +4631,32 @@ ms@^2.1.3:
     assert_eq!(pkg_b[0].dep_path, "kleur@4.1.5");
 }
 
+/// Yarn 1 has no exclusions among its `workspaces`; Berry does. An install finds the
+/// projects by the same rule, and a frozen one refuses a lockfile with others.
+#[test]
+fn a_yarn_lock_covers_the_projects_its_yarn_finds() {
+    let dir = tempfile::tempdir().unwrap();
+    for project in ["a", "skip", "a/node_modules/installed"] {
+        let project = dir.path().join("packages").join(project);
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("package.json"), "{}").unwrap();
+    }
+    let manifest = serde_json::json!({"workspaces": ["packages/**", "!packages/skip"]});
+    let manifest = serde_json::from_value(manifest).unwrap();
+    let classic = (
+        "# yarn lockfile v1\n",
+        &[".", "packages/a", "packages/skip"][..],
+    );
+    let berry = ("__metadata:\n  version: 8\n", &[".", "packages/a"][..]);
+    for (lockfile, projects) in [classic, berry] {
+        let path = dir.path().join("yarn.lock");
+        std::fs::write(&path, lockfile).unwrap();
+        let graph = parse(&path, &manifest).unwrap();
+        let found: Vec<&String> = graph.importers.keys().collect();
+        assert_eq!(found, projects, "{lockfile}");
+    }
+}
+
 // ── strict_unsupported_source: gating + classifier ──────────────────────────
 //
 // These run under the DEFAULT (standalone-aube) embedder — `strict_unsupported_source`
