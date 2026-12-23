@@ -1977,8 +1977,8 @@ pub(crate) const GROUPS: &[&str] = &["node", "pm", "agent", "global"];
 /// accepts (aube's `AddArgs`, whose save shorts are uppercase `-D`/`-E`/`-O`):
 /// - pnpm lowercase save shorts → aube long forms: `-d` → `--save-dev`,
 ///   `-o` → `--save-optional`, `-e` → `--save-exact`.
-/// - `-p`/`-P`/`--save-prod` → dropped (save-to-`dependencies` is the `add`
-///   default; this matches `pnpm add`'s default behavior).
+/// - `-p` → `--save-prod`; `-P` and `--save-prod` are `add`'s own, although a
+///   plain `install` takes `-P` for `--prod`.
 /// - Everything else (`-D`/`--save-dev`, `-E`/`--save-exact`, `-O`/
 ///   `--save-optional`, `--save-peer`, `-g`/`--global`, `-w` (pnpm's boolean
 ///   `--workspace-root`), `-r`/`-F`/`--filter`/`-C`, positionals, …) is already
@@ -2027,8 +2027,7 @@ fn install_to_add_args(rest: &[String]) -> Option<Vec<String>> {
     let mut out: Vec<String> = vec!["add".to_string()];
     for arg in &body[..scan_end] {
         match arg.as_str() {
-            // Dropped: save-to-dependencies is the default for `add`.
-            "-p" | "-P" | "--save-prod" => {}
+            "-p" => out.push("--save-prod".to_string()),
             // pnpm lowercase save shorts → aube's long forms (aube's shorts are
             // uppercase `-D`/`-O`/`-E`).
             "-d" => out.push("--save-dev".to_string()),
@@ -13206,7 +13205,7 @@ mod tests {
             route(&["install", "--global", "true", "express"]),
             Some(args(&["add", "--global", "express"]))
         );
-        assert_eq!(route(&["install", "-Pg"]), Some(args(&["add", "-g"])));
+        assert_eq!(route(&["install", "-Pg"]), Some(args(&["add", "-P", "-g"])));
     }
 
     #[test]
@@ -13265,13 +13264,13 @@ mod tests {
         );
         assert_eq!(
             install_to_add_args(&args(&["install", "-P", "express"])),
-            Some(args(&["add", "express"])),
-            "-P (save-prod) is the add default, so it is dropped"
+            Some(args(&["add", "-P", "express"])),
+            "-P (save-prod) reaches add, which keeps a dependency's section without it"
         );
         assert_eq!(
             install_to_add_args(&args(&["install", "-p", "express"])),
-            Some(args(&["add", "express"])),
-            "pnpm -p (save-prod) is dropped — add saves to dependencies by default"
+            Some(args(&["add", "--save-prod", "express"])),
+            "pnpm -p → aube's --save-prod long form"
         );
 
         // pnpm `-w` is the boolean `--workspace-root` — forwarded verbatim, NOT

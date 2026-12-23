@@ -1145,6 +1145,205 @@ fn a_switch_set_to_false_is_false() {
     assert!(project.dir.join("node_modules/tool").exists());
 }
 
+/// `add` for a dependency the project has: npm and pnpm keep to the range it
+/// declares and Bun takes the latest. The version `add` picked is the one that is
+/// installed, although the range saved for it admits newer ones.
+#[test]
+fn add_treats_a_dependency_the_project_has_as_its_package_manager_does() {
+    let packages = [
+        "child@1.0.0",
+        "child@1.1.0",
+        "child@1.2.0",
+        "child@2.0.0",
+        "other@1.0.0",
+    ];
+    let registry = Registry::start(&packages.map(|spec| Package {
+        spec,
+        ..Default::default()
+    }));
+    let read = |file: PathBuf| -> Value {
+        serde_json::from_slice(&std::fs::read(&file).unwrap())
+            .unwrap_or_else(|error| panic!("{}: {error}", file.display()))
+    };
+    let installed =
+        |dir: &Path| read(dir.join("node_modules/child/package.json"))["version"].clone();
+    for (package_manager, again, with_range, with_version) in [
+        (
+            "npm@11.20.0",
+            ["^1.2.0", "1.2.0"],
+            ["^1.2.0", "1.2.0"],
+            ["^1.1.0", "1.1.0"],
+        ),
+        (
+            "pnpm@11.29.1",
+            ["^1.0.0", "1.0.0"],
+            ["^1.0.0", "1.0.0"],
+            ["1.1.0", "1.1.0"],
+        ),
+        (
+            "nub@0.12.0",
+            ["^1.0.0", "1.0.0"],
+            ["^1.0.0", "1.0.0"],
+            ["1.1.0", "1.1.0"],
+        ),
+        (
+            "bun@1.4.0",
+            ["^2.0.0", "2.0.0"],
+            ["^1.0.0", "1.0.0"],
+            ["1.1.0", "1.1.0"],
+        ),
+    ] {
+        for (args, saved) in [
+            (&["add", "child"][..], again),
+            (&["add", "child@^1.0.0"], with_range),
+            (&["add", "child@1.1.0"], with_version),
+        ] {
+            let case = format!("{package_manager}, nub {args:?}");
+            let project = registry.project();
+            let manifest = |range: &str| {
+                json!({
+                    "name": "app", "version": "1.0.0", "private": true,
+                    "packageManager": package_manager,
+                    "devDependencies": { "child": range },
+                })
+            };
+            // The lockfile has 1.0.0, which `^1.0.0` still admits.
+            project.write("package.json", &manifest("1.0.0").to_string());
+            project.nub(&["install", "--prefer-frozen-lockfile"]);
+            project.write("package.json", &manifest("^1.0.0").to_string());
+            project.nub(&["install", "--prefer-frozen-lockfile"]);
+            assert_eq!(installed(&project.dir), "1.0.0", "{case}");
+
+            project.nub(args);
+            let written = read(project.dir.join("package.json"));
+            assert_eq!(written["devDependencies"]["child"], saved[0], "{case}");
+            assert_eq!(written.get("dependencies"), None, "{case}");
+            assert_eq!(installed(&project.dir), saved[1], "{case}");
+
+            std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+            project.nub(&["install", "--frozen-lockfile"]);
+            assert_eq!(installed(&project.dir), saved[1], "{case}, frozen");
+        }
+    }
+
+    // The version reaches a workspace member's install both ways to name one.
+    for from_member in [true, false] {
+        let project = registry.project();
+        let manifest = json!({
+            "name": "app", "version": "1.0.0", "private": true,
+            "packageManager": "npm@11.20.0", "workspaces": ["packages/*"],
+        });
+        project.write("package.json", &manifest.to_string());
+        let member = project.dir.join("packages/member");
+        std::fs::create_dir_all(&member).unwrap();
+        let manifest = json!({ "name": "member", "dependencies": { "child": "^1.0.0" } });
+        project.write("packages/member/package.json", &manifest.to_string());
+        project.nub(&["install", "--no-frozen-lockfile"]);
+        assert_eq!(installed(&member), "1.2.0");
+
+        if from_member {
+            let out = project
+                .command(&["add", "-O", "child@1.1.0"])
+                .env("CI", "true")
+                .current_dir(&member)
+                .output()
+                .expect("spawn nub");
+            assert!(out.status.success(), "{out:?}");
+        } else {
+            project.nub(&["add", "-O", "child@1.1.0", "--filter", "member"]);
+        }
+        let written = read(member.join("package.json"));
+        assert_eq!(written["optionalDependencies"]["child"], "^1.1.0");
+        assert_eq!(
+            installed(&member),
+            "1.1.0",
+            "from the member: {from_member}"
+        );
+    }
+
+    let project = registry.project();
+    let mut manifest = json!({
+        "name": "app", "version": "1.0.0", "private": true,
+        "packageManager": "npm@11.20.0",
+    });
+    project.write("package.json", &manifest.to_string());
+    project.nub(&["add", "child@1.1.0", "--lockfile-only"]);
+    project.nub(&["install", "--frozen-lockfile"]);
+    assert_eq!(installed(&project.dir), "1.1.0", "--lockfile-only");
+
+    // An override has the last word. The package it names may not have the
+    // version that was picked.
+    let project = registry.project();
+    manifest["overrides"] = json!({ "child": "npm:other@>=1.0.0" });
+    manifest["packageManager"] = json!("nub@0.12.0");
+    project.write("package.json", &manifest.to_string());
+    project.nub(&["add", "child"]);
+    let child = read(project.dir.join("node_modules/child/package.json"));
+    assert_eq!(child["name"], "other");
+}
+
+/// npm takes a workspace member for a name alone or a range that it meets. A tag or
+/// a version is the registry's, also where the range saved for it admits the member.
+#[test]
+fn npm_adds_a_workspace_member_for_a_name_or_a_range() {
+    let packages = ["child@1.0.0", "child@1.1.0", "child@2.0.0"];
+    let registry = Registry::start(&packages.map(|spec| Package {
+        spec,
+        ..Default::default()
+    }));
+    for (name, member, add, saved, installed) in [
+        ("child", "1.0.5", "child", "^1.0.5", "1.0.5"),
+        ("child", "1.0.5", "child@^1.0.0", "^1.0.5", "1.0.5"),
+        ("child", "1.0.5", "child@1.0.0", "^1.0.0", "1.0.0"),
+        ("child", "1.0.5", "child@^2.0.0", "^2.0.0", "2.0.0"),
+        ("child", "2.5.0", "child@latest", "^2.0.0", "2.0.0"),
+        ("unpublished", "1.0.5", "unpublished", "^1.0.5", "1.0.5"),
+        ("child", "", "child", "*", "undefined"),
+    ] {
+        let case = format!("{name} {member}, add {add}");
+        let project = registry.project();
+        let manifest = json!({
+            "name": "root", "private": true, "packageManager": "npm@11.20.0",
+            "workspaces": ["packages/*"],
+        });
+        project.write("package.json", &manifest.to_string());
+        for (dir, manifest) in [
+            ("app", json!({ "name": "app", "version": "1.0.0" })),
+            (
+                "member",
+                match member {
+                    "" => json!({ "name": name }),
+                    _ => json!({ "name": name, "version": member }),
+                },
+            ),
+        ] {
+            std::fs::create_dir_all(project.dir.join("packages").join(dir)).unwrap();
+            project.write(
+                &format!("packages/{dir}/package.json"),
+                &manifest.to_string(),
+            );
+        }
+        project.nub(&["add", add, "--filter", "app"]);
+        let manifest = std::fs::read(project.dir.join("packages/app/package.json")).unwrap();
+        let manifest: Value = serde_json::from_slice(&manifest).unwrap();
+        assert_eq!(manifest["dependencies"][name], saved, "{case}");
+        for frozen in [false, true] {
+            if frozen {
+                std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+                let _ = std::fs::remove_dir_all(project.dir.join("packages/app/node_modules"));
+                project.nub(&["install", "--frozen-lockfile"]);
+            }
+            let out = Command::new("node")
+                .args(["-p", &format!("require('{name}/package.json').version")])
+                .current_dir(project.dir.join("packages/app"))
+                .output()
+                .expect("spawn node");
+            let version = String::from_utf8_lossy(&out.stdout);
+            assert_eq!(version.trim(), installed, "{case}, frozen: {frozen}");
+        }
+    }
+}
+
 /// Yarn 2+ records no tarball integrity, and pnpm refuses an entry without one.
 #[test]
 fn a_converted_berry_lockfile_records_every_integrity() {
@@ -8263,4 +8462,110 @@ fn an_update_leaves_what_the_project_ignores_by_pattern() {
     project.write("package.json", &manifest.to_string());
     project.nub(&["update"]);
     assert_eq!(project.load("direct"), "1.1.0,1.0.0");
+}
+/// The registry stays with the dependency, like its section: another version comes
+/// from the same place unless the command names another.
+#[test]
+fn add_moves_a_dependency_within_the_registry_it_names() {
+    let package = |spec, source| Package {
+        spec,
+        source,
+        ..Default::default()
+    };
+    let public = Registry::start(&[
+        package("tool@1.0.0", "module.exports = 'public 1.0.0';"),
+        package("tool@3.0.0", "module.exports = 'public 3.0.0';"),
+        package("renamed@3.0.0", "module.exports = 'public 3.0.0';"),
+    ]);
+    let own = Registry::start(&[
+        package("tool@1.0.0", "module.exports = 'own 1.0.0';"),
+        package("tool@2.0.0", "module.exports = 'own 2.0.0';"),
+    ]);
+    let (tool, renamed) = ("tool", "renamed");
+    for (key, has, args, section, saved, gets) in [
+        (
+            tool,
+            "work:^1.0.0",
+            &["tool"][..],
+            "devD",
+            "work:^1.0.0",
+            "own 1.0.0",
+        ),
+        (
+            tool,
+            "work:^1.0.0",
+            &["-P", "tool"],
+            "d",
+            "work:^1.0.0",
+            "own 1.0.0",
+        ),
+        (
+            tool,
+            "work:^1.0.0",
+            &["tool@latest"],
+            "devD",
+            "work:^2.0.0",
+            "own 2.0.0",
+        ),
+        (
+            tool,
+            "work:~1.0.0",
+            &["tool@latest"],
+            "devD",
+            "work:~2.0.0",
+            "own 2.0.0",
+        ),
+        (
+            tool,
+            "work:^1.0.0",
+            &["tool@2"],
+            "devD",
+            "work:^2.0.0",
+            "own 2.0.0",
+        ),
+        (
+            tool,
+            "work:^1.0.0",
+            &["tool@npm:tool"],
+            "devD",
+            "^3.0.0",
+            "public 3.0.0",
+        ),
+        (
+            tool,
+            "catalog:",
+            &["tool@latest"],
+            "devD",
+            "work:^2.0.0",
+            "own 2.0.0",
+        ),
+        (
+            renamed,
+            "work:tool@^1.0.0",
+            &["renamed@latest"],
+            "devD",
+            "work:tool@^2.0.0",
+            "own 2.0.0",
+        ),
+    ] {
+        let case = format!("add {args:?} on {has}");
+        let project = public.project();
+        let manifest = json!({ "name": "app", "packageManager": "pnpm@11.29.1",
+            "devDependencies": { key: has } });
+        project.write("package.json", &manifest.to_string());
+        let yaml = format!(
+            "namedRegistries:\n  work: {}\ncatalog:\n  tool: work:^1.0.0\n",
+            own.url
+        );
+        project.write("pnpm-workspace.yaml", &yaml);
+        project.nub(&[&["add"], args].concat());
+        let manifest = std::fs::read_to_string(project.dir.join("package.json")).unwrap();
+        let manifest: Value = serde_json::from_str(&manifest).unwrap();
+        assert_eq!(
+            manifest[format!("{section}ependencies")][key],
+            saved,
+            "{case}"
+        );
+        assert_eq!(project.load(key), gets, "{case}");
+    }
 }

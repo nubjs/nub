@@ -88,7 +88,7 @@ use anyhow::{Context, Result};
 use aube_lockfile::LockfileKind;
 use aube_util::overrides::OverrideSelection;
 use aube_util::pkg::PlainRanges;
-use aube_util::{PeerHoisting, PnpmSettings};
+use aube_util::{AddConvention, PeerHoisting, PnpmSettings};
 
 /// Serializes tests that touch the process-global engine state — the
 /// `aube_util` embedder profile (`set_embedder`, set-once) and the
@@ -2826,11 +2826,11 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
     // incumbent; under any other surface those Bun-named env vars are another
     // tool's state and must not be read (name-based policy, like `read_yarn_config`).
     let read_bun_config = read_bun_config_for_surface(&surface);
-    // npm save-prefix convention: only under an npm incumbent does a bare-exact
-    // `add pkg@1.2.3` get npm's `^` save-prefix (`"^1.2.3"`). pnpm/bun/nub-identity
-    // preserve the literal bare version — matching each PM's real behavior.
-    let npm_save_prefix_on_bare_exact =
-        matches!(surface, ConfigSurface::NonPnpmCompat { role: "npm", .. });
+    let add_convention = match &surface {
+        ConfigSurface::NonPnpmCompat { role: "npm", .. } => AddConvention::Npm,
+        ConfigSurface::NonPnpmCompat { .. } => AddConvention::Bun,
+        ConfigSurface::PnpmOrFresh | ConfigSurface::NubIdentity(_) => AddConvention::Pnpm,
+    };
     aube_util::update_engine_context(|c| {
         c.read_branded_pnpm_config = read_branded_pnpm_config;
         c.pnpm_settings = pnpm_settings;
@@ -2878,7 +2878,7 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         c.synthetic_user_npmrc_entries = bunfig.user;
         c.synthetic_project_npmrc_entries = bunfig.project;
         c.synthetic_npmrc_wins = bunfig_wins;
-        c.npm_save_prefix_on_bare_exact = npm_save_prefix_on_bare_exact;
+        c.add_convention = add_convention;
         // pnpm's `namedRegistries` alias routing is a pnpm-compat surface, so it
         // engages under the same posture as the pnpm-branded config reads
         // (pnpm incumbent or fresh nub-as-pnpm-drop-in). Distinct EngineContext

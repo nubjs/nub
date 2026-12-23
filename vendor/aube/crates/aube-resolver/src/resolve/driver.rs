@@ -1258,6 +1258,20 @@ impl<'a> ResolveDriver<'a> {
             return self.handle_local_source_task(task).await;
         }
 
+        // The lockfile records the specifier the task was made from, so narrowing
+        // the range here makes every way to settle it agree on the version.
+        if task.is_root
+            && task.lockfile_override_specifier.is_none()
+            && let Some(picked) = self
+                .resolver
+                .picked_versions
+                .get(&task.importer)
+                .and_then(|picked| picked.get(&task.name))
+            && version_satisfies(picked, &task.range)
+        {
+            task.range = picked.clone();
+        }
+
         // A member stands in only for what an importer declares, unless
         // `linkWorkspacePackages` is `deep`: a package's own semver dependency on
         // that name comes from the registry. A local package is first-party code,

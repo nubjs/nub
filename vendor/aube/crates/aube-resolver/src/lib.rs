@@ -48,7 +48,7 @@ pub use primer::{
     prune_cache as prune_primer_cache,
 };
 pub use resolve::{is_registry_alias, parse_named_registry_spec};
-pub use semver_util::{AgeGateCause, PickResult, pick_version_for_add};
+pub use semver_util::{AgeGateCause, PickResult, pick_direct_version, pick_version_for_add};
 pub use trust::{
     MissingTimeDetails as MissingTrustTimeDetails, PriorTrustEvidence, TrustCheckError,
     TrustDowngradeDetails, check_no_downgrade, check_no_downgrade_history, evidence_for,
@@ -259,6 +259,8 @@ pub struct Resolver {
     /// pick; if not, resolution falls back to the ordinary pick so the
     /// caller can report the advisory as remaining.
     vulnerable_ranges: BTreeMap<String, Vec<String>>,
+    /// See [`Resolver::with_picked_versions`].
+    picked_versions: BTreeMap<String, BTreeMap<String, String>>,
     /// Hosts for which aube performs shallow git clones, mirroring
     /// pnpm's `git-shallow-hosts`. When a git dep's URL host is in
     /// this list, the store attempts `git fetch --depth 1 origin

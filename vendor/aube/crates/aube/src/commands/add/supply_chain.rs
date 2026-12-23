@@ -1,5 +1,5 @@
 use super::manifest::collect_workspace_versions;
-use super::spec::{ProjectEntries, parse_pkg_spec};
+use super::spec::parse_pkg_spec;
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -12,8 +12,7 @@ pub(super) async fn run_cli_name_gates(
 ) -> miette::Result<()> {
     let project_dir = supply_chain_project_dir(cwd);
     let manifest = crate::commands::load_manifest_or_default(&project_dir)?;
-    let packages = without_named_registries(cwd, packages)?;
-    let registry_inputs = registry_bound_inputs_for_supply_chain(&project_dir, &packages);
+    let registry_inputs = registry_bound_inputs_for_supply_chain(&project_dir, packages);
     let (
         advisory_check,
         low_download_threshold,
@@ -84,20 +83,6 @@ fn locked_registry_names(
             BTreeSet::new()
         }
     }
-}
-
-/// `packages` but for those of the project's `namedRegistries`. What npmjs and
-/// OSV say about a name is not about a private package that shares it.
-fn without_named_registries(cwd: &Path, packages: &[String]) -> miette::Result<Vec<String>> {
-    let entries = ProjectEntries {
-        named_registries: &crate::commands::discover_named_registries(cwd),
-        manifest: &crate::commands::load_manifest_or_default(cwd)?,
-        catalogs: &crate::commands::load_workspace_catalogs(cwd)?,
-        // What a path is saved as says nothing about a registry.
-        links_directories: true,
-    };
-    let named = |spec: &String| entries.parse(spec).is_ok_and(|it| it.named.is_some());
-    Ok(packages.iter().filter(|it| !named(it)).cloned().collect())
 }
 
 #[derive(Default)]

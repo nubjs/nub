@@ -1,5 +1,4 @@
 use miette::miette;
-use std::collections::BTreeMap;
 
 /// Parsed result of a package spec like "lodash@^4" or "my-alias@npm:real-pkg@^2".
 #[cfg_attr(test, derive(Debug))]
@@ -43,66 +42,6 @@ pub(super) struct ParsedPkgSpec {
     /// registry-style (`^<version>`) — the resolver picks up the
     /// sibling either way, because the same setting links plain ranges.
     pub(super) linked_workspace_version: Option<String>,
-    /// Set for a package of one of the project's `namedRegistries`. `name` and
-    /// `range` are then what that registry is asked for.
-    pub(super) named: Option<NamedSpec>,
-}
-
-#[cfg_attr(test, derive(Debug))]
-pub(super) struct NamedSpec {
-    /// As `package.json` has it: `work:^1.0.0`, `work:tool@^1.0.0`, or a
-    /// `catalog:` entry that holds one of these.
-    pub(super) declared: String,
-    /// The registry's URL.
-    pub(super) registry: String,
-}
-
-/// What a project says about the packages that `add` is given by name.
-pub(super) struct ProjectEntries<'a> {
-    pub(super) named_registries: &'a BTreeMap<String, String>,
-    pub(super) manifest: &'a aube_manifest::PackageJson,
-    pub(super) catalogs: &'a crate::commands::CatalogMap,
-    /// See [`parse_pkg_spec_with`].
-    pub(super) links_directories: bool,
-}
-
-impl ProjectEntries<'_> {
-    /// [`parse_pkg_spec_with`], with the registry that `spec` names. A bare name takes
-    /// it from the entry the project has, as pnpm does, or from the default
-    /// catalog's: the default registry can have another package of that name.
-    pub(super) fn parse(&self, spec: &str) -> miette::Result<ParsedPkgSpec> {
-        let mut parsed = parse_pkg_spec_with(spec, self.links_directories)?;
-        let catalog_entry = |catalog: &str| self.catalogs.get(catalog)?.get(&parsed.name);
-        let declared = if parsed.has_explicit_range {
-            parsed.range.as_str()
-        } else if let Some(entry) = self.manifest.direct_dependency_range(&parsed.name) {
-            entry
-        } else if catalog_entry("default").is_some() {
-            "catalog:"
-        } else {
-            return Ok(parsed);
-        };
-        let wanted = match declared.strip_prefix("catalog:") {
-            Some("") => catalog_entry("default").map(String::as_str),
-            Some(catalog) => catalog_entry(catalog).map(String::as_str),
-            None => Some(declared),
-        };
-        let Some((registry, package, range)) = wanted.and_then(|wanted| {
-            aube_resolver::parse_named_registry_spec(wanted, &parsed.name, self.named_registries)
-        }) else {
-            return Ok(parsed);
-        };
-        parsed.named = Some(NamedSpec {
-            declared: declared.to_string(),
-            registry,
-        });
-        if let Some(package) = package {
-            parsed.alias = Some(std::mem::replace(&mut parsed.name, package));
-        }
-        parsed.range = range;
-        parsed.has_explicit_range = true;
-        Ok(parsed)
-    }
 }
 
 /// Parse a package spec into its components.
@@ -136,7 +75,10 @@ pub(super) fn parse_pkg_spec(spec: &str) -> miette::Result<ParsedPkgSpec> {
 
 /// Parse `spec`, reading a bare path as [`aube_util::pkg::path_protocol`] does
 /// under `links_directories`.
-fn parse_pkg_spec_with(spec: &str, links_directories: bool) -> miette::Result<ParsedPkgSpec> {
+pub(super) fn parse_pkg_spec_with(
+    spec: &str,
+    links_directories: bool,
+) -> miette::Result<ParsedPkgSpec> {
     // Git specs route through their own branch — packument fetch is
     // skipped and the verbatim spec is written to `package.json`.
     // Try the full string first so explicit URL forms shadow the
@@ -347,7 +289,6 @@ fn parse_git_pkg_spec(verbatim: &str, alias: Option<String>) -> miette::Result<P
         git_spec: Some(verbatim.to_string()),
         local_spec: None,
         linked_workspace_version: None,
-        named: None,
     })
 }
 
@@ -391,7 +332,6 @@ fn parse_local_pkg_spec(
         git_spec: None,
         local_spec: Some(verbatim),
         linked_workspace_version: None,
-        named: None,
     })
 }
 
@@ -451,7 +391,6 @@ fn parse_name_range(s: &str, alias: Option<String>) -> ParsedPkgSpec {
                     git_spec: None,
                     local_spec: None,
                     linked_workspace_version: None,
-                    named: None,
                 };
             }
         }
@@ -464,7 +403,6 @@ fn parse_name_range(s: &str, alias: Option<String>) -> ParsedPkgSpec {
             git_spec: None,
             local_spec: None,
             linked_workspace_version: None,
-            named: None,
         };
     }
 
@@ -479,7 +417,6 @@ fn parse_name_range(s: &str, alias: Option<String>) -> ParsedPkgSpec {
             git_spec: None,
             local_spec: None,
             linked_workspace_version: None,
-            named: None,
         }
     } else {
         ParsedPkgSpec {
@@ -491,7 +428,6 @@ fn parse_name_range(s: &str, alias: Option<String>) -> ParsedPkgSpec {
             git_spec: None,
             local_spec: None,
             linked_workspace_version: None,
-            named: None,
         }
     }
 }
@@ -525,7 +461,6 @@ fn parse_jsr_name_range(s: &str, alias: Option<String>) -> miette::Result<Parsed
         git_spec: None,
         local_spec: None,
         linked_workspace_version: None,
-        named: None,
     })
 }
 

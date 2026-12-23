@@ -1,5 +1,6 @@
-//! The range a command saves in `package.json` for a version it picked, as pnpm
-//! 12 saves it.
+//! The range a command saves in `package.json` for a version it picked.
+
+use aube_util::AddConvention;
 
 /// `<protocol>[<name>@]<range>` taken apart. The protocol is `npm:`, or in a
 /// pnpm project the name of one of its `namedRegistries`.
@@ -72,6 +73,7 @@ pub(crate) fn operator(range: &str) -> Option<&'static str> {
     let version = range.trim_start_matches(['^', '~', '=', '<', '>']);
     let operator = &range[..range.len() - version.len()];
     let version = version.trim_start();
+    let version = version.strip_prefix('v').unwrap_or(version);
     if version.contains("||") || version.contains(char::is_whitespace) {
         return None;
     }
@@ -90,6 +92,69 @@ pub(crate) fn operator(range: &str) -> Option<&'static str> {
         "" if !version.is_empty() => Some("^"),
         _ => None,
     }
+}
+
+/// What an `add` picked its version for.
+#[derive(Clone, Copy)]
+pub(crate) enum Asked<'a> {
+    /// A tag, which is also what a name without a version asks for.
+    Tag,
+    /// The version or range in the command.
+    Range(&'a str),
+    /// The range the other projects of the workspace declare.
+    Agreed(&'a str),
+}
+
+/// The range `add` saves for the `version` it picked. `declared` is the range the
+/// project had for the package, `prefix` the configured save prefix.
+pub(crate) fn saved(
+    convention: AddConvention,
+    asked: Asked,
+    declared: Option<&str>,
+    version: &str,
+    prefix: &str,
+) -> String {
+    // A prerelease saves exact, as in pnpm: `^7.1.0-beta` also admits
+    // `7.1.0-dev.20261105.1`, because `dev` sorts after `beta`, so the caret
+    // would let a later update install a nightly nobody asked for.
+    let is_prerelease = node_semver::Version::parse(version).is_ok_and(|v| v.is_prerelease());
+    let prefixed = || format!("{}{version}", if is_prerelease { "" } else { prefix });
+    match (convention, asked) {
+        (AddConvention::Pnpm, asked) => {
+            let (asked, declared) = match asked {
+                Asked::Tag => (None, declared.and_then(operator)),
+                Asked::Range(range) => (operator(range), declared.and_then(operator)),
+                Asked::Agreed(range) => match operator(range) {
+                    None => return range.to_string(),
+                    agreed => (None, agreed.filter(|operator| !pins(operator))),
+                },
+            };
+            match asked.filter(|operator| pins(operator) || !is_prerelease) {
+                Some(operator) => format!("{operator}{version}"),
+                None => declared.map_or_else(prefixed, |operator| format!("{operator}{version}")),
+            }
+        }
+        (AddConvention::Npm, Asked::Range(range)) if !is_version(range) => {
+            let saved = format!("{prefix}{version}");
+            let covered = aube_semver::parse_range(range)
+                .ok()
+                .zip(aube_semver::parse_range(&saved).ok())
+                .is_some_and(|(range, saved)| range.covers(&saved));
+            if covered { saved } else { range.to_string() }
+        }
+        (AddConvention::Bun, Asked::Range(range)) => range.to_string(),
+        (AddConvention::Npm | AddConvention::Bun, _) => prefixed(),
+    }
+}
+
+/// Whether nothing but the version behind `operator` satisfies it.
+fn pins(operator: &str) -> bool {
+    matches!(operator, "" | "=")
+}
+
+/// Whether `range` is a version, as npm reads one: `2.1.0`, `v2.1.0`, `=2.1.0`.
+fn is_version(range: &str) -> bool {
+    node_semver::Version::parse(range.trim_start_matches(['=', 'v', ' '])).is_ok()
 }
 
 #[cfg(test)]
@@ -121,6 +186,7 @@ mod tests {
             ("~7.0.0", Some("~")),
             ("=7.0.0", Some("=")),
             ("7.0.0", Some("")),
+            ("v7.0.0", Some("")),
             ("7.0.0-beta.1", Some("")),
             ("7.0", Some("~")),
             ("7.x", Some("~")),
@@ -141,6 +207,84 @@ mod tests {
             if let Some(operator) = expected {
                 assert!(admits(&format!("{operator}7.6.0"), "7.6.0"), "{range}");
             }
+        }
+    }
+
+    /// Measured on npm 11.20, pnpm 10.34, 11.29 and 12.30 and Bun 1.4, with `ms`
+    /// at 2.0.0 to 2.1.3.
+    #[test]
+    fn a_typed_range_is_saved_the_way_of_the_project_s_package_manager() {
+        for (asked, version, npm, pnpm) in [
+            ("^2.0.0", "2.1.3", "^2.1.3", "^2.1.3"),
+            ("~2.0.0", "2.0.0", "~2.0.0", "~2.0.0"),
+            ("~2", "2.1.3", "^2.1.3", "~2.1.3"),
+            ("2", "2.1.3", "^2.1.3", "^2.1.3"),
+            ("2.0", "2.0.0", "2.0", "~2.0.0"),
+            ("2.x", "2.1.3", "^2.1.3", "~2.1.3"),
+            ("2.0.x", "2.0.0", "2.0.x", "2.0.0"),
+            ("*", "2.1.3", "^2.1.3", "^2.1.3"),
+            (">=2.0.0", "2.1.3", "^2.1.3", "^2.1.3"),
+            ("1 || 2", "2.1.3", "^2.1.3", "^2.1.3"),
+            (">=2.0.0 <2.1.0", "2.0.0", ">=2.0.0 <2.1.0", "^2.0.0"),
+            ("2.0.0 - 2.1.0", "2.1.0", "2.0.0 - 2.1.0", "^2.1.0"),
+            ("2.1.0", "2.1.0", "^2.1.0", "2.1.0"),
+            ("v2.1.0", "2.1.0", "^2.1.0", "2.1.0"),
+            ("=2.1.0", "2.1.0", "^2.1.0", "=2.1.0"),
+            (
+                "^4.0.0-beta.1",
+                "4.0.0-beta.4",
+                "^4.0.0-beta.4",
+                "4.0.0-beta.4",
+            ),
+        ] {
+            let saved = |convention| saved(convention, Asked::Range(asked), None, version, "^");
+            assert_eq!(saved(AddConvention::Npm), npm, "npm, {asked}");
+            assert_eq!(saved(AddConvention::Pnpm), pnpm, "pnpm, {asked}");
+            assert_eq!(saved(AddConvention::Bun), asked, "bun, {asked}");
+        }
+    }
+
+    #[test]
+    fn a_save_prefix_applies_where_the_range_has_no_operator_or_npm_saves() {
+        let range = Asked::Range;
+        for (asked, prefix, npm, pnpm) in [
+            (Asked::Tag, "~", "~2.1.3", "~2.1.3"),
+            (Asked::Tag, "", "2.1.3", "2.1.3"),
+            (range("^2.0.0"), "~", "~2.1.3", "^2.1.3"),
+            (range("^2.0.0"), "", "2.1.3", "^2.1.3"),
+            (range(">=2.0.0"), "~", "~2.1.3", "~2.1.3"),
+            (range(">=2.0.0"), "", "2.1.3", "2.1.3"),
+        ] {
+            let saved = |convention| saved(convention, asked, None, "2.1.3", prefix);
+            assert_eq!(saved(AddConvention::Npm), npm);
+            assert_eq!(saved(AddConvention::Pnpm), pnpm);
+        }
+    }
+
+    #[test]
+    fn pnpm_falls_back_on_the_operator_the_project_had_or_its_workspace_agrees_on() {
+        let range = Asked::Range;
+        for (asked, declared, version, expected) in [
+            (Asked::Tag, Some("~2.0.0"), "2.1.3", "~2.1.3"),
+            (Asked::Tag, Some("2.1.0"), "2.1.3", "2.1.3"),
+            (Asked::Tag, Some(">=2.0.0"), "2.1.3", "^2.1.3"),
+            (range(">=2.0.0"), Some("~2.0.0"), "2.1.3", "~2.1.3"),
+            (range("^2.0.0"), Some("~2.0.0"), "2.0.0", "^2.0.0"),
+            (range("2.1.0"), Some("^2.0.0"), "2.1.0", "2.1.0"),
+            (Asked::Tag, None, "4.0.0-beta.4", "4.0.0-beta.4"),
+            (Asked::Tag, Some("^3.0.0"), "4.0.0-beta.4", "^4.0.0-beta.4"),
+            (Asked::Agreed("~2.0.0"), None, "2.0.0", "~2.0.0"),
+            (Asked::Agreed("^2.0.0"), None, "2.1.3", "^2.1.3"),
+            (Asked::Agreed("2.0.0"), None, "2.0.0", "^2.0.0"),
+            (
+                Asked::Agreed(">=2.0.0 <2.1.0"),
+                None,
+                "2.0.0",
+                ">=2.0.0 <2.1.0",
+            ),
+        ] {
+            let saved = saved(AddConvention::Pnpm, asked, declared, version, "^");
+            assert_eq!(saved, expected, "{declared:?}, {version}");
         }
     }
 }
