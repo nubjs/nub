@@ -46,7 +46,7 @@ impl AddManifestOptions {
             save_peer: args.save_peer,
             save_prod: args.save_prod,
             save_types: flag_pair(args.save_types, args.no_save_types),
-            network_mode: aube_registry::NetworkMode::Online,
+            network_mode: args.cache.mode(),
             save_catalog: args.save_catalog_name.clone().or_else(|| {
                 if args.save_catalog {
                     Some("default".to_string())
@@ -527,7 +527,10 @@ pub(super) async fn update_manifest_for_add(
                 aube_registry::Error::NotFound(missing) => {
                     package_not_found_error_for_registry(&client, missing)
                 }
-                error => miette!("failed to fetch {name}: {error}"),
+                error => {
+                    let message = format!("failed to fetch {name}: {error}");
+                    crate::commands::install::coded(&error, message).into()
+                }
             })?;
             Ok::<_, miette::Report>(Some((name, packument)))
         });

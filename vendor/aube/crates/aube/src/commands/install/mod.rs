@@ -60,6 +60,7 @@ pub use control::{
 };
 pub(crate) use default_trust::{DefaultTrustFloor, complete_commits, decide_with_floor};
 pub use dep_selection::DepSelection;
+pub(crate) use fetch::coded;
 pub(super) use fetch::fetch_packages;
 use fetch::{fetch_packages_with_root, import_local_source, version_from_dep_path, whole_commits};
 pub use frozen::{FrozenMode, FrozenOverride, GlobalVirtualStoreFlags};

@@ -497,6 +497,8 @@ pub struct AddArgs {
     #[usage(short = 'W', long)]
     pub ignore_workspace_root_check: bool,
     #[usage(flatten)]
+    pub cache: crate::cli_args::OfflineArgs,
+    #[usage(flatten)]
     pub lockfile: crate::cli_args::LockfileArgs,
     #[usage(flatten)]
     pub network: crate::cli_args::NetworkArgs,
@@ -508,6 +510,7 @@ pub async fn run(
     args: AddArgs,
     filter: aube_workspace::selector::EffectiveFilter,
 ) -> miette::Result<()> {
+    args.cache.install_overrides();
     args.network.install_overrides();
     args.lockfile.install_overrides();
     args.virtual_store.install_overrides();
@@ -545,6 +548,7 @@ pub async fn run(
         dangerously_allow_all_builds,
         no_dangerously_allow_all_builds,
         deny_build,
+        cache,
         lockfile,
         network,
         virtual_store,
@@ -607,6 +611,7 @@ pub async fn run(
                 allow_similar_name,
                 allow_new_name,
                 allow_low_downloads,
+                cache,
                 dangerously_allow_all_builds,
                 deny_build,
                 pnpmfile: pnpmfile.map(absolutise),
@@ -728,7 +733,7 @@ pub async fn run(
             save_peer,
             save_prod,
             save_types: flag_pair(save_types, no_save_types),
-            network_mode: aube_registry::NetworkMode::Online,
+            network_mode: cache.mode(),
             save_catalog: save_catalog_target,
             workspace_protocol_override: flag_pair(
                 save_workspace_protocol,

@@ -23,6 +23,8 @@ pub struct DedupeArgs {
     #[usage(long)]
     pub check: bool,
     #[usage(flatten)]
+    pub cache: crate::cli_args::OfflineArgs,
+    #[usage(flatten)]
     pub lockfile: crate::cli_args::LockfileArgs,
     #[usage(flatten)]
     pub network: crate::cli_args::NetworkArgs,
@@ -31,6 +33,7 @@ pub struct DedupeArgs {
 }
 
 pub async fn run(args: DedupeArgs) -> miette::Result<()> {
+    args.cache.install_overrides();
     args.network.install_overrides();
     args.lockfile.install_overrides();
     args.virtual_store.install_overrides();

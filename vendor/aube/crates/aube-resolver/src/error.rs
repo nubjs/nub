@@ -240,7 +240,12 @@ impl miette::Diagnostic for Error {
             Self::NoMatch(_) => ERR_AUBE_NO_MATCHING_VERSION,
             Self::AgeGate(_) => ERR_AUBE_NO_MATURE_MATCHING_VERSION,
             Self::ReleaseAgeMissingTime(_) => ERR_AUBE_RELEASE_AGE_MISSING_TIME,
-            Self::Registry(_, _) | Self::GitCommitMissing(_, _) => ERR_AUBE_REGISTRY_ERROR,
+            Self::Registry(_, msg) | Self::GitCommitMissing(_, msg) => {
+                match classify_registry_error(msg) {
+                    RegistryErrorKind::Offline => ERR_AUBE_OFFLINE,
+                    _ => ERR_AUBE_REGISTRY_ERROR,
+                }
+            }
             Self::UnknownCatalog(_) => ERR_AUBE_UNKNOWN_CATALOG,
             Self::UnknownCatalogEntry(_) => ERR_AUBE_UNKNOWN_CATALOG_ENTRY,
             Self::BlockedExoticSubdep(_) => ERR_AUBE_BLOCKED_EXOTIC_SUBDEP,

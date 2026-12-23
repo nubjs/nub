@@ -4563,6 +4563,106 @@ fn an_offline_install_with_nothing_to_ask_osv_passes_a_required_check() {
     assert_eq!(project.load("parent"), "parent");
 }
 
+/// `add`, `update`, `remove` and `dedupe` take pnpm's `--offline` and `--prefer-offline`,
+/// as `install` does. Offline nothing connects, the checks of a new package and the install
+/// that prepares a git dependency included.
+#[test]
+fn a_command_that_ends_in_an_install_works_from_the_cache_alone() {
+    let specs = ["leaf@1.0.0", "leaf@1.1.0", "fresh@1.0.0", "tool@1.0.0"];
+    let registry = Registry::start(&specs.map(|spec| Package {
+        spec,
+        ..Default::default()
+    }));
+    let prepared = json!({
+        "name": "prep", "version": "1.0.0", "scripts": { "prepare": "node index.js" },
+        "devDependencies": { "tool": "1.0.0" },
+    });
+    let files = [
+        ("package.json", &*prepared.to_string()),
+        ("index.js", "require('tool')"),
+        (".npmrc", &*format!("registry={}\n", registry.url)),
+    ];
+    let prep = registry.repository("prep", &files);
+    let project = |home: &str, dependencies: Value| {
+        let project = registry.project_at_home(home);
+        let manifest = json!({
+            "name": "app", "dependencies": dependencies,
+            "allowScripts": { format!("prep@{prep}"): true },
+        });
+        project.write("package.json", &manifest.to_string());
+        // A global add reads no project's.
+        std::fs::write(project.home.join(".npmrc"), project.read(".npmrc")).unwrap();
+        project
+    };
+    // The test's registry is also the proxy, so it hears of every other host too.
+    let run = |project: &Project, args: &[&str]| {
+        registry.asked.lock().unwrap().clear();
+        let mut nub = project.command(args);
+        nub.env("CI", "true").env("NO_PROXY", "127.0.0.1");
+        // Where Windows has the store and the global packages.
+        nub.env("LOCALAPPDATA", project.home.join("local"));
+        for variable in ["HTTP_PROXY", "HTTPS_PROXY"] {
+            nub.env(variable, &registry.url);
+        }
+        let out = nub.output().expect("spawn nub");
+        let asked = std::mem::take(&mut *registry.asked.lock().unwrap());
+        let output = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
+        (out.status.success(), asked, output)
+    };
+    let leaf = json!({ "leaf": "^1.0.0" });
+    let filled = project("home", leaf.clone());
+    assert!(run(&filled, &["install"]).0);
+    assert!(run(&filled, &["add", "leaf@1.0.0"]).0);
+    assert!(run(&filled, &["add", &prep]).0);
+
+    let offline = |project: &Project, args: &[&str], misses: Option<&str>| {
+        let (succeeded, asked, output) = run(project, &[args, &["--offline"]].concat());
+        assert_eq!(asked, [""; 0], "{args:?}: {output}");
+        assert_eq!(succeeded, misses.is_none(), "{args:?}: {output}");
+        let says = |name| output.contains(name) && output.contains("ERR_NUB_OFFLINE");
+        assert!(misses.is_none_or(says), "{args:?}: {output}");
+    };
+    let version = |project: &Project| {
+        let leaf = project.read("node_modules/leaf/package.json");
+        serde_json::from_str::<Value>(&leaf).unwrap()["version"].to_string()
+    };
+    let app = project("home", leaf);
+    offline(&app, &["add", "leaf@1.0.0"], None);
+    assert_eq!(version(&app), "\"1.0.0\"");
+    offline(&app, &["update", "leaf", "--latest"], None);
+    assert_eq!(version(&app), "\"1.1.0\"");
+    for args in [&["install", &prep][..], &["update"], &["dedupe"]] {
+        offline(&app, args, None);
+    }
+    assert!(app.dir.join("node_modules/prep").exists());
+    offline(&app, &["remove", "prep"], None);
+    offline(&app, &["add", "-g", "leaf"], None);
+    for args in [&["add", "fresh"][..], &["add", "-g", "fresh"]] {
+        offline(&app, args, Some("fresh"));
+    }
+    // A clone of a local repository needs no network, but what prepares it isn't cached.
+    offline(&project("empty", json!({})), &["add", &prep], Some("tool"));
+
+    let (succeeded, asked, output) = run(&app, &["add", "fresh", "--prefer-offline"]);
+    assert!(succeeded && !asked.is_empty(), "{output}");
+    let (succeeded, asked, output) = run(&app, &["update", "--prefer-offline"]);
+    let asked = asked.iter().any(|path| path.contains("leaf"));
+    assert!(succeeded && !asked, "{output}");
+
+    // The packages of the public registry are checked before they are added.
+    let public = project("public", json!({}));
+    std::fs::remove_file(public.home.join(".npmrc")).unwrap();
+    public.write(".npmrc", "fetch-retries=0\n");
+    let missing = "nowhere-in-the-cache";
+    offline(&public, &["add", missing], Some(missing));
+    let (_, asked, output) = run(&public, &["add", missing]);
+    assert!(!asked.is_empty(), "{output}");
+    public.write(".npmrc", "advisoryCheck=required\n");
+    let (succeeded, asked, output) = run(&public, &["add", missing, "--offline"]);
+    assert!(!succeeded && asked.is_empty(), "{asked:?}: {output}");
+    assert!(output.contains("ERR_NUB_ADVISORY_CHECK_FAILED"), "{output}");
+}
+
 /// A package the Yarn 1 fill resolves keeps the publish time the resolve
 /// recorded, so the `defaultTrust` floor's cooling window can clear its build.
 /// The complete lockfile is the control: its pick is inherited, and an

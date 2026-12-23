@@ -105,11 +105,6 @@ pub struct InstallArgs {
     /// `aube-workspace.yaml` when set. `pnp` is not supported.
     #[usage(long, value_name = "MODE")]
     pub node_linker: Option<String>,
-    /// Fail if any metadata or tarball isn't already in the local cache.
-    ///
-    /// Never hits the network.
-    #[usage(long, conflicts = "--prefer-offline")]
-    pub offline: bool,
     /// How to import package files from the global store into the
     /// virtual store.
     ///
@@ -128,9 +123,6 @@ pub struct InstallArgs {
     /// over the `pnpmfile` setting. A missing file fails the command.
     #[usage(long, value_name = "PATH")]
     pub pnpmfile: Option<std::path::PathBuf>,
-    /// Prefer cached metadata over revalidation; only hit the network on a miss.
-    #[usage(long, conflicts = "--offline")]
-    pub prefer_offline: bool,
     /// Selectively hoist matching transitive deps to the root node_modules.
     ///
     /// Repeatable; comma-separated values are also accepted.
@@ -172,6 +164,8 @@ pub struct InstallArgs {
     /// install -w`).
     #[usage(short = 'w', hide)]
     pub workspace_root_short: bool,
+    #[usage(flatten)]
+    pub cache: crate::cli_args::OfflineArgs,
     #[usage(flatten)]
     pub lockfile: crate::cli_args::LockfileArgs,
     #[usage(flatten)]
@@ -273,13 +267,6 @@ impl InstallArgs {
         } else {
             FrozenMode::from_override(chosen, self.lockfile_only)
         };
-        let network_mode = if self.offline {
-            aube_registry::NetworkMode::Offline
-        } else if self.prefer_offline {
-            aube_registry::NetworkMode::PreferOffline
-        } else {
-            aube_registry::NetworkMode::Online
-        };
         // pnpm parity: `--frozen-lockfile` and its setting error on a missing
         // lockfile (ERR_PNPM_NO_LOCKFILE), but the auto-CI default does
         // not — CI without a lockfile just does a regular resolve + write.
@@ -300,7 +287,7 @@ impl InstallArgs {
             rewrite_lockfile: self.fix_lockfile,
             merge_git_branch_lockfiles: self.merge_git_branch_lockfiles,
             dangerously_allow_all_builds: self.dangerously_allow_all_builds,
-            network_mode,
+            network_mode: self.cache.mode(),
             minimum_release_age_override: None,
             revalidate_release_policy: false,
             locked_versions_checked: false,
@@ -622,7 +609,7 @@ impl InstallOptions {
             lockfile_only: false,
             merge_git_branch_lockfiles: false,
             dangerously_allow_all_builds: false,
-            network_mode: aube_registry::NetworkMode::Online,
+            network_mode: crate::commands::global_network_mode(),
             minimum_release_age_override: None,
             revalidate_release_policy: false,
             locked_versions_checked: false,

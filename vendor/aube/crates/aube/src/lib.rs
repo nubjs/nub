@@ -1522,6 +1522,7 @@ async fn run_install_command(
         }
         crate::dirs::set_cwd(&root)?;
     }
+    args.cache.install_overrides();
     args.network.install_overrides();
     args.lockfile.install_overrides();
     args.virtual_store.install_overrides();

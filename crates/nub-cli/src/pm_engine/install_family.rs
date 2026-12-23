@@ -1595,8 +1595,8 @@ pub fn run_install(flags: InstallFlags) -> Result<i32> {
     args.global_pnpmfile = flags.global_pnpmfile.clone();
     args.ignore_pnpmfile = flags.ignore_pnpmfile;
     args.no_optional = flags.no_optional || config.dep_selection.no_optional;
-    args.offline = flags.offline || config.offline;
-    args.prefer_offline = flags.prefer_offline;
+    args.cache.offline = flags.offline || config.offline;
+    args.cache.prefer_offline = flags.prefer_offline;
     args.lockfile_only = flags.lockfile_only;
     args.force = flags.force;
     args.node_linker = flags.node_linker.clone();
@@ -1620,6 +1620,7 @@ pub fn run_install(flags: InstallFlags) -> Result<i32> {
         args.lockfile.no_prefer_frozen_lockfile = false;
     }
 
+    args.cache.install_overrides();
     args.network.install_overrides();
     args.lockfile.install_overrides();
     args.virtual_store.install_overrides();
@@ -1871,6 +1872,9 @@ pub fn run_ci(flags: CiFlags) -> Result<i32> {
         return Err(err);
     }
 
+    let mut cache = default_install_args().cache;
+    cache.offline = config.offline;
+    cache.install_overrides();
     let dep = config.dep_selection;
     let opts = InstallOptions {
         mode: FrozenMode::Frozen,
@@ -1887,11 +1891,7 @@ pub fn run_ci(flags: CiFlags) -> Result<i32> {
             .then(|| std::sync::Arc::new(aube_scripts::BuildPolicy::deny_all())),
         // yarn `enableNetwork: false` ⇒ offline (serve cached only, error on a
         // miss). `ci` builds opts directly, so set the mode explicitly here.
-        network_mode: if config.offline {
-            aube_registry::NetworkMode::Offline
-        } else {
-            aube_registry::NetworkMode::Online
-        },
+        network_mode: cache.mode(),
         strict_no_lockfile: true,
         cli_flags: aube::commands::ignore_scripts_flag(flags.ignore_scripts)
             .into_iter()

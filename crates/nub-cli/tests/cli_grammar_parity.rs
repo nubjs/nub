@@ -31,9 +31,8 @@
 //! A runtime failure (no lockfile, bin-not-found → exit 127) is NOT a parse
 //! reject and does not fail a row; only the clap reject markers do.
 //!
-//! KNOWN-STILL-BROKEN rows (forms pnpm documents but nub rejects today) live in
-//! `#[ignore]`d tests below, each naming its follow-up, so the gap is
-//! documented-not-silently-missing.
+//! A form pnpm documents but nub rejects goes in an `#[ignore]`d test that names
+//! its follow-up, so the gap is documented-not-silently-missing.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -457,6 +456,11 @@ fn engine_add_grammar_accepts_documented_forms() {
                 &["add", "foo", "--ignore-pnpmfile"],
                 "pnpm add --ignore-pnpmfile",
             ),
+            (&["add", "foo", "--offline"], "pnpm add --offline"),
+            (
+                &["add", "foo", "--prefer-offline"],
+                "pnpm add --prefer-offline",
+            ),
             // Output-verbosity flags (#179), forwarded via EngineGlobals.
             (&["add", "foo", "--silent"], "pnpm --silent"),
             (&["add", "foo", "-s"], "pnpm -s (silent short)"),
@@ -485,6 +489,11 @@ fn engine_remove_update_grammar_accepts_documented_forms() {
             (&["remove", "foo", "-g"], "pnpm remove -g"),
             (&["remove", "foo", "-D"], "remove from devDependencies"),
             (&["remove", "foo", "-r"], "pnpm -r remove"),
+            (&["remove", "foo", "--offline"], "pnpm 12 remove --offline"),
+            (
+                &["remove", "foo", "--prefer-offline"],
+                "pnpm 12 remove --prefer-offline",
+            ),
             // update + its aliases / flags.
             (&["update", "foo"], "pnpm update <pkg>"),
             (&["up", "foo"], "pnpm up (alias)"),
@@ -494,6 +503,11 @@ fn engine_remove_update_grammar_accepts_documented_forms() {
             (&["update", "-L"], "pnpm -L / --latest"),
             (&["update", "-i"], "pnpm -i (interactive)"),
             (&["update", "-r"], "pnpm -r update"),
+            (&["update", "--offline"], "pnpm update --offline"),
+            (
+                &["update", "--prefer-offline"],
+                "pnpm update --prefer-offline",
+            ),
         ],
     );
 }
@@ -505,6 +519,11 @@ fn engine_misc_verbs_grammar_accepts_documented_forms() {
         &[
             (&["dedupe"], "pnpm dedupe"),
             (&["dedupe", "-r"], "pnpm -r dedupe"),
+            (&["dedupe", "--offline"], "pnpm dedupe --offline"),
+            (
+                &["dedupe", "--prefer-offline"],
+                "pnpm dedupe --prefer-offline",
+            ),
             (&["link", "foo"], "pnpm link <dir>"),
             (&["unlink", "foo"], "pnpm unlink"),
             (&["why", "foo"], "pnpm why <pkg>"),
@@ -545,30 +564,6 @@ fn exec_dlx_grammar_accepts_documented_forms() {
             (
                 &["x", "-p", "cowsay", "cowsay"],
                 "nub x -p (dlx alias, --package short)",
-            ),
-        ],
-    );
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// KNOWN-STILL-BROKEN — forms pnpm documents that nub rejects today. Kept
-// (ignored) so the gap is visible, not silently missing. When the named
-// fork-side follow-up lands, drop the `#[ignore]` and the row joins the passing
-// table.
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The engine's `AddArgs` lacks `--offline` and `--prefer-offline`, both
-/// documented by `pnpm add --help`.
-#[test]
-#[ignore = "the engine's AddArgs misses --offline/--prefer-offline"]
-fn engine_add_pnpm_only_flags_blocked_on_fork() {
-    assert_all_accepted(
-        "add (fork-blocked)",
-        &[
-            (&["add", "foo", "--offline"], "pnpm add --offline"),
-            (
-                &["add", "foo", "--prefer-offline"],
-                "pnpm add --prefer-offline",
             ),
         ],
     );
