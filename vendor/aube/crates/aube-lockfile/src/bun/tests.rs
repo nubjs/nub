@@ -2054,6 +2054,31 @@ fn test_write_renders_a_tarball_url_in_buns_form() {
     );
 }
 
+/// pnpm records the version each catalog entry stands for, and its frozen install
+/// refuses a project that is locked to another.
+#[test]
+fn a_catalog_entry_has_the_version_its_projects_are_locked_to() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let content = r#"{
+  "lockfileVersion": 1,
+  "workspaces": {
+    "": { "name": "root" },
+    "packages/a": { "name": "a", "dependencies": { "ms": "catalog:", "semver": "catalog:old" } },
+  },
+  "catalog": { "ms": "^2.0.0", "unused": "^1.0.0" },
+  "catalogs": { "old": { "semver": "^6.0.0" } },
+  "packages": {
+    "ms": ["ms@2.1.3", "", {}, "sha512-a"],
+    "semver": ["semver@6.3.1", "", {}, "sha512-b"],
+  }
+}"#;
+    std::fs::write(tmp.path(), content).unwrap();
+    let catalogs = parse(tmp.path()).unwrap().catalogs;
+    assert_eq!(catalogs["default"]["ms"].version, "2.1.3");
+    assert_eq!(catalogs["old"]["semver"].version, "6.3.1");
+    assert_eq!(catalogs["default"]["unused"].version, "^1.0.0");
+}
+
 /// Top-level `overrides` / `patchedDependencies` / `trustedDependencies`
 /// and the unnamed `catalog` / named `catalogs` blocks must round-trip
 /// verbatim — bun preserves all five on re-emit, so aube dropping any

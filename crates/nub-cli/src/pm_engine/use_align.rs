@@ -9,11 +9,11 @@
 //!
 //! The yarn asterisk: `use yarn` converts only to *classic* (v1) yarn.lock,
 //! the writer proven against real yarn. A Berry yarn.lock under a classic pin,
-//! another manager's lockfile under a Berry pin, or a graph using the
-//! `workspace:` protocol yarn v1 cannot express, is refused before any write —
-//! a pin-only half-switch would leave the declaration and the artifacts
-//! disagreeing. So is a switch to npm, yarn v1 or bun of a graph with a
-//! directory inside a git repository, which none of them can install.
+//! another manager's lockfile under a Berry pin, or a graph with a range npm or
+//! yarn v1 can't read, is refused before any write — a pin-only half-switch would
+//! leave the declaration and the artifacts disagreeing. So is a switch to npm,
+//! yarn v1 or bun of a graph with a directory inside a git repository, which none
+//! of them can install.
 
 use std::path::{Path, PathBuf};
 
@@ -217,24 +217,51 @@ fn plan_alignment(root: &Path, target: &str, berry: bool) -> Result<AlignPlan> {
     })
 }
 
-/// The name of the first dependency in `graph` declared with the
-/// `workspace:` protocol (`workspace:*`, `workspace:^`, …), if any. yarn v1
-/// cannot express this protocol, so a `use yarn` conversion of a graph that
-/// carries it must refuse rather than write a lockfile yarn rejects. The
-/// `specifier` field is populated by the pnpm-v9 and bun readers (the
-/// formats that actually use the protocol); npm/yarn lockfiles never carry
-/// it, so this is `None` for them by construction.
-fn workspace_protocol_consumer(graph: &LockfileGraph) -> Option<String> {
-    graph
+/// The ranges in the projects of `graph` that `target`, npm or yarn v1, can't read:
+/// `workspace:*` and `catalog:`, each with its file and field. Neither fails on one it
+/// never looks at. For yarn v1 that is any peer; for npm, a root dependency that names
+/// a project, which it links whatever the range says.
+fn unreadable_ranges(root: &Path, target: &str, graph: &LockfileGraph) -> Vec<String> {
+    let projects: Vec<_> = graph
         .importers
-        .values()
-        .flatten()
-        .find(|dep| {
-            dep.specifier
-                .as_deref()
-                .is_some_and(|s| s.starts_with("workspace:"))
+        .keys()
+        .filter_map(|project| {
+            let file = match project.as_str() {
+                "." => "package.json".to_string(),
+                dir => format!("{dir}/package.json"),
+            };
+            let manifest = aube_manifest::PackageJson::from_path(&root.join(&file)).ok()?;
+            Some((file, manifest))
         })
-        .map(|dep| format!("{}@{}", dep.name, dep.specifier.as_deref().unwrap_or("")))
+        .collect();
+    let is_project = |name: &str| {
+        let mut names = projects
+            .iter()
+            .filter_map(|(_, project)| project.name.as_deref());
+        names.any(|project| project == name)
+    };
+    let mut found = Vec::new();
+    for (file, manifest) in &projects {
+        for (field, ranges) in [
+            ("dependencies", &manifest.dependencies),
+            ("devDependencies", &manifest.dev_dependencies),
+            ("optionalDependencies", &manifest.optional_dependencies),
+            ("peerDependencies", &manifest.peer_dependencies),
+        ] {
+            for (name, range) in ranges {
+                let unread = match target {
+                    "npm" => file == "package.json" && is_project(name),
+                    _ => field == "peerDependencies",
+                };
+                let is_newer =
+                    range.starts_with("workspace:") || aube_util::pkg::is_catalog_spec(range);
+                if is_newer && !unread {
+                    found.push(format!("{file}: {field}.{name} ({range})"));
+                }
+            }
+        }
+    }
+    found
 }
 
 /// What `nub pm use <target>` does to every lockfile of a project. All of it is
@@ -314,7 +341,7 @@ impl Alignment {
             return Ok(alignment);
         }
         if converts {
-            refuse_unconvertible(target, &graph)?;
+            refuse_unconvertible(root, target, &graph)?;
             alignment.source = Some(graph);
         }
         Ok(alignment)
@@ -416,7 +443,7 @@ fn remove_files(root: &Path, paths: &[PathBuf], why: &str) -> Result<()> {
     Ok(())
 }
 
-fn shown(root: &Path, path: &Path) -> String {
+pub(crate) fn shown(root: &Path, path: &Path) -> String {
     let path = path.strip_prefix(root).unwrap_or(path);
     path.to_string_lossy().replace('\\', "/")
 }
@@ -439,15 +466,12 @@ fn git_directory_package(graph: &LockfileGraph) -> Option<String> {
         })
 }
 
-/// Reject a conversion to a format that can't faithfully represent `graph`,
-/// before the manifest is touched: a half-switch that pins yarn in package.json
-/// but writes no lockfile is exactly what we avoid.
-///
-/// Two cases need it. npm, yarn and bun can't install a [`git_directory_package`].
-/// And yarn v1 has no `workspace:` protocol and hard-rejects a lockfile that
-/// needs it ("Couldn't find any versions for <pkg> that matches workspace:*").
-/// Berry, npm, pnpm, and bun all round-trip that one.
-fn refuse_unconvertible(target: &str, graph: &LockfileGraph) -> Result<()> {
+/// Reject a conversion for a package manager that can't install `graph`, before the
+/// manifest is touched. npm, yarn and bun can't install a [`git_directory_package`].
+/// And npm and yarn v1 know neither `workspace:` nor `catalog:`: npm fails with
+/// EUNSUPPORTEDPROTOCOL, and yarn v1 installs only as long as nothing has to be
+/// resolved.
+fn refuse_unconvertible(root: &Path, target: &str, graph: &LockfileGraph) -> Result<()> {
     if !matches!(target, "pnpm" | "nub")
         && let Some(pkg) = git_directory_package(graph)
     {
@@ -458,19 +482,25 @@ fn refuse_unconvertible(target: &str, graph: &LockfileGraph) -> Result<()> {
              manager: nub pm use pnpm | nub."
         );
     }
-    if target == "yarn"
-        && let Some(pkg) = workspace_protocol_consumer(graph)
-    {
-        bail!(
-            "yarn v1 does not support the `workspace:` protocol, but this project \
-             uses it (e.g. `{pkg}`). Converting to a yarn.lock would produce a \
-             lockfile yarn rejects (\"Couldn't find any versions … that matches \
-             workspace:*\"). Replace the `workspace:` specifiers with a version \
-             range or `*` in the consuming package.json files before \
-             `nub pm use yarn`, or pick another manager: nub pm use pnpm | npm | bun."
-        );
+    let manager = match target {
+        "npm" => "npm",
+        "yarn" => "yarn v1",
+        _ => return Ok(()),
+    };
+    const SHOWN: usize = 20;
+    let ranges = unreadable_ranges(root, target, graph);
+    if ranges.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    let mut list = ranges[..ranges.len().min(SHOWN)].join("\n  ");
+    if ranges.len() > SHOWN {
+        list.push_str(&format!("\n  and {} more", ranges.len() - SHOWN));
+    }
+    bail!(
+        "{manager} can't read these `workspace:` and `catalog:` ranges:\n  {list}\n\
+         Replace them with version ranges before `nub pm use {target}`, or pick another \
+         manager: nub pm use pnpm | bun | nub."
+    )
 }
 
 /// Whether `path` is pnpm's lockfile, or Nub's, and has nothing about the project
@@ -822,9 +852,12 @@ mod tests {
                 ),
             ],
         );
-        for name in ["a", "b", "c"] {
+        for (name, manifest) in [
+            ("a", r#"{"name":"a","dependencies":{"b":"workspace:*"}}"#),
+            ("b", r#"{"name":"b"}"#),
+            ("c", r#"{"name":"c"}"#),
+        ] {
             std::fs::create_dir(dir.join(name)).unwrap();
-            let manifest = format!(r#"{{"name":"{name}"}}"#);
             std::fs::write(dir.join(name).join("package.json"), manifest).unwrap();
         }
         let own = "lockfileVersion: '9.0'\n\nimporters:\n\n  .: {}\n";
@@ -841,11 +874,12 @@ mod tests {
             }
             assert!(dir.join("c/pnpm-lock.yaml").is_file(), "{target}");
         }
-        // What yarn 1 can't take counts wherever it is written down.
+        // What yarn 1 can't read counts wherever it is written down.
         let Err(err) = Alignment::plan(&dir, "yarn", false) else {
             panic!("`a` uses the `workspace:` protocol");
         };
-        assert!(err.to_string().contains("b@workspace:*"), "{err}");
+        let named = "a/package.json: dependencies.b (workspace:*)";
+        assert!(err.to_string().contains(named), "{err}");
     }
 
     #[test]
@@ -1002,33 +1036,43 @@ mod tests {
     }
 
     #[test]
-    fn use_yarn_refuses_a_workspace_protocol_graph_before_touching_the_manifest() {
-        // A pnpm workspace where one member depends on another via
-        // `workspace:*`. yarn v1 cannot express the protocol, so the
-        // converting `use yarn` must refuse in the pure preflight — no
-        // yarn.lock, manifest untouched.
-        let dir = root("ws-proto", &[]);
-        std::fs::write(
-            dir.join("package.json"),
-            r#"{"name":"app","version":"1.0.0","private":true}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join("pnpm-lock.yaml"),
-            "lockfileVersion: '9.0'\n\nimporters:\n\n  .: {}\n\n  packages/a:\n    dependencies:\n      b:\n        specifier: workspace:*\n        version: link:../b\n\n  packages/b: {}\n",
-        )
-        .unwrap();
-
-        let Err(err) = Alignment::plan(&dir, "yarn", false) else {
-            panic!("yarn v1 can't express this graph");
-        };
-        let err = err.to_string();
-        assert!(
-            err.contains("workspace:") && err.contains("b@workspace:*"),
-            "the refusal must name the protocol and the offending dep, got: {err}"
-        );
-
-        // A non-yarn target converts the same graph fine (bun has the protocol).
+    fn a_range_the_target_cannot_read_is_refused_before_touching_the_manifest() {
+        let lockfile = "lockfileVersion: '9.0'\n\nimporters:\n\n  .: {}\n\n  packages/a:\n    \
+                        dependencies:\n      b:\n        specifier: workspace:*\n        \
+                        version: link:../b\n\n  packages/b: {}\n";
+        let files = [
+            (
+                "package.json",
+                r#"{"private":true,"devDependencies":{"b":"workspace:*","c":"catalog:old"}}"#,
+            ),
+            ("pnpm-lock.yaml", lockfile),
+        ];
+        let dir = root("unreadable-range", &files);
+        for (project, manifest) in [
+            (
+                "a",
+                r#"{"name":"a","dependencies":{"b":"workspace:*"},"peerDependencies":{"b":"workspace:^"}}"#,
+            ),
+            ("b", r#"{"name":"b"}"#),
+        ] {
+            let project = dir.join("packages").join(project);
+            std::fs::create_dir_all(&project).unwrap();
+            std::fs::write(project.join("package.json"), manifest).unwrap();
+        }
+        let linked = "package.json: devDependencies.b (workspace:*)";
+        let catalog = "package.json: devDependencies.c (catalog:old)";
+        let member = "packages/a/package.json: dependencies.b (workspace:*)";
+        let peer = "packages/a/package.json: peerDependencies.b (workspace:^)";
+        for (target, listed) in [
+            ("npm", [catalog, member, peer]),
+            ("yarn", [linked, catalog, member]),
+        ] {
+            let Err(err) = Alignment::plan(&dir, target, false) else {
+                panic!("{target} can't read them");
+            };
+            let listed = format!(":\n  {}\nReplace", listed.join("\n  "));
+            assert!(err.to_string().contains(&listed), "{target}: {err}");
+        }
         assert!(Alignment::plan(&dir, "bun", false).is_ok());
     }
 

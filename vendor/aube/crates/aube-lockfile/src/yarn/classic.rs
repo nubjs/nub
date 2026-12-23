@@ -248,7 +248,8 @@ pub(super) fn parse_classic_str(
     let mut member_dirs: BTreeMap<String, String> = BTreeMap::new();
     let mut member_manifests: Vec<(String, aube_manifest::PackageJson)> = Vec::new();
     if let Some(workspaces) = &manifest.workspaces {
-        for member_dir in super::discover_workspace_members(project_dir, workspaces.patterns()) {
+        let patterns = aube_workspace::yarn_1_patterns(workspaces.patterns());
+        for member_dir in super::discover_workspace_members(project_dir, &patterns) {
             let member_pj_path = project_dir.join(&member_dir).join("package.json");
             let Ok(member_pj) = aube_manifest::PackageJson::from_path(&member_pj_path) else {
                 continue;

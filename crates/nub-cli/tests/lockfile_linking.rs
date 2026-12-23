@@ -5201,7 +5201,8 @@ fn a_lockfile_converted_from_pnpm_lists_what_each_package_declares() {
 }
 
 /// With `sharedWorkspaceLockfile: false` pnpm keeps a lockfile per project, and the
-/// root's lists the root alone. npm and Yarn have one for all of them.
+/// root's lists the root alone. npm and Yarn have one for all of them, and find them
+/// in `package.json`, where pnpm looks for none.
 #[test]
 fn a_switch_takes_the_lockfile_of_every_project_along() {
     let leaf = |spec, source| Package {
@@ -5238,7 +5239,6 @@ fn a_switch_takes_the_lockfile_of_every_project_along() {
             if *name == "root" {
                 manifest["packageManager"] = "pnpm@11.29.1".into();
                 manifest["private"] = true.into();
-                manifest["workspaces"] = json!(["a", "b"]);
             }
             project.write("package.json", &manifest.to_string());
             let lockfile = registry.lockfile(LockfileKind::Pnpm, &[spec], &[spec]);
@@ -5249,12 +5249,58 @@ fn a_switch_takes_the_lockfile_of_every_project_along() {
             "packages: [a, b]\nsharedWorkspaceLockfile: false\n",
         );
         root.nub(&["pm", "use", target]);
+        if target.starts_with("npm") {
+            let lockfile = std::fs::read(root.dir.join("package-lock.json")).unwrap();
+            let lockfile: serde_json::Value = serde_json::from_slice(&lockfile).unwrap();
+            let listed = &lockfile["packages"][""]["workspaces"];
+            assert_eq!(
+                *listed,
+                json!(["a", "b"]),
+                "npm reads the projects here too"
+            );
+        }
         root.nub(&["install", "--frozen-lockfile"]);
         for (name, _, project) in &projects {
             assert_eq!(project.load("leaf"), *name, "{target}");
             assert!(!project.dir.join("pnpm-lock.yaml").exists(), "{target}");
         }
     }
+}
+
+/// Yarn 1 reads no exclusion among a workspace's patterns, so the folder is a project
+/// in `yarn.lock`.
+#[test]
+fn yarn_1_has_a_project_where_a_pattern_excludes_it() {
+    let leaf = |spec, source| Package {
+        spec,
+        source,
+        ..Package::default()
+    };
+    let registry = Registry::start(&[
+        leaf("leaf@1.0.0", "module.exports = 'a'"),
+        leaf("leaf@2.0.0", "module.exports = 'b'"),
+    ]);
+    let root = registry.project();
+    root.write(
+        "package.json",
+        r#"{"private": true, "packageManager": "yarn@1.22.22", "workspaces": ["packages/*", "!packages/b"]}"#,
+    );
+    let locked = ["leaf@1.0.0", "leaf@2.0.0"];
+    root.write(
+        "yarn.lock",
+        &registry.lockfile(LockfileKind::Yarn, &[], &locked),
+    );
+    let projects = ["a", "b"].map(|name| Project {
+        dir: root.dir.join("packages").join(name),
+        home: root.home.clone(),
+    });
+    for (project, spec) in projects.iter().zip(locked) {
+        std::fs::create_dir_all(&project.dir).unwrap();
+        let manifest = json!({ "dependencies": ranges(&[spec]) });
+        project.write("package.json", &manifest.to_string());
+    }
+    root.nub(&["install", "--frozen-lockfile"]);
+    assert_eq!(projects.map(|project| project.load("leaf")), ["a", "b"]);
 }
 
 /// The Node a project pins, as pnpm records it, with NODE for a version.
@@ -7855,7 +7901,8 @@ fn a_yarn_project_keeps_its_two_default_catalogs_apart() {
 
 /// Yarn reads catalogs from `.yarnrc.yml` and Bun from `workspaces`, so
 /// `nub pm use bun` moves them. `nub pm use nub` has its test in
-/// `pm_two_mode.rs`; this switch asks the registry for Bun.
+/// `pm_two_mode.rs`; this switch asks the registry for Bun. No package manager of a
+/// Yarn project reads its `pnpm-workspace.yaml`, so that file stays out of it.
 #[test]
 fn use_bun_moves_the_catalogs_out_of_yarnrc() {
     let registry = Registry::start(
@@ -7879,9 +7926,12 @@ fn use_bun_moves_the_catalogs_out_of_yarnrc() {
         ".yarnrc.yml",
         "# flat\nnodeLinker: node-modules\ncatalog:\n  lib: 2.0.0\ncatalogs:\n  old:\n    lib: 1.0.0\n",
     );
+    let stale = "packages: [old]\ncatalog:\n  lib: 1.0.0\n";
+    project.write("pnpm-workspace.yaml", stale);
     let out = project.nub(&["pm", "use", "bun@1.3.0"]);
     assert!(out.contains(".yarnrc.yml: catalogs moved"), "{out}");
     let read = |file: &str| std::fs::read_to_string(project.dir.join(file)).unwrap();
+    assert_eq!(read("pnpm-workspace.yaml"), stale);
     let manifest: Value = serde_json::from_str(&read("package.json")).unwrap();
     assert_eq!(
         manifest["workspaces"],

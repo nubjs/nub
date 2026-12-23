@@ -183,10 +183,8 @@ pub(crate) fn parse_str(path: &Path, raw_content: String) -> Result<LockfileGrap
     // Translate bun's unnamed `catalog:` / named `catalogs:` blocks
     // into the shared `LockfileGraph.catalogs` shape — outer key is
     // the catalog name (`default` for the unnamed one), inner key is
-    // the package name. We don't have a separate resolved version on
-    // bun's side, so the `specifier` and `version` track the same
-    // value (the declared range); refreshing the catalog at resolve
-    // time rewrites `version` to the picked pin.
+    // the package name. bun.lock holds no version, so an entry's is its
+    // range until the projects are read, which are locked to one.
     let ranges = |entries: BTreeMap<String, String>| {
         entries.into_iter().map(|(package, range)| {
             let entry = crate::CatalogEntry {
@@ -565,6 +563,17 @@ pub(crate) fn parse_str(path: &Path, raw_content: String) -> Result<LockfileGrap
     // lockfile omits the `""` workspace entirely (hand-authored
     // fixtures sometimes do).
     importers.entry(".".to_string()).or_default();
+
+    for dep in importers.values().flatten() {
+        let catalog = dep.specifier.as_deref();
+        let catalog = catalog.and_then(aube_util::pkg::catalog_name);
+        let entry = catalog.and_then(|name| catalogs.get_mut(name)?.get_mut(&dep.name));
+        if let (Some(entry), Some(package)) = (entry, packages.get(&dep.dep_path))
+            && entry.version == entry.specifier
+        {
+            entry.version = package.version.clone();
+        }
+    }
 
     Ok(LockfileGraph {
         importers,

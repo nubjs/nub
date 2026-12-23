@@ -6,7 +6,7 @@ This harness proves that `nub pm use <target>` produces a lockfile that the real
 
 For each ordered pair (source, target) over {npm, pnpm, bun, yarn}:
 
-1. **Generate** — the source PM installs into a clean fixture copy, writing its native lockfile.
+1. **Generate** — the source PM installs into a clean fixture copy, writing its native lockfile. A workspace fixture lists its projects both in `pnpm-workspace.yaml` and in `package.json`; the copy keeps only the list the source PM reads, so a target that finds the projects got the list from the switch.
 2. **Convert** — `nub pm use <target>[@<pin>]` reads the source lockfile and writes the target format.
 3. **Judge** — the target PM frozen-installs from the converted lockfile (the real PM is the honest judge).
 4. **Assert** — every direct dep from `package.json` exists in `node_modules`, and every project loads the version the source PM locked, as does each package it loads for its own dependencies. A fixture's `older/` holds manifests that pin older releases: the source PM installs from those first, so its lockfile holds versions a target that picks afresh would not install.
