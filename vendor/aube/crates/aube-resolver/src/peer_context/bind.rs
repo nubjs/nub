@@ -14,7 +14,7 @@
 //! can then hold copies that turn out equal, and [`Binding::distinct`] merges
 //! those, so a finer key costs time and never an extra copy.
 
-use super::{AutoInstalledPeers, canonical_tail, highest_version};
+use super::{AutoInstalledPeers, canonical_tail, highest_version, peer_candidates};
 use crate::{FxHashMap, FxHashSet, satisfies_peer};
 use aube_lockfile::{LockedPackage, LockfileGraph};
 use aube_util::PeerHoisting;
@@ -236,12 +236,9 @@ impl<'g> Binding<'g> {
             peer: peers.get(name).copied(),
             depended_on,
         };
-        let mut versions: FxHashMap<&str, Vec<&'g LockedPackage>> = FxHashMap::default();
-        for pkg in graph.packages.values() {
-            if peers.contains_key(pkg.name.as_str()) {
-                versions.entry(pkg.name.as_str()).or_default().push(pkg);
-            }
-        }
+        let providers = graph.packages.values();
+        let providers = providers.filter(|pkg| peers.contains_key(pkg.name.as_str()));
+        let versions = peer_candidates(providers, rules.hoisting);
 
         let mut packages: Vec<Package<'g>> = Vec::with_capacity(ids.len());
         for (key, locked) in &graph.packages {

@@ -69,12 +69,27 @@ use std::time::{Duration, Instant};
 /// queue; the fields are [`ResolveTask`]'s.
 struct ReusedEdge {
     range: String,
+    /// The package behind an alias. The edge itself has only the version.
+    real_name: Option<String>,
     /// The nested overrides in force below, or `None` for an edge that overrides
     /// are matched against again.
     decided: Option<Blocks>,
     range_from_override: bool,
     /// Set for a peer, which waits for [`ResolveDriver::settle_recorded_peer`].
     peer: Option<RecordedBinding>,
+}
+
+impl ReusedEdge {
+    /// One that goes by the range its package declares, as on a fresh resolve.
+    fn declared(range: &str) -> Self {
+        Self {
+            range: range.to_string(),
+            real_name: None,
+            decided: None,
+            range_from_override: false,
+            peer: None,
+        }
+    }
 }
 
 /// Name the packages of `before` that a named registry was asked for and another
@@ -1403,8 +1418,19 @@ impl<'a> ResolveDriver<'a> {
             None
         } else {
             let is_wanted = |locked: &LockedPackage| self.is_wanted(&task, locked);
-            self.locked_index
-                .find_first_in_range(&task.name, &task.range, is_wanted)
+            let (name, range) = (task.name.as_str(), task.range.as_str());
+            match self
+                .locked_index
+                .find_first_in_range(name, range, is_wanted)
+            {
+                // pnpm prefers the versions it has locked of a package under any name.
+                None if self.resolver.peer_hoisting.is_pnpm() => {
+                    let package = task.registry_name();
+                    self.locked_index
+                        .find_highest_of_package(package, range, is_wanted)
+                }
+                held => held,
+            }
         };
         let locked_version = match held {
             Some(locked) => Some(locked.version.as_str()),
@@ -3270,6 +3296,7 @@ impl<'a> ResolveDriver<'a> {
                     && (is_non_registry_specifier(&spec)
                         || matches!(parse_workspace_spec(&spec), Some(WorkspaceSpec::Path(_))));
                 task.range = spec;
+                task.real_name = None;
             }
             None => {
                 if let Some((catalog_name, range)) = catalog {
@@ -3690,9 +3717,12 @@ impl<'a> ResolveDriver<'a> {
         let mut child_ancestors = task.ancestors.to_vec();
         child_ancestors.push((task.name.clone(), version.clone()));
         let child_ancestors: Arc<[(String, String)]> = child_ancestors.into();
-        let unlocked = self
+        let mut unlocked = self
             .unlocked_edges(task, locked_pkg, &child_ancestors)
             .await?;
+        for peer in self.aliased_peers(locked_pkg) {
+            unlocked.insert(peer.clone(), None);
+        }
         let selection = self.resolver.override_selection;
         let parents = selection.named_parents(&child_ancestors, locked_pkg.alias_of.as_deref());
         let above = Above {
@@ -3919,6 +3949,7 @@ impl<'a> ResolveDriver<'a> {
                     child_ancestors.clone(),
                     reused.decided.unwrap_or_else(|| task.blocks.clone()),
                 );
+                edge.real_name = reused.real_name;
                 edge.override_decided = override_decided;
                 edge.range_from_override = reused.range_from_override;
                 if let Some(binding) = reused.peer
@@ -4170,8 +4201,6 @@ impl<'a> ResolveDriver<'a> {
         let locked = self.locked_index.find_highest_satisfying(
             &task.name,
             &task.range,
-            task.registry_name(),
-            task.is_root || task.real_name.is_some(),
             |locked| self.is_wanted(task, locked),
             &self.resolver.vulnerable_ranges,
         );
@@ -4282,13 +4311,7 @@ impl<'a> ResolveDriver<'a> {
             .filter(|(name, _)| unlocked.get(*name).is_none_or(Option::is_some))
             .map(|(name, edge)| {
                 if let Some(Some(range)) = unlocked.get(name) {
-                    let edge = ReusedEdge {
-                        range: range.clone(),
-                        decided: None,
-                        range_from_override: false,
-                        peer: None,
-                    };
-                    return Some((name, edge));
+                    return Some((name, ReusedEdge::declared(range)));
                 }
                 // Bun and yarn readers keep `name@version`, pnpm's a version with
                 // its peer suffix.
@@ -4462,6 +4485,7 @@ impl<'a> ResolveDriver<'a> {
                 let held = resolved.into_iter().flatten().any(|v| {
                     version_satisfies(plain_version(v), &range)
                         && !from_lockfile.is_some_and(|versions| versions.contains(v))
+                        && self.is_settled_package(&edge, v)
                 });
                 if !held {
                     self.lockfile_only_versions
@@ -4534,9 +4558,7 @@ impl<'a> ResolveDriver<'a> {
         self.locked_index.find_highest_satisfying(
             name,
             range,
-            name,
-            false,
-            |_| true,
+            |locked| locked.registry_name() == name,
             &self.resolver.vulnerable_ranges,
         )
     }
@@ -4569,18 +4591,14 @@ impl<'a> ResolveDriver<'a> {
                 .then(|| self.reused_edge(name, edge, None));
         };
         let (picked, below) = self.enter_override(name, declared, above);
+        let package = self.locked_index.alias_target(name, edge).unwrap_or(name);
         // Off a vulnerable version, the declared range is what leads to a patched one.
         // One with a package's workspace name is refused, whatever it is locked to.
         if picked.is_some()
-            || is_vulnerable(name, edge, &self.resolver.vulnerable_ranges)
+            || is_vulnerable(package, edge, &self.resolver.vulnerable_ranges)
             || aube_lockfile::git_workspace_name(declared).is_some()
         {
-            return Some(ReusedEdge {
-                range: declared.clone(),
-                decided: None,
-                range_from_override: false,
-                peer: None,
-            });
+            return Some(ReusedEdge::declared(declared));
         }
         let was_overridden = self
             .resolver
@@ -4653,7 +4671,7 @@ impl<'a> ResolveDriver<'a> {
         let unlocked = claiming.peek().is_some()
             && self
                 .locked_index
-                .find_satisfying(name, version, name, false, is_wanted, vulnerable)
+                .find_satisfying(name, version, is_wanted, vulnerable)
                 .is_none();
         let gives_it = |value: &str| {
             let (package, range) = self.named_request(name, value).unwrap_or_else(|| {
@@ -4676,6 +4694,10 @@ impl<'a> ResolveDriver<'a> {
                 .locked_index
                 .local_specifier(name, edge)
                 .unwrap_or_else(|| edge.to_string()),
+            real_name: self
+                .locked_index
+                .alias_target(name, edge)
+                .map(str::to_string),
             decided,
             range_from_override: false,
             peer: None,
@@ -4756,23 +4778,34 @@ impl<'a> ResolveDriver<'a> {
             .find(|dep| dep.name == task.name)?;
         let pkg = graph.packages.get(&dep.dep_path)?;
         // The version alone does not identify the package: a retargeted alias
-        // (`x` from `npm:old@1` to `npm:new@1`) can keep a satisfying version.
+        // (`x` from `npm:old@1` to `npm:new@1`) can keep a satisfying version. npm and
+        // Bun can have bound another project's alias, which holds until the manifest asks
+        // for something else.
+        let shares_alias = matches!(
+            self.resolver.peer_hoisting,
+            PeerHoisting::Npm | PeerHoisting::Bun
+        ) && dep.specifier == task.original_specifier;
         (!pkg.in_bundle
             && pkg.local_source.is_none()
-            && self.is_wanted(task, pkg)
-            && pkg.registry_name() == task.registry_name()
+            && is_from(&self.resolver.client, pkg, task.registry.as_deref())
+            && (shares_alias || pkg.registry_name() == task.registry_name())
             && version_satisfies(&pkg.version, &task.range)
             && !is_vulnerable(
-                task.registry_name(),
+                pkg.registry_name(),
                 &pkg.version,
                 &self.resolver.vulnerable_ranges,
             ))
         .then_some(pkg)
     }
 
-    /// Whether a locked package is from the registry that `task` asks.
+    /// Whether a locked package is the one that `task` asks for, and from the registry it
+    /// asks. An alias has the name of another package. For npm that is one, as it goes by the
+    /// folder in `node_modules`. What a project itself asks for is never another package.
     fn is_wanted(&self, task: &ResolveTask, locked: &LockedPackage) -> bool {
-        is_from(&self.resolver.client, locked, task.registry.as_deref())
+        let stated = task.is_root || task.real_name.is_some();
+        let by_name = !stated && self.resolver.peer_hoisting == PeerHoisting::Npm;
+        (by_name || locked.registry_name() == task.registry_name())
+            && is_from(&self.resolver.client, locked, task.registry.as_deref())
     }
 
     /// The name before the colon in `task`'s range, if it can only be that of a registry
@@ -4798,6 +4831,7 @@ impl<'a> ResolveDriver<'a> {
             .get(&task.name)?
             .iter()
             .filter(|keyed| !unlocked || self.shares_unlocked(task, keyed))
+            .filter(|keyed| self.is_settled_package(task, keyed))
             .filter_map(|keyed| task.version_of(keyed))
             .find(|v| {
                 pin.is_none_or(|p| p.version == *v)
@@ -4848,6 +4882,7 @@ impl<'a> ResolveDriver<'a> {
         let settled = self.resolved_versions.get(&task.name)?.iter();
         settled
             .filter(|keyed| task.version_of(keyed).is_none())
+            .filter(|keyed| self.is_settled_package(task, keyed))
             .filter(|keyed| !unlocked || self.shares_unlocked(task, keyed))
             .map(|keyed| plain_version(keyed))
             .filter(|version| offered.versions.contains_key(*version))
@@ -4863,28 +4898,52 @@ impl<'a> ResolveDriver<'a> {
         if self.is_unlocked(&task.importer, &task.name, &task.ancestors) {
             return None;
         }
-        let exact_identity = task.is_root || task.real_name.is_some();
         let is_wanted = |locked: &LockedPackage| self.is_wanted(task, locked);
         let (name, range, vulnerable) = (&task.name, &task.range, &self.resolver.vulnerable_ranges);
         if self.resolver.highest_locked_version {
-            self.locked_index.find_highest_satisfying(
-                name,
-                range,
-                task.registry_name(),
-                exact_identity,
-                is_wanted,
-                vulnerable,
-            )
+            self.locked_index
+                .find_highest_satisfying(name, range, is_wanted, vulnerable)
         } else {
-            self.locked_index.find_satisfying(
-                name,
-                range,
-                task.registry_name(),
-                exact_identity,
-                is_wanted,
-                vulnerable,
-            )
+            self.locked_index
+                .find_satisfying(name, range, is_wanted, vulnerable)
         }
+    }
+
+    /// Whether what is settled as `keyed` under the task's name is the package it asks for,
+    /// and not another one behind an alias. npm takes that too, other than for the peers of a
+    /// project's own dependencies, which it places first. So does Bun as long as it has no
+    /// lockfile, unless the task is an alias itself.
+    fn is_settled_package(&self, task: &ResolveTask, keyed: &str) -> bool {
+        let package = task.registry_name();
+        let goes_by_name = match self.resolver.peer_hoisting {
+            PeerHoisting::Npm => !task.auto_peer || task.ancestors.len() > 1,
+            PeerHoisting::Bun => self.existing.is_none() && package == task.name,
+            _ => false,
+        };
+        goes_by_name
+            || self
+                .resolved
+                .get(&dep_path_for(&task.name, keyed))
+                .is_none_or(|settled| settled.registry_name() == package)
+    }
+
+    /// The peers of `locked_pkg` that an alias provided. It answers for the name only below
+    /// the package that has it and is no candidate elsewhere, so such a peer is supplied
+    /// again, as a fresh package's is. npm, Bun and Yarn lockfiles place the peer instead.
+    fn aliased_peers<'l>(&self, locked_pkg: &'l LockedPackage) -> Vec<&'l String> {
+        if locked_pkg.declared_dependencies_known {
+            return Vec::new();
+        }
+        let peers = locked_pkg.peer_dependencies.keys();
+        let aliased = peers.filter(|name| {
+            let edge = locked_pkg.dependencies.get(*name);
+            edge.is_some_and(|edge| {
+                self.locked_index
+                    .alias_target(name, locked_version(edge))
+                    .is_some()
+            }) && !self.keeps_own_copy(locked_pkg, name)
+        });
+        aliased.collect()
     }
 
     /// Move the parked peers that are missing to [`Self::deferred_auto_peers`]: those of
@@ -5009,6 +5068,7 @@ impl<'a> ResolveDriver<'a> {
         let Some(best) = self.resolved_versions.get(&task.name).and_then(|versions| {
             versions
                 .iter()
+                .filter(|keyed| self.is_settled_package(task, keyed))
                 .filter_map(|keyed| task.version_of(keyed))
                 .filter(|v| {
                     version_satisfies(v, &task.range)

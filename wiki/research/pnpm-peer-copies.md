@@ -64,6 +64,8 @@ A peer no parent provides is hoisted to the importer from the versions the graph
 2. `addResolvedPeerProviders`: the provider of a peer that a package bound from a parent becomes a provider for the rest of the importer. When the optional step below hoists another version of the same name, this one stays.
 3. One round of `getHoistableOptionalPeers` from `hoistPeers.ts`, again the highest version that satisfies every range. A candidate is passed over when the importer provides one of its own peers at a version outside the range (`peersAcceptProvidedVersions`).
 
+A package behind an alias is no candidate in steps 1 and 3, since it is another one than the peer names. In step 2 it is one, because a package bound it under that name. [[package-aliases]] has the rest.
+
 The workspace root comes first for a required peer. A member whose package requires one gets the version the root itself depends on, in range or not (`workspaceRootDeps` in pnpm 10, `pickHoistedPeerSpec` in 11), and step 1 looks at the graph only when the root has none. The root's version is hoisted into the member like any other, so an optional peer of the same name there binds it too.
 
 pnpm 9 and 10 ignore the range in step 1 and take the highest version there is. For the packages a member depends on itself, Nub follows whichever major the project pins, and 11 when it pins none. Below them it always stays in range.
@@ -217,3 +219,4 @@ Revision history.
 - 2026-12-23 — Added a project's own optional peer that only a `bun.lock` leads to.
 - 2026-12-23 — Added when a peer takes the place of a package's own dependency, by package manager and release. The page had said that the project's version always wins, and that pnpm 11 and 10 differ only on a relock.
 - 2026-12-23 — Added what a pnpm lockfile lists for a peer that an override reaches.
+- 2026-12-23 — Added when a package behind an alias is a candidate for a missing peer.

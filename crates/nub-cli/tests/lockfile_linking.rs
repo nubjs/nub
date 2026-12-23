@@ -15327,6 +15327,72 @@ fn a_dependency_that_is_also_an_optional_peer_loads_as_the_projects_manager_has_
     }
 }
 
+/// To pnpm a package behind an alias is the one it is, whoever has it. npm goes by the
+/// folder in `node_modules`, and so does Bun as long as it has no lockfile.
+#[test]
+fn a_dependency_loads_its_own_package_beside_an_alias_of_the_same_name() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "needs@1.0.0",
+            dependencies: &["core@^1.0.0"],
+            source: "module.exports = require('core');",
+            ..Default::default()
+        },
+        Package {
+            spec: "aliases@1.0.0",
+            dependencies: &["core@npm:other@^1.0.0"],
+            source: "module.exports = require('core');",
+            ..Default::default()
+        },
+        Package {
+            spec: "core@1.0.0",
+            source: "module.exports = 'core';",
+            ..Default::default()
+        },
+        Package {
+            spec: "other@1.5.0",
+            source: "module.exports = 'other';",
+            ..Default::default()
+        },
+    ]);
+    let install = |manager: Option<&str>, project: &Project, dependencies: &[&str]| {
+        let mut manifest = json!({ "name": "app", "version": "1.0.0" });
+        manifest["dependencies"] = ranges(dependencies).into();
+        if let Some(manager) = manager {
+            manifest["packageManager"] = manager.into();
+        }
+        project.write("package.json", &manifest.to_string());
+        project.nub_outside_ci(&["install"]);
+        let needed = project.load("needs");
+        std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+        project.nub(&["install", "--frozen-lockfile"]);
+        assert_eq!(project.load("needs"), needed, "{manager:?}, frozen");
+        needed
+    };
+    for (manager, beside, later) in [
+        (Some("pnpm@11.29.1"), "core", "core"),
+        (None, "core", "core"),
+        (Some("npm@11.20.0"), "other", "other"),
+        (Some("bun@1.4.0"), "other", "core"),
+    ] {
+        let project = registry.project();
+        let both = ["core@npm:other@1.5.0", "needs@1.0.0"];
+        assert_eq!(install(manager, &project, &both), beside, "{manager:?}");
+        assert_eq!(project.load("core"), "other", "{manager:?}");
+
+        // A package that comes once the lockfile has the alias.
+        let project = registry.project();
+        let manifest = json!({ "name": "app", "version": "1.0.0", "packageManager": manager,
+            "dependencies": { "aliases": "1.0.0" } });
+        project.write("package.json", &manifest.to_string());
+        project.nub_outside_ci(&["install"]);
+        let both = ["aliases@1.0.0", "needs@1.0.0"];
+        let needed = install(manager, &project, &both);
+        assert_eq!(needed, later, "{manager:?}, added later");
+        assert_eq!(project.load("aliases"), "other", "{manager:?}");
+    }
+}
+
 /// pnpm 11.18 first applied an alias to a peer that it installs, and 11.28 and 12.7
 /// first took an optional peer out altogether. Before, it stayed as one of any version.
 #[test]
