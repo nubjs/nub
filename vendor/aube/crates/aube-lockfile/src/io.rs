@@ -629,6 +629,8 @@ fn records_same_config(kind: LockfileKind, a: &LockfileGraph, b: &LockfileGraph)
         trusted_dependencies,
         patched_dependencies,
         patched_dependency_hashes,
+        // Read as if it had been right, `b` has to be written.
+        unlinked_members: _,
         // The identity hash covers these.
         importers: _,
         packages: _,
@@ -680,10 +682,8 @@ fn records_same_config(kind: LockfileKind, a: &LockfileGraph, b: &LockfileGraph)
                 && *patched_dependencies == b.patched_dependencies
                 && ranges(a) == ranges(b)
         }
-        LockfileKind::Npm
-        | LockfileKind::NpmShrinkwrap
-        | LockfileKind::Yarn
-        | LockfileKind::YarnBerry => true,
+        LockfileKind::Npm | LockfileKind::NpmShrinkwrap => b.unlinked_members.is_empty(),
+        LockfileKind::Yarn | LockfileKind::YarnBerry => true,
     }
 }
 
@@ -1447,6 +1447,14 @@ mod tests {
         override_one(&mut with);
         let existing = parsed(&path, kind);
         assert!(super::lockfile_write_is_noop(&existing, kind, &with));
+        // Only the reader's record says that the file has a member as a package.
+        let mut existing = existing;
+        existing.unlinked_members.insert(crate::UnlinkedMember {
+            name: "lib".into(),
+            version: "1.0.5".into(),
+            dir: "packages/lib".into(),
+        });
+        assert!(!super::lockfile_write_is_noop(&existing, kind, &with));
     }
 
     fn parsed(path: &Path, kind: LockfileKind) -> LockfileGraph {

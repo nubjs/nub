@@ -6310,6 +6310,7 @@ async fn resolve_handles_lockfile_reused_name_with_incompatible_transitive_range
     );
     let existing = LockfileGraph {
         packages: existing_pkgs,
+        unlinked_members: BTreeSet::new(),
         importers: BTreeMap::new(),
         settings: Default::default(),
         overrides: OverrideMap::new(),
@@ -6388,6 +6389,7 @@ async fn lockfile_reuse_preserves_transitive_optional_edges() {
     );
     let existing = LockfileGraph {
         packages: existing_pkgs,
+        unlinked_members: BTreeSet::new(),
         importers: BTreeMap::new(),
         settings: Default::default(),
         overrides: OverrideMap::new(),
