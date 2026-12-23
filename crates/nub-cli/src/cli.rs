@@ -11043,6 +11043,13 @@ fn run_pm_use(name: &str, spec: &str, cwd: &Path) -> Result<i32> {
     // dir write_declared_pm targets.
     let root = project.workspace_root.unwrap_or(project.root);
 
+    // These three move the catalogs out of `.yarnrc.yml`.
+    if matches!(name, "nub" | "bun" | "pnpm")
+        && let Some(why) = aube_manifest::workspace::YarnCatalogs::load(&root).split_default_error()
+    {
+        bail!("{why}");
+    }
+
     // `use nub` — the full switch into nub identity (no registry resolve, no
     // provisioning: the target is the running binary). Whole flow lives in
     // pm_engine::use_nub (manifest fields, lockfile rename/convert,

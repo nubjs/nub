@@ -452,14 +452,9 @@ pub(super) fn parse_berry_str(
             .collect(),
         _ => Vec::new(),
     };
-    // The entry a `catalog:` range names. Yarn keys the package by the entry's
-    // range and records the reference only in the project's own block.
-    let catalogs = aube_manifest::workspace::YarnCatalogs::load(project_dir).by_name();
-    let catalog_entry = |name: &str, range: &str| -> Option<(String, String)> {
-        let catalog = aube_util::pkg::catalog_name(range)?;
-        let entry = catalogs.get(catalog)?.get(name)?;
-        Some((catalog.to_string(), entry.clone()))
-    };
+    // Yarn keys a package by the range its `catalog:` reference names and records
+    // the reference only in the project's own block.
+    let catalogs = aube_manifest::workspace::YarnCatalogs::load(project_dir);
     // The ranges to look an edge up under, likeliest first. Every edge, a
     // manifest's or a package's, goes through this.
     let ranges = |from: Option<(&str, &str)>, name: &str, range: &str| -> Vec<String> {
@@ -470,12 +465,7 @@ pub(super) fn parse_berry_str(
             .into_iter()
             .chain([range.to_string()])
             .chain(other_override.map(str::to_string))
-            .flat_map(|range| {
-                [
-                    catalog_entry(name, &range).map(|(_, range)| range),
-                    Some(range),
-                ]
-            })
+            .flat_map(|range| [catalogs.range(&range, name).cloned(), Some(range)])
             .flatten()
             .collect()
     };
@@ -792,18 +782,25 @@ pub(super) fn parse_berry_str(
             |_| false,
         );
         for (name, range, _) in declared {
-            let Some((catalog, specifier)) = catalog_entry(name, range) else {
+            let Some(catalog) = aube_util::pkg::catalog_name(range) else {
                 continue;
             };
+            let Some(specifier) = catalogs.range(range, name) else {
+                continue;
+            };
+            // The graph has one default catalog, which can't hold both ranges.
+            if catalogs.split_defaults().any(|(split, ..)| split == name) {
+                continue;
+            }
             let mut direct = importers[dir].iter().filter(|dep| dep.name == *name);
             let Some(locked) = direct.next().and_then(|dep| packages.get(&dep.dep_path)) else {
                 continue;
             };
             let entry = crate::CatalogEntry {
-                specifier,
+                specifier: specifier.clone(),
                 version: locked.version.clone(),
             };
-            let entries = used_catalogs.entry(catalog).or_default();
+            let entries = used_catalogs.entry(catalog.to_string()).or_default();
             entries.entry(name.clone()).or_insert(entry);
         }
     }
