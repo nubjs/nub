@@ -852,7 +852,7 @@ unsafe fn close_all_but_stdin() {
             libc::close(file);
         }
     };
-    while nub_given_files::each_open_file(close) {}
+    nub_given_files::each_open_file(close);
 }
 
 /// # Safety
