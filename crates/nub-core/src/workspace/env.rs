@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::io::{self, Read};
 use std::path::Path;
 
 /// Max size of an env file we read into memory (16 MiB). Real env files are
@@ -122,20 +123,38 @@ pub fn warn_denied_env_file_keys(keys: &[String]) {
     });
 }
 
-/// Read an env file's contents, refusing anything that is not a regular file or
-/// that exceeds the size cap, then read it. This guards against `read_to_string`
-/// hanging or OOMing on a character device (`--env-file=/dev/zero`), a FIFO, or
-/// a pathological file: `/dev/zero` reports size 0 yet streams forever, so the
-/// `is_file` check — not the size cap — is what stops it. `metadata` follows
-/// symlinks, so a `.env` symlinked to a device is rejected by its target.
+/// Read an env file that a project brings along, refusing anything that is not a
+/// regular file: a `.env` that is a FIFO would hang every command. `metadata`
+/// follows symlinks, so one symlinked to a device is rejected by its target.
 /// Returns `None` on any guard failure or read error (caller treats it as an
 /// absent/unreadable file).
 pub fn read_env_file(path: &Path) -> Option<String> {
-    let meta = fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > ENV_FILE_MAX_BYTES {
+    if !fs::metadata(path).ok()?.is_file() {
         return None;
     }
-    fs::read_to_string(path).ok()
+    String::from_utf8(read_capped(path).ok()?).ok()
+}
+
+/// Read an env file that the user named. Like Node this takes a pipe
+/// (`--env-file=<(…)`) and `/dev/null`, and replaces what is not UTF-8. The size
+/// cap ends an endless source such as `/dev/zero`.
+pub fn read_named_env_file(path: &Path) -> io::Result<String> {
+    let bytes = read_capped(path)?;
+    // UTF-16, which Node reads without finding a variable in it.
+    if bytes.contains(&0) {
+        return Err(io::Error::other("it is not UTF-8 text"));
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn read_capped(path: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut source = fs::File::open(path)?.take(ENV_FILE_MAX_BYTES + 1);
+    source.read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > ENV_FILE_MAX_BYTES {
+        return Err(io::Error::other("it is larger than 16 MiB"));
+    }
+    Ok(bytes)
 }
 
 /// The canonical `NODE_ENV` values that may act as a mode fallback. Kept EXACT —
@@ -1266,8 +1285,8 @@ mod tests {
 
     #[test]
     fn read_env_file_rejects_unbounded_and_missing_sources() {
-        // The guard refuses anything that isn't a regular file, so a hostile
-        // --env-file can't stream forever or OOM (A41).
+        // The guard refuses anything that isn't a regular file, so a project's
+        // .env can't stream forever or OOM (A41).
         assert_eq!(
             read_env_file(&std::env::temp_dir()),
             None,
@@ -1284,6 +1303,31 @@ mod tests {
             None,
             "char device rejected — would otherwise read forever"
         );
+    }
+
+    #[test]
+    fn a_named_env_file_is_read_as_node_reads_it() {
+        let missing = read_named_env_file(Path::new("/nonexistent-nub-a41"));
+        assert_eq!(missing.unwrap_err().kind(), io::ErrorKind::NotFound);
+        // Not the temp dir: Windows spells it with a trailing separator, and takes a
+        // directory opened by such a path for a missing one.
+        let directory = read_named_env_file(Path::new(env!("CARGO_MANIFEST_DIR")));
+        assert_ne!(directory.unwrap_err().kind(), io::ErrorKind::NotFound);
+        let read = |content: &[u8]| {
+            let path = std::env::temp_dir().join(format!("nub-named-{}.env", std::process::id()));
+            fs::write(&path, content).unwrap();
+            let read = read_named_env_file(&path).ok();
+            let _ = fs::remove_file(&path);
+            read
+        };
+        let latin_1 = read(b"# caf\xe9\nA=1\n");
+        assert_eq!(latin_1.as_deref(), Some("# caf\u{fffd}\nA=1\n"));
+        assert_eq!(read(b"\xff\xfeA\0=\x001\0"), None, "UTF-16");
+        #[cfg(unix)]
+        {
+            assert_eq!(read_named_env_file(Path::new("/dev/null")).unwrap(), "");
+            read_named_env_file(Path::new("/dev/zero")).unwrap_err();
+        }
     }
 
     #[test]

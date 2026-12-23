@@ -54,6 +54,17 @@ pub async fn run(
         return run_global(packages);
     }
 
+    if matches!(
+        super::global_frozen_override(),
+        Some(install::FrozenOverride::Frozen)
+    ) {
+        return Err(miette!(
+            code = aube_codes::errors::ERR_AUBE_OUTDATED_LOCKFILE,
+            "removing {} changes the lockfile, which `--frozen-lockfile` forbids",
+            packages.join(", ")
+        ));
+    }
+
     // `--workspace` / `-w`: redirect the remove at the workspace root
     // before anything reads `dirs::cwd()`.
     if args.workspace {
@@ -311,13 +322,8 @@ async fn remove_from_project(args: RemoveArgs, filtered: Option<bool>) -> miette
         };
     }
     // The follow-up install runs frozen after a prune, which skips recording
-    // the pnpm pin, so record it first (unless the user asked for frozen).
-    if used_lockfile_prune
-        && !matches!(
-            super::global_frozen_override(),
-            Some(install::FrozenOverride::Frozen)
-        )
-    {
+    // the pnpm pin, so record it first.
+    if used_lockfile_prune {
         install::sync_package_manager_pin(&cwd, opts.network_mode).await;
     }
     // pnpm runs `postuninstall` before it reports an unapproved build.

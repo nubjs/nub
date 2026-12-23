@@ -386,11 +386,9 @@ pub fn validate_pkg_content(
 }
 
 /// Decode a pnpm-style SRI integrity string (`sha512-` / `sha384-` /
-/// `sha256-` / `sha1-` + base64) into its raw hex digest. Used by
-/// introspection commands that accept the registry integrity format
-/// as an ergonomic input, and by `index_path` to shard the cache
-/// directory by integrity prefix. Returns `None` if the input isn't a
-/// well-formed SRI integrity string.
+/// `sha256-` / `sha1-` + base64) into its raw hex digest, by which
+/// `index_path` shards the cache directory. Returns `None` if the input
+/// isn't a well-formed SRI integrity string.
 pub fn integrity_to_hex(integrity: &str) -> Option<String> {
     // The first digest of the strongest algorithm names the entry; the
     // verifiers accept any of them, but a cache path needs one answer.

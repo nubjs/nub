@@ -643,18 +643,6 @@ impl Store {
         self.cache_dir.join(PACKUMENT_FULL_CACHE_SUBDIR)
     }
 
-    /// Check if a file with the given integrity hash exists in the store.
-    pub fn has(&self, integrity: &str) -> bool {
-        self.file_path_from_integrity(integrity)
-            .is_some_and(|p| p.exists())
-    }
-
-    /// Get the path to a file in the store by its integrity hash.
-    pub fn file_path_from_integrity(&self, integrity: &str) -> Option<PathBuf> {
-        let hex_hash = integrity_to_hex(integrity)?;
-        Some(self.file_path_from_hex(&hex_hash))
-    }
-
     /// Get the path to a file in the store by its hex hash. A READ path: it
     /// resolves to the read fallback when only that holds the file. Writers
     /// use [`Self::write_path_from_hex`], which never leaves this store.

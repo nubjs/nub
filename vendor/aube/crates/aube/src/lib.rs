@@ -387,6 +387,15 @@ pub fn silence_own_output() -> OwnOutputSilencer {
     OwnOutputSilencer { _stderr: stderr }
 }
 
+/// `--color` / `--no-color` for a host that decides on color itself: `console`
+/// and `miette` otherwise ask the terminal and the environment.
+pub fn set_color(on: bool) {
+    console::set_colors_enabled(on);
+    console::set_colors_enabled_stderr(on);
+    let handler = move || Box::new(miette::MietteHandlerOpts::new().color(on).build());
+    let _ = miette::set_hook(Box::new(move |_| handler()));
+}
+
 // Commands are listed in alphabetical order; validated by
 // `cli_ordering_tests::test_cli_ordering`. Per-command arg fields are
 // similarly sorted: positional first, then short flags by short option,

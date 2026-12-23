@@ -463,6 +463,17 @@ impl RegistryClient {
         unreachable!("retry loop exited without returning; max_attempts was {max_attempts}")
     }
 
+    /// Send a request of an npm command, trying again as `fetchRetries` says. One
+    /// that may not reach the registry twice, as when it creates a token, is sent
+    /// by itself.
+    pub async fn send_retried(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        let copy = || request.try_clone().expect("no request streams its body");
+        Ok(self.send_with_retry_timed(copy).await?.0)
+    }
+
     /// Metadata-request wrapper around [`Self::send_with_retry_timed`]
     /// that records a slow-metadata entry when total wall-clock
     /// (including any retry backoff) exceeds `fetchWarnTimeoutMs`. `0`

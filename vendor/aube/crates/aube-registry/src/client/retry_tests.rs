@@ -78,6 +78,84 @@ async fn retries_on_503_then_succeeds() {
 }
 
 #[tokio::test]
+async fn the_requests_of_the_npm_commands_are_sent_again() {
+    let server = MockServer::start().await;
+    for (verb, at, answer) in [
+        (
+            "GET",
+            "/-/whoami",
+            serde_json::json!({ "username": "octocat" }),
+        ),
+        ("GET", "/-/v1/search", serde_json::json!({ "objects": [] })),
+        (
+            "GET",
+            "/-/package/demo/collaborators",
+            serde_json::json!({ "octocat": "write" }),
+        ),
+        (
+            "GET",
+            "/-/package/demo/access",
+            serde_json::json!({ "public": true }),
+        ),
+        (
+            "GET",
+            "/-/npm/v1/tokens",
+            serde_json::json!({ "objects": [] }),
+        ),
+        (
+            "DELETE",
+            "/-/npm/v1/tokens/token/abc",
+            serde_json::json!({}),
+        ),
+        (
+            "PUT",
+            "/-/package/demo/dist-tags/beta",
+            serde_json::json!({}),
+        ),
+        (
+            "DELETE",
+            "/-/package/demo/dist-tags/beta",
+            serde_json::json!({}),
+        ),
+        ("PUT", "/demo", serde_json::json!({})),
+        (
+            "POST",
+            "/-/npm/v1/security/advisories/bulk",
+            serde_json::json!({}),
+        ),
+    ] {
+        let asked = || Mock::given(method(verb)).and(path(at));
+        let busy = asked().respond_with(ResponseTemplate::new(503));
+        busy.up_to_n_times(1).mount(&server).await;
+        let ready = asked().respond_with(ResponseTemplate::new(200).set_body_json(answer));
+        ready.mount(&server).await;
+    }
+    let policy = FetchPolicy {
+        retries: 1,
+        retry_min_timeout_ms: 1,
+        retry_max_timeout_ms: 1,
+        ..FetchPolicy::default()
+    };
+    let client = client_with(&server, policy);
+    client.fetch_whoami().await.expect("whoami");
+    client.search("demo", 1).await.expect("search");
+    client.fetch_owners("demo").await.expect("owners");
+    client.access_get_status("demo").await.expect("access");
+    client.list_tokens().await.expect("tokens");
+    client.revoke_token("abc").await.expect("token");
+    let tag = client.put_dist_tag("demo", "beta", "1.0.0", None).await;
+    tag.expect("a dist-tag");
+    let tag = client.delete_dist_tag("demo", "beta", None).await;
+    tag.expect("a deleted dist-tag");
+    let packument = make_packument_json();
+    let sent = client.put_packument("demo", &packument, None).await;
+    sent.expect("a packument");
+    let asked = Default::default();
+    let advisories = client.fetch_advisories_bulk(&asked).await;
+    advisories.expect("advisories");
+}
+
+#[tokio::test]
 async fn dist_tag_writes_send_web_auth_for_public_npmjs() {
     let server = MockServer::start().await;
     Mock::given(method("PUT"))

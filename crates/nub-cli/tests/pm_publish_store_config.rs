@@ -591,6 +591,60 @@ fn a_packed_folder_says_where_its_package_is() {
     );
 }
 
+/// A folder is published as its project is configured, like a build output that has
+/// nothing but a `package.json`, unless it has an `.npmrc` or is another project's.
+#[test]
+fn a_published_folder_goes_to_the_registry_of_its_project() {
+    let (project, own) = (registry(), registry());
+    let npmrc = |registry: &str, token: &str| {
+        format!(
+            "registry={registry}\n{}:_authToken={token}\n",
+            &registry["http:".len()..]
+        )
+    };
+    let ctx = Ctx::new("publish-build-output", MANIFEST);
+    std::fs::write(ctx.project.join(".npmrc"), npmrc(&project.0, "project")).unwrap();
+    for (folder, configured) in [("dist", false), ("other", true)] {
+        let dir = ctx.project.join(folder);
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = format!(r#"{{"name":"{folder}","version":"1.0.0"}}"#);
+        std::fs::write(dir.join("package.json"), manifest).unwrap();
+        if configured {
+            std::fs::write(dir.join(".npmrc"), npmrc(&own.0, "own")).unwrap();
+        }
+    }
+    let elsewhere = pm_tmpdir("publish-elsewhere");
+    let whole = ctx.project.to_str().unwrap();
+    for (from, folder, to, sent) in [
+        (
+            &ctx.project,
+            "./dist",
+            &project.1,
+            "PUT /dist with project as latest",
+        ),
+        (
+            &ctx.project,
+            "other",
+            &own.1,
+            "PUT /other with own as latest",
+        ),
+        (
+            &elsewhere,
+            whole,
+            &project.1,
+            "PUT /pmfam-fixture with project as latest",
+        ),
+    ] {
+        let (_, stderr, code) = ctx.run_in(from, &["publish", "--no-git-checks", folder]);
+        assert_eq!(code, 0, "{folder}\n{stderr}");
+        let requests = to.lock().unwrap().clone();
+        assert!(
+            requests.contains(&sent.to_string()),
+            "{folder}: {requests:?}"
+        );
+    }
+}
+
 /// `--tag`, then the package's own, then the project's setting, which each
 /// package manager keeps in its own file. An unwanted `latest` reaches everybody.
 #[test]
@@ -1757,6 +1811,39 @@ fn nub_jsonc_fields_round_trip_and_stay_out_of_npmrc() {
         "an .npmrc key must not leak into nub.jsonc: {}",
         read(&file)
     );
+}
+
+/// `config list` has the fields of `nub.jsonc`, and not the `.npmrc` settings that
+/// they decide.
+#[test]
+fn config_list_has_the_fields_of_both_nub_jsonc_files() {
+    let ctx = Ctx::new("field-list", MANIFEST);
+    let npmrc = "node-linker=isolated\nauto-install-peers=false\n";
+    std::fs::write(ctx.project.join(".npmrc"), npmrc).unwrap();
+    std::fs::write(
+        ctx.project.join("nub.jsonc"),
+        r#"{ "install": { "linker": "hoisted" } }"#,
+    )
+    .unwrap();
+    let (_, stderr, code) = ctx.run(&["global", "config", "set", "dlx.consent", "never"]);
+    assert_eq!(code, 0, "stderr: {stderr}");
+
+    for (args, expected) in [
+        (&["config", "list"][..], [false, true, true, true]),
+        (&["config", "list", "--local"], [true, true, true, false]),
+        (&["config", "list", "--global"], [false, false, false, true]),
+    ] {
+        let (list, stderr, code) = ctx.run(args);
+        assert_eq!(code, 0, "{args:?}: {stderr}");
+        let has = [
+            "nodeLinker=isolated",
+            "auto-install-peers=false",
+            "install.linker=hoisted",
+            "dlx.consent=never",
+        ]
+        .map(|line| list.lines().any(|l| l == line));
+        assert_eq!(has, expected, "{args:?}:\n{list}");
+    }
 }
 
 /// `nodeOptions` is a pnpm-compatible engine key, so the bare spelling must

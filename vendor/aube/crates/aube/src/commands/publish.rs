@@ -153,10 +153,11 @@ pub async fn run(
         if !args.no_git_checks {
             enforce_git_checks(&source)?;
         }
-        let config = super::load_npm_config(&source);
-        let policy = super::resolve_fetch_policy(&source);
+        let config_root = config_root(&source)?;
+        let config = super::load_npm_config(&config_root);
+        let policy = super::resolve_fetch_policy(&config_root);
         let client = RegistryClient::from_config_with_policy(config.clone(), policy);
-        let tag = default_tag(&source);
+        let tag = default_tag(&config_root);
         let outcome = publish_one(&source, &config, &tag, &client, &args, false).await?;
         emit_outcome(&outcome, args.json)?;
         return Ok(());
@@ -185,6 +186,16 @@ pub async fn run(
         publish_tarball(archive, manifest, &source, &config, &tag, &client, &args).await?;
     emit_outcome(&outcome, args.json)?;
     Ok(())
+}
+
+/// Whose configuration a folder is published with: the project's that the command
+/// runs in, as npm and pnpm 11 do, so that a build output goes to the registry its
+/// project names. One with an `.npmrc` of its own, or outside the project, has its own.
+fn config_root(folder: &Path) -> miette::Result<PathBuf> {
+    let project = crate::dirs::project_root_or_cwd()?;
+    let real = |dir: &Path| std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let own = folder.join(".npmrc").is_file() || !real(folder).starts_with(real(&project));
+    Ok(if own { folder.to_path_buf() } else { project })
 }
 
 /// pnpm-compatible git pre-flight: in a git worktree, refuse to
@@ -1052,8 +1063,8 @@ async fn send_publish_put(
         req = req.header("npm-otp", otp);
     }
 
-    let resp = req
-        .send()
+    let resp = client
+        .send_retried(req)
         .await
         .into_diagnostic()
         .wrap_err_with(|| format!("failed to PUT {}", aube_util::url::redact_url(url)))?;
@@ -1163,11 +1174,8 @@ async fn version_on_registry(
     version: &str,
 ) -> bool {
     let url = put_url(registry_url, name);
-    let Ok(resp) = client
-        .authed_request_for_package(reqwest::Method::GET, &url, registry_url, name)
-        .send()
-        .await
-    else {
+    let request = client.authed_request_for_package(reqwest::Method::GET, &url, registry_url, name);
+    let Ok(resp) = client.send_retried(request).await else {
         return false;
     };
     if !resp.status().is_success() {

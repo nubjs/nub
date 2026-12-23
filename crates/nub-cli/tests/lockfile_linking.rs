@@ -6397,6 +6397,34 @@ fn audit_covers_every_project_of_a_shared_lockfile() {
     project.nub(&["audit"]);
 }
 
+/// `--ignore-registry-errors` asks for success, as in pnpm. The output still tells
+/// it apart from an audit that found nothing.
+#[test]
+fn an_audit_without_an_answer_succeeds_only_when_asked_to() {
+    let registry = two_releases_of_each();
+    let project = registry.project();
+    project.depend("", &["left"]);
+    project.nub(&["install", "--lockfile-only"]);
+    let gone = ["--registry", "http://127.0.0.1:1/", "--fetch-retries", "0"];
+    let audit = |args: &[&str]| {
+        let out = project.run(&[&["audit"], &gone[..], args].concat());
+        let text = |bytes| String::from_utf8(bytes).unwrap();
+        (out.status.code(), text(out.stdout), text(out.stderr))
+    };
+
+    let (code, stdout, stderr) = audit(&[]);
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    let (code, stdout, stderr) = audit(&["--ignore-registry-errors"]);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert!(stderr.contains("audit degraded"), "{stderr}");
+    assert!(!stdout.contains("No known vulnerabilities"), "{stdout}");
+    let (code, stdout, stderr) = audit(&["--ignore-registry-errors", "--json"]);
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    let report: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["status"], "degraded", "{report}");
+    assert!(stderr.contains("advisory fetch failed"), "{stderr}");
+}
+
 /// A workspace whose members `a` and `b` share a devDependency and each have one
 /// of their own, `a` depending on `b` too. The root has another version of the
 /// shared one.
@@ -7130,6 +7158,7 @@ fn a_project_reviews_and_reruns_the_builds_of_its_lockfile() {
         let ignored = member.run(&["ignored-builds"]);
         let ignored = String::from_utf8_lossy(&ignored.stdout);
         assert_eq!(ignored.trim(), "No ignored builds.", "shared={shared}");
+        assert_eq!(member.nub(&["approve-builds", "--all", "--silent"]), "");
 
         for name in ["a", "b"] {
             let _ = std::fs::remove_file(built(name));
@@ -9414,6 +9443,41 @@ fn engine_strict_is_read_from_the_workspace_yaml() {
         assert!(stderr.contains("got 30.1.0"), "{manager}: {stderr}");
         run_on("30.2.0");
         project.nub(&["install"]);
+    }
+}
+
+/// `cache` and the store's lookups find what an install has written.
+#[test]
+fn what_an_install_stored_is_found_by_the_commands_that_look_it_up() {
+    let registry = Registry::start(&["dep@1.0.0", "@acme/dep@1.0.0"].map(|spec| Package {
+        spec,
+        source: "module.exports = 'stored';",
+        ..Default::default()
+    }));
+    let project = registry.project();
+    project.write(
+        "package.json",
+        r#"{ "name": "app", "dependencies": { "dep": "1.0.0", "@acme/dep": "1.0.0" } }"#,
+    );
+    project.nub_outside_ci(&["install"]);
+
+    assert_eq!(project.nub(&["cache", "list"]), "@acme/dep\ndep\n");
+    assert_eq!(project.nub(&["cache", "list", "@acme/*"]), "@acme/dep\n");
+    let cached = project.nub(&["cache", "view", "dep", "--json"]);
+    let cached: Value = serde_json::from_str(&cached).unwrap();
+    assert_eq!(cached["packument"]["name"], "dep", "{cached}");
+    project.nub(&["cache", "delete", "@acme/*"]);
+    assert_eq!(project.nub(&["cache", "list"]), "dep\n");
+
+    let index: Value = serde_json::from_str(&project.nub(&["cat-index", "dep@1.0.0"])).unwrap();
+    let hash = index["index.js"]["hex_hash"].as_str().unwrap();
+    let file = project.nub(&["cat-file", hash]);
+    assert!(file.contains("'stored'"), "{file}");
+    let packages = project.nub(&["find-hash", hash]);
+    assert!(packages.contains("dep@1.0.0\tindex.js"), "{packages}");
+    for command in ["cat-file", "find-hash"] {
+        let error = project.nub_fails(&[command, "sha512-AAAA"]);
+        assert!(error.contains("nub cat-index"), "{command}: {error}");
     }
 }
 
@@ -12239,6 +12303,49 @@ fn an_injected_project_with_peers_leaves_the_copy_to_pnpm() {
             project.write("pnpm-lock.yaml", &by_pnpm);
             project.nub(&["add", "-w", "leaf@1.0.0"]);
             assert!(project.read("pnpm-lock.yaml").contains(meta), "{ui}");
+        }
+    }
+}
+
+/// Every `remove` changes the lockfile, so `--frozen-lockfile` refuses it, as it
+/// refuses an `add`.
+#[test]
+fn a_frozen_lockfile_keeps_its_packages() {
+    let registry = two_releases_of_each();
+    let project = registry.project();
+    project.depend("", &["left"]);
+    project.nub_outside_ci(&["install"]);
+    let before = ["package.json", "nub.lock"].map(|file| project.read(file));
+    let error = project.nub_fails(&["remove", "--frozen-lockfile", "left"]);
+    assert!(error.contains("ERR_NUB_OUTDATED_LOCKFILE"), "{error}");
+    let after = ["package.json", "nub.lock"].map(|file| project.read(file));
+    assert_eq!(before, after);
+}
+
+/// `--color` reaches the output of the package manager, errors included.
+#[test]
+fn the_package_managers_output_takes_the_color_option() {
+    let registry = Registry::start(&["dep@1.0.0"].map(|spec| Package {
+        spec,
+        ..Default::default()
+    }));
+    for args in [&["install"][..], &["view", "missing"]] {
+        for (color, colored) in [("--color=always", true), ("--color=never", false)] {
+            let project = registry.project();
+            project.write(
+                "package.json",
+                r#"{ "name": "app", "dependencies": { "dep": "1.0.0" } }"#,
+            );
+            let mut command = project.command(&[&[color], args].concat());
+            // The other answer, which the option overrules.
+            let output = match colored {
+                true => command.env("NO_COLOR", "1"),
+                false => command.env("FORCE_COLOR", "1"),
+            }
+            .output()
+            .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(stderr.contains("\u{1b}["), colored, "{args:?}\n{stderr}");
         }
     }
 }
