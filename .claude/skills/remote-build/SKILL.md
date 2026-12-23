@@ -2,18 +2,15 @@
 name: remote-build
 description: >-
   Run a nub Rust build, clippy gate, test suite, or ad-hoc fixture script on an ephemeral
-  Google Cloud spot VM instead of the dev Mac. Invoke (via the Skill tool) whenever you
-  are about to start a COLD build, `cargo clippy --all-targets --all-features`, a full
-  `cargo test`, a `release` build, or any fixture run or sweep. THE RULES THIS SKILL
-  EXISTS TO CARRY: anything that runs third-party code (registry or Verdaccio packages,
-  lifecycle scripts, external projects, dlx, global installs, Node downloads, other PMs)
-  runs ONLY here or in CI, never on the dev Mac — safety, not load; and the VM is the
-  DEFAULT for everything else too, with only the ~5s warm incremental loop and synthetic,
-  offline macOS-native checks staying local. Jobs export `__NUB_DISPOSABLE_HOST=1`, so the
-  host guard in a debug nub lets them fetch. Also the go-to when someone
-  asks to "build this without hammering my machine" or to reclaim CPU from builds. For a
+  Google Cloud spot VM. Invoke (via the Skill tool) whenever you are about to build nub,
+  run clippy or `cargo test`, or run a fixture or sweep. THE RULE THIS SKILL EXISTS TO
+  CARRY: nothing is built or tested on the dev Mac, a warm rebuild or a single test
+  included; every build and test runs here or in CI, and so does anything that runs
+  third-party code (registry or Verdaccio packages, lifecycle scripts, external projects,
+  dlx, global installs, Node downloads, other PMs). Jobs export
+  `__NUB_DISPOSABLE_HOST=1`, so the host guard in a debug nub lets them fetch. For a
   macOS binary use scripts/mac-build.ts (a real macOS runner), never a cross-compile.
-  Pairs with `dev-loop` (the local loop), `rust-build` (target-dir sharing),
+  Pairs with `dev-loop` (the test and gate invocations), `rust-build` (target-dir sharing),
   `rust-build-hygiene` (not orphaning builds), `ad-hoc-test` (what to put in an adhoc
   script), `cpu-reduction` (clearing residue that already accumulated), and `gcloud-vm`
   (the underlying VM mechanics).
@@ -21,9 +18,9 @@ metadata:
   internal: true
 ---
 
-# Remote builds — get the heavy Rust jobs off the Mac
+# Remote builds — where nub is built and tested
 
-`scripts/remote-build.ts` dispatches a build/gate/probe to a throwaway GCE spot VM and reports the result. **The VM is the default home for every job listed below, and with CI the only home for third-party code; the Mac keeps only the warm incremental loop and synthetic, offline macOS-native checks that write nothing persistent** (AGENTS.md § Third-party code and persistent writes never run on a developer machine). A builder qualifies because it is disposable and carries no developer credentials (`--no-service-account --no-scopes`, a per-VM throwaway SSH key) and no real user filesystem. For a macOS binary use [`scripts/mac-build.ts`](../../../scripts/mac-build.ts) instead — it builds natively on a real macOS runner, with no stub TBDs, no pinned zig, and a correct deployment target. Read its file header before you run it: it carries the full rationale and the one trade-off that bites, which is that the transport is git, so your work must be PUSHED before it can be built. Measurements and decision record: `internal/research/remote-build-offload.md` (gitignored; absent in a clean checkout).
+`scripts/remote-build.ts` dispatches a build/gate/probe to a throwaway GCE spot VM and reports the result. **Every nub build and test runs here or in CI, and nothing is built or tested on the dev Mac** (AGENTS.md § Builds and tests never run on the dev Mac). A builder qualifies because it is disposable and carries no developer credentials (`--no-service-account --no-scopes`, a per-VM throwaway SSH key) and no real user filesystem. For a macOS binary use [`scripts/mac-build.ts`](../../../scripts/mac-build.ts) instead — it builds natively on a real macOS runner, with no stub TBDs, no pinned zig, and a correct deployment target. Read its file header before you run it: it carries the full rationale and the one trade-off that bites, which is that the transport is git, so your work must be PUSHED before it can be built. Measurements and decision record: `internal/research/remote-build-offload.md` (gitignored; absent in a clean checkout).
 
 ```sh
 nub scripts/remote-build.ts --job clippy --detach        # start it, print the VM name, exit
@@ -87,20 +84,19 @@ After changing the sync, run `--self-test`. It needs no VM and sends nothing. It
 
 `--attach` polls the job over one SSH connection per poll.
 
-## What goes remote, and what must NOT
+## What a job costs
 
-Measured, `n2-standard-16` vs the Mac:
+Everything that compiles or runs nub goes here. Measured on `n2-standard-16`:
 
-| Job | Remote | Mac | Verdict |
-|---|---|---|---|
-| warm incremental | 8.1s | ~5s | **stays local — remote loses** |
-| `clippy --all-targets --all-features` | 35.3s | — | remote |
-| `cargo test` (whole workspace) | 39.4s warm | — | remote |
-| ad-hoc fixture runs (`--job adhoc`) | — | — | remote; anything with packages, lifecycle scripts, another PM, dlx, Node downloads or global/PATH/profile verbs is remote-only, however tight the loop (real macOS behavior → `ci-adhoc-test`) |
+| Job | Time |
+|---|---|
+| warm incremental build | 8.1s |
+| `clippy --all-targets --all-features` | 35.3s |
+| `cargo test` (whole workspace, warm) | 39.4s |
 
-**The inner loop is deliberately not a job type.** Do not route `cargo build --profile fast` through this while iterating; you will make your loop slower.
+A bare compile check has no job type of its own: `--job clippy` type-checks every target. Each job is its own VM, so batch edits rather than sending one job per edit. Real macOS or Windows behavior goes to `ci-adhoc-test`.
 
-**`--job adhoc` runs YOUR script against a freshly built binary.** The payload runs at the synced repo root with `NUB_BIN` naming a `--profile fast` build of the synced tree (real addon staged, not the placeholder), and its exit code is the job's. The image carries Node 26 + npm; install any other reference tool (pnpm, bun) inside the script, under a scratch prefix rather than globally. Each invocation is its own throwaway VM — batch a sweep into one script rather than one VM per fixture. What belongs in the script: the `ad-hoc-test` skill.
+**`--job adhoc` runs YOUR script against a freshly built binary.** The payload runs at the synced repo root with `NUB_BIN` naming a `--profile fast` build of the synced tree (real addon staged, not the placeholder), and its exit code is the job's. The image carries Node 26 + npm; install any other reference tool (pnpm, bun) inside the script, under a scratch prefix rather than globally. Each invocation is its own throwaway VM — batch a sweep into one script rather than one VM per fixture. Add `--no-build` when the script only runs cargo and needs no `NUB_BIN`, or when nub does not compile yet. What belongs in the script: the `ad-hoc-test` skill.
 
 **Every job exports `__NUB_DISPOSABLE_HOST=1`.** A debug-assertion nub (the `NUB_BIN` fast build, every `cargo test` build) enforces a host guard: it refuses persistent user-location writes outside the temp dir on any host, and refuses third-party downloads unless the host is disposable — `GITHUB_ACTIONS=true`, or that marker on a non-macOS host. The marker is what lets a builder job install packages; it never relaxes the write rule, so a script still sandboxes each fixture with `sandbox_user_env` from `tests/lib/host-guard.sh` (HOME, `ZDOTDIR` and every XDG dir at a temp root), and harnesses that fetch still call `require_disposable_host`. Never export the marker on a developer machine (macOS ignores it).
 

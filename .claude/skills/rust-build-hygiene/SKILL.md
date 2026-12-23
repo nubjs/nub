@@ -20,7 +20,7 @@ metadata:
 
 # rust-build-hygiene — launch builds that die with you and clean up after themselves
 
-Orphaned Rust builds outlive their launcher, hold target-dir locks (stalling other builds 30+ min), burn cores, and leave tens of GB of stale `target/` behind. Every instance traces to the same root cause: a build launched in a way that survives the process that started it. (`cpu-reduction` is the mop; this is "don't spill.")
+Orphaned Rust builds outlive their launcher, hold target-dir locks (stalling other builds 30+ min), burn cores, and leave tens of GB of stale `target/` behind. Every instance traces to the same root cause: a build launched in a way that survives the process that started it. (`cpu-reduction` is the mop; this is "don't spill.") Nub itself is never built on the dev Mac (AGENTS.md § Builds and tests never run on the dev Mac), so there these rules are for other Rust projects; for Nub they apply on a cloud box you build on.
 
 ## The one rule: NEVER detach a build
 
