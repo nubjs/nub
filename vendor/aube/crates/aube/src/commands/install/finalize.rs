@@ -14,6 +14,7 @@ use super::summary::{print_direct_dependency_summary, should_print_human_install
 use super::sweep::{linked_entries, sweep_orphaned_aube_entries};
 use super::workspace::importer_project_dir;
 use super::{InstallPhaseTimings, delta, gvs, unreviewed_builds};
+use crate::commands::inject;
 use crate::state;
 use miette::{Context, IntoDiagnostic, miette};
 use std::collections::{BTreeMap, BTreeSet};
@@ -582,7 +583,8 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         }
         for (importer_path, importer_manifest) in projects {
             let project_dir = importer_project_dir(cwd, importer_path);
-            for &hook in project_stages.hooks(include_dev, importer_path == ".") {
+            let hooks = project_stages.hooks(include_dev, importer_path == ".");
+            for &hook in hooks {
                 if hook == aube_scripts::LifecycleHook::PreInstall
                     && importer_path == "."
                     && root_preinstall_ran_early
@@ -599,6 +601,26 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
                     hook,
                 )
                 .await?;
+            }
+            // Other projects can have a copy of this one, which lacks what the
+            // hooks just built. Their own hooks come next and may load it.
+            let ran = |hook: &aube_scripts::LifecycleHook| {
+                importer_manifest.scripts.contains_key(hook.script_name())
+            };
+            if has_workspace
+                && matches!(node_linker, aube_linker::NodeLinker::Isolated)
+                && hooks.iter().any(ran)
+            {
+                inject::apply_injected(
+                    cwd,
+                    modules_dir_name,
+                    aube_dir,
+                    virtual_store_dir_max_length,
+                    graph_for_link,
+                    manifests,
+                    ws_dirs,
+                    Some(importer_path),
+                )?;
             }
         }
         phase_timings.record("root_lifecycle", phase_start.elapsed());

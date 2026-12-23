@@ -9825,6 +9825,58 @@ fn injecting_copies_only_a_member_that_the_project_gets() {
     }
 }
 
+/// The copy has what the member's own scripts built, and no longer what they
+/// took away, before the next project's scripts run.
+#[test]
+fn an_injected_copy_follows_the_scripts_of_its_member() {
+    let registry = Registry::start(&[]);
+    let build = r#"
+        const fs = require('fs');
+        fs.mkdirSync('dist', { recursive: true });
+        fs.writeFileSync('dist/index.js', `module.exports = '${fs.readFileSync('src.txt', 'utf8')}';`);
+        fs.writeFileSync('dist/package.json', '{ "name": "ui", "version": "1.0.0" }');
+        fs.rmSync('old.js', { force: true });
+    "#;
+    for directory in [false, true] {
+        let scripts = json!({ "prepare": "node build.js", "build": "node build.js" });
+        let mut ui = json!({ "main": "dist/index.js", "scripts": scripts });
+        if directory {
+            ui["main"] = "index.js".into();
+            ui["publishConfig"] = json!({ "directory": "dist" });
+        }
+        let app = json!({
+            "dependencies": { "ui": "workspace:*" },
+            "dependenciesMeta": { "ui": { "injected": true } },
+            "scripts": { "prepare": "node -e \"require('fs').writeFileSync('seen', require('ui'))\"" },
+        });
+        let members = [("app", app), ("ui", ui)];
+        let project = registry.workspace("pnpm@11.29.1", &json!({}), &members);
+        project.write("packages/ui/build.js", build);
+        for text in ["one", "two"] {
+            project.write("packages/ui/src.txt", text);
+            project.write("packages/ui/old.js", "");
+            project.nub(&["install", "--force"]);
+            let what = format!("{text}, publishConfig.directory: {directory}");
+            assert_eq!(project.read("packages/app/seen"), text, "{what}");
+            let copy = project.dir.join("packages/app/node_modules/ui");
+            assert!(!copy.join("old.js").exists(), "{what}");
+            let own = project.dir.join("packages/ui");
+            assert!(
+                !copy
+                    .canonicalize()
+                    .unwrap()
+                    .starts_with(own.canonicalize().unwrap()),
+                "{what}: a copy, not a link"
+            );
+        }
+        // A build that writes to the same file reaches the copy, as in pnpm.
+        project.write("packages/ui/src.txt", "three");
+        project.nub(&["--filter", "ui", "run", "build"]);
+        let loaded = project.load("./packages/app/node_modules/ui");
+        assert_eq!(loaded, "three", "publishConfig.directory: {directory}");
+    }
+}
+
 /// A lockfile's choice stands until something else changes. The resolve that
 /// follows asks the registry again for what the member provided, as pnpm does.
 /// What the registry provided is weighed again by pnpm 11 alone.
