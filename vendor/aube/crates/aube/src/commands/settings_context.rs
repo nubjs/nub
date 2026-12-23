@@ -650,7 +650,13 @@ pub(crate) fn lockfile_kind_for_write_with_ctx(
 /// `--fetch-retries`, and `--fetch-retry-{factor,mintimeout,maxtimeout}`
 /// flags before any command runs.
 pub(crate) fn make_client(cwd: &std::path::Path) -> aube_registry::client::RegistryClient {
-    let mut config = load_npm_config(cwd);
+    client_for(cwd, load_npm_config(cwd))
+}
+
+fn client_for(
+    cwd: &std::path::Path,
+    mut config: NpmConfig,
+) -> aube_registry::client::RegistryClient {
     // Where `registry` is set to nothing, Bun and Yarn 1 ask their default one. The
     // others stop.
     let context = aube_util::engine_context();
@@ -677,7 +683,7 @@ pub(crate) fn make_writing_client(
     let config = load_npm_config(cwd);
     let registry = package.map_or(&*config.registry, |name| config.registry_for(name));
     super::exportable_manifest::ensure_registry_address(registry)?;
-    Ok(make_client(cwd))
+    Ok(client_for(cwd, config))
 }
 
 /// `locked` as its registry is asked for it. Fails for one from a registry that the

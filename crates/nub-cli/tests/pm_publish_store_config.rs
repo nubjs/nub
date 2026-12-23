@@ -468,7 +468,8 @@ fn a_blank_registry_is_not_written_to_as_npms() {
             "dist-tag rm dep next",
             "owner add dep octocat",
             "owner rm dep octocat",
-            "token create --password secret",
+            // Stops before it waits for a password.
+            "token create",
             "token revoke abcdef",
             "deprecate dep old",
             "undeprecate dep",

@@ -79,11 +79,12 @@ pub async fn run(args: TokenArgs) -> miette::Result<()> {
             read_only,
             cidr,
         } => {
+            let client = make_writing_client(&cwd, None)?;
             let password = match password {
                 Some(p) => p,
                 None => read_password_from_stdin()?,
             };
-            let created = make_writing_client(&cwd, None)?
+            let created = client
                 .create_token(&password, read_only, &cidr)
                 .await
                 .map_err(map_err)?;
