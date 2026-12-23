@@ -2065,16 +2065,16 @@ fn permissions_decide_a_build_where_the_pinned_pnpm_reads_them() {
     let deny = "allowBuilds:\n  addon: true\npermissions:\n  addon:\n    build: false\n";
     let rules = "permissions:\n  rules:\n    addon:\n      build: true\n";
     let include = "include:\n  ./builds.yaml: [allowBuilds]\n";
-    for (pin, settings, builds) in [
-        ("pnpm@12.30.1", permit, true),
-        ("pnpm@12.30.1", deny, false),
-        ("pnpm@11.29.1", permit, false),
-        ("pnpm@11.29.1", deny, true),
-        ("pnpm@12.10.0", permit, false),
-        ("pnpm@12.14.0", include, false),
-        ("pnpm@12.15.0", include, true),
-        ("pnpm@12.23.0", rules, false),
-        ("pnpm@12.24.0", rules, true),
+    for (pin, settings, read, builds) in [
+        ("pnpm@12.30.1", permit, true, true),
+        ("pnpm@12.30.1", deny, true, false),
+        ("pnpm@11.29.1", permit, false, false),
+        ("pnpm@11.29.1", deny, false, true),
+        ("pnpm@12.10.0", permit, false, false),
+        ("pnpm@12.14.0", include, false, false),
+        ("pnpm@12.15.0", include, true, true),
+        ("pnpm@12.23.0", rules, true, false),
+        ("pnpm@12.24.0", rules, true, true),
     ] {
         let project = registry.project();
         project.write(
@@ -2090,11 +2090,18 @@ fn permissions_decide_a_build_where_the_pinned_pnpm_reads_them() {
             "pnpm-workspace.yaml",
             &format!("strictDepBuilds: false\n{settings}"),
         );
-        project.nub(&["install"]);
+        let out = project.run(&["install"]);
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{pin}\n{settings}\n{said}");
         assert_eq!(
             project.dir.join("node_modules/addon/built").exists(),
             builds,
             "{pin}\n{settings}"
+        );
+        assert_eq!(
+            !said.contains("is not read; it needs pnpm 12.1"),
+            read,
+            "{pin}\n{settings}\n{said}"
         );
     }
 }

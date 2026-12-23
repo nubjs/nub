@@ -534,8 +534,16 @@ fn check_permissions(file: &File) -> Result<(), crate::Error> {
 /// What `settings`, a workspace yaml, says to no effect in the shapes pnpm 12
 /// added. Some of it is meant to restrict a package, so each is worth a warning.
 pub fn unenforced_settings(settings: &BTreeMap<String, Value>) -> Vec<String> {
-    let packages = settings.get("permissions").filter(|_| enabled());
     let mut unenforced = Vec::new();
+    for (setting, since) in [("permissions", PERMISSIONS), ("include", INCLUDE)] {
+        if settings.contains_key(setting) && !reads(since) {
+            let (major, minor, _) = since;
+            unenforced.push(format!(
+                "`{setting}` is not read; it needs pnpm {major}.{minor}, and the project declares an older one"
+            ));
+        }
+    }
+    let packages = settings.get("permissions").filter(|_| enabled());
     for (package, allowed) in packages.and_then(Value::as_mapping).into_iter().flatten() {
         let name = package.as_str().unwrap_or_default();
         for what in allowed.as_mapping().into_iter().flat_map(Mapping::keys) {
