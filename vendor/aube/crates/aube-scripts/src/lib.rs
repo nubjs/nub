@@ -204,6 +204,7 @@ impl Drop for ScriptJailHomeCleanup {
 #[derive(Clone, Default)]
 struct ScriptSettingsState {
     settings: ScriptSettings,
+    is_set: bool,
     node_bin_dir_precedes_project_bins: bool,
     output_reporter: Option<std::sync::Arc<dyn ScriptOutputReporter>>,
     /// Locks held by whoever waits for the scripts spawned here.
@@ -347,33 +348,17 @@ pub fn set_script_settings_with_path_order(
     settings: ScriptSettings,
     node_bin_dir_precedes_project_bins: bool,
 ) {
-    if INSTALL_SCRIPT_SETTINGS
-        .try_with(|slot| match slot.write() {
-            Ok(mut guard) => {
-                guard.settings = settings.clone();
-                guard.node_bin_dir_precedes_project_bins = node_bin_dir_precedes_project_bins;
-            }
-            Err(poisoned) => {
-                let mut guard = poisoned.into_inner();
-                guard.settings = settings.clone();
-                guard.node_bin_dir_precedes_project_bins = node_bin_dir_precedes_project_bins;
-            }
-        })
-        .is_ok()
-    {
-        return;
-    }
-    match script_settings_lock().write() {
-        Ok(mut guard) => {
-            guard.settings = settings;
-            guard.node_bin_dir_precedes_project_bins = node_bin_dir_precedes_project_bins;
-        }
-        Err(poisoned) => {
-            let mut guard = poisoned.into_inner();
-            guard.settings = settings;
-            guard.node_bin_dir_precedes_project_bins = node_bin_dir_precedes_project_bins;
-        }
-    }
+    with_state_mut(|state| {
+        state.settings = settings.clone();
+        state.node_bin_dir_precedes_project_bins = node_bin_dir_precedes_project_bins;
+        state.is_set = true;
+    });
+}
+
+/// Whether a project's settings are in place for the scripts spawned from here. Without
+/// them a script runs on the defaults, and so without the project's Node.
+pub fn script_settings_are_set() -> bool {
+    script_settings_state().is_set
 }
 
 /// Route lifecycle child output through an embedding host. When unset,
@@ -799,9 +784,10 @@ fn append_script_body(
 /// A name behind the `;` is an applet only where no such program exists. A value the
 /// user set stays.
 ///
-/// Then the temp dir gets the two names a POSIX script knows. `$TMPDIR` is Windows'
-/// `%TEMP%`. `/tmp` is a folder at the root of the project's drive, created only for a
-/// body that names it. A drive root nobody may write to is left alone.
+/// Then the temp dir gets the two names a POSIX script knows. `$TMPDIR` is the folder
+/// Windows takes: `%TMP%`, or `%TEMP%` without one. `/tmp` is a folder at the root of
+/// the project's drive, created only for a body that names it. A drive root nobody may
+/// write to is left alone.
 ///
 /// Last, it re-binds the lowercase environment names set on `command`.
 ///
@@ -866,8 +852,8 @@ pub fn busybox_prologue(command: &std::process::Command, body: &str) -> String {
     prologue
 }
 
-const BUSYBOX_ENV: &str =
-    "export BB_OVERRIDE_APPLETS=\"${BB_OVERRIDE_APPLETS-;ping}\" TMPDIR=\"${TMPDIR-$TEMP}\"; ";
+const BUSYBOX_ENV: &str = "export BB_OVERRIDE_APPLETS=\"${BB_OVERRIDE_APPLETS-;ping}\" \
+     TMPDIR=\"${TMPDIR-${TMP:-$TEMP}}\"; ";
 
 #[cfg(target_os = "macos")]
 fn sbpl_escape(s: &str) -> String {
@@ -3293,6 +3279,30 @@ mod shell_resolution_tests {
                 "acme",
                 "the name arrived as {arrived}"
             );
+        }
+    }
+
+    /// Windows reads `TMP` before `TEMP`, and either one can be missing.
+    #[cfg(unix)]
+    #[test]
+    fn a_busybox_script_gets_the_temp_dir_windows_takes() {
+        let prologue = busybox_prologue(&std::process::Command::new("sh"), "");
+        for (set, taken) in [
+            (&[("TMP", "a b"), ("TEMP", "c")][..], "a b"),
+            (&[("TMP", "a b")], "a b"),
+            (&[("TEMP", "c")], "c"),
+            (&[("TMPDIR", "d"), ("TMP", "a b"), ("TEMP", "c")], "d"),
+        ] {
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("{prologue}printf %s \"$TMPDIR\""))
+                .env_remove("TMPDIR")
+                .env_remove("TMP")
+                .env_remove("TEMP")
+                .envs(set.iter().copied())
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout), taken, "with {set:?}");
         }
     }
 
