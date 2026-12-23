@@ -399,6 +399,9 @@ fn build_graph(
         // so the writer can echo the original representation back.
         let bin_map = bin_value_to_map(&name, &entry.meta.bin);
         let mut extra_meta = entry.meta.extra.clone();
+        let has_install_script = extra_meta
+            .remove("hasInstallScript")
+            .is_some_and(|v| v == serde_json::Value::Bool(true));
         if !matches!(&entry.meta.bin, serde_json::Value::Null) {
             extra_meta.insert("bin".to_string(), entry.meta.bin.clone());
         }
@@ -456,6 +459,7 @@ fn build_graph(
                 declared_dependencies_known: true,
                 bin: bin_map,
                 extra_meta,
+                has_install_script,
                 ..Default::default()
             },
         );

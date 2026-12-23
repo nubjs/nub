@@ -289,7 +289,8 @@ pub(super) struct RawBunMeta {
     #[serde(default, deserialize_with = "aube_util::string_or_seq")]
     pub(super) libc: Vec<String>,
     /// Unknown per-entry meta fields preserved for round-trip
-    /// (`deprecated`, `hasInstallScript`, anything new bun adds).
+    /// (`deprecated`, anything new bun adds). The reader takes
+    /// `hasInstallScript` out onto its typed field.
     #[serde(flatten)]
     pub(super) extra: BTreeMap<String, serde_json::Value>,
 }

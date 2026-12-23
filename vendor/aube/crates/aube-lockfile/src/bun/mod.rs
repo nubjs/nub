@@ -32,6 +32,7 @@
 //! to `serde_json`.
 
 mod jsonc;
+mod platform;
 mod projects;
 mod raw;
 mod read;

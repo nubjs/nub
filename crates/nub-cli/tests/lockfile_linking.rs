@@ -2914,6 +2914,212 @@ fn an_aliased_local_package_keeps_its_own_name_in_pnpm_lock() {
     }
 }
 
+/// The compatibility database repairs a package for the isolated layout, which
+/// npm and bun never see: `debug@2.6.9` gets an optional `supports-color` peer,
+/// `redux-thunk@2.3.0` a `redux` peer and `backbone` a link to `jquery`. Their lockfiles record each package as its manifest declares it,
+/// `supports-color`, which only a devDependency reaches for npm, stays `dev`,
+/// and an install from the lockfile makes the repairs again, as does a resolve
+/// that reuses its entries, so each package finds its import in the shared store.
+#[test]
+fn a_fresh_lockfile_leaves_out_the_compatibility_repairs() {
+    let package = |spec, source| Package {
+        spec,
+        source,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        package(
+            "debug@2.6.9",
+            "try { module.exports = require('supports-color'); } catch { module.exports = 'none'; }",
+        ),
+        package("supports-color@1.0.0", "module.exports = 'supports-color';"),
+        package(
+            "backbone@1.6.0",
+            "try { module.exports = require('jquery'); } catch { module.exports = 'none'; }",
+        ),
+        package("jquery@3.7.1", "module.exports = 'jquery';"),
+        package(
+            "redux-thunk@2.3.0",
+            "try { module.exports = require('redux'); } catch { module.exports = 'none'; }",
+        ),
+        package("redux@4.2.1", "module.exports = 'redux';"),
+        package("extra@1.0.0", "module.exports = 'extra';"),
+    ]);
+    for (manager, lockfile) in [
+        ("npm@11.6.2", "package-lock.json"),
+        ("bun@1.2.0", "bun.lock"),
+    ] {
+        for args in [&["install"][..], &["install", "--lockfile-only"]] {
+            let project = registry.project();
+            let mut manifest = json!({
+                "name": "app", "version": "1.0.0",
+                "dependencies": {
+                    "debug": "2.6.9", "backbone": "1.6.0", "jquery": "3.7.1",
+                    "redux-thunk": "2.3.0", "redux": "4.2.1",
+                },
+                "devDependencies": { "supports-color": "1.0.0" },
+                "packageManager": manager,
+            });
+            project.write("package.json", &manifest.to_string());
+            project.nub(args);
+            let locked = std::fs::read_to_string(project.dir.join(lockfile)).unwrap();
+            if lockfile == "bun.lock" {
+                for name in ["debug", "backbone", "redux-thunk"] {
+                    let entry = locked
+                        .lines()
+                        .find(|line| line.contains(&format!("\"{name}@")))
+                        .unwrap();
+                    assert!(
+                        entry.contains(", {}, "),
+                        "nub {args:?} gave {name} more than its manifest:\n{locked}"
+                    );
+                }
+            } else {
+                let packages = &serde_json::from_str::<Value>(&locked).unwrap()["packages"];
+                for name in ["debug", "backbone", "redux-thunk"] {
+                    let entry = packages[format!("node_modules/{name}")]
+                        .as_object()
+                        .unwrap();
+                    for section in [
+                        "dependencies",
+                        "optionalDependencies",
+                        "peerDependencies",
+                        "peerDependenciesMeta",
+                    ] {
+                        assert!(
+                            !entry.contains_key(section),
+                            "nub {args:?} gave {name} `{section}`:\n{locked}"
+                        );
+                    }
+                }
+                assert_eq!(
+                    packages["node_modules/supports-color"]["dev"], true,
+                    "nub {args:?} wrote:\n{locked}"
+                );
+            }
+            if args.contains(&"--lockfile-only") {
+                project.nub_shared_store(&["install", "--frozen-lockfile"]);
+                let imports = [
+                    ("debug", "supports-color"),
+                    ("backbone", "jquery"),
+                    ("redux-thunk", "redux"),
+                ];
+                for (name, import) in imports {
+                    assert_eq!(project.load(name), import, "{name}, {lockfile}:\n{locked}");
+                }
+                manifest["dependencies"]["extra"] = json!("1.0.0");
+                project.write("package.json", &manifest.to_string());
+                project.nub_shared_store(&["install"]);
+                for (name, import) in imports {
+                    assert_eq!(
+                        project.load(name),
+                        import,
+                        "{name} after a resolve reusing {lockfile}:\n{locked}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// bun's lockfile copies a package's `bin` as declared: a bare path stays a
+/// string, named commands keep their order and paths, and `directories.bin`
+/// becomes `binDir`. npm's sorts the commands and drops a leading `./`, and
+/// pnpm's records only `hasBin`. The shims an install links are the same from
+/// every lockfile.
+#[test]
+fn a_lockfile_records_bin_as_its_package_manager_does() {
+    let package = |spec, manifest| Package {
+        spec,
+        manifest,
+        source: "module.exports = 1;",
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        package("strbin@1.0.0", r#"{"bin": "./index.js"}"#),
+        package(
+            "ordered@1.0.0",
+            r#"{"bin": {"zz": "index.js", "aa": "./index.js"}}"#,
+        ),
+        Package {
+            files: &[("tools/one", "#!/usr/bin/env node\n")],
+            ..package("dirbin@1.0.0", r#"{"directories": {"bin": "./tools"}}"#)
+        },
+    ]);
+    for manager in ["bun@1.2.0", "npm@11.6.2", "pnpm@10.0.0"] {
+        let project = registry.project();
+        project.write(
+            "package.json",
+            &json!({
+                "name": "app", "version": "1.0.0",
+                "dependencies": { "strbin": "1.0.0", "ordered": "1.0.0", "dirbin": "1.0.0" },
+                "packageManager": manager,
+            })
+            .to_string(),
+        );
+        project.nub(&["install", "--lockfile-only"]);
+        let lockfile = match manager.split('@').next().unwrap() {
+            "bun" => "bun.lock",
+            "npm" => "package-lock.json",
+            _ => "pnpm-lock.yaml",
+        };
+        let locked = std::fs::read_to_string(project.dir.join(lockfile)).unwrap();
+        let line = |name: &str| {
+            locked
+                .lines()
+                .find(|line| line.trim_start().starts_with(&format!("\"{name}\": [")))
+                .unwrap_or_else(|| panic!("no {name} in {lockfile}:\n{locked}"))
+                .to_string()
+        };
+        match lockfile {
+            "bun.lock" => {
+                assert!(
+                    line("strbin").contains(r#""bin": "./index.js" }"#),
+                    "a bare path stays a string:\n{locked}"
+                );
+                assert!(
+                    line("ordered").contains(r#""bin": { "zz": "index.js", "aa": "./index.js" }"#),
+                    "named commands keep their order and paths:\n{locked}"
+                );
+                assert!(
+                    line("dirbin").contains(r#"{ "binDir": "./tools" }"#),
+                    "directories.bin is recorded as binDir:\n{locked}"
+                );
+            }
+            "package-lock.json" => {
+                let packages = &serde_json::from_str::<Value>(&locked).unwrap()["packages"];
+                for (name, bin) in [
+                    ("strbin", r#"{"strbin":"index.js"}"#),
+                    ("ordered", r#"{"aa":"index.js","zz":"index.js"}"#),
+                ] {
+                    let written = packages[format!("node_modules/{name}")]["bin"].to_string();
+                    assert_eq!(
+                        written, bin,
+                        "npm sorts {name}'s bin and strips `./`:\n{locked}"
+                    );
+                }
+            }
+            _ => {
+                assert!(
+                    locked.matches("hasBin: true").count() >= 2,
+                    "pnpm marks each package with a bin:\n{locked}"
+                );
+                assert!(
+                    !locked.contains("index.js"),
+                    "pnpm records no bin paths:\n{locked}"
+                );
+            }
+        }
+        project.nub_shared_store(&["install", "--frozen-lockfile"]);
+        for shim in ["strbin", "zz", "aa", "one"] {
+            assert!(
+                project.dir.join("node_modules/.bin").join(shim).exists(),
+                "no {shim} shim from {lockfile}"
+            );
+        }
+    }
+}
+
 /// Bun also reads a workspace's catalogs at the top level of its `package.json`.
 /// No other package manager does.
 #[test]

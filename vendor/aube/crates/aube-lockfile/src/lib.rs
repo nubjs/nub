@@ -1193,6 +1193,19 @@ impl LockedPackage {
             .filter(move |(peer, _)| meta_only.is_none_or(|names| !names.contains(*peer)))
     }
 
+    /// [`Self::manifest_peer_dependencies`] with a `*` for each peer named only
+    /// in [`Self::manifest_peer_dependencies_meta`].
+    pub fn manifest_peer_dependencies_with_meta_defaults(&self) -> BTreeMap<String, String> {
+        let mut peers: BTreeMap<String, String> = self
+            .manifest_peer_dependencies()
+            .map(|(name, range)| (name.clone(), range.clone()))
+            .collect();
+        for name in self.manifest_peer_dependencies_meta().keys() {
+            peers.entry(name.clone()).or_insert_with(|| "*".to_string());
+        }
+        peers
+    }
+
     /// Whether the package's manifest declares `name` a dependency, of any
     /// kind but peer. Without declared ranges (a pnpm lockfile records pins)
     /// every edge counts.
