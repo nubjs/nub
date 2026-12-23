@@ -227,12 +227,14 @@ impl Document {
     }
 
     /// pnpm's rules for which file sets what: a file sets only what `include`
-    /// lists for it, where it lists anything, and no other file does. Without
-    /// them a file listed for its catalog could allow a build.
+    /// lists for it, where it lists anything, and no other file does, nor is
+    /// listed for it. Without them a file listed for its catalog could allow a
+    /// build.
     fn check_owners(&self) -> Result<(), crate::Error> {
         let mut set_in: BTreeMap<String, usize> = BTreeMap::new();
         for (at, file) in self.files.iter().enumerate() {
-            for slot in slots(&file.merged).into_iter().filter(|_| enabled()) {
+            let listed = file.listed.iter().flatten().cloned();
+            for slot in slots(&file.merged).into_iter().chain(listed) {
                 let meant_for = (self.files.iter().enumerate())
                     .find(|(other, file)| *other != at && file.lists(&slot));
                 if file.listed.is_some() && !file.lists(&slot) {

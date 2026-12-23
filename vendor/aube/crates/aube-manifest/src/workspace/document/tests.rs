@@ -153,15 +153,21 @@ fn an_include_pnpm_refuses_is_an_error() {
         let error = load_raw(dir.path()).unwrap_err().to_string();
         assert!(error.contains(says), "{root}{included}\n{error}");
     }
-    // Meant for another file.
-    let root = format!("{both}permissions: {{ x: {{ build: true }} }}\n");
-    let dir = workspace(&[
-        ("pnpm-workspace.yaml", &root),
-        ("a.yaml", ""),
-        ("b.yaml", ""),
-    ]);
-    let error = load_raw(dir.path()).unwrap_err().to_string();
-    assert!(error.contains("gives `allowBuilds` to"), "{error}");
+    // Meant for another file, which need not set it yet.
+    let build = format!("{both}permissions: {{ x: {{ build: true }} }}\n");
+    let twice = "include: { ./a.yaml: [catalogs], ./b.yaml: [catalogs.x] }";
+    for (root, says) in [
+        (build.as_str(), "gives `allowBuilds` to"),
+        (twice, "gives `catalogs.x` to"),
+    ] {
+        let dir = workspace(&[
+            ("pnpm-workspace.yaml", root),
+            ("a.yaml", ""),
+            ("b.yaml", ""),
+        ]);
+        let error = load_raw(dir.path()).unwrap_err().to_string();
+        assert!(error.contains(says), "{root}\n{error}");
+    }
     // Another of a listed setting's names.
     let dir = workspace(&[
         ("pnpm-workspace.yaml", catalogs),
