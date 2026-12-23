@@ -4232,6 +4232,85 @@ widget@^1.0.0:
     assert_eq!(entries, expected);
 }
 
+/// A resolution can name the dependencies of one package, and gets the version that
+/// those are locked to.
+#[test]
+fn a_resolution_is_locked_to_what_the_dependencies_it_names_have() {
+    let locked = |name: &str, version: &str, leaf: Option<&str>| {
+        let edges = |to: Option<&str>| to.map(|to| ("leaf".to_string(), to.to_string()));
+        let package = LockedPackage {
+            name: name.to_string(),
+            version: version.to_string(),
+            dep_path: format!("{name}@{version}"),
+            dependencies: edges(leaf).into_iter().collect(),
+            declared_dependencies: edges(leaf.and(Some("^1.0.0"))).into_iter().collect(),
+            declared_dependencies_known: true,
+            ..Default::default()
+        };
+        (package.dep_path.clone(), package)
+    };
+    let packages = BTreeMap::from([
+        locked("@s/old", "1.0.0", Some("1.1.0")),
+        locked("new", "1.0.0", Some("1.2.0")),
+        locked("leaf", "1.1.0", None),
+        locked("leaf", "1.2.0", None),
+        locked("leaf", "1.3.0", None),
+    ]);
+    let deps = [("@s/old", "1.0.0"), ("new", "1.0.0"), ("leaf", "1.3.0")];
+    let direct = deps.map(|(name, version)| crate::DirectDep {
+        name: name.to_string(),
+        dep_path: format!("{name}@{version}"),
+        dep_type: DepType::Production,
+        specifier: Some(version.to_string()),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let written = |importer: &str, resolutions: &[(&str, &str)]| {
+        let mut manifest = make_manifest(&deps, &[]);
+        let project = dir.path().join(importer);
+        std::fs::create_dir_all(&project).unwrap();
+        let json = serde_json::to_string(&manifest).unwrap();
+        std::fs::write(project.join("package.json"), json).unwrap();
+        let rules = resolutions.iter();
+        let rules = rules.map(|(key, target)| (key.to_string(), (*target).into()));
+        let rules = serde_json::Value::Object(rules.collect());
+        manifest.extra.insert("resolutions".to_string(), rules);
+        let graph = LockfileGraph {
+            importers: BTreeMap::from([(importer.to_string(), direct.to_vec())]),
+            packages: packages.clone(),
+            ..Default::default()
+        };
+        let path = dir.path().join("yarn.lock");
+        write_classic(&path, &graph, &manifest).unwrap();
+        std::fs::read_to_string(&path).unwrap()
+    };
+    for (importer, resolutions, expected) in [
+        (".", &[("@s/old/leaf", "1.x")][..], "1.1.0"),
+        (".", &[("@s/*/leaf", "1.x")], "1.1.0"),
+        (".", &[("**/@s/old/**/leaf", "1.x")], "1.1.0"),
+        (".", &[("new/leaf", "1.x")], "1.2.0"),
+        // The root's own dependency is not up for resolution.
+        (".", &[("leaf", "1.x")], "1.2.0"),
+        // The first that names a dependency decides it.
+        (".", &[("new/leaf", "^1.2.0"), ("leaf", "1.x")], "1.1.0"),
+        // One that names none is looked up as well.
+        (".", &[("gone/leaf", "1.x")], "1.3.0"),
+        // Below a member a path has to open with `**`.
+        ("a", &[("**/@s/old/leaf", "1.x")], "1.1.0"),
+        ("a", &[("@s/old/leaf", "1.x")], "1.3.0"),
+        ("a", &[("leaf", "1.x")], "1.3.0"),
+    ] {
+        let written = written(importer, resolutions);
+        let mut blocks = written.split("\n\n");
+        let block = blocks
+            .find(|block| block.contains("leaf@1.x"))
+            .expect(&written);
+        assert!(
+            block.contains(&format!("version \"{expected}\"")),
+            "{importer} {resolutions:?}:\n{written}"
+        );
+    }
+}
+
 /// A path is listed as yarn spells it, from the root, whichever project or folder
 /// declares it.
 #[test]

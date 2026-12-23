@@ -69,34 +69,46 @@ impl Resolver {
             return true;
         };
         let edges = edges_to(graph, projects, &rule.target.name);
-        let answered = |edge: &Edge| {
-            let mut values = rules.iter().filter_map(|rule| rule.replacement.as_deref());
-            values.any(|value| self.answers(graph, edge.locked, value))
-        };
         let within = |segment: &Segment, version: &str| {
             let range = segment.version_req.as_deref();
             range.is_none_or(|range| version_satisfies(version, range))
         };
-        rules.iter().all(|rule| {
-            if rule.replacement.is_none() {
-                return true;
+        // Which dependencies are further below a package takes a walk from every project.
+        // So what such a rule asks for may be what any of them got, and will do for each.
+        let (near, far): (Vec<&OverrideRule>, Vec<_>) = rules
+            .iter()
+            .copied()
+            .filter(|rule| rule.replacement.is_some())
+            .partition(|rule| rule.block.is_empty() && rule.parents.len() < 2);
+        fn parent(rule: &OverrideRule) -> Option<&Segment> {
+            rule.parents.first().filter(|it| !it.is_wildcard())
+        }
+        let claims = |rule: &OverrideRule, edge: &Edge| {
+            parent(rule).is_none_or(|it| it.name == edge.asker.0 && within(it, edge.asker.1))
+                && match edge.range {
+                    Some(range) => self.override_selection.claims(rule, range),
+                    None => within(&rule.target, &edge.locked.version),
+                }
+        };
+        let gives = |rule: &&OverrideRule, edge: &Edge| {
+            let value = rule.replacement.as_deref();
+            value.is_some_and(|value| self.answers(graph, edge.locked, value))
+        };
+        let answered = |edge: &Edge| {
+            let mut deciding: Vec<_> = near.iter().filter(|rule| claims(rule, edge)).collect();
+            // One for a parent goes before one for every dependent.
+            if deciding.iter().any(|rule| parent(rule).is_some()) {
+                deciding.retain(|rule| parent(rule).is_some());
             }
-            let parent = match rule.parents.as_slice() {
-                [] if rule.block.is_empty() => None,
-                [parent] if rule.block.is_empty() => Some(parent).filter(|it| !it.is_wildcard()),
-                // Which dependencies are further below a package takes a walk from every
-                // project, so one that got what it asks for will do.
-                _ => return edges.is_empty() || edges.iter().any(answered),
-            };
-            let claimed = |edge: &&Edge| {
-                parent.is_none_or(|it| it.name == edge.asker.0 && within(it, edge.asker.1))
-                    && match edge.range {
-                        Some(range) => self.override_selection.claims(rule, range),
-                        None => within(&rule.target, &edge.locked.version),
-                    }
-            };
-            edges.iter().filter(claimed).all(answered)
-        })
+            deciding.is_empty()
+                || deciding
+                    .into_iter()
+                    .chain(&far)
+                    .any(|rule| gives(rule, edge))
+        };
+        let given = |edge: &Edge| near.iter().chain(&far).any(|rule| gives(rule, edge));
+        let reached = far.is_empty() || edges.is_empty() || edges.iter().any(given);
+        reached && edges.iter().all(answered)
     }
 
     /// Record in `graph`, read from another format for one of `kind`, the overrides in
@@ -219,27 +231,34 @@ mod tests {
         };
         let registry = aube_registry::client::RegistryClient::new("http://127.0.0.1:1/");
         let resolver = Resolver::new(std::sync::Arc::new(registry));
-        for (selector, value, expected) in [
-            ("leaf", "2.0.0", false),
-            ("leaf", ">=2.0.0", true),
-            ("leaf", "latest", true),
-            ("leaf", "file:../leaf", false),
-            ("leaf", "npm:other@2.0.0", false),
-            ("leaf", "-", false),
-            ("three>leaf", "-", true),
-            ("one>leaf", "2.0.0", true),
-            ("two>leaf", "2.0.0", false),
-            ("two@^2>leaf", "2.0.0", true),
-            ("leaf@^1", "2.0.0", true),
-            ("leaf@^3", "2.0.0", false),
-            ("two>**>leaf", "3.0.0", true),
-            ("two>**>leaf", "1.0.0", false),
-            ("three>**>gone", "1.0.0", true),
+        for (overrides, expected) in [
+            (&[("leaf", "2.0.0")][..], false),
+            (&[("leaf", ">=2.0.0")], true),
+            (&[("leaf", "latest")], true),
+            (&[("leaf", "file:../leaf")], false),
+            (&[("leaf", "npm:other@2.0.0")], false),
+            (&[("leaf", "-")], false),
+            (&[("three>leaf", "-")], true),
+            (&[("one>leaf", "2.0.0")], true),
+            (&[("two>leaf", "2.0.0")], false),
+            (&[("two@^2>leaf", "2.0.0")], true),
+            (&[("leaf@^1", "2.0.0")], true),
+            (&[("leaf@^3", "2.0.0")], false),
+            (&[("two>**>leaf", "3.0.0")], true),
+            (&[("two>**>leaf", "1.0.0")], false),
+            (&[("three>**>gone", "1.0.0")], true),
+            (&[("one>leaf", "2.0.0"), ("two>leaf", "3.0.0")], true),
+            (&[("one>leaf", "3.0.0"), ("two>leaf", "2.0.0")], false),
+            (&[("leaf", "3.0.0"), ("one>leaf", "2.0.0")], true),
+            (&[("leaf", ">=2.0.0"), ("two>leaf", "2.0.0")], false),
+            (&[("leaf", "2.0.0"), ("two>**>leaf", "3.0.0")], true),
         ] {
-            let rules = compile(&[(selector.to_string(), value.to_string())].into());
+            let raw = overrides.iter();
+            let raw = raw.map(|(selector, value)| (selector.to_string(), value.to_string()));
+            let rules = compile(&raw.collect());
             let of_target: Vec<_> = rules.iter().filter(|it| !it.raw_key.is_empty()).collect();
             let got = resolver.follows(&graph, &[], &of_target);
-            assert_eq!(got, expected, "{selector}: {value}");
+            assert_eq!(got, expected, "{overrides:?}");
         }
     }
 }

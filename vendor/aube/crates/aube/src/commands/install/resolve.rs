@@ -1510,7 +1510,7 @@ pub async fn backfill_imported_graph(
     })
     .await?;
     aube_resolver::refuse_locked_git_workspace_names(graph, project_dir)?;
-    record_overrides(graph, target, project_dir)?;
+    record_overrides(graph, target, project_dir, project_dir)?;
     let client = crate::commands::make_client(project_dir);
     let packument_cache_dir = crate::commands::packument_cache_dir_for_cwd(project_dir);
     if !kind.records_package_metadata() {
@@ -1534,13 +1534,16 @@ pub async fn backfill_imported_graph(
     Ok(())
 }
 
-/// Record in `graph` the overrides that the project's config has for a `target`
-/// lockfile, and warn of those that its versions don't follow.
+/// Record in `graph` the overrides that the config of the project at `project_dir` has
+/// for a `target` lockfile, and warn of those that its versions don't follow. `dir` is
+/// the lockfile's: a workspace may keep one for each of its projects.
 pub fn record_overrides(
     graph: &mut LockfileGraph,
     target: LockfileKind,
     project_dir: &Path,
+    dir: &Path,
 ) -> miette::Result<()> {
+    let own = super::workspace::into_workspace_frame(graph, project_dir, dir)?;
     let read = |dir: &Path| aube_manifest::PackageJson::from_path(&dir.join("package.json"));
     let importers = graph.importers.keys().filter_map(|importer| {
         let own = read(&project_dir.join(importer)).ok()?;
@@ -1551,11 +1554,16 @@ pub fn record_overrides(
     let catalogs = crate::commands::discover_catalogs(project_dir)?;
     let unmet = crate::commands::build_resolver(project_dir, &manifest, catalogs, None, target)?
         .record_overrides(graph, target, &projects);
+    super::workspace::into_project_frame(graph, project_dir, &own);
     if !unmet.is_empty() {
         let unmet: Vec<&str> = unmet.iter().map(String::as_str).collect();
+        let of = match own.as_str() {
+            "." => String::new(),
+            own => format!(" of {own}"),
+        };
         tracing::warn!(
             code = aube_codes::warnings::WARN_AUBE_LOCKFILE_CONVERSION_INCOMPLETE,
-            "the lockfile has other versions than these overrides ask for: {}. \
+            "the lockfile{of} has other versions than these overrides ask for: {}. \
              `{} --no-frozen-lockfile` applies them",
             first_few(&unmet),
             aube_util::cmd("install"),
