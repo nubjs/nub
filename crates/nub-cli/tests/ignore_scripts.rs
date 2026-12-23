@@ -161,16 +161,18 @@ fn a_pinned_release_that_reads_only_the_flag_is_handed_it() {
     let install = "install --ignore-scripts";
     assert_eq!(handed("0.8.3", &user, &[], &["install"]), install);
     assert_eq!(handed("0.8.3", &[], &env, &["install"]), install);
-    // The project is the one `--cwd` names, and the release applies it itself.
-    assert_eq!(
-        handed(
-            "0.8.3",
-            &[("other/.npmrc", OFF)],
-            &[],
-            &["--cwd", "../other", "install"]
-        ),
-        "--cwd ../other install --ignore-scripts"
-    );
+    // The settings are those of the project installed, wherever the line names
+    // it from, and the release applies the directory itself.
+    let other = [("other/.npmrc", OFF)];
+    let below = [("app/.npmrc", OFF), ("app/src/index.js", "")];
+    for (files, line) in [
+        (&other[..], ["--cwd", "../other", "install"]),
+        (&other[..], ["install", "--dir", "../other"]),
+        (&below[..], ["--cwd", "src", "install"]),
+    ] {
+        let expected = format!("{} --ignore-scripts", line.join(" "));
+        assert_eq!(handed("0.8.3", files, &[], &line), expected);
+    }
     // The command line outranks the setting.
     let lifted = ["install", "--ignore-scripts=false"];
     assert_eq!(handed("0.8.3", &user, &[], &lifted), lifted.join(" "));

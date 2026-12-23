@@ -1951,7 +1951,7 @@ pub(crate) const GROUPS: &[&str] = &["node", "pm", "agent", "global"];
 ///   `--save-optional`, `--save-peer`, `-g`/`--global`, `-w` (pnpm's boolean
 ///   `--workspace-root`), `-r`/`-F`/`--filter`/`-C`, positionals, …) is already
 ///   an `add`-accepted pnpm spelling — forwarded verbatim.
-fn install_to_add_args(rest: &[String]) -> Option<Vec<String>> {
+pub(crate) fn install_to_add_args(rest: &[String]) -> Option<Vec<String>> {
     let subcommand = rest.first()?.as_str();
     if !matches!(subcommand, "install" | "i") {
         return None;
@@ -2280,7 +2280,7 @@ fn run_nub() -> Result<i32> {
     if subcommand_found
         && let Some(version) = crate::self_shim::delegate_target(&rest, cwd.as_deref())
     {
-        return delegate_to_self(&version, &rest[0], cwd.as_deref());
+        return delegate_to_self(&version, &rest, cwd.as_deref());
     }
 
     // No `${VAR}` expansion here, deliberately: `--env-file` is the Node-compat
@@ -9718,10 +9718,10 @@ fn verify_provisioned_version(bin: &Path, expected: &str) -> Result<()> {
 /// [`crate::self_shim::handoff_args`]. The child carries
 /// `__NUB_SELF_DISPATCHED=<version>`, whose presence suppresses ALL further
 /// delegation — the exec-loop guard. Never returns on success (Unix).
-fn delegate_to_self(version: &str, verb: &str, cwd_override: Option<&Path>) -> Result<i32> {
+fn delegate_to_self(version: &str, rest: &[String], cwd_override: Option<&Path>) -> Result<i32> {
     // env::args is stable within the process.
     let args = std::env::args().skip(1).collect();
-    let args = crate::self_shim::handoff_args(version, verb, args, cwd_override)
+    let args = crate::self_shim::handoff_args(version, rest, args, cwd_override)
         .map_err(|reason| anyhow::anyhow!("{ERR_NUB_SELF_SHIM}: {reason}"))?;
     let bin = provision_self(version)?;
     let envs = vec![(

@@ -152,6 +152,8 @@ nub: provisioned nub@0.2.9
 
 The file runner, `nub run`, [`nubx`](/docs/nubx), version management, and self-update never read the pin. A corrupt, missing, or wrong-version release is a hard error. Provisioned releases are stored at `~/.cache/nub/self/<version>` and run offline afterwards. A non-exact pin runs the installed Nub with a notice, since the `packageManager` field is exact-only.
 
+Turning off [lifecycle scripts](/docs/install#lifecycle-scripts) also covers a pinned older Nub. The few commands it can't keep them off for, such as `nub add` before 0.9.0, stop with an error.
+
 To run your installed Nub regardless of the pin, set `NUB_SELF_SHIM=0`. It disables the handoff for the whole process tree:
 
 ```bash
