@@ -178,7 +178,7 @@ pub(super) fn approvals_dir(project_dir: &std::path::Path) -> std::path::PathBuf
 pub(super) fn collect_ignored(project_dir: &std::path::Path) -> miette::Result<Vec<IgnoredEntry>> {
     let manifest = super::load_manifest_or_default(project_dir)?;
 
-    let graph = match super::install::parse_project_lockfile(project_dir, &manifest) {
+    let mut graph = match super::install::parse_project_lockfile(project_dir, &manifest) {
         Ok(g) => g,
         Err(aube_lockfile::Error::NotFound(_)) => return Ok(Vec::new()),
         Err(e) => return Err(miette::Report::new(e)).wrap_err("failed to parse lockfile"),
@@ -224,11 +224,18 @@ pub(super) fn collect_ignored(project_dir: &std::path::Path) -> miette::Result<V
     // state; this is the same set the `WARN_..._IGNORED_BUILD_SCRIPTS`
     // warning enumerates via `unreviewed_dep_builds`, so keying off it here
     // makes the warning and this command agree by construction.
-    let recorded_source_builds: BTreeSet<String> =
-        crate::state::read_state_unreviewed_builds(project_dir)
-            .iter()
-            .map(|key| aube_scripts::normalize_source_key(key).into_owned())
-            .collect();
+    let unreviewed = crate::state::read_state_unreviewed_builds(project_dir);
+    let recorded_source_builds: BTreeSet<String> = unreviewed
+        .iter()
+        .map(|key| aube_scripts::normalize_source_key(key).into_owned())
+        .collect();
+    // They name the whole commit where `bun.lock` has seven digits of it, and that is
+    // what gets approved.
+    let (installed, _) =
+        aube_scripts::BuildPolicy::from_config(&BTreeMap::new(), &unreviewed, &[], false);
+    for named in [&installed, &policy] {
+        super::install::complete_commits(named, &mut graph);
+    }
 
     // `registry_name@version`, or a source-backed package's approval key →
     // the `out` index that reported it, or `None` when it was examined and

@@ -466,6 +466,26 @@ pub(crate) fn decide_package_build(
     decided
 }
 
+/// Give each git package whose commit the lockfile cuts short the whole one that an
+/// approval names, so that this is what gets fetched: `bun.lock` keeps seven digits of
+/// a GitHub commit. Never to decide on what is in `node_modules`, which can be another
+/// commit with these digits.
+pub(crate) fn complete_commits(
+    policy: &aube_scripts::BuildPolicy,
+    graph: &mut aube_lockfile::LockfileGraph,
+) {
+    for pkg in graph.packages.values_mut() {
+        let approved = pkg
+            .source_approval_key()
+            .and_then(|key| policy.approved_commit(&key));
+        if let (Some(commit), Some(aube_lockfile::LocalSource::Git(git))) =
+            (approved, &mut pkg.local_source)
+        {
+            git.resolved = commit.to_string();
+        }
+    }
+}
+
 /// Whether dependency build scripts may run on this install — and thus
 /// whether the per-dep `.bin` linking pass (`link_dep_bins`) must fire
 /// so those scripts can call binaries declared in their own
@@ -664,7 +684,12 @@ mod tests {
                                     // package's `acme/dep.git` on an unknown host.
                                     let named = hosted || end == ".git";
                                     check(&rule, holds && named, holds);
-                                    check(&format!("{rule}#{commit}"), holds, holds);
+                                    // A denial holds for a commit that either side
+                                    // cuts short, an approval for the one it names.
+                                    for spelled in [COMMIT, &COMMIT[..7]] {
+                                        let allows = holds && spelled == commit;
+                                        check(&format!("{rule}#{spelled}"), allows, holds);
+                                    }
                                     let moved = commit.replace('5', "6");
                                     let elsewhere = rule.replace("acme/dep", "other/dep");
                                     for other in [
@@ -681,6 +706,72 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The seven digits in `bun.lock` approve nothing by themselves, so the install
+    /// fetches the whole commit that was approved. The lockfile keeps its digits.
+    #[test]
+    fn an_approval_names_the_commit_that_bun_lock_cuts_short() {
+        let lockfile = r#"{
+  "lockfileVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "root",
+      "dependencies": {
+        "dep": "github:acme/dep",
+        "other": "github:acme/other",
+      },
+    },
+  },
+  "packages": {
+    "dep": ["dep@github:acme/dep#0123456", {}, "acme-dep-0123456"],
+
+    "other": ["other@github:acme/other#0123456", {}, "acme-other-0123456"],
+  }
+}
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("bun.lock"), lockfile).unwrap();
+        let mut manifest = aube_manifest::PackageJson {
+            name: Some("root".into()),
+            ..Default::default()
+        };
+        for name in ["dep", "other"] {
+            let spec = format!("github:acme/{name}");
+            manifest.dependencies.insert(name.into(), spec);
+        }
+        let mut graph = aube_lockfile::parse_lockfile(dir.path(), &manifest).unwrap();
+        let rule = "dep@github:acme/dep#0123456789012345678901234567890123456789";
+        let policy = policy_from(&[(rule, true)], false);
+        let keys: Vec<String> = graph.packages.keys().cloned().collect();
+        let allowed = |graph: &aube_lockfile::LockfileGraph| -> Vec<String> {
+            let allowed = graph
+                .packages
+                .values()
+                .filter(|pkg| decide_package_build(&policy, pkg) == AllowDecision::Allow);
+            allowed.map(|pkg| pkg.name.clone()).collect()
+        };
+        assert_eq!(allowed(&graph), Vec::<String>::new());
+
+        complete_commits(&policy, &mut graph);
+        assert_eq!(allowed(&graph), ["dep"]);
+        assert!(
+            graph.packages.keys().eq(&keys),
+            "{:?}",
+            graph.packages.keys()
+        );
+        aube_lockfile::write_lockfile_as(
+            dir.path(),
+            &graph,
+            &manifest,
+            aube_lockfile::LockfileKind::Bun,
+        )
+        .unwrap();
+        let written = std::fs::read_to_string(dir.path().join("bun.lock")).unwrap();
+        assert!(
+            written.contains(r#""dep@github:acme/dep#0123456""#),
+            "{written}"
+        );
     }
 
     /// A pick resolved into a graph read from the lockfile is a new pick:

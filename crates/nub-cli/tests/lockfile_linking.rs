@@ -8025,6 +8025,127 @@ fn a_locked_git_dependency_by_workspace_name_is_refused() {
     assert!(err.contains("#workspace=ui"), "{err}");
 }
 
+/// `bun.lock` keeps seven digits of a GitHub commit, and a first install links the
+/// package by the whole one. A rule names the whole one too, and it holds for what is
+/// linked and for what a later install has from the lockfile.
+#[test]
+fn a_bun_project_keeps_its_build_rule_for_a_github_package() {
+    for shared_store in [false, true] {
+        let registry = Registry::start(&[]);
+        let project = registry.project();
+        std::fs::create_dir_all(&project.home).unwrap();
+        let served = registry.root.to_string_lossy().replace('\\', "/");
+        let served = served.trim_start_matches('/');
+        let gitconfig = project.home.join(".gitconfig");
+        let config = format!(
+            "[user]\n name = t\n email = t@example.com\n\
+             [url \"file:///{served}/acme/\"]\n insteadOf = https://github.com/acme/\n"
+        );
+        std::fs::write(&gitconfig, config).unwrap();
+        let postinstall = "node -e \"require('fs').writeFileSync('built', '')\"";
+        let publish = |name: &str| {
+            let repo = registry.root.join(format!("acme/{name}.git"));
+            std::fs::create_dir_all(&repo).unwrap();
+            let manifest = json!({ "name": name, "version": "1.0.0",
+                "scripts": { "postinstall": postinstall } });
+            std::fs::write(repo.join("package.json"), manifest.to_string()).unwrap();
+            let git = |args: &[&str]| {
+                let out = Command::new("git")
+                    .args(args)
+                    .current_dir(&repo)
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_CONFIG_GLOBAL", &gitconfig)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "git {args:?}");
+                String::from_utf8(out.stdout).unwrap().trim().to_string()
+            };
+            git(&["init", "-q"]);
+            git(&["add", "-A"]);
+            git(&["commit", "-qm", "init"]);
+            git(&["rev-parse", "HEAD"])
+        };
+        publish("trusted");
+        let commit = publish("leaf");
+
+        let npmrc = project.read(".npmrc");
+        let mut manifest = json!({ "name": "app", "packageManager": "bun@1.3.14",
+            "dependencies": { "leaf": "github:acme/leaf", "trusted": "github:acme/trusted" },
+            "allowScripts": { "trusted@github:acme/trusted": true } });
+        project.write("package.json", &manifest.to_string());
+        // The proxy refuses the tunnel to the host's archive.
+        let nub = |args: &[&str]| {
+            let mut command = project.command(args);
+            command
+                .env("HTTPS_PROXY", &registry.url)
+                .env("NO_PROXY", "127.0.0.1");
+            if shared_store {
+                command.env_remove("CI");
+            } else {
+                command.env("CI", "true");
+            }
+            let out = command.output().unwrap();
+            let output = [out.stdout, out.stderr].concat();
+            let output = String::from_utf8_lossy(&output).into_owned();
+            let leaf = project.dir.join("node_modules/leaf");
+            assert!(
+                leaf.join("package.json").exists(),
+                "{args:?}, shared store {shared_store}: leaf is gone\n{output}"
+            );
+            (leaf.join("built").exists(), output)
+        };
+        let check = |args: &[&str], built: bool| {
+            let (is_built, output) = nub(args);
+            assert_eq!(
+                is_built, built,
+                "{args:?}, shared store {shared_store}\n{output}"
+            );
+        };
+        let reinstall = |built: bool| {
+            std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+            check(&["install", "--frozen-lockfile"], built);
+        };
+
+        let (_, output) = nub(&["install"]);
+        assert!(output.contains("ERR_NUB_IGNORED_BUILDS"), "{output}");
+        let digits = format!("leaf@github:acme/leaf#{}\"", &commit[..7]);
+        assert!(project.read("bun.lock").contains(&digits), "{digits}");
+        check(&["prune"], false);
+        check(&["approve-builds", "--all"], true);
+        // It is linked anew along with `leaf`, and keeps its build.
+        assert!(
+            project.dir.join("node_modules/trusted/built").exists(),
+            "shared store {shared_store}"
+        );
+        let approved = project.read("package.json");
+        assert!(approved.contains(&format!("#{commit}\"")), "{approved}");
+        check(&["prune"], true);
+        reinstall(true);
+
+        project.write("package.json", &approved.replace("true", "false"));
+        project.write(
+            ".npmrc",
+            &format!("{npmrc}dangerouslyAllowAllBuilds=true\n"),
+        );
+        reinstall(false);
+
+        // The rule comes after an install from the lockfile, and with it a change that
+        // the lockfile doesn't have.
+        project.write(".npmrc", &npmrc);
+        project.write("package.json", &manifest.to_string());
+        reinstall(false);
+        let rules: Value = serde_json::from_str(&approved).unwrap();
+        manifest["allowScripts"] = rules["allowScripts"].clone();
+        manifest["dependencies"]["folder"] = "link:./folder".into();
+        project.write("folder/package.json", r#"{ "name": "folder" }"#);
+        project.write("package.json", &manifest.to_string());
+        let (_, output) = nub(&["ignored-builds"]);
+        assert!(!output.contains("leaf@"), "{output}");
+        check(&["install", "--no-frozen-lockfile"], true);
+        assert!(project.read("bun.lock").contains(&digits), "{digits}");
+    }
+}
+
 /// A package that the project asks a named registry for never comes from the
 /// default one, whoever has the name there.
 #[test]
