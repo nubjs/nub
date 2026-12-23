@@ -334,17 +334,15 @@ impl<'a> PkgMeta<'a> {
     /// A registry package's, as the resolver or a lockfile recorded them.
     fn registry(pkg: &'a LockedPackage) -> Self {
         PkgMeta {
-            // As declared: the `*` the resolver lists for a peer named only
-            // in `peerDependenciesMeta` (`debug`'s `supports-color`) is
-            // pnpm's, not npm's.
+            // As the manifest declares them, not as the resolver or a repair
+            // left them (`debug@2.6.9` takes `supports-color` from the
+            // compatibility database, as in pnpm's lockfile).
             peer_dependencies: pkg
-                .peer_dependencies
-                .iter()
-                .filter(|(peer, _)| !pkg.meta_only_peers.contains(*peer))
+                .manifest_peer_dependencies()
                 .map(|(peer, range)| (peer.as_str(), range.as_str()))
                 .collect(),
             peer_dependencies_meta: pkg
-                .peer_dependencies_meta
+                .manifest_peer_dependencies_meta()
                 .iter()
                 .map(|(peer, meta)| {
                     (
@@ -662,7 +660,9 @@ pub(crate) fn render(
                 let optional = pkg.optional_dependencies.contains_key(name);
                 let peer = pkg.peer_dependencies.contains_key(name)
                     && !pkg.declared_dependencies.contains_key(name);
-                !(optional && excluded.contains(&DepType::Optional)) && (peers || !peer)
+                pkg.manifest_links(name)
+                    && !(optional && excluded.contains(&DepType::Optional))
+                    && (peers || !peer)
             },
         )
     };
@@ -1147,12 +1147,11 @@ pub(crate) fn render(
         // treats that as a corrupt lockfile, and `npm install`
         // would refetch the dropped package. Matches the bun and
         // yarn writers, which filter the same way.
-        // A peer that reached `dependencies` as a graph edge — recorded by
-        // placement in the npm reader's second pass, or merged by the peer
-        // pass — is not a declared dependency: npm lists it under
-        // `peerDependencies` only, so it is emitted there and nowhere else,
-        // an optional one included. A name a package declares in both
-        // sections keeps both.
+        // npm copies these sections from the manifest, so an edge outside
+        // the declared ranges is not listed: a peer reached as a graph edge
+        // goes under `peerDependencies` alone, and an edge only the resolver
+        // has (`LockedPackage::manifest_links`) nowhere. A name declared in
+        // both sections keeps both.
         let optional_deps: BTreeMap<&str, &str> = pkg
             .optional_dependencies
             .iter()
@@ -1954,7 +1953,8 @@ fn listed_range<'a>(
     let range = declared
         .filter(|range| **range != canonical[&key].exact_range())
         .unwrap_or(&exact_ranges[&key]);
-    (!pkg.is_peer_edge(name)).then_some((name, range.as_str()))
+    pkg.declares_dependency(name)
+        .then_some((name, range.as_str()))
 }
 
 /// `manifest`'s `dependencies` as npm reads them, without a name its

@@ -576,12 +576,12 @@ pub(crate) fn resolve_force_metadata_primer(ctx: &aube_settings::ResolveCtx<'_>)
     aube_settings::resolved::force_metadata_primer(ctx)
 }
 
-pub(crate) fn resolve_dependency_policy(
+/// The `packageExtensions` an install applies, in precedence order: the
+/// project's, then the compatibility databases unless `ignoreCompatibilityDb`.
+pub(crate) fn resolve_package_extensions(
     manifest: &aube_manifest::PackageJson,
     ctx: &aube_settings::ResolveCtx<'_>,
-) -> miette::Result<aube_resolver::DependencyPolicy> {
-    let mut policy = aube_resolver::DependencyPolicy::default();
-
+) -> miette::Result<Vec<aube_resolver::PackageExtension>> {
     validate_package_extension_containers(manifest, ctx)?;
     let package_extensions = effective_package_extensions(manifest, ctx);
     // User/project extensions first, then standalone and embedder-supplied
@@ -619,7 +619,17 @@ pub(crate) fn resolve_dependency_policy(
             ));
         }
     }
-    policy.package_extensions = extensions;
+    Ok(extensions)
+}
+
+pub(crate) fn resolve_dependency_policy(
+    manifest: &aube_manifest::PackageJson,
+    ctx: &aube_settings::ResolveCtx<'_>,
+) -> miette::Result<aube_resolver::DependencyPolicy> {
+    let mut policy = aube_resolver::DependencyPolicy {
+        package_extensions: resolve_package_extensions(manifest, ctx)?,
+        ..Default::default()
+    };
 
     let mut allowed_deprecated = manifest.allowed_deprecated_versions();
     merge_string_map_setting(ctx, "allowedDeprecatedVersions", &mut allowed_deprecated);

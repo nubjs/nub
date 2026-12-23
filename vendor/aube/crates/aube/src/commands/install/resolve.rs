@@ -2028,13 +2028,15 @@ fn stored_manifest(
 }
 
 /// The graph an install links, from the one its lockfile was read as:
-/// resolves the peers of a format that records no peer contexts. `filter`
-/// runs between the hoist and the peer-context pass.
+/// resolves the peers of a format that records no peer contexts, with the
+/// repairs `package_extensions` make. `filter` runs between the hoist and the
+/// peer-context pass.
 pub(super) fn resolve_lockfile_graph(
     mut graph: LockfileGraph,
     kind: LockfileKind,
     project_dir: &Path,
     settings_ctx: &aube_settings::ResolveCtx<'_>,
+    package_extensions: &[aube_resolver::PackageExtension],
     mut filter: impl FnMut(&mut LockfileGraph),
 ) -> LockfileGraph {
     // npm, yarn and bun lockfiles serialize a flat, pre-hoisted tree and rely
@@ -2065,6 +2067,7 @@ pub(super) fn resolve_lockfile_graph(
         project_dir,
         &peer_options,
         super::settings::resolve_lockfile_per_project(settings_ctx),
+        package_extensions,
         filter,
     );
     tracing::debug!(

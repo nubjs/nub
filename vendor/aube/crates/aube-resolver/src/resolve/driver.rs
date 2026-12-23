@@ -1906,6 +1906,11 @@ impl<'a> ResolveDriver<'a> {
         // for the same reason.
         let mut picked_owned = picked_ref.clone();
         let picked_publish_time = packument.time.get(&picked_ref.version).cloned();
+        // The peers as published, before the repairs and the hook below.
+        let manifest_peers = aube_lockfile::ManifestPeers {
+            peer_dependencies: picked_ref.peer_dependencies.clone(),
+            peer_dependencies_meta: lockfile_peer_meta(&picked_ref.peer_dependencies_meta),
+        };
 
         // A tag the gate steered to an older version (#681, see
         // `aube_util::TagStandIn`). Surface it: `dlx` deletes its scratch
@@ -2209,6 +2214,7 @@ impl<'a> ResolveDriver<'a> {
             task.real_name.as_deref(),
             &task.blocks,
         );
+        let manifest_peers = manifest_peers.unless_same(&peers.ranges, &peers.meta);
         // `bundledDependencies` names are shipped inside the
         // tarball itself and must not be resolved from the
         // registry. If we did enqueue them, we'd fetch a
@@ -2238,6 +2244,7 @@ impl<'a> ResolveDriver<'a> {
                 peer_dependencies: peers.ranges,
                 peer_dependencies_meta: peers.meta,
                 meta_only_peers: peers.meta_only,
+                manifest_peers,
                 dep_path: dep_path.clone(),
                 tarball_url,
                 registry_git_hosted,
@@ -3797,22 +3804,69 @@ impl<'a> ResolveDriver<'a> {
                     .await;
             }
 
+            let mut reused = LockedPackage {
+                name: task.name.clone(),
+                version: version.clone(),
+                integrity: locked_pkg.integrity.clone(),
+                dependencies: BTreeMap::new(),
+                optional_dependencies: BTreeMap::new(),
+                peer_dependencies: locked_pkg.peer_dependencies.clone(),
+                peer_dependencies_meta: locked_pkg.peer_dependencies_meta.clone(),
+                meta_only_peers: locked_pkg.meta_only_peers.clone(),
+                manifest_peers: locked_pkg.manifest_peers.clone(),
+                dep_path: dep_path.clone(),
+                local_source: locked_pkg.local_source.clone(),
+                os: locked_pkg.os.clone(),
+                cpu: locked_pkg.cpu.clone(),
+                libc: locked_pkg.libc.clone(),
+                bundled_dependencies: locked_pkg.bundled_dependencies.clone(),
+                bundled_dependencies_declared: locked_pkg.bundled_dependencies_declared,
+                optional: locked_pkg.optional,
+                transitive_peer_dependencies: locked_pkg.transitive_peer_dependencies.clone(),
+                tarball_url: locked_pkg.tarball_url.clone(),
+                registry_git_hosted: locked_pkg.registry_git_hosted,
+                force_tarball_url: locked_pkg.force_tarball_url,
+                alias_of: locked_pkg.alias_of.clone(),
+                yarn_checksum: locked_pkg.yarn_checksum.clone(),
+                bun_git_tag: locked_pkg.bun_git_tag.clone(),
+                version_unrecorded: locked_pkg.version_unrecorded,
+                engines: locked_pkg.engines.clone(),
+                bin: locked_pkg.bin.clone(),
+                declared_dependencies: locked_pkg.declared_dependencies.clone(),
+                declared_dependencies_known: locked_pkg.declared_dependencies_known,
+                declared_optional: locked_pkg.declared_optional.clone(),
+                license: locked_pkg.license.clone(),
+                funding: locked_pkg.funding.clone(),
+                npm_only: locked_pkg.npm_only.clone(),
+                extra_meta: locked_pkg.extra_meta.clone(),
+                has_install_script: locked_pkg.has_install_script,
+                has_prepare_script: locked_pkg.has_prepare_script,
+                has_shrinkwrap: locked_pkg.has_shrinkwrap,
+                in_bundle: locked_pkg.in_bundle,
+                deprecated: locked_pkg.deprecated.clone(),
+            };
+            // A lockfile from npm, bun or yarn records the peers the manifest
+            // declares, so reuse makes the repairs a fresh resolve makes.
+            crate::package_ext::repair_locked_peers(
+                &mut reused,
+                &self.resolver.dependency_policy.package_extensions,
+            );
             // pnpm 9 and 10 never supply a peer a package names only in
             // `peerDependenciesMeta`, and they tell one apart by reading the package's
-            // own manifest whenever its lockfile entry lists peers. A lockfile records
-            // such a peer as an optional `*` peer, the same as a declared one, so a
-            // package holding one reads its packument for that alone. Everything else
-            // still comes from the lockfile: its alias and its locked children.
+            // own manifest whenever its lockfile entry lists peers. pnpm's lockfile
+            // records such a peer as an optional `*` peer, the same as a declared one,
+            // so a package holding one the repair did not name reads its packument for
+            // that alone. Everything else still comes from the lockfile: its alias and
+            // its locked children.
             //
             // The manifest also settles an optional peer an older Nub recorded from a
             // compatibility database, before `database_peers` took those out of the
             // peer set. One the package does not declare goes, as it does in pnpm.
-            let mut peer_dependencies = locked_pkg.peer_dependencies.clone();
-            let mut peer_dependencies_meta = locked_pkg.peer_dependencies_meta.clone();
-            let mut meta_only_peers = locked_pkg.meta_only_peers.clone();
             let mut undeclared: Vec<String> = Vec::new();
             let in_doubt = |(peer, range): (&String, &String)| {
-                (range == "*" && self.resolver.peer_hoisting == PeerHoisting::Pnpm10)
+                (range == "*"
+                    && self.resolver.peer_hoisting == PeerHoisting::Pnpm10
+                    && !reused.meta_only_peers.contains(peer))
                     || crate::package_ext::is_database_peer(
                         &self.resolver.dependency_policy.package_extensions,
                         locked_pkg.registry_name(),
@@ -3821,7 +3875,8 @@ impl<'a> ResolveDriver<'a> {
                     )
             };
             if locked_pkg.local_source.is_none()
-                && peer_dependencies
+                && locked_pkg
+                    .peer_dependencies
                     .iter()
                     .filter(|(peer, _)| peer_is_optional(locked_pkg, peer))
                     .any(in_doubt)
@@ -3832,20 +3887,25 @@ impl<'a> ResolveDriver<'a> {
                         manifest.peer_dependencies.contains_key(peer)
                             || manifest.peer_dependencies_meta.contains_key(peer)
                     };
-                    undeclared = peer_dependencies
+                    undeclared = locked_pkg
+                        .peer_dependencies
                         .keys()
                         .filter(|peer| peer_is_optional(locked_pkg, peer) && !declares(peer))
                         .cloned()
                         .collect();
                     for peer in &undeclared {
-                        peer_dependencies.remove(peer);
-                        peer_dependencies_meta.remove(peer);
+                        reused.peer_dependencies.remove(peer);
+                        reused.peer_dependencies_meta.remove(peer);
+                        if let Some(recorded) = reused.manifest_peers.as_mut() {
+                            recorded.peer_dependencies.remove(peer);
+                            recorded.peer_dependencies_meta.remove(peer);
+                        }
                     }
                     undeclared.retain(|peer| {
                         !manifest.dependencies.contains_key(peer)
                             && !manifest.optional_dependencies.contains_key(peer)
                     });
-                    meta_only_peers = manifest
+                    reused.meta_only_peers = manifest
                         .peer_dependencies_meta
                         .into_keys()
                         .filter(|peer| !manifest.peer_dependencies.contains_key(peer))
@@ -3854,60 +3914,25 @@ impl<'a> ResolveDriver<'a> {
             }
             // The keys of this resolve name no peer yet, so what the lockfile's say of a
             // package's own copy of one stays as a declaration, at the version it has.
-            let mut declared_dependencies = locked_pkg.declared_dependencies.clone();
             if !locked_pkg.declared_dependencies_known {
                 let own = edges
                     .iter()
                     .filter(|(name, _)| self.keeps_own_copy(locked_pkg, name));
-                declared_dependencies
+                reused
+                    .declared_dependencies
                     .extend(own.map(|(name, edge)| ((*name).clone(), edge.range.clone())));
             }
-            // Carry declared peer deps forward from the existing
-            // lockfile so subsequent peer-context computation sees
-            // them without a re-fetch.
-            self.resolved.insert(
-                dep_path.clone(),
-                LockedPackage {
-                    name: task.name.clone(),
-                    version: version.clone(),
-                    integrity: locked_pkg.integrity.clone(),
-                    dependencies: BTreeMap::new(),
-                    optional_dependencies: BTreeMap::new(),
-                    peer_dependencies: peer_dependencies.clone(),
-                    peer_dependencies_meta,
-                    meta_only_peers: meta_only_peers.clone(),
-                    dep_path: dep_path.clone(),
-                    local_source: locked_pkg.local_source.clone(),
-                    os: locked_pkg.os.clone(),
-                    cpu: locked_pkg.cpu.clone(),
-                    libc: locked_pkg.libc.clone(),
-                    bundled_dependencies: locked_pkg.bundled_dependencies.clone(),
-                    bundled_dependencies_declared: locked_pkg.bundled_dependencies_declared,
-                    optional: locked_pkg.optional,
-                    transitive_peer_dependencies: locked_pkg.transitive_peer_dependencies.clone(),
-                    tarball_url: locked_pkg.tarball_url.clone(),
-                    registry_git_hosted: locked_pkg.registry_git_hosted,
-                    force_tarball_url: locked_pkg.force_tarball_url,
-                    alias_of: locked_pkg.alias_of.clone(),
-                    yarn_checksum: locked_pkg.yarn_checksum.clone(),
-                    bun_git_tag: locked_pkg.bun_git_tag.clone(),
-                    version_unrecorded: locked_pkg.version_unrecorded,
-                    engines: locked_pkg.engines.clone(),
-                    bin: locked_pkg.bin.clone(),
-                    declared_dependencies,
-                    declared_dependencies_known: locked_pkg.declared_dependencies_known,
-                    declared_optional: locked_pkg.declared_optional.clone(),
-                    license: locked_pkg.license.clone(),
-                    funding: locked_pkg.funding.clone(),
-                    npm_only: locked_pkg.npm_only.clone(),
-                    extra_meta: locked_pkg.extra_meta.clone(),
-                    has_install_script: locked_pkg.has_install_script,
-                    has_prepare_script: locked_pkg.has_prepare_script,
-                    has_shrinkwrap: locked_pkg.has_shrinkwrap,
-                    in_bundle: locked_pkg.in_bundle,
-                    deprecated: locked_pkg.deprecated.clone(),
-                },
-            );
+            // The lockfile records no edge to the copy a resolve
+            // auto-installed for a repair, so install it as a fresh resolve
+            // does; the parked task reuses the copy when the lockfile has one.
+            let mut missing_peers: BTreeMap<String, String> = reused
+                .repaired_peers()
+                .filter(|(peer, _)| !locked_pkg.dependencies.contains_key(*peer))
+                .map(|(peer, range)| (peer.clone(), range.clone()))
+                .collect();
+            let peer_dependencies = reused.peer_dependencies.clone();
+            let meta_only_peers = reused.meta_only_peers.clone();
+            self.resolved.insert(dep_path.clone(), reused);
 
             for (dep_name, reused) in edges {
                 if undeclared.contains(dep_name) {
@@ -3960,15 +3985,16 @@ impl<'a> ResolveDriver<'a> {
                     self.queue.push_back(edge);
                 }
             }
-            let unlocked_peers: BTreeMap<String, String> = locked_pkg
-                .peer_dependencies
-                .iter()
-                .filter(|(peer, _)| unlocked.get(*peer).is_some_and(Option::is_none))
-                .map(|(peer, range)| (peer.clone(), range.clone()))
-                .collect();
+            missing_peers.extend(
+                locked_pkg
+                    .peer_dependencies
+                    .iter()
+                    .filter(|(peer, _)| unlocked.get(*peer).is_some_and(Option::is_none))
+                    .map(|(peer, range)| (peer.clone(), range.clone())),
+            );
             self.park_auto_install_peers(
                 task,
-                &unlocked_peers,
+                &missing_peers,
                 |name| {
                     locked_pkg
                         .peer_dependencies_meta

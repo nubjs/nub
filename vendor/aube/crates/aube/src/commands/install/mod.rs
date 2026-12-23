@@ -1875,10 +1875,17 @@ async fn run_inner(
                 // one, before any tarball is fetched, is what makes a
                 // cross-platform lockfile installable.
                 let mut resolve_graph = |graph| {
-                    resolve::resolve_lockfile_graph(graph, kind, &cwd, &settings_ctx, |graph| {
-                        optional_engines =
-                            aube_resolver::platform::filter_graph(graph, &optional_filter);
-                    })
+                    resolve::resolve_lockfile_graph(
+                        graph,
+                        kind,
+                        &cwd,
+                        &settings_ctx,
+                        &dependency_policy.package_extensions,
+                        |graph| {
+                            optional_engines =
+                                aube_resolver::platform::filter_graph(graph, &optional_filter);
+                        },
+                    )
                 };
                 if missing.is_empty() {
                     break resolve_graph(graph);

@@ -40,8 +40,8 @@ pub use registries::{AskedPackage, MergedRegistries, keys_go_by_address, registr
 pub use source::{
     GitSource, HostedGit, HostedGitHost, LocalSource, RemoteTarballSource, git_commits_match,
     git_remote_urls, git_source_identity, git_workspace_name, names_absolute_path,
-    names_git_commit, names_git_subpath, parse_git_spec, parse_hosted_git,
-    parse_hosted_git_tarball, resolve_dep_edge, shared_local_dep_path, with_declared_subpath,
+    names_git_subpath, parse_git_spec, parse_hosted_git, parse_hosted_git_tarball,
+    resolve_dep_edge, shared_local_dep_path, with_declared_subpath,
 };
 
 pub(crate) const EXTRA_PRESERVE_TARBALL_URL: &str = "__aube_preserve_tarball_url";
@@ -801,6 +801,13 @@ pub struct LockedPackage {
     /// hoist one of these to supply it. Empty for a package read back from a
     /// lockfile, which records both kinds alike.
     pub meta_only_peers: BTreeSet<String>,
+    /// The peer sections as the package's own manifest declares them, kept by
+    /// a resolve where its view above differs: a meta-only peer's `*`, or a
+    /// peer a repair added (`packageExtensions`, the compatibility database,
+    /// a `readPackage` hook). npm's lockfile copies the manifest; pnpm's
+    /// records the repaired package. Read through
+    /// [`Self::manifest_peer_dependencies`].
+    pub manifest_peers: Option<Box<ManifestPeers>>,
     /// The dep_path key used in the lockfile. For packages with resolved
     /// peer contexts this includes the suffix, e.g.
     /// `"styled-components@6.1.0(react@18.2.0)"`.
@@ -1172,6 +1179,90 @@ impl LockedPackage {
         }
         deps
     }
+
+    /// `peerDependencies` as the package's manifest declares them: the
+    /// record a resolve kept ([`Self::manifest_peers`]), else the section
+    /// less the `*` listed for each of [`Self::meta_only_peers`].
+    pub fn manifest_peer_dependencies(&self) -> impl Iterator<Item = (&String, &String)> {
+        let (peers, meta_only) = match self.manifest_peers.as_deref() {
+            Some(manifest) => (&manifest.peer_dependencies, None),
+            None => (&self.peer_dependencies, Some(&self.meta_only_peers)),
+        };
+        peers
+            .iter()
+            .filter(move |(peer, _)| meta_only.is_none_or(|names| !names.contains(*peer)))
+    }
+
+    /// Whether the package's manifest declares `name` a dependency, of any
+    /// kind but peer. Without declared ranges (a pnpm lockfile records pins)
+    /// every edge counts.
+    pub fn declares_dependency(&self, name: &str) -> bool {
+        !self.declared_dependencies_known || self.declared_dependencies.contains_key(name)
+    }
+
+    /// Whether a package manager that reads the manifest links `name` from
+    /// this package: a dependency it declares, or a peer it names. The
+    /// resolver links others it never sees: a peer a repair added
+    /// (`debug@2.6.9`'s `supports-color`), and pnpm's `*` for a peer named only
+    /// in `peerDependenciesMeta`.
+    pub fn manifest_links(&self, name: &str) -> bool {
+        self.declares_dependency(name) || self.declares_peer(name)
+    }
+
+    /// The required peers only a repair names (`reactcss`'s `react`): a
+    /// resolve auto-installs each, and a package manager that reads the
+    /// manifest neither installs it nor records an edge to it. So an install
+    /// from a lockfile binds each to the copy the lockfile records, a resolve
+    /// that reuses the entry installs it, and npm's writer places it.
+    pub fn repaired_peers(&self) -> impl Iterator<Item = (&String, &String)> {
+        self.peer_dependencies.iter().filter(|(name, _)| {
+            !self.manifest_links(name)
+                && !self.meta_only_peers.contains(*name)
+                && !self
+                    .peer_dependencies_meta
+                    .get(*name)
+                    .is_some_and(|meta| meta.optional)
+        })
+    }
+
+    /// Whether the package's manifest declares `name` a peer.
+    pub fn declares_peer(&self, name: &str) -> bool {
+        match self.manifest_peers.as_deref() {
+            Some(manifest) => manifest.peer_dependencies.contains_key(name),
+            None => {
+                self.peer_dependencies.contains_key(name) && !self.meta_only_peers.contains(name)
+            }
+        }
+    }
+
+    /// `peerDependenciesMeta` as the package's manifest declares it.
+    pub fn manifest_peer_dependencies_meta(&self) -> &BTreeMap<String, PeerDepMeta> {
+        self.manifest_peers
+            .as_deref()
+            .map_or(&self.peer_dependencies_meta, |manifest| {
+                &manifest.peer_dependencies_meta
+            })
+    }
+}
+
+/// [`LockedPackage::manifest_peers`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ManifestPeers {
+    pub peer_dependencies: BTreeMap<String, String>,
+    pub peer_dependencies_meta: BTreeMap<String, PeerDepMeta>,
+}
+
+impl ManifestPeers {
+    /// The record to keep for a package whose resolved peer sections are
+    /// `peers` and `meta`: `None` when the manifest's are the same.
+    pub fn unless_same(
+        self,
+        peers: &BTreeMap<String, String>,
+        meta: &BTreeMap<String, PeerDepMeta>,
+    ) -> Option<Box<Self>> {
+        (self.peer_dependencies != *peers || self.peer_dependencies_meta != *meta)
+            .then(|| Box::new(self))
+    }
 }
 
 #[cfg(test)]
@@ -1189,6 +1280,7 @@ mod locked_package_tests {
             peer_dependencies: BTreeMap::new(),
             peer_dependencies_meta: BTreeMap::new(),
             meta_only_peers: BTreeSet::new(),
+            manifest_peers: None,
             dep_path: "pkg@1.0.0".to_string(),
             local_source: None,
             os: PlatformList::default(),

@@ -5724,6 +5724,78 @@ async fn a_database_peer_lands_on_what_the_importer_chose() {
     }
 }
 
+// A repair's peers resolve like the package's own, as pnpm records them, and the
+// package keeps the peers its manifest declares for the lockfiles that copy it:
+// `debug@2.6.9` publishes none, and the compatibility database gives it
+// `supports-color`.
+#[tokio::test]
+async fn a_repaired_package_keeps_the_peers_its_manifest_declares() {
+    let optional = aube_registry::PeerDepMeta { optional: true };
+    let client = Arc::new(aube_registry::client::RegistryClient::new(
+        "http://127.0.0.1:0",
+    ));
+    let mut resolver = Resolver::new(client).with_dependency_policy(crate::DependencyPolicy {
+        package_extensions: vec![crate::PackageExtension {
+            selector: "debug@<4.2.0".to_string(),
+            peer_dependencies_meta: [("supports-color".to_string(), optional.clone())].into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let mut debug = make_packument("debug", &["2.6.9", "4.3.7"], "4.3.7");
+    debug
+        .versions
+        .get_mut("4.3.7")
+        .unwrap()
+        .peer_dependencies_meta
+        .insert("supports-color".to_string(), optional);
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("debug"), debug);
+    let mut newer = make_packument("newer", &["1.0.0"], "1.0.0");
+    newer
+        .versions
+        .get_mut("1.0.0")
+        .unwrap()
+        .dependencies
+        .insert("debug".to_string(), "4.3.7".to_string());
+    resolver
+        .cache
+        .insert(RegistryPackage::configured("newer"), newer);
+    let mut manifest = PackageJson::default();
+    manifest
+        .dependencies
+        .extend([("debug", "2.6.9"), ("newer", "1.0.0")].map(|(n, v)| (n.into(), v.into())));
+
+    let graph = resolver.resolve(&manifest, None).await.expect("resolve");
+
+    let names = |peers: &BTreeMap<String, aube_lockfile::PeerDepMeta>| -> Vec<String> {
+        peers.keys().cloned().collect()
+    };
+    let old = &graph.packages["debug@2.6.9"];
+    assert_eq!(
+        names(&old.peer_dependencies_meta),
+        ["supports-color"],
+        "the repair applies"
+    );
+    assert!(
+        old.manifest_peer_dependencies_meta().is_empty()
+            && old.manifest_peer_dependencies().next().is_none(),
+        "debug@2.6.9's manifest declares no peers: {:?}",
+        old.manifest_peers
+    );
+    let new = &graph.packages["debug@4.3.7"];
+    assert_eq!(
+        names(new.manifest_peer_dependencies_meta()),
+        ["supports-color"]
+    );
+    assert!(
+        new.manifest_peer_dependencies().next().is_none(),
+        "a peer named only in peerDependenciesMeta is not declared: {:?}",
+        new.manifest_peers
+    );
+}
+
 // `workspace:*` and a registry package that happens to depend on the member's
 // exact version name one key. The importer and its peer consumer have to stay on
 // the member, and only the registry package's own dependency on the registry copy.
@@ -11372,5 +11444,400 @@ fn a_peers_range_is_what_follows_its_scheme() {
         ("next", "*"),
     ] {
         assert_eq!(crate::peer_version_range(declared), range, "{declared}");
+    }
+}
+
+// A resolve that reuses entries from such a lockfile makes the repairs too: the
+// peer the compatibility database gives `redux-thunk@2.3.0` binds to the `redux`
+// the graph holds, and the package keeps the manifest's peers for the writers.
+#[tokio::test]
+async fn a_resolve_reusing_a_lockfile_without_the_repairs_makes_them() {
+    let node = |name: &str, version: &str| aube_lockfile::LockedPackage {
+        name: name.to_string(),
+        version: version.to_string(),
+        dep_path: format!("{name}@{version}"),
+        declared_dependencies_known: true,
+        ..Default::default()
+    };
+    let existing = LockfileGraph {
+        packages: [node("redux-thunk", "2.3.0"), node("redux", "4.2.1")]
+            .into_iter()
+            .map(|pkg| (pkg.dep_path.clone(), pkg))
+            .collect(),
+        ..Default::default()
+    };
+    let client = Arc::new(aube_registry::client::RegistryClient::new(
+        "http://127.0.0.1:0",
+    ));
+    let mut resolver = Resolver::new(client).with_dependency_policy(crate::DependencyPolicy {
+        package_extensions: vec![crate::PackageExtension {
+            selector: "redux-thunk@<=2.3.0".to_string(),
+            peer_dependencies: [("redux".to_string(), "^4.0.0".to_string())].into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let mut manifest = PackageJson::default();
+    manifest.dependencies.extend([
+        ("redux-thunk".to_string(), "2.3.0".to_string()),
+        ("redux".to_string(), "4.2.1".to_string()),
+    ]);
+
+    let graph = resolver
+        .resolve(&manifest, Some(&existing))
+        .await
+        .expect("every package comes from the lockfile");
+
+    let thunk = graph
+        .packages
+        .values()
+        .find(|pkg| pkg.name == "redux-thunk")
+        .unwrap_or_else(|| panic!("no redux-thunk: {:?}", graph.packages.keys()));
+    assert_eq!(
+        thunk.dependencies.get("redux").map(String::as_str),
+        Some("4.2.1"),
+        "the repaired peer binds: {thunk:?}"
+    );
+    assert_eq!(
+        thunk.manifest_peer_dependencies().count(),
+        0,
+        "the manifest's peers stay as the lockfile recorded them: {thunk:?}"
+    );
+}
+
+// The copy a resolve auto-installed for a required peer only a repair names,
+// which npm's and bun's lockfiles record with no edge to it: `reactcss`,
+// reached through `wrapper`, gets `react`, and `@parcel/transformer-js` gets
+// `@parcel/core`.
+fn lockfile_with_repaired_peer_copies() -> (LockfileGraph, Vec<crate::PackageExtension>) {
+    let node = |name: &str, version: &str, deps: &[(&str, &str)]| aube_lockfile::LockedPackage {
+        name: name.to_string(),
+        version: version.to_string(),
+        dep_path: format!("{name}@{version}"),
+        declared_dependencies_known: true,
+        dependencies: deps
+            .iter()
+            .map(|(dep, version)| (dep.to_string(), version.to_string()))
+            .collect(),
+        declared_dependencies: deps
+            .iter()
+            .map(|(dep, version)| (dep.to_string(), version.to_string()))
+            .collect(),
+        ..Default::default()
+    };
+    let mut graph = LockfileGraph::default();
+    for pkg in [
+        node("wrapper", "1.0.0", &[("reactcss", "1.2.3")]),
+        node("reactcss", "1.2.3", &[]),
+        node("react", "19.0.0", &[]),
+        node("@parcel/transformer-js", "2.4.0", &[]),
+        node("@parcel/core", "2.4.0", &[]),
+    ] {
+        graph.packages.insert(pkg.dep_path.clone(), pkg);
+    }
+    graph.importers.insert(
+        ".".to_string(),
+        [("wrapper", "1.0.0"), ("@parcel/transformer-js", "2.4.0")]
+            .map(|(name, version)| DirectDep {
+                name: name.to_string(),
+                dep_path: format!("{name}@{version}"),
+                dep_type: DepType::Production,
+                specifier: Some(version.to_string()),
+            })
+            .into(),
+    );
+    let extension = |selector: &str, peer: &str| crate::PackageExtension {
+        selector: selector.to_string(),
+        peer_dependencies: [(peer.to_string(), "*".to_string())].into(),
+        ..Default::default()
+    };
+    let extensions = vec![
+        extension("reactcss@*", "react"),
+        extension("@parcel/transformer-js@<2.5.0", "@parcel/core"),
+    ];
+    (graph, extensions)
+}
+
+const REPAIRED_PEERS: [(&str, &str, &str); 2] = [
+    ("reactcss", "react", "19.0.0"),
+    ("@parcel/transformer-js", "@parcel/core", "2.4.0"),
+];
+
+// An install from such a lockfile binds each consumer to the recorded copy, a
+// transitive consumer too, so the copy survives the install's platform filter,
+// which keeps what the importers reach.
+#[test]
+fn an_install_from_a_lockfile_binds_a_repaired_peer_for_any_consumer() {
+    let (graph, extensions) = lockfile_with_repaired_peer_copies();
+    let graph = crate::resolve_lockfile_peers(
+        graph,
+        std::path::Path::new("."),
+        &crate::PeerContextOptions::default(),
+        false,
+        &extensions,
+        |graph| {
+            crate::platform::filter_graph(graph, &Default::default());
+        },
+    );
+    for (consumer, peer, version) in REPAIRED_PEERS {
+        let pkg = graph
+            .packages
+            .values()
+            .find(|pkg| pkg.name == consumer)
+            .unwrap_or_else(|| panic!("no {consumer}: {:?}", graph.packages.keys()));
+        assert_eq!(
+            pkg.dependencies.get(peer).map(String::as_str),
+            Some(version),
+            "{consumer} binds its repaired peer: {pkg:?}"
+        );
+        assert!(
+            graph.packages.contains_key(&format!("{peer}@{version}")),
+            "{peer} survives the filter: {:?}",
+            graph.packages.keys()
+        );
+    }
+}
+
+// A resolve that reuses its entries installs the peer as a fresh resolve does,
+// taking the recorded copy.
+#[tokio::test]
+async fn a_resolve_reusing_a_lockfile_installs_a_repaired_peer_for_any_consumer() {
+    let (existing, extensions) = lockfile_with_repaired_peer_copies();
+    let client = Arc::new(aube_registry::client::RegistryClient::new(
+        "http://127.0.0.1:0",
+    ));
+    let mut resolver = Resolver::new(client).with_dependency_policy(crate::DependencyPolicy {
+        package_extensions: extensions,
+        ..Default::default()
+    });
+    let mut manifest = PackageJson::default();
+    manifest.dependencies.extend([
+        ("wrapper".to_string(), "1.0.0".to_string()),
+        ("@parcel/transformer-js".to_string(), "2.4.0".to_string()),
+    ]);
+
+    let graph = resolver
+        .resolve(&manifest, Some(&existing))
+        .await
+        .expect("every package comes from the lockfile");
+
+    for (consumer, peer, version) in REPAIRED_PEERS {
+        let pkg = graph
+            .packages
+            .values()
+            .find(|pkg| pkg.name == consumer)
+            .unwrap_or_else(|| panic!("no {consumer}: {:?}", graph.packages.keys()));
+        assert_eq!(
+            pkg.dependencies.get(peer).map(String::as_str),
+            Some(version),
+            "{consumer} gets its repaired peer: {pkg:?}"
+        );
+    }
+}
+
+// npm's and bun's lockfiles record each package as its manifest declares it, so an
+// install from one makes the repairs a resolve makes: the peer the compatibility
+// database gives `debug@2.6.9`.
+#[test]
+fn an_install_from_a_lockfile_without_the_repairs_makes_them() {
+    let node = |name: &str, version: &str| aube_lockfile::LockedPackage {
+        name: name.to_string(),
+        version: version.to_string(),
+        dep_path: format!("{name}@{version}"),
+        declared_dependencies_known: true,
+        ..Default::default()
+    };
+    let mut graph = LockfileGraph::default();
+    let packages = [node("debug", "2.6.9"), node("supports-color", "1.0.0")];
+    graph.importers.insert(
+        ".".to_string(),
+        packages
+            .iter()
+            .map(|pkg| DirectDep {
+                name: pkg.name.clone(),
+                dep_path: pkg.dep_path.clone(),
+                dep_type: DepType::Production,
+                specifier: Some(pkg.version.clone()),
+            })
+            .collect(),
+    );
+    for pkg in packages {
+        graph.packages.insert(pkg.dep_path.clone(), pkg);
+    }
+    let extensions = [crate::PackageExtension {
+        selector: "debug@<4.2.0".to_string(),
+        peer_dependencies_meta: [(
+            "supports-color".to_string(),
+            aube_registry::PeerDepMeta { optional: true },
+        )]
+        .into(),
+        ..Default::default()
+    }];
+
+    let graph = crate::resolve_lockfile_peers(
+        graph,
+        std::path::Path::new("."),
+        &crate::PeerContextOptions::default(),
+        false,
+        &extensions,
+        |_| {},
+    );
+
+    let mut packages = graph.packages.values();
+    let debug = packages.find(|pkg| pkg.name == "debug").unwrap();
+    assert_eq!(
+        debug.dependencies.get("supports-color").map(String::as_str),
+        Some("1.0.0"),
+        "the repaired peer binds: {debug:?}"
+    );
+    assert!(
+        debug.manifest_peer_dependencies_meta().is_empty(),
+        "the manifest's peers stay as the lockfile recorded them: {debug:?}"
+    );
+}
+
+// Where nothing above the package provides a repaired peer, an install binds it to the
+// copy the lockfile records, which only the repair reaches. An alias of its name is
+// another package.
+#[test]
+fn a_repaired_peer_binds_to_its_package_before_an_alias_of_its_name() {
+    let node = |name: &str, version: &str, dependencies: &[(&str, &str)]| {
+        let dependencies = dependencies.iter();
+        aube_lockfile::LockedPackage {
+            name: name.to_string(),
+            version: version.to_string(),
+            dep_path: format!("{name}@{version}"),
+            dependencies: dependencies
+                .map(|(name, version)| (name.to_string(), version.to_string()))
+                .collect(),
+            declared_dependencies_known: true,
+            ..Default::default()
+        }
+    };
+    let mut alias = node("react", "19.0.0", &[]);
+    alias.alias_of = Some("other".to_string());
+    let above = [
+        node("picker", "1.0.0", &[("reactcss", "1.2.3")]),
+        node("aliased", "1.0.0", &[("react", "19.0.0")]),
+    ];
+    let mut graph = LockfileGraph::default();
+    graph.importers.insert(
+        ".".to_string(),
+        above
+            .iter()
+            .map(|pkg| DirectDep {
+                name: pkg.name.clone(),
+                dep_path: pkg.dep_path.clone(),
+                dep_type: DepType::Production,
+                specifier: Some(pkg.version.clone()),
+            })
+            .collect(),
+    );
+    let below = [
+        node("reactcss", "1.2.3", &[]),
+        node("react", "18.0.0", &[]),
+        alias,
+    ];
+    for pkg in above.into_iter().chain(below) {
+        graph.packages.insert(pkg.dep_path.clone(), pkg);
+    }
+    let extensions = [crate::PackageExtension {
+        selector: "reactcss@*".to_string(),
+        peer_dependencies: [("react".to_string(), "*".to_string())].into(),
+        ..Default::default()
+    }];
+
+    let graph = crate::resolve_lockfile_peers(
+        graph,
+        std::path::Path::new("."),
+        &crate::PeerContextOptions::default(),
+        false,
+        &extensions,
+        LockfileGraph::retain_reached,
+    );
+
+    let mut packages = graph.packages.values();
+    let reactcss = packages.find(|pkg| pkg.name == "reactcss").unwrap();
+    assert_eq!(
+        reactcss.dependencies.get("react").map(String::as_str),
+        Some("18.0.0"),
+        "{reactcss:?}"
+    );
+}
+
+// A repair can name a peer that the package also depends on itself. npm, Bun and
+// Yarn 1 install the dependency, so the package keeps its own copy on an install from
+// their lockfile and on a resolve that reuses its entries.
+#[tokio::test]
+async fn a_repaired_peer_leaves_the_packages_own_dependency_in_place() {
+    let node = |name: &str, version: &str| aube_lockfile::LockedPackage {
+        name: name.to_string(),
+        version: version.to_string(),
+        dep_path: format!("{name}@{version}"),
+        declared_dependencies_known: true,
+        ..Default::default()
+    };
+    let mut holder = node("holder", "1.0.0");
+    let own = |version: &str| BTreeMap::from([("react".to_string(), version.to_string())]);
+    holder.dependencies = own("18.0.0");
+    holder.declared_dependencies = own("^18.0.0");
+    let mut existing = LockfileGraph::default();
+    for pkg in [holder, node("react", "18.0.0"), node("react", "19.0.0")] {
+        existing.packages.insert(pkg.dep_path.clone(), pkg);
+    }
+    let direct = [("holder", "1.0.0"), ("react", "19.0.0")];
+    existing.importers.insert(
+        ".".to_string(),
+        direct
+            .map(|(name, version)| DirectDep {
+                name: name.to_string(),
+                dep_path: format!("{name}@{version}"),
+                dep_type: DepType::Production,
+                specifier: Some(version.to_string()),
+            })
+            .into(),
+    );
+    let extensions = vec![crate::PackageExtension {
+        selector: "holder@*".to_string(),
+        peer_dependencies: [("react".to_string(), "*".to_string())].into(),
+        ..Default::default()
+    }];
+
+    let installed = crate::resolve_lockfile_peers(
+        existing.clone(),
+        std::path::Path::new("."),
+        &crate::PeerContextOptions::default(),
+        false,
+        &extensions,
+        |_| {},
+    );
+    let client = Arc::new(aube_registry::client::RegistryClient::new(
+        "http://127.0.0.1:0",
+    ));
+    let mut resolver = Resolver::new(client)
+        .with_peer_hoisting(PeerHoisting::Npm)
+        .with_dependency_policy(crate::DependencyPolicy {
+            package_extensions: extensions,
+            ..Default::default()
+        });
+    let mut manifest = PackageJson::default();
+    let direct = direct.map(|(name, version)| (name.to_string(), version.to_string()));
+    manifest.dependencies.extend(direct);
+    let reused = resolver
+        .resolve(&manifest, Some(&existing))
+        .await
+        .expect("every package comes from the lockfile");
+
+    for (graph, from) in [(installed, "an install"), (reused, "a resolve")] {
+        let holder = graph
+            .packages
+            .values()
+            .find(|pkg| pkg.name == "holder")
+            .unwrap_or_else(|| panic!("{from}: no holder: {:?}", graph.packages.keys()));
+        let linked = graph
+            .edge_target("react", &holder.dependencies["react"])
+            .unwrap_or_else(|| panic!("{from}: the edge leads nowhere: {holder:?}"));
+        assert_eq!(graph.packages[&linked].version, "18.0.0", "{from}");
+        assert!(!holder.declares_peer("react"), "{from}: {holder:?}");
     }
 }
