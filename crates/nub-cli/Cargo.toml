@@ -291,8 +291,11 @@ libc.workspace = true
 # Windows watcher. Node 24's bundled libuv aborts when an event path and watched
 # directory use short and long spellings of the same directory.
 windows-sys = { version = "0.61", features = [
+    # `RtlGetVersion`, for the busybox build a script gets.
+    "Wdk_System_SystemServices",
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
+    "Win32_System_SystemInformation",
 ] }
 
 [target.'cfg(windows)'.dev-dependencies]

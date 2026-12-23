@@ -220,12 +220,15 @@ impl Reach {
             part.and_then(OsStr::to_str)
                 .is_some_and(|p| names.iter().any(|n| p.eq_ignore_ascii_case(n)))
         };
+        // Every build of busybox has a name of its own, such as `busybox64`.
+        let busybox = program
+            .file_stem()
+            .and_then(OsStr::to_str)
+            .and_then(|stem| stem.get(..7))
+            .is_some_and(|start| start.eq_ignore_ascii_case("busybox"));
         if is(program.file_stem(), &["cmd"]) || is(program.extension(), &["cmd", "bat"]) {
             Self::Batch
-        } else if is(
-            program.file_stem(),
-            &["powershell", "pwsh", "sh", "bash", "busybox", "busybox64"],
-        ) {
+        } else if busybox || is(program.file_stem(), &["powershell", "pwsh", "sh", "bash"]) {
             Self::Tree
         } else {
             Self::Child
@@ -4723,6 +4726,15 @@ mod tests {
             unix_child::tracked().is_empty(),
             "a stray signal after the last child exits must find no target"
         );
+    }
+
+    /// Ctrl+C has to end what a shell started too, under whatever name the shell ships.
+    #[test]
+    fn a_shell_ends_with_everything_under_it() {
+        for shell in ["sh", "busybox.exe", "busybox-unicode.exe", "BusyBox64.exe"] {
+            assert_eq!(Reach::of(&Command::new(shell)), Reach::Tree, "{shell}");
+        }
+        assert_eq!(Reach::of(&Command::new("node")), Reach::Child);
     }
 
     #[cfg(unix)]

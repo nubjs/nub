@@ -784,9 +784,10 @@ fn append_script_body(
 /// A name behind the `;` is an applet only where no such program exists. A value the
 /// user set stays.
 ///
-/// Then the temp dir gets the two names a POSIX script knows. `$TMPDIR` is Windows'
-/// `%TEMP%`. `/tmp` is a folder at the root of the project's drive, created only for a
-/// body that names it. A drive root nobody may write to is left alone.
+/// Then the temp dir gets the two names a POSIX script knows. `$TMPDIR` is the folder
+/// Windows takes: `%TMP%`, or `%TEMP%` without one. `/tmp` is a folder at the root of
+/// the project's drive, created only for a body that names it. A drive root nobody may
+/// write to is left alone.
 ///
 /// Last, it re-binds the lowercase environment names set on `command`.
 ///
@@ -851,8 +852,8 @@ pub fn busybox_prologue(command: &std::process::Command, body: &str) -> String {
     prologue
 }
 
-const BUSYBOX_ENV: &str =
-    "export BB_OVERRIDE_APPLETS=\"${BB_OVERRIDE_APPLETS-;ping}\" TMPDIR=\"${TMPDIR-$TEMP}\"; ";
+const BUSYBOX_ENV: &str = "export BB_OVERRIDE_APPLETS=\"${BB_OVERRIDE_APPLETS-;ping}\" \
+     TMPDIR=\"${TMPDIR-${TMP:-$TEMP}}\"; ";
 
 #[cfg(target_os = "macos")]
 fn sbpl_escape(s: &str) -> String {
@@ -3278,6 +3279,30 @@ mod shell_resolution_tests {
                 "acme",
                 "the name arrived as {arrived}"
             );
+        }
+    }
+
+    /// Windows reads `TMP` before `TEMP`, and either one can be missing.
+    #[cfg(unix)]
+    #[test]
+    fn a_busybox_script_gets_the_temp_dir_windows_takes() {
+        let prologue = busybox_prologue(&std::process::Command::new("sh"), "");
+        for (set, taken) in [
+            (&[("TMP", "a b"), ("TEMP", "c")][..], "a b"),
+            (&[("TMP", "a b")], "a b"),
+            (&[("TEMP", "c")], "c"),
+            (&[("TMPDIR", "d"), ("TMP", "a b"), ("TEMP", "c")], "d"),
+        ] {
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("{prologue}printf %s \"$TMPDIR\""))
+                .env_remove("TMPDIR")
+                .env_remove("TMP")
+                .env_remove("TEMP")
+                .envs(set.iter().copied())
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout), taken, "with {set:?}");
         }
     }
 
