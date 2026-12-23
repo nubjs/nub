@@ -56,6 +56,12 @@ struct DeclaredPeer<'g> {
     /// The entry for a version from elsewhere in the graph, which a required peer
     /// takes when nothing provides it.
     fallback: Option<usize>,
+    /// Whether it replaces a dependency of the package's own, which stands in for it
+    /// where nothing provides it, and is then no peer (`OwnDependency::Replaced`).
+    replaces_own: bool,
+    /// Whether only the frame right above the package can provide it, before a
+    /// dependency of the package's own (`OwnDependency::ReplacedByParent`).
+    from_parent: bool,
 }
 
 pub(super) struct Package<'g> {
@@ -136,7 +142,8 @@ pub(super) struct Edge<'g> {
     pub target: Target<'g>,
     /// The tail of the entry it came from.
     pub tail: &'g str,
-    /// Added for a peer the package doesn't also depend on.
+    /// Whether it leads to what provides a peer, in the place of any dependency the
+    /// package has under that name.
     pub from_peer: bool,
 }
 
@@ -177,6 +184,8 @@ pub(super) struct Rules {
     /// And what sits above a package outranks the package's own copy
     /// ([`Binding::provider`]).
     pub hoisting: PeerHoisting,
+    pub auto_install_peers: bool,
+    pub parent_replaces_dependency: bool,
 }
 
 pub(super) struct Binding<'g> {
@@ -278,11 +287,17 @@ impl<'g> Binding<'g> {
                     entries.push(entry(name, tail, package, false));
                     entries.len() - 1
                 });
+                // A dependency under a required peer's name is the copy the resolver
+                // installed for that peer.
+                let installed = rules.auto_install_peers && !is_optional(name);
+                let own = locked.is_own_dependency(name);
                 declared.push(DeclaredPeer {
                     peer: peers[name.as_str()],
                     range,
                     optional,
                     fallback,
+                    replaces_own: own && !installed && !rules.parent_replaces_dependency,
+                    from_parent: own && rules.parent_replaces_dependency,
                 });
             }
             packages.push(Package {
@@ -418,6 +433,17 @@ impl<'g> Binding<'g> {
         }
     }
 
+    /// Whether `frame` itself has the `provider` that it finds for `peer`, and not only
+    /// for a peer of another package.
+    fn provides(&self, frame: Frame, peer: Peer, provider: PlaceId) -> bool {
+        let Frame::Copy(id) = frame else {
+            return self.entry(provider).depended_on;
+        };
+        find(&self.copies[id].bound, peer).is_some()
+            || self.own_dependency(id, peer).is_some()
+            || self.entry(provider).package == Some(self.copies[id].package)
+    }
+
     fn importer_place(&self, id: ImporterId, peer: Peer) -> Option<PlaceId> {
         let importer = &self.importers[id];
         let entry = importer
@@ -458,6 +484,12 @@ impl<'g> Binding<'g> {
             let Some(provider) = self.lookup(frame, peer) else {
                 continue;
             };
+            let mut declared = self.packages[package].peers.iter();
+            if declared.any(|declared| declared.peer == peer && declared.from_parent)
+                && !self.provides(frame, peer, provider)
+            {
+                continue;
+            }
             let id = if provider == place {
                 Identity::Own
             } else {
@@ -554,11 +586,17 @@ impl<'g> Binding<'g> {
     ///
     /// npm and Bun place a package's own copy because the one above doesn't fit, so
     /// under their rules only one in range comes first.
+    ///
+    /// A dependency that merely stands in for a peer ([`DeclaredPeer::replaces_own`])
+    /// provides nothing, so the peer is missing.
     fn provider(&self, copy: CopyId, declared: &DeclaredPeer<'g>) -> Option<PlaceId> {
         let in_range =
             |place: &PlaceId| version_satisfies(self.provided_version(*place), declared.range);
         let above = find(&self.copies[copy].scope, declared.peer);
         let own = self.own_dependency(copy, declared.peer);
+        if declared.from_parent {
+            return above.or(own);
+        }
         let root = self
             .root
             .and_then(|root| self.importer_place(root, declared.peer));
@@ -576,6 +614,7 @@ impl<'g> Binding<'g> {
             .or(root.filter(in_range))
             .or(elsewhere)
             .or(root)
+            .filter(|place| !declared.replaces_own || Some(*place) != own)
     }
 
     /// Whether a provider comes before a package's own copy even out of range.
@@ -592,14 +631,16 @@ impl<'g> Binding<'g> {
     }
 
     /// The dependencies and bound peers of a copy: the name, the place it leads to,
-    /// and whether only a peer asks for it.
+    /// and whether that is what provides a peer rather than a dependency.
     fn edges(&self, id: CopyId) -> impl Iterator<Item = (&'g str, PlaceId, bool)> {
         let copy = &self.copies[id];
         let package = &self.packages[copy.package];
         let dependencies = &package.entries[..package.dependencies];
         let own = dependencies.iter().enumerate().map(move |(i, entry)| {
             let bound = entry.peer.and_then(|peer| find(&copy.bound, peer));
-            (entry.name, bound.unwrap_or(copy.first_place + i), false)
+            let own = copy.first_place + i;
+            let from_peer = bound.is_some_and(|place| place != own);
+            (entry.name, bound.unwrap_or(own), from_peer)
         });
         let peers = copy
             .bound
@@ -737,6 +778,47 @@ impl<'g> Binding<'g> {
         }
     }
 
+    /// The packages that nothing leads to but a dependency which stands in for a peer.
+    /// pnpm installs none of them, so they provide no other peer either.
+    pub fn left_out(&self) -> FxHashSet<&'g str> {
+        let stands_in = |id: CopyId, place: PlaceId| {
+            let copy = &self.copies[id];
+            let peers = self.packages[copy.package].peers.iter();
+            let mut replacing = peers.filter(|declared| declared.replaces_own);
+            replacing.any(|declared| {
+                find(&copy.bound, declared.peer).is_none()
+                    && self.own_dependency(id, declared.peer) == Some(place)
+            })
+        };
+        let any = |package: &Package| package.peers.iter().any(|declared| declared.replaces_own);
+        if !self.packages.iter().any(any) {
+            return FxHashSet::default();
+        }
+        let reached = |with_stand_ins: bool| {
+            let mut seen: FxHashSet<CopyId> = FxHashSet::default();
+            let importers = self.importers.iter();
+            let mut stack: Vec<PlaceId> = importers
+                .flat_map(|importer| {
+                    importer.first_place..importer.first_place + importer.entries.len()
+                })
+                .collect();
+            while let Some(place) = stack.pop() {
+                if let State::Holds(copy) = self.places[place].state
+                    && seen.insert(copy)
+                {
+                    let places = self.edges(copy).map(|(_, place, _)| place);
+                    stack.extend(places.filter(|place| with_stand_ins || !stands_in(copy, *place)));
+                }
+            }
+            let packages: FxHashSet<PackageId> =
+                seen.iter().map(|copy| self.copies[*copy].package).collect();
+            packages
+        };
+        let held = reached(false);
+        let only_stand_ins = reached(true).into_iter().filter(|id| !held.contains(id));
+        only_stand_ins.map(|id| self.packages[id].key).collect()
+    }
+
     /// The path of each importer, with every copy it reaches.
     pub fn reached(&self) -> impl Iterator<Item = (&'g str, Vec<Reached<'_, 'g>>)> {
         self.importers
@@ -780,8 +862,11 @@ impl<'g> Reached<'_, 'g> {
         self.binding.packages[self.binding.copies[self.copy].package].locked
     }
 
-    /// The package its edge for `peer` leads to. The outer `None` means no edge.
+    /// The package that provides `peer`. The outer `None` means that nothing does.
     pub fn provider(self, peer: &str) -> Option<Option<&'g LockedPackage>> {
+        let names = &self.binding.peer_names;
+        let id = names.binary_search(&peer).ok()? as Peer;
+        find(&self.binding.copies[self.copy].bound, id)?;
         let (_, place, _) = self
             .binding
             .edges(self.copy)

@@ -976,6 +976,25 @@ impl LockedPackage {
             && !self.declared_dependencies.contains_key(name)
     }
 
+    /// Whether the package itself depends on `name`, for an edge that may be there for
+    /// one of its peers. A pnpm lockfile records no declarations, but it has an optional
+    /// peer among the optional dependencies. It tells nothing about a required one,
+    /// which then counts as the peer.
+    pub fn is_own_dependency(&self, name: &str) -> bool {
+        if !self.dependencies.contains_key(name) {
+            return false;
+        }
+        if !self.peer_dependencies.contains_key(name)
+            || self.declared_dependencies.contains_key(name)
+        {
+            return true;
+        }
+        let meta = self.peer_dependencies_meta.get(name);
+        !self.declared_dependencies_known
+            && meta.is_some_and(|meta| meta.optional)
+            && !self.optional_dependencies.contains_key(name)
+    }
+
     /// The range that asks for this very package under [`Self::name`]. An alias names its
     /// package, since a tool would look the version up under the alias. A repository says
     /// it is one: yarn v1 takes an address without `.git` for an archive, and npm a
@@ -1577,6 +1596,28 @@ impl LockfileGraph {
     /// [`resolve_dep_edge`].
     pub fn edge_target(&self, name: &str, value: &str) -> Option<String> {
         resolve_dep_edge(name, value, |key| self.packages.contains_key(key))
+    }
+
+    /// Whether `pkg` has a copy of its own for its peer `name`, in a graph whose keys name
+    /// what provides each peer, as a pnpm lockfile's do. A key too long to name anything
+    /// counts as naming this peer.
+    pub fn satisfies_own_peer(&self, pkg: &LockedPackage, name: &str) -> bool {
+        let Some(edge) = pkg.dependencies.get(name) else {
+            return false;
+        };
+        // An alias goes by the name of its package, and a folder may by its path alone.
+        let target = self.edge_target(name, edge);
+        let provider = target.map_or(name, |key| self.packages[&key].registry_name());
+        let source = edge.contains(['@', ':']).then(|| without_peers(edge));
+        let names_it = |segment: &str| {
+            let named = segment.strip_prefix(provider);
+            named.is_some_and(|rest| rest.starts_with('@'))
+                || source.is_some_and(|source| segment.starts_with(source))
+                || !segment.contains(['@', '='])
+        };
+        !pkg.optional_dependencies.contains_key(name)
+            && !edge.starts_with("link:")
+            && !pkg.dep_path.split('(').skip(1).any(names_it)
     }
 
     /// BFS the transitive closure of `roots` through `self.packages`,

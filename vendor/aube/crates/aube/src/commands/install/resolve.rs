@@ -1858,6 +1858,9 @@ pub(super) fn resolve_lockfile_graph(
         ),
         peers_suffix_max_length: super::settings::resolve_peers_suffix_max_length(settings_ctx),
         hoisting: aube_util::engine_context().peer_hoisting,
+        auto_install_peers: super::settings::resolve_auto_install_peers(settings_ctx),
+        parent_replaces_dependency: kind == LockfileKind::YarnBerry,
+        ..Default::default()
     };
     let start = std::time::Instant::now();
     let graph = aube_resolver::resolve_lockfile_peers(
@@ -1865,7 +1868,6 @@ pub(super) fn resolve_lockfile_graph(
         project_dir,
         &peer_options,
         super::settings::resolve_lockfile_per_project(settings_ctx),
-        super::settings::resolve_auto_install_peers(settings_ctx),
         filter,
     );
     tracing::debug!(

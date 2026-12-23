@@ -2463,8 +2463,30 @@ impl<'a> ResolveDriver<'a> {
         child_ancestors.push((task.name.clone(), version.clone()));
         let child_ancestors: Arc<[(String, String)]> = child_ancestors.into();
 
+        let is_optional_peer = |name: &str| {
+            let meta = version_meta.peer_dependencies_meta.get(name);
+            meta.is_some_and(|meta| meta.optional)
+        };
+        let replaced = |name: &str| {
+            version_meta.peer_dependencies.contains_key(name)
+                && !version_meta.optional_dependencies.contains_key(name)
+                && self.installs_peer_instead(is_optional_peer(name))
+        };
+        let own_deps: BTreeSet<&str> = version_meta
+            .dependencies
+            .keys()
+            .map(String::as_str)
+            .filter(|name| !replaced(name))
+            .chain(
+                version_meta
+                    .optional_dependencies
+                    .keys()
+                    .map(String::as_str),
+            )
+            .chain(bundled_names.iter().map(String::as_str))
+            .collect();
         for (dep_name, dep_range) in &version_meta.dependencies {
-            if bundled_names.contains(dep_name) {
+            if bundled_names.contains(dep_name) || !own_deps.contains(dep_name.as_str()) {
                 continue;
             }
             if self.is_exotic(dep_range) {
@@ -2544,17 +2566,8 @@ impl<'a> ResolveDriver<'a> {
         self.park_auto_install_peers(
             &task,
             &version_meta.peer_dependencies,
-            |name| {
-                version_meta
-                    .peer_dependencies_meta
-                    .get(name)
-                    .is_some_and(|m| m.optional)
-            },
-            |name| {
-                version_meta.dependencies.contains_key(name)
-                    || version_meta.optional_dependencies.contains_key(name)
-                    || bundled_names.iter().any(|bundled| bundled == name)
-            },
+            is_optional_peer,
+            |name| own_deps.contains(name),
             &dep_path,
             &child_ancestors,
         );
@@ -3047,6 +3060,12 @@ impl<'a> ResolveDriver<'a> {
                         local,
                         LocalSource::Directory(_) | LocalSource::Portal(_) | LocalSource::Exec(_)
                     );
+                target_deps.retain(|name, _| {
+                    let optional = peer_meta.get(name).is_some_and(|meta| meta.optional);
+                    !peer_deps.contains_key(name)
+                        || bundled.contains(name)
+                        || !self.installs_peer_instead(optional)
+                });
                 let own_deps: BTreeSet<String> = target_deps
                     .keys()
                     .chain(target_optional_deps.keys())
@@ -3116,6 +3135,22 @@ impl<'a> ResolveDriver<'a> {
             peers.remove(name);
             meta.remove(name);
         }
+    }
+
+    /// Whether a peer is installed for the project in the place of its package's own
+    /// dependency of that name, by the peer's range (`omitPeersFromDependencies` in pnpm).
+    fn installs_peer_instead(&self, optional: bool) -> bool {
+        !optional && self.resolver.auto_install_peers && self.resolver.peer_hoisting.is_pnpm()
+    }
+
+    /// Whether the lockfile holds a dependency of the package's own under the name of
+    /// its peer, rather than what provides the peer.
+    fn keeps_own_copy(&self, locked_pkg: &LockedPackage, name: &str) -> bool {
+        locked_pkg.peer_dependencies.contains_key(name)
+            && !self.installs_peer_instead(peer_is_optional(locked_pkg, name))
+            && self
+                .existing
+                .is_some_and(|locked| locked.satisfies_own_peer(locked_pkg, name))
     }
 
     /// npm binds a parked peer to the workspace root's own version while that is in
@@ -3892,6 +3927,16 @@ impl<'a> ResolveDriver<'a> {
                         .collect();
                 }
             }
+            // The keys of this resolve name no peer yet, so what the lockfile's say of a
+            // package's own copy of one stays as a declaration, at the version it has.
+            let mut declared_dependencies = locked_pkg.declared_dependencies.clone();
+            if !locked_pkg.declared_dependencies_known {
+                let own = edges
+                    .iter()
+                    .filter(|(name, _)| self.keeps_own_copy(locked_pkg, name));
+                declared_dependencies
+                    .extend(own.map(|(name, edge)| ((*name).clone(), edge.range.clone())));
+            }
             // Carry declared peer deps forward from the existing
             // lockfile so subsequent peer-context computation sees
             // them without a re-fetch.
@@ -3923,7 +3968,7 @@ impl<'a> ResolveDriver<'a> {
                     version_unrecorded: locked_pkg.version_unrecorded,
                     engines: locked_pkg.engines.clone(),
                     bin: locked_pkg.bin.clone(),
-                    declared_dependencies: locked_pkg.declared_dependencies.clone(),
+                    declared_dependencies,
                     declared_dependencies_known: locked_pkg.declared_dependencies_known,
                     license: locked_pkg.license.clone(),
                     funding_url: locked_pkg.funding_url.clone(),
@@ -4253,9 +4298,11 @@ impl<'a> ResolveDriver<'a> {
         Ok(names
             .into_iter()
             .filter_map(|name| {
-                let range = declared.get(name).cloned();
-                (range.is_some() || locked_pkg.peer_dependencies.contains_key(name))
-                    .then(|| (name.clone(), range))
+                let peer = locked_pkg.peer_dependencies.contains_key(name);
+                let installed =
+                    peer && self.installs_peer_instead(peer_is_optional(locked_pkg, name));
+                let range = declared.get(name).filter(|_| !installed).cloned();
+                (range.is_some() || peer).then(|| (name.clone(), range))
             })
             .collect())
     }
@@ -4374,7 +4421,7 @@ impl<'a> ResolveDriver<'a> {
     /// otherwise be fetched, on an unrelated edit. An optional one nobody fetches, and
     /// the one variant left can be the copy others gave way to, for paths that hold no
     /// such peer. npm, bun and yarn lockfiles hold one copy's edges, which place the
-    /// peer.
+    /// peer. One that a copy of the package's own satisfies is a dependency.
     fn recorded_binding(
         &self,
         locked_pkg: &LockedPackage,
@@ -4385,6 +4432,9 @@ impl<'a> ResolveDriver<'a> {
             return None;
         }
         let range = locked_pkg.peer_dependencies.get(name)?;
+        if self.keeps_own_copy(locked_pkg, name) {
+            return None;
+        }
         let version = locked_version(edge);
         let shared = self.locked_index.variants(locked_pkg).all(|variant| {
             variant.dependencies.get(name).map(|e| locked_version(e)) == Some(version)
@@ -4656,12 +4706,10 @@ impl<'a> ResolveDriver<'a> {
             }
             let from_override = claiming.any(is_non_registry_specifier);
             // A peer's source is the one some other declaration bound it to.
-            return (from_override || !locked_pkg.peer_dependencies.contains_key(name)).then(
-                || ReusedEdge {
-                    range_from_override: from_override,
-                    ..self.reused_edge(name, edge, Some(below))
-                },
-            );
+            return (from_override || locked_pkg.is_own_dependency(name)).then(|| ReusedEdge {
+                range_from_override: from_override,
+                ..self.reused_edge(name, edge, Some(below))
+            });
         }
         // An update of an indirect dependency to a version it names drops that
         // package from the lockfile, and an audit passes over a vulnerable version.
@@ -4894,6 +4942,11 @@ impl<'a> ResolveDriver<'a> {
             })
             .collect();
         let pnpm = self.resolver.peer_hoisting.is_pnpm();
+        let depends_on = |package: &LockedPackage, name: &str| {
+            package.is_own_dependency(name)
+                && !(package.peer_dependencies.contains_key(name)
+                    && self.installs_peer_instead(peer_is_optional(package, name)))
+        };
         let root = self.root_provided_peers();
         // The packages some project reaches with nothing on the way that provides `peer`.
         let reached_without = |peer: Option<&str>| {
@@ -4914,7 +4967,7 @@ impl<'a> ResolveDriver<'a> {
                 }
                 let is_provider = |(name, target): &(&str, usize)| {
                     Some(*name) == peer
-                        && (pnpm && !packages[id].peer_dependencies.contains_key(*name)
+                        && (pnpm && depends_on(packages[id], name)
                             || packages[*target].local_source.is_some())
                 };
                 let provided =

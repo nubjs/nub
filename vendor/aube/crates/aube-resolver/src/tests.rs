@@ -9733,7 +9733,7 @@ fn only_pnpm_11_hoists_a_peer_named_only_in_peer_dependencies_meta() {
             packages.clone(),
             &[("app", "1.0.0"), ("color", "1.0.0"), ("tools", "1.0.0")],
         );
-        let graph = hoist_missing_peers(graph, &mut AutoInstalledPeers::new(), &options, true);
+        let graph = hoist_missing_peers(graph, &mut AutoInstalledPeers::new(), &options);
         let out = apply_peer_contexts(graph, &options);
         out.packages.into_keys().collect::<BTreeSet<_>>()
     };
@@ -9781,7 +9781,7 @@ fn pnpm_10_supplies_no_meta_only_peer_from_another_parent() {
             ..PeerContextOptions::default()
         };
         let graph = root_graph(packages.clone(), &[("debug", "4.4.3"), ("mocha", "10.2.0")]);
-        let graph = hoist_missing_peers(graph, &mut AutoInstalledPeers::new(), &options, true);
+        let graph = hoist_missing_peers(graph, &mut AutoInstalledPeers::new(), &options);
         let out = apply_peer_contexts(graph, &options);
         out.packages.into_keys().collect::<BTreeSet<_>>()
     };

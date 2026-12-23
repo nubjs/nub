@@ -219,7 +219,7 @@ fn collect_entries<'g>(
                     peer: false,
                     transitive: true,
                 });
-            if parent.peer_dependencies.contains_key(name) {
+            if !parent.is_own_dependency(name) {
                 entry.peer = true;
             }
             if parent.optional_dependencies.contains_key(name) || child.optional {

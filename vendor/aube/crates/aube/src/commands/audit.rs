@@ -809,7 +809,7 @@ async fn requests_for(
     }
     for pkg in graph.packages.values() {
         // A peer takes the version its surroundings have.
-        if pkg.peer_dependencies.contains_key(name) {
+        if !pkg.is_own_dependency(name) {
             continue;
         }
         let edge = pkg.dependencies.get(name);

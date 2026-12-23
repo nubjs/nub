@@ -466,14 +466,19 @@ pub fn optional_only_packages(
 /// and the dedupe passes), where a package's `dependencies` hold the peers it
 /// found beside the dependencies it owns. Only an owned dependency passes its
 /// peers up: pnpm satisfies the peer of an eslint plugin from the consumer, so
-/// the plugin takes on nothing from below `eslint`.
+/// the plugin takes on nothing from below `eslint`. A peer that a package has a
+/// copy of its own for is a dependency like any other.
 pub fn mark_transitive_peer_dependencies(graph: &mut aube_lockfile::LockfileGraph) {
     use crate::FxHashMap;
 
     let own_peers: FxHashMap<&str, BTreeMap<String, String>> = graph
         .packages
         .iter()
-        .map(|(key, pkg)| (key.as_str(), pkg.peer_dependencies_with_meta_defaults()))
+        .map(|(key, pkg)| {
+            let mut peers = pkg.peer_dependencies_with_meta_defaults();
+            peers.retain(|name, _| !graph.satisfies_own_peer(pkg, name));
+            (key.as_str(), peers)
+        })
         .collect();
     let owned = |pkg: &'_ aube_lockfile::LockedPackage, key: &str, name: &str| {
         !own_peers[key].contains_key(name)
@@ -852,12 +857,16 @@ mod tests {
         assert!(!optional.contains("also-required@1.0.0"));
     }
 
+    /// `deps` include what provides one of the `peers`, which the package's key names.
     fn pkg_with_peers(
         name: &str,
         deps: &[&str],
         peers: &[&str],
     ) -> (String, aube_lockfile::LockedPackage) {
         let (key, mut p) = pkg(name, deps, &[]);
+        for bound in deps.iter().filter(|dep| peers.contains(dep)) {
+            p.dep_path.push_str(&format!("({bound}@1.0.0)"));
+        }
         p.peer_dependencies = peers
             .iter()
             .map(|d| ((*d).to_string(), "*".to_string()))
@@ -897,6 +906,31 @@ mod tests {
         for none in ["core", "host", "ms", "plugin"] {
             assert_eq!(listed[&format!("{none}@1.0.0")], "", "{none}");
         }
+    }
+
+    #[test]
+    fn a_peer_with_a_copy_of_the_packages_own_is_no_transitive_one() {
+        // `lib` has a copy of its own for its peer `core`, and `core` peers on `host`.
+        let (key, mut lib) = pkg_with_peers("lib", &["core"], &["core"]);
+        lib.dep_path = format!("{key}(host@1.0.0)");
+        let listed = transitive_peers([
+            pkg("app", &["lib"], &[]),
+            (key, lib),
+            pkg_with_peers("core", &["host"], &["host"]),
+            pkg("host", &[], &[]),
+        ]);
+        assert_eq!(listed["app@1.0.0"], "host");
+        assert_eq!(listed["lib@1.0.0"], "host");
+    }
+
+    #[test]
+    fn an_alias_that_provides_a_peer_is_named_by_its_package() {
+        let (key, mut lib) = pkg_with_peers("lib", &["core"], &["core"]);
+        lib.dep_path = format!("{key}(preact@1.0.0)");
+        let (alias, mut core) = pkg("core", &[], &[]);
+        core.alias_of = Some("preact".to_string());
+        let listed = transitive_peers([pkg("app", &["lib"], &[]), (key, lib), (alias, core)]);
+        assert_eq!(listed["app@1.0.0"], "core");
     }
 
     #[test]
