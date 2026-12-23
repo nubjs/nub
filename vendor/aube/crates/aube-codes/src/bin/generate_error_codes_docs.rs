@@ -42,9 +42,20 @@ struct Categories {
     warnings: Vec<&'static str>,
 }
 
+const DATA: &str = "docs/error-codes.data.json";
+
 fn main() {
-    let root = workspace_root();
-    let out_path = root.join("docs/error-codes.data.json");
+    let out_path = workspace_root().join(DATA);
+    if let Some(parent) = out_path.parent() {
+        fs::create_dir_all(parent)
+            .unwrap_or_else(|e| panic!("failed to create {}: {e}", parent.display()));
+    }
+    fs::write(&out_path, json())
+        .unwrap_or_else(|e| panic!("failed to write {}: {e}", out_path.display()));
+    println!("generated {DATA}");
+}
+
+fn json() -> String {
     let data = ErrorCodesData {
         errors: errors::ALL,
         warnings: warnings::ALL,
@@ -58,16 +69,7 @@ fn main() {
     // `to_string_pretty` omits the trailing newline; adding it keeps
     // diffs clean and matches the editor convention.
     json.push('\n');
-    if let Some(parent) = out_path.parent() {
-        fs::create_dir_all(parent)
-            .unwrap_or_else(|e| panic!("failed to create {}: {e}", parent.display()));
-    }
-    fs::write(&out_path, json)
-        .unwrap_or_else(|e| panic!("failed to write {}: {e}", out_path.display()));
-    println!(
-        "generated {}",
-        out_path.strip_prefix(&root).unwrap().display()
-    );
+    json
 }
 
 fn workspace_root() -> PathBuf {
@@ -93,4 +95,24 @@ fn ordered_categories(all: &[CodeMeta]) -> Vec<&'static str> {
         }
     }
     ordered
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// By line, because a Windows checkout can have CRLF.
+    #[test]
+    fn the_committed_data_matches_the_registry() {
+        let committed = fs::read_to_string(workspace_root().join(DATA)).unwrap();
+        let differs = (committed.lines().map(Some).chain([None]))
+            .zip(json().lines().map(Some).chain([None]))
+            .position(|(committed, generated)| committed != generated);
+        assert!(
+            differs.is_none(),
+            "{DATA} differs from the codes in the source from line {} on. \
+             Run `cargo run -p aube-codes --bin generate-error-codes-docs` in vendor/aube.",
+            differs.unwrap_or_default() + 1
+        );
+    }
 }
