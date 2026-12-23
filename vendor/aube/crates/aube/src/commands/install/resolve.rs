@@ -785,7 +785,8 @@ impl<'a> LocalDriftProject<'a> {
 /// `nub.lock`), because a re-resolve can answer drift there, and for
 /// `package-lock.json`, where npm links a `file:` directory and records its
 /// sections under its path, so each directory inside the project is compared
-/// as an importer of its own. A rebuilt tarball is caught for these and for
+/// as an importer of its own, and an install that may rewrite it compares every
+/// declaration the projects make. A rebuilt tarball is caught for these and for
 /// `bun.lock`, whose checksum bun itself enforces; bun keeps the recorded entry
 /// when only a manifest changes. The exception is the peers of the workspace's
 /// own projects, which bun records anew in a plain install and takes from their
@@ -848,6 +849,13 @@ fn local_package_drift(
             &ws_config.overrides,
             &Default::default(),
         )
+    {
+        return stale;
+    }
+    if npm
+        && frozen.is_none()
+        && let stale @ DriftStatus::Stale { .. } =
+            graph.check_declarations_drift(project.projects())
     {
         return stale;
     }

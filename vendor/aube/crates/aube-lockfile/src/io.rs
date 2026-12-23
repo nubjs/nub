@@ -543,7 +543,11 @@ fn changed_text(
     manifest: &aube_manifest::PackageJson,
     kind: LockfileKind,
 ) -> Result<Option<String>, Error> {
-    if kind != LockfileKind::Bun && lockfile_write_is_noop(existing, kind, graph) {
+    let project_dir = path.parent().unwrap_or(Path::new(""));
+    if kind != LockfileKind::Bun
+        && lockfile_write_is_noop(existing, kind, graph)
+        && records_declarations(existing, project_dir, manifest)
+    {
         return Ok(None);
     }
     let text = render(path, graph, manifest, kind)?;
@@ -738,8 +742,25 @@ fn records_the_same(existing: &LockfileGraph, kind: LockfileKind, new: &Lockfile
     }
     lockfile_write_is_noop(existing, kind, new)
         && existing.bun_lockfile_version == new.bun_lockfile_version
+        && existing.recorded_declarations == new.recorded_declarations
         && project_fields(existing).eq(project_fields(new))
         && project_peers(existing).eq(project_peers(new))
+}
+
+/// Whether `existing`, as read from the lockfile a write replaces, records the
+/// declarations every `package.json` makes now. The graphs of the two are the
+/// same where one that another section replaces has changed.
+fn records_declarations(
+    existing: &LockfileGraph,
+    project_dir: &Path,
+    manifest: &aube_manifest::PackageJson,
+) -> bool {
+    let drift = existing.check_declarations_drift(crate::Projects {
+        root: project_dir,
+        manifests: &[(".".to_string(), manifest.clone())],
+        read: &|path| aube_manifest::PackageJson::from_path(path).ok(),
+    });
+    drift == crate::DriftStatus::Fresh
 }
 
 /// Whether `a` and `b` record the same config in a `kind` lockfile.
@@ -767,6 +788,8 @@ fn records_same_config(kind: LockfileKind, a: &LockfileGraph, b: &LockfileGraph)
         unlinked_members: _,
         // The file keeps its form until something else changes in it.
         registries_in_keys: _,
+        // Only the file has it: `changed_text` compares it.
+        recorded_declarations: _,
         // The identity hash covers these.
         importers: _,
         packages: _,

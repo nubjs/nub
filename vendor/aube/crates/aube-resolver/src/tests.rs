@@ -6244,6 +6244,7 @@ async fn resolve_handles_lockfile_reused_name_with_incompatible_transitive_range
         ignored_optional_dependencies: BTreeSet::new(),
         times: BTreeMap::new(),
         skipped_optional_dependencies: BTreeMap::new(),
+        recorded_declarations: BTreeMap::new(),
         npm_tree: BTreeMap::new(),
         catalogs: BTreeMap::new(),
         bun_config_version: None,
@@ -6326,6 +6327,7 @@ async fn lockfile_reuse_preserves_transitive_optional_edges() {
         ignored_optional_dependencies: BTreeSet::new(),
         times: BTreeMap::new(),
         skipped_optional_dependencies: BTreeMap::new(),
+        recorded_declarations: BTreeMap::new(),
         npm_tree: BTreeMap::new(),
         catalogs: BTreeMap::new(),
         bun_config_version: None,
@@ -11369,6 +11371,10 @@ async fn an_npm_root_links_a_member_whatever_declares_it() {
         (
             r#"{"dependencies":{"a":"file:./other"},"devDependencies":{"a":"file:./packages/a"}}"#,
             vec![a(Some("file:./other"))],
+        ),
+        (
+            r#"{"dependencies":{"a":"file:./other"},"optionalDependencies":{"a":"file:./packages/a"}}"#,
+            vec![a(Some("file:./packages/a"))],
         ),
         (r#"{"devDependencies":{"a":"*"}}"#, vec![a(Some("*"))]),
         (

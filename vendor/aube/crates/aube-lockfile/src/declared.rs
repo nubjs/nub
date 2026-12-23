@@ -19,7 +19,7 @@ use aube_manifest::catalogs::catalog_range;
 use aube_util::overrides::{Above, Blocks, OverrideMap};
 use aube_util::path::normalize_dep_path;
 use aube_util::pkg::{NpmSpec, parse_npm_spec};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
 impl LockfileGraph {
@@ -57,7 +57,14 @@ impl LockfileGraph {
         let linked = linked
             .iter()
             .filter(|(importer, _)| self.importers.contains_key(importer));
-        for (importer, manifest) in projects.iter().chain(linked) {
+        // npm leaves what such a directory bundles to the directory.
+        let linked = linked.map(|(importer, manifest)| {
+            (importer, manifest, crate::drift::bundled_names(manifest))
+        });
+        let listed = projects
+            .iter()
+            .map(|(importer, manifest)| (importer, manifest, BTreeSet::new()));
+        for (importer, manifest, shipped) in listed.chain(linked) {
             let Some(deps) = self.importers.get(importer) else {
                 return DriftStatus::Stale {
                     reason: format!("{importer} is in the workspace but not in the lockfile"),
@@ -74,7 +81,7 @@ impl LockfileGraph {
             let ignored = &self.ignored_optional_dependencies;
             let dependencies =
                 crate::declared_dependencies(manifest, ignored, precedence, |_| false)
-                    .map(|(name, spec, section)| (name, spec, Some(section)));
+                    .map(|dep| (dep.name, dep.range, Some(dep.section)));
             let peers = manifest
                 .non_optional_peer_dependencies()
                 .filter(|(name, _)| {
@@ -88,6 +95,9 @@ impl LockfileGraph {
                     if section == Some(DepType::Optional)
                         && unresolved.and_then(|skipped| skipped.get(name)) == Some(spec)
                     {
+                        continue;
+                    }
+                    if shipped.contains(name) {
                         continue;
                     }
                     return stale(importer, format!("manifest adds {name}@{spec}"));
@@ -353,23 +363,25 @@ mod tests {
         kind: LockfileKind,
         lock: &str,
         projects: &[(&str, Value)],
+        linked: &[(&str, Value)],
     ) -> (LockfileGraph, LockfileGraph, Option<String>) {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(kind.filename()), lock).unwrap();
-        let projects: Vec<(String, PackageJson)> = projects
-            .iter()
-            .map(|(path, manifest)| {
+        let on_disk = |projects: &[(&str, Value)]| -> Vec<(String, PackageJson)> {
+            let write = |(path, manifest): &(&str, Value)| {
                 let project = dir.path().join(path);
                 std::fs::create_dir_all(&project).unwrap();
                 std::fs::write(project.join("package.json"), manifest.to_string()).unwrap();
                 let manifest = serde_json::from_value(manifest.clone()).unwrap();
                 ((*path).to_string(), manifest)
-            })
-            .collect();
+            };
+            projects.iter().map(write).collect()
+        };
+        let (projects, linked) = (on_disk(projects), on_disk(linked));
         let root = &projects[0].1;
         let recorded = crate::parse_lockfile(dir.path(), root).unwrap();
         let declared =
-            crate::parse_lockfile_for_projects(dir.path(), root, &projects, &[], &recorded)
+            crate::parse_lockfile_for_projects(dir.path(), root, &projects, &linked, &recorded)
                 .unwrap()
                 .unwrap();
         let none = OverrideMap::new();
@@ -377,7 +389,7 @@ mod tests {
         let refusal = match declared.check_declared(
             &recorded,
             projects,
-            &[],
+            &linked,
             &none,
             &BTreeMap::new(),
             kind,
@@ -389,7 +401,7 @@ mod tests {
     }
 
     fn refusal(kind: LockfileKind, lock: &str, projects: &[(&str, Value)]) -> Option<String> {
-        read(kind, lock, projects).2
+        read(kind, lock, projects, &[]).2
     }
 
     /// Nub used to lock one version of a package for every project of a Bun workspace.
@@ -596,9 +608,31 @@ mod tests {
         for (kind, lock) in [(LockfileKind::Npm, NPM), (LockfileKind::Bun, BUN)] {
             let lock = lock.replace(recorded, &format!("{recorded}, {peer}"));
             let projects = [(".", root.clone()), ("pkgs/one", one.clone())];
-            let (recorded, declared, _) = read(kind, &lock, &projects);
+            let (recorded, declared, _) = read(kind, &lock, &projects, &[]);
             assert!(recorded.importers["."].iter().any(|dep| dep.name == "deep"));
             assert_eq!(format!("{declared:#?}"), format!("{recorded:#?}"));
+        }
+    }
+
+    /// npm installs none of what a directory it links to bundles, and its lockfile
+    /// (npm 11.19.0) has no package for it.
+    #[test]
+    fn what_a_linked_directory_bundles_is_no_new_dependency() {
+        let lock = include_str!("../tests/fixtures/npm-native-filedir-bundle.json");
+        let root = json!({ "name": "app", "devDependencies": { "dep": "file:./dep" } });
+        for (bundled, refused) in [
+            (json!(["alpha"]), None),
+            (json!([]), Some("dep: manifest adds alpha@1.0.0")),
+        ] {
+            let dep = json!({
+                "name": "dep",
+                "version": "1.0.0",
+                "dependencies": { "alpha": "1.0.0" },
+                "bundleDependencies": bundled,
+            });
+            let projects = [(".", root.clone())];
+            let (_, _, got) = read(LockfileKind::Npm, lock, &projects, &[("dep", dep)]);
+            assert_eq!(got.as_deref(), refused);
         }
     }
 
@@ -642,7 +676,7 @@ mod tests {
                 })
             };
             let installed = |tool: Value| {
-                let (_, mut declared, refusal) = read(kind, &lock, &[(".", root(tool))]);
+                let (_, mut declared, refusal) = read(kind, &lock, &[(".", root(tool))], &[]);
                 declared.retain_reached();
                 let names = declared.packages.into_values().map(|package| package.name);
                 (names.collect::<Vec<_>>(), refusal)

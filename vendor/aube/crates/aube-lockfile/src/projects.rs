@@ -150,6 +150,7 @@ impl ProjectFold {
         let LockfileGraph {
             importers,
             required_peers,
+            recorded_declarations,
             packages,
             catalogs,
             times,
@@ -181,6 +182,9 @@ impl ProjectFold {
         self.graph.registries_in_keys |= registries_in_keys;
         self.graph.importers.extend(importers);
         self.graph.required_peers.extend(required_peers);
+        self.graph
+            .recorded_declarations
+            .extend(recorded_declarations);
         self.graph
             .workspace_extra_fields
             .extend(workspace_extra_fields);

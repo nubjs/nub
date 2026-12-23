@@ -2147,6 +2147,49 @@ fn a_hoisted_npm_workspace_serves_each_import_the_copy_npm_s_tree_gives_it() {
     imports(&fresh, "the lockfile written");
 }
 
+/// npm's lockfile records the range a member declares, whatever version an
+/// override gives it. An older Nub wrote the override's version there, which
+/// `npm ci` accepts: a frozen install takes it as well, and a plain one writes
+/// what the member declares.
+#[test]
+fn a_member_s_overridden_dependency_is_recorded_as_the_member_declares_it() {
+    let package = |spec: &'static str| Package {
+        spec,
+        source: "module.exports = require('./package.json').version;",
+        ..Default::default()
+    };
+    let registry = Registry::start(&[package("number@6.0.0"), package("number@7.0.0")]);
+    let project = registry.project();
+    project.write(
+        "package.json",
+        &json!({
+            "name": "root", "version": "1.0.0", "workspaces": ["packages/*"],
+            "overrides": { "number": "7.0.0" }, "packageManager": "npm@11.6.2",
+        })
+        .to_string(),
+    );
+    std::fs::create_dir_all(project.dir.join("packages/a")).unwrap();
+    project.write(
+        "packages/a/package.json",
+        &json!({ "name": "a", "version": "1.0.0", "dependencies": { "number": "^6.0.0" } })
+            .to_string(),
+    );
+    project.write("packages/a/index.js", "module.exports = require('number');");
+    let locked = || std::fs::read_to_string(project.dir.join("package-lock.json")).unwrap();
+    project.nub(&["install", "--no-frozen-lockfile"]);
+    let declared = locked();
+    let range = r#""number": "^6.0.0""#;
+    assert_eq!(declared.matches(range).count(), 1, "{declared}");
+
+    let older = declared.replace(range, r#""number": "7.0.0""#);
+    project.write("package-lock.json", &older);
+    project.nub(&["install", "--frozen-lockfile"]);
+    assert_eq!(locked(), older);
+    assert_eq!(project.load("./packages/a"), "7.0.0");
+    project.nub(&["install", "--no-frozen-lockfile"]);
+    assert_eq!(locked(), declared);
+}
+
 /// npm's tree holds one version in several directories when a shallower slot
 /// holds another, and serves two peer variants of one version from one
 /// directory. The hoisted linker builds every directory it places once, on

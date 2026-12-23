@@ -136,6 +136,14 @@ pub struct LockfileGraph {
     /// (which is *not* drift). Without it, every `--frozen-lockfile`
     /// install on a platform that skipped a fixture would hard-fail.
     pub skipped_optional_dependencies: BTreeMap<String, BTreeMap<String, String>>,
+    /// The dependencies each importer's lockfile entry declares, keyed by
+    /// importer path, then by section and name, to the specifier, for a
+    /// format that records them apart from `importers`. npm's lockfile
+    /// records every declaration an importer's `package.json` makes, as npm
+    /// reads it, while `importers` keeps one row per name, the one installed,
+    /// so a change to a declaration another section replaces shows only
+    /// here. Only the npm reader fills it.
+    pub recorded_declarations: BTreeMap<String, BTreeMap<(DepType, String), String>>,
     /// npm's tree, by install path (`node_modules/a`,
     /// `packages/a/node_modules/b/node_modules/c`): which package or link
     /// each `node_modules` entry holds. `packages` keeps one entry per
@@ -531,35 +539,64 @@ pub fn required_peers(
     required
 }
 
+/// One dependency [`declared_dependencies`] installs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Declaration<'m> {
+    pub name: &'m String,
+    pub range: &'m String,
+    /// The section that declares it.
+    pub section: DepType,
+    /// The section it is installed as: `section`, but production for npm's
+    /// root link to a workspace member.
+    pub dep_type: DepType,
+}
+
 /// The dependencies `manifest` declares, each name once, from the section
 /// `precedence` installs it from and under the range of its [`range_section`].
 ///
-/// Under npm's precedence a name `is_workspace_member` accepts is the root's
-/// link to that member: Arborist gives the root a `workspace` edge for every
-/// member, and no declaration of the name replaces it, so it is installed in
-/// every mode, `--omit=dev` included. It counts once, as a production
-/// dependency declared in `dependencies`, else `optionalDependencies`, else
+/// npm never reads a `dependencies` entry that `optionalDependencies` also
+/// names ([`npm_reads_dependency`]). Under npm's precedence a name
+/// `is_workspace_member` accepts is the root's link to that member: Arborist
+/// gives the root a `workspace` edge for every member, and no declaration of
+/// the name replaces it, so it is installed in every mode, `--omit=dev`
+/// included. It counts once, as a production dependency, from the section
+/// npm records for it: `optionalDependencies`, else `dependencies`, else
 /// `devDependencies`. Pass `|_| false` for any other importer.
 pub fn declared_dependencies<'m>(
     manifest: &'m aube_manifest::PackageJson,
     ignored_optional_dependencies: &'m BTreeSet<String>,
     precedence: SectionPrecedence,
     is_workspace_member: impl Fn(&str) -> bool + Copy + 'm,
-) -> impl Iterator<Item = (&'m String, &'m String, DepType)> + 'm {
+) -> impl Iterator<Item = Declaration<'m>> + 'm {
     let npm = precedence == SectionPrecedence::Npm;
     let range = move |name: &str, own: &'m String, section: DepType| -> &'m String {
         let section = range_section(manifest, precedence, name, section);
         declarations_in(manifest, section).get(name).unwrap_or(own)
     };
     let member = move |name: &str| npm && is_workspace_member(name);
-    let in_production = move |name: &str| manifest.dependencies.contains_key(name);
+    let in_production = move |name: &str| {
+        if npm {
+            npm_reads_dependency(manifest, name)
+        } else {
+            manifest.dependencies.contains_key(name)
+        }
+    };
     let in_optional = move |name: &str| manifest.optional_dependencies.contains_key(name);
     let in_dev = move |name: &str| npm && manifest.dev_dependencies.contains_key(name);
+    let as_member = move |name: &str, section: DepType| {
+        if member(name) {
+            DepType::Production
+        } else {
+            section
+        }
+    };
     let production = manifest
         .dependencies
         .iter()
         .filter(move |(name, _)| {
-            member(name.as_str()) || (!in_optional(name.as_str()) && !in_dev(name.as_str()))
+            in_production(name.as_str())
+                && (member(name.as_str())
+                    || (!in_optional(name.as_str()) && !in_dev(name.as_str())))
         })
         .map(move |(name, own)| {
             (
@@ -582,14 +619,7 @@ pub fn declared_dependencies<'m>(
                 }
             }
         })
-        .map(move |(name, own)| {
-            let section = if member(name.as_str()) {
-                DepType::Production
-            } else {
-                DepType::Dev
-            };
-            (name, range(name, own, DepType::Dev), section)
-        });
+        .map(move |(name, own)| (name, range(name, own, DepType::Dev), DepType::Dev));
     let optional = manifest
         .optional_dependencies
         .iter()
@@ -601,14 +631,18 @@ pub fn declared_dependencies<'m>(
             }
         })
         .map(move |(name, own)| {
-            let section = if member(name.as_str()) {
-                DepType::Production
-            } else {
-                DepType::Optional
-            };
-            (name, range(name, own, DepType::Optional), section)
+            let range = range(name, own, DepType::Optional);
+            (name, range, DepType::Optional)
         });
-    production.chain(dev).chain(optional)
+    production
+        .chain(dev)
+        .chain(optional)
+        .map(move |(name, range, section)| Declaration {
+            name,
+            range,
+            section,
+            dep_type: as_member(name.as_str(), section),
+        })
 }
 
 /// Whether npm reads `manifest`'s `dependencies` entry for `name`. npm's
@@ -2380,6 +2414,7 @@ impl LockfileGraph {
             // per-package publish timestamps carry through unchanged.
             times: self.times.clone(),
             skipped_optional_dependencies: self.skipped_optional_dependencies.clone(),
+            recorded_declarations: self.recorded_declarations.clone(),
             npm_tree: self.npm_tree.clone(),
             catalogs: self.catalogs.clone(),
             bun_config_version: self.bun_config_version,
@@ -2476,6 +2511,9 @@ impl LockfileGraph {
             ignored_optional_dependencies: self.ignored_optional_dependencies.clone(),
             times: self.times.clone(),
             skipped_optional_dependencies,
+            // The deployed project's manifest is rewritten, and its rows are
+            // filtered, so the source importer's declarations describe neither.
+            recorded_declarations: BTreeMap::new(),
             // The deployed project is linked on its own, so the workspace's
             // tree does not describe it.
             npm_tree: BTreeMap::new(),
@@ -2544,6 +2582,7 @@ impl LockfileGraph {
         rename(&mut self.skipped_optional_dependencies, from, to);
         rename(&mut self.workspace_extra_fields, from, to);
         rename(&mut self.required_peers, from, to);
+        rename(&mut self.recorded_declarations, from, to);
         rename(&mut self.importers, from, to)
     }
 
@@ -3006,7 +3045,7 @@ mod section_precedence_tests {
         precedence: SectionPrecedence,
         ignored: &[&str],
         members: &'static [&'static str],
-    ) -> Vec<(String, DepType)> {
+    ) -> Vec<(String, String, DepType)> {
         let manifest: aube_manifest::PackageJson = serde_json::from_str(
             r#"{
                 "dependencies": {"a": "1", "b": "1", "c": "1", "d": "1"},
@@ -3019,7 +3058,7 @@ mod section_precedence_tests {
         let mut picked: Vec<_> = declared_dependencies(&manifest, &ignored, precedence, |name| {
             members.contains(&name)
         })
-        .map(|(name, _, section)| (name.clone(), section))
+        .map(|dep| (dep.name.clone(), dep.range.clone(), dep.dep_type))
         .collect();
         picked.sort();
         picked
@@ -3041,7 +3080,7 @@ mod section_precedence_tests {
         let rows = |precedence| {
             let mut rows: Vec<String> =
                 declared_dependencies(&manifest, &BTreeSet::new(), precedence, |_| false)
-                    .map(|(name, range, section)| format!("{name} {range} {section:?}"))
+                    .map(|dep| format!("{} {} {:?}", dep.name, dep.range, dep.dep_type))
                     .collect();
             rows.sort();
             rows
@@ -3103,29 +3142,29 @@ mod section_precedence_tests {
     #[test]
     fn each_name_counts_once_from_its_package_manager_s_section() {
         use DepType::{Dev, Optional, Production};
-        let expect = |rows: &[(&str, DepType)]| -> Vec<(String, DepType)> {
+        let expect = |rows: &[(&str, &str, DepType)]| -> Vec<(String, String, DepType)> {
             rows.iter()
-                .map(|(name, t)| (name.to_string(), *t))
+                .map(|(name, range, t)| (name.to_string(), range.to_string(), *t))
                 .collect()
         };
         assert_eq!(
             picked(SectionPrecedence::Pnpm, &[], &[]),
             expect(&[
-                ("a", Production),
-                ("b", Optional),
-                ("c", Optional),
-                ("d", Production),
-                ("e", Optional),
+                ("a", "1", Production),
+                ("b", "3", Optional),
+                ("c", "3", Optional),
+                ("d", "1", Production),
+                ("e", "3", Optional),
             ])
         );
         assert_eq!(
             picked(SectionPrecedence::Npm, &[], &[]),
             expect(&[
-                ("a", Dev),
-                ("b", Optional),
-                ("c", Dev),
-                ("d", Production),
-                ("e", Dev),
+                ("a", "2", Dev),
+                ("b", "3", Optional),
+                ("c", "2", Dev),
+                ("d", "1", Production),
+                ("e", "2", Dev),
             ])
         );
         // pnpm removes an ignored optional dependency from every section but
@@ -3133,26 +3172,28 @@ mod section_precedence_tests {
         assert_eq!(
             picked(SectionPrecedence::Pnpm, &["b", "e"], &[]),
             expect(&[
-                ("a", Production),
-                ("c", Optional),
-                ("d", Production),
-                ("e", Dev)
+                ("a", "1", Production),
+                ("c", "3", Optional),
+                ("d", "1", Production),
+                ("e", "2", Dev)
             ])
         );
-        // npm's root links a member under its name whatever declares it.
+        // npm's root links a member under its name whatever declares it, and
+        // records the declaration it reads: never a `dependencies` entry that
+        // `optionalDependencies` also names.
         assert_eq!(
-            picked(SectionPrecedence::Npm, &[], &["a", "e"]),
+            picked(SectionPrecedence::Npm, &[], &["a", "b", "e"]),
             expect(&[
-                ("a", Production),
-                ("b", Optional),
-                ("c", Dev),
-                ("d", Production),
-                ("e", Production),
+                ("a", "1", Production),
+                ("b", "3", Production),
+                ("c", "2", Dev),
+                ("d", "1", Production),
+                ("e", "3", Production),
             ])
         );
         // pnpm links a member by `workspace:` only.
         assert_eq!(
-            picked(SectionPrecedence::Pnpm, &[], &["a", "e"]),
+            picked(SectionPrecedence::Pnpm, &[], &["a", "b", "e"]),
             picked(SectionPrecedence::Pnpm, &[], &[])
         );
     }

@@ -52,8 +52,8 @@ pub fn npm_linked_directories(
             SectionPrecedence::Npm,
             |name| root && workspace_members.contains_key(name),
         )
-        .filter(|(name, _, _)| !(root && workspace_members.contains_key(name.as_str())))
-        .map(|(_, spec, _)| spec)
+        .filter(|dep| !(root && workspace_members.contains_key(dep.name.as_str())))
+        .map(|dep| dep.range)
         .filter(|spec| spec.starts_with("file:") || aube_util::pkg::is_path_spec(spec));
         for spec in specs {
             let Some(local @ LocalSource::Directory(_)) = LocalSource::parse(spec, &importer_root)
@@ -66,6 +66,7 @@ pub fn npm_linked_directories(
             let Some(target) = read(&project_root.join(&path).join("package.json")) else {
                 continue;
             };
+            let target = without_bundled(target);
             if !found.links.insert(path.clone()) {
                 continue;
             }
@@ -80,6 +81,28 @@ pub fn npm_linked_directories(
         }
     }
     found
+}
+
+/// A linked directory as npm installs it: without the dependencies its
+/// `bundleDependencies` names, which come with the directory. Arborist takes
+/// those only from the root and the workspace members (`#problemEdges`).
+fn without_bundled(mut manifest: PackageJson) -> PackageJson {
+    let Some(bundled) = &manifest.bundled_dependencies else {
+        return manifest;
+    };
+    let names: BTreeSet<String> = bundled
+        .names(&manifest.dependencies)
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    for section in [
+        &mut manifest.dependencies,
+        &mut manifest.dev_dependencies,
+        &mut manifest.optional_dependencies,
+    ] {
+        section.retain(|name, _| !names.contains(name));
+    }
+    manifest
 }
 
 /// The path npm records for the `file:` directory `local` that the project at
@@ -149,6 +172,36 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["dep", "dep/leaf"]
         );
+    }
+
+    #[test]
+    fn leaves_a_linked_directory_s_bundled_dependencies_to_it() {
+        let root = tempfile::tempdir().unwrap();
+        for (dir, json) in [
+            (
+                "dep",
+                r#"{"name":"dep","dependencies":{"alpha":"1.0.0","gamma":"1.0.0","leaf":"file:./leaf"},"bundleDependencies":["alpha","leaf"]}"#,
+            ),
+            ("dep/leaf", r#"{"name":"leaf"}"#),
+        ] {
+            std::fs::create_dir_all(root.path().join(dir)).unwrap();
+            std::fs::write(root.path().join(dir).join("package.json"), json).unwrap();
+        }
+        let root_manifest = manifest(r#"{"dependencies":{"dep":"file:./dep"}}"#);
+
+        let found = npm_linked_directories(
+            root.path(),
+            &[(".".to_string(), root_manifest)],
+            &BTreeMap::new(),
+            &from_disk,
+        );
+
+        assert_eq!(found.links.iter().collect::<Vec<_>>(), ["dep"]);
+        let [(path, dep)] = found.importers.as_slice() else {
+            panic!("{:?}", found.importers);
+        };
+        assert_eq!(path, "dep");
+        assert_eq!(dep.dependencies.keys().collect::<Vec<_>>(), ["gamma"]);
     }
 
     #[test]

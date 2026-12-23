@@ -375,9 +375,9 @@ impl<'a> Update<'a> {
         aube_lockfile::declared_dependencies(manifest, &self.ignored_optional, precedence, |_| {
             false
         })
-        .map(|(name, range, section)| {
-            let section = aube_lockfile::range_section(manifest, precedence, name, section);
-            (name.clone(), (range.clone(), section))
+        .map(|dep| {
+            let section = aube_lockfile::range_section(manifest, precedence, dep.name, dep.section);
+            (dep.name.clone(), (dep.range.clone(), section))
         })
         .collect()
     }

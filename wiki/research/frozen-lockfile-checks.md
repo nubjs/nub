@@ -93,12 +93,12 @@ Nub applies the rule of the package manager a project uses, at the major it decl
 
 [[vendor/aube/crates/aube/src/commands/install/resolve.rs#accept_frozen_lockfile]] is where a frozen install takes or refuses a lockfile.
 
-- **`package-lock.json` and `bun.lock`** are read a second time when the text differs, with each project's manifest in place of the copy the lockfile holds. The readers bind every dependency to the package the lockfile places for it, and [[vendor/aube/crates/aube-lockfile/src/declared.rs#LockfileGraph#check_declared]] refuses one that has none, or one whose version or source doesn't fit. Every locked package keeps its own dependencies as they were, except for an optional peer whose package a removed dependency brought in. So an accepted lockfile installs what it holds.
+- **`package-lock.json` and `bun.lock`** are read a second time when the text differs, with each project's manifest in place of the copy the lockfile holds. The readers bind every dependency to the package the lockfile places for it, and [[vendor/aube/crates/aube-lockfile/src/declared.rs#LockfileGraph#check_declared]] refuses one that has none, or one whose version or source doesn't fit. Every locked package keeps its own dependencies as they were, except for an optional peer whose package a removed dependency brought in. What a linked directory lists under `bundleDependencies` isn't counted as missing, because npm installs a bundle only for the root project and the workspace's. So an accepted lockfile installs what it holds.
 - **`pnpm-lock.yaml` and `nub.lock`** are compared as text, project by project. A project that left the workspace doesn't count. [[vendor/aube/crates/aube-util/src/engine_context.rs#PnpmSettings]] carries where each of pnpm's majors reads its settings.
 - **`yarn.lock`** is read with the catalogs and `packageExtensions` of `.yarnrc.yml`, because Yarn 4 records the ranges that result from them. Every range must then have an entry. The file says nothing about the extensions themselves, so an install that finds everything up to date also compares every `.yarnrc.yml` with what the last install read.
 - **A `file:` archive** the install links has to match the checksum the lockfile holds for it, in every format but Yarn 4's, which keeps six digits of it. One that `--prod`, `--filter`, or the platform leaves out isn't compared.
 
-A plain install keeps comparing text for every format, because npm and Bun rewrite the recorded ranges there as well. After a frozen install that accepted a difference, the next plain install doesn't count as up to date and updates the lockfile.
+A plain install keeps comparing text for every format, because npm and Bun rewrite the recorded ranges there as well. npm records a name in every section that declares it, though it installs only one of them, and `npm install` rewrites all of those, so for npm [[vendor/aube/crates/aube-lockfile/src/drift.rs#LockfileGraph#check_declarations_drift]] compares each one. After a frozen install that accepted a difference, the next plain install doesn't count as up to date and updates the lockfile.
 
 Which folders are projects is decided in one place, [[vendor/aube/crates/aube-workspace/src/lib.rs#find_workspace_packages]]. A reader that found a folder the install doesn't count would report it as missing from the lockfile.
 
@@ -107,3 +107,4 @@ Which folders are projects is decided in one place, [[vendor/aube/crates/aube-wo
 Revision history.
 
 - 2026-12-22 — Initial publication.
+- 2026-12-23 — Added what a linked directory bundles, and the declarations a plain install of an npm project compares.

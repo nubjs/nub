@@ -157,7 +157,7 @@ impl Resolver {
             let precedence = precedence.for_importer(path);
             let declared: BTreeMap<_, _> =
                 aube_lockfile::declared_dependencies(manifest, &ignored, precedence, |_| false)
-                    .map(|(name, range, _)| (name, range))
+                    .map(|dep| (dep.name, dep.range))
                     .collect();
             let mut deps = graph.importers.remove(path).unwrap_or_default();
             for dep in &mut deps {

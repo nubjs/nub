@@ -1210,10 +1210,12 @@ pub(crate) fn materialize_plan(
     // claimed under the member, so this is exactly what converges an
     // old per-importer tree (react duplicated under every member) onto
     // the shared-root layout: the stale member copies are swept here.
+    let shipped = crate::shipped_by_linked_directories(root_dir, graph, linker.modules_dir_name());
     for &imp_idx in &plan.importer_nodes {
         let nm = plan.nodes[imp_idx].nm_dir.clone();
         crate::mkdirp(&nm)?;
-        let keep: std::collections::HashSet<&str> = plan.child_names_of(imp_idx).collect();
+        let mut keep: std::collections::HashSet<&str> = plan.child_names_of(imp_idx).collect();
+        keep.extend(shipped.get(&nm).into_iter().flatten().map(String::as_str));
         crate::sweep_stale_top_level_entries(&nm, &keep, None, &linker.unlisted);
     }
 

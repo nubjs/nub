@@ -1083,6 +1083,8 @@ impl Linker {
                 None
             };
 
+        let shipped =
+            crate::shipped_by_linked_directories(&root_dir, graph, &self.modules_dir_name);
         for (importer_path, deps) in &graph.importers {
             if !is_physical_importer(importer_path) {
                 continue;
@@ -1106,6 +1108,7 @@ impl Linker {
 
             let mut preserve: std::collections::HashSet<&str> =
                 deps.iter().map(|d| d.name.as_str()).collect();
+            preserve.extend(shipped.get(&nm).into_iter().flatten().map(String::as_str));
             if importer_path == "." {
                 preserve.extend(crate::hoisted_to_root(
                     graph,
