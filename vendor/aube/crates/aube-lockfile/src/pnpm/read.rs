@@ -938,6 +938,7 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
                 force_tarball_url: false,
                 alias_of,
                 yarn_checksum: None,
+                bun_git_tag: None,
                 engines,
                 bin,
                 // pnpm's `snapshots:` only records resolved pins, so

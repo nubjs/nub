@@ -256,6 +256,7 @@ pub fn parse(path: &Path) -> Result<LockfileGraph, Error> {
                 // re-route a scoped/private dep to the default npm
                 // registry on the next resolve. Empty/default → None.
                 tarball_url: entry.registry_url.clone(),
+                bun_git_tag: entry.git_tag.clone(),
                 declared_dependencies: declared,
                 declared_dependencies_known: true,
                 bin: bin_map,

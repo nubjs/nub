@@ -1946,6 +1946,7 @@ impl<'a> ResolveDriver<'a> {
                 // reader populates this field.
                 alias_of: task.alias_of(),
                 yarn_checksum: None,
+                bun_git_tag: None,
                 engines: version_meta.engines.clone(),
                 // Rehydrate a string-form bin (`"bin": "cli.js"`)
                 // into `{<package_name>: "cli.js"}` — registry
@@ -3416,6 +3417,7 @@ impl<'a> ResolveDriver<'a> {
                     force_tarball_url: locked_pkg.force_tarball_url,
                     alias_of: locked_pkg.alias_of.clone(),
                     yarn_checksum: locked_pkg.yarn_checksum.clone(),
+                    bun_git_tag: locked_pkg.bun_git_tag.clone(),
                     engines: locked_pkg.engines.clone(),
                     bin: locked_pkg.bin.clone(),
                     declared_dependencies: locked_pkg.declared_dependencies.clone(),
