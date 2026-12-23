@@ -2193,9 +2193,10 @@ Fail if a package is incompatible with the current Node version.
 - Default: `false`
 - Environment: `npm_config_engine_strict`, `NPM_CONFIG_ENGINE_STRICT`, `AUBE_ENGINE_STRICT`
 - .npmrc keys: `engine-strict`, `engineStrict`
+- Workspace YAML keys: `engineStrict`
 - Managed policy: `trueWins`
 
-When on, an `engines.node` mismatch on the root project or any dependency fails the install. When off, mismatches are warnings only.
+When on, an `engines.node` mismatch on the root project or any required dependency fails the install. When off, mismatches are warnings only. An optional dependency that doesn't match is left out either way, as in npm and pnpm.
 
 ### `npmPath` {#setting-npmpath}
 
@@ -2314,7 +2315,7 @@ Cache the results of install hooks.
 - CLI flags: `side-effects-cache`
 - Environment: `npm_config_side_effects_cache`, `NPM_CONFIG_SIDE_EFFECTS_CACHE`, `AUBE_SIDE_EFFECTS_CACHE`
 - .npmrc keys: `side-effects-cache`, `sideEffectsCache`
-- Workspace YAML keys: `sideEffectsCache`
+- Workspace YAML keys: `sideEffectsCache`, `sideEffectsCache.read`
 
 When an allowlisted dependency runs lifecycle scripts, aube snapshots
 the post-build package directory under the cache dir keyed by
@@ -2340,6 +2341,8 @@ Only read from the side-effects cache; don't write.
 
 When true, aube may restore allowlisted dependency build output from the
 side-effects cache but will not write new cache entries after scripts run.
+pnpm 12 also spells it `sideEffectsCache: { write: false }` in
+`pnpm-workspace.yaml`.
 
 ### `jailBuilds` {#setting-jailbuilds}
 
@@ -2528,8 +2531,9 @@ Node.js version aube reports when evaluating `engines` checks.
 - Default: `` output of `node -v` with the leading `v` stripped ``
 - Environment: `npm_config_node_version`, `NPM_CONFIG_NODE_VERSION`, `AUBE_NODE_VERSION`
 - .npmrc keys: `node-version`, `nodeVersion`
+- Workspace YAML keys: `nodeVersion`
 
-Paired with `engineStrict`. Set this in `.npmrc` to pin the Node version
+Paired with `engineStrict`. Set this to pin the Node version
 engines checks validate against, rather than probing `node --version`
 at install time.
 

@@ -481,8 +481,8 @@ pub enum SelectionOrder {
     LastDeclared { node_26: bool },
 }
 
-/// How a dependency's override is selected: as the project's package manager
-/// does, and as the current pnpm does for a project with none.
+/// How a dependency's override is selected and read: as the project's package
+/// manager does, and as the current pnpm does for a project with none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OverrideSelection {
     pub order: SelectionOrder,
@@ -492,6 +492,9 @@ pub struct OverrideSelection {
     /// Match ranges as npm does, where a selector claims what it cannot be
     /// compared with, and pnpm only the same text.
     pub npm_ranges: bool,
+    /// Measure a `workspace:` path from each project it lands in, as pnpm did
+    /// until it began to measure it from the workspace root, like `link:`.
+    pub workspace_paths_per_project: bool,
 }
 
 impl OverrideSelection {
@@ -503,6 +506,7 @@ impl OverrideSelection {
         order: SelectionOrder::Declared,
         catalog_ranges: false,
         npm_ranges: true,
+        workspace_paths_per_project: false,
     };
 
     /// Bun's, save that it takes ranges in the order of their text, and an
@@ -513,10 +517,13 @@ impl OverrideSelection {
     };
 
     /// Every selection a pnpm still in use makes, the current one first.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 10] = [
         Self::pnpm(SelectionOrder::Narrowest, true),
         Self::pnpm(SelectionOrder::FirstDeclared, true),
         Self::pnpm(SelectionOrder::FirstDeclared, false),
+        Self::pnpm(SelectionOrder::FirstDeclared, false).per_project(),
+        Self::pnpm(SelectionOrder::LastDeclared { node_26: false }, false).per_project(),
+        Self::pnpm(SelectionOrder::LastDeclared { node_26: true }, false).per_project(),
         Self::pnpm(SelectionOrder::LastDeclared { node_26: false }, false),
         Self::pnpm(SelectionOrder::LastDeclared { node_26: true }, false),
         Self::pnpm(SelectionOrder::LastDeclared { node_26: false }, true),
@@ -528,6 +535,14 @@ impl OverrideSelection {
             order,
             catalog_ranges,
             npm_ranges: false,
+            workspace_paths_per_project: false,
+        }
+    }
+
+    const fn per_project(self) -> Self {
+        Self {
+            workspace_paths_per_project: true,
+            ..self
         }
     }
 
@@ -536,12 +551,34 @@ impl OverrideSelection {
     pub fn of_pnpm(release: (u64, u64, u64)) -> &'static [Self] {
         let all: &'static [Self] = &Self::ALL;
         match release {
-            (..=10, ..) | (11, ..=27, _) | (11, 28, ..=11) => &all[3..5],
-            (11, 28, 12) => &all[5..],
+            (..=10, ..) | (11, ..=27, _) | (11, 28, ..=6) => &all[4..6],
+            (11, 28, ..=11) => &all[6..8],
+            (11, 28, 12) => &all[8..],
+            (12, ..=14, _) => &all[3..4],
             (12, ..=19, _) => &all[2..3],
             (12, 20..=21, _) => &all[1..2],
             _ => &all[..1],
         }
+    }
+
+    /// Whether a relative path in the replacement `value` starts at the
+    /// workspace root, rather than at the project whose dependency it replaces.
+    pub fn starts_at_root(self, value: &str) -> bool {
+        !(self.workspace_paths_per_project
+            && matches!(
+                crate::pkg::parse_workspace_spec(value),
+                Some(crate::pkg::WorkspaceSpec::Path(_))
+            ))
+    }
+
+    /// Whether the replacement `value` is the workspace project the dependency is
+    /// named after, if there is one. To Bun that goes for a `workspace:` path too.
+    pub fn names_the_member(self, value: &str) -> bool {
+        self == Self::BUN
+            && matches!(
+                crate::pkg::parse_workspace_spec(value),
+                Some(crate::pkg::WorkspaceSpec::Path(_))
+            )
     }
 
     /// The replacement for a dependency `name` declared as `spec`. `range` is
@@ -726,8 +763,8 @@ impl SelectionOrder {
 
 /// Whether the specifier `recorded` for a dependency of the importer at
 /// `importer_path` is the override value `value`. An override takes a relative
-/// `file:` or `link:` path from the project root, and pnpm records it from the
-/// importer, normalized.
+/// `file:`, `link:` or `workspace:` path from the project root, and pnpm records
+/// it from the importer, normalized.
 pub fn records_override(recorded: &str, value: &str, importer_path: &str) -> bool {
     let same_path = |protocol: &str| {
         let (recorded, value) = recorded
@@ -740,6 +777,12 @@ pub fn records_override(recorded: &str, value: &str, importer_path: &str) -> boo
     recorded == value
         || same_path("file:")
             .or_else(|| same_path("link:"))
+            .or_else(|| {
+                value
+                    .starts_with("workspace:.")
+                    .then(|| same_path("workspace:"))
+                    .flatten()
+            })
             .unwrap_or_default()
 }
 
@@ -1044,6 +1087,22 @@ mod tests {
                     "pnpm {release:?}, {spec}, {overrides:?}"
                 );
             }
+        }
+        for (release, from_root) in [
+            ((10, 34, 10), false),
+            ((11, 28, 6), false),
+            ((11, 28, 7), true),
+            ((12, 14, 0), false),
+            ((12, 15, 0), true),
+            ((12, 30, 1), true),
+        ] {
+            let selection = OverrideSelection::of_pnpm(release)[0];
+            assert_eq!(
+                selection.starts_at_root("workspace:../ui"),
+                from_root,
+                "pnpm {release:?}"
+            );
+            assert!(selection.starts_at_root("link:../ui"));
         }
         // Past two matches, the Node running the older pnpm has a say.
         let rules = compile(

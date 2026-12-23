@@ -217,6 +217,12 @@ pub struct InstallState {
     /// warm-skip, so that it does.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub local_drift_accepted: bool,
+    /// Each `engines.node` range an optional dependency asked for, and whether
+    /// the Node met it, which decided whether the package is in this tree.
+    /// `None` when nothing was checked: no Node could be named yet, or the state
+    /// is older than the check and may hold a package this Node rules out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub optional_engines: Option<BTreeMap<String, bool>>,
     /// The checksum each `file:` tarball was installed at, keyed like
     /// `local_directory_hashes`: the integrity the lockfile records for it,
     /// which the install verified or computed. A rebuild can keep the size,
@@ -286,6 +292,9 @@ struct FreshnessState {
     workspace_selection_recorded: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     local_drift_accepted: bool,
+    /// See [`InstallState::optional_engines`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    optional_engines: Option<BTreeMap<String, bool>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     local_archive_integrity: Option<BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -437,6 +446,7 @@ impl From<&InstallState> for FreshnessState {
             workspace_selection: state.workspace_selection.clone(),
             workspace_selection_recorded: state.workspace_selection_recorded,
             local_drift_accepted: state.local_drift_accepted,
+            optional_engines: state.optional_engines.clone(),
             local_archive_integrity: state.local_archive_integrity.clone(),
             git_prepare_forced: state.git_prepare_forced,
         }
@@ -975,6 +985,11 @@ fn check_needs_install_compute(
         if current_settings_hash != state.settings_hash {
             return Some("install settings or the active Node version have changed".into());
         }
+        if let Some(reason) =
+            optional_engines_changed(project_dir, cli_flags, state.optional_engines.as_ref())
+        {
+            return Some(reason);
+        }
     }
 
     // No settings_hash check when cli_flags is None. That path feeds
@@ -1063,6 +1078,39 @@ fn check_needs_install_compute(
         );
     }
     None
+}
+
+/// Whether the Node an install would check against now answers one of the
+/// `recorded` ranges differently, so that another set of optional dependencies
+/// belongs in the tree. The settings hash holds only its major, and a range can
+/// turn on less.
+fn optional_engines_changed(
+    project_dir: &Path,
+    cli_flags: &[(String, String)],
+    recorded: Option<&BTreeMap<String, bool>>,
+) -> Option<String> {
+    if recorded.is_some_and(BTreeMap::is_empty) {
+        return None;
+    }
+    let node_version = crate::commands::with_settings_ctx_and_cli(project_dir, cli_flags, |ctx| {
+        crate::engines::effective_node_version(
+            aube_settings::resolved::node_version(ctx).as_deref(),
+        )
+    });
+    let node = node_version.as_deref();
+    let Some(recorded) = recorded else {
+        // Nothing to check until the Node has a name.
+        return node
+            .map(|node| format!("optional dependencies were not checked against Node {node} yet"));
+    };
+    let (range, met) = recorded.iter().find(|(range, met)| {
+        // A Node nobody can name yet leaves nothing out.
+        node.is_none_or(|node| aube_semver::meets_engine(node, range)) != **met
+    })?;
+    let change = if *met { "no longer meets" } else { "now meets" };
+    Some(format!(
+        "the active Node version {change} \"{range}\", which an optional dependency asks for"
+    ))
 }
 
 fn package_jsons_stale(project_dir: &Path, state: &FreshnessState) -> Option<String> {
@@ -1398,6 +1446,8 @@ pub struct WriteStateInput<'a> {
     pub workspace_selection: Option<BTreeSet<String>>,
     /// See [`InstallState::local_drift_accepted`].
     pub local_drift_accepted: bool,
+    /// See [`InstallState::optional_engines`].
+    pub optional_engines: Option<BTreeMap<String, bool>>,
 }
 
 pub fn write_state(project_dir: &Path, input: WriteStateInput<'_>) -> Result<(), std::io::Error> {
@@ -1415,6 +1465,7 @@ pub fn write_state(project_dir: &Path, input: WriteStateInput<'_>) -> Result<(),
         advisory_vetting_owed,
         workspace_selection,
         local_drift_accepted,
+        optional_engines,
     } = input;
 
     let state_path = state_dir(project_dir);
@@ -1492,6 +1543,7 @@ pub fn write_state(project_dir: &Path, input: WriteStateInput<'_>) -> Result<(),
         workspace_selection,
         workspace_selection_recorded: true,
         local_drift_accepted,
+        optional_engines,
         local_archive_integrity: Some(local_archive_integrity),
         git_prepare_forced,
     };
@@ -3175,7 +3227,7 @@ fn hash_settings(project_dir: &Path, cli_flags: &[(String, String)]) -> String {
     // process that never parsed the flags (`ensure_installed`, `verify_deps`)
     // hashes exactly as it did before this existed.
     hasher.update(b"archsel=");
-    let selection = aube_util::engine_context().cli_supported_architectures;
+    let selection = &aube_util::engine_context().cli_supported_architectures;
     for (axis, values) in [
         ("os", &selection.os),
         ("cpu", &selection.cpu),
@@ -3456,6 +3508,7 @@ mod tests {
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
+            optional_engines: Some(BTreeMap::new()),
             local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
         };
@@ -4053,6 +4106,7 @@ mod tests {
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
+            optional_engines: Some(BTreeMap::new()),
             local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
         };
@@ -4112,6 +4166,7 @@ mod tests {
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
+            optional_engines: Some(BTreeMap::new()),
             local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
         };
@@ -4166,6 +4221,7 @@ mod tests {
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
+            optional_engines: Some(BTreeMap::new()),
             local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
         };
@@ -4485,6 +4541,7 @@ mod tests {
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
+            optional_engines: Some(BTreeMap::new()),
             local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
         };
@@ -4555,6 +4612,7 @@ mod tests {
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
+            optional_engines: Some(BTreeMap::new()),
             local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
         };
@@ -4640,6 +4698,7 @@ mod tests {
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
+            optional_engines: Some(BTreeMap::new()),
             local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
         };
@@ -4704,6 +4763,7 @@ mod tests {
             workspace_selection: None,
             workspace_selection_recorded: true,
             local_drift_accepted: false,
+            optional_engines: Some(BTreeMap::new()),
             local_archive_integrity: Some(BTreeMap::new()),
             git_prepare_forced: None,
         };
@@ -4912,6 +4972,7 @@ mod tests {
                     advisory_vetting_owed: false,
                     workspace_selection: None,
                     local_drift_accepted: false,
+                    optional_engines: Some(BTreeMap::new()),
                 },
             )
             .expect("state should write");
@@ -5026,6 +5087,7 @@ mod tests {
                 workspace_selection: None,
                 workspace_selection_recorded: true,
                 local_drift_accepted: false,
+                optional_engines: Some(BTreeMap::new()),
                 local_archive_integrity: Some(BTreeMap::new()),
                 git_prepare_forced: None,
             }

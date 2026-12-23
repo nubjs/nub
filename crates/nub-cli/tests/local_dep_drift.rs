@@ -581,6 +581,65 @@ fn a_lockfile_that_keeps_an_overridden_declaration_is_out_of_date() {
     }
 }
 
+// pnpm measured the path from each project until 11.28.7, and from the root
+// since.
+#[test]
+fn an_overrides_workspace_path_starts_where_the_projects_pnpm_starts_it() {
+    let near = ("near", "../ui");
+    let far = ("deep/far", "../../ui");
+    for (pnpm, path, projects) in [
+        ("11.29.1", "./libs/ui", &[near, far][..]),
+        ("11.28.6", "../ui", &[near][..]),
+    ] {
+        let fixture = Fixture::new();
+        fixture.write(
+            "app/package.json",
+            &format!(r#"{{"name":"root","version":"1.0.0","packageManager":"pnpm@{pnpm}"}}"#),
+        );
+        fixture.write(
+            "app/pnpm-workspace.yaml",
+            &format!("packages: ['libs/*', 'libs/deep/*']\noverrides:\n  ui: workspace:{path}\n"),
+        );
+        fixture.write("app/libs/ui/package.json", &local_package("ui", ""));
+        for (project, _) in projects {
+            fixture.write(
+                &format!("app/libs/{project}/package.json"),
+                &local_package(&project.replace('/', "-"), r#""ui":"latest""#),
+            );
+        }
+
+        fixture.succeeds("app", &["install"]);
+        let lock = fixture.read("app/pnpm-lock.yaml");
+        for (project, path) in projects {
+            fixture.read(&format!("app/libs/{project}/node_modules/ui/package.json"));
+            let recorded = format!("specifier: workspace:{path}\n        version: link:{path}\n");
+            assert!(lock.contains(&recorded), "pnpm {pnpm}, {project}: {lock}");
+        }
+        fixture.succeeds("app", &["install", "--frozen-lockfile"]);
+    }
+}
+
+// Bun links the member a dependency is named after, whatever the path says.
+#[test]
+fn an_overrides_workspace_path_is_the_member_of_that_name_in_a_bun_project() {
+    for path in ["./libs/ui", "../ui"] {
+        let fixture = Fixture::new();
+        fixture.write(
+            "app/package.json",
+            &format!(
+                r#"{{"name":"root","version":"1.0.0","packageManager":"bun@1.5.0","workspaces":["libs/*"],"overrides":{{"ui":"workspace:{path}"}}}}"#
+            ),
+        );
+        fixture.write("app/libs/ui/package.json", &local_package("ui", ""));
+        fixture.write(
+            "app/libs/near/package.json",
+            &local_package("near", r#""ui":"latest""#),
+        );
+        fixture.succeeds("app", &["install"]);
+        fixture.read("app/libs/near/node_modules/ui/package.json");
+    }
+}
+
 #[test]
 fn a_rebuilt_tarball_is_installed_again() {
     let fixture = Fixture::new();

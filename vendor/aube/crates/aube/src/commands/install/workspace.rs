@@ -103,6 +103,7 @@ pub(super) fn discover_workspace_plan(
                 .filter(|(importer, _)| aube_linker::is_physical_importer(importer))
                 .cloned()
                 .collect(),
+            &crate::commands::workspace_linking(cwd, Path::new("."))?,
         )
     } else {
         vec![(".".to_string(), root_manifest.clone())]
@@ -586,7 +587,8 @@ pub(crate) fn parse_installed_graph(
         }
         super::resolve::resolve_lockfile_graph(graph, kind, root, ctx, |graph| {
             if host_only {
-                super::resolve::drop_unsupported_optionals(graph, manifest, &ws_config, ctx);
+                let filter = super::settings::optional_filter(manifest, &ws_config, ctx, kind);
+                aube_resolver::platform::filter_graph(graph, &filter);
             }
         })
     })
@@ -829,86 +831,30 @@ fn member_config_mismatch(
     }
 }
 
+/// Importers in the order their install scripts run: a member after the members
+/// it depends on.
 pub(crate) fn order_lifecycle_manifests(
     manifests: Vec<(String, aube_manifest::PackageJson)>,
+    linking: &aube_workspace::graph::Linking,
 ) -> Vec<(String, aube_manifest::PackageJson)> {
-    if manifests.len() < 2 {
-        return manifests;
-    }
-
-    let importer_index: std::collections::HashMap<&str, usize> = manifests
+    let projects: Vec<_> = manifests
         .iter()
-        .enumerate()
-        .map(|(idx, (importer, _))| (importer.as_str(), idx))
+        .map(|(importer, manifest)| (Path::new(importer), manifest))
         .collect();
-    let workspace_name_to_importer: std::collections::HashMap<&str, &str> = manifests
-        .iter()
-        .filter_map(|(importer, manifest)| {
-            manifest
-                .name
-                .as_deref()
-                .map(|name| (name, importer.as_str()))
-        })
-        .collect();
-
-    let mut edges = vec![Vec::<usize>::new(); manifests.len()];
-    let mut indegree = vec![0usize; manifests.len()];
-    for (dependent_idx, (dependent_importer, manifest)) in manifests.iter().enumerate() {
-        for dep_name in manifest
-            .dependencies
-            .keys()
-            .chain(manifest.dev_dependencies.keys())
-            .chain(manifest.optional_dependencies.keys())
-        {
-            let Some(dependency_importer) = workspace_name_to_importer.get(dep_name.as_str())
-            else {
-                continue;
-            };
-            if *dependency_importer == dependent_importer {
-                continue;
-            }
-            let Some(&dependency_idx) = importer_index.get(dependency_importer) else {
-                continue;
-            };
-            if !edges[dependency_idx].contains(&dependent_idx) {
-                edges[dependency_idx].push(dependent_idx);
-                indegree[dependent_idx] += 1;
-            }
-        }
-    }
-
-    let mut ready: std::collections::VecDeque<usize> = indegree
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, degree)| (*degree == 0).then_some(idx))
-        .collect();
-    let mut ordered = Vec::with_capacity(manifests.len());
-    let mut emitted = vec![false; manifests.len()];
-    while let Some(idx) = ready.pop_front() {
-        if emitted[idx] {
-            continue;
-        }
-        emitted[idx] = true;
-        ordered.push(idx);
-        for &dependent_idx in &edges[idx] {
-            indegree[dependent_idx] -= 1;
-            if indegree[dependent_idx] == 0 {
-                ready.push_back(dependent_idx);
-            }
-        }
-    }
-    for (idx, is_emitted) in emitted.iter().enumerate() {
-        if !is_emitted {
-            ordered.push(idx);
-        }
-    }
-
-    let mut manifests = manifests
+    let graph = aube_workspace::graph::ProjectGraph::new(
+        &projects,
+        linking,
+        aube_workspace::graph::Sections::All,
+    );
+    let order = aube_workspace::graph::waves(
+        &(0..manifests.len())
+            .map(|idx| (idx, graph.dependencies(idx).clone()))
+            .collect(),
+    );
+    let mut manifests: Vec<_> = manifests.into_iter().map(Some).collect();
+    order
         .into_iter()
-        .map(Some)
-        .collect::<Vec<Option<(String, aube_manifest::PackageJson)>>>();
-    ordered
-        .into_iter()
+        .flatten()
         .filter_map(|idx| manifests[idx].take())
         .collect()
 }
@@ -1126,14 +1072,15 @@ mod lifecycle_manifest_order_tests {
 
     #[test]
     fn lifecycle_manifests_follow_workspace_dependency_order() {
-        let ordered = order_lifecycle_manifests(vec![
+        let manifests = vec![
             (".".to_string(), named_manifest("root")),
             (
                 "packages/app".to_string(),
                 manifest_with_dep("app", "@scope/lib"),
             ),
             ("packages/lib".to_string(), named_manifest("@scope/lib")),
-        ]);
+        ];
+        let ordered = order_lifecycle_manifests(manifests, &Default::default());
         let importers = ordered
             .iter()
             .map(|(importer, _)| importer.as_str())

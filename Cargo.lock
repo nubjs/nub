@@ -425,7 +425,6 @@ name = "aube-semver"
 version = "2.2.9"
 dependencies = [
  "node-semver",
- "regex",
 ]
 
 [[package]]
@@ -496,7 +495,8 @@ version = "2.2.9"
 dependencies = [
  "aube-codes",
  "aube-manifest",
- "glob",
+ "aube-semver",
+ "aube-util",
  "miette",
  "pathdiff",
  "thiserror 2.0.18",
@@ -2783,7 +2783,6 @@ dependencies = [
  "dirs-next",
  "flate2",
  "getrandom 0.3.4",
- "glob-match",
  "hex",
  "libc",
  "liblzma",

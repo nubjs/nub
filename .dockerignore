@@ -921,5 +921,6 @@ yarn.lock
 !docs/content/docs
 !tests/docker-smoke
 !tests/lib
+!tests/reference-answers
 !vendor/aube/.cargo
 ### finished auto generated using `untracked`

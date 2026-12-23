@@ -421,6 +421,40 @@ pub(crate) fn select_projects(
     filter: &aube_workspace::selector::EffectiveFilter,
     command: &str,
 ) -> miette::Result<Vec<aube_workspace::selector::SelectedPackage>> {
+    select_workspace(workspace_root, workspace_pkgs, filter, command).map(|s| s.into_projects())
+}
+
+/// How an install at `workspace_root` links its projects to each other. `base` is
+/// the root as the graph's own project directories write it.
+pub(crate) fn workspace_linking(
+    workspace_root: &Path,
+    base: &Path,
+) -> miette::Result<aube_workspace::graph::Linking> {
+    let manifest = aube_manifest::PackageJson::from_path(&workspace_root.join("package.json"))
+        .unwrap_or_default();
+    let (mut overrides, unlinked_root) = super::with_settings_ctx(workspace_root, |ctx| {
+        let overrides = super::install::declared_overrides(ctx, &manifest);
+        (overrides, super::install::root_is_unlinked(ctx))
+    });
+    manifest.resolve_override_refs(&mut overrides);
+    Ok(aube_workspace::graph::Linking {
+        catalogs: super::discover_catalogs(workspace_root)?,
+        unlinked_root,
+        overrides: aube_workspace::graph::Overrides {
+            rules: aube_util::overrides::compile(&overrides),
+            selection: aube_util::engine_context().override_selections[0],
+            root: base.to_path_buf(),
+        },
+    })
+}
+
+/// [`select_projects`] with the graph that orders what it selected.
+pub fn select_workspace(
+    workspace_root: &Path,
+    workspace_pkgs: &[PathBuf],
+    filter: &aube_workspace::selector::EffectiveFilter,
+    command: &str,
+) -> miette::Result<aube_workspace::selector::Selection> {
     let cwd = crate::dirs::cwd()?;
     let prefix = crate::dirs::find_project_root(&cwd)
         .filter(|project| project.starts_with(workspace_root))
@@ -437,6 +471,7 @@ pub(crate) fn select_projects(
         aube_workspace::SelectOptions {
             prefix: &prefix,
             root,
+            linking: &workspace_linking(workspace_root, workspace_root)?,
         },
     )
     .map_err(|e| miette!("invalid --filter selector: {e}"))

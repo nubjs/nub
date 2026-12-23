@@ -26,8 +26,8 @@ mod yaml_render;
 
 pub use config::{
     ConfigWriteTarget, JailBuildPermission, SupportedArchitectures, WorkspaceConfig,
-    config_write_target, load_both, load_raw, workspace_yaml_existing, workspace_yaml_names,
-    workspace_yaml_target,
+    config_write_target, load_both, load_key, load_raw, workspace_yaml_existing,
+    workspace_yaml_names, workspace_yaml_target,
 };
 pub use edits::{
     edit_setting_map, edit_workspace_yaml, read_workspace_yaml_string_list, remove_map_entry,
@@ -644,6 +644,25 @@ updateConfig:
             after.catalog.get("is-odd").map(String::as_str),
             Some("3.0.1")
         );
+    }
+
+    #[test]
+    fn a_workspace_yaml_written_after_a_lookup_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let packages = || {
+            let typed = WorkspaceConfig::load(dir.path()).unwrap().packages;
+            let key: Option<Vec<String>> = load_key(dir.path(), "packages").unwrap();
+            assert_eq!(key.unwrap_or_default(), typed);
+            typed
+        };
+        assert!(packages().is_empty());
+        let path = dir.path().join("aube-workspace.yaml");
+        std::fs::write(&path, "packages:\n  - a\n").unwrap();
+        assert_eq!(packages(), ["a"]);
+        std::fs::write(&path, "packages:\n  - a\n  - b\n").unwrap();
+        assert_eq!(packages(), ["a", "b"]);
+        std::fs::remove_file(&path).unwrap();
+        assert!(packages().is_empty());
     }
 
     #[cfg(feature = "workspace-yaml-preserve")]

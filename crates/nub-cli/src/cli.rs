@@ -5428,6 +5428,45 @@ impl WorkspaceTarget<'_> {
     }
 }
 
+/// A workspace project a recursive run executes in.
+struct WorkspaceMember {
+    /// What the run's own lines call it: empty for a member without a `name`.
+    name: String,
+    dir: PathBuf,
+    manifest: serde_json::Value,
+}
+
+/// The projects `chunks` runs, by their position in `projects`.
+fn read_members(
+    projects: &[aube_workspace::selector::SelectedPackage],
+    chunks: &[Vec<usize>],
+    ws_root: &Path,
+) -> Result<std::collections::HashMap<usize, WorkspaceMember>> {
+    chunks
+        .iter()
+        .flatten()
+        .map(|&idx| {
+            let project = &projects[idx];
+            let path = project.dir.join("package.json");
+            let content = std::fs::read_to_string(&path)
+                .with_context(|| format!("failed to read {}", path.display()))?;
+            let manifest = serde_json::from_str(nub_core::strip_utf8_bom(&content))
+                .with_context(|| format!("failed to parse {}", path.display()))?;
+            let unnamed = if project.dir == ws_root {
+                "workspace-root"
+            } else {
+                ""
+            };
+            let member = WorkspaceMember {
+                name: project.name.as_deref().unwrap_or(unnamed).to_string(),
+                dir: project.dir.clone(),
+                manifest,
+            };
+            Ok((idx, member))
+        })
+        .collect()
+}
+
 fn run_workspace_target(
     target: WorkspaceTarget,
     compat_mode: bool,
@@ -5456,46 +5495,23 @@ fn run_workspace_target(
             )
         })?;
 
-    let mut members = nub_core::workspace::filter::discover_members(ws_root);
+    // Discovery, `--filter` and the run order are the engine's, the ones every
+    // PM verb uses, so `run` reads a workspace as `install` does. They read
+    // workspace config, so the project's config surface is set first:
+    // `pnpm-workspace.yaml` counts only when pnpm is the incumbent.
+    crate::pm_engine::engine_brand_preflight();
+    let member_dirs =
+        aube_workspace::find_workspace_packages(ws_root).map_err(|e| anyhow::anyhow!("{e}"))?;
     // A workspace whose globs match no member yet still selects among its
     // root, as pnpm's does; only a `-w` run outside any workspace has none.
     if project.workspace_root.is_none()
-        && members.iter().all(|m| m.dir == ws_root)
+        && member_dirs.iter().all(|dir| dir == ws_root)
         && !ws.include_workspace_root
     {
         bail!("no workspace packages found under {}", ws_root.display());
     }
 
-    // The root is a candidate like any member, as in pnpm's project graph;
-    // the selector drops it from a run no inclusion selector pins.
-    let root_idx = match members.iter().position(|m| m.dir == ws_root) {
-        Some(idx) => Some(idx),
-        None => std::fs::read_to_string(ws_root.join("package.json"))
-            .ok()
-            .and_then(|content| {
-                serde_json::from_str::<serde_json::Value>(nub_core::strip_utf8_bom(&content)).ok()
-            })
-            .map(|manifest| {
-                let name = manifest
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("workspace-root")
-                    .to_string();
-                members.push(nub_core::workspace::filter::WorkspacePackage {
-                    name,
-                    dir: ws_root.to_path_buf(),
-                    manifest,
-                });
-                members.len() - 1
-            }),
-    };
-
-    // `--filter` goes through the engine's selector, the one every PM verb
-    // uses, so `run` and `install` read a selector the same way. `-r` alone
-    // is its unnarrowed `*`. The selector reads workspace config, so the
-    // project's config surface is set first: `pnpm-workspace.yaml` counts
-    // only when pnpm is the incumbent.
-    crate::pm_engine::engine_brand_preflight();
+    // `-r` alone is `--filter`'s unnarrowed `*`.
     let filter = aube_workspace::EffectiveFilter {
         filters: if ws.filter.is_empty() && ws.filter_prod.is_empty() {
             vec!["*".to_string()]
@@ -5507,44 +5523,20 @@ fn run_workspace_target(
         include_workspace_root: ws.include_workspace_root,
         ..Default::default()
     };
-    let member_dirs: Vec<PathBuf> = members.iter().map(|m| m.dir.clone()).collect();
-    // A directory selector resolves from the project the run started in,
-    // as pnpm's does, not from a subdirectory of it.
-    let prefix = if project.root.starts_with(ws_root) {
-        project.root.as_path()
-    } else {
-        cwd.as_path()
-    };
-    let selected = aube_workspace::selector::select_workspace_projects(
-        ws_root,
-        &member_dirs,
-        &filter,
-        aube_workspace::SelectOptions {
-            prefix,
-            root: aube_workspace::RootSelection::AutoExclude,
-        },
-    )
-    .map_err(|e| anyhow::anyhow!("invalid --filter selector: {e}"))?;
-    let selected_dirs: std::collections::HashSet<&Path> =
-        selected.iter().map(|pkg| pkg.dir.as_path()).collect();
-    let matched_set: std::collections::HashSet<usize> = members
-        .iter()
-        .enumerate()
-        .filter(|(_, m)| selected_dirs.contains(m.dir.as_path()))
-        .map(|(idx, _)| idx)
-        .collect();
+    let selection = aube::commands::select_workspace(ws_root, &member_dirs, &filter, "run")
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
 
     // How many workspace projects there are, for pnpm's "Scope:" header. The
-    // workspace root counts too; it is in `members` exactly when `root_idx` is
-    // set, and otherwise (no readable root manifest) is added here.
-    let total_projects = members.len() + usize::from(root_idx.is_none());
+    // workspace root counts too, one without a `package.json` included.
+    let total_projects = selection.projects().len()
+        + usize::from(selection.projects().iter().all(|p| p.dir != ws_root));
 
     // Zero-match handling, as pnpm 12: a filter that selects nothing is an
     // exit-0 no-op reporting the scope and `No projects matched the filters
     // in "<dir>"`, since CI runs selectors like `...[origin/main]` that are
     // empty on many commits. `--fail-if-no-match` makes it an error carrying
     // the same notice.
-    if matched_set.is_empty() {
+    if selection.selected().is_empty() {
         let notice = format!(
             "No projects matched the filters in \"{}\"",
             ws_root.display()
@@ -5564,7 +5556,7 @@ fn run_workspace_target(
     // run touches out of the total. Suppressed for a single selected project
     // (pnpm prints nothing then), and reads "all N" when every project is
     // selected.
-    let selected = matched_set.len();
+    let selected = selection.selected().len();
     if selected > 1 {
         if selected == total_projects {
             eprintln!("Scope: all {total_projects} workspace projects");
@@ -5573,20 +5565,11 @@ fn run_workspace_target(
         }
     }
 
-    // Build dependency graph for topological chunking.
-    let name_to_idx: rustc_hash::FxHashMap<&str, usize> = members
-        .iter()
-        .enumerate()
-        .map(|(i, p)| (p.name.as_str(), i))
-        .collect();
-    let dep_graph = nub_core::workspace::filter::build_dep_graph(&members, &name_to_idx);
-
-    // Compute chunks.
     let mut chunks = if ws.sort && !ws.parallel {
-        nub_core::workspace::filter::topological_chunks(&matched_set, &dep_graph)
+        selection.waves()
     } else {
         // --no-sort or --parallel: one big chunk with everything.
-        vec![matched_set.into_iter().collect()]
+        vec![selection.selected().iter().copied().collect()]
     };
 
     if ws.reverse {
@@ -5599,9 +5582,10 @@ fn run_workspace_target(
     // the one containing <pkg>, then trim that chunk to <pkg> + the rest of its
     // wave. Restart-after-CI-failure: the predecessors already succeeded.
     if let Some(ref resume_pkg) = ws.resume_from {
-        let resume_idx = members
+        let resume_idx = selection
+            .projects()
             .iter()
-            .position(|m| m.name == *resume_pkg)
+            .position(|p| p.name.as_deref() == Some(resume_pkg))
             .ok_or_else(|| {
                 anyhow::anyhow!("--resume-from: no workspace package named \"{resume_pkg}\"")
             })?;
@@ -5622,6 +5606,8 @@ fn run_workspace_target(
         }
     }
 
+    let members = read_members(selection.projects(), &chunks, ws_root)?;
+
     // After the zero-match return and `--resume-from`: a run of nothing leaves a
     // stale tree alone, as pnpm's does, where the freshness gate could reinstall
     // it. The members walked are the ones that will execute — a member without
@@ -5631,7 +5617,7 @@ fn run_workspace_target(
     let targets: Vec<nub_core::workspace::detect::Project> = chunks
         .iter()
         .flatten()
-        .map(|&idx| &members[idx])
+        .map(|idx| &members[idx])
         .filter(|m| match &target {
             WorkspaceTarget::Script(script, _) => {
                 nub_core::workspace::scripts::resolve_script(&m.manifest, script).is_some()
@@ -5656,7 +5642,7 @@ fn run_workspace_target(
             .and_then(|n| if n > 0 { Some(n as usize) } else { None })
             .unwrap_or(usize::MAX)
     } else {
-        nub_core::workspace::filter::resolve_workspace_concurrency(ws.workspace_concurrency)
+        nub_core::workspace::resolve_workspace_concurrency(ws.workspace_concurrency)
     };
 
     // Output discipline. `--aggregate-output` is also the CI / non-TTY default
@@ -5685,17 +5671,9 @@ fn run_workspace_target(
     let mut ran_count = 0usize;
     let bail = ws.bail;
 
-    // Share the discovered members read-only across all chunks/workers via a
-    // single refcount bump, instead of structurally cloning every chunk member
-    // into every worker (`num_workers × chunk_len` clones of a
-    // `WorkspacePackage`, whose `manifest` is a 10–50 KB `serde_json::Value`).
-    // Built ONCE here, above the chunk loop: topological chunking produces
-    // MANY chunks, so constructing it inside the loop would deep-clone the
-    // whole member set per chunk (`O(num_chunks × members.len())`). Both run
-    // paths index it by the global member index — the sequential branch
-    // directly (`&members[idx]`), each concurrent worker via an `Arc::clone`.
-    let members: std::sync::Arc<[nub_core::workspace::filter::WorkspacePackage]> =
-        std::sync::Arc::from(members.as_slice());
+    // Shared read-only by every chunk and worker: a member's manifest runs to
+    // tens of kilobytes, so none of them takes a copy.
+    let members = std::sync::Arc::new(members);
 
     for chunk in &chunks {
         if bail && total_failed > 0 {
@@ -5719,7 +5697,7 @@ fn run_workspace_target(
                     exec: &exec,
                     aggregate,
                 };
-                match run_one_member(target, &members[idx], ws_root, &leaf) {
+                match run_one_member(target, &members[&idx], ws_root, &leaf) {
                     MemberOutcome::Ran(0) => ran_count += 1,
                     MemberOutcome::Ran(_) => {
                         ran_count += 1;
@@ -5773,7 +5751,7 @@ fn run_workspace_target(
                         if bail && failed.load(AtomicOrdering::Relaxed) > 0 {
                             continue;
                         }
-                        let Some(member) = members.get(work_idx) else {
+                        let Some(member) = members.get(&work_idx) else {
                             continue;
                         };
                         let leaf = MemberLeaf {
@@ -5945,7 +5923,7 @@ enum MemberOutcome {
 ///     with inherited stdio.
 fn run_one_member(
     target: WorkspaceTarget,
-    member: &nub_core::workspace::filter::WorkspacePackage,
+    member: &WorkspaceMember,
     ws_root: &Path,
     leaf: &MemberLeaf,
 ) -> MemberOutcome {
@@ -5975,7 +5953,7 @@ fn run_one_member(
 fn run_one_workspace_script(
     script: &str,
     args: &[String],
-    member: &nub_core::workspace::filter::WorkspacePackage,
+    member: &WorkspaceMember,
     ws_root: &Path,
     leaf: &MemberLeaf,
 ) -> MemberOutcome {
@@ -6065,7 +6043,7 @@ fn run_one_workspace_script(
 fn run_one_workspace_bin(
     bin: &str,
     args: &[String],
-    member: &nub_core::workspace::filter::WorkspacePackage,
+    member: &WorkspaceMember,
     leaf: &MemberLeaf,
 ) -> i32 {
     let Some(bin_path) = nub_core::workspace::scripts::find_bin(bin, &member.dir) else {

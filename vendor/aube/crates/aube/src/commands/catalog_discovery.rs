@@ -151,10 +151,17 @@ pub(crate) fn discover_catalogs(project_root: &std::path::Path) -> miette::Resul
     // (4): workspace yaml catalogs, highest precedence. Loaded from the
     // walk-up directory when present, else from `project_root`.
     let yaml_dir = workspace_yaml_dir.as_deref().unwrap_or(project_root);
-    let (ws_config, _raw) = aube_manifest::workspace::load_both(yaml_dir)
+    let catalog = aube_manifest::workspace::load_key(yaml_dir, "catalog")
         .into_diagnostic()
         .wrap_err("failed to load workspace config")?;
-    merge_catalog_source(&mut out, &ws_config.catalog, &ws_config.catalogs);
+    let catalogs = aube_manifest::workspace::load_key(yaml_dir, "catalogs")
+        .into_diagnostic()
+        .wrap_err("failed to load workspace config")?;
+    merge_catalog_source(
+        &mut out,
+        &catalog.unwrap_or_default(),
+        &catalogs.unwrap_or_default(),
+    );
 
     out.retain(|_, v| !v.is_empty());
     Ok(out)

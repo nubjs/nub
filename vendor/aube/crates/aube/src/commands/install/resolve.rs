@@ -1666,44 +1666,6 @@ fn stored_manifest(
     Some(aube_resolver::LocalManifest::from_package_json(manifest))
 }
 
-pub(super) fn apply_lockfile_graph_platform_rules(
-    graph: LockfileGraph,
-    kind: LockfileKind,
-    project_dir: &Path,
-    manifest: &aube_manifest::PackageJson,
-    ws_config: &aube_manifest::workspace::WorkspaceConfig,
-    settings_ctx: &aube_settings::ResolveCtx<'_>,
-) -> miette::Result<LockfileGraph> {
-    resolve_lockfile_graph(graph, kind, project_dir, settings_ctx, |graph| {
-        drop_unsupported_optionals(graph, manifest, ws_config, settings_ctx);
-    })
-}
-
-/// Drop the optional deps that don't match the current platform (or are in
-/// `pnpm.ignoredOptionalDependencies`).
-///
-/// The resolver's inline filter never runs on the lockfile-happy path, so
-/// this pass, before any tarball is fetched, is what makes cross-platform
-/// lockfile installs work.
-pub(super) fn drop_unsupported_optionals(
-    graph: &mut LockfileGraph,
-    manifest: &aube_manifest::PackageJson,
-    ws_config: &aube_manifest::workspace::WorkspaceConfig,
-    settings_ctx: &aube_settings::ResolveCtx<'_>,
-) {
-    let (sup_os, sup_cpu, sup_libc) =
-        super::settings::effective_supported_architectures(manifest, ws_config, settings_ctx);
-    let supported_architectures = aube_resolver::SupportedArchitectures {
-        os: sup_os,
-        cpu: sup_cpu,
-        libc: sup_libc,
-        ..Default::default()
-    };
-    let ignored_optional_deps =
-        aube_manifest::effective_ignored_optional_dependencies(manifest, ws_config);
-    aube_resolver::platform::filter_graph(graph, &supported_architectures, &ignored_optional_deps);
-}
-
 /// The graph an install links, from the one its lockfile was read as:
 /// resolves the peers of a format that records no peer contexts. `filter`
 /// runs between the hoist and the peer-context pass.

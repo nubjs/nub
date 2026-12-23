@@ -16,7 +16,7 @@
 //! resolve. So it is backed by a `RwLock` and populated incrementally:
 //! [`update_engine_context`] mutates individual fields in place, while
 //! [`set_engine_context`] replaces the whole struct. [`engine_context`] returns
-//! a snapshot clone.
+//! a snapshot: later updates leave it as it was.
 //!
 //! **Default = upstream-neutral for every field.** Standalone aube (and any
 //! test) that never touches the context gets exactly upstream behavior:
@@ -27,7 +27,14 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
+
+/// See [`EngineContext::pending_node`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingNode {
+    /// `None` for a range: it names no one version until it is downloaded.
+    pub version: Option<String>,
+}
 
 /// Command-line platform selection, one entry per axis.
 ///
@@ -462,6 +469,12 @@ pub struct EngineContext {
     /// entry. `None` (default) keeps the PATH probe — upstream behavior.
     pub runtime_node_version: Option<String>,
 
+    /// The Node the project pins, while this machine doesn't have it yet.
+    /// `engines` are checked against it rather than against the Node on `PATH`,
+    /// which the project won't run on. `None` (default) when there is no such
+    /// pin.
+    pub pending_node: Option<PendingNode>,
+
     /// Replacement lifecycle `npm_config_user_agent` product token. `None`
     /// (default) falls back to the compile-time [`Embedder::user_agent`] —
     /// standalone aube reports `aube/<version>`. An embedder sets `Some` when
@@ -546,8 +559,7 @@ pub struct EngineContext {
     /// only affects freshly-resolved packages). Same shape as the replacement
     /// seam (`selector -> body`, npm/yarn camelCase bodies).
     ///
-    /// A function rather than the map: [`engine_context`] hands out a copy of
-    /// this struct at every read, and only a resolve needs the data.
+    /// A function rather than the map, so that only a resolve parses it.
     ///
     /// [`embedder_package_extensions`]: Self::embedder_package_extensions
     pub bundled_package_extensions: Option<fn() -> &'static BTreeMap<String, serde_json::Value>>,
@@ -636,6 +648,7 @@ impl Default for EngineContext {
             runtime_node_dir: None,
             runtime_node_bin: None,
             runtime_node_version: None,
+            pending_node: None,
             lifecycle_user_agent_product: None,
             npm_save_prefix_on_bare_exact: false,
             named_registries_enabled: false,
@@ -647,25 +660,27 @@ impl Default for EngineContext {
     }
 }
 
-static ACTIVE: OnceLock<RwLock<EngineContext>> = OnceLock::new();
+static ACTIVE: OnceLock<RwLock<Arc<EngineContext>>> = OnceLock::new();
 
-fn active() -> &'static RwLock<EngineContext> {
-    ACTIVE.get_or_init(|| RwLock::new(EngineContext::default()))
+fn active() -> &'static RwLock<Arc<EngineContext>> {
+    ACTIVE.get_or_init(Default::default)
 }
 
-/// A snapshot clone of the active engine context, or
-/// [`EngineContext::default`] when nothing was set. Never panics.
-pub fn engine_context() -> EngineContext {
+/// A snapshot of the active engine context, or [`EngineContext::default`] when
+/// nothing was set. Shared rather than copied, because one command reads it
+/// hundreds of times. Never panics.
+pub fn engine_context() -> Arc<EngineContext> {
     match active().read() {
-        Ok(guard) => guard.clone(),
-        Err(poisoned) => poisoned.into_inner().clone(),
+        Ok(guard) => Arc::clone(&guard),
+        Err(poisoned) => Arc::clone(&poisoned.into_inner()),
     }
 }
 
 /// Replace the whole engine context. Use when an embedder computes every field
 /// at once; prefer [`update_engine_context`] when populating fields across the
 /// different phases of a run.
-pub fn set_engine_context(context: EngineContext) {
+pub fn set_engine_context(context: impl Into<Arc<EngineContext>>) {
+    let context = context.into();
     match active().write() {
         Ok(mut guard) => *guard = context,
         Err(poisoned) => *poisoned.into_inner() = context,
@@ -677,8 +692,8 @@ pub fn set_engine_context(context: EngineContext) {
 /// embedder can populate one field per phase without clobbering the others.
 pub fn update_engine_context(f: impl FnOnce(&mut EngineContext)) {
     match active().write() {
-        Ok(mut guard) => f(&mut guard),
-        Err(poisoned) => f(&mut poisoned.into_inner()),
+        Ok(mut guard) => f(Arc::make_mut(&mut guard)),
+        Err(poisoned) => f(Arc::make_mut(&mut poisoned.into_inner())),
     }
 }
 
@@ -710,6 +725,7 @@ mod tests {
         assert_eq!(ctx.runtime_node_dir, None);
         assert_eq!(ctx.runtime_node_bin, None);
         assert_eq!(ctx.runtime_node_version, None);
+        assert_eq!(ctx.pending_node, None);
         assert_eq!(ctx.lifecycle_user_agent_product, None);
         assert!(!ctx.npm_save_prefix_on_bare_exact);
         assert!(!ctx.named_registries_enabled);

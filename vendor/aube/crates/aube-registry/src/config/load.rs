@@ -460,8 +460,8 @@ fn npmrc_cache_key(project_dir: &Path) -> NpmrcCacheKey {
         workspace_npmrc: ctx.workspace_npmrc,
         synthetic_npmrc_wins: ctx.synthetic_npmrc_wins,
         read_yarn_config: ctx.read_yarn_config,
-        synthetic_user_npmrc_entries: ctx.synthetic_user_npmrc_entries,
-        synthetic_project_npmrc_entries: ctx.synthetic_project_npmrc_entries,
+        synthetic_user_npmrc_entries: ctx.synthetic_user_npmrc_entries.clone(),
+        synthetic_project_npmrc_entries: ctx.synthetic_project_npmrc_entries.clone(),
         yarn_env_entries,
         bun_env_entries,
     }

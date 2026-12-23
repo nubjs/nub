@@ -151,6 +151,7 @@ pub(crate) use settings::resolve_minimum_release_age;
 pub(crate) use settings::{
     ResolverConfigInputs, configure_resolver, finalize_lockfile_graph, resolve_dependency_policy,
 };
+pub(crate) use settings::{declared_overrides, root_is_unlinked};
 pub(crate) use side_effects_cache::{
     SideEffectsCacheConfig, SideEffectsCacheLocation, build_ended, cached_builds,
     remove_cached_builds, side_effects_cache_root, unused_for,
@@ -683,33 +684,6 @@ fn apply_computed_integrities(
     filled
 }
 
-/// The `(supported architectures, ignoredOptionalDependencies)` pair for
-/// [`aube_resolver::platform::filter_graph`]. Shared by the GVS-prewarm
-/// materializer and the pre-link host-filter (below) so both trim the
-/// widened, cross-platform resolve graph to the SAME host-installable set.
-/// A mismatch would have the two phases hash one dep_path's subtree
-/// differently and split a shared-store singleton — see
-/// `run_gvs_prewarm_materializer`.
-fn prewarm_host_filter_inputs(
-    manifest: &aube_manifest::PackageJson,
-    ws_config: &aube_manifest::workspace::WorkspaceConfig,
-    settings_ctx: &aube_settings::ResolveCtx<'_>,
-) -> (
-    aube_resolver::SupportedArchitectures,
-    std::collections::BTreeSet<String>,
-) {
-    let (os, cpu, libc) =
-        settings::effective_supported_architectures(manifest, ws_config, settings_ctx);
-    let supported = aube_resolver::SupportedArchitectures {
-        os,
-        cpu,
-        libc,
-        ..Default::default()
-    };
-    let ignored = aube_manifest::effective_ignored_optional_dependencies(manifest, ws_config);
-    (supported, ignored)
-}
-
 pub async fn run(opts: InstallOptions) -> miette::Result<()> {
     let cwd = resolve_project_cwd(&opts)?;
     let lock = super::take_project_lock(&cwd)?;
@@ -1160,6 +1134,8 @@ async fn run_inner(
     };
     let write_kind =
         source_kind_before.unwrap_or_else(|| super::default_lockfile_kind(&settings_ctx));
+    let optional_filter =
+        settings::optional_filter(&manifest, &ws_config_shared, &settings_ctx, write_kind);
 
     // Hand any parseable lockfile to the resolver as `existing` so
     // unchanged specs reuse their already-pinned versions and only
@@ -1368,12 +1344,7 @@ async fn run_inner(
                     };
                     let mut linked =
                         selected_for_install(&cwd, &workspace_packages, graph, &opts, &scope)?;
-                    resolve::drop_unsupported_optionals(
-                        &mut linked,
-                        &manifest,
-                        &ws_config_shared,
-                        &settings_ctx,
-                    );
+                    aube_resolver::platform::filter_graph(&mut linked, &optional_filter);
                     Ok(linked)
                 },
                 read_manifest: &|path: &std::path::Path| {
@@ -1638,12 +1609,7 @@ async fn run_inner(
         install_selection: &|graph| {
             let mut linked =
                 selected_for_install(&cwd, &workspace_packages, graph, &opts, &link_scope)?;
-            resolve::drop_unsupported_optionals(
-                &mut linked,
-                &manifest,
-                &ws_config_shared,
-                &settings_ctx,
-            );
+            aube_resolver::platform::filter_graph(&mut linked, &optional_filter);
             Ok(linked)
         },
         read_manifest: &read_for_drift,
@@ -1712,6 +1678,7 @@ async fn run_inner(
     // unavailable must not leave state that lets the next (online) install
     // report "already up to date" without it.
     let mut offline_skipped_optional = false;
+    let mut optional_engines = BTreeMap::new();
     let advisory_vetting_owed = crate::state::read_state_advisory_vetting_owed(&cwd);
     let (graph, package_indices, cached_count, fetch_count) = match lockfile_result {
         Ok((mut graph, kind)) => {
@@ -1761,21 +1728,11 @@ async fn run_inner(
                 )
                 .await;
                 if opts.network_mode == aube_registry::NetworkMode::Offline {
-                    let (os, cpu, libc) = settings::effective_supported_architectures(
-                        &manifest,
-                        &ws_config_shared,
-                        &settings_ctx,
-                    );
                     offline_skipped_optional = resolve::drop_unavailable_optionals(
                         &mut graph,
                         &store,
                         &cwd,
-                        &aube_resolver::SupportedArchitectures {
-                            os,
-                            cpu,
-                            libc,
-                            ..Default::default()
-                        },
+                        &optional_filter.supported,
                     );
                 }
             }
@@ -1785,15 +1742,14 @@ async fn run_inner(
             // selection adds none; the fetch below then finds them all there.
             let mut prefetched = 0;
             let graph = loop {
-                let resolve_graph = |graph| {
-                    resolve::apply_lockfile_graph_platform_rules(
-                        graph,
-                        kind,
-                        &cwd,
-                        &manifest,
-                        &ws_config_shared,
-                        &settings_ctx,
-                    )
+                // The resolver's inline filter never runs on this path, so this
+                // one, before any tarball is fetched, is what makes a
+                // cross-platform lockfile installable.
+                let mut resolve_graph = |graph| {
+                    resolve::resolve_lockfile_graph(graph, kind, &cwd, &settings_ctx, |graph| {
+                        optional_engines =
+                            aube_resolver::platform::filter_graph(graph, &optional_filter);
+                    })
                 };
                 if missing.is_empty() {
                     break resolve_graph(graph)?;
@@ -1987,8 +1943,6 @@ async fn run_inner(
             let lock_strategy = resolve_link_strategy(&cwd, &settings_ctx, effective_gvs)?;
             let (lock_patches, lock_patch_hashes) =
                 crate::patches::load_patches_for_linker(&cwd, &graph)?;
-            let (lock_supported_architectures, lock_ignored_optional) =
-                prewarm_host_filter_inputs(&manifest, &ws_config_shared, &settings_ctx);
             let (lock_materialize_tx, lock_materialize_rx) = materialize_channel();
             let lock_materialize_graph = lock_install_graph.clone();
             // Hoisted out of the prewarm task (where it used to run
@@ -2009,8 +1963,7 @@ async fn run_inner(
                 node_version: lock_node_version,
                 build_policy: lock_build_policy,
                 default_trust_enabled,
-                supported_architectures: lock_supported_architectures.clone(),
-                ignored_optional_dependencies: lock_ignored_optional.clone(),
+                optional_filter: &optional_filter,
                 optional_peer_hoist: optional_peer_hoist.clone(),
             })
             .await?;
@@ -2025,8 +1978,7 @@ async fn run_inner(
                 use_global_virtual_store_override: prewarm_gvs_override,
                 virtual_store_plan: lock_virtual_store_plan.clone(),
                 virtual_store_dir: aube_dir.clone(),
-                supported_architectures: lock_supported_architectures,
-                ignored_optional_dependencies: lock_ignored_optional,
+                optional_filter: optional_filter.clone(),
                 optional_peer_hoist: optional_peer_hoist.clone(),
             };
             let lock_materialize_handle = spawn_gvs_prewarm_unless_reset_pending(
@@ -2280,31 +2232,19 @@ async fn run_inner(
                     .collect();
             let fetch_git_shallow_hosts = resolve_git_shallow_hosts(&settings_ctx);
             let fetch_deploy_all_files = aube_settings::resolved::deploy_all_files(&settings_ctx);
-            // Host-side platform filter for the streaming fetch. The
+            // Host-side filter for the streaming fetch. The
             // resolver widens its graph filter for aube-lock.yaml so
             // the committed lockfile carries native optionals for every
             // common platform, but that widening mustn't make us
             // download every foreign-platform tarball up front — most
             // of them will disappear when `filter_graph` trims optional
-            // edges below, and only a vanishingly rare broken-package
-            // shape (required dep with platform constraints) actually
-            // needs the fetch. A post-resolve catch-up pass picks up
-            // those stragglers from the finalized graph; here we just
-            // defer. `filter_graph` keys off the same narrow manifest
-            // set, so a deferred package that survives the trim is
-            // exactly one the catch-up must fetch.
-            let (fetch_sup_os, fetch_sup_cpu, fetch_sup_libc) =
-                settings::effective_supported_architectures(
-                    &manifest,
-                    &ws_config_shared,
-                    &settings_ctx,
-                );
-            let fetch_supported_arch = aube_resolver::SupportedArchitectures {
-                os: fetch_sup_os,
-                cpu: fetch_sup_cpu,
-                libc: fetch_sup_libc,
-                ..Default::default()
-            };
+            // edges below, and only a required dep that doesn't fit the
+            // host actually needs the fetch. A post-resolve catch-up
+            // pass picks up those stragglers from the finalized graph;
+            // here we just defer. `filter_graph` takes the same filter,
+            // so a deferred package that survives the trim is exactly
+            // one the catch-up must fetch.
+            let fetch_filter = optional_filter.clone();
             // Under `--prod` / `--dev` / `--no-optional` the resolver still
             // walks every dependency set (the lockfile records them all), but
             // which packages survive the selection is only known once it
@@ -2436,21 +2376,16 @@ async fn run_inner(
                         }
                     }
 
-                    // Defer platform-mismatched packages to the
+                    // Defer packages that don't fit this host to the
                     // post-filter_graph catch-up pass: almost all of
                     // them are optional natives that `filter_graph` is
                     // about to drop, so fetching up front would just
                     // waste bandwidth. That includes URL-tarball
                     // natives (`@next/swc-*` from a preview build),
                     // which carry their manifest's platform arrays.
-                    if !aube_resolver::is_supported(
-                        &pkg.os,
-                        &pkg.cpu,
-                        &pkg.libc,
-                        &fetch_supported_arch,
-                    ) {
+                    if !fetch_filter.fits(&pkg.os, &pkg.cpu, &pkg.libc, &pkg.engines) {
                         tracing::debug!(
-                            "deferring tarball fetch for {}@{}: platform mismatch (catch-up will cover survivors)",
+                            "deferring tarball fetch for {}@{}: platform or engine mismatch (catch-up will cover survivors)",
                             pkg.name,
                             pkg.version
                         );
@@ -3000,8 +2935,6 @@ async fn run_inner(
             let materialize_strategy = resolve_link_strategy(&cwd, &settings_ctx, effective_gvs)?;
             let (materialize_patches, materialize_patch_hashes) =
                 crate::patches::load_patches_for_linker(&cwd, &graph)?;
-            let (prewarm_supported_architectures, prewarm_ignored_optional) =
-                prewarm_host_filter_inputs(&manifest, &ws_config_shared, &settings_ctx);
             // Shared with the catch-up fetch below, which needs it to
             // classify already-linked packages the same way the linker
             // will.
@@ -3016,8 +2949,7 @@ async fn run_inner(
                 node_version: node_version_for_prewarm.clone(),
                 build_policy: build_policy_for_prewarm.clone(),
                 default_trust_enabled,
-                supported_architectures: prewarm_supported_architectures.clone(),
-                ignored_optional_dependencies: prewarm_ignored_optional.clone(),
+                optional_filter: &optional_filter,
                 optional_peer_hoist: optional_peer_hoist.clone(),
             })
             .await?;
@@ -3032,8 +2964,7 @@ async fn run_inner(
                 use_global_virtual_store_override: prewarm_gvs_override,
                 virtual_store_plan: materialize_virtual_store_plan.clone(),
                 virtual_store_dir: aube_dir.clone(),
-                supported_architectures: prewarm_supported_architectures,
-                ignored_optional_dependencies: prewarm_ignored_optional,
+                optional_filter: optional_filter.clone(),
                 optional_peer_hoist: optional_peer_hoist.clone(),
             };
             aube_util::diag::instant(
@@ -3261,16 +3192,10 @@ async fn run_inner(
             // filter pass the lockfile-happy branch above runs against a
             // parsed lockfile. A no-op when the manifest didn't trigger
             // widening (graph was already host-only).
-            // Same host-filter inputs the GVS prewarm applied to its graph
-            // clone, so the prewarm and link phases hash and materialize the
-            // identical host-only graph (`prewarm_host_filter_inputs`).
-            let (install_supported_architectures, install_ignored_optional) =
-                prewarm_host_filter_inputs(&manifest, &ws_config_shared, &settings_ctx);
-            aube_resolver::platform::filter_graph(
-                &mut graph,
-                &install_supported_architectures,
-                &install_ignored_optional,
-            );
+            // The filter the GVS prewarm applied to its graph clone, so the
+            // prewarm and link phases hash and materialize the identical
+            // host-only graph.
+            optional_engines = aube_resolver::platform::filter_graph(&mut graph, &optional_filter);
 
             // Reconcile the progress denominator and the running
             // estimated-download total. The streaming pass bumped
@@ -3317,23 +3242,23 @@ async fn run_inner(
             }
 
             // Catch-up fetch: the streaming coordinator deferred
-            // platform-mismatched registry tarballs on the assumption
+            // mismatched registry tarballs on the assumption
             // `filter_graph` would drop them. Anything still in
             // `graph.packages` without a store index is a survivor
             // (i.e. reached via a non-optional edge) and needs its
             // tarball before the linker runs. In practice this set is
             // usually empty: platform-constrained packages are almost
             // always `optionalDependencies`, and `filter_graph` culls
-            // those. The rare non-empty case is a broken package that
-            // declares `os`/`cpu` without marking itself optional — we
-            // still install it with a warning, matching pnpm's
-            // `packageIsInstallable` behavior.
+            // those. What is left is a required package whose `engines`
+            // or `os`/`cpu` this host doesn't meet — we still install it
+            // with a warning, matching pnpm's `packageIsInstallable`
+            // behavior.
             let missing_packages: BTreeMap<String, aube_lockfile::LockedPackage> = graph
                 .packages
                 .iter()
-                // Scope to what the streaming platform-skip above can
-                // have deferred: registry tarballs, and local sources
-                // whose platform arrays fail the host check (a required
+                // Scope to what the streaming skip above can have
+                // deferred: registry tarballs, and local sources whose
+                // own manifest fails the host check (a required
                 // native `filter_graph` kept). Every other local source
                 // already ran its `import_local_source` + `inc_reused`
                 // up front; link-only deps legitimately leave no
@@ -3344,12 +3269,7 @@ async fn run_inner(
                     !indices.contains_key(*dep_path)
                         && !skipped_by_selection(dep_path, pkg)
                         && (pkg.local_source.is_none()
-                            || !aube_resolver::is_supported(
-                                &pkg.os,
-                                &pkg.cpu,
-                                &pkg.libc,
-                                &install_supported_architectures,
-                            ))
+                            || !optional_filter.fits(&pkg.os, &pkg.cpu, &pkg.libc, &pkg.engines))
                 })
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
@@ -3711,6 +3631,9 @@ async fn run_inner(
             &relinked_importers,
         ),
         local_drift_accepted,
+        optional_engines: (optional_filter.node_version.is_some()
+            || !write_kind.skips_optional_by_engine())
+        .then_some(optional_engines),
         // A check that could not run, over picks no vetting was inherited for.
         advisory_vetting_owed: osv_verdict == AdvisoryVerdict::Owed && !lockfile_vetted,
         dep_selection: opts.dep_selection,

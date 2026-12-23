@@ -454,8 +454,15 @@ pub(super) fn resolve_side_effects_cache(ctx: &aube_settings::ResolveCtx<'_>) ->
     aube_settings::resolved::side_effects_cache(ctx)
 }
 
-pub(super) fn resolve_side_effects_cache_readonly(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
-    aube_settings::resolved::side_effects_cache_readonly(ctx)
+/// Resolve `sideEffectsCacheReadonly`, which pnpm 12 also spells
+/// `sideEffectsCache: { write: false }`.
+pub(crate) fn resolve_side_effects_cache_readonly(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
+    let write = ctx
+        .workspace_yaml
+        .get("sideEffectsCache")
+        .and_then(|cache| cache.get("write"))
+        .and_then(yaml_serde::Value::as_bool);
+    write == Some(false) || aube_settings::resolved::side_effects_cache_readonly(ctx)
 }
 
 /// Resolve `strictPeerDependencies` from `.npmrc` / workspace yaml.
@@ -662,7 +669,9 @@ pub(crate) fn effective_supported_architectures(
     extend_field(&mut cpu, "cpu");
     extend_field(&mut libc, "libc");
 
-    let cli = aube_util::engine_context().cli_supported_architectures;
+    let cli = aube_util::engine_context()
+        .cli_supported_architectures
+        .clone();
     if let Some(v) = cli.os {
         os = v;
     }
@@ -673,6 +682,34 @@ pub(crate) fn effective_supported_architectures(
         libc = v;
     }
     (os, cpu, libc)
+}
+
+/// Which optional dependencies this host leaves out of a project whose lockfile
+/// is `kind`. Everything that trims a graph to what an install links takes its
+/// filter from here.
+pub(crate) fn optional_filter(
+    manifest: &aube_manifest::PackageJson,
+    ws_config: &aube_manifest::workspace::WorkspaceConfig,
+    ctx: &aube_settings::ResolveCtx<'_>,
+    kind: aube_lockfile::LockfileKind,
+) -> aube_resolver::OptionalFilter {
+    let (os, cpu, libc) = effective_supported_architectures(manifest, ws_config, ctx);
+    aube_resolver::OptionalFilter {
+        supported: aube_resolver::SupportedArchitectures {
+            os,
+            cpu,
+            libc,
+            ..Default::default()
+        },
+        ignored: aube_manifest::effective_ignored_optional_dependencies(manifest, ws_config),
+        node_version: kind
+            .skips_optional_by_engine()
+            .then(|| {
+                let node_version = aube_settings::resolved::node_version(ctx);
+                crate::engines::effective_node_version(node_version.as_deref())
+            })
+            .flatten(),
+    }
 }
 
 /// Stamp pnpm's `packageExtensionsChecksum` / `pnpmfileChecksum` onto
@@ -827,6 +864,17 @@ fn merge_string_map_setting(
     if let Some(value) = object_setting_from_env(setting, ctx.env) {
         out.extend(json_string_map(value));
     }
+}
+
+/// The overrides of the project at the workspace root, from every place that sets
+/// them, `$` references as written.
+pub(crate) fn declared_overrides(
+    ctx: &aube_settings::ResolveCtx<'_>,
+    manifest: &aube_manifest::PackageJson,
+) -> OverrideMap {
+    let mut overrides = manifest.overrides_map();
+    merge_string_map_setting(ctx, "overrides", &mut overrides);
+    overrides
 }
 
 fn deprecated_dollar_override_refs(overrides: &OverrideMap) -> Vec<(&str, &str)> {
@@ -1225,16 +1273,21 @@ pub(super) fn plain_range_links(
     }
 }
 
+/// Whether a plain range on the root project's name asks for the published package.
+/// pnpm's `linkWorkspacePackages` links the root like any other project.
+pub(crate) fn root_is_unlinked(settings_ctx: &aube_settings::ResolveCtx<'_>) -> bool {
+    use aube_settings::resolved::{LinkWorkspacePackages, link_workspace_packages};
+    link_workspace_packages(settings_ctx) == LinkWorkspacePackages::False
+}
+
 /// The workspace root for `Resolver::with_unlinked_workspace_root`, from the project
-/// at `cwd` and its `manifest`. pnpm's `linkWorkspacePackages` links the root like any
-/// other project.
+/// at `cwd` and its `manifest`.
 fn unlinked_workspace_root(
     cwd: &std::path::Path,
     manifest: &aube_manifest::PackageJson,
     settings_ctx: &aube_settings::ResolveCtx<'_>,
 ) -> Option<String> {
-    use aube_settings::resolved::{LinkWorkspacePackages, link_workspace_packages};
-    if link_workspace_packages(settings_ctx) != LinkWorkspacePackages::False {
+    if !root_is_unlinked(settings_ctx) {
         return None;
     }
     match crate::dirs::find_workspace_root(cwd) {
@@ -1319,8 +1372,7 @@ pub(crate) fn configure_resolver(
             ..Default::default()
         }
     };
-    let mut effective_overrides = manifest.overrides_map();
-    merge_string_map_setting(settings_ctx, "overrides", &mut effective_overrides);
+    let mut effective_overrides = declared_overrides(settings_ctx, manifest);
     for (key, dep) in deprecated_dollar_override_refs(&effective_overrides) {
         tracing::warn!(
             code = aube_codes::warnings::WARN_AUBE_OVERRIDE_DOLLAR_REF_DEPRECATED,

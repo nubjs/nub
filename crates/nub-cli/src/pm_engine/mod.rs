@@ -2191,6 +2191,8 @@ fn lifecycle_node_anchor(cwd: &Path) -> PathBuf {
 /// re-entrant / broken install); the resolved Node *version* is published to the
 /// engine either way. Called once per command from [`engine_session`].
 fn apply_lifecycle_augmentation(cwd: &Path, detached: bool) -> Result<()> {
+    use nub_core::node::discovery::DiscoveryError;
+    use nub_core::node::version::VersionPin;
     if LIFECYCLE_NODE_FROM_PATH.load(std::sync::atomic::Ordering::Relaxed) {
         return apply_lifecycle_path_node(cwd);
     }
@@ -2207,9 +2209,26 @@ fn apply_lifecycle_augmentation(cwd: &Path, detached: bool) -> Result<()> {
     // two majors silently share one store entry. Deliberately left unset when
     // discovery FAILS: build scripts then fall back to a bare `node`, so the
     // PATH probe is the honest answer and a fabricated version would not be.
-    if let Ok(node) = &discovered {
-        let version = node.version.to_string();
-        aube_util::update_engine_context(|c| c.runtime_node_version = Some(version));
+    // A pin that isn't downloaded yet is still what the project will run on, so
+    // the `engines` checks take that.
+    match &discovered {
+        Ok(node) => {
+            let version = node.version.to_string();
+            aube_util::update_engine_context(|c| {
+                c.runtime_node_version = Some(version);
+                c.pending_node = None;
+            });
+        }
+        Err(DiscoveryError::PinnedNotFound { pin, .. }) => {
+            let version = match pin.parse() {
+                Ok(VersionPin::Exact(version)) => Some(version.to_string()),
+                _ => None,
+            };
+            aube_util::update_engine_context(|c| {
+                c.pending_node = Some(aube_util::PendingNode { version });
+            });
+        }
+        Err(_) => {}
     }
     let Ok(nub_binary) = nub_core::node::spawn::current_nub_binary() else {
         return Ok(());

@@ -41,7 +41,7 @@ pub use peer_context::{
     hoist_auto_installed_peers, hoist_missing_peers, peer_pass_for_import,
     remove_auto_installed_peers, resolve_lockfile_peers,
 };
-pub use platform::{SupportedArchitectures, is_supported};
+pub use platform::{OptionalFilter, SupportedArchitectures, is_supported};
 pub use primer::{
     PruneStats as PrimerPruneStats, popular_package_names, popular_package_names_are_ranked,
     prune_cache as prune_primer_cache,

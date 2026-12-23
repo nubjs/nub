@@ -278,7 +278,7 @@ impl SourceIndex {
                 context.read_bun_config,
             ),
             ci: aube_util::env::is_ci(),
-            project_config: context.project_config_settings,
+            project_config: context.project_config_settings.clone(),
         }
     }
 
@@ -989,7 +989,7 @@ mod tests {
     /// than failing — one real failure would spray unrelated ones and bury which
     /// test actually broke.
     struct EngineGuard {
-        context: aube_util::EngineContext,
+        context: std::sync::Arc<aube_util::EngineContext>,
         _lock: std::sync::MutexGuard<'static, ()>,
     }
 

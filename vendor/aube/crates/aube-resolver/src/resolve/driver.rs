@@ -34,7 +34,7 @@ use crate::semver_util::{
     AgeGateCause, PickResult, Regime, classify_regime, pick_version, range_resolves_via_dist_tag,
     sparse_pick_needs_refetch, version_satisfies,
 };
-use crate::workspace_spec::workspace_range_binds;
+use crate::workspace_spec::range_binds_member;
 use crate::{
     Error, ExoticSubdepDetails, FxHashMap, FxHashSet, ResolutionMode, ResolveTask, ResolvedPackage,
     Resolver, WorkspacePkgNotFoundDetails, WorkspaceVersionMismatchDetails, error,
@@ -2078,6 +2078,7 @@ impl<'a> ResolveDriver<'a> {
                     os: version_meta.os.iter().cloned().collect(),
                     cpu: version_meta.cpu.iter().cloned().collect(),
                     libc: version_meta.libc.iter().cloned().collect(),
+                    engines: version_meta.engines.clone(),
                     deprecated: deprecated_msg.clone(),
                     unpacked_size: version_meta.dist.as_ref().and_then(|d| d.unpacked_size),
                     pending,
@@ -2831,6 +2832,7 @@ impl<'a> ResolveDriver<'a> {
                         os,
                         cpu,
                         libc,
+                        engines: BTreeMap::new(),
                         deprecated: None,
                         unpacked_size: None,
                         pending,
@@ -3073,17 +3075,30 @@ impl<'a> ResolveDriver<'a> {
                     Some((_, range)) => range,
                     None => spec,
                 };
+                let spec = if self.resolver.override_selection.names_the_member(&spec)
+                    && self.workspace_packages.contains_key(&task.name)
+                {
+                    "workspace:*".to_string()
+                } else {
+                    spec
+                };
                 tracing::trace!("override: {}@{} -> {}", task.name, task.range, spec);
                 // pnpm records the override-applied specifier for direct
                 // importer dependencies, catalog expansion included.
+                let from_root = self.resolver.override_selection.starts_at_root(&spec);
                 if task.is_root {
-                    task.lockfile_override_specifier =
-                        Some(importer_specifier(&spec, &task.importer));
+                    task.lockfile_override_specifier = Some(if from_root {
+                        importer_specifier(&spec, &task.importer)
+                    } else {
+                        spec.clone()
+                    });
                 }
                 // Overrides are declared at the project root, so a substituted
-                // `link:`/`file:` path is project-root-relative — mark the task so
-                // the local-source branch anchors it correctly.
-                task.range_from_override = is_non_registry_specifier(&spec);
+                // `link:`, `file:` or `workspace:` path is project-root-relative —
+                // mark the task so the local-source branch anchors it correctly.
+                task.range_from_override = from_root
+                    && (is_non_registry_specifier(&spec)
+                        || matches!(parse_workspace_spec(&spec), Some(WorkspaceSpec::Path(_))));
                 task.range = spec;
             }
             None => {
@@ -3237,9 +3252,10 @@ impl<'a> ResolveDriver<'a> {
     /// own manifest, not just the root's). A `workspace:` spec inside a
     /// fetched package is a publish bug — pnpm rewrites the protocol away
     /// on publish — and the path it would produce has no importer to
-    /// anchor against, so those keep failing the way they already did.
+    /// anchor against, so those keep failing the way they already did. The
+    /// path of an override starts at the project root instead.
     fn rewrite_workspace_alias(&self, task: &mut ResolveTask) -> Result<(), Error> {
-        if !task.is_root {
+        if !task.is_root && !task.range_from_override {
             return Ok(());
         }
         let (target, range) = match parse_workspace_spec(&task.range) {
@@ -3257,7 +3273,7 @@ impl<'a> ResolveDriver<'a> {
         let Some(ws_version) = self.workspace_packages.get(target) else {
             return Err(self.workspace_pkg_not_found(task, target));
         };
-        if !workspace_range_binds(ws_version, range) {
+        if !range_binds_member(ws_version, range, true) {
             return Err(Error::WorkspaceVersionMismatch(Box::new(
                 WorkspaceVersionMismatchDetails {
                     dep_name: task.name.clone(),
@@ -3321,20 +3337,23 @@ impl<'a> ResolveDriver<'a> {
     /// [`Resolver::with_unlinked_workspace_root`](crate::Resolver::with_unlinked_workspace_root)).
     /// Returns true when the task was wired to the local workspace copy.
     fn try_workspace_link(&mut self, task: &ResolveTask) -> bool {
+        // `"ui": "npm:other@1"` asks for `other`, whichever member its key names.
+        if task
+            .real_name
+            .as_ref()
+            .is_some_and(|real| *real != task.name)
+        {
+            return false;
+        }
         let Some(ws_version) = self.workspace_packages.get(&task.name) else {
             return false;
         };
         let matches = match task.range.strip_prefix("workspace:") {
-            // The range part carries pnpm's sigils, an ordinary semver
-            // range, or a bun/yarn member DIRECTORY. `workspace_range_binds`
-            // owns all three so the plain form here and the alias form in
-            // `rewrite_workspace_alias` cannot drift.
-            //
             // An aliased tail (`workspace:pkg2@*`) never reaches this arm:
             // `rewrite_workspace_alias` runs first and has already turned
             // it into a `link:`, which is what lets the alias target
             // outrank a dependency key that happens to name a member too.
-            Some(rest) => workspace_range_binds(ws_version, rest),
+            Some(rest) => range_binds_member(ws_version, rest, true),
             // `link:`/`portal:` whose name is a workspace member is a
             // workspace link, not an untrusted exotic dep. pnpm records
             // a peer satisfied by a workspace member this way (e.g.
@@ -3346,12 +3365,7 @@ impl<'a> ResolveDriver<'a> {
             // `handle_local_source_task` and the exotic-subdep guard.
             None if task.range.starts_with("link:") || task.range.starts_with("portal:") => true,
             None if self.resolver.unlinked_workspace_root.as_ref() == Some(&task.name) => false,
-            // Bare semver paths. Special-case `*`/`""` so a workspace
-            // with a placeholder version like `0.0.0-0` (common in
-            // changesets-managed repos) still links instead of falling
-            // through to the registry.
-            None if task.range.is_empty() || task.range == "*" => true,
-            None => version_satisfies(ws_version, &task.range),
+            None => range_binds_member(ws_version, &task.range, false),
         };
         if !matches {
             return false;
@@ -3528,6 +3542,7 @@ impl<'a> ResolveDriver<'a> {
                         os: locked_pkg.os.clone(),
                         cpu: locked_pkg.cpu.clone(),
                         libc: locked_pkg.libc.clone(),
+                        engines: locked_pkg.engines.clone(),
                         // Lockfile reuse skips the packument fetch, so
                         // we have no deprecation message to forward
                         // here. `aube deprecations` re-queries

@@ -1039,8 +1039,8 @@ impl PackageJson {
         // Embedder seam: when a tool has computed a scoped override source
         // (e.g. only the active PM's native field), use it verbatim and skip
         // the per-source walk below. Default `None` ⇒ upstream behavior.
-        if let Some(scoped) = aube_util::engine_context().embedder_overrides {
-            return scoped;
+        if let Some(scoped) = &aube_util::engine_context().embedder_overrides {
+            return scoped.clone();
         }
         let mut out = OverrideMap::new();
 
@@ -1126,8 +1126,8 @@ impl PackageJson {
         // applies per active PM (e.g. honoring the top-level home only under
         // its own identity) supplies the pre-scoped map; use it verbatim and
         // skip the per-source walk below. Default `None` ⇒ upstream behavior.
-        if let Some(scoped) = aube_util::engine_context().embedder_package_extensions {
-            return scoped;
+        if let Some(scoped) = &aube_util::engine_context().embedder_package_extensions {
+            return scoped.clone();
         }
         let mut out = BTreeMap::new();
         for value in self.package_extension_values() {

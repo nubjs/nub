@@ -18,7 +18,12 @@
 //!
 //! This module stays intentionally small: no reading of config, no
 //! serde, just the matcher and host detection. Configuration lives on
-//! the `Resolver`, which calls [`is_supported`] during filtering.
+//! the `Resolver`, which calls [`is_supported`] during filtering, and on
+//! [`OptionalFilter`], which trims a finished graph to what this host installs.
+
+use crate::FxHashSet;
+use aube_lockfile::{DepType, LockedPackage, LockfileGraph, resolve_dep_edge};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// User-declared override for the host triple used when filtering
 /// optional dependencies. Missing arrays fall back to the host; the
@@ -229,107 +234,150 @@ pub fn is_supported(
     false
 }
 
-/// Remove optional dependencies that fail the platform check or appear in the
-/// ignore list from a parsed `LockfileGraph`, then garbage-collect any packages
-/// that become unreachable from the surviving importers.
+/// Which optional dependencies an install leaves out of `node_modules`. The
+/// lockfile records them all the same, for the hosts that can run them.
 ///
-/// Used by the install-from-lockfile path, where the resolver's inline
-/// filter never runs: the lockfile carries os/cpu/libc per package so
-/// aube can re-check on every platform without reparsing packuments.
-///
-/// Root and transitive optional edges are inspected directly. Any package that
-/// becomes unreachable after optional-edge pruning is removed by the GC pass.
-pub fn filter_graph(
-    graph: &mut aube_lockfile::LockfileGraph,
-    supported: &SupportedArchitectures,
-    ignored: &std::collections::BTreeSet<String>,
-) {
-    use crate::FxHashSet;
-    use aube_lockfile::DepType;
+/// Every pass over one install's graph takes the same filter: a shared-store
+/// entry is named for the packages under it, so two passes that disagree on
+/// one optional package would store its dependents twice.
+#[derive(Debug, Clone, Default)]
+pub struct OptionalFilter {
+    pub supported: SupportedArchitectures,
+    /// `ignoredOptionalDependencies`.
+    pub ignored: BTreeSet<String>,
+    /// The Node a package's `engines.node` has to admit, or `None` not to ask.
+    pub node_version: Option<String>,
+}
 
-    let is_mismatched =
-        |pkg: &aube_lockfile::LockedPackage| !is_supported(&pkg.os, &pkg.cpu, &pkg.libc, supported);
-
-    // 1. Drop root optional deps by name or by platform.
-    for deps in graph.importers.values_mut() {
-        deps.retain(|dep| {
-            if dep.dep_type != DepType::Optional {
-                return true;
-            }
-            if ignored.contains(&dep.name) {
-                return false;
-            }
-            !matches!(graph.packages.get(&dep.dep_path), Some(pkg) if is_mismatched(pkg))
-        });
+impl OptionalFilter {
+    /// Whether a package can run here, by its own manifest.
+    pub fn fits(
+        &self,
+        os: &[String],
+        cpu: &[String],
+        libc: &[String],
+        engines: &BTreeMap<String, String>,
+    ) -> bool {
+        is_supported(os, cpu, libc, &self.supported)
+            && self.node_answer(engines).is_none_or(|(_, met)| met)
     }
 
-    // 2. Drop transitive optional deps by name or platform. The pnpm parser
-    // mirrors active optional edges into `dependencies`, so remove that edge
-    // whenever the optional edge is filtered.
-    let package_keys: FxHashSet<String> = graph.packages.keys().cloned().collect();
-    let mismatched_packages: FxHashSet<String> = graph
-        .packages
-        .iter()
-        .filter(|(_, pkg)| is_mismatched(pkg))
-        .map(|(dep_path, _)| dep_path.clone())
-        .collect();
-    for pkg in graph.packages.values_mut() {
-        let mut removed = Vec::new();
-        pkg.optional_dependencies.retain(|name, tail| {
-            // Resolve through every reader convention (incl. the
-            // git/remote-tarball `name@url+<hash>` form) so a
-            // platform-mismatched optional git/tarball child is actually
-            // pruned here rather than surviving until the GC pass below.
-            let child_is_mismatched =
-                match aube_lockfile::resolve_dep_edge(name, tail, |k| package_keys.contains(k)) {
-                    Some(child_key) => mismatched_packages.contains(&child_key),
-                    None => false,
-                };
-            let keep = !ignored.contains(name) && !child_is_mismatched;
-            if !keep {
-                removed.push(name.clone());
-            }
-            keep
-        });
-        for name in removed {
-            pkg.dependencies.remove(&name);
-        }
+    fn fits_package(&self, pkg: &LockedPackage) -> bool {
+        self.fits(&pkg.os, &pkg.cpu, &pkg.libc, &pkg.engines)
     }
 
-    // 2b. Sever `bundleDependencies` edges. A bundled dep ships *inside*
-    //     its parent's tarball along with that dep's entire closure, so
-    //     it is materialized from the parent's extracted tree — never
-    //     fetched or linked as a standalone node (this is exactly what
-    //     npm records `inBundle` for). But npm's lockfile still
-    //     enumerates the bundled subtree with live `dependencies` edges,
-    //     so without cutting the parent→bundle edge the GC walk below
-    //     keeps the whole closure and the fetch/link path promotes it to
-    //     first-class nodes: redundant standalone copies online, and a
-    //     fatal `--offline` miss on any bundled child not in cache.
-    //     Cutting the edge per the parent's own `bundled_dependencies`
-    //     is context-correct (a legitimate non-bundled consumer of the
-    //     same name keeps its edge) and lets the GC prune the now-
-    //     unreachable closure — the same shape as the optional-edge
-    //     pruning above. The fresh-resolve path already skips these via
-    //     the packument's `bundledDependencies`; this is its frozen-
-    //     restore counterpart. (v1 lockfiles carry no parent-level
-    //     `bundleDependencies`; the npm reader reconstructs it from the
-    //     nested `bundled:true` children so this edge cut fires there
-    //     too.)
+    /// The Node range a package asks for, and whether the Node here meets it.
+    fn node_answer<'a>(&self, engines: &'a BTreeMap<String, String>) -> Option<(&'a str, bool)> {
+        let range = engines.get("node")?;
+        let node = self.node_version.as_deref()?;
+        Some((range, aube_semver::meets_engine(node, range)))
+    }
+}
+
+/// Drop the optional dependencies `filter` leaves out, and everything only
+/// they needed.
+///
+/// A package that doesn't fit is installed anyway once an installed package
+/// requires it, and every link to it then stays, as in pnpm 11 and 12. npm
+/// would sooner drop the whole optional branch the requirement sits in.
+///
+/// Returns every `engines.node` range an optional dependency was checked
+/// against, and whether the Node met it. A Node that answers one of them
+/// differently installs another tree.
+pub fn filter_graph(graph: &mut LockfileGraph, filter: &OptionalFilter) -> BTreeMap<String, bool> {
+    // A bundled dependency ships inside its parent's tarball with its whole
+    // closure, so it is never fetched or linked on its own. npm's lockfile
+    // lists that closure with live edges all the same, and following them
+    // would install a second copy, or fail offline for want of one. Cutting
+    // the edge at the parent that bundles it leaves another package's own
+    // dependency on the same name alone. (A v1 lockfile has no
+    // `bundleDependencies`; the npm reader rebuilds it from the nested
+    // `bundled: true` entries.)
     for pkg in graph.packages.values_mut() {
-        if pkg.bundled_dependencies.is_empty() {
-            continue;
-        }
-        let bundled = pkg.bundled_dependencies.clone();
-        for name in &bundled {
+        for name in &pkg.bundled_dependencies {
             pkg.dependencies.remove(name);
             pkg.optional_dependencies.remove(name);
         }
     }
 
-    // 3. Garbage-collect unreachable packages by walking from the
-    //    surviving roots.
+    let installed = installed_packages(graph, filter);
+    let mut answers = BTreeMap::new();
+    let mut leaves_out = |name: &str, key: &str| {
+        if filter.ignored.contains(name) {
+            return true;
+        }
+        let Some(pkg) = graph.packages.get(key) else {
+            return false;
+        };
+        if is_supported(&pkg.os, &pkg.cpu, &pkg.libc, &filter.supported)
+            && let Some((range, met)) = filter.node_answer(&pkg.engines)
+        {
+            answers.insert(range.to_string(), met);
+        }
+        !installed.contains(key)
+    };
+    for deps in graph.importers.values_mut() {
+        deps.retain(|dep| {
+            dep.dep_type != DepType::Optional || !leaves_out(&dep.name, &dep.dep_path)
+        });
+    }
+    let mut dropped: Vec<(String, String)> = Vec::new();
+    for key in &installed {
+        for (name, tail) in &graph.packages[key].optional_dependencies {
+            let child = resolve_dep_edge(name, tail, |k| graph.packages.contains_key(k));
+            if leaves_out(name, child.as_deref().unwrap_or_default()) {
+                dropped.push((key.clone(), name.clone()));
+            }
+        }
+    }
+    // The readers mirror an optional edge into `dependencies`.
+    for (key, name) in dropped {
+        if let Some(pkg) = graph.packages.get_mut(&key) {
+            pkg.optional_dependencies.remove(&name);
+            pkg.dependencies.remove(&name);
+        }
+    }
+
     graph.retain_reached();
+    answers
+}
+
+/// Every package reached from an importer, where an optional edge reaches only
+/// a package that fits and a required one reaches any.
+fn installed_packages(graph: &LockfileGraph, filter: &OptionalFilter) -> FxHashSet<String> {
+    let mut installed = FxHashSet::default();
+    let mut reached: Vec<(String, bool)> = graph
+        .importers
+        .values()
+        .flatten()
+        .filter(|dep| dep.dep_type != DepType::Optional || !filter.ignored.contains(&dep.name))
+        .map(|dep| (dep.dep_path.clone(), dep.dep_type == DepType::Optional))
+        .collect();
+    while let Some((key, optional)) = reached.pop() {
+        let Some(pkg) = graph.packages.get(&key) else {
+            continue;
+        };
+        if installed.contains(&key) || (optional && !filter.fits_package(pkg)) {
+            continue;
+        }
+        let required = pkg
+            .dependencies
+            .iter()
+            .filter(|(name, _)| !pkg.optional_dependencies.contains_key(*name))
+            .map(|edge| (edge, false));
+        let optional = pkg
+            .optional_dependencies
+            .iter()
+            .filter(|(name, _)| !filter.ignored.contains(*name))
+            .map(|edge| (edge, true));
+        for ((name, tail), optional) in required.chain(optional) {
+            if let Some(child) = resolve_dep_edge(name, tail, |k| graph.packages.contains_key(k)) {
+                reached.push((child, optional));
+            }
+        }
+        installed.insert(key);
+    }
+    installed
 }
 
 /// Set each package's `optional` flag the way pnpm marks the
@@ -368,9 +416,6 @@ pub fn mark_optional_packages(graph: &mut aube_lockfile::LockfileGraph) {
 pub fn optional_only_packages(
     graph: &aube_lockfile::LockfileGraph,
 ) -> aube_util::collections::FxSet<String> {
-    use crate::FxHashSet;
-    use aube_lockfile::DepType;
-
     let mut required: FxHashSet<String> = FxHashSet::default();
     let mut stack: Vec<String> = Vec::new();
     for deps in graph.importers.values() {
@@ -425,8 +470,7 @@ pub fn optional_only_packages(
 /// Runs on the final, peer-contextualized graph (after `apply_peer_contexts`
 /// and the dedupe passes) so dep-path tails carry their peer suffixes.
 pub fn mark_transitive_peer_dependencies(graph: &mut aube_lockfile::LockfileGraph) {
-    use crate::{FxHashMap, FxHashSet};
-    use std::collections::BTreeSet;
+    use crate::FxHashMap;
 
     // Reverse edges (child dep_path -> the parents that depend on it) plus
     // each package's unresolved declared peers.
@@ -524,6 +568,13 @@ mod tests {
 
     fn s(xs: &[&str]) -> Vec<String> {
         xs.iter().map(|x| (*x).to_string()).collect()
+    }
+
+    fn on(supported: SupportedArchitectures) -> OptionalFilter {
+        OptionalFilter {
+            supported,
+            ..Default::default()
+        }
     }
 
     #[test]
@@ -662,7 +713,7 @@ mod tests {
             },
         );
 
-        filter_graph(&mut graph, &supported, &Default::default());
+        filter_graph(&mut graph, &on(supported));
 
         let host = graph.packages.get("host@1.0.0").unwrap();
         assert!(host.dependencies.contains_key("native-darwin"));
@@ -712,7 +763,7 @@ mod tests {
             },
         );
 
-        filter_graph(&mut graph, &supported, &Default::default());
+        filter_graph(&mut graph, &on(supported));
 
         assert!(graph.packages.contains_key("native-darwin@1.0.0"));
     }
@@ -957,7 +1008,7 @@ mod tests {
             libc: s(&["glibc"]),
             ..Default::default()
         };
-        filter_graph(&mut graph, &supported, &Default::default());
+        filter_graph(&mut graph, &on(supported));
 
         assert!(graph.packages.contains_key(&host_dep_path));
         assert!(!graph.packages.contains_key("native-win@1.0.0"));
@@ -995,7 +1046,7 @@ mod tests {
             cpu: s(&["x64"]),
             ..Default::default()
         };
-        filter_graph(&mut graph, &linux, &Default::default());
+        filter_graph(&mut graph, &on(linux));
         assert!(!graph.packages.contains_key("fsevents@2.3.3"));
         assert!(
             !graph.packages[consumer_key]
@@ -1102,6 +1153,98 @@ snapshots:
         );
     }
 
+    /// What pnpm 11.29.1 and 12.30.1 linked for each project, on a Node outside
+    /// `old`'s range and a host outside `foreign`'s `os`.
+    #[test]
+    fn an_optional_dependency_that_does_not_fit_is_left_out_unless_required() {
+        let cases: [(&[&str], &[&str], &[&str]); 9] = [
+            (&["old"], &[], &[]),
+            (&["old"], &["leaf"], &["leaf"]),
+            (&["garbage"], &[], &[]),
+            (&["foreign"], &[], &[]),
+            (&[], &["hasopt"], &["hasopt"]),
+            // Required by a package that is installed, optional itself or not.
+            (&["hasreq"], &[], &["hasreq", "leaf", "old"]),
+            (&["old"], &["hasreq"], &["hasreq", "leaf", "old"]),
+            (
+                &[],
+                &["hasopt", "hasreq"],
+                &["hasopt", "hasreq", "leaf", "old"],
+            ),
+            (
+                &["foreign"],
+                &["needsforeign"],
+                &["foreign", "leaf", "needsforeign"],
+            ),
+        ];
+        for (optional, required, installed) in cases {
+            let mut graph = LockfileGraph::default();
+            let roots = [
+                (optional, DepType::Optional),
+                (required, DepType::Production),
+            ];
+            let roots = roots
+                .iter()
+                .flat_map(|(names, kind)| names.iter().map(|name| dep(name, *kind)));
+            graph.importers.insert(".".to_string(), roots.collect());
+            graph.packages.extend([
+                pkg("leaf", &[], &[]),
+                pkg("old", &["leaf"], &[]),
+                pkg("garbage", &[], &[]),
+                pkg("foreign", &["leaf"], &[]),
+                pkg("hasopt", &["old"], &["old"]),
+                pkg("hasreq", &["old"], &[]),
+                pkg("needsforeign", &["foreign"], &[]),
+            ]);
+            for (name, range) in [("old", "<10"), ("garbage", "not a range")] {
+                let pkg = graph.packages.get_mut(&format!("{name}@1.0.0")).unwrap();
+                pkg.engines.insert("node".to_string(), range.to_string());
+            }
+            graph.packages.get_mut("foreign@1.0.0").unwrap().os = s(&["none"]).into();
+            graph.retain_reached();
+
+            let everything = graph.clone();
+            let filter = OptionalFilter {
+                node_version: Some("26.8.1".to_string()),
+                ..Default::default()
+            };
+            let answers = filter_graph(&mut graph, &filter);
+            let names: Vec<&str> = graph.packages.values().map(|p| p.name.as_str()).collect();
+            assert_eq!(
+                names, installed,
+                "optional {optional:?}, required {required:?}"
+            );
+            // Every link to a package that stays, stays.
+            for name in optional {
+                assert_eq!(
+                    graph.importers["."].iter().any(|dep| dep.name == *name),
+                    installed.contains(name),
+                    "the project's own link to {name}"
+                );
+            }
+            if let Some(hasopt) = graph.packages.get("hasopt@1.0.0") {
+                assert_eq!(
+                    hasopt.dependencies.contains_key("old"),
+                    installed.contains(&"old")
+                );
+            }
+            let left_out = |name: &str| {
+                everything.packages.contains_key(&format!("{name}@1.0.0"))
+                    && !installed.contains(&name)
+            };
+            for (name, range) in [("old", "<10"), ("garbage", "not a range")] {
+                if left_out(name) {
+                    assert_eq!(answers.get(range), Some(&false), "{name} was left out");
+                }
+            }
+
+            // Without a Node to check against, only the platform decides.
+            let mut unchecked = everything.clone();
+            assert!(filter_graph(&mut unchecked, &OptionalFilter::default()).is_empty());
+            assert!(!left_out("old") || unchecked.packages.contains_key("old@1.0.0"));
+        }
+    }
+
     /// `bundleDependencies` are transitive: the parent's tarball ships
     /// the bundled dep AND its whole closure, so on the frozen-restore
     /// path the parent→bundle edge must be cut and the now-unreachable
@@ -1125,11 +1268,7 @@ snapshots:
             pkg("plain", &[], &[]),
         ]);
 
-        filter_graph(
-            &mut graph,
-            &SupportedArchitectures::default(),
-            &Default::default(),
-        );
+        filter_graph(&mut graph, &OptionalFilter::default());
 
         let host = &graph.packages[&host_key];
         assert!(
@@ -1174,11 +1313,7 @@ snapshots:
             pkg("gyp", &[], &[]),
         ]);
 
-        filter_graph(
-            &mut graph,
-            &SupportedArchitectures::default(),
-            &Default::default(),
-        );
+        filter_graph(&mut graph, &OptionalFilter::default());
 
         assert!(
             !graph.packages[&host_key].dependencies.contains_key("gyp"),
@@ -1338,7 +1473,7 @@ snapshots:
 
         let prewarm_widened = compute_graph_hashes(&widened, &|_| false, None);
         let mut filtered = widened.clone();
-        filter_graph(&mut filtered, &host, &Default::default());
+        filter_graph(&mut filtered, &on(host.clone()));
         let link = compute_graph_hashes(&filtered, &|_| false, None);
 
         assert!(

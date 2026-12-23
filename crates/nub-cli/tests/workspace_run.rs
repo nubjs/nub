@@ -395,6 +395,97 @@ fn a_stray_pnpm_workspace_yaml_leaves_an_npm_workspace_selection_alone() {
     );
 }
 
+/// A workspace of `(dir, manifest fields)` members, each with a `who` script
+/// that prints its directory's name.
+fn members_workspace(tag: &str, root_fields: &str, members: &[(&str, &str)]) -> PathBuf {
+    let root = tmp_workspace(tag).join("root");
+    write(
+        &root.join("package.json"),
+        &format!(r#"{{"name":"root","version":"1.0.0","private":true{root_fields}}}"#),
+    );
+    for (dir, fields) in members {
+        let name = dir.rsplit('/').next().unwrap();
+        write(
+            &root.join(dir).join("package.json"),
+            &format!(
+                r#"{{"name":"{name}","version":"1.0.0","scripts":{{"who":"echo RAN:{name}"}}{fields}}}"#
+            ),
+        );
+    }
+    root
+}
+
+/// The members `nub run <args> who` ran in, one at a time, in order.
+fn ran(root: &Path, args: &[&str]) -> Vec<String> {
+    let args = [&["run"], args, &["--workspace-concurrency=1", "who"]].concat();
+    let (stdout, stderr, code) = run_nub(root, &args);
+    assert_eq!(code, 0, "{args:?}\n{stdout}{stderr}");
+    stdout
+        .lines()
+        .filter_map(|line| Some(line.split_once("RAN:")?.1.trim().to_string()))
+        .collect()
+}
+
+#[test]
+fn a_recursive_run_takes_projects_in_dependency_order() {
+    let root = members_workspace(
+        "order",
+        r#","workspaces":["packages/*"]"#,
+        &[
+            // Needs the cycle b <-> c, so it runs after both.
+            ("packages/a", r#","dependencies":{"b":"workspace:*"}"#),
+            ("packages/b", r#","dependencies":{"c":"workspace:*"}"#),
+            (
+                "packages/c",
+                r#","dependencies":{"b":"workspace:*"},"optionalDependencies":{"e":"workspace:*"}"#,
+            ),
+            // Named like a member, and not that member.
+            (
+                "packages/d",
+                r#","dependencies":{"f":"npm:left-pad@1.3.0"}"#,
+            ),
+            // A project may depend on itself.
+            ("packages/e", r#","devDependencies":{"e":"link:."}"#),
+            ("packages/f", r#","peerDependencies":{"e":"*"}"#),
+        ],
+    );
+    assert_eq!(ran(&root, &["-r"]), ["d", "e", "b", "c", "f", "a"]);
+    assert_eq!(
+        ran(&root, &["-r", "--no-sort"]),
+        ["a", "b", "c", "d", "e", "f"]
+    );
+    assert_eq!(ran(&root, &["--filter", "a..."]), ["e", "b", "c", "a"]);
+    assert_eq!(ran(&root, &["--filter", "...f"]), ["f"]);
+    // `a` waits for `e`, which it reaches only through projects not selected.
+    assert_eq!(ran(&root, &["--filter", "a", "--filter", "e"]), ["e", "a"]);
+}
+
+/// `run -r` runs in the members an install links, whatever pattern names them.
+#[test]
+fn a_recursive_run_finds_the_members_an_install_does() {
+    let members = [
+        ("packages/a", ""),
+        ("packages/test", ""),
+        (".config/lint", ""),
+        ("../sibling", ""),
+    ];
+    let npm = members_workspace(
+        "npm-members",
+        r#","workspaces":["packages//*","!**/test/**",".config/*","../sibling"]"#,
+        &members,
+    );
+    assert_eq!(ran(&npm, &["-r"]), ["lint", "a", "sibling"]);
+
+    // pnpm's own file wins over the field, read as the YAML it is.
+    let pnpm = members_workspace("pnpm-members", r#","workspaces":["packages/*"]"#, &members);
+    write(&pnpm.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n");
+    write(
+        &pnpm.join("pnpm-workspace.yaml"),
+        "\u{feff}\"packages\" :\n  - packages/@(a|b)\n  - .config/lint # last\n",
+    );
+    assert_eq!(ran(&pnpm, &["-r"]), ["lint", "a"]);
+}
+
 /// Every file under `dir`, with its bytes, not following symlinks: the
 /// installed tree, its state and stamps, the lockfile and the manifests.
 fn tree_snapshot(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {

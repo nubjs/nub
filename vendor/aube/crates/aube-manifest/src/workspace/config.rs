@@ -8,8 +8,10 @@
 
 use crate::UpdateConfig;
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
+use std::time::SystemTime;
 
 /// Workspace-config YAML filenames, in probe/write precedence order: this
 /// tool's branded YAML first (if it has one), then — when the engine context's
@@ -214,9 +216,10 @@ pub struct WorkspaceConfig {
     pub global_virtual_store_dir: Option<String>,
 
     // -- Lockfile Settings --
-    /// Whether to use a lockfile (default: true).
+    /// Whether to use a lockfile (default: true). pnpm 12 also takes a map of
+    /// what the lockfile records, which leaves it on.
     #[serde(default)]
-    pub lockfile: Option<bool>,
+    pub lockfile: Option<yaml_serde::Value>,
 
     /// Lockfile format written when the project has no lockfile yet
     /// (`aube` | `pnpm` | `npm` | `yarn` | `bun`, default `aube`).
@@ -480,11 +483,18 @@ pub struct WorkspaceConfig {
     #[serde(default, rename = "strictStoreIntegrity")]
     pub strict_store_integrity: Option<bool>,
 
-    /// Cache post-build side effects for dependency packages.
-    /// Accepted for pnpm-config parity but currently a no-op —
-    /// aube skips dep lifecycle scripts by default.
+    /// Cache post-build side effects for dependency packages: a bool, or
+    /// pnpm 12's map of `read`, `write`, `remote` and `exclude`.
     #[serde(default, rename = "sideEffectsCache")]
-    pub side_effects_cache: Option<bool>,
+    pub side_effects_cache: Option<yaml_serde::Value>,
+
+    /// Fail an install on an `engines.node` mismatch, and the Node to check
+    /// against instead of the running one.
+    /// Same typed/raw duality as `child_concurrency`.
+    #[serde(default, rename = "engineStrict")]
+    pub engine_strict: Option<bool>,
+    #[serde(default, rename = "nodeVersion")]
+    pub node_version: Option<String>,
 
     /// Fail an install that skipped unapproved dependency build scripts.
     /// Same typed/raw duality as `child_concurrency`.
@@ -766,14 +776,8 @@ impl WorkspaceConfig {
     /// Memoized per-process. `find_workspace_packages`, lockfile-dir
     /// resolution, catalog cleanup, jail-builds, and write-target
     /// picking all hit this 4-8× per command with the same cwd.
-    /// Matches the existing `RAW_CACHE` pattern for the raw map.
     pub fn load(project_dir: &Path) -> Result<Self, crate::Error> {
-        if let Some(hit) = typed_cache_lookup(project_dir) {
-            return Ok(hit);
-        }
-        let value = Self::load_uncached(project_dir)?;
-        typed_cache_insert(project_dir, value.clone());
-        Ok(value)
+        TYPED_CACHE.get_or_read(project_dir, || Self::load_uncached(project_dir))
     }
 
     fn load_uncached(project_dir: &Path) -> Result<Self, crate::Error> {
@@ -787,34 +791,68 @@ impl WorkspaceConfig {
     }
 }
 
-type TypedCacheMap = std::collections::HashMap<std::path::PathBuf, WorkspaceConfig>;
+/// What was read from each project's workspace yaml, for as long as that file
+/// stays as it was. A command can write the yaml after a setting was looked up
+/// in it (`nub pm use` creates one), so an answer that outlived the file would
+/// hide the members and catalogs just written.
+struct FileCache<T>(LazyLock<Mutex<FileCacheEntries<T>>>);
 
-static TYPED_CACHE: std::sync::OnceLock<std::sync::Mutex<TypedCacheMap>> =
-    std::sync::OnceLock::new();
+type FileCacheEntries<T> = HashMap<PathBuf, (Option<Stamp>, T)>;
 
-fn typed_cache_lookup(project_dir: &Path) -> Option<WorkspaceConfig> {
-    let cache = TYPED_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    cache.lock().ok()?.get(project_dir).cloned()
+/// Which file answered, its size and its last write; `None` for no file.
+type Stamp = (PathBuf, u64, Option<SystemTime>);
+
+static TYPED_CACHE: FileCache<WorkspaceConfig> = FileCache::new();
+static RAW_CACHE: FileCache<BTreeMap<String, yaml_serde::Value>> = FileCache::new();
+
+fn stamp(project_dir: &Path) -> Option<Stamp> {
+    workspace_yaml_names().iter().find_map(|name| {
+        let path = project_dir.join(name);
+        let meta = std::fs::metadata(&path).ok()?;
+        Some((path, meta.len(), meta.modified().ok()))
+    })
 }
 
-fn typed_cache_insert(project_dir: &Path, value: WorkspaceConfig) {
-    let cache = TYPED_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    if let Ok(mut map) = cache.lock() {
-        map.insert(project_dir.to_path_buf(), value);
+impl<T: Clone> FileCache<T> {
+    const fn new() -> Self {
+        Self(LazyLock::new(Default::default))
+    }
+
+    fn get_or_read(
+        &self,
+        project_dir: &Path,
+        read: impl FnOnce() -> Result<T, crate::Error>,
+    ) -> Result<T, crate::Error> {
+        // Taken before the read, so a write in between is seen next time.
+        let now = stamp(project_dir);
+        if let Ok(cache) = self.0.lock()
+            && let Some((then, value)) = cache.get(project_dir)
+            && *then == now
+        {
+            return Ok(value.clone());
+        }
+        let value = read()?;
+        self.insert(project_dir, now, value.clone());
+        Ok(value)
+    }
+
+    fn insert(&self, project_dir: &Path, stamp: Option<Stamp>, value: T) {
+        if let Ok(mut cache) = self.0.lock() {
+            cache.insert(project_dir.to_path_buf(), (stamp, value));
+        }
+    }
+
+    fn remove(&self, project_dir: &Path) {
+        if let Ok(mut cache) = self.0.lock() {
+            cache.remove(project_dir);
+        }
     }
 }
 
+/// For a writer that changes the yaml twice within one tick of the file clock.
 pub(super) fn invalidate_cache(project_dir: &Path) {
-    if let Some(cache) = TYPED_CACHE.get()
-        && let Ok(mut cache) = cache.lock()
-    {
-        cache.remove(project_dir);
-    }
-    if let Some(cache) = RAW_CACHE.get()
-        && let Ok(mut cache) = cache.lock()
-    {
-        cache.remove(project_dir);
-    }
+    TYPED_CACHE.remove(project_dir);
+    RAW_CACHE.remove(project_dir);
 }
 
 /// Load the workspace yaml as a raw top-level key/value map, without
@@ -827,44 +865,37 @@ pub(super) fn invalidate_cache(project_dir: &Path) {
 /// Returns an empty map if no file exists — same semantics as `load`.
 /// File-precedence rules match `load`: `aube-workspace.yaml` wins
 /// over `pnpm-workspace.yaml`.
-// Process-wide memoization for the raw workspace-yaml map. Hot-path
-// callers (`with_settings_ctx`, `aube_lock_filename`, `take_project_lock`,
-// and the install-path `load_both` caller) all hit this with the same
-// cwd. Same pattern as `aube_lockfile::aube_lock_filename`. Both
-// `load_raw` and `load_both` populate + read this cache so a later
-// `load_raw` after `load_both` doesn't re-read the file.
-type RawCacheMap =
-    std::collections::HashMap<std::path::PathBuf, BTreeMap<String, yaml_serde::Value>>;
-
-static RAW_CACHE: std::sync::OnceLock<std::sync::Mutex<RawCacheMap>> = std::sync::OnceLock::new();
-
-fn raw_cache_lookup(project_dir: &Path) -> Option<BTreeMap<String, yaml_serde::Value>> {
-    let cache = RAW_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    cache.lock().ok()?.get(project_dir).cloned()
-}
-
-fn raw_cache_insert(project_dir: &Path, value: BTreeMap<String, yaml_serde::Value>) {
-    let cache = RAW_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    if let Ok(mut map) = cache.lock() {
-        map.insert(project_dir.to_path_buf(), value);
-    }
-}
-
+///
+/// Memoized, because settings lookups all along a command ask for the same
+/// directory; [`load_both`] fills the same cache.
 pub fn load_raw(project_dir: &Path) -> Result<BTreeMap<String, yaml_serde::Value>, crate::Error> {
-    if let Some(hit) = raw_cache_lookup(project_dir) {
-        return Ok(hit);
-    }
-    let Some((path, content)) = find_and_read(project_dir)? else {
-        raw_cache_insert(project_dir, BTreeMap::new());
-        return Ok(BTreeMap::new());
+    RAW_CACHE.get_or_read(project_dir, || {
+        let Some((path, content)) = find_and_read(project_dir)? else {
+            return Ok(BTreeMap::new());
+        };
+        if content.trim().is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        crate::parse_yaml(&path, content)
+    })
+}
+
+/// One top-level key of the workspace yaml, `None` when it is absent or null.
+///
+/// A command that needs a key or two reads them here. [`WorkspaceConfig::load`]
+/// refuses the whole file over one setting in a shape this version does not
+/// know, which is right for an install and wrong for `run -r`.
+pub fn load_key<T: serde::de::DeserializeOwned>(
+    project_dir: &Path,
+    key: &str,
+) -> Result<Option<T>, crate::Error> {
+    let Some(value) = load_raw(project_dir)?.remove(key) else {
+        return Ok(None);
     };
-    if content.trim().is_empty() {
-        raw_cache_insert(project_dir, BTreeMap::new());
-        return Ok(BTreeMap::new());
-    }
-    let parsed: BTreeMap<String, yaml_serde::Value> = crate::parse_yaml(&path, content)?;
-    raw_cache_insert(project_dir, parsed.clone());
-    Ok(parsed)
+    yaml_serde::from_value(value).map_err(|e| {
+        let path = workspace_yaml_target(project_dir);
+        crate::Error::YamlParse(path, format!("{key}: {e}"))
+    })
 }
 
 /// Load the workspace yaml once and return both the typed
@@ -877,12 +908,13 @@ pub fn load_raw(project_dir: &Path) -> Result<BTreeMap<String, yaml_serde::Value
 pub fn load_both(
     project_dir: &Path,
 ) -> Result<(WorkspaceConfig, BTreeMap<String, yaml_serde::Value>), crate::Error> {
+    let now = stamp(project_dir);
     let Some((path, content)) = find_and_read(project_dir)? else {
-        raw_cache_insert(project_dir, BTreeMap::new());
+        RAW_CACHE.insert(project_dir, now, BTreeMap::new());
         return Ok((WorkspaceConfig::default(), BTreeMap::new()));
     };
     if content.trim().is_empty() {
-        raw_cache_insert(project_dir, BTreeMap::new());
+        RAW_CACHE.insert(project_dir, now, BTreeMap::new());
         return Ok((WorkspaceConfig::default(), BTreeMap::new()));
     }
     let value: yaml_serde::Value = crate::parse_yaml(&path, content.clone())?;
@@ -890,7 +922,7 @@ pub fn load_both(
         .map_err(|e| crate::Error::parse_yaml_err(&path, content.clone(), &e))?;
     let raw: BTreeMap<String, yaml_serde::Value> = yaml_serde::from_value(value)
         .map_err(|e| crate::Error::parse_yaml_err(&path, content, &e))?;
-    raw_cache_insert(project_dir, raw.clone());
+    RAW_CACHE.insert(project_dir, now, raw.clone());
     Ok((typed, raw))
 }
 

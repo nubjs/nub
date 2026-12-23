@@ -5752,6 +5752,52 @@ async fn a_peer_a_workspace_member_satisfies_links_to_the_member() {
     );
 }
 
+/// `"ui": "npm:other@^1.0.0"` asks the registry for `other`, though a member is
+/// called `ui` and its version meets the range.
+#[tokio::test]
+async fn an_alias_keyed_like_a_member_is_the_package_it_names() {
+    let client = Arc::new(aube_registry::client::RegistryClient::new(
+        "http://127.0.0.1:0",
+    ));
+    let mut resolver = Resolver::new(client);
+    resolver.cache.insert(
+        "other".to_string(),
+        make_packument("other", &["1.4.0"], "1.4.0"),
+    );
+    let member = |name: &str| PackageJson {
+        name: Some(name.to_string()),
+        version: Some("1.0.0".to_string()),
+        ..PackageJson::default()
+    };
+    let mut web = member("web");
+    web.dependencies
+        .insert("ui".to_string(), "npm:other@^1.0.0".to_string());
+
+    let graph = resolver
+        .resolve_workspace(
+            &[
+                (".".to_string(), PackageJson::default()),
+                ("packages/ui".to_string(), member("ui")),
+                ("packages/web".to_string(), web),
+            ],
+            None,
+            &std::collections::HashMap::from([
+                ("ui".to_string(), "1.0.0".to_string()),
+                ("web".to_string(), "1.0.0".to_string()),
+            ]),
+        )
+        .await
+        .expect("resolve failed");
+
+    let dep = &graph.importers["packages/web"][0];
+    let installed = graph
+        .packages
+        .get(&dep.dep_path)
+        .unwrap_or_else(|| panic!("{} is the member", dep.dep_path));
+    assert_eq!(installed.alias_of.as_deref(), Some("other"));
+    assert_eq!(installed.version, "1.4.0");
+}
+
 /// `packages/web` depends on `react` at `react_spec`, on `store` with a `react`
 /// peer, and on `uses-react` with an ordinary dependency on it. A member and the
 /// registry both have `react` at 18.2.0.
