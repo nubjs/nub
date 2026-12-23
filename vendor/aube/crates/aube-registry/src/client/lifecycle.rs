@@ -81,7 +81,15 @@ impl RegistryClient {
             network_mode: NetworkMode::Online,
             fetch_policy,
             named_routes: std::sync::RwLock::new(BTreeMap::new()),
+            named_registries: Vec::new(),
         }
+    }
+
+    /// The URLs of the project's `namedRegistries`, which can share a host with
+    /// the configured registry.
+    pub fn with_named_registries(mut self, urls: impl IntoIterator<Item = String>) -> Self {
+        self.named_registries = urls.into_iter().collect();
+        self
     }
 
     /// Return (and lazily insert) the per-name mutex from

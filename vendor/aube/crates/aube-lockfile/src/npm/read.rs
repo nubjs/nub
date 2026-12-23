@@ -1,4 +1,4 @@
-use crate::{DepType, DirectDep, Error, LocalSource, LockedPackage, LockfileGraph};
+use crate::{DepType, DirectDep, Error, LocalSource, LockedPackage, LockfileGraph, UnlinkedMember};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -13,11 +13,11 @@ use super::raw::{
 /// same way the yarn-classic reader recovers importers. The v2/v3 path
 /// ignores it.
 pub fn parse(path: &Path, manifest: &aube_manifest::PackageJson) -> Result<LockfileGraph, Error> {
-    parse_text(path, &crate::read_lockfile(path)?, manifest)
+    parse_str(path, &crate::read_lockfile(path)?, manifest)
 }
 
-/// Parse `content`, the text of the lockfile at `path`.
-pub(crate) fn parse_text(
+/// Parse `content`, which `path` names in errors.
+pub(crate) fn parse_str(
     path: &Path,
     content: &str,
     manifest: &aube_manifest::PackageJson,
@@ -53,9 +53,16 @@ pub(crate) fn parse_text(
     // segment) up front so the rest of the reader is climb-prefix-blind.
     normalize_install_path_prefixes(&mut raw);
 
+    let member_patterns = member_patterns(&raw, manifest);
+    let is_member = |target: &str| {
+        !member_patterns.is_empty()
+            && aube_workspace::matches_member_patterns(target, &member_patterns)
+    };
+
     let mut graph = LockfileGraph {
         importers: BTreeMap::new(),
         packages: BTreeMap::new(),
+        unlinked_members: link_members(&mut raw, is_member),
         ..Default::default()
     };
 
@@ -488,17 +495,6 @@ pub(crate) fn parse_text(
     // Recording both rows made the section check read the optional row as
     // `manifest section is devDependencies, lockfile section is
     // optionalDependencies` and refuse every frozen install.
-    let member_patterns: Vec<String> = raw
-        .packages
-        .get("")
-        .and_then(|root| root.workspaces.as_ref())
-        .or(manifest.workspaces.as_ref())
-        .map(|w| w.patterns().to_vec())
-        .unwrap_or_default();
-    let is_member = |target: &str| {
-        !member_patterns.is_empty()
-            && aube_workspace::matches_member_patterns(target, &member_patterns)
-    };
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut push_direct =
         |dep_name: &str, specifier: &str, dep_type: DepType, direct: &mut Vec<DirectDep>| {
@@ -517,21 +513,14 @@ pub(crate) fn parse_text(
     // The root's link to a member under the member's own name, which npm
     // installs whatever section declares it, `--omit=dev` included
     // (`aube_lockfile::declared_dependencies`). Another name linked to the
-    // member is an ordinary dependency. npm records a member's name in its
-    // entry only where it is not the directory's.
+    // member is an ordinary dependency.
     let links_a_member = |dep_name: &str| {
         raw.packages
             .get(&format!("node_modules/{dep_name}"))
             .filter(|entry| entry.link)
             .and_then(|entry| entry.resolved.as_deref())
             .filter(|target| !target.is_empty() && is_member(target))
-            .is_some_and(|target| {
-                let name = raw
-                    .packages
-                    .get(target)
-                    .and_then(|entry| entry.name.as_deref());
-                name.unwrap_or_else(|| target.rsplit('/').next().unwrap_or(target)) == dep_name
-            })
+            .is_some_and(|target| directory_name(target, raw.packages.get(target)) == dep_name)
     };
     for (dep_name, specifier) in root
         .dependencies
@@ -693,6 +682,109 @@ pub(crate) fn parse_text(
     Ok(graph)
 }
 
+/// [`LockfileGraph::unlinked_members`] of the npm lockfile at `path` alone.
+pub fn unlinked_members(path: &Path) -> Result<BTreeSet<UnlinkedMember>, Error> {
+    let mut raw: RawNpmLockfile = crate::parse_json(path, &crate::read_lockfile(path)?)?;
+    let patterns = member_patterns(&raw, &Default::default());
+    Ok(link_members(&mut raw, |path| {
+        aube_workspace::matches_member_patterns(path, &patterns)
+    }))
+}
+
+/// The patterns of the workspace's members, from the lockfile's own copy of them
+/// where it has one.
+fn member_patterns(raw: &RawNpmLockfile, manifest: &aube_manifest::PackageJson) -> Vec<String> {
+    raw.packages
+        .get("")
+        .and_then(|root| root.workspaces.as_ref())
+        .or(manifest.workspaces.as_ref())
+        .map(|workspaces| workspaces.patterns().to_vec())
+        .unwrap_or_default()
+}
+
+/// The package name of the directory at `path`, which npm records in its entry
+/// only where it isn't the directory's own.
+fn directory_name<'a>(path: &'a str, entry: Option<&'a RawNpmPackage>) -> &'a str {
+    entry
+        .and_then(|entry| entry.name.as_deref())
+        .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(path))
+}
+
+/// Turn the entries of [`LockfileGraph::unlinked_members`] into the links npm has
+/// there, and return them.
+///
+/// npm links every member at the root, whatever version is asked for there, and at
+/// any other place whose range the member meets. The entry can name a version that
+/// the member had before. That it has no `resolved` and no `integrity` isn't enough:
+/// npm leaves out both for a registry package too, when it writes the lockfile from
+/// an existing `node_modules`.
+fn link_members(
+    raw: &mut RawNpmLockfile,
+    is_member: impl Fn(&str) -> bool,
+) -> BTreeSet<UnlinkedMember> {
+    use crate::npm::layout::package_name_from_install_path;
+
+    let members: BTreeMap<&str, (&str, &str)> = raw
+        .packages
+        .iter()
+        .filter(|(path, entry)| {
+            !path.is_empty()
+                && !entry.link
+                && package_name_from_install_path(path).is_none()
+                && is_member(path)
+        })
+        .map(|(path, entry)| {
+            let version = entry.version.as_deref().unwrap_or("0.0.0");
+            (directory_name(path, Some(entry)), (path.as_str(), version))
+        })
+        .collect();
+    let member_at = |path: &str, entry: &RawNpmPackage| {
+        if entry.link || entry.in_bundle || entry.resolved.is_some() || entry.integrity.is_some() {
+            return None;
+        }
+        let name = package_name_from_install_path(path)?;
+        if entry.name.as_ref().is_some_and(|real| *real != name) {
+            return None;
+        }
+        let (dir, current) = *members.get(name.as_str())?;
+        let version = entry.version.clone()?;
+        let parent = path.strip_suffix(&format!("node_modules/{name}"))?;
+        let meets = || {
+            let parent = raw.packages.get(parent.trim_end_matches('/'))?;
+            let range = [
+                &parent.dependencies,
+                &parent.optional_dependencies,
+                &parent.dev_dependencies,
+                &parent.peer_dependencies,
+            ]
+            .into_iter()
+            .find_map(|declared| declared.get(&name))?;
+            Some(aube_semver::Range::parse(range)?.satisfies_str(current))
+        };
+        (parent.is_empty() || version == current || meets() == Some(true)).then(|| UnlinkedMember {
+            dir: dir.to_string(),
+            name,
+            version,
+        })
+    };
+    let found: Vec<(String, UnlinkedMember)> = raw
+        .packages
+        .iter()
+        .filter_map(|(path, entry)| Some((path.clone(), member_at(path, entry)?)))
+        .collect();
+    let mut linked = BTreeSet::new();
+    for (path, member) in found {
+        let link = RawNpmPackage {
+            link: true,
+            resolved: Some(member.dir.clone()),
+            ..Default::default()
+        };
+        raw.packages.insert(path, link);
+        linked.insert(member);
+    }
+    linked
+}
+
 /// The link targets of the `file:` dependencies the project declares, in the
 /// root entry and each target entry inside the project, which hold the
 /// declarations: what the link each one resolves to from its directory
@@ -714,7 +806,7 @@ fn file_dependency_targets(
             .chain(&entry.dev_dependencies)
             .chain(&entry.optional_dependencies)
         {
-            if !spec.starts_with("file:") {
+            if !spec.starts_with("file:") && !aube_util::pkg::is_path_spec(spec) {
                 continue;
             }
             if let Some(target) = crate::npm::layout::resolve_nested(dir, name, install_path_info)

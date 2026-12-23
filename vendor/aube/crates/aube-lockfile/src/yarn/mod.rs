@@ -66,11 +66,11 @@ pub use classic::write_classic;
 /// The manifest is needed to identify direct dependencies (yarn.lock has
 /// no notion of direct vs transitive).
 pub fn parse(path: &Path, manifest: &aube_manifest::PackageJson) -> Result<LockfileGraph, Error> {
-    parse_text(path, &crate::read_lockfile(path)?, manifest)
+    parse_str(path, &crate::read_lockfile(path)?, manifest)
 }
 
-/// Parse `content`, the text of the yarn.lock at `path`.
-pub(crate) fn parse_text(
+/// Parse `content`, which `path` names in errors.
+pub(crate) fn parse_str(
     path: &Path,
     content: &str,
     manifest: &aube_manifest::PackageJson,
@@ -301,6 +301,7 @@ fn is_path(range: &str) -> bool {
     ["file:", "link:", "portal:"]
         .iter()
         .any(|protocol| range.starts_with(protocol))
+        || aube_util::pkg::is_path_spec(range)
 }
 
 /// Every package the importers' declared dependencies reach, through any

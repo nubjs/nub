@@ -14,12 +14,12 @@ use std::path::Path;
 
 /// Parse a bun.lock file into a LockfileGraph.
 pub fn parse(path: &Path) -> Result<LockfileGraph, Error> {
-    parse_text(path, &crate::read_lockfile(path)?)
+    parse_str(path, crate::read_lockfile(path)?)
 }
 
-/// Parse `raw_content`, the text of the bun.lock at `path`.
-pub(crate) fn parse_text(path: &Path, raw_content: &str) -> Result<LockfileGraph, Error> {
-    let cleaned = strip_jsonc(raw_content);
+/// Parse `raw_content`, which `path` names in errors.
+pub(crate) fn parse_str(path: &Path, raw_content: String) -> Result<LockfileGraph, Error> {
+    let cleaned = strip_jsonc(&raw_content);
     // `strip_jsonc` preserves byte offsets, so a serde_json error on
     // `cleaned` points at the same byte in `raw_content`. Feed the
     // raw file into the `NamedSource` so miette renders the user's
@@ -28,7 +28,7 @@ pub(crate) fn parse_text(path: &Path, raw_content: &str) -> Result<LockfileGraph
 
     let raw: RawBunLockfile = match serde_json::from_str(&cleaned) {
         Ok(v) => v,
-        Err(e) => return Err(Error::parse_json_err(path, raw_content.to_string(), &e)),
+        Err(e) => return Err(Error::parse_json_err(path, raw_content, &e)),
     };
 
     // bun.lock's on-disk JSON shape is identical across v1 and v2: bun's

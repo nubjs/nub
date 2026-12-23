@@ -22,16 +22,23 @@ if [ "$(npm view "$name@$version" version 2>/dev/null)" = "$version" ]; then
   echo "✓ $name@$version already published — skipping"
   exit 0
 fi
-echo "→ staging $name@$version"
 out="$(mktemp)"
-if (cd "$dir" && npm stage publish --access public) >"$out" 2>&1; then
-  cat "$out"; rm -f "$out"; exit 0
-fi
-cat "$out"
-if grep -qiE 'already (been )?staged|staged version|E409|EPUBLISHCONFLICT|previously published' "$out"; then
-  echo "✓ $name@$version is already staged or published — the approval wait decides the rest"
-  rm -f "$out"; exit 0
-fi
-rm -f "$out"
+trap 'rm -f "$out"' EXIT
+for attempt in 1 2 3; do
+  echo "→ staging $name@$version"
+  if (cd "$dir" && npm stage publish --access public) >"$out" 2>&1; then
+    cat "$out"; exit 0
+  fi
+  cat "$out"
+  if grep -qiE 'already (been )?staged|staged version|E409|EPUBLISHCONFLICT|previously published' "$out"; then
+    echo "✓ $name@$version is already staged or published — the approval wait decides the rest"
+    exit 0
+  fi
+  # Signing the provenance fails before npm gets the package, so it is safe to repeat. Each attempt
+  # signs with a new key: a log entry that a timed-out attempt left behind can't collide with it.
+  grep -qE 'code (CA|TLOG|TSA)_[A-Z_]+_ERROR' "$out" && [ "$attempt" -lt 3 ] || break
+  echo "::warning::Sigstore did not sign $name@$version (attempt $attempt of 3) — trying again"
+  sleep "$((attempt * ${RETRY_SECONDS:-20}))"
+done
 echo "::error::staging $name@$version failed"
 exit 1

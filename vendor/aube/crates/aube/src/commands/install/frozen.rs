@@ -5,11 +5,14 @@ pub enum FrozenMode {
     Frozen,
     /// Use the lockfile when it's fresh, re-resolve when it's stale. Default outside CI.
     Prefer,
-    /// Always re-resolve, never trust the lockfile.
+    /// Always re-resolve, from a resolver that holds the existing lockfile:
+    /// a spec that still fits its locked version keeps it. A lockfile that
+    /// can't be read is left aside with a warning, and an entry without an
+    /// integrity gets one. `--no-frozen-lockfile`, `--force` and
+    /// `preferFrozenLockfile: false`, which upgrade nothing in pnpm either.
     No,
-    /// Re-resolve, but seed the resolver with the existing lockfile so
-    /// unchanged specs keep their pinned versions and only drifted
-    /// entries get re-resolved. Corresponds to `--fix-lockfile`.
+    /// Re-resolve as `No` does, but stop on a lockfile that can't be read
+    /// and leave its entries as they are. `--fix-lockfile`, `add`, `remove`.
     Fix,
 }
 

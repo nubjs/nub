@@ -202,10 +202,9 @@ async fn run_global_inner(
         registries.insert(scope.clone(), url.clone());
     }
 
-    // Re-enter the local add path inside the throwaway project. Global
-    // installs pin the exact resolved version — matches pnpm's
-    // `pnpm add -g` behavior (no `^` in the synthetic manifest) and
-    // keeps the cache key stable across re-adds.
+    // Re-enter the local add path inside the throwaway project. As with
+    // `pnpm add -g`, the resolved version is saved without the save prefix,
+    // so the synthetic manifest has a `^` only if the command had one.
     let inner = AddArgs {
         packages: packages.to_vec(),
         save_dev: false,
@@ -213,6 +212,7 @@ async fn run_global_inner(
         no_save_exact: false,
         global: false,
         save_optional: false,
+        save_prod: false,
         ignore_scripts,
         no_save: false,
         save_peer: false,
