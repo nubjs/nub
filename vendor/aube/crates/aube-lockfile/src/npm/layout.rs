@@ -139,11 +139,12 @@ pub(crate) fn segments_to_install_path(segs: &[String]) -> String {
 ///      `[...parent, child]`.
 ///   3. Cycles terminate because each segment-list is placed at most once.
 pub(crate) fn build_hoist_tree(
+    path: &Path,
     canonical: &BTreeMap<String, &LockedPackage>,
     roots: &[DirectDep],
     preferred_roots: Option<&BTreeMap<String, String>>,
-) -> BTreeMap<Vec<String>, String> {
-    build_linked_hoist_tree(canonical, roots, preferred_roots, None)
+) -> Result<BTreeMap<Vec<String>, String>, Error> {
+    build_linked_hoist_tree(path, canonical, roots, preferred_roots, None)
 }
 
 /// The folders of a tree that links them, as npm's does, where others copy them.
@@ -159,13 +160,19 @@ pub(crate) struct LinkedFolders {
     pub(crate) with_dependencies: BTreeMap<String, String>,
 }
 
-/// [`build_hoist_tree`] for a tree that links its folders.
+/// [`build_hoist_tree`] for a tree that links its folders, for the file at `path`.
+///
+/// Two versions that depend on each other in turn (`a@1` on `b@1`, that on `a@2`, on
+/// `b@2`, on `a@1`) would nest forever. A tree with links ends where a package comes up
+/// again below itself: that slot leads back to the one above ([`earlier_copy`]). One
+/// without them can't hold such packages.
 pub(crate) fn build_linked_hoist_tree(
+    path: &Path,
     canonical: &BTreeMap<String, &LockedPackage>,
     roots: &[DirectDep],
     preferred_roots: Option<&BTreeMap<String, String>>,
     folders: Option<&LinkedFolders>,
-) -> BTreeMap<Vec<String>, String> {
+) -> Result<BTreeMap<Vec<String>, String>, Error> {
     let mut placed: BTreeMap<Vec<String>, String> = BTreeMap::new();
     let mut queue: VecDeque<(Vec<String>, String)> = VecDeque::new();
 
@@ -226,6 +233,18 @@ pub(crate) fn build_linked_hoist_tree(
         let Some(pkg) = canonical.get(&parent_key).copied() else {
             continue;
         };
+        let above = (1..=parent_segs.len()).filter_map(|depth| placed.get(&parent_segs[..depth]));
+        let above: Vec<&str> = above.map(String::as_str).collect();
+        if folders.is_some() {
+            if above[..above.len().saturating_sub(1)].contains(&parent_key.as_str()) {
+                continue;
+            }
+        } else if let Some(cycle) = repeated_round(&above) {
+            return Err(Error::DependencyCycle {
+                path: path.to_path_buf(),
+                cycle: [cycle, &cycle[..1]].concat().join(" > "),
+            });
+        }
         let mut child_entries: Vec<(String, String)> = Vec::new();
         for (child_name, child_value) in &pkg.dependencies {
             if let Some(child_key) = canonical_child(canonical, child_name, child_value) {
@@ -278,7 +297,34 @@ pub(crate) fn build_linked_hoist_tree(
     for root_slot in &held {
         placed.remove(root_slot);
     }
-    placed
+    Ok(placed)
+}
+
+/// The packages at the end of `above`, each nested in the one before, that are there
+/// twice in a row. What each of them sees of the others is settled after one round, so
+/// the third would be the same, and every other after it.
+fn repeated_round<'a, 'k>(above: &'a [&'k str]) -> Option<&'a [&'k str]> {
+    (1..=above.len() / 2).find_map(|length| {
+        let (rest, last) = above.split_at(above.len() - length);
+        rest.ends_with(last).then_some(last)
+    })
+}
+
+/// The install path above `install_path` that holds the same package, `key`: npm writes
+/// a link to it instead of a further copy.
+pub(super) fn earlier_copy<'p>(
+    placed: &BTreeMap<String, String>,
+    install_path: &'p str,
+    key: &str,
+) -> Option<&'p str> {
+    let mut path = install_path;
+    while let Some((above, _)) = path.rsplit_once("/node_modules/") {
+        if placed.get(above).is_some_and(|held| held == key) {
+            return Some(above);
+        }
+        path = above;
+    }
+    None
 }
 
 /// Whether a package is a folder rather than something to fetch.

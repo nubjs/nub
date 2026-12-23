@@ -611,11 +611,12 @@ pub(crate) fn render(
         }
     }
     let tree = super::build_linked_hoist_tree(
+        path,
         &canonical,
         &root_tree_roots,
         Some(&preferred_roots),
         Some(&folders),
-    );
+    )?;
     // For the npm writer, re-key the tree by install_path strings.
     let mut placed: BTreeMap<String, String> = tree
         .into_iter()
@@ -872,11 +873,12 @@ pub(crate) fn render(
             })
             .collect();
         let workspace_tree = super::build_linked_hoist_tree(
+            path,
             &canonical,
             &workspace_tree_roots,
             None,
             Some(&LinkedFolders::default()),
-        );
+        )?;
         // Skip subtrees whose top-level segment is already hoisted to
         // `node_modules/<name>` at the same canonical version: Node's
         // upward `node_modules` walk from `<importer>/...` resolves to
@@ -952,6 +954,17 @@ pub(crate) fn render(
                 install_path.clone(),
                 WriteNpmPackage {
                     resolved: Some(path.to_string()),
+                    link: true,
+                    ..Default::default()
+                },
+            );
+            continue;
+        }
+        if let Some(above) = super::earlier_copy(&placed, install_path, canonical_key) {
+            packages.insert(
+                install_path.clone(),
+                WriteNpmPackage {
+                    resolved: Some(above.to_string()),
                     link: true,
                     ..Default::default()
                 },

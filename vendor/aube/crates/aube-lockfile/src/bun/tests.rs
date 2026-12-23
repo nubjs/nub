@@ -1376,6 +1376,63 @@ fn test_roundtrip_workspace_entry_in_packages_section() {
     assert_eq!(arr[0].as_str(), Some("app@workspace:packages/app"));
 }
 
+/// `bun.lock` names a package by the ones it is nested in. One can be there again below
+/// itself, as `p@1` is here. Two versions that need each other in turn would be so without
+/// an end: Bun installs no such packages, and the file isn't written.
+#[test]
+fn test_write_refuses_versions_that_nest_without_an_end() {
+    let write = |root: &[&str], packages: &[(&str, &str)]| {
+        let split = |spec: &str| {
+            let (name, version) = spec.split_once('@').unwrap();
+            (name.to_string(), version.to_string())
+        };
+        let mut graph = LockfileGraph::default();
+        for (spec, needs) in packages {
+            let (name, version) = split(spec);
+            let package = LockedPackage {
+                name,
+                version,
+                dep_path: spec.to_string(),
+                dependencies: needs.split_whitespace().map(split).collect(),
+                ..Default::default()
+            };
+            graph.packages.insert(spec.to_string(), package);
+        }
+        let direct = root.iter().map(|spec| DirectDep {
+            name: split(spec).0,
+            dep_path: spec.to_string(),
+            dep_type: DepType::Production,
+            specifier: None,
+        });
+        graph.importers.insert(".".into(), direct.collect());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bun.lock");
+        let manifest = aube_manifest::PackageJson::default();
+        super::write(&path, &graph, &manifest).map(|()| std::fs::read_to_string(&path).unwrap())
+    };
+
+    let nested = [
+        ("p@1.0.0", "q@1.0.0"),
+        ("q@1.0.0", "p@2.0.0"),
+        ("p@2.0.0", "r@1.0.0"),
+        ("r@1.0.0", "p@1.0.0"),
+        ("q@0.0.0", ""),
+        ("r@0.0.0", ""),
+    ];
+    let written = write(&["p@1.0.0", "q@0.0.0", "r@0.0.0"], &nested).unwrap();
+    assert!(written.contains(r#""p/q/p/r/p": ["p@1.0.0""#), "{written}");
+
+    let endless = [
+        ("a@1.0.0", "b@1.0.0"),
+        ("b@1.0.0", "a@2.0.0"),
+        ("a@2.0.0", "b@2.0.0"),
+        ("b@2.0.0", "a@1.0.0"),
+    ];
+    let refused = write(&["a@1.0.0"], &endless).unwrap_err().to_string();
+    let cycle = "b@1.0.0 > a@2.0.0 > b@2.0.0 > a@1.0.0 > b@1.0.0";
+    assert!(refused.ends_with(cycle), "{refused}");
+}
+
 /// Where a project declares another version of the root's dependency, the
 /// root's keeps the top-level entry, its dependencies are walked, and the
 /// project's own is nested under the project.

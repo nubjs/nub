@@ -76,7 +76,7 @@ pub(crate) fn render(
         canonical.insert(key.clone(), project);
         entries.insert(key.clone(), project);
     }
-    let tree = crate::npm::build_hoist_tree(&canonical, &all_roots, None);
+    let tree = crate::npm::build_hoist_tree(path, &canonical, &all_roots, None)?;
     let cloned_over_ssh = cloned_over_ssh(graph, &canonical);
 
     // Build the `workspaces[path]` object for each importer.

@@ -2341,6 +2341,18 @@ pub enum Error {
         /// What the graph holds the dependency at: a version or an address.
         locked_to: String,
     },
+    /// `bun.lock` spells where in `node_modules` each package goes, and each of these
+    /// needs a copy of the next nested in it, without an end.
+    #[error("cannot write {path}: each of these packages needs its own copy of the next: {cycle}")]
+    #[diagnostic(
+        code(ERR_AUBE_LOCKFILE_DEPENDENCY_CYCLE),
+        help("pin one of them to a single version with `overrides` in package.json")
+    )]
+    DependencyCycle {
+        path: std::path::PathBuf,
+        /// One round of `name@version`, from a package to itself.
+        cycle: String,
+    },
     /// Two `patchedDependencies` version ranges both match one resolved
     /// package, so the patch is ambiguous. Mirrors pnpm's
     /// `PATCH_KEY_CONFLICT`. `message`/`hint` are pre-rendered by

@@ -5609,6 +5609,15 @@ fn test_what_a_package_loads_is_read_from_the_projects_own_copy() {
     assert_eq!(loaded.map(String::as_str), Some("1.0.0"));
 }
 
+/// As npm 11.21.3 writes it for two versions that depend on each other: where the first
+/// comes up again below itself, a link leads back to it, and nothing nests any further.
+#[test]
+fn test_write_byte_identical_to_native_npm_with_versions_that_need_each_other() {
+    let root = r#"{"name":"app","version":"1.0.0","dependencies":{"tool":"1.0.0"}}"#;
+    let (_tmp, path, manifest) = file_link_project("npm-native-version-loop.json", &[(".", root)]);
+    assert_writes_native_npm(&path, &manifest);
+}
+
 /// pnpm copies a `file:` directory into the store with its dependencies, and lists none of
 /// it as a project. npm links the directory, so a conversion has to place what it depends on:
 /// at the root where the name is free, and else in the directory's own `node_modules`, where
