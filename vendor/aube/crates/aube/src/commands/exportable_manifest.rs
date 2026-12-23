@@ -8,6 +8,8 @@
 //! (`@pnpm/exportable-manifest`): catalog first, then workspace, then the
 //! `publishConfig` field overrides.
 
+use aube_manifest::PackageJson;
+use aube_registry::config::{NpmConfig, normalize_registry_url_pub};
 use miette::{Context, IntoDiagnostic, miette};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -57,6 +59,51 @@ pub(crate) fn export_manifest(
     let workspace = rewrite_workspace_dependencies(project_dir, manifest_json)?;
     let publish_config = apply_publish_config_overrides(manifest_json);
     Ok(catalogs || workspace || publish_config)
+}
+
+/// The name `manifest` is published under.
+pub(crate) fn published_name(manifest: &PackageJson) -> miette::Result<String> {
+    let manifest_name = manifest
+        .name
+        .as_deref()
+        .ok_or_else(|| miette!("package.json has no `name`"))?;
+    Ok(manifest
+        .extra
+        .get("publishConfig")
+        .and_then(|value| value.as_object())
+        .and_then(|config| config.get("name"))
+        .and_then(|value| value.as_str())
+        .unwrap_or(manifest_name)
+        .to_string())
+}
+
+/// The registry that `name` is published to. `manifest` is its `package.json`,
+/// where that is at hand.
+///
+/// `publishConfig["@scope:registry"]` comes before `--registry`, as in npm, pnpm
+/// 10, 11 and 12: a package that names the registry of its own scope must not
+/// reach another one because of an option meant for the rest of a workspace.
+pub(crate) fn publish_registry(
+    manifest: Option<&PackageJson>,
+    name: &str,
+    typed: Option<&str>,
+    config: &NpmConfig,
+) -> String {
+    let publish_config = manifest.and_then(|manifest| manifest.extra.get("publishConfig"));
+    let named = |key: &str| {
+        publish_config?
+            .get(key)?
+            .as_str()
+            .filter(|url| !url.is_empty())
+    };
+    let scope = name.split_once('/').map(|(scope, _)| scope);
+    scope
+        .filter(|scope| scope.starts_with('@'))
+        .and_then(|scope| named(&format!("{scope}:registry")))
+        .or(typed)
+        .or_else(|| named("registry"))
+        .map(normalize_registry_url_pub)
+        .unwrap_or_else(|| config.registry_for(name).to_string())
 }
 
 fn apply_publish_config_overrides(manifest_json: &mut serde_json::Value) -> bool {
@@ -167,8 +214,7 @@ impl WorkspaceMembers {
             if !manifest_path.is_file() {
                 continue;
             }
-            let manifest = aube_manifest::PackageJson::from_path(&manifest_path)
-                .map_err(miette::Report::new)?;
+            let manifest = PackageJson::from_path(&manifest_path).map_err(miette::Report::new)?;
             let Some(name) = manifest.name else {
                 continue;
             };
@@ -288,8 +334,7 @@ fn read_path_member(dir: &Path) -> Result<(String, String), String> {
     if !manifest_path.is_file() {
         return Err(format!("no package.json at {}", dir.display()));
     }
-    let manifest =
-        aube_manifest::PackageJson::from_path(&manifest_path).map_err(|e| e.to_string())?;
+    let manifest = PackageJson::from_path(&manifest_path).map_err(|e| e.to_string())?;
     let name = manifest
         .name
         .ok_or_else(|| format!("{} has no `name` field", manifest_path.display()))?;
@@ -404,6 +449,33 @@ mod tests {
                 "b": "^0.1.0 || >0.4.0",
             })
         );
+    }
+
+    #[test]
+    fn a_registry_named_for_the_scope_comes_before_every_other() {
+        let own = "https://own.example.com/npm/";
+        let (typed, general) = ("https://typed.example.com/", "https://general.example.com/");
+        let config = NpmConfig {
+            registry: "https://default.example.com/".to_string(),
+            ..NpmConfig::default()
+        };
+        let registry = |name: &str, publish_config: serde_json::Value, typed: Option<&str>| {
+            let manifest = serde_json::json!({ "name": name, "publishConfig": publish_config });
+            let manifest = PackageJson::from_slice(manifest.to_string().as_bytes()).unwrap();
+            publish_registry(Some(&manifest), name, typed, &config)
+        };
+        let both = || serde_json::json!({ "@acme:registry": own, "registry": general });
+        assert_eq!(registry("@acme/ui", both(), None), own);
+        assert_eq!(registry("@acme/ui", both(), Some(typed)), own);
+        let unslashed = serde_json::json!({ "@acme:registry": own.trim_end_matches('/') });
+        assert_eq!(registry("@acme/ui", unslashed, None), own);
+        // Another scope, and no scope.
+        for name in ["@other/ui", "ui", "acme/ui"] {
+            assert_eq!(registry(name, both(), Some(typed)), typed, "{name}");
+            assert_eq!(registry(name, both(), None), general, "{name}");
+        }
+        let none = serde_json::json!({ "access": "public" });
+        assert_eq!(registry("@acme/ui", none, None), config.registry);
     }
 
     #[test]

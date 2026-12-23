@@ -7,8 +7,11 @@
 //! Every run asserts the brand boundary: no `aube`/`AUBE` token and no
 //! engine doc URL may appear in stdout or stderr.
 
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 
 fn nub_binary() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_nub"))
@@ -242,6 +245,116 @@ fn publish_dry_run_stays_offline_and_exits_clean() {
         .unwrap_or_else(|e| panic!("publish --json stdout must be JSON ({e}): {stdout}"));
     assert_eq!(json["name"].as_str(), Some("pmfam-fixture"), "{stdout}");
     assert_eq!(json["version"].as_str(), Some("1.2.3"), "{stdout}");
+}
+
+/// A registry that has no package and takes every one: its url, and the method,
+/// path and token of each request.
+fn registry() -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = BufReader::new(stream.unwrap());
+            let mut line = String::new();
+            stream.read_line(&mut line).unwrap();
+            let request = line.trim_end_matches(" HTTP/1.1\r\n").to_string();
+            let (mut token, mut length) = (String::new(), 0);
+            loop {
+                line.clear();
+                stream.read_line(&mut line).unwrap();
+                match line.trim_end().split_once(": ") {
+                    None => break,
+                    Some((name, value)) => match name.to_ascii_lowercase().as_str() {
+                        "authorization" => token = value.replace("Bearer ", " with "),
+                        "content-length" => length = value.parse().unwrap(),
+                        _ => {}
+                    },
+                }
+            }
+            stream.read_exact(&mut vec![0; length]).unwrap();
+            let status = match request.starts_with("GET") {
+                true => "404 Not Found",
+                false => "201 Created",
+            };
+            log.lock().unwrap().push(format!("{request}{token}"));
+            let head = "content-type: application/json\r\ncontent-length: 2\r\nconnection: close";
+            let _ = write!(stream.get_mut(), "HTTP/1.1 {status}\r\n{head}\r\n\r\n{{}}");
+        }
+    });
+    (url, seen)
+}
+
+/// `publishConfig["@scope:registry"]` says where the packages of a scope go. No
+/// other registry hears of such a package, whatever the options say.
+#[test]
+fn a_scoped_package_goes_to_the_registry_it_names() {
+    let (default, own) = (registry(), registry());
+    let member = serde_json::json!({
+        "name": "@acme/ui",
+        "version": "1.0.0",
+        "publishConfig": { "@acme:registry": own.0, "registry": default.0 },
+    });
+    let root = r#"{"name":"root","private":true,"workspaces":["ui"]}"#;
+    let ctx = Ctx::new("publish-scope", root);
+    let ui = ctx.project.join("ui");
+    std::fs::create_dir_all(&ui).unwrap();
+    std::fs::write(ui.join("package.json"), member.to_string()).unwrap();
+    let token = |url: &str, token| format!("{}:_authToken={token}\n", &url["http:".len()..]);
+    let tokens = token(&default.0, "default") + &token(&own.0, "own");
+    std::fs::write(
+        ctx.project.join(".npmrc"),
+        format!("registry={}\n{tokens}", default.0),
+    )
+    .unwrap();
+
+    let typed = ["--registry", default.0.as_str()];
+    let commands: [(&Path, &[&str], bool); 4] = [
+        (&ui, &[], false),
+        (&ui, &typed, true),
+        (&ctx.project, &["-r"], false),
+        (&ctx.project, &["-r", typed[0], typed[1]], true),
+    ];
+    for (dir, options, overruled) in commands {
+        let args = [&["publish", "--no-git-checks"], options].concat();
+        let (stdout, stderr, code) = ctx.run_in(dir, &[&args[..], &["--dry-run"]].concat());
+        assert_eq!(code, 0, "{args:?}\n{stderr}");
+        assert!(
+            stdout.contains(&format!("would PUT to {}@acme%2Fui", own.0)),
+            "{args:?}\n{stdout}"
+        );
+        own.1.lock().unwrap().clear();
+        let (_, stderr, code) = ctx.run_in(dir, &args);
+        assert_eq!(code, 0, "{args:?}\n{stderr}");
+        let sent = own.1.lock().unwrap().clone();
+        assert!(
+            sent.contains(&"PUT /@acme%2Fui with own".to_string()),
+            "{args:?}: {sent:?}\n{stderr}"
+        );
+        assert_eq!(
+            stderr.contains("and not to `--registry`"),
+            overruled,
+            "{args:?}\n{stderr}"
+        );
+    }
+    // `unpublish` takes it from there, unless told otherwise. A package of another
+    // name isn't this one.
+    for (package, from) in [
+        (&[][..], &own.0),
+        (&["@acme/ui@1.0.0"], &own.0),
+        (&["@acme/ui@1.0.0", typed[0], typed[1]], &default.0),
+        (&["@acme/other@1.0.0"], &default.0),
+    ] {
+        let args = [&["unpublish", "--dry-run"], package].concat();
+        let (stdout, stderr, code) = ctx.run_in(&ui, &args);
+        assert_eq!(code, 0, "{args:?}\n{stderr}");
+        assert!(
+            stdout.contains(&format!("would unpublish from {from})")),
+            "{args:?}\n{stdout}"
+        );
+    }
+    assert_eq!(*default.1.lock().unwrap(), Vec::<String>::new());
 }
 
 /// A recursive publish takes a package's own siblings first, so the registry
