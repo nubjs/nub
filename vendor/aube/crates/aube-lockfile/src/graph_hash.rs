@@ -32,6 +32,7 @@
 //! gives us alphabetized keys for free. BLAKE3 is the project default
 //! for non-crypto-verifying hashes (3-5x faster than SHA-256).
 
+use crate::locked_key;
 use crate::{LockedPackage, LockfileGraph, dep_type_label, resolve_dep_edge};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -122,9 +123,12 @@ impl GraphHashes {
     /// raw dep_path when the hash is unknown. Callers threading this
     /// through the linker can use it as a drop-in for the bare
     /// dep_path when constructing virtual-store paths.
+    ///
+    /// The mark of a project that locked other dependencies goes: the hash says
+    /// as much, and another workspace has the same package without one.
     pub fn hashed_dep_path(&self, dep_path: &str) -> String {
         match self.node_hash.get(dep_path) {
-            Some(hex) => append_hex_to_leaf(dep_path, hex),
+            Some(hex) => append_hex_to_leaf(locked_key(dep_path), hex),
             None => dep_path.to_string(),
         }
     }
@@ -225,7 +229,8 @@ pub fn compute_graph_hashes_full(
                         continue;
                     };
                     // Only a member of this cycle has no hash yet.
-                    let hash = deps_hash.get(&child).cloned().unwrap_or(child);
+                    let hash = deps_hash.get(&child).cloned();
+                    let hash = hash.unwrap_or_else(|| locked_key(&child).to_string());
                     deps.insert(alias, hash);
                 }
                 let hash = hash_canonical(&DepsHashInput {
@@ -243,7 +248,11 @@ pub fn compute_graph_hashes_full(
             continue;
         }
         // Every member reaches every other, so each one's hash covers them all.
-        let members = hash_canonical(&own);
+        let members: BTreeMap<&str, &String> = own
+            .iter()
+            .map(|(key, hash)| (locked_key(key), hash))
+            .collect();
+        let members = hash_canonical(&members);
         for dep_path in &cycle {
             let hash = hash_canonical(&CycleHashInput {
                 own: &own[dep_path.as_str()],

@@ -15,7 +15,8 @@
 //! Pure read: no state changes, no `node_modules/` writes, no project lock.
 
 use super::package_query::NamePatterns;
-use super::{DepFilter, make_client, packument_cache_dir, packument_full_cache_dir};
+use super::{DepFilter, make_client_for, packument_cache_dir, packument_full_cache_dir};
+use aube_linker::PackageNameMatcher;
 use aube_lockfile::{DepType, DirectDep, LockfileKind, dep_type_label};
 use aube_registry::Packument;
 use miette::{Context, IntoDiagnostic};
@@ -130,7 +131,7 @@ struct Row {
 /// window is in effect and every pick below stays on today's ungated path.
 pub(super) fn age_gate_for(cwd: &Path) -> Option<aube_resolver::MinimumReleaseAge> {
     let files = super::FileSources::load(cwd);
-    let raw_workspace = aube_manifest::workspace::load_raw(cwd).unwrap_or_default();
+    let raw_workspace = super::workspace_yaml_settings(cwd);
     let ctx = files.ctx(&raw_workspace, aube_settings::values::process_env(), &[]);
     super::install::resolve_minimum_release_age(&ctx, None)
 }
@@ -498,17 +499,19 @@ async fn run_project(
         }
     };
     // The project's own settings over those of its workspace.
-    let (ignored, gate) = super::update::with_update_settings_ctx(dir, |ctx| {
+    let (ignored, gate) = super::with_settings_ctx(dir, |ctx| {
         (
-            super::update::ignored_update_dependencies_from_ctx(ctx, manifest),
+            PackageNameMatcher::new(super::update::ignored_update_dependencies_from_ctx(
+                ctx, manifest,
+            )),
             super::install::resolve_minimum_release_age(ctx, None),
         )
-    })?;
+    });
     let path = super::workspace_importer_path(&root, dir)?;
     let deps = graph.importers.get(&path).map_or(&[][..], Vec::as_slice);
     let deps: Vec<DirectDep> = direct_manifest_deps(deps, manifest)
         .into_iter()
-        .filter(|dep| !ignored.contains(&dep.name))
+        .filter(|dep| !ignored.matches(&dep.name))
         .cloned()
         .collect();
     run_graph(dir, args, graph, &path, &deps, importer, gate.as_ref())
@@ -645,16 +648,20 @@ async fn collect_rows(
     let roots: Vec<&DirectDep> = roots
         .into_iter()
         .filter(|d| {
-            !d.specifier
-                .as_deref()
-                .is_some_and(aube_util::pkg::is_workspace_spec)
+            !d.specifier.as_deref().is_some_and(|spec| {
+                aube_util::pkg::is_workspace_spec(spec)
+                    || aube_resolver::is_non_registry_specifier(spec)
+            })
         })
         .collect();
     if roots.is_empty() {
         return Ok((Vec::new(), false));
     }
 
-    let client = std::sync::Arc::new(make_client(cwd));
+    let declared = roots
+        .iter()
+        .filter_map(|dep| Some((dep.name.as_str(), dep.specifier.as_deref()?)));
+    let client = std::sync::Arc::new(make_client_for(cwd, declared));
     let cache_dir = packument_cache_dir();
     // The age gate needs per-version publish times, and npmjs's abbreviated
     // (corgi) packument carries none — its document-level `modified` only

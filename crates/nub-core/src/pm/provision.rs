@@ -21,6 +21,7 @@ use anyhow::{Context, Result, bail};
 use super::registry::{self, VersionDist};
 use super::resolve::PmPin;
 use crate::pm::extract::extract_tgz;
+use crate::tool_range::ToolRange;
 use crate::version_management::download;
 
 /// A provisioned package manager: the runnable bin and the concrete version it
@@ -357,7 +358,7 @@ const TAG_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 /// npm rejects publishing a tag that parses as a version or range, so the three
 /// classes are disjoint.
 fn is_dist_tag(spec: &str) -> bool {
-    semver::Version::parse(spec).is_err() && registry::PmRange::parse(spec).is_none()
+    semver::Version::parse(spec).is_err() && ToolRange::parse(spec).is_none()
 }
 
 /// The tag-resolution record: `<pm_store>/.resolved-tags.json`, a flat
@@ -453,13 +454,13 @@ pub fn pm_version_cached(pm: super::Pm, version: &str, store_root: &Path) -> boo
 }
 
 /// The highest cached version satisfying a range spec, with its bin. Offline
-/// counterpart of [`registry::resolve_dist`]'s range arm: same node-semver→Cargo
-/// bridge, same highest-match rule, but over the store's version-named dirs
+/// counterpart of [`registry::resolve_dist`]'s range arm: same range reader,
+/// same highest-match rule, but over the store's version-named dirs
 /// instead of the packument. Non-version dirs (`.tmp-…` work dirs) parse-fail
 /// out of the scan, and an incomplete version dir is passed over for the next
 /// highest runnable one.
 fn best_cached_match(pm_store: &Path, spec: &str) -> Option<(String, PathBuf)> {
-    let req = registry::PmRange::parse(spec)?;
+    let req = ToolRange::parse(spec)?;
     let versions = std::fs::read_dir(pm_store).ok()?;
     let (best, bin) = versions
         .filter_map(|e| e.ok()?.file_name().into_string().ok())
@@ -830,7 +831,7 @@ pub fn resolve_pm_dist(
     // packages wins, and a Berry pick provisions as Berry.
     if pm == super::Pm::Yarn
         && semver::Version::parse(aube_semver::js_trim(spec)).is_err()
-        && registry::PmRange::parse(spec).is_some()
+        && ToolRange::parse(spec).is_some()
     {
         let classic = registry::resolve_version_authed(cfg, pm.registry_package(), spec);
         let berry =

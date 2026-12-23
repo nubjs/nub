@@ -112,8 +112,8 @@ pub(super) fn apply_allow_build_flags(cwd: &Path, values: &[String]) -> miette::
 }
 
 /// The package keys the project's build policy denies outright: a `false`
-/// entry, a `neverBuiltDependencies` entry, or `dependenciesMeta.<pkg>.built:
-/// false`.
+/// entry, a `neverBuiltDependencies` or `ignoredBuiltDependencies` entry, or
+/// `dependenciesMeta.<pkg>.built: false`.
 fn recorded_denials(cwd: &Path) -> miette::Result<std::collections::BTreeSet<String>> {
     let manifest_path = cwd.join("package.json");
     let manifest = if manifest_path.is_file() {
@@ -135,6 +135,8 @@ fn recorded_denials(cwd: &Path) -> miette::Result<std::collections::BTreeSet<Str
         .collect();
     denied.extend(manifest.pnpm_never_built_dependencies());
     denied.extend(workspace.never_built_dependencies.iter().cloned());
+    denied.extend(manifest.pnpm_ignored_built_dependencies());
+    denied.extend(workspace.ignored_built_dependencies.iter().cloned());
     denied.extend(manifest.dependencies_meta_built_false());
     Ok(denied)
 }

@@ -581,6 +581,96 @@ fn a_lockfile_that_keeps_an_overridden_declaration_is_out_of_date() {
     }
 }
 
+// pnpm measured the path from each project until 11.28.7, and from the root
+// since.
+#[test]
+fn an_overrides_workspace_path_starts_where_the_projects_pnpm_starts_it() {
+    let near = ("near", "../ui");
+    let far = ("deep/far", "../../ui");
+    for (pnpm, path, projects) in [
+        ("11.29.1", "./libs/ui", &[near, far][..]),
+        ("11.28.6", "../ui", &[near][..]),
+    ] {
+        let fixture = Fixture::new();
+        fixture.write(
+            "app/package.json",
+            &format!(r#"{{"name":"root","version":"1.0.0","packageManager":"pnpm@{pnpm}"}}"#),
+        );
+        fixture.write(
+            "app/pnpm-workspace.yaml",
+            &format!("packages: ['libs/*', 'libs/deep/*']\noverrides:\n  ui: workspace:{path}\n"),
+        );
+        fixture.write("app/libs/ui/package.json", &local_package("ui", ""));
+        for (project, _) in projects {
+            fixture.write(
+                &format!("app/libs/{project}/package.json"),
+                &local_package(&project.replace('/', "-"), r#""ui":"latest""#),
+            );
+        }
+
+        fixture.succeeds("app", &["install"]);
+        let lock = fixture.read("app/pnpm-lock.yaml");
+        for (project, path) in projects {
+            fixture.read(&format!("app/libs/{project}/node_modules/ui/package.json"));
+            let recorded = format!("specifier: workspace:{path}\n        version: link:{path}\n");
+            assert!(lock.contains(&recorded), "pnpm {pnpm}, {project}: {lock}");
+        }
+        fixture.succeeds("app", &["install", "--frozen-lockfile"]);
+    }
+}
+
+// The file from before the pin moved names the folder beside the project.
+#[test]
+fn an_overrides_workspace_path_moves_with_the_pinned_pnpm() {
+    let fixture = Fixture::new();
+    let pin = |pnpm: &str| {
+        let manifest = r#"{"name":"root","version":"1.0.0","packageManager":"pnpm@PIN"}"#;
+        fixture.write("app/package.json", &manifest.replace("PIN", pnpm));
+    };
+    fixture.write(
+        "app/pnpm-workspace.yaml",
+        "packages: [near, near/ui, ui]\noverrides:\n  ui: workspace:./ui\n",
+    );
+    fixture.write("app/ui/package.json", &local_package("ui", ""));
+    fixture.write("app/near/ui/package.json", &local_package("near-ui", ""));
+    fixture.write(
+        "app/near/package.json",
+        &local_package("near", r#""ui":"latest""#),
+    );
+    for (pnpm, linked) in [("11.28.6", "ui"), ("11.28.7", "../ui")] {
+        pin(pnpm);
+        fixture.succeeds("app", &["install"]);
+        let lock = fixture.read("app/pnpm-lock.yaml");
+        assert!(
+            lock.contains(&format!("version: link:{linked}\n")),
+            "pnpm {pnpm}: {lock}"
+        );
+    }
+    pin("11.28.6");
+    fixture.frozen_refuses();
+}
+
+// Bun links the member a dependency is named after, whatever the path says.
+#[test]
+fn an_overrides_workspace_path_is_the_member_of_that_name_in_a_bun_project() {
+    for path in ["./libs/ui", "../ui"] {
+        let fixture = Fixture::new();
+        fixture.write(
+            "app/package.json",
+            &format!(
+                r#"{{"name":"root","version":"1.0.0","packageManager":"bun@1.5.0","workspaces":["libs/*"],"overrides":{{"ui":"workspace:{path}"}}}}"#
+            ),
+        );
+        fixture.write("app/libs/ui/package.json", &local_package("ui", ""));
+        fixture.write(
+            "app/libs/near/package.json",
+            &local_package("near", r#""ui":"latest""#),
+        );
+        fixture.succeeds("app", &["install"]);
+        fixture.read("app/libs/near/node_modules/ui/package.json");
+    }
+}
+
 #[test]
 fn a_rebuilt_tarball_is_installed_again() {
     let fixture = Fixture::new();
@@ -1029,4 +1119,111 @@ fn an_install_selection_follows_npm_file_links() {
         installed("vendor/shared/node_modules/leaf"),
         "a filtered install should install the directories its selection links"
     );
+}
+
+// pnpm 11 moved every setting to `pnpm-workspace.yaml`. An override that Nub
+// still took from `package.json` put a lockfile there that pnpm refuses.
+#[test]
+fn a_pnpm_11_project_takes_no_overrides_from_package_json() {
+    for (pnpm, applies) in [("10.34.10", true), ("11.29.1", false), ("12.30.1", false)] {
+        for overrides in [
+            r#""resolutions":{"dep":"file:./two"}"#,
+            r#""pnpm":{"overrides":{"dep":"file:./two"}}"#,
+        ] {
+            let fixture = Fixture::new();
+            fixture.write(
+                "app/package.json",
+                &format!(
+                    r#"{{"name":"app","version":"1.0.0","packageManager":"pnpm@{pnpm}","dependencies":{{"dep":"file:./one"}},{overrides}}}"#
+                ),
+            );
+            for dir in ["one", "two"] {
+                fixture.write(
+                    &format!("app/{dir}/package.json"),
+                    &format!(r#"{{"name":"dep","version":"1.0.0","description":"{dir}"}}"#),
+                );
+            }
+
+            let out = fixture.nub("app", &["install"]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{stderr}");
+            let installed = fixture.read("app/node_modules/dep/package.json");
+            let from = if applies { "two" } else { "one" };
+            assert!(
+                installed.contains(from),
+                "pnpm {pnpm}, {overrides}: {installed}"
+            );
+            let lock = fixture.read("app/pnpm-lock.yaml");
+            assert_eq!(lock.contains("overrides:"), applies, "{lock}");
+            let warned = stderr.contains("pnpm-workspace.yaml");
+            assert_eq!(warned, !applies, "pnpm {pnpm}, {overrides}: {stderr}");
+        }
+    }
+}
+
+// vite and nitro keep fixtures in a `node_modules` that is under version
+// control. pnpm leaves them alone; npm clears what it did not install.
+#[test]
+fn an_install_leaves_the_projects_own_files_in_node_modules() {
+    for (pin, stays) in [("pnpm@11.29.1", true), ("npm@11.21.3", false)] {
+        for linker in ["isolated", "hoisted"] {
+            let fixture = Fixture::new();
+            let manifest = |dependencies: &str| {
+                format!(
+                    r#"{{"name":"app","version":"1.0.0","packageManager":"{pin}","dependencies":{{{dependencies}}}}}"#
+                )
+            };
+            fixture.write("app/.npmrc", &format!("node-linker={linker}\n"));
+            fixture.write("app/dep/package.json", &local_package("dep", ""));
+            fixture.write("app/node_modules/own/index.js", "");
+            fixture.write("app/node_modules/@acme/own/index.js", "");
+            let own = || {
+                ["own", "@acme/own"].map(|name| {
+                    let file = format!("app/node_modules/{name}/index.js");
+                    fixture.root.join(file).exists()
+                })
+            };
+            let dep = fixture.root.join("app/node_modules/dep");
+
+            fixture.write("app/package.json", &manifest(r#""dep":"file:./dep""#));
+            fixture.succeeds("app", &["install"]);
+            assert!(dep.exists(), "{pin}, {linker}");
+            assert_eq!(own(), [stays; 2], "{pin}, {linker}");
+
+            fixture.write("app/package.json", &manifest(""));
+            fixture.succeeds("app", &["install"]);
+            assert!(!dep.exists(), "{pin}, {linker}");
+            assert_eq!(own(), [stays; 2], "{pin}, {linker}");
+        }
+    }
+}
+
+// pnpm's hoisted linker lists where it put each package, so what the list
+// lacks is the project's own. That record outlives Nub's first install.
+#[test]
+fn a_tree_pnpm_hoisted_keeps_the_projects_own_files() {
+    let fixture = Fixture::new();
+    let manifest = |dependencies: &str| {
+        format!(
+            r#"{{"name":"app","version":"1.0.0","packageManager":"pnpm@11.29.1","dependencies":{{{dependencies}}}}}"#
+        )
+    };
+    fixture.write("app/.npmrc", "node-linker=hoisted\n");
+    fixture.write("app/dep/package.json", &local_package("dep", ""));
+    fixture.write(
+        "app/node_modules/.modules.yaml",
+        r#"{"nodeLinker":"hoisted","hoistedLocations":{"old@1.0.0":["node_modules/old"],"@acme/old@1.0.0":["node_modules/@acme/old"]}}"#,
+    );
+    for name in ["old", "@acme/old", "own", "@acme/own"] {
+        fixture.write(&format!("app/node_modules/{name}/index.js"), "");
+    }
+    let there = |name: &str| fixture.root.join("app/node_modules").join(name).exists();
+
+    for (dependencies, dep) in [("", false), (r#""dep":"file:./dep""#, true), ("", false)] {
+        fixture.write("app/package.json", &manifest(dependencies));
+        fixture.succeeds("app", &["install"]);
+        assert_eq!(there("dep"), dep);
+        assert!(!there("old") && !there("@acme/old"));
+        assert!(there("own") && there("@acme/own"));
+    }
 }

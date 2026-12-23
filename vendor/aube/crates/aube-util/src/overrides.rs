@@ -327,14 +327,22 @@ fn parse_selector(key: &str) -> Option<(Vec<Segment>, Segment)> {
 /// and expects scoped names to count as a single segment. Both passes
 /// are applied because a yarn-style selector may contain `>` inside a
 /// version comparator.
-///
-/// The `>` split isn't a blind `str::split('>')` because a `>` is also
-/// legal inside a version req (`>=2`, `>1.0.0`). pnpm recognizes a
-/// parent delimiter with `/[^ |@]>/`: a `>` preceded by a space, `|`,
-/// or `@` remains part of the range, and every other `>` is a boundary.
-/// Bun adds the `:` of Yarn's `foo@npm:>=1`, which no name ends in.
 fn split_segments(key: &str) -> Option<Vec<&str>> {
-    let mut pnpm_parts: Vec<&str> = Vec::new();
+    let mut out: Vec<&str> = Vec::new();
+    for part in split_arrows(key)? {
+        split_slash_segments(part, &mut out)?;
+    }
+    Some(out)
+}
+
+/// Split a selector key at pnpm's `>`. That isn't a blind
+/// `str::split('>')` because a `>` is also legal inside a version req
+/// (`>=2`, `>1.0.0`). pnpm recognizes a parent delimiter with
+/// `/[^ |@]>/`: a `>` preceded by a space, `|`, or `@` remains part of
+/// the range, and every other `>` is a boundary. Bun adds the `:` of
+/// Yarn's `foo@npm:>=1`, which no name ends in.
+fn split_arrows(key: &str) -> Option<Vec<&str>> {
+    let mut parts: Vec<&str> = Vec::new();
     let bytes = key.as_bytes();
     let mut start = 0;
     let mut i = 0;
@@ -347,7 +355,7 @@ fn split_segments(key: &str) -> Option<Vec<&str>> {
             if start == i {
                 return None; // empty segment, e.g. `>foo` or `foo>>bar`
             }
-            pnpm_parts.push(&key[start..i]);
+            parts.push(&key[start..i]);
             start = i + 1;
         }
         i += 1;
@@ -355,13 +363,8 @@ fn split_segments(key: &str) -> Option<Vec<&str>> {
     if start >= bytes.len() {
         return None; // key ended on `>`
     }
-    pnpm_parts.push(&key[start..]);
-
-    let mut out: Vec<&str> = Vec::new();
-    for part in pnpm_parts {
-        split_slash_segments(part, &mut out)?;
-    }
-    Some(out)
+    parts.push(&key[start..]);
+    Some(parts)
 }
 
 fn split_slash_segments<'a>(part: &'a str, out: &mut Vec<&'a str>) -> Option<()> {
@@ -540,8 +543,8 @@ pub enum SelectionOrder {
     RangeText,
 }
 
-/// How a dependency's override is selected: as the project's package manager
-/// does, and as the current pnpm does for a project with none.
+/// How a dependency's override is selected and read: as the project's package
+/// manager does, and as the current pnpm does for a project with none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OverrideSelection {
     pub order: SelectionOrder,
@@ -549,6 +552,9 @@ pub struct OverrideSelection {
     /// the reference text, which only a bare selector or that same text claims.
     pub catalog_ranges: bool,
     pub ranges: RangeMatching,
+    /// Measure a `workspace:` path from each project it lands in, as pnpm did
+    /// until it began to measure it from the workspace root, like `link:`.
+    pub workspace_paths_per_project: bool,
 }
 
 /// Which dependencies a selector's range claims.
@@ -573,13 +579,14 @@ impl OverrideSelection {
         order: SelectionOrder::Declared,
         catalog_ranges: false,
         ranges: RangeMatching::Npm,
+        workspace_paths_per_project: false,
     };
 
     /// Bun's.
     pub const BUN: Self = Self {
         order: SelectionOrder::RangeText,
-        catalog_ranges: false,
         ranges: RangeMatching::Bun,
+        ..Self::NPM
     };
 
     /// Bun's before 1.4.
@@ -589,10 +596,13 @@ impl OverrideSelection {
     };
 
     /// Every selection a pnpm still in use makes, the current one first.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 10] = [
         Self::pnpm(SelectionOrder::Narrowest, true),
         Self::pnpm(SelectionOrder::FirstDeclared, true),
         Self::pnpm(SelectionOrder::FirstDeclared, false),
+        Self::pnpm(SelectionOrder::FirstDeclared, false).per_project(),
+        Self::pnpm(SelectionOrder::LastDeclared { node_26: false }, false).per_project(),
+        Self::pnpm(SelectionOrder::LastDeclared { node_26: true }, false).per_project(),
         Self::pnpm(SelectionOrder::LastDeclared { node_26: false }, false),
         Self::pnpm(SelectionOrder::LastDeclared { node_26: true }, false),
         Self::pnpm(SelectionOrder::LastDeclared { node_26: false }, true),
@@ -604,6 +614,14 @@ impl OverrideSelection {
             order,
             catalog_ranges,
             ranges: RangeMatching::Pnpm,
+            workspace_paths_per_project: false,
+        }
+    }
+
+    const fn per_project(self) -> Self {
+        Self {
+            workspace_paths_per_project: true,
+            ..self
         }
     }
 
@@ -612,12 +630,59 @@ impl OverrideSelection {
     pub fn of_pnpm(release: (u64, u64, u64)) -> &'static [Self] {
         let all: &'static [Self] = &Self::ALL;
         match release {
-            (..=10, ..) | (11, ..=27, _) | (11, 28, ..=11) => &all[3..5],
-            (11, 28, 12) => &all[5..],
+            (..=10, ..) | (11, ..=27, _) | (11, 28, ..=6) => &all[4..6],
+            (11, 28, ..=11) => &all[6..8],
+            (11, 28, 12) => &all[8..],
+            (12, ..=14, _) => &all[3..4],
             (12, ..=19, _) => &all[2..3],
             (12, 20..=21, _) => &all[1..2],
             _ => &all[..1],
         }
+    }
+
+    /// Whether a relative path in the replacement `value` starts at the
+    /// workspace root, rather than at the project whose dependency it replaces.
+    pub fn starts_at_root(self, value: &str) -> bool {
+        !(self.workspace_paths_per_project
+            && matches!(
+                crate::pkg::parse_workspace_spec(value),
+                Some(crate::pkg::WorkspaceSpec::Path(_))
+            ))
+    }
+
+    /// Whether the replacement `value` is the workspace project the dependency is
+    /// named after, if there is one. To Bun that goes for a `workspace:` path too.
+    pub fn names_the_member(self, value: &str) -> bool {
+        matches!(self.ranges, RangeMatching::Bun | RangeMatching::BunNames)
+            && matches!(
+                crate::pkg::parse_workspace_spec(value),
+                Some(crate::pkg::WorkspaceSpec::Path(_))
+            )
+    }
+
+    /// Whether the specifier `recorded` for a dependency of the importer at
+    /// `importer_path` is the replacement `value`. A relative path that starts at
+    /// the root is recorded from the importer, normalized. A lockfile may hold a
+    /// `file:` or `link:` path as the override writes it, but not a `workspace:`
+    /// path: that names another folder to the pnpm that starts it at the importer.
+    pub fn records(self, recorded: &str, value: &str, importer_path: &str) -> bool {
+        let same_path = |protocol: &str| {
+            let (recorded, value) = recorded
+                .strip_prefix(protocol)
+                .zip(value.strip_prefix(protocol))?;
+            let recorded = std::path::Path::new(importer_path).join(recorded);
+            let normalize = crate::path::normalize_dep_path;
+            Some(normalize(&recorded.to_string_lossy()) == normalize(value))
+        };
+        if let Some(crate::pkg::WorkspaceSpec::Path(_)) = crate::pkg::parse_workspace_spec(value)
+            && self.starts_at_root(value)
+        {
+            return same_path("workspace:").unwrap_or_default();
+        }
+        recorded == value
+            || same_path("file:")
+                .or_else(|| same_path("link:"))
+                .unwrap_or_default()
     }
 
     /// `parents` as a selector names them. The last one, which declares the dependency,
@@ -826,37 +891,17 @@ impl SelectionOrder {
     }
 }
 
-/// Whether the specifier `recorded` for a dependency of the importer at
-/// `importer_path` is the override value `value`. An override takes a relative
-/// `file:` or `link:` path from the project root, and pnpm records it from the
-/// importer, normalized.
-pub fn records_override(recorded: &str, value: &str, importer_path: &str) -> bool {
-    let same_path = |protocol: &str| {
-        let (recorded, value) = recorded
-            .strip_prefix(protocol)
-            .zip(value.strip_prefix(protocol))?;
-        let recorded = std::path::Path::new(importer_path).join(recorded);
-        let normalize = crate::path::normalize_dep_path;
-        Some(normalize(&recorded.to_string_lossy()) == normalize(value))
-    };
-    recorded == value
-        || same_path("file:")
-            .or_else(|| same_path("link:"))
-            .unwrap_or_default()
-}
-
 /// The parent and the target of a key in Bun's `overrides` or `resolutions`, which
 /// takes pnpm's `parent>child` and Yarn's `parent/child`. `None` for a key Bun
 /// skips, such as one with two parents, or gives to no package, as it does with
-/// Yarn's `**` beside a `>`.
+/// Yarn's `**` in a key with pnpm's `>`.
 pub fn bun_selector(key: &str) -> Option<(Option<Segment>, Segment)> {
-    if key.contains("**>") || key.contains(">**") {
-        return None;
-    }
     let (mut parents, target) = parse_selector(key)?;
-    parents.retain(|parent| !parent.is_wildcard());
+    if split_arrows(key)?.len() == 1 {
+        parents.retain(|parent| !parent.is_wildcard());
+    }
     let parent = match (parents.pop(), &parents[..]) {
-        (Some(parent), []) => Some(parent.read_as_bun(true)?),
+        (Some(parent), []) if !parent.is_wildcard() => Some(parent.read_as_bun(true)?),
         (None, _) => None,
         _ => return None,
     };
@@ -1165,6 +1210,22 @@ mod tests {
                 );
             }
         }
+        for (release, from_root) in [
+            ((10, 34, 10), false),
+            ((11, 28, 6), false),
+            ((11, 28, 7), true),
+            ((12, 14, 0), false),
+            ((12, 15, 0), true),
+            ((12, 30, 1), true),
+        ] {
+            let selection = OverrideSelection::of_pnpm(release)[0];
+            assert_eq!(
+                selection.starts_at_root("workspace:../ui"),
+                from_root,
+                "pnpm {release:?}"
+            );
+            assert!(selection.starts_at_root("link:../ui"));
+        }
         // Past two matches, the Node running the older pnpm has a say.
         let rules = compile(
             &[DISJOINT, BARE, NARROW]
@@ -1245,6 +1306,14 @@ mod tests {
             let pick = selection.pick(&rules, "child", "^1", "^1", below(&parents));
             assert_eq!(pick, picked, "{selection:?}");
         }
+        for (selection, by_name) in [
+            (OverrideSelection::NPM, false),
+            (OverrideSelection::BUN, true),
+            (OverrideSelection::BUN_NAMES, true),
+        ] {
+            let named = selection.names_the_member("workspace:../ui");
+            assert_eq!(named, by_name, "{selection:?}");
+        }
     }
 
     /// A parent goes ahead of a target's range, and a parent's range ahead of both.
@@ -1297,6 +1366,7 @@ mod tests {
             ("a>**>foo", None),
             ("**>foo", None),
             ("a>**/foo", None),
+            ("**/a>foo", None),
             ("a@npm:other@1>foo", None),
             ("foo@latest", None),
             ("foo@", None),
@@ -1313,13 +1383,20 @@ mod tests {
 
     #[test]
     fn a_recorded_local_path_starts_from_its_importer() {
-        let records = |recorded, value, importer| records_override(recorded, value, importer);
+        let records = |recorded, value, importer| {
+            OverrideSelection::CURRENT.records(recorded, value, importer)
+        };
         assert!(records("file:bare", "file:./bare", "."));
         assert!(records("link:../../libs/x", "link:./libs/x", "packages/a"));
         assert!(records("link:../../../x", "link:../x", "packages/a"));
         assert!(!records("link:libs/x", "link:./libs/y", "packages/a"));
         assert!(!records("link:bare", "file:./bare", "."));
         assert!(records("7.6.0", "7.6.0", "packages/a"));
+        assert!(records("workspace:../ui", "workspace:./ui", "app"));
+        assert!(!records("workspace:./ui", "workspace:./ui", "app"));
+        let older = OverrideSelection::of_pnpm((11, 28, 6))[0];
+        assert!(older.records("workspace:./ui", "workspace:./ui", "app"));
+        assert!(!older.records("workspace:../ui", "workspace:./ui", "app"));
     }
 
     #[test]

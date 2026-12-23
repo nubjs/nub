@@ -17,6 +17,7 @@ use serde_json::Value;
 use sha1::Sha1;
 use sha2::{Digest, Sha512};
 
+use crate::tool_range::ToolRange;
 use crate::version_management::download::{self, Auth};
 
 /// A single resolved version's dist: where to fetch it, how to verify it, and the
@@ -609,7 +610,7 @@ fn resolve_dist(packument: &Value, spec: &str) -> Result<VersionDist> {
     }
 
     // 3. Otherwise treat the spec as a semver range and pick the highest match.
-    let req = PmRange::parse(spec).with_context(|| {
+    let req = ToolRange::parse(spec).with_context(|| {
         format!("\"{spec}\" is not an exact version, dist-tag, or semver range")
     })?;
     let best = versions
@@ -620,81 +621,6 @@ fn resolve_dist(packument: &Value, spec: &str) -> Result<VersionDist> {
         .map(|(_, key)| key)
         .with_context(|| format!("no published version satisfies \"{spec}\""))?;
     dist_from_meta(best, &versions[best])
-}
-
-/// A package-manager version range, read and matched as npm's `semver` reads
-/// them, which is how pnpm and the vendored engine read them
-/// (`11.20.0 - 11.29.0`, `^11.20.0 || ^12.0.0`). npm's grammar has no commas,
-/// so a comma-separated spec keeps Cargo's reading, as before npm's grammar
-/// was used; any other spec npm rejects is no range.
-pub(crate) enum PmRange {
-    Npm(aube_semver::Range),
-    Cargo(semver::VersionReq),
-}
-
-impl PmRange {
-    pub(crate) fn parse(spec: &str) -> Option<Self> {
-        if spec.contains(',') {
-            return semver::VersionReq::parse(&normalize_range(spec))
-                .ok()
-                .map(PmRange::Cargo);
-        }
-        aube_semver::Range::parse(spec).map(PmRange::Npm)
-    }
-
-    pub(crate) fn matches(&self, version: &semver::Version) -> bool {
-        match self {
-            PmRange::Npm(range) => range.satisfies_str(&version.to_string()),
-            PmRange::Cargo(req) => req.matches(version),
-        }
-    }
-}
-
-/// Translate a node-semver range into the form Cargo's `semver` crate parses:
-/// space-separated comparators (`>=9 <11`) become comma-separated (`>=9, <11`).
-/// A spec that already uses commas, or that is a single comparator (`^9`, `10`,
-/// `>=9`), is returned unchanged. This is a syntactic bridge only — it does not
-/// translate the `||` OR operator (unsupported by Cargo's `semver`).
-///
-/// node-semver also allows a space between an operator and its version
-/// (`>= 9 < 10`), so an operator-only token stays attached to the token after
-/// it rather than becoming a comparator of its own.
-///
-/// A comparator with no operator means different things to the two: Cargo
-/// reads every bare version as caret, node-semver reads `9.1.0` as exactly
-/// that version and `9.1` as `9.1.x`. Those two forms get node's operator
-/// (`=`, `~`); a bare major (`10`) means `10.x` to both and stays as is.
-/// Without it an exact pin to an unpublished `9.1.0` resolved to the newest 9.x.
-pub(crate) fn normalize_range(spec: &str) -> String {
-    let spec = spec.trim();
-    // The user already comma-separated → nothing to do.
-    if spec.contains(',') {
-        return spec.to_string();
-    }
-    let mut comparators: Vec<String> = Vec::new();
-    for token in spec.split_whitespace() {
-        match comparators.last_mut() {
-            Some(op) if op.chars().all(|c| matches!(c, '<' | '>' | '=' | '^' | '~')) => {
-                op.push_str(token);
-            }
-            _ => comparators.push(token.to_string()),
-        }
-    }
-    comparators
-        .iter()
-        .map(|c| {
-            let core = c.split(['-', '+']).next().unwrap_or_default();
-            let numeric = core
-                .split('.')
-                .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
-            match core.split('.').count() {
-                3 if numeric => format!("={c}"),
-                2 if numeric => format!("~{c}"),
-                _ => c.clone(),
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 /// Reject a registry-declared version string before it becomes a STORE PATH
@@ -915,7 +841,7 @@ fn resolve_version_unchecked(cfg: &RegistryConfig, pkg: &str, spec: &str) -> Res
     let spec = aube_semver::js_trim(spec);
     let base = cfg.base.trim_end_matches('/');
     let is_exact = semver::Version::parse(spec).is_ok();
-    let is_range = !is_exact && PmRange::parse(spec).is_some();
+    let is_range = !is_exact && ToolRange::parse(spec).is_some();
     if !is_range {
         let url = format!("{base}/{pkg}/{spec}");
         match download::fetch_text_accept_auth(&url, None, cfg.auth.as_ref()) {
@@ -1278,23 +1204,22 @@ mod tests {
             "^18446744073709551615",
             "<=9007199254740991",
         ] {
-            assert!(PmRange::parse(spec).is_none(), "{spec}");
+            assert!(ToolRange::parse(spec).is_none(), "{spec}");
         }
         let v = |s: &str| semver::Version::parse(s).unwrap();
-        let empty = PmRange::parse(">=11.29.0 <=11.20.0").expect("npm accepts an empty set");
+        let empty = ToolRange::parse(">=11.29.0 <=11.20.0").expect("npm accepts an empty set");
         assert!(
             ["11.0.0", "11.20.0", "11.29.0", "12.0.0"]
                 .iter()
                 .all(|x| !empty.matches(&v(x)))
         );
-        let either = PmRange::parse(">=11.29.0 <=11.20.* || 11.15.0").expect("parses");
+        let either = ToolRange::parse(">=11.29.0 <=11.20.* || 11.15.0").expect("parses");
         assert!(either.matches(&v("11.15.0")));
         assert!(!either.matches(&v("11.20.0")) && !either.matches(&v("11.29.0")));
     }
 
     /// Every range × version verdict here is npm's own: `semver` 7.8.6's
-    /// `satisfies`, recorded 2026-11-23. A comma-separated range, which npm
-    /// rejects, keeps Cargo's reading, as before npm's grammar was used.
+    /// `satisfies`, recorded 2026-11-23.
     #[test]
     fn pm_ranges_match_npm_semver() {
         let versions = [
@@ -1334,22 +1259,19 @@ mod tests {
             ("^11.20.0 || ^12.0.0", "nnnnnnnYYYnYn"),
         ];
         for (range, row) in npm {
-            let parsed = PmRange::parse(range).unwrap_or_else(|| panic!("{range} parses"));
+            let parsed = ToolRange::parse(range).unwrap_or_else(|| panic!("{range} parses"));
             for (version, want) in versions.iter().zip(row.chars()) {
                 let got = parsed.matches(&semver::Version::parse(version).unwrap());
                 assert_eq!(got, want == 'Y', "{range} against {version}");
             }
         }
-        let comma = PmRange::parse(">=11.25.0, <12.0.0").expect("comma range parses");
-        assert!(!comma.matches(&semver::Version::parse("11.20.0").unwrap()));
-        assert!(comma.matches(&semver::Version::parse("11.29.0").unwrap()));
     }
 
     #[test]
     fn pm_ranges_read_npm_grammar() {
         let v = |s: &str| semver::Version::parse(s).unwrap();
         let allows = |spec: &str, version: &str| {
-            PmRange::parse(spec)
+            ToolRange::parse(spec)
                 .unwrap_or_else(|| panic!("{spec} parses"))
                 .matches(&v(version))
         };
@@ -1366,33 +1288,8 @@ mod tests {
         assert!(!allows("^11.0.0", "11.1.0-rc.1"));
         // Dist-tags are not ranges.
         for tag in ["latest", "next", "berry", "stable"] {
-            assert!(PmRange::parse(tag).is_none(), "{tag}");
+            assert!(ToolRange::parse(tag).is_none(), "{tag}");
         }
-    }
-
-    #[test]
-    fn normalize_range_keeps_a_spaced_operator_on_its_version() {
-        assert_eq!(normalize_range(">= 9 < 10"), ">=9, <10");
-        assert_eq!(normalize_range("^ 9"), "^9");
-        assert!(semver::VersionReq::parse(&normalize_range(">= 9 < 10")).is_ok());
-    }
-
-    #[test]
-    fn normalize_range_bridges_space_separated_comparators_only() {
-        // Space-separated comparators → comma form (the only translation).
-        assert_eq!(normalize_range(">=9 <11"), ">=9, <11");
-        assert_eq!(normalize_range(">=9   <11"), ">=9, <11"); // runs of space collapse
-        // Single comparators and bare majors pass through untouched.
-        assert_eq!(normalize_range("^9"), "^9");
-        assert_eq!(normalize_range("10"), "10");
-        // A bare full or partial version gets node-semver's meaning, not
-        // Cargo's caret: exactly `9.1.0`, and `9.1.x`.
-        assert_eq!(normalize_range("9.1.0"), "=9.1.0");
-        assert_eq!(normalize_range("9.1"), "~9.1");
-        assert_eq!(normalize_range(">=9 9.1.0"), ">=9, =9.1.0");
-        assert_eq!(normalize_range("9.1.x"), "9.1.x");
-        // An already-comma'd spec is left alone (no double-comma).
-        assert_eq!(normalize_range(">=9, <11"), ">=9, <11");
     }
 
     #[test]

@@ -112,8 +112,6 @@ async function packumentSeed(name, keepVersions) {
     })),
   }
   return {
-    e: res.headers.get('etag'),
-    lm: res.headers.get('last-modified'),
     ...(sparse ? { sp: true } : {}),
     p: packument,
   }

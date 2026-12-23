@@ -139,7 +139,7 @@ For a local repair:
 aube install --fix-lockfile
 ```
 
-For a full re-resolve:
+To replace a lockfile that can't be read:
 
 ```sh
 aube install --no-frozen-lockfile

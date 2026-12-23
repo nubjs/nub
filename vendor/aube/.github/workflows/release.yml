@@ -100,8 +100,7 @@ jobs:
         id: primer
         shell: bash
         # File name has to include the `-sK` schema suffix so `build.rs`
-        # picks the artifact up directly (`source.with_extension("json")`
-        # branch); otherwise it falls back to spawning `node` to regenerate
+        # picks the artifact up directly; otherwise it falls back to spawning `node` to regenerate
         # in-tree, which fails inside `cross` Docker containers where node
         # isn't on PATH. Schema is parsed out of build.rs so a bump there
         # (and the matching `.gitignore` entry) propagates automatically.
@@ -112,7 +111,7 @@ jobs:
             echo "::error::failed to parse PRIMER_DATA_SCHEMA from crates/aube-resolver/build.rs"
             exit 1
           fi
-          out="crates/aube-resolver/data/primer-top${AUBE_PRIMER_TOP}-v${AUBE_PRIMER_VERSION_CAP}-s${schema}.rkyv.json"
+          out="crates/aube-resolver/data/primer-top${AUBE_PRIMER_TOP}-v${AUBE_PRIMER_VERSION_CAP}-s${schema}.json"
           popular_out="crates/aube-resolver/data/popular-top100000-v1.json"
           node scripts/generate-primer.mjs \
             --top "$AUBE_PRIMER_TOP" \

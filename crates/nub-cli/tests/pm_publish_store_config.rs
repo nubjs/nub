@@ -244,6 +244,36 @@ fn publish_dry_run_stays_offline_and_exits_clean() {
     assert_eq!(json["version"].as_str(), Some("1.2.3"), "{stdout}");
 }
 
+/// A recursive publish takes a package's own siblings first, so the registry
+/// never offers one whose dependency is not there yet.
+#[test]
+fn a_recursive_publish_takes_dependencies_first() {
+    let root = r#"{"name":"root","version":"1.0.0","private":true,"workspaces":["packages/*"]}"#;
+    let ctx = Ctx::new("publish-order", root);
+    for (name, fields) in [
+        ("a", r#","dependencies":{"c":"workspace:^"}"#),
+        ("b", ""),
+        ("c", r#","peerDependencies":{"b":"^1.0.0"}"#),
+    ] {
+        let dir = ctx.project.join("packages").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = format!(r#"{{"name":"{name}","version":"1.0.0"{fields}}}"#);
+        std::fs::write(dir.join("package.json"), manifest).unwrap();
+    }
+    let args = ["publish", "-r", "--dry-run", "--no-git-checks", "--json"];
+    let (stdout, stderr, code) = ctx.run(&args);
+    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    let json: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("publish --json stdout must be JSON ({e}): {stdout}"));
+    let names: Vec<_> = json
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str())
+        .collect();
+    assert_eq!(names, [Some("b"), Some("c"), Some("a")], "{stdout}");
+}
+
 /// `nub store path` prints the resolved store-version dir — under nub's
 /// embedder defaults that is `$XDG_DATA_HOME/nub/store/v1`, never an
 /// `aube`-named location.
