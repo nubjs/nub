@@ -10874,6 +10874,7 @@ fn resolve_provision_declare(
                     && decl_version == spec
                     && provision::pm_version_cached(pm, spec, &store)
                 {
+                    check_family(Some(pm))?;
                     // No `Fetching` line — nothing was fetched. Run the normal
                     // declaration/devEngines write with the on-disk hash.
                     let write = resolve::write_declared_pm(
@@ -11122,8 +11123,13 @@ fn switch_pm(name: &str, spec: &str, cwd: &Path) -> Result<i32> {
     let (version, write) = resolve_provision_declare(name, spec, cwd, true, berry, |pm| {
         // A tag with no major (`yarn@berry`) can land on Yarn 2+: plan again
         // for Berry so its refusals still fire before anything is written.
-        if !berry && pm == Some(nub_core::pm::Pm::YarnBerry) {
+        let is_berry = pm == Some(nub_core::pm::Pm::YarnBerry);
+        if !berry && is_berry {
             alignment = Alignment::plan(&root, name, true)?;
+        }
+        // One that keeps its own lockfile here installs as it did.
+        if !is_berry && (workspace.is_some() || !alignment.keeps()) {
+            crate::pm_engine::use_align::refuse_unreadable_project(&root, name)?;
         }
         Ok(())
     })?;
@@ -11175,11 +11181,6 @@ fn switch_pm(name: &str, spec: &str, cwd: &Path) -> Result<i32> {
     }
     alignment.apply(&root, name)?;
     if let Some(workspace) = workspace {
-        if name == "yarn" && resolve::yarn_range_major(&version).is_some_and(|major| major < 2) {
-            for warning in workspace.yarn_1_warnings(&root)? {
-                eprintln!("nub: {warning}");
-            }
-        }
         workspace.clear_yaml(&root, name)?;
     }
 
