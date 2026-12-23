@@ -14238,3 +14238,66 @@ fn a_dependency_that_is_also_an_optional_peer_loads_as_the_projects_manager_has_
         }
     }
 }
+
+/// pnpm 11.18 first applied an alias to a peer that it installs, and 11.28 and 12.7
+/// first took an optional peer out altogether. Before, it stayed as one of any version.
+#[test]
+fn an_override_of_a_peer_does_what_it_does_in_the_projects_pnpm() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "needs@1.0.0",
+            peers: &["core@1.0.0"],
+            source: "module.exports = require('core');",
+            ..Default::default()
+        },
+        Package {
+            spec: "takes@1.0.0",
+            peers: &["core@1.0.0"],
+            meta_peers: &["core"],
+            ..Default::default()
+        },
+        Package {
+            spec: "core@1.0.0",
+            source: "module.exports = 'core';",
+            ..Default::default()
+        },
+        Package {
+            spec: "other@1.0.0",
+            source: "module.exports = 'other';",
+            ..Default::default()
+        },
+    ]);
+    let install = |pnpm: &str, package: &str, value: &str| {
+        let project = registry.project();
+        let manifest = json!({ "name": "app", "version": "1.0.0",
+            "packageManager": format!("pnpm@{pnpm}"), "dependencies": { package: "1.0.0" } });
+        project.write("package.json", &manifest.to_string());
+        let overrides = format!("packages: [.]\noverrides:\n  core: '{value}'\n");
+        project.write("pnpm-workspace.yaml", &overrides);
+        project.nub_outside_ci(&["install"]);
+        project
+    };
+    for (pnpm, installed) in [
+        ("10.34.10", "core"),
+        ("11.17.0", "core"),
+        ("11.18.0", "other"),
+    ] {
+        let project = install(pnpm, "needs", "npm:other@1.0.0");
+        assert_eq!(project.load("needs"), installed, "pnpm {pnpm}");
+    }
+    for (pnpm, stays) in [
+        ("10.34.10", true),
+        ("11.28.0", false),
+        ("12.6.0", true),
+        ("12.7.0", false),
+    ] {
+        let lockfile = install(pnpm, "takes", "-").read("pnpm-lock.yaml");
+        let listed = lockfile.contains("peerDependencies:\n      core: '*'\n");
+        assert_eq!(listed, stays, "pnpm {pnpm}:\n{lockfile}");
+        assert_eq!(
+            lockfile.contains("peerDependencies"),
+            stays,
+            "pnpm {pnpm}:\n{lockfile}"
+        );
+    }
+}

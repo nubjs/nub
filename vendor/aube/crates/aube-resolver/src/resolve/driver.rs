@@ -33,8 +33,9 @@ use crate::locked_index::LockedIndex;
 use crate::named_registry::{MisplacedPackage, is_misplaced, misplaced_packages};
 use crate::package_ext::apply_package_extensions;
 use crate::semver_util::{
-    AgeGateCause, PickResult, Regime, classify_regime, is_newer, is_semver_range, pick_version,
-    range_resolves_via_dist_tag, sparse_pick_needs_refetch, version_satisfies,
+    AgeGateCause, PickResult, Regime, classify_regime, is_newer, is_semver_range,
+    peer_version_range, pick_version, range_resolves_via_dist_tag, sparse_pick_needs_refetch,
+    version_satisfies,
 };
 use crate::workspace_spec::range_binds_member;
 use crate::{
@@ -2277,42 +2278,22 @@ impl<'a> ResolveDriver<'a> {
                 .await;
         }
 
-        // Capture the declared peer deps now so the post-pass can compute
-        // each consumer's peer context without re-reading the packument.
-        // pnpm records a `peerDependencies: { x: '*' }` entry for every
-        // `peerDependenciesMeta` key a package ships without an explicit
-        // range (debug's optional `supports-color`, typescript-eslint's
-        // optional `typescript`, …). Synthesize the same `*` so peer
-        // context resolves these exactly like pnpm: an optional peer that
-        // a real ancestor / the workspace root provides (typescript) gets
-        // a dep-path suffix, as does one `hoist_missing_peers` can supply
-        // from elsewhere in the graph, while one the graph does not hold
-        // (supports-color, usually) is left unresolved and surfaces under
-        // `transitivePeerDependencies`.
-        let mut peer_deps = version_meta.peer_dependencies.clone();
-        let mut meta_only_peers = BTreeSet::new();
-        for name in version_meta.peer_dependencies_meta.keys() {
-            if !peer_deps.contains_key(name) {
-                peer_deps.insert(name.clone(), "*".to_string());
-                meta_only_peers.insert(name.clone());
-            }
-        }
-        let mut peer_meta: BTreeMap<String, aube_lockfile::PeerDepMeta> = version_meta
-            .peer_dependencies_meta
-            .iter()
-            .map(|(k, v)| {
-                (
-                    k.clone(),
-                    aube_lockfile::PeerDepMeta {
-                        optional: v.optional,
-                    },
-                )
-            })
-            .collect();
-        self.drop_own_optional_peers(
-            &mut peer_deps,
-            &mut peer_meta,
+        let peer_meta = version_meta.peer_dependencies_meta.iter();
+        let peer_meta = peer_meta.map(|(name, meta)| {
+            let optional = meta.optional;
+            (name.clone(), aube_lockfile::PeerDepMeta { optional })
+        });
+        // The chain above all that this package declares.
+        let mut child_ancestors = task.ancestors.to_vec();
+        child_ancestors.push((task.name.clone(), version.clone()));
+        let child_ancestors: Arc<[(String, String)]> = child_ancestors.into();
+        let peers = self.listed_peers(
+            version_meta.peer_dependencies.clone(),
+            peer_meta.collect(),
             &version_meta.optional_dependencies,
+            &child_ancestors,
+            task.real_name.as_deref(),
+            &task.blocks,
         );
         // `bundledDependencies` names are shipped inside the
         // tarball itself and must not be resolved from the
@@ -2344,9 +2325,9 @@ impl<'a> ResolveDriver<'a> {
                 integrity,
                 dependencies: BTreeMap::new(),
                 optional_dependencies: BTreeMap::new(),
-                peer_dependencies: peer_deps,
-                peer_dependencies_meta: peer_meta,
-                meta_only_peers,
+                peer_dependencies: peers.ranges,
+                peer_dependencies_meta: peers.meta,
+                meta_only_peers: peers.meta_only,
                 dep_path: dep_path.clone(),
                 local_source: None,
                 os: version_meta.os.iter().cloned().collect(),
@@ -2452,17 +2433,6 @@ impl<'a> ResolveDriver<'a> {
         // flight (and often already in cache). This is where
         // the pipeline overlaps fetches with CPU work without
         // any explicit wave barrier.
-        //
-        // Compute the child ancestor chain once — the same
-        // frame (this package's name + resolved version)
-        // applies to every dep / optionalDep / peer we enqueue
-        // below. Build it as a `Vec` (one allocation per package),
-        // then freeze to an `Arc<[_]>` so each per-dep enqueue below
-        // is a refcount bump rather than a deep clone of the chain.
-        let mut child_ancestors = task.ancestors.to_vec();
-        child_ancestors.push((task.name.clone(), version.clone()));
-        let child_ancestors: Arc<[(String, String)]> = child_ancestors.into();
-
         let is_optional_peer = |name: &str| {
             let meta = version_meta.peer_dependencies_meta.get(name);
             meta.is_some_and(|meta| meta.optional)
@@ -2857,7 +2827,7 @@ impl<'a> ResolveDriver<'a> {
             dependencies: mut target_deps,
             optional_dependencies: mut target_optional_deps,
             peer_dependencies,
-            mut peer_dependencies_meta,
+            peer_dependencies_meta,
             bundled_dependencies,
             os,
             cpu,
@@ -2926,23 +2896,20 @@ impl<'a> ResolveDriver<'a> {
             .chain(target_optional_deps.iter())
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        // Meta-only peers resolve like `"*"`, matching the registry path.
-        let mut peer_deps = peer_dependencies;
-        let mut meta_only_peers = BTreeSet::new();
-        for name in peer_dependencies_meta.keys() {
-            if !peer_deps.contains_key(name) {
-                peer_deps.insert(name.clone(), "*".to_string());
-                meta_only_peers.insert(name.clone());
-            }
-        }
-        self.drop_own_optional_peers(
-            &mut peer_deps,
-            &mut peer_dependencies_meta,
-            &target_optional_deps,
-        );
         let dep_path = local.dep_path(&task.name);
         self.reach(&mut task, &dep_path);
         let linked_name = task.name.clone();
+        let mut child_ancestors = task.ancestors.to_vec();
+        child_ancestors.push((linked_name.clone(), real_version.clone()));
+        let child_ancestors: Arc<[(String, String)]> = child_ancestors.into();
+        let peers = self.listed_peers(
+            peer_dependencies.clone(),
+            peer_dependencies_meta.clone(),
+            &target_optional_deps,
+            &child_ancestors,
+            alias_of.as_deref(),
+            &task.blocks,
+        );
 
         if task.is_root
             && let Some(deps) = self.importers.get_mut(&task.importer)
@@ -2990,7 +2957,6 @@ impl<'a> ResolveDriver<'a> {
         }
 
         if self.visited.insert(std::sync::Arc::from(dep_path.as_str())) {
-            let peer_meta = peer_dependencies_meta.clone();
             let os: aube_lockfile::PlatformList = os.into_iter().collect();
             let cpu: aube_lockfile::PlatformList = cpu.into_iter().collect();
             let libc: aube_lockfile::PlatformList = libc.into_iter().collect();
@@ -3003,9 +2969,9 @@ impl<'a> ResolveDriver<'a> {
                     integrity: integrity.clone(),
                     dep_path: dep_path.clone(),
                     local_source: Some(local.clone()),
-                    peer_dependencies: peer_deps.clone(),
-                    peer_dependencies_meta,
-                    meta_only_peers,
+                    peer_dependencies: peers.ranges,
+                    peer_dependencies_meta: peers.meta,
+                    meta_only_peers: peers.meta_only,
                     os: os.clone(),
                     cpu: cpu.clone(),
                     libc: libc.clone(),
@@ -3048,9 +3014,6 @@ impl<'a> ResolveDriver<'a> {
             // (directories, tarballs, portals, and exec outputs —
             // `link:` deps are fully the target's responsibility).
             if !matches!(local, LocalSource::Link(_)) {
-                let mut child_ancestors = task.ancestors.to_vec();
-                child_ancestors.push((linked_name.clone(), real_version.clone()));
-                let child_ancestors: Arc<[(String, String)]> = child_ancestors.into();
                 // An exotic optional child `should_block_exotic_subdep`
                 // would refuse is skipped with a warning instead of failing
                 // the install, as it is under a registry parent. Required
@@ -3060,9 +3023,13 @@ impl<'a> ResolveDriver<'a> {
                         local,
                         LocalSource::Directory(_) | LocalSource::Portal(_) | LocalSource::Exec(_)
                     );
+                let is_optional_peer = |name: &str| {
+                    let meta = peer_dependencies_meta.get(name);
+                    meta.is_some_and(|meta| meta.optional)
+                };
                 target_deps.retain(|name, _| {
-                    let optional = peer_meta.get(name).is_some_and(|meta| meta.optional);
-                    !peer_deps.contains_key(name)
+                    let optional = is_optional_peer(name);
+                    !peer_dependencies.contains_key(name)
                         || bundled.contains(name)
                         || !self.installs_peer_instead(optional)
                 });
@@ -3104,8 +3071,8 @@ impl<'a> ResolveDriver<'a> {
                 }
                 self.park_auto_install_peers(
                     &task,
-                    &peer_deps,
-                    |name| peer_meta.get(name).is_some_and(|m| m.optional),
+                    &peer_dependencies,
+                    is_optional_peer,
                     |name| own_deps.contains(name) || bundled.contains(name),
                     &dep_path,
                     &child_ancestors,
@@ -3118,22 +3085,85 @@ impl<'a> ResolveDriver<'a> {
         Ok(())
     }
 
-    /// Under pnpm's rules a package's own optional dependency is never its peer too:
-    /// nothing on the path replaces it, and the lockfile lists no peer of that name.
-    /// npm's and Bun's lockfiles list what the manifest does.
-    fn drop_own_optional_peers(
+    /// The peers that a lockfile lists for a package. One that the package names in
+    /// `peerDependenciesMeta` alone (debug's `supports-color`) counts as a peer of any
+    /// version.
+    ///
+    /// pnpm's lists what is left once the overrides have rewritten the manifest, and no
+    /// peer that is the package's own optional dependency too, since nothing on the path
+    /// replaces that. npm's and Bun's list what the manifest does.
+    fn listed_peers(
         &self,
-        peers: &mut BTreeMap<String, String>,
-        meta: &mut BTreeMap<String, aube_lockfile::PeerDepMeta>,
+        mut ranges: BTreeMap<String, String>,
+        mut meta: BTreeMap<String, aube_lockfile::PeerDepMeta>,
         optional: &BTreeMap<String, String>,
+        ancestors: &[(String, String)],
+        real_name: Option<&str>,
+        blocks: &Blocks,
+    ) -> ListedPeers {
+        if self.resolver.peer_hoisting.is_pnpm() {
+            let selection = self.resolver.override_selection;
+            let parents = &selection.named_parents(ancestors, real_name);
+            self.override_peers(&mut ranges, &mut meta, Above { parents, blocks });
+            let ignored = &self.resolver.ignored_optional_dependencies;
+            for name in optional.keys().filter(|name| !ignored.contains(*name)) {
+                ranges.remove(name);
+                meta.remove(name);
+            }
+        }
+        let mut meta_only = BTreeSet::new();
+        for name in meta.keys() {
+            if !ranges.contains_key(name) {
+                ranges.insert(name.clone(), "*".to_string());
+                meta_only.insert(name.clone());
+            }
+        }
+        ListedPeers {
+            ranges,
+            meta,
+            meta_only,
+        }
+    }
+
+    /// Give each peer the range that its override does. One that gives no range, such as
+    /// an alias or a tag, picks what is installed for the peer and leaves the range alone.
+    ///
+    /// The range is only for the lockfile, and for the versions the package takes: what
+    /// is installed for the peer comes from the range the package declares, so that no
+    /// second override applies to the first one's result.
+    fn override_peers(
+        &self,
+        ranges: &mut BTreeMap<String, String>,
+        meta: &mut BTreeMap<String, aube_lockfile::PeerDepMeta>,
+        above: Above<'_>,
     ) {
-        if !self.resolver.peer_hoisting.is_pnpm() {
+        if self.resolver.override_rules.is_empty() {
             return;
         }
-        let ignored = &self.resolver.ignored_optional_dependencies;
-        for name in optional.keys().filter(|name| !ignored.contains(*name)) {
-            peers.remove(name);
-            meta.remove(name);
+        // Before, a removed peer that is optional stayed as one of any version.
+        let engine = aube_util::engine_context();
+        let removes_meta = engine.pnpm_has_change((28, 0), (7, 0));
+        let removes_meta_only = engine.pnpm_has_change((28, 6), (11, 0));
+        for (name, declared) in std::mem::take(ranges) {
+            let Some(value) = self.enter_override(&name, &declared, above).0 else {
+                ranges.insert(name, declared);
+                continue;
+            };
+            let catalog = self.resolver.resolve_catalog_spec(&name, value);
+            let catalog = catalog.ok().flatten();
+            let value = catalog.map_or_else(|| value.to_string(), |(_, range)| range);
+            if value == "-" {
+                if removes_meta {
+                    meta.remove(&name);
+                }
+            } else {
+                let given = gives_peer_range(&value);
+                ranges.insert(name, if given { value } else { declared });
+            }
+        }
+        if removes_meta_only {
+            let removed = |name: &str| self.enter_override(name, "*", above).0 == Some("-");
+            meta.retain(|name, _| ranges.contains_key(name) || !removed(name));
         }
     }
 
@@ -3311,7 +3341,15 @@ impl<'a> ResolveDriver<'a> {
                 },
             );
             task.blocks = below;
-            picked.map(str::to_string)
+            // Until 11.18 pnpm applied overrides only to what a manifest declares. One
+            // that gives a peer no range then went to a dependency that the peer replaced.
+            let reaches_peer = |value: &&str| {
+                !task.auto_peer
+                    || *value == "-"
+                    || gives_peer_range(value)
+                    || aube_util::engine_context().pnpm_reaches((11, 18, 0))
+            };
+            picked.filter(reaches_peer).map(str::to_string)
         };
         match picked {
             // pnpm's removal marker: the dep edge is dropped, before `-` can
@@ -4008,7 +4046,7 @@ impl<'a> ResolveDriver<'a> {
                         && meta_only_peers.contains(dep_name);
                     self.defer_peer(RecordedPeer {
                         edge,
-                        range: range.clone(),
+                        range: peer_version_range(range).into_owned(),
                         binding: if path_only {
                             RecordedBinding::PathOnly
                         } else {
@@ -4345,7 +4383,14 @@ impl<'a> ResolveDriver<'a> {
                 && declared.is_none_or(|declared| declared.contains_key(name))
                 && changed(name)
         });
-        if restores_a_dependency || self.leads_to_misplaced(locked_pkg) {
+        // Nor does an optional peer that nothing provides, and the range recorded for a peer
+        // is what its override gives.
+        let moves_a_peer = declared.is_none()
+            && locked_pkg
+                .peer_dependencies
+                .keys()
+                .any(|name| changed(name));
+        if restores_a_dependency || moves_a_peer || self.leads_to_misplaced(locked_pkg) {
             return None;
         }
         locked_pkg
@@ -4431,7 +4476,7 @@ impl<'a> ResolveDriver<'a> {
         if locked_pkg.declared_dependencies_known {
             return None;
         }
-        let range = locked_pkg.peer_dependencies.get(name)?;
+        let range = peer_version_range(locked_pkg.peer_dependencies.get(name)?);
         if self.keeps_own_copy(locked_pkg, name) {
             return None;
         }
@@ -4439,14 +4484,14 @@ impl<'a> ResolveDriver<'a> {
         let shared = self.locked_index.variants(locked_pkg).all(|variant| {
             variant.dependencies.get(name).map(|e| locked_version(e)) == Some(version)
         });
-        if shared && version_satisfies(version, range) {
+        if shared && version_satisfies(version, &range) {
             return Some(RecordedBinding::InRange);
         }
         // A workspace link or local path has no version to judge.
         if shared && node_semver::Version::parse(version).is_err() {
             return None;
         }
-        match self.locked_peer(name, range) {
+        match self.locked_peer(name, &range) {
             Some(provider) => Some(RecordedBinding::Replace(provider.version.clone())),
             None if !peer_is_optional(locked_pkg, name) => None,
             None => Some(RecordedBinding::PathOnly),
@@ -5051,10 +5096,22 @@ impl<'a> ResolveDriver<'a> {
     }
 }
 
+/// Whether pnpm takes an override's value for the range of a peer (`isValidPeerRange`).
+fn gives_peer_range(value: &str) -> bool {
+    is_semver_range(value) || value.contains("workspace:") || value.contains("catalog:")
+}
+
+/// See [`ResolveDriver::listed_peers`].
+struct ListedPeers {
+    ranges: BTreeMap<String, String>,
+    meta: BTreeMap<String, aube_lockfile::PeerDepMeta>,
+    meta_only: BTreeSet<String>,
+}
+
 /// A peer edge of a reused package, held until the main tree is resolved.
 struct RecordedPeer {
     edge: ResolveTask,
-    /// What the package declares for it.
+    /// The versions that the package takes for it.
     range: String,
     binding: RecordedBinding,
 }

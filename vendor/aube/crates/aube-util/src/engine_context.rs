@@ -849,8 +849,14 @@ impl EngineContext {
     /// Whether the project's pnpm leaves out a dependency that its package also declares
     /// as an optional peer, provided or not. pnpm 11.28 and 12.7 stopped that.
     pub fn optional_peer_replaces_dependency(&self) -> bool {
-        !self.pnpm_reaches((11, 28, 0))
-            || self.pnpm_reaches((12, 0, 0)) && !self.pnpm_reaches((12, 7, 0))
+        !self.pnpm_has_change((28, 0), (7, 0))
+    }
+
+    /// Whether the project's pnpm has a change that a release of 11 and one of 12 brought,
+    /// each given by its minor and patch.
+    pub fn pnpm_has_change(&self, in_11: (u64, u64), in_12: (u64, u64)) -> bool {
+        let reaches = |major, (minor, patch)| self.pnpm_reaches((major, minor, patch));
+        reaches(11, in_11) && (!reaches(12, (0, 0)) || reaches(12, in_12))
     }
 }
 
