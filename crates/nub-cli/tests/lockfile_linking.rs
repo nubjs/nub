@@ -2999,6 +2999,91 @@ fn a_conflicted_lockfile_keeps_what_both_sides_lock() {
     }
 }
 
+/// A `pnpm-lock.yaml` that holds pnpm's own document and nothing about the project
+/// is no lockfile, as in pnpm, which leaves one after a first install that failed.
+/// What replaces it keeps that document.
+#[test]
+fn a_pnpm_lockfile_with_nothing_about_the_project_is_none() {
+    let registry = two_releases_of_each();
+    let (manager, file) = ("pnpm@10.34.9", "pnpm-lock.yaml");
+    let env = "---\nlockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    configDependencies: {}\n    \
+               packageManagerDependencies:\n      pnpm:\n        specifier: 12.30.1\n        \
+               version: 12.30.1\n\n---\n";
+    let project = |text: Option<&str>| {
+        let project = registry.project();
+        project.depend(manager, &["direct", "right"]);
+        if let Some(text) = text {
+            project.write(file, text);
+        }
+        project
+    };
+    let lockfile = |project: &Project| std::fs::read_to_string(project.dir.join(file)).ok();
+    for args in [
+        &["install"][..],
+        &["install", "--no-frozen-lockfile"],
+        &["install", "--frozen-lockfile"],
+        &["ci"],
+        &["add", "left"],
+        &["remove", "right"],
+        &["update"],
+        &["dedupe"],
+        &["list"],
+    ] {
+        let without = project(None);
+        let expected = without.run(args).status.code();
+        let written = lockfile(&without);
+        for (rest, kept) in [("", true), ("---\n", true), ("# none\n", true), ("", false)] {
+            let text = if kept {
+                format!("{env}{rest}")
+            } else {
+                String::new()
+            };
+            let project = project(Some(&text));
+            let out = project.run(args);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                out.status.code(),
+                expected,
+                "{args:?} on {text:?}:\n{stderr}"
+            );
+            let expected = match &written {
+                Some(main) if kept => format!("{env}{main}"),
+                Some(main) => main.clone(),
+                None => text.clone(),
+            };
+            assert_eq!(project.read(file), expected, "{args:?} on {text:?}");
+        }
+    }
+
+    // It isn't in the way of an import either.
+    let (project, _) = registry.locked_behind("package-lock.json", "npm@11.0.0", &["direct"]);
+    project.depend(manager, &["direct"]);
+    project.write(file, env);
+    project.nub(&["import"]);
+    let imported = project.read(file);
+    assert!(
+        imported.starts_with(env) && imported.contains("direct@1.0.0"),
+        "{imported}"
+    );
+    project.nub(&["install", "--frozen-lockfile"]);
+    assert_eq!(project.load("direct"), "1.0.0,1.0.0");
+
+    // Where each project has a lockfile, the root's says nothing about the others'.
+    let workspace = registry.workspace(manager, &json!({}), &[("a", json!({}))]);
+    let settings = "packages: ['packages/*']\nsharedWorkspaceLockfile: false\n";
+    workspace.write("pnpm-workspace.yaml", settings);
+    let (a, locked) = registry.locked_behind(file, manager, &["direct"]);
+    workspace.write("packages/a/package.json", &a.read("package.json"));
+    workspace.write("packages/a/pnpm-lock.yaml", &locked);
+    let frozen = || workspace.run(&["install", "--frozen-lockfile"]).status;
+    let without = frozen().code();
+    workspace.write(file, env);
+    assert_eq!(frozen().code(), without);
+    workspace.nub(&["install", "--no-frozen-lockfile"]);
+    assert_eq!(workspace.read("packages/a/pnpm-lock.yaml"), locked);
+    assert_eq!(workspace.member("a").load("direct"), "1.0.0,1.0.0");
+}
+
 /// A lockfile entry without an integrity gets one, at the version it locks,
 /// which is what the message about such an entry says these flags do.
 #[test]

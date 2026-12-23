@@ -113,8 +113,10 @@ pub(super) fn parse_raw_lockfile_serde(
         .enumerate()
         .take(MAX_DOCUMENTS)
     {
-        match RawPnpmLockfile::deserialize(doc) {
-            Ok(raw) => {
+        match Option::<RawPnpmLockfile>::deserialize(doc) {
+            // An empty document, as behind a last `---`.
+            Ok(None) => {}
+            Ok(Some(raw)) => {
                 let score = project_lockfile_score(&raw);
                 best = match best {
                     Some((prev, _)) if prev >= score => best,

@@ -133,7 +133,7 @@ use aube_workspace::selector::EffectiveFilter;
 use miette::{IntoDiagnostic as _, WrapErr as _, miette};
 
 use super::publish_family::{Parsed, separate_value_flags, verb_cli};
-use super::{EngineSession, VerbSpec, present, stub_error};
+use super::{EngineSession, VerbSpec, present, stub_error, use_align};
 
 /// Dispatcher for the family's registry verbs. `install`/`ci` never arrive
 /// here — they are native verbs in cli.rs dispatching to [`run_install`] /
@@ -1204,7 +1204,8 @@ fn import_to_pnpm_lock(force: bool) -> miette::Result<String> {
         let path = target.strip_prefix(&root).unwrap_or(target);
         path.display().to_string()
     };
-    if let Some(target) = targets.iter().find(|target| target.exists() && !force) {
+    let taken = |target: &&PathBuf| target.exists() && !use_align::locks_nothing(target);
+    if let Some(target) = targets.iter().find(taken).filter(|_| !force) {
         return Err(miette!(
             "{} already exists\nRemove it first, or pass --force to overwrite",
             shown(target)
@@ -1260,7 +1261,10 @@ fn import_to_pnpm_lock(force: bool) -> miette::Result<String> {
 struct ReplacedLockfiles(Vec<(PathBuf, Option<PathBuf>)>);
 
 impl ReplacedLockfiles {
+    /// The document about pnpm itself stays, and the writer carries it over, as
+    /// `pnpm import` does.
     fn set_aside(&mut self, target: &Path) -> std::io::Result<()> {
+        let env = aube_lockfile::pnpm::preserved_env_document(target);
         let aside = if target.exists() {
             let mut name = target.as_os_str().to_owned();
             name.push(".import-backup");
@@ -1271,14 +1275,20 @@ impl ReplacedLockfiles {
             None
         };
         self.0.push((target.to_path_buf(), aside));
-        Ok(())
+        match env {
+            Some(env) => {
+                let env = aube_lockfile::pnpm::compose_with_env_document(&env, "");
+                std::fs::write(target, env)
+            }
+            None => Ok(()),
+        }
     }
 
     /// A project that the imported lockfile doesn't know gets its own back.
     fn discard(mut self) {
         for (target, aside) in std::mem::take(&mut self.0) {
             if let Some(aside) = aside {
-                let _ = match target.exists() {
+                let _ = match target.exists() && !use_align::locks_nothing(&target) {
                     true => std::fs::remove_file(aside),
                     false => std::fs::rename(aside, target),
                 };

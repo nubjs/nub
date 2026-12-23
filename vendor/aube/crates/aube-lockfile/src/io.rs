@@ -914,8 +914,10 @@ pub fn parse_for_import(
         }
         let kind = refine_yarn_kind(&path, kind);
         let content = read_lockfile(&path)?;
-        let graph = parse_one(&path, content, kind, manifest, ParseOptions::default())?;
-        return Ok((graph, kind));
+        match parse_one(&path, content, kind, manifest, ParseOptions::default()) {
+            Err(Error::NotFound(_)) => {}
+            graph => return Ok((graph?, kind)),
+        }
     }
     Err(Error::NotFound(project_dir.to_path_buf()))
 }

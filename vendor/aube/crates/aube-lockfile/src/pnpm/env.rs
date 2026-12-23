@@ -24,19 +24,50 @@ use std::path::Path;
 const DOCUMENT_START: &str = "---\n";
 const DOCUMENT_SEPARATOR: &str = "\n---\n";
 
-/// Split `content` into its env document (between the leading `---\n` and
-/// the next `\n---\n`) and the main document that follows. A file that
-/// does not open with `---\n` carries no env document. Same rule as
-/// pnpm's `extract_env_document` / `extract_main_document`.
+/// Split `content` into its env document and the main document that follows,
+/// by the rule of pnpm's `extract_env_document` / `extract_main_document`: a
+/// file that opens with a `---` line has an env document up to the next one.
+/// Without a next one it is an env document alone if it looks like one, and
+/// otherwise a main document with a `---` above it, which pnpm doesn't read.
 pub fn split_env_document(content: &str) -> (Option<&str>, &str) {
     let content = content.strip_prefix('\u{feff}').unwrap_or(content);
-    let Some(rest) = content.strip_prefix(DOCUMENT_START) else {
+    let is_marker = |line: &str| line.trim_end_matches(['\r', '\n']) == "---";
+    let mut lines = content.split_inclusive('\n');
+    let Some(start) = lines.next().filter(|line| is_marker(line)) else {
         return (None, content);
     };
-    match rest.find(DOCUMENT_SEPARATOR) {
-        Some(at) => (Some(&rest[..at]), &rest[at + DOCUMENT_SEPARATOR.len()..]),
-        None => (Some(rest), ""),
+    let rest = &content[start.len()..];
+    let mut at = 0;
+    for line in lines {
+        if is_marker(line) {
+            return match without_newline(&rest[..at]) {
+                "" => (None, content),
+                env => (Some(env), &rest[at + line.len()..]),
+            };
+        }
+        at += line.len();
     }
+    // Every env document opens its root importer with this key.
+    let mut root = rest.lines().skip_while(|line| *line != "  .:").skip(1);
+    match root.next() {
+        Some(key) if key.starts_with("    configDependencies:") => {
+            (Some(without_newline(rest)), "")
+        }
+        _ => (None, content),
+    }
+}
+
+fn without_newline(text: &str) -> &str {
+    let text = text.strip_suffix('\n').unwrap_or(text);
+    text.strip_suffix('\r').unwrap_or(text)
+}
+
+/// Whether the main document of `content` has anything in it. To pnpm a file
+/// without one is no lockfile. It writes such a file when the first install of a
+/// project fails after recording the pnpm it runs.
+pub fn has_main_document(content: &str) -> bool {
+    let mut lines = split_env_document(content).1.lines().map(str::trim);
+    lines.any(|line| !(line.is_empty() || line.starts_with('#') || matches!(line, "---" | "...")))
 }
 
 /// The env document of a lockfile, read line by line and abandoned at the
@@ -68,13 +99,13 @@ pub fn compose_with_env_document(env: &str, main: &str) -> String {
 /// The env document of the lockfile at `path`, to carry across a rewrite
 /// of its main document. A document Git left conflicted is not copied
 /// forward: the next package-manager sync re-resolves it instead.
-pub(super) fn preserved_env_document(path: &Path) -> Option<String> {
+pub fn preserved_env_document(path: &Path) -> Option<String> {
     let content = std::fs::read_to_string(path).ok()?;
     let env = split_env_document(&content).0?;
     let conflicted = env
         .lines()
         .any(|l| l.starts_with("<<<<<<<") || l.starts_with(">>>>>>>"));
-    (!conflicted).then(|| env.to_string())
+    (!conflicted).then(|| env.replace("\r\n", "\n"))
 }
 
 /// One `configDependencies` / `packageManagerDependencies` entry.
