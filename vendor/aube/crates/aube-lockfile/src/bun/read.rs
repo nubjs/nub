@@ -599,28 +599,56 @@ pub(crate) fn parse_str(path: &Path, raw_content: String) -> Result<LockfileGrap
         skipped_optional_dependencies: skipped_optional,
         ..Default::default()
     };
-    link_lost_optional_peers(&mut graph, &entries, &key_info);
+    link_lost_optional_peers(
+        &mut graph,
+        &raw.workspaces,
+        &workspace_scopes,
+        &entries,
+        &key_info,
+    );
     Ok(graph)
 }
 
-/// Links an optional peer that nothing else leads to below the packages that want
-/// it. bun installs it for them and keeps its entry, whoever once brought it, and
-/// without an edge an install would leave it out and the next write drop it. Any
-/// other placed optional peer is left to peer resolution, as the pass above says.
+/// Links an optional peer that nothing else leads to below the projects and packages
+/// that want it. bun installs it for them and keeps its entry, whoever once brought
+/// it, and without an edge an install would leave it out and the next write drop it.
+/// Any other placed optional peer is left to peer resolution, as the pass above says.
 fn link_lost_optional_peers(
     graph: &mut LockfileGraph,
+    workspaces: &BTreeMap<String, RawBunWorkspace>,
+    workspace_scopes: &BTreeMap<String, &str>,
     entries: &BTreeMap<String, BunEntry>,
     key_info: &BTreeMap<String, (String, String)>,
 ) {
-    let direct = graph.importers.values().flatten();
-    let reached = graph.transitive_closure(direct.map(|dep| dep.dep_path.as_str()));
-    // A project of the workspace is linked whether or not anything asks for it.
-    let is_project = |pkg: &LockedPackage| matches!(pkg.local_source, Some(LocalSource::Link(_)));
-    let lost = graph.packages.iter();
-    let lost = lost.filter(|(dep_path, pkg)| !reached.contains(*dep_path) && !is_project(pkg));
-    let lost: BTreeSet<String> = lost.map(|(dep_path, _)| dep_path.clone()).collect();
+    let mut lost = lost_packages(graph);
     if lost.is_empty() {
         return;
+    }
+    let mut own = Vec::new();
+    for (path, workspace) in workspaces {
+        let importer = if path.is_empty() { "." } else { path };
+        let scope = scope_of(workspace_scopes, path);
+        for (name, range, is_optional) in workspace.peers() {
+            let found = resolve_project_dep(scope, name, |key| key_info.contains_key(key));
+            if let Some((name, dep_path)) = found.and_then(|key| key_info.get(&key))
+                && is_optional
+                && lost.contains(dep_path)
+            {
+                let peer = DirectDep {
+                    name: name.clone(),
+                    dep_path: dep_path.clone(),
+                    dep_type: DepType::Production,
+                    specifier: Some(range.to_string()),
+                };
+                own.push((importer.to_string(), peer));
+            }
+        }
+    }
+    if !own.is_empty() {
+        for (importer, peer) in own {
+            graph.importers.entry(importer).or_default().push(peer);
+        }
+        lost = lost_packages(graph);
     }
     for (key, entry) in entries {
         let Some(pkg) = (key_info.get(key)).and_then(|(_, own)| graph.packages.get_mut(own)) else {
@@ -640,4 +668,15 @@ fn link_lost_optional_peers(
             }
         }
     }
+}
+
+/// The packages no project leads to.
+fn lost_packages(graph: &LockfileGraph) -> BTreeSet<String> {
+    let direct = graph.importers.values().flatten();
+    let reached = graph.transitive_closure(direct.map(|dep| dep.dep_path.as_str()));
+    // A project of the workspace is linked whether or not anything asks for it.
+    let is_project = |pkg: &LockedPackage| matches!(pkg.local_source, Some(LocalSource::Link(_)));
+    let lost = graph.packages.iter();
+    let lost = lost.filter(|(dep_path, pkg)| !reached.contains(*dep_path) && !is_project(pkg));
+    lost.map(|(dep_path, _)| dep_path.clone()).collect()
 }

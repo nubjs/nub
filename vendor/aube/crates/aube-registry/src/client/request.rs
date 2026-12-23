@@ -2,7 +2,7 @@ use super::body::{
     TIMEOUT_RETRY_CAP, check_body_cap, is_retriable_status, read_body_capped,
     read_body_capped_streaming_sha512, retry_after_from,
 };
-use super::cache::cached_is_fresh;
+use super::cache::{CacheTrust, now_secs};
 use super::{RegistryClient, encoded_name};
 use crate::{Error, NetworkMode};
 
@@ -78,39 +78,32 @@ impl RegistryClient {
         (Some(most) > share(self.config.registry_for(name))).then_some(registry)
     }
 
-    /// `--prefer-offline` takes a cached document of any age, so it can be older than the
-    /// version somebody asks for. Call this when the document of `name` has no answer: from
-    /// then on its age counts, as it does without the flag. Returns whether another fetch
-    /// may tell more, which is once for each package.
+    /// A cached document can be older than the version somebody asks for, within its
+    /// freshness window as well. Call this when the document of `name` has no answer:
+    /// from then on only one fetched later passes. Returns whether another fetch may tell
+    /// more, which is once for each package, and never with `--offline`.
     pub fn distrust_cached(&self, name: &str) -> bool {
-        self.network_mode == NetworkMode::PreferOffline
-            && self
-                .distrusted
-                .lock()
-                .expect("distrusted mutex poisoned")
-                .insert(name.to_string())
-    }
-
-    /// Whether a cached document of `name` passes at any age.
-    pub(super) fn force_cache(&self, name: &str) -> bool {
-        match self.network_mode {
-            NetworkMode::Online => false,
-            NetworkMode::PreferOffline => !self
-                .distrusted
-                .lock()
-                .expect("distrusted mutex poisoned")
-                .contains(name),
-            NetworkMode::Offline => true,
+        if self.network_mode == NetworkMode::Offline {
+            return false;
         }
+        let mut distrusted = self.distrusted.lock().expect("distrusted mutex poisoned");
+        if distrusted.contains_key(name) {
+            return false;
+        }
+        distrusted.insert(name.to_string(), now_secs());
+        true
     }
 
-    pub(super) fn trust_cached_packument(
-        &self,
-        name: &str,
-        fetched_at: u64,
-        max_age_secs: Option<u64>,
-    ) -> bool {
-        self.force_cache(name) || cached_is_fresh(fetched_at, max_age_secs)
+    pub(super) fn cache_trust(&self, name: &str) -> CacheTrust {
+        if self.network_mode == NetworkMode::Offline {
+            return CacheTrust::AnyAge;
+        }
+        let distrusted = self.distrusted.lock().expect("distrusted mutex poisoned");
+        match (distrusted.get(name), self.network_mode) {
+            (Some(then), _) => CacheTrust::FreshSince(*then),
+            (None, NetworkMode::PreferOffline) => CacheTrust::AnyAge,
+            (None, _) => CacheTrust::Fresh,
+        }
     }
 
     /// Build `{registry}/{encoded_name}` — the packument route. Scoped

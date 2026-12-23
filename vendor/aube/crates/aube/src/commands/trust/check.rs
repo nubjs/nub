@@ -81,19 +81,26 @@ pub(super) async fn run(args: CheckArgs) -> miette::Result<()> {
 
     let cwd = crate::dirs::project_root_or_cwd()?;
     let client = make_client(&cwd);
-    let packument = client
-        .fetch_packument_with_time_cached(name, &packument_full_cache_dir())
-        .await
-        .map_err(|e| match e {
-            aube_registry::Error::NotFound(package) => miette!(
-                code = aube_codes::errors::ERR_AUBE_REGISTRY_ERROR,
-                "package not found: {package}"
-            ),
-            other => miette!(
-                code = aube_codes::errors::ERR_AUBE_REGISTRY_ERROR,
-                "failed to fetch {name}: {other}"
-            ),
-        })?;
+    let cache = packument_full_cache_dir();
+    let mut fetched = client.fetch_packument_with_time_cached(name, &cache).await;
+    // What the cache holds can be older than the version.
+    if fetched
+        .as_ref()
+        .is_ok_and(|it| !it.versions.contains_key(version))
+        && client.distrust_cached(name)
+    {
+        fetched = client.fetch_packument_with_time_cached(name, &cache).await;
+    }
+    let packument = fetched.map_err(|e| match e {
+        aube_registry::Error::NotFound(package) => miette!(
+            code = aube_codes::errors::ERR_AUBE_REGISTRY_ERROR,
+            "package not found: {package}"
+        ),
+        other => miette!(
+            code = aube_codes::errors::ERR_AUBE_REGISTRY_ERROR,
+            "failed to fetch {name}: {other}"
+        ),
+    })?;
     let version_meta = packument.versions.get(version).ok_or_else(|| {
         miette!(
             code = aube_codes::errors::ERR_AUBE_NO_MATCHING_VERSION,

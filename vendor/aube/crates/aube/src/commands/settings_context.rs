@@ -235,6 +235,7 @@ pub(crate) fn ensure_registry_auth_for_package(
     if client.has_resolved_auth_for_package(registry_url, package_name) {
         Ok(())
     } else {
+        let registry_url = aube_util::url::redact_url(registry_url);
         let login_cmd = aube_util::cmd("login");
         let login_hint = package_name
             .split_once('/')
