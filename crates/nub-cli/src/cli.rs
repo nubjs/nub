@@ -9155,8 +9155,8 @@ fn perform_selfowned_upgrade(install_dir: &Path, version_spec: &str) -> Result<(
     #[cfg(windows)]
     swap_bin_files_windows(install_dir, &new_bin)?;
     #[cfg(not(windows))]
-    swap_dir(install_dir, "bin", &new_bin)?;
-    let _ = std::fs::remove_dir_all(install_dir.join("runtime"));
+    swap_bin_files(install_dir, &new_bin)?;
+    remove_stale_runtime(install_dir);
 
     // The release tarball ships one binary, `bin/nub`, plus `bin/nubx` and
     // `bin/nubr` as symlinks to it. The binary arrives at mode 0644 — the
@@ -9197,18 +9197,15 @@ fn perform_selfowned_upgrade(install_dir: &Path, version_spec: &str) -> Result<(
     Ok(())
 }
 
-/// The Windows half of the swap: per-FILE renames instead of the POSIX
-/// directory rename. Two Windows filesystem facts shape it (upgrade.md#windows):
-/// a memory-mapped (running) executable cannot be deleted or overwritten, but
-/// its directory ENTRY can be renamed — and a directory containing a mapped
-/// executable cannot be renamed at all, which rules out [`swap_dir`] here
-/// entirely. So: rename the extracted binary to `nub.exe.ready` in this run's
-/// staging dir, move the live `nub.exe` aside to `nub.exe.old` (succeeds even
-/// mid-run; rustup and uv ride the same fact), rename the ready binary into
-/// place, then refresh the
-/// `nubx.exe` COPY from it (install.ps1 ships nubx as a copy — symlinks need
-/// admin/Developer Mode), then install the `busybox.exe` sidecar and overwrite
-/// the remaining bin/ sidecars so none can go stale against the new binary.
+/// The Windows half of the swap. One Windows filesystem fact shapes it
+/// (upgrade.md#windows): a memory-mapped (running) executable cannot be deleted or
+/// overwritten, but its directory ENTRY can be renamed. So: rename the extracted
+/// binary to `nub.exe.ready` in this run's staging dir, move the live `nub.exe`
+/// aside to `nub.exe.old` (succeeds even mid-run; rustup and uv ride the same
+/// fact), rename the ready binary into place, then refresh the `nubx.exe` COPY
+/// from it (install.ps1 ships nubx as a copy — symlinks need admin/Developer
+/// Mode), then install the `busybox.exe` sidecar and overwrite the remaining bin/
+/// sidecars so none can go stale against the new binary.
 ///
 /// All-or-nothing (the upgrade.md#atomicity contract, per-file form): if either
 /// of the first two renames fails the install is untouched; if the last fails
@@ -9327,8 +9324,7 @@ fn swap_bin_files_windows(install_dir: &Path, staged_bin: &Path) -> Result<()> {
 
     // Everything ELSE the archive ships in bin/ — the `nub compile` launcher
     // template above all — must travel with the binary, or an upgraded install
-    // silently keeps the PREVIOUS release's copies. The POSIX path gets that free
-    // by swapping the whole directory. Here `nub.exe` was renamed OUT of the
+    // silently keeps the PREVIOUS release's copies. Here `nub.exe` was renamed OUT of the
     // staging dir above, and the nubx / nubr aliases and busybox are installed by
     // the blocks just above, so those are skipped and everything remaining is
     // refreshed. Best-effort per the resilience contract: nub is already swapped
@@ -9365,25 +9361,46 @@ fn swap_bin_files_windows(install_dir: &Path, staged_bin: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Atomically replace `<install_dir>/<name>` with `new_src` via rename: move any
-/// existing dir to a `.old` sibling (which we then remove), rename the staged dir
-/// into place. Same-filesystem, so each rename is atomic on POSIX. (Unix-only:
-/// on Windows renaming a directory that contains the running executable fails —
-/// see [`swap_bin_files_windows`].)
-#[cfg(not(windows))]
-fn swap_dir(install_dir: &Path, name: &str, new_src: &Path) -> Result<()> {
-    let dest = install_dir.join(name);
-    if dest.exists() {
-        let backup = install_dir.join(format!(".{name}.old"));
-        let _ = std::fs::remove_dir_all(&backup);
-        std::fs::rename(&dest, &backup)
-            .with_context(|| format!("could not move aside existing {}", dest.display()))?;
-        std::fs::rename(new_src, &dest)
-            .with_context(|| format!("could not install new {}", dest.display()))?;
-        let _ = std::fs::remove_dir_all(&backup);
+/// Remove the runtime/ of a pre-single-binary install. Those exist only in the
+/// default `~/.nub`. In a `NUB_INSTALL_DIR` Nub owns no more than the empty one an
+/// archive leaves, so anything else there stays.
+fn remove_stale_runtime(install_dir: &Path) {
+    let runtime = install_dir.join("runtime");
+    let _ = if install_dir.file_name().is_some_and(|n| n == ".nub") {
+        std::fs::remove_dir_all(runtime)
     } else {
-        std::fs::rename(new_src, &dest)
-            .with_context(|| format!("could not install {}", dest.display()))?;
+        std::fs::remove_dir(runtime)
+    };
+}
+
+/// Move the files of the staged bin/ into `<install_dir>/bin`, each by a rename
+/// over the file it replaces, which is atomic on POSIX. The directory itself is
+/// never replaced: with a `NUB_INSTALL_DIR` such as `~/.local` it also holds
+/// programs that are not Nub's. (Unix-only: on Windows a running executable
+/// cannot be replaced by a rename — see [`swap_bin_files_windows`].)
+#[cfg(not(windows))]
+fn swap_bin_files(install_dir: &Path, staged_bin: &Path) -> Result<()> {
+    let bin_dir = install_dir.join("bin");
+    std::fs::create_dir_all(&bin_dir)
+        .with_context(|| format!("could not create {}", bin_dir.display()))?;
+    // `nub` first, so a failure here leaves the install as it was. The rest is
+    // best-effort, per the resilience contract.
+    let nub = bin_dir.join(NUB_EXE);
+    std::fs::rename(staged_bin.join(NUB_EXE), &nub)
+        .with_context(|| format!("could not install {}", nub.display()))?;
+    for entry in std::fs::read_dir(staged_bin)
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let dest = bin_dir.join(entry.file_name());
+        if let Err(e) = std::fs::rename(entry.path(), &dest) {
+            eprintln!(
+                "nub upgrade: warning: could not refresh {} ({e}); the previous \
+                 copy is left in place and `nub` is upgraded and usable.",
+                dest.display()
+            );
+        }
     }
     Ok(())
 }
@@ -13585,7 +13602,7 @@ mod tests {
 
     // P0 regression guard: a self-owned upgrade must leave bin/nub EXECUTABLE.
     // The release tarball ships the binary at 0644 (CI's artifact round-trip
-    // strips +x), so after the staging-extract + swap_dir the freshly-installed
+    // strips +x), so after the staging-extract + swap_bin_files the freshly-installed
     // `nub` is non-executable until ensure_bin_executable re-applies the mode —
     // omit that step and every `nub upgrade` ends in "command not found". This
     // replays the swap sequence on a 0644 staged binary and asserts the mode bit.
@@ -13595,8 +13612,8 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let install = tempfile::tempdir().expect("install dir");
-        // A prior install already has a (executable) bin/ in place, so the swap
-        // exercises the move-aside branch of swap_dir, matching a real upgrade.
+        // A prior install already has an (executable) nub in place, which the swap
+        // replaces, matching a real upgrade.
         let old_bin = install.path().join("bin");
         std::fs::create_dir_all(&old_bin).unwrap();
         std::fs::write(old_bin.join("nub"), b"#!old\n").unwrap();
@@ -13608,7 +13625,7 @@ mod tests {
         std::fs::write(&staged_nub, b"#!new\n").unwrap();
         std::fs::set_permissions(&staged_nub, std::fs::Permissions::from_mode(0o644)).unwrap();
 
-        swap_dir(install.path(), "bin", &staged_bin).expect("swap bin");
+        swap_bin_files(install.path(), &staged_bin).expect("swap bin");
         let live_nub = install.path().join("bin").join("nub");
         // Precondition: the swapped-in binary really is non-executable (0644) —
         // proves the bug exists absent the fix, not a vacuous pass.
@@ -13862,7 +13879,7 @@ mod tests {
     // The critical repeat-upgrade invariant: a self-owned upgrade swaps only bin/,
     // so the `.nub-receipt` marker MUST survive it — otherwise the NEXT upgrade
     // would fail to re-detect a relocated install as self-owned. Exercises the real
-    // `swap_dir` the upgrade uses (Unix-only, like the fn — the Windows per-file
+    // `swap_bin_files` the upgrade uses (Unix-only, like the fn — the Windows per-file
     // dance never touches anything outside bin/, and its e2e twin in
     // tests/upgrade_windows.rs asserts against a receipt-marked install).
     #[cfg(not(windows))]
@@ -13880,7 +13897,7 @@ mod tests {
         let staged = install_dir.join("staged-bin");
         std::fs::create_dir_all(&staged).unwrap();
         std::fs::write(staged.join("nub"), b"new").unwrap();
-        swap_dir(install_dir, "bin", &staged).unwrap();
+        swap_bin_files(install_dir, &staged).unwrap();
 
         assert_eq!(
             std::fs::read(install_dir.join("bin").join("nub")).unwrap(),
@@ -13891,6 +13908,20 @@ mod tests {
             receipt.is_file(),
             ".nub-receipt must survive the bin swap so repeat upgrades keep detecting self-owned"
         );
+    }
+
+    #[test]
+    fn an_upgrade_keeps_a_runtime_dir_that_is_not_nubs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = tmp.path().join("runtime");
+        std::fs::create_dir(&runtime).unwrap();
+        std::fs::write(runtime.join("theirs"), "").unwrap();
+        remove_stale_runtime(tmp.path());
+        assert!(runtime.join("theirs").is_file());
+
+        std::fs::remove_file(runtime.join("theirs")).unwrap();
+        remove_stale_runtime(tmp.path());
+        assert!(!runtime.exists(), "the empty runtime/ of an archive goes");
     }
 
     // #375 regression guard: the Homebrew upgrade refreshes the tap FIRST.
@@ -14040,6 +14071,8 @@ mod tests {
         let old_bin = install.join("bin");
         std::fs::create_dir_all(&old_bin).unwrap();
         std::fs::write(old_bin.join("nub"), b"#!/bin/sh\necho OLD\n").unwrap();
+        // `NUB_INSTALL_DIR=~/.local` shares its bin/ with other programs.
+        std::fs::write(old_bin.join("other-program"), "not nub's").unwrap();
         std::fs::create_dir_all(install.join("runtime")).unwrap();
         std::fs::write(install.join("runtime").join("VERSION"), "0.0.1").unwrap();
 
@@ -14094,6 +14127,10 @@ mod tests {
             std::fs::metadata(&live_nub).unwrap().permissions().mode() & 0o111,
             0,
             "upgraded bin/nub must be executable (the 0644-from-CI bug fix)"
+        );
+        assert!(
+            install.join("bin").join("other-program").is_file(),
+            "the upgrade must leave the other files in bin/ alone"
         );
         for alias in ["nubx", "nubr"] {
             let link = install.join("bin").join(alias);
