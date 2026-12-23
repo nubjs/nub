@@ -6565,6 +6565,7 @@ fn an_audit_fix_stays_in_the_line_it_replaces() {
         user("two@1.0.0", &["lib@2.0.0"]),
         user("three@1.0.0", &["lib@3.0.0"]),
         user("wide@1.0.0", &["lib@>1.0.0 <3"]),
+        user("open@1.0.0", &["lib@>2.0.0"]),
     ]);
     let per_line = json!({ "lib@1": "1.1.0", "lib@2": "2.2.0" });
     let one = json!({ "lib@1": "1.1.0" });
@@ -6638,6 +6639,22 @@ fn an_audit_fix_stays_in_the_line_it_replaces() {
             assert_eq!(project.load(name), *version, "{manager} {loads:?}");
         }
     }
+
+    // The copy that stays is a dev dependency's, which `--prod` doesn't ask about.
+    let project = registry.project();
+    let manifest = json!({
+        "name": "app", "version": "1.0.0", "private": true, "packageManager": "npm@11.0.0",
+        "dependencies": { "one": "1.0.0" },
+        "devDependencies": { "two": "1.0.0", "open": "1.0.0" },
+    });
+    project.write("package.json", &manifest.to_string());
+    project.nub(&["install", "--no-frozen-lockfile"]);
+    project.nub(&["audit", "--fix", "--prod"]);
+    let told = project.nub_fails(&["audit", "--fix"]);
+    assert!(
+        told.contains("0 vulnerabilities fixed, 1 remain."),
+        "{told}"
+    );
 }
 
 /// `false` leaves a plain range to the registry, as pnpm does when nothing is

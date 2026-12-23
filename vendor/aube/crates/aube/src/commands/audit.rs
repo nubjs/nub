@@ -663,6 +663,7 @@ async fn write_fix_overrides(
     let kind = aube_lockfile::detect_existing_lockfile_kind(cwd);
     let by_line = !matches!(kind, Some(Bun | Yarn | YarnBerry));
     let is_npm = matches!(kind, Some(Npm | NpmShrinkwrap));
+    let audited = audited_closure(graph, filter, no_optional);
     let mut fixes = OverrideMap::new();
     let mut patched = 0;
     let mut declared = Vec::new();
@@ -700,17 +701,20 @@ async fn write_fix_overrides(
                     "warn: {name} is not fixed: `{selector}: {fix}` would also replace {version}"
                 );
             }
-            let stays = |version: &Version| {
-                let of_line = format!("{name}@{}", line(version));
+            let stays = |pkg: &&aube_lockfile::LockedPackage| {
+                let Ok(version) = Version::parse(&pkg.version) else {
+                    return false;
+                };
+                let of_line = format!("{name}@{}", line(&version));
                 let mut selectors = dropped.iter().map(|(selector, ..)| selector);
-                selectors.any(|selector| *selector == name || *selector == of_line)
+                pkg.registry_name() == name
+                    && selectors.any(|selector| *selector == name || *selector == of_line)
             };
+            let staying: Vec<_> = audited.values().copied().filter(stays).collect();
             left.extend(rows.iter().filter(|row| {
                 let range = std::slice::from_ref(&row.vulnerable_versions);
-                row.name == name
-                    && installed.iter().any(|version| {
-                        stays(version) && version_is_vulnerable(&version.to_string(), range)
-                    })
+                let mut staying = staying.iter();
+                row.name == name && staying.any(|pkg| version_is_vulnerable(&pkg.version, range))
             }));
         }
         patched += usize::from(!found.is_empty());
