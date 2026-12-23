@@ -76,6 +76,9 @@ const JUST_NOW: &str = "2999-01-01T00:00:00.000Z";
 /// For a version that the registry has no publish time of.
 const UNDATED: &str = "undated";
 
+/// npm's lockfile, under each name npm gives it.
+const NPM_LOCKFILES: [&str; 2] = ["package-lock.json", "npm-shrinkwrap.json"];
+
 fn split(spec: &str) -> (&str, &str) {
     let at = spec.find("@npm:").or_else(|| spec.rfind('@')).unwrap();
     (&spec[..at], &spec[at + 1..])
@@ -637,6 +640,15 @@ impl Project {
         let path = self.dir.join(file);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
+    }
+
+    /// Has the next install write `lockfile`. npm writes a shrinkwrap only
+    /// where there is one, so that starts as one with nothing locked.
+    fn name_npm_lockfile(&self, lockfile: &str) {
+        if lockfile == "npm-shrinkwrap.json" {
+            let empty = json!({ "lockfileVersion": 3, "requires": true, "packages": { "": {} } });
+            self.write(lockfile, &empty.to_string());
+        }
     }
 
     fn nub(&self, args: &[&str]) -> String {
@@ -2132,19 +2144,21 @@ fn a_hoisted_npm_workspace_serves_each_import_the_copy_npm_s_tree_gives_it() {
     from_npm.nub(&["install", "--frozen-lockfile"]);
     imports(&from_npm, "npm's lockfile");
 
-    let fresh = workspace();
-    fresh.nub(&["install"]);
-    imports(&fresh, "a fresh resolve");
-    let written: Value = serde_json::from_str(
-        &std::fs::read_to_string(fresh.dir.join("package-lock.json")).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(paths(&written), paths(&npm_lock), "the lockfile written");
-    for modules in ["node_modules", "packages/a/node_modules"] {
-        std::fs::remove_dir_all(fresh.dir.join(modules)).unwrap();
+    for lockfile in NPM_LOCKFILES {
+        let fresh = workspace();
+        fresh.name_npm_lockfile(lockfile);
+        fresh.nub(&["install", "--no-frozen-lockfile"]);
+        imports(&fresh, &format!("a fresh resolve writing {lockfile}"));
+        let written: Value =
+            serde_json::from_str(&std::fs::read_to_string(fresh.dir.join(lockfile)).unwrap())
+                .unwrap();
+        assert_eq!(paths(&written), paths(&npm_lock), "the {lockfile} written");
+        for modules in ["node_modules", "packages/a/node_modules"] {
+            std::fs::remove_dir_all(fresh.dir.join(modules)).unwrap();
+        }
+        fresh.nub(&["install", "--frozen-lockfile"]);
+        imports(&fresh, &format!("the {lockfile} written"));
     }
-    fresh.nub(&["install", "--frozen-lockfile"]);
-    imports(&fresh, "the lockfile written");
 }
 
 /// npm's lockfile records the range a member declares, whatever version an
@@ -4063,7 +4077,8 @@ fn a_fresh_package_lock_lists_what_a_dependency_bundles() {
             "inBundle": true,
         },
     });
-    for args in [&["install"][..], &["install", "--lockfile-only"]] {
+    let runs = NPM_LOCKFILES.map(|lockfile| [(lockfile, false), (lockfile, true)]);
+    for (lockfile, only) in runs.into_iter().flatten() {
         let project = registry.project();
         project.write(
             "package.json",
@@ -4074,8 +4089,11 @@ fn a_fresh_package_lock_lists_what_a_dependency_bundles() {
             })
             .to_string(),
         );
-        project.nub(args);
-        let locked = std::fs::read_to_string(project.dir.join("package-lock.json")).unwrap();
+        project.name_npm_lockfile(lockfile);
+        let mut args = vec!["install", "--no-frozen-lockfile"];
+        args.extend(only.then_some("--lockfile-only"));
+        project.nub(&args);
+        let locked = std::fs::read_to_string(project.dir.join(lockfile)).unwrap();
         let packages = serde_json::from_str::<Value>(&locked).unwrap()["packages"].clone();
         let bundle: Map<String, Value> = packages
             .as_object()
@@ -4087,14 +4105,14 @@ fn a_fresh_package_lock_lists_what_a_dependency_bundles() {
         assert_eq!(
             Value::Object(bundle),
             expected,
-            "nub {args:?} wrote:\n{locked}"
+            "nub {args:?} wrote to {lockfile}:\n{locked}"
         );
         assert_eq!(
             packages["node_modules/bundler"]["bundleDependencies"],
             json!(["inner"]),
             "{locked}"
         );
-        if args == ["install"] {
+        if !only {
             assert_eq!(project.load("bundler"), "deep");
         }
     }

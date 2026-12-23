@@ -3258,7 +3258,7 @@ async fn run_inner(
                 if lockfile_include_tarball_url {
                     crate::commands::record_tarball_urls(&post_fetch_client, &mut graph);
                 }
-                if write_kind == aube_lockfile::LockfileKind::Npm {
+                if write_kind.is_npm() {
                     bundles::record_bundled_packages(&mut graph, &indices);
                 }
                 // Record/refresh the devEngines runtime pin before the
@@ -3296,7 +3296,7 @@ async fn run_inner(
                 // from the lockfile records and a fresh resolve takes from the
                 // writer's placement. Read before the write below replaces the
                 // file whose tree a rewrite keeps.
-                if write_kind == aube_lockfile::LockfileKind::Npm
+                if write_kind.is_npm()
                     && matches!(resolved_node_linker, aube_linker::NodeLinker::Hoisted)
                     && lockfile_importer_key == "."
                     && (shared_workspace_lockfile || !has_workspace)

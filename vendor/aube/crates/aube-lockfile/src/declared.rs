@@ -239,7 +239,6 @@ impl LockfileGraph {
                         == normalize_dep_path(&path.to_string_lossy())
             });
         }
-        let npm = matches!(kind, LockfileKind::Npm | LockfileKind::NpmShrinkwrap);
         let project = match &package.local_source {
             Some(LocalSource::RemoteTarball(tarball)) if tarball.url == range => return true,
             Some(source @ LocalSource::Git(_)) if names_commit(source, range, recorded) => {
@@ -249,7 +248,7 @@ impl LockfileGraph {
                 let path = normalize_dep_path(&source.path_posix());
                 projects.iter().find(|(importer, _)| *importer == path)
             }
-            Some(_) if !npm => return false,
+            Some(_) if !kind.is_npm() => return false,
             _ => None,
         };
         package.alias_of.is_none()
@@ -306,7 +305,7 @@ fn admits_version(
                     package.local_source,
                     None | Some(LocalSource::RemoteTarball(_))
                 )
-                && matches!(kind, LockfileKind::Npm | LockfileKind::NpmShrinkwrap)
+                && kind.is_npm()
         }
     }
 }

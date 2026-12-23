@@ -711,9 +711,8 @@ pub(crate) fn members_installed_as_packages(
 
 /// The project's lockfile when it is npm's.
 fn npm_lockfile(project_dir: &Path) -> Option<PathBuf> {
-    use aube_lockfile::LockfileKind;
     let (path, kind) = aube_lockfile::lockfile_to_read(project_dir)?;
-    matches!(kind, LockfileKind::Npm | LockfileKind::NpmShrinkwrap).then_some(path)
+    kind.is_npm().then_some(path)
 }
 
 /// Whether the installed packages live in the shared store, read from the

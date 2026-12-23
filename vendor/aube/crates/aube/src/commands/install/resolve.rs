@@ -362,7 +362,7 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
     if matches!(lo_write_kind, LockfileKind::Pnpm) {
         graph.patched_dependencies = crate::patches::read_patched_dependencies(cwd)?;
     }
-    if matches!(lo_write_kind, LockfileKind::Npm) && write_lockfile {
+    if lo_write_kind.is_npm() && write_lockfile {
         super::bundles::fetch_and_record_bundled_packages(
             &mut graph,
             cwd,
@@ -810,7 +810,7 @@ fn local_package_drift(
         package_extensions,
         ..
     } = *project;
-    let npm = matches!(kind, LockfileKind::Npm | LockfileKind::NpmShrinkwrap);
+    let npm = kind.is_npm();
     let yarn = matches!(kind, LockfileKind::Yarn | LockfileKind::YarnBerry);
     if (frozen.is_some() || !yarn)
         && let Some(reason) = archives.drift(frozen)
@@ -1057,7 +1057,7 @@ fn accept_frozen_lockfile(
         project.is_workspace_project,
         kind,
     );
-    let npm = matches!(kind, LockfileKind::Npm | LockfileKind::NpmShrinkwrap);
+    let npm = kind.is_npm();
     if npm && matches!(drift, DriftStatus::Fresh) {
         drift = graph.check_file_link_drift(
             projects,

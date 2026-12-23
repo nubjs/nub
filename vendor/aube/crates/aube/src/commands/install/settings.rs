@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// rather than copying it. The resolver and the lifecycle pass that builds
 /// linked directories both read this, so a link never misses its build.
 pub(crate) fn links_file_directories(kind: Option<LockfileKind>) -> bool {
-    matches!(kind, Some(LockfileKind::Npm | LockfileKind::NpmShrinkwrap))
+    kind.is_some_and(LockfileKind::is_npm)
 }
 
 /// Whether the package manager of `kind` reads a directory given as a bare path
@@ -1532,10 +1532,7 @@ pub(crate) fn configure_resolver(
         .with_git_shallow_hosts(git_shallow_hosts)
         .with_npm_links(links_file_directories(target_lockfile_kind))
         .with_linked_paths(links_bare_directories(target_lockfile_kind))
-        .with_full_metadata(matches!(
-            target_lockfile_kind,
-            Some(aube_lockfile::LockfileKind::Npm | aube_lockfile::LockfileKind::NpmShrinkwrap)
-        ))
+        .with_full_metadata(target_lockfile_kind.is_some_and(LockfileKind::is_npm))
         .with_highest_locked_version(
             target_lockfile_kind
                 .is_some_and(aube_lockfile::LockfileKind::reuses_highest_locked_version),

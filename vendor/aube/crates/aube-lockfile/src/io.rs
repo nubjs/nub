@@ -85,6 +85,20 @@ impl LockfileKind {
         }
     }
 
+    /// Whether the format is npm's, under either name it gives the file. npm
+    /// reads and writes a shrinkwrap exactly as it does a package-lock.json, so
+    /// ask this rather than compare with one of the two.
+    pub fn is_npm(self) -> bool {
+        match self {
+            LockfileKind::Npm | LockfileKind::NpmShrinkwrap => true,
+            LockfileKind::Aube
+            | LockfileKind::Pnpm
+            | LockfileKind::Yarn
+            | LockfileKind::YarnBerry
+            | LockfileKind::Bun => false,
+        }
+    }
+
     /// Whether a project's own required peers are among its dependencies when
     /// `auto-install-peers` is on, as pnpm, npm 7+ and Bun install them. Yarn
     /// installs none, so a yarn.lock never lists them. Exhaustive, so a new

@@ -705,8 +705,7 @@ impl LockfileGraph {
     /// too (measured on npm 10.8, 10.9 and 11.21). Real lockfiles carry such holes:
     /// usebruno/bruno's has no `csstype` for a member's `@types/react`.
     pub fn check_required_entries(&self, kind: LockfileKind) -> DriftStatus {
-        let from_root = matches!(kind, LockfileKind::Npm | LockfileKind::NpmShrinkwrap);
-        let missing = self.required_edges_without_entry(from_root, |_, _| true);
+        let missing = self.required_edges_without_entry(kind.is_npm(), |_, _| true);
         match missing.first() {
             Some((dep_path, name, tail)) => DriftStatus::Stale {
                 reason: format!(
@@ -1861,7 +1860,7 @@ fn kind_omits_replaced_declarations(kind: Option<LockfileKind>) -> bool {
 /// npm records the specifier of every dependency a project declares, so a row
 /// its reader leaves without one is no declaration.
 fn kind_specifies_every_declaration(kind: Option<LockfileKind>) -> bool {
-    matches!(kind, Some(LockfileKind::Npm | LockfileKind::NpmShrinkwrap))
+    kind.is_some_and(LockfileKind::is_npm)
 }
 
 /// True for importer specifiers that point at a local on-disk source
