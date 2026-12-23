@@ -1067,7 +1067,7 @@ mod tests {
             graph.packages.insert(pkg.dep_path.clone(), pkg);
         }
 
-        let graph = crate::apply_peer_contexts(graph, &Default::default()).expect("peer pass");
+        let graph = crate::apply_peer_contexts(graph, &Default::default());
         assert_darwin_only_optional_peer_is_dropped_on_linux(
             graph,
             "consumer@1.0.0(fsevents@2.3.3)",

@@ -309,7 +309,7 @@ pub const ALL: &[CodeMeta] = &[
     CodeMeta {
         name: ERR_AUBE_PEER_CONTEXT_NOT_CONVERGED,
         category: category::RESOLVER,
-        description: "Peer-context resolution repeated a graph state or exhausted its graph-sized convergence bound.",
+        description: "No longer emitted. Peer-context resolution used to run in passes and could fail to settle.",
         exit_code: Some(27),
     },
     CodeMeta {

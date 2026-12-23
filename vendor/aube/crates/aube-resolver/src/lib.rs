@@ -100,9 +100,7 @@ use package_ext::{
     apply_package_extensions, apply_package_extensions_to_deps, package_selector_matches,
 };
 #[cfg(test)]
-use peer_context::{
-    contains_canonical_back_ref, dedupe_peer_variants, effective_peer_suffix, is_hashed_peer_suffix,
-};
+use peer_context::{apply_hoisted_peer_contexts, effective_peer_suffix};
 #[cfg(test)]
 use semver_util::{pick_version, strip_alias_prefix};
 #[cfg(test)]

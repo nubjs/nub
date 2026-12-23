@@ -828,7 +828,7 @@ pub(crate) fn normalize_range(range_str: &str) -> &str {
 /// Thread-local `aube_semver::Range` parse cache.
 ///
 /// Resolver hot loops (sibling dedupe, lockfile-reuse scan,
-/// peer-context fixed-point, catalog pick) call `version_satisfies`
+/// peer-context binding, catalog pick) call `version_satisfies`
 /// thousands of times against a small repeating range set
 /// (`"^18.2.0"`, `"*"`, `"1.x"`). Re-parsing burns CPU. Memo turns
 /// 15k reparses on a 500-pkg graph into ~500 parses plus hits.

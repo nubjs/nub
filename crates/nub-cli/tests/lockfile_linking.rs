@@ -4828,6 +4828,132 @@ fn a_yarn_berry_dependency_repeated_as_a_dev_dependency_installs_under_the_dev_r
     assert_eq!(project.load("child"), "child 1.0.0");
 }
 
+/// `wrap` declares no peers, and `lib` below it renders with the `react` of whoever
+/// installs `wrap`. Earlier releases wrote one `wrap` for both members, bound to the
+/// first one's `react`. Such a lockfile installs as written, and the next resolve gives
+/// each member its own copy.
+#[test]
+fn a_lockfile_with_one_copy_for_two_members_installs_and_a_resolve_splits_it() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "react@1.0.0",
+            source: "module.exports = '1.0.0'",
+            ..Default::default()
+        },
+        Package {
+            spec: "react@2.0.0",
+            source: "module.exports = '2.0.0'",
+            ..Default::default()
+        },
+        Package {
+            spec: "lib@1.0.0",
+            peers: &["react@*"],
+            source: "module.exports = require('react')",
+            ..Default::default()
+        },
+        Package {
+            spec: "wrap@1.0.0",
+            dependencies: &["lib@1.0.0"],
+            source: "module.exports = require('lib')",
+            ..Default::default()
+        },
+        Package {
+            spec: "extra@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    let importer = |member: &str, react: &str| {
+        format!(
+            "  {member}:
+    dependencies:
+      react:
+        specifier: {react}
+        version: {react}
+      wrap:
+        specifier: 1.0.0
+        version: 1.0.0(react@1.0.0)
+
+"
+        )
+    };
+    let package = |spec: &str, rest: &str| {
+        let integrity = &registry.integrity[spec];
+        format!("  {spec}:\n    resolution: {{integrity: {integrity}}}\n{rest}\n")
+    };
+    let lockfile = [
+        "lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .: {}
+
+",
+        &importer("a", "1.0.0"),
+        &importer("b", "2.0.0"),
+        "packages:\n\n",
+        &package("lib@1.0.0", "    peerDependencies:\n      react: '*'\n"),
+        &package("react@1.0.0", ""),
+        &package("react@2.0.0", ""),
+        &package("wrap@1.0.0", ""),
+        "snapshots:
+
+  lib@1.0.0(react@1.0.0):
+    dependencies:
+      react: 1.0.0
+
+  react@1.0.0: {}
+
+  react@2.0.0: {}
+
+  wrap@1.0.0(react@1.0.0):
+    dependencies:
+      lib: 1.0.0(react@1.0.0)
+    transitivePeerDependencies:
+      - react
+",
+    ]
+    .concat();
+
+    for file in ["pnpm-lock.yaml", "nub.lock"] {
+        let project = registry.project();
+        let mut root = json!({ "name": "root", "version": "1.0.0", "private": true });
+        if file == "pnpm-lock.yaml" {
+            project.write("pnpm-workspace.yaml", "packages:\n  - a\n  - b\n");
+        } else {
+            root["workspaces"] = json!(["a", "b"]);
+        }
+        project.write("package.json", &root.to_string());
+        let [a, b] = [("a", "react@1.0.0"), ("b", "react@2.0.0")].map(|(member, react)| {
+            let member = Project {
+                dir: project.dir.join(member),
+                home: project.home.clone(),
+            };
+            std::fs::create_dir_all(&member.dir).unwrap();
+            let manifest = json!({
+                "name": member.dir.file_name().unwrap().to_str(), "version": "1.0.0",
+                "dependencies": ranges(&[react, "wrap@1.0.0"]),
+            });
+            member.write("package.json", &manifest.to_string());
+            member
+        });
+        project.write(file, &lockfile);
+
+        project.nub(&["install", "--frozen-lockfile"]);
+        assert_eq!(a.load("wrap"), "1.0.0", "{file}");
+        assert_eq!(b.load("wrap"), "1.0.0", "{file}");
+        let written = std::fs::read_to_string(project.dir.join(file)).unwrap();
+        assert_eq!(written, lockfile, "{file}");
+
+        a.nub(&["add", "extra@1.0.0"]);
+        assert_eq!(a.load("wrap"), "1.0.0", "{file}");
+        assert_eq!(b.load("wrap"), "2.0.0", "{file}");
+    }
+}
+
 /// Bun installs a repeated name under its `devDependencies` range too. In the
 /// root an `optionalDependencies` declaration first replaces one of the others, so
 /// a name in those two gets the optional range there and the dev range in a

@@ -65,10 +65,6 @@ pub enum Error {
         .0.importer, .0.dep_name, .0.spec, .0.target, .0.range, .0.target, .0.local_version
     )]
     WorkspaceVersionMismatch(Box<WorkspaceVersionMismatchDetails>),
-    #[error(
-        "peer-context fixed-point did not converge after {0} iterations; lockfile would be incomplete"
-    )]
-    PeerContextDivergence(usize),
     /// `error` for a package that is also a project of the workspace, which
     /// [`PlainRanges::Registry`](aube_util::pkg::PlainRanges) left unlinked.
     #[error("{error}")]
@@ -227,7 +223,6 @@ impl miette::Diagnostic for Error {
             Self::TrustCheckMissingTime(_) => ERR_AUBE_TRUST_MISSING_TIME,
             Self::WorkspacePkgNotFound(_) => ERR_AUBE_WORKSPACE_PKG_NOT_FOUND,
             Self::WorkspaceVersionMismatch(_) => ERR_AUBE_NO_MATCHING_VERSION,
-            Self::PeerContextDivergence(_) => ERR_AUBE_PEER_CONTEXT_NOT_CONVERGED,
             Self::UnlinkedSibling { error, .. } => return error.code(),
         }))
     }
@@ -255,7 +250,6 @@ impl miette::Diagnostic for Error {
                 target = d.target,
                 range = d.range,
             ))),
-            Self::PeerContextDivergence(_) => None,
             Self::UnlinkedSibling { name, range, error } => {
                 let range = if range.is_empty() { "*" } else { range };
                 let mut help = format!(
