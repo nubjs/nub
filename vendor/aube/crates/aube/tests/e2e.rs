@@ -1706,6 +1706,89 @@ fn an_approved_build_of_a_member_the_last_install_left_out_stays_in_its_project(
     }
 }
 
+/// A package's scripts start its dependencies' commands from a directory that
+/// projects share, reached by a link with another name. Node resolves `..` in the
+/// text of a path and the kernel resolves it from the real directory, so one
+/// command run by Node and one the kernel opens have to hold together.
+#[test]
+fn a_dependencys_commands_start_from_a_directory_projects_share() {
+    let _guard = e2e_lock();
+    let sbx = Sandbox::new();
+    let at_head = |url: &str| {
+        let head = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(sbx.home.join("prep-repo"))
+            .output()
+            .unwrap();
+        format!("{url}#{}", String::from_utf8_lossy(&head.stdout).trim())
+    };
+    // One commit per package, each the repository's next.
+    let tool = |name: &str, file: &str, body: &str| {
+        let manifest = format!(
+            r#"{{ "name": "{name}", "version": "1.0.0", "bin": {{ "{name}": "{file}" }} }}"#
+        );
+        at_head(&git_repo(
+            &sbx,
+            &[("package.json", &manifest), (file, body)],
+        ))
+    };
+    let node_tool = tool(
+        "node-tool",
+        "cli.js",
+        "#!/usr/bin/env node\nrequire('fs').appendFileSync('ran.txt', 'node ');\n",
+    );
+    let sh_tool = tool("sh-tool", "cli.sh", "#!/bin/sh\nprintf 'sh ' >> ran.txt\n");
+    let commands: &[&str] = if cfg!(windows) {
+        &["node-tool"]
+    } else {
+        &["node-tool", "sh-tool"]
+    };
+    let host = format!(
+        r#"{{ "name": "host", "version": "1.0.0", "scripts": {{ "postinstall": "{}" }},
+             "dependencies": {{ "node-tool": "{node_tool}", "sh-tool": "{sh_tool}" }} }}"#,
+        commands.join(" && ")
+    );
+    let host = git_repo(&sbx, &[("package.json", &host)]);
+    let install = |name: &str| {
+        let dir = sbx.home.join(name);
+        let manifest = format!(
+            r#"{{ "name": "{name}", "version": "0.0.0", "dependencies": {{ "host": "{host}" }},
+                 "pnpm": {{ "allowBuilds": {{ "host@{host}": true }} }} }}"#
+        );
+        shared_store_project(&dir, &manifest);
+        let npmrc = "enableGlobalVirtualStore=true\nhoist=false\nblockExoticSubdeps=false\n";
+        fs::write(dir.join(".npmrc"), npmrc).unwrap();
+        sbx.cmd()
+            .current_dir(&dir)
+            .arg("install")
+            .assert()
+            .success();
+        fs::canonicalize(dir.join("node_modules/host")).unwrap()
+    };
+
+    let first = install("first");
+    let ran = fs::read_to_string(first.join("ran.txt")).unwrap();
+    assert_eq!(ran.split_whitespace().count(), commands.len(), "{ran}");
+    let second = install("second");
+    assert_eq!(first, second, "the projects share the directory");
+
+    // What the second project has must not lead through the first one.
+    fs::remove_dir_all(sbx.home.join("first")).unwrap();
+    let linked = fs::read_link(sbx.home.join("second/node_modules/host")).unwrap();
+    let linked = sbx.home.join("second/node_modules").join(linked);
+    for package_dir in [&linked, &second] {
+        for command in commands {
+            let shim = package_dir.with_file_name(".bin").join(command);
+            let shim = shim.with_extension(if cfg!(windows) { "cmd" } else { "" });
+            let ran = std::process::Command::new(&shim)
+                .current_dir(&sbx.home)
+                .status()
+                .unwrap();
+            assert!(ran.success(), "{}", shim.display());
+        }
+    }
+}
+
 /// The link step before an approved build runs with scripts off, except the
 /// ones that make a dependency's files: a git dependency's `prepare`, and the
 /// generator of a Yarn `exec:` one.

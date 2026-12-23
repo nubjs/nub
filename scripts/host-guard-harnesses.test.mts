@@ -229,15 +229,17 @@ void test("sandboxUserEnv checks where its root resolves before it creates anyth
     const env = sandboxUserEnv(join(scratch, "missing", "root"), {});
     assert.equal(
       env.HOME,
-      join(realpathSync(scratch), "missing", "root", "home"),
+      join(realpathSync.native(scratch), "missing", "root", "home"),
       "a root under temp that does not exist yet is accepted, and the env names its physical path",
     );
     assert.ok(existsSync(env.HOME));
+    // Windows CI: TEMP is a short name (`RUNNER~1`) and a root resolved by its caller is not.
+    assert.equal(sandboxUserEnv(join(realpathSync.native(scratch), "missing", "root"), {}).HOME, env.HOME);
     assert.throws(() => sandboxUserEnv([scratch, "a", "..", "b"].join(sep), {}), /without \. or \.\. segments/);
 
     // The checkout stands in for a persistent location: a symlink to it reads as temp.
-    const repo = realpathSync(ROOT);
-    const tmp = realpathSync(tmpdir());
+    const repo = realpathSync.native(ROOT);
+    const tmp = realpathSync.native(tmpdir());
     if (process.platform !== "win32" && !repo.startsWith(tmp + sep)) {
       symlinkSync(repo, join(scratch, "out"));
       assert.throws(() => sandboxUserEnv(join(scratch, "out", "nub-host-guard-probe"), {}), /must be inside the temp dir/);

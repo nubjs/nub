@@ -109,11 +109,12 @@ impl VirtualStorePlan {
 
 /// Everything [`plan_virtual_store`] needs to name each package's
 /// virtual-store subdir. Mirrors the inputs the link phase folds into
-/// `compute_graph_hashes_full`, minus the per-package content
-/// fingerprints — those depend on trees the fetch phase hasn't imported
-/// yet, so a source-backed dep and its ancestors simply miss the
+/// `compute_graph_hashes_full`, minus the content fingerprints of
+/// source-backed deps — those depend on trees the fetch phase hasn't
+/// imported yet, so such a dep and its ancestors simply miss the
 /// already-linked shortcut and take the verified path instead.
 pub(super) struct VirtualStorePlanInputs<'a> {
+    pub cwd: &'a std::path::Path,
     pub graph: &'a std::sync::Arc<aube_lockfile::LockfileGraph>,
     pub store: &'a aube_store::Store,
     pub link_strategy: aube_linker::LinkStrategy,
@@ -153,6 +154,7 @@ pub(super) async fn plan_virtual_store(
     inputs: VirtualStorePlanInputs<'_>,
 ) -> miette::Result<VirtualStorePlan> {
     let VirtualStorePlanInputs {
+        cwd,
         graph,
         store,
         link_strategy,
@@ -204,6 +206,7 @@ pub(super) async fn plan_virtual_store(
     );
     // CPU-bound BLAKE3 walk over every package; keep it off the tokio
     // worker so the caller's remaining setup keeps making progress.
+    let cwd = cwd.to_path_buf();
     let hashes = tokio::task::spawn_blocking(move || {
         let _diag = aube_util::diag::Span::new(
             aube_util::diag::Category::Materialize,
@@ -216,11 +219,13 @@ pub(super) async fn plan_virtual_store(
             let key = format!("{name}@{version}");
             patch_hashes.get(&key).cloned()
         };
-        aube_lockfile::graph_hash::compute_graph_hashes_with_patches(
+        let sources = crate::state::no_integrity_sources(&cwd, &graph);
+        aube_lockfile::graph_hash::compute_graph_hashes_full(
             &graph,
             &allow,
             Some(&engine),
             &patch_hash_fn,
+            &|dep_path| sources.get(dep_path).cloned(),
         )
     })
     .await
@@ -374,13 +379,12 @@ pub(super) async fn run_gvs_prewarm_materializer(
     // filter_graph is the hash-affecting transform between prewarm-spawn and
     // link for a public-registry tree: the intervening lockfile-metadata
     // mutations (pnpm-config checksums, `optional`/transitivePeerDeps stamping)
-    // don't feed the node hash. `apply_computed_integrities` also feeds it
-    // (integrity is folded into `full_pkg_id`), but only for a package that
-    // resolved WITHOUT integrity — a no-op for registry packages whose
-    // packument carries the SRI at resolve time (all of Parcel's tree).
-    // Integrity-less-at-resolve nodes are the git/tarball deps the prewarm
-    // already defers via `content_affected`. So filtering here makes the two
-    // phases agree and the link phase's reuse fast-path re-engages.
+    // don't feed the node hash. Nor does `apply_computed_integrities`: the link
+    // phase takes the plan's hashes, in which a package without a checksum goes
+    // by the URL it comes from. A graph with git or URL packages is hashed again
+    // there, checksums included, and gets a second folder for such a package.
+    // So filtering here makes the two phases agree and the link phase's reuse
+    // fast-path re-engages.
     let graph = {
         let mut host_graph = (*graph).clone();
         aube_resolver::platform::filter_graph(

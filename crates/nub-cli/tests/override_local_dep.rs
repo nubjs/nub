@@ -1,7 +1,7 @@
 //! A registry package whose dependency an override points at a local copy, under
-//! the shared store. That parent's sibling link cannot reach a package that only
-//! materializes per project, so it has to leave the store with its child. Offline
-//! by construction: the registry is in-process.
+//! the shared store. Every project reads the one link beside that parent, and the
+//! copy belongs to one of them, so the parent has to leave the store with its child.
+//! Offline by construction: the registry is in-process.
 
 use base64::Engine as _;
 use sha2::{Digest, Sha512};
@@ -10,8 +10,8 @@ use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::Duration;
 
@@ -23,8 +23,11 @@ fn nub_binary() -> PathBuf {
 const PARENT_TGZ: &str = "H4sIAAAAAAAC/+2VTWrDMBCFve4pBq1aKO7If4GUXiUg7KFRa8uKZBdD8N07jt1AoMvUJEXfZtCbkZAW78mq8lO904s2FQ3xh4/+AEQssgx+009kKURpXqCURYE8hxI3ScI1WoHed8rxVa7wSAbO9U5o2qqvKabBtq7z8AaODr129CjKva4r8fT6EAX+L3bx/1I5AVqzsv/l1Lv0v8yzPPh/DY4gjGpIbEFY5ch04hnEFzmvWzOJMsYYJ61R+iT8fBSTVpElXppSk+cenzWHBo/t5o0wwhgCJBAIBG6Qb7XJrscADAAA";
 const SIBLING_TGZ: &str = "H4sIAAAAAAAC/+3VQQuCMBQH8J37FI+da72lTij6MCuHLHMTpyFE370p5iE6lmDsd3nwZ4ft8H+r5LmQudpqk6mOXRz5AUQUcQyf8kGUAokSgZwLgf4cckx3iZ9kBq1rZO2v8oVHejDNhSht1l4VU11l68bBEajTp6s2+cYW9LAiwX+rxv6P028Aa+bufyre+8+ThIf+z+EO1MhS0f1UfLoGelO109b0KWfIsM9KqYfg9VNQeIT1EARBsFhP5HHK/wAMAAA=";
 
+type Responses = Arc<RwLock<HashMap<String, Vec<u8>>>>;
+
 struct Registry {
     url: String,
+    responses: Responses,
     stop: Arc<AtomicBool>,
     server: Option<thread::JoinHandle<()>>,
 }
@@ -69,12 +72,13 @@ impl Registry {
 
         let stop = Arc::new(AtomicBool::new(false));
         let server_stop = stop.clone();
-        let responses = Arc::new(responses);
+        let responses: Responses = Arc::new(RwLock::new(responses));
+        let served = responses.clone();
         let server = thread::spawn(move || {
             while !server_stop.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        let responses = responses.clone();
+                        let responses = served.clone();
                         // A dead client is not a fixture bug; the assertions live
                         // in the test.
                         thread::spawn(move || {
@@ -90,6 +94,7 @@ impl Registry {
         });
         Self {
             url,
+            responses,
             stop,
             server: Some(server),
         }
@@ -108,7 +113,7 @@ impl Drop for Registry {
 /// Reads the request to its end, then half-closes and drains: closing a socket
 /// with unread bytes aborts the response the client is still reading. BSD `accept`
 /// also inherits the listener's non-blocking flag, hence the explicit reset.
-fn serve_one(mut stream: TcpStream, responses: &HashMap<String, Vec<u8>>) -> std::io::Result<()> {
+fn serve_one(mut stream: TcpStream, responses: &Responses) -> std::io::Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
@@ -123,16 +128,16 @@ fn serve_one(mut stream: TcpStream, responses: &HashMap<String, Vec<u8>>) -> std
     }
     let request = String::from_utf8_lossy(&request);
     let path = request.split_whitespace().nth(1).unwrap_or("/");
-    let (status, body) = match responses.get(path) {
-        Some(body) => ("200 OK", body.as_slice()),
-        None => ("404 Not Found", b"not found".as_slice()),
+    let (status, body) = match responses.read().unwrap().get(path) {
+        Some(body) => ("200 OK", body.clone()),
+        None => ("404 Not Found", b"not found".to_vec()),
     };
     let headers = format!(
         "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(headers.as_bytes())?;
-    stream.write_all(body)?;
+    stream.write_all(&body)?;
     stream.flush()?;
 
     stream.shutdown(Shutdown::Write)?;
@@ -152,8 +157,13 @@ fn tmpdir() -> PathBuf {
 }
 
 fn install(project: &Path, home: &Path) {
+    install_with(project, home, &[]);
+}
+
+fn install_with(project: &Path, home: &Path, flags: &[&str]) {
     let out = Command::new(nub_binary())
         .arg("install")
+        .args(flags)
         .current_dir(project)
         // `CI` is what turns the shared store off.
         .env_remove("CI")
@@ -184,6 +194,12 @@ fn require_parent(project: &Path) -> String {
         String::from_utf8_lossy(&out.stdout).trim(),
         String::from_utf8_lossy(&out.stderr)
     )
+}
+
+/// Whether a direct dependency's real folder is in the project, not the shared store.
+fn in_project(project: &Path, name: &str) -> bool {
+    let real = project.join("node_modules").join(name).canonicalize();
+    real.unwrap().starts_with(project.canonicalize().unwrap())
 }
 
 #[test]
@@ -223,20 +239,14 @@ fn an_override_to_a_local_copy_loads_through_a_registry_parent_in_the_shared_sto
     // The control that makes the line above mean something: `sibling` has no local
     // child, so it is still in the shared store. If the store were off, every
     // package would load and this test would pass with the bug present.
-    let project_real = project.canonicalize().unwrap();
-    let in_project = |name: &str| {
-        project
-            .join("node_modules")
-            .join(name)
-            .canonicalize()
-            .unwrap()
-            .starts_with(&project_real)
-    };
     assert!(
-        !in_project("sibling"),
+        !in_project(&project, "sibling"),
         "sibling must stay in the shared store"
     );
-    assert!(in_project("parent"), "parent must leave the shared store");
+    assert!(
+        in_project(&project, "parent"),
+        "parent must leave the shared store"
+    );
 
     // The same answer from the lockfile the first install wrote.
     std::fs::remove_dir_all(project.join("node_modules")).unwrap();
@@ -265,6 +275,144 @@ fn an_override_to_a_local_copy_loads_through_a_registry_parent_in_the_shared_sto
     .unwrap();
     install(&project, &home);
     assert_eq!(require_parent(&project), "other-child");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Both projects have the same lockfile, so only the folder an install runs in tells
+/// their copies apart. The parent comes from the registry or from a tarball URL: both
+/// kinds live in the shared store.
+#[test]
+fn a_link_override_loads_each_projects_own_folder() {
+    let registry = Registry::start();
+    let root = tmpdir();
+    for (kind, parent) in [
+        ("registry", "1.0.0".to_string()),
+        ("tarball", format!("{}parent.tgz", registry.url)),
+    ] {
+        let home = root.join(format!("{kind}-home"));
+        std::fs::create_dir_all(&home).unwrap();
+        let projects = ["one", "two"].map(|name| {
+            let project = root.join(format!("{kind}-{name}"));
+            let child = project.join("vendor/child");
+            std::fs::create_dir_all(&child).unwrap();
+            std::fs::write(
+                child.join("package.json"),
+                r#"{"name":"child","version":"1.0.0"}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                child.join("index.js"),
+                format!("module.exports = 'child of {name}';"),
+            )
+            .unwrap();
+            std::fs::write(
+                project.join("package.json"),
+                format!(
+                    r#"{{"name":"app","version":"1.0.0","private":true,
+                        "dependencies":{{"parent":"{parent}","sibling":"1.0.0"}},
+                        "overrides":{{"child":"link:./vendor/child"}}}}"#
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                project.join(".npmrc"),
+                format!("registry={}\nfetch-retries=0\n", registry.url),
+            )
+            .unwrap();
+            install(&project, &home);
+            project
+        });
+        assert_eq!(require_parent(&projects[0]), "child of one", "{kind}");
+        assert_eq!(require_parent(&projects[1]), "child of two", "{kind}");
+        // Off the shared store the lines above hold with the bug present.
+        assert!(!in_project(&projects[0], "sibling"), "{kind}");
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A tarball's URL can serve another archive, and the lockfile then pins that one.
+/// `--prod` has no record of the last install to compare with, and `node_modules`
+/// names the package by its URL alone.
+#[test]
+fn a_production_install_loads_a_tarball_replaced_at_its_url() {
+    let registry = Registry::start();
+    let root = tmpdir();
+    let projects = ["true", "false"].map(|shared_store| {
+        ["installed", "locked"].map(|name| {
+            let project = root.join(format!("{shared_store}-{name}"));
+            let child = project.join("vendor/child");
+            std::fs::create_dir_all(&child).unwrap();
+            std::fs::write(
+                child.join("package.json"),
+                r#"{"name":"child","version":"1.0.0"}"#,
+            )
+            .unwrap();
+            std::fs::write(child.join("index.js"), "module.exports = 'child';").unwrap();
+            std::fs::write(
+                project.join("package.json"),
+                format!(
+                    r#"{{"name":"app","version":"1.0.0","private":true,
+                        "dependencies":{{"parent":"{}parent.tgz"}},
+                        "overrides":{{"child":"link:./vendor/child"}}}}"#,
+                    registry.url
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                project.join(".npmrc"),
+                format!(
+                    "registry={}\nfetch-retries=0\nenable-global-virtual-store={shared_store}\n",
+                    registry.url
+                ),
+            )
+            .unwrap();
+            project
+        })
+    });
+    for [installed, _] in &projects {
+        install(installed, &root.join("home"));
+        assert_eq!(require_parent(installed), "child");
+    }
+
+    let package = root.join("replacement/package");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(
+        package.join("package.json"),
+        r#"{"name":"parent","version":"1.0.0","dependencies":{"child":"^1.0.0"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        package.join("index.js"),
+        "module.exports = `new parent of ${require('child')}`;",
+    )
+    .unwrap();
+    let packed = Command::new("tar")
+        .args(["-czf", "package.tgz", "package"])
+        .current_dir(root.join("replacement"))
+        .status();
+    assert!(packed.expect("spawn tar").success());
+    let tarball = std::fs::read(root.join("replacement/package.tgz")).unwrap();
+    let mut responses = registry.responses.write().unwrap();
+    responses.insert("/parent.tgz".to_string(), tarball);
+    drop(responses);
+
+    for [installed, locked] in &projects {
+        install(locked, &root.join("other-home"));
+        std::fs::copy(locked.join("nub.lock"), installed.join("nub.lock")).unwrap();
+        install_with(
+            installed,
+            &root.join("home"),
+            &["--prod", "--frozen-lockfile"],
+        );
+        assert_eq!(
+            require_parent(installed),
+            "new parent of child",
+            "{}",
+            installed.display()
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -1,6 +1,6 @@
 //! `aube outdated` — compare installed versions against the registry.
 //!
-//! Reads the root importer's direct deps from the lockfile, fetches each
+//! Reads a project's direct deps from the lockfile, fetches each
 //! package's packument, and prints the ones whose current resolved version
 //! lags behind what an install would land on. Mirrors `pnpm outdated`'s
 //! default table layout.
@@ -14,13 +14,15 @@
 //!
 //! Pure read: no state changes, no `node_modules/` writes, no project lock.
 
+use super::package_query::NamePatterns;
 use super::{DepFilter, make_client, packument_cache_dir, packument_full_cache_dir};
 use aube_lockfile::{DepType, DirectDep, dep_type_label};
 use aube_registry::Packument;
 use miette::{Context, IntoDiagnostic};
 use serde::Serialize;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const AFTER_LONG_HELP: &str = "\
 Examples:
@@ -40,8 +42,8 @@ Examples:
     lodash (dependencies): ^4.17.20
     typescript (devDependencies): ^5.3.0
 
-  # Filter by prefix
-  $ aube outdated '@babel/*'
+  # Check some packages, by name or glob
+  $ aube outdated zod '@babel/*'
 
   # Machine-readable (pnpm-compatible shape)
   $ aube outdated --json
@@ -60,8 +62,8 @@ Examples:
 
 #[derive(Debug, usage_rs::Args)]
 pub struct OutdatedArgs {
-    /// Optional package name (prefix match) to filter the report
-    pub pattern: Option<String>,
+    /// Check only these packages (`react`, `@babel/*`)
+    pub packages: Vec<String>,
 
     /// Show only devDependencies
     #[usage(short = 'D', long, conflicts = "--prod")]
@@ -288,7 +290,7 @@ pub async fn run(
         return run_global(args).await;
     }
 
-    let mut cwd = crate::dirs::project_root()?;
+    let mut cwd = crate::dirs::project_or_workspace_root()?;
     if !filter.is_empty() {
         // Discussion #602: include the workspace root in `outdated -r`
         // by default. pnpm parity here is strict (root is opt-in via
@@ -312,10 +314,16 @@ pub async fn run(
     // like `aube outdated || exit 1` behave the same. The code is
     // returned for the binary's single `std::process::exit` rather than
     // exited in place, keeping the command embed-safe.
-    if run_one(&cwd, args, None).await? {
-        Ok(Some(1))
-    } else {
-        Ok(None)
+    let manifest = super::load_manifest_or_default(&cwd)?;
+    require_matches(&args, declared_names(&manifest, &args))?;
+    let json = args.json;
+    match run_project(&cwd, &manifest, args, None, &mut HashMap::new()).await? {
+        Some(true) => Ok(Some(1)),
+        Some(false) => Ok(None),
+        None => {
+            no_lockfile(json);
+            Ok(None)
+        }
     }
 }
 
@@ -329,52 +337,12 @@ async fn run_filtered(
         super::no_projects_matched(&root, filter, super::NoMatchReport::Quiet)?;
         return Ok(None);
     }
-    let manifest = super::load_manifest(&root.join("package.json"))?;
-    let graph = match aube_lockfile::parse_lockfile(&root, &manifest) {
-        Ok(g) => g,
-        Err(aube_lockfile::Error::NotFound(_)) => {
-            eprintln!(
-                "No lockfile found. Run `{}` first.",
-                aube_util::cmd("install")
-            );
-            return Ok(None);
-        }
-        Err(e) => return Err(miette::Report::new(e)).wrap_err("failed to parse lockfile"),
-    };
+    let manifests = matched.iter().map(|pkg| &pkg.manifest);
+    require_matches(&args, manifests.flat_map(|it| declared_names(it, &args)))?;
+    let mut graphs = HashMap::new();
     let mut any_drift = false;
     let mut printed_table = false;
-    let root_files = super::FileSources::load(&root);
-    let raw_workspace = aube_manifest::workspace::load_raw(&root).unwrap_or_else(|error| {
-        tracing::debug!(
-            %error,
-            workspace_root = %root.display(),
-            "ignoring invalid workspace config while resolving outdated settings"
-        );
-        BTreeMap::new()
-    });
-    let env = aube_settings::values::process_env();
     for pkg in matched {
-        let importer = pkg
-            .name
-            .clone()
-            .unwrap_or_else(|| pkg.dir.display().to_string());
-        let importer_path = super::workspace_importer_path(&root, &pkg.dir)?;
-        let roots = graph
-            .importers
-            .get(&importer_path)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let mut files = root_files.clone();
-        if pkg.dir != root {
-            files.extend_project_sources(&pkg.dir);
-        }
-        let ctx = files.ctx(&raw_workspace, env, &[]);
-        let ignored = super::update::ignored_update_dependencies_from_ctx(&ctx, &pkg.manifest);
-        let selected_roots: Vec<DirectDep> = direct_manifest_deps(roots, &pkg.manifest)
-            .into_iter()
-            .filter(|dep| !ignored.contains(&dep.name))
-            .cloned()
-            .collect();
         // Discussion #602: separate per-importer tables with a blank
         // line so the headers don't pile up against each other when
         // every workspace package has drift. JSON output is suppressed
@@ -382,22 +350,18 @@ async fn run_filtered(
         if printed_table && !args.json {
             println!();
         }
-        // Per-importer, matching the settings context built above: a
-        // workspace package may carry its own `.npmrc` window.
-        let gate = super::install::resolve_minimum_release_age(&ctx, None);
-        let drifted = run_graph(
-            &root,
-            args.clone_for_fanout(),
-            &graph,
-            &selected_roots,
-            Some(importer),
-            gate.as_ref(),
-        )
-        .await?;
+        let importer = pkg.name.unwrap_or_else(|| pkg.dir.display().to_string());
+        let args = args.clone_for_fanout();
+        let Some(drifted) =
+            run_project(&pkg.dir, &pkg.manifest, args, Some(importer), &mut graphs).await?
+        else {
+            continue;
+        };
         printed_table = true;
-        if drifted {
-            any_drift = true;
-        }
+        any_drift |= drifted;
+    }
+    if !printed_table {
+        no_lockfile(args.json);
     }
     if any_drift {
         // Return the code for the binary's single `std::process::exit`
@@ -421,19 +385,20 @@ async fn run_global(args: OutdatedArgs) -> miette::Result<Option<i32>> {
         return Ok(None);
     }
 
+    require_matches(
+        &args,
+        packages
+            .iter()
+            .flat_map(|info| info.aliases.iter().map(String::as_str)),
+    )?;
+    let patterns = NamePatterns::new(&args.packages);
     let mut rows = Vec::new();
     let mut matched_any = false;
     let mut matched_install = false;
     let mut parsed_install = false;
     let mut skipped_lockfile = false;
     for info in packages {
-        let matched_aliases: Option<Vec<&str>> = args.pattern.as_deref().map(|pattern| {
-            info.aliases
-                .iter()
-                .filter_map(|alias| alias.starts_with(pattern).then_some(alias.as_str()))
-                .collect()
-        });
-        if matched_aliases.as_ref().is_some_and(Vec::is_empty) {
+        if !args.packages.is_empty() && !info.aliases.iter().any(|name| patterns.matches(name)) {
             continue;
         }
         matched_install = true;
@@ -460,26 +425,12 @@ async fn run_global(args: OutdatedArgs) -> miette::Result<Option<i32>> {
             }
         };
         parsed_install = true;
-        let mut collect_args = args.clone_for_fanout();
-        collect_args.pattern = None;
-        let selected_roots;
-        let roots = if let Some(aliases) = matched_aliases {
-            selected_roots = graph
-                .root_deps()
-                .iter()
-                .filter(|dep| aliases.iter().any(|alias| dep.name == *alias))
-                .cloned()
-                .collect::<Vec<_>>();
-            selected_roots.as_slice()
-        } else {
-            graph.root_deps()
-        };
         let gate = age_gate_for(&info.install_dir);
         let (mut package_rows, matched) = collect_rows(
             &info.install_dir,
-            collect_args,
+            args.clone_for_fanout(),
             &graph,
-            roots,
+            graph.root_deps(),
             gate.as_ref(),
         )
         .await?;
@@ -510,29 +461,99 @@ async fn run_global(args: OutdatedArgs) -> miette::Result<Option<i32>> {
     if has_drift { Ok(Some(1)) } else { Ok(None) }
 }
 
-async fn run_one(cwd: &Path, args: OutdatedArgs, importer: Option<String>) -> miette::Result<bool> {
-    let manifest = super::load_manifest(&cwd.join("package.json"))?;
-    let ignored = super::update::ignored_update_dependencies(cwd, &manifest)?;
+fn no_lockfile(json: bool) {
+    if json {
+        return println!("{{}}");
+    }
+    eprintln!(
+        "No lockfile found. Run `{}` first.",
+        aube_util::cmd("install")
+    );
+}
 
-    let graph = match aube_lockfile::parse_lockfile(cwd, &manifest) {
-        Ok(g) => g,
-        Err(aube_lockfile::Error::NotFound(_)) => {
-            eprintln!(
-                "No lockfile found. Run `{}` first.",
-                aube_util::cmd("install")
-            );
-            return Ok(false);
+/// Report the dependencies of the project at `dir`, or `None` when no lockfile
+/// covers it. `graphs` keeps each lockfile by its folder.
+async fn run_project(
+    dir: &Path,
+    manifest: &aube_manifest::PackageJson,
+    args: OutdatedArgs,
+    importer: Option<String>,
+    graphs: &mut HashMap<PathBuf, aube_lockfile::LockfileGraph>,
+) -> miette::Result<Option<bool>> {
+    let root = super::lockfile_project_dir(dir);
+    let graph = match graphs.entry(root.clone()) {
+        Entry::Occupied(graph) => graph.into_mut(),
+        Entry::Vacant(slot) => {
+            let manifest = super::load_manifest_or_default(&root)?;
+            match aube_lockfile::parse_lockfile(&root, &manifest) {
+                Ok(graph) => slot.insert(graph),
+                Err(aube_lockfile::Error::NotFound(_)) => return Ok(None),
+                Err(e) => {
+                    return Err(miette::Report::new(e)).wrap_err("failed to parse lockfile");
+                }
+            }
         }
-        Err(e) => return Err(miette::Report::new(e)).wrap_err("failed to parse lockfile"),
     };
-
-    let roots: Vec<DirectDep> = direct_manifest_deps(graph.root_deps(), &manifest)
+    // The project's own settings over those of its workspace.
+    let (ignored, gate) = super::update::with_update_settings_ctx(dir, |ctx| {
+        (
+            super::update::ignored_update_dependencies_from_ctx(ctx, manifest),
+            super::install::resolve_minimum_release_age(ctx, None),
+        )
+    })?;
+    let path = super::workspace_importer_path(&root, dir)?;
+    let deps = graph.importers.get(&path).map_or(&[][..], Vec::as_slice);
+    let deps: Vec<DirectDep> = direct_manifest_deps(deps, manifest)
         .into_iter()
         .filter(|dep| !ignored.contains(&dep.name))
         .cloned()
         .collect();
-    let gate = age_gate_for(cwd);
-    run_graph(cwd, args, &graph, &roots, importer, gate.as_ref()).await
+    run_graph(dir, args, graph, &deps, importer, gate.as_ref())
+        .await
+        .map(Some)
+}
+
+/// The dependencies of `manifest` that `--prod` and `--dev` leave.
+fn declared_names<'a>(
+    manifest: &'a aube_manifest::PackageJson,
+    args: &OutdatedArgs,
+) -> Vec<&'a str> {
+    let filter = DepFilter::from_flags(args.prod, args.dev);
+    [
+        (DepType::Production, &manifest.dependencies),
+        (DepType::Dev, &manifest.dev_dependencies),
+        (DepType::Optional, &manifest.optional_dependencies),
+    ]
+    .into_iter()
+    .filter(|(dep_type, _)| filter.keeps(*dep_type))
+    .flat_map(|(_, section)| section.keys().map(String::as_str))
+    .collect()
+}
+
+/// A package named on the command line that is no dependency is an error, as in
+/// pnpm: nothing to report would read as up to date.
+fn require_matches<'a>(
+    args: &OutdatedArgs,
+    names: impl IntoIterator<Item = &'a str>,
+) -> miette::Result<()> {
+    let names: Vec<&str> = names.into_iter().collect();
+    let missing: Vec<String> = args
+        .packages
+        .iter()
+        .filter(|arg| {
+            let pattern = NamePatterns::new(std::slice::from_ref(*arg));
+            !arg.starts_with('!') && !names.iter().any(|name| pattern.matches(name))
+        })
+        .map(|arg| format!("`{arg}`"))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(miette::miette!(
+        "{}: no dependency matches {}",
+        aube_util::cmd("outdated"),
+        missing.join(", ")
+    ))
 }
 
 fn direct_manifest_deps<'a>(
@@ -589,13 +610,10 @@ async fn collect_rows(
     gate: Option<&aube_resolver::MinimumReleaseAge>,
 ) -> miette::Result<(Vec<Row>, bool)> {
     let filter = DepFilter::from_flags(args.prod, args.dev);
+    let patterns = NamePatterns::new(&args.packages);
     let roots: Vec<&DirectDep> = roots
         .iter()
-        .filter(|d| filter.keeps(d.dep_type))
-        .filter(|d| match args.pattern.as_deref() {
-            None => true,
-            Some(p) => d.name.starts_with(p),
-        })
+        .filter(|d| filter.keeps(d.dep_type) && patterns.matches(&d.name))
         .collect();
 
     if roots.is_empty() {
@@ -805,7 +823,7 @@ fn has_drift(rows: &[Row]) -> bool {
 impl OutdatedArgs {
     fn clone_for_fanout(&self) -> Self {
         Self {
-            pattern: self.pattern.clone(),
+            packages: self.packages.clone(),
             dev: self.dev,
             global: self.global,
             json: self.json,

@@ -566,7 +566,8 @@ async fn mode_change_keeps_a_store_aliased_into_node_modules() {
     );
 }
 
-#[cfg(unix)]
+// macOS refuses to create a name that is not UTF-8.
+#[cfg(all(unix, not(target_os = "macos")))]
 #[tokio::test]
 async fn facade_install_preserves_non_utf8_storage_paths() {
     use std::os::unix::ffi::OsStringExt;

@@ -813,7 +813,9 @@ fn run_prune(typed: &str, args: &[String]) -> Result<i32> {
     // reprint is suppressed too; the guard drops before `finish`.
     let result = with_output(&globals.output, || {
         let (result, captured) = super::with_fd_captured(2, || {
-            session.runtime.block_on(aube::commands::prune::run(verb))
+            session
+                .runtime
+                .block_on(aube::commands::prune::run(verb, globals.effective_filter()))
         });
         eprint!(
             "{}",
@@ -856,7 +858,10 @@ fn run_unlink(typed: &str, args: &[String]) -> Result<i32> {
     // `--silent` the output guard redirects stderr, suppressing the reprint.
     let result = with_output(&globals.output, || {
         let (result, captured) = super::with_fd_captured(2, || {
-            session.runtime.block_on(aube::commands::unlink::run(verb))
+            session.runtime.block_on(aube::commands::unlink::run(
+                verb,
+                globals.effective_filter(),
+            ))
         });
         eprint!("{}", present::rewrite(&captured));
         result
@@ -1203,75 +1208,105 @@ fn import_to_pnpm_lock(force: bool) -> miette::Result<String> {
     // moved aside for the parse (so detection falls through to the foreign
     // formats) and deleted on success / restored on failure — gated on
     // `--force`, mirroring upstream's existence check on its own target.
-    let target_name = aube_lockfile::pnpm_lock_filename(&root);
-    let target = root.join(&target_name);
-    let backup = if target.exists() {
-        if !force {
-            return Err(miette!(
-                "{target_name} already exists\nRemove it first, or pass --force to overwrite"
-            ));
-        }
-        let aside = root.join(format!("{target_name}.import-backup"));
-        std::fs::rename(&target, &aside)
+    let destinations = aube::commands::install::import_destinations(&root)?;
+    let targets: Vec<PathBuf> = destinations
+        .iter()
+        .map(|dir| dir.join(aube_lockfile::pnpm_lock_filename(dir)))
+        .collect();
+    let shown = |target: &Path| {
+        let path = target.strip_prefix(&root).unwrap_or(target);
+        path.display().to_string()
+    };
+    if let Some(target) = targets.iter().find(|target| target.exists() && !force) {
+        return Err(miette!(
+            "{} already exists\nRemove it first, or pass --force to overwrite",
+            shown(target)
+        ));
+    }
+    let mut replaced = ReplacedLockfiles::default();
+    for target in &targets {
+        replaced
+            .set_aside(target)
             .into_diagnostic()
-            .wrap_err_with(|| format!("failed to move {target_name} aside"))?;
-        Some(aside)
-    } else {
-        None
-    };
-    let restore = |aside: &Option<PathBuf>| {
-        if let Some(aside) = aside {
-            let _ = std::fs::rename(aside, &target);
-        }
-    };
+            .wrap_err_with(|| format!("failed to move {} aside", shown(target)))?;
+    }
 
     let (mut graph, kind) = match aube_lockfile::parse_for_import(&root, &manifest) {
         Ok(pair) => pair,
         Err(aube_lockfile::Error::NotFound(_)) => {
-            restore(&backup);
             return Err(miette!(
                 "no source lockfile found\n\
                  Expected one of: package-lock.json, npm-shrinkwrap.json, yarn.lock, bun.lock"
             ));
         }
-        Err(e) => {
-            restore(&backup);
-            return Err(miette::Report::new(e)).wrap_err("failed to parse source lockfile");
-        }
+        Err(e) => return Err(miette::Report::new(e)).wrap_err("failed to parse source lockfile"),
     };
 
-    if let Err(e) = super::backfill_imported_graph(&mut graph, kind, LockfileKind::Pnpm, &root) {
-        restore(&backup);
-        return Err(miette!("{e:#}"));
-    }
+    super::backfill_imported_graph(&mut graph, kind, LockfileKind::Pnpm, &root)
+        .map_err(|e| miette!("{e:#}"))?;
 
     // install skips its own peer pass for a pnpm incumbent, assuming a pnpm-lock
     // is already peer-resolved — so a suffix-less source (npm / yarn / bun) has to be
     // contextualized here or nothing downstream ever restores the edges (#453).
-    let graph = match aube_resolver::peer_pass_for_import(graph, kind, &root) {
-        Ok(graph) => graph,
-        // Restore a moved-aside pnpm-lock like every other error path here;
-        // a bare `?` would orphan the user's original as `.import-backup`.
-        Err(e) => {
-            restore(&backup);
-            return Err(miette!("peer-context pass failed: {e}"));
-        }
-    };
+    let per_project = destinations.len() > 1;
+    let graph = aube_resolver::peer_pass_for_import(graph, kind, &root, per_project)
+        .map_err(|e| miette!("peer-context pass failed: {e}"))?;
 
-    match aube_lockfile::write_lockfile_as(&root, &graph, &manifest, LockfileKind::Pnpm) {
-        Ok(_) => {
-            if let Some(aside) = backup {
-                let _ = std::fs::remove_file(aside);
+    let write = aube::commands::install::write_imported_lockfile;
+    let written = write(&root, &graph, &destinations, LockfileKind::Pnpm)?;
+    replaced.discard();
+    let projects = match written {
+        1 => String::new(),
+        n => format!(" in {n} projects"),
+    };
+    Ok(format!(
+        "Imported {} packages from {} to {}{projects}",
+        graph.packages.len(),
+        kind.filename(),
+        shown(&targets[0]),
+    ))
+}
+
+/// The lockfiles an import replaces. Unless it succeeds, each is put back and one
+/// that wasn't there before is removed.
+#[derive(Default)]
+struct ReplacedLockfiles(Vec<(PathBuf, Option<PathBuf>)>);
+
+impl ReplacedLockfiles {
+    fn set_aside(&mut self, target: &Path) -> std::io::Result<()> {
+        let aside = if target.exists() {
+            let mut name = target.as_os_str().to_owned();
+            name.push(".import-backup");
+            let aside = PathBuf::from(name);
+            std::fs::rename(target, &aside)?;
+            Some(aside)
+        } else {
+            None
+        };
+        self.0.push((target.to_path_buf(), aside));
+        Ok(())
+    }
+
+    /// A project that the imported lockfile doesn't know gets its own back.
+    fn discard(mut self) {
+        for (target, aside) in std::mem::take(&mut self.0) {
+            if let Some(aside) = aside {
+                let _ = match target.exists() {
+                    true => std::fs::remove_file(aside),
+                    false => std::fs::rename(aside, target),
+                };
             }
-            Ok(format!(
-                "Imported {} packages from {} to {target_name}",
-                graph.packages.len(),
-                kind.filename(),
-            ))
         }
-        Err(e) => {
-            restore(&backup);
-            Err(miette::Report::new(e)).wrap_err_with(|| format!("failed to write {target_name}"))
+    }
+}
+
+impl Drop for ReplacedLockfiles {
+    fn drop(&mut self) {
+        for (target, aside) in &self.0 {
+            let _ = match aside {
+                Some(aside) => std::fs::rename(aside, target),
+                None => std::fs::remove_file(target),
+            };
         }
     }
 }

@@ -99,6 +99,7 @@ pub struct OutputFlags {
         long,
         value_name = "NAME",
         value_enum,
+        hide_possible_values,
         validate = "value != 'ndjson'",
         validate_error = "`nub run` is the only command that writes its log as JSON"
     )]

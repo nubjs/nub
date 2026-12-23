@@ -19,12 +19,12 @@ pub use detect::{
 };
 pub use drift::DriftStatus;
 pub use io::{
-    Error, LockfileKind, ParseOptions, active_lockfile_has_conflict_markers, aube_lock_filename,
-    build_canonical_map, detect_existing_lockfile_kind, lockfile_to_read, parse_for_import,
-    parse_json, parse_lockfile, parse_lockfile_with_kind, parse_lockfile_with_kind_and_options,
-    pnpm_lock_filename, read_lockfile, records_trusted_dependencies, rewrite_lockfile_as,
-    sync_trusted_dependencies, write_lockfile, write_lockfile_as,
-    write_lockfile_preserving_existing,
+    Error, LockfileKind, ParseOptions, PlainRangeLinks, active_lockfile_has_conflict_markers,
+    aube_lock_filename, build_canonical_map, detect_existing_lockfile_kind, lockfile_to_read,
+    parse_for_import, parse_json, parse_lockfile, parse_lockfile_with_kind,
+    parse_lockfile_with_kind_and_options, pnpm_lock_filename, read_lockfile,
+    records_trusted_dependencies, rewrite_lockfile_as, sync_trusted_dependencies, write_lockfile,
+    write_lockfile_as, write_lockfile_preserving_existing,
 };
 pub(crate) use io::{atomic_write_lockfile, current_git_branch};
 pub use merge::{MergeReport, merge_branch_lockfiles};
@@ -769,6 +769,10 @@ pub struct LockedPackage {
     /// `checksum:` field, which berry tolerates at the default
     /// `checksumBehavior: throw` when the cache is fresh.
     pub yarn_checksum: Option<String>,
+    /// The third element of a git entry in `bun.lock`, bun's name for its copy of
+    /// the repository. For a GitHub archive it is the root folder, which has the
+    /// owner's and the repository's present names, however the specifier spells them.
+    pub bun_git_tag: Option<String>,
     /// `engines:` from the package's manifest, round-tripped through
     /// the lockfile so pnpm-style writers can emit the same flow-form
     /// `engines: {node: '>=8'}` line pnpm writes. Empty map means
@@ -1002,6 +1006,7 @@ mod locked_package_tests {
             force_tarball_url: false,
             alias_of: None,
             yarn_checksum: None,
+            bun_git_tag: None,
             engines: BTreeMap::new(),
             bin: BTreeMap::new(),
             declared_dependencies: BTreeMap::new(),

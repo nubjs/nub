@@ -32,13 +32,20 @@ pub(crate) fn load_graph(
     }
 }
 
-/// The folder whose lockfile covers the project at `project_dir`: the root of its
-/// workspace, unless the project has a lockfile of its own.
+/// The folder whose lockfile covers the project at `project_dir`, as an install picks
+/// it: the root of its workspace, unless each project has its own. A lockfile the
+/// project was left with loses to the one it shares.
 pub(crate) fn lockfile_project_dir(project_dir: &Path) -> PathBuf {
-    let own = aube_lockfile::lockfile_to_read(project_dir).is_some()
-        || super::install::unshared_lockfile_workspace_root(project_dir).is_some();
+    let has_lockfile = |dir: &Path| aube_lockfile::lockfile_to_read(dir).is_some();
+    let shares = |root: &PathBuf| {
+        super::install::unshared_lockfile_workspace_root(project_dir).is_none()
+            && (!has_lockfile(project_dir)
+                || has_lockfile(root)
+                    && aube_workspace::find_workspace_packages(root)
+                        .is_ok_and(|projects| projects.iter().any(|dir| dir == project_dir)))
+    };
     crate::dirs::find_workspace_root(project_dir)
-        .filter(|_| !own)
+        .filter(shares)
         .unwrap_or_else(|| project_dir.to_path_buf())
 }
 
@@ -228,6 +235,7 @@ pub(crate) fn write_and_log_lockfile(
         if !persist_times {
             g.times.clear();
         }
+        super::install::link_workspace_projects(cwd, &mut g)?;
         g
     };
     // Preserve the project's resolved lockfile format — the existing
@@ -366,6 +374,38 @@ pub(crate) fn no_projects_matched(
         eprintln!("{notice}");
     }
     Ok(())
+}
+
+/// `shamefully-hoist` and `public-hoist-pattern`: what the isolated linker
+/// also links into the root's `node_modules`.
+pub(crate) fn root_hoist_rules(workspace_root: &Path) -> (bool, aube_linker::NamePatterns) {
+    super::with_settings_ctx(workspace_root, |ctx| {
+        (
+            aube_settings::resolved::shamefully_hoist(ctx),
+            aube_linker::NamePatterns::new(&aube_settings::resolved::public_hoist_pattern(ctx)),
+        )
+    })
+}
+
+/// The workspace projects those rules link into the root's `node_modules`.
+pub(crate) fn hoisted_workspace_members(workspace_root: &Path) -> Vec<String> {
+    if !super::with_settings_ctx(
+        workspace_root,
+        aube_settings::resolved::hoist_workspace_packages,
+    ) {
+        return Vec::new();
+    }
+    let (shamefully_hoist, public_hoist) = root_hoist_rules(workspace_root);
+    aube_workspace::find_workspace_packages(workspace_root)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|dir| {
+            aube_manifest::PackageJson::from_path(&dir.join("package.json"))
+                .ok()?
+                .name
+        })
+        .filter(|name| aube_linker::hoists_workspace_member(name, shamefully_hoist, &public_hoist))
+        .collect()
 }
 
 /// The workspace projects `filter` selects for `command`, the way pnpm

@@ -51,8 +51,9 @@ Dependency build scripts run for packages on Nub's [default trust list](https://
 | `cache` | `true` | Cache Nub's store across runs, keyed on the lockfile. |
 | `cache-dependency-path` | the lockfile | Path(s) whose hash keys the cache. Globs and newline-delimited lists. |
 | `cache-key-prefix` | — | Prefix for the cache key, to scope or bust caches independently of the lockfile. |
-| `nub-version` | `latest` | Version of nub to install: any npm semver range. |
-| `token` | `github.token` | Rate-limit relief when resolving nub's version. |
+| `nub-version` | project's pin, else `latest` | Nub version for the whole job: any version, range, or tag npm understands, such as `0.11.6`, `^0.11`, or `latest`. Overrides the project's pin, an exact version in `packageManager` such as `nub@0.11.6`. Ranges there don't count, and `devEngines.packageManager` isn't read. |
+
+The `token` input is accepted and ignored.
 
 ## Outputs
 

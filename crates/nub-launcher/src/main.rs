@@ -1173,10 +1173,8 @@ fn metadata_is_trusted_regular_file(path: &Path, metadata: &fs::Metadata) -> boo
 }
 
 #[cfg(unix)]
-fn cache_metadata_is_trusted(_path: &Path, metadata: &fs::Metadata) -> bool {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
-    metadata.uid() == unsafe { libc::geteuid() } && metadata.permissions().mode() & 0o022 == 0
+fn cache_metadata_is_trusted(path: &Path, metadata: &fs::Metadata) -> bool {
+    nub_core::private_path::private_entry(path, metadata)
 }
 
 /// Whether an already-extracted file carries an executable bit.
@@ -3539,7 +3537,7 @@ mod tests {
     /// Stage a fixture file the way the extraction path stages a real one — mode
     /// pinned, never taken from the ambient umask.
     ///
-    /// `cache_metadata_is_trusted` refuses a group- or other-writable file, and a
+    /// `cache_metadata_is_trusted` refuses a file other users can write, and a
     /// bare `fs::write` yields 0o664 under a umask of 002 against the 0o644 a 022
     /// umask gives. A fixture written the bare way therefore passes on one machine
     /// and fails on another for a reason that has nothing to do with what it tests.
@@ -4140,7 +4138,7 @@ mod tests {
         let view = test_view();
         let app_dir = materialize_test_app(&view, &base);
         let nested = app_dir.join("nested");
-        fs::set_permissions(&nested, fs::Permissions::from_mode(0o775)).unwrap();
+        fs::set_permissions(&nested, fs::Permissions::from_mode(0o757)).unwrap();
         assert!(
             !app_cache_matches_payload(&view, &app_dir),
             "a writable payload directory permits another principal to replace files"
@@ -4149,12 +4147,37 @@ mod tests {
 
         let node_dir = materialize_test_node(&view, &base);
         let node = node_dir.join(node_exe_name());
-        fs::set_permissions(&node, fs::Permissions::from_mode(0o775)).unwrap();
+        fs::set_permissions(&node, fs::Permissions::from_mode(0o757)).unwrap();
         assert!(
             !embedded_node_cache_is_ready(&view.manifest, &node_dir),
             "a writable native executable remains mutable after its hash check"
         );
         let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Accepting a base that the checks after it refuse would end the program, where
+    /// refusing it only moves on to the next candidate.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_unpacks_into_every_base_the_directory_check_accepts() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let node_blob = zstd::encode_all(&b"node"[..], 1).unwrap();
+        for mode in [0o700, 0o755, 0o775] {
+            let base = fresh_cache_dir("accepted-base");
+            fs::set_permissions(&base, fs::Permissions::from_mode(mode)).unwrap();
+            if cache::revalidate(&base).is_ok() {
+                let view = PayloadView {
+                    node_blob: &node_blob,
+                    ..test_view()
+                };
+                acquire_embedded_node(&view, &base, &FirstRun::new(None))
+                    .unwrap_or_else(|error| panic!("{mode:o}: {error:#}"));
+            } else {
+                assert_eq!(mode, 0o775);
+            }
+            let _ = fs::remove_dir_all(&base);
+        }
     }
 
     #[test]

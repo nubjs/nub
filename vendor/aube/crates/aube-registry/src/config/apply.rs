@@ -740,8 +740,10 @@ struct SourceRegistries {
     builtin: String,
     global: String,
     user: String,
+    user_synthetic: String,
     pnpm_auth: String,
     project: String,
+    project_synthetic: String,
     npmrc_auth_file: String,
     env: String,
 }
@@ -753,8 +755,10 @@ impl Default for SourceRegistries {
             builtin: default(),
             global: default(),
             user: default(),
+            user_synthetic: default(),
             pnpm_auth: default(),
             project: default(),
+            project_synthetic: default(),
             npmrc_auth_file: default(),
             env: default(),
         }
@@ -767,8 +771,10 @@ impl SourceRegistries {
             NpmrcSource::Builtin => &self.builtin,
             NpmrcSource::Global => &self.global,
             NpmrcSource::User => &self.user,
+            NpmrcSource::UserSynthetic => &self.user_synthetic,
             NpmrcSource::PnpmAuth => &self.pnpm_auth,
             NpmrcSource::Project => &self.project,
+            NpmrcSource::ProjectSynthetic => &self.project_synthetic,
             NpmrcSource::UserNpmrcAuthFile | NpmrcSource::ProjectNpmrcAuthFile => {
                 &self.npmrc_auth_file
             }
@@ -781,8 +787,10 @@ impl SourceRegistries {
             NpmrcSource::Builtin => &mut self.builtin,
             NpmrcSource::Global => &mut self.global,
             NpmrcSource::User => &mut self.user,
+            NpmrcSource::UserSynthetic => &mut self.user_synthetic,
             NpmrcSource::PnpmAuth => &mut self.pnpm_auth,
             NpmrcSource::Project => &mut self.project,
+            NpmrcSource::ProjectSynthetic => &mut self.project_synthetic,
             NpmrcSource::UserNpmrcAuthFile | NpmrcSource::ProjectNpmrcAuthFile => {
                 &mut self.npmrc_auth_file
             }

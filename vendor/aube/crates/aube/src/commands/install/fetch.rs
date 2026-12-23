@@ -1161,9 +1161,8 @@ where
                     // still fetched directly from the persisted URL with
                     // URL-keyed auth, and the SHA-512 integrity check validates
                     // the CONTENT, so dropping the URL-consistency recheck is safe.
-                    let config_registry = client.config_registry_for(&registry_name);
-                    let host_matches = aube_registry::registry_host_key(lockfile_url)
-                        == aube_registry::registry_host_key(&config_registry);
+                    let host_matches =
+                        !client.is_pinned_elsewhere(&registry_name, Some(lockfile_url));
                     match locked_tarball_url_action(host_matches, integrity.is_some()) {
                         LockedTarballUrlAction::Verify => {
                             verify_lockfile_tarball_url(
@@ -1425,14 +1424,14 @@ where
             .iter()
             .filter(|(_, pkg)| pkg.integrity.is_none() && pkg.local_source.is_none())
             .filter_map(|(dep_path, pkg)| {
-                computed_integrities
-                    .get(strip_peer_context_suffix(dep_path))
-                    .map(|sri| {
-                        (
-                            url_client.tarball_url(pkg.registry_name(), &pkg.version),
-                            sri.clone(),
-                        )
-                    })
+                let sri = computed_integrities.get(strip_peer_context_suffix(dep_path))?;
+                let url = crate::state::no_integrity_binding_key(
+                    &url_client,
+                    pkg.registry_name(),
+                    &pkg.version,
+                    pkg.tarball_url.as_deref(),
+                )?;
+                Some((url, sri.clone()))
             })
             .collect();
         if let Err(e) = crate::state::write_no_integrity_bindings(
@@ -1440,6 +1439,16 @@ where
             &bindings,
         ) {
             tracing::debug!("failed to persist no-integrity content-address index: {e}");
+        }
+    }
+
+    // Packages the store already had count as well, so that a lockfile written from
+    // the result doesn't depend on the store.
+    for pkg in packages.values().filter(|pkg| pkg.integrity.is_none()) {
+        if let Some(known) = warm_read_key(pkg, &no_integrity_index) {
+            computed_integrities
+                .entry(strip_peer_context_suffix(&pkg.dep_path).to_owned())
+                .or_insert_with(|| known.to_owned());
         }
     }
 

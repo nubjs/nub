@@ -31,8 +31,9 @@ What it does:
 | `args` | | Flags for `npm ci`, as npm spells them: `--omit=dev`, `--include=optional`, `--no-optional`, `--ignore-scripts`, `--loglevel <level>`. A flag the engine does not honor fails the action. |
 | `cache` | `true` | Cache Nub's store across runs, keyed on the lockfile. |
 | `cache-key-prefix` | | Scope or bust the cache independently of the lockfile. |
-| `nub-version` | `latest` | Any semver range npm understands. |
-| `token` | `github.token` | Rate-limit relief when resolving `nub-version`. |
+| `nub-version` | `latest` | Nub version to install: any version, range, or tag npm understands, such as `0.11.6`, `^0.11`, or `latest`. |
+
+The `token` input is accepted and ignored.
 
 ## Outputs
 
