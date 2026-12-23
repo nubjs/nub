@@ -25,7 +25,7 @@ carries this one. See `crates/nub-cli/src/cli.rs` (`build_script_command`,
 | `busybox64a.exe` | win32-arm64 `bin/busybox.exe` | `e67f873d19d58c535cc9f0c4965ffd622e19b7bab87e3da89cb2185fb54464d7` |
 | `busybox-w32-FRP-6075-g169694ebd.tgz` | (not shipped) GPLv2 §3 corresponding source | `44401413c86a839deeec3eba088af244a1594f18ff9fd0622811100e4cc2e7b4` |
 | `SHA256SUM` | (not shipped) upstream-published checksums | — |
-| `LICENSE` | GPLv2 text (from the source tarball) | — |
+| `LICENSE` | `bin/busybox-LICENSE.txt`, below the address of this directory. GPLv2 text (from the source tarball) | — |
 
 The binaries were downloaded from `https://frippery.org/files/busybox/` and
 verified byte-for-byte against upstream's published `SHA256SUM` before

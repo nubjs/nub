@@ -913,6 +913,9 @@ jobs:
             echo "$SHA  $SRC" | sha256sum -c - \
               || { echo "::error::vendored busybox ($SRC) failed its pinned SHA-256 — refusing to ship a drifted shell binary"; exit 1; }
             cp "$SRC" "$PKG/bin/busybox.exe"
+            # busybox is GPLv2: its license and the address of its source go with it.
+            { printf 'busybox.exe is busybox-w32, unmodified. Its source: https://github.com/nubjs/nub/tree/%s/vendor/busybox-w32\n\n' "$GITHUB_SHA"
+              cat vendor/busybox-w32/LICENSE; } > "$PKG/bin/busybox-LICENSE.txt"
             # The alias stub travels in the artifact OUTSIDE bin/: the npm platform
             # package publishes bin/ alone and stays one binary (its launcher carries
             # the verb), while the release zip gets the stub as bin/nubx.exe and
