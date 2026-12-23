@@ -77,18 +77,27 @@ pub(crate) fn published_name(manifest: &PackageJson) -> miette::Result<String> {
         .to_string())
 }
 
+/// Where a package is published to.
+pub(crate) struct PublishRegistry {
+    pub(crate) url: String,
+    /// What sets the registry of the package's scope, where that decided.
+    pub(crate) scope_set_in: Option<&'static str>,
+}
+
 /// The registry that `name` is published to. `manifest` is its `package.json`,
 /// where that is at hand.
 ///
-/// `publishConfig["@scope:registry"]` comes before `--registry`, as in npm, pnpm
-/// 10, 11 and 12: a package that names the registry of its own scope must not
-/// reach another one because of an option meant for the rest of a workspace.
+/// A registry that is set for the scope, in `publishConfig` or in the
+/// configuration, comes before `--registry`, as in npm, pnpm 10, 11 and 12: a
+/// private package must not reach another registry because of an option meant for
+/// the rest of a workspace. An option that repeats `publishConfig.registry` changes
+/// nothing.
 pub(crate) fn publish_registry(
     manifest: Option<&PackageJson>,
     name: &str,
     typed: Option<&str>,
     config: &NpmConfig,
-) -> String {
+) -> PublishRegistry {
     let publish_config = manifest.and_then(|manifest| manifest.extra.get("publishConfig"));
     let named = |key: &str| {
         publish_config?
@@ -97,13 +106,27 @@ pub(crate) fn publish_registry(
             .filter(|url| !url.is_empty())
     };
     let scope = name.split_once('/').map(|(scope, _)| scope);
-    scope
-        .filter(|scope| scope.starts_with('@'))
-        .and_then(|scope| named(&format!("{scope}:registry")))
-        .or(typed)
-        .or_else(|| named("registry"))
-        .map(normalize_registry_url_pub)
-        .unwrap_or_else(|| config.registry_for(name).to_string())
+    let scope = scope.filter(|scope| scope.starts_with('@'));
+    let own = scope.and_then(|scope| named(&format!("{scope}:registry")));
+    // The route that installs of `jsr:` packages take is no place to publish to.
+    let configured = scope
+        .and_then(|scope| config.scoped_registry(scope))
+        .filter(|url| *url != aube_registry::jsr::JSR_DEFAULT_REGISTRY);
+    let general = named("registry").map(normalize_registry_url_pub);
+    let typed = typed.filter(|url| general != Some(normalize_registry_url_pub(url)));
+    let (url, scope_set_in) = match (own, typed, configured) {
+        (Some(own), ..) => (own, Some("`publishConfig`")),
+        (None, Some(_), Some(configured)) => (configured, Some("the configuration")),
+        (None, Some(typed), None) => (typed, None),
+        (None, None, _) => {
+            let url = general.as_deref();
+            (url.unwrap_or_else(|| config.registry_for(name)), None)
+        }
+    };
+    PublishRegistry {
+        url: normalize_registry_url_pub(url),
+        scope_set_in,
+    }
 }
 
 fn apply_publish_config_overrides(manifest_json: &mut serde_json::Value) -> bool {
@@ -455,14 +478,17 @@ mod tests {
     fn a_registry_named_for_the_scope_comes_before_every_other() {
         let own = "https://own.example.com/npm/";
         let (typed, general) = ("https://typed.example.com/", "https://general.example.com/");
-        let config = NpmConfig {
+        let configured = "https://configured.example.com/";
+        let mut config = NpmConfig {
             registry: "https://default.example.com/".to_string(),
             ..NpmConfig::default()
         };
+        let scope = ("@private".to_string(), configured.to_string());
+        config.scoped_registries.extend([scope]);
         let registry = |name: &str, publish_config: serde_json::Value, typed: Option<&str>| {
             let manifest = serde_json::json!({ "name": name, "publishConfig": publish_config });
             let manifest = PackageJson::from_slice(manifest.to_string().as_bytes()).unwrap();
-            publish_registry(Some(&manifest), name, typed, &config)
+            publish_registry(Some(&manifest), name, typed, &config).url
         };
         let both = || serde_json::json!({ "@acme:registry": own, "registry": general });
         assert_eq!(registry("@acme/ui", both(), None), own);
@@ -474,8 +500,19 @@ mod tests {
             assert_eq!(registry(name, both(), Some(typed)), typed, "{name}");
             assert_eq!(registry(name, both(), None), general, "{name}");
         }
-        let none = serde_json::json!({ "access": "public" });
-        assert_eq!(registry("@acme/ui", none, None), config.registry);
+        let none = || serde_json::json!({ "access": "public" });
+        assert_eq!(registry("@acme/ui", none(), None), config.registry);
+        // A scope that the configuration has a registry for.
+        assert_eq!(registry("@private/ui", none(), None), configured);
+        assert_eq!(registry("@private/ui", none(), Some(typed)), configured);
+        assert_eq!(registry("@private/ui", both(), Some(typed)), configured);
+        assert_eq!(registry("@private/ui", both(), None), general);
+        // The option repeats `publishConfig.registry`.
+        assert_eq!(registry("@private/ui", both(), Some(general)), general);
+        let unslashed = general.trim_end_matches('/');
+        assert_eq!(registry("@private/ui", both(), Some(unslashed)), general);
+        let key = serde_json::json!({ "@private:registry": own });
+        assert_eq!(registry("@private/ui", key, Some(typed)), own);
     }
 
     #[test]

@@ -298,77 +298,137 @@ fn registry_with(packument: Option<serde_json::Value>) -> (String, Arc<Mutex<Vec
     (url, seen)
 }
 
-/// `publishConfig["@scope:registry"]` says where the packages of a scope go. No
-/// other registry hears of such a package, whatever the options say.
+/// A registry set for a scope, by the package or by the configuration, says where
+/// the scope's packages go. No other registry hears of one, whatever the options say.
 #[test]
-fn a_scoped_package_goes_to_the_registry_it_names() {
+fn a_scoped_package_goes_to_the_registry_of_its_scope() {
     let (default, own) = (registry(), registry());
-    let member = serde_json::json!({
-        "name": "@acme/ui",
-        "version": "1.0.0",
-        "publishConfig": { "@acme:registry": own.0, "registry": default.0 },
-    });
-    let root = r#"{"name":"root","private":true,"workspaces":["ui"]}"#;
-    let ctx = Ctx::new("publish-scope", root);
-    let ui = ctx.project.join("ui");
-    std::fs::create_dir_all(&ui).unwrap();
-    std::fs::write(ui.join("package.json"), member.to_string()).unwrap();
-    let token = |url: &str, token| format!("{}:_authToken={token}\n", &url["http:".len()..]);
-    let tokens = token(&default.0, "default") + &token(&own.0, "own");
-    std::fs::write(
-        ctx.project.join(".npmrc"),
-        format!("registry={}\n{tokens}", default.0),
-    )
-    .unwrap();
-
-    let typed = ["--registry", default.0.as_str()];
-    let commands: [(&Path, &[&str], bool); 4] = [
-        (&ui, &[], false),
-        (&ui, &typed, true),
-        (&ctx.project, &["-r"], false),
-        (&ctx.project, &["-r", typed[0], typed[1]], true),
-    ];
-    for (dir, options, overruled) in commands {
-        let args = [&["publish", "--no-git-checks"], options].concat();
-        let (stdout, stderr, code) = ctx.run_in(dir, &[&args[..], &["--dry-run"]].concat());
-        assert_eq!(code, 0, "{args:?}\n{stderr}");
-        assert!(
-            stdout.contains(&format!("would PUT to {}@acme%2Fui", own.0)),
-            "{args:?}\n{stdout}"
-        );
-        own.1.lock().unwrap().clear();
-        let (_, stderr, code) = ctx.run_in(dir, &args);
-        assert_eq!(code, 0, "{args:?}\n{stderr}");
-        let sent = own.1.lock().unwrap().clone();
-        assert!(
-            sent.contains(&"PUT /@acme%2Fui with own".to_string()),
-            "{args:?}: {sent:?}\n{stderr}"
-        );
-        assert_eq!(
-            stderr.contains("and not to `--registry`"),
-            overruled,
-            "{args:?}\n{stderr}"
-        );
-        let code = "WARN_NUB_PUBLISH_REGISTRY_OVERRULED";
-        assert_eq!(stderr.contains(code), overruled, "{args:?}\n{stderr}");
-    }
-    // `unpublish` takes it from there, unless told otherwise. A package of another
-    // name isn't this one.
-    for (package, from) in [
-        (&[][..], &own.0),
-        (&["@acme/ui@1.0.0"], &own.0),
-        (&["@acme/ui@1.0.0", typed[0], typed[1]], &default.0),
-        (&["@acme/other@1.0.0"], &default.0),
+    for (publish_config, scope, place) in [
+        (
+            serde_json::json!({ "@acme:registry": own.0, "registry": default.0 }),
+            String::new(),
+            "`publishConfig`",
+        ),
+        (
+            serde_json::json!({ "access": "public" }),
+            format!("@acme:registry={}\n", own.0),
+            "the configuration",
+        ),
     ] {
-        let args = [&["unpublish", "--dry-run"], package].concat();
-        let (stdout, stderr, code) = ctx.run_in(&ui, &args);
-        assert_eq!(code, 0, "{args:?}\n{stderr}");
-        assert!(
-            stdout.contains(&format!("would unpublish from {from})")),
-            "{args:?}\n{stdout}"
-        );
+        let member = serde_json::json!({
+            "name": "@acme/ui", "version": "1.0.0", "publishConfig": publish_config,
+        });
+        let root = r#"{"name":"root","private":true,"workspaces":["ui"]}"#;
+        let ctx = Ctx::new("publish-scope", root);
+        let ui = ctx.project.join("ui");
+        std::fs::create_dir_all(&ui).unwrap();
+        std::fs::write(ui.join("package.json"), member.to_string()).unwrap();
+        let token = |url: &str, token| format!("{}:_authToken={token}\n", &url["http:".len()..]);
+        let tokens = token(&default.0, "default") + &token(&own.0, "own");
+        let npmrc = format!("registry={}\n{scope}{tokens}", default.0);
+        std::fs::write(ctx.project.join(".npmrc"), npmrc).unwrap();
+
+        let typed = ["--registry", default.0.as_str()];
+        let commands: [(&Path, &[&str], bool); 4] = [
+            (&ui, &[], false),
+            (&ui, &typed, true),
+            (&ctx.project, &["-r"], false),
+            (&ctx.project, &["-r", typed[0], typed[1]], true),
+        ];
+        for (dir, options, overruled) in commands {
+            let args = [&["publish", "--no-git-checks"], options].concat();
+            let (stdout, stderr, code) = ctx.run_in(dir, &[&args[..], &["--dry-run"]].concat());
+            assert_eq!(code, 0, "{place}, {args:?}\n{stderr}");
+            assert!(
+                stdout.contains(&format!("would PUT to {}@acme%2Fui", own.0)),
+                "{place}, {args:?}\n{stdout}"
+            );
+            own.1.lock().unwrap().clear();
+            let (_, stderr, code) = ctx.run_in(dir, &args);
+            assert_eq!(code, 0, "{place}, {args:?}\n{stderr}");
+            let sent = own.1.lock().unwrap().clone();
+            assert!(
+                sent.contains(&"PUT /@acme%2Fui with own".to_string()),
+                "{place}, {args:?}: {sent:?}\n{stderr}"
+            );
+            let reason = format!("not to `--registry`, because `@acme:registry` is set in {place}");
+            assert_eq!(stderr.contains(&reason), overruled, "{args:?}\n{stderr}");
+            let code = "WARN_NUB_PUBLISH_REGISTRY_OVERRULED";
+            assert_eq!(stderr.contains(code), overruled, "{args:?}\n{stderr}");
+        }
+        // `unpublish` takes it from there, unless told otherwise. A package of
+        // another name isn't this one.
+        let other = if scope.is_empty() { &default.0 } else { &own.0 };
+        for (package, from) in [
+            (&[][..], &own.0),
+            (&["@acme/ui@1.0.0"], &own.0),
+            (&["@acme/ui@1.0.0", typed[0], typed[1]], &default.0),
+            (&["@acme/other@1.0.0"], other),
+        ] {
+            let args = [&["unpublish", "--dry-run"], package].concat();
+            let (stdout, stderr, code) = ctx.run_in(&ui, &args);
+            assert_eq!(code, 0, "{place}, {args:?}\n{stderr}");
+            assert!(
+                stdout.contains(&format!("would unpublish from {from})")),
+                "{place}, {args:?}\n{stdout}"
+            );
+        }
     }
     assert_eq!(*default.1.lock().unwrap(), Vec::<String>::new());
+}
+
+/// `publish` and `unpublish` agree on the registry. `--registry` with the address
+/// that `publishConfig` has changes nothing, and it counts where the scope's own is
+/// empty or the one that installs from JSR use.
+#[test]
+fn a_typed_registry_that_changes_nothing_or_has_no_rival() {
+    let (own, typed) = ("https://own.example.com/", "https://typed.example.com/");
+    let scoped = "@acme:registry=https://scope.example.com/\n";
+    for (name, publish_config, npmrc, option, expected) in [
+        (
+            "@acme/ui",
+            serde_json::json!({ "registry": own }),
+            scoped,
+            "",
+            own,
+        ),
+        (
+            "@acme/ui",
+            serde_json::json!({ "registry": own }),
+            scoped,
+            own,
+            own,
+        ),
+        (
+            "@acme/ui",
+            serde_json::json!({}),
+            "@acme:registry=\n",
+            typed,
+            typed,
+        ),
+        ("@jsr/acme__ui", serde_json::json!({}), "", typed, typed),
+    ] {
+        let manifest = serde_json::json!({
+            "name": name, "version": "1.0.0", "publishConfig": publish_config,
+        });
+        let ctx = Ctx::new("publish-typed", &manifest.to_string());
+        std::fs::write(ctx.project.join(".npmrc"), npmrc).unwrap();
+        for command in ["publish", "unpublish"] {
+            let mut args = vec![command, "--dry-run"];
+            if command == "publish" {
+                args.push("--no-git-checks");
+            }
+            if !option.is_empty() {
+                args.extend(["--registry", option]);
+            }
+            let (stdout, stderr, code) = ctx.run(&args);
+            assert_eq!(code, 0, "{name}, {npmrc:?}, {args:?}\n{stderr}");
+            assert!(
+                stdout.contains(expected),
+                "{name}, {npmrc:?}, {args:?}\n{stdout}"
+            );
+        }
+    }
 }
 
 /// The `package.json` that is published says where a package is, and not the
@@ -385,7 +445,7 @@ fn a_packed_folder_says_where_its_package_is() {
     let ui = ctx.project.join("ui");
     std::fs::create_dir_all(ui.join("dist")).unwrap();
     let project = serde_json::json!({
-        "name": "@acme/ui", "version": "1.0.0", "publishConfig": { "directory": "dist" },
+        "name": "@acme/ui", "version": "0.0.0", "publishConfig": { "directory": "dist" },
     });
     std::fs::write(ui.join("package.json"), project.to_string()).unwrap();
     let packed = |registry: &str| {

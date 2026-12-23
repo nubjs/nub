@@ -408,6 +408,8 @@ struct PublishTarget {
     name: String,
     version: String,
     registry_url: String,
+    /// [`PublishRegistry::scope_set_in`](crate::commands::exportable_manifest::PublishRegistry).
+    scope_set_in: Option<&'static str>,
     tag: String,
 }
 
@@ -535,11 +537,13 @@ async fn publish_archive(
     lifecycle: Option<(LifecycleScripts, &Path, &PackageJson)>,
 ) -> miette::Result<PublishOutcome> {
     if let Some(typed) = args.network.registry.as_deref()
+        && let Some(place) = target.scope_set_in
+        && let Some((scope, _)) = target.name.split_once('/')
         && normalize_registry_url_pub(typed) != target.registry_url
     {
         tracing::warn!(
             code = aube_codes::warnings::WARN_AUBE_PUBLISH_REGISTRY_OVERRULED,
-            "{}: publishing to {}, the registry that `publishConfig` names for its scope, and not to `--registry`",
+            "{}: publishing to {} and not to `--registry`, because `{scope}:registry` is set in {place}",
             target.name,
             aube_util::url::redact_url(&target.registry_url),
         );
@@ -678,7 +682,7 @@ fn resolve_publish_target(
     // publishConfig overrides the published name and, when the user has not
     // passed `--tag`, the tag. The manifest name stays the workspace identity;
     // only registry-facing operations use the published target.
-    let registry_url = publish_registry(
+    let registry = publish_registry(
         Some(manifest),
         &name,
         args.network.registry.as_deref(),
@@ -702,7 +706,8 @@ fn resolve_publish_target(
     Ok(PublishTarget {
         name,
         version,
-        registry_url,
+        registry_url: registry.url,
+        scope_set_in: registry.scope_set_in,
         tag,
     })
 }

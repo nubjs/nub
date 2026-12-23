@@ -93,7 +93,7 @@ pub async fn run(args: UnpublishArgs) -> miette::Result<()> {
         Some(typed) => normalize_registry_url_pub(typed),
         None => {
             let own = own_manifest(&cwd, &target.name, published)?;
-            publish_registry(own.as_ref(), &target.name, None, &config)
+            publish_registry(own.as_ref(), &target.name, None, &config).url
         }
     };
 
@@ -166,7 +166,8 @@ fn own_manifest(
 
 /// Turn the optional CLI spec into a concrete target. The three cases
 /// correspond to the three shapes `npm unpublish` accepts. `published` is the
-/// `package.json` that the project publishes, which can have another name.
+/// `package.json` that the project publishes, which can have another name and
+/// version.
 fn resolve_target(
     spec: Option<&str>,
     cwd: &std::path::Path,
@@ -185,16 +186,20 @@ fn resolve_target(
     // No spec: fall back to the current project's manifest. This mirrors
     // `npm unpublish` with no args, which unpublishes the *version*
     // named in `./package.json` rather than the whole package.
-    let manifest = PackageJson::from_path(&cwd.join("package.json"))
-        .map_err(miette::Report::new)
-        .wrap_err("failed to read ./package.json")?;
-    let name = published_name(published.unwrap_or(&manifest))?;
-    let version = manifest
-        .version
-        .ok_or_else(|| miette!("package.json has no `version` field"))?;
+    let project;
+    let manifest = match published {
+        Some(published) => published,
+        None => {
+            project = PackageJson::from_path(&cwd.join("package.json"))
+                .map_err(miette::Report::new)
+                .wrap_err("failed to read ./package.json")?;
+            &project
+        }
+    };
+    let version = manifest.version.clone();
     Ok(Target {
-        name,
-        version: Some(version),
+        name: published_name(manifest)?,
+        version: Some(version.ok_or_else(|| miette!("package.json has no `version` field"))?),
     })
 }
 

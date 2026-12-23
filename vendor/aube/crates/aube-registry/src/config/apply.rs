@@ -119,12 +119,15 @@ impl NpmConfig {
 
     /// Get the registry URL for a given package name.
     pub fn registry_for(&self, package_name: &str) -> &str {
-        if let Some(scope) = package_scope(package_name)
-            && let Some(url) = self.scoped_registries.get(&scope.to_lowercase())
-        {
-            return url;
-        }
-        &self.registry
+        package_scope(package_name)
+            .and_then(|scope| self.scoped_registry(scope))
+            .unwrap_or(&self.registry)
+    }
+
+    /// The registry that is configured for `scope`, which starts with its `@`.
+    pub fn scoped_registry(&self, scope: &str) -> Option<&str> {
+        let url = self.scoped_registries.get(&scope.to_lowercase())?;
+        Some(url)
     }
 
     /// True when `package_name` resolves through the public
@@ -278,7 +281,7 @@ impl NpmConfig {
         let mut registries = SourceRegistries::default();
 
         for (source, key, value) in &entries {
-            if key == "registry" {
+            if key == "registry" && !value.trim().is_empty() {
                 *registries.slot_mut(*source) = normalize_registry_url(value);
             }
         }
@@ -293,7 +296,9 @@ impl NpmConfig {
                 continue;
             }
             if key == "registry" {
-                self.registry = normalize_registry_url(&value);
+                if !value.trim().is_empty() {
+                    self.registry = normalize_registry_url(&value);
+                }
             } else if key == "_authToken" {
                 let registry = registries.slot(source);
                 self.rescope_unscoped_registry_setting(
@@ -487,8 +492,14 @@ impl NpmConfig {
                 self.ca.push(pem_value(value));
             } else if let Some(scope) = key.strip_suffix(":registry") {
                 if scope.starts_with('@') {
-                    self.scoped_registries
-                        .insert(scope.to_lowercase(), normalize_registry_url(&value));
+                    let scope = scope.to_lowercase();
+                    // An empty one takes back what a file before this one set, as in npm.
+                    if value.trim().is_empty() {
+                        self.scoped_registries.remove(&scope);
+                    } else {
+                        self.scoped_registries
+                            .insert(scope, normalize_registry_url(&value));
+                    }
                 }
             } else if key.starts_with("//") {
                 // URI-specific config: //registry.url/:_authToken=TOKEN
