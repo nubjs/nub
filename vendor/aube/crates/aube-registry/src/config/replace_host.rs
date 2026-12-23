@@ -41,7 +41,9 @@ impl ReplaceRegistryHost {
 
 impl NpmConfig {
     /// Where to download what a lockfile records at `recorded`. As in npm, the default
-    /// registry takes its place even for a scope that has a registry of its own.
+    /// registry takes its place even for a scope that has a registry of its own. A user
+    /// name and password in the address were for the old host, and would go ahead of what
+    /// is configured for the new one.
     pub fn locked_tarball_url<'a>(&self, recorded: &'a str) -> Cow<'a, str> {
         self.in_configured_registry(recorded)
             .map_or(Cow::Borrowed(recorded), Cow::Owned)
@@ -61,6 +63,10 @@ impl NpmConfig {
             _ => below(&url, root).unwrap_or(url.path()),
         };
         let path = format!("{root}{path}");
+        if url.origin() != registry.origin() {
+            url.set_username("").ok()?;
+            url.set_password(None).ok()?;
+        }
         url.set_scheme(registry.scheme()).ok()?;
         url.set_host(registry.host_str()).ok()?;
         url.set_port(registry.port()).ok()?;
@@ -125,6 +131,18 @@ mod tests {
                 "https://npm.example.com/repo/",
                 old,
                 "https://npm.example.com/repo/lib/-/lib-1.0.0.tgz",
+            ),
+            (
+                "npmjs",
+                "https://npm.example.com/",
+                "https://user:secret@registry.npmjs.org/lib/-/lib-1.0.0.tgz",
+                "https://npm.example.com/lib/-/lib-1.0.0.tgz",
+            ),
+            (
+                "always",
+                "https://npm.example.com/",
+                "https://user:secret@npm.example.com/lib/-/lib-1.0.0.tgz",
+                "https://user:secret@npm.example.com/lib/-/lib-1.0.0.tgz",
             ),
             (
                 "https://old.example.com/np",

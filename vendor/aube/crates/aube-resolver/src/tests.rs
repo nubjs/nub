@@ -81,6 +81,7 @@ fn build_age_gate_resolves_dist_tag_range() {
         range_from_override: false,
         auto_peer: false,
         registry: None,
+        names_registry: false,
         override_decided: false,
     };
     let d = build_age_gate(&task, &packument, AgeLimit::Minutes(60));
@@ -115,6 +116,7 @@ fn builders_store_the_registry_name_for_an_aliased_task() {
         range_from_override: false,
         auto_peer: false,
         registry: None,
+        names_registry: false,
         override_decided: false,
     };
 
@@ -161,6 +163,7 @@ fn build_no_match_falls_back_to_prereleases() {
         range_from_override: false,
         auto_peer: false,
         registry: None,
+        names_registry: false,
         override_decided: false,
     };
     let d = build_no_match(&task, &packument);
@@ -459,6 +462,7 @@ fn age_gate_lists_only_versions_the_registry_dated() {
         range_from_override: false,
         auto_peer: false,
         registry: None,
+        names_registry: false,
         override_decided: false,
     };
     assert_eq!(
@@ -608,6 +612,7 @@ fn exotic_subdeps_from_local_parents_are_allowed() {
         range_from_override: false,
         auto_peer: false,
         registry: None,
+        names_registry: false,
         override_decided: false,
     };
     let mut resolved = BTreeMap::new();
@@ -642,6 +647,7 @@ fn exotic_subdeps_from_unknown_parents_stay_blocked() {
         range_from_override: false,
         auto_peer: false,
         registry: None,
+        names_registry: false,
         override_decided: false,
     };
 
@@ -665,6 +671,7 @@ fn exotic_subdeps_from_registry_parents_stay_blocked() {
         range_from_override: false,
         auto_peer: false,
         registry: None,
+        names_registry: false,
         override_decided: false,
     };
     let mut resolved = BTreeMap::new();

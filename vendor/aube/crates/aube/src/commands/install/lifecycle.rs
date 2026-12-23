@@ -29,6 +29,10 @@ pub(crate) async fn run_importer_lifecycle(
     if !scripts.project_hooks() || !manifest.scripts.contains_key(script_name) {
         return Ok(());
     }
+    debug_assert!(
+        aube_scripts::script_settings_are_set(),
+        "{script_name} would run without its project's settings"
+    );
     let label = if importer_path == "." {
         "root"
     } else {
@@ -319,6 +323,10 @@ pub(super) async fn run_root_lifecycle_script(
     if !scripts.project_hooks() || !manifest.scripts.contains_key(script_name) {
         return Ok(());
     }
+    debug_assert!(
+        aube_scripts::script_settings_are_set(),
+        "{script_name} would run without its project's settings"
+    );
     tracing::debug!("Running {script_name} script...");
     aube_scripts::run_root_script_by_name(project_dir, modules_dir_name, manifest, script_name)
         .await

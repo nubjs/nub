@@ -636,7 +636,7 @@ pub(super) async fn update_manifest_for_add(
             let (locked, lowest) = if is_tag(packument) {
                 (None, false)
             } else {
-                let locked = locked_versions.get(&package);
+                let locked = locked_versions.get(&client.in_key(package.clone()));
                 (highest_admitted(locked, &spec.range), lowest_direct)
             };
             let limit = minimum_release_age.as_ref();
@@ -1105,7 +1105,7 @@ fn locked_versions(
         if locked.local_source.is_none()
             && let Ok(package) = crate::commands::locked_package(client, locked)
         {
-            let versions = versions.entry(package).or_default();
+            let versions = versions.entry(client.in_key(package)).or_default();
             versions.push(locked.version.clone());
         }
     }

@@ -204,6 +204,7 @@ impl Drop for ScriptJailHomeCleanup {
 #[derive(Clone, Default)]
 struct ScriptSettingsState {
     settings: ScriptSettings,
+    is_set: bool,
     node_bin_dir_precedes_project_bins: bool,
     output_reporter: Option<std::sync::Arc<dyn ScriptOutputReporter>>,
     /// Locks held by whoever waits for the scripts spawned here.
@@ -347,33 +348,17 @@ pub fn set_script_settings_with_path_order(
     settings: ScriptSettings,
     node_bin_dir_precedes_project_bins: bool,
 ) {
-    if INSTALL_SCRIPT_SETTINGS
-        .try_with(|slot| match slot.write() {
-            Ok(mut guard) => {
-                guard.settings = settings.clone();
-                guard.node_bin_dir_precedes_project_bins = node_bin_dir_precedes_project_bins;
-            }
-            Err(poisoned) => {
-                let mut guard = poisoned.into_inner();
-                guard.settings = settings.clone();
-                guard.node_bin_dir_precedes_project_bins = node_bin_dir_precedes_project_bins;
-            }
-        })
-        .is_ok()
-    {
-        return;
-    }
-    match script_settings_lock().write() {
-        Ok(mut guard) => {
-            guard.settings = settings;
-            guard.node_bin_dir_precedes_project_bins = node_bin_dir_precedes_project_bins;
-        }
-        Err(poisoned) => {
-            let mut guard = poisoned.into_inner();
-            guard.settings = settings;
-            guard.node_bin_dir_precedes_project_bins = node_bin_dir_precedes_project_bins;
-        }
-    }
+    with_state_mut(|state| {
+        state.settings = settings.clone();
+        state.node_bin_dir_precedes_project_bins = node_bin_dir_precedes_project_bins;
+        state.is_set = true;
+    });
+}
+
+/// Whether a project's settings are in place for the scripts spawned from here. Without
+/// them a script runs on the defaults, and so without the project's Node.
+pub fn script_settings_are_set() -> bool {
+    script_settings_state().is_set
 }
 
 /// Route lifecycle child output through an embedding host. When unset,
@@ -580,7 +565,7 @@ pub fn append_cmd_body(command: &mut std::process::Command, script_cmd: &str) {
 /// (`cmd.exe` exits 0 while writing an unexpanded `${VAR:-default}` literally),
 /// so restoring it under a changed shell is a silent correctness bug.
 ///
-/// Deliberately the applet/program NAME (`sh`, `bash`, `cmd`), never the
+/// Deliberately the applet/program NAME (`sh`, `bash`), never the
 /// resolved program PATH: an embedder's bundled shell lives at a per-machine,
 /// per-release path, and keying on that would invalidate every entry on an
 /// upgrade that only moved the binary.
@@ -588,10 +573,13 @@ pub fn resolved_shell_id() -> String {
     shell_id(&resolve_shell(&script_settings()))
 }
 
-/// The shell aube runs script bodies under when nothing replaces it. A caller
-/// keying persisted state on the shell compares against this, so state written
-/// under the default keeps the identity it already had.
-pub const PLATFORM_DEFAULT_SHELL_ID: &str = if cfg!(windows) { "cmd" } else { "sh" };
+/// The shell that persisted state is from when its key names none. A caller adds
+/// any other [`resolved_shell_id`] to its key.
+///
+/// On Windows no shell has this id any more, so all such state is out of date there.
+/// Nub 0.11.8 and older started `script-shell=cmd` with `-c`. `cmd` ran nothing then
+/// and exited 0, so builds that never ran are recorded as done.
+pub const UNKEYED_SHELL_ID: &str = if cfg!(windows) { "cmd" } else { "sh" };
 
 /// [`resolved_shell_id`] for a caller holding the two shell settings but no
 /// configured [`ScriptSettings`] — the install-freshness hash, which runs
@@ -608,6 +596,10 @@ pub fn shell_id_for(
 }
 
 fn shell_id(shell: &aube_util::ScriptShell) -> String {
+    if is_cmd_program(&shell.program) {
+        // Not `cmd`, for the reason `UNKEYED_SHELL_ID` gives.
+        return "cmd-s".to_string();
+    }
     let raw = match shell.args.first() {
         // A multi-call binary dispatches on its leading argument (busybox
         // `sh -c`), so that applet — not the binary's own filename — names the
@@ -757,9 +749,10 @@ fn append_script_body(
 /// A name behind the `;` is an applet only where no such program exists. A value the
 /// user set stays.
 ///
-/// Then the temp dir gets the two names a POSIX script knows. `$TMPDIR` is Windows'
-/// `%TEMP%`. `/tmp` is a folder at the root of the project's drive, created only for a
-/// body that names it. A drive root nobody may write to is left alone.
+/// Then the temp dir gets the two names a POSIX script knows. `$TMPDIR` is the folder
+/// Windows takes: `%TMP%`, or `%TEMP%` without one. `/tmp` is a folder at the root of
+/// the project's drive, created only for a body that names it. A drive root nobody may
+/// write to is left alone.
 ///
 /// Last, it re-binds the lowercase environment names set on `command`.
 ///
@@ -824,8 +817,8 @@ pub fn busybox_prologue(command: &std::process::Command, body: &str) -> String {
     prologue
 }
 
-const BUSYBOX_ENV: &str =
-    "export BB_OVERRIDE_APPLETS=\"${BB_OVERRIDE_APPLETS-;ping}\" TMPDIR=\"${TMPDIR-$TEMP}\"; ";
+const BUSYBOX_ENV: &str = "export BB_OVERRIDE_APPLETS=\"${BB_OVERRIDE_APPLETS-;ping}\" \
+     TMPDIR=\"${TMPDIR-${TMP:-$TEMP}}\"; ";
 
 #[cfg(target_os = "macos")]
 fn sbpl_escape(s: &str) -> String {
@@ -3158,7 +3151,10 @@ mod shell_resolution_tests {
     /// invalidate a warm install or invalidate every one of them.
     #[test]
     fn the_hash_helper_and_the_spawn_agree_on_the_shell() {
-        assert_eq!(shell_id_for(None, None), PLATFORM_DEFAULT_SHELL_ID);
+        assert_eq!(
+            shell_id_for(None, None),
+            if cfg!(windows) { "cmd-s" } else { "sh" }
+        );
         assert_eq!(
             shell_id_for(None, Some(&busybox())),
             "sh",
@@ -3172,12 +3168,16 @@ mod shell_resolution_tests {
     }
 
     /// `cmd.exe` and POSIX `sh` must never share a key: the same script body
-    /// under cmd can exit 0 having written unexpanded `${VAR:-default}` bytes.
+    /// under cmd can exit 0 having written unexpanded `${VAR:-default}` bytes. Nor
+    /// may `cmd` have the id of builds that it exited 0 for without running them.
     #[test]
     fn cmd_and_sh_have_distinct_ids() {
         let id = |program: &str| shell_id_for(Some(Path::new(program)), None);
         assert_eq!(id("sh"), "sh");
-        assert_eq!(id("cmd.exe"), "cmd");
+        for cmd in ["cmd", "cmd.exe", r"C:\Windows\System32\CMD.EXE"] {
+            assert_eq!(id(cmd), "cmd-s", "{cmd}");
+            assert_ne!(id(cmd), UNKEYED_SHELL_ID, "{cmd}");
+        }
     }
 
     /// The prologue restores the lowercase names busybox-w32 up-cases, and the
@@ -3239,6 +3239,30 @@ mod shell_resolution_tests {
                 "acme",
                 "the name arrived as {arrived}"
             );
+        }
+    }
+
+    /// Windows reads `TMP` before `TEMP`, and either one can be missing.
+    #[cfg(unix)]
+    #[test]
+    fn a_busybox_script_gets_the_temp_dir_windows_takes() {
+        let prologue = busybox_prologue(&std::process::Command::new("sh"), "");
+        for (set, taken) in [
+            (&[("TMP", "a b"), ("TEMP", "c")][..], "a b"),
+            (&[("TMP", "a b")], "a b"),
+            (&[("TEMP", "c")], "c"),
+            (&[("TMPDIR", "d"), ("TMP", "a b"), ("TEMP", "c")], "d"),
+        ] {
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("{prologue}printf %s \"$TMPDIR\""))
+                .env_remove("TMPDIR")
+                .env_remove("TMP")
+                .env_remove("TEMP")
+                .envs(set.iter().copied())
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8_lossy(&out.stdout), taken, "with {set:?}");
         }
     }
 

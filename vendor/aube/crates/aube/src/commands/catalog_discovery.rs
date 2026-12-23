@@ -72,8 +72,7 @@ fn is_valid_named_registry_url(url: &str) -> bool {
 /// place of an earlier one of that name. pnpm fails on an address that isn't one; here a
 /// warning drops the entry.
 pub fn discover_named_registries(project_root: &std::path::Path) -> NamedRegistries {
-    let builtin = BUILTIN_REGISTRIES.map(|(alias, url)| (alias.to_string(), url.to_string()));
-    let mut found = BTreeMap::from(builtin);
+    let mut found = BTreeMap::new();
     let global = super::load_global_config_yaml();
     let yaml_dir = crate::dirs::find_workspace_yaml_root(project_root);
     let yaml_dir = yaml_dir.as_deref().unwrap_or(project_root);
@@ -88,7 +87,7 @@ pub fn discover_named_registries(project_root: &std::path::Path) -> NamedRegistr
             );
         }
     }
-    found.into_iter().collect()
+    NamedRegistries::from_iter(found).with_builtin(&BUILTIN_REGISTRIES)
 }
 
 /// The names that a pnpm config file gives to registries: `namedRegistries`, and from

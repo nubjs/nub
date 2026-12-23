@@ -31,7 +31,7 @@
 //! migrated top-level keys removed, `packageManager: "pnpm@<resolved>"`
 //! restored (see [`regenerate_workspace_yaml`]).
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -723,25 +723,37 @@ fn set_workspaces(obj: &mut Map<String, Value>, m: &YamlMigration, notes: &mut V
     obj.insert("workspaces".into(), value);
 }
 
-/// Normalized key set of an existing `.npmrc` body — used to skip (and name)
-/// migrated keys the file already sets. In the engine's precedence `.npmrc`
-/// already outranked the yaml, so skipping preserves the effective value.
-fn npmrc_existing_keys(content: &str) -> BTreeSet<String> {
-    aube_npmrc::entries(content)
-        .into_iter()
-        .map(|(k, _)| to_kebab_case(aube_settings::npmrc_base_key(&k)))
-        .collect()
+/// What [`append_npmrc`] did, by the lines and keys that the summary names.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct NpmrcEdits {
+    added: Vec<String>,
+    replaced: Vec<String>,
+    /// The keys that the file already had.
+    kept: Vec<String>,
+}
+
+impl NpmrcEdits {
+    fn print(&self) {
+        for line in &self.added {
+            println!("  .npmrc: + {line}");
+        }
+        for line in &self.replaced {
+            println!("  .npmrc: {line} (replaces a value that pnpm-workspace.yaml outranked)");
+        }
+    }
 }
 
 /// Add migrated settings to `<root>/.npmrc` (created if absent) after its
-/// other settings, above any `[section]`, skipping keys the file already sets.
-/// Returns `(appended, skipped)` lines for the summary.
-pub(crate) fn append_npmrc(
+/// other settings, above any `[section]`. A key that the file already sets keeps its
+/// value, which outranked the yaml's, but for the keys of `outranking`.
+fn append_npmrc(
     root: &Path,
     lines: &[(String, String)],
-) -> Result<(Vec<String>, Vec<String>)> {
+    outranking: &[(String, String)],
+) -> Result<NpmrcEdits> {
+    let mut edits = NpmrcEdits::default();
     if lines.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(edits);
     }
     let path = root.join(".npmrc");
     // Only a missing file reads as empty. Any other read failure (a UTF-16
@@ -752,13 +764,21 @@ pub(crate) fn append_npmrc(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
-    let existing_keys = npmrc_existing_keys(&existing);
-    let mut appended = Vec::new();
-    let mut skipped = Vec::new();
+    let set = aube_npmrc::entries(&existing);
+    let mut replacements = Vec::new();
     let mut body = String::new();
     for (key, value) in lines {
-        if existing_keys.contains(&to_kebab_case(key)) {
-            skipped.push(key.clone());
+        let is_key = |(it, _): &&(String, String)| {
+            to_kebab_case(aube_settings::npmrc_base_key(it)) == to_kebab_case(key)
+        };
+        if let Some((_, old)) = set.iter().rfind(is_key) {
+            if old != value && outranking.iter().any(|it| is_key(&it)) {
+                let spellings: Vec<_> = set.iter().filter(is_key).map(|it| it.0.clone()).collect();
+                replacements.push((spellings, key, value));
+                edits.replaced.push(format!("{key}={value}"));
+            } else {
+                edits.kept.push(key.clone());
+            }
             continue;
         }
         body.push_str(&format!(
@@ -766,7 +786,7 @@ pub(crate) fn append_npmrc(
             aube_npmrc::encode(key),
             aube_npmrc::encode(value)
         ));
-        appended.push(format!("{key}={value}"));
+        edits.added.push(format!("{key}={value}"));
     }
     if !body.is_empty() {
         let mut lines: Vec<&str> = aube_npmrc::lines(&existing).collect();
@@ -783,7 +803,10 @@ pub(crate) fn append_npmrc(
         };
         std::fs::write(&path, content).with_context(|| format!("writing {}", path.display()))?;
     }
-    Ok((appended, skipped))
+    for (spellings, key, value) in replacements {
+        super::store_config_family::npmrc_set(&path, &spellings, key, value)?;
+    }
+    Ok(edits)
 }
 
 /// The settings of `<root>/pnpm-workspace.yaml` as a JSON object, when present.
@@ -881,13 +904,16 @@ fn names_projects(packages: &Value) -> bool {
 /// What `pnpm-workspace.yaml` says about the workspace itself. npm, Yarn and Bun
 /// read that from `workspaces` in `package.json`, so a switch from pnpm moves it
 /// there: the projects, and to Bun the catalogs, which npm and Yarn don't read
-/// from that field.
+/// from that field. The registries go to `.npmrc`, or a scope's packages would come from
+/// another one.
 pub(crate) struct WorkspaceMove {
     found: YamlMigration,
     /// The keys of `found`.
     moved: Vec<String>,
     /// The other settings in the file, which only pnpm reads.
     left: Vec<String>,
+    /// As `.npmrc` spells them.
+    registries: Vec<(String, String)>,
 }
 
 impl WorkspaceMove {
@@ -913,7 +939,22 @@ impl WorkspaceMove {
             *slot = Some(value);
             moved.push(key);
         }
-        Ok(Some(Self { found, moved, left }))
+        // The project's own come last.
+        let registries: BTreeMap<_, _> = aube_registry::config::workspace_yaml_registries(root)
+            .into_iter()
+            .collect();
+        Ok(Some(Self {
+            found,
+            moved,
+            left,
+            registries: registries.into_iter().collect(),
+        }))
+    }
+
+    /// Add the registries to `.npmrc`, over what it has for them: pnpm goes by the yaml.
+    pub(crate) fn write_npmrc(&self, root: &Path) -> Result<()> {
+        append_npmrc(root, &self.registries, &self.registries)?.print();
+        Ok(())
     }
 
     /// Add it to `package.json`, before the lockfile is converted: the writers ask
@@ -1105,7 +1146,9 @@ pub(crate) fn run_use_nub(
     // the `pnpm` namespace this migration was planned from. Writing the
     // manifest first would let an `.npmrc` failure strand that namespace's
     // settings with no source left to migrate them from.
-    let (appended, skipped) = append_npmrc(root, &migration.npmrc)?;
+    // pnpm takes a registry from its yaml before any `.npmrc`.
+    let outranking = aube_registry::config::workspace_yaml_entries(root);
+    let npmrc = append_npmrc(root, &migration.npmrc, &outranking)?;
     let mut manifest_notes = Vec::new();
     let mut nested = false;
     nub_core::pm::resolve::edit_root_manifest(root, |obj| {
@@ -1166,10 +1209,8 @@ pub(crate) fn run_use_nub(
     }
     remove_yarnrc_catalogs(root, "package.json#workspaces")?;
 
-    for line in &appended {
-        println!("  .npmrc: + {line}");
-    }
-    for key in &skipped {
+    npmrc.print();
+    for key in &npmrc.kept {
         println!(
             "  .npmrc: {key} already set — existing value kept (it already outranked the yaml)"
         );
@@ -1874,21 +1915,22 @@ mod tests {
             "nodeLinker=isolated\npublic-hoist-pattern[]=*eslint*\n",
         )
         .unwrap();
-        let (appended, skipped) = append_npmrc(
+        let edits = append_npmrc(
             dir.path(),
             &[
                 ("node-linker".into(), "hoisted".into()),
                 ("public-hoist-pattern".into(), "*".into()),
                 ("store-dir".into(), "/tmp/store".into()),
             ],
+            &[],
         )
         .unwrap();
         assert_eq!(
-            skipped,
+            edits.kept,
             vec!["node-linker", "public-hoist-pattern"],
             "camel spelling must match kebab key, and a `key[]` list the key"
         );
-        assert_eq!(appended, vec!["store-dir=/tmp/store"]);
+        assert_eq!(edits.added, vec!["store-dir=/tmp/store"]);
         let body = std::fs::read_to_string(dir.path().join(".npmrc")).unwrap();
         assert!(
             body.contains("public-hoist-pattern[]=*eslint*\nstore-dir=/tmp/store\n"),
@@ -1898,12 +1940,23 @@ mod tests {
         // A key inside a `[section]` is no setting: it doesn't count as set,
         // and the migrated line goes above the section.
         std::fs::write(dir.path().join(".npmrc"), "a=1\n[meta]\nnode-linker=x\n").unwrap();
-        let (appended, _) =
-            append_npmrc(dir.path(), &[("node-linker".into(), "hoisted".into())]).unwrap();
-        assert_eq!(appended, vec!["node-linker=hoisted"]);
+        let hoisted = [("node-linker".into(), "hoisted".into())];
+        let edits = append_npmrc(dir.path(), &hoisted, &[]).unwrap();
+        assert_eq!(edits.added, vec!["node-linker=hoisted"]);
         assert_eq!(
             std::fs::read_to_string(dir.path().join(".npmrc")).unwrap(),
             "a=1\nnode-linker=hoisted\n[meta]\nnode-linker=x\n"
+        );
+
+        // pnpm went by the yaml here, whatever the file says.
+        std::fs::write(dir.path().join(".npmrc"), "https-proxy=http://old/\na=1\n").unwrap();
+        let proxy = [("https-proxy".into(), "http://new/".into())];
+        let outranking = [("httpsProxy".into(), "http://new/".into())];
+        let edits = append_npmrc(dir.path(), &proxy, &outranking).unwrap();
+        assert_eq!(edits.replaced, vec!["https-proxy=http://new/"]);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(".npmrc")).unwrap(),
+            "https-proxy=http://new/\na=1\n"
         );
     }
 
@@ -1915,7 +1968,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let utf16 = b"\xff\xfer\x00e\x00g\x00=\x00x\x00\n\x00";
         std::fs::write(dir.path().join(".npmrc"), utf16).unwrap();
-        let result = append_npmrc(dir.path(), &[("node-linker".into(), "hoisted".into())]);
+        let hoisted = [("node-linker".into(), "hoisted".into())];
+        let result = append_npmrc(dir.path(), &hoisted, &[]);
         assert!(result.is_err(), "an unreadable .npmrc must be an error");
         assert_eq!(
             std::fs::read(dir.path().join(".npmrc")).unwrap(),
