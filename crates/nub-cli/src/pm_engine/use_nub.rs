@@ -1281,7 +1281,7 @@ pub(crate) fn regenerate_workspace_yaml(root: &Path) -> Result<Vec<String>> {
         if let Some(mut value) = value {
             // A denial or a catalog the manifest does not repeat has to outlast
             // the switch.
-            if let ("allowBuilds" | "catalogs", Some(new), Some(Value::Object(held))) =
+            if let ("allowBuilds" | "catalog" | "catalogs", Some(new), Some(Value::Object(held))) =
                 (key, value.as_object_mut(), yaml.get(key))
             {
                 fill_in(new, held);
@@ -1853,7 +1853,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = |name: &str| dir.path().join(name);
         let manifest = json!({
-            "workspaces": { "catalogs": { "web": { "vue": "^3.0.0" } } },
+            "workspaces": {
+                "catalog": { "vue": "^3.0.0" },
+                "catalogs": { "web": { "vue": "^3.0.0" } },
+            },
             "overrides": { "a": "1.0.0" },
             "allowScripts": { "b": true },
         });
@@ -1872,7 +1875,12 @@ mod tests {
                 "{yaml}  b:\n    build: true\ncatalogs:\n  web:\n    vue: ^3.0.0\noverrides:\n  a: 1.0.0\n"
             )
         );
-        assert_eq!(read("versions.yaml"), versions);
+        // The included file has the default catalog, so its new entry goes there.
+        let entry = "  react: ^18.0.0\n";
+        assert_eq!(
+            read("versions.yaml"),
+            versions.replace(entry, &format!("{entry}  vue: ^3.0.0\n"))
+        );
     }
 
     #[test]
