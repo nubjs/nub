@@ -550,14 +550,16 @@ pub(crate) fn install_settings_changed_since_last_run(
 /// Raised when a change to how a lockfile is read links a different tree from
 /// the same bytes. [`required_links_revision`] then says which formats it
 /// changed, and their installed trees are linked again.
-const LINKS_REVISION: u32 = 4;
+const LINKS_REVISION: u32 = 5;
 
 /// Whether a tree an older version linked is out of date: `kind` is the root
-/// lockfile's, `None` when only the members have lockfiles.
+/// lockfile's, `None` when only the members have lockfiles, and
+/// `asks_a_named_registry` says it of the project.
 fn links_outdated(
     project_dir: &Path,
     kind: Option<aube_lockfile::LockfileKind>,
     layout: &InstallLayoutState,
+    asks_a_named_registry: impl FnOnce() -> bool,
 ) -> bool {
     let revision = layout.links_revision;
     // 1: every format that leaves out peer contexts goes through one peer
@@ -571,11 +573,36 @@ fn links_outdated(
     if revision < 3 && kind == Some(aube_lockfile::LockfileKind::Bun) {
         return true;
     }
+    // 5: a package that the project asks a named registry for could be the
+    // configured registry's.
+    if revision < 5 && asks_a_named_registry() {
+        return true;
+    }
     // 2: a package in the shared store is linked to the optional peers it
     // declares that the lockfile leaves unresolved.
     // 4: a package there that this project builds, and one in a dependency
     // cycle with it, no longer shares its path with a project that does not.
     revision < 4 && installed_in_shared_store(project_dir)
+}
+
+/// Whether the project's lockfile [`names_a_registry`]. Taken for granted where
+/// only the members have lockfiles.
+fn asks_a_named_registry(project_dir: &Path, lockfile: Option<&Path>) -> bool {
+    let registries = crate::commands::discover_named_registries(project_dir);
+    !registries.is_empty()
+        && lockfile.is_none_or(|path| {
+            std::fs::read_to_string(path).is_ok_and(|text| names_a_registry(&text, &registries))
+        })
+}
+
+/// Whether a specifier, a catalog entry or an override in a pnpm lockfile names
+/// one of `registries`. Read as text, since this can run ahead of every script.
+fn names_a_registry(lockfile: &str, registries: &BTreeMap<String, String>) -> bool {
+    lockfile.lines().any(|line| {
+        let value = line.split_once(": ").map_or("", |(_, value)| value);
+        let scheme = value.trim_start_matches(['\'', '"']).split_once(':');
+        scheme.is_some_and(|(name, _)| registries.contains_key(name))
+    })
 }
 
 /// Whether the installed packages live in the shared store, read from the
@@ -604,6 +631,12 @@ fn outdated_links_lockfile(
         project_dir,
         lockfile.as_ref().map(|(_, kind)| *kind),
         layout,
+        || {
+            asks_a_named_registry(
+                project_dir,
+                lockfile.as_ref().map(|(path, _)| path.as_path()),
+            )
+        },
     )
     .then(|| {
         lockfile.map_or_else(
@@ -3235,9 +3268,9 @@ mod tests {
         WriteStateInput, WriteStateLayout, deferred_dep_builds_stale, empty_blake3_hash,
         fresh_state_file, gvs_nested_links_are_current, hash_file, hash_release_age_settings,
         hash_release_policy, hash_settings, install_state_file, links_outdated,
-        member_lockfiles_stale, new_workspace_member, outdated_links_lockfile, package_json_reads,
-        preview_list, read_hoisted_placements, read_or_migrate_fresh_state, read_state,
-        read_state_startup_snapshot, relative_path_or_original,
+        member_lockfiles_stale, names_a_registry, new_workspace_member, outdated_links_lockfile,
+        package_json_reads, preview_list, read_hoisted_placements, read_or_migrate_fresh_state,
+        read_state, read_state_startup_snapshot, relative_path_or_original,
         release_policy_changed_since_last_run, remove_state, state_dir, verify_install_layout,
         write_hoisted_placements, write_state,
     };
@@ -3440,8 +3473,9 @@ mod tests {
         let mut layout: InstallLayoutState =
             serde_json::from_str(r#"{"linker":"isolated","direct_entries":{},"packages":{}}"#)
                 .expect("a state from before the field");
-        let outdated =
-            |kind, layout: &InstallLayoutState| links_outdated(&project_dir, kind, layout);
+        let outdated = |kind, layout: &InstallLayoutState| {
+            links_outdated(&project_dir, kind, layout, || false)
+        };
         for kind in [
             LockfileKind::Yarn,
             LockfileKind::YarnBerry,
@@ -3479,9 +3513,31 @@ mod tests {
             Some("the members' lockfiles")
         );
 
+        // Revision 5 concerns only a project that asks a named registry.
+        layout.links_revision = 4;
+        let kind = Some(LockfileKind::Pnpm);
+        assert!(!outdated(kind, &layout));
+        assert!(links_outdated(&project_dir, kind, &layout, || true));
+
         layout.links_revision = LINKS_REVISION;
+        assert!(!links_outdated(&project_dir, kind, &layout, || true));
         assert!(!outdated(Some(LockfileKind::Bun), &layout));
         assert!(!outdated(Some(LockfileKind::Pnpm), &layout));
+    }
+
+    #[test]
+    fn a_pnpm_lockfile_names_a_registry_in_a_specifier_a_catalog_or_an_override() {
+        let registries = BTreeMap::from([("work".to_string(), "https://work.test/".to_string())]);
+        for (line, names) in [
+            ("        specifier: work:^1.0.0", true),
+            ("      specifier: 'work:tool@^1.0.0'", true),
+            ("  app>tool: work:^1.0.0", true),
+            ("        specifier: npm:work@^1.0.0", false),
+            ("        version: 1.0.0(work@1.0.0)", false),
+            ("  work: ^1.0.0", false),
+        ] {
+            assert_eq!(names_a_registry(line, &registries), names, "{line}");
+        }
     }
 
     /// If the link symlink itself is gone (not merely its target), the
