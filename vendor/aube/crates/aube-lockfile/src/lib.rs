@@ -42,6 +42,7 @@ pub(crate) const EXTRA_PRESERVE_TARBALL_URL: &str = "__aube_preserve_tarball_url
 use aube_util::overrides::OverrideMap;
 use aube_util::pkg::PlainRanges;
 use smallvec::SmallVec;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Most npm packages declare zero or one entry in `os`, `cpu`,
@@ -992,6 +993,27 @@ impl LockedPackage {
         (!self.version_unrecorded).then_some(self.version.as_str())
     }
 
+    /// What a listing of `importer`'s dependencies prints as the version: the
+    /// recorded one, else where the package comes from (`link:../react`), as pnpm
+    /// prints it. A stand-in that is no version, like Bun's, says that itself.
+    pub fn version_label(&self, importer: &str) -> Cow<'_, str> {
+        match &self.local_source {
+            Some(source)
+                if self.version_unrecorded
+                    && node_semver::Version::parse(&self.version).is_ok() =>
+            {
+                Cow::Owned(match source {
+                    LocalSource::Link(_) => {
+                        let target = link_from_importer(importer, &source.pnpm_path());
+                        format!("link:{target}")
+                    }
+                    _ => aube_util::url::without_login(&source.pnpm_specifier()).into_owned(),
+                })
+            }
+            _ => Cow::Borrowed(&self.version),
+        }
+    }
+
     /// Canonical `"name@version"` key used as a handle in patches,
     /// approve-builds prompts, lockfile canonical maps, and display
     /// paths. Not the dep-path — that includes peer-context suffixes.
@@ -1302,7 +1324,30 @@ mod locked_package_tests {
             let linked = graph.packages.values().find(|pkg| pkg.name == "linked");
             let linked = linked.unwrap_or_else(|| panic!("no package in {text}"));
             assert_eq!(linked.recorded_version(), None, "{text}");
+            let listed = linked.version_label(".");
+            assert!(!listed.starts_with("0.0.0"), "listed as {listed}: {text}");
         }
+    }
+
+    #[test]
+    fn a_listing_shows_a_recorded_version_or_the_source() {
+        let git = LocalSource::Git(GitSource {
+            url: "https://ci:secret@h.example/acme/dep".to_string(),
+            committish: None,
+            resolved: "0123456".to_string(),
+            integrity: None,
+            subpath: None,
+        });
+        let mut dep = LockedPackage::without_version("dep", git);
+        assert_eq!(
+            dep.version_label("."),
+            "git+https://h.example/acme/dep#0123456"
+        );
+        dep.version = "github:acme/dep#0123456".to_string();
+        assert_eq!(dep.version_label("."), "github:acme/dep#0123456");
+        dep.version = "0.0.0".to_string();
+        dep.version_unrecorded = false;
+        assert_eq!(dep.version_label("."), "0.0.0");
     }
 
     #[test]
