@@ -86,8 +86,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use aube_lockfile::LockfileKind;
-use aube_util::PeerHoisting;
 use aube_util::overrides::OverrideSelection;
+use aube_util::{PeerHoisting, PnpmSettings};
 
 /// Serializes tests that touch the process-global engine state — the
 /// `aube_util` embedder profile (`set_embedder`, set-once) and the
@@ -1551,6 +1551,17 @@ fn apply_config_scope(
 ) -> Result<()> {
     use config_scope::Role;
 
+    let declared = nub_core::pm::resolve::declared_pm_raw(cwd);
+    let role = config_scope::role_of(
+        declared.as_ref().map(|(n, _)| n.as_str()),
+        detected.map(|d| d.kind),
+    )
+    // Fresh, undeclared, no lockfile: nub identity (its un-branded
+    // cross-tool fields), matching the brand-symmetric default.
+    .unwrap_or(Role::Nub);
+    // A pnpm workspace root can do without a `package.json`.
+    aube_util::update_engine_context(|c| c.overrides_home = config_scope::overrides_home(role));
+
     // The nearest lockfile is the project's own in a workspace that keeps one per
     // project, whose graph-shaping config is still the root's.
     let dir = detected.map(|d| d.dir.as_path()).unwrap_or(cwd);
@@ -1561,14 +1572,6 @@ fn apply_config_scope(
         return Ok(());
     };
 
-    let declared = nub_core::pm::resolve::declared_pm_raw(cwd);
-    let role = config_scope::role_of(
-        declared.as_ref().map(|(n, _)| n.as_str()),
-        detected.map(|d| d.kind),
-    )
-    // Fresh, undeclared, no lockfile: nub identity (its un-branded
-    // cross-tool fields), matching the brand-symmetric default.
-    .unwrap_or(Role::Nub);
     // The version declared for the role's own tool, so a multi-tool `devEngines`
     // array (no single pin; the lockfile picked the role) still gives a major.
     let (major, minor) = nub_core::pm::resolve::declared_pm_version(cwd, role.display())
@@ -2756,6 +2759,13 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         }
         _ => pnpm_10_or_older || pnpm_predates((11, 28, 0)),
     };
+    let pnpm_settings = if pnpm_v11_incumbent {
+        PnpmSettings::Workspace
+    } else if pnpm_predates((10, 5, 1)) {
+        PnpmSettings::Manifest
+    } else {
+        PnpmSettings::ManifestFirst
+    };
     // Only a pnpm project's lockfile can hold an older pnpm's selection.
     let override_selections: &'static [OverrideSelection] = match &surface {
         ConfigSurface::PnpmOrFresh => pnpm_version
@@ -2808,7 +2818,7 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         matches!(surface, ConfigSurface::NonPnpmCompat { role: "npm", .. });
     aube_util::update_engine_context(|c| {
         c.read_branded_pnpm_config = read_branded_pnpm_config;
-        c.read_pnpm_manifest_settings = !pnpm_v11_incumbent;
+        c.pnpm_settings = pnpm_settings;
         c.npmrc_settings_allowlist = npmrc_settings_allowlist;
         c.npmrc_lossy_env = npmrc_lossy_env;
         c.peer_hoisting = peer_hoisting;

@@ -647,7 +647,7 @@ mod tests {
     /// set→use→restore window must be held under a lock or it races sibling
     /// tests — every `scan_unsupported_config` call reads
     /// `dirs_next::home_dir()`. Poison-recovering, matching the crate's other
-    /// process-global seams (`RELEASE_ENV_LOCK`, `CWD_LOCK`).
+    /// process-global seams (`env_lock`, `CWD_LOCK`).
     static HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// [`npm_omit_include`]'s read for `project`, with an empty temp dir as the

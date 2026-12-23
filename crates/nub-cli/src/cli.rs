@@ -13911,21 +13911,15 @@ mod tests {
         );
     }
 
-    /// Serializes the tests that read or mutate the release-URL env seams
-    /// (`NUB_RELEASE_BASE_URL` / `NUB_RELEASE_LATEST_URL`). Those vars are
-    /// process-global, so a test that sets them mustn't run concurrently with one
-    /// that asserts the unset-default URL shape.
-    static RELEASE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     // Verification correctness: the checksum sidecar URL is the archive URL plus
     // `.sha256`, the win32 targets resolve to the `.zip` artifacts release.yml
     // actually publishes (everything else `.tar.gz`), and the digest helper
     // matches the well-known empty-input vector. Asserts the DEFAULT (env-seam
-    // unset) URLs, so it holds the release-env lock to never observe the seam
+    // unset) URLs, so it holds the env lock to never observe the seam
     // mid-override from the e2e test below.
     #[test]
     fn archive_and_checksum_urls_pair_up_per_platform() {
-        let _g = RELEASE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = crate::env_owner::env_lock();
         let url = archive_url("0.0.6", "darwin-arm64");
         assert_eq!(
             url,
@@ -13976,7 +13970,7 @@ mod tests {
             eprintln!("skipping: no published tarball target for this platform");
             return;
         };
-        let _g = RELEASE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = crate::env_owner::env_lock();
 
         const FAKE_VERSION: &str = "9.9.9"; // not a real release — proves the channel, not the net
         let fixture = tempfile::tempdir().expect("fixture root");
@@ -14052,7 +14046,7 @@ mod tests {
 
         // 4. Point the seams at the fixtures and run the REAL upgrade path. A `file://`
         //    URL (curl supports them) and a loopback one keep this off the network.
-        //    SAFETY: serialized by RELEASE_ENV_LOCK; restored in this same scope below.
+        //    SAFETY: serialized by `env_lock`; restored in this same scope below.
         let base_url = format!("file://{}/releases/download", fixture.path().display());
         unsafe {
             std::env::set_var(RELEASE_DOWNLOAD_BASE_ENV, &base_url);
@@ -14162,7 +14156,7 @@ mod tests {
             eprintln!("skipping: no published tarball target for this platform");
             return;
         };
-        let _g = RELEASE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = crate::env_owner::env_lock();
 
         const FAKE_VERSION: &str = "9.9.9";
         const NEW_NUB_BYTES: &[u8] = b"#!/bin/sh\necho fake-upgraded-nub\n";

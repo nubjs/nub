@@ -608,8 +608,23 @@ impl PackageJson {
         // gated on the engine context's `read_branded_pnpm_config` (upstream
         // default true) — an embedder under a non-pnpm incumbent clears it, so
         // only this tool's own namespace is consulted. pnpm 11 and later read no
-        // setting from theirs, which `read_pnpm_manifest_settings` says.
-        self.config_objects(aube_util::engine_context().read_pnpm_manifest_settings)
+        // setting from theirs.
+        let settings = aube_util::engine_context().pnpm_settings;
+        self.config_objects(settings != aube_util::PnpmSettings::Workspace)
+    }
+
+    /// Whether `package.json` gives pnpm's setting `name`. pnpm counts
+    /// `resolutions` among the overrides, and an empty map of those as none.
+    pub(crate) fn gives_pnpm_setting(&self, name: &str) -> bool {
+        let filled = |map: Option<&serde_json::Value>| {
+            map.and_then(|map| map.as_object())
+                .is_some_and(|map| !map.is_empty())
+        };
+        let setting = self.extra.get("pnpm").and_then(|pnpm| pnpm.get(name));
+        match name {
+            "overrides" => filled(setting) || filled(self.extra.get("resolutions")),
+            _ => setting.is_some(),
+        }
     }
 
     /// [`Self::pnpm_aube_objects`] for the lists that say which dependencies may

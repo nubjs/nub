@@ -4081,7 +4081,8 @@ impl<'a> ResolveDriver<'a> {
                 .then(|| self.reused_edge(name, edge, None));
         };
         let (picked, below) = self.enter_override(name, declared, above);
-        if picked.is_some() {
+        // Off a vulnerable version, the declared range is what leads to a patched one.
+        if picked.is_some() || is_vulnerable(name, edge, &self.resolver.vulnerable_ranges) {
             return Some(ReusedEdge {
                 range: declared.clone(),
                 decided: None,
