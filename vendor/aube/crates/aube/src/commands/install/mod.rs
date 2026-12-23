@@ -57,7 +57,7 @@ pub use control::{
     InstallOutputMode, InstallPhase, InstallProgressSnapshot, InstallPrompt, InstallPromptFuture,
     InstallPromptHandler, InstallReporter,
 };
-pub(crate) use default_trust::{DefaultTrustFloor, decide_with_floor};
+pub(crate) use default_trust::{DefaultTrustFloor, complete_commits, decide_with_floor};
 pub use dep_selection::DepSelection;
 pub(super) use fetch::fetch_packages;
 use fetch::{fetch_packages_with_root, import_local_source, version_from_dep_path};
@@ -1625,7 +1625,7 @@ async fn run_inner(
     let resolver_reads = crate::state::ManifestLog::default();
     let read_for_drift = |path: &std::path::Path| drift_reads.read(path);
     let resolve::SelectedLockfile {
-        lockfile: lockfile_result,
+        lockfile: mut lockfile_result,
         local_drift_accepted,
     } = resolve::select_lockfile_result(resolve::SelectLockfileInput {
         lockfile_enabled,
@@ -1656,6 +1656,9 @@ async fn run_inner(
         read_manifest: &read_for_drift,
         recorded_settings: &settings::recorded_settings(&settings_ctx),
     })?;
+    if let Ok((graph, _)) = &mut lockfile_result {
+        complete_commits(&build_policy, graph);
+    }
     if mode == FrozenMode::Frozen
         && let Ok((graph, _)) = &lockfile_result
     {
