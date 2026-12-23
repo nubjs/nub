@@ -2629,9 +2629,10 @@ async fn run_inner(
                             aube_util::diag::Slot::Tar,
                             &pkg_id_for_diag,
                         );
-                        let url = pkg.tarball_url.clone().unwrap_or_else(|| {
-                            client.tarball_url(&pkg_registry_name, &pkg.version)
-                        });
+                        let url = match &pkg.tarball_url {
+                            Some(url) => client.locked_tarball_url(url).into_owned(),
+                            None => client.tarball_url(&pkg_registry_name, &pkg.version),
+                        };
 
                         tracing::trace!("Fetching {}@{}", pkg.name, pkg.version);
 

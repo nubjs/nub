@@ -1603,7 +1603,7 @@ async fn fill_integrity_from_registry(
             && pkg
                 .tarball_url
                 .as_ref()
-                .is_none_or(|url| *url == dist.tarball)
+                .is_none_or(|url| client.locked_tarball_url(url) == dist.tarball)
         {
             let shasum = dist.shasum.as_deref();
             pkg.integrity = dist

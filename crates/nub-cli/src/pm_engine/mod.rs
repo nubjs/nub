@@ -3084,6 +3084,8 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         c.synthetic_project_npmrc_entries = bunfig.project;
         c.synthetic_npmrc_wins = bunfig_wins;
         c.add_convention = add_convention;
+        c.replaces_registry_host =
+            matches!(&surface, ConfigSurface::NonPnpmCompat { role: "npm", .. });
         // pnpm's `namedRegistries` alias routing is a pnpm-compat surface, so it
         // engages under the same posture as the pnpm-branded config reads
         // (pnpm incumbent or fresh nub-as-pnpm-drop-in). Distinct EngineContext

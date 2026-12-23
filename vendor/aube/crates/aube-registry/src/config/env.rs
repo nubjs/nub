@@ -145,6 +145,7 @@ pub(super) fn translate_config_env(
         "cafile" => "cafile",
         "local_address" => "local-address",
         "maxsockets" => "maxsockets",
+        "replace_registry_host" => "replace-registry-host",
         _ => return None,
     };
     Some((npmrc_key.to_string(), value.to_string()))

@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use super::env::env_any;
+use super::replace_host::ReplaceRegistryHost;
 use super::token::sanitize_token_helper;
 use super::types::{AuthConfig, NpmConfig, NpmrcSource};
 use super::url::{
@@ -467,6 +468,10 @@ impl NpmConfig {
                         code = aube_codes::warnings::WARN_AUBE_INVALID_LOCAL_ADDRESS,
                         "ignoring invalid local-address {value:?}: {e}"
                     ),
+                }
+            } else if key == "replace-registry-host" {
+                if aube_util::engine_context().replaces_registry_host {
+                    self.replace_registry_host = ReplaceRegistryHost::parse(value.trim());
                 }
             } else if key == "maxsockets" {
                 match value.trim().parse::<usize>() {

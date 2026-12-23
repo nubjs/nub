@@ -403,7 +403,9 @@ impl LockedCheck {
     /// address, and so fails when the registry doesn't have it.
     fn downloads(&self, locked: &LockedVersion) -> bool {
         let own = self.client.tarball_url(&locked.name, &locked.version);
-        locked.tarball_url.as_ref().is_none_or(|url| *url == own) && !self.in_store(locked)
+        let recorded = locked.tarball_url.as_deref();
+        recorded.is_none_or(|url| self.client.locked_tarball_url(url) == own)
+            && !self.in_store(locked)
     }
 
     fn in_store(&self, locked: &LockedVersion) -> bool {

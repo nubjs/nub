@@ -60,10 +60,17 @@ impl RegistryClient {
     /// the bytes.
     pub fn is_pinned_elsewhere(&self, name: &str, tarball_url: Option<&str>) -> bool {
         tarball_url.is_some_and(|url| {
+            let url = &self.locked_tarball_url(url);
             let configured = self.config.registry_for(name);
             crate::registry_host_key(url) != crate::registry_host_key(configured)
                 || self.named_registry_of(name, url).is_some()
         })
+    }
+
+    /// [`NpmConfig::locked_tarball_url`](crate::config::NpmConfig::locked_tarball_url)
+    /// of the project's config.
+    pub fn locked_tarball_url<'a>(&self, recorded: &'a str) -> std::borrow::Cow<'a, str> {
+        self.config.locked_tarball_url(recorded)
     }
 
     /// The project's named registry that `tarball_url` is in, unless
