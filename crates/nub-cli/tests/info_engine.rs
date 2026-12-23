@@ -270,9 +270,7 @@ snapshots:
     }
 }
 
-/// The no-lockfile pre-flight: the engine's own handling of this case is a
-/// direct branded eprintln, so nub short-circuits it — same message shape,
-/// nub spelling, exit 0 (matching the engine's exit behavior).
+/// Without a lockfile there is nothing to report, which is no failure.
 #[test]
 fn missing_lockfile_reports_the_nub_install_hint_and_exits_zero() {
     let dir = pm_tmpdir("nolock");
@@ -313,14 +311,6 @@ fn filter_workspace_root_error_is_brand_clean() {
         r#"{"name":"app","version":"1.0.0"}"#,
     )
     .unwrap();
-    // A lockfile so the no-lockfile pre-flight doesn't short-circuit before the
-    // --filter workspace-root check fires.
-    std::fs::write(
-        dir.join("pnpm-lock.yaml"),
-        "lockfileVersion: '9.0'\n\nimporters:\n  .:\n    dependencies: {}\n",
-    )
-    .unwrap();
-
     for verb in [
         vec!["list", "--filter", "foo"],
         vec!["list", "-r", "--filter", "foo"],
@@ -432,8 +422,8 @@ fn tag_leaf(dir: &Path) -> String {
 /// the workspace-root walk — from a member directory with no lockfile of
 /// its own, `nub list` resolves the workspace root (which holds a lockfile)
 /// only if the yaml is honored. With the toggle, the member is a standalone
-/// project and the no-lockfile short-circuit fires; an identical fixture
-/// keyed by `pnpm-workspace.yaml` resolves the root and runs the engine.
+/// project without a lockfile; an identical fixture keyed by
+/// `pnpm-workspace.yaml` resolves the root.
 #[test]
 fn aube_workspace_yaml_is_not_consulted_for_workspace_discovery() {
     let fixture = |yaml_name: &str| {

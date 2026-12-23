@@ -258,6 +258,12 @@ pub async fn run(
     // installed yet" rather than a hard error, and print an empty tree.
     let graph = match super::install::parse_installed_graph(&cwd, &manifest, false) {
         Ok(g) => g,
+        // The projects themselves need no lockfile.
+        Err(aube_lockfile::Error::NotFound(_))
+            if format == ListFormat::Json || !args.depth.include_direct =>
+        {
+            LockfileGraph::default()
+        }
         Err(aube_lockfile::Error::NotFound(_)) => {
             eprintln!(
                 "No lockfile found. Run `{}` to populate node_modules.",

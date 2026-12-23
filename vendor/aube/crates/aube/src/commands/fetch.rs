@@ -8,9 +8,9 @@
 //! layer keyed only on the lockfile.
 
 use super::{install, make_client};
-use aube_lockfile::{DepType, LockedPackage};
+use aube_lockfile::LockedPackage;
 use miette::{Context, IntoDiagnostic, miette};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 
 #[derive(Debug, usage_rs::Args)]
 pub struct FetchArgs {
@@ -33,7 +33,7 @@ pub async fn run(args: FetchArgs) -> miette::Result<()> {
     args.network.install_overrides();
     args.lockfile.install_overrides();
     args.virtual_store.install_overrides();
-    let cwd = crate::dirs::project_root_or_cwd()?;
+    let cwd = super::lockfile_project_dir(&crate::dirs::project_root_or_cwd()?);
     let _lock = super::take_project_lock(&cwd)?;
     let start = std::time::Instant::now();
 
@@ -65,8 +65,8 @@ pub async fn run(args: FetchArgs) -> miette::Result<()> {
 
     // yarn.lock and bun.lock don't record dep type on their own entries —
     // classification is derived from package.json at parse time. Without a
-    // manifest, `--prod`/`--dev` would silently fetch zero packages because
-    // `root_deps()` is empty. Error loudly instead.
+    // manifest, `--prod`/`--dev` would silently fetch zero packages because no
+    // project has a dependency. Error loudly instead.
     if (args.prod || args.dev)
         && !manifest_path.exists()
         && matches!(
@@ -89,17 +89,10 @@ pub async fn run(args: FetchArgs) -> miette::Result<()> {
     // Pick which packages to fetch based on --prod / --dev.
     // Default: everything in the lockfile.
     let filtered: BTreeMap<String, LockedPackage> = if args.prod || args.dev {
-        let seed_types: &[DepType] = if args.prod {
-            &[DepType::Production, DepType::Optional]
-        } else {
-            &[DepType::Dev]
-        };
-        let closure = dep_closure(&graph, seed_types);
-        graph
-            .packages
-            .iter()
-            .filter(|(k, _)| closure.contains(*k))
-            .map(|(k, v)| (k.clone(), v.clone()))
+        let filter = super::DepFilter::from_flags(args.prod, args.dev);
+        super::collect_dep_closure(&graph, filter, false)
+            .into_iter()
+            .map(|(dep_path, pkg)| (dep_path, pkg.clone()))
             .collect()
     } else {
         graph.packages.clone()
@@ -152,36 +145,4 @@ pub async fn run(args: FetchArgs) -> miette::Result<()> {
     );
 
     Ok(())
-}
-
-/// BFS the lockfile graph from the set of root direct deps whose `DepType`
-/// is in `seed_types`, walking through `LockedPackage.dependencies` to
-/// pull in transitives. Returns the set of dep_paths reachable.
-fn dep_closure(
-    graph: &aube_lockfile::LockfileGraph,
-    seed_types: &[DepType],
-) -> std::collections::HashSet<String> {
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut queue: VecDeque<String> = VecDeque::new();
-
-    for dep in graph.root_deps() {
-        if seed_types.contains(&dep.dep_type) && seen.insert(dep.dep_path.clone()) {
-            queue.push_back(dep.dep_path.clone());
-        }
-    }
-
-    while let Some(dep_path) = queue.pop_front() {
-        let Some(pkg) = graph.packages.get(&dep_path) else {
-            continue;
-        };
-        for (child_name, child_tail) in &pkg.dependencies {
-            if let Some(child_path) = graph.edge_target(child_name, child_tail)
-                && seen.insert(child_path.clone())
-            {
-                queue.push_back(child_path);
-            }
-        }
-    }
-
-    seen
 }

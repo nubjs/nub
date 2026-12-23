@@ -1,6 +1,6 @@
-use super::run::load_manifest;
 use miette::{Context, IntoDiagnostic, miette};
 use std::collections::{BTreeSet, HashSet};
+use std::path::Path;
 
 /// `aube rebuild [<pkg>...]` — without args, re-run install / postinstall
 /// work for dependency packages allowed by the active `allowBuilds` /
@@ -37,29 +37,40 @@ pub async fn run(
     if !filter.is_empty() {
         return run_filtered(&args, &filter).await;
     }
-    rebuild_project(&args.packages, None).await
+    let project_dir = crate::dirs::project_or_workspace_root()?;
+    let root = super::lockfile_project_dir(&project_dir);
+    if root == project_dir {
+        return rebuild_project(&root, &args.packages, None).await;
+    }
+    // A project of a shared lockfile was installed from the root: rebuild its own
+    // dependencies there.
+    let importer = super::workspace_importer_path(&root, &project_dir)?;
+    rebuild_project(&root, &args.packages, Some(&[importer])).await
 }
 
-/// Rebuild the project at the current directory. `importers` narrows the
+/// Rebuild the project at `project_dir`. `importers` narrows the
 /// rebuild to those workspace projects' dependencies, as a filtered
 /// `pnpm rebuild` does; `None` takes every dependency in the lockfile.
-async fn rebuild_project(packages: &[String], importers: Option<&[String]>) -> miette::Result<()> {
+pub(super) async fn rebuild_project(
+    project_dir: &Path,
+    packages: &[String],
+    importers: Option<&[String]>,
+) -> miette::Result<()> {
     let selected = if packages.is_empty() {
         None
     } else {
         Some(packages.iter().cloned().collect::<HashSet<String>>())
     };
 
-    let project_dir = crate::dirs::project_root()?;
-    let project_manifest = load_manifest(&project_dir)?;
+    // A root holding only `pnpm-workspace.yaml` is valid, as install accepts.
+    let project_manifest = super::load_manifest_or_default(project_dir)?;
     // Under `sharedWorkspaceLockfile=false` a member keeps its own lockfile,
     // but install still links every member into the workspace root's virtual
     // store and takes build approvals from the root. So a member's graph comes
     // from its own lockfile and everything else — store, settings, policy,
     // the project the scripts run for — from the root, as install did.
-    let cwd = super::install::unshared_lockfile_workspace_root(&project_dir)
-        .unwrap_or_else(|| project_dir.clone());
-    // A root holding only `pnpm-workspace.yaml` is valid, as install accepts.
+    let cwd = super::install::unshared_lockfile_workspace_root(project_dir)
+        .unwrap_or_else(|| project_dir.to_path_buf());
     let manifest = if cwd == project_dir {
         project_manifest.clone()
     } else {
@@ -73,7 +84,7 @@ async fn rebuild_project(packages: &[String], importers: Option<&[String]>) -> m
     let settings_ctx = files.ctx(&raw_workspace, &env_snapshot, &[]);
     super::configure_script_settings(&cwd, &settings_ctx, Some("rebuild"));
 
-    let graph = match super::install::parse_installed_graph(&project_dir, &project_manifest, true) {
+    let graph = match super::install::parse_installed_graph(project_dir, &project_manifest, true) {
         Ok(graph) => Some(graph),
         Err(aube_lockfile::Error::NotFound(_)) => None,
         Err(e) => return Err(miette::Report::new(e)).wrap_err("failed to parse lockfile"),
@@ -434,13 +445,13 @@ async fn run_filtered(
         // one pass, as pnpm does.
         if let Some(importers) = root_lockfile_importers(&root, &matched)? {
             super::retarget_cwd(&root)?;
-            return rebuild_project(&args.packages, Some(&importers)).await;
+            return rebuild_project(&root, &args.packages, Some(&importers)).await;
         }
         let mut ignored_builds = None;
         for pkg in matched {
             super::retarget_cwd(&pkg.dir)?;
             super::install::defer_ignored_builds(
-                Box::pin(rebuild_project(&args.packages, None)).await,
+                Box::pin(rebuild_project(&pkg.dir, &args.packages, None)).await,
                 &mut ignored_builds,
             )?;
         }
@@ -453,12 +464,10 @@ async fn run_filtered(
 /// The selected projects' importer keys, when the workspace root's
 /// lockfile records every one of them.
 fn root_lockfile_importers(
-    root: &std::path::Path,
+    root: &Path,
     matched: &[aube_workspace::selector::SelectedPackage],
 ) -> miette::Result<Option<Vec<String>>> {
-    let Ok(manifest) = load_manifest(root) else {
-        return Ok(None);
-    };
+    let manifest = super::load_manifest_or_default(root)?;
     let graph = match aube_lockfile::parse_lockfile(root, &manifest) {
         Ok(graph) => graph,
         Err(aube_lockfile::Error::NotFound(_)) => return Ok(None),
