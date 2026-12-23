@@ -127,6 +127,19 @@ impl NpmConfig {
         };
         // Feed tagged entries so `apply_tagged` can reject
         // high-privilege settings sourced from untrusted locations.
+        config.apply_tagged(Self::tagged_entries(project_dir, env));
+        // Env vars fill in any proxy fields the .npmrc didn't set.
+        // npm/pnpm/curl all check both the upper- and lowercase forms.
+        config.apply_proxy_env();
+        config.apply_builtin_scoped_defaults();
+        config
+    }
+
+    /// Everything [`Self::load_with_env`] applies, lowest precedence first.
+    fn tagged_entries(
+        project_dir: &Path,
+        env: &[(String, String)],
+    ) -> Vec<(NpmrcSource, String, String)> {
         let auth_ini = pnpm_auth_ini(&PnpmConfigRoots::from_env());
         let home = home_dir();
         // `NPM_CONFIG_USERCONFIG` / `npm_config_userconfig` move the
@@ -180,13 +193,110 @@ impl NpmConfig {
                     .map(|(k, v)| (NpmrcSource::Env, k, v)),
             );
         }
-        config.apply_tagged(tagged);
-        // Env vars fill in any proxy fields the .npmrc didn't set.
-        // npm/pnpm/curl all check both the upper- and lowercase forms.
-        config.apply_proxy_env();
-        config.apply_builtin_scoped_defaults();
-        config
+        tagged
     }
+
+    /// Where a login for `registry` is read from, or one for `scope` there: the files, and
+    /// "the environment". Each source goes through the reader by itself, so this names
+    /// whatever a request would send.
+    pub fn login_places(project_dir: &Path, registry: &str, scope: Option<&str>) -> Vec<String> {
+        let env = aube_util::env::utf8_vars();
+        let tagged = Self::tagged_entries(project_dir, &env);
+        let has_login = |entries: Vec<(NpmrcSource, String, String)>| {
+            let mut config = Self::default();
+            // What the reader warns about here, it said when the command loaded its config.
+            tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::new(), || {
+                config.apply_tagged(entries);
+            });
+            config.has_login(registry, scope)
+        };
+        let mut places = Vec::new();
+        for same_source in tagged.chunk_by(|a, b| a.0 == b.0) {
+            if !has_login(same_source.to_vec()) {
+                continue;
+            }
+            let source = same_source[0].0;
+            let mut files = match source_place(source, project_dir, &env, &tagged) {
+                Place::Files(files) => files,
+                Place::Named(name) => {
+                    places.push(name.to_string());
+                    continue;
+                }
+            };
+            if files.len() > 1 {
+                files.retain(|path| {
+                    let entries = read_npmrc_like(source, path).into_iter();
+                    has_login(entries.map(|(k, v)| (source, k, v)).collect())
+                });
+            }
+            places.extend(files.iter().map(|path| path.display().to_string()));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        places.retain(|place| seen.insert(place.clone()));
+        places
+    }
+}
+
+/// Where an [`NpmrcSource`] stands: the files it can be, or a name for what is none the
+/// engine reads itself.
+enum Place {
+    Files(Vec<PathBuf>),
+    Named(&'static str),
+}
+
+fn source_place(
+    source: NpmrcSource,
+    project_dir: &Path,
+    env: &[(String, String)],
+    tagged: &[(NpmrcSource, String, String)],
+) -> Place {
+    let home = home_dir();
+    let home = home.as_deref();
+    let global_paths =
+        || resolve_global_npmrc_paths(|name| Some(env.iter().find(|(k, _)| k == name)?.1.clone()));
+    let pnpm_roots = PnpmConfigRoots::from_env();
+    let one = |file: Option<PathBuf>| Place::Files(file.into_iter().collect());
+    match source {
+        NpmrcSource::Builtin => one(global_paths().builtin),
+        NpmrcSource::Global => one(global_paths().global),
+        NpmrcSource::User => {
+            let npmrc = userconfig_override_from_env(env, home);
+            let npmrc = npmrc.or_else(|| Some(home?.join(".npmrc")));
+            let yarnrcs = yarnrc::user_yarnrc_paths(home);
+            Place::Files(npmrc.into_iter().chain(yarnrcs).collect())
+        }
+        NpmrcSource::PnpmAuth => one(pnpm_auth_ini(&pnpm_roots)),
+        NpmrcSource::PnpmConfigYaml => one(pnpm_roots.dir().map(|dir| dir.join("config.yaml"))),
+        NpmrcSource::Project => {
+            let around = aube_manifest::workspace::enclosing_workspaces(project_dir);
+            let npmrcs = around.into_iter().rev();
+            let npmrcs = npmrcs.chain(project_npmrc_dirs(project_dir));
+            let npmrcs = npmrcs.map(|dir| dir.join(".npmrc"));
+            let yarnrcs = yarnrc::project_yarnrc_paths(home, project_dir);
+            Place::Files(npmrcs.chain(yarnrcs).collect())
+        }
+        NpmrcSource::UserSynthetic => Place::Named(".bunfig.toml"),
+        NpmrcSource::ProjectSynthetic => Place::Named("bunfig.toml"),
+        NpmrcSource::WorkspaceYaml => {
+            let root = aube_manifest::workspace::find_workspace_yaml_root(project_dir);
+            let root = root.as_deref().unwrap_or(project_dir);
+            one(aube_manifest::workspace::workspace_yaml_existing(root))
+        }
+        NpmrcSource::UserNpmrcAuthFile | NpmrcSource::ProjectNpmrcAuthFile => {
+            let file = resolve_npmrc_auth_file_tagged(home, project_dir, tagged);
+            one(file.map(|(path, _)| path))
+        }
+        NpmrcSource::Env => Place::Named("the environment"),
+    }
+}
+
+fn read_npmrc_like(source: NpmrcSource, path: &Path) -> Vec<(String, String)> {
+    let npmrc = if source.is_project_controlled() {
+        parse_npmrc_untrusted
+    } else {
+        parse_npmrc
+    };
+    yarnrc::entries_if_yarnrc(path).unwrap_or_else(|| npmrc(path).unwrap_or_default())
 }
 
 /// What the workspace yaml, or pnpm's global `config.yaml`, says to the registry
