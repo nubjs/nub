@@ -333,10 +333,10 @@ pub fn validate_pkg_content(
     let stored = index
         .get("package.json")
         .ok_or_else(|| Error::Tar("package.json missing from tarball".to_string()))?;
-    let bytes =
-        std::fs::read(&stored.store_path).map_err(|e| Error::Io(stored.store_path.clone(), e))?;
-    let v: serde_json::Value = sonic_rs::from_slice(&bytes)
-        .or_else(|_| serde_json::from_slice(&bytes))
+    let text = aube_util::package_json::read(&stored.store_path)
+        .map_err(|e| Error::Io(stored.store_path.clone(), e))?;
+    let v: serde_json::Value = sonic_rs::from_str(&text)
+        .or_else(|_| serde_json::from_str(&text))
         .map_err(|e| Error::Tar(format!("invalid package.json: {e}")))?;
     let actual_name = v.get("name").and_then(|n| n.as_str()).unwrap_or("");
     let actual_version = v.get("version").and_then(|v| v.as_str()).unwrap_or("");
@@ -386,11 +386,9 @@ pub fn validate_pkg_content(
 }
 
 /// Decode a pnpm-style SRI integrity string (`sha512-` / `sha384-` /
-/// `sha256-` / `sha1-` + base64) into its raw hex digest. Used by
-/// introspection commands that accept the registry integrity format
-/// as an ergonomic input, and by `index_path` to shard the cache
-/// directory by integrity prefix. Returns `None` if the input isn't a
-/// well-formed SRI integrity string.
+/// `sha256-` / `sha1-` + base64) into its raw hex digest, by which
+/// `index_path` shards the cache directory. Returns `None` if the input
+/// isn't a well-formed SRI integrity string.
 pub fn integrity_to_hex(integrity: &str) -> Option<String> {
     // The first digest of the strongest algorithm names the entry; the
     // verifiers accept any of them, but a cache path needs one answer.

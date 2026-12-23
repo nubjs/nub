@@ -15,6 +15,7 @@
 import { readFileSync } from 'node:fs'
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { vendoredRuntimePackages } from './vendored-runtime.mts'
 
 const read = (p: string) => readFileSync(new URL(`../${p}`, import.meta.url), 'utf8')
 
@@ -24,11 +25,7 @@ function gateRequires() {
     read('crates/nub-core/build.rs').includes('let missing: Vec<&str> = vendored_runtime::VENDORED_RUNTIME_PACKAGES'),
     'the vendored-package gate in crates/nub-core/build.rs no longer reads VENDORED_RUNTIME_PACKAGES',
   )
-  const src = read('crates/nub-core/src/node/vendored_runtime.rs')
-  const from = src.indexOf('VENDORED_RUNTIME_PACKAGES: &[&str] = &[')
-  assert.ok(from > 0, 'could not find VENDORED_RUNTIME_PACKAGES in vendored_runtime.rs')
-  const body = src.slice(from, src.indexOf('];', from))
-  return [...body.matchAll(/"([^"]+)"/g)].map((m) => m[1]).sort()
+  return vendoredRuntimePackages().sort()
 }
 
 // Each producer, keyed by how it happens to spell the list.

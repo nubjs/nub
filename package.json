@@ -49,7 +49,8 @@
       "vendor/aube/.cargo",
       "docs/content/docs",
       "tests/docker-smoke",
-      "tests/lib"
+      "tests/lib",
+      "tests/reference-answers"
     ]
   },
   "devEngines": {

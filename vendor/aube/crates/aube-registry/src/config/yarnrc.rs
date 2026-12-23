@@ -155,6 +155,33 @@ pub(super) fn yarn_env_entries_from_std() -> Vec<(String, String)> {
     yarn_env_entries_from(&env)
 }
 
+/// The user's Yarn files, where the engine context reads them.
+pub(super) fn user_yarnrc_paths(home: Option<&Path>) -> Vec<PathBuf> {
+    let home = home.filter(|_| aube_util::engine_context().read_yarn_config);
+    let names = [".yarnrc.yml", ".yarnrc"].into_iter();
+    names.filter_map(|name| Some(home?.join(name))).collect()
+}
+
+/// The project's Yarn files, where the engine context reads them.
+pub(super) fn project_yarnrc_paths(home: Option<&Path>, starting_dir: &Path) -> Vec<PathBuf> {
+    if !aube_util::engine_context().read_yarn_config {
+        return Vec::new();
+    }
+    let users = user_yarnrc_paths(home);
+    let names = [".yarnrc.yml", ".yarnrc"].into_iter();
+    let paths = names.flat_map(|name| yarnrc_paths_from_root(starting_dir, name));
+    paths.filter(|path| !users.contains(path)).collect()
+}
+
+/// What the file at `path` says, or `None` where its name is none of Yarn's.
+pub(super) fn entries_if_yarnrc(path: &Path) -> Option<Vec<(String, String)>> {
+    match path.file_name()?.to_str()? {
+        ".yarnrc.yml" => Some(load_yarnrc_entries_from_path(path)),
+        ".yarnrc" => Some(load_classic_yarnrc_entries_from_path(path)),
+        _ => None,
+    }
+}
+
 fn yarnrc_paths_from_root(starting_dir: &Path, filename: &str) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = aube_util::path::config_ancestors(starting_dir)
         .map(|dir| dir.join(filename))

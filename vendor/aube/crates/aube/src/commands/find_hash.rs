@@ -3,9 +3,7 @@
 //!
 //! Walks `<store>/v1/index/*.json`, parses each cached `PackageIndex`,
 //! and prints every `<name>@<version>` whose index contains the given
-//! hash along with the relative path the hash lives at. Accepts both
-//! `sha512-<base64>` integrity strings and raw hex CAS digests;
-//! the integrity form is normalized to hex before comparison.
+//! hash along with the relative path the hash lives at.
 //!
 //! Complement to `cat-file` / `cat-index`: once you have a store file
 //! open via `cat-file <hash>`, `find-hash <hash>` tells you which
@@ -21,24 +19,16 @@ use std::collections::BTreeMap;
 pub const AFTER_LONG_HELP: &str = "\
 Examples:
 
-  # Accepts integrity strings
-  $ aube find-hash sha512-abc123...
-  lodash@4.17.21\tpackage/lodash.js
-  express@4.19.2\tnode_modules/lodash/lodash.js
-
-  # ...or raw hex digests
   $ aube find-hash 5d41402abc4b2a76b9719d911017c592...
+  lodash@4.17.21\tlodash.js
 
   # Machine-readable
-  $ aube find-hash --json sha512-abc123...
+  $ aube find-hash --json 5d41402abc4b2a76b9719d911017c592...
 ";
 
 #[derive(Debug, usage_rs::Args)]
 pub struct FindHashArgs {
-    /// Hash to look up.
-    ///
-    /// Accepts `sha512-<base64>` (pnpm integrity format) or a raw hex
-    /// CAS digest.
+    /// Hash of the file in hex, as `aube cat-index` prints it.
     pub hash: String,
 
     /// Emit machine-readable JSON instead of a plain text listing.
@@ -61,20 +51,7 @@ struct Match {
 
 pub async fn run(args: FindHashArgs) -> miette::Result<()> {
     args.network.install_overrides();
-    // Normalize input: integrity → hex, or validate raw hex up front so
-    // we don't compare nonsense strings against every cached index.
-    let target_hex = if args.hash.starts_with(aube_store::SHA512_INTEGRITY_PREFIX) {
-        aube_store::integrity_to_hex(&args.hash)
-            .ok_or_else(|| miette!("invalid integrity hash: {}", args.hash))?
-    } else {
-        if args.hash.is_empty() || !args.hash.chars().all(|c| c.is_ascii_hexdigit()) {
-            return Err(miette!(
-                "invalid hash: {}\nhelp: expected a `sha512-<base64>` integrity string or a hex CAS digest",
-                args.hash
-            ));
-        }
-        args.hash.to_ascii_lowercase()
-    };
+    let target_hex = super::cat_file::hex_hash(&args.hash)?;
 
     let cwd = crate::dirs::project_root_or_cwd()?;
     let store = crate::commands::open_store(&cwd)?;

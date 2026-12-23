@@ -428,10 +428,7 @@ pub fn scan_packages(pkg_dir: &Path) -> Vec<GlobalPackageInfo> {
             continue;
         };
         let manifest_path = install_dir.join("package.json");
-        let Ok(raw) = std::fs::read_to_string(&manifest_path) else {
-            continue;
-        };
-        let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        let Ok(json) = aube_util::package_json::load::<serde_json::Value>(&manifest_path) else {
             continue;
         };
         let Some(deps) = json.get("dependencies").and_then(|d| d.as_object()) else {
@@ -615,10 +612,7 @@ pub fn link_bins(
     for alias in aliases {
         let alias_dir = modules.join(alias);
         let manifest_path = alias_dir.join("package.json");
-        let Ok(raw) = std::fs::read_to_string(&manifest_path) else {
-            continue;
-        };
-        let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        let Ok(json) = aube_util::package_json::load::<serde_json::Value>(&manifest_path) else {
             continue;
         };
         let Some(bin_field) = json.get("bin") else {
@@ -741,10 +735,7 @@ pub fn owned_bins(install_dir: &Path, aliases: &[String]) -> Vec<OwnedBin> {
     for alias in aliases {
         let pkg_dir = modules.join(alias);
         let manifest_path = pkg_dir.join("package.json");
-        let Ok(raw) = std::fs::read_to_string(&manifest_path) else {
-            continue;
-        };
-        let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        let Ok(json) = aube_util::package_json::load::<serde_json::Value>(&manifest_path) else {
             continue;
         };
         let Some(bin_field) = json.get("bin") else {

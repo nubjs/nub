@@ -73,7 +73,7 @@ impl Manifest {
     /// Parse from raw `package.json` bytes. Returns `None` if the JSON is
     /// unparseable or has no name (a package with no identity can't be analyzed).
     pub fn parse(raw: &[u8]) -> Option<Manifest> {
-        let v: Value = serde_json::from_slice(raw).ok()?;
+        let v: Value = nub_package_json::parse(raw).ok()?;
         let name = v.get("name")?.as_str()?.to_string();
 
         let mut m = Manifest {

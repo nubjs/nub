@@ -1,0 +1,11 @@
+{
+  "name": "conversion-aliases",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "@isaacs/cliui": "^8.0.0",
+    "glob": "10.3.0",
+    "semver": "7.5.0",
+    "semver-6": "npm:semver@6.3.0"
+  }
+}

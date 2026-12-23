@@ -343,7 +343,7 @@ fn installed_links(project: &Path, root: &Path) -> HashMap<String, PathBuf> {
     // project was left with doesn't say what the install linked.
     let own = || locked(project, ".");
     let shared = || locked(root, &super::workspace_importer_path(root, project).ok()?);
-    let links = match super::install::unshared_lockfile_workspace_root(project) {
+    let links = match super::install::per_project_lockfile_root(root) {
         Some(_) => own(),
         None => shared().or_else(own),
     };

@@ -59,7 +59,11 @@ napi-build = "2"
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
+# `arbitrary_precision` in every build: Nub's release build has it (its bundler's
+# `rolldown_common` requires the feature, and Cargo unifies it across the binary),
+# and a debug or test build without it reads and writes numbers differently from
+# the binary that ships.
+serde_json = { version = "1", features = ["arbitrary_precision", "preserve_order", "raw_value"] }
 indexmap = { version = "2", features = ["serde"] }
 spdx = "0.13"
 yaml_serde = "0.10"
@@ -74,7 +78,6 @@ sonic-rs = "0.5"
 serde_path_to_error = "0.1"
 toml = "1.1"
 toml_edit = "0.25"
-rkyv = "0.8"
 
 # CLI
 usage-rs = { version = "6", features = ["diagnostics", "completions", "validation"] }
@@ -185,9 +188,10 @@ zstd = { version = "0.13", default-features = false }
 # Zip reader for the OSV advisory mirror — the bulk dump at
 # `osv-vulnerabilities.storage.googleapis.com/<eco>/all.zip` is a
 # zip-of-JSONs and the dependency-free std crate ecosystem has no
-# alternative. `deflate` is the only OSV-used compression method, so
-# defeature everything else to keep the build slim.
-zip = { version = "8", default-features = false, features = ["deflate"] }
+# alternative. DEFLATE is the only OSV-used compression method, so
+# defeature everything else (`deflate`'s write-only zopfli encoder
+# included) to keep the build slim.
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 # Semver
 node-semver = "2"
@@ -214,6 +218,8 @@ aube-semver = { path = "crates/aube-semver", version = "2" }
 aube-npmrc = { path = "crates/aube-npmrc", version = "2" }
 aube-util = { path = "crates/aube-util", version = "2" }
 nub-host-guard = { path = "../../crates/nub-host-guard" }
+nub-given-files = { path = "../../crates/nub-given-files" }
+nub-package-json = { path = "../../crates/nub-package-json" }
 
 [profile.dev]
 debug = 1

@@ -53,6 +53,7 @@ aube-store = { workspace = true }
 aube-linker = { workspace = true }
 aube-scripts = { workspace = true }
 aube-workspace = { workspace = true }
+nub-given-files = { workspace = true }
 bytes = "1"
 xx = { workspace = true }
 usage-rs = { workspace = true }
@@ -101,6 +102,7 @@ tempfile = "3"
 diffy = { workspace = true }
 libc = { workspace = true }
 pathdiff = "0.2"
+jiff = "0.2"
 is_ci = "1"
 ci_info = "0.14"
 pluralizer = "0.5"
@@ -140,7 +142,9 @@ workspace-yaml-preserve = ["aube-manifest/workspace-yaml-preserve"]
 [dev-dependencies]
 assert_cmd = "2"
 predicates = "3"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "aws_lc_rs"] }
 tempfile = "3"
+tokio-rustls = "0.26"
 
 [build-dependencies]
 serde_json = { workspace = true }

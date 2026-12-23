@@ -32,6 +32,7 @@
 //! version spec (`@babel/*@1.0.0`) is rejected, since a wildcard
 //! name can't be used to assert "this exact build was audited."
 
+use aube_lockfile::git_commits_match;
 use aube_manifest::AllowBuildRaw;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
@@ -49,7 +50,7 @@ pub enum AllowDecision {
 
 /// Resolved policy for deciding whether a package may run its
 /// lifecycle scripts.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct BuildPolicy {
     allow_all: bool,
     /// Expanded allow-keys: bare names (match any version) and
@@ -73,6 +74,12 @@ pub struct BuildPolicy {
     /// automaton.
     allowed_wildcards: Vec<String>,
     denied_wildcards: Vec<String>,
+    /// Names, or exact `name@version` keys, that are denied unless a rule
+    /// allows them: pnpm 10's `ignoredBuiltDependencies`.
+    refused: HashSet<String>,
+    /// The denials free a build of the jail instead of stopping it, so one that
+    /// names a commit holds for no other with the same first digits.
+    exempts: bool,
 }
 
 impl BuildPolicy {
@@ -204,9 +211,20 @@ impl BuildPolicy {
                 denied_git_repositories,
                 allowed_wildcards,
                 denied_wildcards,
+                refused: HashSet::new(),
+                exempts: false,
             },
             warnings,
         )
+    }
+
+    /// Refuse the builds of `names` that no rule allows. `pnpm approve-builds`
+    /// records in pnpm 10's `ignoredBuiltDependencies` what the user turned
+    /// down. pnpm runs nothing unapproved, so there the list only ends the
+    /// reminder; here it also has to answer ahead of `defaultTrust`.
+    pub fn refusing(mut self, names: impl IntoIterator<Item = String>) -> Self {
+        self.refused.extend(names);
+        self
     }
 
     /// Build an allow-all policy with explicit package-pattern denies.
@@ -239,6 +257,8 @@ impl BuildPolicy {
                 denied_git_repositories,
                 allowed_wildcards: Vec::new(),
                 denied_wildcards,
+                refused: HashSet::new(),
+                exempts: true,
             },
             warnings,
         )
@@ -290,27 +310,47 @@ impl BuildPolicy {
         let source_key = source_key.map(normalize_source_key);
         let source_key = source_key.as_deref();
         if let Some(source_key) = source_key
-            && self.denied_sources.contains(source_key)
+            && (self.denied_sources.contains(source_key)
+                || !self.exempts
+                    && self
+                        .denied_sources
+                        .iter()
+                        .any(|denied| same_commit(denied, source_key)))
         {
             return AllowDecision::Deny;
         }
         let git_repository_key = git_repository_key.map(normalize_source_key);
         let git_repository_key = git_repository_key.as_deref();
+        // `dep` and `dep.git` can be two repositories on an unknown host, and are
+        // nearly always one. So a denial of either holds for both, and an approval
+        // only for the one it names.
         if let Some(git_repository_key) = git_repository_key
-            && self.denied_git_repositories.contains(git_repository_key)
+            && self
+                .denied_git_repositories
+                .iter()
+                .any(|denied| without_dot_git(denied) == without_dot_git(git_repository_key))
         {
             return AllowDecision::Deny;
         }
         // Build the `name@version` probe key once and answer both the
         // deny and the allow lookups from a single buffer borrow.
-        let (denied_versioned, allowed_versioned) = KEY_BUF.with(|buf| {
+        let (denied_versioned, allowed_versioned, refused_versioned) = KEY_BUF.with(|buf| {
             let mut b = buf.borrow_mut();
             b.clear();
             use std::fmt::Write as _;
             let _ = write!(b, "{name}@{version}");
             let key = b.as_str();
-            (self.denied.contains(key), self.allowed.contains(key))
+            (
+                self.denied.contains(key),
+                self.allowed.contains(key),
+                self.refused.contains(key),
+            )
         });
+        let undecided = if refused_versioned || self.refused.contains(name) {
+            AllowDecision::Deny
+        } else {
+            AllowDecision::Unspecified
+        };
         if denied_versioned {
             return AllowDecision::Deny;
         }
@@ -326,7 +366,7 @@ impl BuildPolicy {
             return if self.allowed_sources.contains(source_key) {
                 AllowDecision::Allow
             } else {
-                AllowDecision::Unspecified
+                undecided
             };
         }
         if self.allowed.contains(name) || allowed_versioned {
@@ -335,7 +375,25 @@ impl BuildPolicy {
         if matches_any_wildcard(name, &self.allowed_wildcards) {
             return AllowDecision::Allow;
         }
-        AllowDecision::Unspecified
+        undecided
+    }
+
+    /// The whole commit that an approval names, for a git package whose lockfile
+    /// has only its first digits. Another commit can share those, so they approve
+    /// nothing by themselves, and the install fetches the commit named here.
+    pub fn approved_commit(&self, source_key: &str) -> Option<&str> {
+        let key = normalize_source_key(source_key);
+        let locked = git_pin(&key)?;
+        self.allowed_sources
+            .iter()
+            .filter_map(|rule| git_pin(rule))
+            .filter(|rule| {
+                rule.repository == locked.repository
+                    && rule.commit.len() > locked.commit.len()
+                    && git_commits_match(rule.commit, locked.commit)
+            })
+            .map(|rule| rule.commit)
+            .min()
     }
 
     /// True when the policy would allow something — any rule at all, or
@@ -373,6 +431,7 @@ impl BuildPolicy {
             &self.denied_git_repositories,
         );
         hash_vec(&mut hasher, b"denied_wildcards", &self.denied_wildcards);
+        hash_set(&mut hasher, b"refused", &self.refused);
         hasher.finalize().to_hex().to_string()
     }
 
@@ -392,6 +451,7 @@ impl BuildPolicy {
             .extend(other.denied_git_repositories.iter().cloned());
         merge_unique(&mut self.allowed_wildcards, &other.allowed_wildcards);
         merge_unique(&mut self.denied_wildcards, &other.denied_wildcards);
+        self.refused.extend(other.refused.iter().cloned());
     }
 }
 
@@ -560,11 +620,15 @@ fn expand_spec(pattern: &str) -> Result<Vec<String>, BuildPolicyError> {
 
 /// One spelling for a source key, on both sides of a match, so
 /// `dep@file:./dep` and `dep@file:unused/../dep` name the `dep@file:dep` a
-/// lockfile hands back, and an address with a login names what it names without.
+/// lockfile hands back, and a git key names a repository however its address is
+/// written ([`aube_lockfile::git_source_identity`]).
 /// Dropping a denial on a spelling mismatch would let its script run, so this has
 /// to cover every spelling rather than list some.
-fn normalize_source_key(key: &str) -> Cow<'_, str> {
+pub fn normalize_source_key(key: &str) -> Cow<'_, str> {
     let (name, source) = split_name_and_versions(key);
+    if let Some(git) = aube_lockfile::git_source_identity(source) {
+        return Cow::Owned(format!("{name}@{git}"));
+    }
     let Some((kind, path)) = source
         .strip_prefix("file:")
         .map(|path| ("file", path))
@@ -581,6 +645,36 @@ fn normalize_source_key(key: &str) -> Cow<'_, str> {
     } else {
         Cow::Owned(format!("{name}@{kind}:{normalized}"))
     }
+}
+
+/// Whether two normalized keys name one commit of one repository. `bun.lock` keeps
+/// seven digits of a GitHub commit, and a rule can be written from it.
+fn same_commit(left: &str, right: &str) -> bool {
+    let (Some(left), Some(right)) = (git_pin(left), git_pin(right)) else {
+        return false;
+    };
+    (left.name, left.repository, left.folder) == (right.name, right.repository, right.folder)
+        && git_commits_match(left.commit, right.commit)
+}
+
+struct GitPin<'a> {
+    name: &'a str,
+    repository: &'a str,
+    commit: &'a str,
+    folder: &'a str,
+}
+
+/// The parts of a normalized key that names a commit.
+fn git_pin(key: &str) -> Option<GitPin<'_>> {
+    let (name, source) = split_name_and_versions(key);
+    let (repository, pin) = source.strip_prefix("git+")?.split_once('#')?;
+    let (commit, folder) = pin.split_once('&').unwrap_or((pin, ""));
+    Some(GitPin {
+        name,
+        repository,
+        commit,
+        folder,
+    })
 }
 
 fn is_source_key(key: &str) -> bool {
@@ -602,26 +696,29 @@ fn is_git_repository_key(key: &str) -> bool {
         .any(|prefix| source.starts_with(prefix))
 }
 
+fn without_dot_git(key: &str) -> &str {
+    key.strip_suffix(".git").unwrap_or(key)
+}
+
 fn is_source_version(version: &str) -> bool {
-    [
-        "file+",
-        "link+",
-        "portal+",
-        "exec+",
-        "git+",
-        "url+",
-        "file:",
-        "link:",
-        "portal:",
-        "exec:",
-        "git:",
-        "http://",
-        "https://",
-        "github:",
-        "workspace:",
-    ]
-    .iter()
-    .any(|prefix| version.starts_with(prefix))
+    aube_lockfile::git_source_identity(version).is_some()
+        || [
+            "file+",
+            "link+",
+            "portal+",
+            "exec+",
+            "url+",
+            "file:",
+            "link:",
+            "portal:",
+            "exec:",
+            "git:",
+            "http://",
+            "https://",
+            "workspace:",
+        ]
+        .iter()
+        .any(|prefix| version.starts_with(prefix))
 }
 
 /// Split `pattern` into `(name, version_spec)`, respecting a leading
@@ -749,6 +846,70 @@ mod tests {
         }
     }
 
+    /// `bun.lock` cuts a commit to seven digits. A denial has to hold for what is
+    /// left of it. An approval or a jail exclusion would then cover each commit that
+    /// shares the digits, so an approval names the one to fetch instead.
+    #[test]
+    fn a_commit_cut_short_is_denied_and_not_approved() {
+        let whole =
+            "dep@git+https://github.com/acme/dep.git#0123456789012345678901234567890123456789";
+        let other = whole.replace("0123456789012345678901234567890123456789", "0123456");
+        let folder = format!("{whole}&path:/sub");
+        let named = |commit: &str| format!("dep@github:acme/dep#{commit}");
+        for (rule, locked, one) in [
+            (whole, named("0123456"), true),
+            (
+                other.as_str(),
+                named("0123456789012345678901234567890123456789"),
+                true,
+            ),
+            (whole, named("0123457"), false),
+            (whole, named("0123456&path:/sub"), false),
+            (folder.as_str(), named("0123456"), false),
+            (whole, named("0123456").replace("acme", "octocat"), false),
+            (whole, named("0123456").replacen("dep@", "fork@", 1), false),
+        ] {
+            let (name, _) = split_name_and_versions(&locked);
+            let decide = |policy: &BuildPolicy| policy.decide_package(name, "1.0.0", Some(&locked));
+            let map = BTreeMap::from([(rule.to_string(), AllowBuildRaw::Bool(false))]);
+            let (denied, _) = BuildPolicy::from_config(&map, &[], &[], true);
+            let expected = if one {
+                AllowDecision::Deny
+            } else {
+                AllowDecision::Allow
+            };
+            assert_eq!(decide(&denied), expected, "{rule} denies {locked}");
+            assert_eq!(
+                decide(&policy(&[(rule, true)])),
+                AllowDecision::Unspecified,
+                "{rule} approves {locked}"
+            );
+            let (exclusions, _) = BuildPolicy::denylist(&[rule.to_string()]);
+            assert_eq!(
+                decide(&exclusions),
+                AllowDecision::Allow,
+                "{rule} frees {locked}"
+            );
+        }
+
+        let octocat = format!("dep@github:octocat/dep#0123456{}", "0".repeat(33));
+        let approved = policy(&[(whole, true), (&octocat, true)]);
+        let commit = Some("0123456789012345678901234567890123456789");
+        assert_eq!(approved.approved_commit(&named("0123456")), commit);
+        // The checkout's own name can be another than the one it is installed under.
+        assert_eq!(
+            approved.approved_commit("fork@github:acme/dep#0123456"),
+            commit
+        );
+        for unknown in ["0123457", "0123456789012345678901234567890123456789"] {
+            assert_eq!(approved.approved_commit(&named(unknown)), None, "{unknown}");
+        }
+        assert_eq!(
+            policy(&[(other.as_str(), true)]).approved_commit(&named("0123456")),
+            None
+        );
+    }
+
     #[test]
     fn bare_name_allows_any_version() {
         let p = policy(&[("esbuild", true)]);
@@ -786,7 +947,10 @@ mod tests {
             ("native@url+abc123", true),
             ("gitdep@git+def456", true),
             ("raw-url@https://example.com/pkg.tgz", true),
-            ("raw-git@github:owner/repo", true),
+            (
+                "raw-git@github:owner/repo#0123456789012345678901234567890123456789",
+                true,
+            ),
         ]);
         assert_eq!(
             p.decide_package("native", "1.0.0", Some("native@url+abc123")),
@@ -805,7 +969,13 @@ mod tests {
             AllowDecision::Allow
         );
         assert_eq!(
-            p.decide_package("raw-git", "1.0.0", Some("raw-git@github:owner/repo")),
+            p.decide_package(
+                "raw-git",
+                "1.0.0",
+                Some(
+                    "raw-git@https://codeload.github.com/owner/repo/tar.gz/0123456789012345678901234567890123456789"
+                )
+            ),
             AllowDecision::Allow
         );
     }
@@ -1053,6 +1223,27 @@ mod tests {
         assert!(errs.is_empty());
         assert_eq!(p.decide("esbuild", "0.19.0"), AllowDecision::Deny);
         assert_eq!(p.decide("esbuild", "0.20.0"), AllowDecision::Allow);
+    }
+
+    #[test]
+    fn a_refused_package_builds_only_where_a_rule_allows_it() {
+        let refused = ["esbuild", "sharp@0.33.0"].map(str::to_string);
+        let decide = |only_built: &[&str], name, version| {
+            let only_built: Vec<String> = only_built.iter().map(|p| p.to_string()).collect();
+            let (policy, _) = BuildPolicy::from_config(&BTreeMap::new(), &only_built, &[], false);
+            policy.refusing(refused.clone()).decide(name, version)
+        };
+        assert_eq!(decide(&[], "esbuild", "0.25.0"), AllowDecision::Deny);
+        assert_eq!(decide(&[], "sharp", "0.33.0"), AllowDecision::Deny);
+        assert_eq!(decide(&[], "sharp", "0.34.0"), AllowDecision::Unspecified);
+        assert_eq!(
+            decide(&["esbuild@0.25.0"], "esbuild", "0.25.0"),
+            AllowDecision::Allow
+        );
+        assert_eq!(
+            decide(&["esbuild@0.25.0"], "esbuild", "0.26.0"),
+            AllowDecision::Deny
+        );
     }
 
     #[test]

@@ -3,6 +3,7 @@ mod env;
 mod fetch;
 mod load;
 mod npmrc;
+mod replace_host;
 mod token;
 mod types;
 mod url;
@@ -12,12 +13,15 @@ mod yarnrc;
 #[cfg(test)]
 mod tests;
 
-pub use apply::is_registry_npmrc_key;
+pub use apply::{inherited_npmrc_value, is_registry_npmrc_key};
 pub use fetch::FetchPolicy;
 pub use load::{
-    SplitNpmrcEntries, env_config_entries, load_npmrc_entries, load_npmrc_entries_split,
-    load_project_npmrc_entries, load_user_npmrc_entries, load_user_npmrc_settings, user_npmrc_path,
+    SplitNpmrcEntries, beneath_own_npmrc, env_config_entries, load_global_config_yaml,
+    load_npmrc_entries, load_npmrc_entries_split, load_project_npmrc_entries,
+    load_user_npmrc_entries, load_user_npmrc_settings, user_npmrc_path, workspace_yaml_registries,
+    yaml_registries,
 };
+pub use replace_host::ReplaceRegistryHost;
 pub use types::{AuthConfig, NpmConfig, TlsConfig};
 pub use url::{normalize_registry_url_pub, registry_uri_key_pub};
 
@@ -31,7 +35,7 @@ use env::npm_config_env_entries_from;
 use load::{
     GlobalNpmrcPaths, expand_userconfig_path, load_npmrc_entries_tagged_with_globals,
     load_npmrc_entries_tagged_with_home, load_npmrc_entries_with_home, resolve_global_npmrc_paths,
-    test_local_app_data, test_pnpm_global_auth_ini_path, userconfig_override_from_env,
+    test_pnpm_global_auth_ini_path, userconfig_override_from_env,
 };
 #[cfg(test)]
 use npmrc::{parse_npmrc, parse_npmrc_untrusted, substitute_env, substitute_env_as};

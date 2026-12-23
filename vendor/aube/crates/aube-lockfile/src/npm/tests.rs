@@ -766,7 +766,7 @@ fn test_write_leaves_workspace_member_links_to_the_workspace_pass() {
 
 /// A NON-root importer's local dep is keyed in the project-root frame,
 /// not the importer's. `LocalSource` paths arrive project-root-relative
-/// (`rebase_local`) and npm's keys are project-root-relative, so the two
+/// (`LocalSource::rebase`) and npm's keys are project-root-relative, so the two
 /// already agree — prepending the importer produced
 /// `packages/app/vendor/local-pkg`, a path matching nothing on disk,
 /// where npm 11.19.0 writes `vendor/local-pkg` (measured).
@@ -1742,10 +1742,10 @@ fn test_write_optional_child_of_dev_dep_keeps_dev_and_optional() {
 #[test]
 fn test_write_filters_missing_canonical_deps() {
     let mut graph = LockfileGraph::default();
-    // Root has one real package, `foo`, which declares a dep on
-    // `ghost@1.0.0` — but `ghost` was filtered out of the graph
-    // (e.g. a platform-gated optional). The canonical map won't
-    // contain it.
+    // Root has one real package, `foo`, which declares an optional
+    // dep on `ghost@1.0.0` — but `ghost` was filtered out of the graph
+    // (e.g. a platform-gated one). The canonical map won't contain it.
+    let ghost = BTreeMap::from([("ghost".to_string(), "1.0.0".to_string())]);
     graph.packages.insert(
         "foo@1.0.0".to_string(),
         LockedPackage {
@@ -1753,9 +1753,8 @@ fn test_write_filters_missing_canonical_deps() {
             version: "1.0.0".to_string(),
             integrity: Some("sha512-foo".to_string()),
             dep_path: "foo@1.0.0".to_string(),
-            dependencies: [("ghost".to_string(), "1.0.0".to_string())]
-                .into_iter()
-                .collect(),
+            dependencies: ghost.clone(),
+            optional_dependencies: ghost,
             ..Default::default()
         },
     );
@@ -1780,7 +1779,7 @@ fn test_write_filters_missing_canonical_deps() {
     let foo_entry = &json["packages"]["node_modules/foo"];
     assert!(
         foo_entry
-            .get("dependencies")
+            .get("optionalDependencies")
             .and_then(|d| d.get("ghost"))
             .is_none(),
         "writer emitted a ghost dep that has no packages entry: {foo_entry}",
@@ -2114,10 +2113,17 @@ fn test_canonical_key_strips_peer_suffix() {
     // `createPeerDepGraphHash`), stripped like any other `(…)` tail.
     let hashed = "expo-router@4.0.22(94c00fd028a1b2c3d4e5f60718293a4b)";
     assert_eq!(canonical_key_from_dep_path(hashed), "expo-router@4.0.22");
-    assert_eq!(
-        child_canonical_key("expo-router", "4.0.22(94c00fd028a1b2c3d4e5f60718293a4b)"),
-        "expo-router@4.0.22"
-    );
+    let pkg = LockedPackage::default();
+    let canonical = BTreeMap::from([("expo-router@4.0.22".to_string(), &pkg)]);
+    for edge in [
+        "4.0.22(94c00fd028a1b2c3d4e5f60718293a4b)",
+        "expo-router@4.0.22(94c00fd028a1b2c3d4e5f60718293a4b)",
+    ] {
+        assert_eq!(
+            canonical_child(&canonical, "expo-router", edge).as_deref(),
+            Some("expo-router@4.0.22")
+        );
+    }
     assert_eq!(
         dep_value_as_version(
             "expo-router",
@@ -5531,6 +5537,157 @@ fn test_write_keeps_an_undeclared_member_link_at_the_root() {
     assert_writes_native_npm(&path, &manifest);
 }
 
+/// Written by npm 11.21.3: `is-odd` from the registry depends on a workspace member, or on
+/// the root's own `file:` directory through an override. Its entry lists that like any
+/// dependency, and what the folder depends on stays with the folder. The folder's peer is
+/// its dev dependency too, and npm flags that `dev`.
+#[test]
+fn test_write_byte_identical_to_native_npm_with_a_folder_a_package_depends_on() {
+    let folder = r#"{"name":"is-number","version":"6.5.0","dependencies":{"isarray":"2.0.5"},"devDependencies":{"once":"1.4.0"},"peerDependencies":{"once":"^1.4.0"}}"#;
+    for (fixture, root, dir) in [
+        (
+            "npm-native-member-under-a-package.json",
+            r#"{"name":"root","version":"1.0.0","workspaces":["packages/*"],"dependencies":{"is-odd":"3.0.1","isarray":"1.0.0"}}"#,
+            "packages/is-number",
+        ),
+        (
+            "npm-native-file-link-under-a-package.json",
+            r#"{"name":"root","version":"1.0.0","dependencies":{"is-number":"file:./local","is-odd":"3.0.1","isarray":"1.0.0"},"overrides":{"is-number":"$is-number"}}"#,
+            "local",
+        ),
+    ] {
+        let (_tmp, path, manifest) = file_link_project(fixture, &[(".", root), (dir, folder)]);
+        // Without a lockfile to go by, what only a member depends on stays with the member.
+        let is_member = dir.starts_with("packages/");
+        assert_writes_native_npm_unless_fresh(&path, &manifest, is_member);
+    }
+}
+
+/// Written by npm 11.21.3: a dependency on a package that another project installed. npm
+/// links the folder and locks nothing below it, though its path has the shape of an
+/// install path of the project's own, which `npm install --prefix` writes from elsewhere.
+#[test]
+fn test_write_byte_identical_to_native_npm_with_another_projects_package() {
+    let (_tmp, path, manifest) = file_link_project(
+        "npm-native-file-link-outside.json",
+        &[
+            (
+                ".",
+                r#"{"name":"app","version":"1.0.0","dependencies":{"is-odd":"3.0.1"},"devDependencies":{"tool":"file:../node_modules/tool"}}"#,
+            ),
+            (
+                "../node_modules/tool",
+                r#"{"name":"tool","version":"1.2.0","dependencies":{"isarray":"^2.0.5"}}"#,
+            ),
+        ],
+    );
+    let graph = super::read::parse(&path, &manifest).unwrap();
+    let folder = LocalSource::Link("../node_modules/tool".into());
+    let tool = &graph.packages[&folder.dep_path("tool")];
+    assert_eq!(tool.local_source, Some(folder));
+    let drift = graph.check_required_entries(crate::LockfileKind::Npm);
+    assert_eq!(drift, crate::DriftStatus::Fresh);
+    assert_writes_native_npm(&path, &manifest);
+}
+
+/// Older npm lists what a linked folder outside the project has installed too, with the
+/// same version of a package next to another one of its peer.
+#[test]
+fn test_what_a_package_loads_is_read_from_the_projects_own_copy() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let lockfile = r#"{"lockfileVersion":3,"packages":{
+        "":{"name":"app","dependencies":{"peer":"^1.0.0","sdk":"file:../sdk","tool":"^1.0.0"}},
+        "../sdk":{"version":"1.0.0","dependencies":{"peer":"^2.0.0","tool":"^1.0.0"}},
+        "../sdk/node_modules/peer":{"version":"2.0.0","integrity":"sha512-aaa"},
+        "../sdk/node_modules/tool":{"version":"1.0.0","integrity":"sha512-bbb","peerDependencies":{"peer":"*"}},
+        "node_modules/peer":{"version":"1.0.0","integrity":"sha512-ccc"},
+        "node_modules/sdk":{"resolved":"../sdk","link":true},
+        "node_modules/tool":{"version":"1.0.0","integrity":"sha512-bbb","peerDependencies":{"peer":"*"}}}}"#;
+    std::fs::write(tmp.path(), lockfile).unwrap();
+    let graph = parse(tmp.path()).unwrap();
+    let loaded = graph.packages["tool@1.0.0"].dependencies.get("peer");
+    assert_eq!(loaded.map(String::as_str), Some("1.0.0"));
+}
+
+/// As npm 11.21.3 writes it for two versions that depend on each other: where the first
+/// comes up again below itself, a link leads back to it, and nothing nests any further.
+#[test]
+fn test_write_byte_identical_to_native_npm_with_versions_that_need_each_other() {
+    let root = r#"{"name":"app","version":"1.0.0","dependencies":{"tool":"1.0.0"}}"#;
+    let (_tmp, path, manifest) = file_link_project("npm-native-version-loop.json", &[(".", root)]);
+    assert_writes_native_npm(&path, &manifest);
+}
+
+/// pnpm copies a `file:` directory into the store with its dependencies, and lists none of
+/// it as a project. npm links the directory, so a conversion has to place what it depends on:
+/// at the root where the name is free, and else in the directory's own `node_modules`, where
+/// Node looks from the files the link leads to.
+#[test]
+fn test_write_places_the_dependencies_of_a_copied_folder() {
+    let folder = LocalSource::Directory("local".into());
+    let package = |name: &str, version: &str, deps: &[(&str, &str)]| LockedPackage {
+        name: name.into(),
+        version: version.into(),
+        dep_path: format!("{name}@{version}"),
+        dependencies: deps
+            .iter()
+            .map(|(name, tail)| (name.to_string(), tail.to_string()))
+            .collect(),
+        ..Default::default()
+    };
+    let key = folder.dep_path("folder");
+    let tail = key.strip_prefix("folder@").unwrap().to_string();
+    let mut graph = LockfileGraph::default();
+    for mut pkg in [
+        package("parent", "1.0.0", &[("folder", &tail)]),
+        package("folder", "0.0.0", &[("leaf", "2.0.0"), ("twig", "1.0.0")]),
+        package("leaf", "1.0.0", &[]),
+        package("leaf", "2.0.0", &[]),
+        package("twig", "1.0.0", &[]),
+    ] {
+        if pkg.name == "folder" {
+            pkg.dep_path = key.clone();
+            pkg.local_source = Some(folder.clone());
+        }
+        graph.packages.insert(pkg.dep_path.clone(), pkg);
+    }
+    let own = [("parent", "parent@1.0.0"), ("leaf", "leaf@1.0.0")];
+    let own = own.map(|(name, dep_path)| DirectDep {
+        name: name.into(),
+        dep_path: dep_path.into(),
+        dep_type: DepType::Production,
+        specifier: Some("^1.0.0".into()),
+    });
+    graph.importers.insert(".".into(), own.to_vec());
+
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("package-lock.json");
+    let manifest = manifest_with_deps(&[("parent", "^1.0.0"), ("leaf", "^1.0.0")]);
+    write(&path, &graph, &manifest).unwrap();
+    let written: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let entries = written["packages"].as_object().unwrap();
+    let entries: Vec<_> = entries
+        .iter()
+        .map(|(path, entry)| {
+            let what = entry["resolved"].as_str().or(entry["version"].as_str());
+            (path.as_str(), what.unwrap_or_default())
+        })
+        .collect();
+    assert_eq!(
+        entries,
+        [
+            ("", ""),
+            ("local", "0.0.0"),
+            ("local/node_modules/leaf", "2.0.0"),
+            ("node_modules/folder", "local"),
+            ("node_modules/leaf", "1.0.0"),
+            ("node_modules/parent", "1.0.0"),
+            ("node_modules/twig", "1.0.0"),
+        ]
+    );
+}
+
 /// `npm-native-file-link-host-link.json`, written by npm 11.20.0: `shared`
 /// links its own directory `local` as `is-number`, in its `node_modules`
 /// since the root holds `is-number@4.0.0`, so the registry `6.0.0` its inner
@@ -5925,9 +6082,21 @@ fn test_an_entry_at_a_member_s_name_without_an_address_is_its_link() {
 /// Rewriting the npm lockfile at `path`, and writing it from nothing out of the
 /// graph a resolve builds, both reproduce it.
 fn assert_writes_native_npm(path: &Path, manifest: &aube_manifest::PackageJson) {
+    assert_writes_native_npm_unless_fresh(path, manifest, false);
+}
+
+/// [`assert_writes_native_npm`], or its first half alone where `rewrite_only`.
+fn assert_writes_native_npm_unless_fresh(
+    path: &Path,
+    manifest: &aube_manifest::PackageJson,
+    rewrite_only: bool,
+) {
     let original = std::fs::read_to_string(path).unwrap();
     let graph = super::read::parse(path, manifest).unwrap();
     for fresh in [false, true] {
+        if fresh && rewrite_only {
+            continue;
+        }
         let graph = if fresh {
             std::fs::remove_file(path).unwrap();
             as_resolved(&graph)

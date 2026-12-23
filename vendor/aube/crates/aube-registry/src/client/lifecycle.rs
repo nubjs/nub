@@ -79,6 +79,7 @@ impl RegistryClient {
             packument_in_flight: Mutex::new(aube_util::collections::FxMap::default()),
             config,
             network_mode: NetworkMode::Online,
+            distrusted: Mutex::default(),
             fetch_policy,
             named_routes: std::sync::RwLock::new(BTreeMap::new()),
             named_registries: Vec::new(),

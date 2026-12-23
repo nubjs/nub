@@ -51,9 +51,15 @@ teardown() {
 }
 
 @test "aube cat-file errors when the hash isn't in the store" {
-	run aube cat-file sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+	run aube cat-file 00000000000000000000000000000000
 	assert_failure
 	assert_output --partial "no file with hash"
+}
+
+@test "aube cat-file says which hash it takes when given an integrity" {
+	run aube cat-file sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+	assert_failure
+	assert_output --partial "BLAKE3"
 }
 
 @test "aube cat-file rejects non-hex input (no path traversal)" {

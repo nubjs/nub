@@ -7,7 +7,6 @@
 
 use aube_lockfile::{LocalSource, SectionPrecedence};
 use aube_manifest::PackageJson;
-use aube_util::path::normalize_lexical;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 
@@ -55,7 +54,7 @@ pub fn npm_linked_directories(
         )
         .filter(|(name, _, _)| !(root && workspace_members.contains_key(name.as_str())))
         .map(|(_, spec, _)| spec)
-        .filter(|spec| spec.starts_with("file:"));
+        .filter(|spec| spec.starts_with("file:") || aube_util::pkg::is_path_spec(spec));
         for spec in specs {
             let Some(local @ LocalSource::Directory(_)) = LocalSource::parse(spec, &importer_root)
             else {
@@ -86,16 +85,13 @@ pub fn npm_linked_directories(
 /// The path npm records for the `file:` directory `local` that the project at
 /// `importer_root` declares: relative to the project, even when the specifier
 /// is absolute. Discovery and the resolver both key a linked directory by it.
-pub(crate) fn linked_directory_path(
+pub fn linked_directory_path(
     local: &LocalSource,
     importer_root: &Path,
     project_root: &Path,
 ) -> Option<String> {
-    let path = normalize_lexical(&importer_root.join(local.path()?));
-    let path = pathdiff::diff_paths(&path, normalize_lexical(project_root)).unwrap_or(path);
-    Some(aube_util::path::normalize_dep_path(
-        &LocalSource::Link(path).path_posix(),
-    ))
+    let path = local.rebase(importer_root, project_root).path()?.to_owned();
+    Some(LocalSource::Link(path).pnpm_path())
 }
 
 #[cfg(test)]

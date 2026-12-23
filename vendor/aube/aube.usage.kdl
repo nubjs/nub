@@ -322,6 +322,13 @@ Installs into the aube/pnpm global directory and links its binaries into the glo
 """#
     }
     flag "-O --save-optional" help="Add as optional dependency."
+    flag "-P --save-prod" help="Add to `dependencies`." {
+        long_help #"""
+Add to `dependencies`.
+
+That is where a new package goes anyway. A dependency the project already has stays in its section unless a flag names another one, so this moves one there from `devDependencies` or `optionalDependencies`.
+"""#
+    }
     flag --allow-build help="Pre-approve a dependency's lifecycle scripts as part of the add." var=#true conflicts=--no-save require_equals=#true {
         long_help #"""
 Pre-approve a dependency's lifecycle scripts as part of the add.
@@ -379,11 +386,11 @@ Forces the manifest specifier into a registry-style spec (`^<version>`) for this
         long_help #"""
 Save the new dependency into the workspace's default catalog.
 
-Writes `catalog:` into `package.json` and seeds/upserts the resolved range under `catalog:` in the workspace yaml. Mirrors `pnpm add --save-catalog`.
+`package.json` gets `catalog:`, and a package the catalog doesn't list yet gets an entry with the range. An entry that has the package in another range stays, and the range goes to `package.json`. Mirrors `pnpm add --save-catalog`.
 
-Workspace and aliased specs (`workspace:*`, `npm:`, `jsr:`) are never catalogized — the manifest gets the original spec and the catalog yaml is left alone. If the package is already in the target catalog, the existing entry is preserved (never overwritten); the manifest then gets `catalog:` only when the existing entry is compatible with the user's range.
+Packages of the workspace and paths stay out of catalogs.
 
-Conflicts with `--no-save`: catalog mutations write to the workspace yaml, which the `--no-save` restore path doesn't snapshot — combining the two would silently leave an orphaned catalog entry behind.
+Conflicts with `--no-save`.
 """#
         conflicts --save-catalog-name --no-save
     }
@@ -391,7 +398,7 @@ Conflicts with `--no-save`: catalog mutations write to the workspace yaml, which
         long_help #"""
 Save the new dependency into a *named* catalog.
 
-Writes the entry to `catalogs.<name>` in the workspace yaml and `catalog:<name>` into `package.json`. Same workspace/alias exclusions and `--no-save` conflict as `--save-catalog`. Mirrors `pnpm add --save-catalog-name=<name>`.
+Like `--save-catalog`, for the catalog `catalogs.<name>`: `package.json` gets `catalog:<name>`. Mirrors `pnpm add --save-catalog-name=<name>`.
 """#
         arg <NAME>
     }
@@ -475,7 +482,7 @@ One of: `info`, `low`, `moderate`, `high`, `critical`. Defaults to `audit.level`
         long_help #"""
 Fix advisories.
 
-Bare `--fix` writes package.json overrides for backwards compatibility. `--fix=update` refreshes the lockfile without writing overrides.
+Bare `--fix` writes overrides where the project's package manager reads them; `--fix=update` refreshes the lockfile without writing overrides.
 """#
         arg "[FIX]" required=#false {
             choices {
@@ -1236,7 +1243,7 @@ Leaves everything else pinned at its locked version. Unchanged specs keep their 
         long_help #"""
 Force reinstall, ignoring lockfile/state freshness.
 
-Bypasses the `node_modules/.aube-state` freshness check and re-resolves the lockfile even when nothing has drifted. Mirrors pnpm's `install --force`.
+Bypasses the `node_modules/.aube-state` freshness check and resolves again even when nothing has drifted, keeping the versions the lockfile has. Mirrors pnpm's `install --force`.
 """#
     }
     flag --global-pnpmfile help="Add a global pnpmfile that runs before the local one." {
@@ -2230,11 +2237,11 @@ Rewrites `package.json` specifiers to match the newly resolved versions (the reg
     }
     flag "-P --prod --production" help="Update only production dependencies." conflicts=--dev
     flag "-w --workspace" help="Update dependencies in the current workspace package."
-    flag --depth help="Dependency traversal depth." {
+    flag --depth help="How far below the project to update." {
         long_help #"""
-Dependency traversal depth.
+How far below the project to update.
 
-Parsed for pnpm compatibility but ignored: aube only ever refreshes direct deps (pnpm's `--depth 0` default). Setting the flag emits a one-line warning pointing at `rm aube-lock.yaml && aube install` for the `--depth Infinity` case.
+`0` updates direct dependencies alone, `1` theirs as well, and so on. The default, `Infinity`, updates the whole tree.
 """#
         arg <DEPTH>
     }

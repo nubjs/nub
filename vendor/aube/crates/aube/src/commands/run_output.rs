@@ -83,6 +83,8 @@ pub(crate) async fn run_command(
 ) -> miette::Result<std::process::ExitStatus> {
     cmd.stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    // Several packages' programs run side by side, for as long as they like.
+    nub_given_files::only(cmd.as_std_mut());
     let mut child = cmd
         .spawn()
         .into_diagnostic()
@@ -212,6 +214,20 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Like `given_files.rs` in aube-scripts, for the programs of a parallel run.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_program_does_not_get_a_pipe_that_another_thread_is_opening() {
+        nub_given_files::remember();
+        let mut ends = [0; 2];
+        // SAFETY: a plain call, given room for two.
+        assert_eq!(unsafe { libc::pipe(ends.as_mut_ptr()) }, 0);
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", &format!("[ ! -e /dev/fd/{} ]", ends[1])]);
+        let status = run_command(cmd, &OutputMode::NoPrefix).await.unwrap();
+        assert!(status.success(), "the program got nub's pipe");
+    }
 
     /// Exercise the full pipe + pump path: a child that writes a known
     /// sequence of lines to both stdout and stderr should produce a

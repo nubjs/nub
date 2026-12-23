@@ -17,10 +17,11 @@
 // ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR
 // IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
-//! Version ranges read and matched exactly as npm's `semver` package (7.x,
-//! `includePrerelease: false`) reads and matches them, strict or `loose`.
-//! npm and pnpm pick dependency versions in loose mode, which also reads
-//! `1.02.3` and `1.2.3beta`; strict mode is `semver.validRange`'s default.
+//! Version ranges read and matched exactly as npm's `semver` package (7.x)
+//! reads and matches them, strict or `loose`. npm and pnpm pick dependency
+//! versions in loose mode, which also reads `1.02.3` and `1.2.3beta`; strict
+//! mode is `semver.validRange`'s default. Prereleases follow npm's default
+//! (`includePrerelease: false`) except in [`Range::parse_for_engines`].
 //!
 //! The `node-semver` crate disagrees with npm on ranges real manifests use:
 //! it reads `<=11` as `<=11.0.0-0` where npm reads `<12.0.0-0`, it treats two
@@ -30,131 +31,27 @@
 //! version npm, pnpm and yarn would not, with no error.
 //!
 //! So this is a port of npm's own algorithm rather than a grammar of its
-//! own: the same regular expressions, the same rewrite passes in the same
-//! order, and comparators kept as a list per `||` set, every one of which
-//! must hold. Arithmetic that npm does in
-//! floating point is checked here; a result past `Number.MAX_SAFE_INTEGER`
-//! is a range npm rejects, so it is rejected, never wrapped.
+//! own: the same tokens, scanned as npm's regular expressions match them
+//! (`scan`), the same rewrite passes in the same order, and comparators kept
+//! as a list per `||` set, every one of which must hold. Arithmetic that npm
+//! does in floating point is checked here; a result past
+//! `Number.MAX_SAFE_INTEGER` is a range npm rejects, so it is rejected, never
+//! wrapped.
 
-use regex::{Captures, Regex};
 use std::cmp::Ordering;
 use std::fmt;
-use std::sync::LazyLock;
+
+mod scan;
+
+use scan::{Parts, Scan, is_js_space, words};
 
 const MAX_LENGTH: usize = 256;
 const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
-
-/// npm's `src` tokens, with `\d` spelled `[0-9]` because Rust's `\d` is
-/// Unicode-aware. npm runs the `safeRe` forms, which bound each repetition
-/// (`\d*` to 256 digits, an identifier to 250 characters) against
-/// backtracking. Loose mode keeps those bounds, because it drops a
-/// comparator it cannot read rather than rejecting the range, so a bound
-/// decides what survives. Strict mode repeats freely: Rust's engine cannot
-/// backtrack, bounded repetition multiplies its compile time, and whatever
-/// only a bound refuses in strict mode is refused anyway, by
-/// `MAX_SAFE_INTEGER` or by the 256-character limit on a version. `\s*` is
-/// always the bounded `\s?`, which runs of whitespace never reach: a range's
-/// whitespace is collapsed to single spaces first.
-struct Src {
-    numeric: &'static str,
-    numeric_loose: &'static str,
-    non_numeric: &'static str,
-    build_id: &'static str,
-}
-
-const FREE: Src = Src {
-    numeric: "0|[1-9][0-9]*",
-    numeric_loose: "[0-9]+",
-    non_numeric: "[0-9]*[a-zA-Z-][a-zA-Z0-9-]*",
-    build_id: "[a-zA-Z0-9-]+",
-};
-
-const SAFE: Src = Src {
-    numeric: "0|[1-9][0-9]{0,256}",
-    numeric_loose: "[0-9]{1,256}",
-    non_numeric: "[0-9]{0,256}[a-zA-Z-][a-zA-Z0-9-]{0,250}",
-    build_id: "[a-zA-Z0-9-]{1,250}",
-};
-
-impl Src {
-    fn main_version(&self, n: &str) -> String {
-        format!(r"({n})\.({n})\.({n})")
-    }
-
-    fn prerelease(&self) -> String {
-        let id = format!("(?:{}|{})", self.non_numeric, self.numeric);
-        format!(r"(?:-({id}(?:\.{id})*))")
-    }
-
-    fn prerelease_loose(&self) -> String {
-        let id = format!("(?:{}|{})", self.non_numeric, self.numeric_loose);
-        format!(r"(?:-?({id}(?:\.{id})*))")
-    }
-
-    fn build(&self) -> String {
-        format!(r"(?:\+({id}(?:\.{id})*))", id = self.build_id)
-    }
-
-    fn full_plain(&self) -> String {
-        format!(
-            "v?{}{}?{}?",
-            self.main_version(self.numeric),
-            self.prerelease(),
-            self.build()
-        )
-    }
-
-    fn loose_plain(&self) -> String {
-        format!(
-            r"[v=\s]*{}{}?{}?",
-            self.main_version(self.numeric_loose),
-            self.prerelease_loose(),
-            self.build()
-        )
-    }
-
-    fn xrange_plain(&self, numeric: &str, prerelease: String) -> String {
-        let id = format!(r"{numeric}|x|X|\*");
-        format!(
-            r"[v=\s]*({id})(?:\.({id})(?:\.({id})(?:{prerelease})?{}?)?)?",
-            self.build()
-        )
-    }
-}
-
-const GTLT: &str = "((?:<|>)?=?)";
-
-/// ECMAScript's `\s`, which is also the set `String.prototype.trim` strips:
-/// Rust's `\s` and `char::is_whitespace` add U+0085 and leave out U+FEFF.
-const JS_SPACE: &str = r"\t\n\x0B\x0C\r \x{A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}\x{FEFF}";
-
-fn is_js_space(c: char) -> bool {
-    matches!(
-        c,
-        '\t' | '\n' | '\x0B' | '\x0C' | '\r' | ' ' | '\u{A0}' | '\u{1680}' | '\u{2000}'
-            ..='\u{200A}'
-                | '\u{2028}'
-                | '\u{2029}'
-                | '\u{202F}'
-                | '\u{205F}'
-                | '\u{3000}'
-                | '\u{FEFF}'
-    )
-}
 
 /// JavaScript's `s.trim()`, which is how npm trims a range before reading
 /// it. Trim a spec with this, never `str::trim`, before handing it here.
 pub fn js_trim(s: &str) -> &str {
     s.trim_matches(is_js_space)
-}
-
-/// Compiles one of npm's patterns, written here with `\s` as npm writes it,
-/// with `\s` read as ECMAScript reads it.
-fn re(pattern: String) -> Regex {
-    let pattern = pattern
-        .replace(r"[v=\s]", &format!("[v={JS_SPACE}]"))
-        .replace(r"\s", &format!("[{JS_SPACE}]"));
-    Regex::new(&pattern).expect("npm semver pattern compiles")
 }
 
 /// npm's `loose` option.
@@ -163,66 +60,6 @@ enum Mode {
     Strict,
     Loose,
 }
-
-/// The regexes one mode reads with: npm's `*LOOSE` variants in loose mode,
-/// and the shared ones built from that mode's tokens.
-struct Grammar {
-    version: Regex,
-    comparator: Regex,
-    xrange: Regex,
-    tilde: Regex,
-    caret: Regex,
-    hyphen: Regex,
-    comparator_trim: Regex,
-    build: Regex,
-}
-
-impl Grammar {
-    fn new(src: &Src, mode: Mode) -> Self {
-        let strict_xrange = src.xrange_plain(src.numeric, src.prerelease());
-        let (plain, xrange) = match mode {
-            Mode::Strict => (src.full_plain(), strict_xrange.clone()),
-            Mode::Loose => (
-                src.loose_plain(),
-                src.xrange_plain(src.numeric_loose, src.prerelease_loose()),
-            ),
-        };
-        Grammar {
-            version: re(format!("^{plain}$")),
-            comparator: re(format!(r"^{GTLT}\s?({plain})$|^$")),
-            xrange: re(format!(r"^{GTLT}\s?{xrange}$")),
-            tilde: re(format!("^(?:~>?){xrange}$")),
-            caret: re(format!(r"^(?:\^){xrange}$")),
-            hyphen: re(format!(r"^\s?({xrange})\s-\s({xrange})\s?$")),
-            comparator_trim: re(format!(
-                r"(\s?){GTLT}\s?({}|{strict_xrange})",
-                src.loose_plain()
-            )),
-            build: re(src.build()),
-        }
-    }
-}
-
-static STRICT: LazyLock<Grammar> = LazyLock::new(|| Grammar::new(&FREE, Mode::Strict));
-static LOOSE: LazyLock<Grammar> = LazyLock::new(|| Grammar::new(&SAFE, Mode::Loose));
-
-impl Mode {
-    fn grammar(self) -> &'static Grammar {
-        match self {
-            Mode::Strict => &STRICT,
-            Mode::Loose => &LOOSE,
-        }
-    }
-}
-
-static TILDE_TRIM: LazyLock<Regex> = LazyLock::new(|| re(r"(\s?)(?:~>?)\s".to_string()));
-static CARET_TRIM: LazyLock<Regex> = LazyLock::new(|| re(r"(\s?)(?:\^)\s".to_string()));
-static STAR: LazyLock<Regex> = LazyLock::new(|| re(r"(<|>)?=?\s?\*".to_string()));
-static GTE0: LazyLock<Regex> = LazyLock::new(|| re(r"^\s?>=\s?0\.0\.0\s?$".to_string()));
-/// npm strips build metadata with the unbounded `src` form, globally.
-static BUILD_STRIP: LazyLock<Regex> =
-    LazyLock::new(|| re(r"(?:\+([a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*))".to_string()));
-static WHITESPACE: LazyLock<Regex> = LazyLock::new(|| re(r"\s+".to_string()));
 
 /// One dot-separated prerelease identifier. A numeric one keeps its digits
 /// without leading zeros (loose mode reads `01` as `1`, as npm does), so any
@@ -292,21 +129,37 @@ impl Version {
     }
 
     fn parse_in(version: &str, mode: Mode) -> Option<Self> {
-        if version.encode_utf16().count() > MAX_LENGTH {
+        // npm measures the text before it trims it.
+        Self::from_scan(version, Scan::new(js_trim(version), mode).version()?)
+    }
+
+    /// The version `text` was scanned as, unless npm then throws on it.
+    fn from_scan(text: &str, parts: Parts) -> Option<Self> {
+        if text.encode_utf16().count() > MAX_LENGTH {
             return None;
         }
-        let caps = mode.grammar().version.captures(js_trim(version))?;
-        let part =
-            |i: usize| -> Option<u64> { caps[i].parse().ok().filter(|n| *n <= MAX_SAFE_INTEGER) };
-        Some(Version {
-            major: part(1)?,
-            minor: part(2)?,
-            patch: part(3)?,
-            prerelease: caps
-                .get(4)
-                .map(|pr| pr.as_str().split('.').map(Identifier::parse).collect())
-                .unwrap_or_default(),
-        })
+        let part = |n: &str| n.parse().ok().filter(|n| *n <= MAX_SAFE_INTEGER);
+        Some(Version::from_parts(
+            part(parts.major)?,
+            part(parts.minor)?,
+            part(parts.patch)?,
+            parts.prerelease,
+        ))
+    }
+
+    /// A version some other parser already read: its numbers, and the dotted
+    /// text after its `-` (empty for a release).
+    pub fn from_parts(major: u64, minor: u64, patch: u64, prerelease: &str) -> Self {
+        Version {
+            major,
+            minor,
+            patch,
+            prerelease: prerelease
+                .split('.')
+                .filter(|id| !id.is_empty())
+                .map(Identifier::parse)
+                .collect(),
+        }
     }
 
     pub fn is_prerelease(&self) -> bool {
@@ -371,31 +224,30 @@ impl Op {
     }
 }
 
+struct NotAComparator;
+
 /// One comparator; `None` is npm's `ANY`, the empty comparator.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Comparator(Option<(Op, Version)>);
 
 impl Comparator {
-    fn parse(comp: &str, mode: Mode) -> Option<Self> {
-        let comp = WHITESPACE
-            .split(js_trim(comp))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let caps = mode.grammar().comparator.captures(&comp)?;
-        let Some(version) = caps.get(2) else {
-            return Some(Comparator(None));
-        };
-        let op = match caps.get(1).map_or("", |m| m.as_str()) {
+    /// `Err` for text that is no comparator, and `Ok(None)` for one holding a
+    /// version npm throws on: loose mode drops the first and rejects the range
+    /// over the second.
+    fn parse(comp: &str, mode: Mode) -> Result<Option<Self>, NotAComparator> {
+        if comp.is_empty() {
+            return Ok(Some(Comparator(None)));
+        }
+        let (op, version) = operator(comp);
+        let parts = Scan::new(version, mode).version().ok_or(NotAComparator)?;
+        let op = match op {
             "" | "=" => Op::Eq,
             ">" => Op::Gt,
             ">=" => Op::Gte,
             "<" => Op::Lt,
             _ => Op::Lte,
         };
-        Some(Comparator(Some((
-            op,
-            Version::parse_in(version.as_str(), mode)?,
-        ))))
+        Ok(Version::from_scan(version, parts).map(|version| Comparator(Some((op, version)))))
     }
 
     fn test(&self, version: &Version) -> bool {
@@ -432,26 +284,39 @@ impl fmt::Display for Comparator {
 pub struct Range {
     sets: Vec<Vec<Comparator>>,
     mode: Mode,
+    include_prerelease: bool,
 }
 
 impl Range {
     /// `None` wherever npm's `semver.validRange` returns `null`.
     pub fn parse(range: &str) -> Option<Self> {
-        Self::parse_in(range, Mode::Strict)
+        Self::parse_in(range, Mode::Strict, false)
+    }
+
+    /// `new Range(range, { includePrerelease: true })`, the reading npm and
+    /// pnpm check a running tool against `engines` with: `>=20` admits
+    /// `27.0.0-nightly`, which [`Range::parse`] leaves out.
+    pub fn parse_for_engines(range: &str) -> Option<Self> {
+        Self::parse_in(range, Mode::Strict, true)
     }
 
     /// `semver.validRange(range, { loose: true })`, the reading npm and pnpm
     /// pick dependency versions with. A comparator loose mode cannot read is
     /// dropped rather than rejected, as npm drops it.
     pub fn parse_loose(range: &str) -> Option<Self> {
-        Self::parse_in(range, Mode::Loose)
+        Self::parse_in(range, Mode::Loose, false)
     }
 
-    fn parse_in(range: &str, mode: Mode) -> Option<Self> {
-        let raw = WHITESPACE.replace_all(js_trim(range), " ");
+    fn parse_in(range: &str, mode: Mode, include_prerelease: bool) -> Option<Self> {
+        // npm collapses whitespace first, so from here on a space is ' '.
+        let raw = js_trim(range)
+            .split(is_js_space)
+            .filter(|word| !word.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
         let mut sets = raw
             .split("||")
-            .map(|set| parse_set(js_trim(set), mode))
+            .map(|set| parse_set(js_trim(set), mode, include_prerelease))
             .collect::<Option<Vec<_>>>()?;
         sets.retain(|set| !set.is_empty());
         if sets.is_empty() {
@@ -470,12 +335,22 @@ impl Range {
                 sets = vec![any];
             }
         }
-        Some(Range { sets, mode })
+        Some(Range {
+            sets,
+            mode,
+            include_prerelease,
+        })
     }
 
     /// npm's `range.test(version)`.
     pub fn satisfies(&self, version: &Version) -> bool {
-        self.sets.iter().any(|set| test_set(set, version))
+        self.sets.iter().any(|set| {
+            if self.include_prerelease {
+                set.iter().all(|c| c.test(version))
+            } else {
+                test_set(set, version)
+            }
+        })
     }
 
     /// npm's `semver.satisfies(version, range)` for a range already parsed,
@@ -503,6 +378,61 @@ pub fn satisfies(version: &str, range: &str) -> bool {
     Range::parse(range).is_some_and(|r| r.satisfies_str(version))
 }
 
+/// Whether a tool at `version` meets an `engines` range, as npm and pnpm check
+/// it: prereleases count (`>=20` admits `27.0.0-nightly`), an empty range asks
+/// for nothing, and a range npm rejects is met by no version.
+///
+/// A `version` npm can't read passes. pnpm stops the install there instead, but
+/// it is the running binary's own report (a custom Node build), which says
+/// nothing about the package.
+pub fn meets_engine(version: &str, range: &str) -> bool {
+    let Some(version) = Version::parse(version) else {
+        return true;
+    };
+    range.is_empty() || Range::parse_for_engines(range).is_some_and(|r| r.satisfies(&version))
+}
+
+/// Rewrites the alternatives of `spec` that join their comparators with commas,
+/// which only Cargo's grammar does, into npm's grammar. The comma becomes a
+/// space, and a version with no operator gains the caret Cargo gives it, since
+/// npm would read `24.0.0` as exactly that version. `None` for an alternative
+/// that is neither grammar.
+pub fn commas_to_spaces(spec: &str) -> Option<String> {
+    if !spec.contains(',') {
+        return Some(spec.to_string());
+    }
+    let alternatives: Option<Vec<String>> = spec
+        .split("||")
+        .map(|alternative| {
+            let words: Vec<&str> = alternative.split_whitespace().collect();
+            if !alternative.contains(',') {
+                return Some(words.join(" "));
+            }
+            words
+                .concat()
+                .split(',')
+                .map(|comparator| {
+                    let version = comparator.trim_start_matches(['>', '<', '=', '^', '~']);
+                    let numbers = version.split(['-', '+']).next().unwrap_or(version);
+                    if numbers.is_empty() {
+                        return None;
+                    }
+                    // A wildcard (`24.22.x`, `*`) means the same bare in both.
+                    let wildcard = numbers.split('.').any(|n| matches!(n, "*" | "x" | "X"));
+                    let caret = if version.len() == comparator.len() && !wildcard {
+                        "^"
+                    } else {
+                        ""
+                    };
+                    Some(format!("{caret}{comparator}"))
+                })
+                .collect::<Option<Vec<_>>>()
+                .map(|comparators| comparators.join(" "))
+        })
+        .collect();
+    Some(alternatives?.join(" || "))
+}
+
 fn format_set(set: &[Comparator]) -> String {
     set.iter()
         .map(|c| c.to_string())
@@ -526,29 +456,32 @@ fn test_set(set: &[Comparator], version: &Version) -> bool {
 }
 
 /// npm's `parseRange`: the rewrite passes, in npm's order, over one set.
-fn parse_set(set: &str, mode: Mode) -> Option<Vec<Comparator>> {
-    let grammar = mode.grammar();
-    let set = BUILD_STRIP.replace_all(set, "");
-    let set = match grammar.hyphen.captures(&set) {
-        Some(caps) => hyphen_replace(&caps)?,
-        None => set.into_owned(),
+fn parse_set(set: &str, mode: Mode, include_prerelease: bool) -> Option<Vec<Comparator>> {
+    // npm's `z` and `pr`: with prereleases included, a bound npm fills in with
+    // zeros starts at the lowest prerelease of that version.
+    let z = if include_prerelease { "-0" } else { "" };
+    let set = scan::strip_builds(set);
+    let set = match hyphen_range(&set, mode) {
+        Some((from, to)) => hyphen_replace(from, to, z)?,
+        None => set,
     };
-    let set = grammar
-        .comparator_trim
-        .replace_all(&set, |c: &Captures| format!("{}{}{}", &c[1], &c[2], &c[3]));
-    let set = TILDE_TRIM.replace_all(&set, "${1}~");
-    let set = CARET_TRIM.replace_all(&set, "${1}^");
+    let set = scan::trim_after_operators(&set, mode);
+    let set = scan::trim_after_tildes(&set).replace("^ ", "^");
     let rewritten = set
         .split(' ')
-        .map(|comp| parse_comparator(comp, grammar))
+        .map(|comp| parse_comparator(comp, mode, z))
         .collect::<Option<Vec<_>>>()?
         .join(" ");
-    let comparators = WHITESPACE
-        .split(&rewritten)
-        .map(|comp| GTE0.replace(js_trim(comp), "").into_owned())
-        .filter(|comp| mode == Mode::Strict || grammar.comparator.is_match(comp))
-        .map(|comp| Comparator::parse(&comp, mode))
-        .collect::<Option<Vec<_>>>()?;
+    let everything = format!(">=0.0.0{z}");
+    let mut comparators = Vec::new();
+    for comp in words(&rewritten) {
+        let comp = if comp == everything { "" } else { comp };
+        match Comparator::parse(comp, mode) {
+            Ok(comparator) => comparators.push(comparator?),
+            Err(NotAComparator) if mode == Mode::Loose => {}
+            Err(NotAComparator) => return None,
+        }
+    }
     if let Some(null) = comparators.iter().find(|c| c.is_null_set()) {
         return Some(vec![null.clone()]);
     }
@@ -564,29 +497,34 @@ fn parse_set(set: &str, mode: Mode) -> Option<Vec<Comparator>> {
     Some(unique)
 }
 
-/// npm's `parseComparator`: carets, tildes, x-ranges, then stars. `None`
-/// where npm's floating-point arithmetic would leave a part past
+/// npm's `parseComparator`: a caret, a tilde, an x-range, then stars. What the
+/// first two rewrite holds nothing for the passes after them. `None` where
+/// npm's floating-point arithmetic would leave a part past
 /// `Number.MAX_SAFE_INTEGER`, which npm then rejects.
-fn parse_comparator(comp: &str, grammar: &Grammar) -> Option<String> {
-    let comp = grammar.build.replace(comp, "");
-    let comp = each_token(js_trim(&comp), |c| replace_caret(c, &grammar.caret))?;
-    let comp = each_token(js_trim(&comp), |c| replace_tilde(c, &grammar.tilde))?;
-    let comp = WHITESPACE
-        .split(&comp)
-        .map(|c| replace_xrange(c, &grammar.xrange))
-        .collect::<Option<Vec<_>>>()?
-        .join(" ");
-    Some(STAR.replace(js_trim(&comp), "").into_owned())
+fn parse_comparator(comp: &str, mode: Mode, z: &str) -> Option<String> {
+    if let Some(rest) = comp.strip_prefix('^')
+        && let Some(range) = Scan::new(rest, mode).xrange()
+    {
+        return replace_caret(range, z);
+    }
+    if let Some(rest) = comp.strip_prefix('~')
+        && let Some(range) = Scan::new(rest.strip_prefix('>').unwrap_or(rest), mode).xrange()
+    {
+        return replace_tilde(range, z);
+    }
+    let (op, rest) = operator(comp);
+    let comp = match Scan::new(rest, mode).xrange() {
+        Some(parts) => replace_xrange(comp, op, parts, z)?,
+        None => comp.to_string(),
+    };
+    Some(scan::strip_star(&comp))
 }
 
-fn each_token(comp: &str, f: impl Fn(&str) -> Option<String>) -> Option<String> {
-    Some(
-        WHITESPACE
-            .split(comp)
-            .map(f)
-            .collect::<Option<Vec<_>>>()?
-            .join(" "),
-    )
+/// The operator npm's `GTLT` reads off the front of `comp`, and what is left.
+fn operator(comp: &str) -> (&str, &str) {
+    let rest = comp.strip_prefix(['<', '>']).unwrap_or(comp);
+    let rest = rest.strip_prefix('=').unwrap_or(rest);
+    comp.split_at(comp.len() - rest.len())
 }
 
 fn is_x(id: &str) -> bool {
@@ -602,26 +540,19 @@ fn inc(n: &str) -> Option<String> {
         .map(|n| n.to_string())
 }
 
-fn group<'a>(caps: &'a Captures, i: usize) -> &'a str {
-    caps.get(i).map_or("", |m| m.as_str())
-}
-
-fn replace_tilde(comp: &str, tilde: &Regex) -> Option<String> {
-    let Some(caps) = tilde.captures(comp) else {
-        return Some(comp.to_string());
-    };
-    let (major, minor, patch, pr) = (
-        group(&caps, 1),
-        group(&caps, 2),
-        group(&caps, 3),
-        group(&caps, 4),
-    );
+fn replace_tilde(range: Parts, z: &str) -> Option<String> {
+    let Parts {
+        major,
+        minor,
+        patch,
+        prerelease: pr,
+    } = range;
     Some(if is_x(major) {
         String::new()
     } else if is_x(minor) {
-        format!(">={major}.0.0 <{}.0.0-0", inc(major)?)
+        format!(">={major}.0.0{z} <{}.0.0-0", inc(major)?)
     } else if is_x(patch) {
-        format!(">={major}.{minor}.0 <{major}.{}.0-0", inc(minor)?)
+        format!(">={major}.{minor}.0{z} <{major}.{}.0-0", inc(minor)?)
     } else if !pr.is_empty() {
         format!(
             ">={major}.{minor}.{patch}-{pr} <{major}.{}.0-0",
@@ -632,16 +563,13 @@ fn replace_tilde(comp: &str, tilde: &Regex) -> Option<String> {
     })
 }
 
-fn replace_caret(comp: &str, caret: &Regex) -> Option<String> {
-    let Some(caps) = caret.captures(comp) else {
-        return Some(comp.to_string());
-    };
-    let (major, minor, patch, pr) = (
-        group(&caps, 1),
-        group(&caps, 2),
-        group(&caps, 3),
-        group(&caps, 4),
-    );
+fn replace_caret(range: Parts, z: &str) -> Option<String> {
+    let Parts {
+        major,
+        minor,
+        patch,
+        prerelease: pr,
+    } = range;
     let pr = if pr.is_empty() {
         String::new()
     } else {
@@ -650,12 +578,12 @@ fn replace_caret(comp: &str, caret: &Regex) -> Option<String> {
     Some(if is_x(major) {
         String::new()
     } else if is_x(minor) {
-        format!(">={major}.0.0 <{}.0.0-0", inc(major)?)
+        format!(">={major}.0.0{z} <{}.0.0-0", inc(major)?)
     } else if is_x(patch) {
         if major == "0" {
-            format!(">={major}.{minor}.0 <{major}.{}.0-0", inc(minor)?)
+            format!(">={major}.{minor}.0{z} <{major}.{}.0-0", inc(minor)?)
         } else {
-            format!(">={major}.{minor}.0 <{}.0.0-0", inc(major)?)
+            format!(">={major}.{minor}.0{z} <{}.0.0-0", inc(major)?)
         }
     } else if major == "0" {
         if minor == "0" {
@@ -671,17 +599,13 @@ fn replace_caret(comp: &str, caret: &Regex) -> Option<String> {
     })
 }
 
-fn replace_xrange(comp: &str, xrange: &Regex) -> Option<String> {
-    let comp = js_trim(comp);
-    let Some(caps) = xrange.captures(comp) else {
-        return Some(comp.to_string());
-    };
-    let (gtlt, major, minor, patch) = (
-        group(&caps, 1),
-        group(&caps, 2),
-        group(&caps, 3),
-        group(&caps, 4),
-    );
+fn replace_xrange(comp: &str, gtlt: &str, range: Parts, z: &str) -> Option<String> {
+    let Parts {
+        major,
+        minor,
+        patch,
+        ..
+    } = range;
     if (is_x(major) && !is_x(minor)) || (is_x(minor) && !patch.is_empty() && !is_x(patch)) {
         return Some(comp.to_string());
     }
@@ -704,49 +628,54 @@ fn replace_xrange(comp: &str, xrange: &Regex) -> Option<String> {
             "<=" => ("<", major.to_string(), inc(minor)?),
             _ => (gtlt, major.to_string(), minor.to_string()),
         };
-        let pr = if gtlt == "<" { "-0" } else { "" };
+        let pr = if gtlt == "<" { "-0" } else { z };
         format!("{gtlt}{major}.{minor}.0{pr}")
     } else if xm {
-        format!(">={major}.0.0 <{}.0.0-0", inc(major)?)
+        format!(">={major}.0.0{z} <{}.0.0-0", inc(major)?)
     } else if any_x {
-        format!(">={major}.{minor}.0 <{major}.{}.0-0", inc(minor)?)
+        format!(">={major}.{minor}.0{z} <{major}.{}.0-0", inc(minor)?)
     } else {
         comp.to_string()
     })
 }
 
+/// The two sides of `1.2 - 3`, each as written and as read.
+type HyphenSide<'a> = (&'a str, Parts<'a>);
+
+/// npm's `HYPHENRANGE`. Neither side can hold a ` - ` of its own.
+fn hyphen_range(set: &str, mode: Mode) -> Option<(HyphenSide<'_>, HyphenSide<'_>)> {
+    let set = set.strip_prefix(' ').unwrap_or(set);
+    let (from, to) = set.strip_suffix(' ').unwrap_or(set).split_once(" - ")?;
+    let side = |text| Some((text, Scan::new(text, mode).xrange()?));
+    Some((side(from)?, side(to)?))
+}
+
 /// npm's `hyphenReplace`: `1.2 - 3` → `>=1.2.0 <4.0.0-0`.
-fn hyphen_replace(caps: &Captures) -> Option<String> {
-    let (from, f_major, f_minor, f_patch) = (
-        group(caps, 1),
-        group(caps, 2),
-        group(caps, 3),
-        group(caps, 4),
-    );
-    let (to, t_major, t_minor, t_patch, t_pr) = (
-        group(caps, 7),
-        group(caps, 8),
-        group(caps, 9),
-        group(caps, 10),
-        group(caps, 11),
-    );
-    let from = if is_x(f_major) {
+fn hyphen_replace((from, low): HyphenSide, (to, high): HyphenSide, z: &str) -> Option<String> {
+    let from = if is_x(low.major) {
         String::new()
-    } else if is_x(f_minor) {
-        format!(">={f_major}.0.0")
-    } else if is_x(f_patch) {
-        format!(">={f_major}.{f_minor}.0")
-    } else {
+    } else if is_x(low.minor) {
+        format!(">={}.0.0{z}", low.major)
+    } else if is_x(low.patch) {
+        format!(">={}.{}.0{z}", low.major, low.minor)
+    } else if !low.prerelease.is_empty() {
         format!(">={from}")
+    } else {
+        format!(">={from}{z}")
     };
-    let to = if is_x(t_major) {
+    let to = if is_x(high.major) {
         String::new()
-    } else if is_x(t_minor) {
-        format!("<{}.0.0-0", inc(t_major)?)
-    } else if is_x(t_patch) {
-        format!("<{t_major}.{}.0-0", inc(t_minor)?)
-    } else if !t_pr.is_empty() {
-        format!("<={t_major}.{t_minor}.{t_patch}-{t_pr}")
+    } else if is_x(high.minor) {
+        format!("<{}.0.0-0", inc(high.major)?)
+    } else if is_x(high.patch) {
+        format!("<{}.{}.0-0", high.major, inc(high.minor)?)
+    } else if !high.prerelease.is_empty() {
+        format!(
+            "<={}.{}.{}-{}",
+            high.major, high.minor, high.patch, high.prerelease
+        )
+    } else if !z.is_empty() {
+        format!("<{}.{}.{}-0", high.major, high.minor, inc(high.patch)?)
     } else {
         format!("<={to}")
     };
@@ -872,6 +801,7 @@ impl Range {
         Range {
             sets,
             mode: self.mode,
+            include_prerelease: self.include_prerelease,
         }
     }
 

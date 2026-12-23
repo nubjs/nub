@@ -49,10 +49,6 @@ PATH_CALL='join\(|push\(|prefix\(|with_file_name\(|set_file_name\(|create_dir|Pa
 #   argv.rs          — `args[0]` for aube's own CLI parse; an argument, not a
 #                      path. Scoped to the `args[0]` assignment rather than the
 #                      whole file, so an unrelated literal there is still caught.
-#   patch.rs         — the engine's fallback edit dir. Unreachable under nub:
-#                      `install_family.rs::run_patch` always injects `edit_dir`
-#                      (`get_or_insert_with(nub_patch_edit_parent)`) before
-#                      calling the engine, so `default_edit_parent` never runs.
 #   self_install.rs  — the mise TOOL NAME being looked up ("where did mise
 #                      install aube"), not a path nub composes. Self-update is
 #                      off under the nub profile besides.
@@ -87,7 +83,6 @@ is_allowed() {
     vendor/aube/crates/aube/src/state.rs:*temp_dir*join*\"aube\"*) return 0 ;;
     vendor/aube/crates/aube/src/commands/unlink.rs:*OsString::from*\".aube\"*) return 0 ;;
     vendor/aube/crates/aube/src/argv.rs:*args\[0\]*) return 0 ;;
-    vendor/aube/crates/aube/src/commands/patch.rs:*aube-patch-*) return 0 ;;
     vendor/aube/crates/aube-runtime/src/self_install.rs:*mise_tool_installs_dir*) return 0 ;;
     vendor/aube/crates/aube-scripts/src/lib.rs:*aube-test-grandchild*) return 0 ;;
     vendor/aube/crates/aube-scripts/src/lib.rs:*aube-unshare-test-*) return 0 ;;

@@ -272,7 +272,7 @@ fn collect_chains(
             continue;
         }
         for root in roots {
-            if !filter.keeps(root.dep_type) {
+            if !filter.keeps(graph, importer, root) {
                 continue;
             }
             let mut stack: Vec<Frame> = Vec::new();
@@ -313,7 +313,7 @@ fn walk(
     }
     stack.push(Frame {
         name: pkg.name.clone(),
-        version: pkg.version.clone(),
+        version: pkg.version_label(importer).into_owned(),
         dep_path: dep_path.to_string(),
     });
 
@@ -427,10 +427,8 @@ fn print_parseable(chains: &[Chain], long: bool) {
         parts.push(dep_type_label(chain.dep_type).to_string());
         for frame in &chain.frames {
             if long {
-                parts.push(format!(
-                    "{}@{}|{}",
-                    frame.name, frame.version, frame.dep_path
-                ));
+                let dep_path = aube_lockfile::locked_key(&frame.dep_path);
+                parts.push(format!("{}@{}|{dep_path}", frame.name, frame.version));
             } else {
                 parts.push(format!("{}@{}", frame.name, frame.version));
             }
@@ -454,7 +452,8 @@ fn print_json(chains: &[Chain], long: bool) {
                     obj.insert("name".into(), frame.name.clone().into());
                     obj.insert("version".into(), frame.version.clone().into());
                     if long {
-                        obj.insert("depPath".into(), frame.dep_path.clone().into());
+                        let dep_path = aube_lockfile::locked_key(&frame.dep_path);
+                        obj.insert("depPath".into(), dep_path.into());
                     }
                     serde_json::Value::Object(obj)
                 })

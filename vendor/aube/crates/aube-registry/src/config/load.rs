@@ -1,24 +1,21 @@
+use aube_util::env::PnpmConfigRoots;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use super::apply::inherited_npmrc_value;
 use super::env::{bun_env_entries_from, bun_env_entries_from_std, npm_config_env_entries_from};
 use super::npmrc::{parse_npmrc, parse_npmrc_untrusted};
+use super::replace_host::ReplaceRegistryHost;
 use super::types::{NpmConfig, NpmrcSource};
 use super::yarnrc;
+use aube_settings::Heir;
 
-/// Whether the loader reads pnpm's global `~/.config/pnpm/auth.ini`
-/// (`<XDG_CONFIG_HOME>/pnpm/auth.ini`). Sourced from the engine context's
-/// `read_pnpm_global_config` posture; defaults to `true` (upstream behavior:
-/// the file is read on every load and its auth tokens merged into the
-/// user-scope config).
-///
-/// This is a global / user-scope pnpm-named file, so it is gated by
-/// `read_pnpm_global_config` — NOT by the project-derived
-/// `read_branded_pnpm_config`. The two postures are separate because these
-/// files are loaded by different readers; an embedder may still derive both
-/// from project identity. Nub enables this one only under a provable
-/// pnpm-v11+ incumbent. The `.npmrc` / `npmrcAuthFile` sources are unaffected;
-/// only the pnpm-named `auth.ini` is gated.
-fn pnpm_auth_ini_enabled() -> bool {
+/// Whether pnpm's global `auth.ini` and `config.yaml` are read, both in
+/// [`PnpmConfigRoots::dir`]. They are user-scope files, so the gate is
+/// `read_pnpm_global_config` and not the project's `read_branded_pnpm_config`;
+/// Nub opens it only under a provable pnpm 11 or later. The `.npmrc` and
+/// `npmrcAuthFile` sources are unaffected.
+fn reads_pnpm_global_config() -> bool {
     aube_util::engine_context().read_pnpm_global_config
 }
 
@@ -121,12 +118,29 @@ impl NpmConfig {
     pub(crate) fn load_with_env(project_dir: &Path, env: &[(String, String)]) -> Self {
         let mut config = Self {
             registry: "https://registry.npmjs.org/".to_string(),
+            replace_registry_host: if aube_util::engine_context().replaces_registry_host {
+                ReplaceRegistryHost::parse("npmjs")
+            } else {
+                ReplaceRegistryHost::Never
+            },
             ..Default::default()
         };
         // Feed tagged entries so `apply_tagged` can reject
         // high-privilege settings sourced from untrusted locations.
-        let xdg = aube_util::env::xdg_config_home();
-        let local_app_data = aube_util::env::local_app_data();
+        config.apply_tagged(Self::tagged_entries(project_dir, env));
+        // Env vars fill in any proxy fields the .npmrc didn't set.
+        // npm/pnpm/curl all check both the upper- and lowercase forms.
+        config.apply_proxy_env();
+        config.apply_builtin_scoped_defaults();
+        config
+    }
+
+    /// Everything [`Self::load_with_env`] applies, lowest precedence first.
+    fn tagged_entries(
+        project_dir: &Path,
+        env: &[(String, String)],
+    ) -> Vec<(NpmrcSource, String, String)> {
+        let auth_ini = pnpm_auth_ini(&PnpmConfigRoots::from_env());
         let home = home_dir();
         // `NPM_CONFIG_USERCONFIG` / `npm_config_userconfig` move the
         // user-level `.npmrc` off the default `$HOME/.npmrc`. npm and
@@ -142,13 +156,18 @@ impl NpmConfig {
         });
         let tagged = load_npmrc_entries_tagged_with_globals(
             home.as_deref(),
-            xdg.as_deref(),
-            local_app_data.as_deref(),
+            auth_ini.as_deref(),
             project_dir,
             user_rc_override.as_deref(),
             &global_paths,
         );
         let mut tagged = merge_yarnrc_tagged_entries(tagged, home.as_deref(), project_dir);
+        // In pnpm both yamls beat every `.npmrc`. Only the user's own one expands
+        // `${VAR}`: the other is committed, as a project's `.npmrc` is.
+        let global_yaml = yaml_entries(&load_global_config_yaml()).into_iter();
+        tagged.extend(global_yaml.map(|(k, v)| (NpmrcSource::PnpmConfigYaml, k, v)));
+        let workspace_yaml = from_workspace_yaml(project_dir, yaml_entries).into_iter();
+        tagged.extend(workspace_yaml.map(|(k, v)| (NpmrcSource::WorkspaceYaml, k, v)));
         if aube_util::engine_context().read_yarn_config {
             tagged.extend(
                 yarnrc::yarn_env_entries_from(env)
@@ -174,13 +193,249 @@ impl NpmConfig {
                     .map(|(k, v)| (NpmrcSource::Env, k, v)),
             );
         }
-        config.apply_tagged(tagged);
-        // Env vars fill in any proxy fields the .npmrc didn't set.
-        // npm/pnpm/curl all check both the upper- and lowercase forms.
-        config.apply_proxy_env();
-        config.apply_builtin_scoped_defaults();
-        config
+        tagged
     }
+
+    /// Where a login for `registry` is read from, or one for `scope` there: the files, and
+    /// "the environment". Each source goes through the reader by itself, so this names
+    /// whatever a request would send.
+    pub fn login_places(project_dir: &Path, registry: &str, scope: Option<&str>) -> Vec<String> {
+        let env = aube_util::env::utf8_vars();
+        let tagged = Self::tagged_entries(project_dir, &env);
+        let has_login = |entries: Vec<(NpmrcSource, String, String)>| {
+            let mut config = Self::default();
+            // What the reader warns about here, it said when the command loaded its config.
+            tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::new(), || {
+                config.apply_tagged(entries);
+            });
+            config.has_login(registry, scope)
+        };
+        let mut places = Vec::new();
+        for same_source in tagged.chunk_by(|a, b| a.0 == b.0) {
+            if !has_login(same_source.to_vec()) {
+                continue;
+            }
+            let source = same_source[0].0;
+            let mut files = match source_place(source, project_dir, &env, &tagged) {
+                Place::Files(files) => files,
+                Place::Named(name) => {
+                    places.push(name.to_string());
+                    continue;
+                }
+            };
+            if files.len() > 1 {
+                files.retain(|path| {
+                    let entries = read_npmrc_like(source, path).into_iter();
+                    has_login(entries.map(|(k, v)| (source, k, v)).collect())
+                });
+            }
+            places.extend(files.iter().map(|path| path.display().to_string()));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        places.retain(|place| seen.insert(place.clone()));
+        places
+    }
+}
+
+/// Where an [`NpmrcSource`] stands: the files it can be, or a name for what is none the
+/// engine reads itself.
+enum Place {
+    Files(Vec<PathBuf>),
+    Named(&'static str),
+}
+
+fn source_place(
+    source: NpmrcSource,
+    project_dir: &Path,
+    env: &[(String, String)],
+    tagged: &[(NpmrcSource, String, String)],
+) -> Place {
+    let home = home_dir();
+    let home = home.as_deref();
+    let global_paths =
+        || resolve_global_npmrc_paths(|name| Some(env.iter().find(|(k, _)| k == name)?.1.clone()));
+    let pnpm_roots = PnpmConfigRoots::from_env();
+    let one = |file: Option<PathBuf>| Place::Files(file.into_iter().collect());
+    match source {
+        NpmrcSource::Builtin => one(global_paths().builtin),
+        NpmrcSource::Global => one(global_paths().global),
+        NpmrcSource::User => {
+            let npmrc = userconfig_override_from_env(env, home);
+            let npmrc = npmrc.or_else(|| Some(home?.join(".npmrc")));
+            let yarnrcs = yarnrc::user_yarnrc_paths(home);
+            Place::Files(npmrc.into_iter().chain(yarnrcs).collect())
+        }
+        NpmrcSource::PnpmAuth => one(pnpm_auth_ini(&pnpm_roots)),
+        NpmrcSource::PnpmConfigYaml => one(pnpm_roots.dir().map(|dir| dir.join("config.yaml"))),
+        NpmrcSource::Project => {
+            let around = aube_manifest::workspace::enclosing_workspaces(project_dir);
+            let npmrcs = around.into_iter().rev();
+            let npmrcs = npmrcs.chain(project_npmrc_dirs(project_dir));
+            let npmrcs = npmrcs.map(|dir| dir.join(".npmrc"));
+            let yarnrcs = yarnrc::project_yarnrc_paths(home, project_dir);
+            Place::Files(npmrcs.chain(yarnrcs).collect())
+        }
+        NpmrcSource::UserSynthetic => Place::Named(".bunfig.toml"),
+        NpmrcSource::ProjectSynthetic => Place::Named("bunfig.toml"),
+        NpmrcSource::WorkspaceYaml => {
+            let root = aube_manifest::workspace::find_workspace_yaml_root(project_dir);
+            let root = root.as_deref().unwrap_or(project_dir);
+            one(aube_manifest::workspace::workspace_yaml_existing(root))
+        }
+        NpmrcSource::UserNpmrcAuthFile | NpmrcSource::ProjectNpmrcAuthFile => {
+            let file = resolve_npmrc_auth_file_tagged(home, project_dir, tagged);
+            one(file.map(|(path, _)| path))
+        }
+        NpmrcSource::Env => Place::Named("the environment"),
+    }
+}
+
+fn read_npmrc_like(source: NpmrcSource, path: &Path) -> Vec<(String, String)> {
+    let npmrc = if source.is_project_controlled() {
+        parse_npmrc_untrusted
+    } else {
+        parse_npmrc
+    };
+    yarnrc::entries_if_yarnrc(path).unwrap_or_else(|| npmrc(path).unwrap_or_default())
+}
+
+/// What the workspace yaml, or pnpm's global `config.yaml`, says to the registry
+/// client, spelled as `.npmrc` spells it. pnpm takes no certificate from either.
+fn yaml_entries(raw: &BTreeMap<String, yaml_serde::Value>) -> Vec<(String, String)> {
+    let mut entries = yaml_registries(raw);
+    for key in [
+        "httpsProxy",
+        "httpProxy",
+        "proxy",
+        "noProxy",
+        "noproxy",
+        "strictSsl",
+        "localAddress",
+        "maxSockets",
+        "maxsockets",
+    ] {
+        let value = match raw.get(key) {
+            Some(yaml_serde::Value::String(value)) => value.clone(),
+            Some(yaml_serde::Value::Number(value)) => value.to_string(),
+            Some(yaml_serde::Value::Bool(value)) => value.to_string(),
+            _ => continue,
+        };
+        let key = if key == "maxSockets" {
+            "maxsockets"
+        } else {
+            key
+        };
+        entries.push((key.to_string(), value));
+    }
+    entries
+}
+
+/// The registries the workspace yaml gives the project at `project_dir`, under
+/// the `.npmrc` keys that name them: `registry` and `@scope:registry`.
+pub fn workspace_yaml_registries(project_dir: &Path) -> Vec<(String, String)> {
+    from_workspace_yaml(project_dir, yaml_registries)
+}
+
+/// pnpm's global `config.yaml`, which has the keys of a `pnpm-workspace.yaml`, with its
+/// `${VAR}`s expanded. Empty where the engine context leaves pnpm's global files alone,
+/// and where the file can't be read: it must never fail a command.
+pub fn load_global_config_yaml() -> BTreeMap<String, yaml_serde::Value> {
+    let read = || {
+        let dir = PnpmConfigRoots::from_env().dir()?;
+        let path = dir.join("config.yaml");
+        let content = std::fs::read_to_string(&path).ok()?;
+        aube_manifest::parse_yaml(&path, content).ok()
+    };
+    match reads_pnpm_global_config() {
+        true => expand_yaml(read().unwrap_or_default()),
+        false => BTreeMap::new(),
+    }
+}
+
+/// `settings` with `${VAR}` expanded where pnpm does it: in each setting that is a
+/// string and in the URLs of the registries, which pnpm 12's `<url>: { scopes: [] }`
+/// has as keys. pnpm stops at an unset variable. It stays as written here, so a request
+/// to such a registry fails instead of going to another one.
+fn expand_yaml(
+    settings: BTreeMap<String, yaml_serde::Value>,
+) -> BTreeMap<String, yaml_serde::Value> {
+    use yaml_serde::Value;
+    let expand = |value: Value| match value {
+        Value::String(text) => Value::String(aube_npmrc::expand(
+            &text,
+            aube_npmrc::Env::Pnpm11Yaml,
+            |name| std::env::var(name).ok(),
+        )),
+        value => value,
+    };
+    let settings = settings.into_iter().map(|(key, value)| match value {
+        Value::Mapping(urls) if matches!(key.as_str(), "registries" | "namedRegistries") => {
+            let urls = urls.into_iter().map(|(key, value)| match value {
+                Value::String(_) => (key, expand(value)),
+                declaration => (expand(key), declaration),
+            });
+            (key, Value::Mapping(urls.collect()))
+        }
+        value => (key, expand(value)),
+    });
+    settings.collect()
+}
+
+/// What `entries` takes from the workspace yaml that answers for `project_dir`, the last
+/// one for a key the strongest. Where a workspace doesn't list the project, its yaml
+/// gives entries too, beneath any of the project's own.
+fn from_workspace_yaml(
+    project_dir: &Path,
+    entries: impl Fn(&BTreeMap<String, yaml_serde::Value>) -> Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    let root = aube_manifest::workspace::find_workspace_yaml_root(project_dir);
+    let root = root.as_deref().unwrap_or(project_dir);
+    let [own, inherited] = aube_manifest::workspace::load_raw_by_origin(root).unwrap_or_default();
+    let mut all = beneath_own_npmrc(entries(&inherited), project_dir);
+    all.extend(entries(&own));
+    all
+}
+
+/// The registries a workspace yaml or pnpm's global `config.yaml` names, under the
+/// `.npmrc` keys for them: `registry` and `@scope:registry`.
+pub fn yaml_registries(raw: &BTreeMap<String, yaml_serde::Value>) -> Vec<(String, String)> {
+    let mut entries = Vec::new();
+    // pnpm 10 takes the default registry from `registries` alone.
+    if aube_util::engine_context().npmrc_settings_allowlist
+        && let Some(url) = raw.get("registry").and_then(|url| url.as_str())
+    {
+        entries.push(("registry".to_string(), url.to_string()));
+    }
+    // `<scope>: <url>`, or pnpm 12's `<url>: { scopes: [<scope>] }`.
+    if let Some(yaml_serde::Value::Mapping(registries)) = raw.get("registries") {
+        let registry_key = |scope: &str| match scope {
+            "default" | "@" => "registry".to_string(),
+            scope => format!("{scope}:registry"),
+        };
+        for (key, value) in registries {
+            let Some(key) = key.as_str() else { continue };
+            if let Some(url) = value.as_str() {
+                entries.push((registry_key(key), url.to_string()));
+            }
+            let scopes = value.get("scopes").and_then(|scopes| scopes.as_sequence());
+            for scope in scopes.into_iter().flatten().filter_map(|s| s.as_str()) {
+                entries.push((registry_key(scope), key.to_string()));
+            }
+        }
+    }
+    entries
+}
+
+/// `entries` without what the `.npmrc` of the project at `project_dir` sets itself. They
+/// come from a file that ranks above every `.npmrc`, but it is the workspace's, and the
+/// project stands alone inside it: there its own file is the nearer one.
+pub fn beneath_own_npmrc(
+    mut entries: Vec<(String, String)>,
+    project_dir: &Path,
+) -> Vec<(String, String)> {
+    let own = parse_npmrc_untrusted(&project_dir.join(".npmrc")).unwrap_or_default();
+    entries.retain(|(key, _)| own.iter().all(|(set, _)| set != key));
+    entries
 }
 
 /// Scope-split view of [`load_npmrc_entries`]. Returns user-scope
@@ -202,16 +457,14 @@ pub fn load_npmrc_entries_split(project_dir: &Path) -> SplitNpmrcEntries {
     {
         return hit.clone();
     }
-    let xdg = aube_util::env::xdg_config_home();
-    let local_app_data = aube_util::env::local_app_data();
+    let auth_ini = pnpm_auth_ini(&PnpmConfigRoots::from_env());
     let home = home_dir();
     let user_rc_override =
         userconfig_env_value().and_then(|raw| expand_userconfig_path(&raw, home.as_deref()));
     let global_paths = resolve_global_npmrc_paths_from_std_env();
     let tagged = load_npmrc_entries_tagged_with_globals(
         home.as_deref(),
-        xdg.as_deref(),
-        local_app_data.as_deref(),
+        auth_ini.as_deref(),
         project_dir,
         user_rc_override.as_deref(),
         &global_paths,
@@ -252,9 +505,11 @@ pub fn load_npmrc_entries_split(project_dir: &Path) -> SplitNpmrcEntries {
             NpmrcSource::Project
             | NpmrcSource::ProjectSynthetic
             | NpmrcSource::ProjectNpmrcAuthFile => split.project.push((k, v)),
-            // Env-derived entries (npm_config_*) aren't loaded by the
+            // Entries from the environment and the yamls aren't loaded by the
             // tagged file walker, so this arm is unreachable here.
-            NpmrcSource::Env => continue,
+            NpmrcSource::Env | NpmrcSource::PnpmConfigYaml | NpmrcSource::WorkspaceYaml => {
+                continue;
+            }
         }
     }
     split.project.extend(yarn_env);
@@ -283,16 +538,14 @@ pub struct SplitNpmrcEntries {
 /// [`load_npmrc_entries_split`]: scoped config commands must not touch
 /// project files that can block or be attacker-controlled.
 pub fn load_user_npmrc_entries(project_dir: &Path) -> Vec<(String, String)> {
-    let xdg = aube_util::env::xdg_config_home();
-    let local_app_data = aube_util::env::local_app_data();
+    let auth_ini = pnpm_auth_ini(&PnpmConfigRoots::from_env());
     let home = home_dir();
     let user_rc_override =
         userconfig_env_value().and_then(|raw| expand_userconfig_path(&raw, home.as_deref()));
     let global_paths = resolve_global_npmrc_paths_from_std_env();
     let mut tagged = load_user_npmrc_entries_tagged(
         home.as_deref(),
-        xdg.as_deref(),
-        local_app_data.as_deref(),
+        auth_ini.as_deref(),
         project_dir,
         user_rc_override.as_deref(),
         &global_paths,
@@ -367,14 +620,10 @@ pub fn load_npmrc_entries(project_dir: &Path) -> Vec<(String, String)> {
     {
         return hit.clone();
     }
-    // Read `XDG_CONFIG_HOME` only on the public entry point so that
-    // `pnpm` and `aube` agree on where `~/.config/pnpm/auth.ini`
-    // resolves when the user has a non-default XDG layout. The env
-    // read is confined here — the `_with_home` helper keeps taking an
-    // explicit override so tests don't inherit the developer's real
-    // `XDG_CONFIG_HOME` and pick up whatever auth tokens live there.
-    let xdg = aube_util::env::xdg_config_home();
-    let local_app_data = aube_util::env::local_app_data();
+    // Read the environment only on the public entry points: the
+    // `_with_home` helper takes the roots, so that no test picks up the
+    // auth tokens in the developer's real pnpm config.
+    let auth_ini = pnpm_auth_ini(&PnpmConfigRoots::from_env());
     let home = home_dir();
     // `*_CONFIG_USERCONFIG` relocates the user-level `.npmrc` (XDG
     // layouts, `~/.config/npm/npmrc`, etc.). Read directly rather than
@@ -388,8 +637,7 @@ pub fn load_npmrc_entries(project_dir: &Path) -> Vec<(String, String)> {
     let global_paths = resolve_global_npmrc_paths_from_std_env();
     let tagged = load_npmrc_entries_tagged_with_globals(
         home.as_deref(),
-        xdg.as_deref(),
-        local_app_data.as_deref(),
+        auth_ini.as_deref(),
         project_dir,
         user_rc_override.as_deref(),
         &global_paths,
@@ -436,6 +684,7 @@ struct NpmrcCacheKey {
     synthetic_project_npmrc_entries: Vec<(String, String)>,
     yarn_env_entries: Vec<(String, String)>,
     bun_env_entries: Vec<(String, String)>,
+    pnpm_auth_ini: Option<PathBuf>,
 }
 
 fn npmrc_cache_key(project_dir: &Path) -> NpmrcCacheKey {
@@ -460,10 +709,11 @@ fn npmrc_cache_key(project_dir: &Path) -> NpmrcCacheKey {
         workspace_npmrc: ctx.workspace_npmrc,
         synthetic_npmrc_wins: ctx.synthetic_npmrc_wins,
         read_yarn_config: ctx.read_yarn_config,
-        synthetic_user_npmrc_entries: ctx.synthetic_user_npmrc_entries,
-        synthetic_project_npmrc_entries: ctx.synthetic_project_npmrc_entries,
+        synthetic_user_npmrc_entries: ctx.synthetic_user_npmrc_entries.clone(),
+        synthetic_project_npmrc_entries: ctx.synthetic_project_npmrc_entries.clone(),
         yarn_env_entries,
         bun_env_entries,
+        pnpm_auth_ini: pnpm_auth_ini(&PnpmConfigRoots::from_env()),
     }
 }
 
@@ -502,11 +752,7 @@ pub(super) fn load_npmrc_entries_tagged_with_home(
 ) -> Vec<(NpmrcSource, String, String)> {
     load_npmrc_entries_tagged_with_globals(
         home,
-        xdg_config_home,
-        // Derived, not a parameter: isolation is the whole point of this
-        // shim, so no fixture should be able to forget to pass it and
-        // silently read the developer's real `%LOCALAPPDATA%` (nub#605).
-        home.map(test_local_app_data).as_deref(),
+        pnpm_auth_ini(&test_pnpm_config_roots(home, xdg_config_home)).as_deref(),
         project_dir,
         user_rc_override,
         &GlobalNpmrcPaths::default(),
@@ -523,8 +769,7 @@ pub(super) fn load_npmrc_entries_tagged_with_home(
 /// the project `.npmrc` (and a project-pointed auth file) is untrusted.
 pub(super) fn load_npmrc_entries_tagged_with_globals(
     home: Option<&Path>,
-    xdg_config_home: Option<&Path>,
-    local_app_data: Option<&Path>,
+    pnpm_auth_ini: Option<&Path>,
     project_dir: &Path,
     user_rc_override: Option<&Path>,
     global_paths: &GlobalNpmrcPaths,
@@ -572,10 +817,9 @@ pub(super) fn load_npmrc_entries_tagged_with_globals(
     {
         out.extend(entries.into_iter().map(|(k, v)| (NpmrcSource::User, k, v)));
     }
-    if pnpm_auth_ini_enabled()
-        && let Some(auth_ini) = pnpm_global_auth_ini_path(home, xdg_config_home, local_app_data)
+    if let Some(auth_ini) = pnpm_auth_ini
         && auth_ini.exists()
-        && let Ok(entries) = parse_npmrc(&auth_ini)
+        && let Ok(entries) = parse_npmrc(auth_ini)
     {
         out.extend(
             entries
@@ -640,8 +884,7 @@ fn is_release_age(key: &str) -> bool {
 
 fn load_user_npmrc_entries_tagged(
     home: Option<&Path>,
-    xdg_config_home: Option<&Path>,
-    local_app_data: Option<&Path>,
+    pnpm_auth_ini: Option<&Path>,
     project_dir: &Path,
     user_rc_override: Option<&Path>,
     global_paths: &GlobalNpmrcPaths,
@@ -677,10 +920,9 @@ fn load_user_npmrc_entries_tagged(
     {
         out.extend(entries.into_iter().map(|(k, v)| (NpmrcSource::User, k, v)));
     }
-    if pnpm_auth_ini_enabled()
-        && let Some(auth_ini) = pnpm_global_auth_ini_path(home, xdg_config_home, local_app_data)
+    if let Some(auth_ini) = pnpm_auth_ini
         && auth_ini.exists()
-        && let Ok(entries) = parse_npmrc(&auth_ini)
+        && let Ok(entries) = parse_npmrc(auth_ini)
     {
         out.extend(
             entries
@@ -744,6 +986,9 @@ fn load_project_npmrc_entries_tagged(
 /// (no recorded invocation dir, and a process cwd elsewhere) gets the target
 /// itself as the invoking package, the way `pnpm -C <dir>` makes `<dir>` the
 /// local prefix. Outside a workspace this is just `project_dir`.
+///
+/// [`read_project_npmrc_layers`] puts an enclosing workspace's safeguards beneath
+/// these.
 fn project_npmrc_dirs(project_dir: &Path) -> Vec<PathBuf> {
     let Some(root) = aube_manifest::workspace::find_workspace_root(project_dir) else {
         return vec![project_dir.to_path_buf()];
@@ -794,9 +1039,15 @@ fn package_dir_below_root(dir: &Path, root: &Path) -> Option<PathBuf> {
 /// skipping one that is the user rc itself. A relative `npmrc-auth-file` in a
 /// file outside `project_dir` is anchored to that file's directory here, since
 /// the shared resolver anchors relative paths to `project_dir`.
+///
+/// A project alone inside a workspace that doesn't list it takes the registries and
+/// safeguards of the workspace's file beneath its own. No package manager does. All of
+/// them would ask the public registry for a private name there.
 fn read_project_npmrc_layers(project_dir: &Path, user_rc: Option<&Path>) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    for dir in project_npmrc_dirs(project_dir) {
+    let enclosing = aube_manifest::workspace::enclosing_workspaces(project_dir);
+    let own = project_npmrc_dirs(project_dir);
+    for dir in enclosing.iter().rev().chain(&own) {
         let rc = dir.join(".npmrc");
         if !rc.exists() || is_same_npmrc_file(&rc, user_rc) {
             continue;
@@ -805,17 +1056,17 @@ fn read_project_npmrc_layers(project_dir: &Path, user_rc: Option<&Path>) -> Vec<
             continue;
         };
         let anchor_auth_file = dir != project_dir;
-        out.extend(entries.into_iter().map(|(k, v)| {
-            if anchor_auth_file
-                && matches!(k.as_str(), "npmrcAuthFile" | "npmrc-auth-file")
-                && !v.starts_with('~')
-                && Path::new(&v).is_relative()
-            {
-                let anchored = dir.join(&v).to_string_lossy().into_owned();
-                (k, anchored)
-            } else {
-                (k, v)
+        out.extend(entries.into_iter().filter_map(|(k, v)| {
+            if matches!(k.as_str(), "npmrcAuthFile" | "npmrc-auth-file") {
+                let anchor = anchor_auth_file && !v.starts_with('~') && Path::new(&v).is_relative();
+                let path = anchor.then(|| dir.join(&v).to_string_lossy().into_owned());
+                return Some((k, path.unwrap_or(v)));
             }
+            let v = match enclosing.contains(dir) {
+                true => inherited_npmrc_value(Heir::Enclosed, &k, v, dir)?,
+                false => v,
+            };
+            Some((k, v))
         }));
     }
     out
@@ -1131,45 +1382,30 @@ fn resolve_global_npmrc_paths_from_std_env() -> GlobalNpmrcPaths {
     resolve_global_npmrc_paths(|name| std::env::var(name).ok())
 }
 
-/// Resolve the path to pnpm's global auth file: `<configDir>/auth.ini`,
-/// where `configDir` is pnpm's per-OS config directory
-/// ([`aube_util::env::pnpm_config_dir_with`]). When `xdg_config_home` is
-/// supplied (production reads it from `$XDG_CONFIG_HOME` in
-/// [`load_npmrc_entries`]; tests inject an override or `None`) the file
-/// lives at `<xdg>/pnpm/auth.ini` on every OS; otherwise it follows the
-/// platform default — macOS `~/Library/Preferences/pnpm`, Windows
-/// `<local_app_data>\pnpm\config`, Linux `~/.config/pnpm`. A flat
-/// `~/.config/pnpm` is correct only on Linux, so the previous
-/// home-joined fallback read the wrong location on a stock macOS or
-/// Windows box and silently missed the user's `auth.ini` there.
-///
-/// `local_app_data` is the Windows root, injected for the same reason
-/// `home` is: production reads `%LOCALAPPDATA%`, tests pin a tempdir. It
-/// is inert on every other platform.
-///
-/// `None` means no config dir resolves at all — no XDG root, no home, and
-/// (on Windows) no local-app-data root — so there is no `auth.ini` to
-/// read. Guarding on the config dir rather than on `home` is what keeps
-/// this matching pnpm, whose Windows branch reads `%LOCALAPPDATA%`
-/// without consulting a home directory at all.
-fn pnpm_global_auth_ini_path(
-    home: Option<&Path>,
-    xdg_config_home: Option<&Path>,
-    local_app_data: Option<&Path>,
-) -> Option<PathBuf> {
-    aube_util::env::pnpm_config_dir_with(home, xdg_config_home, local_app_data)
-        .map(|dir| dir.join("auth.ini"))
+/// pnpm's global auth file, `<configDir>/auth.ini`, for [`PnpmConfigRoots`], or
+/// `None` where the engine context leaves it alone or there is no config
+/// directory. The roots decide and not a home: pnpm finds the file on a machine
+/// without one.
+fn pnpm_auth_ini(roots: &PnpmConfigRoots) -> Option<PathBuf> {
+    let dir = roots.dir().filter(|_| reads_pnpm_global_config());
+    dir.map(|dir| dir.join("auth.ini"))
 }
 
-/// The `%LOCALAPPDATA%`-equivalent root the `*_with_home` test loaders
-/// pin under an injected tempdir home. A real Windows profile puts it at
-/// `<home>\AppData\Local`, so mirroring that keeps the Windows branch of
-/// [`aube_util::env::pnpm_config_dir_with`] genuinely under test instead
-/// of routing every fixture to the `~/.config` fallback a `None` would
-/// select — while staying inside the tempdir.
+/// The roots that the `*_with_home` test loaders pin under a tempdir home. A real
+/// Windows profile has `%LOCALAPPDATA%` at `<home>\AppData\Local`, so that branch
+/// is under test too, and no fixture can forget to pin it and read the
+/// developer's own (nub#605).
 #[cfg(test)]
-pub(super) fn test_local_app_data(home: &Path) -> PathBuf {
-    home.join("AppData").join("Local")
+pub(super) fn test_pnpm_config_roots(
+    home: Option<&Path>,
+    xdg_config_home: Option<&Path>,
+) -> PnpmConfigRoots {
+    PnpmConfigRoots {
+        config_home: None,
+        xdg_config_home: xdg_config_home.map(PathBuf::from),
+        home: home.map(PathBuf::from),
+        local_app_data: home.map(|home| home.join("AppData").join("Local")),
+    }
 }
 
 /// The `auth.ini` path the `*_with_home` test loaders read for a given
@@ -1178,6 +1414,6 @@ pub(super) fn test_local_app_data(home: &Path) -> PathBuf {
 /// never drift apart on a platform nobody ran the suite on (nub#605).
 #[cfg(test)]
 pub(super) fn test_pnpm_global_auth_ini_path(home: &Path) -> PathBuf {
-    pnpm_global_auth_ini_path(Some(home), None, Some(&test_local_app_data(home)))
-        .expect("a home is given, so every platform branch resolves")
+    let dir = test_pnpm_config_roots(Some(home), None).dir();
+    dir.expect("a home is given").join("auth.ini")
 }

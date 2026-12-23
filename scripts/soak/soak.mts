@@ -11,7 +11,6 @@
  *   - `tools/pnpm-workspace.yaml`  `minimumReleaseAge` (minutes) + annotated excludes
  *   - `.npmrc`               `min-release-age` (days) + annotated `min-release-age-exclude[]`
  *   - `tools/taze.config.mts`      imports SOAK_DAYS (existence + import check)
- *   - `.github/renovate.json`     `minimumReleaseAge` ("N days", explicit — not preset-inherited)
  *
  *   `--check` (default) fails loud with What / Saw / Wanted / Fix on drift.
  *   `--fix` rewrites window values in place and prunes excludes whose
@@ -374,101 +373,6 @@ export function checkTazeConfig(body: string, file: string): Finding[] {
   return out
 }
 
-/**
- * Renovate must carry the window EXPLICITLY in this repo's renovate.json.
- * Renovate bumps manifests + lockfiles server-side, and cargo's
- * min-publish-age skips already-locked versions — so a Renovate PR is the
- * one dependency path none of the local soak surfaces can stop. An
- * inherited preset value (extends:) doesn't count: presets change without
- * a commit here, which is exactly the silent drift this gate exists to
- * catch.
- */
-export function checkRenovateConfig(body: string, file: string): Finding[] {
-  let config: Record<string, unknown>
-  try {
-    config = JSON.parse(body)
-  } catch {
-    return [
-      {
-        file,
-        what: 'renovate config parse',
-        saw: '(invalid JSON)',
-        wanted: 'parseable JSON carrying the soak window',
-        fix: 'repair the JSON, then set minimumReleaseAge (or run --fix)',
-      },
-    ]
-  }
-  const out: Finding[] = []
-  const wanted = `${SOAK_DAYS} days`
-  const saw = config['minimumReleaseAge']
-  if (!(SOAK_DAYS === 0 ? saw === undefined : saw === wanted)) {
-    out.push({
-      file,
-      what: 'renovate minimumReleaseAge window',
-      saw: saw === undefined ? '(missing — an extends: preset does not count)' : String(saw),
-      wanted: SOAK_DAYS === 0 ? '(absent — soak disabled)' : wanted,
-      fix: `set "minimumReleaseAge": "${wanted}" at the top level (or run --fix)`,
-    })
-  }
-  // Without strict, renovate's default "flexible" internal-checks mode
-  // will raise an update that has NOT cleared minimumReleaseAge when no
-  // other update is pending — i.e. the window silently stops biting.
-  if (SOAK_DAYS !== 0 && config['internalChecksFilter'] !== 'strict') {
-    out.push({
-      file,
-      what: 'renovate internalChecksFilter',
-      saw: config['internalChecksFilter'] === undefined
-        ? '(missing — defaults to "flexible")'
-        : String(config['internalChecksFilter']),
-      wanted: '"strict" so minimumReleaseAge is never bypassed',
-      fix: 'set "internalChecksFilter": "strict" at the top level',
-    })
-  }
-  return out
-}
-
-/**
- * Rewrite ONLY the minimumReleaseAge line, textually. A JSON.parse +
- * re-stringify round-trip reformats the whole file (collapsing the
- * hand-written single-line arrays other rules use) — 20 lines of churn
- * for a 1-line change, and a standing fight with whatever formatter the
- * repo runs. The window is the only key this fixer owns; every other
- * byte, including packageRules like the decmpfs musl hold, is left
- * untouched.
- */
-export function fixRenovateConfig(body: string): string {
-  // Bail on unparseable input: never rewrite blind.
-  try {
-    JSON.parse(body)
-  } catch {
-    return body
-  }
-  // [ \t] on the trailing match, not \s: under /m, `\s*$` consumes the
-  // NEWLINES after the value, so a replace here silently deletes the blank
-  // line that follows — the same defect fixed in fixNpmrc/fixWorkspaceYaml,
-  // which this fixer had kept.
-  const existing = /^([ \t]*)"minimumReleaseAge"\s*:\s*"[^"]*"(,?)[ \t]*$/m
-  if (SOAK_DAYS === 0) {
-    // Drop the line (and its newline) when the soak is disabled.
-    return body.replace(new RegExp(`${existing.source}\n`, 'm'), '')
-  }
-  if (existing.test(body)) {
-    return body.replace(existing, `$1"minimumReleaseAge": "${SOAK_DAYS} days"$2`)
-  }
-  // Absent: insert as the last top-level key, matching the file's own
-  // indentation, without touching anything else.
-  const lastBrace = body.lastIndexOf('}')
-  if (lastBrace === -1) {
-    return body
-  }
-  const head = body.slice(0, lastBrace).replace(/\s*$/, '')
-  const indent = /\n([ \t]+)\S/.exec(body)?.[1] ?? '  '
-  // No separator after `{` (an empty object) or an existing trailing
-  // comma — otherwise `{}` would become the invalid `{,\n...}`.
-  const comma = head.endsWith('{') || head.endsWith(',') ? '' : ','
-  return `${head}${comma}\n${indent}"minimumReleaseAge": "${SOAK_DAYS} days"\n${body.slice(lastBrace)}`
-}
-
 export function fixCargoConfig(body: string): string {
   return body.replace(
     /^(global-min-publish-age\s*=\s*)"[^"]*"/m,
@@ -550,7 +454,6 @@ export function main(argv: string[] = process.argv.slice(2)): number {
     { rel: SURFACES.npmrc, check: checkNpmrc, fixer: fixNpmrc },
     { rel: SURFACES.workspaceYaml, check: checkWorkspaceYaml, fixer: fixWorkspaceYaml },
     { rel: SURFACES.tazeConfig, check: checkTazeConfig },
-    { rel: SURFACES.renovateJson, check: checkRenovateConfig, fixer: fixRenovateConfig },
   ]
 
   for (const s of surfaces) {

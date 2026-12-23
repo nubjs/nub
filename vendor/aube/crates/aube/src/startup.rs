@@ -343,12 +343,9 @@ pub(crate) fn enforce_package_manager_guardrails(
         return Ok(PackageManagerGuard::Ok);
     };
     let path = root.join("package.json");
-    let raw = std::fs::read_to_string(&path)
+    let json: serde_json::Value = aube_util::package_json::load(&path)
         .into_diagnostic()
         .wrap_err_with(|| format!("failed to read {}", path.display()))?;
-    let json: serde_json::Value = serde_json::from_str(&raw)
-        .into_diagnostic()
-        .wrap_err_with(|| format!("failed to parse {}", path.display()))?;
     let Some(package_manager) = json.get("packageManager").and_then(|v| v.as_str()) else {
         return Ok(PackageManagerGuard::Ok);
     };

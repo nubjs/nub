@@ -3,10 +3,12 @@
 //! Inverse of `aube login`. Strips `//host/:_authToken` or
 //! `//host/:@scope:_authToken` (and, when a `--scope` is passed, the
 //! matching `@scope:registry` mapping) from the user-level `.npmrc` in
-//! place, leaving every other entry untouched.
+//! place, leaving every other entry untouched. A login for the registry can
+//! stand in other places too, which belong to the project or to another
+//! package manager: those are named and left alone.
 
 use crate::commands::npmrc::{NpmrcEdit, registry_host_key, resolve_registry, user_npmrc_path};
-use aube_registry::config::npmrc_token_key_scope;
+use aube_registry::config::{NpmConfig, npmrc_token_key_scope};
 use miette::miette;
 
 #[derive(Debug, usage_rs::Args)]
@@ -30,11 +32,7 @@ pub async fn run(args: LogoutArgs) -> miette::Result<()> {
     let host_key = registry_host_key(&registry);
 
     let path = user_npmrc_path()?;
-    if !path.exists() {
-        eprintln!("No ~/.npmrc to edit; nothing to do");
-        return Ok(());
-    }
-
+    let had_npmrc = path.exists();
     let mut edit = NpmrcEdit::load(&path)?;
     // Stored keys match the way the config reader files them, so an entry
     // spelled `//Registry.Example.com/` or `//host:443/` goes too. Without
@@ -53,11 +51,23 @@ pub async fn run(args: LogoutArgs) -> miette::Result<()> {
         None => false,
     };
 
-    if removed_token || removed_scope {
+    let removed = removed_token || removed_scope;
+    if removed {
         edit.save(&path)?;
-        eprintln!("Logged out of {registry}");
-    } else {
-        eprintln!("No credentials found for {registry}; nothing to do");
+    }
+    let cwd = crate::dirs::project_root_or_cwd().unwrap_or_else(|_| ".".into());
+    let places = NpmConfig::login_places(&cwd, &registry, args.scope.as_deref());
+    match (removed, places.is_empty()) {
+        (true, true) => eprintln!("Logged out of {registry}"),
+        (true, false) => eprintln!("Removed the login for {registry} from ~/.npmrc"),
+        (false, true) if had_npmrc => {
+            eprintln!("No credentials found for {registry}; nothing to do")
+        }
+        (false, true) => eprintln!("No ~/.npmrc to edit; nothing to do"),
+        (false, false) => {}
+    }
+    for place in places {
+        eprintln!("There is still a login for {registry} in {place}. Remove it there to log out.");
     }
     Ok(())
 }

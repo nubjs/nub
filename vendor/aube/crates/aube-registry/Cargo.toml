@@ -31,6 +31,7 @@ serde_path_to_error = { workspace = true }
 sha2 = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+yaml_serde = { workspace = true }
 zip = { workspace = true }
 
 [features]
@@ -52,7 +53,6 @@ tempfile = "3"
 # writer's token test from depending on that unification holding.
 serde_json = { workspace = true, features = ["raw_value"] }
 flate2 = { workspace = true }
-yaml_serde = { workspace = true }
 tar = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 wiremock = "0.6"
