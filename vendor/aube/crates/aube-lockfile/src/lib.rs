@@ -55,6 +55,9 @@ pub struct LockfileGraph {
     pub importers: BTreeMap<String, Vec<DirectDep>>,
     /// All resolved packages.
     pub packages: BTreeMap<String, LockedPackage>,
+    /// The workspace members that the npm lockfile this was read from has as
+    /// registry packages. The graph links them.
+    pub unlinked_members: BTreeSet<UnlinkedMember>,
     /// Per-graph settings that round-trip through the lockfile header
     /// (pnpm v9's `settings:` block). Don't affect graph structure;
     /// stamped into the YAML when writing and read back when parsing,
@@ -183,6 +186,18 @@ pub struct LockfileGraph {
     /// workspace entry the typed model doesn't capture so a parse/
     /// write cycle doesn't drop fields the user (or bun) wrote there.
     pub workspace_extra_fields: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
+}
+
+/// A workspace member with an entry in an npm lockfile, or a place in an installed
+/// tree, that is a registry package's. Nub 0.11.5 to 0.11.7 wrote the entry when a
+/// package's peer resolved to the member, and installed the package from it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct UnlinkedMember {
+    pub name: String,
+    /// The registry package's, which can be one the member had before.
+    pub version: String,
+    /// The member's directory in the project.
+    pub dir: String,
 }
 
 /// One entry in a lockfile catalog: the workspace-declared range and the
@@ -1624,6 +1639,7 @@ impl LockfileGraph {
         LockfileGraph {
             importers,
             packages,
+            unlinked_members: self.unlinked_members.clone(),
             // Preserve the source graph's settings — filter is a
             // structural operation, not a resolution-mode reset.
             // Writing the filtered graph (e.g. from `aube prune`) must
@@ -1706,6 +1722,7 @@ impl LockfileGraph {
         Some(LockfileGraph {
             importers,
             packages,
+            unlinked_members: self.unlinked_members.clone(),
             settings: self.settings.clone(),
             overrides: self.overrides.clone(),
             // The deployed subset inherits the source workspace's

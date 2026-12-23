@@ -1053,6 +1053,12 @@
       "exit_code": null
     },
     {
+      "name": "WARN_AUBE_PACKAGE_FROM_WRONG_REGISTRY",
+      "category": "Supply chain (add-time)",
+      "description": "The lockfile held a package from the configured registry for a dependency that asks one of the `namedRegistries` for it. It was resolved again from the registry that the dependency names. Or an npm workspace had a registry's package, in the lockfile or in `node_modules`, for one of its members, which was linked instead. An install that ran before may have put the wrong package into `node_modules`.",
+      "exit_code": null
+    },
+    {
       "name": "WARN_AUBE_RUNTIME_VERSION_MISMATCH",
       "category": "Node runtime",
       "description": "The active Node.js doesn't satisfy the project's runtime requirement and `onFail: \"warn\"` keeps execution on the unsatisfying version.",
