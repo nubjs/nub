@@ -601,9 +601,9 @@ fn pnpm_git_url(url: &str) -> String {
     }
 }
 
-/// The git repository `source` names, and the commit and folder when it pins
-/// them, as `git+<repository>[#<commit>[&path:/<folder>]]`. `None` for a source
-/// that isn't git.
+/// The git repository `source` names, with the ref and the folder it names there,
+/// as `git+<repository>[#<ref>[&path:/<folder>]]`. `None` for a source that isn't
+/// git.
 ///
 /// One repository has one identity, whichever way it is spelled. A build rule is
 /// compared with a package by this, because the two are spelled by different
@@ -611,8 +611,10 @@ fn pnpm_git_url(url: &str) -> String {
 /// for what it cloned. A denial that missed a spelling would let the script run.
 ///
 /// GitHub, GitLab and Bitbucket serve a repository over HTTPS and SSH and as an
-/// archive of a commit, and an install picks among those, so none of them is part
-/// of the identity. On another host the protocol is.
+/// archive of a commit, whatever the case of its name and with or without `.git`,
+/// and an install picks among those, so none of it is part of the identity. On
+/// another host all of it is: `dep` and `dep.git` can be two repositories there.
+/// Only with a commit is `.git` left out, as one commit is the same in both.
 pub fn git_source_identity(source: &str) -> Option<String> {
     let (url, commit, folder) = match parse_hosted_git_tarball(source) {
         Some((hosted, commit)) => (hosted.https_url(), Some(commit), None),
@@ -627,18 +629,24 @@ pub fn git_source_identity(source: &str) -> Option<String> {
             }
         }
     };
-    let url = parse_hosted_git(&url).map_or(url, |hosted| hosted.https_url());
-    let mut identity = format!(
-        "git+{}",
-        strip_dot_git(&aube_util::url::without_login(&url))
-    );
-    if let Some(commit) = commit {
-        identity += &format!("#{commit}");
-        if let Some(folder) = folder {
-            identity += &format!("&{}", subpath_fragment(&folder));
-        }
-    }
-    Some(identity)
+    let hosted = parse_hosted_git(&url).map(|hosted| hosted.https_url().to_ascii_lowercase());
+    let either_name = hosted.is_some() || commit.is_some();
+    let url = hosted.unwrap_or(url);
+    let url = aube_util::url::without_login(&url);
+    let repository = if either_name {
+        strip_dot_git(&url)
+    } else {
+        &url
+    };
+    let pin: Vec<String> = commit
+        .into_iter()
+        .chain(folder.as_deref().map(subpath_fragment))
+        .collect();
+    Some(if pin.is_empty() {
+        format!("git+{repository}")
+    } else {
+        format!("git+{repository}#{}", pin.join("&"))
+    })
 }
 
 /// The clone URL a git package is keyed under: [`parse_git_spec`]'s spelling,

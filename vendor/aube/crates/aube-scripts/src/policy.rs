@@ -296,8 +296,14 @@ impl BuildPolicy {
         }
         let git_repository_key = git_repository_key.map(normalize_source_key);
         let git_repository_key = git_repository_key.as_deref();
+        // `dep` and `dep.git` can be two repositories on an unknown host, and are
+        // nearly always one. So a denial of either holds for both, and an approval
+        // only for the one it names.
         if let Some(git_repository_key) = git_repository_key
-            && self.denied_git_repositories.contains(git_repository_key)
+            && self
+                .denied_git_repositories
+                .iter()
+                .any(|denied| without_dot_git(denied) == without_dot_git(git_repository_key))
         {
             return AllowDecision::Deny;
         }
@@ -606,28 +612,29 @@ fn is_git_repository_key(key: &str) -> bool {
         .any(|prefix| source.starts_with(prefix))
 }
 
+fn without_dot_git(key: &str) -> &str {
+    key.strip_suffix(".git").unwrap_or(key)
+}
+
 fn is_source_version(version: &str) -> bool {
-    [
-        "file+",
-        "link+",
-        "portal+",
-        "exec+",
-        "git+",
-        "url+",
-        "file:",
-        "link:",
-        "portal:",
-        "exec:",
-        "git:",
-        "git@",
-        "ssh://",
-        "http://",
-        "https://",
-        "github:",
-        "workspace:",
-    ]
-    .iter()
-    .any(|prefix| version.starts_with(prefix))
+    aube_lockfile::git_source_identity(version).is_some()
+        || [
+            "file+",
+            "link+",
+            "portal+",
+            "exec+",
+            "url+",
+            "file:",
+            "link:",
+            "portal:",
+            "exec:",
+            "git:",
+            "http://",
+            "https://",
+            "workspace:",
+        ]
+        .iter()
+        .any(|prefix| version.starts_with(prefix))
 }
 
 /// Split `pattern` into `(name, version_spec)`, respecting a leading

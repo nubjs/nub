@@ -1266,25 +1266,35 @@ mod locked_package_tests {
     fn a_git_source_has_one_identity_and_nothing_else_has_one() {
         const COMMIT: &str = "0123456789012345678901234567890123456789";
         for (source, identity) in [
-            ("git+https://h.example/o/r.git", "git+https://h.example/o/r"),
+            (
+                "git+https://h.example/o/r.git",
+                "git+https://h.example/o/r.git",
+            ),
             (
                 "https://me:token@h.example/o/r.git",
-                "git+https://h.example/o/r",
+                "git+https://h.example/o/r.git",
             ),
-            ("ssh://git@h.example/o/r", "git+ssh://git@h.example/o/r"),
-            ("ssh://git@h.example:o/r.git", "git+ssh://git@h.example/o/r"),
-            ("git@h.example:o/r.git", "git+ssh://git@h.example/o/r"),
+            ("ssh://git@h.example/O/r", "git+ssh://git@h.example/O/r"),
+            (
+                "ssh://git@h.example:o/r.git",
+                "git+ssh://git@h.example/o/r.git",
+            ),
+            ("git@h.example:o/r.git", "git+ssh://git@h.example/o/r.git"),
             (
                 "ssh://git@h.example:2222/o/r",
                 "git+ssh://git@h.example:2222/o/r",
             ),
-            ("git://h.example/o/r.git", "git+git://h.example/o/r"),
-            ("file:///srv/r.git", "git+file:///srv/r"),
-            ("github:o/r", "git+https://github.com/o/r"),
+            ("git://h.example/o/r.git", "git+git://h.example/o/r.git"),
+            ("file:///srv/r.git", "git+file:///srv/r.git"),
+            ("o/r", "git+https://github.com/o/r"),
+            ("github:O/r", "git+https://github.com/o/r"),
+            ("gitlab:o/r", "git+https://gitlab.com/o/r"),
+            ("bitbucket:o/r", "git+https://bitbucket.org/o/r"),
             ("git@gitlab.com:a/b/r.git", "git+https://gitlab.com/a/b/r"),
         ] {
             for (pin, pinned) in [
                 (String::new(), String::new()),
+                ("#path:a/b".into(), "#path:/a/b".into()),
                 (format!("#{COMMIT}"), format!("#{COMMIT}")),
                 (
                     format!("#{COMMIT}&path:/a/b"),
@@ -1295,11 +1305,15 @@ mod locked_package_tests {
                     format!("#{COMMIT}&path:/a/b"),
                 ),
             ] {
-                assert_eq!(
-                    git_source_identity(&format!("{source}{pin}")),
-                    Some(format!("{identity}{pinned}")),
-                    "{source}{pin}"
-                );
+                let repository = match identity.strip_suffix(".git") {
+                    Some(bare) if pin.contains(COMMIT) => bare,
+                    _ => identity,
+                };
+                let identity = Some(format!("{repository}{pinned}"));
+                let spelled = format!("{source}{pin}");
+                assert_eq!(git_source_identity(&spelled), identity, "{spelled}");
+                let again = identity.as_deref().and_then(git_source_identity);
+                assert_eq!(again, identity, "{spelled}");
             }
         }
         for other in [

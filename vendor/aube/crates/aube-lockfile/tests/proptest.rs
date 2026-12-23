@@ -447,11 +447,11 @@ proptest! {
             Just(("gitlab.com", "https://gitlab.com/{o}/{r}/-/archive/{c}/{r}-{c}.tar.gz")),
             Just(("bitbucket.org", "https://bitbucket.org/{o}/{r}/get/{c}.tar.gz")),
         ],
-        owner in "[a-z0-9][a-z0-9-]{0,12}",
-        repo in "[a-z0-9][a-z0-9_-]{0,12}",
+        owner in "[A-Za-z0-9][A-Za-z0-9-]{0,12}",
+        repo in "[A-Za-z0-9][A-Za-z0-9_-]{0,12}",
         commit in "[0-9a-f]{40}",
     ) {
-        let repository = format!("git+https://{host}/{owner}/{repo}");
+        let repository = format!("git+https://{host}/{owner}/{repo}").to_ascii_lowercase();
         let pinned = Some(format!("{repository}#{commit}"));
         for address in [
             format!("https://{host}/{owner}/{repo}"),

@@ -580,14 +580,22 @@ mod tests {
             let pkg = read.packages.into_values().find(|pkg| pkg.name == "dep");
             (pkg.unwrap_or_else(|| panic!("no dep in {text}")), text)
         };
-        for host in ["github.com", "gitlab.com", "bitbucket.org", "h.example"] {
-            let hosted = host != "h.example";
+        for (host, short) in [
+            ("github.com", Some("github")),
+            ("gitlab.com", Some("gitlab")),
+            ("bitbucket.org", Some("bitbucket")),
+            ("h.example", None),
+        ] {
+            let hosted = short.is_some();
             let ssh = [
                 format!("git+ssh://git@{host}/acme/dep"),
                 format!("ssh://git@{host}/acme/dep"),
                 format!("git@{host}:acme/dep"),
             ];
-            let https = [format!("git+https://{host}/acme/dep")];
+            let https: Vec<String> = [format!("git+https://{host}/acme/dep")]
+                .into_iter()
+                .chain(short.map(|short| format!("{short}:acme/dep")))
+                .collect();
             for (url, own, other) in [
                 (
                     format!("ssh://git@{host}/acme/dep.git"),
@@ -619,14 +627,14 @@ mod tests {
                     let cut = archive && matches!(kind, LockfileKind::Bun);
                     let read_commit = if cut { &COMMIT[..7] } else { COMMIT };
                     for (pkg, commit) in [(&fresh, COMMIT), (&read, read_commit)] {
-                        let check = |rule: &str, holds: bool| {
+                        let check = |rule: &str, allows: bool, denies: bool| {
                             for (value, allow_all) in [(true, false), (false, false), (false, true)]
                             {
-                                let expected = match (holds, value, allow_all) {
-                                    (true, true, _) => AllowDecision::Allow,
-                                    (true, false, _) => AllowDecision::Deny,
-                                    (false, _, true) => AllowDecision::Allow,
-                                    (false, _, false) => AllowDecision::Unspecified,
+                                let expected = match (value, allow_all) {
+                                    (true, _) if allows => AllowDecision::Allow,
+                                    (false, _) if denies => AllowDecision::Deny,
+                                    (_, true) => AllowDecision::Allow,
+                                    (_, false) => AllowDecision::Unspecified,
                                 };
                                 assert_eq!(
                                     decide(rule, value, allow_all, pkg),
@@ -639,12 +647,21 @@ mod tests {
                         for (addresses, holds) in [(own, true), (other, hosted)] {
                             for address in addresses {
                                 for end in ["", ".git"] {
-                                    check(&format!("dep@{address}{end}"), holds);
-                                    check(&format!("dep@{address}{end}#{commit}"), holds);
-                                    let elsewhere = address.replace("acme/dep", "other/dep");
-                                    check(&format!("dep@{elsewhere}{end}"), false);
+                                    let rule = format!("dep@{address}{end}");
+                                    // `acme/dep` can be another repository than the
+                                    // package's `acme/dep.git` on an unknown host.
+                                    let named = hosted || end == ".git";
+                                    check(&rule, holds && named, holds);
+                                    check(&format!("{rule}#{commit}"), holds, holds);
                                     let moved = commit.replace('5', "6");
-                                    check(&format!("dep@{address}{end}#{moved}"), false);
+                                    let elsewhere = rule.replace("acme/dep", "other/dep");
+                                    for other in [
+                                        elsewhere,
+                                        format!("{rule}#{moved}"),
+                                        format!("{rule}#path:/packages/dep"),
+                                    ] {
+                                        check(&other, false, false);
+                                    }
                                 }
                             }
                         }
