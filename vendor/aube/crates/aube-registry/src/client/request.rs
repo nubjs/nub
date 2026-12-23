@@ -42,10 +42,20 @@ impl RegistryClient {
 
     /// The config-derived registry URL for `name` — the DEFAULT/scoped registry
     /// a frozen install would reconstruct a tarball URL from, IGNORING any
-    /// named-registry route. The resolver compares this against a package's
-    /// resolved tarball host to decide whether the URL must be persisted.
+    /// named-registry route.
     pub fn config_registry_for(&self, name: &str) -> String {
         self.config.registry_for(name).to_string()
+    }
+
+    /// Whether `tarball_url` is on another host than [`Self::config_registry_for`]
+    /// gives. A lockfile has to keep the URL and the checksum of such a package:
+    /// without the URL a frozen install would ask the wrong host, and without the
+    /// checksum it refuses the bytes.
+    pub fn is_pinned_elsewhere(&self, name: &str, tarball_url: Option<&str>) -> bool {
+        tarball_url.is_some_and(|url| {
+            crate::registry_host_key(url)
+                != crate::registry_host_key(self.config.registry_for(name))
+        })
     }
 
     pub(super) fn force_cache(&self) -> bool {

@@ -356,14 +356,11 @@ impl Resolver {
         if !self.named_registries.is_empty() {
             for pkg in contextualized.packages.values_mut() {
                 if pkg.local_source.is_none()
-                    && let Some(url) = pkg.tarball_url.as_deref()
+                    && self
+                        .client
+                        .is_pinned_elsewhere(pkg.registry_name(), pkg.tarball_url.as_deref())
                 {
-                    let config_registry = self.client.config_registry_for(pkg.registry_name());
-                    if aube_registry::registry_host_key(url)
-                        != aube_registry::registry_host_key(&config_registry)
-                    {
-                        pkg.force_tarball_url = true;
-                    }
+                    pkg.force_tarball_url = true;
                 }
             }
         }

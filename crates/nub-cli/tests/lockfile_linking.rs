@@ -2134,6 +2134,124 @@ fn a_yarn_1_entry_without_integrity_is_checked_against_its_resolved_sha1() {
     assert!(installed());
 }
 
+/// npm and Bun leave a locked package without a checksum as it is, and a pnpm
+/// lockfile gets the one that is missing. A package pinned to another host than its
+/// registry's gets one in all of them, since a frozen install refuses it without.
+/// What the store holds changes none of this.
+#[test]
+fn a_missing_checksum_is_filled_by_the_lockfiles_format_and_not_by_the_store() {
+    let specs = ["dep@1.0.0", "added@1.0.0"];
+    let [registry, elsewhere] =
+        ["exports.from = 'registry'", "exports.from = 'elsewhere'"].map(|source| {
+            Registry::start(&specs.map(|spec| Package {
+                spec,
+                source,
+                ..Default::default()
+            }))
+        });
+    let added = &registry.integrity[specs[1]];
+    for (file, fills) in [
+        ("package-lock.json", false),
+        ("bun.lock", false),
+        ("pnpm-lock.yaml", true),
+    ] {
+        let mut project = registry.project();
+        let manifest = json!({ "name": "app", "version": "1.0.0", "dependencies": ranges(&specs) });
+        project.write("package.json", &manifest.to_string());
+        let store = project.dir.with_extension("home");
+        for (from, name, filled) in [
+            (&registry, "registry", fills),
+            (&elsewhere, "elsewhere", true),
+        ] {
+            let checksum = &from.integrity[specs[0]];
+            let url = format!("{}dep/-/dep-1.0.0.tgz", from.url);
+            let locked = |kind| from.lockfile(kind, &specs[..1], &specs[..1]);
+            let lockfile = match file {
+                "package-lock.json" => {
+                    locked(LockfileKind::Npm).replace(&format!(r#""integrity":"{checksum}","#), "")
+                }
+                "pnpm-lock.yaml" => locked(LockfileKind::Pnpm).replace(
+                    &format!("integrity: {checksum}"),
+                    &format!("tarball: {url}"),
+                ),
+                _ => json!({
+                    "lockfileVersion": 1,
+                    "workspaces": { "": { "name": "app", "dependencies": ranges(&specs[..1]) } },
+                    "packages": { "dep": ["dep@1.0.0", url, {}, ""] },
+                })
+                .to_string(),
+            };
+            assert!(!lockfile.contains(checksum), "{file} starts without it");
+
+            project.home = store.clone();
+            let [first, second] = ["first", "second"].map(|run| {
+                project.write(file, &lockfile);
+                project.nub_shared_store(&["install"]);
+                assert_eq!(
+                    project.load("dep"),
+                    format!("{{ from: '{name}' }}"),
+                    "{file}"
+                );
+                std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+                let written = std::fs::read_to_string(project.dir.join(file)).unwrap();
+                assert!(written.contains(added), "{name}, {run} run:\n{written}");
+                assert_eq!(
+                    written.contains(checksum),
+                    filled,
+                    "{name}, {run} run:\n{written}"
+                );
+                written
+            });
+            assert_eq!(first, second, "{file}, {name}");
+
+            project.home = tmpdir();
+            project.nub(&["install", "--frozen-lockfile"]);
+            assert_eq!(
+                project.load("dep"),
+                format!("{{ from: '{name}' }}"),
+                "{file}"
+            );
+            std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+        }
+    }
+}
+
+/// Two registries can hold other bytes for one version, and a lockfile without the
+/// checksum doesn't tell them apart. The folder projects share has to.
+#[test]
+fn projects_on_two_registries_do_not_share_a_package_without_a_checksum() {
+    let specs = ["dep@1.0.0", "user@1.0.0"];
+    let store = tmpdir();
+    for (source, loads) in [("module.exports = 1", "1"), ("module.exports = 2", "2")] {
+        let registry = Registry::start(&[
+            Package {
+                spec: specs[0],
+                source,
+                ..Default::default()
+            },
+            Package {
+                spec: specs[1],
+                source: "module.exports = require('dep')",
+                dependencies: &["dep@1.0.0"],
+                ..Default::default()
+            },
+        ]);
+        let mut project = registry.project();
+        project.home = store.clone();
+        let manifest = json!({ "name": "app", "version": "1.0.0", "dependencies": ranges(&specs) });
+        project.write("package.json", &manifest.to_string());
+        let checksum = format!(r#""integrity":"{}","#, registry.integrity[specs[0]]);
+        let lockfile = registry.lockfile(LockfileKind::Npm, &specs, &specs);
+        assert!(lockfile.contains(&checksum), "{lockfile}");
+        project.write("package-lock.json", &lockfile.replace(&checksum, ""));
+
+        project.nub_shared_store(&["install", "--frozen-lockfile"]);
+        for name in ["dep", "user"] {
+            assert_eq!(project.load(name), loads, "{name}");
+        }
+    }
+}
+
 /// pnpm and Bun give a range their lockfile has no answer for the highest
 /// version it locks that satisfies the range. Dep-path order, and the order a
 /// resolve settles versions in, both put `7.3.8` first.

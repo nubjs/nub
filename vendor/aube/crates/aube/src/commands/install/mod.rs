@@ -610,13 +610,14 @@ fn persist_no_integrity_index(
         .values()
         .filter(|pkg| pkg.local_source.is_none() && pkg.integrity.is_none())
         .filter_map(|pkg| {
-            let canonical = strip_peer_context_suffix(&pkg.dep_path);
-            computed.get(canonical).map(|sri| {
-                (
-                    client.tarball_url(pkg.registry_name(), &pkg.version),
-                    sri.clone(),
-                )
-            })
+            let sri = computed.get(strip_peer_context_suffix(&pkg.dep_path))?;
+            let url = crate::state::no_integrity_binding_key(
+                &client,
+                pkg.registry_name(),
+                &pkg.version,
+                pkg.tarball_url.as_deref(),
+            )?;
+            Some((url, sri.clone()))
         })
         .collect();
     if let Err(e) =
@@ -626,22 +627,28 @@ fn persist_no_integrity_index(
     }
 }
 
+/// Fills the checksum of each package that has none and that `takes` selects.
+/// Returns whether any was filled.
 fn apply_computed_integrities(
     graph: &mut aube_lockfile::LockfileGraph,
     computed: &BTreeMap<String, String>,
-) {
+    takes: impl Fn(&aube_lockfile::LockedPackage) -> bool,
+) -> bool {
+    let mut filled = false;
     if computed.is_empty() {
-        return;
+        return filled;
     }
     for pkg in graph.packages.values_mut() {
-        if pkg.integrity.is_some() || pkg.local_source.is_some() {
+        if pkg.integrity.is_some() || pkg.local_source.is_some() || !takes(pkg) {
             continue;
         }
         let canonical = strip_peer_context_suffix(&pkg.dep_path);
         if let Some(integrity) = computed.get(canonical) {
             pkg.integrity = Some(integrity.clone());
+            filled = true;
         }
     }
+    filled
 }
 
 /// The `(supported architectures, ignoredOptionalDependencies)` pair for
@@ -1938,6 +1945,7 @@ async fn run_inner(
             // shortcut below cannot classify an entry without it. The
             // prewarm and link phases reuse the same hashes.
             let lock_virtual_store_plan = plan_virtual_store(VirtualStorePlanInputs {
+                cwd: &cwd,
                 graph: &lock_materialize_graph,
                 store: &store,
                 link_strategy: lock_strategy,
@@ -2317,6 +2325,7 @@ async fn run_inner(
                     miette::Result<(String, aube_store::PackageIndex, Option<String>)>,
                 > = tokio::task::JoinSet::new();
                 let mut indices: BTreeMap<String, aube_store::PackageIndex> = BTreeMap::new();
+                let mut computed_integrities: BTreeMap<String, String> = BTreeMap::new();
                 let mut cached_count = 0usize;
                 // Drives the resolving-phase denominator estimate.
                 // `received + pkg.pending` is a non-strict lower bound
@@ -2474,9 +2483,15 @@ async fn run_inner(
                     // on demand for this one coordinate.
                     let no_integrity_key = (pkg.integrity.is_none() && fetch_no_integrity_present)
                         .then(|| {
+                            let url = crate::state::no_integrity_binding_key(
+                                &fetch_local_client,
+                                &pkg_registry_name,
+                                &pkg.version,
+                                pkg.tarball_url.as_deref(),
+                            )?;
                             crate::state::read_no_integrity_binding_in(
                                 &fetch_no_integrity_dirs,
-                                &fetch_local_client.tarball_url(&pkg_registry_name, &pkg.version),
+                                &url,
                             )
                         })
                         .flatten();
@@ -2495,6 +2510,14 @@ async fn run_inner(
                             .map_err(|_| {
                                 miette!("materializer task exited before fetch finished")
                             })?;
+                        // What the lockfile records must not depend on the store
+                        // having the package.
+                        if let Some(integrity) = no_integrity_key {
+                            computed_integrities.insert(
+                                strip_peer_context_suffix(&pkg.dep_path).to_owned(),
+                                integrity,
+                            );
+                        }
                         indices.insert(pkg.dep_path, index);
                         cached_count += 1;
                         if let Some(p) = fetch_progress.as_ref() {
@@ -2699,7 +2722,6 @@ async fn run_inner(
                 // Collect all fetch results via JoinSet. Drop on
                 // error aborts outstanding siblings.
                 let fetch_count = handles.len();
-                let mut computed_integrities: BTreeMap<String, String> = BTreeMap::new();
                 while let Some(joined) = handles.join_next().await {
                     let (dep_path, index, computed_integrity) = joined.into_diagnostic()??;
                     materialize_tx
@@ -2933,6 +2955,7 @@ async fn run_inner(
             // classify already-linked packages the same way the linker
             // will.
             let materialize_virtual_store_plan = plan_virtual_store(VirtualStorePlanInputs {
+                cwd: &cwd,
                 graph: &materialize_graph_arc,
                 store: &store,
                 link_strategy: materialize_strategy,
@@ -3051,7 +3074,22 @@ async fn run_inner(
             // only additional placements need to clone the PackageIndex.
             let mut indices = remap_indices_to_contextualized(canonical_indices, &graph);
             persist_no_integrity_index(&cwd, &graph, &computed_integrities);
-            apply_computed_integrities(&mut graph, &computed_integrities);
+            // npm and Bun leave a locked package without a checksum as it is, so for
+            // their lockfiles the graph gets the computed ones after it is written. A
+            // package pinned elsewhere gets its own in every format, since a frozen
+            // install refuses it without one.
+            let fills_missing_integrity = !matches!(
+                write_kind,
+                aube_lockfile::LockfileKind::Npm
+                    | aube_lockfile::LockfileKind::NpmShrinkwrap
+                    | aube_lockfile::LockfileKind::Bun
+            );
+            let records_integrity = |pkg: &aube_lockfile::LockedPackage| {
+                fills_missing_integrity
+                    || post_fetch_client
+                        .is_pinned_elsewhere(pkg.registry_name(), pkg.tarball_url.as_deref())
+            };
+            apply_computed_integrities(&mut graph, &computed_integrities, records_integrity);
 
             // Write the lockfile in whatever format the project was already
             // using, or the configured creation default when none existed.
@@ -3162,6 +3200,7 @@ async fn run_inner(
                 tracing::debug!("lockfile=false: skipping lockfile write");
             }
             let mut lockfile_graph_for_integrity_rewrite = lockfile_enabled.then(|| graph.clone());
+            apply_computed_integrities(&mut graph, &computed_integrities, |_| true);
 
             // Trim the in-memory graph down to host-installable optionals
             // before it reaches the linker. When the resolver widened its
@@ -3313,9 +3352,14 @@ async fn run_inner(
                     )
                     .await?;
                 if !catchup_integrities.is_empty() {
-                    apply_computed_integrities(&mut graph, &catchup_integrities);
-                    if let Some(lock_graph) = lockfile_graph_for_integrity_rewrite.as_mut() {
-                        apply_computed_integrities(lock_graph, &catchup_integrities);
+                    apply_computed_integrities(&mut graph, &catchup_integrities, |_| true);
+                    if let Some(lock_graph) = lockfile_graph_for_integrity_rewrite.as_mut()
+                        && apply_computed_integrities(
+                            lock_graph,
+                            &catchup_integrities,
+                            records_integrity,
+                        )
+                    {
                         // The integrity rewrite overwrites the lockfile the
                         // overlapped write produced. Join the in-flight write
                         // first so the two never race the same atomic-write
@@ -4065,7 +4109,7 @@ mod computed_integrity_tests {
             ("already@1.0.0".into(), "sha512-new".into()),
         ]);
 
-        apply_computed_integrities(&mut graph, &computed);
+        apply_computed_integrities(&mut graph, &computed, |_| true);
 
         assert_eq!(
             graph.packages["consumer@1.0.0(peer@2.0.0)"]
