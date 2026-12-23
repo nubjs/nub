@@ -293,6 +293,17 @@ pub struct LockfileSettings {
     /// pnpm's `exclude-links-from-lockfile` — not yet honored by aube
     /// but round-tripped for lockfile compatibility.
     pub exclude_links_from_lockfile: bool,
+    /// pnpm's `dedupePeers`: peer suffixes name each peer without its own peers.
+    /// pnpm refuses a frozen install when the lockfile and the project disagree.
+    pub dedupe_peers: bool,
+    /// pnpm's `peersSuffixMaxLength`: a longer peer suffix is written as a hash.
+    /// Compared as `dedupe_peers` is.
+    pub peers_suffix_max_length: u64,
+    /// pnpm's `injectWorkspacePackages`: a project gets a copy of another one it
+    /// depends on, with peers of its own, where the two would differ. Compared as
+    /// `dedupe_peers` is. This engine always links the projects, so
+    /// `write_lockfile_with` says when the header keeps the line.
+    pub inject_workspace_packages: bool,
     /// pnpm's `lockfile-include-tarball-url` — when true the writer
     /// emits the full registry tarball URL in each package's
     /// `resolution.tarball:` field alongside `integrity:`. Makes the
@@ -308,6 +319,9 @@ impl Default for LockfileSettings {
         Self {
             auto_install_peers: true,
             exclude_links_from_lockfile: false,
+            dedupe_peers: false,
+            peers_suffix_max_length: 1000,
+            inject_workspace_packages: false,
             lockfile_include_tarball_url: false,
         }
     }
@@ -1823,6 +1837,17 @@ impl LockfileGraph {
                 dep.dep_path.clone_from(new);
             }
         }
+    }
+
+    /// The keys of the copies that projects of the workspace have of one another.
+    pub(crate) fn project_copies(&self) -> impl Iterator<Item = &String> {
+        self.packages.iter().filter_map(|(key, pkg)| {
+            let Some(LocalSource::Directory(dir)) = &pkg.local_source else {
+                return None;
+            };
+            let copied = self.importers.contains_key(&*dir.to_string_lossy());
+            copied.then_some(key)
+        })
     }
 
     /// Overlay per-package metadata fields from `prior` onto `self`

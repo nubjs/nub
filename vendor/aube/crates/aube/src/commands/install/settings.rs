@@ -532,11 +532,24 @@ pub(super) fn resolve_dedupe_peer_dependents(ctx: &aube_settings::ResolveCtx<'_>
     aube_settings::resolved::dedupe_peer_dependents(ctx)
 }
 
-/// Resolve `dedupePeers` from `.npmrc` / workspace yaml. When true,
-/// lockfile peer suffixes drop the peer name and emit just the version
-/// — `(18.2.0)` instead of `(react@18.2.0)`.
+/// Resolve `dedupePeers` from `.npmrc` / workspace yaml. When true, a peer
+/// suffix leaves out the peers its peers resolved themselves.
 pub(super) fn resolve_dedupe_peers(ctx: &aube_settings::ResolveCtx<'_>) -> bool {
     aube_settings::resolved::dedupe_peers(ctx)
+}
+
+/// The settings a pnpm-format lockfile records, as the project gives them now.
+pub(crate) fn recorded_settings(
+    ctx: &aube_settings::ResolveCtx<'_>,
+) -> aube_lockfile::LockfileSettings {
+    aube_lockfile::LockfileSettings {
+        auto_install_peers: resolve_auto_install_peers(ctx),
+        exclude_links_from_lockfile: resolve_exclude_links_from_lockfile(ctx),
+        dedupe_peers: resolve_dedupe_peers(ctx),
+        peers_suffix_max_length: aube_settings::resolved::peers_suffix_max_length(ctx),
+        inject_workspace_packages: aube_settings::resolved::inject_workspace_packages(ctx),
+        ..Default::default()
+    }
 }
 
 /// Resolve `resolvePeersFromWorkspaceRoot` from `.npmrc` / workspace
@@ -1468,10 +1481,15 @@ pub(crate) fn configure_resolver(
     }
     let mut resolver = resolver
         .with_auto_install_peers(auto_install_peers)
+        .with_optional_importer_peers(
+            target_lockfile_kind
+                .is_some_and(aube_lockfile::LockfileKind::records_optional_importer_peers),
+        )
         .with_peers_suffix_max_length(peers_suffix_max_length)
         .with_exclude_links_from_lockfile(exclude_links_from_lockfile)
         .with_dedupe_peer_dependents(dedupe_peer_dependents)
         .with_dedupe_peers(dedupe_peers)
+        .with_recorded_settings(recorded_settings(settings_ctx))
         .with_resolve_peers_from_workspace_root(resolve_peers_from_workspace_root_opt)
         .with_lockfile_per_project(resolve_lockfile_per_project(settings_ctx))
         .with_registry_supports_time_field(registry_supports_time_field)

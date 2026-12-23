@@ -401,7 +401,10 @@ impl<'a> ResolveDriver<'a> {
                         manifest
                             .peer_dependencies
                             .keys()
-                            .filter(|name| !manifest.peer_dependency_is_optional(name))
+                            .filter(|name| {
+                                resolver.optional_importer_peers
+                                    || !manifest.peer_dependency_is_optional(name)
+                            })
                             .cloned(),
                     );
                 }
@@ -449,6 +452,7 @@ impl<'a> ResolveDriver<'a> {
             resolver.section_precedence,
             &resolver.workspace_members,
             resolver.auto_install_peers,
+            resolver.optional_importer_peers,
             &mut queue,
             &mut importers,
         );

@@ -2117,20 +2117,37 @@ sources.workspaceYaml = ["dedupePeerDependents"]
 examples = []
 
 [dedupePeers]
-description = "Use version-only identifiers for peer suffixes in the lockfile."
+description = "Leave the peers of peers out of the peer suffixes in the lockfile."
 type = "bool"
 default = "false"
 docs = """
-When true, lockfile peer suffixes emit `(18.2.0)` instead of the
-default `(react@18.2.0)`. Applied as a post-pass over the resolved
-graph — the resolver's cycle detection still runs against the full
-`name@version` form, so mutual-peer cycles converge the same way
-either form.
+When true, a peer suffix names each peer without the peers that peer
+resolved itself: `(react-dom@18.2.0)(react@18.2.0)` instead of
+`(react-dom@18.2.0(react@18.2.0))(react@18.2.0)`. Copies of a package
+that differ in nothing else become one.
 """
 sources.cli = []
 sources.env = ["npm_config_dedupe_peers", "NPM_CONFIG_DEDUPE_PEERS", "AUBE_DEDUPE_PEERS"]
 sources.npmrc = ["dedupePeers"]
 sources.workspaceYaml = ["dedupePeers"]
+examples = []
+
+[injectWorkspacePackages]
+description = "Keep pnpm's record of this setting in the lockfile's header."
+type = "bool"
+default = "false"
+docs = """
+pnpm gives a project a copy of another workspace project it depends on,
+where the two resolve their peers differently, and records the setting
+in the lockfile's header. aube always links workspace projects. It
+keeps the line when the lockfile holds no such copy, so that pnpm
+accepts the file, and otherwise drops it, so that pnpm adds its copies
+on the next install.
+"""
+sources.cli = []
+sources.env = ["npm_config_inject_workspace_packages", "NPM_CONFIG_INJECT_WORKSPACE_PACKAGES", "AUBE_INJECT_WORKSPACE_PACKAGES"]
+sources.npmrc = ["inject-workspace-packages", "injectWorkspacePackages"]
+sources.workspaceYaml = ["injectWorkspacePackages"]
 examples = []
 
 [strictPeerDependencies]

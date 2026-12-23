@@ -254,10 +254,13 @@ impl Resolver {
             settings: aube_lockfile::LockfileSettings {
                 auto_install_peers: self.auto_install_peers,
                 exclude_links_from_lockfile: self.exclude_links_from_lockfile,
+                dedupe_peers: self.dedupe_peers,
+                peers_suffix_max_length: self.peers_suffix_max_length as u64,
                 // Tarball-URL recording is a lockfile-writer concern; the
                 // resolver never populates URLs itself. Install flips this
                 // on after the graph is built when the setting is active.
                 lockfile_include_tarball_url: false,
+                ..self.recorded_settings.clone()
             },
             // Stamp the pnpm-canonical override values into the output graph so
             // the writer and the next install's drift check see the same shape.

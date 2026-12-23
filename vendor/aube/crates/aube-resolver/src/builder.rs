@@ -61,9 +61,11 @@ impl Resolver {
             vulnerable_ranges: BTreeMap::new(),
             git_shallow_hosts: Vec::new(),
             store: None,
+            optional_importer_peers: false,
             peers_suffix_max_length: 1000,
             dedupe_peer_dependents: true,
             dedupe_peers: false,
+            recorded_settings: Default::default(),
             peer_hoisting: aube_util::engine_context().peer_hoisting,
             resolve_peers_from_workspace_root: true,
             lockfile_per_project: false,
@@ -123,9 +125,11 @@ impl Resolver {
                 vulnerable_ranges: BTreeMap::new(),
                 git_shallow_hosts: Vec::new(),
                 store: None,
+                optional_importer_peers: false,
                 peers_suffix_max_length: 1000,
                 dedupe_peer_dependents: true,
                 dedupe_peers: false,
+                recorded_settings: Default::default(),
                 peer_hoisting: aube_util::engine_context().peer_hoisting,
                 resolve_peers_from_workspace_root: true,
                 lockfile_per_project: false,
@@ -207,6 +211,13 @@ impl Resolver {
         self
     }
 
+    /// Whether `auto-install-peers` also covers the peers a project declares
+    /// optional, as pnpm's does. Off by default.
+    pub fn with_optional_importer_peers(mut self, value: bool) -> Self {
+        self.optional_importer_peers = value;
+        self
+    }
+
     /// Configure pnpm's `peersSuffixMaxLength`. When the peer suffix body
     /// on a `dep_path` would exceed this many bytes, the post-pass
     /// replaces the whole suffix with a parenthesized short hash
@@ -227,13 +238,20 @@ impl Resolver {
         self
     }
 
-    /// Override the default `dedupe-peers=false` behavior. When true,
-    /// peer suffixes in the lockfile drop the peer name and emit only
-    /// the resolved version — `(18.2.0)` instead of `(react@18.2.0)`.
+    /// Override the default `dedupe-peers=false` behavior. When true, a
+    /// peer suffix names each peer without the peers that peer resolved
+    /// itself: `(react-dom@18.2.0)`, not `(react-dom@18.2.0(react@18.2.0))`.
     /// Plumbed from `.npmrc` / `pnpm-workspace.yaml` via the install
     /// command.
     pub fn with_dedupe_peers(mut self, value: bool) -> Self {
         self.dedupe_peers = value;
+        self
+    }
+
+    /// The lockfile's header as the project's settings make it, for the lines that
+    /// change nothing about a resolve here.
+    pub fn with_recorded_settings(mut self, value: aube_lockfile::LockfileSettings) -> Self {
+        self.recorded_settings = value;
         self
     }
 

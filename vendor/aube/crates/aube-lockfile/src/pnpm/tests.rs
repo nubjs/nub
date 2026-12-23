@@ -3108,6 +3108,97 @@ fn test_catalogs_roundtrip() {
     assert_eq!(entry.version, "18.2.0");
 }
 
+/// pnpm 12 refuses a catalog version that isn't the one its project has.
+#[test]
+fn a_catalog_entry_has_the_version_of_the_project_that_uses_it() {
+    let url =
+        "https://codeload.github.com/acme/tool/tar.gz/2425af99d1cff2331ccf3aacfa892c314e99e18d";
+    let text = |lib: &str, tool: &str| {
+        format!(
+            r#"lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+catalogs:
+  default:
+    lib:
+      specifier: ^1.0.0
+      version: {lib}
+  tools:
+    renamed:
+      specifier: npm:lib@^1.0.0
+      version: 1.1.0
+    tool:
+      specifier: github:acme/tool#2425af99d1cff2331ccf3aacfa892c314e99e18d
+      version: {tool}
+    ui:
+      specifier: workspace:*
+      version: workspace:*
+
+importers:
+
+  .:
+    dependencies:
+      lib:
+        specifier: 1.1.0
+        version: 1.1.0
+
+  app:
+    dependencies:
+      lib:
+        specifier: 'catalog:'
+        version: 1.0.0
+      renamed:
+        specifier: catalog:tools
+        version: lib@1.1.0
+      tool:
+        specifier: catalog:tools
+        version: {url}
+      ui:
+        specifier: catalog:tools
+        version: link:../ui
+
+  ui: {{}}
+
+packages:
+
+  lib@1.0.0:
+    resolution: {{integrity: sha512-a}}
+
+  lib@1.1.0:
+    resolution: {{integrity: sha512-b}}
+
+  tool@{url}:
+    resolution: {{gitHosted: true, integrity: sha512-c, tarball: {url}}}
+    version: 1.0.0
+
+snapshots:
+
+  lib@1.0.0: {{}}
+
+  lib@1.1.0: {{}}
+
+  tool@{url}: {{}}
+"#
+        )
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pnpm-lock.yaml");
+    std::fs::write(
+        &path,
+        text(
+            "1.1.0",
+            "github:acme/tool#2425af99d1cff2331ccf3aacfa892c314e99e18d",
+        ),
+    )
+    .unwrap();
+    let graph = parse(&path).unwrap();
+    write(&path, &graph, &PackageJson::default()).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text("1.0.0", url));
+}
+
 #[test]
 fn ignored_optional_dependencies_section_matches_pnpm_order() {
     let dir = tempfile::tempdir().unwrap();
@@ -3230,9 +3321,8 @@ fn exclude_links_from_lockfile_drops_link_deps_from_importer() {
         importers,
         packages,
         settings: LockfileSettings {
-            auto_install_peers: true,
             exclude_links_from_lockfile: true,
-            lockfile_include_tarball_url: false,
+            ..Default::default()
         },
         ..Default::default()
     };

@@ -1344,6 +1344,7 @@ async fn run_inner(
                 read_manifest: &|path: &std::path::Path| {
                     aube_manifest::PackageJson::from_path(path).ok()
                 },
+                recorded_settings: &settings::recorded_settings(&settings_ctx),
             })?
             .lockfile
             {
@@ -1607,6 +1608,7 @@ async fn run_inner(
             Ok(linked)
         },
         read_manifest: &read_for_drift,
+        recorded_settings: &settings::recorded_settings(&settings_ctx),
     })?;
     if mode == FrozenMode::Frozen
         && let Ok((graph, _)) = &lockfile_result

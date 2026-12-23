@@ -933,7 +933,8 @@ impl LockfileGraph {
                     .map(|(k, v)| (k, v, true, DepType::Optional)),
             )
             // Yarn never installs an importer's own peers, so a yarn.lock has
-            // no row for one to be missing from.
+            // no row for one to be missing from. A missing optional one is no
+            // drift either: older versions of this tool wrote no row for it.
             .chain(
                 (self.settings.auto_install_peers
                     && kind.is_none_or(LockfileKind::records_importer_peers))
@@ -3181,7 +3182,7 @@ mod drift_tests {
             settings: LockfileSettings {
                 auto_install_peers: false,
                 exclude_links_from_lockfile: true,
-                lockfile_include_tarball_url: false,
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -3415,6 +3416,7 @@ mod drift_tests {
                 auto_install_peers: false,
                 exclude_links_from_lockfile: true,
                 lockfile_include_tarball_url: true,
+                ..Default::default()
             },
             ..Default::default()
         };

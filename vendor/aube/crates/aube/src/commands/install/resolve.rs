@@ -199,6 +199,7 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
             &LockfileConfig {
                 package_extensions_checksum: effective_package_extensions_checksum.as_deref(),
                 pnpmfile_checksum,
+                peers: Some((&super::settings::recorded_settings(settings_ctx), manifests)),
             },
         )?,
         Err(_) => None,
@@ -496,6 +497,7 @@ pub(super) struct SelectLockfileInput<'a> {
     pub install_selection: &'a InstallSelection<'a>,
     /// See [`LocalDriftProject::read_manifest`].
     pub read_manifest: &'a (dyn Fn(&Path) -> Option<aube_manifest::PackageJson> + Sync),
+    pub recorded_settings: &'a aube_lockfile::LockfileSettings,
 }
 
 /// See [`SelectLockfileInput::install_selection`].
@@ -519,6 +521,12 @@ fn package_extensions_drift(
 struct LockfileConfig<'a> {
     package_extensions_checksum: Option<&'a str>,
     pnpmfile_checksum: &'a crate::pnpmfile::LockfileChecksum,
+    /// What [`peers_drift`] compares. `None` for a frozen install, which goes on
+    /// installing a lockfile from before this tool recorded all of it.
+    peers: Option<(
+        &'a aube_lockfile::LockfileSettings,
+        &'a [(String, aube_manifest::PackageJson)],
+    )>,
 }
 
 /// A lockfile-recorded setting that changed since the lockfile was written.
@@ -566,7 +574,58 @@ fn lockfile_config_drift(
             reason,
         }));
     }
-    Ok(None)
+    let peers = config.peers;
+    Ok(peers
+        .and_then(|(settings, manifests)| peers_drift(graph, kind, settings, manifests))
+        .map(|reason| ConfigDrift {
+            what: "peer settings",
+            reason,
+        }))
+}
+
+/// Drift in what decides the peers a pnpm-format lockfile lists and how it names
+/// them: the settings in its header, and the optional peers of each project.
+/// pnpm's frozen install refuses a lockfile where either is off.
+fn peers_drift(
+    graph: &LockfileGraph,
+    kind: LockfileKind,
+    settings: &aube_lockfile::LockfileSettings,
+    manifests: &[(String, aube_manifest::PackageJson)],
+) -> Option<String> {
+    if !kind.records_peer_contexts() {
+        return None;
+    }
+    let recorded = |settings: &aube_lockfile::LockfileSettings| {
+        (
+            settings.auto_install_peers,
+            settings.exclude_links_from_lockfile,
+            settings.dedupe_peers,
+            settings.peers_suffix_max_length,
+        )
+    };
+    // A setting switched on asks for copies, which this engine can't add.
+    let dropped = graph.settings.inject_workspace_packages && !settings.inject_workspace_packages;
+    if dropped || recorded(&graph.settings) != recorded(settings) {
+        return Some("the settings in the lockfile's header changed".to_string());
+    }
+    // A removal, a hook or a link that isn't written can each account for a
+    // peer without a row.
+    if !kind.records_optional_importer_peers()
+        || !settings.auto_install_peers
+        || settings.exclude_links_from_lockfile
+        || graph.pnpmfile_checksum.is_some()
+        || graph.overrides.values().any(|value| value == "-")
+    {
+        return None;
+    }
+    manifests.iter().find_map(|(importer, manifest)| {
+        let rows = graph.importers.get(importer)?;
+        let missing = manifest
+            .peer_dependencies
+            .keys()
+            .find(|name| rows.iter().all(|row| row.name != **name))?;
+        Some(format!("{importer}: no entry for its peer {missing}"))
+    })
 }
 
 /// pnpmfile drift. Only a pnpm lockfile records `pnpmfileChecksum`.
@@ -869,10 +928,12 @@ fn select_lockfile(
         member_lockfiles,
         install_selection,
         read_manifest,
+        recorded_settings,
     } = input;
     let config = LockfileConfig {
         package_extensions_checksum: effective_package_extensions_checksum.as_deref(),
         pnpmfile_checksum,
+        peers: (mode != FrozenMode::Frozen).then_some((recorded_settings, manifests)),
     };
     let local_project = LocalDriftProject {
         cwd,
