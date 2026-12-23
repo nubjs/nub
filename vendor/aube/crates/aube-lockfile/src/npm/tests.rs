@@ -766,7 +766,7 @@ fn test_write_leaves_workspace_member_links_to_the_workspace_pass() {
 
 /// A NON-root importer's local dep is keyed in the project-root frame,
 /// not the importer's. `LocalSource` paths arrive project-root-relative
-/// (`rebase_local`) and npm's keys are project-root-relative, so the two
+/// (`LocalSource::rebase`) and npm's keys are project-root-relative, so the two
 /// already agree — prepending the importer produced
 /// `packages/app/vendor/local-pkg`, a path matching nothing on disk,
 /// where npm 11.19.0 writes `vendor/local-pkg` (measured).

@@ -16,26 +16,7 @@ use crate::{
 use aube_util::path::normalize_lexical;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
-
-fn rebase_importer_local(local: LocalSource, importer_path: &str) -> LocalSource {
-    fn rebase(path: PathBuf, importer_path: &str) -> PathBuf {
-        if importer_path == "." {
-            path
-        } else {
-            normalize_lexical(&Path::new(importer_path).join(path))
-        }
-    }
-
-    match local {
-        LocalSource::Directory(path) => LocalSource::Directory(rebase(path, importer_path)),
-        LocalSource::Tarball(path) => LocalSource::Tarball(rebase(path, importer_path)),
-        LocalSource::Link(path) => LocalSource::Link(rebase(path, importer_path)),
-        LocalSource::Portal(path) => LocalSource::Portal(rebase(path, importer_path)),
-        LocalSource::Exec(path) => LocalSource::Exec(rebase(path, importer_path)),
-        LocalSource::Git(_) | LocalSource::RemoteTarball(_) => local,
-    }
-}
+use std::path::Path;
 
 /// Upstream aube writes a literal `link:` dep's `version:` relative to the
 /// lockfile root rather than the importer, so a lockfile it wrote must not be
@@ -434,7 +415,7 @@ pub(crate) fn parse_str(
                     _ => false,
                 };
             let local = if should_rebase {
-                rebase_importer_local(local, importer_path)
+                local.rebase(Path::new(importer_path), Path::new(""))
             } else {
                 local
             };
@@ -741,7 +722,7 @@ pub(crate) fn parse_str(
                 && let Some(mut ls) = local_source_from_resolution(res)
             {
                 if let Some(importer_path) = local_importers.get(&local_pkg.dep_path) {
-                    ls = rebase_importer_local(ls, importer_path);
+                    ls = ls.rebase(Path::new(importer_path), Path::new(""));
                 }
                 if matches!(
                     ls,

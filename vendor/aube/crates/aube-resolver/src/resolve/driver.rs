@@ -24,7 +24,7 @@ use crate::git_workspace::GitWorkspaceDetails;
 use crate::local_drift::apply_local_manifest_rules;
 use crate::local_source::{
     LocalManifest, cached_remote_tarball, dep_path_for, edge_names_a_source, git_source,
-    is_non_registry_specifier, probe_remote_tarball_manifest, read_local_manifest, rebase_local,
+    is_non_registry_specifier, probe_remote_tarball_manifest, read_local_manifest,
     resolve_exec_manifest, resolve_git_source, resolve_remote_tarball, should_block_exotic_subdep,
     source_matches_declaration,
 };
@@ -2819,7 +2819,7 @@ impl<'a> ResolveDriver<'a> {
             // Rewrite the path to be relative to the project root so
             // every downstream consumer can resolve it with a single
             // `project_root.join(rel)`.
-            let local = rebase_local(&raw_local, &importer_root, &self.resolver.project_root);
+            let local = raw_local.rebase(&importer_root, &self.resolver.project_root);
             // A directory npm links: its own dependencies belong to the
             // importer at its path, which the caller supplied.
             let local = match local {

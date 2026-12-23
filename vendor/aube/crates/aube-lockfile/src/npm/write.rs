@@ -1751,14 +1751,12 @@ fn emit_file_dep_links<'a>(
 /// `../sib`). An absolute path becomes one from the project, as npm records it.
 ///
 /// The path arrives PROJECT-ROOT-relative whichever importer declared
-/// it — `aube_resolver::local_source::rebase_local` rewrites every
-/// variant that way precisely so downstream code can resolve it with one
-/// `project_root.join(rel)` — and npm's keys are project-root-relative
-/// too, so the two frames already agree and nothing needs re-anchoring.
+/// it (`LocalSource::rebase`), and npm's keys are project-root-relative too,
+/// so the two frames already agree and nothing needs re-anchoring.
 ///
 /// This used to take an `importer_path` and prepend it, on the stated
 /// belief that "for a non-root importer the stored path is
-/// importer-relative". That belief contradicted `rebase_local`, and the
+/// importer-relative". That belief was wrong, and the
 /// result was a doubled prefix: a member `packages/app` declaring
 /// `file:../../vendor/local-pkg` was keyed `packages/app/vendor/local-pkg`,
 /// a path matching nothing on disk, where npm writes `vendor/local-pkg`

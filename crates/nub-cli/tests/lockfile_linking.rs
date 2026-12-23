@@ -2905,6 +2905,99 @@ fn a_bare_path_is_installed_from_disk() {
     }
 }
 
+/// The lockfile has `file:/abs/lib` from the project, as npm, pnpm and Bun record it. Bun
+/// alone spells an archive as `package.json` does. Up to 0.11.8 the root project's were
+/// recorded as they are: a frozen install takes such a lockfile, and a plain one corrects it.
+#[test]
+fn an_absolute_path_is_recorded_from_the_project() {
+    let registry = Registry::start(&[]);
+    for (file, manager) in [
+        ("nub.lock", ""),
+        ("pnpm-lock.yaml", "pnpm@11.29.1"),
+        ("package-lock.json", "npm@11.20.0"),
+        ("bun.lock", "bun@1.4.0"),
+    ] {
+        let project = registry.project();
+        for name in ["lib", "packed"] {
+            let source = project.home.join("outside").join(name);
+            std::fs::create_dir_all(&source).unwrap();
+            let manifest = json!({ "name": name, "version": "1.0.0" });
+            std::fs::write(source.join("package.json"), manifest.to_string()).unwrap();
+            let module = format!("module.exports = '{name}'");
+            std::fs::write(source.join("index.js"), module).unwrap();
+        }
+        // macOS reaches the temp dir through a link, and a process there sees its target.
+        let home = match cfg!(windows) {
+            true => project.home.clone(),
+            false => std::fs::canonicalize(&project.home).unwrap(),
+        };
+        let status = Command::new("tar")
+            .args(["-czf", "packed.tgz", "packed"])
+            .current_dir(home.join("outside"))
+            .status()
+            .expect("spawn tar");
+        assert!(status.success());
+        let home = home.to_str().unwrap().replace('\\', "/");
+        let mut manifest = json!({
+            "name": "app", "version": "1.0.0", "private": true,
+            "dependencies": {
+                "lib": format!("file:{home}/outside/lib"),
+                "packed": format!("file:{home}/outside/packed.tgz"),
+            },
+        });
+        if !manager.is_empty() {
+            manifest["packageManager"] = manager.into();
+        }
+        project.write("package.json", &manifest.to_string());
+        let installs = |args: &[&str], want: &str| {
+            project.nub_outside_ci(args);
+            assert_eq!(project.load("lib"), "lib", "{file}: {args:?}");
+            assert_eq!(project.load("packed"), "packed", "{file}: {args:?}");
+            assert_eq!(project.read(file), want, "{file}: {args:?}");
+        };
+
+        project.nub(&["install", "--no-frozen-lockfile"]);
+        let locked = project.read(file);
+        let [lib, packed] = match file {
+            "package-lock.json" => [
+                r#""resolved": "../home/outside/lib""#.to_string(),
+                r#""resolved": "file:../home/outside/packed.tgz""#.to_string(),
+            ],
+            "bun.lock" => [
+                "lib@file:../home/outside/lib".to_string(),
+                format!("packed@{home}/outside/packed.tgz"),
+            ],
+            _ => ["lib", "packed.tgz"].map(|it| format!("version: file:../home/outside/{it}")),
+        };
+        assert!(locked.contains(&lib), "{file}:\n{locked}");
+        assert!(locked.contains(&packed), "{file}:\n{locked}");
+        installs(&["install", "--frozen-lockfile"], &locked);
+
+        let older = ["file:", "directory: "]
+            .iter()
+            .fold(locked.clone(), |text, at| {
+                text.replace(&format!("{at}../home"), &format!("{at}{home}"))
+            });
+        assert_ne!(older, locked, "{file}");
+        let modules = project.dir.join("node_modules");
+        let state = modules.join(".store/.nub-state/fresh.json");
+        for by_the_older_version in [false, true] {
+            project.write(file, &older);
+            std::fs::remove_dir_all(&modules).unwrap();
+            installs(&["install", "--frozen-lockfile"], &older);
+            if by_the_older_version {
+                let text = std::fs::read_to_string(&state).unwrap();
+                let mut json: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(json["local_drift_accepted"], true, "{file}");
+                json["local_drift_accepted"] = false.into();
+                json["layout"]["links_revision"] = 5.into();
+                std::fs::write(&state, json.to_string()).unwrap();
+            }
+            installs(&["install"], &locked);
+        }
+    }
+}
+
 /// The lockfile keeps the path an override gives as it is written, as pnpm's
 /// does, and a frozen install finds the two in agreement.
 #[test]

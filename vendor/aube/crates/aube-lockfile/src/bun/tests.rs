@@ -1883,7 +1883,7 @@ fn test_roundtrip_keeps_each_projects_archives() {
         (
             "apps/a",
             r#"{ "name": "a", "dependencies": { "foo": "file:./foo.tgz", "bar": "../../bar.tgz",
-                "pin": "file:pin.tgz", "same": "file:./same.tgz" } }"#,
+                "pin": "file:pin.tgz", "same": "file:./same.tgz", "far": "file:/out/far.tgz" } }"#,
         ),
         (
             "apps/b",
@@ -1898,6 +1898,7 @@ fn test_roundtrip_keeps_each_projects_archives() {
         "a": ["a@workspace:apps/a"],
         "b": ["b@workspace:apps/b"],
         "bar": ["bar@../../bar.tgz", {}],
+        "far": ["far@/out/far.tgz", {}],
         "foo": ["foo@./foo.tgz", {}],
         "own": ["own@./own.tgz", {}],
         "pin": ["pin@./pin.tgz", {}],
@@ -1933,6 +1934,9 @@ fn test_roundtrip_keeps_each_projects_archives() {
             Some(LocalSource::Tarball(PathBuf::from(archive)))
         );
     }
+    let far = graph.packages.values().find(|p| p.name == "far").unwrap();
+    let far = far.local_source.as_ref().and_then(LocalSource::path);
+    assert!(far.unwrap().starts_with(".."), "{far:?}");
 
     let manifest = aube_manifest::PackageJson::from_path(&dir.path().join("package.json")).unwrap();
     write(&path, &graph, &manifest).unwrap();

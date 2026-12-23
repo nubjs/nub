@@ -789,6 +789,19 @@ fn local_package_drift(
     if let Some(reason) = archives.drift(frozen) {
         return DriftStatus::Stale { reason };
     }
+    // Versions up to 0.11.8 recorded the root project's absolute paths as they are,
+    // which pnpm 11 refuses under `--frozen-lockfile`.
+    let has_moved = |local: &LocalSource| {
+        local.path().is_some_and(Path::has_root) && local.rebase(cwd, cwd) != *local
+    };
+    if frozen.is_none()
+        && let Some(local) = (graph.packages.values())
+            .filter_map(|pkg| pkg.local_source.as_ref())
+            .find(|local| has_moved(local))
+    {
+        let reason = format!("{} is recorded at an absolute path", local.specifier());
+        return DriftStatus::Stale { reason };
+    }
     if kind == LockfileKind::Bun
         && frozen.is_none()
         && !aube_lockfile::bun::records_peers(graph, manifests)

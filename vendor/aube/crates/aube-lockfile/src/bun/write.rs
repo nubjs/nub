@@ -1,7 +1,7 @@
 use super::projects::{self, Projects};
 use crate::{DepType, Error, GitSource, LocalSource, LockedPackage, LockfileGraph};
 use aube_util::overrides::{OverrideMap, RangeMatching, Segment, bun_selector, target_name};
-use aube_util::path::{normalize_dep_path, normalize_lexical};
+use aube_util::path::normalize_dep_path;
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -406,7 +406,8 @@ pub(crate) fn render(
                 .map(|(_, spec)| spec.as_str());
             // bun's local tuple has no registry slot, and a registry-shaped
             // entry sends bun to the registry for a package that is not there.
-            let tail = bun_local_ident_tail(pkg, local, overriding, manifest, &declaring);
+            let tail =
+                bun_local_ident_tail(pkg, local, overriding, manifest, &declaring, project_dir);
             let mut elems = vec![
                 Value::String(format!("{ident_name}@{tail}")),
                 Value::Object(meta),
@@ -1030,6 +1031,7 @@ fn bun_local_ident_tail<'a>(
     overriding: impl Iterator<Item = &'a str>,
     manifest: &'a aube_manifest::PackageJson,
     workspace_manifests: &[(&'a str, &'a aube_manifest::PackageJson)],
+    project_dir: &Path,
 ) -> String {
     if pkg.version.starts_with("file:") {
         return pkg.version.clone();
@@ -1037,7 +1039,7 @@ fn bun_local_ident_tail<'a>(
     if matches!(local, LocalSource::Directory(_)) {
         return format!("file:{}", local.pnpm_path());
     }
-    let target = local.path().map(normalize_lexical);
+    let target = local.pnpm_path();
     let declared = std::iter::once((".", manifest))
         .chain(workspace_manifests.iter().copied())
         .filter_map(|(importer, m)| {
@@ -1055,14 +1057,15 @@ fn bun_local_ident_tail<'a>(
         .chain(declared)
         .find_map(|(importer, spec)| {
             let rest = spec.strip_prefix("file:").unwrap_or(spec);
-            (Some(normalize_lexical(&Path::new(importer).join(rest))) == target)
-                .then(|| rest.to_string())
+            let declared = LocalSource::Tarball(rest.into());
+            let declared = declared.rebase(&project_dir.join(importer), project_dir);
+            (declared.pnpm_path() == target).then(|| rest.to_string())
         })
         .unwrap_or_else(|| {
             if LocalSource::path_looks_like_tarball(Path::new(&pkg.version)) {
                 pkg.version.clone()
             } else {
-                local.pnpm_path()
+                target
             }
         })
 }

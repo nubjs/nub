@@ -2,7 +2,7 @@ use super::jsonc::strip_jsonc;
 use super::projects;
 use super::raw::{BunEntry, RawBunLockfile, RawBunOverride, RawBunWorkspace};
 use super::source::{
-    bin_value_to_map, bun_key_to_alias_name, classify_bun_ident, rebase_member_tarball,
+    bin_value_to_map, bun_key_to_alias_name, classify_bun_ident, rebase_tarball,
     resolve_nested_bun, resolve_project_dep, split_ident,
 };
 use crate::source::with_declared_subpath;
@@ -277,8 +277,13 @@ pub(crate) fn parse_str(path: &Path, raw_content: String) -> Result<LockfileGrap
         }
         let (version, local_source) = match local_source {
             Some(local) => {
-                let rebased =
-                    rebase_member_tarball(key, local.clone(), &raw.workspaces, &workspace_scopes);
+                let rebased = rebase_tarball(
+                    key,
+                    local.clone(),
+                    &raw.workspaces,
+                    &workspace_scopes,
+                    path.parent().unwrap_or(path),
+                );
                 // Two projects can spell two archives alike.
                 let version = if rebased == local {
                     version
