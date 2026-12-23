@@ -5275,6 +5275,309 @@ fn a_switch_takes_the_lockfile_of_every_project_along() {
     }
 }
 
+/// A converted lockfile records the overrides the new package manager reads, and has
+/// what that one writes for a direct dependency: pnpm the override's value, the others
+/// the range in `package.json`.
+#[test]
+fn a_switch_records_the_overrides_the_new_package_manager_reads() {
+    let leaf = |spec| Package {
+        spec,
+        source: "module.exports = require('./package.json').version",
+        ..Package::default()
+    };
+    let manager = |spec| Package {
+        spec,
+        runs: true,
+        ..Package::default()
+    };
+    let registry = Registry::start(&[
+        Package {
+            spec: "parent@1.0.0",
+            dependencies: &["leaf@1.0.0"],
+            source: "module.exports = require('leaf')",
+            ..Package::default()
+        },
+        leaf("leaf@1.0.0"),
+        leaf("leaf@2.0.0"),
+        leaf("leaf@3.0.0"),
+        manager("npm@11.21.3"),
+        manager("pnpm@10.34.4"),
+        manager("pnpm@11.29.1"),
+        manager("yarn@1.22.22"),
+        manager("bun@1.5.0"),
+    ]);
+    let flat = json!({ "leaf": "2.0.0" });
+    let switch = |from: &str, manifest: Value, yaml: Value, to: &str, lockfile: &str| {
+        let root = registry.project();
+        let member = Project {
+            dir: root.dir.join("a"),
+            home: root.home.clone(),
+        };
+        let mut manifest = manifest;
+        manifest["private"] = true.into();
+        if from != "nub" {
+            manifest["packageManager"] = from.into();
+        }
+        manifest["dependencies"] = json!({ "parent": "1.0.0" });
+        if yaml.is_null() {
+            manifest["workspaces"] = json!(["a"]);
+        } else {
+            root.write("pnpm-workspace.yaml", &yaml.to_string());
+        }
+        root.write("package.json", &manifest.to_string());
+        std::fs::create_dir_all(&member.dir).unwrap();
+        member.write(
+            "package.json",
+            r#"{"name": "a", "version": "1.0.0", "dependencies": {"leaf": ">=1.0.0"}}"#,
+        );
+        root.nub(&["install", "--lockfile-only"]);
+        let said = root.run(&["pm", "use", to]);
+        let said = [said.stdout, said.stderr].concat();
+        let said = String::from_utf8(said).unwrap();
+        let written = std::fs::read_to_string(root.dir.join(lockfile)).expect(&said);
+        (root, member, said, written)
+    };
+
+    let yaml = json!({ "packages": ["a"], "overrides": flat });
+    let nested = json!({ "parent": { "leaf": "2.0.0" } });
+    for (from, manifest, yaml, to, lockfile, records, member_has) in [
+        (
+            "npm@11.21.3",
+            json!({ "overrides": flat }),
+            Value::Null,
+            "bun@1.5.0",
+            "bun.lock",
+            &["\"overrides\": {\n    \"leaf\": \"2.0.0\""][..],
+            "2.0.0",
+        ),
+        (
+            "bun@1.5.0",
+            json!({ "overrides": flat }),
+            Value::Null,
+            "pnpm@10.34.4",
+            "pnpm-lock.yaml",
+            &["\noverrides:\n  leaf: 2.0.0\n", "specifier: 2.0.0\n"][..],
+            "2.0.0",
+        ),
+        (
+            "npm@11.21.3",
+            json!({ "overrides": nested }),
+            Value::Null,
+            "pnpm@10.34.4",
+            "pnpm-lock.yaml",
+            &["\noverrides:\n  parent>leaf: 2.0.0\n"][..],
+            "3.0.0",
+        ),
+        (
+            "bun@1.5.0",
+            json!({ "resolutions": flat }),
+            Value::Null,
+            "yarn@1.22.22",
+            "yarn.lock",
+            &["leaf@1.0.0, leaf@2.0.0"][..],
+            "2.0.0",
+        ),
+        (
+            "pnpm@10.34.4",
+            json!({}),
+            yaml.clone(),
+            "bun@1.5.0",
+            "bun.lock",
+            &[][..],
+            "2.0.0",
+        ),
+        (
+            "pnpm@10.34.4",
+            json!({}),
+            yaml.clone(),
+            "npm@11.21.3",
+            "package-lock.json",
+            &[][..],
+            "2.0.0",
+        ),
+        (
+            "nub",
+            json!({ "resolutions": flat }),
+            Value::Null,
+            "pnpm@11.29.1",
+            "pnpm-lock.yaml",
+            &["specifier: '>=1.0.0'\n"][..],
+            "2.0.0",
+        ),
+        (
+            "nub",
+            json!({ "overrides": nested }),
+            Value::Null,
+            "pnpm@11.29.1",
+            "pnpm-lock.yaml",
+            &["\noverrides:\n  parent>leaf: 2.0.0\n"][..],
+            "3.0.0",
+        ),
+        // The same overrides, but `nub.lock` spells an alias in its own way.
+        (
+            "nub",
+            json!({ "overrides": flat, "devDependencies": { "renamed": "npm:leaf@2.0.0" } }),
+            Value::Null,
+            "pnpm@11.29.1",
+            "pnpm-lock.yaml",
+            &[
+                "\noverrides:\n  leaf: 2.0.0\n",
+                "        version: leaf@2.0.0\n",
+            ][..],
+            "2.0.0",
+        ),
+    ] {
+        let (root, member, said, written) = switch(from, manifest, yaml, to, lockfile);
+        let row = format!("{from} to {to}:\n{said}\n{written}");
+        for text in records {
+            assert!(written.contains(text), "{row}");
+        }
+        let has_overrides = records.iter().any(|text| text.contains("overrides"));
+        assert_eq!(written.contains("overrides"), has_overrides, "{row}");
+        root.nub(&["install", "--frozen-lockfile"]);
+        assert_eq!(root.load("parent"), "2.0.0", "{row}");
+        assert_eq!(member.load("leaf"), member_has, "{row}");
+    }
+
+    // pnpm doesn't read these fields, so what the others override isn't locked yet.
+    for (from, field, to, lockfile) in [
+        ("pnpm@10.34.4", "overrides", "bun@1.5.0", "bun.lock"),
+        ("pnpm@11.29.1", "resolutions", "nub", "nub.lock"),
+    ] {
+        let unread = json!({ field: { "leaf": "3.0.0" } });
+        let yaml = json!({ "packages": ["a"] });
+        let (root, _, said, written) = switch(from, unread, yaml, to, lockfile);
+        assert!(!written.contains("overrides"), "{written}");
+        assert!(
+            said.contains("other versions than these overrides ask for: leaf"),
+            "{from} to {to}:\n{said}"
+        );
+        root.nub_fails(&["install", "--frozen-lockfile"]);
+        root.nub(&["install", "--no-frozen-lockfile"]);
+        assert_eq!(root.load("parent"), "3.0.0", "{from} to {to}");
+    }
+}
+
+/// Yarn 4's lockfile names no resolution, and has `npm:` before every range. A switch
+/// that fails on it leaves the catalogs, which reading it takes, for the next one.
+#[test]
+fn a_switch_from_yarn_4_records_its_resolutions_and_ranges() {
+    let leaf = |spec| Package {
+        spec,
+        source: "module.exports = require('./package.json').version",
+        ..Package::default()
+    };
+    let manager = |spec| Package {
+        spec,
+        runs: true,
+        ..Package::default()
+    };
+    let registry = Registry::start(&[
+        Package {
+            spec: "parent@1.0.0",
+            dependencies: &["leaf@^1.0.0"],
+            source: "module.exports = require('leaf')",
+            ..Package::default()
+        },
+        leaf("leaf@1.0.0"),
+        leaf("leaf@2.0.0"),
+        manager("bun@1.5.0"),
+        manager("pnpm@10.34.4"),
+    ]);
+    let manifest = json!({
+        "name": "app", "version": "1.0.0", "private": true, "packageManager": "yarn@4.10.0",
+        "dependencies": { "parent": "catalog:", "leaf": "^1.0.0" },
+        "resolutions": { "leaf": "2.0.0" },
+    });
+    let yarnrc = "nodeLinker: node-modules\ncatalog:\n  parent: 1.0.0\n";
+    let yaml = [
+        "\noverrides:\n  leaf: 2.0.0\n",
+        "        specifier: 2.0.0\n",
+    ];
+    let locked = ["parent@1.0.0", "leaf@2.0.0"];
+    for (to, lockfile, records) in [
+        (
+            "bun@1.5.0",
+            "bun.lock",
+            &[
+                "\"overrides\": {\n    \"leaf\": \"2.0.0\"",
+                "\"dependencies\": { \"leaf\": \"^1.0.0\" }",
+            ][..],
+        ),
+        ("pnpm@10.34.4", "pnpm-lock.yaml", &yaml[..]),
+        ("nub", "nub.lock", &yaml[..]),
+    ] {
+        let project = registry.project();
+        let read = |file: &str| std::fs::read_to_string(project.dir.join(file)).unwrap();
+        project.write("package.json", &manifest.to_string());
+        project.write(".yarnrc.yml", yarnrc);
+        let lock = |specs| registry.lockfile(LockfileKind::YarnBerry, &locked, specs);
+        project.write("yarn.lock", &lock(&locked[..1]));
+        let refused = project.nub_fails(&["pm", "use", to]);
+        assert!(refused.contains("yarn.lock is broken"), "{to}: {refused}");
+        assert_eq!(read(".yarnrc.yml"), yarnrc, "{to}");
+
+        project.write("yarn.lock", &lock(&locked));
+        project.nub(&["pm", "use", to]);
+        assert!(!read(".yarnrc.yml").contains("catalog"), "{to}");
+        let written = read(lockfile);
+        for text in records {
+            assert!(written.contains(text), "{to}: no {text} in:\n{written}");
+        }
+        project.nub(&["install", "--frozen-lockfile"]);
+        assert_eq!(["parent", "leaf"].map(|it| project.load(it)), ["2.0.0"; 2]);
+    }
+}
+
+/// The `pnpm-lock.yaml` an import writes records what pnpm reads. Nub reads the project
+/// as pnpm does from then on, even one that declares no package manager.
+#[test]
+fn an_import_records_the_overrides_pnpm_reads() {
+    let leaf = |spec| Package {
+        spec,
+        source: "module.exports = require('./package.json').version",
+        ..Package::default()
+    };
+    let registry = Registry::start(&[
+        Package {
+            spec: "parent@1.0.0",
+            dependencies: &["leaf@1.0.0"],
+            source: "module.exports = require('leaf')",
+            ..Package::default()
+        },
+        leaf("leaf@1.0.0"),
+        leaf("leaf@2.0.0"),
+    ]);
+    let overrides = json!({ "leaf": "2.0.0" });
+    for yaml in [Value::Null, json!({ "overrides": overrides })] {
+        let project = registry.project();
+        let mut manifest = json!({
+            "private": true,
+            "packageManager": "npm@11.21.3",
+            "dependencies": { "parent": "1.0.0" },
+            "overrides": overrides,
+        });
+        project.write("package.json", &manifest.to_string());
+        project.nub(&["install", "--lockfile-only"]);
+
+        manifest.as_object_mut().unwrap().remove("packageManager");
+        project.write("package.json", &manifest.to_string());
+        if !yaml.is_null() {
+            project.write("pnpm-workspace.yaml", &yaml.to_string());
+        }
+        project.nub(&["import"]);
+        std::fs::remove_file(project.dir.join("package-lock.json")).unwrap();
+        let lock = std::fs::read_to_string(project.dir.join("pnpm-lock.yaml")).unwrap();
+        assert_eq!(
+            lock.contains("\noverrides:\n  leaf: 2.0.0\n"),
+            !yaml.is_null(),
+            "{yaml}:\n{lock}"
+        );
+        project.nub(&["install", "--frozen-lockfile"]);
+        assert_eq!(project.load("parent"), "2.0.0", "{yaml}");
+    }
+}
+
 /// Yarn 1 reads no exclusion among a workspace's patterns, so the folder is a project
 /// in `yarn.lock`.
 #[test]

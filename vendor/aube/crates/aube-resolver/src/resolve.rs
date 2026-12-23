@@ -5,7 +5,7 @@ pub(crate) mod vulnerable;
 
 pub use driver::{is_registry_alias, parse_named_registry_spec};
 
-use crate::local_source::is_non_registry_specifier;
+use crate::local_source::{importer_specifier, is_non_registry_specifier};
 use crate::semver_util::version_satisfies;
 use crate::{
     Error, FxHashMap, PeerContextOptions, ReadPackageHook, Resolver, apply_peer_contexts, catalog,
@@ -126,7 +126,7 @@ impl Resolver {
     }
 
     /// `spec`, with `link:` or `file:` in front when it is a bare path.
-    fn with_path_protocol(&self, spec: String) -> String {
+    pub(crate) fn with_path_protocol(&self, spec: String) -> String {
         if !aube_util::pkg::is_path_spec(&spec) || aube_lockfile::parse_git_spec(&spec).is_some() {
             return spec;
         }
@@ -201,17 +201,37 @@ impl Resolver {
         name: &str,
         spec: &str,
     ) -> bool {
+        let mut blocks = self.project_blocks(&[(path.to_string(), manifest.clone())]);
+        let blocks = blocks.remove(path).unwrap_or_default();
+        self.override_of((path, manifest), &blocks, name, spec)
+            .is_some()
+    }
+
+    /// The override that decides `name`, for which `project` asks for `spec` with
+    /// `blocks` in force there.
+    pub(crate) fn override_of(
+        &self,
+        (path, manifest): (&str, &PackageJson),
+        blocks: &Blocks,
+        name: &str,
+        spec: &str,
+    ) -> Option<&str> {
         let catalog = self.resolve_catalog_spec(name, spec).ok().flatten();
         let range = catalog.as_ref().map_or(spec, |(_, range)| range);
         let importer = aube_lockfile::project_ident(path, manifest, self.override_selection);
-        let mut blocks = self.project_blocks(&[(path.to_string(), manifest.clone())]);
-        let above = Above {
-            parents: importer.as_slice(),
-            blocks: &blocks.remove(path).unwrap_or_default(),
-        };
+        let parents = importer.as_slice();
+        let above = Above { parents, blocks };
         self.override_selection
             .pick(&self.override_rules, name, spec, range, above)
-            .is_some()
+    }
+
+    /// What pnpm records as the specifier of a dependency of the project at
+    /// `importer` that an override gave `range`.
+    pub(crate) fn override_specifier(&self, range: &str, importer: &str) -> String {
+        match self.override_selection.starts_at_root(range) {
+            true => importer_specifier(range, importer),
+            false => range.to_string(),
+        }
     }
 
     fn linked_manifest_reader(&self) -> &(dyn Fn(&Path) -> Option<PackageJson> + Sync) {
@@ -223,7 +243,10 @@ impl Resolver {
     /// The nested overrides in force in each of `projects`, a linked directory
     /// among them. An update hands over the projects it resolves, so the rest of
     /// the workspace is read.
-    fn project_blocks(&self, projects: &[(String, PackageJson)]) -> BTreeMap<String, Blocks> {
+    pub(crate) fn project_blocks(
+        &self,
+        projects: &[(String, PackageJson)],
+    ) -> BTreeMap<String, Blocks> {
         if self.override_rules.iter().all(|rule| rule.block.is_empty()) {
             return BTreeMap::new();
         }
@@ -262,7 +285,7 @@ impl Resolver {
     /// serialized in the same canonical form. Invalid or missing catalog
     /// references stay raw; a matching task reports the catalog diagnostic
     /// during resolve.
-    fn recorded_overrides(&self) -> OverrideMap {
+    pub(crate) fn recorded_overrides(&self) -> OverrideMap {
         let mut recorded = self.overrides.clone();
         for rule in &self.override_rules {
             let Some(catalog_name) = rule

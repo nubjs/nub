@@ -247,22 +247,21 @@ pub(super) fn parse_classic_str(
     let mut member_versions: BTreeMap<String, String> = BTreeMap::new();
     let mut member_dirs: BTreeMap<String, String> = BTreeMap::new();
     let mut member_manifests: Vec<(String, aube_manifest::PackageJson)> = Vec::new();
-    if let Some(workspaces) = &manifest.workspaces {
-        let patterns = aube_workspace::yarn_1_patterns(workspaces.patterns());
-        for member_dir in super::discover_workspace_members(project_dir, &patterns) {
-            let member_pj_path = project_dir.join(&member_dir).join("package.json");
-            let Ok(member_pj) = aube_manifest::PackageJson::from_path(&member_pj_path) else {
-                continue;
-            };
-            if let Some(name) = &member_pj.name {
-                member_versions.insert(
-                    name.clone(),
-                    member_pj.version.clone().unwrap_or_else(|| "0.0.0".into()),
-                );
-                member_dirs.insert(name.clone(), member_dir.clone());
-            }
-            member_manifests.push((member_dir, member_pj));
+    let workspaces = manifest.workspaces.as_ref();
+    let patterns = workspaces.map(|it| aube_workspace::yarn_1_patterns(it.patterns()));
+    for member_dir in super::discover_workspace_members(project_dir, patterns) {
+        let member_pj_path = project_dir.join(&member_dir).join("package.json");
+        let Ok(member_pj) = aube_manifest::PackageJson::from_path(&member_pj_path) else {
+            continue;
+        };
+        if let Some(name) = &member_pj.name {
+            member_versions.insert(
+                name.clone(),
+                member_pj.version.clone().unwrap_or_else(|| "0.0.0".into()),
+            );
+            member_dirs.insert(name.clone(), member_dir.clone());
         }
+        member_manifests.push((member_dir, member_pj));
     }
 
     // A dep on a workspace SIBLING links to the local member rather than
@@ -1005,9 +1004,10 @@ struct Request {
     key: String,
 }
 
-/// What each project asks yarn for, the root first. The root's `manifest` may hold an
-/// unsaved edit. For a member that can't be read the lockfile's specifier stands in, which
-/// can be an override's.
+/// What each project asks yarn for, the root first, and what yarn looks up for the root's
+/// `resolutions`: the target of each, whatever the dependents ask for. The root's
+/// `manifest` may hold an unsaved edit. For a member that can't be read the lockfile's
+/// specifier stands in, which can be an override's.
 fn project_requests(
     graph: &LockfileGraph,
     manifest: &aube_manifest::PackageJson,
@@ -1041,6 +1041,18 @@ fn project_requests(
                     key: crate::npm::canonical_key_from_dep_path(&dep.dep_path),
                 });
             }
+        }
+    }
+    for (name, range) in resolutions(manifest) {
+        let answers = |pkg: &&LockedPackage| pkg.name == name && graph.may_be_pick(pkg, range);
+        let newest = |pkg: &&LockedPackage| node_semver::Version::parse(&pkg.version).ok();
+        if let Some(pkg) = graph.packages.values().filter(answers).max_by_key(newest) {
+            requests.push_back(Request {
+                asker: None,
+                key: crate::npm::canonical_key_from_dep_path(&pkg.dep_path),
+                range: range.to_string(),
+                name,
+            });
         }
     }
     requests

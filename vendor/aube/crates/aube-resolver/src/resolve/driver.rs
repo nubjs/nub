@@ -23,7 +23,7 @@ use super::vulnerable::{is_vulnerable, prefer_non_vulnerable_pick};
 use crate::git_workspace::GitWorkspaceDetails;
 use crate::local_drift::apply_local_manifest_rules;
 use crate::local_source::{
-    LocalManifest, cached_remote_tarball, dep_path_for, edge_names_a_source, importer_specifier,
+    LocalManifest, cached_remote_tarball, dep_path_for, edge_names_a_source,
     is_non_registry_specifier, probe_remote_tarball_manifest, read_local_manifest, rebase_local,
     resolve_exec_manifest, resolve_git_source, resolve_remote_tarball, should_block_exotic_subdep,
     source_matches_declaration,
@@ -3251,19 +3251,15 @@ impl<'a> ResolveDriver<'a> {
                 tracing::trace!("override: {}@{} -> {}", task.name, task.range, spec);
                 // pnpm records the override-applied specifier for direct
                 // importer dependencies, catalog expansion included.
-                let from_root = self.resolver.override_selection.starts_at_root(&spec);
                 if task.is_root {
-                    task.lockfile_override_specifier = Some(if from_root {
-                        importer_specifier(&spec, &task.importer)
-                    } else {
-                        spec.clone()
-                    });
+                    task.lockfile_override_specifier =
+                        Some(self.resolver.override_specifier(&spec, &task.importer));
                 }
                 let spec = self.resolver.with_path_protocol(spec);
                 // Overrides are declared at the project root, so a substituted
                 // `link:`, `file:` or `workspace:` path is project-root-relative —
                 // mark the task so the local-source branch anchors it correctly.
-                task.range_from_override = from_root
+                task.range_from_override = self.resolver.override_selection.starts_at_root(&spec)
                     && (is_non_registry_specifier(&spec)
                         || matches!(parse_workspace_spec(&spec), Some(WorkspaceSpec::Path(_))));
                 task.range = spec;

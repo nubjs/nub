@@ -813,12 +813,10 @@ fn fill_in(into: &mut Map<String, Value>, from: &Map<String, Value>) {
 }
 
 /// Add `.yarnrc.yml`'s catalogs to `workspaces` in `package.json`, where both Nub
-/// and Bun read them, and say whether there were any. [`remove_yarnrc_catalogs`]
-/// completes the move once the lockfile is converted: a switch that failed until
-/// then starts over from a `yarn.lock` that needs them.
-pub(crate) fn add_yarnrc_catalogs_to_manifest(root: &Path, to_bun: bool) -> Result<bool> {
+/// and Bun read them.
+pub(crate) fn add_yarnrc_catalogs_to_manifest(root: &Path, to_bun: bool) -> Result<()> {
     if yarnrc_catalogs(root, &Map::new()).is_empty() {
-        return Ok(false);
+        return Ok(());
     }
     nub_core::pm::resolve::edit_root_manifest(root, |manifest| {
         // Bun stops reading the top-level ones once `workspaces` has any.
@@ -830,12 +828,16 @@ pub(crate) fn add_yarnrc_catalogs_to_manifest(root: &Path, to_bun: bool) -> Resu
         fill_in(&mut workspaces, &catalogs);
         manifest.insert("workspaces".into(), Value::Object(workspaces));
     })?;
-    Ok(true)
+    Ok(())
 }
 
-/// Take the moved catalogs out of `.yarnrc.yml`, whose comments and other
-/// settings stay.
-pub(crate) fn remove_yarnrc_catalogs(root: &Path) -> Result<()> {
+/// Take the catalogs out of `.yarnrc.yml`, whose comments and other settings stay,
+/// now that `home` has them. Only once the lockfile is converted: a switch that
+/// failed until then starts over from a `yarn.lock` that needs them.
+pub(crate) fn remove_yarnrc_catalogs(root: &Path, home: &str) -> Result<()> {
+    if yarnrc_catalogs(root, &Map::new()).is_empty() {
+        return Ok(());
+    }
     let path = root.join(".yarnrc.yml");
     aube_manifest::workspace::edit_workspace_yaml(&path, |settings| {
         settings.remove("catalog");
@@ -843,6 +845,7 @@ pub(crate) fn remove_yarnrc_catalogs(root: &Path) -> Result<()> {
         Ok(())
     })
     .map_err(|e| anyhow::anyhow!("editing {}: {e}", path.display()))?;
+    println!("  .yarnrc.yml: catalogs moved to {home}");
     Ok(())
 }
 
@@ -1158,6 +1161,13 @@ pub(crate) fn run_use_nub(root: &Path, exact_pin: Option<&str>) -> Result<i32> {
         println!("  package.json: pnpm namespace removed (unread under nub identity)");
     }
 
+    add_yarnrc_catalogs_to_manifest(root, false)?;
+
+    // The lockfile gets the overrides of the project it is now.
+    if alignment.records_config() {
+        super::apply_engine_config_policy();
+        super::scope_config_to_pin(root)?;
+    }
     alignment.apply(root, "nub")?;
 
     // The yaml is ALWAYS deleted (the maintainer, 2026-06-10): every key has been
@@ -1168,10 +1178,7 @@ pub(crate) fn run_use_nub(root: &Path, exact_pin: Option<&str>) -> Result<i32> {
             .context("removing pnpm-workspace.yaml")?;
         println!("  pnpm-workspace.yaml: deleted (all keys migrated or named below)");
     }
-    if add_yarnrc_catalogs_to_manifest(root, false)? {
-        remove_yarnrc_catalogs(root)?;
-        println!("  .yarnrc.yml: catalogs moved to package.json#workspaces");
-    }
+    remove_yarnrc_catalogs(root, "package.json#workspaces")?;
 
     for line in &appended {
         println!("  .npmrc: + {line}");
@@ -1344,7 +1351,11 @@ pub(crate) fn regenerate_workspace_yaml(root: &Path) -> Result<Vec<String>> {
         ),
         _ => (None, None, None),
     };
-    let overrides = manifest.get("overrides").cloned();
+    let mut notes = Vec::new();
+    let overrides = match manifest.get("overrides") {
+        Some(Value::Object(npm)) => Some(Value::Object(overrides_for_pnpm(npm, &mut notes))),
+        other => other.cloned(),
+    };
     let patched = manifest.get("patchedDependencies").cloned();
     // The nub-mode home is the neutral top-level `allowScripts`; pnpm's home
     // for the same map is `allowBuilds`, so this one entry is renamed on the
@@ -1465,11 +1476,42 @@ pub(crate) fn regenerate_workspace_yaml(root: &Path) -> Result<Vec<String>> {
     if from_manifest {
         lines.push("package.json: migrated keys moved back into pnpm-workspace.yaml".into());
     }
-    if !yarn_catalogs.is_empty() {
-        remove_yarnrc_catalogs(root)?;
-        lines.push(".yarnrc.yml: catalogs moved to pnpm-workspace.yaml".into());
-    }
+    lines.extend(notes);
     Ok(lines)
+}
+
+/// npm's `overrides` as pnpm spells them. pnpm refuses the whole file over a nested
+/// object. Its closest form is a selector for a package's own dependencies, where
+/// `{"a": {"b": "1"}}` also means those further below, so `notes` says what changes.
+fn overrides_for_pnpm(npm: &Map<String, Value>, notes: &mut Vec<String>) -> Map<String, Value> {
+    let mut overrides = Map::new();
+    let (mut narrower, mut dropped) = (Vec::new(), Vec::new());
+    for (key, value) in aube_manifest::flatten_overrides(npm) {
+        let selector = key.replace(">**>", ">");
+        match key.matches(">**>").count() {
+            0 => {}
+            1 => narrower.push(format!("`{selector}`")),
+            _ => {
+                dropped.push(format!("`{selector}: {value}`"));
+                continue;
+            }
+        }
+        overrides.insert(selector, value.into());
+    }
+    if !narrower.is_empty() {
+        notes.push(format!(
+            "overrides: pnpm applies {} to the package's own dependencies, not to those further \
+             below as npm does",
+            narrower.join(", ")
+        ));
+    }
+    if !dropped.is_empty() {
+        notes.push(format!(
+            "overrides: removed {}, which pnpm has no form for",
+            dropped.join(", ")
+        ));
+    }
+    overrides
 }
 
 #[cfg(test)]
@@ -2049,13 +2091,8 @@ mod tests {
         std::fs::write(file(".yarnrc.yml"), yarnrc).unwrap();
 
         let lines = regenerate_workspace_yaml(dir.path()).unwrap();
-        assert_eq!(
-            lines,
-            [
-                "pnpm-workspace.yaml: written (catalog)",
-                ".yarnrc.yml: catalogs moved to pnpm-workspace.yaml",
-            ]
-        );
+        assert_eq!(lines, ["pnpm-workspace.yaml: written (catalog)"]);
+        remove_yarnrc_catalogs(dir.path(), "pnpm-workspace.yaml").unwrap();
         let read = |name: &str| std::fs::read_to_string(file(name)).unwrap();
         assert_eq!(read("pnpm-workspace.yaml"), "catalog:\n  react: ^18.0.0\n");
         assert_eq!(read(".yarnrc.yml"), "# flat\nnodeLinker: node-modules\n");
@@ -2085,7 +2122,7 @@ mod tests {
         let manifest = json!({ "workspaces": ["a"], "catalog": { "vue": "^3.0.0" } });
         std::fs::write(file("package.json"), manifest.to_string()).unwrap();
         std::fs::write(file(".yarnrc.yml"), yarnrc).unwrap();
-        assert!(add_yarnrc_catalogs_to_manifest(dir.path(), true).unwrap());
+        add_yarnrc_catalogs_to_manifest(dir.path(), true).unwrap();
         let moved: Value = serde_json::from_str(&read("package.json")).unwrap();
         let catalog = json!({ "vue": "^3.0.0", "react": "^18.0.0" });
         assert_eq!(

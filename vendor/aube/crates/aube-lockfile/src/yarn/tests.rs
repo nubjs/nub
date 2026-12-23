@@ -2931,7 +2931,8 @@ fn test_parse_berry_unquoted_numeric_version() {
 }
 
 /// The same edges as yarn 2 and 3 write them, with no `npm:` and no quotes, and
-/// as yarn 4 does. An unquoted `1.10` is a range, not the number 1.1.
+/// as yarn 4 does. An unquoted `1.10` is a range, not the number 1.1, and yarn 4's
+/// `npm:` is no part of one.
 #[test]
 fn berry_resolves_a_packages_dependencies_as_every_major_writes_them() {
     let bare = "    leaf: 1.10\n    \"@s/leaf\": ^2.0.0\n    alias: \"npm:leaf@^2\"\n    spaced: \"^3.1.0 \"\n";
@@ -2952,18 +2953,19 @@ fn berry_resolves_a_packages_dependencies_as_every_major_writes_them() {
         let tmp = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(tmp.path(), lock).unwrap();
         let graph = parse(tmp.path(), &make_manifest(&[("parent", "1.0.0")], &[])).unwrap();
-        let deps = &graph.packages["parent@1.0.0"].dependencies;
-        let deps: Vec<_> = deps.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
-        assert_eq!(
-            deps,
-            [
-                ("@s/leaf", "2.1.0"),
-                ("alias", "2.0.0"),
-                ("leaf", "1.10.7"),
-                ("spaced", "3.1.0")
-            ],
-            "lockfile version {meta}"
-        );
+        let parent = &graph.packages["parent@1.0.0"];
+        for (deps, expected) in [
+            (&parent.dependencies, ["2.1.0", "2.0.0", "1.10.7", "3.1.0"]),
+            (
+                &parent.declared_dependencies,
+                ["^2.0.0", "npm:leaf@^2", "1.10", "^3.1.0 "],
+            ),
+        ] {
+            let deps: Vec<_> = deps.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+            let names = ["@s/leaf", "alias", "leaf", "spaced"];
+            let expected: Vec<_> = names.into_iter().zip(expected).collect();
+            assert_eq!(deps, expected, "lockfile version {meta}");
+        }
         assert_eq!(
             graph.check_required_entries(crate::LockfileKind::YarnBerry),
             crate::DriftStatus::Fresh
@@ -4648,12 +4650,23 @@ fn a_yarn_lock_covers_the_projects_its_yarn_finds() {
         &[".", "packages/a", "packages/skip"][..],
     );
     let berry = ("__metadata:\n  version: 8\n", &[".", "packages/a"][..]);
+    let path = dir.path().join("yarn.lock");
+    let projects_in = |manifest: &aube_manifest::PackageJson| {
+        let graph = parse(&path, manifest).unwrap();
+        graph.importers.into_keys().collect::<Vec<_>>()
+    };
     for (lockfile, projects) in [classic, berry] {
-        let path = dir.path().join("yarn.lock");
         std::fs::write(&path, lockfile).unwrap();
-        let graph = parse(&path, &manifest).unwrap();
-        let found: Vec<&String> = graph.importers.keys().collect();
-        assert_eq!(found, projects, "{lockfile}");
+        assert_eq!(projects_in(&manifest), projects, "{lockfile}");
+    }
+
+    // Moved to pnpm, whose list `import` finds beside the old lockfile.
+    let yaml = "packages:\n  - packages/a\n";
+    std::fs::write(dir.path().join("pnpm-workspace.yaml"), yaml).unwrap();
+    for (lockfile, _) in [classic, berry] {
+        std::fs::write(&path, lockfile).unwrap();
+        let found = projects_in(&Default::default());
+        assert_eq!(found, [".", "packages/a"], "{lockfile}");
     }
 }
 

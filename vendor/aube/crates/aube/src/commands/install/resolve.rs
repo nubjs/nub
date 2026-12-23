@@ -1453,6 +1453,9 @@ pub async fn fill_yarn_classic_holes(
 /// migrating a yarn or pnpm lockfile
 /// (`fetch_necessary_package_metadata_after_yarn_or_pnpm_migration`).
 ///
+/// The overrides it records are those the project's config has for the target, so
+/// that config is in place by now.
+///
 /// A lockfile that lacks an entry it needs is refused, since written out in
 /// another format the hole would read as that tool's own; a classic yarn.lock's
 /// is filled first, as Yarn 1 fills it.
@@ -1462,9 +1465,9 @@ pub async fn backfill_imported_graph(
     target: LockfileKind,
     project_dir: &Path,
 ) -> miette::Result<()> {
+    let manifest = aube_manifest::PackageJson::from_path(&project_dir.join("package.json"))
+        .into_diagnostic()?;
     if kind == LockfileKind::Yarn {
-        let manifest = aube_manifest::PackageJson::from_path(&project_dir.join("package.json"))
-            .into_diagnostic()?;
         fill_yarn_classic_holes(graph, &manifest, || {
             let kind = crate::commands::lockfile_kind_for_write(project_dir)?;
             crate::commands::build_resolver(project_dir, &manifest, Default::default(), None, kind)
@@ -1476,6 +1479,7 @@ pub async fn backfill_imported_graph(
     }
     aube_resolver::refuse_locked_git_workspace_names(graph, project_dir)?;
     graph.name_edges_by_key();
+    record_overrides(graph, target, project_dir)?;
     let client = crate::commands::make_client(project_dir);
     let packument_cache_dir = crate::commands::packument_cache_dir_for_cwd(project_dir);
     if !kind.records_package_metadata() {
@@ -1488,23 +1492,43 @@ pub async fn backfill_imported_graph(
         if !kind.records_declared_ranges() {
             fill_declared_ranges(graph, &client, &packument_cache_dir, project_dir).await?;
         }
-        // An override the target reads as well stays the reason for its version.
-        let fields: &[&str] = match target {
-            LockfileKind::Npm | LockfileKind::NpmShrinkwrap => &["overrides"],
-            LockfileKind::Bun => &["overrides", "resolutions"],
-            _ => &["resolutions"],
-        };
-        let manifest = aube_manifest::PackageJson::from_path(&project_dir.join("package.json"))
-            .into_diagnostic()?;
-        if !fields.iter().any(|it| manifest.extra.contains_key(*it)) {
-            graph.pin_excluded_versions();
-        }
+        graph.pin_excluded_versions();
     }
     if !kind.records_integrity() {
         fill_integrity_from_registry(graph, &client, &packument_cache_dir).await;
     }
     if target.requires_tarball_url() {
         crate::commands::record_tarball_urls(&client, graph);
+    }
+    Ok(())
+}
+
+/// Record in `graph` the overrides that the project's config has for a `target`
+/// lockfile, and warn of those that its versions don't follow.
+pub fn record_overrides(
+    graph: &mut LockfileGraph,
+    target: LockfileKind,
+    project_dir: &Path,
+) -> miette::Result<()> {
+    let read = |dir: &Path| aube_manifest::PackageJson::from_path(&dir.join("package.json"));
+    let importers = graph.importers.keys().filter_map(|importer| {
+        let own = read(&project_dir.join(importer)).ok()?;
+        Some((importer.clone(), own))
+    });
+    let projects: Vec<_> = importers.collect();
+    let manifest = read(project_dir).into_diagnostic()?;
+    let catalogs = crate::commands::discover_catalogs(project_dir)?;
+    let unmet = crate::commands::build_resolver(project_dir, &manifest, catalogs, None, target)?
+        .record_overrides(graph, target, &projects);
+    if !unmet.is_empty() {
+        let unmet: Vec<&str> = unmet.iter().map(String::as_str).collect();
+        tracing::warn!(
+            code = aube_codes::warnings::WARN_AUBE_LOCKFILE_CONVERSION_INCOMPLETE,
+            "the lockfile has other versions than these overrides ask for: {}. \
+             `{} --no-frozen-lockfile` applies them",
+            first_few(&unmet),
+            aube_util::cmd("install"),
+        );
     }
     Ok(())
 }

@@ -1533,6 +1533,29 @@ fn apply_detached_config_scope() {
     });
 }
 
+/// [`apply_config_scope`] for a project whose pin was just written. The lockfiles
+/// beside it are still those of the package manager it had before.
+pub(crate) fn scope_config_to_pin(root: &Path) -> Result<()> {
+    apply_config_scope(None, root, ConfigScopeNoise::Silent)
+}
+
+/// [`apply_config_scope`] for the `pnpm-lock.yaml` that `nub import` writes. pnpm's is
+/// the config it goes with, unless the project is pinned to Nub: the lockfile being
+/// read still makes it a project of the package manager it leaves.
+pub(crate) fn scope_config_to_import(root: &Path) -> Result<()> {
+    use nub_core::pm::resolve::{declared_pm_raw, declared_pm_version};
+    if declared_pm_raw(root).is_some_and(|(name, _)| name == "nub") {
+        return scope_config_to_pin(root);
+    }
+    let version = declared_pm_version(root, "pnpm");
+    let selections = version.as_deref().and_then(override_selections_of);
+    aube_util::update_engine_context(|c| {
+        c.read_branded_pnpm_config = true;
+        c.override_selections = selections.unwrap_or(&OverrideSelection::ALL);
+    });
+    apply_config_scope_as(config_scope::Role::Pnpm, root, ConfigScopeNoise::Silent)
+}
+
 /// Apply the config-scoping policy for one verb invocation: resolve the
 /// active-PM role, scope the manifest's graph-shaping override fields to
 /// that role's dialect, register the scoped source + trusted-deps toggle on
@@ -1564,19 +1587,27 @@ fn apply_config_scope(
     // project, whose graph-shaping config is still the root's.
     let dir = detected.map(|d| d.dir.as_path()).unwrap_or(cwd);
     let workspace = aube::commands::install::unshared_lockfile_workspace_root(dir);
-    let root = workspace.as_deref().unwrap_or(dir);
-    let manifest_path = root.join("package.json");
-    let manifest = cached_aube_manifest(&manifest_path);
+    apply_config_scope_as(role, workspace.as_deref().unwrap_or(dir), noise)
+}
+
+/// [`apply_config_scope`] for the project at `root` as one of `role`'s package manager.
+fn apply_config_scope_as(
+    role: config_scope::Role,
+    root: &Path,
+    noise: ConfigScopeNoise,
+) -> Result<()> {
+    use config_scope::Role;
+
+    let manifest = cached_aube_manifest(&root.join("package.json"));
     let overrides_home = config_scope::overrides_home(role, manifest.as_deref());
     aube_util::update_engine_context(|c| c.overrides_home = overrides_home);
     // A pnpm workspace root can do without a `package.json`.
     let Some(manifest) = manifest else {
         return Ok(());
     };
-
     // The version declared for the role's own tool, so a multi-tool `devEngines`
     // array (no single pin; the lockfile picked the role) still gives a major.
-    let (major, minor) = nub_core::pm::resolve::declared_pm_version(cwd, role.display())
+    let (major, minor) = nub_core::pm::resolve::declared_pm_version(root, role.display())
         .map(|v| parse_major_minor(&v))
         .unwrap_or((None, None));
 
@@ -1596,7 +1627,7 @@ fn apply_config_scope(
     // sources, and the trusted-deps toggle (only bun honors `trustedDependencies`).
     let trusted = config_scope::honors_trusted_dependencies(role);
     aube_util::update_engine_context(|c| {
-        c.embedder_overrides = Some(effective);
+        c.embedder_overrides = Some(effective.clone());
         c.trusted_dependencies_honored = trusted;
         c.embedder_package_extensions = Some(effective_pe);
     });
@@ -1617,7 +1648,7 @@ fn apply_config_scope(
         // (npm/yarn/bun, pnpm<9) must mirror the real PM and refuse, rather
         // than silently mis-resolve. nub-branded, role-named.
         if !role_honors_catalog(role, major, minor)
-            && let Some(spec) = first_catalog_specifier(&manifest, root)
+            && let Some(spec) = first_catalog_specifier(&manifest, &effective, root)
         {
             return Err(catalog_unsupported_error(role, &spec));
         }
@@ -1701,9 +1732,13 @@ fn role_honors_catalog(role: config_scope::Role, major: Option<u64>, minor: Opti
 ///      peer range, see `aube-resolver/src/resolve/seed.rs`);
 ///   2. EVERY workspace-member manifest's same three dep maps (the seed iterates
 ///      all importers);
-///   3. `overrides` VALUES like `{"pkg": "catalog:"}` (root-level; handled by the
-///      override path in `aube-resolver/src/catalog.rs`).
-fn first_catalog_specifier(manifest: &aube_manifest::PackageJson, root: &Path) -> Option<String> {
+///   3. the VALUES of the `overrides` in force, like `{"pkg": "catalog:"}`
+///      (root-level; handled by the override path in `aube-resolver/src/catalog.rs`).
+fn first_catalog_specifier(
+    manifest: &aube_manifest::PackageJson,
+    overrides: &aube_util::overrides::OverrideMap,
+    root: &Path,
+) -> Option<String> {
     // (1) root manifest dep maps.
     if let Some(hit) = first_catalog_in_dep_maps(manifest) {
         return Some(hit);
@@ -1711,9 +1746,9 @@ fn first_catalog_specifier(manifest: &aube_manifest::PackageJson, root: &Path) -
 
     // (3) override values (root only — npm/pnpm/bun read overrides from the root
     // manifest). A `catalog:`-valued override is a real catalog reference.
-    for o in config_scope::gather_tagged_overrides(manifest) {
-        if o.value.starts_with("catalog:") {
-            return Some(format!("override {}: {}", o.key, o.value));
+    for (key, value) in overrides {
+        if value.starts_with("catalog:") {
+            return Some(format!("override {key}: {value}"));
         }
     }
 
@@ -6093,8 +6128,13 @@ mod tests {
         dir
     }
 
-    fn root_manifest(root: &Path) -> aube_manifest::PackageJson {
-        aube_manifest::PackageJson::from_path(&root.join("package.json")).unwrap()
+    /// What the preflight finds in `root` for npm, which reads `overrides`.
+    fn catalog_specifier_in(root: &Path) -> Option<String> {
+        let manifest = aube_manifest::PackageJson::from_path(&root.join("package.json")).unwrap();
+        let tagged = config_scope::gather_tagged_overrides(&manifest);
+        let (overrides, _) =
+            config_scope::scope_overrides(config_scope::Role::Npm, Some(11), None, &tagged);
+        first_catalog_specifier(&manifest, &overrides, root)
     }
 
     #[test]
@@ -6103,7 +6143,7 @@ mod tests {
         // in the root's dependencies is found.
         let d = workspace(&[("package.json", r#"{"dependencies":{"debug":"catalog:"}}"#)]);
         assert_eq!(
-            first_catalog_specifier(&root_manifest(d.path()), d.path()),
+            catalog_specifier_in(d.path()),
             Some("debug: catalog:".to_string())
         );
 
@@ -6116,8 +6156,7 @@ mod tests {
                 r#"{"name":"pkg-a","dependencies":{"debug":"catalog:"}}"#,
             ),
         ]);
-        let hit = first_catalog_specifier(&root_manifest(d.path()), d.path())
-            .expect("member catalog: must be found");
+        let hit = catalog_specifier_in(d.path()).expect("member catalog: must be found");
         assert!(
             hit.contains("pkg-a") && hit.contains("debug: catalog:"),
             "member hit should name the member and the spec: {hit}"
@@ -6128,12 +6167,18 @@ mod tests {
             "package.json",
             r#"{"name":"root","overrides":{"left-pad":"catalog:"}}"#,
         )]);
-        let hit = first_catalog_specifier(&root_manifest(d.path()), d.path())
-            .expect("override catalog: value must be found");
+        let hit = catalog_specifier_in(d.path()).expect("override catalog: value must be found");
         assert!(
             hit.contains("override") && hit.contains("left-pad") && hit.contains("catalog:"),
             "override hit should name the key and the spec: {hit}"
         );
+
+        // npm reads no `pnpm.overrides`.
+        let d = workspace(&[(
+            "package.json",
+            r#"{"name":"root","pnpm":{"overrides":{"left-pad":"catalog:"}}}"#,
+        )]);
+        assert_eq!(catalog_specifier_in(d.path()), None);
 
         // Exclusion: peerDependencies are NOT seeded with catalog refs by the
         // resolver, so a `catalog:` peer must NOT trip the preflight (matches
@@ -6143,7 +6188,7 @@ mod tests {
             r#"{"peerDependencies":{"react":"catalog:"}}"#,
         )]);
         assert_eq!(
-            first_catalog_specifier(&root_manifest(d.path()), d.path()),
+            catalog_specifier_in(d.path()),
             None,
             "a catalog: in peerDependencies must not trip the preflight"
         );
@@ -6167,7 +6212,7 @@ mod tests {
                 r#"{"name":"pkg-a","dependencies":{"debug":"catalog:"}}"#,
             ),
         ]);
-        let spec = first_catalog_specifier(&root_manifest(d.path()), d.path()).unwrap();
+        let spec = catalog_specifier_in(d.path()).unwrap();
         let err = catalog_unsupported_error(Role::Npm, &spec).to_string();
         assert!(err.contains("npm"), "error must name the npm role: {err}");
         assert!(
@@ -6179,7 +6224,7 @@ mod tests {
             "package.json",
             r#"{"name":"root","packageManager":"npm@10.0.0","overrides":{"left-pad":"catalog:"}}"#,
         )]);
-        let spec = first_catalog_specifier(&root_manifest(d.path()), d.path()).unwrap();
+        let spec = catalog_specifier_in(d.path()).unwrap();
         let err = catalog_unsupported_error(Role::Npm, &spec).to_string();
         assert!(err.contains("npm") && err.contains("left-pad"), "{err}");
     }
@@ -6226,9 +6271,8 @@ mod tests {
             "package.json",
             r#"{"name":"root","packageManager":"bun@1.2.3","workspaces":{"packages":["pkgs/*"],"catalog":{"is-odd":"3.0.1"}},"dependencies":{"is-odd":"catalog:"}}"#,
         )]);
-        let m = root_manifest(d.path());
         // The specifier is present...
-        assert!(first_catalog_specifier(&m, d.path()).is_some());
+        assert!(catalog_specifier_in(d.path()).is_some());
         // ...but a catalog-honoring bun does not refuse it.
         assert!(role_honors_catalog(Role::Bun, Some(1), Some(2)));
 
@@ -6277,8 +6321,7 @@ mod tests {
             "package.json",
             r#"{"name":"root","packageManager":"yarn@4.10.0","dependencies":{"is-odd":"catalog:"}}"#,
         )]);
-        let m = root_manifest(d.path());
-        assert!(first_catalog_specifier(&m, d.path()).is_some());
+        assert!(catalog_specifier_in(d.path()).is_some());
         assert!(role_honors_catalog(Role::Yarn, Some(4), Some(10)));
     }
 
