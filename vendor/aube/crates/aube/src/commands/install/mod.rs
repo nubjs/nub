@@ -10,6 +10,7 @@ mod advisory;
 mod args;
 mod bin_linking;
 mod bin_sweep;
+mod bundles;
 pub(crate) mod control;
 mod critical_path;
 mod default_trust;
@@ -3256,6 +3257,9 @@ async fn run_inner(
             if lockfile_enabled {
                 if lockfile_include_tarball_url {
                     crate::commands::record_tarball_urls(&post_fetch_client, &mut graph);
+                }
+                if write_kind == aube_lockfile::LockfileKind::Npm {
+                    bundles::record_bundled_packages(&mut graph, &indices);
                 }
                 // Record/refresh the devEngines runtime pin before the
                 // graph hits disk (pnpm 10.14+ parity).

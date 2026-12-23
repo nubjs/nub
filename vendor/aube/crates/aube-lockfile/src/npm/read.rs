@@ -24,7 +24,8 @@ pub(crate) fn parse_str(
     content: &str,
     manifest: &aube_manifest::PackageJson,
 ) -> Result<LockfileGraph, Error> {
-    build_graph(path, parse_raw(path, content, manifest)?, manifest, None)
+    let raw = parse_raw(path, content, manifest)?;
+    build_graph(path, content, raw, manifest, None)
 }
 
 /// [`parse`], with what each of the workspace's `projects`, and of the `linked`
@@ -38,7 +39,8 @@ pub fn parse_for_projects(
     projects: &[(String, aube_manifest::PackageJson)],
     linked: &[(String, aube_manifest::PackageJson)],
 ) -> Result<LockfileGraph, Error> {
-    let mut raw = parse_raw(path, &crate::read_lockfile(path)?, manifest)?;
+    let content = crate::read_lockfile(path)?;
+    let mut raw = parse_raw(path, &content, manifest)?;
     for (importer, project) in projects.iter().chain(linked) {
         let key = if importer == "." { "" } else { importer };
         if let Some(entry) = raw.packages.get_mut(key) {
@@ -58,7 +60,7 @@ pub fn parse_for_projects(
     }
     relink_file_dependencies(&mut raw, projects.iter().chain(linked));
     let members = projects.iter().map(|(importer, _)| importer.as_str());
-    build_graph(path, raw, manifest, Some(&members.collect()))
+    build_graph(path, &content, raw, manifest, Some(&members.collect()))
 }
 
 /// Point each project's link to a `file:` directory at the directory its manifest
@@ -140,9 +142,11 @@ fn parse_raw(
     Ok(raw)
 }
 
-/// `members` are the workspace's importer paths, when the caller knows them.
+/// The graph of `raw`, parsed from `content`. `members` are the workspace's importer paths,
+/// when the caller knows them.
 fn build_graph(
     path: &Path,
+    content: &str,
     mut raw: RawNpmLockfile,
     manifest: &aube_manifest::PackageJson,
     members: Option<&BTreeSet<&str>>,
@@ -217,18 +221,29 @@ fn build_graph(
         .filter_map(|entry| entry.link.then(|| entry.resolved.clone()).flatten())
         .collect();
     let mut pointer_links: Vec<(String, String)> = Vec::new();
-    // Older npm lists what a linked folder outside the project has installed too. One entry
-    // speaks for all copies of a version, so the project's own go first, and among those the
-    // ones with a hash: npm has none for a copy that came in another package's archive.
-    let mut entries: Vec<_> = raw.packages.iter().collect();
-    entries.sort_by_key(|(path, entry)| (!inside_project(path), entry.integrity.is_none()));
+    // One entry speaks for all copies of a version, the first one, so the project's own go
+    // before those older npm lists for a linked folder outside the project, and among them
+    // the ones with a hash first. Last come the copies a tarball ships: the package is the
+    // one the tree holds as itself, with its own `resolved` and edges. What the root or a
+    // member bundles is installed like anything else, `inBundle` though npm marks it.
+    let in_bundle = |at: &str| raw.packages.get(at).is_some_and(|entry| entry.in_bundle);
+    let mut entries: Vec<(&String, &RawNpmPackage, bool)> = Vec::new();
+    for (path, entry) in &raw.packages {
+        let bundler = entry
+            .in_bundle
+            .then(|| super::bundle::shipping_bundler(path, in_bundle));
+        entries.push((path, entry, bundler.flatten().is_some()));
+    }
+    entries.sort_by_key(|(path, entry, shipped)| {
+        (*shipped, !inside_project(path), entry.integrity.is_none())
+    });
 
     // Map each install_path to the locked dep_path it resolves to. We need
     // this for the nested-resolution walk, including local/workspace links
     // whose dep_path isn't just `name@version`.
     let mut install_path_info: BTreeMap<String, InstallPathInfo> = BTreeMap::new();
 
-    for &(install_path, entry) in &entries {
+    for &(install_path, entry, shipped) in &entries {
         if install_path.is_empty() {
             continue; // root project, handled separately
         }
@@ -432,7 +447,7 @@ fn build_graph(
                 }),
                 has_install_script: package_entry.has_install_script,
                 has_shrinkwrap: package_entry.has_shrinkwrap,
-                in_bundle: package_entry.in_bundle,
+                in_bundle: shipped,
                 deprecated: package_entry.deprecated.clone(),
                 bundled_dependencies: package_entry.bundle_dependencies.clone(),
                 ..Default::default()
@@ -473,7 +488,7 @@ fn build_graph(
 
     let mut resolved_by_dep_path: BTreeMap<String, (ResolvedDepMap, ResolvedDepMap)> =
         BTreeMap::new();
-    for &(install_path, entry) in &entries {
+    for &(install_path, entry, _) in &entries {
         if install_path.is_empty() {
             continue;
         }
@@ -592,6 +607,7 @@ fn build_graph(
             pkg.optional_dependencies = optional_deps;
         }
     }
+    attach_bundles(path, content, &raw, &install_path_info, &mut graph)?;
 
     // Root importer: resolve direct deps from the "" entry. For root, the
     // only possible install path for `bar` is `node_modules/bar`.
@@ -1287,6 +1303,76 @@ fn looks_outside_project_prefix(path: &str) -> bool {
         || path.starts_with('/')
         || path.starts_with("\\\\")
         || path.as_bytes().get(1) == Some(&b':')
+}
+
+/// Hang each package's bundle, as the lockfile records it, on the package
+/// ([`LockedPackage::bundled_packages`]). The entries are kept whole, so a
+/// lockfile that has some is parsed a second time, those alone as plain JSON.
+fn attach_bundles(
+    path: &Path,
+    content: &str,
+    raw: &RawNpmLockfile,
+    install_path_info: &BTreeMap<String, InstallPathInfo>,
+    graph: &mut LockfileGraph,
+) -> Result<(), Error> {
+    if !raw.packages.values().any(|entry| entry.in_bundle) || raw.lockfile_version.unwrap_or(1) < 2
+    {
+        return Ok(());
+    }
+    let unparsed: UnparsedEntries = serde_json::from_str(content)
+        .map_err(|err| Error::parse_json_err(path, content.to_string(), &err))?;
+    let mut packages = serde_json::Map::new();
+    for (key, entry) in unparsed.packages.0 {
+        let install_path = canonical_install_path(&key);
+        if raw.packages.get(install_path).is_some_and(|e| e.in_bundle) {
+            let entry = crate::parse_json(path, entry.get())?;
+            packages.insert(install_path.to_string(), entry);
+        }
+    }
+    for (bundler, records) in super::bundle::from_lockfile(&packages) {
+        if let Some(info) = install_path_info.get(&bundler)
+            && let Some(pkg) = graph.packages.get_mut(&info.dep_path)
+            && pkg.bundled_packages.is_empty()
+        {
+            pkg.bundled_packages = records;
+        }
+    }
+    Ok(())
+}
+
+/// An npm lockfile's entries as text, in the file's order.
+#[derive(serde::Deserialize)]
+struct UnparsedEntries<'a> {
+    #[serde(borrow, default)]
+    packages: Members<'a>,
+}
+
+#[derive(Default)]
+struct Members<'a>(Vec<(String, &'a serde_json::value::RawValue)>);
+
+impl<'de: 'a, 'a> serde::Deserialize<'de> for Members<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Members<'de>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a map of lockfile entries")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut members = Vec::new();
+                while let Some(member) = map.next_entry()? {
+                    members.push(member);
+                }
+                Ok(Members(members))
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
 }
 
 /// Rewrite every `packages` key and every `link.resolved` target to its

@@ -3120,6 +3120,190 @@ fn a_lockfile_records_bin_as_its_package_manager_does() {
     }
 }
 
+/// `bundleDependencies: true` bundles every dependency. npm's lockfile names
+/// them in the order the manifest declares them and lists their ranges, as it
+/// does for a registry package, and pnpm's keeps `true`. An install from the
+/// lockfile takes the bundled copies.
+#[test]
+fn a_lockfile_records_a_bundle_of_every_dependency_as_declared() {
+    let registry = Registry::start(&[Package {
+        spec: "every@1.0.0",
+        dependencies: &["zeta@1.0.0", "alpha@1.0.0"],
+        bundled: &["zeta@1.0.0", "alpha@1.0.0"],
+        manifest: r#"{"bundleDependencies": true}"#,
+        source: "module.exports = require('zeta') + '+' + require('alpha');",
+        ..Default::default()
+    }]);
+    let tarball = std::fs::read(registry.root.join("src/every@1.0.0/package.tgz")).unwrap();
+    for (manager, lockfile) in [
+        ("npm@11.6.2", "package-lock.json"),
+        ("pnpm@10.0.0", "pnpm-lock.yaml"),
+    ] {
+        let project = registry.project();
+        std::fs::write(project.dir.join("every-1.0.0.tgz"), &tarball).unwrap();
+        project.write(
+            "package.json",
+            &json!({
+                "name": "app", "version": "1.0.0",
+                "dependencies": { "every": "file:every-1.0.0.tgz" },
+                "packageManager": manager,
+            })
+            .to_string(),
+        );
+        project.nub(&["install", "--lockfile-only"]);
+        let locked = std::fs::read_to_string(project.dir.join(lockfile)).unwrap();
+        if lockfile == "package-lock.json" {
+            let entry =
+                &serde_json::from_str::<Value>(&locked).unwrap()["packages"]["node_modules/every"];
+            assert_eq!(
+                entry["bundleDependencies"],
+                json!(["zeta", "alpha"]),
+                "{locked}"
+            );
+            assert_eq!(
+                entry["dependencies"],
+                json!({ "alpha": "1.0.0", "zeta": "1.0.0" }),
+                "{locked}"
+            );
+        } else {
+            assert!(locked.contains("bundledDependencies: true"), "{locked}");
+        }
+        project.nub(&["install", "--frozen-lockfile"]);
+        assert_eq!(project.load("every"), "zeta+alpha", "{lockfile}");
+    }
+}
+
+/// npm lists what a dependency's tarball bundles as entries of their own, at
+/// the paths the tarball ships them below the bundler, which only the tarball
+/// can tell. A fresh install and a `--lockfile-only` resolve, which fetches
+/// nothing else, both write them, and the bundle is what gets installed.
+#[test]
+fn a_fresh_package_lock_lists_what_a_dependency_bundles() {
+    let registry = Registry::start(&[Package {
+        spec: "bundler@1.0.0",
+        dependencies: &["inner@1.0.0"],
+        bundled: &["inner@1.0.0", "inner/node_modules/deep@2.0.0"],
+        source: "module.exports = require('inner');",
+        ..Default::default()
+    }]);
+    let expected = json!({
+        "node_modules/bundler/node_modules/inner": {
+            "version": "1.0.0",
+            "inBundle": true,
+            "dependencies": { "deep": "2.0.0" },
+        },
+        "node_modules/bundler/node_modules/inner/node_modules/deep": {
+            "version": "2.0.0",
+            "inBundle": true,
+        },
+    });
+    for args in [&["install"][..], &["install", "--lockfile-only"]] {
+        let project = registry.project();
+        project.write(
+            "package.json",
+            &json!({
+                "name": "app", "version": "1.0.0",
+                "dependencies": { "bundler": "1.0.0" },
+                "packageManager": "npm@11.6.2",
+            })
+            .to_string(),
+        );
+        project.nub(args);
+        let locked = std::fs::read_to_string(project.dir.join("package-lock.json")).unwrap();
+        let packages = serde_json::from_str::<Value>(&locked).unwrap()["packages"].clone();
+        let bundle: Map<String, Value> = packages
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(path, _)| path.starts_with("node_modules/bundler/"))
+            .map(|(path, entry)| (path.clone(), entry.clone()))
+            .collect();
+        assert_eq!(
+            Value::Object(bundle),
+            expected,
+            "nub {args:?} wrote:\n{locked}"
+        );
+        assert_eq!(
+            packages["node_modules/bundler"]["bundleDependencies"],
+            json!(["inner"]),
+            "{locked}"
+        );
+        if args == ["install"] {
+            assert_eq!(project.load("bundler"), "deep");
+        }
+    }
+}
+
+/// npm copies a bundler's `bundleDependencies` and the sections that declare
+/// them, and flags `optional` what only its optional ones reach, in a fresh
+/// lock and in one re-resolved from it.
+#[test]
+fn a_fresh_package_lock_records_a_bundle_as_its_bundler_declares_it() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "bundler@1.0.0",
+            dependencies: &["ally@1.0.0"],
+            optional: &["inner@1.0.0"],
+            bundled: &["inner@1.0.0", "inner/node_modules/deep@2.0.0", "ally@1.0.0"],
+            source: "module.exports = require('inner');",
+            ..Default::default()
+        },
+        Package {
+            spec: "extra@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    let manifest = |dependencies: &[&str]| {
+        json!({
+            "name": "app", "version": "1.0.0",
+            "dependencies": ranges(dependencies),
+            "packageManager": "npm@11.6.2",
+        })
+        .to_string()
+    };
+    let check = |project: &Project, how: &str| {
+        let locked = std::fs::read_to_string(project.dir.join("package-lock.json")).unwrap();
+        let packages = &serde_json::from_str::<Value>(&locked).unwrap()["packages"];
+        let bundler = &packages["node_modules/bundler"];
+        assert_eq!(
+            (
+                &bundler["bundleDependencies"],
+                &bundler["dependencies"],
+                &bundler["optionalDependencies"]
+            ),
+            (
+                &json!(["inner", "ally"]),
+                &json!({ "ally": "1.0.0" }),
+                &json!({ "inner": "1.0.0" })
+            ),
+            "{how} wrote:\n{locked}"
+        );
+        for (path, optional) in [
+            ("inner", Some(true)),
+            ("inner/node_modules/deep", Some(true)),
+            ("ally", None),
+        ] {
+            assert_eq!(
+                packages[format!("node_modules/bundler/node_modules/{path}")]["optional"].as_bool(),
+                optional,
+                "{how} wrote `optional` on {path}:\n{locked}"
+            );
+        }
+    };
+    for args in [&["install"][..], &["install", "--lockfile-only"]] {
+        let project = registry.project();
+        project.write("package.json", &manifest(&["bundler@1.0.0"]));
+        project.nub(args);
+        check(&project, &format!("nub {args:?}"));
+        if args == ["install"] {
+            assert_eq!(project.load("bundler"), "deep");
+            project.write("package.json", &manifest(&["bundler@1.0.0", "extra@1.0.0"]));
+            project.nub(&["install", "--lockfile-only"]);
+            check(&project, "a re-resolve from that lock");
+        }
+    }
+}
+
 /// Bun also reads a workspace's catalogs at the top level of its `package.json`.
 /// No other package manager does.
 #[test]

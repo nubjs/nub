@@ -1251,6 +1251,12 @@
       "exit_code": null
     },
     {
+      "name": "WARN_AUBE_BUNDLED_PACKAGES_NOT_RECORDED",
+      "category": "Lockfile",
+      "description": "A lockfile-only install could not fetch the packages that bundle dependencies, so the npm lockfile it wrote has no `inBundle` entries for what they bundle.",
+      "exit_code": null
+    },
+    {
       "name": "WARN_AUBE_GLOBAL_DIR_LEGACY_LOCATION",
       "category": "Global installs",
       "description": "Global packages were found under the pnpm-named directory aube used before it owned its own global layout (`$PNPM_HOME`, `$XDG_DATA_HOME/pnpm`, `~/Library/pnpm`, `%LOCALAPPDATA%\\pnpm`), while the current global directory holds none. Those installs are no longer visible to `aube list -g` / `remove -g`; reinstall them with `aube add -g`, or point `AUBE_HOME` at the old directory.",

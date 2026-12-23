@@ -3935,6 +3935,273 @@ fn test_roundtrip_preserves_npm_verbatim_meta_fields() {
     assert!(reparsed.packages["inner@2.0.0"].in_bundle);
 }
 
+/// npm writes each package a dependency's tarball bundles as an entry of
+/// its own, at the path the tarball ships it below wherever the bundler
+/// sits, flagged `inBundle` and holding what npm reads from that package's
+/// own `package.json`; the bundler lists the bundled dependencies as it
+/// declares them. Expected entries from npm 11's lockfile for
+/// `request@2.12.0`, which bundles `form-data` and `mime`.
+#[test]
+fn npm_writes_a_bundle_below_its_bundler_as_the_tarball_ships_it() {
+    let manifest = |json: &str| aube_manifest::PackageJson::from_slice(json.as_bytes()).unwrap();
+    let dirs: BTreeMap<String, aube_manifest::PackageJson> = [
+        (
+            "form-data",
+            r#"{"name":"form-data","version":"0.0.3","description":"multipart","_id":"form-data@0.0.3",
+                "dependencies":{"async":"~0.1.9","combined-stream":"0.0.3","mime":"~1.2.2"},
+                "devDependencies":{"far":"0.0.1"},"engines":{"node":"*"}}"#,
+        ),
+        (
+            "form-data/node_modules/async",
+            r#"{"name":"async","version":"0.1.9","engines":{"node":"*"}}"#,
+        ),
+        (
+            "form-data/node_modules/combined-stream",
+            r#"{"name":"combined-stream","version":"0.0.3","dependencies":{"delayed-stream":"0.0.5"},"engines":{"node":"*"}}"#,
+        ),
+        (
+            "form-data/node_modules/combined-stream/node_modules/delayed-stream",
+            r#"{"name":"delayed-stream","version":"0.0.5","engines":{"node":">=0.4.0"}}"#,
+        ),
+        (
+            "mime",
+            r#"{"name":"mime","version":"1.2.7","engines":{"node":"*"}}"#,
+        ),
+    ]
+    .into_iter()
+    .map(|(path, json)| (path.to_string(), manifest(json)))
+    .collect();
+
+    let mut request = LockedPackage {
+        name: "request".to_string(),
+        version: "2.12.0".to_string(),
+        integrity: Some("sha512-request".to_string()),
+        dep_path: "request@2.12.0".to_string(),
+        bundled_dependencies: vec!["form-data".to_string(), "mime".to_string()],
+        declared_dependencies: [
+            ("form-data".to_string(), "~0.0.3".to_string()),
+            ("mime".to_string(), "~1.2.7".to_string()),
+        ]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    };
+    request.bundled_packages = read_bundle(&request, &dirs);
+    let mut graph = LockfileGraph::default();
+    graph.packages.insert("request@2.12.0".to_string(), request);
+    graph.packages.insert(
+        "version@0.1.2".to_string(),
+        LockedPackage {
+            name: "version".to_string(),
+            version: "0.1.2".to_string(),
+            integrity: Some("sha512-version".to_string()),
+            dep_path: "version@0.1.2".to_string(),
+            dependencies: [("request".to_string(), "2.12.0".to_string())]
+                .into_iter()
+                .collect(),
+            declared_dependencies: [("request".to_string(), "2.12.0".to_string())]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        },
+    );
+    graph.importers.insert(
+        ".".to_string(),
+        vec![DirectDep {
+            name: "version".to_string(),
+            dep_path: "version@0.1.2".to_string(),
+            dep_type: DepType::Production,
+            specifier: Some("0.1.2".to_string()),
+        }],
+    );
+    let root = aube_manifest::PackageJson {
+        name: Some("app".to_string()),
+        version: Some("1.0.0".to_string()),
+        dependencies: [("version".to_string(), "0.1.2".to_string())]
+            .into_iter()
+            .collect(),
+        ..Default::default()
+    };
+    let out = tempfile::NamedTempFile::new().unwrap();
+    write(out.path(), &graph, &root).unwrap();
+    let body = std::fs::read_to_string(out.path()).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+
+    let request = &json["packages"]["node_modules/request"];
+    assert_eq!(
+        request["bundleDependencies"],
+        serde_json::json!(["form-data", "mime"]),
+        "{request}"
+    );
+    assert_eq!(
+        request["dependencies"],
+        serde_json::json!({ "form-data": "~0.0.3", "mime": "~1.2.7" }),
+        "the bundler lists its bundled dependencies: {request}"
+    );
+    let bundle: serde_json::Map<String, serde_json::Value> = json["packages"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(path, _)| path.starts_with("node_modules/request/"))
+        .map(|(path, entry)| (path.clone(), entry.clone()))
+        .collect();
+    let expected = serde_json::json!({
+        "node_modules/request/node_modules/form-data": {
+            "version": "0.0.3",
+            "inBundle": true,
+            "dependencies": { "async": "~0.1.9", "combined-stream": "0.0.3", "mime": "~1.2.2" },
+            "engines": { "node": "*" }
+        },
+        "node_modules/request/node_modules/form-data/node_modules/async": {
+            "version": "0.1.9",
+            "inBundle": true,
+            "engines": { "node": "*" }
+        },
+        "node_modules/request/node_modules/form-data/node_modules/combined-stream": {
+            "version": "0.0.3",
+            "inBundle": true,
+            "dependencies": { "delayed-stream": "0.0.5" },
+            "engines": { "node": "*" }
+        },
+        "node_modules/request/node_modules/form-data/node_modules/combined-stream/node_modules/delayed-stream": {
+            "version": "0.0.5",
+            "inBundle": true,
+            "engines": { "node": ">=0.4.0" }
+        },
+        "node_modules/request/node_modules/mime": {
+            "version": "1.2.7",
+            "inBundle": true,
+            "engines": { "node": "*" }
+        }
+    });
+    assert_eq!(
+        serde_json::Value::Object(bundle),
+        expected,
+        "bundle entries in:\n{body}"
+    );
+    assert!(
+        body.contains(
+            "\"node_modules/request/node_modules/mime\": {\n      \"version\": \"1.2.7\",\n      \"inBundle\": true,\n      \"engines\": {"
+        ),
+        "npm's key order for a bundled entry:\n{body}"
+    );
+    assert!(
+        !json["packages"]
+            .as_object()
+            .unwrap()
+            .contains_key("node_modules/mime"),
+        "a bundled package is not placed in the tree as well:\n{body}"
+    );
+}
+
+/// When the tree holds a package as itself and a dependency's tarball also
+/// ships it, the package is the tree's copy, with its own `resolved`,
+/// whichever path sorts first (`big/node_modules/ms` sorts ahead of `ms`),
+/// and also where the lockfile has no `integrity` for it.
+#[test]
+fn the_trees_own_copy_is_the_package_not_the_one_a_tarball_ships() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let content = r#"{
+        "name": "app",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": {
+            "": { "name": "app", "version": "1.0.0", "dependencies": { "big": "1.0.0", "ms": "2.1.3" } },
+            "node_modules/big": {
+                "version": "1.0.0",
+                "resolved": "https://registry.npmjs.org/big/-/big-1.0.0.tgz",
+                "integrity": "sha512-big",
+                "bundleDependencies": ["ms"],
+                "dependencies": { "ms": "2.1.3" }
+            },
+            "node_modules/big/node_modules/ms": { "version": "2.1.3", "inBundle": true },
+            "node_modules/ms": {
+                "version": "2.1.3",
+                "resolved": "https://registry.npmjs.org/ms/-/ms-2.1.3.tgz"
+            }
+        }
+    }"#;
+    std::fs::write(tmp.path(), content).unwrap();
+    let graph = parse(tmp.path()).unwrap();
+    let ms = &graph.packages["ms@2.1.3"];
+    let resolved = "https://registry.npmjs.org/ms/-/ms-2.1.3.tgz";
+    assert_eq!(ms.tarball_url.as_deref(), Some(resolved), "{ms:?}");
+    assert!(!ms.in_bundle, "{ms:?}");
+}
+
+/// A re-resolve that adds a package some dependency's tarball also ships
+/// places that package in the tree as itself; npm flags only the shipped
+/// copy `inBundle`.
+#[test]
+fn a_package_added_beside_a_shipped_copy_is_not_in_the_bundle() {
+    let tmp = tempfile::NamedTempFile::new().unwrap();
+    let content = r#"{
+        "name": "app",
+        "version": "1.0.0",
+        "lockfileVersion": 3,
+        "requires": true,
+        "packages": {
+            "": { "name": "app", "version": "1.0.0", "dependencies": { "big": "1.0.0" } },
+            "node_modules/big": {
+                "version": "1.0.0",
+                "resolved": "https://registry.npmjs.org/big/-/big-1.0.0.tgz",
+                "integrity": "sha512-big",
+                "bundleDependencies": ["ms"],
+                "dependencies": { "ms": "2.1.3" }
+            },
+            "node_modules/big/node_modules/ms": { "version": "2.1.3", "inBundle": true }
+        }
+    }"#;
+    std::fs::write(tmp.path(), content).unwrap();
+    let prior = parse(tmp.path()).unwrap();
+
+    let mut graph = prior.clone();
+    graph.packages.insert(
+        "ms@2.1.3".to_string(),
+        LockedPackage {
+            name: "ms".to_string(),
+            version: "2.1.3".to_string(),
+            integrity: Some("sha512-ms".to_string()),
+            dep_path: "ms@2.1.3".to_string(),
+            ..Default::default()
+        },
+    );
+    graph.importers.get_mut(".").unwrap().push(DirectDep {
+        name: "ms".to_string(),
+        dep_path: "ms@2.1.3".to_string(),
+        dep_type: DepType::Production,
+        specifier: Some("2.1.3".to_string()),
+    });
+    graph.overlay_metadata_from(&prior);
+    assert!(!graph.packages["ms@2.1.3"].in_bundle);
+
+    let manifest = aube_manifest::PackageJson {
+        name: Some("app".to_string()),
+        version: Some("1.0.0".to_string()),
+        dependencies: [
+            ("big".to_string(), "1.0.0".to_string()),
+            ("ms".to_string(), "2.1.3".to_string()),
+        ]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    };
+    let out = tempfile::NamedTempFile::new().unwrap();
+    write(out.path(), &graph, &manifest).unwrap();
+    let body = std::fs::read_to_string(out.path()).unwrap();
+    let packages = &serde_json::from_str::<serde_json::Value>(&body).unwrap()["packages"];
+    assert!(
+        packages["node_modules/ms"].get("inBundle").is_none(),
+        "{body}"
+    );
+    assert_eq!(
+        packages["node_modules/big/node_modules/ms"],
+        serde_json::json!({ "version": "2.1.3", "inBundle": true }),
+        "{body}"
+    );
+}
+
 // ---------------------------------------------------------------------
 // Legacy (pre-npm-7) lockfile reader: `package-lock.json`
 // `lockfileVersion 1` (npm 5/6) and pre-2017 `npm-shrinkwrap.json` (no
@@ -6299,6 +6566,30 @@ fn test_write_keeps_funding_and_engines_as_declared() {
         )],
     );
     assert_writes_native_npm(&path, &manifest);
+}
+
+/// `npm-native-bundle-collide.json` and `npm-native-bundle-dev.json`, written
+/// by npm 11.19.0: `request@2.12.0` ships `form-data` (with its own nested
+/// bundle) and `mime` in its tarball, and npm records each where it ships,
+/// below `request`. In the first the project also depends on `mime@1.2.7`,
+/// which the tree holds as itself beside the shipped copy; in the second
+/// `request` is a dev dependency, so its bundle is too, and `awf` declares
+/// `"os": "darwin"`, which npm keeps a string.
+#[test]
+fn test_write_keeps_bundles_below_their_bundlers_as_npm_does() {
+    for (fixture, manifest) in [
+        (
+            "npm-native-bundle-collide.json",
+            r#"{"name":"app","version":"1.0.0","dependencies":{"version":"0.1.2","mime":"1.2.7"}}"#,
+        ),
+        (
+            "npm-native-bundle-dev.json",
+            r#"{"name":"app","version":"1.0.0","devDependencies":{"version":"0.1.2"},"optionalDependencies":{"awf":"0.2.4"}}"#,
+        ),
+    ] {
+        let (_tmp, path, manifest) = file_link_project(fixture, &[(".", manifest)]);
+        assert_writes_native_npm(&path, &manifest);
+    }
 }
 
 /// `npm-native-manifest-metadata.json`, written by npm 11.20.0: the root, a

@@ -160,6 +160,9 @@ struct WriteNpmPackage<'a> {
     /// would make `--omit=dev` (or `--omit=optional`) drop a package the
     /// other path still needs.
     dev_optional: bool,
+    /// A bundled package's entry ([`crate::BundledPackage`]), its flags
+    /// added; written as it stands in place of every field above.
+    bundled: Option<serde_json::Value>,
 }
 
 /// One key's value in a [`WriteNpmPackage`], as npm writes it.
@@ -229,7 +232,11 @@ impl Serialize for WriteNpmPackage<'_> {
             has_shrinkwrap,
             in_bundle,
             dev_optional,
+            bundled,
         } = self;
+        if let Some(entry) = bundled {
+            return NpmJson(entry).serialize(serializer);
+        }
         use EntryValue::{Bins, Json, Names, PeerMeta, Ranges, Text, True};
         let texts = [
             ("name", *name),
@@ -481,6 +488,40 @@ fn manifest_metadata(manifest: &aube_manifest::PackageJson) -> WriteNpmPackage<'
     PkgMeta::manifest(manifest).into()
 }
 
+/// npm's entry for a package it finds inside a bundling package's tarball,
+/// whose `package.json` sits in the directory `folder` names: what it copies
+/// from any `package.json` it reads from disk ([`manifest_metadata`]), the
+/// dependency sections as declared, and the package's name where it differs
+/// from the folder's (Arborist `Shrinkwrap.metaFromNode`). The `_resolved`
+/// and `_integrity` an older npm stamped into the file are dropped with
+/// every other `_` field when npm reads it, so the entry has neither.
+pub(super) fn bundled_entry(
+    folder: &str,
+    manifest: &aube_manifest::PackageJson,
+) -> serde_json::Map<String, serde_json::Value> {
+    let entry = WriteNpmPackage {
+        name: manifest.name.as_deref().filter(|name| *name != folder),
+        version: manifest.version.as_deref(),
+        dependencies: manifest
+            .dependencies
+            .iter()
+            .filter(|(name, _)| !manifest.optional_dependencies.contains_key(*name))
+            .map(|(name, range)| (name.as_str(), range.as_str()))
+            .collect(),
+        optional_dependencies: borrow_map(&manifest.optional_dependencies),
+        bundle_dependencies: manifest
+            .bundled_dependencies
+            .as_ref()
+            .map(|bundled| bundled.names(&manifest.dependencies))
+            .unwrap_or_default(),
+        ..manifest_metadata(manifest)
+    };
+    match serde_json::to_value(&entry) {
+        Ok(serde_json::Value::Object(entry)) => entry,
+        _ => serde_json::Map::new(),
+    }
+}
+
 /// A `peerDependenciesMeta` entry. npm copies the declared object, so a
 /// registry package's `{"optional": false}` keeps its `optional`; the
 /// typed model cannot tell that from `{}`, which no published package
@@ -660,7 +701,9 @@ pub(crate) fn render(
                 let optional = pkg.optional_dependencies.contains_key(name);
                 let peer = pkg.peer_dependencies.contains_key(name)
                     && !pkg.declared_dependencies.contains_key(name);
+                // Its tarball ships a bundled one ([`LockedPackage::bundled_packages`]).
                 pkg.manifest_links(name)
+                    && !pkg.bundled_dependencies.iter().any(|it| it == name)
                     && !(optional && excluded.contains(&DepType::Optional))
                     && (peers || !peer)
             },
@@ -1097,6 +1140,7 @@ pub(crate) fn render(
         );
     }
 
+    let mut bundles: Vec<(String, serde_json::Value)> = Vec::new();
     for (install_path, canonical_key) in &placed {
         let Some(pkg) = canonical.get(canonical_key).copied() else {
             continue;
@@ -1152,17 +1196,31 @@ pub(crate) fn render(
         // goes under `peerDependencies` alone, and an edge only the resolver
         // has (`LockedPackage::manifest_links`) nowhere. A name declared in
         // both sections keeps both.
-        let optional_deps: BTreeMap<&str, &str> = pkg
+        let mut optional_deps: BTreeMap<&str, &str> = pkg
             .optional_dependencies
             .iter()
             .filter_map(|(name, value)| listed_range(pkg, &canonical, &exact_ranges, name, value))
             .collect();
-        let deps: BTreeMap<&str, &str> = pkg
+        let mut deps: BTreeMap<&str, &str> = pkg
             .dependencies
             .iter()
             .filter(|(name, _)| !pkg.optional_dependencies.contains_key(*name))
             .filter_map(|(name, value)| listed_range(pkg, &canonical, &exact_ranges, name, value))
             .collect();
+        // A bundled dependency is met by the copy the tarball ships, which
+        // no edge reaches; npm lists it in the section that declares it.
+        for name in &pkg.bundled_dependencies {
+            if let Some(range) = pkg.declared_dependencies.get(name)
+                && !optional_deps.contains_key(name.as_str())
+            {
+                let section = if pkg.declared_optional.contains(name) {
+                    &mut optional_deps
+                } else {
+                    &mut deps
+                };
+                section.entry(name.as_str()).or_insert(range.as_str());
+            }
+        }
 
         // Aliased deps (`"h3-v2": "npm:h3@..."` in package.json)
         // round-trip as `node_modules/h3-v2` with an explicit
@@ -1197,6 +1255,42 @@ pub(crate) fn render(
                 has_shrinkwrap: pkg.has_shrinkwrap,
                 in_bundle: pkg.in_bundle,
                 ..PkgMeta::registry(pkg).into()
+            },
+        );
+
+        // The bundle sits below its bundler with its bundler's flags, and
+        // `optional` too where only optional edges reach it: the bundler's
+        // `optionalDependencies`, or optional ones inside the bundle.
+        let optional_within = super::bundle::optional_within(pkg);
+        for (bundled, optional_within) in pkg.bundled_packages.iter().zip(optional_within) {
+            let reachable = is_in(&reached.any);
+            let optional = optional || reachable && optional_within;
+            let production = is_in(&reached.production) && !optional_within;
+            let mut entry = bundled.entry.clone();
+            for (flag, set) in [
+                ("dev", dev),
+                ("devOptional", reachable && !production && !dev && !optional),
+                ("inBundle", true),
+                ("optional", optional),
+                ("peer", peer),
+            ] {
+                if set {
+                    entry.insert(flag.to_string(), serde_json::Value::Bool(true));
+                }
+            }
+            bundles.push((
+                format!("{install_path}/node_modules/{}", bundled.path),
+                serde_json::Value::Object(entry),
+            ));
+        }
+    }
+    // After every placement, which a shipped copy overrides.
+    for (install_path, entry) in bundles {
+        packages.insert(
+            install_path,
+            WriteNpmPackage {
+                bundled: Some(entry),
+                ..Default::default()
             },
         );
     }

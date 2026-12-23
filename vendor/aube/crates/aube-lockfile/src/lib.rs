@@ -991,10 +991,32 @@ pub struct LockedPackage {
     /// npm `inBundle: true` — set when the package ships inside another
     /// package's tarball. Verbatim round-trip; `false` elsewhere.
     pub in_bundle: bool,
+    /// What this package's tarball ships under `node_modules/` for its
+    /// `bundled_dependencies`, as npm's lockfile records it. The resolver
+    /// never reaches these packages; the installer reads them from the
+    /// tarball and the npm reader from the lockfile, and only npm's writer
+    /// emits them, beneath wherever this package lands. Empty for a package
+    /// that bundles nothing or whose tarball hasn't been read.
+    pub bundled_packages: Vec<BundledPackage>,
     /// npm `deprecated: "<message>"` — the registry's deprecation
     /// message, copied onto the lock so a later install can warn
     /// offline. Verbatim round-trip; `None` elsewhere.
     pub deprecated: Option<String>,
+}
+
+/// A package shipped inside another package's tarball, as npm's lockfile
+/// records it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BundledPackage {
+    /// Where it sits below the bundling package's `node_modules/`:
+    /// `form-data`, or `form-data/node_modules/async` for one nested in
+    /// another.
+    pub path: String,
+    /// npm's entry for it, read from the `package.json` it ships with,
+    /// minus the flags npm derives from the tree (`dev`, `optional`,
+    /// `devOptional`, `peer`, `inBundle`): the writer adds those from where
+    /// the bundling package lands.
+    pub entry: serde_json::Map<String, serde_json::Value>,
 }
 
 impl LockedPackage {
@@ -1323,6 +1345,7 @@ mod locked_package_tests {
             has_prepare_script: false,
             has_shrinkwrap: false,
             in_bundle: false,
+            bundled_packages: Vec::new(),
             deprecated: None,
         }
     }
@@ -2589,9 +2612,6 @@ impl LockfileGraph {
             if !pkg.has_shrinkwrap && prior_pkg.has_shrinkwrap {
                 pkg.has_shrinkwrap = true;
             }
-            if !pkg.in_bundle && prior_pkg.in_bundle {
-                pkg.in_bundle = true;
-            }
             if pkg.deprecated.is_none() && prior_pkg.deprecated.is_some() {
                 pkg.deprecated = prior_pkg.deprecated.clone();
             }
@@ -2600,6 +2620,15 @@ impl LockfileGraph {
             {
                 pkg.bundled_dependencies = prior_pkg.bundled_dependencies.clone();
                 pkg.bundled_dependencies_declared = prior_pkg.bundled_dependencies_declared;
+            }
+            // What a tarball ships is known for that very tarball. A copy
+            // from one has no hash of its own, so a package that a fresh
+            // resolve places doesn't become it.
+            if pkg.integrity == prior_pkg.integrity {
+                pkg.in_bundle |= prior_pkg.in_bundle;
+                if pkg.bundled_packages.is_empty() {
+                    pkg.bundled_packages = prior_pkg.bundled_packages.clone();
+                }
             }
         }
         self.bun_config_version = self.bun_config_version.or(prior.bun_config_version);

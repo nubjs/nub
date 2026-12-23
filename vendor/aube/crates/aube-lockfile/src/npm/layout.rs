@@ -247,6 +247,11 @@ pub(crate) fn build_linked_hoist_tree(
         }
         let mut child_entries: Vec<(String, String)> = Vec::new();
         for (child_name, child_value) in &pkg.dependencies {
+            // The copy its tarball ships meets a bundled dependency, so
+            // nothing is placed for it here.
+            if pkg.bundled_dependencies.contains(child_name) {
+                continue;
+            }
             if let Some(child_key) = canonical_child(canonical, child_name, child_value) {
                 child_entries.push((child_name.clone(), child_key));
             }
@@ -346,6 +351,9 @@ fn reachable_canonical_keys(
             continue;
         };
         for (child_name, child_value) in &pkg.dependencies {
+            if pkg.bundled_dependencies.contains(child_name) {
+                continue;
+            }
             if let Some(child_key) = canonical_child(canonical, child_name, child_value)
                 && reachable.insert(child_key.clone())
                 && !is_link(&child_key)

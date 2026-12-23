@@ -2273,7 +2273,9 @@ impl<'a> ResolveDriver<'a> {
                 // `force_tarball_url` is re-derived by finalize_resolved_graph's
                 // named-registry pass. `inBundle` and `hasShrinkwrap` are
                 // placement / tarball-shipped properties no packument holds:
-                // they survive only from a parsed npm lockfile.
+                // they survive only from a parsed npm lockfile, and the
+                // bundled packages are read from the tarball once it is
+                // fetched.
                 ..manifest
             },
         );
@@ -2741,6 +2743,17 @@ impl<'a> ResolveDriver<'a> {
         // `link:` target is no package of this lockfile.
         let alias_of =
             own_name.filter(|name| *name != task.name && !matches!(local, LocalSource::Link(_)));
+        // A bundled name keeps its declared range, as on the registry path:
+        // npm's entry lists it, though only the tarball's copy meets it.
+        let bundled_declared: Vec<(String, String, bool)> = bundled_dependencies
+            .iter()
+            .filter_map(|name| {
+                let optional = target_optional_deps.get(name).map(|range| (range, true));
+                let (range, optional) =
+                    optional.or_else(|| target_deps.get(name).map(|range| (range, false)))?;
+                Some((name.clone(), range.clone(), optional))
+            })
+            .collect();
         // Apply `packageExtensions` to non-registry packages too. The
         // registry path applies them to the picked VersionMetadata; git /
         // remote-tarball / directory packages resolve through this path
@@ -2760,12 +2773,19 @@ impl<'a> ResolveDriver<'a> {
         let bundled: FxHashSet<String> = bundled_dependencies.iter().cloned().collect();
         // The ranges the manifest declared, which the npm / bun / yarn
         // writers emit on a child entry instead of the resolved pin.
-        let declared_optional: BTreeSet<String> = target_optional_deps.keys().cloned().collect();
-        let declared: BTreeMap<String, String> = target_deps
+        let mut declared_optional: BTreeSet<String> =
+            target_optional_deps.keys().cloned().collect();
+        let mut declared: BTreeMap<String, String> = target_deps
             .iter()
             .chain(target_optional_deps.iter())
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
+        for (name, range, optional) in bundled_declared {
+            if optional {
+                declared_optional.insert(name.clone());
+            }
+            declared.insert(name, range);
+        }
         let dep_path = local.dep_path(&task.name);
         self.reach(&mut task, &dep_path);
         let linked_name = task.name.clone();
@@ -3843,6 +3863,7 @@ impl<'a> ResolveDriver<'a> {
                 has_prepare_script: locked_pkg.has_prepare_script,
                 has_shrinkwrap: locked_pkg.has_shrinkwrap,
                 in_bundle: locked_pkg.in_bundle,
+                bundled_packages: locked_pkg.bundled_packages.clone(),
                 deprecated: locked_pkg.deprecated.clone(),
             };
             // A lockfile from npm, bun or yarn records the peers the manifest

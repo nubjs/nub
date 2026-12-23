@@ -362,6 +362,15 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
     if matches!(lo_write_kind, LockfileKind::Pnpm) {
         graph.patched_dependencies = crate::patches::read_patched_dependencies(cwd)?;
     }
+    if matches!(lo_write_kind, LockfileKind::Npm) && write_lockfile {
+        super::bundles::fetch_and_record_bundled_packages(
+            &mut graph,
+            cwd,
+            settings_ctx,
+            client.clone(),
+        )
+        .await;
+    }
     // Same runtime-pin recording as the main install path.
     crate::runtime::refresh_lockfile_pin(
         &mut graph,
