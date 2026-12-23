@@ -1030,7 +1030,9 @@ fn bun_local_ident_tail<'a>(
 
 /// The two fields `bun.lock` has for the peers of the project `manifest` belongs to.
 /// bun takes any version for a peer that only `peerDependenciesMeta` names.
-fn peer_fields(manifest: &aube_manifest::PackageJson) -> [(&'static str, Option<Value>); 2] {
+pub(super) fn peer_fields(
+    manifest: &aube_manifest::PackageJson,
+) -> [(&'static str, Option<Value>); 2] {
     let meta = manifest.extra.get("peerDependenciesMeta");
     let names = meta.and_then(Value::as_object).into_iter().flatten();
     let optional: BTreeSet<&String> = names

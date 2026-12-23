@@ -627,7 +627,7 @@ pub(crate) fn unlink_workspace_members(
 /// registry-package path in the BFS loop, an identity rewrite emits a
 /// `WARN_AUBE_HOOK_IDENTITY_REWRITTEN` warning so the discarded edit isn't
 /// silent.
-async fn apply_read_package_to_importers(
+pub async fn apply_read_package_to_importers(
     hook: &mut dyn ReadPackageHook,
     manifests: &mut [(String, PackageJson)],
 ) -> Result<(), Error> {

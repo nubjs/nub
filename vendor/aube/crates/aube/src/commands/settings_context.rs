@@ -811,6 +811,53 @@ pub(crate) async fn run_pnpmfile_pre_resolution(
         .wrap_err("pnpmfile preResolution hook failed")
 }
 
+/// The pnpmfile's hooks around the resolve of a command that rewrites the lockfile
+/// itself. A lockfile records the pnpmfile's checksum, so whoever writes one must
+/// have run its hooks: the install that follows takes it as current and runs none.
+pub(crate) struct ResolveHooks {
+    paths: Vec<std::path::PathBuf>,
+    forwarders: Vec<crate::pnpmfile::ReadPackageForwarder>,
+}
+
+impl ResolveHooks {
+    /// Runs `preResolution`, and gives `resolver` the `readPackage` hook.
+    pub(crate) async fn attach(
+        mut resolver: aube_resolver::Resolver,
+        cwd: &Path,
+        flags: &crate::pnpmfile::PnpmfileFlags,
+        locked: Option<&aube_lockfile::LockfileGraph>,
+        manifest: &aube_manifest::PackageJson,
+    ) -> miette::Result<(aube_resolver::Resolver, Self)> {
+        let paths = flags.resolve(cwd)?.ordered();
+        // The importer ids count only when there is no lockfile at all, where an
+        // empty list means the root.
+        run_pnpmfile_pre_resolution(&paths, cwd, locked, manifest, &[]).await?;
+        let host = crate::pnpmfile::ReadPackageHostChain::spawn(&paths, cwd)
+            .await
+            .wrap_err("failed to start pnpmfile readPackage host")?;
+        let mut forwarders = Vec::new();
+        if let Some((host, forwarded)) = host {
+            resolver = resolver.with_read_package_hook(Box::new(host));
+            forwarders = forwarded;
+        }
+        Ok((resolver, Self { paths, forwarders }))
+    }
+
+    /// Runs `afterAllResolved` on `graph`. The `readPackage` hosts end with the
+    /// `resolver`, which flushes their logs ahead of this hook's.
+    pub(crate) async fn finish(
+        self,
+        resolver: aube_resolver::Resolver,
+        cwd: &Path,
+        manifest: &aube_manifest::PackageJson,
+        graph: &mut aube_lockfile::LockfileGraph,
+    ) -> miette::Result<()> {
+        drop(resolver);
+        crate::pnpmfile::ReadPackageHostChain::drain_forwarders(self.forwarders).await;
+        crate::pnpmfile::run_after_all_resolved_chain(&self.paths, cwd, manifest, graph).await
+    }
+}
+
 /// Build the standard resolver used by add/remove/update/dedupe/audit.
 /// Internally routes through install's `configure_resolver` so every
 /// setting `aube install` plumbs — `supportedArchitectures`,

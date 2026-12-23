@@ -549,6 +549,7 @@ dependencies = [
 name = "aube-store"
 version = "2.2.9"
 dependencies = [
+ "aube-semver",
  "aube-util",
  "base64 0.23.1",
  "blake3",

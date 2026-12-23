@@ -965,6 +965,39 @@ pub fn parse_lockfile_with_kind_and_options(
     Ok((graph, kind))
 }
 
+/// Read the lockfile of an npm or Bun project with what `projects` and the
+/// `linked` directories of their `file:` dependencies declare now, bound to the
+/// packages it places. [`LockfileGraph::check_declared`] then tells whether that
+/// is an install the package manager would make from it. `recorded` is the same
+/// lockfile as it was written. `None` for the formats whose package manager
+/// compares each recorded range's text instead.
+pub fn parse_lockfile_for_projects(
+    project_dir: &Path,
+    manifest: &aube_manifest::PackageJson,
+    projects: &[(String, aube_manifest::PackageJson)],
+    linked: &[(String, aube_manifest::PackageJson)],
+    recorded: &LockfileGraph,
+) -> Result<Option<LockfileGraph>, Error> {
+    let Some((path, kind)) = lockfile_to_read(project_dir) else {
+        return Ok(None);
+    };
+    let mut graph = match kind {
+        LockfileKind::Npm | LockfileKind::NpmShrinkwrap => {
+            npm::parse_for_projects(&path, manifest, projects, linked)?
+        }
+        LockfileKind::Bun => LockfileGraph {
+            required_peers: crate::required_peers(projects),
+            ..bun::parse_for_projects(&path, projects)?
+        },
+        LockfileKind::Aube | LockfileKind::Pnpm | LockfileKind::Yarn | LockfileKind::YarnBerry => {
+            return Ok(None);
+        }
+    };
+    graph.unlink_abandoned_peers(recorded);
+    validate_resolution_shapes(&path, &graph)?;
+    Ok(Some(graph))
+}
+
 /// The lockfile [`parse_lockfile_with_kind`] reads, and its format.
 pub fn lockfile_to_read(project_dir: &Path) -> Option<(PathBuf, LockfileKind)> {
     read_candidates(project_dir, /*include_aube=*/ true)

@@ -328,6 +328,29 @@ impl Pnpmfiles {
         }
         paths
     }
+
+    /// The projects' manifests as `readPackage` leaves them, or `None` when no file
+    /// has that hook. pnpm runs it on each project's own manifest before it compares
+    /// the lockfile, and a resolve writes the lockfile from the result.
+    pub async fn read_projects(
+        &self,
+        cwd: &Path,
+        manifests: &[(String, aube_manifest::PackageJson)],
+    ) -> Result<Option<Vec<(String, aube_manifest::PackageJson)>>> {
+        let Some((mut host, forwarders)) = ReadPackageHostChain::spawn(&self.ordered(), cwd)
+            .await
+            .wrap_err("failed to start pnpmfile readPackage host")?
+        else {
+            return Ok(None);
+        };
+        let mut hooked = manifests.to_vec();
+        aube_resolver::apply_read_package_to_importers(&mut host, &mut hooked)
+            .await
+            .map_err(miette::Report::new)?;
+        drop(host);
+        ReadPackageHostChain::drain_forwarders(forwarders).await;
+        Ok(Some(hooked))
+    }
 }
 
 /// The object at `root[key]`, or an empty one, so the walks below stay

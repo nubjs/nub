@@ -14,6 +14,7 @@ include = ["src/**/*.rs"]
 # `#[diagnostic(code(ERR_AUBE_X))]` below uses code names as macro
 # tokens, not symbol references — cargo-machete correctly sees no
 # usage. Same situation as aube-scripts and aube-workspace.
+aube-semver = { workspace = true }
 aube-util = { workspace = true }
 miette = { workspace = true }
 sha1 = { workspace = true }

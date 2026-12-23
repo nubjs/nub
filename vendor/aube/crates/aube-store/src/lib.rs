@@ -2061,19 +2061,18 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_pkg_content_tolerates_leading_v() {
+    fn validate_pkg_content_reads_the_version_as_published() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::at(dir.path().join("files"));
-        let index = index_with_manifest(&store, "@upstash/ratelimit", "v2.0.8");
-        assert!(validate_pkg_content(&index, "@upstash/ratelimit", "2.0.8").is_ok());
-    }
-
-    #[test]
-    fn test_validate_pkg_content_tolerates_tarball_build_metadata() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::at(dir.path().join("files"));
-        let index = index_with_manifest(&store, "@trpc/react-query", "11.0.0-rc.747+64714681c");
-        assert!(validate_pkg_content(&index, "@trpc/react-query", "11.0.0-rc.747").is_ok());
+        for (published, registry) in [
+            ("v2.0.8", "2.0.8"),
+            ("1.4.01", "1.4.1"),
+            ("11.0.0-rc.747+64714681c", "11.0.0-rc.747"),
+        ] {
+            let index = index_with_manifest(&store, "@scope/pkg", published);
+            let checked = validate_pkg_content(&index, "@scope/pkg", registry);
+            assert!(checked.is_ok(), "{published} is {registry}: {checked:?}");
+        }
     }
 
     #[test]

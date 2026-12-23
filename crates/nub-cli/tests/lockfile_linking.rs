@@ -3002,7 +3002,8 @@ fn an_absolute_path_is_recorded_from_the_project() {
             if by_the_older_version {
                 let text = std::fs::read_to_string(&state).unwrap();
                 let mut json: Value = serde_json::from_str(&text).unwrap();
-                assert_eq!(json["local_drift_accepted"], true, "{file}");
+                let behind = json.as_object_mut().unwrap().remove("lockfile_behind");
+                assert_eq!(behind, Some(true.into()), "{file}");
                 json["local_drift_accepted"] = false.into();
                 json["layout"]["links_revision"] = 5.into();
                 std::fs::write(&state, json.to_string()).unwrap();
@@ -5343,6 +5344,33 @@ fn a_yarn_berry_dependency_repeated_as_a_dev_dependency_installs_under_the_dev_r
     project.write(".yarnrc.yml", "nodeLinker: node-modules\n");
     project.nub(&["install", "--frozen-lockfile"]);
     assert_eq!(project.load("child"), "child 1.0.0");
+}
+
+/// `yarn.lock` says nothing about `packageExtensions`, so the next install has to see
+/// for itself that they changed.
+#[test]
+fn a_package_extension_added_to_a_yarn_project_reaches_node_modules() {
+    let specs = ["extra@1.0.0", "lib@1.0.0"];
+    let registry = Registry::start(&specs.map(|spec| Package {
+        spec,
+        ..Default::default()
+    }));
+    let project = registry.project();
+    let manifest = json!({
+        "name": "app", "version": "1.0.0", "private": true, "dependencies": ranges(&specs),
+    });
+    project.write("package.json", &manifest.to_string());
+    let lockfile = registry.lockfile(LockfileKind::YarnBerry, &specs, &specs);
+    project.write("yarn.lock", &lockfile);
+    let settings = "nodeLinker: node-modules\n";
+    project.write(".yarnrc.yml", settings);
+    project.nub(&["install"]);
+    let linked = project.entry("lib@1.0.0/node_modules/extra/package.json");
+    assert!(!linked.exists());
+    let extended = "packageExtensions:\n  \"lib@*\":\n    dependencies:\n      extra: 1.0.0\n";
+    project.write(".yarnrc.yml", &format!("{settings}{extended}"));
+    project.nub(&["install"]);
+    assert!(linked.exists(), "{:?}", project.tree());
 }
 
 /// `wrap` declares no peers, and `lib` below it renders with the `react` of whoever
@@ -10175,6 +10203,49 @@ fn a_side_effects_cache_that_is_not_written_saves_no_build() {
     }
 }
 
+/// The lockfile records the pnpmfile's checksum, so an install takes one that any
+/// command wrote as made with its hooks.
+#[test]
+fn every_command_that_rewrites_the_lockfile_runs_the_pnpmfiles_hooks() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "dep@1.0.0",
+            vulnerable: "<1.1.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "dep@1.1.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "hooked@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    let project = registry.project();
+    let manifest = json!({ "name": "app", "version": "1.0.0", "packageManager": "pnpm@11.0.0",
+        "dependencies": { "dep": "1.0.0" } });
+    project.write("package.json", &manifest.to_string());
+    project.write(
+        ".pnpmfile.cjs",
+        "module.exports = { hooks: { readPackage(pkg) {
+          if (pkg.name === 'app') pkg.dependencies.hooked = '1.0.0'
+          return pkg
+        } } }\n",
+    );
+    project.nub(&["install", "--lockfile-only"]);
+    for args in [
+        &["dedupe", "--check"][..],
+        &["audit", "--fix=update"],
+        &["update"],
+    ] {
+        project.nub(args);
+        let lockfile = std::fs::read_to_string(project.dir.join("pnpm-lock.yaml")).unwrap();
+        assert!(lockfile.contains("hooked@1.0.0"), "{args:?}:\n{lockfile}");
+    }
+    project.nub(&["install", "--frozen-lockfile"]);
+}
+
 /// `pnpm-workspace.yaml` sits at the workspace root alone, and what it says
 /// holds for a command in a member too.
 #[test]
@@ -14446,5 +14517,43 @@ fn an_override_of_a_peer_does_what_it_does_in_the_projects_pnpm() {
             stays,
             "pnpm {pnpm}:\n{lockfile}"
         );
+    }
+}
+
+// npm and Bun ask whether the lockfile still installs what the project declares. A
+// plain install brings the recorded range up to date, as theirs do.
+#[test]
+fn a_frozen_install_takes_a_changed_range_that_admits_the_locked_version() {
+    let registry = Registry::start(&["sv@1.0.0", "sv@1.1.0", "sv@2.0.0"].map(|spec| Package {
+        spec,
+        source: "module.exports = require('./package.json').version",
+        ..Default::default()
+    }));
+    for (pin, lockfile) in [
+        ("npm@11.21.3", "package-lock.json"),
+        ("bun@1.5.0", "bun.lock"),
+    ] {
+        let project = registry.project();
+        let declare = |range: &str| {
+            let deps = json!({ "sv": range });
+            let manifest = json!({ "name": "app", "packageManager": pin, "dependencies": deps });
+            project.write("package.json", &manifest.to_string());
+        };
+        let read = || std::fs::read_to_string(project.dir.join(lockfile)).expect(lockfile);
+        declare("1.0.0");
+        project.nub_shared_store(&["install"]);
+        let locked = read();
+
+        declare("^1.0.0");
+        project.nub(&["install", "--frozen-lockfile"]);
+        assert_eq!(project.load("sv"), "1.0.0", "{pin}");
+        assert_eq!(read(), locked, "{pin}");
+        project.nub_shared_store(&["install"]);
+        assert_eq!(project.load("sv"), "1.0.0", "{pin}");
+        assert!(read().contains(r#""sv": "^1.0.0""#), "{pin}:\n{}", read());
+
+        declare("^2.0.0");
+        let refusal = project.nub_fails(&["install", "--frozen-lockfile"]);
+        assert!(refusal.contains("ERR_NUB_OUTDATED_LOCKFILE"), "{refusal}");
     }
 }

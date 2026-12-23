@@ -138,6 +138,7 @@ pub(super) fn parse_berry_str(
     // resolution path as the root importer. `member_versions` (name → on-disk
     // version) keys every member's dep_path.
     let project_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let extensions = aube_manifest::yarn_package_extensions(project_dir);
     let mut member_versions: BTreeMap<String, String> = BTreeMap::new();
     let mut member_manifests: Vec<(String, aube_manifest::PackageJson)> = Vec::new();
     let workspaces = manifest.workspaces.as_ref();
@@ -183,6 +184,18 @@ pub(super) fn parse_berry_str(
             )
         })?;
 
+        // Yarn reads a local path relative to the workspace or package that declared
+        // it; aube reads it from the project root, so rebase it.
+        let base_dir = specs
+            .iter()
+            .find_map(|spec| spec_locator(spec))
+            .and_then(|locator| locator_dir(&locator));
+        let local_path = || {
+            let path = strip_hash_fragment(res_body);
+            let path = Path::new(path.split_once("::").map_or(path, |(path, _)| path));
+            rebase_on_workspace(base_dir.as_deref().unwrap_or("."), path)
+        };
+
         // Map the resolution protocol onto aube's data model. `npm:` is
         // the default and the only thing with a conventional
         // `name@version` dep_path; everything else is a non-registry
@@ -212,8 +225,13 @@ pub(super) fn parse_berry_str(
                 continue;
             }
             "patch" => match patch_protocol_path(res_body) {
-                PatchSelector::Single(patch_path) => {
-                    patched_dependencies.insert(format!("{res_name}@{version}"), patch_path);
+                PatchSelector::Single { path, in_project } => {
+                    let dir = base_dir.as_deref().filter(|_| !in_project).unwrap_or(".");
+                    let path = rebase_on_workspace(dir, Path::new(&path));
+                    patched_dependencies.insert(
+                        format!("{res_name}@{version}"),
+                        path.to_string_lossy().replace('\\', "/"),
+                    );
                     None
                 }
                 PatchSelector::Skip => {
@@ -242,16 +260,10 @@ pub(super) fn parse_berry_str(
                     ));
                 }
             },
-            "portal" => Some(LocalSource::Portal(PathBuf::from(strip_hash_fragment(
-                res_body,
-            )))),
-            "exec" => Some(LocalSource::Exec(PathBuf::from(strip_hash_fragment(
-                res_body,
-            )))),
+            "portal" => Some(LocalSource::Portal(local_path())),
+            "exec" => Some(LocalSource::Exec(local_path())),
             "file" => Some(file_protocol_source(res_body)),
-            "link" => Some(LocalSource::Link(PathBuf::from(strip_hash_fragment(
-                res_body,
-            )))),
+            "link" => Some(LocalSource::Link(local_path())),
             // Plain HTTP(S) tarball or git-over-HTTPS: berry records
             // the full URL in the spec, which `parse_berry_spec` split
             // into `res_protocol = "https"` and `res_body =
@@ -304,12 +316,6 @@ pub(super) fn parse_berry_str(
         // Berry always pairs registry and local deps by `name@version`
         // at the graph layer, so duplicate names with the same version
         // but different protocols collapse — same as the classic writer.
-        // Yarn reads a `file:` path relative to the workspace or package that
-        // declared it; aube reads it from the project root, so rebase it.
-        let base_dir = specs
-            .iter()
-            .find_map(|spec| spec_locator(spec))
-            .and_then(|locator| locator_dir(&locator));
         let local_source = match (local_source, base_dir.as_deref()) {
             (Some(LocalSource::Tarball(p)), Some(dir)) if res_protocol == "file" => {
                 Some(LocalSource::Tarball(rebase_on_workspace(dir, &p)))
@@ -374,11 +380,36 @@ pub(super) fn parse_berry_str(
                 optional_deps.insert(name, range);
             }
         }
-        let peer_deps_meta = block
+        let mut peer_deps = block.peer_dependencies;
+        let mut peer_deps_meta: BTreeMap<String, crate::PeerDepMeta> = block
             .peer_dependencies_meta
             .into_iter()
             .map(|(name, DepMeta { optional })| (name, crate::PeerDepMeta { optional }))
             .collect();
+        // Yarn locks each package as it was published and applies the project's
+        // `packageExtensions` when it reads the block back. A dependency one adds
+        // is locked under its own descriptor, or the lockfile is out of date.
+        for (_, extension) in extensions
+            .iter()
+            .filter(|(selector, _)| selects(selector, res_name, &version))
+        {
+            for (name, range) in &extension.dependencies {
+                if !raw_deps.contains_key(name) && !optional_deps.contains_key(name) {
+                    raw_deps.insert(name.clone(), range.clone());
+                }
+            }
+            for (name, range) in &extension.peer_dependencies {
+                peer_deps
+                    .entry(name.clone())
+                    .or_insert_with(|| range.clone());
+            }
+            for (name, aube_manifest::YarnPeerMeta { optional }) in
+                &extension.peer_dependencies_meta
+            {
+                let optional = *optional;
+                peer_deps_meta.insert(name.clone(), crate::PeerDepMeta { optional });
+            }
+        }
         let (os, cpu, libc) = block
             .conditions
             .as_deref()
@@ -421,7 +452,7 @@ pub(super) fn parse_berry_str(
                     os,
                     cpu,
                     libc,
-                    peer_dependencies: block.peer_dependencies,
+                    peer_dependencies: peer_deps,
                     peer_dependencies_meta: peer_deps_meta,
                     dep_path: dep_path.clone(),
                     local_source,
@@ -1075,6 +1106,13 @@ pub(super) fn yarn_resolution(
     })
 }
 
+/// Whether a `packageExtensions` key, `name@range`, selects a package.
+fn selects(selector: &str, name: &str, version: &str) -> bool {
+    selector.rsplit_once('@').is_some_and(|(selected, range)| {
+        selected == name && (range == "*" || super::version_satisfies(version, range))
+    })
+}
+
 /// The descriptor yarn binds a range to: a bare path (`./child`) is a
 /// `file:` one, as yarn's file resolver reads it.
 fn local_descriptor(name: &str, range: &str) -> String {
@@ -1094,15 +1132,18 @@ fn workspace_dir(locator: &str) -> Option<String> {
 }
 
 /// The directory a locator names, relative to the project root: a
-/// workspace's own, or a local `file:` directory package's, resolved
-/// through the locator that declared it in turn. `None` for anything else,
+/// workspace's own, or a local `file:` or `portal:` directory package's,
+/// resolved through the locator that declared it in turn. `None` for anything else,
 /// a tarball included.
 fn locator_dir(locator: &str) -> Option<String> {
     if let Some(dir) = workspace_dir(locator) {
         return Some(dir);
     }
     let at = locator.get(1..)?.find('@')? + 1;
-    let body = locator[at + 1..].strip_prefix("file:")?;
+    let reference = &locator[at + 1..];
+    let body = reference
+        .strip_prefix("file:")
+        .or_else(|| reference.strip_prefix("portal:"))?;
     let path = body.split(['#', ':']).next()?;
     if !matches!(file_protocol_source(path), LocalSource::Directory(_)) {
         return None;
@@ -1173,8 +1214,10 @@ pub(super) fn file_protocol_source(body: &str) -> LocalSource {
 
 /// Classification of a Yarn `patch:` selector's real-file list.
 pub(super) enum PatchSelector {
-    /// Exactly one real project patch file to apply.
-    Single(String),
+    /// Exactly one real patch file to apply. Its path starts at the project root
+    /// when written `~/…` (`in_project`), else at the folder of the workspace that
+    /// declares it.
+    Single { path: String, in_project: bool },
     /// No real patch — all `builtin<…>` compat shims, or empty. Skip the entry.
     Skip,
     /// Two or more real patch files in one selector. aube stores one patch
@@ -1209,6 +1252,7 @@ pub(super) fn patch_protocol_path(body: &str) -> PatchSelector {
     let mut reals = selector.split('&').filter_map(|path| {
         // Strip `!`-delimited flags up to the last `!` (Yarn 4.0+).
         let path = path.rsplit_once('!').map_or(path, |(_, p)| p);
+        let in_project = path.starts_with("~/");
         // Strip the `~/` project-root prefix (Yarn 4.0+ `onProject`), or the
         // legacy bare-`~` optional flag (Yarn 3.x, `~builtin<…>`). They never
         // collide: a project path is `~/…` (slash), the flag is `~`+non-slash.
@@ -1220,15 +1264,15 @@ pub(super) fn patch_protocol_path(body: &str) -> PatchSelector {
             path
         };
         let is_builtin = path.starts_with("builtin<") && path.ends_with('>');
-        (!path.is_empty() && !is_builtin).then_some(path)
+        (!path.is_empty() && !is_builtin).then(|| (path.to_string(), in_project))
     });
-    let Some(first) = reals.next() else {
+    let Some((path, in_project)) = reals.next() else {
         return PatchSelector::Skip;
     };
     if reals.next().is_some() {
         return PatchSelector::Multiple;
     }
-    PatchSelector::Single(first.to_string())
+    PatchSelector::Single { path, in_project }
 }
 
 fn patch_spec_path(spec: &str) -> Option<String> {
@@ -1237,7 +1281,7 @@ fn patch_spec_path(spec: &str) -> Option<String> {
         return None;
     }
     match patch_protocol_path(body) {
-        PatchSelector::Single(p) => Some(p),
+        PatchSelector::Single { path, .. } => Some(path),
         PatchSelector::Skip | PatchSelector::Multiple => None,
     }
 }

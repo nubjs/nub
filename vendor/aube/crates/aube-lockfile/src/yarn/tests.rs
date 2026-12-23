@@ -2188,7 +2188,7 @@ fn test_patch_protocol_optional_flag_on_real_patch_keeps_path() {
     let body = "foo@npm%3A1.0.0#optional!./.yarn/patches/a.patch::version=1.0.0&hash=abc123";
     assert!(matches!(
         patch_protocol_path(body),
-        PatchSelector::Single(p) if p == "./.yarn/patches/a.patch"
+        PatchSelector::Single { path, .. } if path == "./.yarn/patches/a.patch"
     ));
 }
 
@@ -2219,7 +2219,7 @@ proptest! {
     ) {
         let params = if with_params { "::version=1.0.0&hash=deadbeef" } else { "" };
         let body = format!("foo@npm%3A1.0.0#{}{params}", segments.join("&"));
-        if let PatchSelector::Single(p) = patch_protocol_path(&body) {
+        if let PatchSelector::Single { path: p, .. } = patch_protocol_path(&body) {
             prop_assert!(!p.is_empty(), "empty path from {body}");
             prop_assert!(!p.starts_with('~'), "leaked ~ prefix {p:?} from {body}");
             prop_assert!(
@@ -2233,8 +2233,8 @@ proptest! {
     /// returned path is never empty.
     #[test]
     fn prop_patch_protocol_path_no_panic_on_arbitrary_input(selector in ".*") {
-        if let PatchSelector::Single(p) = patch_protocol_path(&format!("foo#{selector}")) {
-            prop_assert!(!p.is_empty());
+        if let PatchSelector::Single { path, .. } = patch_protocol_path(&format!("foo#{selector}")) {
+            prop_assert!(!path.is_empty());
         }
     }
 }
@@ -2642,6 +2642,11 @@ bare@./local:
         assert_eq!(dep.dep_path, source.dep_path(name), "{name} of {importer}");
         assert!(graph.packages.contains_key(&dep.dep_path));
     }
+    let archive = &graph.packages[&LocalSource::Tarball("arch.tgz".into()).dep_path("arch")];
+    assert_eq!(
+        archive.integrity.as_deref(),
+        Some("sha1-HeF9aTvIXVeY6cDx3xOONsqYYgU=")
+    );
     let local = &graph.packages[&folder.dep_path("local")];
     let other = LocalSource::Directory("other".into()).dep_path("other");
     assert_eq!(format!("other@{}", local.dependencies["other"]), other);
@@ -5367,4 +5372,123 @@ fn a_classic_resolution_to_a_local_folder_links_the_folder() {
         "no registry @s/plat to fetch: {:?}",
         graph.packages.keys().collect::<Vec<_>>()
     );
+}
+
+/// What `.yarnrc.yml` and the workspace patterns say about a Yarn 4 lockfile, which
+/// records none of it: a catalog's range, a dependency an extension adds, a patch
+/// path written from a member, and the member a `!` pattern leaves out.
+#[test]
+fn berry_reads_a_lockfile_with_the_projects_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let file = |path: &str, contents: &str| {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    };
+    file(
+        "package.json",
+        r#"{"name":"root","private":true,"workspaces":["packages/*","!packages/left-out"],"dependencies":{"lib":"catalog:"}}"#,
+    );
+    file(
+        ".yarnrc.yml",
+        "nodeLinker: node-modules\ncatalog:\n  lib: ^1.0.0\npackageExtensions:\n  \"lib@^1.0.0\":\n    dependencies:\n      extra: ^1.0.0\n  \"lib@^2.0.0\":\n    dependencies:\n      other: ^1.0.0\n",
+    );
+    file(
+        "packages/app/package.json",
+        r#"{"name":"app","version":"1.0.0","dependencies":{"beside":"portal:../../beside","linked":"link:./linked","patched":"patch:patched@npm%3A1.0.0#./fix.patch"}}"#,
+    );
+    file(
+        "packages/left-out/package.json",
+        r#"{"name":"left-out","version":"1.0.0","dependencies":{"unlocked":"^1.0.0"}}"#,
+    );
+    file(
+        "yarn.lock",
+        r#"__metadata:
+  version: 8
+  cacheKey: 10c0
+
+"app@workspace:packages/app":
+  version: 0.0.0-use.local
+  resolution: "app@workspace:packages/app"
+  dependencies:
+    beside: "portal:../../beside"
+    linked: "link:./linked"
+    patched: "patch:patched@npm%3A1.0.0#./fix.patch"
+  languageName: unknown
+  linkType: soft
+
+"beside@portal:../../beside::locator=app%40workspace%3Apackages%2Fapp":
+  version: 0.0.0-use.local
+  resolution: "beside@portal:../../beside::locator=app%40workspace%3Apackages%2Fapp"
+  languageName: node
+  linkType: soft
+
+"extra@npm:^1.0.0":
+  version: 1.0.0
+  resolution: "extra@npm:1.0.0"
+  languageName: node
+  linkType: hard
+
+"lib@npm:^1.0.0":
+  version: 1.2.0
+  resolution: "lib@npm:1.2.0"
+  languageName: node
+  linkType: hard
+
+"linked@link:./linked::locator=app%40workspace%3Apackages%2Fapp":
+  version: 0.0.0-use.local
+  resolution: "linked@link:./linked::locator=app%40workspace%3Apackages%2Fapp"
+  languageName: node
+  linkType: soft
+
+"patched@npm:1.0.0":
+  version: 1.0.0
+  resolution: "patched@npm:1.0.0"
+  languageName: node
+  linkType: hard
+
+"patched@patch:patched@npm%3A1.0.0#./fix.patch::locator=app%40workspace%3Apackages%2Fapp":
+  version: 1.0.0
+  resolution: "patched@patch:patched@npm%3A1.0.0#./fix.patch::version=1.0.0&hash=abc123&locator=app%40workspace%3Apackages%2Fapp"
+  languageName: node
+  linkType: hard
+
+"root@workspace:.":
+  version: 0.0.0-use.local
+  resolution: "root@workspace:."
+  dependencies:
+    lib: "catalog:"
+  languageName: unknown
+  linkType: soft
+"#,
+    );
+    let manifest = aube_manifest::PackageJson::from_path(&root.join("package.json")).unwrap();
+    let graph = parse(&root.join("yarn.lock"), &manifest).unwrap();
+
+    let importers: Vec<&str> = graph.importers.keys().map(String::as_str).collect();
+    assert_eq!(importers, [".", "packages/app"]);
+    let lib = graph.importers["."].iter().find(|dep| dep.name == "lib");
+    assert_eq!(lib.map(|dep| dep.dep_path.as_str()), Some("lib@1.2.0"));
+    let extended: Vec<(&str, &str)> = graph.packages["lib@1.2.0"]
+        .dependencies
+        .iter()
+        .map(|(name, version)| (name.as_str(), version.as_str()))
+        .collect();
+    assert_eq!(extended, [("extra", "1.0.0")]);
+    assert_eq!(
+        graph.patched_dependencies["patched@1.0.0"],
+        "./packages/app/fix.patch"
+    );
+    for (name, folder) in [
+        ("beside", LocalSource::Portal("./beside".into())),
+        ("linked", LocalSource::Link("./packages/app/linked".into())),
+    ] {
+        let dep = graph.importers["packages/app"]
+            .iter()
+            .find(|dep| dep.name == name);
+        let dep = dep.unwrap_or_else(|| panic!("{name} is not installed"));
+        let source = graph.packages[&dep.dep_path].local_source.as_ref();
+        assert_eq!(source, Some(&folder));
+    }
 }

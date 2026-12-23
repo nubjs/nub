@@ -112,6 +112,49 @@ pub fn parse(path: &Path) -> Result<LockfileGraph, Error> {
 
 /// Parse `raw_content`, which `path` names in errors.
 pub(crate) fn parse_str(path: &Path, raw_content: String) -> Result<LockfileGraph, Error> {
+    build_graph(path, parse_raw(path, raw_content)?, None)
+}
+
+/// [`parse`], with what each of the workspace's `projects` declares read from its
+/// manifest instead of from the lockfile's copy of it, so every declaration binds
+/// to the package the lockfile places where the project looks. A project the
+/// lockfile has no block for gets no importer, and one not listed loses its own.
+pub fn parse_for_projects(
+    path: &Path,
+    projects: &[(String, aube_manifest::PackageJson)],
+) -> Result<LockfileGraph, Error> {
+    let mut raw = read_raw(path)?;
+    for (importer, project) in projects {
+        let key = if importer == "." { "" } else { importer };
+        if let Some(block) = raw.workspaces.get_mut(key) {
+            block.dependencies = project.dependencies.clone();
+            block.dev_dependencies = project.dev_dependencies.clone();
+            block.optional_dependencies = project.optional_dependencies.clone();
+            if importer == "." {
+                for (section, declared) in [
+                    (DepType::Production, &mut block.dependencies),
+                    (DepType::Dev, &mut block.dev_dependencies),
+                ] {
+                    declared.retain(|name, _| !crate::replaced_by_optional(project, name, section));
+                }
+            }
+            for (field, value) in super::write::peer_fields(project) {
+                match value {
+                    Some(value) => block.extra.insert(field.to_string(), value),
+                    None => block.extra.remove(field),
+                };
+            }
+        }
+    }
+    let members = projects.iter().map(|(importer, _)| importer.as_str());
+    build_graph(path, raw, Some(&members.collect()))
+}
+
+fn read_raw(path: &Path) -> Result<RawBunLockfile, Error> {
+    parse_raw(path, crate::read_lockfile(path)?)
+}
+
+fn parse_raw(path: &Path, raw_content: String) -> Result<RawBunLockfile, Error> {
     let cleaned = strip_jsonc(&raw_content);
     // `strip_jsonc` preserves byte offsets, so a serde_json error on
     // `cleaned` points at the same byte in `raw_content`. Feed the
@@ -142,7 +185,15 @@ pub(crate) fn parse_str(path: &Path, raw_content: String) -> Result<LockfileGrap
             ),
         ));
     }
+    Ok(raw)
+}
 
+/// `members` are the workspace's importer paths, when the caller knows them.
+fn build_graph(
+    path: &Path,
+    raw: RawBunLockfile,
+    members: Option<&BTreeSet<&str>>,
+) -> Result<LockfileGraph, Error> {
     // Decode each raw array into a typed BunEntry so later passes don't
     // have to think about bun's per-source-type tuple layouts.
     let mut entries: BTreeMap<String, BunEntry> = BTreeMap::new();
@@ -519,6 +570,9 @@ pub(crate) fn parse_str(path: &Path, raw_content: String) -> Result<LockfileGrap
         } else {
             ws_path.clone()
         };
+        if members.is_some_and(|members| !members.contains(importer_path.as_str())) {
+            continue;
+        }
         let scope = scope_of(&workspace_scopes, ws_path);
         let mut direct: Vec<DirectDep> = Vec::new();
         let push_dep = |name: &str,
@@ -556,6 +610,14 @@ pub(crate) fn parse_str(path: &Path, raw_content: String) -> Result<LockfileGrap
                             .insert(name.to_string(), specifier.to_string());
                     }
                 }
+            } else if matches!(dep_type, DepType::Optional) {
+                // Bun locks an optional dependency it could not resolve as a
+                // declaration with no package, and never looks for it again
+                // while the two read the same.
+                skipped
+                    .entry(importer_path.clone())
+                    .or_default()
+                    .insert(name.to_string(), specifier.to_string());
             }
             Ok(())
         };
