@@ -38,7 +38,8 @@ pub fn without_credentials(url: &str) -> String {
 
 /// The address of a proxy without the login in it. A proxy may have any scheme or none.
 /// One whose password needs quoting is no URL, or names another host, so all that comes
-/// before the last `@` is the login, unless a host without one comes first.
+/// before the last `@` is the login. In `http://a:80/b@c` that can be a host and a path
+/// just as well, and `***` stands for it.
 pub fn proxy_without_login(proxy: &str) -> Cow<'_, str> {
     let Some(login) = proxy.rfind('@') else {
         return Cow::Borrowed(proxy);
@@ -51,10 +52,10 @@ pub fn proxy_without_login(proxy: &str) -> Cow<'_, str> {
         None => 0,
     };
     let address = reqwest::Url::parse(&format!("http://{}", &proxy[start..]));
-    if address.is_ok_and(|url| url.username().is_empty() && url.password().is_none()) {
-        return Cow::Borrowed(proxy);
-    }
-    Cow::Owned(format!("{}{}", &proxy[..start], &proxy[login + 1..]))
+    let has_none = address.is_ok_and(|url| url.username().is_empty() && url.password().is_none());
+    let hidden = if has_none { "***@" } else { "" };
+    let (scheme, address) = (&proxy[..start], &proxy[login + 1..]);
+    Cow::Owned(format!("{scheme}{hidden}{address}"))
 }
 
 /// The lowercased `host[:port]` key of a registry or tarball URL, or `None`
@@ -256,12 +257,13 @@ mod tests {
             ("me:a://b@proxy.acme.dev:80", "proxy.acme.dev:80"),
             ("http://proxy.acme.dev:80/", "http://proxy.acme.dev:80/"),
             ("http://me:p/ss@proxy.acme.dev", "http://proxy.acme.dev"),
-            // The path of an address without a login.
+            // The start of a password, or a port and a path.
             (
-                "http://proxy.acme.dev:80/path@edge",
-                "http://proxy.acme.dev:80/path@edge",
+                "http://me:12/ss@proxy.acme.dev",
+                "http://***@proxy.acme.dev",
             ),
-            ("proxy.acme.dev:80/path@edge", "proxy.acme.dev:80/path@edge"),
+            ("me:12/ss@proxy.acme.dev:80", "***@proxy.acme.dev:80"),
+            ("http://me/ss@proxy.acme.dev", "http://***@proxy.acme.dev"),
         ] {
             assert_eq!(proxy_without_login(proxy), without);
         }
