@@ -1045,7 +1045,7 @@ fn select_lockfile(
                     ));
                 }
                 // A classic yarn.lock's hole is filled instead, as Yarn 1 fills it
-                // (`fill_yarn_classic_holes`).
+                // (`fill_missing_entries`).
                 if kind != LockfileKind::Yarn
                     && let DriftStatus::Stale { reason } = graph.check_required_entries(kind)
                 {
@@ -1340,24 +1340,30 @@ pub(super) async fn fill_package_metadata_before_fetch(
     missing
 }
 
-/// Yarn 1 installs from a yarn.lock that lacks an entry: it resolves the missing
-/// dependency from the registry, installs it, and leaves the lockfile as it was,
-/// under `--frozen-lockfile` too (measured on 1.22.22; typescript-eslint v6.0.0
-/// ships such a lockfile). This does the same: each edge with no entry is resolved
-/// against the lockfile's own packages and then the registry, what that brings in
-/// joins the graph, and the edge points at it. Nothing is written.
+/// Resolves the dependencies that a lockfile of `kind` has no entry for, first against
+/// its own packages and then from the registry. What that brings in joins the graph,
+/// and the edge points at it. `holes` are the edges, as
+/// [`LockfileGraph::edges_without_entry`] has them.
+///
+/// An install does so for Yarn 1, which installs from such a yarn.lock and leaves it as
+/// it was, under `--frozen-lockfile` too (measured on 1.22.22; typescript-eslint v6.0.0
+/// ships one). A conversion writes the result.
 ///
 /// `resolver` builds each round's resolver, configured as the caller's own
 /// resolve would be (network mode, release age, policy). Returns the graph as
 /// the lockfile had it when anything was filled: what the fill brought in was
 /// resolved, not locked, and gets a fresh resolve's vetting.
-pub async fn fill_yarn_classic_holes(
+pub async fn fill_missing_entries(
     graph: &mut LockfileGraph,
+    kind: LockfileKind,
+    mut holes: Vec<(String, String, String)>,
     manifest: &aube_manifest::PackageJson,
     resolver: impl Fn() -> miette::Result<aube_resolver::Resolver>,
 ) -> miette::Result<Option<LockfileGraph>> {
-    let mut holes = graph.edges_without_entry();
-    let as_locked = (!holes.is_empty()).then(|| graph.clone());
+    if holes.is_empty() {
+        return Ok(None);
+    }
+    let as_locked = graph.clone();
     while !holes.is_empty() {
         // A resolve takes one range per name; a second range waits for the next.
         let mut wanted: std::collections::BTreeMap<String, (String, bool)> = Default::default();
@@ -1402,7 +1408,8 @@ pub async fn fill_yarn_classic_holes(
             .await
             .map_err(miette::Report::new)
             .wrap_err_with(|| {
-                format!("yarn.lock has no entry for {missing}, and resolving it failed")
+                let lockfile = kind.filename();
+                format!("{lockfile} has no entry for {missing}, and resolving it failed")
             })?;
         let targets: std::collections::BTreeMap<String, String> = resolved
             .importers
@@ -1448,10 +1455,11 @@ pub async fn fill_yarn_classic_holes(
     if let DriftStatus::Stale { reason } = graph.check_required_entries(LockfileKind::Yarn) {
         return Err(miette!(
             code = aube_codes::errors::ERR_AUBE_OUTDATED_LOCKFILE,
-            "yarn.lock is broken: {reason}"
+            "{} is broken: {reason}",
+            kind.filename()
         ));
     }
-    Ok(as_locked)
+    Ok(Some(as_locked))
 }
 
 /// Fill in what a lockfile of `kind` doesn't record and the `target` it is being
@@ -1464,9 +1472,10 @@ pub async fn fill_yarn_classic_holes(
 /// The overrides it records are those the project's config has for the target, so
 /// that config is in place by now.
 ///
-/// A lockfile that lacks an entry it needs is refused, since written out in
-/// another format the hole would read as that tool's own; a classic yarn.lock's
-/// is filled first, as Yarn 1 fills it.
+/// A lockfile that lacks an entry its own tool needs is refused, since written out in
+/// another format the hole would read as that tool's own. One that tool installs from
+/// is filled: Yarn 1 resolves what is missing itself, and npm does without a package
+/// that only a workspace member reaches, which no other tool does.
 pub async fn backfill_imported_graph(
     graph: &mut LockfileGraph,
     kind: LockfileKind,
@@ -1475,18 +1484,19 @@ pub async fn backfill_imported_graph(
 ) -> miette::Result<()> {
     let manifest = aube_manifest::PackageJson::from_path(&project_dir.join("package.json"))
         .into_diagnostic()?;
-    if kind == LockfileKind::Yarn {
-        fill_yarn_classic_holes(graph, &manifest, || {
-            let kind = crate::commands::lockfile_kind_for_write(project_dir)?;
-            crate::commands::build_resolver(project_dir, &manifest, Default::default(), None, kind)
-        })
-        .await?;
-    }
-    if let DriftStatus::Stale { reason } = graph.check_required_entries(kind) {
+    let holes = if kind == LockfileKind::Yarn {
+        graph.edges_without_entry()
+    } else if let DriftStatus::Stale { reason } = graph.check_required_entries(kind) {
         return Err(miette!("{} is broken: {reason}", kind.filename()));
-    }
+    } else {
+        graph.required_edges_without_entry(target, |_, _| true)
+    };
+    // The project's lockfile can still be the old one, so the target says how to resolve.
+    fill_missing_entries(graph, kind, holes, &manifest, || {
+        crate::commands::build_resolver(project_dir, &manifest, Default::default(), None, target)
+    })
+    .await?;
     aube_resolver::refuse_locked_git_workspace_names(graph, project_dir)?;
-    graph.name_edges_by_key();
     record_overrides(graph, target, project_dir)?;
     let client = crate::commands::make_client(project_dir);
     let packument_cache_dir = crate::commands::packument_cache_dir_for_cwd(project_dir);

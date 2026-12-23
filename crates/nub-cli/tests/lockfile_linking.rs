@@ -4062,6 +4062,102 @@ fn a_yarn_1_lockfile_missing_an_entry_gets_it_from_the_registry() {
     );
 }
 
+/// npm installs a workspace member's package without a dependency that has no entry,
+/// and `npm install` leaves the gap. No other package manager takes such a lockfile, so a
+/// switch adds the entry, for a yarn.lock with one as well.
+#[test]
+fn a_switch_adds_an_entry_the_lockfile_lacks() {
+    let manager = |spec| Package {
+        spec,
+        runs: true,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        Package {
+            spec: "parent@1.0.0",
+            dependencies: &["child@1.0.0"],
+            source: "module.exports = require('child')",
+            ..Default::default()
+        },
+        Package {
+            spec: "child@1.0.0",
+            source: "module.exports = 'child 1.0.0'",
+            ..Default::default()
+        },
+        manager("npm@11.21.3"),
+        manager("pnpm@11.29.1"),
+        manager("yarn@1.22.22"),
+        manager("bun@1.5.0"),
+    ]);
+    let asks = json!({ "parent": "1.0.0" });
+    let from_npm = || {
+        let root = registry.project();
+        let manifest = json!({
+            "name": "root", "version": "1.0.0", "private": true,
+            "packageManager": "npm@11.21.3", "workspaces": ["app"],
+        });
+        root.write("package.json", &manifest.to_string());
+        let app = Project {
+            dir: root.dir.join("app"),
+            home: root.home.clone(),
+        };
+        std::fs::create_dir(&app.dir).unwrap();
+        let manifest = json!({ "name": "app", "version": "1.0.0", "dependencies": asks });
+        app.write("package.json", &manifest.to_string());
+        root.nub(&["install", "--lockfile-only"]);
+        let path = root.dir.join("package-lock.json");
+        let mut lock: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let packages = lock["packages"].as_object_mut().unwrap();
+        packages.retain(|path, _| !path.ends_with("node_modules/child"));
+        std::fs::write(&path, lock.to_string()).unwrap();
+        root.nub(&["install", "--frozen-lockfile"]);
+        assert!(app.load("parent").contains("Cannot find module 'child'"));
+        (root, app)
+    };
+    let from_yarn = || {
+        let manifest = json!({
+            "name": "app", "version": "1.0.0", "private": true, "dependencies": asks,
+        });
+        let root = registry.yarn_project(manifest, &["parent@1.0.0"]);
+        let app = Project {
+            dir: root.dir.clone(),
+            home: root.home.clone(),
+        };
+        (root, app)
+    };
+    let targets = [
+        ("npm@11.21.3", "package-lock.json"),
+        ("pnpm@11.29.1", "pnpm-lock.yaml"),
+        ("yarn@1.22.22", "yarn.lock"),
+        ("bun@1.5.0", "bun.lock"),
+        ("nub", "nub.lock"),
+    ];
+    for (to, lockfile) in targets {
+        let projects = [
+            (
+                "npm",
+                Some(from_npm()).filter(|_| lockfile != "package-lock.json"),
+            ),
+            (
+                "yarn",
+                Some(from_yarn()).filter(|_| lockfile != "yarn.lock"),
+            ),
+        ];
+        for (from, project) in projects {
+            let Some((root, app)) = project else {
+                continue;
+            };
+            root.nub(&["pm", "use", to]);
+            let written = std::fs::read_to_string(root.dir.join(lockfile)).unwrap();
+            let child = &registry.integrity["child@1.0.0"];
+            assert!(written.contains(child), "{from} to {to}:\n{written}");
+            root.nub(&["install", "--frozen-lockfile"]);
+            assert_eq!(app.load("parent"), "child 1.0.0", "{from} to {to}");
+        }
+    }
+}
+
 /// What the Yarn 1 fill resolves was never locked, so it is vetted as a fresh
 /// resolve's picks are, before anything is fetched: here, by the security
 /// scanner.
@@ -5776,7 +5872,7 @@ fn a_switch_records_the_overrides_the_new_package_manager_reads() {
 }
 
 /// Yarn 4's lockfile names no resolution, and has `npm:` before every range. A switch
-/// that fails on it leaves the catalogs, which reading it takes, for the next one.
+/// that fails leaves the project on Yarn, with the catalogs that reading it takes.
 #[test]
 fn a_switch_from_yarn_4_records_its_resolutions_and_ranges() {
     let leaf = |spec| Package {
@@ -5833,6 +5929,7 @@ fn a_switch_from_yarn_4_records_its_resolutions_and_ranges() {
         let refused = project.nub_fails(&["pm", "use", to]);
         assert!(refused.contains("yarn.lock is broken"), "{to}: {refused}");
         assert_eq!(read(".yarnrc.yml"), yarnrc, "{to}");
+        assert_eq!(read("package.json"), manifest.to_string(), "{to}");
 
         project.write("yarn.lock", &lock(&locked));
         project.nub(&["pm", "use", to]);

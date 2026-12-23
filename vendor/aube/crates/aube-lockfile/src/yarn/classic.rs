@@ -333,7 +333,7 @@ pub(super) fn parse_classic_str(
                 // Keep the edge, pointing at nothing, as every reader does, so
                 // `check_required_entries` reports it. An optional one stays too:
                 // Yarn 1 resolves either kind from the registry instead of failing
-                // (`fill_yarn_classic_holes` in the engine).
+                // (`fill_missing_entries` in the engine).
                 range.to_string()
             };
             if optional {
@@ -1077,14 +1077,12 @@ fn classic_edges<'a>(
     edges
         .filter(|(name, _)| !pkg.is_peer_edge(name))
         .filter_map(|(name, tail)| {
-            let key = crate::npm::child_canonical_key(name, tail);
+            let key = crate::npm::canonical_child(canonical, name, tail)?;
             let range = match pkg.declared_dependencies.get(name) {
                 Some(range) => super::classic_range(range, &folder, root).into_owned(),
-                None => canonical.get(&key)?.exact_range(),
+                None => canonical[&key].exact_range(),
             };
-            canonical
-                .contains_key(&key)
-                .then_some((name.as_str(), (range, key)))
+            Some((name.as_str(), (range, key)))
         })
         .collect()
 }
@@ -1171,15 +1169,7 @@ pub(crate) fn render_classic(
     manifest: &aube_manifest::PackageJson,
 ) -> Result<String, Error> {
     let root = path.parent().unwrap_or_else(|| Path::new("."));
-    // One package for a registry version, whatever its peers, and one for each source.
-    let mut canonical: BTreeMap<String, &LockedPackage> = BTreeMap::new();
-    for (dep_path, pkg) in &graph.packages {
-        let key = match pkg.local_source {
-            Some(_) => crate::npm::canonical_key_from_dep_path(dep_path),
-            None => pkg.spec_key(),
-        };
-        canonical.entry(key).or_insert(pkg);
-    }
+    let canonical = super::canonical_packages(path, graph, crate::LockfileKind::Yarn)?;
 
     // The lookups yarn makes, from the projects down, and the entry that answers each. A
     // pattern has one version, so where two dependents got different ones the first

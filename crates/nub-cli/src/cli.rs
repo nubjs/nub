@@ -11043,10 +11043,21 @@ fn sha512_file_hex(path: &Path) -> Result<String> {
 /// the lockfile-alignment PLAN is computed first (pure — its refusals fire
 /// before any network or write), then resolve/provision/declare, then the
 /// plan executes, then the file-by-file summary prints. A failure at any step
-/// leaves earlier artifacts consistent: a failed conversion keeps the source
-/// lockfile on disk (the declaration already names the target, and rerunning
-/// `use` resumes the migration — idempotence is the contract, not atomicity).
+/// puts the project's files back: a declaration that names the target beside a
+/// lockfile that isn't the target's leaves a project neither can install, and a
+/// conversion that is refused fails again however often it is rerun.
 fn run_pm_use(name: &str, spec: &str, cwd: &Path) -> Result<i32> {
+    let root = nub_core::pm::resolve::pin_target_dir(cwd);
+    let before = crate::pm_engine::use_align::FilesBefore::read(&root);
+    switch_pm(name, spec, cwd).or_else(|error| {
+        if before.put_back()? {
+            eprintln!("nub: the switch to {name} failed, so the project is back as it was");
+        }
+        Err(error)
+    })
+}
+
+fn switch_pm(name: &str, spec: &str, cwd: &Path) -> Result<i32> {
     use crate::pm_engine::use_align::Alignment;
     use nub_core::pm::resolve;
 

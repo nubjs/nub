@@ -526,7 +526,7 @@ fn render(
         LockfileKind::Aube | LockfileKind::Pnpm => pnpm::render(path, graph, manifest),
         LockfileKind::Npm | LockfileKind::NpmShrinkwrap => npm::render(path, graph, manifest),
         LockfileKind::Yarn => yarn::render_classic(path, graph, manifest),
-        LockfileKind::YarnBerry => yarn::render_berry(graph, manifest),
+        LockfileKind::YarnBerry => yarn::render_berry(path, graph, manifest),
         LockfileKind::Bun => bun::render(path, graph, manifest),
     }
 }
@@ -1874,6 +1874,229 @@ mod tests {
         }
     }
 
+    /// The formats that hold one entry per package, whose writers follow each
+    /// package's dependencies to list them and to find what the file has to hold.
+    const FLAT_KINDS: [LockfileKind; 4] = [
+        LockfileKind::Npm,
+        LockfileKind::Yarn,
+        LockfileKind::YarnBerry,
+        LockfileKind::Bun,
+    ];
+
+    /// `parent@1.0.0`, a direct dependency from the registry, depending on `child`.
+    fn parent_and_child(child: LockedPackage, declared: &str) -> LockfileGraph {
+        let tail = child.dep_path.strip_prefix("child@").unwrap().to_string();
+        let parent = LockedPackage {
+            name: "parent".into(),
+            version: "1.0.0".into(),
+            dep_path: "parent@1.0.0".into(),
+            integrity: Some("sha512-AAA==".into()),
+            tarball_url: Some("https://registry.npmjs.org/parent/-/parent-1.0.0.tgz".into()),
+            dependencies: BTreeMap::from([("child".into(), tail)]),
+            declared_dependencies: BTreeMap::from([("child".into(), declared.into())]),
+            declared_dependencies_known: true,
+            ..Default::default()
+        };
+        let mut graph = LockfileGraph::default();
+        graph.importers.insert(
+            ".".into(),
+            vec![DirectDep {
+                name: "parent".into(),
+                dep_path: parent.dep_path.clone(),
+                dep_type: DepType::Production,
+                specifier: Some("^1.0.0".into()),
+            }],
+        );
+        for pkg in [parent, child] {
+            graph.packages.insert(pkg.dep_path.clone(), pkg);
+        }
+        graph
+    }
+
+    fn asks_for_parent() -> aube_manifest::PackageJson {
+        serde_json::from_str(r#"{"name":"root","dependencies":{"parent":"^1.0.0"}}"#).unwrap()
+    }
+
+    /// Whatever source a package comes from, and whether the graph comes from a
+    /// resolve or from `pnpm-lock.yaml`, which spells a git or tarball dependency by
+    /// its address and declares no range: the package that asks for it still does in the
+    /// lockfile written, with a range that leads there.
+    #[test]
+    fn every_writer_keeps_a_dependency_from_any_source() {
+        let commit = "a".repeat(40);
+        let archive = |url: String, git_hosted| {
+            LocalSource::RemoteTarball(RemoteTarballSource {
+                url,
+                integrity: "sha512-BBB==".into(),
+                git_hosted,
+            })
+        };
+        let repository = |url: &str| {
+            LocalSource::Git(GitSource {
+                url: url.into(),
+                committish: None,
+                resolved: commit.clone(),
+                integrity: None,
+                subpath: None,
+            })
+        };
+        let sources = [
+            (None, "^1.0.0"),
+            (
+                Some(repository("https://git.example.com/acme/child.git")),
+                "git+https://git.example.com/acme/child.git",
+            ),
+            (
+                Some(repository("ssh://git@git.example.com/acme/child.git")),
+                "git+ssh://git@git.example.com/acme/child.git#main",
+            ),
+            (
+                Some(archive(
+                    format!("https://codeload.github.com/acme/child/tar.gz/{commit}"),
+                    true,
+                )),
+                "acme/child#main",
+            ),
+            (
+                Some(archive("https://example.com/child.tgz".into(), false)),
+                "https://example.com/child.tgz",
+            ),
+            (
+                Some(LocalSource::Tarball("child.tgz".into())),
+                "file:child.tgz",
+            ),
+            // A folder an override puts in the place of a registry package. Yarn finds
+            // that through the manifest's `resolutions`, not in the lockfile.
+            (Some(LocalSource::Directory("child".into())), "^1.0.0"),
+            (Some(LocalSource::Link("child".into())), "^1.0.0"),
+        ];
+        let manifest = asks_for_parent();
+        let mut lost = Vec::new();
+        for (source, declared) in sources {
+            let dep_path = match &source {
+                Some(source) => source.dep_path("child"),
+                None => "child@1.0.0".to_string(),
+            };
+            let resolved = parent_and_child(
+                LockedPackage {
+                    name: "child".into(),
+                    version: "1.0.0".into(),
+                    dep_path,
+                    integrity: Some("sha512-BBB==".into()),
+                    tarball_url: source
+                        .is_none()
+                        .then(|| "https://registry.npmjs.org/child/-/child-1.0.0.tgz".into()),
+                    local_source: source.clone(),
+                    ..Default::default()
+                },
+                declared,
+            );
+            let exact = resolved.packages.values().find(|pkg| pkg.name == "child");
+            let exact = exact.unwrap().exact_range();
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("child.tgz"), "").unwrap();
+            std::fs::create_dir(dir.path().join("child")).unwrap();
+            let folder = r#"{"name":"child","version":"1.0.0"}"#;
+            std::fs::write(dir.path().join("child/package.json"), folder).unwrap();
+            let pnpm = LockfileKind::Pnpm;
+            let path = super::rewrite_lockfile_as(dir.path(), &resolved, &manifest, pnpm);
+            let from_pnpm = parsed(&path.unwrap(), pnpm);
+            // A conversion adds the declared ranges, and pins what they exclude.
+            let mut converted = from_pnpm.clone();
+            let parent = converted.packages.get_mut("parent@1.0.0").unwrap();
+            parent.declared_dependencies = resolved.packages["parent@1.0.0"]
+                .declared_dependencies
+                .clone();
+            converted.pin_excluded_versions();
+            let origins = [
+                ("a resolve", &resolved),
+                ("pnpm", &from_pnpm),
+                ("a conversion", &converted),
+            ];
+            for (origin, graph) in origins {
+                for kind in FLAT_KINDS {
+                    let in_folder = matches!(
+                        source,
+                        Some(LocalSource::Directory(_) | LocalSource::Link(_))
+                    );
+                    if in_folder && matches!(kind, LockfileKind::Yarn | LockfileKind::YarnBerry) {
+                        continue;
+                    }
+                    let case = format!("{declared} from {origin} to {kind:?}");
+                    let path = match super::rewrite_lockfile_as(dir.path(), graph, &manifest, kind)
+                    {
+                        Ok(path) => path,
+                        Err(e) => {
+                            lost.push(format!("{case}: {e}"));
+                            continue;
+                        }
+                    };
+                    let content = std::fs::read_to_string(&path).unwrap();
+                    let options = Default::default();
+                    let read = super::parse_one(&path, content.clone(), kind, &manifest, options);
+                    let read = read.unwrap();
+                    let parent = &read.packages["parent@1.0.0"];
+                    let child = parent.dependencies.get("child");
+                    let child = child.and_then(|value| read.edge_target("child", value));
+                    let found = child.is_some_and(|key| {
+                        read.packages[&key].local_source.is_some() == source.is_some()
+                    });
+                    let range = match (origin, kind) {
+                        // npm would take the path from the package that lists it.
+                        ("pnpm" | "a conversion", LockfileKind::Npm) if in_folder => "1.0.0",
+                        ("pnpm", _) => &exact,
+                        ("a conversion", _) if in_folder => &exact,
+                        _ => declared,
+                    };
+                    // Yarn 2+ asks for a source by its address, whatever is declared.
+                    let asked = kind == LockfileKind::YarnBerry
+                        || parent
+                            .declared_dependencies
+                            .get("child")
+                            .map(String::as_str)
+                            == Some(range);
+                    if !found || !asked {
+                        lost.push(format!("{case}:\n{content}"));
+                    }
+                    std::fs::remove_file(&path).unwrap();
+                }
+            }
+        }
+        assert!(lost.is_empty(), "{}", lost.join("\n\n"));
+    }
+
+    /// A dependency the graph has no package for can't be written, and leaving it out
+    /// would make an install miss it. One that is optional may be left out.
+    #[test]
+    fn a_dependency_without_a_package_stops_the_write() {
+        let child = LockedPackage {
+            name: "child".into(),
+            version: "2.0.0".into(),
+            dep_path: "child@2.0.0".into(),
+            ..Default::default()
+        };
+        let mut graph = parent_and_child(child, "^2.0.0");
+        graph.packages.remove("child@2.0.0");
+        let mut optional = graph.clone();
+        let parent = optional.packages.get_mut("parent@1.0.0").unwrap();
+        parent.optional_dependencies = parent.dependencies.clone();
+        let manifest = asks_for_parent();
+        for kind in FLAT_KINDS {
+            let dir = tempfile::tempdir().unwrap();
+            let refused = super::rewrite_lockfile_as(dir.path(), &graph, &manifest, kind);
+            let message = refused
+                .expect_err("written without the dependency")
+                .to_string();
+            assert!(
+                message.contains("parent@1.0.0 depends on child, locked to `2.0.0`"),
+                "{kind:?}: {message}"
+            );
+            let left = std::fs::read_dir(dir.path()).unwrap().count();
+            assert_eq!(left, 0, "{kind:?} left a file behind");
+            super::rewrite_lockfile_as(dir.path(), &optional, &manifest, kind).unwrap();
+        }
+    }
+
     #[test]
     fn tarball_urls_are_written_when_asked_for_and_the_lockfile_lacks_them() {
         let manifest = aube_manifest::PackageJson::default();
@@ -2099,6 +2322,24 @@ pub enum Error {
         key: String,
         /// The unsupported protocol token (`git`, `jsr`, `exec`, …).
         protocol: String,
+    },
+    /// The graph to write holds a dependency on a package that the file would
+    /// have no entry for. Written all the same, it would leave the dependency
+    /// out and an install from it would miss the package without a word.
+    #[error(
+        "cannot write {path}: {package} depends on {dependency}, locked to `{locked_to}`, and the lockfile has no such package"
+    )]
+    #[diagnostic(
+        code(ERR_AUBE_LOCKFILE_MISSING_DEPENDENCY),
+        help("delete the lockfile this one is made from and install again to resolve it afresh")
+    )]
+    MissingDependency {
+        path: std::path::PathBuf,
+        /// `name@version` of the package that asks.
+        package: String,
+        dependency: String,
+        /// What the graph holds the dependency at: a version or an address.
+        locked_to: String,
     },
     /// Two `patchedDependencies` version ranges both match one resolved
     /// package, so the patch is ambiguous. Mirrors pnpm's

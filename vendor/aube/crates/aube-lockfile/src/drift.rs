@@ -55,7 +55,12 @@ impl LockfileGraph {
 
     /// The importer `dep` links to, when it is a link to one.
     pub fn link_importer(&self, dep: &DirectDep) -> Option<&str> {
-        match &self.packages.get(&dep.dep_path)?.local_source {
+        self.linked_importer(self.packages.get(&dep.dep_path)?)
+    }
+
+    /// The importer `package` is a link to, when it is one.
+    pub(crate) fn linked_importer(&self, package: &crate::LockedPackage) -> Option<&str> {
+        match &package.local_source {
             Some(link @ LocalSource::Link(_)) => {
                 let path = aube_util::path::normalize_dep_path(&link.path_posix());
                 self.importers
@@ -571,6 +576,26 @@ impl LockfileGraph {
     /// too (measured on npm 10.8, 10.9 and 11.21). Real lockfiles carry such holes:
     /// usebruno/bruno's has no `csstype` for a member's `@types/react`.
     pub fn check_required_entries(&self, kind: LockfileKind) -> DriftStatus {
+        let missing = self.required_edges_without_entry(kind, |_, _| true);
+        match missing.first() {
+            Some((dep_path, name, tail)) => DriftStatus::Stale {
+                reason: format!(
+                    "{} depends on {name}@{tail}, which has no entry in the lockfile",
+                    self.packages[dep_path].spec_key()
+                ),
+            },
+            None => DriftStatus::Fresh,
+        }
+    }
+
+    /// The edges [`Self::check_required_entries`] objects to, as
+    /// [`Self::edges_without_entry`] has them. `has_entry` can turn down an edge that
+    /// does lead to a package.
+    pub fn required_edges_without_entry(
+        &self,
+        kind: LockfileKind,
+        has_entry: impl Fn(&str, &str) -> bool,
+    ) -> Vec<(String, String, String)> {
         let mut queue: Vec<&str> = self
             .importers
             .iter()
@@ -584,6 +609,7 @@ impl LockfileGraph {
             .map(|(key, _)| key.as_str())
             .collect();
         let mut seen: BTreeSet<&str> = queue.iter().copied().collect();
+        let mut out = Vec::new();
         while let Some(dep_path) = queue.pop() {
             let Some(pkg) = self.packages.get(dep_path) else {
                 continue;
@@ -595,24 +621,19 @@ impl LockfileGraph {
                 if pkg.optional_dependencies.contains_key(name) || !locks_edge(pkg, name, tail) {
                     continue;
                 }
-                let Some(child) =
-                    crate::resolve_dep_edge(name, tail, |k| self.packages.contains_key(k))
-                else {
-                    return DriftStatus::Stale {
-                        reason: format!(
-                            "{} depends on {name}@{tail}, which has no entry in the lockfile",
-                            pkg.spec_key()
-                        ),
-                    };
+                let child = self.edge_target(name, tail);
+                let child = child.and_then(|key| self.packages.get_key_value(&key));
+                let Some((key, _)) = child.filter(|_| has_entry(name, tail)) else {
+                    out.push((dep_path.to_string(), name.clone(), tail.clone()));
+                    continue;
                 };
-                if let Some((key, _)) = self.packages.get_key_value(&child)
-                    && seen.insert(key.as_str())
-                {
+                if seen.insert(key.as_str()) {
                     queue.push(key.as_str());
                 }
             }
         }
-        DriftStatus::Fresh
+        out.sort();
+        out
     }
 
     /// Every dependency edge, required or optional, that names no package in the
@@ -1271,36 +1292,6 @@ impl LockfileGraph {
         }
         real == package.registry_name()
             && range.is_none_or(|range| may_admit(range, &package.version))
-    }
-
-    /// Name the package each dependency leads to by its key here. pnpm's lockfile
-    /// names a repository or an archive by its URL, which yarn's writer doesn't
-    /// find. The range such a dependency declares is that package's own, until the
-    /// manifest says another.
-    pub fn name_edges_by_key(&mut self) {
-        let packages = self.packages.iter();
-        let ranges: BTreeMap<String, String> = packages
-            .map(|(key, package)| (key.clone(), package.exact_range()))
-            .collect();
-        for package in self.packages.values_mut() {
-            let declared = &mut package.declared_dependencies;
-            let edges = [
-                &mut package.dependencies,
-                &mut package.optional_dependencies,
-            ];
-            for (name, tail) in edges.into_iter().flatten() {
-                let key = crate::resolve_dep_edge(name, tail, |key| ranges.contains_key(key));
-                let Some(key) = key.filter(|key| key != tail) else {
-                    continue;
-                };
-                let own = key.strip_prefix(name).and_then(|it| it.strip_prefix('@'));
-                if let Some(own) = own.filter(|own| own != tail) {
-                    let range = ranges[&key].clone();
-                    declared.entry(name.clone()).or_insert(range);
-                    *tail = own.to_string();
-                }
-            }
-        }
     }
 
     /// Give each dependency of a package that is locked outside the range it is declared
@@ -4367,54 +4358,6 @@ mod unasked_version_tests {
             graph.pin_excluded_versions();
             assert_eq!(pinned(&graph), expected, "{range}");
         }
-    }
-
-    #[test]
-    fn an_edge_pnpm_spells_as_a_url_is_named_by_its_key() {
-        let commit = "a".repeat(40);
-        let git = LocalSource::Git(crate::GitSource {
-            url: "https://git.example.com/repo".to_string(),
-            committish: None,
-            resolved: commit.clone(),
-            integrity: None,
-            subpath: None,
-        });
-        let key = git.dep_path("repo");
-        let edges = BTreeMap::from([
-            ("gone".to_string(), "1.0.0".to_string()),
-            ("leaf".to_string(), "1.0.0".to_string()),
-            ("other".to_string(), "other@1.0.0".to_string()),
-            (
-                "repo".to_string(),
-                format!("git+https://git.example.com/repo#{commit}"),
-            ),
-        ]);
-        let parent = LockedPackage {
-            dependencies: edges.clone(),
-            optional_dependencies: edges.clone(),
-            ..Default::default()
-        };
-        let mut graph = LockfileGraph {
-            packages: ["leaf@1.0.0", "other@1.0.0"]
-                .map(|key| (key.to_string(), LockedPackage::default()))
-                .into(),
-            ..Default::default()
-        };
-        let repo = LockedPackage {
-            local_source: Some(git),
-            ..Default::default()
-        };
-        graph.packages.insert(key.clone(), repo);
-        graph.packages.insert("parent@1.0.0".to_string(), parent);
-        graph.name_edges_by_key();
-        let parent = &graph.packages["parent@1.0.0"];
-        let mut expected = edges;
-        expected.insert("repo".to_string(), key["repo@".len()..].to_string());
-        assert_eq!(parent.dependencies, expected);
-        assert_eq!(parent.optional_dependencies, expected);
-        let range = graph.packages[&key].exact_range();
-        let declared = BTreeMap::from([("repo".to_string(), range)]);
-        assert_eq!(parent.declared_dependencies, declared);
     }
 
     /// Nub used to give every project of a `bun.lock` the root's version. A version is
