@@ -26,17 +26,32 @@ pub enum LockfileKind {
     Bun,
 }
 
-/// Options that affect lockfile parsing without changing the graph
-/// shape. Defaults preserve the historic strict parser behavior.
+/// What the project knows and its lockfile doesn't say. Defaults preserve the
+/// historic strict parser behavior.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParseOptions {
     pub strict_store_integrity: bool,
+    /// Any project by default: only an install goes by its own settings, since only it
+    /// refuses a lockfile that lacks a package.
+    pub plain_range_links: PlainRangeLinks,
+}
+
+/// Which projects of the workspace an install links to a plain range (`^1.0.0`).
+/// `excludeLinksFromLockfile` leaves such a link out of the lockfile, and so says
+/// nothing of a range that has no row: a link, or a package added since.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlainRangeLinks {
+    Never,
+    /// Every project but the one at the root.
+    Members,
+    Every,
 }
 
 impl Default for ParseOptions {
     fn default() -> Self {
         Self {
             strict_store_integrity: true,
+            plain_range_links: PlainRangeLinks::Every,
         }
     }
 }
