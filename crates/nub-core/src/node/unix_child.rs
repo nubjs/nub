@@ -122,8 +122,8 @@ enum State {
     Running,
     /// By this signal.
     Stopped(c_int),
-    /// Between steps 8 and 11. What it left running is still sent every signal, and holds
-    /// up nothing else.
+    /// Between steps 8 and 11. What it left running is still sent every signal, holds up
+    /// nothing else, and has no more claim to the terminal, as after a script in a shell.
     Ended,
 }
 
