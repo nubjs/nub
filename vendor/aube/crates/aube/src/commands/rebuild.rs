@@ -155,6 +155,9 @@ pub(super) async fn rebuild_project(
         for warning in warnings {
             eprintln!("warn: {warning}");
         }
+        for warning in aube_manifest::workspace::unenforced_settings(settings_ctx.workspace_yaml) {
+            eprintln!("warn: {warning}");
+        }
 
         // The generated accessor already reads `nodeLinker` from
         // `raw_workspace`, which is the same map `workspace.node_linker`

@@ -3143,6 +3143,10 @@ fn hash_settings(project_dir: &Path, cli_flags: &[(String, String)]) -> String {
         }
         hasher.update(b"\x1e");
     }
+    for path in aube_manifest::workspace::included_files(project_dir) {
+        hasher.update(&std::fs::read(&path).unwrap_or_default());
+        hasher.update(b"\x1e");
+    }
     hasher.update(b"\0");
     // Raw `.npmrc` bytes. Resolved settings above only cover the
     // install-shape keys we read. A user swapping `registry=` or

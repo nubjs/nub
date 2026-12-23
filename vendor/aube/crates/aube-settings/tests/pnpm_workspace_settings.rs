@@ -9,6 +9,10 @@ use std::collections::BTreeSet;
 
 const NOT_READ: &[(&str, &[&str])] = &[
     (
+        "folded into `allowBuilds` where the file is read",
+        &["permissions"],
+    ),
+    (
         "the host picks the layout of `node_modules`",
         &[
             "enableModulesDir",
@@ -108,7 +112,6 @@ const NOT_READ: &[(&str, &[&str])] = &[
             "minimumReleaseAgeIgnoreMissingTime",
             "packageConfigs",
             "packageLock",
-            "permissions",
             "pipelineBase",
             "pipelines",
             "pmOnFail",

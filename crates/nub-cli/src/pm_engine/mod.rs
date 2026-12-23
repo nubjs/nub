@@ -2766,6 +2766,7 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
     } else {
         PnpmSettings::ManifestFirst
     };
+    let declared_pnpm = pnpm_version.as_deref().and_then(aube_semver::Range::parse);
     // Only a pnpm project's lockfile can hold an older pnpm's selection.
     let override_selections: &'static [OverrideSelection] = match &surface {
         ConfigSurface::PnpmOrFresh => pnpm_version
@@ -2824,6 +2825,7 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         c.peer_hoisting = peer_hoisting;
         c.takes_deprecated_latest = takes_deprecated_latest;
         c.records_ssh_git_remote = !pnpm_12_or_newer;
+        c.declared_pnpm = declared_pnpm;
         c.ignored_pnpmfile_keeps_checksum = !pnpm_10_or_older;
         c.global_pnpmfile_duplicate_hashed = !pnpm_10_or_older;
         c.list_covers_workspace = !pnpm_10_or_older;

@@ -10,6 +10,7 @@
 use super::config::{
     ConfigWriteTarget, config_write_target, pnpm_setting_target, workspace_yaml_existing,
 };
+use super::document::Document;
 use super::yaml_render::render_document;
 use aube_util::OverridesHome;
 use std::path::{Path, PathBuf};
@@ -559,21 +560,14 @@ pub(super) fn workspace_yaml_submap<'a>(
 /// reconcile). Used to merge an auto-persisted list setting with what's already
 /// recorded before writing the canonical form back.
 pub fn read_workspace_yaml_string_list(path: &Path, key: &str) -> Vec<String> {
-    let Ok(content) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let Ok(doc) = crate::parse_yaml::<yaml_serde::Value>(path, content) else {
-        return Vec::new();
-    };
-    doc.as_mapping()
-        .and_then(|m| m.get(yaml_serde::Value::String(key.to_string())))
-        .and_then(|v| v.as_sequence())
-        .map(|seq| {
-            seq.iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default()
+    let settings = super::config::read_workspace_yaml(path).unwrap_or_default();
+    settings
+        .get(key)
+        .and_then(yaml_serde::Value::as_sequence)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect()
 }
 
 /// Set the top-level string-sequence `key` in the workspace yaml at `path` to
@@ -599,48 +593,19 @@ pub fn edit_workspace_yaml<F>(path: &Path, f: F) -> Result<PathBuf, crate::Error
 where
     F: FnOnce(&mut yaml_serde::Mapping) -> Result<(), crate::Error>,
 {
-    use yaml_serde::{Mapping, Value};
-
-    let original_source: Option<String> = if path.exists() {
-        let content =
-            std::fs::read_to_string(path).map_err(|e| crate::Error::Io(path.to_path_buf(), e))?;
-        if content.trim().is_empty() {
-            None
-        } else {
-            Some(content)
+    let document = Document::read(path)?;
+    let before = document.settings()?;
+    let mut after = before.clone();
+    f(&mut after)?;
+    let mut written = path.to_path_buf();
+    for (file, settings) in document.changes(&before, &after) {
+        write_workspace_yaml(&file.path, file.source.as_deref(), &file.written, &settings)?;
+        written.clone_from(&file.path);
+        if let Some(project_dir) = path.parent() {
+            super::config::invalidate_cache(project_dir);
         }
-    } else {
-        None
-    };
-
-    let mut doc: Value = match original_source.as_deref() {
-        Some(content) => crate::parse_yaml(path, content.to_string())?,
-        None => Value::Null,
-    };
-    // A file holding only comments parses to null, like an empty one.
-    if doc.is_null() {
-        doc = Value::Mapping(Mapping::new());
     }
-
-    let map = doc.as_mapping_mut().ok_or_else(|| {
-        crate::Error::YamlParse(
-            path.to_path_buf(),
-            "top-level yaml must be a mapping".to_string(),
-        )
-    })?;
-
-    let before = map.clone();
-    f(map)?;
-    if *map == before {
-        return Ok(path.to_path_buf());
-    }
-
-    let after = std::mem::take(map);
-    write_workspace_yaml(path, original_source.as_deref(), &before, &after)?;
-    if let Some(project_dir) = path.parent() {
-        super::config::invalidate_cache(project_dir);
-    }
-    Ok(path.to_path_buf())
+    Ok(written)
 }
 
 /// Persist a structural change against `path` while preserving untouched

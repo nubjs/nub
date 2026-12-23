@@ -1,9 +1,10 @@
 //! Workspace-level configuration (`pnpm-workspace.yaml` /
 //! `aube-workspace.yaml`) read + write.
 //!
-//! Split into five submodules:
+//! Split into six submodules:
 //! - [`config`] — typed `WorkspaceConfig`, parsing, in-memory caches,
 //!   and the `config_write_target` rule.
+//! - `document` — pnpm 12's shapes and included files, as those settings.
 //! - [`edits`] — generic yaml/json edit helpers shared by every
 //!   workspace-level mutation.
 //! - [`mutations`] — the domain-specific mutations: `allowBuilds`
@@ -19,6 +20,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 mod config;
+mod document;
 mod edits;
 mod mutations;
 #[cfg(feature = "workspace-yaml-preserve")]
@@ -27,9 +29,10 @@ mod yaml_render;
 
 pub use config::{
     ConfigWriteTarget, JailBuildPermission, SupportedArchitectures, WorkspaceConfig,
-    config_write_target, load_both, load_key, load_raw, script_shell_in, workspace_yaml_existing,
-    workspace_yaml_names, workspace_yaml_target,
+    config_write_target, included_files, load_both, load_key, load_raw, read_workspace_yaml,
+    script_shell_in, workspace_yaml_existing, workspace_yaml_names, workspace_yaml_target,
 };
+pub use document::unenforced_settings;
 pub use edits::{
     add_overrides, edit_setting_map, edit_workspace_yaml, extend_manifest_map, extend_pnpm_setting,
     read_workspace_yaml_string_list, remove_map_entry, remove_setting_entry,
