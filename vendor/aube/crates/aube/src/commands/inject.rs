@@ -28,12 +28,14 @@
 //!   before snapshotting. Users must run their build before `aube
 //!   install` (same caveat pnpm has when `package-manager-strict` is
 //!   off). Lifecycle automation is tracked separately.
+//! - In a pnpm project a copy is made of the directory that the source is
+//!   published from. While that isn't built, the link to it stays.
 //! - The injected copy is rebuilt from scratch on every install — no
 //!   content-hash fast path yet. This keeps the implementation simple
 //!   and mirrors pnpm's own "always re-inject" default.
 
-use aube_lockfile::LockfileGraph;
 use aube_lockfile::dep_path_filename::dep_path_to_filename;
+use aube_lockfile::{DirectDep, LockfileGraph};
 use aube_manifest::PackageJson;
 use miette::{Context, miette};
 use sha2::{Digest, Sha256};
@@ -78,6 +80,24 @@ pub(crate) fn apply_injected(
         })
         .collect();
 
+    // A name shared with a workspace package doesn't make a dependency that
+    // package: the resolver may have taken the registry's version.
+    let from_registry = |dep: &DirectDep| {
+        graph
+            .get_package(&dep.dep_path)
+            .is_some_and(|package| package.local_source.is_none())
+    };
+
+    // Where a link to a project leads, and what a copy of it holds.
+    let linked = |name: &str, dir: &Path| -> miette::Result<PathBuf> {
+        let Some(importer) = name_to_importer.get(name) else {
+            return Ok(dir.to_path_buf());
+        };
+        let manifest =
+            PackageJson::from_path(&dir.join("package.json")).map_err(miette::Report::new)?;
+        Ok(root_dir.join(aube_lockfile::pnpm::linked_dir(importer, &manifest)))
+    };
+
     let mut count = 0usize;
 
     for (importer_path, manifest) in manifests {
@@ -91,10 +111,22 @@ pub(crate) fn apply_injected(
             // Registry deps flagged `injected` are ignored — pnpm
             // supports that too but it's a rarer use case and doesn't
             // change the link shape we already produce.
-            let Some(src_dir) = ws_dirs.get(dep_name) else {
+            let Some(project_dir) = ws_dirs.get(dep_name) else {
                 continue;
             };
+            // The project may have the registry's version instead, or go without
+            // under `--prod`.
+            if !graph.importers.get(importer_path).is_some_and(|deps| {
+                deps.iter()
+                    .any(|d| d.name == *dep_name && !from_registry(d))
+            }) {
+                continue;
+            }
 
+            let src_dir = &linked(dep_name, project_dir)?;
+            if src_dir != project_dir && !src_dir.join("package.json").is_file() {
+                continue;
+            }
             let src_manifest = PackageJson::from_path(&src_dir.join("package.json"))
                 .map_err(miette::Report::new)
                 .wrap_err_with(|| {
@@ -158,13 +190,16 @@ pub(crate) fn apply_injected(
                     if direct.name == *dep_name {
                         continue;
                     }
-                    // Another workspace sibling: point straight at its
-                    // source dir. We don't cascade injection — if the
+                    // Another workspace sibling: point straight at the
+                    // sibling. We don't cascade injection — if the
                     // sibling is also flagged `injected`, the consumer
                     // should list it directly in its own
                     // `dependenciesMeta`.
-                    if let Some(sibling_ws_dir) = ws_dirs.get(&direct.name) {
-                        create_symlink(&entry_nm, &direct.name, sibling_ws_dir)?;
+                    if let Some(sibling_ws_dir) = ws_dirs.get(&direct.name)
+                        && !from_registry(direct)
+                    {
+                        let dir = linked(&direct.name, sibling_ws_dir)?;
+                        create_symlink(&entry_nm, &direct.name, &dir)?;
                         continue;
                     }
 

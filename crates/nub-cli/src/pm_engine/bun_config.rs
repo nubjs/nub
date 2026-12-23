@@ -15,14 +15,38 @@ pub(crate) struct BunfigNpmrcEntries {
 /// Load the limited Bun config subset Nub can map into the engine's existing
 /// `.npmrc`-shaped settings model. This is called only after the PM surface has
 /// been proven Bun-incumbent.
-pub(crate) fn load_bunfig_npmrc_entries(project_root: &Path) -> BunfigNpmrcEntries {
+///
+/// `project_root` is the project the install acts on, `named_at` the directory that
+/// makes it Bun's, and `around` the workspace that doesn't list it. A `bunfig.toml` in
+/// those stays in force beneath the project's own files: everything read here is a
+/// registry, its login, its certificates or the release age.
+pub(crate) fn load_bunfig_npmrc_entries(
+    project_root: &Path,
+    named_at: &Path,
+    around: Option<&Path>,
+) -> BunfigNpmrcEntries {
     let mut entries = BunfigNpmrcEntries::default();
     if let Some(path) = global_bunfig_path() {
         entries.user.extend(load_bunfig_file(&path));
     }
-    entries
-        .project
-        .extend(load_bunfig_file(&project_root.join("bunfig.toml")));
+    let mut dirs = vec![project_root, named_at];
+    dirs.extend(around);
+    // Nearest last, where it wins.
+    dirs.sort_by_key(|dir| dir.components().count());
+    dirs.dedup();
+    for dir in dirs {
+        let mut there = load_bunfig_file(&dir.join("bunfig.toml"));
+        if dir != project_root {
+            there = aube_registry::config::beneath_own_npmrc(there, project_root);
+            for (key, value) in &mut there {
+                // Written from the file it stands in.
+                if key == "cafile" {
+                    *value = dir.join(&value).to_string_lossy().into_owned();
+                }
+            }
+        }
+        entries.project.extend(there);
+    }
     entries
 }
 

@@ -52,7 +52,7 @@ NUB="$(cd "$(dirname "$NUB")" && pwd)/$(basename "$NUB")"
 
 NUB_VERSION="$("$NUB" --version 2>/dev/null || echo '?')"
 
-ALL_FIXTURES=(simple peers empty-root-importer workspace-versions project-lockfiles)
+ALL_FIXTURES=(simple peers empty-root-importer workspace-versions project-lockfiles overrides)
 FIXTURES=("$@")
 [ ${#FIXTURES[@]} -gt 0 ] || FIXTURES=("${ALL_FIXTURES[@]}")
 
@@ -105,15 +105,32 @@ wipe_node_modules() {
 }
 
 stage_fixture() {
-  local fixture="$1" proj="$2"
+  local fixture="$1" proj="$2" src_pm="$3"
   rm -rf "$proj"
   mkdir -p "$proj"
-  copy_fixture "$fixture" "$proj"
+  copy_fixture "$fixture" "$proj" "$src_pm"
 }
 
 copy_fixture() {
   cp -R "$HERE/fixtures/$1/." "$2/"
   rm -rf "$2/older" "$2/sources"
+  list_projects_for "$3" "$2"
+}
+
+# list_projects_for <source_pm> <proj> — a workspace fixture lists its projects in
+# pnpm-workspace.yaml and in package.json. Leave the one the source PM reads, so the
+# target finds them only if the switch moved the list.
+list_projects_for() {
+  if [ "$1" != pnpm ]; then
+    rm -f "$2/pnpm-workspace.yaml"
+  elif [ -f "$2/pnpm-workspace.yaml" ]; then
+    node -e '
+      const fs = require("fs"), file = process.argv[1];
+      const manifest = JSON.parse(fs.readFileSync(file, "utf8"));
+      delete manifest.workspaces;
+      fs.writeFileSync(file, JSON.stringify(manifest, null, 2) + "\n");
+    ' "$2/package.json"
+  fi
 }
 
 # assert_node_modules <proj> <log>
@@ -207,8 +224,9 @@ leg() {
   # those under the real ranges, so a target that picks versions afresh shows.
   if [ -d "$HERE/fixtures/$fixture/older" ]; then
     cp -R "$HERE/fixtures/$fixture/older/." "$proj/"
+    list_projects_for "$src_pm" "$proj"
     source_install "$src_pm" "$proj" "$log" || return 1
-    copy_fixture "$fixture" "$proj"
+    copy_fixture "$fixture" "$proj" "$src_pm"
   fi
   source_install "$src_pm" "$proj" "$log" || return 1
   node "$HERE/../lib/declared-versions.mjs" "$proj" >"$log.locked" 2>&1 || true
@@ -332,7 +350,7 @@ for fixture in "${FIXTURES[@]}"; do
       proj="$SANDBOX_ROOT/runs/$fixture--${src_pm}-to-${tgt_pm}"
       log="$SANDBOX_ROOT/logs/$fixture--${src_pm}-to-${tgt_pm}.log"
       : >"$log"
-      stage_fixture "$fixture" "$proj"
+      stage_fixture "$fixture" "$proj" "$src_pm"
 
       ok=0
       leg "$fixture" "$src_pm" "$tgt_pm" "$proj" "$log" || ok=$?

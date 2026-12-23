@@ -7,8 +7,11 @@
 //! Every run asserts the brand boundary: no `aube`/`AUBE` token and no
 //! engine doc URL may appear in stdout or stderr.
 
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 
 fn nub_binary() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_nub"))
@@ -242,6 +245,152 @@ fn publish_dry_run_stays_offline_and_exits_clean() {
         .unwrap_or_else(|e| panic!("publish --json stdout must be JSON ({e}): {stdout}"));
     assert_eq!(json["name"].as_str(), Some("pmfam-fixture"), "{stdout}");
     assert_eq!(json["version"].as_str(), Some("1.2.3"), "{stdout}");
+}
+
+/// A registry that has no package and takes every one: its url, and the method,
+/// path and token of each request.
+fn registry() -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = BufReader::new(stream.unwrap());
+            let mut line = String::new();
+            stream.read_line(&mut line).unwrap();
+            let request = line.trim_end_matches(" HTTP/1.1\r\n").to_string();
+            let (mut token, mut length) = (String::new(), 0);
+            loop {
+                line.clear();
+                stream.read_line(&mut line).unwrap();
+                match line.trim_end().split_once(": ") {
+                    None => break,
+                    Some((name, value)) => match name.to_ascii_lowercase().as_str() {
+                        "authorization" => token = value.replace("Bearer ", " with "),
+                        "content-length" => length = value.parse().unwrap(),
+                        _ => {}
+                    },
+                }
+            }
+            stream.read_exact(&mut vec![0; length]).unwrap();
+            let status = match request.starts_with("GET") {
+                true => "404 Not Found",
+                false => "201 Created",
+            };
+            log.lock().unwrap().push(format!("{request}{token}"));
+            let head = "content-type: application/json\r\ncontent-length: 2\r\nconnection: close";
+            let _ = write!(stream.get_mut(), "HTTP/1.1 {status}\r\n{head}\r\n\r\n{{}}");
+        }
+    });
+    (url, seen)
+}
+
+/// A registry set for a scope, by the package or by the configuration, says where
+/// the scope's packages go. No other registry hears of one, whatever the options say.
+#[test]
+fn a_scoped_package_goes_to_the_registry_of_its_scope() {
+    let (default, own) = (registry(), registry());
+    for (publish_config, scope, place) in [
+        (
+            serde_json::json!({ "@acme:registry": own.0, "registry": default.0 }),
+            String::new(),
+            "`publishConfig`",
+        ),
+        (
+            serde_json::json!({ "access": "public" }),
+            format!("@acme:registry={}\n", own.0),
+            "the configuration",
+        ),
+    ] {
+        let member = serde_json::json!({
+            "name": "@acme/ui", "version": "1.0.0", "publishConfig": publish_config,
+        });
+        let root = r#"{"name":"root","private":true,"workspaces":["ui"]}"#;
+        let ctx = Ctx::new("publish-scope", root);
+        let ui = ctx.project.join("ui");
+        std::fs::create_dir_all(&ui).unwrap();
+        std::fs::write(ui.join("package.json"), member.to_string()).unwrap();
+        let token = |url: &str, token| format!("{}:_authToken={token}\n", &url["http:".len()..]);
+        let tokens = token(&default.0, "default") + &token(&own.0, "own");
+        let npmrc = format!("registry={}\n{scope}{tokens}", default.0);
+        std::fs::write(ctx.project.join(".npmrc"), npmrc).unwrap();
+
+        let typed = ["--registry", default.0.as_str()];
+        let commands: [(&Path, &[&str], bool); 4] = [
+            (&ui, &[], false),
+            (&ui, &typed, true),
+            (&ctx.project, &["-r"], false),
+            (&ctx.project, &["-r", typed[0], typed[1]], true),
+        ];
+        for (dir, options, overruled) in commands {
+            let args = [&["publish", "--no-git-checks"], options].concat();
+            let (stdout, stderr, code) = ctx.run_in(dir, &[&args[..], &["--dry-run"]].concat());
+            assert_eq!(code, 0, "{place}, {args:?}\n{stderr}");
+            assert!(
+                stdout.contains(&format!("would PUT to {}@acme%2Fui", own.0)),
+                "{place}, {args:?}\n{stdout}"
+            );
+            own.1.lock().unwrap().clear();
+            let (_, stderr, code) = ctx.run_in(dir, &args);
+            assert_eq!(code, 0, "{place}, {args:?}\n{stderr}");
+            let sent = own.1.lock().unwrap().clone();
+            assert!(
+                sent.contains(&"PUT /@acme%2Fui with own".to_string()),
+                "{place}, {args:?}: {sent:?}\n{stderr}"
+            );
+            let reason = format!("not to `--registry`, because `@acme:registry` is set in {place}");
+            assert_eq!(stderr.contains(&reason), overruled, "{args:?}\n{stderr}");
+        }
+        // `unpublish` takes it from there, unless told otherwise. A package of
+        // another name isn't this one.
+        let other = if scope.is_empty() { &default.0 } else { &own.0 };
+        for (package, from) in [
+            (&[][..], &own.0),
+            (&["@acme/ui@1.0.0"], &own.0),
+            (&["@acme/ui@1.0.0", typed[0], typed[1]], &default.0),
+            (&["@acme/other@1.0.0"], other),
+        ] {
+            let args = [&["unpublish", "--dry-run"], package].concat();
+            let (stdout, stderr, code) = ctx.run_in(&ui, &args);
+            assert_eq!(code, 0, "{place}, {args:?}\n{stderr}");
+            assert!(
+                stdout.contains(&format!("would unpublish from {from})")),
+                "{place}, {args:?}\n{stdout}"
+            );
+        }
+    }
+    assert_eq!(*default.1.lock().unwrap(), Vec::<String>::new());
+}
+
+/// A recursive publish takes a package's own siblings first, so the registry
+/// never offers one whose dependency is not there yet.
+#[test]
+fn a_recursive_publish_takes_dependencies_first() {
+    let root = r#"{"name":"root","version":"1.0.0","private":true,"workspaces":["packages/*"]}"#;
+    let ctx = Ctx::new("publish-order", root);
+    for (name, fields) in [
+        ("a", r#","dependencies":{"c":"workspace:^"}"#),
+        ("b", ""),
+        ("c", r#","peerDependencies":{"b":"^1.0.0"}"#),
+    ] {
+        let dir = ctx.project.join("packages").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = format!(r#"{{"name":"{name}","version":"1.0.0"{fields}}}"#);
+        std::fs::write(dir.join("package.json"), manifest).unwrap();
+    }
+    let args = ["publish", "-r", "--dry-run", "--no-git-checks", "--json"];
+    let (stdout, stderr, code) = ctx.run(&args);
+    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    let json: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("publish --json stdout must be JSON ({e}): {stdout}"));
+    let names: Vec<_> = json
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str())
+        .collect();
+    assert_eq!(names, [Some("b"), Some("c"), Some("a")], "{stdout}");
 }
 
 /// `nub store path` prints the resolved store-version dir — under nub's
@@ -999,50 +1148,57 @@ fn config_set_under_unknown_pm_name_at_high_major_does_not_leak_yaml() {
     );
 }
 
-/// Pnpm 11's global `config.yaml` is still a pnpm-named, per-major source. Nub
-/// reads it under a v11+ incumbent, not under pnpm 10's rc model and never in a
-/// Nub-identity project.
+/// pnpm's global `config.yaml` and `auth.ini` are pnpm-named, per-major sources. Nub
+/// reads them under a v11+ incumbent, in the folder where that release of pnpm looks:
+/// `PNPM_CONFIG_HOME` came with 12.23.0. It doesn't under pnpm 10's rc model, and never
+/// in a Nub-identity project.
 #[cfg(unix)]
 #[test]
-fn global_pnpm_config_is_read_only_under_pnpm_v11_incumbency() {
-    // One shared fake HOME carrying a pnpm GLOBAL config.yaml.
+fn global_pnpm_config_is_read_as_the_projects_pnpm_does() {
     let home = pm_tmpdir("global-read-home");
-    let pnpm_cfg = home.join("xdg-config").join("pnpm");
-    std::fs::create_dir_all(&pnpm_cfg).unwrap();
-    // A global scalar pnpm resolves from config.yaml.
-    std::fs::write(pnpm_cfg.join("config.yaml"), "networkConcurrency: 7\n").unwrap();
-
-    let run = |project: &Path, args: &[&str]| -> (String, i32) {
-        let out = Command::new(nub_binary())
-            .args(args)
-            .current_dir(project)
-            .env("NUB_SELF_SHIM", "0")
-            .env("HOME", &home)
-            .env("XDG_DATA_HOME", home.join("xdg-data"))
-            .env("XDG_CACHE_HOME", home.join("xdg-cache"))
-            .env("XDG_CONFIG_HOME", home.join("xdg-config"))
-            .output()
-            .expect("failed to spawn nub");
-        (
-            String::from_utf8_lossy(&out.stdout).to_string(),
-            out.status.code().unwrap_or(-1),
-        )
-    };
-
-    for (tag, manifest, expected) in [
-        ("gread-pnpm11", PNPM11_MANIFEST, "7"),
-        ("gread-pnpm10", PNPM10_MANIFEST, "undefined"),
-        ("gread-nub", NUB_MANIFEST, "undefined"),
+    let (xdg, own) = (home.join("xdg-config"), home.join("own"));
+    for (folder, name, concurrency) in [(xdg.join("pnpm"), "xdg", 7), (own.clone(), "own", 9)] {
+        std::fs::create_dir_all(&folder).unwrap();
+        let yaml = format!("networkConcurrency: {concurrency}\n");
+        std::fs::write(folder.join("config.yaml"), yaml).unwrap();
+        let ini = format!("registry=https://{name}.example.test/\n");
+        std::fs::write(folder.join("auth.ini"), ini).unwrap();
+    }
+    let own = own.to_str().unwrap();
+    for (pin, config_home, from) in [
+        ("pnpm@11.29.1", own, Some("xdg")),
+        ("pnpm@12.22.0", own, Some("xdg")),
+        ("pnpm@12.23.0", own, Some("own")),
+        ("pnpm@12.23.0", "", Some("xdg")),
+        ("pnpm@10.34.10", own, None),
+        ("nub@0.11.0", own, None),
     ] {
-        let project = pm_tmpdir(tag);
+        let project = pm_tmpdir("global-read");
+        let manifest = format!(r#"{{"name":"app","version":"1.0.0","packageManager":"{pin}"}}"#);
         std::fs::write(project.join("package.json"), manifest).unwrap();
-        let (stdout, code) = run(&project, &["config", "get", "networkConcurrency"]);
-        assert_eq!(code, 0, "[{tag}] get exited non-zero: {stdout}");
-        assert_eq!(
-            stdout.trim(),
-            expected,
-            "[{tag}] pnpm global config must follow incumbent identity and major"
-        );
+        let get = |key: &str| {
+            let out = Command::new(nub_binary())
+                .args(["config", "get", key])
+                .current_dir(&project)
+                .env("NUB_SELF_SHIM", "0")
+                .env("HOME", &home)
+                .env("XDG_DATA_HOME", home.join("xdg-data"))
+                .env("XDG_CACHE_HOME", home.join("xdg-cache"))
+                .env("XDG_CONFIG_HOME", &xdg)
+                .env("PNPM_CONFIG_HOME", config_home)
+                .output()
+                .expect("failed to spawn nub");
+            assert!(out.status.success(), "{pin}, {key}: {out:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let (concurrency, registry) = match from {
+            Some("own") => ("9", "https://own.example.test/"),
+            Some(_) => ("7", "https://xdg.example.test/"),
+            None => ("undefined", "https://registry.npmjs.org/"),
+        };
+        let read = (get("networkConcurrency"), get("registry"));
+        let expected = (concurrency.to_string(), registry.to_string());
+        assert_eq!(read, expected, "{pin}, PNPM_CONFIG_HOME={config_home:?}");
     }
 }
 

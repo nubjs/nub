@@ -84,7 +84,8 @@ impl Resolver {
 /// comes from `resolved_versions` — prefer the entry that satisfies the
 /// catalog range, fall back to any locked version when an override
 /// pushed the only resolution out of range, and fall back to the raw
-/// spec string as a last resort when nothing locked at all.
+/// spec string as a last resort when nothing locked at all. A pnpm lockfile takes
+/// the version from the project that uses the entry, where one does.
 pub(crate) fn materialize_catalog_picks(
     catalog_picks: BTreeMap<String, BTreeMap<String, String>>,
     resolved_versions: &crate::FxHashMap<String, Vec<String>>,

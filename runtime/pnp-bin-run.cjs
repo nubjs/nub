@@ -55,7 +55,7 @@ for (const [name, reference] of top.packageDependencies) {
   if (!info) continue;
   let pkg;
   try {
-    pkg = JSON.parse(fs.readFileSync(path.join(info.packageLocation, "package.json"), "utf8"));
+    pkg = JSON.parse(fs.readFileSync(path.join(info.packageLocation, "package.json"), "utf8").replace(/^\uFEFF/, ""));
   } catch {
     continue;
   }

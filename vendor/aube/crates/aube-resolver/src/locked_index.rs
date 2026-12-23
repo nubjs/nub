@@ -65,6 +65,18 @@ impl<'a> LockedIndex<'a> {
         Self { by_name }
     }
 
+    /// Leave out the packages that `keep` turns down.
+    pub fn retain(&mut self, keep: impl Fn(&LockedPackage) -> bool) {
+        for bucket in self.by_name.values_mut() {
+            bucket.retain(|pkg| keep(pkg));
+        }
+    }
+
+    /// Whether the lockfile holds a package under `name`.
+    pub fn has(&self, name: &str) -> bool {
+        !self.bucket(name).is_empty()
+    }
+
     fn bucket(&self, name: &str) -> &[&'a LockedPackage] {
         self.by_name
             .get(name)
@@ -183,6 +195,11 @@ impl<'a> LockedIndex<'a> {
             .iter()
             .copied()
             .find(|p| version_satisfies(&p.version, range))
+    }
+
+    /// Whether the lockfile has `name` at `version`.
+    pub fn holds(&self, name: &str, version: &str) -> bool {
+        self.bucket(name).iter().any(|p| p.version == version)
     }
 
     /// The specifier behind a hashed local edge (`file+<hash>`, `link+<hash>`),

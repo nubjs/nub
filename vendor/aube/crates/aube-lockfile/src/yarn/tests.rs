@@ -2931,7 +2931,8 @@ fn test_parse_berry_unquoted_numeric_version() {
 }
 
 /// The same edges as yarn 2 and 3 write them, with no `npm:` and no quotes, and
-/// as yarn 4 does. An unquoted `1.10` is a range, not the number 1.1.
+/// as yarn 4 does. An unquoted `1.10` is a range, not the number 1.1, and yarn 4's
+/// `npm:` is no part of one.
 #[test]
 fn berry_resolves_a_packages_dependencies_as_every_major_writes_them() {
     let bare = "    leaf: 1.10\n    \"@s/leaf\": ^2.0.0\n    alias: \"npm:leaf@^2\"\n    spaced: \"^3.1.0 \"\n";
@@ -2952,18 +2953,19 @@ fn berry_resolves_a_packages_dependencies_as_every_major_writes_them() {
         let tmp = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(tmp.path(), lock).unwrap();
         let graph = parse(tmp.path(), &make_manifest(&[("parent", "1.0.0")], &[])).unwrap();
-        let deps = &graph.packages["parent@1.0.0"].dependencies;
-        let deps: Vec<_> = deps.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
-        assert_eq!(
-            deps,
-            [
-                ("@s/leaf", "2.1.0"),
-                ("alias", "2.0.0"),
-                ("leaf", "1.10.7"),
-                ("spaced", "3.1.0")
-            ],
-            "lockfile version {meta}"
-        );
+        let parent = &graph.packages["parent@1.0.0"];
+        for (deps, expected) in [
+            (&parent.dependencies, ["2.1.0", "2.0.0", "1.10.7", "3.1.0"]),
+            (
+                &parent.declared_dependencies,
+                ["^2.0.0", "npm:leaf@^2", "1.10", "^3.1.0 "],
+            ),
+        ] {
+            let deps: Vec<_> = deps.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+            let names = ["@s/leaf", "alias", "leaf", "spaced"];
+            let expected: Vec<_> = names.into_iter().zip(expected).collect();
+            assert_eq!(deps, expected, "lockfile version {meta}");
+        }
         assert_eq!(
             graph.check_required_entries(crate::LockfileKind::YarnBerry),
             crate::DriftStatus::Fresh
@@ -3097,6 +3099,12 @@ fn test_parse_berry_http_and_git_protocols() {
   resolution: "core-pkg@git+ssh://git@github.com/user/mono.git#deadbeef&path:/packages/core"
   languageName: node
   linkType: hard
+
+"cwd-pkg@https://github.com/user/mono.git#head=main&cwd=packages/ui":
+  version: 6.0.0
+  resolution: "cwd-pkg@https://github.com/user/mono.git#cwd=packages%2Fui&commit=abcdef0123456789abcdef0123456789abcdef01"
+  languageName: node
+  linkType: hard
 "#;
     std::fs::write(tmp.path(), content).unwrap();
     let manifest = make_manifest(&[], &[]);
@@ -3105,7 +3113,7 @@ fn test_parse_berry_http_and_git_protocols() {
     // Every package should be present — none silently
     // skipped as "unrecognized protocol". The `.values()` scan
     // below asserts the `LocalSource` shape for each.
-    assert_eq!(graph.packages.len(), 5);
+    assert_eq!(graph.packages.len(), 6);
     let by_name: BTreeMap<&str, &LockedPackage> = graph
         .packages
         .values()
@@ -3132,7 +3140,7 @@ fn test_parse_berry_http_and_git_protocols() {
     assert!(matches!(&ssh.local_source, Some(LocalSource::Git(_))));
 
     // A subpath Nub's writer recorded after the commit is read back,
-    // through either dispatch arm.
+    // through either dispatch arm, and so is Yarn's own `cwd=`.
     for (name, url, commit, subpath) in [
         (
             "ui-pkg",
@@ -3145,6 +3153,12 @@ fn test_parse_berry_http_and_git_protocols() {
             "git+ssh://git@github.com/user/mono.git",
             "deadbeef",
             "packages/core",
+        ),
+        (
+            "cwd-pkg",
+            "https://github.com/user/mono.git",
+            "abcdef0123456789abcdef0123456789abcdef01",
+            "packages/ui",
         ),
     ] {
         let Some(LocalSource::Git(git)) = &by_name[name].local_source else {
@@ -4332,6 +4346,44 @@ fn test_write_classic_git_dep_without_declared_descriptor_is_refused() {
     );
 }
 
+/// yarn can't install a directory of a repository: it would install the root under that
+/// package's name.
+#[test]
+fn test_write_classic_refuses_a_git_directory() {
+    for declared in [
+        "git+https://git.example.com/mono.git#v1&path:/packages/ui",
+        "github:org/mono#v1&path:/packages/ui",
+    ] {
+        let (url, committish, subpath) = crate::parse_git_spec(declared).unwrap();
+        let source = LocalSource::Git(crate::GitSource {
+            url,
+            committish,
+            resolved: "4ff48cec099f0514c3e9bbca18706c9c21122bfb".to_string(),
+            integrity: None,
+            subpath,
+        });
+        let ui = LockedPackage {
+            name: "ui".to_string(),
+            version: "1.0.0".to_string(),
+            dep_path: source.dep_path("ui"),
+            local_source: Some(source),
+            ..Default::default()
+        };
+        let dependency = direct("ui", &ui.dep_path, declared);
+        let graph = LockfileGraph {
+            importers: BTreeMap::from([(".".to_string(), vec![dependency])]),
+            packages: BTreeMap::from([(ui.dep_path.clone(), ui)]),
+            ..Default::default()
+        };
+        let out = tempfile::NamedTempFile::new().unwrap();
+        let manifest = make_manifest(&[("ui", declared)], &[]);
+        let message = write_classic(out.path(), &graph, &manifest)
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("`packages/ui`"), "{message}");
+    }
+}
+
 // A hosted-git dependency the resolver fetched through a codeload archive
 // (or that pnpm v9+ recorded the same way) arrives as a
 // `RemoteTarball { git_hosted: true }`, NOT a `LocalSource::Git`. The yarn
@@ -4581,6 +4633,43 @@ ms@^2.1.3:
     assert_eq!(pkg_b[0].dep_path, "kleur@4.1.5");
 }
 
+/// Yarn 1 has no exclusions among its `workspaces`; Berry does. An install finds the
+/// projects by the same rule, and a frozen one refuses a lockfile with others.
+#[test]
+fn a_yarn_lock_covers_the_projects_its_yarn_finds() {
+    let dir = tempfile::tempdir().unwrap();
+    for project in ["a", "skip", "a/node_modules/installed"] {
+        let project = dir.path().join("packages").join(project);
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("package.json"), "{}").unwrap();
+    }
+    let manifest = serde_json::json!({"workspaces": ["packages/**", "!packages/skip"]});
+    let manifest = serde_json::from_value(manifest).unwrap();
+    let classic = (
+        "# yarn lockfile v1\n",
+        &[".", "packages/a", "packages/skip"][..],
+    );
+    let berry = ("__metadata:\n  version: 8\n", &[".", "packages/a"][..]);
+    let path = dir.path().join("yarn.lock");
+    let projects_in = |manifest: &aube_manifest::PackageJson| {
+        let graph = parse(&path, manifest).unwrap();
+        graph.importers.into_keys().collect::<Vec<_>>()
+    };
+    for (lockfile, projects) in [classic, berry] {
+        std::fs::write(&path, lockfile).unwrap();
+        assert_eq!(projects_in(&manifest), projects, "{lockfile}");
+    }
+
+    // Moved to pnpm, whose list `import` finds beside the old lockfile.
+    let yaml = "packages:\n  - packages/a\n";
+    std::fs::write(dir.path().join("pnpm-workspace.yaml"), yaml).unwrap();
+    for (lockfile, _) in [classic, berry] {
+        std::fs::write(&path, lockfile).unwrap();
+        let found = projects_in(&Default::default());
+        assert_eq!(found, [".", "packages/a"], "{lockfile}");
+    }
+}
+
 // ── strict_unsupported_source: gating + classifier ──────────────────────────
 //
 // These run under the DEFAULT (standalone-aube) embedder — `strict_unsupported_source`
@@ -4650,6 +4739,18 @@ fn classic_git_deps_read_back_as_resolvable_git_sources() {
 \"ms@git+https://github.com/vercel/ms.git#1c6264b795492e8fdecbc82cb8802fcfbfc08d26\":
   version \"2.1.3\"
   resolved \"git+https://github.com/vercel/ms.git#1c6264b795492e8fdecbc82cb8802fcfbfc08d26\"
+
+\"cloned@git+https://github.com/org/mono.git#main&path:/packages/ui\":
+  version \"1.0.0\"
+  resolved \"git+https://github.com/org/mono.git#1c6264b795492e8fdecbc82cb8802fcfbfc08d26\"
+
+\"archived@github:org/mono#main&path:/packages/ui\":
+  version \"1.0.0\"
+  resolved \"https://codeload.github.com/org/mono/tar.gz/1c6264b795492e8fdecbc82cb8802fcfbfc08d26\"
+
+\"merged@github:org/mono#main\", \"merged@github:org/mono#main&path:/packages/merged\":
+  version \"1.0.0\"
+  resolved \"https://codeload.github.com/org/mono/tar.gz/1c6264b795492e8fdecbc82cb8802fcfbfc08d26\"
 ";
     std::fs::write(tmp.path(), content).unwrap();
     let manifest = make_manifest(
@@ -4691,6 +4792,29 @@ fn classic_git_deps_read_back_as_resolvable_git_sources() {
         is_number.url,
         "https://codeload.github.com/jonschlinkert/is-number/tar.gz/98e8ff1da1a89f93d1397a24d7413ed15421c139"
     );
+
+    // Yarn 1 records no directory inside the repository, so it comes from the
+    // specifier in the block's key, for a clone and for an archive alike.
+    for name in ["cloned", "archived"] {
+        let Some(LocalSource::Git(git)) = &by_name[name].local_source else {
+            panic!("{name} must be a git source, got {:?}", by_name[name]);
+        };
+        assert_eq!(git.resolved, "1c6264b795492e8fdecbc82cb8802fcfbfc08d26");
+        assert_eq!(git.subpath.as_deref(), Some("packages/ui"), "{name}");
+    }
+
+    // Yarn merges them into one entry with the root of the repository.
+    let merged: Vec<Option<&str>> = graph
+        .packages
+        .values()
+        .filter(|pkg| pkg.name == "merged")
+        .map(|pkg| match &pkg.local_source {
+            Some(LocalSource::Git(git)) => git.subpath.as_deref(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(merged.len(), 2, "{merged:?}");
+    assert!(merged.contains(&None) && merged.contains(&Some("packages/merged")));
 
     // Both direct deps resolve (their manifest range matches the block spec key).
     for dep in ["ms", "is-number"] {

@@ -3,7 +3,7 @@ use crate::{
     validate_version,
 };
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Metadata about a file stored in the CAS.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -214,6 +214,12 @@ impl Store {
         sonic_rs::from_slice(&buf).ok()
     }
 
+    /// Whether a package index is cached, without reading it.
+    pub fn has_index(&self, name: &str, version: &str, integrity: Option<&str>) -> bool {
+        self.index_path(name, version, integrity)
+            .is_some_and(|path| path.exists())
+    }
+
     fn load_index_inner(
         &self,
         name: &str,
@@ -353,6 +359,29 @@ impl Store {
         Some(self.read_through(primary, &PathBuf::from(crate::INDEX_SUBDIR).join(rel)))
     }
 
+    /// The index of a tarball whose version isn't known: bun.lock records its URL
+    /// there. The bytes say which package it is.
+    fn index_rel_of_bytes(&self, safe_name: &str, integrity: &str) -> Option<PathBuf> {
+        let prefix = format!("{safe_name}@");
+        let dir = integrity_dir(integrity)?;
+        let indexes = |store: &Path| {
+            let mut entries = std::fs::read_dir(store.join(&dir)).ok()?.flatten();
+            entries.find_map(|entry| {
+                let file = entry.file_name().into_string().ok()?;
+                (file.starts_with(&prefix) && file.ends_with(".json")).then(|| dir.join(file))
+            })
+        };
+        indexes(&self.index_dir()).or_else(|| {
+            let fallback = self.read_fallback.as_deref()?;
+            indexes(
+                &fallback
+                    .parent()
+                    .unwrap_or(fallback)
+                    .join(crate::INDEX_SUBDIR),
+            )
+        })
+    }
+
     /// Where `save_index` writes and `invalidate_cached_index` deletes:
     /// this store's own index dir, never the read fallback's.
     fn index_write_path(
@@ -370,25 +399,24 @@ impl Store {
     fn index_rel(&self, name: &str, version: &str, integrity: Option<&str>) -> Option<PathBuf> {
         let safe_name = validate_and_encode_name(name)?;
         if !validate_version(version) {
-            return None;
+            return self.index_rel_of_bytes(&safe_name, integrity?);
         }
         let filename = format!("{safe_name}@{version}.json");
         let rel = match integrity {
-            Some(i) => {
-                let hex = integrity_to_hex(i)?;
-                // 16 hex chars = 64 bits of tarball SHA-512 prefix.
-                // Two tarballs whose SHA-512 prefixes collide would
-                // both have to be valid registry responses for the
-                // same (name, version) *and* survive `verify_integrity`
-                // on fetch, so birthday-bound collisions aren't a
-                // correctness risk; 16 chars is plenty.
-                let short = &hex[..16.min(hex.len())];
-                PathBuf::from(short).join(filename)
-            }
+            Some(i) => integrity_dir(i)?.join(filename),
             None => PathBuf::from(filename),
         };
         Some(rel)
     }
+}
+
+/// 16 hex chars = 64 bits of tarball SHA-512 prefix. Two tarballs whose
+/// SHA-512 prefixes collide would both have to be valid registry responses
+/// for the same package *and* survive `verify_integrity` on fetch, so
+/// birthday-bound collisions aren't a correctness risk; 16 chars is plenty.
+fn integrity_dir(integrity: &str) -> Option<PathBuf> {
+    let hex = integrity_to_hex(integrity)?;
+    Some(PathBuf::from(&hex[..16.min(hex.len())]))
 }
 
 #[cfg(all(test, unix))]

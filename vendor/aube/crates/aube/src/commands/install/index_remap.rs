@@ -35,6 +35,9 @@ pub(super) fn remap_indices_to_contextualized(
             placements.entry(key.clone()).or_default().push(dep_path);
         }
     }
+    placements.retain(|_, dep_paths| {
+        share_an_archive(dep_paths.iter().map(|dep_path| &graph.packages[*dep_path]))
+    });
     // Resolve all keys before removing indexes: an exact key can also be
     // another placement's canonical fallback.
     let mut out = BTreeMap::new();
@@ -48,6 +51,18 @@ pub(super) fn remap_indices_to_contextualized(
         out.insert(last.to_owned(), index);
     }
     out
+}
+
+/// Whether `placements`, which the resolver streamed under one key, are of one archive.
+/// Two projects that each have a lockfile can lock different ones for a version. What was
+/// streamed doesn't say whose it is, so neither takes it, and the fetch after the resolve
+/// gets each by the checksum its own lockfile has.
+pub(super) fn share_an_archive<'a>(
+    placements: impl Iterator<Item = &'a aube_lockfile::LockedPackage>,
+) -> bool {
+    let mut archives = placements.map(|pkg| pkg.integrity.as_deref());
+    let first = archives.next();
+    archives.all(|archive| Some(archive) == first)
 }
 
 /// Strip the peer-context suffix from a `dep_path`, recovering the
@@ -114,6 +129,35 @@ mod tests {
         assert_eq!(
             output["foo@1.0.0(peer@2)"]["package.json"].hex_hash,
             "original"
+        );
+    }
+
+    /// Projects that lock different archives of a version were streamed both under it.
+    #[test]
+    fn an_index_goes_to_no_package_when_it_can_be_of_another_archive() {
+        let mut graph = LockfileGraph::default();
+        for (path, integrity) in [
+            ("foo@1.0.0(deps=a)", "sha512-a"),
+            ("foo@1.0.0(deps=b)", "sha512-b"),
+            ("bar@1.0.0(peer@1)", "sha512-c"),
+            ("bar@1.0.0(peer@2)", "sha512-c"),
+        ] {
+            graph.packages.insert(
+                path.into(),
+                LockedPackage {
+                    name: path[..3].into(),
+                    version: "1.0.0".into(),
+                    dep_path: path.into(),
+                    integrity: Some(integrity.into()),
+                    ..Default::default()
+                },
+            );
+        }
+        let streamed = ["foo@1.0.0", "bar@1.0.0"].map(|key| (key.into(), index(key)));
+        let output = remap_indices_to_contextualized(streamed.into(), &graph);
+        assert_eq!(
+            output.keys().collect::<Vec<_>>(),
+            ["bar@1.0.0(peer@1)", "bar@1.0.0(peer@2)"]
         );
     }
 

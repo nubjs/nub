@@ -89,9 +89,9 @@ impl PackageReport {
 /// Analyze an already-extracted package tree rooted at `root` (the dir holding
 /// `package.json`). Separated from `fetch` so it is testable offline.
 pub fn analyze_extracted(root: &Path, version: &str) -> Result<PackageReport, String> {
-    let raw =
-        std::fs::read(root.join("package.json")).map_err(|e| format!("read package.json: {e}"))?;
-    let manifest = Manifest::parse(&raw).ok_or("unparseable package.json / no name")?;
+    let raw = nub_package_json::read(root.join("package.json"))
+        .map_err(|e| format!("read package.json: {e}"))?;
+    let manifest = Manifest::parse(raw.as_bytes()).ok_or("unparseable package.json / no name")?;
     // An `exports` map is the authoritative public surface, so a package that has
     // one is walked from it alone. Without one, Node's legacy resolution lets a
     // consumer import ANY published file by deep path — `redux-persist` ships no

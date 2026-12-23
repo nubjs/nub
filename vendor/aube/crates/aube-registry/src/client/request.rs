@@ -40,6 +40,12 @@ impl RegistryClient {
         }
     }
 
+    /// Whether [`Self::record_named_route`] named a registry for `name`.
+    pub fn has_named_route(&self, name: &str) -> bool {
+        let routes = self.named_routes.read();
+        routes.is_ok_and(|routes| routes.contains_key(name))
+    }
+
     /// The config-derived registry URL for `name` — the DEFAULT/scoped registry
     /// a frozen install would reconstruct a tarball URL from, IGNORING any
     /// named-registry route.
@@ -47,30 +53,64 @@ impl RegistryClient {
         self.config.registry_for(name).to_string()
     }
 
-    /// Whether `tarball_url` is on another host than [`Self::config_registry_for`]
-    /// gives. A lockfile has to keep the URL and the checksum of such a package:
-    /// without the URL a frozen install would ask the wrong host, and without the
-    /// checksum it refuses the bytes.
+    /// Whether `tarball_url` is outside [`Self::config_registry_for`]: on another
+    /// host, or in one of the project's named registries. A lockfile has to keep
+    /// the URL and the checksum of such a package: without the URL a frozen
+    /// install would ask the wrong registry, and without the checksum it refuses
+    /// the bytes.
     pub fn is_pinned_elsewhere(&self, name: &str, tarball_url: Option<&str>) -> bool {
         tarball_url.is_some_and(|url| {
-            crate::registry_host_key(url)
-                != crate::registry_host_key(self.config.registry_for(name))
+            let configured = self.config.registry_for(name);
+            crate::registry_host_key(url) != crate::registry_host_key(configured)
+                || self.named_registry_of(name, url).is_some()
         })
     }
 
-    pub(super) fn force_cache(&self) -> bool {
-        matches!(
-            self.network_mode,
-            NetworkMode::PreferOffline | NetworkMode::Offline
-        )
+    /// The project's named registry that `tarball_url` is in, unless
+    /// [`Self::config_registry_for`] has more of the address.
+    pub fn named_registry_of(&self, name: &str, tarball_url: &str) -> Option<&str> {
+        let share = |registry: &str| crate::registry_share(tarball_url, registry);
+        let named = self
+            .named_registries
+            .iter()
+            .filter_map(|it| Some((share(it)?, it)));
+        let (most, registry) = named.max_by_key(|(share, _)| *share)?;
+        (Some(most) > share(self.config.registry_for(name))).then_some(registry)
+    }
+
+    /// `--prefer-offline` takes a cached document of any age, so it can be older than the
+    /// version somebody asks for. Call this when the document of `name` has no answer: from
+    /// then on its age counts, as it does without the flag. Returns whether another fetch
+    /// may tell more, which is once for each package.
+    pub fn distrust_cached(&self, name: &str) -> bool {
+        self.network_mode == NetworkMode::PreferOffline
+            && self
+                .distrusted
+                .lock()
+                .expect("distrusted mutex poisoned")
+                .insert(name.to_string())
+    }
+
+    /// Whether a cached document of `name` passes at any age.
+    pub(super) fn force_cache(&self, name: &str) -> bool {
+        match self.network_mode {
+            NetworkMode::Online => false,
+            NetworkMode::PreferOffline => !self
+                .distrusted
+                .lock()
+                .expect("distrusted mutex poisoned")
+                .contains(name),
+            NetworkMode::Offline => true,
+        }
     }
 
     pub(super) fn trust_cached_packument(
         &self,
+        name: &str,
         fetched_at: u64,
         max_age_secs: Option<u64>,
     ) -> bool {
-        self.force_cache() || cached_is_fresh(fetched_at, max_age_secs)
+        self.force_cache(name) || cached_is_fresh(fetched_at, max_age_secs)
     }
 
     /// Build `{registry}/{encoded_name}` — the packument route. Scoped
@@ -552,12 +592,13 @@ impl RegistryClient {
         &self,
         label: &str,
         cap: u64,
+        retries: u32,
         build: F,
     ) -> Result<(bytes::Bytes, std::time::Duration), Error>
     where
         F: Fn() -> reqwest::RequestBuilder,
     {
-        let max_attempts = self.fetch_policy.retries.saturating_add(1);
+        let max_attempts = retries.saturating_add(1);
         let mut timeout_retries: u32 = 0;
         for attempt in 0..max_attempts {
             let is_last = attempt + 1 >= max_attempts;
@@ -843,5 +884,62 @@ mod tests {
             )),
             "always-auth must attach the home registry's token cross-host"
         );
+    }
+
+    #[test]
+    fn registries_on_one_host_are_told_apart_by_path() {
+        let client = |configured: &str, named: &str| {
+            RegistryClient::new(configured).with_named_registries([named.to_string()])
+        };
+        for (configured, named, url, elsewhere) in [
+            (
+                "https://a.test/npm/",
+                "https://a.test/own/",
+                "https://a.test/own/x.tgz",
+                true,
+            ),
+            (
+                "https://a.test/npm/",
+                "https://a.test/own/",
+                "https://a.test/npm/x.tgz",
+                false,
+            ),
+            (
+                "https://a.test/npm/",
+                "https://a.test/own/",
+                "https://a.test/files/x.tgz",
+                false,
+            ),
+            (
+                "https://a.test/",
+                "https://A.test/own",
+                "https://a.test/own/x.tgz",
+                true,
+            ),
+            (
+                "https://a.test/",
+                "https://a.test/own/",
+                "https://a.test/owner/x.tgz",
+                false,
+            ),
+            (
+                "https://a.test/npm/",
+                "https://a.test/",
+                "https://a.test/npm/x.tgz",
+                false,
+            ),
+            (
+                "https://a.test/",
+                "https://b.test/",
+                "https://b.test/x.tgz",
+                true,
+            ),
+        ] {
+            assert_eq!(
+                client(configured, named).is_pinned_elsewhere("x", Some(url)),
+                elsewhere,
+                "{url} with {configured} and {named}"
+            );
+        }
     }
 }

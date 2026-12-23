@@ -231,25 +231,6 @@ JSON
 	assert_output --partial "member-dep-with-build@file:packages/app/dep-with-build"
 }
 
-@test "requiredScripts enforces root package scripts" {
-	cat >.npmrc <<'EOF'
-requiredScripts=build,test
-EOF
-	cat >package.json <<'JSON'
-{
-  "name": "required-scripts-test",
-  "version": "1.0.0",
-  "scripts": {
-    "build": "echo build"
-  }
-}
-JSON
-	run aube install
-	assert_failure
-	assert_output --partial "requiredScripts check failed"
-	assert_output --partial ". is missing \`test\`"
-}
-
 @test "strictDepBuilds fails for unreviewed dependency build scripts" {
 	cat >.npmrc <<'EOF'
 strictDepBuilds=true

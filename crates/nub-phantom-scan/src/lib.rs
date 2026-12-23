@@ -72,8 +72,8 @@ pub struct ScanResult {
 /// (no/!readable `package.json`) yields `None` — the caller treats it as
 /// "nothing to eject" (a scan miss must never itself force materialization).
 pub fn scan_extracted(root: &Path) -> Option<ScanResult> {
-    let raw = std::fs::read(root.join("package.json")).ok()?;
-    let manifest = Manifest::parse(&raw)?;
+    let raw = nub_package_json::read(root.join("package.json")).ok()?;
+    let manifest = Manifest::parse(raw.as_bytes())?;
     let walk = graph::walk(root, &manifest.entry_points);
     Some(reduce(&manifest, &walk))
 }
@@ -87,8 +87,8 @@ pub fn scan_extracted(root: &Path) -> Option<ScanResult> {
 /// [`graph`] walk). `None` when the package has no parseable `package.json`.
 pub fn scan_index(files: &[(String, PathBuf)]) -> Option<ScanResult> {
     let pkg_json = files.iter().find(|(rel, _)| rel == "package.json")?;
-    let raw = std::fs::read(&pkg_json.1).ok()?;
-    let manifest = Manifest::parse(&raw)?;
+    let raw = nub_package_json::read(&pkg_json.1).ok()?;
+    let manifest = Manifest::parse(raw.as_bytes())?;
     let walk = graph::walk_index(files, &manifest.entry_points);
     Some(reduce(&manifest, &walk))
 }

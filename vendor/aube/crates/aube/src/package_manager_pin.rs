@@ -172,8 +172,7 @@ enum Plan {
 }
 
 fn read_manifest(dir: &Path) -> Option<Value> {
-    let raw = std::fs::read_to_string(dir.join("package.json")).ok()?;
-    serde_json::from_str(&raw).ok()
+    aube_util::package_json::load(dir.join("package.json")).ok()
 }
 
 fn plan(manifest: &Value, existing: Option<&EnvLockfile>, target: Option<&str>) -> Plan {
@@ -521,7 +520,7 @@ mod tests {
         };
         let snapshot = |name: &str| format!("  '{name}@11.20.0': {{}}\n\n");
         let env = format!(
-            "---\nlockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    packageManagerDependencies:\n{}{}\npackages:\n\n{}{}snapshots:\n\n{}{}---\n",
+            "---\nlockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    configDependencies: {{}}\n    packageManagerDependencies:\n{}{}\npackages:\n\n{}{}snapshots:\n\n{}{}---\n",
             entry("@pnpm/exe"),
             entry("pnpm"),
             record("@pnpm/exe"),

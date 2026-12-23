@@ -348,8 +348,7 @@ fn write_target(field: &Field, scope: Scope) -> anyhow::Result<PathBuf> {
 /// `nub.jsonc` that shadows nothing.
 ///
 /// A workspace materializes ONE tree under ONE resolved engine, so its settings
-/// belong to the root rather than to whichever member happened to be the cwd —
-/// the same anchor [`crate::install_engine::anchor`] keys an install's tree at.
+/// belong to the root rather than to whichever member happened to be the cwd.
 /// Going through [`detect_project`] rather than a second walk keeps the
 /// pnpm-incumbency gate on `pnpm-workspace.yaml` in one place. A member that
 /// wants its own config still gets one: discovery above takes the nearest file.

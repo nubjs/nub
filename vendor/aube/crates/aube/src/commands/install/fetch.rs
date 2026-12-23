@@ -1,6 +1,6 @@
 use super::critical_path::is_likely_native_build;
 use super::git_prepare::{
-    ScratchDir, archive_has_path, checkout_build_allowed, checkout_needs_build,
+    OuterInstall, ScratchDir, archive_has_path, checkout_build_allowed, checkout_needs_build,
     run_git_dep_prepare, scratch_copy_off_worker, scratch_from_index_off_worker,
 };
 #[cfg(test)]
@@ -35,6 +35,16 @@ pub(crate) fn fetch_failure(e: &aube_registry::Error, message: String) -> miette
         }
         _ => miette!("{message}"),
     }
+}
+
+/// What to do where the repository of git dependency `name` may no longer have the
+/// commit the lockfile holds.
+fn lost_commit_help(name: &str) -> String {
+    format!(
+        "a force-push can remove a commit from a repository; `{} {name}` locks {name} to a \
+         commit that is there now",
+        aube_util::cmd("update")
+    )
 }
 
 /// Import a `file:` directory or an unbuilt git checkout as pnpm installs both: the files npm
@@ -201,32 +211,24 @@ pub(super) async fn import_local_source(
             //   3. Non-hosted hosts → unchanged: clone whatever URL
             //      the lockfile recorded, preserving SSH-only setups.
             //
-            // Both the codeload extract and the clone share the
-            // `(url, commit)` cache so the resolver's earlier call
-            // for the same dep doesn't pay the network round-trip
-            // twice.
-            let url = g.url.clone();
+            // Both leave their files in one cache, which the resolver's
+            // earlier call for the same dep and later installs read
+            // first.
+            let client = source_client(client, local, &chain)?;
             let resolved = g.resolved.clone();
             let spec = aube_util::url::redact_url(&local.specifier());
-            let hosted = aube_lockfile::parse_hosted_git(&url);
-            let remotes = aube_lockfile::git_remote_urls(&url);
+            let hosted = aube_lockfile::parse_hosted_git(&g.url);
+            let remotes = aube_lockfile::git_remote_urls(&g.url);
+            let url = remotes[0].clone();
             let codeload_url = hosted.as_ref().and_then(|h| h.tarball_url(&resolved));
 
-            // Cache hit fast path: skip the HTTPS round-trip when the
-            // resolver already populated the codeload cache for this
-            // (url, commit) pair earlier in the install. Mirrors
-            // `git_shallow_clone`'s top-of-function reuse check.
-            let mut clone_dir: Option<std::path::PathBuf> =
-                if codeload_url.is_some() && g.integrity.is_some() {
-                    aube_store::codeload_cache_lookup(&url, &resolved, g.integrity.as_deref())
-                        .map(|(dir, _)| dir)
-                } else {
-                    None
-                };
+            let mut clone_dir =
+                aube_store::cached_checkout(&url, &resolved, g.integrity.as_deref())
+                    .map(|cached| cached.dir);
             if clone_dir.is_none()
-                && let (Some(c), Some(url_to_fetch)) = (client, codeload_url.as_deref())
+                && let Some(url_to_fetch) = codeload_url.as_deref()
             {
-                match c.fetch_tarball_bytes(url_to_fetch).await {
+                match client.fetch_commit_archive(url_to_fetch).await {
                     Ok(bytes) => {
                         let bytes_vec = bytes.to_vec();
                         if let Some(pinned) = &g.integrity {
@@ -275,12 +277,24 @@ pub(super) async fn import_local_source(
             } else {
                 let shallow = aube_store::git_host_in_list(&remotes[0], git_shallow_hosts);
                 let resolved_for_clone = resolved.clone();
+                let network = client.network_mode();
                 let (dir, _head_sha) = tokio::task::spawn_blocking(move || {
-                    aube_store::git_shallow_clone(&remotes, &resolved_for_clone, shallow)
+                    aube_store::git_shallow_clone(&remotes, &resolved_for_clone, shallow, network)
                 })
                 .await
                 .map_err(|e| miette!("git clone task panicked: {e}{chain}"))?
-                .map_err(|e| miette!("failed to clone {spec}: {e}{chain}"))?;
+                .map_err(|e| {
+                    let message = format!("failed to clone {spec}: {e}{chain}");
+                    match e {
+                        aube_store::Error::Offline(_) => {
+                            miette!("failed to fetch {pkg_name}: {e}{chain}")
+                        }
+                        aube_store::Error::GitCommitMissing { .. } => {
+                            miette!(help = lost_commit_help(pkg_name), "{message}")
+                        }
+                        _ => miette!("{message}"),
+                    }
+                })?;
                 dir
             };
 
@@ -329,7 +343,12 @@ pub(super) async fn import_local_source(
                     if !scripts.ignored()
                         && checkout_needs_build(manifest, |p| pkg_root.join(p).exists()) =>
                 {
-                    checkout_build_allowed(inherited_build_policy.as_deref(), local, manifest)?
+                    checkout_build_allowed(
+                        inherited_build_policy.as_deref(),
+                        local,
+                        pkg_name,
+                        manifest,
+                    )?
                 }
                 _ => false,
             };
@@ -338,9 +357,12 @@ pub(super) async fn import_local_source(
                     store,
                     &pkg_root,
                     &spec,
-                    scripts,
-                    git_prepare_depth,
-                    inherited_build_policy,
+                    OuterInstall {
+                        scripts,
+                        network_mode: client.network_mode(),
+                        git_prepare_depth,
+                        build_policy: inherited_build_policy,
+                    },
                     &chain,
                 )
                 .await?;
@@ -359,30 +381,60 @@ pub(super) async fn import_local_source(
             // `--offline` works. The integrity is part of the key, so a
             // registry package with the same name and version but other
             // bytes never answers for it. No integrity, no cache: every
-            // install downloads and imports the bytes as before.
-            let integrity = (!t.integrity.is_empty()).then_some(t.integrity.as_str());
-            let cached = integrity
-                .and_then(|i| super::warm_load_index(store, pkg_name, pkg_version, Some(i)));
+            // install downloads and imports the bytes as before. Only a
+            // commit's archive, which pnpm 10 records without one, is
+            // found by its commit then.
             let git = local
                 .git_prepared_source()
                 .map(std::borrow::Cow::into_owned);
-            let (index, archive) = match cached {
-                Some(index) => {
+            let mut integrity = match &git {
+                Some(g) if t.integrity.is_empty() => {
+                    aube_store::cached_checkout(&g.url, &g.resolved, None)
+                        .and_then(|cached| cached.integrity)
+                }
+                _ => (!t.integrity.is_empty()).then(|| t.integrity.clone()),
+            };
+            let cached = integrity
+                .as_deref()
+                .and_then(|i| super::warm_load_index(store, pkg_name, pkg_version, Some(i)));
+            // The files may be there without the index: an install from npm's or
+            // Bun's lockfile, which names the repository, leaves a checkout only.
+            let checkout = git.as_ref().filter(|_| cached.is_none()).and_then(|g| {
+                aube_store::cached_checkout(&g.url, &g.resolved, integrity.as_deref())
+            });
+            let (index, archive) = match (cached, checkout) {
+                (Some(index), _) => {
                     let archive = integrity
+                        .as_deref()
                         .filter(|_| git.is_some())
                         .and_then(|i| store.load_checkout_archive(pkg_name, pkg_version, i));
                     (index, archive.map(bytes::Bytes::from))
                 }
-                None => {
-                    let bytes = fetch_remote_tarball(client, t, local, &chain).await?;
+                (None, Some(checkout)) => {
+                    let index = store.import_directory(&checkout.dir).map_err(|e| {
+                        miette!("failed to import {}: {e}{chain}", local.specifier())
+                    })?;
+                    (index, None)
+                }
+                (None, None) => {
+                    let bytes = fetch_remote_tarball(client, t, local, pkg_name, &chain).await?;
                     let index = store.import_tarball(&bytes).map_err(|e| {
                         miette!("failed to import {}: {e}{chain}", local.specifier())
                     })?;
-                    let saved = match integrity {
+                    if git.is_some() && t.integrity.is_empty() {
+                        integrity = Some(aube_store::sha512_integrity(&bytes));
+                    }
+                    // Bun's lockfile holds the URL in the version's place.
+                    let own_version = index_manifest(&index).and_then(|manifest| manifest.version);
+                    let version = match own_version.as_deref() {
+                        Some(own) if pkg_version == t.url => own,
+                        _ => pkg_version,
+                    };
+                    let saved = match integrity.as_deref() {
                         Some(i) if git.is_some() => {
-                            store.save_checkout_index(pkg_name, pkg_version, i, &index, &bytes)
+                            store.save_checkout_index(pkg_name, version, i, &index, &bytes)
                         }
-                        Some(i) => store.save_index(pkg_name, pkg_version, Some(i), &index),
+                        Some(i) => store.save_index(pkg_name, version, Some(i), &index),
                         None => Ok(()),
                     };
                     if let Err(e) = saved {
@@ -412,14 +464,18 @@ pub(super) async fn import_local_source(
                 Some(manifest)
                     if checkout_needs_build(manifest, |p| archive_has_path(&index, p)) =>
                 {
-                    checkout_build_allowed(inherited_build_policy.as_deref(), local, manifest)?
+                    checkout_build_allowed(
+                        inherited_build_policy.as_deref(),
+                        local,
+                        pkg_name,
+                        manifest,
+                    )?
                 }
                 _ => false,
             };
             let spec = format!("{}#{}", g.url, g.resolved);
-            let integrity = (!t.integrity.is_empty()).then(|| t.integrity.clone());
             let checkout = codeload_checkout(
-                client, t, local, &g, integrity, archive, &index, &spec, &chain,
+                client, t, local, &g, integrity, archive, &index, &spec, pkg_name, &chain,
             )
             .await?;
             if !build {
@@ -440,9 +496,12 @@ pub(super) async fn import_local_source(
                 store,
                 scratch,
                 &spec,
-                scripts,
-                git_prepare_depth,
-                inherited_build_policy,
+                OuterInstall {
+                    scripts,
+                    network_mode: source_client(client, local, &chain)?.network_mode(),
+                    git_prepare_depth,
+                    build_policy: inherited_build_policy,
+                },
                 &chain,
             )
             .await?;
@@ -451,28 +510,45 @@ pub(super) async fn import_local_source(
     }
 }
 
+/// The client that downloads `local` and says whether it may.
+fn source_client<'a>(
+    client: Option<&'a std::sync::Arc<aube_registry::client::RegistryClient>>,
+    local: &aube_lockfile::LocalSource,
+    chain: &str,
+) -> miette::Result<&'a std::sync::Arc<aube_registry::client::RegistryClient>> {
+    client.ok_or_else(|| {
+        miette!(
+            "internal: import_local_source called without a registry client for {}{chain}",
+            local.specifier()
+        )
+    })
+}
+
 /// Download a remote tarball and check it against the lockfile's
 /// integrity, warning when the entry has none.
 async fn fetch_remote_tarball(
     client: Option<&std::sync::Arc<aube_registry::client::RegistryClient>>,
     t: &aube_lockfile::RemoteTarballSource,
     local: &aube_lockfile::LocalSource,
+    pkg_name: &str,
     chain: &str,
 ) -> miette::Result<bytes::Bytes> {
-    let client = client.ok_or_else(|| {
-        miette!(
-            "internal: import_local_source called without a registry client for {}{chain}",
-            local.specifier()
-        )
-    })?;
+    let client = source_client(client, local, chain)?;
     let bytes = client.fetch_tarball_bytes(&t.url).await.map_err(|e| {
-        fetch_failure(
-            &e,
-            format!(
-                "failed to fetch {}: {e}{chain}",
-                aube_util::url::redact_url(&t.url)
-            ),
-        )
+        let url = aube_util::url::redact_url(&t.url);
+        let message = format!("failed to fetch {url}: {e}{chain}");
+        match &e {
+            aube_registry::Error::Http(http)
+                if t.as_hosted_git_source().is_some()
+                    && http.status().is_some_and(|status| status == 404) =>
+            {
+                miette!(help = lost_commit_help(pkg_name), "{message}")
+            }
+            aube_registry::Error::Offline(_) => {
+                miette!("failed to fetch {pkg_name}: {e}{chain}")
+            }
+            _ => fetch_failure(&e, message),
+        }
     })?;
     if t.integrity.is_empty() {
         tracing::warn!(
@@ -491,8 +567,7 @@ async fn fetch_remote_tarball(
 fn index_manifest(index: &aube_store::PackageIndex) -> Option<aube_manifest::PackageJson> {
     index
         .get("package.json")
-        .and_then(|stored| std::fs::read(&stored.store_path).ok())
-        .and_then(|bytes| aube_manifest::PackageJson::from_slice(&bytes).ok())
+        .and_then(|stored| aube_manifest::PackageJson::from_path(&stored.store_path).ok())
 }
 
 /// Build a git dep's source checkout and import what it would publish.
@@ -520,22 +595,11 @@ async fn prepare_git_checkout(
     store: &std::sync::Arc<aube_store::Store>,
     checkout: &std::path::Path,
     spec: &str,
-    scripts: LifecycleScripts,
-    git_prepare_depth: u32,
-    inherited_build_policy: Option<std::sync::Arc<aube_scripts::BuildPolicy>>,
+    outer: OuterInstall,
     chain: &str,
 ) -> miette::Result<aube_store::PackageIndex> {
     let scratch = scratch_copy_off_worker(checkout.to_path_buf(), spec.to_string()).await?;
-    build_git_scratch(
-        store,
-        scratch,
-        spec,
-        scripts,
-        git_prepare_depth,
-        inherited_build_policy,
-        chain,
-    )
-    .await
+    build_git_scratch(store, scratch, spec, outer, chain).await
 }
 
 /// A hosted git dep's codeload archive on disk: the shared extracted
@@ -569,12 +633,11 @@ async fn codeload_checkout(
     archive: Option<bytes::Bytes>,
     index: &aube_store::PackageIndex,
     spec: &str,
+    pkg_name: &str,
     chain: &str,
 ) -> miette::Result<CodeloadCheckout> {
-    if let Some((dir, _)) =
-        aube_store::codeload_cache_lookup(&g.url, &g.resolved, integrity.as_deref())
-    {
-        return Ok(CodeloadCheckout::Cached(dir));
+    if let Some(cached) = aube_store::cached_checkout(&g.url, &g.resolved, integrity.as_deref()) {
+        return Ok(CodeloadCheckout::Cached(cached.dir));
     }
     let bytes = match archive {
         Some(bytes) => bytes,
@@ -584,7 +647,7 @@ async fn codeload_checkout(
             // a failure: download it as before.
             Err(e) => {
                 tracing::debug!("{spec}: store copy incomplete, downloading: {e}");
-                fetch_remote_tarball(client, t, local, chain).await?
+                fetch_remote_tarball(client, t, local, pkg_name, chain).await?
             }
         },
     };
@@ -602,19 +665,10 @@ async fn build_git_scratch(
     store: &std::sync::Arc<aube_store::Store>,
     scratch: ScratchDir,
     spec: &str,
-    scripts: LifecycleScripts,
-    git_prepare_depth: u32,
-    inherited_build_policy: Option<std::sync::Arc<aube_scripts::BuildPolicy>>,
+    outer: OuterInstall,
     chain: &str,
 ) -> miette::Result<aube_store::PackageIndex> {
-    run_git_dep_prepare(
-        scratch.path(),
-        spec,
-        scripts,
-        git_prepare_depth,
-        inherited_build_policy,
-    )
-    .await?;
+    run_git_dep_prepare(scratch.path(), spec, outer).await?;
     // Packing, importing and removing the scratch tree are std I/O over the
     // whole checkout, so they run on a blocking thread.
     let (store, spec, chain) = (store.clone(), spec.to_string(), chain.to_string());
@@ -677,9 +731,7 @@ pub(in crate::commands) async fn fetch_packages(
     // path share the same hardcoded fallback behavior when no
     // setting is configured.
     let files = crate::commands::FileSources::load(&cwd);
-    let raw_workspace = aube_manifest::workspace::load_both(&cwd)
-        .map(|(_, raw)| raw)
-        .unwrap_or_default();
+    let raw_workspace = crate::commands::workspace_yaml_settings(&cwd);
     let env = aube_settings::values::process_env();
     let ctx = files.ctx(&raw_workspace, env, &[]);
     let network_concurrency = resolve_network_concurrency(&ctx);
@@ -957,21 +1009,21 @@ where
 
     let mut indices: BTreeMap<String, aube_store::PackageIndex> = BTreeMap::new();
 
-    // Remote tarball deps need a registry client to download the
-    // bits during `import_local_source`. Build it eagerly when any
-    // package has a RemoteTarball source so the local-import loop
-    // can share a single reqwest client with the fetch branch
-    // below. Projects without URL tarballs still get the lazy
-    // construction path in the `to_fetch` branch.
-    let has_remote_tarball = packages.values().any(|p| {
+    // `import_local_source` downloads remote tarballs and git deps with
+    // a registry client, which also says whether it may. Build it
+    // eagerly when any package has such a source so the local-import
+    // loop can share a single reqwest client with the fetch branch
+    // below. Projects without one still get the lazy construction path
+    // in the `to_fetch` branch.
+    let has_remote_source = packages.values().any(|p| {
         matches!(
             p.local_source,
-            Some(aube_lockfile::LocalSource::RemoteTarball(_))
+            Some(aube_lockfile::LocalSource::RemoteTarball(_) | aube_lockfile::LocalSource::Git(_))
         )
     });
     let mut client_slot: Option<std::sync::Arc<aube_registry::client::RegistryClient>> = None;
     let mut client_builder = Some(client);
-    if has_remote_tarball {
+    if has_remote_source {
         client_slot = Some((client_builder.take().unwrap())());
     }
 
@@ -1690,7 +1742,7 @@ mod tests {
             integrity: integrity.clone(),
             git_hosted: false,
         });
-        let import = || {
+        let import = |version: &'static str| {
             super::import_local_source(
                 &store,
                 dir.path(),
@@ -1702,16 +1754,23 @@ mod tests {
                 &[],
                 false,
                 "dep",
-                "1.0.0",
+                version,
             )
         };
 
-        assert!(import().await.is_err(), "a store miss downloads");
+        // Bun's lockfile records the URL for the version.
+        for version in ["1.0.0", "http://127.0.0.1:9/dep.tgz"] {
+            assert!(import(version).await.is_err(), "a store miss downloads");
+        }
         store
             .save_index("dep", "1.0.0", Some(&integrity), &index)
             .unwrap();
-        let imported = import().await.unwrap().expect("an index");
-        assert!(imported.contains_key("package.json"));
+        for version in ["1.0.0", "http://127.0.0.1:9/dep.tgz"] {
+            let imported = import(version).await.unwrap().expect("an index");
+            assert!(imported.contains_key("package.json"), "{version}");
+        }
+        let other = store.load_index("other", "http://127.0.0.1:9/dep.tgz", Some(&integrity));
+        assert!(other.is_none(), "another package has other bytes");
     }
 
     // pnpm installs a `file:` directory as `pack` would publish it: the `files` field and

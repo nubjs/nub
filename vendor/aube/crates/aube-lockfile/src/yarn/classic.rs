@@ -73,9 +73,9 @@ pub(super) fn parse_classic_str(
         // `github:owner/repo#7.0.0` spec resolves to a `…/tar.gz/<sha>`
         // archive) — so the classifier needs it to build a `LocalSource::Git`.
         let resolved = block.fields.get("resolved").map(String::as_str);
-        let sources = installed_specs(block.specs.iter().collect(), &resolution_targets);
-        let mut classic_src = sources
-            .into_iter()
+        let installed = installed_specs(block.specs.iter().collect(), &resolution_targets);
+        let mut classic_src = installed
+            .iter()
             .map(|spec| classic_local_source(spec, &name, resolved))
             .find(|source| *source != ClassicSource::Registry)
             .unwrap_or(ClassicSource::Registry);
@@ -93,7 +93,7 @@ pub(super) fn parse_classic_str(
                 classic_src = classic_local_source(&format!("{name}@{target}"), &name, None);
             }
         }
-        let mut local_source = match classic_src {
+        let local_source = match classic_src {
             ClassicSource::Registry => None,
             ClassicSource::Local(src) => Some(src),
             ClassicSource::Unsupported(protocol) => {
@@ -121,36 +121,47 @@ pub(super) fn parse_classic_str(
             let deps = [&mut block.dependencies, &mut block.optional_dependencies];
             reread_local_ranges(deps, dir, project_dir);
         }
-        // Yarn merges an npm alias into the block of the package it names
-        // (`"string-width-cjs@npm:string-width@^4.2.0", string-width@^4.1.0:`).
-        // Each name in the key gets a package of its own, as the npm and berry
-        // readers give an alias one, so a spec always resolves to a package of
-        // its own name. An alias keeps its name (it keys node_modules/<alias>/)
-        // and carries the registry name in `alias_of`.
-        let mut by_name: Vec<(String, Vec<&String>)> = Vec::new();
-        for spec in &block.specs {
-            let spec_name = parse_spec_name(spec).unwrap_or_else(|| name.clone());
-            match by_name.iter_mut().find(|(n, _)| *n == spec_name) {
-                Some((_, specs)) => specs.push(spec),
-                None => by_name.push((spec_name, vec![spec])),
-            }
-        }
         // What follows `#` in `resolved` is an archive's SHA-1, but a git
         // source's commit.
-        let is_archive = match &local_source {
-            None => true,
-            Some(LocalSource::RemoteTarball(tarball)) => !tarball.git_hosted,
-            Some(_) => false,
+        let (is_archive, in_repository) = match &local_source {
+            None => (true, false),
+            Some(LocalSource::RemoteTarball(tarball)) => (!tarball.git_hosted, tarball.git_hosted),
+            Some(source) => (false, matches!(source, LocalSource::Git(_))),
         };
         let integrity = block.fields.get("integrity").cloned().or_else(|| {
             is_archive
                 .then(|| resolved.and_then(resolved_sha1_integrity))
                 .flatten()
         });
-        if let Some(LocalSource::RemoteTarball(tarball)) = &mut local_source {
-            tarball.integrity = integrity.clone().unwrap_or_default();
+        // Yarn merges an npm alias into the block of the package it names
+        // (`"string-width-cjs@npm:string-width@^4.2.0", string-width@^4.1.0:`).
+        // Each name in the key gets a package of its own, as the npm and berry
+        // readers give an alias one, so a spec always resolves to a package of
+        // its own name. An alias keeps its name (it keys node_modules/<alias>/)
+        // and carries the registry name in `alias_of`. So does each directory of
+        // a git repository, which Yarn merges with the repository's root.
+        let mut packages_of_block: Vec<(String, Option<LocalSource>, Vec<&String>)> = Vec::new();
+        for spec in &block.specs {
+            let spec_name = parse_spec_name(spec).unwrap_or_else(|| name.clone());
+            let mut source = local_source.clone();
+            if in_repository
+                && installed.contains(&spec)
+                && let ClassicSource::Local(own) = classic_local_source(spec, &spec_name, resolved)
+            {
+                source = Some(own);
+            }
+            if let Some(LocalSource::RemoteTarball(tarball)) = &mut source {
+                tarball.integrity = integrity.clone().unwrap_or_default();
+            }
+            match packages_of_block
+                .iter_mut()
+                .find(|(n, s, _)| *n == spec_name && *s == source)
+            {
+                Some((.., specs)) => specs.push(spec),
+                None => packages_of_block.push((spec_name, source, vec![spec])),
+            }
         }
-        for (name, specs) in by_name {
+        for (name, local_source, specs) in packages_of_block {
             let alias_of = installed_specs(specs.clone(), &resolution_targets)
                 .into_iter()
                 .find_map(|s| parse_npm_alias_real_name(s))
@@ -240,25 +251,25 @@ pub(super) fn parse_classic_str(
     let mut member_versions: BTreeMap<String, String> = BTreeMap::new();
     let mut member_dirs: BTreeMap<String, String> = BTreeMap::new();
     let mut member_manifests: Vec<(String, aube_manifest::PackageJson)> = Vec::new();
-    if let Some(workspaces) = &manifest.workspaces {
-        for member_dir in super::discover_workspace_members(project_dir, workspaces.patterns()) {
-            let member_pj_path = project_dir.join(&member_dir).join("package.json");
-            let Ok(member_pj) = aube_manifest::PackageJson::from_path(&member_pj_path) else {
-                continue;
-            };
-            if let Some(name) = &member_pj.name {
-                member_versions.insert(
-                    name.clone(),
-                    member_pj.version.clone().unwrap_or_else(|| "0.0.0".into()),
-                );
-                member_dirs.insert(name.clone(), member_dir.clone());
-            }
-            member_manifests.push((member_dir, member_pj));
+    let workspaces = manifest.workspaces.as_ref();
+    let patterns = workspaces.map(|it| aube_workspace::yarn_1_patterns(it.patterns()));
+    for member_dir in super::discover_workspace_members(project_dir, patterns) {
+        let member_pj_path = project_dir.join(&member_dir).join("package.json");
+        let Ok(member_pj) = aube_manifest::PackageJson::from_path(&member_pj_path) else {
+            continue;
+        };
+        if let Some(name) = &member_pj.name {
+            member_versions.insert(
+                name.clone(),
+                member_pj.version.clone().unwrap_or_else(|| "0.0.0".into()),
+            );
+            member_dirs.insert(name.clone(), member_dir.clone());
         }
+        member_manifests.push((member_dir, member_pj));
     }
 
     // A dep on a workspace SIBLING links to the local member rather than
-    // a registry tarball. Mirror the resolver's `try_workspace_link`
+    // a registry tarball. Mirror the resolver's `names_a_member`
     // (aube-resolver `driver.rs`): a `workspace:`/`link:`/`portal:` spec
     // binds unconditionally for the `*`/`^`/`~`/empty sigils, and a bare
     // semver range binds when the member's version satisfies it. We emit
@@ -862,7 +873,7 @@ pub(super) fn classic_local_source(
     let git = || {
         classic_git_source(resolved).map_or_else(
             || ClassicSource::Unsupported("git".to_string()),
-            ClassicSource::Local,
+            |source| ClassicSource::Local(crate::source::with_declared_subpath(source, range)),
         )
     };
     match range.split_once(':') {
@@ -997,9 +1008,10 @@ struct Request {
     key: String,
 }
 
-/// What each project asks yarn for, the root first. The root's `manifest` may hold an
-/// unsaved edit. For a member that can't be read the lockfile's specifier stands in, which
-/// can be an override's.
+/// What each project asks yarn for, the root first, and what yarn looks up for the root's
+/// `resolutions`: the target of each, whatever the dependents ask for. The root's
+/// `manifest` may hold an unsaved edit. For a member that can't be read the lockfile's
+/// specifier stands in, which can be an override's.
 fn project_requests(
     graph: &LockfileGraph,
     manifest: &aube_manifest::PackageJson,
@@ -1033,6 +1045,18 @@ fn project_requests(
                     key: crate::npm::canonical_key_from_dep_path(&dep.dep_path),
                 });
             }
+        }
+    }
+    for (name, range) in resolutions(manifest) {
+        let answers = |pkg: &&LockedPackage| pkg.name == name && graph.may_be_pick(pkg, range);
+        let newest = |pkg: &&LockedPackage| node_semver::Version::parse(&pkg.version).ok();
+        if let Some(pkg) = graph.packages.values().filter(answers).max_by_key(newest) {
+            requests.push_back(Request {
+                asker: None,
+                key: crate::npm::canonical_key_from_dep_path(&pkg.dep_path),
+                range: range.to_string(),
+                name,
+            });
         }
     }
     requests
@@ -1094,19 +1118,27 @@ fn classic_resolved(
             _ => return Ok(Some(archive.url.clone())),
         },
         Some(archive @ LocalSource::Tarball(_)) => {
-            return Ok(Some(
-                match super::is_path(range) || range.starts_with('.') {
-                    true => range.to_string(),
-                    false => archive.specifier(),
-                },
-            ));
+            return Ok(Some(match super::is_path(range) {
+                true => range.to_string(),
+                false => archive.specifier(),
+            }));
         }
         Some(_) => return Ok(None),
     };
+    let name = &pkg.name;
+    if let Some(subpath) = &git.subpath {
+        return Err(Error::parse(
+            path,
+            format!(
+                "dependency `{name}` is the directory `{subpath}` of a git repository, which \
+                 yarn v1 can't install: it would install the repository's root instead. Depend \
+                 on a published version of it before migrating to yarn."
+            ),
+        ));
+    }
     if is_git_range(range) {
         return Ok(yarn_git_resolved(&git, range));
     }
-    let name = &pkg.name;
     Err(Error::parse(
         path,
         format!(
@@ -1128,6 +1160,16 @@ pub fn write_classic(
     graph: &LockfileGraph,
     manifest: &aube_manifest::PackageJson,
 ) -> Result<(), Error> {
+    let text = render_classic(path, graph, manifest)?;
+    crate::atomic_write_lockfile(path, text.as_bytes(), crate::LockfileKind::Yarn)
+}
+
+/// The text [`write_classic`] puts in the file.
+pub(crate) fn render_classic(
+    path: &Path,
+    graph: &LockfileGraph,
+    manifest: &aube_manifest::PackageJson,
+) -> Result<String, Error> {
     let root = path.parent().unwrap_or_else(|| Path::new("."));
     // One package for a registry version, whatever its peers, and one for each source.
     let mut canonical: BTreeMap<String, &LockedPackage> = BTreeMap::new();
@@ -1268,7 +1310,5 @@ pub fn write_classic(
     out.push_str("# yarn lockfile v1\n\n\n");
     let blocks: Vec<String> = blocks.into_values().collect();
     out.push_str(&blocks.join("\n"));
-
-    crate::atomic_write_lockfile(path, out.as_bytes(), crate::LockfileKind::Yarn)?;
-    Ok(())
+    Ok(out)
 }

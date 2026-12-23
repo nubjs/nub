@@ -89,8 +89,8 @@ sources.cli = []
 sources.env = []
 sources.npmrc = ["overrides"]
 sources.workspaceYaml = ["overrides"]
-readBy.npmrc = { file = "aube/src/commands/install/settings.rs", code = 'merge_string_map_setting(settings_ctx, "overrides"' }
-readBy.workspaceYaml = { file = "aube/src/commands/install/settings.rs", code = 'merge_string_map_setting(settings_ctx, "overrides"' }
+readBy.npmrc = { file = "aube/src/commands/install/settings.rs", code = 'merge_string_map_setting(ctx, "overrides"' }
+readBy.workspaceYaml = { file = "aube/src/commands/install/settings.rs", code = 'merge_string_map_setting(ctx, "overrides"' }
 examples = []
 
 [packageExtensions]
@@ -402,6 +402,24 @@ precedence = ["workspaceYaml", "npmrc"]
 managedPolicy = "trueWins"
 examples = []
 
+[trustLockfile]
+description = "Install the versions in the lockfile without checking their age or trust evidence."
+type = "bool"
+default = "false"
+docs = """
+In a project on pnpm 11 or later that sets `minimumReleaseAge` or `trustPolicy`,
+an install looks up how each version in the lockfile was published, and refuses
+the ones that don't meet the setting. Set to `true` where the lockfile has
+already been checked, or comes from someone you trust.
+"""
+sources.cli = ["trust-lockfile"]
+sources.env = ["npm_config_trust_lockfile", "NPM_CONFIG_TRUST_LOCKFILE", "AUBE_TRUST_LOCKFILE"]
+sources.npmrc = ["trustLockfile"]
+sources.workspaceYaml = ["trustLockfile"]
+precedence = ["workspaceYaml", "npmrc"]
+managedPolicy = "falseWins"
+examples = ["aube install --trust-lockfile"]
+
 [securityScanner]
 description = "Bun-compatible security scanner module."
 type = "string"
@@ -702,6 +720,12 @@ metadata (`dist.attestations.provenance.predicateType`). Set to `off` to
 disable, or use `trustPolicyExclude` to whitelist specific packages or
 versions. This policy validates registry metadata shape; it does not
 cryptographically verify the attached attestation bundle.
+
+A pnpm project that sets the policy itself gets the check of its own pnpm.
+pnpm 10 counts any trusted publisher and any provenance attestation. pnpm 11
+and later count a trusted publisher only with a provenance attestation, and a
+staged publish (`_npmUser.approver`) for more than both. They check the versions
+in the lockfile as well, unless `trustLockfile` is on.
 """
 sources.cli = []
 sources.env = ["npm_config_trust_policy", "NPM_CONFIG_TRUST_POLICY", "AUBE_TRUST_POLICY"]
@@ -718,7 +742,8 @@ docs = """
 Patterns: `name`, `name@1.0.0`, `name@^1.0.0 || >=2 <3`, `is-*`
 (name glob, no version), `@scope/name@1.0.0`.
 Empty list disables user-provided exclusions; aube still applies its built-in
-exclusions for known registry provenance metadata churn.
+exclusions for known registry provenance metadata churn, except in a pnpm
+project that sets `trustPolicy` itself.
 """
 sources.cli = []
 sources.env = ["npm_config_trust_policy_exclude", "NPM_CONFIG_TRUST_POLICY_EXCLUDE", "AUBE_TRUST_POLICY_EXCLUDE"]
@@ -763,7 +788,8 @@ type = "object"
 default = "{ default = \"https://registry.npmjs.org/\" }"
 docs = """
 Maps `default` and `@scope` keys to registry URLs. aube reads these from
-`.npmrc`. Bearer tokens and basic auth per
+`.npmrc` and from `registries` in `pnpm-workspace.yaml`, which wins and may also
+map a URL to its `scopes`. Bearer tokens and basic auth per
 registry are parsed from `.npmrc` and URL-scoped `npm_config_//...` /
 `pnpm_config_//...` environment variables. `tokenHelper` is only accepted
 from trusted user-level config, not from URL-scoped environment variables.
@@ -771,7 +797,9 @@ from trusted user-level config, not from URL-scoped environment variables.
 sources.cli = []
 sources.env = []
 sources.npmrc = ["registry", "@scope:registry", "//host/:_authToken", "//host/:_auth"]
+sources.workspaceYaml = ["registry", "registries"]
 readBy.npmrc = { file = "aube-registry/src/config/apply.rs", code = 'if key == "registry"' }
+readBy.workspaceYaml = { file = "aube-registry/src/config/load.rs", code = 'raw.get("registries")' }
 examples = [
   "registry=https://registry.npmmirror.com/",
   "@mycorp:registry=https://npm.mycorp.internal/",
@@ -1151,6 +1179,7 @@ prune`.
 sources.cli = []
 sources.env = ["npm_config_modules_cache_max_age", "NPM_CONFIG_MODULES_CACHE_MAX_AGE", "AUBE_MODULES_CACHE_MAX_AGE"]
 sources.npmrc = ["modulesCacheMaxAge"]
+sources.workspaceYaml = ["modulesCacheMaxAge"]
 examples = []
 
 [dlxCacheMaxAge]
@@ -1168,6 +1197,7 @@ config-surface change.
 sources.cli = []
 sources.env = ["npm_config_dlx_cache_max_age", "NPM_CONFIG_DLX_CACHE_MAX_AGE", "AUBE_DLX_CACHE_MAX_AGE"]
 sources.npmrc = ["dlx-cache-max-age", "dlxCacheMaxAge"]
+sources.workspaceYaml = ["dlxCacheMaxAge"]
 examples = []
 
 [enableGlobalVirtualStore]
@@ -1442,6 +1472,7 @@ against.
 sources.cli = []
 sources.env = ["npm_config_strict_store_pkg_content_check", "NPM_CONFIG_STRICT_STORE_PKG_CONTENT_CHECK", "AUBE_STRICT_STORE_PKG_CONTENT_CHECK"]
 sources.npmrc = ["strict-store-pkg-content-check", "strictStorePkgContentCheck"]
+sources.workspaceYaml = ["strictStorePkgContentCheck"]
 managedPolicy = "trueWins"
 examples = [
     "echo 'strict-store-pkg-content-check=false' >> .npmrc",
@@ -1504,6 +1535,7 @@ standard `NO_PROXY` / `no_proxy` environment variables.
 sources.cli = []
 sources.env = ["npm_config_noproxy", "NPM_CONFIG_NOPROXY", "npm_config_no_proxy", "NPM_CONFIG_NO_PROXY", "AUBE_NO_PROXY", "no_proxy", "NO_PROXY"]
 sources.npmrc = ["noproxy", "noProxy", "no-proxy"]
+sources.workspaceYaml = ["noProxy", "noproxy"]
 examples = []
 # Consumed inside `aube_registry::config::NpmConfig::apply` via a
 # string-keyed match on the raw `.npmrc` entries for the registry
@@ -1524,8 +1556,10 @@ dropped at load time with a warning.
 sources.cli = []
 sources.env = ["npm_config_local_address", "NPM_CONFIG_LOCAL_ADDRESS", "AUBE_LOCAL_ADDRESS"]
 sources.npmrc = ["local-address", "localAddress"]
+sources.workspaceYaml = ["localAddress"]
 readBy.env = { file = "aube-registry/src/config/env.rs", code = '"local_address" => "local-address"' }
 readBy.npmrc = { file = "aube-registry/src/config/apply.rs", code = '"local-address" | "localAddress"' }
+readBy.workspaceYaml = { file = "aube-registry/src/config/load.rs", code = '"localAddress",' }
 examples = []
 npmShared = true
 
@@ -1542,8 +1576,10 @@ steady state bounded.
 sources.cli = []
 sources.env = ["npm_config_maxsockets", "NPM_CONFIG_MAXSOCKETS", "AUBE_MAXSOCKETS"]
 sources.npmrc = ["maxsockets"]
+sources.workspaceYaml = ["maxSockets", "maxsockets"]
 readBy.env = { file = "aube-registry/src/config/env.rs", code = '"maxsockets" => "maxsockets"' }
 readBy.npmrc = { file = "aube-registry/src/config/apply.rs", code = 'key == "maxsockets"' }
+readBy.workspaceYaml = { file = "aube-registry/src/config/load.rs", code = '"maxSockets",' }
 examples = []
 npmShared = true
 
@@ -1622,6 +1658,23 @@ examples = [
   "echo 'defaultLockfileFormat=pnpm' >> .npmrc && aube install",
 ]
 
+["lockfile.includeResolutionSettings"]
+description = "Record the settings that decide a resolution in the lockfile's header."
+type = "bool"
+default = "false"
+docs = """
+pnpm 12 then writes `autoDedupe`, `dedupeInjectedDeps`,
+`dedupePeerDependents` and `linkWorkspacePackages` into the `settings` of
+`pnpm-lock.yaml`, and refuses a frozen install when one of them has
+changed. aube writes the same four lines, and resolves again when the
+project's settings differ from them.
+"""
+sources.cli = []
+sources.env = ["npm_config_lockfile_include_resolution_settings", "NPM_CONFIG_LOCKFILE_INCLUDE_RESOLUTION_SETTINGS", "AUBE_LOCKFILE_INCLUDE_RESOLUTION_SETTINGS"]
+sources.npmrc = []
+sources.workspaceYaml = ["lockfile.includeResolutionSettings"]
+examples = []
+
 [lockfileDir]
 description = "Directory the lockfile is written to and read from."
 type = "path"
@@ -1644,6 +1697,21 @@ sources.env = ["npm_config_lockfile_dir", "NPM_CONFIG_LOCKFILE_DIR", "AUBE_LOCKF
 sources.npmrc = ["lockfile-dir", "lockfileDir"]
 sources.workspaceYaml = ["lockfileDir"]
 examples = ["aube install --lockfile-dir .."]
+
+[frozenLockfile]
+description = "Fail when the lockfile is missing or out of date, instead of updating it."
+type = "bool"
+default = "undefined"
+docs = """
+The setting form of `--frozen-lockfile`, with `false` for
+`--no-frozen-lockfile`. When unset, an install in CI fails on a lockfile
+that is out of date, and `preferFrozenLockfile` decides elsewhere.
+"""
+sources.cli = ["frozen-lockfile"]
+sources.env = ["npm_config_frozen_lockfile", "NPM_CONFIG_FROZEN_LOCKFILE", "AUBE_FROZEN_LOCKFILE"]
+sources.npmrc = ["frozen-lockfile"]
+sources.workspaceYaml = ["frozenLockfile"]
+examples = ["aube install --frozen-lockfile"]
 
 [preferFrozenLockfile]
 description = "Perform a headless install if the lockfile already satisfies `package.json`."
@@ -1803,8 +1871,7 @@ Trade-offs to know about before flipping the default:
   so a `false` install re-resolves more aggressively than a shared
   install would.
 - Workspace deps (`workspace:*`) still resolve correctly because
-  the resolver runs once over the whole workspace before lockfile
-  writes are split.
+  the resolver knows every project of the workspace.
 """
 sources.cli = []
 sources.env = ["npm_config_shared_workspace_lockfile", "NPM_CONFIG_SHARED_WORKSPACE_LOCKFILE", "AUBE_SHARED_WORKSPACE_LOCKFILE"]
@@ -1824,9 +1891,9 @@ parenthesized short hash `(<short-hash>)` — the first 32 chars of the
 SHA-256 of the suffix body — matching pnpm's `createPeerDepGraphHash`
 so lockfiles stay portable.
 
-Mutual-peer cycles in large graphs can otherwise grow suffixes
-unboundedly across fixed-point iterations of the resolver. The default
-of 1000 bytes is pnpm's default and rarely fires in practice.
+A package with many peers, each with peers of its own, can otherwise
+have a suffix longer than a file name may be. The default of 1000 bytes
+is pnpm's default and rarely fires in practice.
 """
 sources.cli = []
 sources.env = ["npm_config_peers_suffix_max_length", "NPM_CONFIG_PEERS_SUFFIX_MAX_LENGTH", "AUBE_PEERS_SUFFIX_MAX_LENGTH"]
@@ -1859,6 +1926,7 @@ regardless of which strategy produced it.
 sources.cli = []
 sources.env = ["npm_config_git_shallow_hosts", "NPM_CONFIG_GIT_SHALLOW_HOSTS", "AUBE_GIT_SHALLOW_HOSTS"]
 sources.npmrc = ["git-shallow-hosts", "gitShallowHosts"]
+sources.workspaceYaml = ["gitShallowHosts"]
 examples = []
 
 [networkConcurrency]
@@ -1903,6 +1971,7 @@ Backoff is governed by `fetchRetryFactor`, `fetchRetryMintimeout`,
 sources.cli = ["fetch-retries"]
 sources.env = ["npm_config_fetch_retries", "NPM_CONFIG_FETCH_RETRIES", "AUBE_FETCH_RETRIES"]
 sources.npmrc = ["fetch-retries", "fetchRetries"]
+sources.workspaceYaml = ["fetchRetries"]
 examples = ["aube install --fetch-retries=5"]
 npmShared = true
 
@@ -1919,6 +1988,7 @@ min=10000ms, max=60000ms), the sequence is 10s → 60s → 60s.
 sources.cli = ["fetch-retry-factor"]
 sources.env = ["npm_config_fetch_retry_factor", "NPM_CONFIG_FETCH_RETRY_FACTOR", "AUBE_FETCH_RETRY_FACTOR"]
 sources.npmrc = ["fetch-retry-factor", "fetchRetryFactor"]
+sources.workspaceYaml = ["fetchRetryFactor"]
 examples = []
 npmShared = true
 
@@ -1930,6 +2000,7 @@ docs = "Lower bound on the computed retry backoff. See `fetchRetryFactor`."
 sources.cli = ["fetch-retry-mintimeout"]
 sources.env = ["npm_config_fetch_retry_mintimeout", "NPM_CONFIG_FETCH_RETRY_MINTIMEOUT", "AUBE_FETCH_RETRY_MINTIMEOUT"]
 sources.npmrc = ["fetch-retry-mintimeout", "fetchRetryMintimeout"]
+sources.workspaceYaml = ["fetchRetryMintimeout"]
 examples = []
 npmShared = true
 
@@ -1941,6 +2012,7 @@ docs = "Upper bound on the computed retry backoff. See `fetchRetryFactor`."
 sources.cli = ["fetch-retry-maxtimeout"]
 sources.env = ["npm_config_fetch_retry_maxtimeout", "NPM_CONFIG_FETCH_RETRY_MAXTIMEOUT", "AUBE_FETCH_RETRY_MAXTIMEOUT"]
 sources.npmrc = ["fetch-retry-maxtimeout", "fetchRetryMaxtimeout"]
+sources.workspaceYaml = ["fetchRetryMaxtimeout"]
 examples = []
 npmShared = true
 
@@ -1957,6 +2029,7 @@ retriable (see `fetchRetries`). Default matches npm's 5 minutes.
 sources.cli = ["fetch-timeout"]
 sources.env = ["npm_config_fetch_timeout", "NPM_CONFIG_FETCH_TIMEOUT", "AUBE_FETCH_TIMEOUT"]
 sources.npmrc = ["fetch-timeout", "fetchTimeout"]
+sources.workspaceYaml = ["fetchTimeout"]
 examples = ["aube add lodash --fetch-timeout=60000"]
 npmShared = true
 
@@ -1999,6 +2072,7 @@ of scope: `fetchMinSpeedKiBps` is the tarball-side analogue.
 sources.cli = []
 sources.env = ["npm_config_fetch_warn_timeout_ms", "NPM_CONFIG_FETCH_WARN_TIMEOUT_MS", "AUBE_FETCH_WARN_TIMEOUT_MS"]
 sources.npmrc = ["fetchWarnTimeoutMs"]
+sources.workspaceYaml = ["fetchWarnTimeoutMs"]
 examples = []
 
 [fetchMinSpeedKiBps]
@@ -2012,6 +2086,7 @@ many KiB/s. Set to `0` to disable.
 sources.cli = []
 sources.env = ["npm_config_fetch_min_speed_ki_bps", "NPM_CONFIG_FETCH_MIN_SPEED_KI_BPS", "AUBE_FETCH_MIN_SPEED_KI_BPS"]
 sources.npmrc = ["fetchMinSpeedKiBps"]
+sources.workspaceYaml = ["fetchMinSpeedKiBps"]
 examples = []
 
 [packumentMaxBytes]
@@ -2082,14 +2157,11 @@ description = "Deduplicate packages that have peer dependencies."
 type = "bool"
 default = "true"
 docs = """
-When true (the default), aube collapses packages that landed at
-different peer-suffixed dep_paths but resolved every declared peer to
-the same copy into a single canonical variant, and collapses a
-variant missing peers another variant resolved into that variant.
-Ancestor dedupe happens inside the per-package DFS; this flag
-additionally controls the cross-subtree intersection pass that runs
-inside the fixed-point loop. Set to `false` to keep every distinct
-peer-suffixed variant (matching pnpm's opt-out).
+When true (the default), a copy of a package gives way to a larger
+one that has all its dependencies and resolved peers, so a package
+that misses an optional peer in one place uses the copy that has it
+from another. Set to `false` to keep every distinct peer-suffixed
+copy (matching pnpm's opt-out).
 """
 sources.cli = []
 sources.env = ["npm_config_dedupe_peer_dependents", "NPM_CONFIG_DEDUPE_PEER_DEPENDENTS", "AUBE_DEDUPE_PEER_DEPENDENTS"]
@@ -2098,20 +2170,67 @@ sources.workspaceYaml = ["dedupePeerDependents"]
 examples = []
 
 [dedupePeers]
-description = "Use version-only identifiers for peer suffixes in the lockfile."
+description = "Leave the peers of peers out of the peer suffixes in the lockfile."
 type = "bool"
 default = "false"
 docs = """
-When true, lockfile peer suffixes emit `(18.2.0)` instead of the
-default `(react@18.2.0)`. Applied as a post-pass over the resolved
-graph — the resolver's cycle detection still runs against the full
-`name@version` form, so mutual-peer cycles converge the same way
-either form.
+When true, a peer suffix names each peer without the peers that peer
+resolved itself: `(react-dom@18.2.0)(react@18.2.0)` instead of
+`(react-dom@18.2.0(react@18.2.0))(react@18.2.0)`. Copies of a package
+that differ in nothing else become one.
 """
 sources.cli = []
 sources.env = ["npm_config_dedupe_peers", "NPM_CONFIG_DEDUPE_PEERS", "AUBE_DEDUPE_PEERS"]
 sources.npmrc = ["dedupePeers"]
 sources.workspaceYaml = ["dedupePeers"]
+examples = []
+
+[autoDedupe]
+description = "Keep pnpm's record of this setting in the lockfile's header."
+type = "bool"
+default = "false"
+docs = """
+pnpm 12 can dedupe on every install. aube doesn't: `aube dedupe` does it
+on request. The value only goes into the lockfile, under
+`lockfile.includeResolutionSettings`.
+"""
+sources.cli = []
+sources.env = ["npm_config_auto_dedupe", "NPM_CONFIG_AUTO_DEDUPE", "AUBE_AUTO_DEDUPE"]
+sources.npmrc = []
+sources.workspaceYaml = ["autoDedupe"]
+examples = []
+
+[dedupeInjectedDeps]
+description = "Keep pnpm's record of this setting in the lockfile's header."
+type = "bool"
+default = "true"
+docs = """
+It decides which copies of workspace projects pnpm replaces with links.
+aube makes no copies. The value only goes into the lockfile, under
+`lockfile.includeResolutionSettings`.
+"""
+sources.cli = []
+sources.env = ["npm_config_dedupe_injected_deps", "NPM_CONFIG_DEDUPE_INJECTED_DEPS", "AUBE_DEDUPE_INJECTED_DEPS"]
+sources.npmrc = []
+sources.workspaceYaml = ["dedupeInjectedDeps"]
+examples = []
+
+[injectWorkspacePackages]
+description = "Keep pnpm's record of this setting in the lockfile's header."
+type = "bool"
+default = "false"
+docs = """
+pnpm gives a project a copy of another workspace project it depends on,
+where the two resolve their peers differently, and records the setting
+in the lockfile's header. aube always links workspace projects. It
+keeps the line when the lockfile holds no such copy, so that pnpm
+accepts the file, and otherwise drops it, so that pnpm adds its copies
+on the next install.
+"""
+sources.cli = []
+sources.env = ["npm_config_inject_workspace_packages", "NPM_CONFIG_INJECT_WORKSPACE_PACKAGES", "AUBE_INJECT_WORKSPACE_PACKAGES"]
+sources.npmrc = ["inject-workspace-packages", "injectWorkspacePackages"]
+sources.workspaceYaml = ["injectWorkspacePackages"]
 examples = []
 
 [strictPeerDependencies]
@@ -2268,10 +2387,11 @@ examples = []
 description = "Fail if a package is incompatible with the current Node version."
 type = "bool"
 default = "false"
-docs = "When on, an `engines.node` mismatch on the root project or any dependency fails the install. When off, mismatches are warnings only."
+docs = "When on, an `engines.node` mismatch on the root project or any required dependency fails the install. When off, mismatches are warnings only. An optional dependency that doesn't match is left out either way, as in npm and pnpm."
 sources.cli = []
 sources.env = ["npm_config_engine_strict", "NPM_CONFIG_ENGINE_STRICT", "AUBE_ENGINE_STRICT"]
 sources.npmrc = ["engine-strict", "engineStrict"]
+sources.workspaceYaml = ["engineStrict"]
 managedPolicy = "trueWins"
 examples = []
 npmShared = true
@@ -2401,7 +2521,7 @@ cache.
 sources.cli = ["side-effects-cache"]
 sources.env = ["npm_config_side_effects_cache", "NPM_CONFIG_SIDE_EFFECTS_CACHE", "AUBE_SIDE_EFFECTS_CACHE"]
 sources.npmrc = ["side-effects-cache", "sideEffectsCache"]
-sources.workspaceYaml = ["sideEffectsCache"]
+sources.workspaceYaml = ["sideEffectsCache", "sideEffectsCache.read"]
 examples = [
     "aube install --no-side-effects-cache",
     "echo 'side-effects-cache=false' >> .npmrc",
@@ -2414,10 +2534,13 @@ default = "false"
 docs = """
 When true, aube may restore allowlisted dependency build output from the
 side-effects cache but will not write new cache entries after scripts run.
+pnpm 12 also spells it `sideEffectsCache: { write: false }` in
+`pnpm-workspace.yaml`.
 """
 sources.cli = []
 sources.env = ["npm_config_side_effects_cache_readonly", "NPM_CONFIG_SIDE_EFFECTS_CACHE_READONLY", "AUBE_SIDE_EFFECTS_CACHE_READONLY"]
 sources.npmrc = ["sideEffectsCacheReadonly"]
+sources.workspaceYaml = ["sideEffectsCacheReadonly"]
 examples = []
 
 [jailBuilds]
@@ -2504,6 +2627,7 @@ script tooling expects. aube does not currently switch users itself.
 sources.cli = []
 sources.env = ["npm_config_unsafe_perm", "NPM_CONFIG_UNSAFE_PERM", "AUBE_UNSAFE_PERM"]
 sources.npmrc = ["unsafePerm"]
+sources.workspaceYaml = ["unsafePerm"]
 examples = []
 
 [nodeOptions]
@@ -2511,13 +2635,14 @@ description = "Options passed to Node.js via `NODE_OPTIONS`."
 type = "string"
 default = "null"
 docs = """
-When set in `.npmrc`, aube exports the value as `NODE_OPTIONS` for
+When set in `.npmrc` or `pnpm-workspace.yaml`, aube exports the value as `NODE_OPTIONS` for
 lifecycle scripts and `aube run` scripts. An existing `NODE_OPTIONS`
 environment variable is also honored through the same setting path.
 """
 sources.cli = []
 sources.env = ["npm_config_node_options", "NPM_CONFIG_NODE_OPTIONS", "AUBE_NODE_OPTIONS", "NODE_OPTIONS"]
 sources.npmrc = ["nodeOptions"]
+sources.workspaceYaml = ["nodeOptions"]
 examples = []
 npmShared = true
 
@@ -2534,6 +2659,7 @@ dependencies without installing, `error` fails, `false` skips the check, and
 sources.cli = []
 sources.env = ["npm_config_verify_deps_before_run", "NPM_CONFIG_VERIFY_DEPS_BEFORE_RUN", "AUBE_VERIFY_DEPS_BEFORE_RUN"]
 sources.npmrc = ["verifyDepsBeforeRun"]
+sources.workspaceYaml = ["verifyDepsBeforeRun"]
 examples = []
 
 [strictDepBuilds]
@@ -2634,7 +2760,7 @@ description = "Node.js version aube reports when evaluating `engines` checks."
 type = "string"
 default = "output of `node -v` with the leading `v` stripped"
 docs = """
-Paired with `engineStrict`. Set this in `.npmrc` to pin the Node version
+Paired with `engineStrict`. Set this to pin the Node version
 engines checks validate against, rather than probing `node --version`
 at install time.
 
@@ -2647,6 +2773,7 @@ resolved runtime unless `nodeVersion` overrides the reported version.
 sources.cli = []
 sources.env = ["npm_config_node_version", "NPM_CONFIG_NODE_VERSION", "AUBE_NODE_VERSION"]
 sources.npmrc = ["node-version", "nodeVersion"]
+sources.workspaceYaml = ["nodeVersion"]
 examples = []
 
 [nodeDownloadMirrors]
@@ -2741,21 +2868,20 @@ default = "false"
 docs = """
 The npm/pnpm-compatible `save-exact` knob: when set, `add` pins the saved
 specifier to the exact resolved version (empty save-prefix). Equivalent to the
-`--save-exact` flag, and overrides `save-prefix` when both are set. Read from
-`.npmrc` so an existing `save-exact=true` is honored on `add`.
+`--save-exact` flag, and overrides `save-prefix` when both are set.
 """
 sources.cli = []
 sources.env = ["npm_config_save_exact", "NPM_CONFIG_SAVE_EXACT", "AUBE_SAVE_EXACT"]
 sources.npmrc = ["save-exact", "saveExact"]
-sources.workspaceYaml = []
+sources.workspaceYaml = ["saveExact"]
 examples = []
 
 [linkWorkspacePackages]
-description = "Resolve `aube add <name>` against local workspace siblings before falling back to the registry."
+description = "Link workspace siblings to plain version ranges, and to `aube add <name>`."
 type = '"false" | "true" | "deep"'
 default = "\"false\""
-# Unset, an install links a project to a plain range that its version meets. An
-# explicit `false` has to be told from that.
+# Unset, an install follows the project's package manager, so it has to tell
+# that from an explicit `false`.
 explicitAccessor = true
 docs = """
 When `true` or `"deep"`, `aube add <name>` checks the workspace for
@@ -2768,11 +2894,19 @@ sibling's version must satisfy it — otherwise the spec falls through
 to the registry path so an incompatible local copy isn't silently
 linked.
 
-Off by default to match pnpm 8+ — opt in via `pnpm-workspace.yaml`
-when you want every `aube add` to prefer the local copy of a sibling.
-aube's resolver already prefers workspace siblings on bare semver
-ranges at install time, including transitives, so pnpm's `"deep"`
-mode is accepted as an alias for the add-time manifest behavior.
+`aube add` prefers the registry's copy unless this is on. Set it in
+`pnpm-workspace.yaml` when you want every `aube add` to take the sibling.
+
+An install links the sibling a project's plain range (`^1.2.0`) meets when
+this is on. With `false` it takes the registry's copy, so that only
+`workspace:` links. Unset, a pnpm project installs the registry's copy, as
+pnpm 9 and later do, and every other project links the sibling, as npm,
+Yarn 1, Bun and pnpm 8 do.
+With `"deep"`, the dependencies of installed packages link siblings too.
+
+In a pnpm project the registry is asked as well, and a newer version there
+wins over the sibling, unless `preferWorkspacePackages` is on. Every other
+project links the sibling that meets the range.
 """
 sources.cli = []
 sources.env = [
@@ -2782,6 +2916,25 @@ sources.env = [
 ]
 sources.npmrc = ["link-workspace-packages", "linkWorkspacePackages"]
 sources.workspaceYaml = ["linkWorkspacePackages"]
+examples = []
+
+[preferWorkspacePackages]
+description = "Link a workspace sibling even when the registry has a newer version."
+type = "bool"
+default = "false"
+docs = """
+In a pnpm project where `linkWorkspacePackages` is on, a plain range gets the
+newer of the sibling and the registry's version. With this on, it gets the
+sibling whenever that meets the range. Every other project does so already.
+"""
+sources.cli = []
+sources.env = [
+    "npm_config_prefer_workspace_packages",
+    "NPM_CONFIG_PREFER_WORKSPACE_PACKAGES",
+    "AUBE_PREFER_WORKSPACE_PACKAGES",
+]
+sources.npmrc = ["prefer-workspace-packages", "preferWorkspacePackages"]
+sources.workspaceYaml = ["preferWorkspacePackages"]
 examples = []
 
 [saveTypes]
@@ -2833,10 +2986,11 @@ examples = []
 description = "Default dist-tag used by `aube add` without a version."
 type = "string"
 default = "\"latest\""
-docs = "Resolved from `.npmrc`. Used by `aube add` when no version or dist-tag is specified."
+docs = "Used by `aube add` when no version or dist-tag is specified."
 sources.cli = []
 sources.env = ["npm_config_tag", "NPM_CONFIG_TAG", "AUBE_TAG"]
 sources.npmrc = ["tag"]
+sources.workspaceYaml = ["tag"]
 examples = []
 npmShared = true
 
@@ -2931,7 +3085,7 @@ its own name to; this setting takes a complete path instead, so
 The global virtual store (`<cacheDir>/virtual-store/`) and cached
 packument metadata (`<cacheDir>/packuments-v1/`,
 `<cacheDir>/packuments-full-v1/`, and the `trustPolicy` trust histories
-in `<cacheDir>/trust-history-v1/`) live under this directory. The
+in `<cacheDir>/trust-history-v2/`) live under this directory. The
 content-addressable store is *not* here — it is `storeDir`, which
 defaults under `$XDG_DATA_HOME` instead. A few smaller caches (the OSV
 advisory mirror, the bootstrapped `node-gyp`, git clones, and the
@@ -2951,6 +3105,7 @@ the metadata caches where they are.
 sources.cli = []
 sources.env = ["npm_config_cache_dir", "NPM_CONFIG_CACHE_DIR", "AUBE_CACHE_DIR"]
 sources.npmrc = ["cache-dir", "cacheDir"]
+sources.workspaceYaml = ["cacheDir"]
 examples = [
     "AUBE_CACHE_DIR=/mnt/dev/cache/aube AUBE_STORE_DIR=/mnt/dev/stores/aube aube install",
 ]
@@ -3025,6 +3180,7 @@ symlinks require Developer Mode / admin rights.
 sources.cli = []
 sources.env = ["npm_config_prefer_symlinked_executables", "NPM_CONFIG_PREFER_SYMLINKED_EXECUTABLES", "AUBE_PREFER_SYMLINKED_EXECUTABLES"]
 sources.npmrc = ["preferSymlinkedExecutables"]
+sources.workspaceYaml = ["preferSymlinkedExecutables"]
 examples = []
 
 [ignoreCompatibilityDb]
@@ -3039,6 +3195,7 @@ still apply.
 sources.cli = []
 sources.env = ["npm_config_ignore_compatibility_db", "NPM_CONFIG_IGNORE_COMPATIBILITY_DB", "AUBE_IGNORE_COMPATIBILITY_DB"]
 sources.npmrc = ["ignoreCompatibilityDb"]
+sources.workspaceYaml = ["ignoreCompatibilityDb"]
 examples = []
 
 [resolutionMode]
@@ -3056,6 +3213,7 @@ version.
 sources.cli = ["resolution-mode"]
 sources.env = ["npm_config_resolution_mode", "NPM_CONFIG_RESOLUTION_MODE", "AUBE_RESOLUTION_MODE"]
 sources.npmrc = ["resolution-mode", "resolutionMode"]
+sources.workspaceYaml = ["resolutionMode"]
 examples = []
 
 [registrySupportsTimeField]
@@ -3130,6 +3288,7 @@ honor this setting.
 sources.cli = []
 sources.env = ["npm_config_extend_node_path", "NPM_CONFIG_EXTEND_NODE_PATH", "AUBE_EXTEND_NODE_PATH"]
 sources.npmrc = ["extendNodePath"]
+sources.workspaceYaml = ["extendNodePath"]
 examples = []
 
 [deployAllFiles]
@@ -3194,16 +3353,18 @@ sources.npmrc = ["optimisticRepeatInstall"]
 examples = []
 
 [requiredScripts]
-description = "Scripts that must be present in every workspace project."
+description = "Scripts a recursive run may start only when every selected project has them."
 type = "list<string>"
 default = "undefined"
 docs = """
-During install, aube verifies that the root package and every discovered
-workspace package define each required script in `package.json`.
+`aube run -r build` with `build` listed here fails before any script starts
+when a selected project has no `build` script, and names each such project. A
+script that isn't listed is skipped where it is missing.
 """
 sources.cli = []
 sources.env = ["npm_config_required_scripts", "NPM_CONFIG_REQUIRED_SCRIPTS", "AUBE_REQUIRED_SCRIPTS"]
 sources.npmrc = ["requiredScripts"]
+sources.workspaceYaml = ["requiredScripts"]
 examples = []
 
 [enablePrePostScripts]
@@ -3230,6 +3391,7 @@ scripts. On Unix, aube invokes the configured shell with `-c`.
 sources.cli = []
 sources.env = ["npm_config_script_shell", "NPM_CONFIG_SCRIPT_SHELL", "AUBE_SCRIPT_SHELL"]
 sources.npmrc = ["scriptShell"]
+sources.workspaceYaml = ["scriptShell"]
 examples = []
 
 [shellEmulator]
@@ -3244,6 +3406,7 @@ scripts when the setting is enabled.
 sources.cli = []
 sources.env = ["npm_config_shell_emulator", "NPM_CONFIG_SHELL_EMULATOR", "AUBE_SHELL_EMULATOR"]
 sources.npmrc = ["shellEmulator"]
+sources.workspaceYaml = ["shellEmulator"]
 examples = []
 
 [catalogMode]

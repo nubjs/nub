@@ -399,9 +399,7 @@ export function getPackageType(dir) {
   for (;;) {
     const pkgPath = join(current, "package.json");
     if (fileExists(pkgPath)) {
-      // Keep the runtime package-type read aligned with the Rust tsconfig reader:
-      // Windows editors and PowerShell may prefix valid JSON with one UTF-8 BOM.
-      try { type = JSON.parse(readFileSync(pkgPath, "utf8").replace(/^\uFEFF/, "")).type; } catch {}
+      type = readPackageJson(current)?.type;
       // Watch this package.json (a `type`/script edit should restart) and the
       // `.env*` files alongside it (the package root is where they live).
       _reportDep?.(pkgPath);
@@ -907,8 +905,10 @@ export function requireLoadsEsModule(file) {
   return format === "module" || format === "wasm";
 }
 
+// Some Windows editors and PowerShell start the file with a byte order mark, which
+// Node reads past and `JSON.parse` refuses.
 function readPackageJson(dir) {
-  try { return JSON.parse(readFileSync(join(dir, "package.json"), "utf8")); } catch { return null; }
+  try { return JSON.parse(readFileSync(join(dir, "package.json"), "utf8").replace(/^\uFEFF/, "")); } catch { return null; }
 }
 
 // The directory of the package.json Node's package scope lookup finds for `dir`.
@@ -1285,14 +1285,7 @@ function nodePackageType(dir) {
   for (let current = dir; ; ) {
     const name = current.slice(Math.max(current.lastIndexOf("/"), current.lastIndexOf("\\")) + 1);
     if (name === "node_modules") return undefined;
-    const pkgPath = join(current, "package.json");
-    if (fileExists(pkgPath)) {
-      try {
-        return JSON.parse(readFileSync(pkgPath, "utf8").replace(/^\uFEFF/, "")).type;
-      } catch {
-        return undefined;
-      }
-    }
+    if (fileExists(join(current, "package.json"))) return readPackageJson(current)?.type;
     const parent = dirname(current);
     if (parent === current) return undefined;
     current = parent;
@@ -1597,12 +1590,9 @@ function esModuleInteropFor(tsconfig) {
   let interop = true;
   let dir = tsconfig.path ? dirname(tsconfig.path) : null;
   while (dir) {
-    const manifest = join(dir, "node_modules", "typescript", "package.json");
-    if (fileExists(manifest)) {
-      try {
-        const major = Number.parseInt(JSON.parse(readFileSync(manifest, "utf8")).version, 10);
-        if (major < 6) interop = false;
-      } catch {}
+    const typescript = join(dir, "node_modules", "typescript");
+    if (fileExists(join(typescript, "package.json"))) {
+      if (Number.parseInt(readPackageJson(typescript)?.version, 10) < 6) interop = false;
       break;
     }
     const parent = dirname(dir);

@@ -35,8 +35,8 @@ pub struct InstallArgs {
     /// Force reinstall, ignoring lockfile/state freshness.
     ///
     /// Bypasses the `node_modules/.aube-state` freshness check and
-    /// re-resolves the lockfile even when nothing has drifted. Mirrors
-    /// pnpm's `install --force`.
+    /// resolves again even when nothing has drifted, keeping the versions
+    /// the lockfile has. Mirrors pnpm's `install --force`.
     #[usage(long)]
     pub force: bool,
     /// Add a global pnpmfile that runs before the local one.
@@ -249,27 +249,29 @@ impl InstallArgs {
     }
 
     /// Resolve this CLI arg set into a full `InstallOptions`,
-    /// consulting the workspace config for `preferFrozenLockfile`
-    /// when no CLI flag forces it. Takes a pre-built `cli_flags` bag
-    /// so the caller can reuse a single `to_cli_flag_bag` call for
-    /// both the early `ResolveCtx` (used to read
-    /// `preferFrozenLockfile`) and the `InstallOptions.cli_flags`
-    /// field that threads the same values into `install::run`.
+    /// taking the mode the settings have `configured`
+    /// ([`FrozenOverride::configured`]) when no CLI flag forces it. Takes
+    /// a pre-built `cli_flags` bag so the caller can reuse a single
+    /// `to_cli_flag_bag` call for both the early `ResolveCtx` (used to
+    /// read those settings) and the `InstallOptions.cli_flags` field
+    /// that threads the same values into `install::run`.
     pub fn into_options(
         self,
         global: Option<FrozenOverride>,
-        yaml_prefer_frozen: Option<bool>,
+        configured: Option<FrozenOverride>,
         cli_flags: Vec<(String, String)>,
         env_snapshot: Vec<(String, String)>,
     ) -> InstallOptions {
         let force = self.force;
+        let chosen = FrozenOverride::chosen(global, configured);
+        let frozen = chosen == Some(FrozenOverride::Frozen);
         let mode = if self.fix_lockfile {
             FrozenMode::Fix
-        } else if force && global.is_none() {
+        } else if force && global.is_none() && !frozen {
             // `--force` without an explicit frozen mode re-resolves.
             FrozenMode::No
         } else {
-            FrozenMode::from_override(global, yaml_prefer_frozen, self.lockfile_only)
+            FrozenMode::from_override(chosen, self.lockfile_only)
         };
         let network_mode = if self.offline {
             aube_registry::NetworkMode::Offline
@@ -278,10 +280,10 @@ impl InstallArgs {
         } else {
             aube_registry::NetworkMode::Online
         };
-        // pnpm parity: explicit `--frozen-lockfile` errors on a missing
+        // pnpm parity: `--frozen-lockfile` and its setting error on a missing
         // lockfile (ERR_PNPM_NO_LOCKFILE), but the auto-CI default does
         // not — CI without a lockfile just does a regular resolve + write.
-        let strict_no_lockfile = matches!(global, Some(FrozenOverride::Frozen));
+        let strict_no_lockfile = mode == FrozenMode::Frozen && frozen;
         InstallOptions {
             project_dir: None,
             register_in_store: true,
@@ -290,6 +292,7 @@ impl InstallArgs {
             ignore_pnpmfile: self.ignore_pnpmfile,
             pnpmfile: self.pnpmfile,
             global_pnpmfile: self.global_pnpmfile,
+            picks: Default::default(),
             pre_resolution_hook_already_ran: false,
             root_preinstall_already_ran: false,
             dry_run: self.dry_run,
@@ -300,6 +303,7 @@ impl InstallArgs {
             network_mode,
             minimum_release_age_override: None,
             revalidate_release_policy: false,
+            locked_versions_checked: false,
             strict_no_lockfile,
             force,
             cli_flags,
@@ -392,6 +396,10 @@ pub struct InstallOptions {
     /// *before* the local one, so org-wide rules can be layered under
     /// per-project hooks.
     pub global_pnpmfile: Option<std::path::PathBuf>,
+    /// What `add` picked for each direct dependency it saved, by importer path and
+    /// name. The range it saved may admit others.
+    pub picks:
+        std::collections::BTreeMap<String, std::collections::BTreeMap<String, aube_resolver::Pick>>,
     /// Set by a command that already ran `preResolution` itself and is
     /// now chaining an install to materialize what it resolved — today
     /// only `aube update`. pnpm fires the hook once per install
@@ -438,6 +446,9 @@ pub struct InstallOptions {
     /// leaving unchanged warm installs and explicit frozen installs untouched.
     /// Default `false` preserves standalone aube behavior; embedders opt in.
     pub revalidate_release_policy: bool,
+    /// The command has checked the age of every version that its change leaves
+    /// in the lockfile, so this install doesn't.
+    pub locked_versions_checked: bool,
     /// Error out if no lockfile is present. Matches pnpm's
     /// `ERR_PNPM_NO_LOCKFILE`: set by an explicit `--frozen-lockfile`
     /// flag and by `aube ci` / `aube clean-install`. The auto-CI
@@ -605,6 +616,7 @@ impl InstallOptions {
             ignore_pnpmfile: None,
             pnpmfile: None,
             global_pnpmfile: None,
+            picks: Default::default(),
             pre_resolution_hook_already_ran: false,
             root_preinstall_already_ran: false,
             dry_run: false,
@@ -614,6 +626,7 @@ impl InstallOptions {
             network_mode: aube_registry::NetworkMode::Online,
             minimum_release_age_override: None,
             revalidate_release_policy: false,
+            locked_versions_checked: false,
             strict_no_lockfile: false,
             force: false,
             cli_flags: Vec::new(),

@@ -170,7 +170,7 @@ fn consider_vite(
 /// serde_json round-trip; the field is a plain quoted string in every published
 /// vite manifest.
 fn read_vite_version(pkg_dir: &Path) -> Option<String> {
-    let raw = std::fs::read_to_string(pkg_dir.join("package.json")).ok()?;
+    let raw = nub_core::package_json::read(pkg_dir.join("package.json")).ok()?;
     let key = raw.find("\"version\"")?;
     let after = &raw[key + "\"version\"".len()..];
     let colon = after.find(':')?;
@@ -187,10 +187,8 @@ fn read_vite_version(pkg_dir: &Path) -> Option<String> {
 /// Vite (which loads its store copy) would be wasted dedup. Best-effort — an
 /// unreadable/absent manifest ⇒ `false`.
 pub(crate) fn manifest_declares_vite(root: &Path) -> bool {
-    let Ok(raw) = std::fs::read_to_string(root.join("package.json")) else {
-        return false;
-    };
-    let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) else {
+    let Ok(json) = nub_core::package_json::load::<serde_json::Value>(root.join("package.json"))
+    else {
         return false;
     };
     ["dependencies", "devDependencies", "optionalDependencies"]

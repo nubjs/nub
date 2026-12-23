@@ -31,8 +31,7 @@ fn main() {
 }
 
 fn read_name(root: &Path) -> Option<String> {
-    let raw = std::fs::read(root.join("package.json")).ok()?;
-    let v: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+    let v: serde_json::Value = nub_package_json::load(root.join("package.json")).ok()?;
     v.get("name").and_then(|n| n.as_str()).map(str::to_string)
 }
 

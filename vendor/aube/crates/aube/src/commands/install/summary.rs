@@ -140,8 +140,7 @@ fn displayed_version(
         .join("node_modules")
         .join(&dep.name)
         .join("package.json");
-    let manifest: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(manifest).ok()?).ok()?;
+    let manifest: serde_json::Value = aube_util::package_json::load(manifest).ok()?;
     Some(manifest.get("version")?.as_str()?.to_string())
 }
 

@@ -34,6 +34,24 @@ pub fn is_registry_npmrc_key(key: &str) -> bool {
         )
 }
 
+/// What `heir` gets for one of the `.npmrc` entries of the project at `root`, or `None`
+/// for an entry it does not inherit. A relative certificate path is resolved against
+/// `root`, where the project's own install would look for it.
+pub fn inherited_npmrc_value(
+    heir: aube_settings::Heir,
+    key: &str,
+    value: String,
+    root: &std::path::Path,
+) -> Option<String> {
+    let base = aube_settings::npmrc_base_key(key);
+    let inherited = is_registry_npmrc_key(base) || heir.takes_npmrc_key(base);
+    let field = base.rsplit(':').next().unwrap_or(base);
+    inherited.then(|| match field {
+        "cafile" | "caFile" => root.join(&value).to_string_lossy().into_owned(),
+        _ => value,
+    })
+}
+
 impl NpmConfig {
     /// Register default scope→registry mappings that aube ships with
     /// out of the box. Currently only `@jsr` → <https://npm.jsr.io/>,
@@ -101,12 +119,15 @@ impl NpmConfig {
 
     /// Get the registry URL for a given package name.
     pub fn registry_for(&self, package_name: &str) -> &str {
-        if let Some(scope) = package_scope(package_name)
-            && let Some(url) = self.scoped_registries.get(&scope.to_lowercase())
-        {
-            return url;
-        }
-        &self.registry
+        package_scope(package_name)
+            .and_then(|scope| self.scoped_registry(scope))
+            .unwrap_or(&self.registry)
+    }
+
+    /// The registry that is configured for `scope`, which starts with its `@`.
+    pub fn scoped_registry(&self, scope: &str) -> Option<&str> {
+        let url = self.scoped_registries.get(&scope.to_lowercase())?;
+        Some(url)
     }
 
     /// True when `package_name` resolves through the public
@@ -398,7 +419,7 @@ impl NpmConfig {
                 if !source.is_trusted_for_subprocess_settings() {
                     tracing::warn!(
                         code = aube_codes::warnings::WARN_AUBE_UNTRUSTED_PROXY,
-                        "ignoring {key} from untrusted source {source:?}: committed `.npmrc` cannot set registry proxies"
+                        "ignoring {key} from untrusted source {source:?}: a committed file cannot set registry proxies"
                     );
                 } else {
                     match key.as_str() {
@@ -431,7 +452,7 @@ impl NpmConfig {
                     if !b && !source.is_trusted_for_subprocess_settings() {
                         tracing::warn!(
                             code = aube_codes::warnings::WARN_AUBE_UNTRUSTED_STRICT_SSL_DISABLE,
-                            "ignoring strict-ssl=false: {source:?} source is not trusted (committed `.npmrc` cannot disable TLS validation)"
+                            "ignoring strict-ssl=false: {source:?} source is not trusted (a committed file cannot disable TLS validation)"
                         );
                     } else {
                         self.strict_ssl = b;
@@ -742,8 +763,10 @@ struct SourceRegistries {
     user: String,
     user_synthetic: String,
     pnpm_auth: String,
+    pnpm_config_yaml: String,
     project: String,
     project_synthetic: String,
+    workspace_yaml: String,
     npmrc_auth_file: String,
     env: String,
 }
@@ -757,8 +780,10 @@ impl Default for SourceRegistries {
             user: default(),
             user_synthetic: default(),
             pnpm_auth: default(),
+            pnpm_config_yaml: default(),
             project: default(),
             project_synthetic: default(),
+            workspace_yaml: default(),
             npmrc_auth_file: default(),
             env: default(),
         }
@@ -773,8 +798,10 @@ impl SourceRegistries {
             NpmrcSource::User => &self.user,
             NpmrcSource::UserSynthetic => &self.user_synthetic,
             NpmrcSource::PnpmAuth => &self.pnpm_auth,
+            NpmrcSource::PnpmConfigYaml => &self.pnpm_config_yaml,
             NpmrcSource::Project => &self.project,
             NpmrcSource::ProjectSynthetic => &self.project_synthetic,
+            NpmrcSource::WorkspaceYaml => &self.workspace_yaml,
             NpmrcSource::UserNpmrcAuthFile | NpmrcSource::ProjectNpmrcAuthFile => {
                 &self.npmrc_auth_file
             }
@@ -789,8 +816,10 @@ impl SourceRegistries {
             NpmrcSource::User => &mut self.user,
             NpmrcSource::UserSynthetic => &mut self.user_synthetic,
             NpmrcSource::PnpmAuth => &mut self.pnpm_auth,
+            NpmrcSource::PnpmConfigYaml => &mut self.pnpm_config_yaml,
             NpmrcSource::Project => &mut self.project,
             NpmrcSource::ProjectSynthetic => &mut self.project_synthetic,
+            NpmrcSource::WorkspaceYaml => &mut self.workspace_yaml,
             NpmrcSource::UserNpmrcAuthFile | NpmrcSource::ProjectNpmrcAuthFile => {
                 &mut self.npmrc_auth_file
             }

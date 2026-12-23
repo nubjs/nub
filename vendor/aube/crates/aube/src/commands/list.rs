@@ -473,9 +473,8 @@ fn run_global(args: &ListArgs) -> miette::Result<()> {
             let manifest = super::project_modules_dir(&pkg.install_dir)
                 .join(alias)
                 .join("package.json");
-            let version = std::fs::read_to_string(&manifest)
+            let version = aube_util::package_json::load::<serde_json::Value>(&manifest)
                 .ok()
-                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
                 .and_then(|v| {
                     v.get("version")
                         .and_then(|x| x.as_str())
@@ -696,7 +695,7 @@ fn group_roots<'g>(
         .map(|v| v.as_slice())
         .unwrap_or(&[])
     {
-        if !filter.keeps(dep.dep_type) {
+        if !filter.keeps(graph, importer, dep) {
             continue;
         }
         if !search.shows(&dep.name, &dep.dep_path, 0, &mut BTreeSet::new()) {
@@ -885,7 +884,7 @@ fn edge_label(graph: &LockfileGraph, dep_path: &str, tail: &str) -> String {
         .get_package(dep_path)
         .and_then(|pkg| pkg.local_source.as_ref())
         .map(LocalSource::pnpm_specifier)
-        .unwrap_or_else(|| tail.to_string())
+        .unwrap_or_else(|| aube_lockfile::locked_key(tail).to_string())
 }
 
 fn graph_needs_terminal_sanitization(graph: &LockfileGraph) -> bool {
@@ -1121,6 +1120,7 @@ fn render_parseable_for_importer(
     }
 
     for (dep_path, pkg) in &out {
+        let dep_path = aube_lockfile::locked_key(dep_path);
         println!("{dep_path}\t{}\t{}", pkg.name, pkg.version);
     }
     Ok(())

@@ -118,10 +118,9 @@ pub(crate) fn range_compatible(
     catalog_parsed.satisfies_node(&version)
 }
 
-/// Remove catalog entries from the workspace yaml that the freshly
-/// resolved graph didn't reference. Returns the list of `(catalog,
-/// package)` pairs that were dropped so the caller can surface a
-/// one-line summary.
+/// Remove the catalog entries of the workspace yaml that `is_used` turns
+/// down. Returns the list of `(catalog, package)` pairs that were dropped
+/// so the caller can surface a one-line summary.
 ///
 /// Goes through `aube_manifest::workspace::edit_workspace_yaml`, which
 /// no-ops the rewrite when the closure produces no structural change —
@@ -131,16 +130,12 @@ pub(crate) fn range_compatible(
 pub(crate) fn prune_unused_catalog_entries(
     workspace_path: &Path,
     declared: &BTreeMap<String, BTreeMap<String, String>>,
-    used: &BTreeMap<String, BTreeMap<String, aube_lockfile::CatalogEntry>>,
+    is_used: impl Fn(&str, &str) -> bool,
 ) -> miette::Result<Vec<(String, String)>> {
     let mut unused: Vec<(String, String)> = Vec::new();
     for (cat_name, entries) in declared {
         for pkg in entries.keys() {
-            let is_used = used
-                .get(cat_name)
-                .map(|u| u.contains_key(pkg))
-                .unwrap_or(false);
-            if !is_used {
+            if !is_used(cat_name, pkg) {
                 unused.push((cat_name.clone(), pkg.clone()));
             }
         }
@@ -388,9 +383,20 @@ pub(crate) fn resolve_catalog_write_target(cwd: &Path) -> miette::Result<Catalog
     // that YAML from every read, so a catalog written there is invisible
     // and must live in `workspaces.catalog` in package.json.
     if aube_util::engine_context().read_branded_pnpm_config {
-        let yaml_root = crate::dirs::find_workspace_yaml_root(cwd)
-            .or_else(|| crate::dirs::find_workspace_root(cwd))
-            .unwrap_or_else(|| cwd.to_path_buf());
+        let own = crate::dirs::find_workspace_yaml_root(cwd)
+            .or_else(|| crate::dirs::find_workspace_root(cwd));
+        if own.is_none()
+            && let Some(workspace) = aube_manifest::workspace::enclosing_workspace(cwd)
+        {
+            return Err(miette::miette!(
+                "cannot save to a catalog: {} is not one of the projects of the workspace at {}\n\
+                 help: list it there. A workspace yaml of its own would hold the catalog, but the \
+                 registry, release-age and build settings of that workspace would no longer apply here",
+                cwd.display(),
+                workspace.display()
+            ));
+        }
+        let yaml_root = own.unwrap_or_else(|| cwd.to_path_buf());
         return Ok(CatalogWriteTarget::WorkspaceYaml(
             aube_manifest::workspace::workspace_yaml_target(&yaml_root),
         ));
@@ -734,6 +740,10 @@ mod tests {
         assert!(matches!(r, CatalogRewrite::Manual));
     }
 
+    fn only_is_odd(catalog: &str, name: &str) -> bool {
+        (catalog, name) == ("default", "is-odd")
+    }
+
     #[test]
     fn prune_drops_unused_default_entry() {
         let dir = tempfile::tempdir().unwrap();
@@ -753,17 +763,7 @@ mod tests {
         evens.insert("is-even".to_string(), "^1.0.0".to_string());
         declared.insert("evens".to_string(), evens);
 
-        let mut used: BTreeMap<String, BTreeMap<String, aube_lockfile::CatalogEntry>> =
-            BTreeMap::new();
-        used.entry("default".to_string()).or_default().insert(
-            "is-odd".to_string(),
-            aube_lockfile::CatalogEntry {
-                specifier: "^3.0.1".into(),
-                version: "3.0.1".into(),
-            },
-        );
-
-        let dropped = prune_unused_catalog_entries(&path, &declared, &used).unwrap();
+        let dropped = prune_unused_catalog_entries(&path, &declared, only_is_odd).unwrap();
         assert_eq!(
             dropped,
             vec![
@@ -813,17 +813,7 @@ catalog:
         default.insert("is-even".to_string(), "^1.0.0".to_string());
         declared.insert("default".to_string(), default);
 
-        let mut used: BTreeMap<String, BTreeMap<String, aube_lockfile::CatalogEntry>> =
-            BTreeMap::new();
-        used.entry("default".to_string()).or_default().insert(
-            "is-odd".to_string(),
-            aube_lockfile::CatalogEntry {
-                specifier: "^3.0.1".into(),
-                version: "3.0.1".into(),
-            },
-        );
-
-        prune_unused_catalog_entries(&path, &declared, &used).unwrap();
+        prune_unused_catalog_entries(&path, &declared, only_is_odd).unwrap();
         let written = std::fs::read_to_string(&path).unwrap();
         assert!(
             written.contains("# default catalog for the monorepo"),
@@ -855,17 +845,7 @@ catalog:
         default.insert("is-odd".to_string(), "^3.0.1".to_string());
         declared.insert("default".to_string(), default);
 
-        let mut used: BTreeMap<String, BTreeMap<String, aube_lockfile::CatalogEntry>> =
-            BTreeMap::new();
-        used.entry("default".to_string()).or_default().insert(
-            "is-odd".to_string(),
-            aube_lockfile::CatalogEntry {
-                specifier: "^3.0.1".into(),
-                version: "3.0.1".into(),
-            },
-        );
-
-        let dropped = prune_unused_catalog_entries(&path, &declared, &used).unwrap();
+        let dropped = prune_unused_catalog_entries(&path, &declared, only_is_odd).unwrap();
         assert!(dropped.is_empty());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
     }

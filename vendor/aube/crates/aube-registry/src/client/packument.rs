@@ -44,7 +44,7 @@ impl RegistryClient {
         let Some(cached) = read_cached_packument(&cache_path) else {
             return CachedPackumentLookup::default();
         };
-        if self.trust_cached_packument(cached.fetched_at, cached.max_age_secs) {
+        if self.trust_cached_packument(name, cached.fetched_at, cached.max_age_secs) {
             return CachedPackumentLookup {
                 packument: Some(cached.packument),
                 stale: false,
@@ -67,7 +67,7 @@ impl RegistryClient {
         let Some(cache_path) = packument_full_cache_path(cache_dir, name, &registry_url) else {
             return CachedPackumentLookup::default();
         };
-        read_cached_full_packument_typed_lookup(&cache_path, self.force_cache())
+        read_cached_full_packument_typed_lookup(&cache_path, self.force_cache(name))
     }
 
     pub fn seed_packument_cache(
@@ -169,7 +169,7 @@ impl RegistryClient {
 
         // --prefer-offline / --offline: trust any cached copy regardless of age.
         // --offline additionally forbids falling back to the network on a miss.
-        let force_cache = self.force_cache();
+        let force_cache = self.force_cache(name);
         if let Some(c) = cached.as_ref()
             && (force_cache || cached_is_fresh(c.fetched_at, c.max_age_secs))
         {
@@ -358,7 +358,7 @@ impl RegistryClient {
         let registry_url = self.registry_url_for(name);
         let cache_path = packument_full_cache_path(cache_dir, name, &registry_url)
             .ok_or_else(|| Error::InvalidName(name.to_string()))?;
-        let force_cache = self.force_cache();
+        let force_cache = self.force_cache(name);
         if let Some(packument) = read_cached_full_packument_typed(&cache_path, force_cache) {
             return Ok(packument);
         }
@@ -405,8 +405,20 @@ impl RegistryClient {
         }
     }
 
+    /// The trust history of `name` cached in `cache_dir`, however old it is.
+    pub fn cached_trust_history(
+        &self,
+        name: &str,
+        cache_dir: &Path,
+    ) -> Option<crate::PackumentTrustHistory> {
+        let registry_url = self.registry_url_for(name);
+        let path = packument_full_cache_path(cache_dir, name, &registry_url)?;
+        Some(read_cached_trust_history(&path)?.history)
+    }
+
     /// Fetch the compact trust history (`time` map plus per-version trust
-    /// evidence) for a package, backed by its own small on-disk cache.
+    /// evidence) for a package, backed by its own small on-disk cache. A fresh
+    /// cached one answers only if it lists all of `versions`.
     ///
     /// The lockfile trust-policy validator calls this once per package
     /// *name* in the locked graph. It hits the same full-packument
@@ -420,16 +432,21 @@ impl RegistryClient {
         &self,
         name: &str,
         cache_dir: &Path,
+        versions: &[String],
     ) -> Result<crate::PackumentTrustHistory, Error> {
-        let cache_registry_url = self.config.registry_for(name).to_string();
+        let cache_registry_url = self.registry_url_for(name);
         // Same per-origin/name file layout as the packument caches;
-        // only the cache root differs (`trust-history-v1/`).
+        // only the cache root differs (`trust-history-v2/`).
         let cache_path = packument_full_cache_path(cache_dir, name, &cache_registry_url)
             .ok_or_else(|| Error::InvalidName(name.to_string()))?;
-        let force_cache = self.force_cache();
+        let force_cache = self.force_cache(name);
         let cached = read_cached_trust_history(&cache_path);
+        let lists_all = |c: &CachedTrustHistory| {
+            let mut all = versions.iter();
+            all.all(|version| c.history.versions.contains_key(version))
+        };
         if let Some(c) = &cached
-            && (force_cache || cached_is_fresh(c.fetched_at, c.max_age_secs))
+            && (force_cache || cached_is_fresh(c.fetched_at, c.max_age_secs) && lists_all(c))
         {
             return Ok(c.history.clone());
         }
@@ -575,7 +592,7 @@ impl RegistryClient {
         cache_dir: &Path,
         cached: CachedFullPackumentTyped,
     ) -> Result<Packument, Error> {
-        let force_cache = self.force_cache();
+        let force_cache = self.force_cache(name);
         if force_cache || cached_is_fresh(cached.fetched_at, cached.max_age_secs) {
             return Ok(cached.packument);
         }
@@ -906,7 +923,7 @@ impl RegistryClient {
         // Move out of the wrapper to avoid cloning the Packument.
         // --prefer-offline / --offline extend "fresh" to "any cached entry"
         // so we skip revalidation and, for --offline, the network entirely.
-        let force_cache = self.force_cache();
+        let force_cache = self.force_cache(name);
         if let Some(c) = cached.as_ref()
             && (force_cache || cached_is_fresh(c.fetched_at, c.max_age_secs))
         {

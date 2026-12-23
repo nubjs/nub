@@ -3,6 +3,14 @@ use miette::{Context, IntoDiagnostic, miette};
 use super::{FrozenMode, InstallOptions, run};
 use crate::commands::LifecycleScripts;
 
+/// What an install hands down to the one that builds a git dependency.
+pub(super) struct OuterInstall {
+    pub(super) scripts: LifecycleScripts,
+    pub(super) network_mode: aube_registry::NetworkMode,
+    pub(super) git_prepare_depth: u32,
+    pub(super) build_policy: Option<std::sync::Arc<aube_scripts::BuildPolicy>>,
+}
+
 /// Unique-per-call scratch directory that `rm -rf`s itself on drop.
 /// Used to run a git dep's `prepare` script without mutating the
 /// shared `git_shallow_clone` cache under `<cache>/git/<tool>-git-*`.
@@ -249,36 +257,43 @@ pub(super) fn checkout_needs_build(
 /// Whether the install's build policy lets a git checkout be built.
 ///
 /// pnpm's `resolvePackageBuildPermission`. The policy is asked under the
-/// checkout's own manifest name, never the alias it is installed under,
-/// and under its source (`<name>@<url>#<commit>`, or the hosted archive
-/// URL) in place of a version. So only an exact source key, a
-/// `<name>@git+<repository>` key or allow-all approves it; a bare name
-/// cannot, since it would approve whatever bytes a repository serves. A
-/// deny skips the build and the checkout installs as it is. No rule at all
-/// fails the install, because an unbuilt checkout is usually a package
-/// with nothing in it to run.
+/// checkout's own manifest name and under its source
+/// (`<name>@<url>#<commit>`, or the hosted archive URL) in place of a
+/// version. So only an exact source key, a `<name>@git+<repository>` key or
+/// allow-all approves it; a bare name cannot, since it would approve
+/// whatever bytes a repository serves. A deny skips the build and the
+/// checkout installs as it is; it counts under `installed_as` too, the name
+/// the project gives the dependency, which pnpm never asks about and which
+/// approves nothing here. No rule at all fails the install, because an
+/// unbuilt checkout is usually a package with nothing in it to run.
 pub(super) fn checkout_build_allowed(
     policy: Option<&aube_scripts::BuildPolicy>,
     local: &aube_lockfile::LocalSource,
+    installed_as: &str,
     manifest: &aube_manifest::PackageJson,
 ) -> miette::Result<bool> {
     let deny_all = aube_scripts::BuildPolicy::deny_all();
     let policy = policy.unwrap_or(&deny_all);
     let name = manifest.name.as_deref().unwrap_or("");
     let source = local.specifier();
-    let source_key = local.source_approval_key(name);
-    match policy.decide_package_with_git_repository(
-        name,
-        &source,
-        Some(&source_key),
-        local.git_repository_approval_key(name).as_deref(),
-    ) {
-        aube_scripts::AllowDecision::Deny => return Ok(false),
-        aube_scripts::AllowDecision::Allow => return Ok(true),
-        aube_scripts::AllowDecision::Unspecified => {}
+    let decided = |name: &str| {
+        policy.decide_package_with_git_repository(
+            name,
+            &source,
+            Some(&local.source_approval_key(name)),
+            local.git_repository_approval_key(name).as_deref(),
+        )
+    };
+    let decision = decided(name);
+    if [decision, decided(installed_as)].contains(&aube_scripts::AllowDecision::Deny) {
+        return Ok(false);
+    }
+    if decision == aube_scripts::AllowDecision::Allow {
+        return Ok(true);
     }
     let version = manifest.version.as_deref().unwrap_or("");
     let field = aube_manifest::allow_scripts_field_name();
+    let source_key = local.source_approval_key(name);
     // The keys hold no login; a token in the URL's query stays out of CI logs.
     let key = aube_util::url::redact_url(&source_key);
     let example = if field == aube_manifest::ROOT_ALLOW_SCRIPTS_KEY {
@@ -316,10 +331,14 @@ const GIT_PREPARE_MAX_DEPTH: u32 = 4;
 pub(super) async fn run_git_dep_prepare(
     clone_dir: &std::path::Path,
     spec: &str,
-    scripts: LifecycleScripts,
-    depth: u32,
-    inherited_build_policy: Option<std::sync::Arc<aube_scripts::BuildPolicy>>,
+    outer: OuterInstall,
 ) -> miette::Result<()> {
+    let OuterInstall {
+        scripts,
+        network_mode,
+        git_prepare_depth: depth,
+        build_policy,
+    } = outer;
     if depth >= GIT_PREPARE_MAX_DEPTH {
         return Err(miette!(
             "git dep {spec}: `prepare` nesting exceeded {GIT_PREPARE_MAX_DEPTH} levels"
@@ -337,7 +356,8 @@ pub(super) async fn run_git_dep_prepare(
     opts.project_dir = Some(clone_dir.to_path_buf());
     opts.set_ignore_scripts(scripts.nested_flag());
     opts.git_prepare_depth = depth + 1;
-    opts.inherited_build_policy = inherited_build_policy;
+    opts.inherited_build_policy = build_policy;
+    opts.network_mode = network_mode;
     // Override the chained-call default: this nested install's "root" IS
     // the git dep itself, and running its `prepare` (plus
     // pre/post-install) is the entire point of git-dep preparation.
@@ -693,12 +713,13 @@ mod tests {
                 .collect();
             let (policy, warnings) = aube_scripts::BuildPolicy::from_config(&map, &[], &[], false);
             assert!(warnings.is_empty(), "{warnings:?}");
-            checkout_build_allowed(Some(&policy), &local, &manifest)
+            checkout_build_allowed(Some(&policy), &local, "renamed", &manifest)
         };
 
         let exact = format!("demo@https://github.com/acme/demo.git#{SHA}");
         let pnpm_exact = format!("demo@git+https://github.com/acme/demo.git#{SHA}");
         let repository = "demo@git+https://github.com/acme/demo.git";
+        let renamed = format!("renamed@https://github.com/acme/demo.git#{SHA}");
         for key in [exact.as_str(), &pnpm_exact, repository] {
             assert!(decide(&[(key, true)]).unwrap(), "{key} approves the build");
         }
@@ -706,6 +727,8 @@ mod tests {
             &[("demo", false)][..],
             &[(repository, false)][..],
             &[("demo", false), (exact.as_str(), true)][..],
+            &[("renamed", false), (exact.as_str(), true)][..],
+            &[(renamed.as_str(), false), (exact.as_str(), true)][..],
         ] {
             assert!(!decide(rules).unwrap(), "{rules:?} denies the build");
         }
@@ -713,6 +736,7 @@ mod tests {
             checkout_build_allowed(
                 Some(&aube_scripts::BuildPolicy::allow_all()),
                 &local,
+                "renamed",
                 &manifest
             )
             .unwrap()
@@ -723,6 +747,7 @@ mod tests {
             &[("demo", true)][..],
             &[("demo@1.0.0", true)][..],
             &[("*", true)][..],
+            &[(renamed.as_str(), true)][..],
         ] {
             let err = decide(rules).unwrap_err();
             assert_eq!(

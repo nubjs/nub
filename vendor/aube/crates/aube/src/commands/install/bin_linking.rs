@@ -189,7 +189,7 @@ fn read_materialized_pkg_json(
         placements,
     );
     let pkg_json_path = pkg_dir.join("package.json");
-    let content = match std::fs::read_to_string(&pkg_json_path) {
+    let content = match aube_util::package_json::read(&pkg_json_path) {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
@@ -480,9 +480,13 @@ fn link_importer_dep_bins(
 
     let mut claims = BinClaims::default();
     for dep in deps {
-        if let Some(ws_dir) = ws_dirs.and_then(|m| m.get(&dep.name)) {
-            claim_bins_from_dir(&mut claims, ws_cache, ws_dir, &dep.name)?;
-        } else if let Some(dir) = symlinked_dep_dir(graph, &dep.dep_path, project_dir) {
+        // As in the linker, a dependency that shares a project's name is that
+        // project only while the graph has no package for it.
+        let sibling = || {
+            let dir = ws_dirs?.get(&dep.name)?;
+            (!graph.packages.contains_key(&dep.dep_path)).then(|| dir.clone())
+        };
+        if let Some(dir) = symlinked_dep_dir(graph, &dep.dep_path, project_dir).or_else(sibling) {
             claim_bins_from_dir(&mut claims, ws_cache, &dir, &dep.name)?;
         } else {
             claim_bins_for_dep(
@@ -521,7 +525,7 @@ fn claim_bins_from_dir(
         cached.clone()
     } else {
         let pkg_json_path = pkg_dir.join("package.json");
-        let parsed = match std::fs::read_to_string(&pkg_json_path) {
+        let parsed = match aube_util::package_json::read(&pkg_json_path) {
             Ok(content) => Some(
                 aube_manifest::parse_json::<serde_json::Value>(&pkg_json_path, content)
                     .map_err(miette::Report::new)
@@ -1063,10 +1067,9 @@ fn link_bundled_bins(
     let modules_dir = pkg_dir.join("node_modules");
     let mut claims = BinClaims::default();
     for (name, dir) in packages_in(&modules_dir) {
-        let Ok(content) = std::fs::read_to_string(dir.join("package.json")) else {
-            continue;
-        };
-        let Ok(pkg_json) = serde_json::from_str::<serde_json::Value>(&content) else {
+        let Ok(pkg_json) =
+            aube_util::package_json::load::<serde_json::Value>(dir.join("package.json"))
+        else {
             continue;
         };
         claims.offer_pkg(&dir, &name, &pkg_json)?;
@@ -1081,7 +1084,7 @@ fn link_bundled_bins(
 
 /// The name and path of every package directly inside a `node_modules`, or of
 /// every command inside a `.bin`, which scopes its names the same way.
-pub(super) fn packages_in(modules_dir: &Path) -> Vec<(String, PathBuf)> {
+pub(crate) fn packages_in(modules_dir: &Path) -> Vec<(String, PathBuf)> {
     let entries = |dir: &Path| {
         let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
         entries.filter_map(|entry| Some((entry.file_name().into_string().ok()?, entry.path())))

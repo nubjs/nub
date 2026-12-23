@@ -189,29 +189,30 @@ async fn a_hoist_is_passed_over_when_the_importer_rejects_the_providers_own_peer
     assert_eq!(copies(&graph, "plugin"), ["plugin@1.0.0"]);
 }
 
-/// The importer holds `x@2`, so its own view of a hoisted provider binds that,
-/// while every package that uses the provider binds `x@1`. Nothing reaches the
-/// variant the importer visited.
+/// The project holds `x@2`, and the one package that brings `provider` brings `x@1`
+/// too. The provider's peer binds that one, so no copy on the project's `x` is left.
 #[tokio::test]
-async fn a_hoisted_providers_unused_variant_leaves_the_graph() {
-    let x = make_packument("x", &["1.0.0", "2.0.0"], "2.0.0");
+async fn a_provider_has_no_copy_for_a_scope_that_never_uses_it() {
     let mut resolver = resolver([
-        pkg("plugin", "1.0.0", &[("provider", "*")], &[("x", "1.0.0")]),
+        (
+            "plugin".to_string(),
+            required_peer("plugin", "provider", "*"),
+        ),
         pkg(
             "runner",
             "1.0.0",
             &[],
-            &[("provider", "1.0.0"), ("x", "1.0.0")],
+            &[("plugin", "1.0.0"), ("provider", "1.0.0"), ("x", "1.0.0")],
         ),
-        pkg("provider", "1.0.0", &[("x", "*")], &[]),
-        ("x".to_string(), x),
+        ("provider".to_string(), required_peer("provider", "x", "*")),
+        (
+            "x".to_string(),
+            make_packument("x", &["1.0.0", "2.0.0"], "2.0.0"),
+        ),
     ]);
     let graph = members(
         &mut resolver,
-        &[(
-            "packages/a",
-            &[("plugin", "1.0.0"), ("runner", "1.0.0"), ("x", "2.0.0")],
-        )],
+        &[("packages/a", &[("runner", "1.0.0"), ("x", "2.0.0")])],
     )
     .await;
 
@@ -1264,6 +1265,29 @@ async fn a_relock_binds_one_version_for_every_range_a_member_declares() {
     }
 }
 
+/// The copy of `debug` without `color` gave way to the one beside it, so every copy the
+/// lockfile holds binds the version out of range. `tool` was named before that.
+#[tokio::test]
+async fn a_relock_keeps_the_name_of_a_package_whose_dependency_gave_way() {
+    let mut resolver = resolver([
+        pkg("color", "1.0.0", &[], &[]),
+        pkg("debug", "1.0.0", &[("color", "^2.0.0")], &[]),
+        pkg("tool", "1.0.0", &[], &[("debug", "1.0.0")]),
+    ]);
+    let deps: &[(&str, &[(&str, &str)])] = &[
+        ("packages/a", &[("tool", "1.0.0")]),
+        ("packages/b", &[("color", "1.0.0"), ("debug", "1.0.0")]),
+    ];
+    let locked = members(&mut resolver, deps).await;
+    let graph = relock(&mut resolver, deps, Some(locked.clone())).await;
+
+    for (round, graph) in [("fresh", &locked), ("relocked", &graph)] {
+        let debug = copies(graph, "debug");
+        assert_eq!(debug, ["debug@1.0.0(color@1.0.0)"], "{round}");
+        assert_eq!(copies(graph, "tool"), ["tool@1.0.0"], "{round}");
+    }
+}
+
 /// pnpm 9 and 10 never hoist a peer named only in `peerDependenciesMeta`, so one the
 /// lockfile recorded goes with the package that brought it.
 #[tokio::test]
@@ -1374,6 +1398,135 @@ fn required_peer(name: &str, peer: &str, range: &str) -> Packument {
         .peer_dependencies
         .insert(peer.to_string(), range.to_string());
     packument
+}
+
+/// pnpm binds what a project depends on, in range or not, and installs the peer for a
+/// project that has none. Both share the one package, and either can reach it first.
+#[tokio::test]
+async fn a_projects_own_version_outranks_the_peer_installed_for_another() {
+    let mut resolver = resolver([
+        (
+            "host".to_string(),
+            required_peer("host", "backend", "^2.0.0"),
+        ),
+        pkg("wrap", "1.0.0", &[], &[("host", "1.0.0")]),
+        (
+            "backend".to_string(),
+            make_packument("backend", &["1.0.0", "2.0.0"], "2.0.0"),
+        ),
+    ]);
+    let with: &[(&str, &str)] = &[("backend", "1.0.0"), ("host", "1.0.0"), ("wrap", "1.0.0")];
+    let without: &[(&str, &str)] = &[("host", "1.0.0"), ("wrap", "1.0.0")];
+    for (a, b) in [(with, without), (without, with)] {
+        let deps = [("packages/a", a), ("packages/b", b)];
+        let locked = members(&mut resolver, &deps).await;
+        let graph = relock(&mut resolver, &deps, Some(locked.clone())).await;
+
+        for graph in [locked, graph] {
+            for (importer, deps) in deps {
+                let backend = if deps.len() == 3 { "1.0.0" } else { "2.0.0" };
+                for name in ["host", "wrap"] {
+                    let copy = format!("{name}@1.0.0(backend@{backend})");
+                    assert_eq!(direct(&graph, importer, name), Some(&*copy));
+                }
+            }
+        }
+    }
+}
+
+/// Both projects have `backend@1.0.0` above `host`, but only one depends on it. The
+/// other holds it for `first`, whose range excludes the one `host` needs.
+#[tokio::test]
+async fn a_version_held_for_another_peer_is_no_dependency_of_the_project() {
+    let mut resolver = resolver([
+        (
+            "first".to_string(),
+            required_peer("first", "backend", "^1.0.0"),
+        ),
+        (
+            "host".to_string(),
+            required_peer("host", "backend", "^2.0.0"),
+        ),
+        (
+            "backend".to_string(),
+            make_packument("backend", &["1.0.0", "2.0.0"], "2.0.0"),
+        ),
+    ]);
+    let depends: &[(&str, &str)] = &[("backend", "1.0.0"), ("host", "1.0.0")];
+    let holds: &[(&str, &str)] = &[("first", "1.0.0"), ("host", "1.0.0")];
+    for (a, b) in [(depends, holds), (holds, depends)] {
+        let deps = [("packages/a", a), ("packages/b", b)];
+        let locked = members(&mut resolver, &deps).await;
+        let graph = relock(&mut resolver, &deps, Some(locked.clone())).await;
+
+        for (run, graph) in [("fresh", locked), ("relocked", graph)] {
+            for (importer, deps) in deps {
+                let backend = if deps == depends { "1.0.0" } else { "2.0.0" };
+                let copy = format!("host@1.0.0(backend@{backend})");
+                let bound = direct(&graph, importer, "host");
+                assert_eq!(bound, Some(&*copy), "{run}, {importer} with {deps:?}");
+            }
+        }
+    }
+}
+
+/// The package above `host` has the peer, out of range. pnpm binds that one and looks
+/// for no other, so a registry without a version in range is no error.
+#[tokio::test]
+async fn a_peer_provided_on_every_path_is_not_installed() {
+    let mut resolver = resolver([
+        (
+            "host".to_string(),
+            required_peer("host", "backend", "^2.0.0"),
+        ),
+        pkg(
+            "wrap",
+            "1.0.0",
+            &[],
+            &[("backend", "1.0.0"), ("host", "1.0.0")],
+        ),
+        (
+            "backend".to_string(),
+            make_packument("backend", &["1.0.0"], "1.0.0"),
+        ),
+    ]);
+    let graph = members(&mut resolver, &[("packages/a", &[("wrap", "1.0.0")])]).await;
+
+    assert_eq!(copies(&graph, "host"), ["host@1.0.0(backend@1.0.0)"]);
+}
+
+/// npm keeps a required peer in range: the workspace root's version for the package that
+/// accepts it, and a copy of its own for the one that doesn't. Bun takes the root's for
+/// both.
+#[tokio::test]
+async fn npm_installs_a_missing_peer_the_root_holds_out_of_range() {
+    let packuments = [
+        ("old".to_string(), required_peer("old", "backend", "^1.0.0")),
+        ("new".to_string(), required_peer("new", "backend", "^2.0.0")),
+        (
+            "backend".to_string(),
+            make_packument("backend", &["1.0.0", "1.1.0", "2.0.0", "2.1.0"], "2.1.0"),
+        ),
+    ];
+    for (rules, old) in [(PeerHoisting::Npm, "1.1.0"), (PeerHoisting::Bun, "2.0.0")] {
+        let mut resolver = resolver(packuments.clone()).with_peer_hoisting(rules);
+        let graph = members(
+            &mut resolver,
+            &[
+                (".", &[("backend", "2.0.0")]),
+                ("packages/a", &[("old", "1.0.0"), ("new", "1.0.0")]),
+            ],
+        )
+        .await;
+        for (name, version) in [("old", old), ("new", "2.0.0")] {
+            let copy = format!("{name}@1.0.0(backend@{version})");
+            assert_eq!(
+                direct(&graph, "packages/a", name),
+                Some(&*copy),
+                "{rules:?}"
+            );
+        }
+    }
 }
 
 fn optional_dependency(

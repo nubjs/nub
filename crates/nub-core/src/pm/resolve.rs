@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 
 use super::Pm;
-use crate::workspace::detect::detect_project;
+use crate::workspace::detect::{Project, detect_project};
 
 /// A resolved PM pin: which manager, and the version spec if one was stated.
 ///
@@ -228,9 +228,9 @@ pub fn resolve_target_with_source(cwd: &Path) -> Option<PmTargetResolution> {
 ///
 /// The pin is read from the workspace root, not just the nearest `package.json`:
 /// a monorepo pins `packageManager` once at the root, and a member's `package.json`
-/// rarely carries it. Reading at the workspace root keeps the *read* symmetric with
-/// [`write_declared_pm`]'s *write* (both target [`pin_target_dir`]) — a `nub pm use`
-/// in a member writes the declaration where the next `resolve_pin` will find it.
+/// rarely carries it. The *read* ([`declaration_dir`]) finds what
+/// [`write_declared_pm`] *writes* ([`pin_target_dir`]): the two part only for a project
+/// that its workspace doesn't list and that declares nothing itself.
 ///
 /// A pin field that is PRESENT but unusable (`yarn@^4`, `bun@1.1.0`) resolves as
 /// unpinned, but never silently: one warning lands on stderr naming the field, the
@@ -303,7 +303,7 @@ fn apply_pnpm_lockfile_pin(
     if semver::Version::parse(range).is_ok() {
         return (pin, source);
     }
-    let recorded = crate::incumbent::pnpm_lockfile_version(&pin_target_dir(cwd))
+    let recorded = crate::incumbent::pnpm_lockfile_version(&declaration_dir(cwd))
         .filter(|v| pnpm_records_own_pin(v) && pnpm_range_allows(range, v));
     match recorded {
         Some(version) => (
@@ -338,7 +338,7 @@ pub fn pnpm_pin_ignored(cwd: &Path) -> bool {
 /// and as provisioning resolves the range against the registry.
 fn pnpm_range_allows(range: &str, version: &str) -> bool {
     match (
-        super::registry::PmRange::parse(range),
+        crate::tool_range::ToolRange::parse(range),
         semver::Version::parse(version),
     ) {
         (Some(range), Ok(version)) => range.matches(&version),
@@ -351,7 +351,7 @@ fn pnpm_range_allows(range: &str, version: &str) -> bool {
 /// `.yarnrc.yml` beside the pin decides it, as [`project_pm_identity`] does.
 /// [`pin_from_manifest`] sees only the manifest, so the file check lives here.
 fn apply_yarnrc_signal(pin: PmPin, cwd: &Path) -> PmPin {
-    let yarnrc_present = || pin_target_dir(cwd).join(".yarnrc.yml").is_file();
+    let yarnrc_present = || declaration_dir(cwd).join(".yarnrc.yml").is_file();
     match pin {
         PmPin {
             pm: Pm::Yarn,
@@ -501,7 +501,7 @@ fn disagreement_warning(
     let parsed = semver::Version::parse(pm_bare).ok()?;
     let accepts = |(_, version): &(&str, Option<&str>)| {
         version.is_none_or(|range| {
-            crate::pm::registry::PmRange::parse(range).is_none_or(|req| req.matches(&parsed))
+            crate::tool_range::ToolRange::parse(range).is_none_or(|req| req.matches(&parsed))
         })
     };
     if same_pm.iter().any(accepts) {
@@ -624,7 +624,7 @@ pub fn project_pm_identity(cwd: &Path) -> Option<PmIdentity> {
     let manifest = root_manifest(cwd)?;
     let (name, version) = raw_pin_name_version(&manifest)?;
     let berry = name == "yarn" && {
-        let yarnrc_present = pin_target_dir(cwd).join(".yarnrc.yml").is_file();
+        let yarnrc_present = declaration_dir(cwd).join(".yarnrc.yml").is_file();
         classify_yarn(version.as_deref(), yarnrc_present) == Pm::YarnBerry
     };
     Some(PmIdentity { name, berry })
@@ -725,33 +725,23 @@ fn dev_engines_entry(entry: &serde_json::Value) -> Option<(&str, Option<&str>)> 
 static ROOT_MANIFEST_CACHE: crate::config_cache::MtimeCache<serde_json::Value> =
     crate::config_cache::MtimeCache::new();
 
-/// The `package.json` value at [`pin_target_dir`] — the workspace root if one is
-/// above `cwd`, else the nearest project root.
-///
-/// The path is resolved via [`detect_project`] (a directory walk), then the
-/// chosen manifest is read through [`ROOT_MANIFEST_CACHE`] keyed on that path so
-/// repeated callers within one command share a single read + parse. Returns an
-/// `Arc` so a cache hit is a pointer clone, not a deep manifest copy.
-fn root_manifest(cwd: &Path) -> Option<std::sync::Arc<serde_json::Value>> {
+/// The `package.json` value at [`declaration_dir`].
+pub fn root_manifest(cwd: &Path) -> Option<std::sync::Arc<serde_json::Value>> {
     let project = detect_project(cwd)?;
-    // The manifest path the value is read from — keys (and mtime-validates) the
-    // cache. A distinct workspace root reads the workspace manifest; otherwise
-    // the project root's own manifest.
-    let manifest_path = match &project.workspace_root {
-        Some(ws) if *ws != project.root => ws.join("package.json"),
-        _ => project.root.join("package.json"),
-    };
-    ROOT_MANIFEST_CACHE.get_or_read(&manifest_path, || {
-        // `detect_project` already parsed the project-root manifest; reuse it on
-        // the common (no distinct workspace root) path to avoid a second parse on
-        // a cache miss. A distinct workspace root needs its own read.
-        match &project.workspace_root {
-            Some(ws) if *ws != project.root => {
-                let content = std::fs::read_to_string(ws.join("package.json")).ok()?;
-                serde_json::from_str(crate::strip_utf8_bom(&content)).ok()
-            }
-            _ => Some(project.manifest),
+    manifest_at(&declaring_dir(&project), &project)
+}
+
+/// `dir`'s `package.json`, read through [`ROOT_MANIFEST_CACHE`] so repeated callers
+/// within one command share a single read + parse. Returns an `Arc` so a cache hit is
+/// a pointer clone, not a deep manifest copy.
+fn manifest_at(dir: &Path, project: &Project) -> Option<std::sync::Arc<serde_json::Value>> {
+    let path = dir.join("package.json");
+    ROOT_MANIFEST_CACHE.get_or_read(&path, || {
+        // `detect_project` already parsed this one.
+        if dir == project.root {
+            return Some(project.manifest.clone());
         }
+        crate::package_json::load(&path).ok()
     })
 }
 
@@ -1095,15 +1085,11 @@ fn edit_manifest(
         );
     }
 
-    let raw =
-        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    // Strip a leading BOM before both format-sniffing and parsing; the rewrite
-    // is emitted BOM-free (npm/pnpm write without one), which is the desired
-    // normalization rather than round-tripping the BOM.
-    let content = crate::strip_utf8_bom(&raw);
-    let format = detect_format(content);
-    let mut manifest: serde_json::Value =
-        serde_json::from_str(content).with_context(|| format!("parsing {}", path.display()))?;
+    let content =
+        crate::package_json::read(&path).with_context(|| format!("reading {}", path.display()))?;
+    let format = detect_format(&content);
+    let mut manifest: serde_json::Value = crate::package_json::parse(&content)
+        .with_context(|| format!("parsing {}", path.display()))?;
 
     let obj = manifest
         .as_object_mut()
@@ -1163,14 +1149,44 @@ fn serialize_manifest(manifest: &serde_json::Value, format: &ManifestFormat) -> 
     Ok(out)
 }
 
-/// Resolve where a pin is written: the workspace root if one is above `cwd`,
-/// else the nearest project root, else `cwd`. Mirrors `manage::pin_target_dir`'s
-/// rule (a `packageManager` pin is repo-wide, like the Node pin).
+/// Resolve where a pin is written: the project a package-manager command at `cwd` acts
+/// on (the workspace root if one lists the project there, else that project), else
+/// `cwd`.
 pub fn pin_target_dir(cwd: &Path) -> PathBuf {
-    if let Some(project) = detect_project(cwd) {
-        return project.workspace_root.unwrap_or(project.root);
+    detect_project(cwd).map_or_else(|| cwd.to_path_buf(), |project| acted_on(&project))
+}
+
+/// Where the package manager of the project at `cwd` is declared. It is
+/// [`pin_target_dir`], unless that is a project which its workspace doesn't list and
+/// which declares none itself: then the workspace's declaration still holds there.
+pub fn declaration_dir(cwd: &Path) -> PathBuf {
+    detect_project(cwd).map_or_else(|| cwd.to_path_buf(), |project| declaring_dir(&project))
+}
+
+fn acted_on(project: &Project) -> PathBuf {
+    match &project.workspace_root {
+        Some(workspace) if *workspace != project.root => {
+            crate::incumbent::install_root(&project.root).unwrap_or_else(|| workspace.clone())
+        }
+        _ => project.root.clone(),
     }
-    cwd.to_path_buf()
+}
+
+fn declaring_dir(project: &Project) -> PathBuf {
+    let dir = acted_on(project);
+    let declares = || {
+        yarn_path_in(&dir).is_some()
+            || manifest_at(&dir, project).is_some_and(|manifest| {
+                manifest.get("packageManager").is_some()
+                    || manifest.pointer("/devEngines/packageManager").is_some()
+            })
+    };
+    match &project.workspace_root {
+        Some(workspace) if *workspace != dir && dir.starts_with(workspace) && !declares() => {
+            workspace.clone()
+        }
+        _ => dir,
+    }
 }
 
 /// Parse a `packageManager`-style spec (`name@version`). The `version` is
@@ -1297,19 +1313,20 @@ pub fn yarn_range_major(version: &str) -> Option<u32> {
 /// "you already committed one" (the message must not instruct the user to do
 /// what they already did).
 ///
-/// This is a hand line-scan for one flat top-level `yarnPath:` key, mirroring
-/// `workspace::filter::read_pnpm_workspace`'s idiom — nub-core takes no YAML
-/// dependency. LIMITATION: only a single, top-level, unindented `yarnPath:`
+/// This is a hand line-scan for one flat top-level `yarnPath:` key, because
+/// nub-core takes no YAML dependency. LIMITATION: only a single, top-level, unindented `yarnPath:`
 /// entry is recognized; a nested or multi-document form is not (no real-world
 /// `.yarnrc.yml` nests `yarnPath`).
 pub fn committed_yarn_path(cwd: &Path) -> Option<PathBuf> {
     // A Berry monorepo commits `.yarnrc.yml` (and the release it points at) at the
     // workspace root, not in each member, so resolve at the workspace root — the
-    // same dir [`resolve_pin`] reads the pin from. `yarnPath` is relative to the
-    // file that declares it, so the join base must be that same root.
-    let root = pin_target_dir(cwd);
-    let path = root.join(".yarnrc.yml");
-    let content = std::fs::read_to_string(&path).ok()?;
+    // same dir [`resolve_pin`] reads the pin from.
+    yarn_path_in(&declaration_dir(cwd))
+}
+
+/// The `yarnPath` of `root`'s own `.yarnrc.yml`, which it is relative to.
+fn yarn_path_in(root: &Path) -> Option<PathBuf> {
+    let content = std::fs::read_to_string(root.join(".yarnrc.yml")).ok()?;
     for line in content.lines() {
         // Top-level keys are unindented; a leading space means nested config.
         if line.starts_with(char::is_whitespace) {

@@ -356,6 +356,7 @@ pub async fn run(
             global_pnpmfile: None,
             // A fresh install into the deploy target, not a stage
             // chained after one — it runs the hook itself.
+            picks: Default::default(),
             pre_resolution_hook_already_ran: false,
             root_preinstall_already_ran: false,
             dry_run: false,
@@ -365,6 +366,7 @@ pub async fn run(
             network_mode,
             minimum_release_age_override: None,
             revalidate_release_policy: false,
+            locked_versions_checked: false,
             strict_no_lockfile: false,
             force: false,
             cli_flags: vec![(

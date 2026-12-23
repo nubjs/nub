@@ -25,6 +25,7 @@
 //! Auth and per-registry TLS follow the same `RegistryClient` path as
 //! `aube publish` / `aube dist-tag`.
 
+use crate::commands::exportable_manifest::{publish_registry, published_name};
 use crate::commands::{encode_package_name, ensure_registry_auth_for_package, split_name_spec};
 use aube_manifest::PackageJson;
 use aube_registry::client::RegistryClient;
@@ -83,12 +84,16 @@ pub async fn run(args: UnpublishArgs) -> miette::Result<()> {
     }
 
     let config = NpmConfig::load(&cwd);
-    let registry_url = args
-        .network
-        .registry
-        .as_deref()
-        .map(normalize_registry_url_pub)
-        .unwrap_or_else(|| config.registry_for(&target.name).to_string());
+    // Without `--registry`, a project's own package is taken from where it is
+    // published to, as in npm. With it, from the one named even so, which is how
+    // a version that went to a wrong registry is taken back.
+    let own = PackageJson::from_path(&cwd.join("package.json"))
+        .ok()
+        .filter(|manifest| published_name(manifest).is_ok_and(|name| name == target.name));
+    let registry_url = match args.network.registry.as_deref() {
+        Some(typed) => normalize_registry_url_pub(typed),
+        None => publish_registry(own.as_ref(), &target.name, None, &config).url,
+    };
 
     if args.dry_run {
         match &target.version {
@@ -147,9 +152,7 @@ fn resolve_target(spec: Option<&str>, cwd: &std::path::Path) -> miette::Result<T
     let manifest = PackageJson::from_path(&cwd.join("package.json"))
         .map_err(miette::Report::new)
         .wrap_err("failed to read ./package.json")?;
-    let name = manifest
-        .name
-        .ok_or_else(|| miette!("package.json has no `name` field"))?;
+    let name = published_name(&manifest)?;
     let version = manifest
         .version
         .ok_or_else(|| miette!("package.json has no `version` field"))?;

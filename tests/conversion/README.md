@@ -6,7 +6,7 @@ This harness proves that `nub pm use <target>` produces a lockfile that the real
 
 For each ordered pair (source, target) over {npm, pnpm, bun, yarn}:
 
-1. **Generate** — the source PM installs into a clean fixture copy, writing its native lockfile.
+1. **Generate** — the source PM installs into a clean fixture copy, writing its native lockfile. A workspace fixture lists its projects both in `pnpm-workspace.yaml` and in `package.json`; the copy keeps only the list the source PM reads, so a target that finds the projects got the list from the switch.
 2. **Convert** — `nub pm use <target>[@<pin>]` reads the source lockfile and writes the target format.
 3. **Judge** — the target PM frozen-installs from the converted lockfile (the real PM is the honest judge).
 4. **Assert** — every direct dep from `package.json` exists in `node_modules`, and every project loads the version the source PM locked, as does each package it loads for its own dependencies. A fixture's `older/` holds manifests that pin older releases: the source PM installs from those first, so its lockfile holds versions a target that picks afresh would not install.
@@ -159,6 +159,7 @@ Requirements: network access to the npm registry (real installs — that is the 
 | `empty-root-importer` | a workspace whose root declares nothing |
 | `workspace-versions` | three projects that each want another major of `semver`, two of them another `ms` the root lacks; every project must load its own (`tests/lib/declared-versions.mjs`), at the older release its lockfile holds |
 | `project-lockfiles` | a pnpm workspace with `sharedWorkspaceLockfile: false`, where the root's lockfile lists the root alone; pnpm is the only source (`sources`) |
+| `overrides` | one override in every field a package manager reads it from, deciding a transitive dependency and a project's own; the converted lockfile must record it where the target does |
 
 The first two are adapted from `tests/conformance/fixtures/` and kept small for fast iteration.
 

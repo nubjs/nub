@@ -658,8 +658,7 @@ fn fs_resolve(
     // this step), and a missing or unresolvable target falls back to this
     // directory's `index` below, as Node does.
     if depth == 0
-        && let Ok(raw) = fs::read(base.join("package.json"))
-        && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&raw)
+        && let Ok(v) = nub_package_json::load::<serde_json::Value>(base.join("package.json"))
         && let Some(entry) = manifest_entry(&v, prefer_dts)
         && let Some(found) = fs_resolve(root, &base, &entry, prefer_dts, depth + 1)
     {
@@ -804,8 +803,7 @@ impl IndexSource {
         }
         if depth == 0
             && let Some(blob) = self.files.get(&join_rel(&base, "package.json"))
-            && let Ok(raw) = fs::read(blob)
-            && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&raw)
+            && let Ok(v) = nub_package_json::load::<serde_json::Value>(blob)
             && let Some(entry) = manifest_entry(&v, prefer_dts)
             && let Some(found) = self.resolve(&base, &entry, prefer_dts, depth + 1)
         {

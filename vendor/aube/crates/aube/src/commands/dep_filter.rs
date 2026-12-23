@@ -1,3 +1,5 @@
+use aube_lockfile::{DepType, DirectDep, LockfileGraph};
+
 /// Dep-type filter derived from `--prod` / `--dev` on list-style commands
 /// (`list`, `why`). Both commands take the same two flags with the same
 /// semantics — this enum is the shared derivation.
@@ -21,9 +23,17 @@ impl DepFilter {
         }
     }
 
-    /// Does this filter keep the given dep type?
-    pub(crate) fn keeps(self, dep_type: aube_lockfile::DepType) -> bool {
-        use aube_lockfile::DepType;
+    /// Does this filter keep `dep`, a direct dependency of `importer`?
+    pub(crate) fn keeps(self, graph: &LockfileGraph, importer: &str, dep: &DirectDep) -> bool {
+        graph.is_in_sections(importer, dep, |section| self.wants(section))
+    }
+
+    /// `graph` with only the direct dependencies this filter keeps.
+    pub(crate) fn select(self, graph: &LockfileGraph) -> LockfileGraph {
+        graph.filter_sections(|section| self.wants(section))
+    }
+
+    pub(crate) fn wants(self, dep_type: DepType) -> bool {
         matches!(
             (self, dep_type),
             (Self::All, _)
@@ -36,30 +46,29 @@ impl DepFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aube_lockfile::DepType;
 
     #[test]
     fn all_keeps_everything() {
         let f = DepFilter::from_flags(false, false);
-        assert!(f.keeps(DepType::Production));
-        assert!(f.keeps(DepType::Dev));
-        assert!(f.keeps(DepType::Optional));
+        assert!(f.wants(DepType::Production));
+        assert!(f.wants(DepType::Dev));
+        assert!(f.wants(DepType::Optional));
     }
 
     #[test]
     fn prod_keeps_production_and_optional() {
         let f = DepFilter::from_flags(true, false);
-        assert!(f.keeps(DepType::Production));
-        assert!(f.keeps(DepType::Optional));
-        assert!(!f.keeps(DepType::Dev));
+        assert!(f.wants(DepType::Production));
+        assert!(f.wants(DepType::Optional));
+        assert!(!f.wants(DepType::Dev));
     }
 
     #[test]
     fn dev_keeps_only_dev() {
         let f = DepFilter::from_flags(false, true);
-        assert!(!f.keeps(DepType::Production));
-        assert!(!f.keeps(DepType::Optional));
-        assert!(f.keeps(DepType::Dev));
+        assert!(!f.wants(DepType::Production));
+        assert!(!f.wants(DepType::Optional));
+        assert!(f.wants(DepType::Dev));
     }
 
     #[test]
@@ -67,7 +76,7 @@ mod tests {
         // clap should prevent this combination via conflicts_with, but we
         // still want deterministic behavior if it ever gets through.
         let f = DepFilter::from_flags(true, true);
-        assert!(f.keeps(DepType::Production));
-        assert!(!f.keeps(DepType::Dev));
+        assert!(f.wants(DepType::Production));
+        assert!(!f.wants(DepType::Dev));
     }
 }

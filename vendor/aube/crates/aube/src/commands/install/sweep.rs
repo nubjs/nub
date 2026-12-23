@@ -1,4 +1,7 @@
 use aube_lockfile::dep_path_filename::dep_path_to_filename;
+use aube_util::path::{normalize_lexical, strip_verbatim_prefix};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 pub(super) fn invalidate_changed_aube_entries(
     aube_dir: &std::path::Path,
@@ -26,9 +29,39 @@ pub(super) fn invalidate_changed_aube_entries(
     removed
 }
 
+/// The entries of the store `aube_dir` that `links` lead to, and the ones those lead to.
+///
+/// The lockfiles alone don't tell which entries are in use. An install of one project
+/// leaves the links of the others as they are, and those can lead to an entry that the
+/// lockfiles have another name or no use for by now.
+pub(crate) fn linked_entries(aube_dir: &Path, mut links: Vec<PathBuf>) -> HashSet<String> {
+    let mut stores = vec![normalize_lexical(aube_dir)];
+    stores.extend(std::fs::canonicalize(aube_dir).map(|dir| strip_verbatim_prefix(&dir)));
+    let mut linked = HashSet::new();
+    while let Some(link) = links.pop() {
+        let (Ok(target), Some(dir)) = (std::fs::read_link(&link), link.parent()) else {
+            continue;
+        };
+        let target = normalize_lexical(&dir.join(strip_verbatim_prefix(&target)));
+        let inside = stores
+            .iter()
+            .find_map(|store| target.strip_prefix(store).ok());
+        let Some(entry) = inside.and_then(|path| path.components().next()) else {
+            continue;
+        };
+        let entry = entry.as_os_str().to_string_lossy();
+        if linked.insert(entry.to_string()) {
+            let modules_dir = aube_dir.join(&*entry).join("node_modules");
+            let own = super::bin_linking::packages_in(&modules_dir);
+            links.extend(own.into_iter().map(|(_, link)| link));
+        }
+    }
+    linked
+}
+
 /// Remove `node_modules/.aube/<encoded_dep_path>` entries that aren't
-/// referenced by the current lockfile graph AND whose last-modified
-/// time is older than `max_age`. The `.aube/` directory accumulates
+/// referenced by the current lockfile graph, aren't among the `linked` ones
+/// AND whose last-modified time is older than `max_age`. The `.aube/` directory accumulates
 /// orphaned entries as dependencies are upgraded or removed; this
 /// pass enforces `modulesCacheMaxAge` (default 7 days) so stale
 /// packages don't live forever.
@@ -42,7 +75,10 @@ pub(super) fn sweep_orphaned_aube_entries(
     graph: &aube_lockfile::LockfileGraph,
     virtual_store_dir_max_length: usize,
     max_age: std::time::Duration,
+    linked: impl FnOnce() -> HashSet<String>,
 ) -> usize {
+    // Read once there is an entry old enough to go, which most installs don't have.
+    let linked = std::cell::LazyCell::new(linked);
     let entries = match std::fs::read_dir(aube_dir) {
         Ok(e) => e,
         // No `.aube` directory = nothing to sweep (e.g. fresh CI
@@ -57,7 +93,7 @@ pub(super) fn sweep_orphaned_aube_entries(
         }
     };
 
-    let in_use: std::collections::HashSet<String> = graph
+    let in_use: HashSet<String> = graph
         .packages
         .keys()
         .map(|dep_path| dep_path_to_filename(dep_path, virtual_store_dir_max_length))
@@ -101,7 +137,7 @@ pub(super) fn sweep_orphaned_aube_entries(
             Err(_) => continue, // platform doesn't expose mtime; keep.
         };
         let age = now.duration_since(modified).unwrap_or_default();
-        if age < max_age {
+        if age < max_age || linked.contains(name_str.as_ref()) {
             continue;
         }
         let path = entry.path();
@@ -126,6 +162,40 @@ pub(super) fn sweep_orphaned_aube_entries(
 mod tests {
     use super::*;
 
+    /// The links of a project that an install left out can lead to entries that no
+    /// lockfile names any more.
+    #[test]
+    fn an_entry_that_a_link_leads_to_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let aube_dir = dir.path().join("node_modules/.store");
+        let package =
+            |entry: &str, name: &str| aube_dir.join(entry).join("node_modules").join(name);
+        for name in ["@acme/old", "dep", "gone"] {
+            let entry = format!("{}@1.0.0", name.replace('/', "+"));
+            std::fs::create_dir_all(package(&entry, name)).unwrap();
+        }
+        let scope = dir.path().join("node_modules/@acme");
+        std::fs::create_dir(&scope).unwrap();
+        for (target, link) in [
+            (package("@acme+old@1.0.0", "@acme/old"), scope.join("old")),
+            (
+                package("dep@1.0.0", "dep"),
+                package("@acme+old@1.0.0", "dep"),
+            ),
+        ] {
+            aube_linker::create_dir_link(&target, &link).unwrap();
+        }
+
+        let graph = aube_lockfile::LockfileGraph::default();
+        let max_age = std::time::Duration::ZERO;
+        let removed = sweep_orphaned_aube_entries(&aube_dir, &graph, 120, max_age, || {
+            linked_entries(&aube_dir, vec![scope.join("old")])
+        });
+        assert_eq!(removed, 1);
+        assert!(scope.join("old").exists());
+        assert!(package("@acme+old@1.0.0", "dep").exists());
+    }
+
     /// Under the global virtual store every entry is a link, a junction on
     /// Windows, so a sweep that cannot remove one never reclaims anything.
     #[test]
@@ -140,8 +210,13 @@ mod tests {
         aube_linker::create_dir_link(&shared, &entry).unwrap();
 
         let graph = aube_lockfile::LockfileGraph::default();
-        let removed =
-            sweep_orphaned_aube_entries(&aube_dir, &graph, 120, std::time::Duration::ZERO);
+        let removed = sweep_orphaned_aube_entries(
+            &aube_dir,
+            &graph,
+            120,
+            std::time::Duration::ZERO,
+            HashSet::new,
+        );
 
         assert_eq!(removed, 1);
         assert!(entry.symlink_metadata().is_err());

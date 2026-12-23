@@ -511,12 +511,9 @@ fn completion_line(name: &str, cmd: &str) -> String {
 /// but we don't want to choke on them here) are skipped.
 fn read_scripts_in_order(cwd: &Path) -> miette::Result<Vec<(String, String)>> {
     let path = cwd.join("package.json");
-    let bytes = std::fs::read(&path)
+    let value: serde_json::Value = aube_util::package_json::load(&path)
         .into_diagnostic()
         .wrap_err_with(|| format!("failed to read {}", path.display()))?;
-    let value: serde_json::Value = serde_json::from_slice(&bytes)
-        .into_diagnostic()
-        .wrap_err_with(|| format!("failed to parse {}", path.display()))?;
     let Some(serde_json::Value::Object(obj)) = value.get("scripts") else {
         return Ok(Vec::new());
     };

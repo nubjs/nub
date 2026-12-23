@@ -335,8 +335,8 @@ fn find_linked_dir(
 }
 
 fn installed_version(pkg_dir: &Path) -> Option<String> {
-    let manifest = std::fs::read_to_string(pkg_dir.join("package.json")).ok()?;
-    let manifest: serde_json::Value = serde_json::from_str(&manifest).ok()?;
+    let manifest: serde_json::Value =
+        aube_util::package_json::load(pkg_dir.join("package.json")).ok()?;
     manifest.get("version")?.as_str().map(str::to_string)
 }
 

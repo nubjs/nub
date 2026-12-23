@@ -1,0 +1,3 @@
+{
+  "RUSTSEC-2026-0391": "Streams built with zstd's `with_context` can carry data over from an abandoned one. Nub, the engine and their dependencies never call it. The version with the fix can't be used: every decmpfs release so far requires exactly zstd 0.13.3."
+}

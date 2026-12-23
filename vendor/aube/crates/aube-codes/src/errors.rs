@@ -28,6 +28,7 @@ pub const ERR_AUBE_UNSUPPORTED_NAMED_REGISTRY: &str = "ERR_AUBE_UNSUPPORTED_NAME
 pub const ERR_AUBE_NO_MATCHING_VERSION: &str = "ERR_AUBE_NO_MATCHING_VERSION";
 pub const ERR_AUBE_NO_MATURE_MATCHING_VERSION: &str = "ERR_AUBE_NO_MATURE_MATCHING_VERSION";
 pub const ERR_AUBE_RELEASE_AGE_MISSING_TIME: &str = "ERR_AUBE_RELEASE_AGE_MISSING_TIME";
+pub const ERR_AUBE_MINIMUM_RELEASE_AGE_VIOLATION: &str = "ERR_AUBE_MINIMUM_RELEASE_AGE_VIOLATION";
 pub const ERR_AUBE_REGISTRY_ERROR: &str = "ERR_AUBE_REGISTRY_ERROR";
 pub const ERR_AUBE_UNKNOWN_CATALOG: &str = "ERR_AUBE_UNKNOWN_CATALOG";
 pub const ERR_AUBE_UNKNOWN_CATALOG_ENTRY: &str = "ERR_AUBE_UNKNOWN_CATALOG_ENTRY";
@@ -39,6 +40,7 @@ pub const ERR_AUBE_TRUST_MISSING_TIME: &str = "ERR_AUBE_TRUST_MISSING_TIME";
 // to a `name: &str =\n    "name";` two-liner for any const past col 100.
 #[rustfmt::skip] pub const ERR_AUBE_TRUST_EXCLUDE_INVALID_VERSION_UNION: &str = "ERR_AUBE_TRUST_EXCLUDE_INVALID_VERSION_UNION";
 #[rustfmt::skip] pub const ERR_AUBE_TRUST_EXCLUDE_NAME_GLOB_WITH_VERSIONS: &str = "ERR_AUBE_TRUST_EXCLUDE_NAME_GLOB_WITH_VERSIONS";
+pub const ERR_AUBE_GIT_WORKSPACE_NAME: &str = "ERR_AUBE_GIT_WORKSPACE_NAME";
 pub const ERR_AUBE_PEER_CONTEXT_NOT_CONVERGED: &str = "ERR_AUBE_PEER_CONTEXT_NOT_CONVERGED";
 
 // ── registry / network ──────────────────────────────────────────────
@@ -263,6 +265,12 @@ pub const ALL: &[CodeMeta] = &[
         exit_code: Some(28),
     },
     CodeMeta {
+        name: ERR_AUBE_MINIMUM_RELEASE_AGE_VIOLATION,
+        category: category::RESOLVER,
+        description: "The lockfile holds a version that is younger than `minimumReleaseAge`, or whose publish time can't be found. `minimumReleaseAgeExclude` lets a package in, and `trustLockfile` skips the check.",
+        exit_code: Some(29),
+    },
+    CodeMeta {
         name: ERR_AUBE_BLOCKED_EXOTIC_SUBDEP,
         category: category::RESOLVER,
         description: "Transitive dep used a `git:` / `file:` / `tarball` specifier and `blockExoticSubdeps=true`.",
@@ -293,9 +301,15 @@ pub const ALL: &[CodeMeta] = &[
         exit_code: Some(26),
     },
     CodeMeta {
+        name: ERR_AUBE_GIT_WORKSPACE_NAME,
+        category: category::RESOLVER,
+        description: "A git dependency asks for a package by its name in the repository's workspace (Yarn's `workspace=<name>`), and only a directory can be installed from a repository.",
+        exit_code: None,
+    },
+    CodeMeta {
         name: ERR_AUBE_PEER_CONTEXT_NOT_CONVERGED,
         category: category::RESOLVER,
-        description: "Peer-context resolution repeated a graph state or exhausted its graph-sized convergence bound.",
+        description: "No longer emitted. Peer-context resolution used to run in passes and could fail to settle.",
         exit_code: Some(27),
     },
     CodeMeta {

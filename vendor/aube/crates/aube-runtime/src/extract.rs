@@ -202,7 +202,10 @@ fn extract_zip(archive_path: &Path, dest: &Path, strip_first: bool) -> Result<()
         })?;
         let Some(raw_path) = entry.enclosed_name() else {
             return Err(Error::ExtractFailed {
-                reason: format!("unsafe entry path {:?}", entry.name()),
+                reason: format!(
+                    "unsafe entry path {:?}",
+                    String::from_utf8_lossy(entry.name_raw())
+                ),
             });
         };
         let Some(stripped) = entry_dest_path(&raw_path, strip_first) else {

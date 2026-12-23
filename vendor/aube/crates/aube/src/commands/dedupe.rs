@@ -10,7 +10,7 @@
 //! project manifest names, as pnpm's does.
 
 use super::{install, member_manifests};
-use aube_lockfile::LocalSource;
+use aube_lockfile::{LocalSource, LockfileKind};
 use miette::{Context, IntoDiagnostic, miette};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -76,13 +76,12 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
         // NOT pass it to the resolver as existing — that is what makes this
         // "dedupe" instead of "install": the resolver won't reuse stale pins.
         let existing = if per_project {
-            install::parse_member_lockfile_with_kind(&cwd, importer, project).map(
-                |(mut graph, kind)| {
+            install::parse_member_lockfile_with_kind(&cwd, importer, project, Default::default())
+                .map(|(mut graph, kind)| {
                     let deps = graph.importers.remove(".").unwrap_or_default();
                     graph.importers.insert(importer.clone(), deps);
                     (graph, kind)
-                },
-            )
+                })
         } else {
             aube_lockfile::parse_lockfile_with_kind(&cwd, &manifest)
         }
@@ -105,6 +104,14 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
             resolver = resolver
                 .with_preferred_versions(locked)
                 .with_highest_preferred_version(kind.dedupes_to_highest_version());
+            // pnpm's dedupe resolves git dependencies again. npm's leaves them alone,
+            // and Bun has none.
+            if matches!(
+                kind,
+                LockfileKind::Npm | LockfileKind::NpmShrinkwrap | LockfileKind::Bun
+            ) {
+                resolver = resolver.with_locked_commits(locked);
+            }
             if !kind.dedupes_to_highest_version() {
                 resolver = resolver.with_manifest_preferences(projects.iter().map(|(_, m)| m));
             }

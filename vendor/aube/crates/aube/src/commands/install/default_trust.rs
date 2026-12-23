@@ -441,17 +441,29 @@ pub(crate) fn decide_with_floor(
     }
 }
 
-/// The policy's decision on `pkg`'s dependency build.
+/// The policy's decision on `pkg`'s dependency build, under every name a rule
+/// can give it: a denial under any wins, then an approval under any.
 pub(crate) fn decide_package_build(
     policy: &aube_scripts::BuildPolicy,
     pkg: &aube_lockfile::LockedPackage,
 ) -> AllowDecision {
-    policy.decide_package_with_git_repository(
-        pkg.registry_name(),
-        &pkg.version,
-        pkg.source_approval_key().as_deref(),
-        pkg.git_repository_approval_key().as_deref(),
-    )
+    let Some(source) = &pkg.local_source else {
+        return policy.decide(pkg.registry_name(), &pkg.version);
+    };
+    let mut decided = AllowDecision::Unspecified;
+    for name in pkg.build_rule_names() {
+        match policy.decide_package_with_git_repository(
+            name,
+            &pkg.version,
+            Some(&source.source_approval_key(name)),
+            source.git_repository_approval_key(name).as_deref(),
+        ) {
+            AllowDecision::Deny => return AllowDecision::Deny,
+            AllowDecision::Allow => decided = AllowDecision::Allow,
+            AllowDecision::Unspecified => {}
+        }
+    }
+    decided
 }
 
 /// Whether dependency build scripts may run on this install — and thus
@@ -826,6 +838,36 @@ mod tests {
             decide_with_floor(&denied, &floor, &pkg, &times),
             AllowDecision::Deny
         );
+    }
+
+    /// `"db": "file:./packages/database"`, whose own name is `@acme/database`.
+    /// Rules may use either name; approval takes the exact source, as for every
+    /// package from outside the registry.
+    #[test]
+    fn a_renamed_source_is_decided_under_either_name() {
+        let folder = aube_lockfile::LocalSource::Directory("packages/database".into());
+        let clone = git_source("ssh://git@github.com/acme/database.git");
+        for (source, spelled) in [
+            (folder, "file:packages/database"),
+            (clone, "git@github.com:acme/database"),
+        ] {
+            let mut pkg = listed_pkg();
+            pkg.name = "db".to_string();
+            pkg.alias_of = Some("@acme/database".to_string());
+            pkg.local_source = Some(source);
+            for name in ["db", "@acme/database"] {
+                let source = format!("{name}@{spelled}");
+                for (rule, allow_all, expected) in [
+                    ((name, false), true, AllowDecision::Deny),
+                    ((source.as_str(), false), true, AllowDecision::Deny),
+                    ((source.as_str(), true), false, AllowDecision::Allow),
+                    ((name, true), false, AllowDecision::Unspecified),
+                ] {
+                    let policy = policy_from(&[rule], allow_all);
+                    assert_eq!(decide_package_build(&policy, &pkg), expected, "{rule:?}");
+                }
+            }
+        }
     }
 
     #[test]

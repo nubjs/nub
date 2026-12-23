@@ -44,6 +44,7 @@ impl Linker {
             link_progress: None,
             disk_materialize: crate::PackageNameMatcher::default(),
             reusable_hoisted: crate::ReusableHoisted::default(),
+            unlisted: crate::Unlisted::default(),
         }
     }
 
@@ -57,6 +58,13 @@ impl Linker {
     /// the set stays empty and the hoisted pass is unchanged.
     pub fn with_reusable_hoisted(mut self, reusable: crate::ReusableHoisted) -> Self {
         self.reusable_hoisted = reusable;
+        self
+    }
+
+    /// What becomes of the entries of a `node_modules` that this link doesn't
+    /// place.
+    pub fn with_unlisted(mut self, unlisted: crate::Unlisted) -> Self {
+        self.unlisted = unlisted;
         self
     }
 

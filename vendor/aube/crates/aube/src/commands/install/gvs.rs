@@ -651,10 +651,10 @@ pub(super) fn legacy_vite_patches_are_current(aube_dir: &Path) -> bool {
         };
         for package in packages.flatten() {
             let package_dir = package.path();
-            let Ok(bytes) = std::fs::read(package_dir.join("package.json")) else {
+            let Ok(raw) = aube_util::package_json::read(package_dir.join("package.json")) else {
                 continue;
             };
-            let Ok(manifest) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            let Ok(manifest) = aube_util::package_json::parse::<serde_json::Value>(&raw) else {
                 return false;
             };
             if manifest.get("name").and_then(serde_json::Value::as_str) != Some("vite") {

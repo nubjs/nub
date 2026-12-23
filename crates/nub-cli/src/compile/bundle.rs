@@ -3565,9 +3565,7 @@ fn node_package_defaults_to_commonjs(path: &str) -> bool {
     let mut dir = Path::new(clean_url(path)).parent();
     while let Some(current) = dir {
         let manifest = current.join("package.json");
-        if let Ok(text) = std::fs::read_to_string(&manifest)
-            && let Ok(json) = serde_json::from_str::<serde_json::Value>(&text)
-        {
+        if let Ok(json) = nub_core::package_json::load::<serde_json::Value>(&manifest) {
             return json.get("type").and_then(serde_json::Value::as_str) != Some("module");
         }
         dir = current.parent();
@@ -4976,9 +4974,8 @@ fn name_store_copies(
 ) {
     let mut by_version: BTreeMap<Option<String>, Vec<PathBuf>> = BTreeMap::new();
     for tree in trees {
-        let manifest = std::fs::read(tree.join(package).join("package.json")).ok();
         let manifest: Option<serde_json::Value> =
-            manifest.and_then(|bytes| serde_json::from_slice(&bytes).ok());
+            nub_core::package_json::load(tree.join(package).join("package.json")).ok();
         let version = manifest.and_then(|m| m["version"].as_str().map(str::to_owned));
         by_version.entry(version).or_default().push(tree);
     }
