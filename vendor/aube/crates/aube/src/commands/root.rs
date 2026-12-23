@@ -19,7 +19,7 @@ Examples:
 
 #[derive(Debug, usage_rs::Args)]
 pub struct RootArgs {
-    /// Print the global package directory instead of the project's
+    /// Print the global package directory.
     #[usage(short, long)]
     pub global: bool,
 }

@@ -23,9 +23,10 @@ use std::path::Path;
 /// the global virtual store whose build policy changed ([`relink_to_build`]).
 #[derive(Debug, usage_rs::Args)]
 pub struct RebuildArgs {
-    /// Optional package names. When supplied, only matching deps'
-    /// scripts run. Match is by graph `name`, not by `dep_path`. The
-    /// active `allowBuilds` policy still decides which of them may run.
+    /// Packages to rebuild. Defaults to every approved one.
+    ///
+    /// Names match the package, whatever its version. A package whose build
+    /// scripts aren't approved is skipped.
     #[usage(arg, name = "PACKAGE")]
     pub packages: Vec<String>,
 }

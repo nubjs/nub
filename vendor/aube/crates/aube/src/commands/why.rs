@@ -41,27 +41,27 @@ Examples:
 
 #[derive(Debug, usage_rs::Args)]
 pub struct WhyArgs {
-    /// Packages to look up (`react`, `@babel/*`, `react@18`)
+    /// Packages to explain, such as `react`, `@babel/*`, or `react@18`.
     #[usage(arg, required)]
     pub packages: Vec<String>,
 
-    /// Only follow chains that start at a devDependency
+    /// Follow only `devDependencies`.
     #[usage(short = 'D', long, conflicts = "--prod")]
     pub dev: bool,
 
-    /// Only follow chains that start at a production (or optional) dependency
+    /// Skip `devDependencies`.
     #[usage(short = 'P', long, long = "production", conflicts = "--dev")]
     pub prod: bool,
 
-    /// Output as JSON — an array of chain objects
+    /// Print JSON.
     #[usage(long, conflicts = "--parseable")]
     pub json: bool,
 
-    /// Append each node's `.aube/<dep_path>` store path to the tree output
+    /// Also show each package's path in the store.
     #[usage(long)]
     pub long: bool,
 
-    /// Tab-separated output: one line per chain, `importer\tdep_type\tname@ver\t...`
+    /// Print one tab-separated line per dependency path.
     #[usage(long)]
     pub parseable: bool,
 }

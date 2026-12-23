@@ -3,15 +3,15 @@ use miette::{Context, IntoDiagnostic, miette};
 
 #[derive(Debug, usage_rs::Args)]
 pub struct LinkArgs {
-    /// Package name, or path to a local directory
+    /// Directory to link, or the name of a registered package. Omit it to
+    /// register this one.
     pub package: Option<String>,
-    /// Register into (or resolve from) the global link registry.
+    /// Use the global link registry.
     ///
-    /// The registry is the `global-links` directory under the cache
-    /// directory. Default behavior for bare `aube link` /
-    /// `aube link <name>` — the flag exists for pnpm parity and makes
-    /// the intent explicit.
-    #[usage(short = 'g', long)]
+    /// Accepted for pnpm parity and changes nothing: bare `aube link` and
+    /// `aube link <name>` always use the registry, and `aube link <dir>`
+    /// never does.
+    #[usage(short = 'g', long, hide)]
     pub global: bool,
 }
 
@@ -28,7 +28,7 @@ fn is_path_arg(arg: &str) -> bool {
 }
 
 pub async fn run(args: LinkArgs) -> miette::Result<()> {
-    let _ = args.global; // accepted for pnpm parity; bare `aube link` already uses the global registry
+    let _ = args.global; // the argument alone decides whether the registry is used
     let package = args.package.as_deref();
     let cwd = crate::dirs::project_root()?;
     let _lock = super::take_project_lock(&cwd)?;

@@ -66,29 +66,29 @@ Examples:
 
 #[derive(Debug, usage_rs::Args)]
 pub struct OutdatedArgs {
-    /// Check only these packages (`react`, `@babel/*`)
+    /// Check only these packages, such as `react` or `@babel/*`.
     pub packages: Vec<String>,
 
-    /// Show only devDependencies
+    /// Check only `devDependencies`.
     #[usage(short = 'D', long, conflicts = "--prod")]
     pub dev: bool,
 
-    /// Check globally-installed packages instead of the current project.
+    /// Check globally installed packages.
     #[usage(short = 'g', long, conflicts = "--workspace-root")]
     pub global: bool,
 
-    /// Emit a JSON object keyed by package name instead of the default table
+    /// Print JSON.
     #[usage(long)]
     pub json: bool,
 
-    /// Also show deps whose `wanted` version matches the installed version
+    /// Also show packages already at the newest version their range allows.
     #[usage(long)]
     pub long: bool,
 
-    /// Show only production dependencies (skip devDependencies)
+    /// Skip `devDependencies`.
     #[usage(short = 'P', long, long = "production", conflicts = "--dev")]
     pub prod: bool,
-    /// Operate on the workspace root regardless of cwd.
+    /// Check the workspace root package.
     ///
     /// Mirrors pnpm's `-w/--workspace-root`: from a sub-package,
     /// `aube outdated -w` reports the root manifest's deps instead

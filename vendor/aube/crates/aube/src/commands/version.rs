@@ -13,7 +13,8 @@ use std::process::Command;
 
 #[derive(Debug, usage_rs::Args)]
 pub struct VersionArgs {
-    /// Bump keyword or an explicit version string.
+    /// Version bump (such as `minor` or `prerelease`) or an exact version. Omit
+    /// it to print the current one.
     ///
     /// Accepts `major`, `minor`, `patch`, `premajor`, `preminor`,
     /// `prepatch`, `prerelease`, `from-git`, or an explicit version.
@@ -21,40 +22,40 @@ pub struct VersionArgs {
     /// When omitted, prints the current version.
     pub new_version: Option<String>,
 
-    /// Allow setting the version to its current value without erroring.
+    /// Succeed when the new version matches the current one.
     #[usage(long)]
     pub allow_same_version: bool,
 
-    /// Skip `preversion` / `version` / `postversion` lifecycle scripts.
+    /// Skip version lifecycle scripts.
     #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
     pub ignore_scripts: Option<bool>,
 
-    /// Emit the result as JSON instead of `v<version>` text.
+    /// Print JSON.
     #[usage(long)]
     pub json: bool,
 
-    /// Commit message template.
+    /// Commit message, where `%s` is the version. Defaults to `v%s`.
     ///
     /// `%s` is replaced with the new version. Defaults to `v%s`.
     #[usage(short = 'm', long, value_name = "MSG")]
     pub message: Option<String>,
 
-    /// Skip git pre-commit / commit-msg hooks (passes `--no-verify`).
+    /// Skip git commit hooks.
     #[usage(long = "no-commit-hooks")]
     pub no_commit_hooks: bool,
 
-    /// Don't create a git commit or tag.
+    /// Don't commit or tag.
     ///
     /// By default `aube version` commits the manifest change and
     /// tags it `v<version>`.
     #[usage(long = "no-git-tag-version")]
     pub no_git_tag_version: bool,
 
-    /// Prerelease identifier to use with the `pre*` keywords (e.g. `rc`).
+    /// Identifier for a prerelease, such as `rc`.
     #[usage(long, value_name = "ID")]
     pub preid: Option<String>,
 
-    /// GPG-sign the created tag (`git tag -s`).
+    /// Sign the tag with GPG.
     #[usage(long)]
     pub sign_git_tag: bool,
 }

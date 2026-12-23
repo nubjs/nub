@@ -43,7 +43,7 @@ Examples:
 
 #[derive(Debug, usage_rs::Args)]
 pub struct CheckArgs {
-    /// Emit a JSON report instead of the human-readable list.
+    /// Print JSON.
     #[usage(long)]
     pub json: bool,
 }

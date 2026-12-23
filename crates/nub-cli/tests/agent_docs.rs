@@ -61,7 +61,7 @@ fn explicit_pages_still_print_markdown_and_accept_link_targets() {
 #[test]
 fn help_and_invalid_arguments_keep_their_exit_statuses() {
     for flag in ["--help", "-h"] {
-        assert!(stdout(&[flag]).contains("Usage: nub agent <command>"));
+        assert!(stdout(&[flag]).contains("Usage: nub agent docs"));
     }
     for args in [vec!["--page"], vec!["--page", "/missing"], vec!["--bogus"]] {
         let output = docs(&args);

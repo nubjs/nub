@@ -112,7 +112,7 @@ class Nub < Formula
     # The alias must EXIST and DISPATCH. \`nubx --help\` prints the exec grammar,
     # which plain \`nub\` never does — so this fails both if bin/nubx is missing and
     # if it somehow resolves back to the top-level CLI.
-    assert_match "Usage: nub nubx", shell_output("#{bin}/nubx --help")
+    assert_match "Usage: nubx ", shell_output("#{bin}/nubx --help")
     # Same for \`nubr\`: its \`--version\` is the bare version, where \`nub\` prints
     # \`v<version>\`, so exact equality proves the alias dispatched. \`--version\` is
     # answered by the binary itself and never reaches Node, which matters below.

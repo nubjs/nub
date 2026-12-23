@@ -11,10 +11,7 @@ use miette::{IntoDiagnostic, Result, miette};
 
 #[derive(Debug, usage_rs::Args)]
 pub struct PatchRemoveArgs {
-    /// Patch keys to remove, formatted as `<name>@<version>`.
-    ///
-    /// Same shape used as the `pnpm.patchedDependencies` map key. With
-    /// no arguments, every declared patch is removed.
+    /// Patches to delete, such as `react@19.2.0`. Defaults to every patch.
     #[usage(arg, name = "PATCH")]
     pub packages: Vec<String>,
 }

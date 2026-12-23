@@ -35,7 +35,7 @@ Examples:
 
 #[derive(Debug, usage_rs::Args)]
 pub struct QueryArgs {
-    /// Selector expression.
+    /// Selector to match, such as `:deprecated` or `[name=react]`.
     ///
     /// Supports `*`, bare package names, `[name=value]`,
     /// `[version=value]`, `[license=value]`, `[depPath=value]`,
@@ -44,19 +44,19 @@ pub struct QueryArgs {
     /// `:license(value)`, and `:type(value)`.
     pub selector: String,
 
-    /// Only match devDependency roots and their transitive deps.
+    /// Match only `devDependencies` and what they pull in.
     #[usage(short = 'D', long, conflicts = "--prod")]
     pub dev: bool,
 
-    /// Only match production/optional roots and their transitive deps.
+    /// Skip `devDependencies` and what they pull in.
     #[usage(short = 'P', long, long = "production", conflicts = "--dev")]
     pub prod: bool,
 
-    /// Emit a JSON array instead of the default text layout.
+    /// Print JSON.
     #[usage(long, conflicts = "--parseable")]
     pub json: bool,
 
-    /// Emit tab-separated rows: dep_path, name, version, source, flags.
+    /// Print one tab-separated line per package.
     #[usage(long)]
     pub parseable: bool,
 }

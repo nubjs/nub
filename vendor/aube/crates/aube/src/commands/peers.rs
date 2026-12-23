@@ -40,8 +40,7 @@ pub struct PeersArgs {
 
 #[derive(Debug, usage_rs::Subcommands)]
 pub enum PeersCommand {
-    /// Check for unmet and missing peer-dependency issues by reading the
-    /// lockfile.
+    /// Report missing and mismatched peer dependencies.
     ///
     /// Exits with status 1 if any issue is reported.
     Check(PeersCheckArgs),
@@ -50,7 +49,7 @@ pub enum PeersCommand {
 #[derive(Debug, usage_rs::Args)]
 #[usage(after_long_help = CHECK_AFTER_LONG_HELP)]
 pub struct PeersCheckArgs {
-    /// Emit a JSON report instead of the human-readable tree.
+    /// Print JSON.
     #[usage(long)]
     pub json: bool,
 }

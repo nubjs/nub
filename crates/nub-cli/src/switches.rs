@@ -408,19 +408,13 @@ mod tests {
         let cli = crate::cli::Cli::command();
         let mut out = Vec::new();
         for sub in cli.subcommands {
-            // `nub node` is its own hand-parsed group, never this parser's.
-            if sub.name != "node" {
-                let mut path = vec![sub.name.to_string()];
-                out.push((cli, path.clone()));
-                walk(cli, sub, &mut path, &mut out);
-            }
+            let mut path = vec![sub.name.to_string()];
+            out.push((cli, path.clone()));
+            walk(cli, sub, &mut path, &mut out);
         }
-        use crate::pm_engine::publish_family::ROOT_PROBE;
-        ROOT_PROBE.set(Some(Vec::new()));
-        for spec in crate::pm_engine::ENGINE_VERBS {
-            let _ = crate::pm_engine::dispatch_verb(spec, spec.canonical, &[], "pnpm");
-        }
-        let mut roots = ROOT_PROBE.take().expect("the probe was set");
+        let roots = crate::cli_reference::engine_roots();
+        let roots = roots.into_iter().filter_map(|(_, spec)| spec);
+        let mut roots: Vec<Table> = roots.map(|spec| spec.root.cmd).collect();
         roots.sort_by_key(|root| std::ptr::from_ref(*root) as usize);
         roots.dedup_by_key(|root| std::ptr::from_ref(*root) as usize);
         assert!(

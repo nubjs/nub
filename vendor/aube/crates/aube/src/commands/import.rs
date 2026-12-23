@@ -2,7 +2,7 @@ use miette::{Context, miette};
 
 #[derive(Debug, usage_rs::Args)]
 pub struct ImportArgs {
-    /// Overwrite an existing aube-lock.yaml
+    /// Overwrite an existing lockfile.
     #[usage(long)]
     pub force: bool,
     /// Skip lifecycle scripts when the follow-up install runs.
@@ -18,14 +18,14 @@ pub struct ImportArgs {
         default_missing = "true"
     )]
     pub ignore_scripts: Option<bool>,
-    /// Write only the converted lockfile and skip linking
-    /// `node_modules` afterwards.
+    /// Write only the converted lockfile and skip linking `node_modules`
+    /// afterwards.
     ///
     /// `aube import` already exits without touching `node_modules`
     /// today, so this flag is a no-op kept for compatibility — CI
     /// scripts that pass `--lockfile-only` keep working without
     /// complaint.
-    #[usage(long)]
+    #[usage(long, hide)]
     pub lockfile_only: bool,
 }
 

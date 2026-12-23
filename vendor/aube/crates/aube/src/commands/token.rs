@@ -29,18 +29,18 @@ pub struct TokenArgs {
 
 #[derive(Debug, usage_rs::Subcommands)]
 pub enum TokenCommand {
-    /// List the account's auth tokens.
+    /// List your tokens.
     #[usage(alias = "ls")]
     List,
-    /// Create a new auth token.
+    /// Create a token.
     Create {
-        /// Account password. If omitted, read from stdin.
+        /// Your account password. Read from standard input if omitted.
         #[usage(short = 'p', long)]
         password: Option<String>,
-        /// Create a read-only token.
+        /// Create a token that can install packages, not publish.
         #[usage(long)]
         read_only: bool,
-        /// Restrict the token to these CIDR ranges. Repeatable.
+        /// Limit the token to this IP range.
         #[usage(long, value_name = "CIDR")]
         cidr: Vec<String>,
     },

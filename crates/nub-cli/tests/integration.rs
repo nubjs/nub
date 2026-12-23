@@ -11091,7 +11091,7 @@ fn subcommand_help_prints_help() {
         assert_eq!(output.status.code(), Some(0), "{args:?} should exit 0");
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
-            stdout.contains("Run a package.json script"),
+            stdout.contains("Run a `package.json` script"),
             "{args:?} should print run's help: {stdout:?}"
         );
         assert!(
@@ -11289,8 +11289,24 @@ fn nubx_help_and_version_do_not_error_on_missing_bin() {
             "nubx {flag} must show help, not the missing-bin error: {help_out}"
         );
         assert!(
-            help_out.to_lowercase().contains("usage"),
-            "nubx {flag} must render usage/help: {help_out}"
+            help_out.contains("Usage: nubx "),
+            "nubx {flag} must name the command as it is typed: {help_out}"
+        );
+    }
+
+    // Checks that prove an alias dispatched look for the same text, and the
+    // formula's runs only after a release.
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for check in [
+        ".github/scripts/gen-homebrew-formula.sh",
+        ".github/workflows/ci.yml",
+        "tests/verb-dispatch/probe.mjs",
+        "tests/verb-dispatch/win-e2e.mjs",
+    ] {
+        let text = std::fs::read_to_string(repo.join(check)).unwrap();
+        assert!(
+            text.contains("Usage: nubx "),
+            "{check} must look for what `nubx --help` prints"
         );
     }
 

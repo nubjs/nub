@@ -21,15 +21,15 @@ use std::sync::Arc;
 
 #[derive(Debug, usage_rs::Args)]
 pub struct DeprecationsArgs {
-    /// Exit with a non-zero status if any deprecations are found.
+    /// Exit non-zero if any dependencies are deprecated.
     #[usage(long)]
     pub exit_code: bool,
 
-    /// Emit JSON instead of the default text layout.
+    /// Print JSON.
     #[usage(long)]
     pub json: bool,
 
-    /// Include transitive dependencies as well as direct ones.
+    /// Include dependencies of dependencies.
     #[usage(long)]
     pub transitive: bool,
     #[usage(flatten)]

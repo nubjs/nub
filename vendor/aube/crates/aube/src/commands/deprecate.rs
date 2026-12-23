@@ -15,22 +15,22 @@ use serde_json::Value;
 
 #[derive(Debug, usage_rs::Args)]
 pub struct DeprecateArgs {
-    /// Package spec: `name`, `name@version`, or `name@<range>`.
+    /// Package to deprecate, such as `pkg`, `pkg@1.2.3`, or `pkg@<2`.
     ///
     /// Omitting the version deprecates every published version.
     pub package: String,
 
-    /// Deprecation message shown to installers.
+    /// Message shown to people who install it.
     ///
     /// Pass an empty string to clear an existing deprecation (or use
     /// `aube undeprecate`).
     pub message: String,
 
-    /// Don't PUT anything — print which versions would be touched and exit.
+    /// Print the matching versions without changing them.
     #[usage(long)]
     pub dry_run: bool,
 
-    /// One-time password from a 2FA authenticator; sent as `npm-otp`.
+    /// One-time password for two-factor authentication.
     #[usage(long, value_name = "CODE")]
     pub otp: Option<String>,
     #[usage(flatten)]

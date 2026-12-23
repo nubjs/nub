@@ -49,10 +49,10 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, usage_rs::Args)]
 pub struct PublishArgs {
-    /// Tarball or package directory to publish (default: current package).
+    /// Tarball or directory to publish. Defaults to the current package.
     #[usage(arg, name = "TARBALL|FOLDER")]
     pub package: Option<PathBuf>,
-    /// Publish as `public` or `restricted`.
+    /// Who can install a scoped package: `public` or `restricted`.
     ///
     /// Sent as the `access` field in the publish body; scoped
     /// packages default to `restricted` on the registry side, so
@@ -60,10 +60,10 @@ pub struct PublishArgs {
     /// world-readable.
     #[usage(long, value_name = "LEVEL")]
     pub access: Option<String>,
-    /// Don't upload; print what would be published.
+    /// Print what would be published without uploading it.
     #[usage(long)]
     pub dry_run: bool,
-    /// Republish even when the version is already on the registry.
+    /// Publish over an existing version, if the registry allows it.
     ///
     /// By default `aube publish` issues a GET before the PUT and
     /// refuses to proceed when the version exists, surfacing a clear
@@ -82,25 +82,24 @@ pub struct PublishArgs {
     /// publish.
     #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
     pub ignore_scripts: Option<bool>,
-    /// Emit the publish result as JSON.
+    /// Print JSON.
     ///
     /// Output matches `npm publish --json` / `pnpm publish --json`; recursive multi-package publishes emit an array.
     #[usage(long)]
     pub json: bool,
-    /// Skip the "working tree must be clean" check.
+    /// Publish even with uncommitted changes or from another branch.
     ///
     /// When unset, aube refuses to publish from a dirty git checkout
     /// (uncommitted tracked changes) or from a detached / non-release
     /// branch.
     #[usage(long)]
     pub no_git_checks: bool,
-    /// One-time password for registries that require 2FA.
+    /// One-time password for two-factor authentication.
     ///
     /// Sent verbatim as the `npm-otp` header.
     #[usage(long, value_name = "CODE")]
     pub otp: Option<String>,
-    /// Generate a SLSA provenance attestation and attach it to the publish
-    /// body.
+    /// Attach a signed provenance statement. Works only in CI.
     ///
     /// Requires an OIDC-capable CI environment (GitHub Actions with
     /// `id-token: write`, GitLab CI, Buildkite, or CircleCI) — aube
@@ -110,7 +109,10 @@ pub struct PublishArgs {
     /// the published version.
     #[usage(long)]
     pub provenance: bool,
-    /// Default dist-tag to publish under (default: `latest`).
+    /// Dist-tag to publish under. Defaults to `latest` unless the project sets one.
+    ///
+    /// A project sets it with `publishConfig.tag` in `package.json`, or with
+    /// the `tag` setting.
     #[usage(long, value_name = "TAG")]
     pub tag: Option<String>,
     #[usage(flatten)]

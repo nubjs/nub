@@ -52,25 +52,42 @@ const KNOWN_LIBC: &[&str] = &["glibc", "musl"];
 // (Plain `//`, not rustdoc: a `///` comment on a usage `Args` struct becomes the
 // augmented command's `--help` about-text and clobbers the verb's own — the
 // same hazard `AgeGateFlags` documents, which leaked onto `nub add --help`.)
-#[derive(Debug, Default, Clone, usage_rs::Args)]
-pub struct PlatformFlags {
-    /// Operating system(s) to install optional dependencies for. Repeatable or
-    /// comma-separated. Use `current` for this machine's own, `*` for every
-    /// one. REPLACES any configured `supportedArchitectures.os`.
-    #[usage(long, value_name = "OS", delimiter = ',')]
-    pub os: Vec<String>,
+//
+// `hide` changes the help alone, as `age_gate_flags!` says.
+macro_rules! platform_flags {
+    ($name:ident $(, $hide:ident)?) => {
+        #[derive(Debug, Default, Clone, usage_rs::Args)]
+        pub struct $name {
+            /// Install the optional dependencies built for this operating system.
+            ///
+            /// Repeat it or separate values with commas. `current` is this machine's
+            /// own and `*` is every one. Replaces `supportedArchitectures.os`.
+            #[usage(long, value_name = "OS", delimiter = ',' $(, $hide)?)]
+            pub os: Vec<String>,
 
-    /// CPU architecture(s) to install optional dependencies for. Repeatable or
-    /// comma-separated. Use `current` for this machine's own, `*` for every
-    /// one. REPLACES any configured `supportedArchitectures.cpu`.
-    #[usage(long, value_name = "CPU", delimiter = ',')]
-    pub cpu: Vec<String>,
+            /// Install the optional dependencies built for this CPU architecture.
+            ///
+            /// Repeat it or separate values with commas. `current` is this machine's
+            /// own and `*` is every one. Replaces `supportedArchitectures.cpu`.
+            #[usage(long, value_name = "CPU", delimiter = ',' $(, $hide)?)]
+            pub cpu: Vec<String>,
 
-    /// C library/libraries to install optional dependencies for (`glibc`,
-    /// `musl`). Only consulted on Linux — no other platform's packages declare
-    /// one. REPLACES any configured `supportedArchitectures.libc`.
-    #[usage(long, value_name = "LIBC", delimiter = ',')]
-    pub libc: Vec<String>,
+            /// Install the optional dependencies built for this C library, `glibc` or `musl`.
+            ///
+            /// Only Linux packages declare one. Replaces `supportedArchitectures.libc`.
+            #[usage(long, value_name = "LIBC", delimiter = ',' $(, $hide)?)]
+            pub libc: Vec<String>,
+        }
+    };
+}
+platform_flags!(PlatformFlags);
+platform_flags!(HiddenPlatformFlags, hide);
+
+impl HiddenPlatformFlags {
+    pub fn apply(&self) {
+        let Self { os, cpu, libc } = self.clone();
+        PlatformFlags { os, cpu, libc }.apply();
+    }
 }
 
 impl PlatformFlags {

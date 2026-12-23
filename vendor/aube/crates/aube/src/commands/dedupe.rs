@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, usage_rs::Args)]
 pub struct DedupeArgs {
-    /// Check whether dedupe would change the lockfile; don't write anything.
+    /// Fail if there are duplicates to remove, and change nothing.
     ///
     /// Exits non-zero when dedupe would make changes — useful in CI.
     #[usage(long)]
@@ -24,7 +24,7 @@ pub struct DedupeArgs {
     #[usage(flatten)]
     pub cache: crate::cli_args::OfflineArgs,
     #[usage(flatten)]
-    pub lockfile: crate::cli_args::LockfileArgs,
+    pub lockfile: crate::cli_args::HiddenLockfileArgs,
     #[usage(flatten)]
     pub network: crate::cli_args::NetworkArgs,
     #[usage(flatten)]

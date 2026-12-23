@@ -1035,7 +1035,7 @@ const CLIPPY = [
 const ADDON = "(cd crates/nub-native && cargo build)";
 const LAUNCHER = "(cd crates/nub-launcher && cargo build --locked)";
 const TESTS = "cargo test --no-fail-fast";
-const COMPILE_TESTS = "cargo test -p nub-cli --features compile --bin nub compile::";
+const COMPILE_TESTS = "cargo test -p nub-cli --features compile --bin nub -- compile:: cli_reference::";
 const COMPILE_INTEGRATION = "cargo test -p nub-cli --features compile --test integration";
 const binary = (profile: string) => `cargo build -p nub-cli --profile ${profile}`;
 const binaryPath = (profile: string) => `$CARGO_TARGET_DIR/${profile === "dev" ? "debug" : profile}/nub`;

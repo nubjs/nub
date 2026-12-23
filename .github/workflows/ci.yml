@@ -113,13 +113,17 @@ jobs:
               - 'tests/**'
               - 'runtime/**'
               - '.github/workflows/**'
-              # Two site assets are Rust test inputs, so a change confined to
-              # site/** would otherwise skip the tests that check them on a PR
+              # Four docs files are Rust test inputs, so a change confined to
+              # site/** or docs/** would otherwise skip the tests that check them on a PR
               # and redden main instead: project_config.rs compares the
               # published nub.jsonc schema against the parser's key set, and
               # agent/mod.rs embeds skill.md and checks its required pointers.
               - 'site/public/schema/**'
               - 'site/public/skill.md'
+              # cli_reference.rs compares the CLI reference with the parser, and
+              # leaves out a command whose own page is unpublished.
+              - 'docs/content/docs/cli.mdx'
+              - 'docs/content/docs/compile.mdx'
             site:
               - 'site/**'
               - 'docs/**'
@@ -541,7 +545,7 @@ jobs:
           cp target/release/nub.exe "$d/nub.exe"
           cp crates/nub-alias/target/release/nub-alias.exe "$d/nubx.exe"
           cp crates/nub-alias/target/release/nub-alias.exe "$d/nubr.exe"
-          "$d/nubx.exe" --help | grep -q 'node_modules/.bin' \
+          "$d/nubx.exe" --help | grep -q 'Usage: nubx ' \
             || { echo "::error::nubx.exe did not dispatch to the nubx grammar"; exit 1; }
           want="$(node -p 'require("./npm/nub/package.json").version')"
           got="$("$d/nubr.exe" --version)"
@@ -1346,7 +1350,7 @@ jobs:
         # unparseable. GitHub then produced runs named `.github/workflows/ci.yml`
         # with ZERO jobs — which read as "CI ran and failed" in `gh run list`
         # while nothing had actually executed.
-        run: "cargo test -p nub-cli --features compile --bin nub compile::"
+        run: "cargo test -p nub-cli --features compile --bin nub -- compile:: cli_reference::"
       # The compiled process topology is OS-sensitive: in particular, Node SEA's
       # cluster argv shape differs on Windows. So is what keeps a running program's
       # unpacked files from another program's cleanup. Build the actual launcher and run

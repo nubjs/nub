@@ -31,9 +31,10 @@ For a given nub binary + a real project fixture, the runner:
 ## The inventory
 
 [`inventory.tsv`](inventory.tsv) is the canonical command×flag surface,
-enumerated authoritatively from `crates/nub-cli/src/cli.rs` (the clap `Command`
-enum + `NodeCommand`) and `crates/nub-cli/src/pm_engine/mod.rs` (`ENGINE_VERBS`,
-restricted to the WIRED match arms in each `*_family.rs`). Stubbed/unwired verbs
+enumerated authoritatively from `crates/nub-cli/src/cli.rs` (the `Command`
+enum), `crates/nub-cli/src/command_groups.rs` (`nub node`, `nub pm` and `nub
+agent`) and `crates/nub-cli/src/pm_engine/mod.rs` (`ENGINE_VERBS`, restricted to
+the WIRED match arms in each `*_family.rs`). Stubbed/unwired verbs
 are intentionally omitted — they error by design.
 
 Columns (TAB-separated): `id`, `kind`, `parity`, `args`.

@@ -128,6 +128,8 @@ use aube_lockfile::LockfileKind;
 use aube_workspace::selector::EffectiveFilter;
 use miette::{IntoDiagnostic as _, WrapErr as _, miette};
 
+use super::min_release_age::{AgeGateFlags, HiddenAgeGateFlags, ResolveAgeFlags};
+use super::platform_flags::{HiddenPlatformFlags, PlatformFlags};
 use super::publish_family::{Parsed, separate_value_flags, verb_cli};
 use super::{EngineSession, VerbSpec, present, stub_error, use_align};
 
@@ -183,109 +185,106 @@ pub(crate) fn run_verb(
 
 // ───────────────────────── parse plumbing ──────────────────────────
 
-// What nub augments onto every install-family verb, parsed at the verb
-// position (nub has no pre-verb engine flag surface). TWO groups, and the
-// distinction matters when adding a field:
+// What nub adds to every install-family verb, parsed at the verb position (nub
+// has no pre-verb engine flag surface): the subset of aube's *global* flags nub
+// honors (`--dir`, the workspace selectors, the output flags), and the nub-own
+// release-age and platform groups, whose spellings come from pnpm.
 //
-//  1. The subset of aube's *global* flags nub honors. These mirror
-//     `vendor/aube/crates/aube/src/lib.rs::Cli` exactly — `--dir`, the
-//     workspace selectors, and the output flags below.
-//  2. NUB-OWN flags with no aube `Cli` counterpart: the `age_gate` group.
-//     aube exposes `minimumReleaseAge` only through config and its generic
-//     `--config.<key>` extractor (which is dead under nub, living in aube's
-//     unused `cli_main`), so these spellings come from pnpm's CLI type map
-//     rather than from aube.
+// Every verb ACCEPTS all of them, but a verb documents only the groups it
+// consults. The `Hidden*` twins keep the other spellings parsing, out of
+// `--help` and of the CLI reference: `nub fetch --filter app` fetches for the
+// whole project, so listing `--filter` there would be a lie.
 //
 // Deliberately absent: `--workspace-root` (aube chdirs to the workspace
 // root pre-dispatch; the helper is crate-private, and half-honoring the
 // flag as filter-only would silently run against the wrong directory —
 // the verb-level `-w/--workspace` on `add`/`remove` covers the use case),
-// and diagnostic flags (`--diag*`, …). Output flags (`--loglevel`,
-// `--reporter`, `--silent`) are forwarded through [`EngineGlobals::output`].
+// and diagnostic flags (`--diag*`, …).
 // (Plain `//` comments: a rustdoc comment on a usage `Args` struct becomes
 // the augmented command's `--help` about-text, clobbering the verb's own.)
-#[derive(Debug, Default, usage_rs::Args)]
-struct EngineGlobals {
-    /// Change to directory before running (like `make -C`)
-    #[usage(
-        short = 'C',
-        long = "dir",
-        long = "cd",
-        long = "prefix",
-        value_name = "DIR"
-    )]
-    dir: Option<PathBuf>,
-    /// Scope to workspace packages matching PATTERN (repeatable)
-    #[usage(short = 'F', long, value_name = "PATTERN")]
-    filter: Vec<String>,
-    /// Production-only variant of --filter
-    #[usage(long, value_name = "PATTERN")]
-    filter_prod: Vec<String>,
-    /// Run across every workspace package (same as --filter=*)
-    #[usage(short = 'r', long)]
-    recursive: bool,
-    /// Error when a workspace selector matches no packages
-    #[usage(long)]
-    fail_if_no_match: bool,
-    /// Include the workspace root in recursive operations
-    #[usage(long, hide)]
-    include_workspace_root: bool,
-
-    /// Output-verbosity flags (`--reporter`, `--silent`/`-s`, `--loglevel`),
-    /// forwarded to the engine's text-mode renderers.
-    #[usage(flatten)]
-    output: super::output::OutputFlags,
-
-    /// Per-invocation `minimumReleaseAge` overrides — a NUB-OWN group, not an
-    /// aube `Cli` mirror (see the note above the struct).
-    ///
-    /// This rides on `EngineGlobals`, so it reaches EVERY verb in the family —
-    /// all ~20 `run_verb` arms, verified by sweeping `--help`, not estimated.
-    /// Only a minority actually consult it: `add`/`update`/`dedupe`/`import`
-    /// resolve from the registry directly, and `dlx`/`create` through their
-    /// transient install. The rest accept it and ignore it — `remove` and
-    /// `prune` only re-resolve or trim what is already there, and the
-    /// local-state verbs (`link`/`unlink`, `approve-builds`/`ignored-builds`,
-    /// the `patch*` trio, `rebuild`) never resolve at all.
-    ///
-    /// Carried anyway rather than split per-verb: the cost is an inert `--help`
-    /// line on those verbs, and threading a second args group through the
-    /// family would be more machinery than that is worth. The read-only verbs
-    /// (`why`, `list`, `licenses`, `outdated`, `audit`) are unaffected either
-    /// way — they parse through `info_family`'s own verb roots and never see
-    /// this struct.
-    #[usage(flatten)]
-    age_gate: super::min_release_age::AgeGateFlags,
-
-    /// Per-invocation platform selection (`--os`/`--cpu`/`--libc`) — the same
-    /// three flags pnpm carries on `install`/`add`/`dlx`.
-    ///
-    /// Rides `EngineGlobals` for the reason `age_gate` does: the verbs that
-    /// consult it are exactly the ones that resolve (`add`, `update`,
-    /// `dedupe`, `import`, and `dlx`/`create` through their transient
-    /// install), and threading a second args group per-verb costs more than an
-    /// inert `--help` line on the rest.
-    #[usage(flatten)]
-    platform: super::platform_flags::PlatformFlags,
-}
-
-impl EngineGlobals {
-    /// The same desugaring `install`/`ci` use
-    /// ([`WorkspaceFilterFlags::effective_filter`]).
-    fn effective_filter(&self) -> EffectiveFilter {
-        WorkspaceFilterFlags {
-            filter: self.filter.clone(),
-            filter_prod: self.filter_prod.clone(),
-            recursive: self.recursive,
-            fail_if_no_match: self.fail_if_no_match,
-            include_workspace_root: self.include_workspace_root,
+macro_rules! engine_globals {
+    ($name:ident, $filter:ty, $age:ty, $platform:ty) => {
+        #[derive(Debug, Default, usage_rs::Args)]
+        struct $name {
+            /// Run as if started in this directory.
+            #[usage(short = 'C', long = "dir", alias("cd", "prefix"), value_name = "DIR")]
+            dir: Option<PathBuf>,
+            #[usage(flatten)]
+            filter: $filter,
+            #[usage(flatten)]
+            output: super::output::OutputFlags,
+            #[usage(flatten)]
+            age_gate: $age,
+            #[usage(flatten)]
+            platform: $platform,
         }
-        .effective_filter()
-    }
+
+        impl $name {
+            /// Publish before the verb runs: the engine reads both through
+            /// process-global state, not through anything threaded into its args.
+            fn publish(&self) {
+                self.age_gate.apply();
+                self.platform.apply();
+            }
+        }
+    };
 }
+
+// Verbs that select workspace packages and install.
+engine_globals!(
+    EngineGlobals,
+    WorkspaceFilterFlags,
+    AgeGateFlags,
+    PlatformFlags
+);
+// Verbs that install, always for the whole project.
+engine_globals!(
+    ProjectGlobals,
+    HiddenFilterFlags,
+    AgeGateFlags,
+    PlatformFlags
+);
+// `dlx` and `create`: an install of their own, which starts without a lockfile.
+engine_globals!(
+    ScratchGlobals,
+    HiddenFilterFlags,
+    ResolveAgeFlags,
+    PlatformFlags
+);
+// `rebuild`: builds what is installed, for the platform it is installed for.
+engine_globals!(
+    RebuildGlobals,
+    WorkspaceFilterFlags,
+    AgeGateFlags,
+    HiddenPlatformFlags
+);
+// `fetch`: downloads what the lockfile holds, for every platform.
+engine_globals!(
+    FetchGlobals,
+    HiddenFilterFlags,
+    AgeGateFlags,
+    HiddenPlatformFlags
+);
+// Verbs that select workspace packages and act on what is installed there.
+engine_globals!(
+    SelectionGlobals,
+    WorkspaceFilterFlags,
+    HiddenAgeGateFlags,
+    HiddenPlatformFlags
+);
+// Verbs that act on what is installed, always for the whole project, and `import`,
+// which locks the versions of another lockfile for every platform.
+engine_globals!(
+    LocalGlobals,
+    HiddenFilterFlags,
+    HiddenAgeGateFlags,
+    HiddenPlatformFlags
+);
 
 /// One `usage_rs::Cli` root per engine verb: aube's own args type flattened
-/// beside [`EngineGlobals`].
+/// beside the [`engine_globals`] group for what the verb consults. The doc
+/// comment on each root is the command's description, in `--help` and in the
+/// docs' CLI reference.
 ///
 /// usage's derive rejects generic structs, so the former hand-built
 /// `clap::Command` (and the `A: ClapArgs` parse that went with it) becomes a
@@ -297,13 +296,14 @@ impl EngineGlobals {
 /// The engine args come FIRST so `--help` lists the verb's own flags ahead of
 /// the nub globals, matching the augment order the clap build used.
 macro_rules! install_cli {
-    ($name:ident, $spec:tt, $engine:ty) => {
+    ($(#[$($doc:tt)*])* $name:ident, $spec:tt, $engine:ty, $globals:ty) => {
         crate::pm_engine::publish_family::verb_cli! {
+            $(#[$($doc)*])*
             $name, $spec, {
                 #[usage(flatten)]
                 args: $engine,
                 #[usage(flatten)]
-                globals: EngineGlobals,
+                globals: $globals,
             }
         }
     };
@@ -320,11 +320,7 @@ macro_rules! parse_or_return {
     ($root:ident, $typed:expr, $args:expr) => {
         match $root::parse_argv(&format!("nub {}", $typed), $args) {
             Parsed::Ok(cli) => {
-                // Publish before the verb runs: the engine reads the age gate
-                // and the platform selection through process-global state, not
-                // through anything threaded into the verb's own args.
-                cli.globals.age_gate.apply();
-                cli.globals.platform.apply();
+                cli.globals.publish();
                 (cli.globals, cli.args)
             }
             Parsed::Exit(code) => return Ok(code),
@@ -332,53 +328,88 @@ macro_rules! parse_or_return {
     };
 }
 
-install_cli!(AddCli, "nub add", aube::commands::add::AddArgs);
-install_cli!(RemoveCli, "nub remove", aube::commands::remove::RemoveArgs);
-install_cli!(UpdateCli, "nub update", aube::commands::update::UpdateArgs);
-install_cli!(ImportCli, "nub import", aube::commands::import::ImportArgs);
-install_cli!(DedupeCli, "nub dedupe", aube::commands::dedupe::DedupeArgs);
-install_cli!(PruneCli, "nub prune", aube::commands::prune::PruneArgs);
-install_cli!(
-    RebuildCli,
-    "nub rebuild",
-    aube::commands::rebuild::RebuildArgs
-);
-install_cli!(FetchCli, "nub fetch", aube::commands::fetch::FetchArgs);
-install_cli!(LinkCli, "nub link", aube::commands::link::LinkArgs);
-install_cli!(UnlinkCli, "nub unlink", aube::commands::unlink::UnlinkArgs);
-install_cli!(
-    ApproveBuildsCli,
-    "nub approve-builds",
-    aube::commands::approve_builds::ApproveBuildsArgs
-);
-install_cli!(
-    IgnoredBuildsCli,
-    "nub ignored-builds",
-    aube::commands::ignored_builds::IgnoredBuildsArgs
-);
-install_cli!(DlxCli, "nub dlx", aube::commands::dlx::DlxArgs);
-install_cli!(CreateCli, "nub create", aube::commands::create::CreateArgs);
-install_cli!(PatchCli, "nub patch", aube::commands::patch::PatchArgs);
+install_cli! {
+    /// Add packages to the project.
+    AddCli, "nub add", aube::commands::add::AddArgs, EngineGlobals
+}
+install_cli! {
+    /// Remove packages from the project.
+    RemoveCli, "nub remove", aube::commands::remove::RemoveArgs, EngineGlobals
+}
+install_cli! {
+    /// Update packages to the newest versions their ranges allow.
+    UpdateCli, "nub update", aube::commands::update::UpdateArgs, EngineGlobals
+}
+install_cli! {
+    /// Convert another package manager's lockfile to `pnpm-lock.yaml`.
+    ImportCli, "nub import", aube::commands::import::ImportArgs, LocalGlobals
+}
+install_cli! {
+    /// Remove duplicate package versions from the lockfile.
+    DedupeCli, "nub dedupe", aube::commands::dedupe::DedupeArgs, ProjectGlobals
+}
+install_cli! {
+    /// Remove packages from `node_modules` that the lockfile doesn't list.
+    PruneCli, "nub prune", aube::commands::prune::PruneArgs, SelectionGlobals
+}
+install_cli! {
+    /// Run the approved build scripts of installed packages again.
+    RebuildCli, "nub rebuild", aube::commands::rebuild::RebuildArgs, RebuildGlobals
+}
+install_cli! {
+    /// Download the lockfile's packages into the store without installing them.
+    FetchCli, "nub fetch", aube::commands::fetch::FetchArgs, FetchGlobals
+}
+install_cli! {
+    /// Link a local package into the project, or register it for linking.
+    LinkCli, "nub link", aube::commands::link::LinkArgs, LocalGlobals
+}
+install_cli! {
+    /// Remove linked packages.
+    UnlinkCli, "nub unlink", aube::commands::unlink::UnlinkArgs, SelectionGlobals
+}
+install_cli! {
+    /// Approve dependencies' build scripts and run them.
+    ApproveBuildsCli, "nub approve-builds",
+    aube::commands::approve_builds::ApproveBuildsArgs, ProjectGlobals
+}
+install_cli! {
+    /// List the dependencies whose build scripts were skipped.
+    IgnoredBuildsCli, "nub ignored-builds",
+    aube::commands::ignored_builds::IgnoredBuildsArgs, LocalGlobals
+}
+install_cli! {
+    /// Fetch a package and run its binary without installing it.
+    DlxCli, "nub dlx", aube::commands::dlx::DlxArgs, ScratchGlobals
+}
+install_cli! {
+    /// Create a project from a `create-*` package.
+    CreateCli, "nub create", aube::commands::create::CreateArgs, ScratchGlobals
+}
+install_cli! {
+    /// Extract an installed package into a directory for editing.
+    PatchCli, "nub patch", aube::commands::patch::PatchArgs, LocalGlobals
+}
 crate::pm_engine::publish_family::verb_cli! {
+    /// Save the edits made to a package extracted by `nub patch`.
     PatchCommitCli, "nub patch-commit", {
         #[usage(flatten)]
         args: aube::commands::patch_commit::PatchCommitArgs,
         // pnpm takes `-w` on every command. It stays off the shared globals
         // because `add -w` and friends would then accept it and act on the
-        // member instead of the root.
-        /// Accepted for pnpm parity; the patch is always written at the
-        /// workspace root `nub patch` recorded.
-        #[usage(short = 'w', long)]
+        // member instead of the root. A no-op, so hidden: the patch is always
+        // written at the workspace root `nub patch` recorded.
+        #[usage(short = 'w', long, hide)]
         workspace_root: bool,
         #[usage(flatten)]
-        globals: EngineGlobals,
+        globals: ProjectGlobals,
     }
 }
-install_cli!(
-    PatchRemoveCli,
-    "nub patch-remove",
-    aube::commands::patch_remove::PatchRemoveArgs
-);
+install_cli! {
+    /// Delete saved patches and reinstall the original packages.
+    PatchRemoveCli, "nub patch-remove",
+    aube::commands::patch_remove::PatchRemoveArgs, ProjectGlobals
+}
 
 // The `dlx` help surface, which is NOT the `dlx` parse surface: `--node` is
 // nub's own and comes off argv before the parse (`take_dlx_node_flag`), so it
@@ -387,15 +418,21 @@ install_cli!(
 // would let the parser claim a post-command `--node` that belongs to the
 // fetched tool.
 verb_cli! {
+    /// Fetch a package and run its binary without installing it.
     DlxHelpCli, "nub dlx", {
         #[usage(flatten)]
         args: aube::commands::dlx::DlxArgs,
         #[usage(flatten)]
-        globals: EngineGlobals,
-        /// Disable Nub's runtime augmentation for this invocation.
+        globals: ScratchGlobals,
+        /// Run on plain Node, without Nub's augmentation.
         #[usage(long)]
         node: bool,
     }
+}
+
+#[cfg(test)]
+pub(crate) fn dlx_help_spec() -> &'static usage_rs::spec::Spec<'static> {
+    DlxHelpCli::spec()
 }
 
 /// Apply the forwarded output flags (`--reporter`/`--silent`/`--loglevel`) for
@@ -645,7 +682,7 @@ fn run_add(typed: &str, args: &[String]) -> Result<i32> {
     if let Some(code) = settled_empty_selection(
         &globals.output,
         &session,
-        &globals.effective_filter(),
+        &globals.filter.effective_filter(),
         "add",
     ) {
         return Ok(code);
@@ -662,7 +699,7 @@ fn run_add(typed: &str, args: &[String]) -> Result<i32> {
     let is_global = verb.global;
     super::min_release_age::arm();
     let exit = finish_tree_quieted(&globals.output, &session, async {
-        aube::commands::add::run(verb, globals.effective_filter())
+        aube::commands::add::run(verb, globals.filter.effective_filter())
             .await
             .map(|()| None)
     });
@@ -688,7 +725,7 @@ fn run_remove(typed: &str, args: &[String]) -> Result<i32> {
     if let Some(code) = settled_empty_selection(
         &globals.output,
         &session,
-        &globals.effective_filter(),
+        &globals.filter.effective_filter(),
         "remove",
     ) {
         return Ok(code);
@@ -703,7 +740,7 @@ fn run_remove(typed: &str, args: &[String]) -> Result<i32> {
     }
     super::min_release_age::arm();
     let exit = finish_tree_quieted(&globals.output, &session, async {
-        aube::commands::remove::run(verb, globals.effective_filter())
+        aube::commands::remove::run(verb, globals.filter.effective_filter())
             .await
             .map(|()| None)
     });
@@ -723,7 +760,7 @@ fn run_update(typed: &str, args: &[String]) -> Result<i32> {
     if let Some(code) = settled_empty_selection(
         &globals.output,
         &session,
-        &globals.effective_filter(),
+        &globals.filter.effective_filter(),
         "update",
     ) {
         return Ok(code);
@@ -755,7 +792,7 @@ fn run_update(typed: &str, args: &[String]) -> Result<i32> {
     let exit = finish_tree_quieted(
         &globals.output,
         &session,
-        aube::commands::update::run(verb, globals.effective_filter()),
+        aube::commands::update::run(verb, globals.filter.effective_filter()),
     );
     let code = exit.tree_code();
     persist_release_age(&session, code == 0, &globals.output);
@@ -798,9 +835,10 @@ fn run_prune(typed: &str, args: &[String]) -> Result<i32> {
     // reprint is suppressed too; the guard drops before `finish`.
     let result = with_output(&globals.output, || {
         let (result, captured) = super::with_fd_captured(2, || {
-            session
-                .runtime
-                .block_on(aube::commands::prune::run(verb, globals.effective_filter()))
+            session.runtime.block_on(aube::commands::prune::run(
+                verb,
+                globals.filter.effective_filter(),
+            ))
         });
         eprint!(
             "{}",
@@ -817,7 +855,7 @@ fn run_rebuild(typed: &str, args: &[String]) -> Result<i32> {
     finish_quieted(
         &globals.output,
         &session,
-        aube::commands::rebuild::run(verb, globals.effective_filter()),
+        aube::commands::rebuild::run(verb, globals.filter.effective_filter()),
     )
 }
 
@@ -845,7 +883,7 @@ fn run_unlink(typed: &str, args: &[String]) -> Result<i32> {
         let (result, captured) = super::with_fd_captured(2, || {
             session.runtime.block_on(aube::commands::unlink::run(
                 verb,
-                globals.effective_filter(),
+                globals.filter.effective_filter(),
             ))
         });
         eprint!("{}", present::rewrite(&captured));
@@ -1075,7 +1113,9 @@ fn run_patch(typed: &str, args: &[String]) -> Result<i32> {
     // The success message ends with `` run "aube patch-commit '<dir>'" `` via
     // raw println; capture + rewrite (no children, no progress UI here).
     let (result, captured) = super::with_fd_captured(1, || {
-        session.runtime.block_on(aube::commands::patch::run(verb))
+        with_output(&globals.output, || {
+            session.runtime.block_on(aube::commands::patch::run(verb))
+        })
     });
     print!("{}", present::rewrite(&captured));
     finish(result)
@@ -1092,10 +1132,10 @@ fn run_patch_commit(typed: &str, args: &[String]) -> Result<i32> {
     let project = recorded.and_then(|state| state.project).or(globals.dir);
     let session = super::engine_session(project.as_deref())?;
     patch_chained_install_yarn_gate(typed, &session)?;
-    finish(
-        session
-            .runtime
-            .block_on(aube::commands::patch_commit::run(verb)),
+    finish_quieted(
+        &globals.output,
+        &session,
+        aube::commands::patch_commit::run(verb),
     )
 }
 
@@ -1103,10 +1143,10 @@ fn run_patch_remove(typed: &str, args: &[String]) -> Result<i32> {
     let (globals, verb) = parse_or_return!(PatchRemoveCli, typed, args);
     let session = super::engine_session(globals.dir.as_deref())?;
     patch_chained_install_yarn_gate(typed, &session)?;
-    finish(
-        session
-            .runtime
-            .block_on(aube::commands::patch_remove::run(verb)),
+    finish_quieted(
+        &globals.output,
+        &session,
+        aube::commands::patch_remove::run(verb),
     )
 }
 
@@ -1516,23 +1556,55 @@ pub struct CiFlags {
     pub output: super::output::OutputFlags,
 }
 
-/// The workspace-selection flags nub honors on `install`/`ci`, mirroring the
-/// [`EngineGlobals`] subset the registry verbs already expose. Lives here (not
-/// in cli.rs) so the [`WorkspaceFilterFlags::effective_filter`] desugaring is
-/// one definition the install/ci path shares with the engine-verb path.
-#[derive(Debug, Default)]
-pub struct WorkspaceFilterFlags {
-    pub filter: Vec<String>,
-    pub filter_prod: Vec<String>,
-    pub recursive: bool,
-    pub fail_if_no_match: bool,
-    pub include_workspace_root: bool,
+// The workspace-selection flags, for every command whose engine entry takes an
+// `EffectiveFilter`. (Plain `//`: a rustdoc comment on a usage `Args` struct
+// becomes the command's `--help` about-text.)
+//
+// `hide` is for a verb that always acts on the whole project, which reads none of
+// them.
+macro_rules! workspace_filter_flags {
+    ($(#[$attr:meta])* $name:ident $(, $hide:ident)?) => {
+        $(#[$attr])*
+        #[derive(Debug, Default, usage_rs::Args)]
+        pub struct $name {
+            /// Select workspace packages by name, path, dependency graph, or git changes.
+            ///
+            /// Takes a name, a glob (`@scope/*`), a path (`./packages/*`), `pkg...` for
+            /// a package and its dependencies, `...pkg` for its dependents, or
+            /// `[origin/main]` for packages changed since a git ref. A leading `!`
+            /// excludes. Repeat it to select more.
+            #[usage(short = 'F', long, value_name = "PATTERN" $(, $hide)?)]
+            pub filter: Vec<String>,
+
+            /// Like `--filter`, but a dependency walk skips `devDependencies`.
+            #[usage(long, value_name = "PATTERN" $(, $hide)?)]
+            pub filter_prod: Vec<String>,
+
+            /// Run in every workspace package.
+            #[usage(short = 'r', long $(, $hide)?)]
+            pub recursive: bool,
+
+            /// Fail when the selection matches no package.
+            #[usage(long $(, $hide)?)]
+            pub fail_if_no_match: bool,
+
+            /// With `-r`, include the workspace root package.
+            #[usage(long $(, $hide)?)]
+            pub include_workspace_root: bool,
+        }
+    };
 }
+workspace_filter_flags!(WorkspaceFilterFlags);
+workspace_filter_flags!(
+    #[allow(dead_code)]
+    HiddenFilterFlags,
+    hide
+);
 
 impl WorkspaceFilterFlags {
     /// Mirror of aube's `compute_effective_filter`: `-r` is sugar for
     /// `--filter=*`, a no-op when an explicit selector is already present.
-    fn effective_filter(&self) -> EffectiveFilter {
+    pub(crate) fn effective_filter(&self) -> EffectiveFilter {
         let mut filters = self.filter.clone();
         let recursive = self.recursive && filters.is_empty() && self.filter_prod.is_empty();
         if recursive {
@@ -2642,16 +2714,42 @@ mod tests {
     fn engine_globals_parse_and_merge_into_the_effective_filter() {
         let (globals, _) = parse!(AddCli, "add", &["-C", "/tmp", "-r", "lodash"]);
         assert_eq!(globals.dir.as_deref(), Some(Path::new("/tmp")));
-        assert_eq!(globals.effective_filter().filters, ["*"]);
+        assert_eq!(globals.filter.effective_filter().filters, ["*"]);
 
         let (globals, _) = parse!(
             RemoveCli,
             "remove",
             &["-r", "--filter", "app...", "--fail-if-no-match", "lodash"]
         );
-        let filter = globals.effective_filter();
+        let filter = globals.filter.effective_filter();
         assert_eq!(filter.filters, ["app..."], "explicit --filter beats -r");
         assert!(filter.fail_if_no_match);
+
+        let (globals, _) = parse!(UpdateCli, "update", &["-r", "--filter-prod", "lib"]);
+        let filter = globals.filter.effective_filter();
+        assert!(filter.filters.is_empty(), "--filter-prod alone beats -r");
+        assert_eq!(filter.filter_prods, ["lib"]);
+    }
+
+    /// A shared flag a verb ignores still parses, and its help says nothing
+    /// about it.
+    #[test]
+    fn ignored_shared_flags_parse_but_are_not_documented() {
+        let argv = [
+            "--filter",
+            "app",
+            "-r",
+            "--os",
+            "linux",
+            "--minimum-release-age",
+            "3d",
+        ];
+        let (globals, _) = parse!(LinkCli, "link", &argv);
+        assert_eq!(globals.filter.filter, ["app"]);
+        let help = LinkCli::long_help("nub link");
+        for flag in ["--filter", "--recursive", "--os", "--minimum-release-age"] {
+            assert!(!help.contains(flag), "`nub link` ignores {flag}: {help}");
+        }
     }
 
     /// Usage errors and --help settle at the nub layer: help goes through

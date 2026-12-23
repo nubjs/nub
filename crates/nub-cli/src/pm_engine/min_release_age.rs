@@ -360,32 +360,66 @@ impl std::str::FromStr for ReleaseAge {
 // (Plain `//`, not rustdoc: a `///` comment on a usage `Args` struct becomes the
 // augmented command's `--help` about-text and clobbers the verb's own, the same
 // hazard `EngineGlobals` documents. This one leaked onto `nub add --help`.)
-#[derive(Debug, Default, Clone, usage_rs::Args)]
-pub struct AgeGateFlags {
-    /// How old a version must be before it can be installed: a duration with a
-    /// unit (`30s`, `5m`, `2h`, `3d`, `1w`), or a bare number meaning minutes.
-    /// `0` turns the age gate off for this run. Overrides `minimumReleaseAge`
-    /// from config.
-    #[usage(long, value_name = "DURATION")]
-    pub minimum_release_age: Option<ReleaseAge>,
+//
+// `hide` takes an option out of a command's help. It changes nothing else: every
+// twin parses the same options and publishes them, so a command that starts to
+// consult one never drops it.
+macro_rules! age_gate_flags {
+    ($name:ident, age: [$($age:ident)?], locked: [$($locked:ident)?]) => {
+        #[derive(Debug, Default, Clone, usage_rs::Args)]
+        pub struct $name {
+            /// Only pick versions published at least this long ago, such as `3d`.
+            ///
+            /// Takes a unit of `s`, `m`, `h`, `d`, or `w`, or a bare number of minutes.
+            /// `0` turns the check off. Overrides `minimumReleaseAge` from config.
+            #[usage(long, value_name = "DURATION" $(, $age)?)]
+            pub minimum_release_age: Option<ReleaseAge>,
 
-    /// Exempt packages from the age gate for this run (repeatable). Entry
-    /// grammar matches the config field: a bare name, a `*` name glob, or a
-    /// name with a version range. REPLACES any configured
-    /// `minimumReleaseAgeExclude` rather than adding to it, so pass every
-    /// package you still need exempt.
-    #[usage(long, value_name = "PKG")]
-    pub minimum_release_age_exclude: Vec<String>,
+            /// Exempt a package from the release age check.
+            ///
+            /// Takes a name, a name glob, or a name with a version range. Repeat it to
+            /// exempt more. Replaces `minimumReleaseAgeExclude` from config, so pass
+            /// every package you still need exempt.
+            #[usage(long, value_name = "PKG" $(, $age)?)]
+            pub minimum_release_age_exclude: Vec<String>,
 
-    /// Install the versions in the lockfile without checking their age, as
-    /// `trustLockfile: true` in config does.
-    #[usage(long, overrides = "--no-trust-lockfile")]
-    pub trust_lockfile: bool,
+            /// Skip the release age and trust checks for versions in the lockfile.
+            ///
+            /// A project on pnpm 11 or later has them when it sets `minimumReleaseAge`
+            /// or `trustPolicy`. Overrides `trustLockfile` from config.
+            #[usage(long, overrides = "--no-trust-lockfile" $(, $locked)?)]
+            pub trust_lockfile: bool,
 
-    /// Check them for this run, whatever `trustLockfile` in config says.
-    #[usage(long, hide, overrides = "--trust-lockfile")]
-    pub no_trust_lockfile: bool,
+            /// Check them for this run, whatever `trustLockfile` in config says.
+            #[usage(long, hide, overrides = "--trust-lockfile")]
+            pub no_trust_lockfile: bool,
+        }
+
+        impl $name {
+            pub fn apply(&self) {
+                let Self {
+                    minimum_release_age,
+                    minimum_release_age_exclude,
+                    trust_lockfile,
+                    no_trust_lockfile,
+                } = self.clone();
+                AgeGateFlags {
+                    minimum_release_age,
+                    minimum_release_age_exclude,
+                    trust_lockfile,
+                    no_trust_lockfile,
+                }
+                .publish();
+            }
+        }
+    };
 }
+age_gate_flags!(AgeGateFlags, age: [], locked: []);
+// For a command that looks versions up and installs none from the project's
+// lockfile.
+age_gate_flags!(ResolveAgeFlags, age: [], locked: [hide]);
+// For a command that does neither.
+age_gate_flags!(HiddenAgeGateFlags, age: [hide], locked: [hide]);
 
 impl AgeGateFlags {
     /// The `(setting, value)` pairs for [`aube_settings::set_global_cli_overrides`].
@@ -425,7 +459,7 @@ impl AgeGateFlags {
     ///
     /// The bag is a `OnceLock`, so skip the call when nothing was passed rather
     /// than latching an empty vec.
-    pub fn apply(&self) {
+    fn publish(&self) {
         let overrides = self.cli_overrides();
         if !overrides.is_empty() {
             aube_settings::set_global_cli_overrides(overrides);
