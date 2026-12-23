@@ -40,6 +40,8 @@ interface Crate {
 }
 
 const LICENSE_FILE = /^(li[cs]en[cs]es?|copying|copyright|notices?|unlicense)([-_. ][^/]*)?$/i;
+/** Files about code a crate took from others. A license in one isn't the crate's own. */
+const NOTICE_FILE = /^notices?([-_. ]|$)|third.?party/i;
 /** Every file in a folder of this name is a license text. */
 const LICENSE_FOLDER = /^\.?licen[cs]es$/i;
 const SOURCE_FILE = /\.(rs|c|h|py|js|json|toml|sh)$/;
@@ -102,7 +104,8 @@ function projectText(crate: Crate): string | undefined {
   return project && existsSync(file) ? read(file) : undefined;
 }
 
-function licenseTexts(crate: Crate): string[] {
+/** The texts to ship for a crate, or none without a license of its own. */
+export function licenseTexts(crate: Crate): string[] {
   const dir = path.dirname(crate.manifest_path);
   const files = licenseFiles(dir).filter((file) => read(file) && !GPL.test(read(file)));
   const isOwn = (file: string) => {
@@ -111,14 +114,17 @@ function licenseTexts(crate: Crate): string[] {
   };
   const own = files.filter(isOwn);
   const nested = files.filter((file) => !isOwn(file));
-  if (!own.some((file) => GRANT.test(read(file).replace(/[\s/*#]+/g, " ")))) {
+  if (!own.some((file) => !NOTICE_FILE.test(path.basename(file)) && GRANT.test(read(file).replace(/[\s/*#]+/g, " ")))) {
     const text = projectText(crate);
     return text ? [text, ...[...own, ...nested].map(read)] : [];
   }
-  // Of a choice such as "MIT OR Apache-2.0", the shorter text is enough.
+  // Of a choice such as "MIT OR Apache-2.0", the shorter text is enough. Only the files
+  // named after the other licenses go: the rest can be about code taken from others.
   const choice = /^[^()]+$/.test(crate.license ?? "") && !/ AND /.test(crate.license ?? "") ? (crate.license ?? "").split(/ OR | ?\/ ?/) : [];
-  const mit = choice.length > 1 && choice.includes("MIT") ? own.filter((file) => /mit/i.test(path.basename(file))) : [];
-  return [...(mit.length ? mit : own), ...nested].map(read);
+  const isMit = (file: string) => /mit/i.test(path.basename(file));
+  const others = choice.includes("MIT") && own.some(isMit) ? choice.filter((name) => name !== "MIT").map((name) => name.split("-")[0].toLowerCase()) : [];
+  const isOther = (file: string) => !isMit(file) && others.some((name) => path.basename(file).toLowerCase().includes(name));
+  return [...own.filter((file) => !isOther(file)), ...nested].map(read);
 }
 
 /** The text file for a target, and the crates no license text was found for. */

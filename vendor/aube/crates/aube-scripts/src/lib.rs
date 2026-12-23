@@ -204,6 +204,7 @@ impl Drop for ScriptJailHomeCleanup {
 #[derive(Clone, Default)]
 struct ScriptSettingsState {
     settings: ScriptSettings,
+    is_set: bool,
     node_bin_dir_precedes_project_bins: bool,
     output_reporter: Option<std::sync::Arc<dyn ScriptOutputReporter>>,
     /// Locks held by whoever waits for the scripts spawned here.
@@ -347,33 +348,17 @@ pub fn set_script_settings_with_path_order(
     settings: ScriptSettings,
     node_bin_dir_precedes_project_bins: bool,
 ) {
-    if INSTALL_SCRIPT_SETTINGS
-        .try_with(|slot| match slot.write() {
-            Ok(mut guard) => {
-                guard.settings = settings.clone();
-                guard.node_bin_dir_precedes_project_bins = node_bin_dir_precedes_project_bins;
-            }
-            Err(poisoned) => {
-                let mut guard = poisoned.into_inner();
-                guard.settings = settings.clone();
-                guard.node_bin_dir_precedes_project_bins = node_bin_dir_precedes_project_bins;
-            }
-        })
-        .is_ok()
-    {
-        return;
-    }
-    match script_settings_lock().write() {
-        Ok(mut guard) => {
-            guard.settings = settings;
-            guard.node_bin_dir_precedes_project_bins = node_bin_dir_precedes_project_bins;
-        }
-        Err(poisoned) => {
-            let mut guard = poisoned.into_inner();
-            guard.settings = settings;
-            guard.node_bin_dir_precedes_project_bins = node_bin_dir_precedes_project_bins;
-        }
-    }
+    with_state_mut(|state| {
+        state.settings = settings.clone();
+        state.node_bin_dir_precedes_project_bins = node_bin_dir_precedes_project_bins;
+        state.is_set = true;
+    });
+}
+
+/// Whether a project's settings are in place for the scripts spawned from here. Without
+/// them a script runs on the defaults, and so without the project's Node.
+pub fn script_settings_are_set() -> bool {
+    script_settings_state().is_set
 }
 
 /// Route lifecycle child output through an embedding host. When unset,
