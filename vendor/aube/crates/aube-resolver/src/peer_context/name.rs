@@ -40,7 +40,7 @@ pub(super) fn contextualize(
     graph: &LockfileGraph,
     options: &PeerContextOptions,
 ) -> Contextualized {
-    let segments = segments(&bound);
+    let (segments, mixed) = segments(&bound);
     let named: Vec<Vec<usize>> = segments.iter().map(named_copies).collect();
     let cyclic = on_cycle(&named);
     let widened = widen_cyclic(&bound, &segments, &cyclic);
@@ -59,15 +59,20 @@ pub(super) fn contextualize(
     // Copies can still share a name: a `portal:` provider is named by its version
     // alone, a member of a peer cycle by nothing but its own, and every provider
     // under `dedupe-peers`. The one nearest to a project stands for them, as in pnpm.
+    // So can one that is mixed and one that isn't: the project of the first has the
+    // peer for this package alone and another version for one below it, and the
+    // project of the second depends on it. The second then stands for both. In pnpm
+    // the first binds neither peer, and gives way to the second as its subset.
     let depths = depths(&bound);
-    let mut nearest: FxHashMap<&str, usize> = FxHashMap::default();
+    let rank = |node: usize| (mixed[node], depths[node]);
+    let mut standing: FxHashMap<&str, usize> = FxHashMap::default();
     for (node, key) in keys.iter().enumerate() {
-        let standing = nearest.entry(key).or_insert(node);
-        if depths[node] < depths[*standing] {
-            *standing = node;
+        let first = standing.entry(key).or_insert(node);
+        if rank(node) < rank(*first) {
+            *first = node;
         }
     }
-    let stands_for: Vec<usize> = keys.iter().map(|key| nearest[&**key]).collect();
+    let stands_for: Vec<usize> = keys.iter().map(|key| standing[&**key]).collect();
     redirect(&mut bound, |node| stands_for[node]);
     if options.dedupe_peer_dependents {
         let copies = (0..keys.len()).filter(|node| stands_for[*node] == *node);
@@ -97,7 +102,10 @@ fn depths(bound: &Bound) -> Vec<usize> {
 /// doesn't depend on itself, the first dependency by name deciding the provider.
 /// A peer's own peers were bound where the peer is installed, so they show only
 /// inside its segment.
-fn segments(bound: &Bound) -> Vec<Segments> {
+///
+/// A name shows once, so also tells which copies are mixed: something in them binds
+/// another provider than the one their suffix shows for that name.
+fn segments(bound: &Bound) -> (Vec<Segments>, Vec<bool>) {
     let mut all: Vec<Segments> = bound
         .nodes
         .iter()
@@ -136,23 +144,27 @@ fn segments(bound: &Bound) -> Vec<Segments> {
     // Dependencies come before their dependents, so one round is enough for a graph
     // with no dependency cycle.
     let order = dependencies_first(&below);
+    let mut mixed = vec![false; all.len()];
     loop {
         let mut changed = false;
         for node in &order {
             let mut own = std::mem::take(&mut all[*node]);
-            let count = own.len();
+            let before = (own.len(), mixed[*node]);
             for below in &below[*node] {
+                mixed[*node] |= mixed[*below];
                 for (peer, provider) in &all[*below] {
-                    if !provided[*node].contains(peer) {
-                        own.entry(*peer).or_insert_with(|| provider.clone());
+                    if let Some(shown) = own.get(peer) {
+                        mixed[*node] |= shown != provider;
+                    } else if !provided[*node].contains(peer) {
+                        own.insert(*peer, provider.clone());
                     }
                 }
             }
-            changed |= own.len() != count;
+            changed |= (own.len(), mixed[*node]) != before;
             all[*node] = own;
         }
         if !changed {
-            return all;
+            return (all, mixed);
         }
     }
 }

@@ -4,7 +4,7 @@
 //! arguments, the current project's `package.json` supplies `bugs` or
 //! `repository`. With package names, metadata is fetched from the registry.
 
-use crate::commands::{make_client, packument_full_cache_dir, resolve_version, split_name_spec};
+use crate::commands::{fetch_version, make_client, split_name_spec};
 use miette::miette;
 use serde_json::Value;
 
@@ -62,19 +62,7 @@ async fn registry_urls(packages: &[String]) -> miette::Result<Vec<String>> {
 
     for package in packages {
         let (name, version_spec) = split_name_spec(package);
-        let packument = client
-            .fetch_packument_full_cached(name, &packument_full_cache_dir())
-            .await
-            .map_err(|e| match e {
-                aube_registry::Error::NotFound(n) => miette!("package not found: {n}"),
-                other => miette!("failed to fetch {name}: {other}"),
-            })?;
-        let version = resolve_version(&packument, version_spec).ok_or_else(|| {
-            miette!(
-                "no matching version for {name}@{}",
-                version_spec.unwrap_or("latest")
-            )
-        })?;
+        let (packument, version) = fetch_version(&client, name, version_spec).await?;
         let version_meta = packument
             .get("versions")
             .and_then(|v| v.get(&version))

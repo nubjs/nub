@@ -77,6 +77,8 @@ A peer's own peer splits a package the same way. Two members on `terser` 5.30 an
 
 A package that declares no peers splits for what is below it. When `wrap` depends on `lib`, and `lib` peers on `react`, two members on `react` 18 and 19 get two copies of `wrap` as well as of `lib`. One `wrap` would lead both members to the same `lib`, and one of them would render through the other's `react`. The same goes for two dependencies of one project that each bring their own `react`.
 
+A key names each peer once. When `wrap` peers on `react` 19 and the `lib` below it on 18, a project that has no `react` gets a version for each. Its `wrap` then has the same key as the one in a project on `react` 19, where both packages use 19. The copy that uses the version its key names stands for both. pnpm 10 to 12 end up there as well: they bind neither peer in the first project, which then takes the second project's copy.
+
 Packages that peer on each other keep a copy for each set of providers as well. A key names such a peer without its own peers, so before 12.19 pnpm gave the copies one key and kept one of them. Since then `propagate_cyclic_external_peers` adds the peers that differ to the key, and so does Nub, whichever major the project pins. Under `dedupe-peers` pnpm still merges such copies, which leaves one project on the other's provider; Nub keeps them apart there too.
 
 [[vendor/aube/crates/aube-resolver/src/peer_context/bind.rs#Binding]] works this out before it makes any copy: a peer escapes a package when the package or something below it declares the peer and nothing in between depends on it by name. A copy is then keyed by the package and the provider in scope for each peer that escapes it. Copies that turn out to lead to the same packages are merged, so the key can be finer than the result.
@@ -126,7 +128,7 @@ A lockfile that npm, Bun or Yarn wrote says where its packages go, so none of pn
 | Bun | The copy the package sees | The same, for a copy nothing else in the lockfile leads to |
 | Yarn 1, Yarn 2 and later | Nothing | Nothing |
 
-Bun before 1.4 kept an optional peer when the dependency that brought it went away, for as long as a package could use it. Bun 1.4 and 1.5 drop it at that moment, but keep such an entry where a lockfile already has one. Of 944 `bun.lock` files in public repositories, 75 do, `jiti` and `rollup` most often. Without an edge an install leaves such a package out, and the next write drops its entry.
+Bun before 1.4 kept an optional peer when the dependency that brought it went away, for as long as a package could use it. Bun 1.4 and 1.5 drop it at that moment, but keep such an entry where a lockfile already has one. Of 944 `bun.lock` files in public repositories, 75 do, `jiti` and `rollup` most often. Without an edge an install leaves such a package out, and the next write drops its entry. The same goes for a project's own optional peer: Bun 1.3 and 1.5 install one the lockfile holds, and keep it through an `add`. So its entry counts as a dependency of the project that declares the peer.
 
 The tools disagree most when the root has a version out of range. With `react` 17 in the root and a member whose package peers on `react` 18, where the graph also holds 18, that package loads:
 
@@ -164,3 +166,5 @@ Revision history.
 - 2026-12-22 — Added the optional peers that only a `bun.lock` leads to.
 - 2026-12-22 — Added the split of a package that only passes a peer on, and the order of naming and merging.
 - 2026-12-22 — Added when a package's own dependency provides its peer, when a required peer counts as missing, and copies on a peer cycle.
+- 2026-12-23 — Added what stands for a key that two different copies share.
+- 2026-12-23 — Added a project's own optional peer that only a `bun.lock` leads to.

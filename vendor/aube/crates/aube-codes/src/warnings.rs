@@ -157,6 +157,7 @@ pub const WARN_AUBE_RUNTIME_MISE_FALLBACK: &str = "WARN_AUBE_RUNTIME_MISE_FALLBA
 
 // ── pack / publish ──────────────────────────────────────────────────
 #[rustfmt::skip] pub const WARN_AUBE_BUNDLED_DEPENDENCY_NOT_INSTALLED: &str = "WARN_AUBE_BUNDLED_DEPENDENCY_NOT_INSTALLED";
+#[rustfmt::skip] pub const WARN_AUBE_PUBLISH_REGISTRY_OVERRULED: &str = "WARN_AUBE_PUBLISH_REGISTRY_OVERRULED";
 
 /// Stable category labels that group codes in the generated docs.
 /// Public so the docs generator can iterate them deterministically.
@@ -832,6 +833,12 @@ pub const ALL: &[CodeMeta] = &[
         name: WARN_AUBE_BUNDLED_DEPENDENCY_NOT_INSTALLED,
         category: category::PACK_PUBLISH,
         description: "`bundleDependencies` names packages that are not installed. The tarball is written without them.",
+        exit_code: None,
+    },
+    CodeMeta {
+        name: WARN_AUBE_PUBLISH_REGISTRY_OVERRULED,
+        category: category::PACK_PUBLISH,
+        description: "`publishConfig` or the configuration sets a registry for the package's scope, so `aube publish` sends the package there and not to the one in `--registry`.",
         exit_code: None,
     },
 ];

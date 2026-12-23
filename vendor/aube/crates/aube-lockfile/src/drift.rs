@@ -2,6 +2,7 @@ use crate::{
     DepType, DirectDep, LocalSource, LockfileGraph, LockfileKind, Projects, SectionPrecedence,
     dep_type_label,
 };
+use aube_manifest::catalogs::catalog_range;
 use aube_util::overrides::{Above, Blocks, OverrideMap, target_name};
 use aube_util::pkg::is_path_spec;
 use std::collections::{BTreeMap, BTreeSet};
@@ -1537,19 +1538,6 @@ fn resolve_catalog_refs_in_overrides(
             (k.clone(), resolved.to_string())
         })
         .collect()
-}
-
-/// The range `catalog:` / `catalog:<name>` names for `package`, as resolution
-/// reads it; `None` for any other spec or a missing entry.
-fn catalog_range<'a>(
-    spec: &str,
-    package: &str,
-    workspace_catalogs: &'a BTreeMap<String, BTreeMap<String, String>>,
-) -> Option<&'a str> {
-    workspace_catalogs
-        .get(aube_util::pkg::catalog_name(spec)?)?
-        .get(package)
-        .map(String::as_str)
 }
 
 /// Compare two override maps and return a human-readable reason

@@ -4,8 +4,14 @@
 
 use crate::Error;
 use crate::local_source::source_matches_declaration;
-use aube_lockfile::{LocalSource, LockfileGraph, git_workspace_name, with_declared_subpath};
+use aube_lockfile::{
+    LocalSource, LockedPackage, LockfileGraph, SectionPrecedence, declared_dependencies,
+    git_workspace_name, with_declared_subpath,
+};
 use aube_manifest::PackageJson;
+use aube_util::overrides::target_name;
+use aube_util::pkg::catalog_name;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// Context attached to a `GitWorkspaceName` error.
@@ -31,80 +37,102 @@ impl GitWorkspaceDetails {
 
 /// Refuse the `graph` of a lockfile that holds a repository's root for a dependency
 /// that asks for a package in it by name. A locked package doesn't keep that name, so
-/// it is read from whatever declares one: the lockfile, or the package.json files in
-/// `project_dir` where the reader keeps no specifiers, as for Yarn 2+.
+/// it is read from what led to the package: the dependency's range, or an override in
+/// its place.
 pub fn refuse_locked_git_workspace_names(
     graph: &LockfileGraph,
     project_dir: &Path,
 ) -> Result<(), Error> {
-    let git: Vec<&LocalSource> = graph
+    fn from_repository(package: &LockedPackage) -> Option<&LocalSource> {
+        let source = package.local_source.as_ref()?;
+        matches!(source, LocalSource::Git(_) | LocalSource::RemoteTarball(_)).then_some(source)
+    }
+    if !graph
         .packages
         .values()
-        .filter_map(|package| package.local_source.as_ref())
-        .filter(|source| matches!(source, LocalSource::Git(_) | LocalSource::RemoteTarball(_)))
-        .collect();
-    if git.is_empty() {
+        .any(|package| from_repository(package).is_some())
+    {
         return Ok(());
     }
-    let refuse = |spec: &str, importer: &str| {
-        let Some(details) = GitWorkspaceDetails::of(spec, importer, &[]) else {
-            return Ok(());
-        };
-        // Older versions wrote the root even where the specifier has a `cwd=` too.
-        let is_held = git.iter().any(|&held| {
-            source_matches_declaration(&with_declared_subpath(held.clone(), spec), spec)
-        });
-        match is_held {
-            true => Err(Error::GitWorkspaceName(Box::new(details))),
-            false => Ok(()),
-        }
-    };
+    let held = |key: &str| graph.packages.get(key).and_then(from_repository);
     let manifest_of = |importer: &str| {
         PackageJson::from_path(&project_dir.join(importer).join("package.json")).ok()
     };
+    let of_project = manifest_of(".").map(|manifest| manifest.overrides_map());
+    let overrides: Vec<(String, &String)> = graph
+        .overrides
+        .iter()
+        .chain(of_project.iter().flatten())
+        .filter_map(|(key, spec)| Some((target_name(key)?, spec)))
+        .collect();
+    let refuse = |spec: &str, importer: &str, held: Option<&LocalSource>| {
+        // Older versions wrote the root even where the specifier has a `cwd=` too.
+        let is_held = held.is_some_and(|held| {
+            source_matches_declaration(&with_declared_subpath(held.clone(), spec), spec)
+        });
+        match GitWorkspaceDetails::of(spec, importer, &[]) {
+            Some(details) if is_held => Err(Error::GitWorkspaceName(Box::new(details))),
+            _ => Ok(()),
+        }
+    };
+    let no_ignored = BTreeSet::new();
     for (importer, dependencies) in &graph.importers {
-        let unrecorded = dependencies.iter().any(|dep| dep.specifier.is_none());
+        // The reader of Yarn 2+'s lockfile keeps no ranges, so take them as it does.
+        let unrecorded = dependencies
+            .iter()
+            .any(|dep| dep.specifier.is_none() && held(&dep.dep_path).is_some());
         let manifest = unrecorded.then(|| manifest_of(importer)).flatten();
+        let declared: BTreeMap<&String, &String> = manifest
+            .iter()
+            .flat_map(|manifest| {
+                let yarn = SectionPrecedence::YarnBerry;
+                declared_dependencies(manifest, &no_ignored, yarn, |_| false)
+            })
+            .map(|(name, range, _)| (name, range))
+            .collect();
         for dep in dependencies {
-            let declared = || {
-                let manifest = manifest.as_ref()?;
-                let sections = [
-                    &manifest.dependencies,
-                    &manifest.dev_dependencies,
-                    &manifest.optional_dependencies,
-                ];
-                sections.iter().find_map(|section| section.get(&dep.name))
-            };
-            if let Some(spec) = dep.specifier.as_ref().or_else(declared) {
-                refuse(spec, importer)?;
+            let own = dep.specifier.as_ref();
+            let own = own.or_else(|| declared.get(&dep.name).copied());
+            for spec in names_asked(graph, &overrides, &dep.name, own) {
+                refuse(spec, importer, held(&dep.dep_path))?;
             }
         }
     }
     for package in graph.packages.values() {
-        for spec in package.declared_dependencies.values() {
-            refuse(spec, "")?;
+        for (name, edge) in &package.dependencies {
+            let own = package.declared_dependencies.get(name);
+            for spec in names_asked(graph, &overrides, name, own) {
+                let target = graph.edge_target(name, edge);
+                refuse(spec, "", target.and_then(|key| held(&key)))?;
+            }
         }
     }
-    // An override or a catalog entry stands in for what declares it.
-    let overrides = manifest_of(".").map(|manifest| manifest.overrides_map());
-    for spec in graph
-        .overrides
-        .values()
-        .chain(overrides.iter().flat_map(|it| it.values()))
-    {
-        refuse(spec, "")?;
-    }
-    for entry in graph.catalogs.values().flat_map(|catalog| catalog.values()) {
-        refuse(&entry.specifier, "")?;
-    }
     Ok(())
+}
+
+/// The specifiers with a workspace name that can have led to what is locked for the
+/// dependency `name`: its `own`, or that of an override, or the catalog entry behind it.
+fn names_asked<'a>(
+    graph: &'a LockfileGraph,
+    overrides: &'a [(String, &'a String)],
+    name: &'a str,
+    own: Option<&'a String>,
+) -> impl Iterator<Item = &'a String> {
+    let replaced = overrides.iter().filter(move |(target, _)| target == name);
+    own.into_iter()
+        .chain(replaced.map(|(_, spec)| *spec))
+        .map(move |spec| {
+            let entry =
+                catalog_name(spec).and_then(|catalog| graph.catalogs.get(catalog)?.get(name));
+            entry.map_or(spec, |entry| &entry.specifier)
+        })
+        .filter(|spec| git_workspace_name(spec).is_some())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aube_lockfile::{CatalogEntry, DepType, DirectDep, LockedPackage};
-    use std::collections::BTreeMap;
+    use aube_lockfile::{CatalogEntry, DepType, DirectDep};
 
     const SPEC: &str = "https://me:token@git.example.com/mono.git#workspace=ui&head=main";
 
@@ -164,7 +192,7 @@ mod tests {
         let mut graph = locked.clone();
         graph.overrides.insert("ui".to_string(), SPEC.to_string());
         assert!(refused(&graph).is_some(), "an override in the lockfile");
-        let mut graph = locked.clone();
+        let mut graph = lockfile(&root, Some("catalog:"));
         let entry = CatalogEntry {
             specifier: SPEC.to_string(),
             version: "1.0.0".to_string(),
@@ -174,6 +202,7 @@ mod tests {
         assert!(refused(&graph).is_some(), "a catalog entry");
         let mut graph = locked.clone();
         let host = LockedPackage {
+            dependencies: BTreeMap::from([("ui".to_string(), "1.0.0".to_string())]),
             declared_dependencies: BTreeMap::from([("ui".to_string(), SPEC.to_string())]),
             ..Default::default()
         };
@@ -181,6 +210,12 @@ mod tests {
         assert!(refused(&graph).is_some(), "a package's dependency");
         declare(dir.path(), "resolutions");
         assert!(refused(&locked).is_some(), "an override in package.json");
+        // Without what the override is for, the root is there for something else.
+        let mut graph = lockfile(&root, Some(&root));
+        for dep in graph.importers.values_mut().flatten() {
+            dep.name = "mono".to_string();
+        }
+        assert_eq!(refused(&graph), None, "an override that nothing uses");
         std::fs::remove_file(dir.path().join("package.json")).unwrap();
 
         // Yarn 2+'s lockfile is read without specifiers.
@@ -188,6 +223,14 @@ mod tests {
         assert_eq!(refused(&unrecorded), None);
         declare(&app, "devDependencies");
         assert!(refused(&unrecorded).is_some(), "package.json");
+        // It is locked under the development range where there are two.
+        for (production, development, is_refused) in [(&*root, SPEC, true), (SPEC, &*root, false)] {
+            let manifest = format!(
+                r#"{{"dependencies":{{"ui":"{production}"}},"devDependencies":{{"ui":"{development}"}}}}"#
+            );
+            std::fs::write(app.join("package.json"), manifest).unwrap();
+            assert_eq!(refused(&unrecorded).is_some(), is_refused, "{development}");
+        }
 
         // Something else is locked: an override's pick, or the package's directory.
         for held in [

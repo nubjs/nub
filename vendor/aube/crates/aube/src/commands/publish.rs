@@ -440,16 +440,22 @@ async fn publish_one(
         .map_err(miette::Report::new)
         .wrap_err_with(|| format!("failed to read {}/package.json", pkg_dir.display()))?;
     let initial_target = resolve_publish_target(&manifest, pkg_dir, config, args)?;
-    let initial_already_published = !args.dry_run
-        && !args.force
-        && version_on_registry(
-            client,
-            &initial_target.registry_url,
-            &initial_target.name,
-            &initial_target.version,
-        )
-        .await;
-    if initial_already_published && fanout {
+    // The folder that is packed can have a `package.json` that names another
+    // registry, which this version may not be on. That one is asked after the hooks.
+    let goes_elsewhere = super::pack::published_manifest(pkg_dir)
+        .and_then(|packed| resolve_publish_target(&packed, pkg_dir, config, args))
+        .is_ok_and(|packed| {
+            packed.name != initial_target.name || packed.registry_url != initial_target.registry_url
+        });
+    let is_on_registry = async |target: &PublishTarget| {
+        version_on_registry(client, &target.registry_url, &target.name, &target.version).await
+    };
+    let initial_already_published = if args.dry_run || args.force || goes_elsewhere {
+        None
+    } else {
+        Some(is_on_registry(&initial_target).await)
+    };
+    if initial_already_published == Some(true) && fanout {
         return Ok(PublishOutcome {
             name: initial_target.name,
             version: initial_target.version,
@@ -465,7 +471,7 @@ async fn publish_one(
     run_publish_lifecycle_pre(scripts, pkg_dir, &manifest).await?;
     let project = super::pack::read_root_manifest(pkg_dir)?;
     let packed_dir = super::pack::packed_dir(pkg_dir)?;
-    let manifest = super::pack::read_root_manifest(&packed_dir)?;
+    let manifest = super::pack::published_manifest(pkg_dir)?;
     let target = resolve_publish_target(&manifest, &packed_dir, config, args)?;
 
     // Pre-flight: ask the registry whether `name@version` is already
@@ -475,12 +481,10 @@ async fn publish_one(
     // opts out of both: it turns the skip into a PUT and suppresses
     // the single-package error, leaving the registry to decide whether
     // a republish is allowed (npm refuses, Verdaccio usually accepts).
-    let already_published = if args.dry_run || args.force {
-        false
-    } else if target == initial_target {
-        initial_already_published
-    } else {
-        version_on_registry(client, &target.registry_url, &target.name, &target.version).await
+    let already_published = match initial_already_published {
+        _ if args.dry_run || args.force => false,
+        Some(known) if target == initial_target => known,
+        _ => is_on_registry(&target).await,
     };
     if already_published {
         if fanout {
@@ -538,6 +542,7 @@ async fn publish_archive(
         && normalize_registry_url_pub(typed) != target.registry_url
     {
         tracing::warn!(
+            code = aube_codes::warnings::WARN_AUBE_PUBLISH_REGISTRY_OVERRULED,
             "{}: publishing to {} and not to `--registry`, because `{scope}:registry` is set in {place}",
             target.name,
             aube_util::url::redact_url(&target.registry_url),
@@ -919,7 +924,12 @@ async fn npm_oidc_id_token(
 
     let registry = Url::parse(registry_url)
         .into_diagnostic()
-        .wrap_err_with(|| format!("invalid registry URL for npm OIDC: {registry_url}"))?;
+        .wrap_err_with(|| {
+            format!(
+                "invalid registry URL for npm OIDC: {}",
+                aube_util::url::redact_url(registry_url)
+            )
+        })?;
     let host = registry
         .host_str()
         .ok_or_else(|| miette!("invalid registry URL for npm OIDC: missing host"))?;
@@ -1034,7 +1044,7 @@ async fn send_publish_put(
         .send()
         .await
         .into_diagnostic()
-        .wrap_err_with(|| format!("failed to PUT {url}"))?;
+        .wrap_err_with(|| format!("failed to PUT {}", aube_util::url::redact_url(url)))?;
     let status = resp.status();
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();

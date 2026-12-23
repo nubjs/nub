@@ -6510,6 +6510,48 @@ snapshots:
     assert!(yaml.contains("integrity: sha512-hosted"), "{yaml}");
 }
 
+/// A fork has the commits of the repository it came from. Each member of a workspace keeps
+/// the one it names, where that has only the first digits of the commit too.
+#[test]
+fn members_keep_their_own_repositories_at_one_commit() {
+    let commit = "abcdef0123456789abcdef0123456789abcdef01";
+    for pinned in [commit, &commit[..7]] {
+        let mut lockfile = "lockfileVersion: '9.0'\n\nimporters:\n".to_string();
+        let owners = ["acme", "octocat"];
+        for owner in owners {
+            let url = format!("git+https://git.example.com/{owner}/leaf.git");
+            lockfile += &format!(
+                "  packages/{owner}:\n    dependencies:\n      leaf:\n\
+                 \x20       specifier: {url}\n        version: {url}#{pinned}\n"
+            );
+        }
+        lockfile += "\npackages:\n";
+        for owner in owners {
+            let url = format!("https://git.example.com/{owner}/leaf.git");
+            lockfile += &format!(
+                "  leaf@git+{url}#{commit}:\n\
+                 \x20   resolution: {{commit: {commit}, repo: {url}, type: git}}\n\
+                 \x20   version: 1.0.0\n"
+            );
+        }
+        lockfile += "\nsnapshots:\n";
+        for owner in owners {
+            let url = format!("https://git.example.com/{owner}/leaf.git");
+            lockfile += &format!("  leaf@git+{url}#{commit}: {{}}\n");
+        }
+        let path = Path::new("pnpm-lock.yaml");
+        let graph = super::read::parse_str(path, lockfile, ParseOptions::default()).unwrap();
+        for owner in owners {
+            let dep = &graph.importers[&format!("packages/{owner}")][0];
+            let Some(LocalSource::Git(git)) = &graph.packages[&dep.dep_path].local_source else {
+                panic!("{owner} has no git package");
+            };
+            let url = format!("https://git.example.com/{owner}/leaf.git");
+            assert_eq!(git.url, url, "pinned at {pinned}");
+        }
+    }
+}
+
 #[test]
 fn parser_rejects_remote_tarball_resolution_without_integrity() {
     for scheme in ["http", "https"] {

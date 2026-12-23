@@ -250,6 +250,11 @@ fn publish_dry_run_stays_offline_and_exits_clean() {
 /// A registry that has no package and takes every one: its url, and the method,
 /// path and token of each request.
 fn registry() -> (String, Arc<Mutex<Vec<String>>>) {
+    registry_with(None)
+}
+
+/// [`registry`], with this answer to every read.
+fn registry_with(packument: Option<serde_json::Value>) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -274,13 +279,20 @@ fn registry() -> (String, Arc<Mutex<Vec<String>>>) {
                 }
             }
             stream.read_exact(&mut vec![0; length]).unwrap();
-            let status = match request.starts_with("GET") {
-                true => "404 Not Found",
-                false => "201 Created",
+            let (status, answer) = match (request.starts_with("GET"), &packument) {
+                (true, Some(packument)) => ("200 OK", packument.to_string()),
+                (true, None) => ("404 Not Found", "{}".to_string()),
+                (false, _) => ("201 Created", "{}".to_string()),
             };
             log.lock().unwrap().push(format!("{request}{token}"));
-            let head = "content-type: application/json\r\ncontent-length: 2\r\nconnection: close";
-            let _ = write!(stream.get_mut(), "HTTP/1.1 {status}\r\n{head}\r\n\r\n{{}}");
+            let head = format!(
+                "content-type: application/json\r\ncontent-length: {}\r\nconnection: close",
+                answer.len()
+            );
+            let _ = write!(
+                stream.get_mut(),
+                "HTTP/1.1 {status}\r\n{head}\r\n\r\n{answer}"
+            );
         }
     });
     (url, seen)
@@ -341,6 +353,8 @@ fn a_scoped_package_goes_to_the_registry_of_its_scope() {
             );
             let reason = format!("not to `--registry`, because `@acme:registry` is set in {place}");
             assert_eq!(stderr.contains(&reason), overruled, "{args:?}\n{stderr}");
+            let code = "WARN_NUB_PUBLISH_REGISTRY_OVERRULED";
+            assert_eq!(stderr.contains(code), overruled, "{args:?}\n{stderr}");
         }
         // `unpublish` takes it from there, unless told otherwise. A package of
         // another name isn't this one.
@@ -361,6 +375,164 @@ fn a_scoped_package_goes_to_the_registry_of_its_scope() {
         }
     }
     assert_eq!(*default.1.lock().unwrap(), Vec::<String>::new());
+}
+
+/// `publish` and `unpublish` agree on the registry. `--registry` with the address
+/// that `publishConfig` has changes nothing, and it counts where the scope's own is
+/// empty or the one that installs from JSR use.
+#[test]
+fn a_typed_registry_that_changes_nothing_or_has_no_rival() {
+    let (own, typed) = ("https://own.example.com/", "https://typed.example.com/");
+    let scoped = "@acme:registry=https://scope.example.com/\n";
+    for (name, publish_config, npmrc, option, expected) in [
+        (
+            "@acme/ui",
+            serde_json::json!({ "registry": own }),
+            scoped,
+            "",
+            own,
+        ),
+        (
+            "@acme/ui",
+            serde_json::json!({ "registry": own }),
+            scoped,
+            own,
+            own,
+        ),
+        (
+            "@acme/ui",
+            serde_json::json!({}),
+            "@acme:registry=\n",
+            typed,
+            typed,
+        ),
+        ("@jsr/acme__ui", serde_json::json!({}), "", typed, typed),
+    ] {
+        let manifest = serde_json::json!({
+            "name": name, "version": "1.0.0", "publishConfig": publish_config,
+        });
+        let ctx = Ctx::new("publish-typed", &manifest.to_string());
+        std::fs::write(ctx.project.join(".npmrc"), npmrc).unwrap();
+        for command in ["publish", "unpublish"] {
+            let mut args = vec![command, "--dry-run"];
+            if command == "publish" {
+                args.push("--no-git-checks");
+            }
+            if !option.is_empty() {
+                args.extend(["--registry", option]);
+            }
+            let (stdout, stderr, code) = ctx.run(&args);
+            assert_eq!(code, 0, "{name}, {npmrc:?}, {args:?}\n{stderr}");
+            assert!(
+                stdout.contains(expected),
+                "{name}, {npmrc:?}, {args:?}\n{stdout}"
+            );
+        }
+    }
+}
+
+/// The `package.json` that is published says where a package is, and not the
+/// project's own: the other registry can have the same version of the same name.
+#[test]
+fn a_packed_folder_says_where_its_package_is() {
+    let default = registry_with(Some(serde_json::json!({
+        "name": "@acme/ui", "_rev": "1", "versions": { "1.0.0": {} },
+    })));
+    let own = registry();
+    let root = r#"{"name":"root","private":true,"packageManager":"pnpm@10.34.4"}"#;
+    let ctx = Ctx::new("publish-folder", root);
+    std::fs::write(ctx.project.join("pnpm-workspace.yaml"), "packages: [ui]\n").unwrap();
+    let ui = ctx.project.join("ui");
+    std::fs::create_dir_all(ui.join("dist")).unwrap();
+    let project = serde_json::json!({
+        "name": "@acme/ui", "version": "1.0.0", "publishConfig": { "directory": "dist" },
+    });
+    std::fs::write(ui.join("package.json"), project.to_string()).unwrap();
+    let packed = |registry: &str| {
+        let packed = serde_json::json!({
+            "name": "@acme/ui", "version": "1.0.0", "publishConfig": { "@acme:registry": registry },
+        });
+        std::fs::write(ui.join("dist/package.json"), packed.to_string()).unwrap();
+    };
+    let token = |url: &str| format!("{}:_authToken=t\n", &url["http:".len()..]);
+    let npmrc = format!(
+        "registry={}\n{}{}",
+        default.0,
+        token(&default.0),
+        token(&own.0)
+    );
+    std::fs::write(ctx.project.join(".npmrc"), &npmrc).unwrap();
+
+    packed(&own.0);
+    let (stdout, stderr, code) = ctx.run(&["publish", "-r", "--no-git-checks"]);
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    let sent = own.1.lock().unwrap().clone();
+    let put = "PUT /@acme%2Fui with t";
+    assert!(
+        sent.iter().any(|request| request == put),
+        "{sent:?}\n{stdout}"
+    );
+
+    let unpublish = |options: &[&str]| ctx.run_in(&ui, &[&["unpublish"], options].concat());
+    for package in [&["--dry-run"][..], &["--dry-run", "@acme/ui@1.0.0"]] {
+        let (stdout, stderr, code) = unpublish(package);
+        assert_eq!(code, 0, "{package:?}\n{stderr}");
+        let from = format!("@acme/ui@1.0.0 (dry run, would unpublish from {})", own.0);
+        assert!(stdout.contains(&from), "{package:?}\n{stdout}");
+    }
+
+    // One that names no registry goes where the project's own says.
+    for key in ["registry", "@acme:registry"] {
+        let mut project = project.clone();
+        project["publishConfig"][key] = own.0.as_str().into();
+        std::fs::write(ui.join("package.json"), project.to_string()).unwrap();
+        let built = r#"{ "name": "@acme/ui", "version": "1.0.0" }"#;
+        std::fs::write(ui.join("dist/package.json"), built).unwrap();
+        for args in [&["publish", "--no-git-checks"][..], &["unpublish"]] {
+            let (stdout, stderr, code) = ctx.run_in(&ui, &[args, &["--dry-run"]].concat());
+            assert_eq!(code, 0, "{key}, {args:?}\n{stderr}");
+            assert!(stdout.contains(&own.0), "{key}, {args:?}\n{stdout}");
+        }
+    }
+    std::fs::write(ui.join("package.json"), project.to_string()).unwrap();
+
+    // A login in the address is printed nowhere, and a refused connection names it.
+    let refused = "http://user:secret@127.0.0.1:1/";
+    packed(refused);
+    let refusing = format!("{npmrc}fetch-retries=0\n{}", token(refused));
+    std::fs::write(ctx.project.join(".npmrc"), refusing).unwrap();
+    let publish = ["publish", "--no-git-checks", "--dry-run"];
+    let runs = [
+        unpublish(&["--dry-run"]),
+        unpublish(&[]),
+        ctx.run_in(&ui, &publish),
+        ctx.run_in(&ui, &publish[..2]),
+    ];
+    for (stdout, stderr, _) in runs {
+        assert!(
+            stderr.contains("127.0.0.1:1/") || stdout.contains("127.0.0.1:1/"),
+            "{stderr}"
+        );
+        assert!(
+            !format!("{stdout}{stderr}").contains("secret"),
+            "{stdout}\n{stderr}"
+        );
+    }
+
+    std::fs::remove_dir_all(ui.join("dist")).unwrap();
+    for package in [&[][..], &["@acme/ui@1.0.0"]] {
+        let (stdout, stderr, code) = unpublish(package);
+        assert_ne!(code, 0, "{package:?}\n{stdout}");
+        assert!(stderr.contains("--registry"), "{package:?}\n{stderr}");
+    }
+    let (stdout, stderr, code) = unpublish(&["--dry-run", "--registry", &own.0]);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(stdout.contains(&own.0), "{stdout}");
+    let deleted = |request: &String| request.starts_with("DELETE") || request.contains("-rev");
+    assert!(
+        !default.1.lock().unwrap().iter().any(deleted),
+        "the other registry lost a version"
+    );
 }
 
 /// A recursive publish takes a package's own siblings first, so the registry
