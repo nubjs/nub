@@ -91,7 +91,7 @@ impl Resolver {
             let claimed = |edge: &&Edge| {
                 parent.is_none_or(|it| it.name == edge.asker.0 && within(it, edge.asker.1))
                     && match edge.range {
-                        Some(range) => rule.target.claims_range(range),
+                        Some(range) => self.override_selection.claims(rule, range),
                         None => within(&rule.target, &edge.locked.version),
                     }
             };

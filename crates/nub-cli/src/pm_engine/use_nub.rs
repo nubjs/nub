@@ -1476,6 +1476,48 @@ pub(crate) fn regenerate_workspace_yaml(root: &Path) -> Result<Vec<String>> {
     Ok(lines)
 }
 
+/// `text`, the key or the value of an override, without the `npm:` that `yarn set
+/// resolution` puts before a range. pnpm 10 takes what follows for the name of a package,
+/// and pnpm 12 refuses it in a key.
+fn without_npm_protocol(text: &str) -> String {
+    use aube_util::pkg::{NpmSpec, parse_npm_spec};
+    let (mut plain, mut rest) = (String::new(), text);
+    while let Some(at) = rest.find("npm:") {
+        plain.push_str(&rest[..at]);
+        // `parent@npm:1.0.0/child@npm:^2.0.0`
+        let spec = rest[at..].split('/').next().unwrap_or_default();
+        if !matches!(parse_npm_spec(spec), Some(NpmSpec::Range(_))) {
+            plain.push_str("npm:");
+        }
+        rest = &rest[at + "npm:".len()..];
+    }
+    plain + rest
+}
+
+/// Write the project's `resolutions` as every pnpm that reads them does. Says whether
+/// that changed any.
+pub(crate) fn respell_resolutions_for_pnpm(root: &Path) -> Result<bool> {
+    let mut changed = false;
+    nub_core::pm::resolve::edit_root_manifest(root, |obj| {
+        let Some(Value::Object(resolutions)) = obj.get_mut("resolutions") else {
+            return;
+        };
+        let plain: Map<String, Value> = resolutions
+            .iter()
+            .map(|(key, value)| {
+                let value = match value.as_str() {
+                    Some(value) => without_npm_protocol(value).into(),
+                    None => value.clone(),
+                };
+                (without_npm_protocol(key), value)
+            })
+            .collect();
+        changed = plain != *resolutions;
+        *resolutions = plain;
+    })?;
+    Ok(changed)
+}
+
 /// npm's `overrides` as pnpm spells them. pnpm refuses the whole file over a nested
 /// object. Its closest form is a selector for a package's own dependencies, where
 /// `{"a": {"b": "1"}}` also means those further below, so `notes` says what changes.
@@ -1483,7 +1525,7 @@ fn overrides_for_pnpm(npm: &Map<String, Value>, notes: &mut Vec<String>) -> Map<
     let mut overrides = Map::new();
     let (mut narrower, mut dropped) = (Vec::new(), Vec::new());
     for (key, value) in aube_manifest::flatten_overrides(npm) {
-        let selector = key.replace(">**>", ">");
+        let selector = without_npm_protocol(&key.replace(">**>", ">"));
         match key.matches(">**>").count() {
             0 => {}
             1 => narrower.push(format!("`{selector}`")),
@@ -1492,7 +1534,7 @@ fn overrides_for_pnpm(npm: &Map<String, Value>, notes: &mut Vec<String>) -> Map<
                 continue;
             }
         }
-        overrides.insert(selector, value.into());
+        overrides.insert(selector, without_npm_protocol(&value).into());
     }
     if !narrower.is_empty() {
         notes.push(format!(
@@ -1516,6 +1558,23 @@ mod tests {
 
     fn src(json: serde_json::Value) -> Map<String, Value> {
         json.as_object().cloned().unwrap()
+    }
+
+    #[test]
+    fn an_override_for_pnpm_has_no_npm_before_a_range() {
+        for (text, plain) in [
+            ("npm:7.5.4", "7.5.4"),
+            ("semver@npm:^7.5.3", "semver@^7.5.3"),
+            (
+                "@acme/tool@npm:1.0.0/semver@npm:^7.5.3",
+                "@acme/tool@1.0.0/semver@^7.5.3",
+            ),
+            ("npm:other@^1.0.0", "npm:other@^1.0.0"),
+            ("npm:@acme/other@1.0.0", "npm:@acme/other@1.0.0"),
+            ("tool>semver", "tool>semver"),
+        ] {
+            assert_eq!(without_npm_protocol(text), plain);
+        }
     }
 
     /// `pnpm.auditConfig` has no destination under nub identity, so the

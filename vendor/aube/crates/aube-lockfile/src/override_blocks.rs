@@ -3,7 +3,9 @@ use crate::{LocalSource, LockfileGraph, SectionPrecedence, declared_dependencies
 use aube_manifest::PackageJson;
 use aube_util::overrides::{Above, Blocks, OverrideRule, OverrideSelection};
 use aube_util::path::{normalize_dep_path, normalize_lexical};
-use aube_util::pkg::{WorkspaceSpec, parse_workspace_spec, split_name_spec};
+use aube_util::pkg::{
+    NpmSpec, WorkspaceSpec, parse_npm_spec, parse_workspace_spec, split_name_spec,
+};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
@@ -243,8 +245,11 @@ fn directory(root: &Path, project: &str, spec: &str) -> Option<String> {
 /// The range `spec` declares. An alias goes by its own, whatever it names, as in
 /// npm, and one without a version takes the newest release.
 fn range_of(spec: &str) -> &str {
-    let alias = spec.strip_prefix("npm:").map(split_name_spec);
-    alias.map_or(spec, |(_, range)| range.unwrap_or("latest"))
+    match parse_npm_spec(spec) {
+        Some(NpmSpec::Alias { range, .. }) => range.unwrap_or("latest"),
+        Some(NpmSpec::Range(range)) => range,
+        None => spec,
+    }
 }
 
 /// Whether a dependency on a member's name is the member rather than a release:

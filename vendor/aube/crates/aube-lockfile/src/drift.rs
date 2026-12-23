@@ -4,7 +4,7 @@ use crate::{
 };
 use aube_manifest::catalogs::catalog_range;
 use aube_util::overrides::{Above, Blocks, OverrideMap, target_name};
-use aube_util::pkg::is_path_spec;
+use aube_util::pkg::{NpmSpec, is_path_spec, parse_npm_spec};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What the check of one project takes from the workspace around it.
@@ -1283,8 +1283,9 @@ impl LockfileGraph {
     /// Whether `range` could have picked `package`. What names no version, a tag or a
     /// path, could have picked anything.
     pub fn may_be_pick(&self, package: &crate::LockedPackage, range: &str) -> bool {
-        let (real, range) = match range.strip_prefix("npm:") {
-            Some(alias) => aube_util::pkg::split_name_spec(alias),
+        let (real, range) = match parse_npm_spec(range) {
+            Some(NpmSpec::Alias { name, range }) => (name, range),
+            Some(NpmSpec::Range(range)) => (package.name.as_str(), Some(range)),
             None => (package.name.as_str(), Some(range)),
         };
         if package.local_source.is_some() && !self.is_project(package) {
@@ -1355,14 +1356,12 @@ impl LockfileGraph {
             let spec = declared.next()?;
             let asks_for_it = |spec: &String| {
                 let spec = catalog_range(spec, name, catalogs).unwrap_or(spec);
-                match spec
-                    .strip_prefix("npm:")
-                    .map(aube_util::pkg::split_name_spec)
-                {
+                match parse_npm_spec(spec) {
                     // The resolver can give an alias the package of its own name.
-                    Some((name, range)) => {
+                    Some(NpmSpec::Alias { name, range }) => {
                         name != real_name || range.is_none_or(|range| may_admit(range, version))
                     }
+                    Some(NpmSpec::Range(range)) => may_admit(range, version),
                     None => may_admit(spec, version),
                 }
             };

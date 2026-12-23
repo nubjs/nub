@@ -3371,6 +3371,7 @@ mod tests {
             ),
             ("npm:real@<2", "2.1.0", "npm:real@^2.1.0", "npm:real@2.1.0"),
             ("npm:real", "2.1.0", "npm:real@^2.1.0", "npm:real@2.1.0"),
+            ("npm:^1.0.0", "1.2.0", "^1.2.0", "^1.2.0"),
             ("file:./real", "2.1.0", "^2.1.0", "2.1.0"),
         ] {
             let save = |exact, named| rewrite_specifier(declared, "real", resolved, exact, named);

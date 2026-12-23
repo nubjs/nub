@@ -1,5 +1,6 @@
 use aube_registry::Packument;
 pub(crate) use aube_util::pkg::strip_alias_prefix;
+use aube_util::pkg::{NpmSpec, parse_npm_spec};
 
 /// Outcome of [`pick_version`]. Distinguishes "nothing in the range
 /// at all" from "the cutoff filtered every otherwise-satisfying
@@ -123,13 +124,10 @@ pub fn pick_direct_version<'a>(
 /// this protocol before picking; report-only callers use this entry point
 /// directly, so normalize it here as well.
 fn registry_alias_range(range: &str) -> &str {
-    if let Some(rest) = range.strip_prefix("npm:") {
-        match rest.rfind('@') {
-            Some(at) if at > 0 => &rest[at + 1..],
-            _ => "latest",
-        }
-    } else {
-        range
+    match parse_npm_spec(range) {
+        Some(NpmSpec::Alias { range, .. }) => range.unwrap_or("latest"),
+        Some(NpmSpec::Range(range)) => range,
+        None => range,
     }
 }
 

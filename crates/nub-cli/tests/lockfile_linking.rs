@@ -5940,6 +5940,117 @@ fn a_switch_from_yarn_4_records_its_resolutions_and_ranges() {
     }
 }
 
+/// Yarn 2 and later put `npm:` before a range, and `yarn set resolution` writes it into
+/// `package.json`. Bun and pnpm read that by now. pnpm 10 takes what follows for the name
+/// of a package, so a switch to pnpm leaves the `npm:` out.
+#[test]
+fn a_range_behind_npm_is_one_of_the_dependency_itself() {
+    let leaf = |spec| Package {
+        spec,
+        source: "module.exports = require('./package.json').version",
+        ..Package::default()
+    };
+    let manager = |spec| Package {
+        spec,
+        runs: true,
+        ..Package::default()
+    };
+    let registry = Registry::start(&[
+        Package {
+            spec: "parent@1.0.0",
+            dependencies: &["leaf@^1.0.0"],
+            source: "module.exports = require('leaf')",
+            ..Package::default()
+        },
+        leaf("leaf@1.0.0"),
+        leaf("leaf@2.0.0"),
+        leaf("other@1.0.0"),
+        leaf("other@1.1.0"),
+        manager("bun@1.5.0"),
+        manager("pnpm@10.34.4"),
+    ]);
+    let manifest_of = |project: &Project| -> Value {
+        let text = std::fs::read_to_string(project.dir.join("package.json")).unwrap();
+        serde_json::from_str(&text).unwrap()
+    };
+    let settled = |project: &Project, lockfile: &str, about: &str| {
+        let read = || std::fs::read_to_string(project.dir.join(lockfile)).unwrap();
+        let written = read();
+        project.nub(&["install", "--frozen-lockfile"]);
+        project.nub(&["install", "--no-frozen-lockfile"]);
+        assert_eq!(read(), written, "{about}");
+        assert_eq!(project.load("parent"), "2.0.0", "{about}:\n{written}");
+    };
+
+    for (manager, lockfile) in [
+        (None, "nub.lock"),
+        (Some("bun@1.5.0"), "bun.lock"),
+        (Some("npm@11.21.3"), "package-lock.json"),
+        (Some("pnpm@11.29.1"), "pnpm-lock.yaml"),
+    ] {
+        let project = registry.project();
+        let mut manifest = json!({
+            "name": "app", "version": "1.0.0", "private": true,
+            "dependencies": { "parent": "1.0.0", "other": "npm:~1.0.0" },
+            "overrides": { "leaf": "npm:2.0.0" },
+        });
+        if let Some(manager) = manager {
+            manifest["packageManager"] = manager.into();
+        }
+        project.write("package.json", &manifest.to_string());
+        if lockfile == "pnpm-lock.yaml" {
+            project.write("pnpm-workspace.yaml", "overrides:\n  leaf: npm:2.0.0\n");
+        }
+        project.nub(&["install", "--no-frozen-lockfile"]);
+        settled(&project, lockfile, lockfile);
+        assert_eq!(project.load("other"), "1.0.0", "{lockfile}");
+
+        project.nub(&["add", "other@npm:^1.1.0"]);
+        assert_eq!(project.load("other"), "1.1.0", "{lockfile}");
+        assert_eq!(manifest_of(&project)["dependencies"]["other"], "^1.1.0");
+    }
+
+    let locked = ["parent@1.0.0", "leaf@2.0.0"];
+    for (to, lockfile, selector, version) in [
+        ("bun@1.5.0", "bun.lock", "leaf@npm:^1.0.0", "npm:2.0.0"),
+        ("nub", "nub.lock", "leaf@npm:^1.0.0", "npm:2.0.0"),
+        ("pnpm@10.34.4", "pnpm-lock.yaml", "leaf@^1.0.0", "2.0.0"),
+    ] {
+        let project = registry.project();
+        let manifest = json!({
+            "name": "app", "version": "1.0.0", "private": true,
+            "packageManager": "yarn@4.10.0",
+            "dependencies": { "parent": "1.0.0" },
+            "resolutions": { "leaf@npm:^1.0.0": "npm:2.0.0" },
+        });
+        project.write("package.json", &manifest.to_string());
+        project.write(".yarnrc.yml", "nodeLinker: node-modules\n");
+        let lock = registry.lockfile(LockfileKind::YarnBerry, &locked[..1], &locked);
+        project.write("yarn.lock", &lock);
+        project.nub(&["pm", "use", to]);
+        let resolutions = json!({ selector: version });
+        assert_eq!(manifest_of(&project)["resolutions"], resolutions, "{to}");
+        settled(&project, lockfile, to);
+    }
+
+    // A lockfile from before the override doesn't follow it, and npm's can't say so. After
+    // a switch, a frozen install does.
+    let project = registry.project();
+    let mut manifest = json!({
+        "name": "app", "version": "1.0.0", "private": true,
+        "packageManager": "npm@11.21.3", "dependencies": { "parent": "1.0.0" },
+    });
+    project.write("package.json", &manifest.to_string());
+    project.nub(&["install", "--no-frozen-lockfile"]);
+    manifest["overrides"] = json!({ "leaf@npm:^1.0.0": "2.0.0" });
+    project.write("package.json", &manifest.to_string());
+    project.nub(&["pm", "use", "nub"]);
+    let frozen = project.run(&["install", "--frozen-lockfile"]);
+    assert!(!frozen.status.success());
+    project.nub(&["install", "--no-frozen-lockfile"]);
+    settled(&project, "nub.lock", "nub, from npm");
+}
+
 /// The `pnpm-lock.yaml` an import writes records what pnpm reads. Nub reads the project
 /// as pnpm does from then on, even one that declares no package manager.
 #[test]
