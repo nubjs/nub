@@ -1389,9 +1389,11 @@ fn a_root_prune_sweeps_a_root_without_a_manifest() {
     }));
     let project = registry.project();
     let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
-    let settings = "sharedWorkspaceLockfile=false\npublic-hoist-pattern[]=*\n";
-    project.write(".npmrc", &format!("{npmrc}{settings}"));
-    project.write("pnpm-workspace.yaml", "packages: [packages/*]\n");
+    project.write(".npmrc", &format!("{npmrc}public-hoist-pattern[]=*\n"));
+    project.write(
+        "pnpm-workspace.yaml",
+        "packages: [packages/*]\nsharedWorkspaceLockfile: false\n",
+    );
     std::fs::create_dir_all(project.dir.join("packages/app")).unwrap();
     let manifest = json!({ "name": "app", "version": "1.0.0",
         "dependencies": { "prod": "1.0.0" }, "devDependencies": { "dev": "1.0.0" } });
@@ -1403,10 +1405,10 @@ fn a_root_prune_sweeps_a_root_without_a_manifest() {
         })
     };
     project.nub(&["install"]);
-    let locked = |dir: &str| project.dir.join(dir).join("nub.lock").exists();
+    let locked = |dir: &str| project.dir.join(dir).join("pnpm-lock.yaml").exists();
     assert_eq!([locked("."), locked("packages/app")], [false, true]);
     assert_eq!(hoisted(), [true, true]);
-    project.nub(&["prune", "--prod"]);
+    project.nub(&["-r", "prune", "--prod"]);
     assert_eq!(hoisted(), [false, true]);
 }
 
