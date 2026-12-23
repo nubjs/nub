@@ -55,6 +55,7 @@ pub async fn run(args: LoginArgs) -> miette::Result<()> {
     }
 
     let registry = resolve_registry(args.network.registry.as_deref(), args.scope.as_deref())?;
+    super::exportable_manifest::ensure_registry_address(&registry)?;
     let host_key = registry_host_key(&registry);
     let token = if args.auth_type == "web" {
         web_login(&registry).await?
@@ -151,7 +152,7 @@ async fn web_login(registry: &str) -> miette::Result<String> {
     };
     let login_endpoint = format!("{base}-/v1/login");
 
-    let client = aube_util::http::with_webpki_root_fallback(reqwest::Client::builder())
+    let client = aube_util::http::client_builder()
         .user_agent(aube_util::embedder().user_agent)
         // The five-minute limit below is checked between requests, so a
         // registry that stops answering one would outlast it.

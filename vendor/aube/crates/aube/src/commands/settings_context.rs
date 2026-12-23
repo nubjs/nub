@@ -667,6 +667,19 @@ pub(crate) fn make_client(cwd: &std::path::Path) -> aube_registry::client::Regis
         .with_named_registries(context.named_registries.clone())
 }
 
+/// [`make_client`] for a command that changes something in the registry: `package`, or
+/// the user's account. Reading may take npm's registry where `registry` is set to nothing,
+/// and changing may not, in any project.
+pub(crate) fn make_writing_client(
+    cwd: &std::path::Path,
+    package: Option<&str>,
+) -> miette::Result<aube_registry::client::RegistryClient> {
+    let config = load_npm_config(cwd);
+    let registry = package.map_or(&*config.registry, |name| config.registry_for(name));
+    super::exportable_manifest::ensure_registry_address(registry)?;
+    Ok(make_client(cwd))
+}
+
 /// `locked` as its registry is asked for it. Fails for one from a registry that the
 /// project doesn't declare.
 pub(crate) fn locked_package(

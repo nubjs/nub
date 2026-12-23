@@ -7,7 +7,7 @@
 //! document back. A blank message un-deprecates, so `aube undeprecate`
 //! is a thin wrapper that calls into here with `Some("")`.
 
-use crate::commands::{make_client, split_name_spec};
+use crate::commands::{make_writing_client, split_name_spec};
 use aube_registry::RegistryPackage;
 use aube_registry::config::NpmConfig;
 use miette::{Context, IntoDiagnostic, miette};
@@ -81,7 +81,7 @@ pub async fn apply(
             policy,
         )
     } else {
-        make_client(&cwd)
+        make_writing_client(&cwd, Some(name))?
     };
 
     let mut packument = client

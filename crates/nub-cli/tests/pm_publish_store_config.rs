@@ -447,6 +447,53 @@ fn a_blank_registry_is_not_read_from_or_stands_for_npms() {
     }
 }
 
+/// Bun and Yarn 1 read from npm's registry where `registry` is set to nothing. What would
+/// change something there stops, as `publish` does, unless the scope has its own.
+#[test]
+fn a_blank_registry_is_not_written_to_as_npms() {
+    let own = registry();
+    let user = format!(
+        "registry=https://registry.example.com/\n@acme:registry={}\n",
+        own.0
+    );
+    for manager in ["bun@1.3.14", "yarn@1.22.22"] {
+        let manifest = serde_json::json!({ "name": "app", "packageManager": manager });
+        let ctx = Ctx::new("registry-blank-write", &manifest.to_string());
+        std::fs::write(ctx.home.join(".npmrc"), &user).unwrap();
+        std::fs::write(ctx.project.join(".npmrc"), "registry=\n").unwrap();
+        let (proxy, seen) = registry();
+        let env = [("HTTPS_PROXY", &*proxy), ("npm_config_fetch_retries", "0")];
+        for command in [
+            "dist-tag add dep@1.0.0 next",
+            "dist-tag rm dep next",
+            "owner add dep octocat",
+            "owner rm dep octocat",
+            "token create --password secret",
+            "token revoke abcdef",
+            "deprecate dep old",
+            "undeprecate dep",
+            "unpublish dep@1.0.0",
+            "login",
+        ] {
+            let args: Vec<&str> = command.split(' ').collect();
+            let (_, stderr, code) = ctx.run_env(&args, &env);
+            assert_ne!(code, 0, "{manager} {command}\n{stderr}");
+            let stopped = stderr.contains("the `registry` setting is empty");
+            assert!(stopped, "{manager} {command}\n{stderr}");
+        }
+        assert_eq!(*seen.lock().unwrap(), [""; 0], "{manager}");
+
+        let (_, stderr, code) = ctx.run(&["dist-tag", "add", "@acme/ui@1.0.0", "next"]);
+        assert_eq!(code, 0, "{manager}\n{stderr}");
+        let written = std::mem::take(&mut *own.1.lock().unwrap());
+        assert_eq!(
+            written,
+            ["PUT /-/package/@acme%2Fui/dist-tags/next"],
+            "{manager}"
+        );
+    }
+}
+
 /// A registry set for a scope, by the package or by the configuration, says where
 /// the scope's packages go. No other registry hears of one, whatever the options say.
 #[test]
