@@ -1322,8 +1322,42 @@ async fn a_relock_binds_a_meta_only_peer_from_the_path_alone() {
     }
 }
 
-/// The lockfile writes both as one edge. The copies disagree on it, so the manifest
-/// decides whether it can go.
+/// `graph` as an older Nub wrote it, which bound the peer `backend` of `host` where the
+/// package depends on it as well: for each member to a version of its own.
+fn bound_by_an_older_nub(
+    mut graph: LockfileGraph,
+    range: &str,
+    members: &[(&str, &str)],
+) -> LockfileGraph {
+    let mut host = graph.packages.remove("host@1.0.0").unwrap();
+    let own = host.dependencies["backend"].clone();
+    host.peer_dependencies
+        .insert("backend".to_string(), range.to_string());
+    host.peer_dependencies_meta.insert(
+        "backend".to_string(),
+        aube_lockfile::PeerDepMeta { optional: true },
+    );
+    for (member, version) in members {
+        let key = format!("host@1.0.0(backend@{version})");
+        let mut copy = host.clone();
+        copy.dep_path = key.clone();
+        for edges in [&mut copy.dependencies, &mut copy.optional_dependencies] {
+            if let Some(edge) = edges.get_mut("backend") {
+                *edge = (*version).to_string();
+            }
+        }
+        graph.packages.insert(key.clone(), copy);
+        let mut deps = graph.importers.get_mut(*member).unwrap().iter_mut();
+        deps.find(|dep| dep.name == "host").unwrap().dep_path = key;
+    }
+    if members.iter().all(|(_, version)| *version != own) {
+        graph.packages.remove(&format!("backend@{own}"));
+    }
+    graph
+}
+
+/// pnpm answers once for all members whether the peer takes the dependency's place, by
+/// the first one, which has nothing in scope here.
 #[tokio::test]
 async fn a_relock_keeps_a_dependency_that_is_also_an_optional_peer() {
     let mut resolver = resolver([
@@ -1342,13 +1376,19 @@ async fn a_relock_keeps_a_dependency_that_is_also_an_optional_peer() {
         ("packages/a", &[("host", "1.0.0")]),
         ("packages/b", &[("backend", "2.0.0"), ("host", "1.0.0")]),
     ];
-    let locked = members(&mut resolver, deps).await;
-    let bound = ["host@1.0.0(backend@1.0.0)", "host@1.0.0(backend@2.0.0)"];
-    assert_eq!(copies(&locked, "host"), bound);
+    let fresh = members(&mut resolver, deps).await;
+    let old = [("packages/a", "1.0.0"), ("packages/b", "2.0.0")];
+    let old = bound_by_an_older_nub(fresh.clone(), "^3.0.0", &old);
 
-    let graph = relock(&mut resolver, deps, Some(locked)).await;
+    for locked in [None, Some(fresh), Some(old)] {
+        let graph = relock(&mut resolver, deps, locked).await;
 
-    assert_eq!(copies(&graph, "host"), bound);
+        assert_eq!(copies(&graph, "host"), ["host@1.0.0"]);
+        assert_eq!(
+            graph.packages["host@1.0.0"].dependencies["backend"],
+            "1.0.0"
+        );
+    }
 }
 
 /// The peer's range takes only the version another member has. pnpm 11 keeps the
@@ -1372,20 +1412,129 @@ async fn a_relock_keeps_a_dependency_an_optional_peer_of_the_same_name_would_rep
         ("packages/a", &[("host", "1.0.0")]),
         ("packages/b", &[("backend", "2.0.0")]),
     ];
-    for (rules, bound) in [
-        (PeerHoisting::Pnpm11, "host@1.0.0(backend@1.0.0)"),
+    for (rules, expected) in [
+        (PeerHoisting::Pnpm11, "host@1.0.0"),
         (PeerHoisting::Pnpm10, "host@1.0.0(backend@2.0.0)"),
     ] {
         let mut resolver = resolver(packuments.clone()).with_peer_hoisting(rules);
         let locked = members(&mut resolver, deps).await;
-        assert_eq!(copies(&locked, "host"), ["host@1.0.0(backend@1.0.0)"]);
+        assert_eq!(copies(&locked, "host"), [expected], "{rules:?}, fresh");
 
         let graph = relock(&mut resolver, deps, Some(locked.clone())).await;
-        assert_eq!(copies(&graph, "host"), [bound], "{rules:?}");
+        assert_eq!(copies(&graph, "host"), [expected], "{rules:?}");
 
         resolver.cache.remove("host");
         let graph = relock(&mut resolver, deps, Some(locked)).await;
-        assert_eq!(copies(&graph, "host"), [bound], "{rules:?}, no manifest");
+        assert_eq!(copies(&graph, "host"), [expected], "{rules:?}, no manifest");
+    }
+}
+
+/// Where the only copy of `host` has `backend` from: a dependency of its own, or what
+/// provides its peer.
+fn backend_of(graph: &LockfileGraph) -> String {
+    let copies = copies(graph, "host");
+    let [key] = copies[..] else {
+        panic!("more than one copy: {copies:?}")
+    };
+    let host = &graph.packages[key];
+    let version = &host.dependencies["backend"];
+    if key == "host@1.0.0" {
+        assert!(host.optional_dependencies.is_empty(), "{key}");
+        return format!("own {version}");
+    }
+    assert_eq!(key, format!("host@1.0.0(backend@{version})"));
+    let optional = host.peer_dependencies_meta.contains_key("backend");
+    assert_eq!(
+        host.optional_dependencies.contains_key("backend"),
+        optional,
+        "{key}"
+    );
+    format!("peer {version}")
+}
+
+/// Measured with pnpm 10.34, 11.27 to 11.29, 12.0 and 12.30, npm 11 and Bun 1.4. Where
+/// nothing provides an optional peer, pnpm 10 installs nothing, and Nub the dependency.
+#[tokio::test]
+async fn a_dependency_that_is_also_a_peer_goes_by_the_package_managers_rule() {
+    type Deps<'a> = &'a [(&'a str, &'a str)];
+    let host: Deps = &[("host", "1.0.0")];
+    let project: Deps = &[("backend", "2.0.0"), ("host", "1.0.0")];
+    let beside: Deps = &[("beside", "1.0.0")];
+    let beside_project: Deps = &[("backend", "1.0.0"), ("beside", "1.0.0")];
+    let above: Deps = &[("above", "1.0.0")];
+    let another_peer: Deps = &[("host", "1.0.0"), ("needs", "1.0.0")];
+    let other: Deps = &[("backend", "2.0.0")];
+    use PeerHoisting::{Bun, Npm, Pnpm10, Pnpm11};
+
+    for (optional, auto_install, rules, a, b, expected) in [
+        (true, true, Pnpm11, host, None, "own 1.1.0"),
+        (true, true, Pnpm11, project, None, "peer 2.0.0"),
+        (true, true, Pnpm11, beside, None, "own 1.1.0"),
+        (true, true, Pnpm11, beside_project, None, "peer 2.0.0"),
+        (true, true, Pnpm11, above, None, "peer 2.0.0"),
+        (true, true, Pnpm11, host, Some(other), "own 1.1.0"),
+        (true, true, Pnpm11, another_peer, None, "own 1.1.0"),
+        (true, true, Pnpm10, host, None, "own 1.1.0"),
+        (true, true, Pnpm10, project, None, "peer 2.0.0"),
+        (true, true, Pnpm10, beside, None, "peer 2.0.0"),
+        (true, true, Pnpm10, host, Some(other), "peer 2.0.0"),
+        (true, true, Pnpm10, another_peer, None, "peer 2.0.0"),
+        (false, true, Pnpm11, host, None, "peer 2.0.0"),
+        (false, true, Pnpm10, host, None, "peer 2.0.0"),
+        (false, false, Pnpm11, host, None, "own 1.1.0"),
+        (false, false, Pnpm11, project, None, "peer 2.0.0"),
+        (false, false, Pnpm11, beside, None, "own 1.1.0"),
+        (false, false, Pnpm11, above, None, "peer 2.0.0"),
+        (false, false, Pnpm10, beside, None, "own 1.1.0"),
+        (true, false, Pnpm10, beside, None, "own 1.1.0"),
+        (true, true, Npm, project, None, "own 1.1.0"),
+        (false, true, Npm, project, None, "own 1.1.0"),
+        (false, true, Npm, beside_project, None, "own 1.0.0"),
+        (true, true, Bun, project, None, "own 1.1.0"),
+        (false, true, Bun, project, None, "own 1.1.0"),
+    ] {
+        let mut package = pkg(
+            "host",
+            "1.0.0",
+            &[("backend", "*")],
+            &[("backend", "^1.0.0")],
+        );
+        if !optional {
+            let meta = package.1.versions.get_mut("1.0.0").unwrap();
+            meta.peer_dependencies_meta.clear();
+        }
+        let mut resolver = resolver([
+            package,
+            pkg("beside", "1.0.0", &[], project),
+            pkg("in", "1.0.0", &[], host),
+            pkg(
+                "above",
+                "1.0.0",
+                &[],
+                &[("backend", "2.0.0"), ("in", "1.0.0")],
+            ),
+            (
+                "needs".to_string(),
+                required_peer("needs", "backend", "^2.0.0"),
+            ),
+            (
+                "backend".to_string(),
+                make_packument("backend", &["1.0.0", "1.1.0", "2.0.0"], "2.0.0"),
+            ),
+        ])
+        .with_auto_install_peers(auto_install)
+        .with_peer_hoisting(rules);
+        let mut deps = vec![("packages/a", a)];
+        deps.extend(b.map(|b| ("packages/b", b)));
+        let case = format!("{rules:?}, optional {optional}, auto-install {auto_install}, {deps:?}");
+
+        let fresh = members(&mut resolver, &deps).await;
+        assert_eq!(backend_of(&fresh), expected, "{case}");
+        // An npm or Bun lockfile keeps the declarations that `relock` drops.
+        if rules.is_pnpm() {
+            let graph = relock(&mut resolver, &deps, Some(fresh)).await;
+            assert_eq!(backend_of(&graph), expected, "{case}, again");
+        }
     }
 }
 
@@ -1615,18 +1764,14 @@ async fn an_optional_dependency_is_not_replaced_by_a_peer_of_the_same_name() {
             ("packages/a", &[("host", "1.0.0")]),
             ("packages/b", &[("backend", other), ("host", "1.0.0")]),
         ];
-        // npm's rules leave the peer in, which is also what an older Nub wrote.
-        let mut npm = resolver(packuments.clone()).with_peer_hoisting(PeerHoisting::Npm);
-        let old = members(&mut npm, deps).await;
-        let bound = ["host@1.0.0(backend@1.0.0)", "host@1.0.0(backend@2.0.0)"];
-        assert_eq!(copies(&old, "host"), bound);
-
         for rules in [PeerHoisting::Pnpm11, PeerHoisting::Pnpm10] {
             let mut resolver = resolver(packuments.clone()).with_peer_hoisting(rules);
             let fresh = members(&mut resolver, deps).await;
             assert_eq!(edge(&fresh, "host", "backend"), own_version, "{rules:?}");
 
-            let again = relock(&mut resolver, deps, Some(old.clone())).await;
+            let old = [("packages/a", own_version), ("packages/b", other)];
+            let old = bound_by_an_older_nub(fresh, peer, &old);
+            let again = relock(&mut resolver, deps, Some(old)).await;
             assert_eq!(edge(&again, "host", "backend"), own_version, "{rules:?}");
         }
     }
@@ -1676,12 +1821,11 @@ async fn a_relock_holds_a_packages_optional_dependency_to_its_range() {
     ];
     let a: (&str, &[(&str, &str)]) = ("packages/a", &[("backend", "2.0.0"), ("host", "1.0.0")]);
     let b: &[(&str, &str)] = &[("backend", "3.0.0"), ("host", "1.0.0")];
-    let mut npm = resolver(packuments.clone()).with_peer_hoisting(PeerHoisting::Npm);
-    let old = members(&mut npm, &[a, ("packages/b", b)]).await;
-    let bound = ["host@1.0.0(backend@2.0.0)", "host@1.0.0(backend@3.0.0)"];
-    assert_eq!(copies(&old, "host"), bound);
-
     let mut resolver = resolver(packuments);
+    let fresh = members(&mut resolver, &[a, ("packages/b", b)]).await;
+    let old = [("packages/a", "2.0.0"), ("packages/b", "3.0.0")];
+    let old = bound_by_an_older_nub(fresh, "*", &old);
+
     let deps = [a, ("packages/b", &[("host", "1.0.0")])];
     let graph = relock(&mut resolver, &deps, Some(old)).await;
 
@@ -1710,13 +1854,9 @@ async fn a_relock_binds_the_peer_that_took_the_place_of_a_dependency() {
         a,
         ("packages/b", &[("backend", "3.0.0"), ("host", "1.0.0")]),
     ];
-    let mut locked = members(&mut resolver, &deps).await;
+    let locked = members(&mut resolver, &deps).await;
     let bound = ["host@1.0.0(backend@2.0.0)", "host@1.0.0(backend@3.0.0)"];
     assert_eq!(copies(&locked, "host"), bound);
-    for key in bound {
-        let host = locked.packages.get_mut(key).unwrap();
-        host.optional_dependencies = host.dependencies.clone();
-    }
 
     let deps = [a, ("packages/b", &[("host", "1.0.0")])];
     let graph = relock(&mut resolver, &deps, Some(locked)).await;
@@ -1774,10 +1914,9 @@ async fn a_relock_reads_one_manifest_to_tell_a_peer_from_a_dependency() {
         ("packages/a", &[("host", "1.0.0")]),
         ("packages/b", &[("backend", "2.0.0")]),
     ];
-    let mut npm =
-        resolver([(name, host.clone()), backend.clone()]).with_peer_hoisting(PeerHoisting::Npm);
-    let old = members(&mut npm, deps).await;
-    assert_eq!(copies(&old, "host"), ["host@1.0.0(backend@1.0.0)"]);
+    let mut fresh = resolver([(name, host.clone()), backend.clone()]);
+    let fresh = members(&mut fresh, deps).await;
+    let old = bound_by_an_older_nub(fresh, "^2.0.0", &[("packages/a", "1.0.0")]);
 
     let one = serde_json::to_vec(&host.versions["1.0.0"]).unwrap();
     let all = serde_json::to_vec(&host).unwrap();

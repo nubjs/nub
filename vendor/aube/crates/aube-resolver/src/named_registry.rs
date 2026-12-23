@@ -72,7 +72,7 @@ pub fn misplaced_packages<'a>(
             for (name, edge) in &parent.dependencies {
                 let target = graph.edge_target(name, edge);
                 // The lockfile doesn't say which range the parent declares.
-                if !parent.peer_dependencies.contains_key(name)
+                if parent.is_own_dependency(name)
                     && let Some(locked) = target.and_then(|key| graph.packages.get(&key))
                     && let version = &locked.version
                     && let Some(picked) = selection.pick(&rules, name, version, version, above)

@@ -16,6 +16,7 @@ use aube_lockfile::{
 };
 use aube_manifest::PackageJson;
 use aube_registry::VersionMetadata;
+use aube_util::PeerHoisting;
 use aube_util::overrides::{Above, Blocks, OverrideMap};
 use aube_util::pkg::MemberPick;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -380,6 +381,10 @@ impl Resolver {
             resolve_from_workspace_root: self.resolve_peers_from_workspace_root,
             peers_suffix_max_length: self.peers_suffix_max_length,
             hoisting: self.peer_hoisting,
+            auto_install_peers: self.auto_install_peers,
+            optional_peer_replaces_dependency: self.peer_hoisting == PeerHoisting::Pnpm10
+                || aube_util::engine_context().optional_peer_replaces_dependency(),
+            parent_replaces_dependency: false,
         };
 
         // Second pass: temporarily hoist every auto-installed peer to its
@@ -407,8 +412,13 @@ impl Resolver {
         let _diag_peer =
             aube_util::diag::Span::new(aube_util::diag::Category::Resolver, "peer_context_apply");
         let mut member_links = BTreeMap::new();
-        let mut bind_peers = |graph: LockfileGraph| {
+        let mut bind_peers = |mut graph: LockfileGraph| {
             let mut auto_installed_peers = auto_installed_peers.clone();
+            let own_peers = crate::peer_context::take_own_peers(
+                &mut graph,
+                &auto_installed_peers,
+                &peer_options,
+            );
             let database_peers = crate::peer_context::database_peer_targets(
                 &graph,
                 &auto_installed_peers,
@@ -420,12 +430,7 @@ impl Resolver {
             );
             // Gated as pnpm gates it (`hoistPeers`): either setting asks for it.
             let mut hoisted = if self.auto_install_peers || self.dedupe_peer_dependents {
-                crate::hoist_missing_peers(
-                    graph,
-                    &mut auto_installed_peers,
-                    &peer_options,
-                    self.auto_install_peers,
-                )
+                crate::hoist_missing_peers(graph, &mut auto_installed_peers, &peer_options)
             } else {
                 graph
             };
@@ -436,6 +441,7 @@ impl Resolver {
                 &peer_options,
             );
             crate::remove_auto_installed_peers(&mut contextualized, &auto_installed_peers);
+            crate::peer_context::restore_own_peers(&mut contextualized, &own_peers);
             crate::peer_context::bind_database_peers(&mut contextualized, &database_peers);
             contextualized
         };

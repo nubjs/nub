@@ -299,7 +299,7 @@ impl Registry {
                         format!(
                             "\n\"{name}@npm:{version}\":\n  version: {version}\n  resolution: \"{name}@npm:{version}\"\n{}{}{}  languageName: node\n  linkType: hard\n",
                             section("dependencies", pkg.dependencies, &npm),
-                            section("peerDependencies", pkg.peers, &|v| format!(": {v}")),
+                            section("peerDependencies", pkg.peers, &|v| format!(": \"{v}\"")),
                             match pkg.meta_peers {
                                 [] => String::new(),
                                 _ => format!("  peerDependenciesMeta:\n{meta}"),
@@ -14272,5 +14272,83 @@ fn a_git_dependency_of_a_catalog_is_fetched_anew_when_it_is_added_again() {
             json!({ "lib": "catalog:" }),
             "{pnpm}"
         );
+    }
+}
+
+/// `formats` depends on `core`, which it also declares as an optional peer, as
+/// `ajv-formats` does with `ajv`. The project's package manager settles which it loads:
+/// beside `core` in the project, beside it in a package, and one level below the project.
+#[test]
+fn a_dependency_that_is_also_an_optional_peer_loads_as_the_projects_manager_has_it() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "formats@1.0.0",
+            dependencies: &["core@1.0.0"],
+            peers: &["core@*"],
+            meta_peers: &["core"],
+            source: "module.exports = require('core');",
+            ..Default::default()
+        },
+        Package {
+            spec: "beside@1.0.0",
+            dependencies: &["core@2.0.0", "formats@1.0.0"],
+            source: "module.exports = require('formats');",
+            ..Default::default()
+        },
+        Package {
+            spec: "holder@1.0.0",
+            dependencies: &["formats@1.0.0"],
+            source: "module.exports = require('formats');",
+            ..Default::default()
+        },
+        Package {
+            spec: "core@1.0.0",
+            source: "module.exports = 'own';",
+            ..Default::default()
+        },
+        Package {
+            spec: "core@2.0.0",
+            source: "module.exports = 'peer';",
+            ..Default::default()
+        },
+    ]);
+    let all = ["formats@1.0.0", "core@1.0.0", "core@2.0.0"];
+    for (manager, expected) in [
+        ("pnpm@11.29.1", ["peer", "own", "peer"]),
+        ("pnpm@11.27.1", ["peer", "peer", "peer"]),
+        ("npm@11.20.0", ["own", "own", "own"]),
+        ("bun@1.4.0", ["own", "own", "own"]),
+        ("yarn@1.22.22", ["own", "own", "own"]),
+        ("yarn@4.12.0", ["peer", "peer", "own"]),
+    ] {
+        let layouts = [
+            ("formats", &["core@2.0.0", "formats@1.0.0"][..]),
+            ("beside", &["beside@1.0.0"]),
+            ("holder", &["core@2.0.0", "holder@1.0.0"]),
+        ];
+        for ((package, dependencies), expected) in layouts.into_iter().zip(expected) {
+            let case = format!("{package} with {manager}");
+            let project = registry.project();
+            let manifest = json!({ "name": "app", "version": "1.0.0", "packageManager": manager,
+                "dependencies": ranges(dependencies) });
+            project.write("package.json", &manifest.to_string());
+            // Nub writes no `yarn.lock`.
+            let yarn = match manager {
+                "yarn@1.22.22" => Some(LockfileKind::Yarn),
+                "yarn@4.12.0" => Some(LockfileKind::YarnBerry),
+                _ => None,
+            };
+            if let Some(kind) = yarn {
+                let specs = [dependencies, &all].concat();
+                project.write("yarn.lock", &registry.lockfile(kind, dependencies, &specs));
+                project.write(".yarnrc.yml", "nodeLinker: node-modules\n");
+            } else {
+                project.nub_outside_ci(&["install"]);
+                assert_eq!(project.load(package), expected, "{case}");
+                std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+            }
+            project.nub(&["install", "--frozen-lockfile"]);
+            assert_eq!(project.load(package), expected, "{case}, frozen");
+        }
     }
 }

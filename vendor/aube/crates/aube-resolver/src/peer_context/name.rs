@@ -101,7 +101,7 @@ fn depths(bound: &Bound) -> Vec<usize> {
 /// The peers in each copy's suffix: its own, and those of its dependencies that it
 /// doesn't depend on itself, the first dependency by name deciding the provider.
 /// A peer's own peers were bound where the peer is installed, so they show only
-/// inside its segment.
+/// inside its segment. A dependency that stands in for a peer is not one.
 ///
 /// A name shows once, so also tells which copies are mixed: something in them binds
 /// another provider than the one their suffix shows for that name.
@@ -120,10 +120,13 @@ fn segments(bound: &Bound) -> (Vec<Segments>, Vec<bool>) {
         .nodes
         .iter()
         .map(|node| {
-            let declared = &bound.packages[node.package].locked.peer_dependencies;
+            let is_peer = |name: &str| {
+                let id = bound.peer(name);
+                node.bound.iter().any(|(peer, _)| Some(*peer) == id)
+            };
             node.edges
                 .iter()
-                .filter(|edge| !declared.contains_key(edge.name))
+                .filter(|edge| !is_peer(edge.name))
                 .filter_map(|edge| edge.target.node())
                 .collect()
         })

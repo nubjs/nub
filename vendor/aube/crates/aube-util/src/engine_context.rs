@@ -845,6 +845,13 @@ impl EngineContext {
         aube_semver::Range::parse(&format!(">={major}.{minor}.{patch}"))
             .is_some_and(|from| declared.intersects(&from))
     }
+
+    /// Whether the project's pnpm leaves out a dependency that its package also declares
+    /// as an optional peer, provided or not. pnpm 11.28 and 12.7 stopped that.
+    pub fn optional_peer_replaces_dependency(&self) -> bool {
+        !self.pnpm_reaches((11, 28, 0))
+            || self.pnpm_reaches((12, 0, 0)) && !self.pnpm_reaches((12, 7, 0))
+    }
 }
 
 static ACTIVE: OnceLock<RwLock<Arc<EngineContext>>> = OnceLock::new();
@@ -904,6 +911,27 @@ mod tests {
                 ..EngineContext::default()
             };
             assert_eq!(context.pnpm_reaches((12, 15, 0)), reaches, "{declared:?}");
+        }
+    }
+
+    #[test]
+    fn an_optional_peer_replaces_a_dependency_up_to_pnpm_11_27_and_12_6() {
+        for (declared, replaces) in [
+            (None, false),
+            (Some("10.34.10"), true),
+            (Some("11.27.1"), true),
+            (Some("11.28.0"), false),
+            (Some("12.0.0"), true),
+            (Some("12.6.4"), true),
+            (Some("12.7.0"), false),
+            (Some("^12.0.0"), false),
+        ] {
+            let context = EngineContext {
+                declared_pnpm: declared.and_then(aube_semver::Range::parse),
+                ..EngineContext::default()
+            };
+            let answer = context.optional_peer_replaces_dependency();
+            assert_eq!(answer, replaces, "{declared:?}");
         }
     }
 
