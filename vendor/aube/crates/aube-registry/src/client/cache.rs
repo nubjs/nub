@@ -63,6 +63,27 @@ pub(super) fn cached_is_fresh(fetched_at: u64, max_age_secs: Option<u64>) -> boo
     age < budget
 }
 
+/// Which cached documents of a package pass without a request.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CacheTrust {
+    AnyAge,
+    Fresh,
+    /// One fetched up to then had no answer, so its age says nothing.
+    FreshSince(u64),
+}
+
+impl CacheTrust {
+    pub(super) fn admits(self, fetched_at: u64, max_age_secs: Option<u64>) -> bool {
+        match self {
+            Self::AnyAge => true,
+            Self::Fresh => cached_is_fresh(fetched_at, max_age_secs),
+            Self::FreshSince(then) => {
+                fetched_at > then && cached_is_fresh(fetched_at, max_age_secs)
+            }
+        }
+    }
+}
+
 pub(super) fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -234,7 +255,7 @@ pub(super) fn read_cached_full_packument(path: &Path) -> Option<CachedFullPackum
 /// fallback is safe without reading the cache a second time.
 pub(super) fn read_cached_full_packument_typed_lookup(
     path: &Path,
-    force_cache: bool,
+    trust: CacheTrust,
 ) -> CachedPackumentLookup {
     #[derive(Deserialize)]
     struct Typed {
@@ -259,7 +280,7 @@ pub(super) fn read_cached_full_packument_typed_lookup(
         max_age_secs: typed.max_age_secs,
         packument: typed.packument,
     };
-    if !force_cache && !cached_is_fresh(typed.fetched_at, typed.max_age_secs) {
+    if !trust.admits(typed.fetched_at, typed.max_age_secs) {
         return CachedPackumentLookup {
             packument: None,
             stale: true,
@@ -275,9 +296,9 @@ pub(super) fn read_cached_full_packument_typed_lookup(
 
 pub(super) fn read_cached_full_packument_typed(
     path: &Path,
-    force_cache: bool,
+    trust: CacheTrust,
 ) -> Option<Packument> {
-    read_cached_full_packument_typed_lookup(path, force_cache).packument
+    read_cached_full_packument_typed_lookup(path, trust).packument
 }
 
 pub(super) fn write_cached_full_packument(
