@@ -3,15 +3,12 @@
 //! the same path under `rootDir`, as `tsc` maps it. Only once Node has failed, only
 //! through the owning package's own tsconfig, and never inside `node_modules`.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+mod scratch;
 
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
+use std::path::{Path, PathBuf};
 
 fn work_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("nub-outdir-{}-{name}", std::process::id()));
+    let dir = scratch::dir().join(format!("nub-outdir-{name}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -50,16 +47,10 @@ fn run_with(dir: &Path, entry: &str, envs: &[(&str, &str)]) -> (String, String) 
 
 /// `(stdout, stderr)` of `nub <args…>` run from `dir`.
 fn nub(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> (String, String) {
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(args)
         .current_dir(dir)
-        .env_remove("NODE_COMPAT")
-        .env_remove("NODE_OPTIONS")
         .envs(envs.iter().copied())
-        .env(
-            "XDG_CACHE_HOME",
-            std::env::temp_dir().join(format!("nub-outdir-cache-{}", std::process::id())),
-        )
         .output()
         .expect("failed to spawn nub");
     (
@@ -676,10 +667,9 @@ await import("./a.mjs");
         &["--require", "./register.cjs", "main.mjs"],
     ] {
         let _ = std::fs::remove_file(dir.join("log.txt"));
-        let plain = Command::new("node")
+        let plain = scratch::command("node")
             .args(args)
             .current_dir(&dir)
-            .env_remove("NODE_OPTIONS")
             .output()
             .expect("failed to spawn node");
         let plain = String::from_utf8_lossy(&plain.stdout).trim().to_string();

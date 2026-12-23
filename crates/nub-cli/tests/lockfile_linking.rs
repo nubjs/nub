@@ -1,6 +1,8 @@
 //! What an install links from a lockfile that leaves something out, and what
 //! later commands make of that tree. The registry is in-process.
 
+mod scratch;
+
 use aube_lockfile::LockfileKind;
 use base64::Engine as _;
 use serde_json::{Map, Value, json};
@@ -141,7 +143,7 @@ impl Registry {
             let text = if pkg.marked { marked(&text) } else { text };
             std::fs::write(src.join("package.json"), text).unwrap();
             std::fs::write(src.join("index.js"), pkg.source).unwrap();
-            let status = Command::new("tar")
+            let status = scratch::command("tar")
                 .args(["-czf", "package.tgz", "package"])
                 .current_dir(src.parent().unwrap())
                 .status()
@@ -556,16 +558,9 @@ fn advisories_for(all: &[u8], asked: &[u8]) -> Vec<u8> {
 
 fn tmpdir() -> PathBuf {
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "nub-lockfile-linking-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = scratch::dir().join(format!("linking-{seq}"));
     std::fs::create_dir_all(&dir).unwrap();
-    // macOS's temp dir is a link, `/var` to `/private/var`, and Nub prints and records
-    // real paths. Not on Windows, where a real path starts with `\\?\`.
-    #[cfg(unix)]
-    let dir = dir.canonicalize().unwrap();
     dir
 }
 
@@ -632,25 +627,17 @@ impl Project {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_nub"));
+        let mut command = scratch::nub();
         command
             .args(args)
             .current_dir(&self.dir)
-            .env_remove("NODE_COMPAT")
-            // Would take the place of the `.npmrc` in `home`.
-            .env_remove("npm_config_userconfig")
-            .env_remove("NPM_CONFIG_USERCONFIG")
-            .env("HOME", &self.home)
-            .env("USERPROFILE", &self.home)
-            .env("XDG_CONFIG_HOME", self.home.join("config"))
-            .env("XDG_DATA_HOME", self.home.join("data"))
-            .env("XDG_CACHE_HOME", self.home.join("cache"))
+            .envs(scratch::home_env(&self.home))
             .env("NUB_SELF_SHIM", "0");
         command
     }
 
     fn load(&self, name: &str) -> String {
-        let out = Command::new("node")
+        let out = scratch::command("node")
             .args(["-p", &format!("require({name:?})")])
             .current_dir(&self.dir)
             .output()
@@ -1481,7 +1468,7 @@ fn npm_adds_a_workspace_member_for_a_name_or_a_range() {
                 let _ = std::fs::remove_dir_all(project.dir.join("packages/app/node_modules"));
                 project.nub(&["install", "--frozen-lockfile"]);
             }
-            let out = Command::new("node")
+            let out = scratch::command("node")
                 .args(["-p", &format!("require('{name}/package.json').version")])
                 .current_dir(project.dir.join("packages/app"))
                 .output()
@@ -2294,7 +2281,7 @@ fn a_bun_project_asks_the_registry_its_bun_asks() {
             let project = npmrcs.project();
             let manifest = json!({ "packageManager": bun, "dependencies": { "leaf": "*" } });
             project.write("package.json", &manifest.to_string());
-            let users_bunfig = project.home.join("config/.bunfig.toml");
+            let users_bunfig = project.home.join(".config/.bunfig.toml");
             std::fs::create_dir_all(users_bunfig.parent().unwrap()).unwrap();
             if npmrc_is_the_users {
                 let npmrc = project.dir.join(".npmrc");
@@ -2334,7 +2321,7 @@ fn a_bun_project_asks_the_registry_its_bun_asks() {
         project.write("package.json", &manifest.to_string());
         std::fs::remove_file(project.dir.join(".npmrc")).unwrap();
         std::fs::write(project.home.join(".npmrc"), npmrc).unwrap();
-        std::fs::write(project.home.join("config/.bunfig.toml"), &bunfig).unwrap();
+        std::fs::write(project.home.join(".config/.bunfig.toml"), &bunfig).unwrap();
         let out = project.run(&["install"]);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
@@ -2358,7 +2345,7 @@ fn a_pnpm_project_asks_the_registry_its_config_yaml_names() {
     let npmrcs = Registry::start(&[leaf("leaf@1.0.0"), leaf("@acme/leaf@1.0.0")]);
     let globals = Registry::start(&[leaf("leaf@2.0.0"), leaf("@acme/leaf@2.0.0")]);
     let project = npmrcs.project();
-    let config = project.home.join("config/pnpm/config.yaml");
+    let config = project.home.join(".config/pnpm/config.yaml");
     std::fs::create_dir_all(config.parent().unwrap()).unwrap();
     let default = format!("registry: {}\n", globals.url);
     let scope = format!("registries: {{ '@acme': '{}' }}\n", globals.url);
@@ -2632,7 +2619,7 @@ fn a_package_put_back_in_the_shared_store_is_built_again() {
         project.nub_shared_store(&["install"]);
         assert!(built.exists(), "control: the build is allowed to run");
 
-        std::fs::remove_dir_all(project.home.join("cache")).unwrap();
+        std::fs::remove_dir_all(project.home.join(".cache")).unwrap();
         project.nub_shared_store(&["install"]);
 
         assert!(built.exists(), "{npmrc:?}: the package was left unbuilt");
@@ -2766,7 +2753,7 @@ fn a_failed_install_inside_a_script_leaves_the_tree_unfinished() {
     };
     let outer = project
         .command(&["install", "--no-frozen-lockfile"])
-        .env("NEST", env!("CARGO_BIN_EXE_nub"))
+        .env("NEST", scratch::nub_binary())
         .output()
         .unwrap();
     assert!(outer.status.success(), "{outer:?}");
@@ -2869,7 +2856,7 @@ fn a_bare_path_is_installed_from_disk() {
             });
             std::fs::write(source.join("package.json"), manifest.to_string()).unwrap();
         }
-        let status = Command::new("tar")
+        let status = scratch::command("tar")
             .args(["-czf", "packed.tgz", "packed"])
             .current_dir(&project.dir)
             .status()
@@ -2954,18 +2941,13 @@ fn an_absolute_path_is_recorded_from_the_project() {
             let module = format!("module.exports = '{name}'");
             std::fs::write(source.join("index.js"), module).unwrap();
         }
-        // macOS reaches the temp dir through a link, and a process there sees its target.
-        let home = match cfg!(windows) {
-            true => project.home.clone(),
-            false => std::fs::canonicalize(&project.home).unwrap(),
-        };
-        let status = Command::new("tar")
+        let status = scratch::command("tar")
             .args(["-czf", "packed.tgz", "packed"])
-            .current_dir(home.join("outside"))
+            .current_dir(project.home.join("outside"))
             .status()
             .expect("spawn tar");
         assert!(status.success());
-        let home = home.to_str().unwrap().replace('\\', "/");
+        let home = project.home.to_str().unwrap().replace('\\', "/");
         let mut manifest = json!({
             "name": "app", "version": "1.0.0", "private": true,
             "dependencies": {
@@ -5052,8 +5034,6 @@ fn a_command_that_ends_in_an_install_works_from_the_cache_alone() {
         registry.asked.lock().unwrap().clear();
         let mut nub = project.command(args);
         nub.env("CI", "true").env("NO_PROXY", "127.0.0.1");
-        // Where Windows has the store and the global packages.
-        nub.env("LOCALAPPDATA", project.home.join("local"));
         for variable in ["HTTP_PROXY", "HTTPS_PROXY"] {
             nub.env(variable, &registry.url);
         }
@@ -7386,7 +7366,7 @@ fn audit_covers_every_project_of_a_shared_lockfile() {
     project.nub(&["install", "--lockfile-only"]);
     let read = |file: &str| std::fs::read_to_string(project.dir.join(file)).unwrap();
     // Both projects pin the Node running this, so that nothing is downloaded.
-    let mut node = Command::new("node");
+    let mut node = scratch::command("node");
     let node = node.args(["-p", "process.versions.node"]).output().unwrap();
     let node = String::from_utf8(node.stdout).unwrap();
     let node = node.trim();
@@ -9351,7 +9331,7 @@ fn a_project_stays_linked_when_its_version_is_published() {
 
 /// What `git <args>` prints in `repo`, with `gitconfig` as the only configuration.
 fn git(repo: &Path, gitconfig: &Path, args: &str) -> String {
-    let out = Command::new("git")
+    let out = scratch::command("git")
         .args(args.split(' '))
         .current_dir(repo)
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -10184,7 +10164,10 @@ fn a_bun_project_keeps_an_approved_commit_that_its_branch_lost() {
         &["remove", "extra"],
         &["add", "extra@1.0.0"],
     ] {
-        for dir in [project.home.join("cache"), project.dir.join("node_modules")] {
+        for dir in [
+            project.home.join(".cache"),
+            project.dir.join("node_modules"),
+        ] {
             std::fs::remove_dir_all(dir).unwrap();
         }
         nub(args);
@@ -11859,7 +11842,7 @@ fn a_yarn_project_keeps_its_two_default_catalogs_apart() {
         (&project.member("a"), "a", "^1.0.0"),
     ] {
         packed.nub(&["pack"]);
-        let out = Command::new("tar")
+        let out = scratch::command("tar")
             .args([
                 "-xzOf",
                 &format!("{name}-1.0.0.tgz"),
@@ -14209,7 +14192,7 @@ fn nothing_is_linked_and_no_script_runs_before_the_lockfile_has_passed() {
         &["add", "-A"],
         &["-c", "commit.gpgsign=false", "commit", "-qm", "init"],
     ] {
-        let status = Command::new("git")
+        let status = scratch::command("git")
             .args(identity)
             .args(args)
             .current_dir(&repo)

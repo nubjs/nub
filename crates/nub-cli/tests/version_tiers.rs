@@ -15,14 +15,12 @@
 //! `actions/setup-node`, so the gating only hides them on developer
 //! machines that don't have the full nvm matrix.
 
+mod scratch;
+
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
 
 fn fixtures_dir() -> PathBuf {
     let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap();
@@ -89,7 +87,7 @@ fn verify_node_version(bin_dir: &Path, want: (u32, u32, u32)) -> bool {
     if !node.is_file() {
         return false;
     }
-    let Ok(output) = Command::new(&node).arg("--version").output() else {
+    let Ok(output) = scratch::command(&node).arg("--version").output() else {
         return false;
     };
     if !output.status.success() {
@@ -119,7 +117,7 @@ fn run_nub_against_node(
     paths.extend(std::env::split_paths(&existing));
     let new_path = std::env::join_paths(paths).expect("join PATH");
 
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .arg(fixture_path.join(file))
         .current_dir(&fixture_path)
         .env("PATH", new_path)
@@ -151,7 +149,7 @@ fn run_nub_args_against_node(
 
     // `PORT=0`, as for a server: when the defect under test is a run that serves where
     // it should exit, the listener takes a free port rather than a shared default.
-    let mut command = Command::new(nub_binary());
+    let mut command = scratch::nub();
     command
         .args(args)
         .current_dir(&fixture_path)
@@ -213,7 +211,7 @@ fn run_nub_args_until_with_env<T>(
     paths.extend(std::env::split_paths(&existing));
     let new_path = std::env::join_paths(paths).expect("join PATH");
 
-    let mut command = Command::new(nub_binary());
+    let mut command = scratch::nub();
     command
         .args(args)
         .current_dir(&fixture_path)
@@ -583,7 +581,7 @@ fn data_handlers_do_not_join_extensionless_resolution() {
 /// import is a link error. The fixture is built here because `node_modules` is ignored.
 #[test]
 fn a_register_needing_registerhooks_is_skipped_on_the_compat_tier() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(scratch::dir()).unwrap();
     let root = dir.path();
     for (name, source) in [
         (
@@ -909,7 +907,7 @@ fn run_nub_with_env(
     paths.extend(std::env::split_paths(&existing));
     let new_path = std::env::join_paths(paths).expect("join PATH");
 
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .args(args)
         .current_dir(&fixture_path)
         .env("PATH", new_path)
@@ -1366,13 +1364,13 @@ fn a_launch_below_the_other_tier_loads_one_nub_preload() {
         // The outer launch folds the user's preload into its own, so it has to come across
         // the switch, once.
         for inner_command in ["node report.ts", "nub report.ts", "nub run report"] {
-            let output = Command::new(nub_binary())
+            let output = scratch::nub()
                 .args(["run", "relay"])
                 .current_dir(&fixture)
                 .env("NODE_EXECUTABLE", node(outer))
                 .env("NODE_OPTIONS", &user_preload)
                 .env("INNER_NODE", node(inner))
-                .env("INNER_NUB", nub_binary())
+                .env("INNER_NUB", scratch::nub_binary())
                 .env("INNER_COMMAND", inner_command)
                 .output()
                 .expect("failed to spawn nub");
@@ -1393,7 +1391,8 @@ fn a_launch_below_the_other_tier_loads_one_nub_preload() {
 
     // `nub watch` puts its own NODE_OPTIONS together, and never exits by itself, so it
     // gets the outer tier's preload directly.
-    let runtime = nub_core::node::spawn::find_public_preload(&nub_binary()).expect("a runtime");
+    let runtime =
+        nub_core::node::spawn::find_public_preload(&scratch::nub_binary()).expect("a runtime");
     for (inner, inherited) in [
         (
             compat,
@@ -1448,12 +1447,12 @@ fn folded_preloads_survive_an_environment_without_nubs_variables() {
             (import.clone(), "import"),
             (format!("{import} {require}"), "require,import"),
         ] {
-            let output = Command::new(nub_binary())
+            let output = scratch::nub()
                 .args(["run", "relay"])
                 .current_dir(&fixture)
                 .env("NODE_EXECUTABLE", &node)
                 .env("NODE_OPTIONS", &node_options)
-                .env("NUB", nub_binary())
+                .env("NUB", scratch::nub_binary())
                 .output()
                 .expect("failed to spawn nub");
             let stdout = String::from_utf8_lossy(&output.stdout);
@@ -1802,6 +1801,8 @@ fn a_rewritten_entry_that_holds_the_loop_is_still_served_once() {
 fn a_commonjs_entry_sees_no_message_port_on_the_compat_tier() {
     for want in [(22, 13, 0), (20, 11, 0)] {
         let (maj, min, pat) = want;
+        // The first one sweeps the caches, which one run a day does, through a port.
+        run_nub_against_node(want, "entry-resources", "main.cjs");
         let Some((stdout, stderr, code)) =
             run_nub_against_node(want, "entry-resources", "main.cjs")
         else {
@@ -1838,7 +1839,7 @@ fn a_user_accessor_on_the_entrys_cache_key_sees_node_file_it() {
         for preload in ["./pre.cjs", "./sealed.cjs"] {
             let args = ["--require", preload, "main.cjs"];
             let node = bin_dir.join(if cfg!(windows) { "node.exe" } else { "node" });
-            let plain = Command::new(node)
+            let plain = scratch::command(node)
                 .args(["--import", "data:text/javascript,"])
                 .args(args)
                 .current_dir(fixtures_dir().join("entry-cache-accessor"))

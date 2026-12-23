@@ -4,16 +4,11 @@
 //! PM route in pm_shim.rs, and the verb-local `-C`/`--dir` route in
 //! install_engine.rs; this file adds only the global-flag variant.
 
-use std::path::PathBuf;
-use std::process::Command;
-
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
+mod scratch;
 
 #[test]
 fn global_cwd_flag_initializes_one_snapshot_from_the_requested_dir() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir_in(scratch::dir()).unwrap();
     let ambient = temp.path().join("ambient");
     let target = temp.path().join("target");
     std::fs::create_dir_all(&ambient).unwrap();
@@ -25,12 +20,11 @@ fn global_cwd_flag_initializes_one_snapshot_from_the_requested_dir() {
     std::fs::write(target.join("probe.js"), "console.log('probe-ok');\n").unwrap();
     let log = temp.path().join("snapshot.log");
 
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         // Relative value: `--cwd` resolves against the ambient dir (the pnpm
         // spelling), and the entry file resolves after the chdir.
         .args(["--cwd", "../target", "probe.js"])
         .current_dir(&ambient)
-        .env("XDG_CACHE_HOME", temp.path().join("cache"))
         .env("__NUB_TEST_CONFIG_SNAPSHOT_LOG", &log)
         .output()
         .expect("run nub --cwd file-run");
@@ -72,7 +66,7 @@ fn global_cwd_flag_initializes_one_snapshot_from_the_requested_dir() {
 
 #[test]
 fn malformed_project_config_stops_before_the_entry_file_runs() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir_in(scratch::dir()).unwrap();
     std::fs::write(temp.path().join("nub.jsonc"), "{ malformed").unwrap();
     std::fs::write(
         temp.path().join("probe.js"),
@@ -80,10 +74,9 @@ fn malformed_project_config_stops_before_the_entry_file_runs() {
     )
     .unwrap();
 
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .arg("probe.js")
         .current_dir(temp.path())
-        .env("XDG_CACHE_HOME", temp.path().join("cache"))
         .output()
         .expect("run nub with malformed project config");
 
@@ -91,7 +84,7 @@ fn malformed_project_config_stops_before_the_entry_file_runs() {
     // The message must LOCATE the offending file, not merely name it: discovery
     // walks the ancestor chain unbounded, so a stray `nub.jsonc` above the cwd is
     // otherwise unfindable. Only the trailing components are pinned — the parent
-    // prefix differs by platform (the macOS `/private` symlink, Windows 8.3).
+    // prefix can have another spelling on Windows (8.3).
     let stderr = String::from_utf8_lossy(&output.stderr);
     let located = format!(
         "{}{}nub.jsonc",

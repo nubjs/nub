@@ -4,17 +4,14 @@
 //! concurrent multi-script run reports a script that could not start, and the
 //! global `--cwd` takes its `=` spelling before the verb.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+mod scratch;
 
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
+use std::path::{Path, PathBuf};
 
 fn tmp_dir(tag: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = scratch::dir().join(format!(
         "nub-run-exec-{tag}-{}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
@@ -32,13 +29,9 @@ fn write(path: &Path, contents: &str) {
 }
 
 fn run_nub(dir: &Path, args: &[&str]) -> (String, String, i32) {
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(args)
         .current_dir(dir)
-        .env("XDG_DATA_HOME", tmp_dir("xdg-data"))
-        .env("XDG_CACHE_HOME", tmp_dir("xdg-cache"))
-        .env_remove("NODE_COMPAT")
-        .env_remove("npm_lifecycle_event")
         // The status-line assertions match the uncolored prefix.
         .env_remove("FORCE_COLOR")
         .output()

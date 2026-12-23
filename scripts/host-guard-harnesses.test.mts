@@ -8,6 +8,10 @@
 // whether or not a marker names the tool. A global install (`npm install -g`)
 // is banned outright, because it writes the real global prefix on any host.
 //
+// The Rust integration tests (crates/*/tests) have a rule of their own: they start every
+// program through crates/nub-cli/tests/scratch, which gives it a home, caches and a temp
+// folder of the running test's own, and make their own folders in there too.
+//
 // The scan is textual and line-oriented on purpose: harnesses are shell scripts as
 // often as Node files, and the incident behind this rule was one ungated line
 // (`nub add -g`) in a script. Full-line comments are skipped, so prose about an
@@ -107,6 +111,13 @@ const GLOBAL_OK: Record<string, string> = {
   "tests/verb-dispatch/win-shim-state.mjs": "installs into a --prefix under the temp dir",
 };
 
+// The module that starts the programs of the Rust integration tests.
+const RUST_SCRATCH = "crates/nub-cli/tests/scratch/mod.rs";
+// Rust tests that start a program without it, and why that program isn't Nub.
+const RUST_UNSCRATCHED: Record<string, string> = {
+  "crates/nub-given-files/tests/many_files.rs": "starts only `sh`, to look at the files it was given",
+};
+
 interface Scan {
   /** The first non-comment line that matches a third-party marker. */
   marker: string | null;
@@ -125,6 +136,29 @@ function scan(file: string, text: string): Scan {
   const sandboxed = file.endsWith(".ps1") ? text.includes(PS1_SANDBOX) : SANDBOX_CALL.test(body);
   const globals = lines.filter((l) => GLOBAL_INSTALL.some((re) => re.test(l)));
   return { marker: hit === undefined ? null : hit.trim(), gated, sandboxed, globals };
+}
+
+/** The lines of a Rust test that use the home or the temp folder of whoever runs it. */
+function unscratched(text: string): string[] {
+  const code = text.split(/\r?\n/).map((l) => (COMMENT.test(l) ? "" : l)).join("\n");
+  return [
+    ...code.matchAll(/^.*\bCommand::new\(.*$/gm),
+    ...code.matchAll(/^.*(\btemp_dir\(\)|\btempdir\(\)|\bTempDir::new\(\)).*$/gm),
+    // Nub looks the home up in the account when nothing names one.
+    ...code.matchAll(/^.*\.env_clear\(\)(?!;?\s*\w*\.envs\(scratch::user_env\(\)\)).*$/gm),
+  ].map(([line]) => line.trim());
+}
+
+function rustTests(): string[] {
+  const out: string[] = [];
+  for (const crate of readdirSync(join(ROOT, "crates"))) {
+    const dir = join(ROOT, "crates", crate, "tests");
+    if (!existsSync(dir)) continue;
+    for (const name of readdirSync(dir, { recursive: true, encoding: "utf8" })) {
+      if (name.endsWith(".rs")) out.push(relative(ROOT, join(dir, name)).split(sep).join("/"));
+    }
+  }
+  return out.filter((f) => f !== RUST_SCRATCH).sort();
 }
 
 function harnesses(): string[] {
@@ -207,7 +241,34 @@ void test("no harness runs a global install", () => {
   assert.deepEqual(found, [], "a global install writes the real global prefix; install into a --prefix under the temp dir instead");
 });
 
+void test("every program a Rust integration test starts has a home and a temp folder of the test's own", () => {
+  assert.deepEqual(unscratched("scratch::nub()\n    .env_clear()\n    .envs(scratch::user_env())\n// Command::new"), []);
+  assert.deepEqual(unscratched("let dir = tempfile::tempdir_in(scratch::dir()).unwrap();"), []);
+  assert.deepEqual(unscratched("let a = Command::new(nub);\nstd::env::temp_dir().join(b);\ntempfile::tempdir()\ncmd.env_clear();\ncmd.env"), [
+    "let a = Command::new(nub);",
+    "std::env::temp_dir().join(b);",
+    "tempfile::tempdir()",
+    "cmd.env_clear();",
+  ]);
+  const tests = rustTests();
+  assert.ok(tests.length > 80, `expected the Rust integration tests, found ${tests.length} files`);
+  const found = tests.flatMap((f) =>
+    f in RUST_UNSCRATCHED ? [] : unscratched(readFileSync(join(ROOT, f), "utf8")).map((l) => `${f}: ${l}`),
+  );
+  assert.deepEqual(
+    found,
+    [],
+    `start the program with scratch::nub() or scratch::command() (${RUST_SCRATCH}), follow .env_clear() with ` +
+      ".envs(scratch::user_env()), and make folders in scratch::dir(), or add the file to RUST_UNSCRATCHED with " +
+      "the reason it can't start Nub",
+  );
+});
+
 void test("every allowlist entry is still needed", () => {
+  for (const [f, reason] of Object.entries(RUST_UNSCRATCHED)) {
+    assert.ok(reason.length > 0, `${f}: give a reason`);
+    assert.ok(unscratched(readFileSync(join(ROOT, f), "utf8")).length > 0, `${f} no longer needs its RUST_UNSCRATCHED entry; remove it`);
+  }
   for (const [f, reason] of Object.entries(UNGATED)) {
     assert.ok(reason.length > 0, `${f}: give a reason`);
     assert.ok(isHit(f) && scans.get(f)?.gated === false, `${f} no longer needs its UNGATED entry; remove it`);

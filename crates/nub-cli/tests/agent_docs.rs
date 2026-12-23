@@ -1,8 +1,10 @@
-use std::process::{Command, Output};
+mod scratch;
+
+use std::process::Output;
 
 fn docs(args: &[&str]) -> Output {
-    let dir = tempfile::tempdir().unwrap();
-    Command::new(env!("CARGO_BIN_EXE_nub"))
+    let dir = tempfile::tempdir_in(scratch::dir()).unwrap();
+    scratch::nub()
         .args(["agent", "docs"])
         .args(args)
         .current_dir(dir.path())

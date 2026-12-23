@@ -13,21 +13,17 @@
 //! unreachable so an offline `--ignored` sweep doesn't report false failures.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 mod registry;
+mod scratch;
 use registry::{apply_test_registry, registry_or_skip};
-
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
 
 /// A unique temp project dir under the system temp root (never under $HOME,
 /// so manifest/lockfile walk-ups can't escape into stray ancestors).
 fn pm_tmpdir(tag: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = scratch::dir().join(format!(
         "nub-install-{tag}-{}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
@@ -37,15 +33,10 @@ fn pm_tmpdir(tag: &str) -> PathBuf {
     dir
 }
 
-/// Spawn `nub <args>` in `dir` with the aube store/cache isolated to fresh
-/// temp roots (XDG_DATA_HOME carries the CAS store, XDG_CACHE_HOME the
-/// packument cache) so tests never warm-hit the dev box's real store.
+/// Spawn `nub <args>` in `dir`. All runs of a test share its store and cache.
 fn run_install(dir: &Path, args: &[&str]) -> (String, String, i32) {
-    let mut cmd = Command::new(nub_binary());
-    cmd.args(args)
-        .current_dir(dir)
-        .env("XDG_DATA_HOME", pm_tmpdir("xdg-data"))
-        .env("XDG_CACHE_HOME", pm_tmpdir("xdg-cache"));
+    let mut cmd = scratch::nub();
+    cmd.args(args).current_dir(dir);
     apply_test_registry(&mut cmd, dir);
     let out = cmd.output().expect("failed to spawn nub");
     (
@@ -58,12 +49,8 @@ fn run_install(dir: &Path, args: &[&str]) -> (String, String, i32) {
 /// Like [`run_install`], but with `CI=true` in the environment so the
 /// install hits nub's CI-aware frozen-mode auto-default.
 fn run_install_ci(dir: &Path, args: &[&str]) -> (String, String, i32) {
-    let mut cmd = Command::new(nub_binary());
-    cmd.args(args)
-        .current_dir(dir)
-        .env("CI", "true")
-        .env("XDG_DATA_HOME", pm_tmpdir("xdg-data"))
-        .env("XDG_CACHE_HOME", pm_tmpdir("xdg-cache"));
+    let mut cmd = scratch::nub();
+    cmd.args(args).current_dir(dir).env("CI", "true");
     apply_test_registry(&mut cmd, dir);
     let out = cmd.output().expect("failed to spawn nub");
     (
@@ -101,11 +88,9 @@ fn install_dir_initializes_one_project_snapshot_from_final_cwd() {
     // `--dir` and its `-C` alias are the same verb-local chdir.
     for flag in ["--dir", "-C"] {
         let log = outer.join(format!("snapshot-{}.log", flag.trim_start_matches('-')));
-        let output = Command::new(nub_binary())
+        let output = scratch::nub()
             .args(["install", flag, "target", "--lockfile-only", "--offline"])
             .current_dir(&outer)
-            .env("XDG_DATA_HOME", pm_tmpdir("dir-snapshot-data"))
-            .env("XDG_CACHE_HOME", pm_tmpdir("dir-snapshot-cache"))
             .env("__NUB_TEST_CONFIG_SNAPSHOT_LOG", &log)
             .output()
             .expect("run install with verb-local cwd");
@@ -247,15 +232,9 @@ fn install_names_nub_as_the_modules_yaml_package_manager() {
         r#"{"name":"modules-yaml-pm","version":"1.0.0","dependencies":{"is-positive":"3.1.0"}}"#,
     )
     .unwrap();
-    // One store and cache for both installs, so the second can take the warm path.
-    let data = pm_tmpdir("modules-yaml-pm-data");
-    let cache = pm_tmpdir("modules-yaml-pm-cache");
     let install = || {
-        let mut cmd = Command::new(nub_binary());
-        cmd.arg("install")
-            .current_dir(&dir)
-            .env("XDG_DATA_HOME", &data)
-            .env("XDG_CACHE_HOME", &cache);
+        let mut cmd = scratch::nub();
+        cmd.arg("install").current_dir(&dir);
         apply_test_registry(&mut cmd, &dir);
         let out = cmd.output().expect("failed to spawn nub");
         assert!(
@@ -344,9 +323,6 @@ fn release_age_policy_drift_bare_install_matches_force_validation() {
     }
 
     let dir = pm_tmpdir("release-age-drift");
-    let home = pm_tmpdir("release-age-home");
-    let data = pm_tmpdir("release-age-data");
-    let cache = pm_tmpdir("release-age-cache");
     std::fs::write(
         dir.join("package.json"),
         r#"{"name":"release-age-drift","version":"1.0.0","dependencies":{"is-number":"7"}}"#,
@@ -355,14 +331,8 @@ fn release_age_policy_drift_bare_install_matches_force_validation() {
     std::fs::write(dir.join(".npmrc"), "minimum-release-age=0\n").unwrap();
 
     let run = |args: &[&str]| {
-        let mut cmd = Command::new(nub_binary());
-        cmd.args(args)
-            .current_dir(&dir)
-            .env("HOME", &home)
-            .env("XDG_CONFIG_HOME", home.join(".config"))
-            .env("XDG_DATA_HOME", &data)
-            .env("XDG_CACHE_HOME", &cache)
-            .env("CI", "false");
+        let mut cmd = scratch::nub();
+        cmd.args(args).current_dir(&dir).env("CI", "false");
         apply_test_registry(&mut cmd, &dir);
         cmd.output().expect("run release-age install")
     };
@@ -1403,7 +1373,7 @@ fn install_links_yarn_workspace_member_into_consumer() {
     // pnpm incumbent; reference yarn hoists to the top level. Either resolves —
     // assert the resolution outcome, the contract, not the exact hoist site.
     let app = dir.join("packages").join("app");
-    let resolved = Command::new("node")
+    let resolved = scratch::command("node")
         .args(["-e", "process.stdout.write(require.resolve('@x/utils'))"])
         .current_dir(&app)
         .output()
@@ -1431,12 +1401,10 @@ fn install_links_yarn_workspace_member_into_consumer() {
     );
 }
 
-/// Run `nub <args>` in `dir` against a CALLER-OWNED store/cache so a second
-/// install warm-hits the first's node_modules + CAS — the realistic
-/// warm-satisfied loop, unlike [`run_install`] which isolates a fresh store
-/// per call.
+/// [`run_install`] against a CALLER-OWNED store/cache, for a test that looks into
+/// them or needs a cold one.
 fn run_install_in_store(dir: &Path, store: &Path, cache: &Path, args: &[&str]) -> (String, i32) {
-    let mut cmd = Command::new(nub_binary());
+    let mut cmd = scratch::nub();
     cmd.args(args)
         .current_dir(dir)
         .env("XDG_DATA_HOME", store)
@@ -1765,11 +1733,9 @@ fn a_stale_top_level_allow_builds_map_is_refused_with_the_rename() {
     )
     .unwrap();
 
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .arg("install")
         .current_dir(&dir)
-        .env("XDG_DATA_HOME", dir.join("xdg-data"))
-        .env("XDG_CACHE_HOME", dir.join("xdg-cache"))
         .output()
         .expect("failed to spawn nub");
     let output = format!(
@@ -1818,12 +1784,9 @@ fn approved_build_that_never_calls_node_gyp_installs_with_no_registry() {
     )
     .unwrap();
 
-    let cache = dir.join("xdg-cache");
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .arg("install")
         .current_dir(&dir)
-        .env("XDG_DATA_HOME", dir.join("xdg-data"))
-        .env("XDG_CACHE_HOME", &cache)
         .output()
         .expect("failed to spawn nub");
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -1837,7 +1800,9 @@ fn approved_build_that_never_calls_node_gyp_installs_with_no_registry() {
         "the approved build script must actually have run: {stderr}"
     );
     assert!(
-        !cache.join("nub/pm/tools/node-gyp/v12").exists(),
+        !scratch::home()
+            .join(".cache/nub/pm/tools/node-gyp/v12")
+            .exists(),
         "nothing invoked node-gyp, so it must not have been bootstrapped: {stderr}"
     );
 }
@@ -1944,11 +1909,8 @@ fn jailed_build_that_never_needs_node_gyp_survives_a_failed_bootstrap() {
         std::env::join_paths(keep).expect("rejoin PATH")
     });
 
-    let mut cmd = Command::new(nub_binary());
-    cmd.arg("install")
-        .current_dir(&dir)
-        .env("XDG_DATA_HOME", dir.join("xdg-data"))
-        .env("XDG_CACHE_HOME", dir.join("xdg-cache"));
+    let mut cmd = scratch::nub();
+    cmd.arg("install").current_dir(&dir);
     if let Some(p) = scrubbed {
         cmd.env("PATH", p);
     }
@@ -2139,7 +2101,7 @@ fn prod_install_leaves_dev_dependencies_out_of_the_store() {
     .unwrap();
     let marker = format!("prod-fetch-dev-marker-{}", std::process::id());
     std::fs::write(src.join("marker.txt"), &marker).unwrap();
-    let status = Command::new("tar")
+    let status = scratch::command("tar")
         .args(["-czf", "dev.tgz", "package"])
         .current_dir(root.join("src"))
         .status()
@@ -2242,7 +2204,7 @@ fn file_deps_at_the_same_relative_path_install_their_own_content() {
             )
             .unwrap();
         }
-        let status = Command::new("tar")
+        let status = scratch::command("tar")
             .args(["-czf", "../p.tgz", "package"])
             .current_dir(side.join("tgz-src"))
             .status()
@@ -2433,7 +2395,7 @@ fn workspace_alias_fixture(tag: &str, deps: &str) -> PathBuf {
 
 /// What `require(spec)` returns from `packages/app`, or the node error.
 fn require_from_app(dir: &Path, spec: &str) -> String {
-    let out = Command::new("node")
+    let out = scratch::command("node")
         .args(["-e", &format!("process.stdout.write(require({spec:?}))")])
         .current_dir(dir.join("packages/app"))
         .output()
@@ -2775,11 +2737,9 @@ fn an_owed_dependency_build_stops_the_next_install_reporting_up_to_date() {
 
     // Run an install and report whether it took the warm short-circuit.
     let up_to_date = || -> bool {
-        let out = Command::new(nub_binary())
+        let out = scratch::nub()
             .arg("install")
             .current_dir(&dir)
-            .env("XDG_DATA_HOME", dir.join("xdg-data"))
-            .env("XDG_CACHE_HOME", dir.join("xdg-cache"))
             .output()
             .expect("failed to spawn nub");
         let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -2886,11 +2846,9 @@ fn an_add_in_a_hoisted_project_keeps_the_tree() {
     )
     .unwrap();
     let nub = |args: &[&str]| -> String {
-        let out = Command::new(nub_binary())
+        let out = scratch::nub()
             .args(args)
             .current_dir(&dir)
-            .env("XDG_DATA_HOME", dir.join("xdg-data"))
-            .env("XDG_CACHE_HOME", dir.join("xdg-cache"))
             .env("CI", "false")
             .output()
             .expect("failed to spawn nub");
@@ -2906,7 +2864,7 @@ fn an_add_in_a_hoisted_project_keeps_the_tree() {
     nub(&["install"]);
     let metadata = std::fs::read_to_string(dir.join("node_modules/.modules.yaml")).unwrap();
     assert!(
-        !metadata.contains("xdg-cache"),
+        !metadata.contains(".cache"),
         "the packages are in the project, so .modules.yaml must not name the shared store: {metadata}"
     );
     let kept = dir.join("node_modules/.kept");
@@ -3218,7 +3176,7 @@ fn yarn_classic_lockfile_installs_only_the_host_optional_binding() {
     std::fs::write(dir.join("yarn.lock"), &legacy).unwrap();
     let (data, cache) = (pm_tmpdir("xdg-data"), pm_tmpdir("xdg-cache"));
     let install = |args: &[&str]| {
-        let mut cmd = Command::new(nub_binary());
+        let mut cmd = scratch::nub();
         cmd.args(args)
             .current_dir(&dir)
             .env("XDG_DATA_HOME", &data)
@@ -3345,7 +3303,7 @@ fn every_lockfile_kind_links_peers_under_every_layout_and_after_import() {
         return;
     };
     let loads_peer = |dir: &Path, what: &str| {
-        let out = Command::new("node")
+        let out = scratch::command("node")
             .args(["-e", "require('react-dom/server')"])
             .current_dir(dir)
             .output()
@@ -3450,7 +3408,7 @@ fn a_workspace_member_provides_a_peer_from_a_yarn_lockfile() {
                 &["install", "--ignore-scripts", "--node-linker", layout],
             );
             assert_eq!(code, 0, "{kind:?} {layout} install failed: {stderr}");
-            let out = Command::new("node")
+            let out = scratch::command("node")
                 .args([
                     "-p",
                     "require(require.resolve('react', { paths: [require.resolve('react-dom')] }))",
@@ -3576,7 +3534,7 @@ fn a_tree_linked_by_an_older_version_is_linked_again() {
         );
         // The warm path names what it found changed; a hit says nothing.
         let settled = |after: &str| {
-            let mut cmd = Command::new(nub_binary());
+            let mut cmd = scratch::nub();
             cmd.args(install)
                 .current_dir(&dir)
                 .env("XDG_DATA_HOME", &data)

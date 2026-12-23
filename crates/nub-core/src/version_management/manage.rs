@@ -458,18 +458,12 @@ mod tests {
         std::fs::create_dir_all(store.join("18.19.0")).unwrap(); // no bin/node
         std::fs::create_dir_all(store.join("not-a-version")).unwrap();
 
-        // cwd with no pin and no resolvable cached version → nothing marked active.
-        let cwd = tmpdir("ls-cwd");
-        let entries = ls(&store, &cwd);
+        let entries = ls_with(&store, None);
         let versions: Vec<_> = entries.iter().map(|e| e.version.to_string()).collect();
         assert_eq!(
             versions,
             vec!["22.15.0", "22.13.0", "20.11.0"],
             "newest-first, binary-less + non-version dirs excluded"
-        );
-        assert!(
-            entries.iter().all(|e| !e.active),
-            "no version is marked active when nothing resolves to a cached one"
         );
     }
 

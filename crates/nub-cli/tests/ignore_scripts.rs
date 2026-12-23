@@ -2,8 +2,9 @@
 //! which runs install-time scripts obeys it, and what the first install after
 //! it is lifted does.
 
+mod scratch;
+
 use std::path::PathBuf;
-use std::process::Command;
 
 const OFF: &str = "ignore-scripts=true\n";
 #[cfg(unix)]
@@ -22,7 +23,7 @@ impl Project {
         use std::sync::atomic::{AtomicU32, Ordering};
         static N: AtomicU32 = AtomicU32::new(0);
         let n = N.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("nub-ignscr-{tag}-{}-{n}", std::process::id()));
+        let dir = scratch::dir().join(format!("nub-ignscr-{tag}-{n}"));
         let _ = std::fs::remove_dir_all(&dir);
         let this = Self(dir);
         let scripts = |hooks: &[(&str, &str)]| -> serde_json::Map<_, _> {
@@ -76,14 +77,11 @@ impl Project {
     fn run(&self, args: &[&str], env: &[(&str, &str)]) -> (Vec<String>, String) {
         let log = self.0.join("ran.log");
         std::fs::write(&log, "").unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_nub"))
+        let out = scratch::nub()
             .args(args)
             .current_dir(self.0.join("app"))
             .env("RAN_LOG", &log)
-            .env("HOME", self.0.join("home"))
-            .env("USERPROFILE", self.0.join("home"))
-            .env("XDG_DATA_HOME", self.0.join("data"))
-            .env("XDG_CACHE_HOME", self.0.join("cache"))
+            .envs(scratch::home_env(&self.0.join("home")))
             // Every dependency is local, so a request is a bug: fail it fast.
             .env("npm_config_registry", "http://127.0.0.1:1/")
             .env("npm_config_fetch_retries", "0")
@@ -150,7 +148,7 @@ fn a_pinned_release_that_reads_only_the_flag_is_handed_it() {
         let manifest = format!(r#"{{"name":"other","packageManager":"nub@{pin}"}}"#);
         let files = [&[("other/package.json", manifest.as_str())], files].concat();
         let project = Project::new("pinned", Some(&format!("nub@{pin}")), &files);
-        let bin = format!("cache/nub/self/{pin}/bin/nub");
+        let bin = format!("home/.cache/nub/self/{pin}/bin/nub");
         project.write(&bin, "#!/bin/sh\nprintf '%s ' \"$@\" >> \"$RAN_LOG\"\n");
         let executable = std::fs::Permissions::from_mode(0o755);
         std::fs::set_permissions(project.0.join(bin), executable).unwrap();
@@ -272,7 +270,7 @@ fn add_git_dependency(
                 &["-c", "user.name=t", "-c", "user.email=t@example.com"],
             ] {
                 let commit = ["-c", "commit.gpgsign=false", "commit", "-qm", "init"];
-                let status = Command::new("git")
+                let status = scratch::command("git")
                     .args(args)
                     .args(if args[0] == "-c" { &commit[..] } else { &[] })
                     .current_dir(&repo)
@@ -292,7 +290,7 @@ fn add_git_dependency(
         }
         Via::Archive => {
             // Relative paths: GNU tar reads a drive letter's colon as a host.
-            let status = Command::new("tar")
+            let status = scratch::command("tar")
                 .args(["-czf", "prep.tgz", &repo])
                 .current_dir(&app.0)
                 .status()

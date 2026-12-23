@@ -17,6 +17,8 @@
 //! tests of the choice itself run a Nub that has its shells beside it instead.
 #![cfg(windows)]
 
+mod scratch;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -31,13 +33,9 @@ require("fs").writeFileSync("seen.json", JSON.stringify({
 }));
 "#;
 
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
-
 /// An offline project whose `probe` script and `postinstall` both run `body`.
 fn fixture(name: &str, body: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("nub-win-env-{name}-{}", std::process::id()));
+    let dir = scratch::dir().join(format!("nub-win-env-{name}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join(".npmrc"), "registry=http://127.0.0.1:1/\n").unwrap();
@@ -67,12 +65,12 @@ fn nub_with_shells(name: &str, shells: &[(&str, &str)]) -> PathBuf {
     for (build, shipped) in shells {
         std::fs::copy(vendored.join(build), dir.join(shipped)).unwrap();
     }
-    std::fs::hard_link(nub_binary(), dir.join("nub.exe")).unwrap();
+    std::fs::hard_link(scratch::nub_binary(), dir.join("nub.exe")).unwrap();
     dir.join("nub.exe")
 }
 
 fn nub(dir: &Path, args: &[&str]) {
-    run(Command::new(nub_binary()), dir, args);
+    run(scratch::nub(), dir, args);
 }
 
 fn run(mut nub: Command, dir: &Path, args: &[&str]) {
@@ -80,11 +78,7 @@ fn run(mut nub: Command, dir: &Path, args: &[&str]) {
         .args(args)
         .current_dir(dir)
         .env("ENV_PROBE_PATH", PROBE_PATH)
-        .env_remove("NODE_OPTIONS")
-        .env_remove("NODE_COMPAT")
         .env("NUB_SELF_SHIM", "0")
-        .env("XDG_DATA_HOME", dir.join("xdg-data"))
-        .env("XDG_CACHE_HOME", dir.join("xdg-cache"))
         .output()
         .expect("failed to spawn nub");
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -140,8 +134,8 @@ fn a_script_and_a_lifecycle_script_have_a_temp_dir() {
     );
     // Windows takes `TMP` first, so a machine can do without a `TEMP`.
     for args in [["run", "probe"].as_slice(), &["install"]] {
-        let mut command = Command::new(nub_binary());
-        command.env("TMP", std::env::temp_dir()).env_remove("TEMP");
+        let mut command = scratch::nub();
+        command.env_remove("TEMP");
         run(command, &dir, args);
     }
 }
@@ -174,7 +168,7 @@ fn a_script_keeps_names_the_system_code_page_lacks() {
     let dir = fixture("\u{17e}lu\u{165} \u{4f60}\u{597d}", "tool \u{4f60}\u{597d}");
     tool(&dir);
 
-    let mut command = Command::new(nub);
+    let mut command = scratch::command(nub);
     command.env_remove("__NUB_BUSYBOX_EXE");
     run(command, &dir, &["run", "probe"]);
     assert_eq!(
@@ -216,7 +210,7 @@ fn a_script_and_a_lifecycle_script_run_in_cmd_when_it_is_the_script_shell() {
 fn a_script_runs_without_the_unicode_shell() {
     let nub = nub_with_shells("ansi", &[("busybox64.exe", "busybox.exe")]);
     let dir = fixture("ansi", "node probe.cjs");
-    let mut command = Command::new(nub);
+    let mut command = scratch::command(nub);
     command.env_remove("__NUB_BUSYBOX_EXE");
     run(command, &dir, &["run", "probe"]);
     assert_unchanged(&dir, "`nub run` under the other x64 build");

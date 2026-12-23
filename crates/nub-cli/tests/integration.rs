@@ -1,12 +1,10 @@
 //! Integration tests: spawn `nub` against fixture projects and assert
 //! stdout/stderr/exit-code.
 
+mod scratch;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
-
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
 
 fn fixtures_dir() -> PathBuf {
     let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap();
@@ -26,32 +24,18 @@ fn gc_startup_preserves_explicit_worker_limits() {
     assert_eq!(report["fork"]["workers"].as_array().unwrap().len(), 4);
 }
 
-/// A unique per-invocation cache dir, so concurrent integration tests never share
-/// the transpile cache / project-keyed webstorage under the ambient
-/// `~/.cache/nub` — keeps the suite hermetic and removes the cross-test
-/// shared-state vector at high `--test-threads`.
+/// A new folder name for a project or a cache of the running test.
 fn unique_test_cache() -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
-    std::env::temp_dir().join(format!(
-        "nub-itest-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::Relaxed)
-    ))
+    scratch::dir().join(N.fetch_add(1, Ordering::Relaxed).to_string())
 }
 
 fn run_nub_with_env(fixture: &str, file: &str, env: &[(&str, &str)]) -> (String, String, i32) {
     let fixture_path = fixtures_dir().join(fixture);
-    let mut cmd = Command::new(nub_binary());
+    let mut cmd = scratch::nub();
     cmd.arg(fixture_path.join(file).to_str().unwrap())
-        .current_dir(&fixture_path)
-        // The test run's own variable, which a user's process never sees.
-        .env_remove("NUB_TEST_REGISTRY");
-    // Isolate cache state per invocation unless the test sets its own
-    // XDG_CACHE_HOME (e.g. the cache-atomicity test, which wins).
-    if !env.iter().any(|(k, _)| *k == "XDG_CACHE_HOME") {
-        cmd.env("XDG_CACHE_HOME", unique_test_cache());
-    }
+        .current_dir(&fixture_path);
     for &(k, v) in env {
         cmd.env(k, v);
     }
@@ -80,7 +64,7 @@ fn compile_test_runtime() -> CompileTestRuntime {
         "compile test launcher template is missing: {}",
         launcher.display()
     );
-    let node_version = Command::new("node")
+    let node_version = scratch::command("node")
         .arg("--version")
         .output()
         .expect("compile test requires `node` on PATH so the smol artifact can run");
@@ -96,7 +80,7 @@ fn compile_test_runtime() -> CompileTestRuntime {
         .filter(|version| !version.is_empty())
         .unwrap_or_else(|| panic!("`node --version` did not return a v-prefixed version"))
         .to_owned();
-    let node_exec_path = Command::new("node")
+    let node_exec_path = scratch::command("node")
         .args(["-p", "process.execPath"])
         .output()
         .expect("compile test requires `node -p process.execPath` to succeed");
@@ -128,7 +112,7 @@ fn compile_smol_artifact(
     entry: &Path,
     artifact: &Path,
 ) -> std::process::Output {
-    Command::new(nub_binary())
+    scratch::nub()
         .args([
             "compile",
             "--smol",
@@ -153,7 +137,7 @@ fn terminate_compiled_artifact_tree(child: &mut std::process::Child) {
         // inherit stdio, so leaving them alive both leaks processes and used to
         // make `wait_with_output` wait forever for pipe EOF after a timeout.
         let pid = child.id().to_string();
-        let killed = Command::new("taskkill")
+        let killed = scratch::command("taskkill")
             .args(["/PID", &pid, "/T", "/F"])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -222,7 +206,7 @@ fn run_compiled_artifact_command_with_timeout(
 
 #[cfg(feature = "compile")]
 fn run_compiled_artifact_with_timeout(artifact: &Path, cwd: &Path) -> std::process::Output {
-    let mut cmd = Command::new(artifact);
+    let mut cmd = scratch::command(artifact);
     cmd.current_dir(cwd);
     run_compiled_artifact_command_with_timeout(cmd, std::time::Duration::from_secs(10))
 }
@@ -236,7 +220,7 @@ fn run_compiled_artifact_with_timeout(artifact: &Path, cwd: &Path) -> std::proce
 #[test]
 fn artifact_runner_drains_large_output_without_deadlock() {
     let runtime = compile_test_runtime();
-    let mut command = Command::new(runtime.node_exec_path);
+    let mut command = scratch::command(runtime.node_exec_path);
     command.args([
         "-e",
         "process.stdout.write('o'.repeat(1_000_000)); process.stderr.write('e'.repeat(1_000_000));",
@@ -255,7 +239,7 @@ fn artifact_runner_drains_large_output_without_deadlock() {
 #[test]
 fn artifact_runner_timeout_survives_a_descendant_holding_stdio() {
     let runtime = compile_test_runtime();
-    let mut command = Command::new(runtime.node_exec_path);
+    let mut command = scratch::command(runtime.node_exec_path);
     command.args([
         "-e",
         r#"const { spawn } = require('node:child_process');
@@ -307,7 +291,6 @@ setInterval(() => {}, 1000);"#,
 fn a_smol_payload_records_whether_it_needs_the_register_hooks_shim() {
     let runtime = compile_test_runtime();
     let work = unique_test_cache();
-    let cache = work.join("cache");
     let entry = work.join("app.mjs");
     std::fs::create_dir_all(&work).expect("create the work dir");
     std::fs::write(&entry, "console.log('ok');\n").expect("write entry");
@@ -317,7 +300,7 @@ fn a_smol_payload_records_whether_it_needs_the_register_hooks_shim() {
     // pinning. It is stored as uncompressed JSON inside the payload.
     let compile = |extra: &[&str], name: &str| -> String {
         let artifact = work.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
-        let output = Command::new(nub_binary())
+        let output = scratch::nub()
             .args([
                 "compile",
                 "--smol",
@@ -329,7 +312,6 @@ fn a_smol_payload_records_whether_it_needs_the_register_hooks_shim() {
             .arg(&entry)
             .args(extra)
             .current_dir(&work)
-            .env("XDG_CACHE_HOME", &cache)
             .env("__NUB_LAUNCHER_TEMPLATE", &runtime.launcher)
             .output()
             .expect("spawn nub compile");
@@ -399,7 +381,7 @@ fn an_external_package_resolves_where_the_artifact_runs() {
     .expect("write the package");
 
     let run = |artifact: &Path, cwd: &Path| {
-        let mut cmd = Command::new(artifact);
+        let mut cmd = scratch::command(artifact);
         cmd.current_dir(cwd)
             .env("XDG_CACHE_HOME", work.join("artifact-cache"));
         // Long enough for the embedding shape's first run, which unpacks its Node.
@@ -408,7 +390,7 @@ fn an_external_package_resolves_where_the_artifact_runs() {
 
     for (shape, flags) in [("smol", &["--smol"][..]), ("embed", &[][..])] {
         let artifact = work.join(format!("{shape}{}", std::env::consts::EXE_SUFFIX));
-        let compiled = Command::new(nub_binary())
+        let compiled = scratch::nub()
             .args([
                 "compile",
                 "--target",
@@ -532,7 +514,7 @@ try {
     )
     .expect("write the preload");
 
-    let compiled = Command::new(nub_binary())
+    let compiled = scratch::nub()
         .args(["compile", "--target", &runtime.node_target, "--out"])
         .arg(&artifact)
         .arg(&entry)
@@ -593,7 +575,7 @@ try {
     // the branch this half exists to exercise — without it the case passes on the
     // first half alone.
     for preloaded in [false, true] {
-        let mut command = Command::new(&artifact);
+        let mut command = scratch::command(&artifact);
         command.current_dir(&work);
         if preloaded {
             command.env("NODE_OPTIONS", format!("--require={}", preload.display()));
@@ -664,7 +646,6 @@ try {
 fn a_single_executable_runs_a_worker_through_both_constructors() {
     let runtime = compile_test_runtime();
     let work = unique_test_cache();
-    let cache = work.join("cache");
     let entry = work.join("app.mjs");
     let artifact = work.join(format!("worker-host{}", std::env::consts::EXE_SUFFIX));
     std::fs::create_dir_all(&work).expect("create the work dir");
@@ -715,12 +696,11 @@ named.on("message", (message) => {
     )
     .expect("write entry");
 
-    let compiled = Command::new(nub_binary())
+    let compiled = scratch::nub()
         .args(["compile", "--target", &runtime.node_target, "--out"])
         .arg(&artifact)
         .arg(&entry)
         .current_dir(&work)
-        .env("XDG_CACHE_HOME", &cache)
         .env("__NUB_LAUNCHER_TEMPLATE", &runtime.launcher)
         .output()
         .expect("spawn nub compile");
@@ -749,7 +729,7 @@ named.on("message", (message) => {
         return;
     }
 
-    let mut command = Command::new(&artifact);
+    let mut command = scratch::command(&artifact);
     command.current_dir(&work);
     let ran =
         run_compiled_artifact_command_with_timeout(command, std::time::Duration::from_secs(20));
@@ -821,7 +801,7 @@ worker.onerror = (event) => {
     .expect("write entry");
 
     let artifact = work.join(format!("app{}", std::env::consts::EXE_SUFFIX));
-    let compiled = Command::new(nub_binary())
+    let compiled = scratch::nub()
         .args(["compile", "--smol", "--target", &runtime.node_target])
         .args(["--external", "peer", "--out"])
         .arg(&artifact)
@@ -836,7 +816,7 @@ worker.onerror = (event) => {
         "compile failed: {}",
         String::from_utf8_lossy(&compiled.stderr)
     );
-    let mut command = Command::new(&artifact);
+    let mut command = scratch::command(&artifact);
     command
         .current_dir(&work)
         .env("XDG_CACHE_HOME", work.join("artifact-cache"));
@@ -968,8 +948,7 @@ fn a_single_executable_reports_an_uncaught_error_where_it_was_thrown() {
         "node_modules/dup@2.0.0/index.mjs",
     ];
     let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut machine_paths = vec![work.clone(), cache.clone(), store.clone(), checkout];
-    machine_paths.extend(std::env::var_os("HOME").map(PathBuf::from));
+    let machine_paths = [scratch::dir(), checkout];
     let assert_no_machine_path = |what: &str, text: &str| {
         for path in &machine_paths {
             for spelling in [
@@ -1007,7 +986,7 @@ fn a_single_executable_reports_an_uncaught_error_where_it_was_thrown() {
         }
     };
     let compile = |args: &[&str], out: &Path| {
-        let compiled = Command::new(nub_binary())
+        let compiled = scratch::nub()
             .arg("compile")
             .args(args)
             .arg("--out")
@@ -1302,7 +1281,7 @@ fn an_unbundled_packages_dependencies_are_bundled_with_their_exports_intact() {
         )
         .unwrap();
         let artifact = work.join("app");
-        let compiled = Command::new(nub_binary())
+        let compiled = scratch::nub()
             .args(["compile", "--smol", "--target", &runtime.node_target])
             .args([
                 "--unbundled",
@@ -1314,7 +1293,6 @@ fn an_unbundled_packages_dependencies_are_bundled_with_their_exports_intact() {
             .arg(&artifact)
             .arg(&entry)
             .current_dir(&work)
-            .env("XDG_CACHE_HOME", work.join("cache"))
             .env("__NUB_LAUNCHER_TEMPLATE", &runtime.launcher)
             .output()
             .expect("spawn nub compile");
@@ -1326,7 +1304,7 @@ fn an_unbundled_packages_dependencies_are_bundled_with_their_exports_intact() {
         // Hidden, so nothing the artifact loads can come from the source tree.
         std::fs::remove_dir_all(&modules).unwrap();
         let extracted = work.join("run-cache");
-        let mut run = Command::new(&artifact);
+        let mut run = scratch::command(&artifact);
         run.current_dir(&work).env("XDG_CACHE_HOME", &extracted);
         let ran =
             run_compiled_artifact_command_with_timeout(run, std::time::Duration::from_secs(10));
@@ -1413,7 +1391,7 @@ fn two_unbundled_packages_share_a_stub_of_their_dependency() {
     )
     .unwrap();
     let artifact = work.join("app");
-    let compiled = Command::new(nub_binary())
+    let compiled = scratch::nub()
         .args(["compile", "--smol", "--target", &runtime.node_target])
         .args(["--unbundled", "host-a", "--unbundled", "host-b", "--out"])
         .arg(&artifact)
@@ -1429,7 +1407,7 @@ fn two_unbundled_packages_share_a_stub_of_their_dependency() {
         String::from_utf8_lossy(&compiled.stderr)
     );
     std::fs::remove_dir_all(&modules).unwrap();
-    let mut run = Command::new(&artifact);
+    let mut run = scratch::command(&artifact);
     run.current_dir(&work)
         .env("XDG_CACHE_HOME", work.join("run-cache"));
     let ran = run_compiled_artifact_command_with_timeout(run, std::time::Duration::from_secs(10));
@@ -1878,7 +1856,7 @@ fn an_external_answers_from_the_launch_tree_wherever_its_importer_ships() {
         std::fs::create_dir_all(entry_path.parent().unwrap()).unwrap();
         std::fs::write(entry_path, entry).unwrap();
         let artifact = work.join("app");
-        let compiled = Command::new(nub_binary())
+        let compiled = scratch::nub()
             .args(["compile", "--smol", "--target", &runtime.node_target])
             .args(flags)
             .arg("--out")
@@ -1898,7 +1876,7 @@ fn an_external_answers_from_the_launch_tree_wherever_its_importer_ships() {
         let _ = std::fs::remove_dir_all(work.join("store"));
         let extracted = work.join("run-cache");
         std::fs::create_dir_all(deploy.join(cwd)).unwrap();
-        let mut run = Command::new(&artifact);
+        let mut run = scratch::command(&artifact);
         run.current_dir(deploy.join(cwd))
             .env("XDG_CACHE_HOME", &extracted);
         let ran =
@@ -1937,15 +1915,11 @@ fn an_external_answers_from_the_launch_tree_wherever_its_importer_ships() {
                     .file_name()
                     .is_some_and(|name| name == "__nub_external.mjs")
                 {
-                    let mut machine_paths = vec![work.clone()];
-                    machine_paths.extend(std::env::var_os("HOME").map(PathBuf::from));
-                    for machine in machine_paths {
-                        let machine = machine.to_string_lossy().into_owned();
-                        assert!(
-                            !text.contains(&machine),
-                            "{case}: the hook names {machine}, a path on the building machine"
-                        );
-                    }
+                    let machine = scratch::dir().to_string_lossy().into_owned();
+                    assert!(
+                        !text.contains(&machine),
+                        "{case}: the hook names {machine}, a path on the building machine"
+                    );
                     assert!(
                         !text.contains("store/v1"),
                         "{case}: the hook names a store outside the project"
@@ -1966,7 +1940,7 @@ fn an_external_answers_from_the_launch_tree_wherever_its_importer_ships() {
         std::fs::write(path, text).unwrap();
     }
     std::fs::write(work.join("app.mjs"), imports_foo).unwrap();
-    let refused = Command::new(nub_binary())
+    let refused = scratch::nub()
         .args(["compile", "--smol", "--target", "22.14.0"])
         .args(unbundled_foo)
         .args(["--out", "app", "app.mjs"])
@@ -2653,7 +2627,7 @@ fn a_compiled_closure_loads_the_installs_its_packages_resolve() {
         let source = work.join("app.mjs");
         std::fs::write(&source, entry).unwrap();
         if let Ok(line) = expected {
-            let node = Command::new("node")
+            let node = scratch::command("node")
                 .arg(&source)
                 .current_dir(&work)
                 .output()
@@ -2666,7 +2640,7 @@ fn a_compiled_closure_loads_the_installs_its_packages_resolve() {
             );
         }
         let artifact = work.join("app");
-        let compiled = Command::new(nub_binary())
+        let compiled = scratch::nub()
             .args(["compile", "--smol", "--target", &runtime.node_target])
             .args(flags)
             .arg("--out")
@@ -2693,7 +2667,7 @@ fn a_compiled_closure_loads_the_installs_its_packages_resolve() {
                     "{case}: compile failed: {stderr}"
                 );
                 std::fs::remove_dir_all(work.join("node_modules")).unwrap();
-                let mut run = Command::new(&artifact);
+                let mut run = scratch::command(&artifact);
                 run.current_dir(&work)
                     .env("XDG_CACHE_HOME", work.join("run-cache"));
                 let ran = run_compiled_artifact_command_with_timeout(
@@ -2998,7 +2972,7 @@ fn a_transport_named_only_as_a_string_ships_with_the_binary() {
         let entry = work.join("app.mjs");
         std::fs::write(&entry, entry_source).unwrap();
         let artifact = work.join("app");
-        let compiled = Command::new(nub_binary())
+        let compiled = scratch::nub()
             .args(["compile", "--smol", "--target", &runtime.node_target])
             .args(flags)
             .arg("--out")
@@ -3027,7 +3001,7 @@ fn a_transport_named_only_as_a_string_ships_with_the_binary() {
         );
         // Hidden, so nothing the artifact loads can come from the source tree.
         std::fs::remove_dir_all(&modules).unwrap();
-        let mut run = Command::new(&artifact);
+        let mut run = scratch::command(&artifact);
         run.current_dir(&work)
             .env("XDG_CACHE_HOME", work.join("run-cache"));
         let ran =
@@ -3123,18 +3097,8 @@ fn assert_compile_path_eq(actual: &str, expected: &str, context: &str) {
             .replace('/', "\\")
             .to_ascii_lowercase()
     };
-    // macOS serves the temp dir as `/var/...` while a process reports its own path
-    // as `/private/var/...` — the same file under two spellings, so a textual
-    // compare fails there for every developer. Normalize the prefix rather than
-    // canonicalize: the artifact is already gone by the time this runs, so a
-    // symlink resolve would fall back to the raw value and keep the mismatch.
     #[cfg(not(windows))]
-    let normalize = |value: &str| {
-        value
-            .strip_prefix("/private/var/")
-            .map(|rest| format!("/var/{rest}"))
-            .unwrap_or_else(|| value.to_owned())
-    };
+    let normalize = str::to_owned;
     assert_eq!(
         normalize(actual),
         normalize(expected),
@@ -3241,7 +3205,7 @@ worker.onmessage = ({ data }) => {
     }
     let compile = |name: &str| {
         let artifact = work.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
-        let output = Command::new(nub_binary())
+        let output = scratch::nub()
             .args(["compile", "--smol", "--target", &runtime.node_target])
             // A file on disk is what makes a program unpack anything.
             .args(["--include", "table.txt", "--out"])
@@ -3261,7 +3225,7 @@ worker.onmessage = ({ data }) => {
     };
     let (server, other) = (compile("server"), compile("other"));
     let run_other = || {
-        let mut command = Command::new(&other);
+        let mut command = scratch::command(&other);
         command.current_dir(&work).env("XDG_CACHE_HOME", &cache);
         let output =
             run_compiled_artifact_command_with_timeout(command, std::time::Duration::from_secs(30));
@@ -3275,7 +3239,7 @@ worker.onmessage = ({ data }) => {
             .collect()
     };
 
-    let mut running = Command::new(&server)
+    let mut running = scratch::command(&server)
         .arg(&started)
         .current_dir(&work)
         .env("XDG_CACHE_HOME", &cache)
@@ -3711,7 +3675,7 @@ if (process.env.COMPILE_SELF_CHILD === "1") {
     let fork_child_env = fork_child.to_string_lossy().into_owned();
     let explicit_node_env = explicit_node.to_string_lossy().into_owned();
     let artifact_cache_env = artifact_cache.to_string_lossy().into_owned();
-    let mut command = Command::new(&artifact);
+    let mut command = scratch::command(&artifact);
     command
         .current_dir(&work)
         .env("__NUB_COMPILE_CACHE_DIR", &artifact_cache_env)
@@ -4056,7 +4020,7 @@ fn provisions_uncached_pinned_node_and_runs() {
     std::fs::create_dir_all(&empty_nvm).unwrap();
 
     let run = || {
-        let out = Command::new(nub_binary())
+        let out = scratch::nub()
             .arg(proj.join("a.ts"))
             .current_dir(&proj)
             .env("XDG_CACHE_HOME", &cache)
@@ -4140,7 +4104,7 @@ fn target_node_path() -> &'static Path {
         // crate dir the walk-up hits the repo-root engines.node (>=22.15.0) and
         // can report a store/nvm Node instead of the PATH-matrix Node the
         // fixture tests actually spawn.
-        Command::new(nub_binary())
+        scratch::nub()
             .args(["node", "which"])
             .current_dir(fixtures_dir())
             .output()
@@ -4159,7 +4123,7 @@ fn target_node_version() -> (u32, u32, u32) {
     use std::sync::OnceLock;
     static V: OnceLock<(u32, u32, u32)> = OnceLock::new();
     *V.get_or_init(|| {
-        let out = Command::new(target_node_path())
+        let out = scratch::command(target_node_path())
             .arg("--version")
             .output()
             .expect("`node --version` to resolve the target Node version");
@@ -4330,12 +4294,10 @@ fn the_entry_tsconfig_check_follows_the_real_path_and_skips_dependencies() {
         std::fs::write(path, body).unwrap();
     };
     let run_with = |args: &[&str], env: &[(&str, &str)]| {
-        let out = Command::new(nub_binary())
+        let out = scratch::nub()
             .args(args)
             .envs(env.iter().copied())
             .current_dir(&dir)
-            .env("XDG_CACHE_HOME", dir.join(".cache"))
-            .env_remove("NODE_COMPAT")
             .output()
             .expect("failed to spawn nub");
         (
@@ -5001,7 +4963,7 @@ fn jsonc_import_works() {
 
 #[test]
 fn version_flag_copies_nodes_format_with_resolved_node_on_stderr() {
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .arg("--version")
         .output()
         .expect("failed to spawn nub");
@@ -5093,12 +5055,11 @@ fn version_flag_never_spawns_node_even_when_node_is_slow() {
     );
     std::fs::write(cache.join("nub").join("node-discovery.json"), cache_json).unwrap();
 
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .arg("--version")
         .current_dir(&proj)
         .env("PATH", &bin) // ONLY the fake node is reachable
         .env("XDG_CACHE_HOME", &cache)
-        .env_remove("NODE_EXECUTABLE")
         .output()
         .expect("failed to spawn nub");
 
@@ -5120,7 +5081,7 @@ fn version_flag_never_spawns_node_even_when_node_is_slow() {
 
 #[test]
 fn node_which_prints_path_to_stdout() {
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .args(["node", "which"])
         .output()
         .expect("failed to spawn nub");
@@ -5142,7 +5103,7 @@ fn bare_node_prints_status_then_help() {
     // resolves and the block says why instead. So this test asserts
     // the stable contract (verb listing always present; exit 0) plus the
     // status-THEN-help ordering invariant only when the status block appears.
-    let bare = Command::new(nub_binary())
+    let bare = scratch::nub()
         .arg("node")
         .output()
         .expect("failed to spawn nub node");
@@ -5164,7 +5125,7 @@ fn bare_node_prints_status_then_help() {
         );
     }
 
-    let help = Command::new(nub_binary())
+    let help = scratch::nub()
         .args(["node", "-h"])
         .output()
         .expect("failed to spawn nub node -h");
@@ -5182,7 +5143,7 @@ fn bare_node_prints_status_then_help() {
 
 #[test]
 fn top_level_short_and_long_help_are_distinct() {
-    let short = Command::new(nub_binary())
+    let short = scratch::nub()
         .arg("-h")
         .output()
         .expect("failed to spawn nub -h");
@@ -5213,7 +5174,7 @@ fn top_level_short_and_long_help_are_distinct() {
         "short help omits env reference: {short_stdout}"
     );
 
-    let long = Command::new(nub_binary())
+    let long = scratch::nub()
         .arg("--help")
         .output()
         .expect("failed to spawn nub --help");
@@ -5239,7 +5200,7 @@ fn node_mode_help_and_version_pass_through_to_node() {
     std::fs::create_dir_all(&dir).unwrap();
 
     for flag in ["-h", "--help"] {
-        let output = Command::new(nub_binary())
+        let output = scratch::nub()
             .args(["--node", flag])
             .current_dir(&dir)
             .output()
@@ -5260,7 +5221,7 @@ fn node_mode_help_and_version_pass_through_to_node() {
         );
     }
 
-    let version = Command::new(nub_binary())
+    let version = scratch::nub()
         .args(["--node", "-v"])
         .current_dir(&dir)
         .output()
@@ -5285,7 +5246,7 @@ fn node_mode_help_and_version_pass_through_to_node() {
 
 #[test]
 fn missing_file_errors() {
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .arg("/nonexistent/file.ts")
         .output()
         .expect("failed to spawn nub");
@@ -5326,33 +5287,22 @@ fn node_compile_cache_zero_disables_the_transpile_cache() {
     // as "no caching in this pipeline" (transpile-cache.md) — so its transpile
     // cache is not written/read either. Otherwise the documented escape hatch is
     // a no-op.
-    let cache_off = unique_test_cache();
-    let (stdout, stderr, code) = run_nub_with_env(
-        "vanilla-ts",
-        "main.ts",
-        &[
-            ("XDG_CACHE_HOME", cache_off.to_str().unwrap()),
-            ("NODE_COMPILE_CACHE", "0"),
-        ],
-    );
+    let transpiled = scratch::home().join(".cache/nub/transpile");
+    let (stdout, stderr, code) =
+        run_nub_with_env("vanilla-ts", "main.ts", &[("NODE_COMPILE_CACHE", "0")]);
     assert_eq!(code, 0, "stderr: {stderr}");
     assert!(!stdout.is_empty(), "script still runs: {stdout}");
     assert!(
-        !cache_off.join("nub").join("transpile").exists(),
+        !transpiled.exists(),
         "NODE_COMPILE_CACHE=0 must not create the transpile cache dir"
     );
 
     // Control: a default run DOES write the transpile cache (proving the test
     // would catch a regression where the env check is dropped).
-    let cache_on = unique_test_cache();
-    let (_o, _e, c) = run_nub_with_env(
-        "vanilla-ts",
-        "main.ts",
-        &[("XDG_CACHE_HOME", cache_on.to_str().unwrap())],
-    );
+    let (_o, _e, c) = run_nub("vanilla-ts", "main.ts");
     assert_eq!(c, 0);
     assert!(
-        cache_on.join("nub").join("transpile").exists(),
+        transpiled.exists(),
         "a default run should write the transpile cache"
     );
 }
@@ -5372,10 +5322,9 @@ fn polyfills_available() {
     )
     .unwrap();
 
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .arg(test_file.to_str().unwrap())
         .current_dir(&work)
-        .env("XDG_CACHE_HOME", unique_test_cache())
         .output()
         .expect("failed to spawn nub");
 
@@ -5435,10 +5384,9 @@ console.log(JSON.stringify({ okB64, okUrl, okHex, order: order.join(","), agg, a
     )
     .unwrap();
 
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .arg(test_file.to_str().unwrap())
         .current_dir(&work)
-        .env("XDG_CACHE_HOME", unique_test_cache())
         .output()
         .expect("failed to spawn nub");
 
@@ -5538,7 +5486,7 @@ console.log(JSON.stringify({ checked: planted.length + accessors.length + 1, clo
     )
     .unwrap();
 
-    let output = Command::new(target_node_path())
+    let output = scratch::command(target_node_path())
         .arg(&script)
         .arg(&polyfills)
         .current_dir(&work)
@@ -5653,7 +5601,7 @@ console.log(JSON.stringify(failures));
     )
     .unwrap();
 
-    let output = Command::new(target_node_path())
+    let output = scratch::command(target_node_path())
         .arg(&script)
         .arg(&polyfills)
         .current_dir(&work)
@@ -5779,7 +5727,7 @@ console.log(JSON.stringify(failures));
     )
     .unwrap();
 
-    let output = Command::new(target_node_path())
+    let output = scratch::command(target_node_path())
         .arg(&script)
         .arg(&polyfills)
         .current_dir(&work)
@@ -5838,10 +5786,9 @@ console.log(JSON.stringify({ setOk, fromAsyncOk, iterOk, mapOk, sumOk, symOk, js
     )
     .unwrap();
 
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .arg(test_file.to_str().unwrap())
         .current_dir(&work)
-        .env("XDG_CACHE_HOME", unique_test_cache())
         .output()
         .expect("failed to spawn nub");
 
@@ -5882,10 +5829,9 @@ console.log(JSON.stringify({ same, results }));
     )
     .unwrap();
 
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .arg(test_file.to_str().unwrap())
         .current_dir(&work)
-        .env("XDG_CACHE_HOME", unique_test_cache())
         .output()
         .expect("failed to spawn nub");
 
@@ -5938,10 +5884,9 @@ console.log(JSON.stringify({ urlOk, strOk, groupOk, copyOk, abOk, pauseOk }));
     )
     .unwrap();
 
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .arg(test_file.to_str().unwrap())
         .current_dir(&work)
-        .env("XDG_CACHE_HOME", unique_test_cache())
         .output()
         .expect("failed to spawn nub");
 
@@ -6018,10 +5963,9 @@ console.log(
     )
     .unwrap();
 
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .arg(test_file.to_str().unwrap())
         .current_dir(&work)
-        .env("XDG_CACHE_HOME", unique_test_cache())
         .output()
         .expect("failed to spawn nub");
 
@@ -6156,23 +6100,20 @@ fn fifty_concurrent_child_processes() {
 
 #[test]
 fn concurrent_nub_processes_no_shim_collision() {
-    let nub = nub_binary();
-
-    let handles: Vec<_> = (0..5)
+    // All five with the one temp folder that their shims go to.
+    let children: Vec<_> = (0..5)
         .map(|_| {
-            let nub = nub.clone();
-            std::thread::spawn(move || {
-                Command::new(&nub)
-                    .args(["-e", "console.log('pid:' + process.pid)"])
-                    .output()
-                    .expect("failed to spawn nub")
-            })
+            scratch::nub()
+                .args(["-e", "console.log('pid:' + process.pid)"])
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .expect("failed to spawn nub")
         })
         .collect();
 
     let mut pids = Vec::new();
-    for h in handles {
-        let output = h.join().unwrap();
+    for child in children {
+        let output = child.wait_with_output().unwrap();
         assert_eq!(output.status.code(), Some(0), "nub process failed");
         let stdout = String::from_utf8_lossy(&output.stdout);
         if let Some(pid) = stdout.trim().strip_prefix("pid:") {
@@ -6187,7 +6128,7 @@ fn concurrent_nub_processes_no_shim_collision() {
 #[test]
 #[cfg(windows)]
 fn running_windows_nub_cleans_hardlinked_path_shim() {
-    let nub = nub_binary();
+    let nub = scratch::nub_binary();
     let root = nub.parent().unwrap().join(format!(
         "nub-running-hardlink-cleanup-test-{}",
         std::process::id()
@@ -6218,7 +6159,7 @@ console.log(`shim-hardlink:${shimStat.dev === sourceStat.dev && shimStat.ino ===
 "#,
     )
     .unwrap();
-    let output = Command::new(&nub)
+    let output = scratch::command(&nub)
         .arg(&script)
         .current_dir(&root)
         .env("TEMP", &root)
@@ -6271,7 +6212,7 @@ fn brand_boundary_no_globals_no_env() {
 #[test]
 fn workspace_recursive_run() {
     let fixture = fixtures_dir().join("monorepo");
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .args(["run", "-r", "build"])
         .current_dir(&fixture)
         .output()
@@ -6294,7 +6235,7 @@ fn workspace_recursive_run() {
 /// single-package execution and ran the cwd member's script instead.
 #[test]
 fn workspace_root_flag_runs_root_script_from_member() {
-    let dir = std::env::temp_dir().join(format!("nub-wroot-{}", std::process::id()));
+    let dir = scratch::dir().join("nub-wroot");
     let _ = std::fs::remove_dir_all(&dir);
     let foo = dir.join("packages").join("foo");
     std::fs::create_dir_all(&foo).unwrap();
@@ -6310,7 +6251,7 @@ fn workspace_root_flag_runs_root_script_from_member() {
     .unwrap();
 
     // From inside the member, `-w who` must run the ROOT's `who`.
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .args(["run", "-w", "who"])
         .current_dir(&foo)
         .output()
@@ -6339,7 +6280,7 @@ fn workspace_root_flag_runs_root_script_from_member() {
 #[test]
 fn workspace_root_flag_runs_the_roots_binary_from_a_member() {
     use std::os::unix::fs::PermissionsExt;
-    let dir = std::env::temp_dir().join(format!("nub-wroot-bin-{}", std::process::id()));
+    let dir = scratch::dir().join("nub-wroot-bin");
     let _ = std::fs::remove_dir_all(&dir);
     let foo = dir.join("packages/foo");
     for (package, manifest, says) in [
@@ -6357,7 +6298,7 @@ fn workspace_root_flag_runs_the_roots_binary_from_a_member() {
         std::fs::set_permissions(bin.join("who"), PermissionsExt::from_mode(0o755)).unwrap();
     }
     let who = |args: &[&str]| {
-        let output = Command::new(nub_binary())
+        let output = scratch::nub()
             .args(args)
             .env("NUB_SELF_SHIM", "0")
             .current_dir(&foo)
@@ -6367,13 +6308,12 @@ fn workspace_root_flag_runs_the_roots_binary_from_a_member() {
     };
     let of_member = who(&["exec", "who"]);
     let of_root = [who(&["exec", "-w", "who"]), who(&["-w", "exec", "who"])];
-    let real = std::fs::canonicalize(&dir).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 
-    let foo = real.join("packages/foo");
+    let foo = dir.join("packages/foo");
     assert_eq!(of_member, format!("FOO in {}", foo.display()));
     for said in of_root {
-        assert_eq!(said, format!("ROOT in {}", real.display()));
+        assert_eq!(said, format!("ROOT in {}", dir.display()));
     }
 }
 
@@ -6383,7 +6323,7 @@ fn workspace_root_flag_runs_the_roots_binary_from_a_member() {
 /// so nub must not honor it either.
 #[test]
 fn npm_config_reporter_silent_suppresses_run_preamble() {
-    let dir = std::env::temp_dir().join(format!("nub-rep-silent-{}", std::process::id()));
+    let dir = scratch::dir().join("nub-rep-silent");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
@@ -6392,24 +6332,24 @@ fn npm_config_reporter_silent_suppresses_run_preamble() {
     )
     .unwrap();
 
-    let silent = Command::new(nub_binary())
+    let silent = scratch::nub()
         .args(["run", "a"])
         .env("npm_config_reporter", "silent")
         .current_dir(&dir)
         .output()
         .expect("spawn nub");
-    let loud = Command::new(nub_binary())
+    let loud = scratch::nub()
         .args(["run", "a"])
         .current_dir(&dir)
         .output()
         .expect("spawn nub");
-    let loglevel = Command::new(nub_binary())
+    let loglevel = scratch::nub()
         .args(["run", "a"])
         .env("npm_config_loglevel", "silent")
         .current_dir(&dir)
         .output()
         .expect("spawn nub");
-    let explicit = Command::new(nub_binary())
+    let explicit = scratch::nub()
         .args(["run", "--reporter=append-only", "a"])
         .env("npm_config_reporter", "silent")
         .current_dir(&dir)
@@ -6448,7 +6388,7 @@ fn npm_config_reporter_silent_suppresses_run_preamble() {
 /// just that one; a regex matching nothing is a missing-script error.
 #[test]
 fn run_regex_selector_runs_all_matching_scripts() {
-    let dir = std::env::temp_dir().join(format!("nub-run-regex-{}", std::process::id()));
+    let dir = scratch::dir().join("nub-run-regex");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
@@ -6457,7 +6397,7 @@ fn run_regex_selector_runs_all_matching_scripts() {
     )
     .unwrap();
 
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(["run", "/^build:/"])
         .current_dir(&dir)
         .output()
@@ -6476,7 +6416,7 @@ fn run_regex_selector_runs_all_matching_scripts() {
     );
 
     // A regex that matches nothing is a missing-script failure (exit 1).
-    let none = Command::new(nub_binary())
+    let none = scratch::nub()
         .args(["run", "/^nope:/"])
         .current_dir(&dir)
         .output()
@@ -6494,7 +6434,7 @@ fn run_regex_selector_runs_all_matching_scripts() {
 /// exits 3.
 #[test]
 fn run_regex_selector_propagates_failure_exit_code() {
-    let dir = std::env::temp_dir().join(format!("nub-run-regex-fail-{}", std::process::id()));
+    let dir = scratch::dir().join("nub-run-regex-fail");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
@@ -6503,7 +6443,7 @@ fn run_regex_selector_propagates_failure_exit_code() {
     )
     .unwrap();
 
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(["run", "/^build:/"])
         .current_dir(&dir)
         .output()
@@ -6524,7 +6464,7 @@ fn run_regex_selector_propagates_failure_exit_code() {
 // @lat: [[compat-mode-tests#Compat mode#Flag form drops the augmentation layer]]
 #[test]
 fn node_compat_flag_disables_augmentation() {
-    let dir = std::env::temp_dir().join(format!("nub-compat-{}", std::process::id()));
+    let dir = scratch::dir().join("nub-compat");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("package.json"), r#"{"name":"t"}"#).unwrap();
@@ -6538,7 +6478,7 @@ fn node_compat_flag_disables_augmentation() {
     let run = |extra: &[&str]| {
         let mut args: Vec<&str> = extra.to_vec();
         args.push("app.js");
-        let out = Command::new(nub_binary())
+        let out = scratch::nub()
             .args(&args)
             .current_dir(&dir)
             .output()
@@ -6588,7 +6528,7 @@ fn webstorage_flag_rides_argv_and_never_node_options() {
         eprintln!("skipping: 25+ has Web Storage native, so nub injects no flag to place");
         return;
     }
-    let dir = std::env::temp_dir().join(format!("nub-ws-channel-{}", std::process::id()));
+    let dir = scratch::dir().join("nub-ws-channel");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("package.json"), r#"{"name":"ws-channel"}"#).unwrap();
@@ -6599,10 +6539,9 @@ fn webstorage_flag_rides_argv_and_never_node_options() {
     )
     .unwrap();
 
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(["probe.js"])
         .current_dir(&dir)
-        .env("XDG_CACHE_HOME", dir.join("cache"))
         .output()
         .expect("failed to spawn nub");
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -6642,7 +6581,7 @@ fn sessionstorage_works_by_default_localstorage_needs_user_file() {
         eprintln!("skipping: webstorage needs Node >= 22.4 (target is older)");
         return;
     }
-    let dir = std::env::temp_dir().join(format!("nub-ws-itest-{}", std::process::id()));
+    let dir = scratch::dir().join("nub-ws-itest");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("package.json"), r#"{"name":"ws-test"}"#).unwrap();
@@ -6672,7 +6611,7 @@ fn sessionstorage_works_by_default_localstorage_needs_user_file() {
     .unwrap();
 
     let run = |args: &[&str]| {
-        let out = Command::new(nub_binary())
+        let out = scratch::nub()
             .args(args)
             .current_dir(&dir)
             .env("XDG_CACHE_HOME", &cache)
@@ -6758,11 +6697,10 @@ fn neutralized_localstorage_is_absent_not_present_undefined() {
         eprintln!("skipping: neutralize path only runs on the 22.4–24 band (target is off-band)");
         return;
     }
-    let dir = std::env::temp_dir().join(format!("nub-ws-absent-{}", std::process::id()));
+    let dir = scratch::dir().join("nub-ws-absent");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("package.json"), r#"{"name":"ws-absent"}"#).unwrap();
-    let cache = dir.join("cache");
 
     // `'localStorage' in globalThis` is read FIRST, then `typeof`. On the raw band a
     // working/throwing getter would make `in` true; the neutralize `delete` makes it
@@ -6777,10 +6715,9 @@ fn neutralized_localstorage_is_absent_not_present_undefined() {
     )
     .unwrap();
 
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(["probe.js"])
         .current_dir(&dir)
-        .env("XDG_CACHE_HOME", &cache)
         .output()
         .expect("failed to spawn nub");
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -6821,7 +6758,7 @@ fn user_node_options_localstorage_file_is_not_clobbered() {
         eprintln!("skipping: webstorage needs Node >= 22.4 (target is older)");
         return;
     }
-    let dir = std::env::temp_dir().join(format!("nub-ws-userfile-{}", std::process::id()));
+    let dir = scratch::dir().join("nub-ws-userfile");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("package.json"), r#"{"name":"ws-userfile"}"#).unwrap();
@@ -6834,7 +6771,7 @@ fn user_node_options_localstorage_file_is_not_clobbered() {
     )
     .unwrap();
 
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(["set.js"])
         .current_dir(&dir)
         .env("XDG_CACHE_HOME", &cache)
@@ -6890,11 +6827,10 @@ fn localstorage_neutralization_reaches_grandchildren() {
         eprintln!("skipping: webstorage needs Node >= 22.4 (target is older)");
         return;
     }
-    let dir = std::env::temp_dir().join(format!("nub-ws-grandchild-{}", std::process::id()));
+    let dir = scratch::dir().join("nub-ws-grandchild");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("package.json"), r#"{"name":"ws-grandchild"}"#).unwrap();
-    let cache = dir.join("cache");
 
     // grandchild.js: deepest level. On the raw flag-needed band even
     // `typeof localStorage` throws, so reading it without a throw proves the
@@ -6925,10 +6861,9 @@ fn localstorage_neutralization_reaches_grandchildren() {
     )
     .unwrap();
 
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(["parent.js"])
         .current_dir(&dir)
-        .env("XDG_CACHE_HOME", &cache)
         .output()
         .expect("failed to spawn nub");
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -6983,11 +6918,10 @@ fn injected_flags_never_crash_and_never_override_a_user_disable() {
         eprintln!("skipping: needs a supported Node");
         return;
     }
-    let dir = std::env::temp_dir().join(format!("nub-flagconflict-{}", std::process::id()));
+    let dir = scratch::dir().join("nub-flagconflict");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("package.json"), r#"{"name":"flag-conflict"}"#).unwrap();
-    let cache = dir.join("cache");
 
     // Reports both feature states on one line so a single run answers each combo.
     std::fs::write(
@@ -6999,10 +6933,8 @@ fn injected_flags_never_crash_and_never_override_a_user_disable() {
     .unwrap();
 
     let run = |args: &[&str], node_options: Option<&str>| {
-        let mut cmd = Command::new(nub_binary());
-        cmd.args(args)
-            .current_dir(&dir)
-            .env("XDG_CACHE_HOME", &cache);
+        let mut cmd = scratch::nub();
+        cmd.args(args).current_dir(&dir);
         if let Some(opts) = node_options {
             cmd.env("NODE_OPTIONS", opts);
         }
@@ -7062,7 +6994,7 @@ fn injected_flags_never_crash_and_never_override_a_user_disable() {
 #[test]
 fn workspace_topological_order() {
     let fixture = fixtures_dir().join("monorepo-deps");
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .args(["run", "-r", "build"])
         .current_dir(&fixture)
         .output()
@@ -7103,7 +7035,7 @@ fn workspace_parallel_timing() {
     // Qualify the stamp dir by PID as well as nanos: two CI matrix jobs sharing
     // /tmp that sampled the same nanosecond would otherwise collide. Pre-clean so
     // a stale dir from a prior run can't poison a stamp read.
-    let stamp_dir = std::env::temp_dir().join(format!(
+    let stamp_dir = scratch::dir().join(format!(
         "nub-parallel-timing-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
@@ -7128,7 +7060,7 @@ fn workspace_parallel_timing() {
     let overlaps = |s1: u64, e1: u64, s2: u64, e2: u64| s1 < e2 && s2 < e1;
 
     // ── Parallel run ──────────────────────────────────────────────────────────
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .args(["run", "-r", "--parallel", "slow-stamp"])
         .current_dir(&fixture)
         .env("NUB_STAMP_DIR", &stamp_dir)
@@ -7181,7 +7113,7 @@ fn workspace_parallel_timing() {
         let _ = fs::remove_file(stamp_dir.join(name));
     }
 
-    let serial = Command::new(nub_binary())
+    let serial = scratch::nub()
         .args([
             "run",
             "-r",
@@ -7230,7 +7162,7 @@ fn workspace_parallel_timing() {
 fn workspace_concurrency_one_forces_sequential() {
     let fixture = fixtures_dir().join("monorepo-deps");
     let start = std::time::Instant::now();
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .args([
             "run",
             "-r",
@@ -7267,7 +7199,7 @@ fn workspace_concurrency_one_forces_sequential() {
 #[test]
 fn workspace_stream_prefix_format() {
     let fixture = fixtures_dir().join("monorepo-deps");
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .args(["run", "-r", "--stream", "build"])
         .current_dir(&fixture)
         .env_remove("FORCE_COLOR")
@@ -7296,7 +7228,7 @@ fn workspace_stream_prefix_format() {
 #[test]
 fn workspace_recursive_runs_full_lifecycle_in_order() {
     let fixture = fixtures_dir().join("monorepo-lifecycle");
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .args(["run", "-r", "build"])
         .current_dir(&fixture)
         .output()
@@ -7324,7 +7256,7 @@ fn workspace_recursive_runs_full_lifecycle_in_order() {
 #[test]
 fn workspace_if_present() {
     let fixture = fixtures_dir().join("monorepo-deps");
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .args(["run", "-r", "--if-present", "test"])
         .current_dir(&fixture)
         .output()
@@ -7345,7 +7277,7 @@ fn workspace_if_present() {
 #[test]
 fn workspace_filter_by_name() {
     let fixture = fixtures_dir().join("monorepo-deps");
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .args(["run", "--filter", "@mono/utils", "build"])
         .current_dir(&fixture)
         .output()
@@ -7366,7 +7298,7 @@ fn workspace_filter_by_name() {
 #[test]
 fn workspace_filter_with_deps() {
     let fixture = fixtures_dir().join("monorepo-deps");
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .args(["run", "--filter", "@mono/app...", "build"])
         .current_dir(&fixture)
         .output()
@@ -7386,7 +7318,7 @@ fn workspace_filter_with_deps() {
 #[test]
 fn workspace_multiple_filters_union() {
     let fixture = fixtures_dir().join("monorepo-deps");
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .args([
             "run",
             "--filter",
@@ -7834,10 +7766,9 @@ fn worker_starts_under_a_per_process_node_flag() {
     // global Worker forwards as an explicit list. Node refuses it there, so it must
     // be dropped the way inheritance drops it, while one the caller passes throws.
     let fixture = fixtures_dir().join("worker");
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .args(["--max-old-space-size=200", "per-process-flag-main.ts"])
         .current_dir(&fixture)
-        .env("XDG_CACHE_HOME", unique_test_cache())
         .output()
         .expect("failed to spawn nub");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -8137,7 +8068,7 @@ fn recursive_run_self_reference_terminates_via_guard() {
     // and the concurrent worker path (two members force the concurrent path, where
     // the guard was once missing). Poll with a deadline + kill on timeout, so a
     // regression fails fast instead of hanging the whole suite.
-    let dir = std::env::temp_dir().join(format!("nub-recguard-{}", std::process::id()));
+    let dir = scratch::dir().join("nub-recguard");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("packages/a")).unwrap();
     std::fs::create_dir_all(dir.join("packages/b")).unwrap();
@@ -8161,10 +8092,10 @@ fn recursive_run_self_reference_terminates_via_guard() {
     )
     .unwrap();
 
-    let mut child = Command::new(nub_binary())
+    let mut child = scratch::nub()
         .args(["run", "-r", "build"])
         .current_dir(&dir)
-        .env("TEST_NUB_BIN", nub_binary())
+        .env("TEST_NUB_BIN", scratch::nub_binary())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -8198,7 +8129,7 @@ fn reporter_hide_prefix_strips_per_line_prefix() {
     // --reporter-hide-prefix emits the child's raw output on stdout (no
     // `<dir> <script>: ` lead) so CI annotation matchers parse the child's lines.
     let fixture = fixtures_dir().join("monorepo-deps");
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .args(["run", "-r", "--stream", "--reporter-hide-prefix", "build"])
         .current_dir(&fixture)
         .output()
@@ -8223,7 +8154,7 @@ fn reporter_hide_prefix_strips_per_line_prefix() {
 #[test]
 fn reporter_hide_prefix_keeps_the_label_on_nubs_status_line() {
     let fixture = fixtures_dir().join("monorepo-deps");
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .args(["run", "-r", "--stream", "--reporter-hide-prefix", "build"])
         .current_dir(&fixture)
         .output()
@@ -8247,7 +8178,7 @@ fn reporter_hide_prefix_keeps_the_label_on_nubs_status_line() {
 #[test]
 fn color_always_exports_force_color_to_the_script() {
     let fixture = fixtures_dir().join("monorepo-deps");
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .args(["--color=always", "run", "-r", "color-probe"])
         .current_dir(&fixture)
         .env_remove("FORCE_COLOR")
@@ -8267,7 +8198,7 @@ fn color_always_exports_force_color_to_the_script() {
 #[test]
 fn no_color_exports_force_color_zero_to_the_script() {
     let fixture = fixtures_dir().join("monorepo-deps");
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .args(["--no-color", "run", "-r", "color-probe"])
         .current_dir(&fixture)
         .env("FORCE_COLOR", "1")
@@ -8286,7 +8217,7 @@ fn no_color_exports_force_color_zero_to_the_script() {
 #[test]
 fn color_auto_leaves_the_scripts_force_color_untouched() {
     let fixture = fixtures_dir().join("monorepo-deps");
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .args(["run", "-r", "color-probe"])
         .current_dir(&fixture)
         .env_remove("FORCE_COLOR")
@@ -8308,7 +8239,7 @@ fn color_auto_leaves_the_scripts_force_color_untouched() {
 #[test]
 fn no_color_env_suppresses_nubs_own_prefix_color() {
     let fixture = fixtures_dir().join("monorepo-deps");
-    let colored = Command::new(nub_binary())
+    let colored = scratch::nub()
         .args(["run", "-r", "--stream", "build"])
         .current_dir(&fixture)
         .env("FORCE_COLOR", "1")
@@ -8320,7 +8251,7 @@ fn no_color_env_suppresses_nubs_own_prefix_color() {
         "positive control: FORCE_COLOR=1 must colorize the prefix"
     );
 
-    let plain = Command::new(nub_binary())
+    let plain = scratch::nub()
         .args(["run", "-r", "--stream", "build"])
         .current_dir(&fixture)
         .env("FORCE_COLOR", "1")
@@ -8341,7 +8272,7 @@ fn no_color_env_suppresses_nubs_own_prefix_color() {
 #[test]
 fn force_color_zero_disables_nubs_own_prefix_color() {
     let fixture = fixtures_dir().join("monorepo-deps");
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .args(["run", "-r", "--stream", "build"])
         .current_dir(&fixture)
         .env("FORCE_COLOR", "0")
@@ -8365,7 +8296,7 @@ fn no_color_is_accepted_before_and_after_the_verb() {
         vec!["--no-color", "run", "-r", "--stream", "build"],
         vec!["run", "-r", "--stream", "--no-color", "build"],
     ] {
-        let output = Command::new(nub_binary())
+        let output = scratch::nub()
             .args(&args)
             .current_dir(&fixture)
             // FORCE_COLOR=1 makes the run colored to begin with, so the assertion
@@ -8405,7 +8336,7 @@ fn force_color_values_follow_nodes_table() {
         ("0", false),
         ("false", false),
     ] {
-        let output = Command::new(nub_binary())
+        let output = scratch::nub()
             .args(["run", "-r", "--stream", "build"])
             .current_dir(&fixture)
             .env("FORCE_COLOR", value)
@@ -8428,7 +8359,7 @@ fn force_color_values_follow_nodes_table() {
 #[test]
 fn contradictory_color_env_does_not_split_nub_from_its_child() {
     let fixture = fixtures_dir().join("monorepo-deps");
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .args(["run", "-r", "--stream", "color-probe"])
         .current_dir(&fixture)
         .env("FORCE_COLOR", "1")
@@ -8456,7 +8387,7 @@ fn contradictory_color_env_does_not_split_nub_from_its_child() {
 #[test]
 fn an_unprefixed_run_passes_the_color_env_through_untouched() {
     let fixture = fixtures_dir().join("monorepo-deps").join("packages/core");
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .args(["run", "color-probe"])
         .current_dir(&fixture)
         .env("FORCE_COLOR", "1")
@@ -8475,7 +8406,7 @@ fn an_unprefixed_run_passes_the_color_env_through_untouched() {
 #[test]
 fn auto_still_forces_nothing_when_only_no_color_is_set() {
     let fixture = fixtures_dir().join("monorepo-deps");
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .args(["run", "-r", "color-probe"])
         .current_dir(&fixture)
         .env("NO_COLOR", "1")
@@ -8494,7 +8425,7 @@ fn ndjson_reporter_emits_valid_json_events() {
     // `--reporter=ndjson` emits one JSON object per line on stdout, covering
     // start / log / end / summary, so CI tools can parse a run structurally.
     let fixture = fixtures_dir().join("monorepo-deps");
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .args(["run", "-r", "--reporter=ndjson", "build"])
         .current_dir(&fixture)
         .output()
@@ -8661,10 +8592,9 @@ fn a_compiled_data_import_keeps_values_json_cannot_carry() {
 /// through the staged native addon in CI rather than the JS parser fallbacks —
 /// yaml/json5/toml are deliberately absent from this crate's test dependencies.
 fn run_data_loader_probe(project: &Path, entry: &str) -> std::process::Output {
-    Command::new(nub_binary())
+    scratch::nub()
         .arg(project.join(entry))
         .current_dir(project)
-        .env("XDG_CACHE_HOME", unique_test_cache())
         .output()
         .expect("spawn nub")
 }
@@ -8675,7 +8605,7 @@ fn run_data_loader_probe(project: &Path, entry: &str) -> std::process::Output {
 /// another tool might eagerly parse.
 #[test]
 fn native_yaml_loader_bounds_nesting_at_128_levels() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir_in(scratch::dir()).unwrap();
     let project = temp.path();
     let nested = |depth: usize| {
         (0..depth)
@@ -8728,7 +8658,7 @@ fn native_yaml_loader_bounds_nesting_at_128_levels() {
 /// `undefined`. The native parser must keep the JS fallback's answer here.
 #[test]
 fn a_jsonc_null_document_imports_as_undefined() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir_in(scratch::dir()).unwrap();
     let project = temp.path();
     std::fs::write(project.join("null.jsonc"), "null\n").unwrap();
     std::fs::write(
@@ -8751,7 +8681,7 @@ fn native_tsconfig_and_package_metadata_accept_a_leading_utf8_bom() {
     // The configured tsconfig is validated by the CLI, then re-read by the native
     // resolver; its package `extends` metadata is re-read there too. Keep all
     // three files BOM-prefixed so either missed native boundary loses the alias.
-    let temp = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir_in(scratch::dir()).unwrap();
     let project = temp.path();
     let bom = "\u{feff}";
     std::fs::create_dir_all(project.join("node_modules/tsconfig-base")).unwrap();
@@ -8798,11 +8728,9 @@ fn native_tsconfig_and_package_metadata_accept_a_leading_utf8_bom() {
     .unwrap();
 
     let run = |entry: &str| {
-        Command::new(nub_binary())
+        scratch::nub()
             .arg(project.join(entry))
             .current_dir(project)
-            .env("XDG_CACHE_HOME", unique_test_cache())
-            .env("XDG_CONFIG_HOME", project.join("config"))
             .output()
             .expect("spawn nub")
     };
@@ -8938,10 +8866,9 @@ fn auto_dotenv_preserves_unquoted_json_value() {
     )
     .unwrap();
 
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .arg("app.js")
         .current_dir(&dir)
-        .env("XDG_CACHE_HOME", dir.join("cache"))
         .output()
         .expect("failed to spawn nub");
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -8968,11 +8895,10 @@ fn env_file_flag_preserves_unquoted_json_value_without_auto_dotenv() {
     )
     .unwrap();
 
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .arg("--env-file=issue13.env")
         .arg("app.js")
         .current_dir(&dir)
-        .env("XDG_CACHE_HOME", dir.join("cache"))
         .output()
         .expect("failed to spawn nub");
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -9007,11 +8933,10 @@ fn env_file_flag_delivers_dollar_values_unexpanded_like_node() {
     )
     .unwrap();
 
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .arg("--env-file=literal.env")
         .arg("app.js")
         .current_dir(&dir)
-        .env("XDG_CACHE_HOME", dir.join("cache"))
         .output()
         .expect("failed to spawn nub");
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -9045,11 +8970,10 @@ fn no_env_file_suppresses_auto_dotenv_but_keeps_augmentation() {
     )
     .unwrap();
 
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .arg("--no-env-file")
         .arg("main.ts")
         .current_dir(&dir)
-        .env("XDG_CACHE_HOME", dir.join("cache"))
         .output()
         .expect("failed to spawn nub");
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -9084,10 +9008,9 @@ fn no_env_file_wins_over_explicit_env_file() {
     )
     .unwrap();
 
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(["--no-env-file", "--env-file=custom.env", "app.js"])
         .current_dir(&dir)
-        .env("XDG_CACHE_HOME", dir.join("cache"))
         .output()
         .expect("failed to spawn nub");
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -9121,14 +9044,13 @@ fn no_env_file_wins_over_env_file_if_exists() {
     )
     .unwrap();
 
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args([
             "--no-env-file",
             "--env-file-if-exists=present.env",
             "app.js",
         ])
         .current_dir(&dir)
-        .env("XDG_CACHE_HOME", dir.join("cache"))
         .output()
         .expect("failed to spawn nub");
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -9154,7 +9076,7 @@ fn no_env_file_is_honored_on_standalone_nubx() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let nubx = dir.join("nubx");
-    std::os::unix::fs::symlink(nub_binary(), &nubx).expect("symlink nub -> nubx");
+    std::os::unix::fs::symlink(scratch::nub_binary(), &nubx).expect("symlink nub -> nubx");
     std::fs::write(dir.join("package.json"), r#"{"name":"nubx-noenvfile"}"#).unwrap();
     std::fs::write(dir.join(".env"), "SECRET=from-dotenv\n").unwrap();
 
@@ -9167,10 +9089,9 @@ fn no_env_file_is_honored_on_standalone_nubx() {
         "#!/usr/bin/env node\nconsole.log('SECRET=[' + (process.env.SECRET ?? '') + ']');\n",
     );
 
-    let out = Command::new(&nubx)
+    let out = scratch::command(&nubx)
         .args(["--no-env-file", "showenv"])
         .current_dir(&dir)
-        .env("XDG_CACHE_HOME", dir.join("cache"))
         .output()
         .expect("failed to spawn nubx");
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -9330,7 +9251,7 @@ fn watch_env_guard_fails_closed_on_malformed_state() {
         process.stdout.write(JSON.stringify({ code: error.code, visible, markerPresent: Object.hasOwn(process.env, '__NUB_WATCH_ENV_GUARD') }));
       }
     "#;
-    let mut cmd = Command::new(target_node_path());
+    let mut cmd = scratch::command(target_node_path());
     cmd.args(["-e", script]).arg(guard);
     remove_ambient_watch_control_vars(&mut cmd);
     cmd.env("__NUB_WATCH_ENV_GUARD", "{not-json")
@@ -9365,7 +9286,7 @@ fn watch_env_guard_missing_main_state_clears_denied_and_aborts() {
         process.stdout.write(JSON.stringify({ code: error.code, visible, markerPresent: Object.hasOwn(process.env, '__NUB_WATCH_ENV_GUARD') }));
       }
     "#;
-    let mut cmd = Command::new(target_node_path());
+    let mut cmd = scratch::command(target_node_path());
     cmd.args(["-e", script]).arg(guard);
     remove_ambient_watch_control_vars(&mut cmd);
     cmd.env("NODE_OPTIONS", "--no-warnings")
@@ -9411,7 +9332,7 @@ fn watch_env_guard_non_main_reentry_preserves_sanitized_ambient() {
       worker.once('message', (value) => process.stdout.write(JSON.stringify(value)));
       worker.once('error', (error) => { throw error; });
     "#;
-    let mut cmd = Command::new(target_node_path());
+    let mut cmd = scratch::command(target_node_path());
     cmd.args(["-e", script]).arg(&worker).arg(&guard);
     remove_ambient_watch_control_vars(&mut cmd);
     cmd.env("NODE_OPTIONS", "--no-warnings")
@@ -9498,7 +9419,7 @@ fn watch_env_guard_compat_loader_worker_preserves_ambient() {
         "ambientKeys": nub_core::workspace::env::denied_env_file_keys(),
         "nodeOptions": ambient_node_options,
     });
-    let mut cmd = Command::new(target_node_path());
+    let mut cmd = scratch::command(target_node_path());
     cmd.args(["--import", "./bootstrap.mjs", "entry.cjs"])
         .current_dir(&dir);
     remove_ambient_watch_control_vars(&mut cmd);
@@ -9574,10 +9495,9 @@ fn watch_filters_late_runtime_control_env_keys_but_reloads_ordinary_vars() {
     .unwrap();
 
     let stderr_file = std::fs::File::create(&stderr).unwrap();
-    let mut cmd = Command::new(nub_binary());
+    let mut cmd = scratch::nub();
     cmd.args(["--watch", "probe.cjs"])
         .current_dir(&dir)
-        .env("XDG_CACHE_HOME", dir.join("cache"))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::from(stderr_file));
@@ -9654,10 +9574,9 @@ fn watch_reloads_explicit_env_file_across_restarts() {
     .unwrap();
 
     let stderr_file = std::fs::File::create(&stderr).unwrap();
-    let mut cmd = Command::new(nub_binary());
+    let mut cmd = scratch::nub();
     cmd.args(["--env-file=custom.env", "--watch", "probe.cjs"])
         .current_dir(&dir)
-        .env("XDG_CACHE_HOME", dir.join("cache"))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::from(stderr_file));
@@ -9727,7 +9646,7 @@ fn watch_delivers_values_node_misparses_and_keeps_the_rest_live() {
     .unwrap();
 
     let stderr_file = std::fs::File::create(&stderr).unwrap();
-    let mut cmd = Command::new(nub_binary());
+    let mut cmd = scratch::nub();
     cmd.args([
         "--env-file=a.env",
         "--env-file=b.env",
@@ -9735,7 +9654,6 @@ fn watch_delivers_values_node_misparses_and_keeps_the_rest_live() {
         "probe.cjs",
     ])
     .current_dir(&dir)
-    .env("XDG_CACHE_HOME", dir.join("cache"))
     .stdin(std::process::Stdio::null())
     .stdout(std::process::Stdio::null())
     .stderr(std::process::Stdio::from(stderr_file));
@@ -9831,10 +9749,9 @@ fn watch_preserves_ambient_runtime_control_env_values() {
     let node_options = "--require=./user-preload.cjs".to_string();
 
     let stderr_file = std::fs::File::create(&stderr).unwrap();
-    let mut cmd = Command::new(nub_binary());
+    let mut cmd = scratch::nub();
     cmd.args(["--watch", "probe.cjs"])
         .current_dir(&dir)
-        .env("XDG_CACHE_HOME", dir.join("cache"))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::from(stderr_file));
@@ -9901,10 +9818,9 @@ fn watch_loads_auto_env_file_from_ancestor_project_root() {
     .unwrap();
 
     let stderr_file = std::fs::File::create(&stderr).unwrap();
-    let mut cmd = Command::new(nub_binary());
+    let mut cmd = scratch::nub();
     cmd.args(["--watch", "probe.cjs"])
         .current_dir(&member)
-        .env("XDG_CACHE_HOME", root.join("cache"))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::from(stderr_file));
@@ -9951,17 +9867,15 @@ fn watch_delivers_auto_env_values_on_every_supported_node() {
     .unwrap();
 
     let stderr_file = std::fs::File::create(&stderr).unwrap();
-    let mut cmd = Command::new(nub_binary());
+    let mut cmd = scratch::nub();
     cmd.args(["--watch", "probe.cjs"])
         .current_dir(&dir)
-        .env("XDG_CACHE_HOME", dir.join("cache"))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::from(stderr_file));
     remove_ambient_watch_control_vars(&mut cmd);
-    // The mode selectors decide which `.env.[mode]` slots load; clear both so an
-    // ambient value on the developer's machine cannot change the cascade.
-    cmd.env_remove("APP_ENV").env_remove("NODE_ENV");
+    // It decides which `.env.[mode]` slots load, as `NODE_ENV` does.
+    cmd.env_remove("APP_ENV");
     let mut child = spawn_watch_probe(&mut cmd);
 
     let snapshot_text =
@@ -10002,21 +9916,15 @@ fn watch_drops_dotenv_node_env_but_keeps_the_ambient_one() {
         .unwrap();
 
         let stderr_file = std::fs::File::create(&stderr).unwrap();
-        let mut cmd = Command::new(nub_binary());
+        let mut cmd = scratch::nub();
         cmd.args(["--watch", "probe.cjs"])
             .current_dir(&dir)
-            .env("XDG_CACHE_HOME", dir.join("cache"))
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::from(stderr_file));
         remove_ambient_watch_control_vars(&mut cmd);
         cmd.env_remove("APP_ENV");
-        match ambient {
-            Some(value) => cmd.env("NODE_ENV", value),
-            // `.env.production` never exists here, so clearing this only removes
-            // an inherited value — it does not change which files load.
-            None => cmd.env_remove("NODE_ENV"),
-        };
+        cmd.envs(ambient.map(|value| ("NODE_ENV", value)));
         let mut child = spawn_watch_probe(&mut cmd);
 
         let expected = format!("ok|{}", ambient.unwrap_or("unset"));
@@ -10083,10 +9991,9 @@ fn watch_mixed_case_ambient_key_does_not_unblock_canonical_env_file_key() {
     .unwrap();
 
     let stderr_file = std::fs::File::create(&stderr).unwrap();
-    let mut cmd = Command::new(nub_binary());
+    let mut cmd = scratch::nub();
     cmd.args(["--watch", "probe.cjs"])
         .current_dir(&dir)
-        .env("XDG_CACHE_HOME", dir.join("cache"))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::from(stderr_file));
@@ -10128,10 +10035,8 @@ fn watch_env_guard_rejects_non_utf8_ambient_node_options() {
     std::fs::write(dir.join(".env"), "ORDINARY=one\n").unwrap();
     std::fs::write(dir.join("probe.cjs"), "throw new Error('must not run');\n").unwrap();
 
-    let mut cmd = Command::new(nub_binary());
-    cmd.args(["--watch", "probe.cjs"])
-        .current_dir(&dir)
-        .env("XDG_CACHE_HOME", dir.join("cache"));
+    let mut cmd = scratch::nub();
+    cmd.args(["--watch", "probe.cjs"]).current_dir(&dir);
     remove_ambient_watch_control_vars(&mut cmd);
     cmd.env(
         "NODE_OPTIONS",
@@ -10164,15 +10069,9 @@ fn pm_commands_run_with_a_non_utf8_value_in_the_environment() {
     )
     .unwrap();
     for args in [&["install"][..], &["run", "hi"]] {
-        let output = Command::new(nub_binary())
+        let output = scratch::nub()
             .args(args)
             .current_dir(&project)
-            .env("HOME", dir.join("home"))
-            .env("USERPROFILE", dir.join("home"))
-            .env("XDG_CONFIG_HOME", dir.join("config"))
-            .env("XDG_DATA_HOME", dir.join("data"))
-            .env("XDG_CACHE_HOME", dir.join("cache"))
-            .env("XDG_STATE_HOME", dir.join("state"))
             .env("npm_config_registry", "http://127.0.0.1:1/")
             .env("ENV_BYTES", std::ffi::OsString::from_vec(vec![b'a', 0xff]))
             .output()
@@ -10211,10 +10110,9 @@ fn no_env_file_suppresses_dotenv_under_watch() {
     )
     .unwrap();
 
-    let mut child = Command::new(nub_binary())
+    let mut child = scratch::nub()
         .args(["--watch", "--no-env-file", "probe.js"])
         .current_dir(&dir)
-        .env("XDG_CACHE_HOME", dir.join("cache"))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -10285,7 +10183,7 @@ fn npm_run_threads_node_execpath() {
     // `nub run` still exposes it as the resolved Node binary path (guards the
     // build_script_command wiring, not just the npm_env helper).
     let fixture_path = fixtures_dir().join("env-test");
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .args(["run", "node-execpath"])
         .current_dir(&fixture_path)
         .output()
@@ -10328,9 +10226,8 @@ fn npm_run_threads_node_execpath() {
 fn run_script_env_is_node_scoped_not_process_scoped() {
     let fixture = fixtures_dir().join("env-scope");
     let run = |script: &str, env: &[(&str, &str)]| {
-        let mut cmd = Command::new(nub_binary());
+        let mut cmd = scratch::nub();
         cmd.args(["run", script]).current_dir(&fixture);
-        cmd.env("XDG_CACHE_HOME", unique_test_cache());
         for &(k, v) in env {
             cmd.env(k, v);
         }
@@ -10375,10 +10272,10 @@ fn run_script_env_is_node_scoped_not_process_scoped() {
 /// 2026-05-26: that hits the registry and can block on an install prompt in CI).
 #[test]
 fn exec_missing_bin_suggests_without_fetching() {
-    let tmp = std::env::temp_dir().join(format!("nub-exec-miss-{}", std::process::id()));
+    let tmp = scratch::dir().join("nub-exec-miss");
     std::fs::create_dir_all(&tmp).unwrap();
     std::fs::write(tmp.join("package.json"), r#"{"name":"x"}"#).unwrap();
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .args(["exec", "definitely-not-a-real-bin-xyz"])
         .current_dir(&tmp)
         .output()
@@ -10412,14 +10309,14 @@ fn exec_missing_bin_suggests_without_fetching() {
 /// pnpm/nub context.
 #[test]
 fn exec_missing_bin_honors_declared_pm_without_lockfile() {
-    let tmp = std::env::temp_dir().join(format!("nub-exec-pin-{}", std::process::id()));
+    let tmp = scratch::dir().join("nub-exec-pin");
     std::fs::create_dir_all(&tmp).unwrap();
     std::fs::write(
         tmp.join("package.json"),
         r#"{"name":"x","packageManager":"pnpm@9.0.0"}"#,
     )
     .unwrap();
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .args(["exec", "definitely-not-a-real-bin-xyz"])
         .current_dir(&tmp)
         .output()
@@ -10443,7 +10340,7 @@ fn exec_runs_node_and_non_node_bins() {
     // fixtures are POSIX shebang scripts created at runtime (node_modules is
     // gitignored); the Windows .cmd/.exe path is unit-tested via find_bin and
     // validated on the windows-latest CI leg.
-    let tmp = std::env::temp_dir().join(format!("nub-exec-a40-{}", std::process::id()));
+    let tmp = scratch::dir().join("nub-exec-a40");
     let bin = tmp.join("node_modules").join(".bin");
     std::fs::create_dir_all(&bin).unwrap();
     let write_exec = |name: &str, body: &str| {
@@ -10462,7 +10359,7 @@ fn exec_runs_node_and_non_node_bins() {
         "#!/bin/sh\necho \"exec-sh:$*\"\necho \"opts:$NODE_OPTIONS\"\n",
     );
 
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(["exec", "greet", "a", "b"])
         .current_dir(&tmp)
         .output()
@@ -10479,7 +10376,7 @@ fn exec_runs_node_and_non_node_bins() {
         "node .bin tool runs with args: {stdout}"
     );
 
-    let out2 = Command::new(nub_binary())
+    let out2 = scratch::nub()
         .args(["exec", "shtool", "x", "y"])
         .current_dir(&tmp)
         .output()
@@ -10519,7 +10416,7 @@ fn exec_runs_node_and_non_node_bins() {
 #[test]
 fn exec_bin_reports_role_aware_user_agent() {
     let nub_version = env!("CARGO_PKG_VERSION");
-    let base = std::env::temp_dir().join(format!("nub-exec-ua-{}", std::process::id()));
+    let base = scratch::dir().join("nub-exec-ua");
     let _ = std::fs::remove_dir_all(&base);
 
     // A project dir with a local node .bin and non-node .bin, each printing the
@@ -10553,10 +10450,9 @@ fn exec_bin_reports_role_aware_user_agent() {
         let mut args = vec!["exec"];
         args.extend_from_slice(extra_args);
         args.push(bin);
-        let out = Command::new(nub_binary())
+        let out = scratch::nub()
             .args(&args)
             .current_dir(dir)
-            .env("XDG_CACHE_HOME", unique_test_cache())
             .output()
             .expect("failed to spawn nub exec");
         assert_eq!(
@@ -10608,7 +10504,7 @@ fn exec_bin_reports_role_aware_user_agent() {
 #[test]
 fn env_disabled_under_node_flag() {
     let fixture_path = fixtures_dir().join("env-test");
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .args(["run", "--node", "check-env"])
         .current_dir(&fixture_path)
         .output()
@@ -10625,7 +10521,7 @@ fn env_disabled_under_node_flag() {
 #[test]
 fn pre_post_lifecycle_scripts() {
     let fixture = fixtures_dir().join("env-test");
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .args(["run", "greet"])
         .current_dir(&fixture)
         .output()
@@ -10656,7 +10552,7 @@ fn single_package_run_echoes_command_to_stderr_unless_silent() {
     // previously-inert `--silent` flag suppresses it.
     let fixture = fixtures_dir().join("env-test");
 
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(["run", "greet"])
         .current_dir(&fixture)
         .output()
@@ -10674,7 +10570,7 @@ fn single_package_run_echoes_command_to_stderr_unless_silent() {
     );
 
     // --silent (global flag) suppresses the echo; the script still runs.
-    let out_silent = Command::new(nub_binary())
+    let out_silent = scratch::nub()
         .args(["--silent", "run", "greet"])
         .current_dir(&fixture)
         .output()
@@ -10697,7 +10593,7 @@ fn single_package_run_echoes_command_to_stderr_unless_silent() {
         (&["--silent=false", "-s=true"], true),
         (&["--reporter=silent"], true),
     ] {
-        let out = Command::new(nub_binary())
+        let out = scratch::nub()
             .args(switches)
             .args(["run", "greet"])
             .current_dir(&fixture)
@@ -10717,7 +10613,7 @@ fn single_package_run_echoes_command_to_stderr_unless_silent() {
     // single-quote escaping and the echoed output are identical cross-platform.
     // The post-target `--` is forwarded verbatim (Option A) — byte-identical to
     // `pnpm 10 run greet -- "brave new world"`.
-    let out_args = Command::new(nub_binary())
+    let out_args = scratch::nub()
         .args(["run", "greet", "--", "brave new world"])
         .current_dir(&fixture)
         .output()
@@ -10764,7 +10660,7 @@ fn exec_forwards_flags_to_bin_not_nub() {
     // as its own flag (which printed nub's version and never ran the bin). The
     // three-position rule — regression for the pre-parse flag-stealing.
     let fixture = fixtures_dir().join("exec-args");
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .args(["exec", "argecho", "--version", "--help", "foo"])
         .current_dir(&fixture)
         .output()
@@ -10787,7 +10683,7 @@ fn bareword_local_or_common_script_leads_with_the_run_hint() {
     let fixture = fixtures_dir().join("env-test"); // defines a `greet` script
 
     // (a) an actual script in package.json → targeted hint, never auto-run.
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .arg("greet")
         .current_dir(&fixture)
         .output()
@@ -10804,7 +10700,7 @@ fn bareword_local_or_common_script_leads_with_the_run_hint() {
     );
 
     // (b) a conventional script name not defined here → still the targeted hint.
-    let out_dev = Command::new(nub_binary())
+    let out_dev = scratch::nub()
         .arg("dev")
         .current_dir(&fixture)
         .output()
@@ -10821,7 +10717,7 @@ fn bareword_local_or_common_script_leads_with_the_run_hint() {
 #[test]
 fn script_args_preserve_npm_quoting() {
     let fixture = fixtures_dir().join("script-args");
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .args(["run", "echoargs", "hello world", "$HOME", "a;b"])
         .current_dir(&fixture)
         .output()
@@ -10850,7 +10746,7 @@ fn script_args_preserve_npm_quoting() {
 
 #[test]
 fn eval_passthrough() {
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .args(["-e", "console.log(42)"])
         .output()
         .expect("failed to spawn nub");
@@ -10861,7 +10757,7 @@ fn eval_passthrough() {
 
 #[test]
 fn print_passthrough() {
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .args(["-p", "1+1"])
         .output()
         .expect("failed to spawn nub");
@@ -10874,7 +10770,7 @@ fn print_passthrough() {
 fn eval_without_argument_errors_like_node() {
     // `-e`/`--eval` with no code argument must error and exit non-zero (Node:
     // "<prog>: -e requires an argument", exit 9) — not show help and exit 0.
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .arg("-e")
         .stdin(std::process::Stdio::null())
         .output()
@@ -10907,7 +10803,7 @@ fn eval_preserves_node_eval_identity() {
         stackHasEval: new Error().stack.includes('[eval]'),\
         stackHasTmp: /\\.tmp|\\.ts:/.test(new Error().stack)\
     }))";
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .args(["-e", probe])
         .output()
         .expect("failed to spawn nub");
@@ -10944,7 +10840,7 @@ fn eval_module_input_type_does_not_crash() {
     // available, prints a `file://…/[eval…]` URL) — NOT throw
     // ERR_INPUT_TYPE_NOT_ALLOWED. (Regression: the tempfile path made Node see a
     // real file, which can't carry --input-type, so it hard-errored.)
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .args(["--input-type=module", "-e", "console.log(import.meta.url)"])
         .output()
         .expect("failed to spawn nub");
@@ -10961,7 +10857,7 @@ fn eval_module_input_type_does_not_crash() {
 fn print_without_argument_reads_stdin_like_node() {
     // `-p`/`--print` with no code reads the program from stdin (Node behavior).
     // Empty stdin evaluates to `undefined` and exits 0 — not help, not an error.
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .arg("-p")
         .stdin(std::process::Stdio::null())
         .output()
@@ -10985,7 +10881,7 @@ fn piped_stdin_without_a_script_arg_executes_like_node() {
     // The implicit `-` reuses the explicit `nub -` stdin path. (Cargo's test
     // harness already runs us with a non-TTY stdin, so the pipe is genuine.)
     use std::io::Write as _;
-    let mut child = Command::new(nub_binary())
+    let mut child = scratch::nub()
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -11009,7 +10905,7 @@ fn piped_stdin_without_a_script_arg_executes_like_node() {
 #[test]
 fn lifecycle_hooks() {
     let fixture = fixtures_dir().join("lifecycle");
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .args(["run", "greet"])
         .current_dir(&fixture)
         .output()
@@ -11031,7 +10927,7 @@ fn run_without_script_lists_available_scripts() {
     // `nub test`/`nub start`; the explicit no-arg `run` verb legitimately
     // mirrors pnpm so CI that branches on `pnpm run`'s exit code matches.
     let fixture = fixtures_dir().join("lifecycle");
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .arg("run")
         .current_dir(&fixture)
         .output()
@@ -11056,13 +10952,13 @@ fn run_without_script_lists_available_scripts() {
 fn run_without_script_in_scriptless_package_exits_zero() {
     // No scripts at all: `nub run` prints pnpm's exact "There are no scripts
     // specified." message and exits 0 (D3 / pnpm parity).
-    let tmp = tempfile::tempdir().expect("tempdir");
+    let tmp = tempfile::tempdir_in(scratch::dir()).expect("tempdir");
     std::fs::write(
         tmp.path().join("package.json"),
         r#"{"name":"scriptless","version":"1.0.0"}"#,
     )
     .expect("write package.json");
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .arg("run")
         .current_dir(tmp.path())
         .output()
@@ -11084,7 +10980,7 @@ fn subcommand_help_prints_help() {
         vec!["run", "-h"],
         vec!["help", "run"],
     ] {
-        let output = Command::new(nub_binary())
+        let output = scratch::nub()
             .args(&args)
             .output()
             .expect("failed to spawn nub");
@@ -11112,7 +11008,7 @@ fn engine_verb_help_routes_consistently() {
         vec!["add", "-h"],
         vec!["add", "--help"],
     ] {
-        let output = Command::new(nub_binary())
+        let output = scratch::nub()
             .args(&args)
             .current_dir(&dir)
             .output()
@@ -11147,7 +11043,7 @@ fn nubx_basic() {
     // nubx is argv0 dispatch — the binary is the same, just invoked as "nubx"
     // We can't easily test argv0 dispatch from cargo test, so test via
     // `nub exec` which is the same code path.
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .args(["exec", "hello"])
         .current_dir(&fixture)
         .output()
@@ -11167,13 +11063,13 @@ fn nubx_basic() {
 #[test]
 fn unreadable_package_json_surfaces_coded_permission_error() {
     use std::os::unix::fs::PermissionsExt as _;
-    let dir = std::env::temp_dir().join(format!("nub-eacces-{}", std::process::id()));
+    let dir = scratch::dir().join("nub-eacces");
     std::fs::create_dir_all(&dir).unwrap();
     let pkg = dir.join("package.json");
     std::fs::write(&pkg, r#"{"scripts":{"build":"echo hi"}}"#).unwrap();
     std::fs::set_permissions(&pkg, std::fs::Permissions::from_mode(0o000)).unwrap();
 
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .args(["run", "build"])
         .current_dir(&dir)
         .output()
@@ -11198,9 +11094,9 @@ fn unreadable_package_json_surfaces_coded_permission_error() {
 /// install dispatch on the missing-manifest case.)
 #[test]
 fn run_missing_manifest_carries_branded_code() {
-    let dir = std::env::temp_dir().join(format!("nub-run-nomanifest-{}", std::process::id()));
+    let dir = scratch::dir().join("nub-run-nomanifest");
     std::fs::create_dir_all(&dir).unwrap();
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .args(["run", "build"])
         .current_dir(&dir)
         .output()
@@ -11220,15 +11116,14 @@ fn run_missing_manifest_carries_branded_code() {
 /// auto-provision path fires.
 #[test]
 fn provision_failure_carries_branded_code() {
-    let dir = std::env::temp_dir().join(format!("nub-provfail-{}", std::process::id()));
+    let dir = scratch::dir().join("nub-provfail");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join(".node-version"), "99.0.0\n").unwrap();
     std::fs::write(dir.join("app.js"), "console.log('x')\n").unwrap();
 
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .arg(dir.join("app.js"))
         .current_dir(&dir)
-        .env("XDG_CACHE_HOME", &dir) // hermetic store; force the download attempt
         .output()
         .expect("spawn nub <file>");
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -11257,7 +11152,7 @@ fn nubx_help_and_version_do_not_error_on_missing_bin() {
     // test runs threads in one process.
     use std::sync::atomic::{AtomicU64, Ordering};
     static NUBX_N: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = scratch::dir().join(format!(
         "nub-nubx-meta-{}-{}",
         std::process::id(),
         NUBX_N.fetch_add(1, Ordering::Relaxed)
@@ -11265,12 +11160,12 @@ fn nubx_help_and_version_do_not_error_on_missing_bin() {
     std::fs::create_dir_all(&dir).unwrap();
     let nubx = dir.join(if cfg!(windows) { "nubx.exe" } else { "nubx" });
     #[cfg(unix)]
-    std::os::unix::fs::symlink(nub_binary(), &nubx).expect("symlink nub → nubx");
+    std::os::unix::fs::symlink(scratch::nub_binary(), &nubx).expect("symlink nub → nubx");
     #[cfg(windows)]
-    std::fs::copy(nub_binary(), &nubx).expect("copy nub → nubx");
+    std::fs::copy(scratch::nub_binary(), &nubx).expect("copy nub → nubx");
 
     for flag in ["-h", "--help"] {
-        let help = Command::new(&nubx)
+        let help = scratch::command(&nubx)
             .arg(flag)
             .output()
             .expect("spawn nubx help");
@@ -11310,7 +11205,7 @@ fn nubx_help_and_version_do_not_error_on_missing_bin() {
         );
     }
 
-    let ver = Command::new(&nubx)
+    let ver = scratch::command(&nubx)
         .arg("--version")
         .output()
         .expect("spawn nubx --version");
@@ -11324,7 +11219,7 @@ fn nubx_help_and_version_do_not_error_on_missing_bin() {
 
     // A leading flag that ISN'T a meta-flag still reaches the missing-bin error
     // (e.g. `nubx --node` with no bin) — the fix must not swallow that.
-    let bare = Command::new(&nubx)
+    let bare = scratch::command(&nubx)
         .arg("--node")
         .output()
         .expect("spawn nubx --node");
@@ -11351,7 +11246,7 @@ fn nubx_help_and_version_do_not_error_on_missing_bin() {
 fn nubx_alias() -> (PathBuf, PathBuf) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = scratch::dir().join(format!(
         "nub-nubx-uni-{}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
@@ -11359,9 +11254,9 @@ fn nubx_alias() -> (PathBuf, PathBuf) {
     std::fs::create_dir_all(&dir).unwrap();
     let nubx = dir.join(if cfg!(windows) { "nubx.exe" } else { "nubx" });
     #[cfg(unix)]
-    std::os::unix::fs::symlink(nub_binary(), &nubx).expect("symlink nub → nubx");
+    std::os::unix::fs::symlink(scratch::nub_binary(), &nubx).expect("symlink nub → nubx");
     #[cfg(windows)]
-    std::fs::copy(nub_binary(), &nubx).expect("copy nub → nubx");
+    std::fs::copy(scratch::nub_binary(), &nubx).expect("copy nub → nubx");
     (nubx, dir)
 }
 
@@ -11373,11 +11268,10 @@ fn nubx_registry_fallthrough_fails_closed_without_tty() {
     let (nubx, dir) = nubx_alias();
     let project = dir.join("proj");
     std::fs::create_dir_all(&project).unwrap();
-    let out = Command::new(&nubx)
+    let out = scratch::command(&nubx)
         .arg("definitely-not-installed-xyzzy")
         .current_dir(&project)
         .env_remove("CI") // force the non-TTY branch, not the CI branch
-        .env("XDG_CACHE_HOME", dir.join("xdg-cache")) // isolate the consent ledger
         .output()
         .expect("spawn nubx");
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -11395,11 +11289,10 @@ fn nubx_registry_fallthrough_fails_closed_without_tty() {
 #[test]
 fn nubx_registry_fallthrough_fails_closed_in_ci() {
     let (nubx, dir) = nubx_alias();
-    let out = Command::new(&nubx)
+    let out = scratch::command(&nubx)
         .arg("definitely-not-installed-xyzzy")
         .current_dir(&dir)
         .env("CI", "1")
-        .env("XDG_CACHE_HOME", dir.join("xdg-cache")) // isolate the consent ledger
         .output()
         .expect("spawn nubx");
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -11423,19 +11316,18 @@ fn nubx_registry_fallthrough_fails_closed_in_ci() {
 fn nubx_preseeded_consent_still_fails_closed_in_ci() {
     let (nubx, dir) = nubx_alias();
     // Seed an immortal (pinned) consent for the spec, as a shared/restored cache
-    // would carry it. The ledger lives at <XDG_CACHE_HOME>/nub/dlx/consent.json.
-    let ledger_dir = dir.join("xdg-cache/nub/dlx");
+    // would carry it.
+    let ledger_dir = scratch::home().join(".cache/nub/dlx");
     std::fs::create_dir_all(&ledger_dir).unwrap();
     std::fs::write(
         ledger_dir.join("consent.json"),
         r#"{"preseeded-tool-zzz":{"specs":["preseeded-tool-zzz"],"recorded_at":9999999999,"pinned":true}}"#,
     )
     .unwrap();
-    let out = Command::new(&nubx)
+    let out = scratch::command(&nubx)
         .arg("preseeded-tool-zzz")
         .current_dir(&dir)
         .env("CI", "1")
-        .env("XDG_CACHE_HOME", dir.join("xdg-cache"))
         .output()
         .expect("spawn nubx");
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -11458,11 +11350,10 @@ fn nubx_preseeded_consent_still_fails_closed_in_ci() {
 #[test]
 fn nubx_yes_flag_bypasses_the_consent_gate() {
     let (nubx, dir) = nubx_alias();
-    let out = Command::new(&nubx)
+    let out = scratch::command(&nubx)
         .args(["-y", "definitely-not-installed-xyzzy"])
         .current_dir(&dir)
         .env("CI", "1") // even in CI, -y proceeds
-        .env("XDG_CACHE_HOME", dir.join("xdg-cache")) // isolate the consent ledger
         .env("npm_config_registry", "http://127.0.0.1:1/")
         .env("npm_config_fetch_retries", "0") // dead port: fail fast, no backoff
         .output()
@@ -11474,9 +11365,8 @@ fn nubx_yes_flag_bypasses_the_consent_gate() {
         "-y must bypass the gate (no refusal message): {stderr}"
     );
     // A FAILED fetch must NOT record consent — otherwise a one-time `y` on a
-    // not-yet-published spec becomes a standing silent run-grant. The ledger
-    // (under the isolated XDG_CACHE_HOME) must hold no entry for the dead spec.
-    let ledger = dir.join("xdg-cache/nub/dlx/consent.json");
+    // not-yet-published spec becomes a standing silent run-grant.
+    let ledger = scratch::home().join(".cache/nub/dlx/consent.json");
     let recorded = std::fs::read_to_string(&ledger).unwrap_or_default();
     assert!(
         !recorded.contains("definitely-not-installed-xyzzy"),
@@ -11492,13 +11382,12 @@ fn nubx_yes_flag_bypasses_the_consent_gate() {
 /// verb, not argv0 dispatch.)
 #[test]
 fn nub_dlx_is_not_consent_gated() {
-    let dir = std::env::temp_dir().join(format!("nub-dlx-ungated-{}", std::process::id()));
+    let dir = scratch::dir().join("nub-dlx-ungated");
     std::fs::create_dir_all(&dir).unwrap();
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(["dlx", "definitely-not-installed-xyzzy"])
         .current_dir(&dir)
         .env("CI", "1")
-        .env("XDG_CACHE_HOME", dir.join("xdg-cache"))
         .env("npm_config_registry", "http://127.0.0.1:1/")
         .env("npm_config_fetch_retries", "0") // dead port: fail fast, no backoff
         .output()
@@ -11524,7 +11413,7 @@ fn nubx_ignores_local_files_and_scripts() {
     )
     .unwrap();
     std::fs::write(dir.join("greet"), "console.log('FROM-FILE')\n").unwrap();
-    let out = Command::new(&nubx)
+    let out = scratch::command(&nubx)
         .arg("greet")
         .current_dir(&dir)
         .env("CI", "1")
@@ -11551,7 +11440,7 @@ fn nubx_ignores_local_files_and_scripts() {
 #[test]
 fn workspace_bail_on_failure() {
     let fixture = fixtures_dir().join("monorepo-fail");
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .args(["run", "-r", "build"])
         .current_dir(&fixture)
         .output()
@@ -11571,7 +11460,7 @@ fn workspace_bail_on_failure() {
 #[test]
 fn exit_code_forwarding() {
     let fixture = fixtures_dir().join("lifecycle");
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .args(["run", "fail42"])
         .current_dir(&fixture)
         .output()
@@ -11587,7 +11476,7 @@ fn exit_code_forwarding() {
 #[test]
 fn workspace_reverse_order() {
     let fixture = fixtures_dir().join("monorepo-deps");
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .args(["run", "-r", "--reverse", "build"])
         .current_dir(&fixture)
         .output()
@@ -11624,19 +11513,11 @@ fn transpile_cache_writes_atomically() {
     // (a leftover would mean a write that didn't atomically rename into place).
     // Full atomicity under concurrency is a race not forced here; this locks the
     // rename path deterministically — entry present, no temp residue.
-    let cache = std::env::temp_dir().join(format!("nub-a11-cache-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&cache);
-    std::fs::create_dir_all(&cache).unwrap();
-
-    let (stdout, stderr, code) = run_nub_with_env(
-        "vanilla-ts",
-        "main.ts",
-        &[("XDG_CACHE_HOME", cache.to_str().unwrap())],
-    );
+    let (stdout, stderr, code) = run_nub("vanilla-ts", "main.ts");
     assert_eq!(code, 0, "stderr: {stderr}");
     assert!(stdout.contains("OK"), "fixture should run: {stdout}");
 
-    let transpile_dir = cache.join("nub").join("transpile");
+    let transpile_dir = scratch::home().join(".cache/nub/transpile");
     let (mut entries, mut tmp_files) = (0usize, 0usize);
     for entry in std::fs::read_dir(&transpile_dir).expect("transpile cache dir should exist") {
         let name = entry.unwrap().file_name().to_string_lossy().to_string();
@@ -11646,7 +11527,6 @@ fn transpile_cache_writes_atomically() {
             entries += 1;
         }
     }
-    let _ = std::fs::remove_dir_all(&cache);
 
     assert!(
         entries >= 1,
@@ -11665,17 +11545,12 @@ fn corrupt_cache_entry_self_heals() {
     // the user's source and never recovers. Each entry carries an integrity
     // prefix (sha256(body)[..16]); cacheGet treats a mismatch as a miss and
     // re-transpiles + overwrites, so the entry self-heals.
-    let cache = std::env::temp_dir().join(format!("nub-cache-heal-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&cache);
-    std::fs::create_dir_all(&cache).unwrap();
-    let env = [("XDG_CACHE_HOME", cache.to_str().unwrap())];
-
-    let (stdout, stderr, code) = run_nub_with_env("vanilla-ts", "main.ts", &env);
+    let (stdout, stderr, code) = run_nub("vanilla-ts", "main.ts");
     assert_eq!(code, 0, "first run: {stderr}");
     assert!(stdout.contains("OK"), "fixture should run: {stdout}");
 
     // Corrupt every transpile entry with garbage that has no valid integrity prefix.
-    let transpile_dir = cache.join("nub").join("transpile");
+    let transpile_dir = scratch::home().join(".cache/nub/transpile");
     let mut corrupted = 0usize;
     for entry in std::fs::read_dir(&transpile_dir).expect("transpile cache dir") {
         let path = entry.unwrap().path();
@@ -11688,8 +11563,7 @@ fn corrupt_cache_entry_self_heals() {
     assert!(corrupted >= 1, "expected at least one entry to corrupt");
 
     // Re-run: must re-transpile and produce correct output, NOT crash on the garbage.
-    let (stdout2, stderr2, code2) = run_nub_with_env("vanilla-ts", "main.ts", &env);
-    let _ = std::fs::remove_dir_all(&cache);
+    let (stdout2, stderr2, code2) = run_nub("vanilla-ts", "main.ts");
     assert_eq!(
         code2, 0,
         "corrupt entry must self-heal (re-transpile), not crash: {stderr2}\n{stdout2}"
@@ -11706,11 +11580,11 @@ fn env_file_flag_reaches_child_and_shell_wins() {
     // process-env mutation / no unsafe set_var). Verifies the var reaches the
     // child, and that shell env still wins over --env-file.
     let fixture = fixtures_dir().join("env-file-flag");
-    let env_file = std::env::temp_dir().join(format!("nub-a19-{}.env", std::process::id()));
+    let env_file = scratch::dir().join("nub-a19.env");
     std::fs::write(&env_file, "A19=from_flag\n").unwrap();
 
     // (a) the var reaches the spawned child
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .arg(format!("--env-file={}", env_file.display()))
         .arg(fixture.join("print.ts"))
         .current_dir(&fixture)
@@ -11729,7 +11603,7 @@ fn env_file_flag_reaches_child_and_shell_wins() {
     );
 
     // (b) shell env wins over --env-file (same key set in both)
-    let out2 = Command::new(nub_binary())
+    let out2 = scratch::nub()
         .arg(format!("--env-file={}", env_file.display()))
         .arg(fixture.join("print.ts"))
         .current_dir(&fixture)
@@ -11763,12 +11637,11 @@ fn multiple_env_file_flags_load_all_last_wins() {
     .unwrap();
 
     let run = |first: &str, second: &str| {
-        let out = Command::new(nub_binary())
+        let out = scratch::nub()
             .arg(format!("--env-file={first}"))
             .arg(format!("--env-file={second}"))
             .arg("print.mjs")
             .current_dir(&dir)
-            .env("XDG_CACHE_HOME", unique_test_cache())
             .env_remove("KEY")
             .output()
             .expect("failed to spawn nub");
@@ -11818,15 +11691,11 @@ fn dotenv_node_env_stripped_and_app_env_selects_env_file() {
     .unwrap();
 
     let run = |node_env: Option<&str>, app_env: Option<&str>| {
-        let mut cmd = Command::new(nub_binary());
+        let mut cmd = scratch::nub();
         cmd.arg(proj.join("print.mjs").to_str().unwrap())
             .current_dir(&proj)
-            .env("XDG_CACHE_HOME", unique_test_cache())
             .env_remove("APP_ENV");
-        match node_env {
-            Some(v) => cmd.env("NODE_ENV", v),
-            None => cmd.env_remove("NODE_ENV"),
-        };
+        cmd.envs(node_env.map(|v| ("NODE_ENV", v)));
         if let Some(v) = app_env {
             cmd.env("APP_ENV", v);
         }
@@ -11916,10 +11785,9 @@ fn env_file_if_exists_skips_absent_file_and_loads_present_one() {
     let fixture = fixtures_dir().join("env-file-flag");
 
     // (a) absent file → no error, run succeeds, the var stays unset.
-    let missing =
-        std::env::temp_dir().join(format!("nub-ifexists-missing-{}.env", std::process::id()));
+    let missing = scratch::dir().join("nub-ifexists-missing.env");
     let _ = std::fs::remove_file(&missing); // ensure it does not exist
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .arg(format!("--env-file-if-exists={}", missing.display()))
         .arg(fixture.join("print.ts"))
         .current_dir(&fixture)
@@ -11942,10 +11810,9 @@ fn env_file_if_exists_skips_absent_file_and_loads_present_one() {
     );
 
     // (b) present file → loads and reaches the child, exactly like --env-file.
-    let present =
-        std::env::temp_dir().join(format!("nub-ifexists-present-{}.env", std::process::id()));
+    let present = scratch::dir().join("nub-ifexists-present.env");
     std::fs::write(&present, "A19=from_ifexists\n").unwrap();
-    let out2 = Command::new(nub_binary())
+    let out2 = scratch::nub()
         .arg(format!("--env-file-if-exists={}", present.display()))
         .arg(fixture.join("print.ts"))
         .current_dir(&fixture)
@@ -11974,11 +11841,10 @@ fn an_env_file_that_cannot_be_read_stops_every_command() {
     .unwrap();
     std::fs::write(dir.join("app.js"), "console.log('ran');\n").unwrap();
     let nub = |args: &[&str]| {
-        let mut command = Command::new(nub_binary());
+        let mut command = scratch::nub();
         command
             .args(args)
             .current_dir(&dir)
-            .env("XDG_CACHE_HOME", dir.join("cache"))
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
@@ -12043,13 +11909,12 @@ fn an_env_file_can_be_a_pipe() {
     std::fs::write(dir.join("package.json"), "{}\n").unwrap();
     let app = "console.log(process.env.FROM_PIPE);\n";
     std::fs::write(dir.join("app.js"), app).unwrap();
-    let nub = nub_binary();
+    let nub = scratch::nub_binary();
     let nub = nub.display();
     let line = format!("echo FROM_PIPE=piped | '{nub}' --env-file=/dev/stdin app.js");
-    let out = Command::new("sh")
+    let out = scratch::command("sh")
         .args(["-c", &line])
         .current_dir(&dir)
-        .env("XDG_CACHE_HOME", dir.join("cache"))
         .output()
         .expect("failed to spawn sh");
     let _ = std::fs::remove_dir_all(&dir);
@@ -12114,7 +11979,7 @@ fn data_url_with_extension_shaped_tail_imports() {
 // Helper: spawn `nub run <args...>` in a fixture and return (stdout, stderr, code).
 fn run_in(fixture: &str, args: &[&str]) -> (String, String, i32) {
     let dir = fixtures_dir().join(fixture);
-    let mut cmd = Command::new(nub_binary());
+    let mut cmd = scratch::nub();
     cmd.arg("run").args(args).current_dir(&dir);
     let out = cmd.output().expect("failed to spawn nub run");
     (
@@ -12308,7 +12173,7 @@ fn run_aggregate_output_blocks_do_not_tear_under_concurrency() {
 #[cfg(unix)]
 #[test]
 fn run_script_shell_invokes_the_named_shell() {
-    let dir = std::env::temp_dir().join(format!("nub-script-shell-{}", std::process::id()));
+    let dir = scratch::dir().join("nub-script-shell");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
@@ -12323,7 +12188,7 @@ fn run_script_shell_invokes_the_named_shell() {
     );
 
     // With --script-shell <fake>: the marker appears AND the body still runs.
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(["run", "--script-shell", fake.to_str().unwrap(), "build"])
         .current_dir(&dir)
         .output()
@@ -12345,7 +12210,7 @@ fn run_script_shell_invokes_the_named_shell() {
     );
 
     // Without --script-shell: the default shell runs the body — no fake-shell marker.
-    let out2 = Command::new(nub_binary())
+    let out2 = scratch::nub()
         .args(["run", "build"])
         .current_dir(&dir)
         .output()
@@ -12373,7 +12238,7 @@ fn run_script_shell_invokes_the_named_shell() {
 #[cfg(unix)]
 #[test]
 fn run_prefers_local_node_modules_bin_over_system_path() {
-    let dir = std::env::temp_dir().join(format!("nub-bin-shadow-{}", std::process::id()));
+    let dir = scratch::dir().join("nub-bin-shadow");
     let _ = std::fs::remove_dir_all(&dir);
     let local_bin = dir.join("node_modules").join(".bin");
     let sys_bin = dir.join("sys");
@@ -12396,7 +12261,7 @@ fn run_prefers_local_node_modules_bin_over_system_path() {
         sys_bin.display(),
         std::env::var("PATH").unwrap_or_default()
     );
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(["run", "go"])
         .current_dir(&dir)
         .env("PATH", path)
@@ -12426,7 +12291,7 @@ fn run_prefers_local_node_modules_bin_over_system_path() {
 #[cfg(unix)]
 #[test]
 fn run_points_node_env_at_an_augmenting_shim() {
-    let dir = std::env::temp_dir().join(format!("nub-node-env-{}", std::process::id()));
+    let dir = scratch::dir().join("nub-node-env");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     // An enum is non-erasable: plain `node enum.ts` (strip-only) errors; nub transforms it.
@@ -12442,7 +12307,7 @@ fn run_points_node_env_at_an_augmenting_shim() {
     .unwrap();
 
     // 1. $NODE is set (was empty before this fix).
-    let show = Command::new(nub_binary())
+    let show = scratch::nub()
         .args(["run", "-s", "show"])
         .current_dir(&dir)
         .output()
@@ -12455,7 +12320,7 @@ fn run_points_node_env_at_an_augmenting_shim() {
 
     // 2. `$NODE enum.ts` transpiles — proves $NODE re-enters nub, not a raw Node
     //    (which would reject the enum in strip-only mode).
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(["run", "-s", "run-ts"])
         .current_dir(&dir)
         .output()
@@ -12482,7 +12347,7 @@ fn run_points_node_env_at_an_augmenting_shim() {
 #[cfg(unix)]
 #[test]
 fn node_argv0_initializes_one_project_config_snapshot() {
-    let dir = std::env::temp_dir().join(format!("nub-node-config-snapshot-{}", std::process::id()));
+    let dir = scratch::dir().join("nub-node-config-snapshot");
     let _ = std::fs::remove_dir_all(&dir);
     let proj = dir.join("proj");
     let shim_dir = dir.join("nub-node-shim-test");
@@ -12490,13 +12355,12 @@ fn node_argv0_initializes_one_project_config_snapshot() {
     std::fs::create_dir_all(&shim_dir).unwrap();
     std::fs::write(proj.join("nub.jsonc"), r#"{ "conditions": [] }"#).unwrap();
     let node_shim = shim_dir.join("node");
-    std::os::unix::fs::symlink(nub_binary(), &node_shim).expect("symlink nub to node");
+    std::os::unix::fs::symlink(scratch::nub_binary(), &node_shim).expect("symlink nub to node");
     let log = dir.join("snapshot.log");
 
-    let output = Command::new(&node_shim)
+    let output = scratch::command(&node_shim)
         .arg("--version")
         .current_dir(&proj)
-        .env("XDG_CACHE_HOME", unique_test_cache())
         .env("__NUB_TEST_CONFIG_SNAPSHOT_LOG", &log)
         .output()
         .expect("spawn node argv0 route");
@@ -12521,10 +12385,8 @@ fn node_argv0_initializes_one_project_config_snapshot() {
         .strip_prefix("cwd=")
         .and_then(|rest| rest.strip_suffix(" project=loaded"))
         .unwrap_or_else(|| panic!("unexpected snapshot log line: {}", lines[0]));
-    // Compare resolved directories, not path spellings: `std::env::temp_dir()`
-    // hands the child `/var/...` while `canonicalize` returns the `/private/var`
-    // target. Both name the same directory, and WHICH directory the snapshot
-    // resolved from is the contract under test.
+    // Compare resolved directories, not path spellings, which Windows can have two of
+    // (`RUNNER~1`): WHICH directory the snapshot resolved from is the contract under test.
     assert_eq!(
         Path::new(logged).canonicalize().expect("logged cwd exists"),
         proj.canonicalize().expect("project dir exists"),
@@ -12547,7 +12409,7 @@ fn node_argv0_initializes_one_project_config_snapshot() {
 fn node_hijack_node_flag_opts_out_of_augmentation() {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = scratch::dir().join(format!(
         "nub-hijack-node-{}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
@@ -12561,7 +12423,7 @@ fn node_hijack_node_flag_opts_out_of_augmentation() {
     let shim_dir = dir.join("nub-node-shim-test");
     std::fs::create_dir_all(&shim_dir).unwrap();
     let node_shim = shim_dir.join("node");
-    std::os::unix::fs::symlink(nub_binary(), &node_shim).expect("symlink nub → node");
+    std::os::unix::fs::symlink(scratch::nub_binary(), &node_shim).expect("symlink nub → node");
 
     // A project (package.json present) so the `.env` auto-load path is live, and
     // a `.env` whose var we can probe for the augmented-vs-vanilla difference.
@@ -12580,10 +12442,9 @@ fn node_hijack_node_flag_opts_out_of_augmentation() {
     .unwrap();
 
     let run = |args: &[&str]| {
-        Command::new(&node_shim)
+        scratch::command(&node_shim)
             .args(args)
             .current_dir(&proj)
-            .env("XDG_CACHE_HOME", unique_test_cache())
             .output()
             .expect("spawn node shim")
     };
@@ -12686,7 +12547,7 @@ fn node_hijack_node_flag_opts_out_of_augmentation() {
 fn node_compat_env_forces_vanilla_tree_wide() {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = scratch::dir().join(format!(
         "nub-nodecompat-{}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
@@ -12697,7 +12558,7 @@ fn node_compat_env_forces_vanilla_tree_wide() {
     let shim_dir = dir.join("nub-node-shim-test");
     std::fs::create_dir_all(&shim_dir).unwrap();
     let node_shim = shim_dir.join("node");
-    std::os::unix::fs::symlink(nub_binary(), &node_shim).expect("symlink nub → node");
+    std::os::unix::fs::symlink(scratch::nub_binary(), &node_shim).expect("symlink nub → node");
 
     let proj = dir.join("proj");
     std::fs::create_dir_all(&proj).unwrap();
@@ -12713,11 +12574,8 @@ fn node_compat_env_forces_vanilla_tree_wide() {
 
     // Drive the file run two ways: the hijacked `node` symlink, and `nub` itself.
     let run = |bin: &std::path::Path, args: &[&str], compat: Option<&str>| {
-        let mut cmd = Command::new(bin);
-        cmd.args(args)
-            .current_dir(&proj)
-            .env("XDG_CACHE_HOME", unique_test_cache())
-            .env_remove("NODE_COMPAT");
+        let mut cmd = scratch::command(bin);
+        cmd.args(args).current_dir(&proj);
         if let Some(v) = compat {
             cmd.env("NODE_COMPAT", v);
         }
@@ -12772,7 +12630,7 @@ fn node_compat_env_forces_vanilla_tree_wide() {
 
     // 3. NODE_COMPAT=1 on a direct `nub <file>` run forces vanilla too.
     assert_vanilla(
-        &run(&nub_binary(), &["probe.js"], Some("1")),
+        &run(&scratch::nub_binary(), &["probe.js"], Some("1")),
         "NODE_COMPAT=1 nub probe.js",
     );
 
@@ -12809,7 +12667,7 @@ fn compat_launch_does_not_opt_out_a_nested_nub_invocation() {
     let hijack_dir = dir.join("nub-node-shim-test");
     std::fs::create_dir_all(&hijack_dir).unwrap();
     let hijack_node = hijack_dir.join("node");
-    std::os::unix::fs::symlink(nub_binary(), &hijack_node).expect("symlink nub → node");
+    std::os::unix::fs::symlink(scratch::nub_binary(), &hijack_node).expect("symlink nub → node");
 
     // The persistent shim, recognized by its `nub/node-shim` directory shape. A
     // hard link, not a symlink: Linux reads `current_exe` from `/proc/self/exe`,
@@ -12817,8 +12675,8 @@ fn compat_launch_does_not_opt_out_a_nested_nub_invocation() {
     let persistent_dir = dir.join("nub").join("node-shim");
     std::fs::create_dir_all(&persistent_dir).unwrap();
     let persistent_node = persistent_dir.join("node");
-    if std::fs::hard_link(nub_binary(), &persistent_node).is_err() {
-        std::fs::copy(nub_binary(), &persistent_node).expect("copy nub → node");
+    if std::fs::hard_link(scratch::nub_binary(), &persistent_node).is_err() {
+        std::fs::copy(scratch::nub_binary(), &persistent_node).expect("copy nub → node");
     }
 
     let proj = dir.join("proj");
@@ -12851,12 +12709,10 @@ process.exit(child.status ?? 1);
     let path = std::env::join_paths(path_entries).unwrap();
 
     let run = |program: &Path, args: &[&str]| {
-        let out = Command::new(program)
+        let out = scratch::command(program)
             .args(args)
             .current_dir(&proj)
             .env("PATH", &path)
-            .env("XDG_CACHE_HOME", unique_test_cache())
-            .env_remove("NODE_COMPAT")
             .output()
             .expect("spawn");
         assert_eq!(
@@ -12867,7 +12723,7 @@ process.exit(child.status ?? 1);
         );
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
-    let nub = nub_binary();
+    let nub = scratch::nub_binary();
     let nub = nub.to_str().unwrap();
 
     // 1. A plain `node` from the persistent shim is vanilla; `nub probe.js`
@@ -12933,7 +12789,7 @@ process.exit(child.status ?? 1);
 fn node_compat_env_forces_vanilla_under_watch() {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = scratch::dir().join(format!(
         "nub-watchcompat-{}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
@@ -12958,10 +12814,9 @@ fn node_compat_env_forces_vanilla_under_watch() {
     )
     .unwrap();
 
-    let mut child = Command::new(nub_binary())
+    let mut child = scratch::nub()
         .args(["watch", "probe.js"])
         .current_dir(&dir)
-        .env("XDG_CACHE_HOME", unique_test_cache())
         .env("NODE_COMPAT", "1")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -13058,7 +12913,7 @@ fn bareword_pm_verb_errors_with_the_real_pm_command() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("package.json"), r#"{"name":"app"}"#).unwrap();
     std::fs::write(dir.join("pnpm-lock.yaml"), "").unwrap(); // lockfile → pnpm
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(["deploy", "out"])
         .current_dir(&dir)
         .output()
@@ -13087,7 +12942,7 @@ fn bareword_pm_verb_errors_with_the_real_pm_command() {
 fn bareword_unknown_verb_errors() {
     let dir = unique_test_cache();
     std::fs::create_dir_all(&dir).unwrap();
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(["frobnicate", "--wat"])
         .current_dir(&dir)
         .output()
@@ -13115,10 +12970,9 @@ fn pm_which_without_a_pin_errors_through_the_binary() {
     let dir = unique_test_cache();
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("package.json"), r#"{"name":"app"}"#).unwrap();
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(["pm", "which"])
         .current_dir(&dir)
-        .env("XDG_CACHE_HOME", unique_test_cache())
         .output()
         .expect("spawn nub pm which");
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -13146,20 +13000,9 @@ fn pm_which_resolves_a_range_in_package_manager() {
             format!(r#"{{"packageManager":"{spec}"}}"#),
         )
         .unwrap();
-        let mut cmd = Command::new(nub_binary());
-        cmd.args(["pm", "which"])
+        let out = scratch::nub()
+            .args(["pm", "which"])
             .current_dir(&dir)
-            .env("HOME", &dir)
-            .env("XDG_CACHE_HOME", dir.join("cache"));
-        for var in [
-            "npm_config_registry",
-            "npm_config_userconfig",
-            "NPM_CONFIG_USERCONFIG",
-            "COREPACK_NPM_REGISTRY",
-        ] {
-            cmd.env_remove(var);
-        }
-        let out = cmd
             .env("NPM_CONFIG_REGISTRY", "http://127.0.0.1:1/")
             .output()
             .expect("spawn nub pm which");
@@ -13191,31 +13034,19 @@ fn pm_which_resolves_a_range_in_package_manager() {
 #[test]
 fn pm_download_follows_userconfig_and_uppercase_registry_env() {
     let work = unique_test_cache();
-    let home = work.join("home");
     let proj = work.join("proj");
-    std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(&proj).unwrap();
     std::fs::write(proj.join("package.json"), r#"{"name":"app"}"#).unwrap();
     let rc = work.join("ci-npmrc");
     std::fs::write(&rc, "registry=http://127.0.0.1:1/userconfig/\n").unwrap();
 
     let run = |envs: &[(&str, &str)]| {
-        let mut cmd = Command::new(nub_binary());
-        cmd.args(["pm", "use", "pnpm@10.0.0"])
+        let out = scratch::nub()
+            .args(["pm", "use", "pnpm@10.0.0"])
             .current_dir(&proj)
-            .env("HOME", &home)
-            .env("XDG_CACHE_HOME", work.join("cache"));
-        for var in [
-            "npm_config_registry",
-            "NPM_CONFIG_REGISTRY",
-            "npm_config_userconfig",
-            "NPM_CONFIG_USERCONFIG",
-            "COREPACK_NPM_REGISTRY",
-        ] {
-            cmd.env_remove(var);
-        }
-        cmd.envs(envs.iter().copied());
-        let out = cmd.output().expect("spawn nub pm use");
+            .envs(envs.iter().copied())
+            .output()
+            .expect("spawn nub pm use");
         (
             out.status.code(),
             String::from_utf8_lossy(&out.stderr).into_owned(),
@@ -13325,7 +13156,7 @@ impl PmRelease {
         .unwrap();
         std::fs::write(pkg.join(self.bin), "console.log('stub')\n").unwrap();
         let tgz = root.with_extension("tgz");
-        let status = Command::new("tar")
+        let status = scratch::command("tar")
             .args([
                 "czf",
                 tgz.to_str().unwrap(),
@@ -13404,25 +13235,16 @@ fn serve_pm_releases(work: &Path, releases: &[PmRelease]) -> String {
     serve_registry_routes(|port| pm_registry_routes(port, packed))
 }
 
-/// `nub pm` against a project whose `.npmrc` names the test registry, with the
-/// ambient registry and userconfig variables cleared.
+/// `nub pm` against a project whose `.npmrc` names the test registry, with a cache of
+/// that project's own.
 fn pm_cmd(dir: &Path, args: &[&str]) -> std::process::Output {
-    let mut cmd = Command::new(nub_binary());
-    cmd.arg("pm")
+    scratch::nub()
+        .arg("pm")
         .args(args)
         .current_dir(dir)
-        .env("HOME", dir)
-        .env("XDG_CACHE_HOME", dir.join("cache"));
-    for var in [
-        "npm_config_registry",
-        "NPM_CONFIG_REGISTRY",
-        "npm_config_userconfig",
-        "NPM_CONFIG_USERCONFIG",
-        "COREPACK_NPM_REGISTRY",
-    ] {
-        cmd.env_remove(var);
-    }
-    cmd.output().expect("spawn nub pm")
+        .envs(scratch::home_env(dir))
+        .output()
+        .expect("spawn nub pm")
 }
 
 /// An unhashed pnpm 11 pin (the pair pnpm 11 reads silently) is checked on a
@@ -13520,20 +13342,9 @@ fn pm_which_reads_the_registry_by_the_project_config_policy() {
         r#"{"packageManager":"pnpm@11.0.0","devEngines":{"packageManager":{"name":"pnpm","version":"11.0.0","onFail":"warn"}}}"#,
     )
     .unwrap();
-    let mut cmd = Command::new(nub_binary());
-    cmd.args(["pm", "which"])
+    let out = scratch::nub()
+        .args(["pm", "which"])
         .current_dir(&dir)
-        .env("HOME", &dir)
-        .env("XDG_CACHE_HOME", dir.join("cache"));
-    for var in [
-        "npm_config_registry",
-        "NPM_CONFIG_REGISTRY",
-        "pnpm_config_registry",
-        "COREPACK_NPM_REGISTRY",
-    ] {
-        cmd.env_remove(var);
-    }
-    let out = cmd
         .env("PNPM_CONFIG_REGISTRY", "http://127.0.0.1:1/pnpm11/")
         .output()
         .expect("spawn nub pm which");
@@ -13626,7 +13437,7 @@ fn store_status_reports_a_dependency_link_missing_from_a_store_entry() {
             )
             .unwrap();
             let tgz = dir.join(format!("{name}.tgz"));
-            let status = Command::new("tar")
+            let status = scratch::command("tar")
                 .arg("czf")
                 .arg(&tgz)
                 .arg("-C")
@@ -13667,22 +13478,14 @@ fn store_status_reports_a_dependency_link_missing_from_a_store_entry() {
     .unwrap();
     std::fs::write(project.join(".npmrc"), format!("registry={registry}\n")).unwrap();
     let nub = |args: &[&str]| {
-        let mut cmd = Command::new(nub_binary());
-        cmd.args(args)
+        scratch::nub()
+            .args(args)
             .current_dir(&project)
-            .env("HOME", &dir)
-            .env("XDG_CACHE_HOME", dir.join("cache"))
-            .env_remove("NUB_CACHE_DIR")
             .env("NUB_SELF_SHIM", "0")
             // CI turns the shared store off, and it is the store under test.
-            .env("CI", "false");
-        for (name, _) in std::env::vars_os() {
-            let lower = name.to_string_lossy().to_ascii_lowercase();
-            if lower.starts_with("npm_config_") || lower.starts_with("pnpm_config_") {
-                cmd.env_remove(&name);
-            }
-        }
-        cmd.output().expect("spawn nub")
+            .env("CI", "false")
+            .output()
+            .expect("spawn nub")
     };
     let out = nub(&["install"]);
     assert!(
@@ -13697,7 +13500,7 @@ fn store_status_reports_a_dependency_link_missing_from_a_store_entry() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    let store = dir.join("cache/nub/pm/store/v1");
+    let store = scratch::home().join(".cache/nub/pm/store/v1");
     let entry = std::fs::read_dir(&store)
         .unwrap()
         .map(|e| e.unwrap().path())
@@ -13784,14 +13587,11 @@ fn pm_shim_warns_about_a_range_in_package_manager() {
     let dir = unique_test_cache();
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::os::unix::fs::symlink(nub_binary(), bin.join("pnpm")).unwrap();
+    std::os::unix::fs::symlink(scratch::nub_binary(), bin.join("pnpm")).unwrap();
     std::fs::write(dir.join("package.json"), r#"{"packageManager":"pnpm@^10"}"#).unwrap();
-    let out = Command::new(bin.join("pnpm"))
+    let out = scratch::command(bin.join("pnpm"))
         .arg("--version")
         .current_dir(&dir)
-        .env("HOME", &dir)
-        .env("XDG_CACHE_HOME", dir.join("cache"))
-        .env_remove("npm_config_registry")
         .env("NPM_CONFIG_REGISTRY", "http://127.0.0.1:1/")
         .output()
         .expect("spawn the pnpm shim");
@@ -13815,7 +13615,7 @@ fn pm_shim_warns_about_a_range_in_package_manager() {
 /// so a test can give each member a distinguishable bin. Returns the root dir.
 #[cfg(unix)]
 fn make_exec_workspace(tag: &str, bin: &str, make_body: impl Fn(&str) -> String) -> PathBuf {
-    let root = std::env::temp_dir().join(format!("nub-execws-{tag}-{}", std::process::id()));
+    let root = scratch::dir().join(format!("nub-execws-{tag}"));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(
@@ -13847,7 +13647,7 @@ fn exec_recursive_runs_the_bin_in_each_member() {
     let root = make_exec_workspace("rec", "greet", |member| {
         format!("#!/usr/bin/env node\nconsole.log('ran-in:{member}');\n")
     });
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(["exec", "-r", "greet"])
         .current_dir(&root)
         .output()
@@ -13878,7 +13678,7 @@ fn exec_filter_narrows_to_one_member() {
     let root = make_exec_workspace("filt", "greet", |member| {
         format!("#!/usr/bin/env node\nconsole.log('ran-in:{member}');\n")
     });
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(["exec", "--filter", "@org/a", "greet"])
         .current_dir(&root)
         .output()
@@ -13907,7 +13707,7 @@ fn exec_recursive_member_missing_bin_is_an_error_not_a_skip() {
         format!("#!/usr/bin/env node\nconsole.log('ran-in:{member}');\n")
     });
     std::fs::remove_file(root.join("packages/b/node_modules/.bin/greet")).unwrap();
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(["exec", "-r", "greet"])
         .current_dir(&root)
         .output()
@@ -13939,7 +13739,7 @@ fn exec_without_workspace_flags_is_unchanged() {
     let root = make_exec_workspace("plain", "greet", |member| {
         format!("#!/usr/bin/env node\nconsole.log('ran-in:{member}');\n")
     });
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(["exec", "greet"])
         .current_dir(root.join("packages/a"))
         .output()
@@ -13967,7 +13767,7 @@ fn exec_filter_value_does_not_steal_the_bin_and_forwards_trailing_flags() {
     let root = make_exec_workspace("argv", "greet", |_member| {
         "#!/usr/bin/env node\nconsole.log('args:' + process.argv.slice(2).join('|'));\n".to_string()
     });
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(["exec", "--filter", "@org/a", "greet", "--fix", "x"])
         .current_dir(&root)
         .output()
@@ -13995,7 +13795,7 @@ fn exec_filter_value_does_not_steal_the_bin_and_forwards_trailing_flags() {
 #[cfg(unix)]
 #[test]
 fn exec_recursive_node_bin_uses_each_members_cwd_and_env() {
-    let root = std::env::temp_dir().join(format!("nub-execws-cwd-{}", std::process::id()));
+    let root = scratch::dir().join("nub-execws-cwd");
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(
@@ -14022,10 +13822,9 @@ fn exec_recursive_node_bin_uses_each_members_cwd_and_env() {
         std::fs::write(dir.join(".env"), format!("WHO={member}\n")).unwrap();
     }
 
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(["exec", "-r", "whoami-env"])
         .current_dir(&root)
-        .env("XDG_CACHE_HOME", unique_test_cache())
         .output()
         .expect("spawn nub exec -r whoami-env");
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -14078,7 +13877,7 @@ fn pm_which_reports_dev_engines_provenance() {
     .unwrap();
     std::fs::write(pkg.join("bin/pnpm.cjs"), "// pnpm\n").unwrap();
 
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(["pm", "which"])
         .current_dir(&proj)
         .env("XDG_CACHE_HOME", &cache)
@@ -14118,10 +13917,9 @@ fn pm_which_reports_malformed_manifest_not_unpinned() {
     )
     .unwrap();
 
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(["pm", "which"])
         .current_dir(&proj)
-        .env("XDG_CACHE_HOME", unique_test_cache())
         .output()
         .expect("spawn nub pm which");
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -14153,10 +13951,9 @@ fn node_which_unsatisfiable_pin_gives_nub_remedy_not_nvm() {
     let empty_nvm = work.join("empty-nvm");
     std::fs::create_dir_all(&empty_nvm).unwrap();
 
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(["node", "which"])
-        .current_dir(&proj)
-        .env("XDG_CACHE_HOME", work.join("cache")) // empty store
+        .current_dir(&proj) // empty store
         .env("NVM_DIR", &empty_nvm)
         .output()
         .expect("spawn nub node which");
@@ -14192,13 +13989,11 @@ fn node_which_names_a_pin_file_holding_a_range() {
     let empty_nvm = work.join("empty-nvm");
     std::fs::create_dir_all(&empty_nvm).unwrap();
 
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(["node", "which"])
         .current_dir(&proj)
-        .env("XDG_CACHE_HOME", work.join("cache"))
         .env("NVM_DIR", &empty_nvm)
         .env("PATH", "")
-        .env_remove("NODE_EXECUTABLE")
         .output()
         .expect("spawn nub node which");
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -14230,13 +14025,12 @@ fn a_node_that_cannot_start_is_a_warning_to_install_and_an_error_to_run() {
     std::fs::write(proj.join(".node-version"), "24.0.0\n").unwrap();
     std::fs::write(proj.join("main.js"), "").unwrap();
     let nub = |args: &[&str]| {
-        let out = Command::new(nub_binary())
+        let out = scratch::nub()
             .args(args)
             .current_dir(&proj)
             .env("XDG_CACHE_HOME", work.join("cache"))
             .env("NVM_DIR", work.join("empty-nvm"))
             .env("PATH", "")
-            .env_remove("NODE_EXECUTABLE")
             .output()
             .expect("spawn nub");
         let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
@@ -14283,13 +14077,12 @@ fn unpinned_status_reports_the_newest_cached_node() {
         std::fs::set_permissions(bin.join("node"), perms).unwrap();
     }
     let nub = |args: &[&str]| {
-        let out = Command::new(nub_binary())
+        let out = scratch::nub()
             .args(args)
             .current_dir(&proj)
             .env("XDG_CACHE_HOME", work.join("cache"))
             .env("NVM_DIR", work.join("empty-nvm"))
             .env("PATH", "")
-            .env_remove("NODE_EXECUTABLE")
             .output()
             .expect("spawn nub");
         (
@@ -14367,14 +14160,12 @@ fn run_with_a_range_in_nvmrc_warns_and_uses_the_store() {
     let node = bin.join("node");
     nub_core::test_support::write_executable(&node, "#!/bin/sh\necho stored-node-ran\n");
 
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .arg("app.js")
         .current_dir(&proj)
         .env("XDG_CACHE_HOME", work.join("cache"))
         .env("NVM_DIR", work.join("empty-nvm"))
         .env("PATH", "")
-        .env_remove("NODE_EXECUTABLE")
-        .env_remove("NODE_COMPAT")
         .output()
         .expect("spawn nub app.js");
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -14402,7 +14193,7 @@ fn run_with_a_range_in_nvmrc_warns_and_uses_the_store() {
 #[test]
 fn run_script_reports_role_aware_user_agent() {
     let nub_version = env!("CARGO_PKG_VERSION");
-    let base = std::env::temp_dir().join(format!("nub-ua-role-{}", std::process::id()));
+    let base = scratch::dir().join("nub-ua-role");
     let _ = std::fs::remove_dir_all(&base);
 
     // package.json#scripts that echoes the UA the inner Node sees. The script
@@ -14464,10 +14255,9 @@ fn run_script_reports_role_aware_user_agent() {
             std::fs::write(dir.join(lock_name), *lock_body).unwrap();
         }
 
-        let out = Command::new(nub_binary())
+        let out = scratch::nub()
             .args(["run", "ua"])
             .current_dir(&dir)
-            .env("XDG_CACHE_HOME", unique_test_cache())
             .output()
             .expect("failed to spawn nub run ua");
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -14516,10 +14306,9 @@ fn external_subcommand_runs_local_plugin_and_forwards_argv() {
         "#!/bin/sh\necho \"plugin-args: $*\"\nexit 7\n",
     );
 
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(["foo", "a", "b", "--c"])
         .current_dir(&dir)
-        .env("XDG_CACHE_HOME", unique_test_cache())
         .output()
         .expect("spawn nub foo");
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -14541,10 +14330,9 @@ fn external_subcommand_runs_local_plugin_and_forwards_argv() {
 fn external_subcommand_absent_still_errors() {
     let dir = unique_test_cache();
     std::fs::create_dir_all(&dir).unwrap();
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(["frobnicate", "--wat"])
         .current_dir(&dir)
-        .env("XDG_CACHE_HOME", unique_test_cache())
         // An empty PATH so a stray host `nub-frobnicate` can't exist; the prefixed
         // name still must not resolve.
         .env("PATH", "")
@@ -14575,10 +14363,9 @@ fn external_subcommand_never_shadows_a_builtin() {
         "#!/bin/sh\necho INTERCEPTED-BY-PLUGIN\nexit 0\n",
     );
 
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(["run", "nonexistent-script"])
         .current_dir(&dir)
-        .env("XDG_CACHE_HOME", unique_test_cache())
         .output()
         .expect("spawn nub run");
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -14612,10 +14399,9 @@ fn external_subcommand_never_shadows_an_engine_verb() {
         "#!/bin/sh\necho INTERCEPTED-BY-PLUGIN\nexit 0\n",
     );
 
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .arg("add")
         .current_dir(&dir)
-        .env("XDG_CACHE_HOME", unique_test_cache())
         .output()
         .expect("spawn nub add");
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -14677,10 +14463,9 @@ fn phantom_dependency_miss_points_at_the_hoisted_opt_out() {
     mk("typo.cjs", "require('totally-absent-xyz');");
 
     let run = |file: &str| -> String {
-        let out = Command::new(nub_binary())
+        let out = scratch::nub()
             .arg(dir.join(file))
             .current_dir(&dir)
-            .env("XDG_CACHE_HOME", unique_test_cache())
             .output()
             .expect("spawn nub");
         String::from_utf8_lossy(&out.stderr).to_string()
@@ -14728,10 +14513,9 @@ fn phantom_dependency_hint_keeps_a_dollar_sign_in_the_requiring_path() {
     );
     mk("app.cjs", "require('ghost');\n");
 
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .arg("app.cjs")
         .current_dir(&dir)
-        .env("XDG_CACHE_HOME", unique_test_cache())
         .output()
         .expect("spawn nub");
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -14808,11 +14592,10 @@ fn a_failed_compile_prints_the_error_tier_rather_than_escaping_to_termination() 
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("app.ts"), "console.log(1);\n").unwrap();
 
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .args(["compile", "app.ts", "--platform", "sunos-sparc"])
         .current_dir(&dir)
         .env("NO_COLOR", "1")
-        .env("XDG_CACHE_HOME", unique_test_cache())
         .output()
         .expect("failed to spawn nub");
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();

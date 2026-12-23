@@ -4,8 +4,10 @@
 //! Nodes where Nub's hooks are `registerHooks` hooks. Below 22.15 such a file runs as
 //! an ES module, which tests/ts-commonjs/regressions.json covers.
 
+mod scratch;
+
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
 fn write(root: &Path, rel: &str, body: &str) {
     let path = root.join(rel);
@@ -18,7 +20,7 @@ fn write(root: &Path, rel: &str, body: &str) {
 fn run(root: &Path, node_dir: Option<&Path>, standalone: bool, entry: &str) -> Output {
     let mut command = if standalone {
         let node = node_dir.map_or(PathBuf::from("node"), |dir| dir.join("node"));
-        let mut command = Command::new(node);
+        let mut command = scratch::command(node);
         let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
         command.arg(format!(
             "--import={}/loader-register.mjs",
@@ -26,7 +28,7 @@ fn run(root: &Path, node_dir: Option<&Path>, standalone: bool, entry: &str) -> O
         ));
         command
     } else {
-        Command::new(env!("CARGO_BIN_EXE_nub"))
+        scratch::nub()
     };
     if let Some(dir) = node_dir {
         let path = std::env::var_os("PATH").unwrap_or_default();
@@ -37,9 +39,6 @@ fn run(root: &Path, node_dir: Option<&Path>, standalone: bool, entry: &str) -> O
     command
         .arg(entry)
         .current_dir(root)
-        .env("XDG_CACHE_HOME", root.join(".cache"))
-        .env_remove("NODE_COMPAT")
-        .env_remove("NODE_OPTIONS")
         .env_remove("__NUB_RUNTIME_CONFIG")
         .env_remove("__NUB_TSCONFIG_REPORTED");
     command.output().unwrap()
@@ -73,7 +72,7 @@ fn pinned_nodes() -> Vec<(&'static str, PathBuf)> {
 /// Whether the Node on `PATH` gets the CommonJS emit: Nub's hooks are `registerHooks`
 /// hooks there (22.15 and later), and its `require()` loads ES modules.
 fn path_node_compiles() -> bool {
-    let out = Command::new("node")
+    let out = scratch::command("node")
         .args([
             "-p",
             "typeof require('node:module').registerHooks === 'function' && process.features.require_module === true",
@@ -111,7 +110,7 @@ export function bump() { return count++; }
 
 #[test]
 fn module_commonjs_compiles_imports_to_require() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(scratch::dir()).unwrap();
     let root = dir.path().join("app");
     write(&root, "package.json", r#"{"name":"app"}"#);
     write(
@@ -209,7 +208,7 @@ fn legs(path_node: bool) -> Vec<(String, Option<PathBuf>, bool)> {
 /// `importTarget`). On the pinned Nodes only, since Node 18 reads no `with` attributes.
 #[test]
 fn dynamic_import_follows_tsc() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(scratch::dir()).unwrap();
     let root = dir.path();
     write(
         root,
@@ -330,7 +329,7 @@ main();
 /// the same package keeps the installed copy, as on plain Node.
 #[test]
 fn a_project_require_of_the_helper_package_gets_its_own_copy() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(scratch::dir()).unwrap();
     let root = dir.path();
     write(root, "package.json", "{}");
     write(
@@ -382,7 +381,7 @@ fn es_module_interop_defaults_to_the_installed_typescript() {
         return;
     }
     for (version, expected) in [("5.9.3", "function"), ("6.0.3", "object")] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in(scratch::dir()).unwrap();
         let root = dir.path();
         write(root, "package.json", "{}");
         write(

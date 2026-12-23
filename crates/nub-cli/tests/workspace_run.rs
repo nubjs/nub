@@ -15,17 +15,14 @@
 //! they run offline. The remove-seeding test does a real install and is
 //! `#[ignore]`d (network) per the install-engine convention.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+mod scratch;
 
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
+use std::path::{Path, PathBuf};
 
 fn tmp_workspace(tag: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = scratch::dir().join(format!(
         "nub-ws-{tag}-{}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
@@ -43,14 +40,9 @@ fn write(path: &Path, contents: &str) {
 }
 
 fn run_nub(dir: &Path, args: &[&str]) -> (String, String, i32) {
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(args)
         .current_dir(dir)
-        .env("XDG_DATA_HOME", tmp_workspace("xdg-data"))
-        .env("XDG_CACHE_HOME", tmp_workspace("xdg-cache"))
-        // Either one skips the pre-run freshness gate, whatever the shell has.
-        .env_remove("NODE_COMPAT")
-        .env_remove("npm_lifecycle_event")
         .output()
         .expect("failed to spawn nub");
     (
@@ -270,7 +262,7 @@ fn built_in(dir: &Path, args: &[&str]) -> Vec<String> {
 
 fn git(dir: &Path, args: &[&str]) {
     let identity = ["user.name=t", "user.email=t@t", "commit.gpgsign=false"];
-    let out = Command::new("git")
+    let out = scratch::command("git")
         .args(identity.iter().flat_map(|it| ["-c", it]))
         .args(args)
         .current_dir(dir)
@@ -721,7 +713,8 @@ fn a_workspace_with_no_members_yet_selects_among_its_root() {
     );
     assert_tree_unchanged(&root, &before, "the failure runs no hook");
 
-    let (_, stderr, code) = run_nub(&root, &["install", "--filter", "ws-root"]);
+    // `--force`, because an install with nothing to do runs no hook.
+    let (_, stderr, code) = run_nub(&root, &["install", "--force", "--filter", "ws-root"]);
     assert_eq!(code, 0, "{stderr}");
     assert_eq!(
         std::fs::read_to_string(&hook_log).unwrap(),

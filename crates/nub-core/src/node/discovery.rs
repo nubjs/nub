@@ -4091,22 +4091,13 @@ mod tests {
 
     #[test]
     fn discover_node_returns_something() {
-        // Basic smoke test — requires node on PATH.
-        let cwd = env::current_dir().unwrap();
-        match discover_node(&cwd) {
+        // Basic smoke test — requires node on PATH. Not for this checkout, which pins one.
+        match discover_node(&env::temp_dir()) {
             Ok(node) => {
                 assert!(!node.path.as_str().is_empty());
                 assert!(node.version.major() >= 18);
             }
-            // No Node on this machine at all: unpinned, or the repo's own
-            // `engines.node` pin with nothing on PATH to fall short of it.
-            Err(
-                DiscoveryError::NoNodeOnPath
-                | DiscoveryError::PinnedNotFound {
-                    shell_version: None,
-                    ..
-                },
-            ) => {
+            Err(DiscoveryError::NoNodeOnPath) => {
                 eprintln!("skipping: no node on PATH");
             }
             Err(e) => panic!("unexpected error: {e}"),

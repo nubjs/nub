@@ -6,30 +6,11 @@
 //! follows the project's package manager: npm and pnpm 10 keep the placeholder,
 //! pnpm 11 and nub identity read it as empty and take a `:-` default.
 
+mod scratch;
+
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 const UNSET: &str = "NUB_NPMRC_LINES_UNSET";
-
-/// Env vars that would decide a row if the developer running the suite
-/// exported one: each relocates or overrides the files under test.
-const SCRUBBED: &[&str] = &[
-    UNSET,
-    "npm_config_registry",
-    "NPM_CONFIG_REGISTRY",
-    "pnpm_config_registry",
-    "PNPM_CONFIG_REGISTRY",
-    "npm_config_strict_ssl",
-    "NPM_CONFIG_STRICT_SSL",
-    "npm_config_userconfig",
-    "NPM_CONFIG_USERCONFIG",
-    "npm_config_globalconfig",
-    "NPM_CONFIG_GLOBALCONFIG",
-    "npm_config_prefix",
-    "NPM_CONFIG_PREFIX",
-    "PREFIX",
-    "CI",
-];
 
 /// A project whose `packageManager` is `pm` (none for a fresh project), with
 /// `project_rc` as its `.npmrc` and `user_rc` as the user `.npmrc` in a home
@@ -41,7 +22,7 @@ fn fixture(
 ) -> (PathBuf, PathBuf) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
-    let root = std::env::temp_dir().join(format!(
+    let root = scratch::dir().join(format!(
         "nub-npmrc-lines-{}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
@@ -69,20 +50,15 @@ fn fixture(
 }
 
 fn config_get(project: &Path, home: &Path, key: &str) -> String {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_nub"));
-    cmd.args(["config", "get", key])
+    let out = scratch::nub()
+        .args(["config", "get", key])
         .current_dir(project)
+        .envs(scratch::home_env(home))
         .env("NUB_SELF_SHIM", "0")
-        .env("HOME", home)
-        .env("USERPROFILE", home)
-        .env("XDG_CONFIG_HOME", home.join("xdg-config"))
-        .env("XDG_DATA_HOME", home.join("xdg-data"))
-        .env("XDG_CACHE_HOME", home.join("xdg-cache"))
-        .env("XDG_STATE_HOME", home.join("xdg-state"));
-    for key in SCRUBBED {
-        cmd.env_remove(key);
-    }
-    let out = cmd.output().expect("failed to spawn nub");
+        .env_remove("PREFIX")
+        .env_remove("CI")
+        .output()
+        .expect("failed to spawn nub");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
         out.status.success(),

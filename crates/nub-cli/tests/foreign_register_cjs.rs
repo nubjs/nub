@@ -8,6 +8,8 @@
 //! missing source through. `TEST_NODE_BIN_22_23_3` pins one such release; the tests that
 //! name it skip without it, and CI sets it on Linux.
 
+mod scratch;
+
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -19,22 +21,20 @@ fn write(root: &Path, name: &str, body: &str) {
 fn without_nub_env(mut command: Command, root: &Path) -> Output {
     command
         .current_dir(root)
-        .env_remove("NODE_COMPAT")
-        .env_remove("NODE_OPTIONS")
         .env_remove("__NUB_RUNTIME_CONFIG")
         .output()
         .unwrap()
 }
 
 fn nub(root: &Path, args: &[&str]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_nub"));
+    let mut command = scratch::nub();
     command.args(args);
     without_nub_env(command, root)
 }
 
 /// `nub` on a pinned Node, found through `PATH` as a user's would be.
 fn nub_on(node_dir: &Path, root: &Path, args: &[&str]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_nub"));
+    let mut command = scratch::nub();
     let mut path = vec![node_dir.to_path_buf()];
     path.extend(std::env::split_paths(
         &std::env::var_os("PATH").unwrap_or_default(),
@@ -46,7 +46,7 @@ fn nub_on(node_dir: &Path, root: &Path, args: &[&str]) -> Output {
 
 fn node_on(node_dir: Option<&Path>, root: &Path, args: &[&str]) -> Output {
     let program = node_dir.map_or(PathBuf::from("node"), |dir| dir.join("node"));
-    let mut command = Command::new(program);
+    let mut command = scratch::command(program);
     command.args(args);
     without_nub_env(command, root)
 }
@@ -88,7 +88,7 @@ fn assert_matches_node(node_output: &Output, nub_output: &Output, what: &str) {
 
 /// `register.mjs` installs a pass-through hook through a static `node:module` import.
 fn fixture() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(scratch::dir()).unwrap();
     let root = dir.path();
     write(root, "c.cjs", "module.exports = 'from-cjs';\n");
     write(
@@ -136,7 +136,7 @@ fn a_foreign_register_leaves_commonjs_files_running() {
             format!("--import={}/loader-register.mjs", runtime.display()),
             format!("--require={}/loader-register.cjs", runtime.display()),
         ] {
-            let mut command = Command::new("node");
+            let mut command = scratch::command("node");
             command.args([runner.as_str(), "--import=./register.mjs", "main.mjs"]);
             assert_eq!(
                 stdout(&without_nub_env(command, root)),

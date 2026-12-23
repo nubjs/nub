@@ -7,38 +7,29 @@
 //! Every run asserts the brand boundary: no `aube`/`AUBE` token and no
 //! engine doc URL may appear in stdout or stderr.
 
+mod scratch;
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Arc, Mutex};
 
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
-
-/// A unique temp dir under the system temp root (never under $HOME, so
+/// A new folder in the test's own temp folder (never under $HOME, so
 /// manifest/lockfile walk-ups can't escape into stray ancestors).
 fn pm_tmpdir(tag: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = scratch::dir().join(format!(
         "nub-pmfam-{tag}-{}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    // macOS's temp dir is a link, `/var` to `/private/var`, and Nub prints and records
-    // real paths. Not on Windows, where a real path starts with `\\?\`.
-    #[cfg(unix)]
-    let dir = dir.canonicalize().unwrap();
     dir
 }
 
-/// One isolated invocation context: project dir plus a fake HOME (user
-/// `.npmrc`, XDG roots) so tests never read or write the dev box's real
-/// config, store, or cache.
+/// One invocation context: a project dir plus a user's home of its own.
 struct Ctx {
     project: PathBuf,
     home: PathBuf,
@@ -76,26 +67,13 @@ impl Ctx {
         args: &[&str],
         envs: &[(&str, &str)],
     ) -> (String, String, i32) {
-        let mut cmd = Command::new(nub_binary());
+        let mut cmd = scratch::nub();
         cmd.args(args)
             .current_dir(cwd)
             // The fixture pins a differing `nub@<v>` to exercise nub identity, not
             // the self-shim — opt out so a PM verb doesn't provision that nub.
             .env("NUB_SELF_SHIM", "0")
-            .env("HOME", &self.home)
-            .env("XDG_DATA_HOME", self.home.join("xdg-data"))
-            .env("XDG_CACHE_HOME", self.home.join("xdg-cache"))
-            .env("XDG_CONFIG_HOME", self.home.join("xdg-config"));
-        // HOME isolation alone is not enough: an inherited `npm_config_userconfig`
-        // (npm exports it, with the rest of its config, to every script it runs)
-        // relocates the user `.npmrc` off the isolated HOME, and the other
-        // `npm_config_*` / `pnpm_config_*` keys outrank every file a test writes.
-        for (name, _) in std::env::vars_os() {
-            let lower = name.to_string_lossy().to_ascii_lowercase();
-            if lower.starts_with("npm_config_") || lower.starts_with("pnpm_config_") {
-                cmd.env_remove(&name);
-            }
-        }
+            .envs(scratch::home_env(&self.home));
         for (name, value) in envs {
             cmd.env(name, value);
         }
@@ -257,7 +235,7 @@ fn a_pnpm_project_is_packed_without_its_own_scripts_and_settings() {
         }
         let (stdout, stderr, code) = ctx.run(&["pack"]);
         assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
-        let sent = Command::new("tar")
+        let sent = scratch::command("tar")
             .args(["-xzOf", "acme-lib-1.0.0.tgz", "package/package.json"])
             .current_dir(&ctx.project)
             .output()
@@ -888,7 +866,7 @@ fn store_path_prints_the_nub_namespaced_store() {
     assert_eq!(code, 0, "stderr: {stderr}");
     // Separator-normalize before comparing: on Windows the engine prints
     // native `\` components while the expectation is joined with `/`.
-    let expected = ctx.home.join("xdg-data/nub/store/v1");
+    let expected = ctx.home.join(".local/share/nub/store/v1");
     assert_eq!(
         stdout.trim().replace('\\', "/"),
         expected.to_string_lossy().replace('\\', "/"),
@@ -903,7 +881,7 @@ fn store_path_prints_the_nub_namespaced_store() {
 #[test]
 fn config_path_prints_the_unwritten_global_settings_file() {
     let ctx = Ctx::new("config-path", MANIFEST);
-    let expected = ctx.home.join("xdg-config/nub/nub.jsonc");
+    let expected = ctx.home.join(".config/nub/nub.jsonc");
 
     let (stdout, stderr, code) = ctx.run(&["config", "path"]);
     assert_eq!(code, 0, "stderr: {stderr}");
@@ -928,10 +906,8 @@ fn config_path_prints_the_unwritten_global_settings_file() {
 /// The setting takes the store ROOT; `store path` prints the `v1` dir under it.
 ///
 /// Both sides are canonicalized, which is the only comparison that survives
-/// every platform's path normalization at once: Windows `canonicalize` returns
-/// a `\\?\` verbatim path AND expands 8.3 short names (`RUNNER~1` →
-/// `runneradmin`), while macOS resolves the `/var` → `/private/var` symlink.
-/// Normalizing one side only — or just swapping separators — leaves a real
+/// Windows: its `canonicalize` returns a `\\?\` verbatim path AND expands 8.3
+/// short names (`RUNNER~1` → `runneradmin`). Normalizing one side only — or just swapping separators — leaves a real
 /// match reading as a failure. `canonicalize` needs the path to exist, and
 /// `store path` creates nothing, so both are materialized first.
 fn assert_store_path(stdout: &str, stderr: &str, code: i32, root: &Path) {
@@ -1052,7 +1028,7 @@ fn assert_every_tier_relocated(home: &Path, relocated: &Path) {
         count_files(&relocated.join("v1/phantom")) > 0,
         "the phantom sidecar tier must move with the store override"
     );
-    let default_store = home.join("xdg-data/nub/store");
+    let default_store = home.join(".local/share/nub/store");
     assert!(
         !default_store.exists(),
         "an overridden install must write NOTHING to the default store location: {:?}",
@@ -1297,7 +1273,7 @@ fn config_init_global_spellings_create_the_global_template() {
         ("prefix", &["global", "config", "init"][..]),
     ] {
         let ctx = Ctx::new(&format!("config-init-{name}"), MANIFEST);
-        let path = ctx.home.join("xdg-config/nub/nub.jsonc");
+        let path = ctx.home.join(".config/nub/nub.jsonc");
 
         let (stdout, stderr, code) = ctx.run(args);
         assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
@@ -1442,7 +1418,7 @@ fn config_set_under_pnpm_v11_incumbent_routes_scalar_to_workspace_yaml() {
     );
 
     // No config.toml anywhere (the hard line — nub never writes config.toml).
-    for forbidden in [ctx.home.join("xdg-config"), ctx.project.join(".config")] {
+    for forbidden in [ctx.home.join(".config"), ctx.project.join(".config")] {
         assert!(
             !forbidden.join("aube/config.toml").exists()
                 && !forbidden.join("nub/config.toml").exists(),
@@ -1552,7 +1528,7 @@ fn config_set_under_nub_identity_routes_scalar_to_neutral_npmrc() {
     );
 
     // No config.toml under nub identity either.
-    for forbidden in [ctx.home.join("xdg-config"), ctx.project.join(".config")] {
+    for forbidden in [ctx.home.join(".config"), ctx.project.join(".config")] {
         assert!(
             !forbidden.join("aube/config.toml").exists()
                 && !forbidden.join("nub/config.toml").exists(),
@@ -1641,7 +1617,7 @@ fn config_set_under_unknown_pm_name_at_high_major_does_not_leak_yaml() {
 #[test]
 fn global_pnpm_config_is_read_as_the_projects_pnpm_does() {
     let home = pm_tmpdir("global-read-home");
-    let (xdg, own) = (home.join("xdg-config"), home.join("own"));
+    let (xdg, own) = (home.join(".config"), home.join("own"));
     for (folder, name, concurrency) in [(xdg.join("pnpm"), "xdg", 7), (own.clone(), "own", 9)] {
         std::fs::create_dir_all(&folder).unwrap();
         let yaml = format!("networkConcurrency: {concurrency}\n");
@@ -1662,14 +1638,11 @@ fn global_pnpm_config_is_read_as_the_projects_pnpm_does() {
         let manifest = format!(r#"{{"name":"app","version":"1.0.0","packageManager":"{pin}"}}"#);
         std::fs::write(project.join("package.json"), manifest).unwrap();
         let get = |key: &str| {
-            let out = Command::new(nub_binary())
+            let out = scratch::nub()
                 .args(["config", "get", key])
                 .current_dir(&project)
                 .env("NUB_SELF_SHIM", "0")
-                .env("HOME", &home)
-                .env("XDG_DATA_HOME", home.join("xdg-data"))
-                .env("XDG_CACHE_HOME", home.join("xdg-cache"))
-                .env("XDG_CONFIG_HOME", &xdg)
+                .envs(scratch::home_env(&home))
                 .env("PNPM_CONFIG_HOME", config_home)
                 .output()
                 .expect("failed to spawn nub");
@@ -1708,14 +1681,14 @@ fn global_set_writes_neutral_never_a_pm_branded_global_file() {
         "global non-shared scalar must land in the neutral user ~/.npmrc"
     );
     // NOT a pnpm-branded global file, NOT config.toml, NOT the project.
-    let pnpm_cfg = ctx.home.join("xdg-config").join("pnpm");
+    let pnpm_cfg = ctx.home.join(".config").join("pnpm");
     assert!(
         !pnpm_cfg.join("config.yaml").exists(),
         "global write must NEVER create pnpm's global config.yaml"
     );
     assert!(
-        !ctx.home.join("xdg-config/aube/config.toml").exists()
-            && !ctx.home.join("xdg-config/nub/config.toml").exists(),
+        !ctx.home.join(".config/aube/config.toml").exists()
+            && !ctx.home.join(".config/nub/config.toml").exists(),
         "global write must never create a config.toml"
     );
     assert!(
@@ -1971,7 +1944,7 @@ fn logout_names_the_logins_it_leaves() {
     let scoped = "//npm.example.com/:@acme:_authToken=secret\n";
     let yaml = "npmRegistries:\n  //npm.example.com:\n    npmAuthToken: secret\n";
     let toml = "[install.registry]\nurl = \"https://npm.example.com/\"\ntoken = \"secret\"\n";
-    let auth_ini = "home/xdg-config/pnpm/auth.ini";
+    let auth_ini = "home/.config/pnpm/auth.ini";
     let (npmrc, own) = ("project/.npmrc", "home/.npmrc");
     let basic = &*format!("{user}_auth=c2VjcmV0\n");
     let [all, acme]: [&[&str]; 2] = [&["logout"], &["logout", "--scope=@acme"]];
@@ -2257,7 +2230,7 @@ fn an_invalid_field_value_is_refused_before_anything_is_written() {
 #[test]
 fn dlx_consent_targets_the_global_file() {
     let ctx = Ctx::new("field-dlx", MANIFEST);
-    let global = ctx.home.join("xdg-config/nub/nub.jsonc");
+    let global = ctx.home.join(".config/nub/nub.jsonc");
 
     let (_, stderr, code) = ctx.run(&["config", "set", "dlx.consent", "never"]);
     assert_eq!(code, 0, "stderr: {stderr}");
@@ -2352,7 +2325,7 @@ fn store_status_checks_bundled_dependencies_in_the_declaring_variant() {
     let ctx = Ctx::new("store-status", MANIFEST);
     let status = || ctx.run(&["store", "status"]);
     assert_eq!(status().2, 0);
-    let root = ctx.home.join("xdg-cache/nub/pm/store/v1");
+    let root = ctx.home.join(".cache/nub/pm/store/v1");
     let modules = root.join("broken/node_modules");
     let parent = modules.join("parent");
     let child = parent.join("node_modules/child");

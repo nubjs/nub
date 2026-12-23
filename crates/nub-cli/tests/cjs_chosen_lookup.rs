@@ -9,9 +9,10 @@
 //! use symlinks.
 #![cfg(unix)]
 
+mod scratch;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 type Answers = BTreeMap<String, String>;
 
@@ -32,11 +33,11 @@ fn link(root: &Path, target: &str, at: &str) {
 }
 
 fn fixture(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("nub-chosen-{}-{name}", std::process::id()));
+    let dir = scratch::dir().join(format!("nub-chosen-{name}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     write(&dir, "package.json", "{}");
-    std::fs::canonicalize(dir).unwrap()
+    dir
 }
 
 /// What every app starts with. Each `show` prints one `key<TAB>answer` line, the
@@ -82,7 +83,7 @@ const LOADERS: [Runtime; 2] = [
 ];
 
 fn answers(runtime: &Runtime, root: &Path, entry: &str, node_options: &str) -> Answers {
-    let mut command = Command::new(runtime.program);
+    let mut command = scratch::command(runtime.program);
     if let Some((flag, file)) = runtime.preload.and_then(|p| p.split_once('=')) {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
         command.arg(format!("{flag}={}", dir.join(file).display()));
@@ -92,10 +93,8 @@ fn answers(runtime: &Runtime, root: &Path, entry: &str, node_options: &str) -> A
         .arg(entry.file_name().unwrap())
         .current_dir(entry.parent().unwrap())
         .env("FIXTURE", root)
-        .env("XDG_CACHE_HOME", root.join(".cache"))
         .env("NODE_OPTIONS", node_options)
         .env("NODE_PATH", format!("{0}/g1:{0}/g2", root.display()))
-        .env_remove("NODE_COMPAT")
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -116,9 +115,8 @@ fn answers(runtime: &Runtime, root: &Path, entry: &str, node_options: &str) -> A
 
 /// What the Node these tests run on prints for `expr`.
 fn node_prints(expr: &str) -> String {
-    let out = Command::new("node")
+    let out = scratch::command("node")
         .args(["-p", expr])
-        .env_remove("NODE_OPTIONS")
         .output()
         .unwrap();
     String::from_utf8_lossy(&out.stdout).trim().to_string()

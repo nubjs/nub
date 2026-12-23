@@ -8,6 +8,8 @@
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+mod scratch;
+
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -62,11 +64,9 @@ process.on("SIGINT", () => {});
 "#;
 
 fn project(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("nub-one-{name}-{}", std::process::id()));
+    let dir = scratch::dir().join(format!("nub-one-{name}"));
     let _ = std::fs::remove_dir_all(&dir);
-    // Resolved, because Node reports the real path of `/tmp` on macOS.
     std::fs::create_dir_all(dir.join("node_modules/.bin")).unwrap();
-    let dir = dir.canonicalize().unwrap();
     let write = |file: &str, text: &str| {
         let path = dir.join(file);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -112,8 +112,8 @@ fn project(name: &str) -> PathBuf {
             &format!("#!/usr/bin/env node\nrequire(\"{script}\")\n"),
         );
     }
-    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_nub"), dir.join("nub")).unwrap();
-    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_nub"), dir.join("nubx")).unwrap();
+    std::os::unix::fs::symlink(scratch::nub_binary(), dir.join("nub")).unwrap();
+    std::os::unix::fs::symlink(scratch::nub_binary(), dir.join("nubx")).unwrap();
     dir
 }
 
@@ -145,17 +145,10 @@ fn each_launch(program: &str, test: impl Fn(&str, &str, &str) + Sync) {
 }
 
 fn command(program: &str, dir: &Path) -> Command {
-    let mut command = Command::new(program);
-    command.current_dir(dir).env("HOME", dir.join("home"));
-    for (name, at) in [
-        ("XDG_DATA_HOME", "data"),
-        ("XDG_CACHE_HOME", "cache"),
-        ("XDG_CONFIG_HOME", "config"),
-        ("XDG_STATE_HOME", "state"),
-    ] {
-        command.env(name, dir.join("home").join(at));
-    }
-    command.env_remove("NODE_OPTIONS").env_remove("NODE_COMPAT");
+    let mut command = scratch::command(program);
+    command
+        .current_dir(dir)
+        .envs(scratch::home_env(&dir.join("home")));
     command
 }
 

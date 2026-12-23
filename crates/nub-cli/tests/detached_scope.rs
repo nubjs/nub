@@ -3,6 +3,8 @@
 //! shapes what they install. Offline by construction: the registry is
 //! in-process.
 
+mod scratch;
+
 use base64::Engine as _;
 use sha2::{Digest, Sha512};
 use std::collections::HashMap;
@@ -14,10 +16,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
 
 // Inline `npm pack` output, so the fixture needs no test-only tar dependency.
 // `tool` has a `tool` bin that prints the version of its `dep@^1.0.0`; `dep` has
@@ -174,7 +172,7 @@ fn serve_one(mut stream: TcpStream, responses: &HashMap<String, Vec<u8>>) -> std
 
 fn tmpdir() -> PathBuf {
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = scratch::dir().join(format!(
         "nub-detached-scope-{}-{}",
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed)
@@ -189,42 +187,16 @@ fn nub(project: &Path, home: &Path, args: &[&str]) -> Output {
         .expect("spawn nub")
 }
 
-/// Every root a global command writes under (data, bins, profiles, user
-/// config) points into `home`, so nothing reaches the real user environment.
-/// None of the caller's package manager config comes in either: a variable like
-/// `NPM_CONFIG_USERCONFIG` outranks `home` and names a real registry.
+/// Every folder a global command writes in (data, bins, profiles, user config) is
+/// below `home`.
 fn nub_command(project: &Path, home: &Path, args: &[&str]) -> Command {
-    let mut command = Command::new(nub_binary());
-    for (name, _) in std::env::vars_os() {
-        let lower = name.to_string_lossy().to_ascii_lowercase();
-        if [
-            "npm_config_",
-            "pnpm_config_",
-            "yarn_",
-            "bun_config_",
-            "nub_",
-        ]
-        .iter()
-        .any(|prefix| lower.starts_with(prefix))
-        {
-            command.env_remove(&name);
-        }
-    }
+    let mut command = scratch::nub();
     command
         .args(args)
         .current_dir(project)
         .env("CI", "false")
-        .env_remove("NODE_COMPAT")
-        .env("HOME", home)
-        .env("USERPROFILE", home)
-        .env("LOCALAPPDATA", home.join("data"))
-        .env("APPDATA", home.join("roaming"))
+        .envs(scratch::home_env(home))
         .env("SHELL", "/bin/sh")
-        .env("XDG_CONFIG_HOME", home.join("config"))
-        .env("XDG_DATA_HOME", home.join("data"))
-        .env("XDG_CACHE_HOME", home.join("cache"))
-        .env("XDG_STATE_HOME", home.join("state"))
-        .env("XDG_BIN_HOME", home.join("bin"))
         .env("NUB_SELF_SHIM", "0");
     command
 }
@@ -469,8 +441,10 @@ fn a_detached_install_runs_no_project_pnpmfile() {
 
     let install = nub(&hooked, &home, &["install"]);
     let stderr = String::from_utf8_lossy(&install.stderr);
+    // Where the message wraps depends on the length of the temp path.
+    let unwrapped: Vec<_> = stderr.split_whitespace().collect();
     assert!(
-        !install.status.success() && stderr.contains("project hook ran"),
+        !install.status.success() && unwrapped.join(" ").contains("project hook ran"),
         "the project's own install should run the hook: {stderr}"
     );
     for args in [&["dlx", "tool"][..], &["add", "-g", "tool"]] {
@@ -575,7 +549,7 @@ fn only_a_scratch_install_takes_the_projects_release_age() {
         std::fs::write(app.join("package.json"), manifest.to_string()).unwrap();
         std::fs::write(app.join(file), config).unwrap();
         let home = user_home(&root.join("user"), &registry);
-        let user_config = home.join("config/nub");
+        let user_config = home.join(".config/nub");
         std::fs::create_dir_all(&user_config).unwrap();
         std::fs::write(
             user_config.join("nub.jsonc"),
@@ -615,7 +589,7 @@ fn a_detached_install_reads_the_users_nub_jsonc() {
     ] {
         std::fs::write(app.join("package.json"), manifest).unwrap();
         let home = user_home(&root.join("user"), &registry);
-        let user_config = home.join("config/nub");
+        let user_config = home.join(".config/nub");
         std::fs::create_dir_all(&user_config).unwrap();
         std::fs::write(
             user_config.join("nub.jsonc"),
@@ -762,8 +736,13 @@ fn a_workspace_around_the_global_directory_does_not_take_in_its_installs() {
     let cwd = root.join("cwd");
     std::fs::create_dir_all(&cwd).unwrap();
 
+    let data = if cfg!(windows) {
+        "home/AppData/Local"
+    } else {
+        "home/.local/share"
+    };
     for (at, workspace, global, npmrc) in [
-        ("default", "home", "home/data", ""),
+        ("default", "home", data, ""),
         (
             "custom",
             "monorepo",

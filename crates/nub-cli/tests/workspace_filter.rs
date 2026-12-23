@@ -3,17 +3,14 @@
 //! is already up to date. Offline: the only dependencies are local
 //! directories.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+mod scratch;
 
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
+use std::path::{Path, PathBuf};
 
 fn tmpdir(tag: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = scratch::dir().join(format!(
         "nub-wsfilter-{tag}-{}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
@@ -60,13 +57,9 @@ fn workspace(
 
 /// Run `nub <args>` in `dir`; panics on failure, returns stdout + stderr.
 fn nub(dir: &Path, args: &[&str]) -> String {
-    let home = dir.parent().unwrap();
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(args)
         .current_dir(dir)
-        .env("XDG_DATA_HOME", home.join("xdg-data"))
-        .env("XDG_CACHE_HOME", home.join("xdg-cache"))
-        .env_remove("NODE_COMPAT")
         .env("CI", "false")
         .output()
         .expect("failed to spawn nub");

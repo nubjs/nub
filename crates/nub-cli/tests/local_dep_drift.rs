@@ -2,7 +2,9 @@
 //! the same, so the lockfile has to be compared with the package's own manifest.
 //! Offline by construction: every dependency is a local one.
 
-use std::path::{Path, PathBuf};
+mod scratch;
+
+use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -13,7 +15,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(0);
-        let root = std::env::temp_dir().join(format!(
+        let root = scratch::dir().join(format!(
             "nub-local-drift-{}-{}",
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
@@ -33,18 +35,12 @@ impl Fixture {
     }
 
     fn command(&self, dir: &str, args: &[&str]) -> Command {
-        let home: &Path = &self.root.join("home");
-        let mut command = Command::new(env!("CARGO_BIN_EXE_nub"));
+        let mut command = scratch::nub();
         command
             .args(args)
             .current_dir(self.root.join(dir))
+            .envs(scratch::home_env(&self.root.join("home")))
             .env("CI", "false")
-            .env_remove("NODE_COMPAT")
-            .env("HOME", home)
-            .env("USERPROFILE", home)
-            .env("XDG_CONFIG_HOME", home.join("config"))
-            .env("XDG_DATA_HOME", home.join("data"))
-            .env("XDG_CACHE_HOME", home.join("cache"))
             .env("NUB_SELF_SHIM", "0");
         command
     }
@@ -444,7 +440,7 @@ snapshots:
 // the Node running this, so nothing is downloaded.
 #[test]
 fn a_runtime_pnpm_recorded_stays_until_its_project_changes_it() {
-    let mut node = Command::new("node");
+    let mut node = scratch::command("node");
     let node = node.args(["-p", "process.versions.node"]).output().unwrap();
     let node = String::from_utf8(node.stdout).unwrap();
     let with_node = |text: &str| text.replace("NODE", node.trim());
