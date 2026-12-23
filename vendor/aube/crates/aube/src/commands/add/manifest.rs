@@ -694,7 +694,8 @@ pub(super) async fn update_manifest_for_add(
 
         let asked = if is_tag(packument) {
             Asked::Tag
-        } else if request.agreed {
+        } else if request.agreed && aube_util::engine_context().pnpm_reaches((12, 0, 0)) {
+            // pnpm 10 and 11 save it as if it had been typed.
             Asked::Agreed(&spec.range)
         } else {
             Asked::Range(&spec.range)
