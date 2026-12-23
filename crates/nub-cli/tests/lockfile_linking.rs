@@ -12702,6 +12702,127 @@ fn a_hook_can_point_an_installed_package_at_a_member() {
     assert!(stderr.contains("link:vendored"), "{stderr}");
 }
 
+/// Only the project may link one of its own there: pnpm 11 and 12 refuse a link that the
+/// package was published with, whatever else a hook changes in it.
+#[test]
+fn a_published_package_cannot_link_a_workspace_project() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "needs@1.0.0",
+            dependencies: &["ui@link:packages/ui"],
+            ..Default::default()
+        },
+        Package {
+            spec: "peer@1.0.0",
+            peers: &["ui@link:packages/ui"],
+            source: "module.exports = require('ui');",
+            ..Default::default()
+        },
+        Package {
+            spec: "leaf@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    let adds = "pkg.dependencies.leaf = '1.0.0'";
+    let links = "pkg.dependencies.ui = 'link:./packages/ui'";
+    for (manager, package, change, installs) in [
+        ("pnpm@10.34.4", "needs", "", false),
+        ("pnpm@11.29.1", "needs", "", false),
+        ("pnpm@11.29.1", "needs", adds, false),
+        ("pnpm@11.29.1", "needs", links, true),
+        ("pnpm@11.29.1", "peer", "", false),
+        ("pnpm@12.30.1", "needs", "", false),
+    ] {
+        let project = registry.workspace(manager, &json!({}), &[("ui", json!({}))]);
+        project.depend(manager, &[package]);
+        project
+            .member("ui")
+            .write("index.js", "module.exports = 'ui';");
+        let hook = format!(
+            "module.exports = {{ hooks: {{ readPackage(pkg) {{
+                if (pkg.name === '{package}') {{ {change} }}
+                return pkg;
+            }} }} }};"
+        );
+        project.write(".pnpmfile.cjs", &hook);
+        let out = project.run(&["install"]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let lockfile = std::fs::read_to_string(project.dir.join("pnpm-lock.yaml"));
+        let edge = "\n    dependencies:\n      ui: link:packages/ui";
+        let is_linked = lockfile.is_ok_and(|text| text.contains(edge));
+        let case = format!("{manager}, {package}, {change:?}");
+        assert_eq!(is_linked, installs, "{case}:\n{stderr}");
+        assert!(
+            is_linked || package == "peer" || stderr.contains("link:packages/ui"),
+            "{case}"
+        );
+    }
+}
+
+/// An override replaces what `blockExoticSubdeps` refuses, so nothing is left to refuse.
+#[test]
+fn an_override_replaces_an_exotic_dependency() {
+    let archive = &["ui@https://example.com/ui.tgz"];
+    let registry = Registry::start(&[
+        Package {
+            spec: "links@1.0.0",
+            dependencies: &["ui@link:packages/ui"],
+            source: "module.exports = require('ui');",
+            ..Default::default()
+        },
+        Package {
+            spec: "fetches@1.0.0",
+            dependencies: archive,
+            source: "module.exports = require('ui');",
+            ..Default::default()
+        },
+        Package {
+            spec: "may-fetch@1.0.0",
+            optional: archive,
+            source: "module.exports = require('ui');",
+            ..Default::default()
+        },
+        Package {
+            spec: "ui@1.0.0",
+            source: "module.exports = 'registry';",
+            ..Default::default()
+        },
+    ]);
+    let of_one = "{ 'fetches>ui': 1.0.0 }";
+    for (packages, overrides, gets) in [
+        (
+            &["links", "fetches", "may-fetch"][..],
+            "{ ui: 1.0.0 }",
+            "registry",
+        ),
+        (
+            &["links", "fetches"],
+            "{ ui: 'link:packages/ui' }",
+            "project",
+        ),
+        (&["fetches"], of_one, "registry"),
+        (&["links"], of_one, ""),
+    ] {
+        let manager = "pnpm@11.29.1";
+        let project = registry.workspace(manager, &json!({}), &[("ui", json!({}))]);
+        project.depend(manager, packages);
+        let ui = project.member("ui");
+        ui.write("index.js", "module.exports = 'project';");
+        let yaml = project.read("pnpm-workspace.yaml");
+        let yaml = format!("{yaml}overrides: {overrides}\n");
+        project.write("pnpm-workspace.yaml", &yaml);
+        if gets.is_empty() {
+            let stderr = project.nub_fails(&["install"]);
+            assert!(stderr.contains("blockExoticSubdeps"), "{stderr}");
+            continue;
+        }
+        project.nub(&["install"]);
+        for package in packages {
+            assert_eq!(project.load(package), gets, "{package}, {overrides}");
+        }
+    }
+}
+
 #[test]
 fn without_the_setting_a_plain_range_gets_what_the_package_manager_gives_it() {
     let registry = Registry::start(&[Package {

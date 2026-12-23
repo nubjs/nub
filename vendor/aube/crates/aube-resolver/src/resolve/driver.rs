@@ -1950,6 +1950,11 @@ impl<'a> ResolveDriver<'a> {
         let already_visited = self.visited.contains(prehook_dep_path.as_str())
             && !self.newly_reached(&task, &prehook_dep_path);
 
+        let own_links = if already_visited {
+            Vec::new()
+        } else {
+            self.published_links(&picked_owned)
+        };
         if !already_visited {
             apply_package_extensions(
                 &mut picked_owned,
@@ -2365,11 +2370,27 @@ impl<'a> ResolveDriver<'a> {
             )
             .chain(bundled_names.iter().map(String::as_str))
             .collect();
+        let is_own_link = |name: &String, range: &String| {
+            let mut links = own_links.iter();
+            links.any(|link| (&link.0, &link.1) == (name, range))
+        };
+        let selection = self.resolver.override_selection;
+        let above = Above {
+            parents: &selection.named_parents(&child_ancestors, task.real_name.as_deref()),
+            blocks: &task.blocks,
+        };
+        // Not what an override of the project replaces.
+        let refused: BTreeSet<&String> = (version_meta.dependencies.iter())
+            .chain(&version_meta.optional_dependencies)
+            .filter(|(name, range)| is_own_link(name, range) || self.is_exotic(range))
+            .filter(|(name, range)| self.enter_override(name, range, above).0.is_none())
+            .map(|(name, _)| name)
+            .collect();
         for (dep_name, dep_range) in &version_meta.dependencies {
             if bundled_names.contains(dep_name) || !own_deps.contains(dep_name.as_str()) {
                 continue;
             }
-            if self.is_exotic(dep_range) {
+            if refused.contains(dep_name) {
                 return Err(Error::Registry(
                     dep_name.clone(),
                     format!(
@@ -2410,7 +2431,7 @@ impl<'a> ResolveDriver<'a> {
             {
                 continue;
             }
-            if self.is_exotic(dep_range) {
+            if refused.contains(dep_name) {
                 tracing::warn!(
                     code = aube_codes::warnings::WARN_AUBE_EXOTIC_SUBDEP_SKIPPED,
                     "skipping optional dependency {dep_name} of {} — \
@@ -2447,7 +2468,11 @@ impl<'a> ResolveDriver<'a> {
             &task,
             &version_meta.peer_dependencies,
             is_optional_peer,
-            |name| own_deps.contains(name),
+            |name| {
+                let peer = version_meta.peer_dependencies.get_key_value(name);
+                own_deps.contains(name)
+                    || peer.is_some_and(|(name, range)| is_own_link(name, range))
+            },
             &dep_path,
             &child_ancestors,
         );
@@ -2959,8 +2984,16 @@ impl<'a> ResolveDriver<'a> {
                         task.blocks.clone(),
                     ));
                 }
+                let selection = self.resolver.override_selection;
+                let above = Above {
+                    parents: &selection.named_parents(&child_ancestors, alias_of.as_deref()),
+                    blocks: &task.blocks,
+                };
                 for (child_name, child_range) in target_optional_deps {
-                    if children_guarded && is_non_registry_specifier(&child_range) {
+                    if children_guarded
+                        && is_non_registry_specifier(&child_range)
+                        && (self.enter_override(&child_name, &child_range, above).0).is_none()
+                    {
                         tracing::warn!(
                             code = aube_codes::warnings::WARN_AUBE_EXOTIC_SUBDEP_SKIPPED,
                             "skipping optional dependency {child_name} of {} — \
@@ -3531,8 +3564,24 @@ impl<'a> ResolveDriver<'a> {
             .map(|(member, _)| member)
     }
 
+    /// The links that a package was published with, if `blockExoticSubdeps` is on. Only
+    /// the project may link one of its own there: pnpm 11 and 12 refuse a link that no
+    /// hook has changed.
+    fn published_links(&self, published: &aube_registry::VersionMetadata) -> Vec<(String, String)> {
+        if !self.resolver.dependency_policy.block_exotic_subdeps {
+            return Vec::new();
+        }
+        let all = (published.dependencies.iter())
+            .chain(&published.optional_dependencies)
+            .chain(&published.peer_dependencies);
+        all.filter(|(_, range)| linked_path(range).is_some())
+            .map(|(name, range)| (name.clone(), range.clone()))
+            .collect()
+    }
+
     /// Whether `blockExoticSubdeps` keeps a package from depending on `range`. A
-    /// member isn't exotic: a `readPackage` hook puts the link to one there.
+    /// member isn't exotic: a `readPackage` hook puts the link to one there. See
+    /// [`Self::published_links`] for one that the package has itself.
     fn is_exotic(&self, range: &str) -> bool {
         self.resolver.dependency_policy.block_exotic_subdeps
             && is_non_registry_specifier(range)
