@@ -4,6 +4,7 @@ mod direct_dep_info;
 mod error;
 mod local_drift;
 mod local_source;
+mod named_registry;
 mod npm_links;
 // `locked_index` is an internal lockfile-reuse index. It is only `pub` under
 // the `bench` feature so the `locked_lookup` bench can reach `LockedIndex`;
@@ -32,6 +33,7 @@ pub use local_drift::{LocalArchives, LocalDependencyContext, local_dependency_dr
 pub use local_source::{
     LocalManifest, read_local_manifest, read_tarball_package_json, resolve_exec_script_path,
 };
+pub use named_registry::{MisplacedPackage, misplaced_packages};
 pub use npm_links::{LinkedDirectories, npm_linked_directories};
 pub use package_ext::is_deprecation_allowed;
 pub use peer_context::{
@@ -44,6 +46,7 @@ pub use primer::{
     PruneStats as PrimerPruneStats, popular_package_names, popular_package_names_are_ranked,
     prune_cache as prune_primer_cache,
 };
+pub use resolve::{is_registry_alias, parse_named_registry_spec};
 pub use semver_util::{AgeGateCause, PickResult, pick_version_for_add};
 pub use trust::{
     MissingTimeDetails as MissingTrustTimeDetails, PriorTrustEvidence, TrustCheckError,
