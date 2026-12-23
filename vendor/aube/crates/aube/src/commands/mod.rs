@@ -158,6 +158,7 @@ pub(crate) use project_lock::take_project_lock;
 pub use script_settings::ignore_scripts_flag;
 pub(crate) use script_settings::{
     LifecycleScripts, configure_script_settings, configure_script_settings_for_cwd,
+    ready_project_scripts,
 };
 pub(crate) use settings_context::{
     FileSources, GlobalOutputFlags, NamedRequests, ResolveHooks, build_resolver,

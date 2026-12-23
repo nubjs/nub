@@ -57,6 +57,7 @@ impl Resolver {
             highest_locked_version: false,
             missing_integrity_read: false,
             preferred_versions: BTreeMap::new(),
+            registries_in_keys: false,
             kept_versions: BTreeMap::new(),
             manifest_specifiers: BTreeMap::new(),
             highest_preferred_version: false,
@@ -131,6 +132,7 @@ impl Resolver {
                 highest_locked_version: false,
                 missing_integrity_read: false,
                 preferred_versions: BTreeMap::new(),
+                registries_in_keys: false,
                 kept_versions: BTreeMap::new(),
                 manifest_specifiers: BTreeMap::new(),
                 highest_preferred_version: false,
@@ -201,7 +203,8 @@ impl Resolver {
     /// leave them. npm moves a locked package up or not at all, so there a limit set later
     /// brings none down.
     pub fn with_kept_versions(mut self, graph: &aube_lockfile::LockfileGraph) -> Self {
-        add_registry_versions(&mut self.kept_versions, graph);
+        self.registries_in_keys |= graph.registries_in_keys;
+        add_registry_versions(&mut self.kept_versions, graph, &self.client);
         self
     }
 
@@ -486,7 +489,8 @@ impl Resolver {
     /// Unlike an existing lockfile, the graph is reused for nothing else: each
     /// package comes from its packument, with the dependencies it declares.
     pub fn with_preferred_versions(mut self, graph: &aube_lockfile::LockfileGraph) -> Self {
-        add_registry_versions(&mut self.preferred_versions, graph);
+        self.registries_in_keys |= graph.registries_in_keys;
+        add_registry_versions(&mut self.preferred_versions, graph, &self.client);
         self
     }
 
@@ -545,7 +549,7 @@ impl Resolver {
         let specifiers = self
             .manifest_specifiers
             .get(name)
-            .filter(|_| task.registry.is_none())
+            .filter(|_| !task.names_registry)
             .map(Vec::as_slice)
             .unwrap_or_default();
         let named = specifiers
@@ -662,8 +666,10 @@ impl Resolver {
 fn add_registry_versions(
     versions: &mut BTreeMap<String, Vec<String>>,
     graph: &aube_lockfile::LockfileGraph,
+    client: &RegistryClient,
 ) {
-    for pkg in graph.packages.values() {
+    let respelled = crate::named_registry::by_address(graph, client);
+    for pkg in respelled.as_ref().unwrap_or(graph).packages.values() {
         if pkg.local_source.is_none() && !pkg.in_bundle {
             let versions = versions.entry(pkg.registry_name().to_string()).or_default();
             let version = pkg.version_in_key();

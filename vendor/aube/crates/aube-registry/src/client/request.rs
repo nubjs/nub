@@ -5,6 +5,7 @@ use super::body::{
 use super::cache::{CacheTrust, now_secs};
 use super::{RegistryClient, encoded_name};
 use crate::{Error, NamedRegistry, NetworkMode, RegistryPackage};
+use aube_util::url::is_same_registry;
 use std::sync::Arc;
 
 impl RegistryClient {
@@ -43,6 +44,27 @@ impl RegistryClient {
         let request = self.named_registries.request(spec, name)?;
         let package = RegistryPackage::named(request.package, request.registry);
         Some((package, request.range))
+    }
+
+    /// `package` by the name that its registry has in a lockfile's key, however a
+    /// dependency asks for it: the first one that the project gives to that address. So a
+    /// scope that `.npmrc` sends to a named registry has its name too. The default registry
+    /// has none, unless the name's scope goes to another one.
+    pub fn in_key(&self, package: RegistryPackage) -> RegistryPackage {
+        let mut declared = self.named_registries.declared().peekable();
+        if package.registry().is_none() && declared.peek().is_none() {
+            return package;
+        }
+        let configured = self.config.registry_for(package.name());
+        let url = package.registry().map_or(configured, |it| &it.url);
+        let is_default = |url| is_same_registry(url, &self.config.registry);
+        if is_default(url) && is_default(configured) {
+            return RegistryPackage::configured(package.name());
+        }
+        match declared.find(|it| is_same_registry(&it.url, url)) {
+            Some(registry) => RegistryPackage::named(package.name(), registry.clone()),
+            None => package,
+        }
     }
 
     /// Whether `registry` can have given the package `name` that a lockfile has at

@@ -6201,6 +6201,7 @@ pub(crate) const BUSYBOX_SH_ARGS: [&str; 3] = ["sh", "-X", "-c"];
 /// fallback — that would resurrect the non-POSIX script semantics busybox replaces.
 /// Only reached on Windows (the `cfg!(windows)` default arm); cross-platform std so
 /// it compiles everywhere.
+// @lat: [[design/architecture#The shell for scripts on Windows]]
 pub(crate) fn resolve_bundled_busybox() -> Result<String> {
     let to_utf8 = |p: PathBuf| -> Result<String> {
         p.to_str()
@@ -11196,6 +11197,10 @@ fn switch_pm(
     }
     if let Some(workspace) = &workspace {
         workspace.write_manifest(&root)?;
+        // Yarn 2+ reads no `.npmrc`.
+        if name != "yarn" || resolve::yarn_range_major(&version) == Some(1) {
+            workspace.write_npmrc(&root)?;
+        }
     }
     match name {
         "bun" => crate::pm_engine::use_nub::add_yarnrc_catalogs_to_manifest(&root, true)?,

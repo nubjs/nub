@@ -71,6 +71,14 @@ pub fn is_path_spec(spec: &str) -> bool {
     }
 }
 
+/// Whether `spec`, which is no version and no range, can name a dist-tag. npm and
+/// pnpm take one that `encodeURIComponent` leaves as it is, so nothing with a
+/// protocol, a slash or a range's `^` in it.
+pub fn is_tag_name(spec: &str) -> bool {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_.!~*'()".contains(c);
+    !spec.is_empty() && !spec.starts_with('.') && spec.chars().all(plain)
+}
+
 /// The protocol a bare path stands for. A tarball is always `file:`. A directory
 /// is `link:` to pnpm, which `links_directories` says, and `file:` to npm, Yarn
 /// and Bun.

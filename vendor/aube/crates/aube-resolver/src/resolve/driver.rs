@@ -91,7 +91,7 @@ fn warn_replaced_packages(client: &RegistryClient, before: &LockfileGraph, after
         let now = after.packages.values().find(|now| {
             now.registry_name() == name
                 && now.version == locked.version
-                && now.named_registry() == Some(&registry.alias)
+                && is_from(client, now, Some(&registry))
         });
         if now.is_some_and(|now| now.integrity == locked.integrity) {
             continue;
@@ -129,6 +129,10 @@ struct Sibling {
 pub(crate) struct ResolveDriver<'a> {
     resolver: &'a mut Resolver,
     existing: Option<&'a LockfileGraph>,
+    /// Whether the lockfile that this resolve started from has registries in its keys.
+    registries_in_keys: bool,
+    /// See [`aube_lockfile::keys_go_by_address`].
+    keys_go_by_address: bool,
     /// See [`abandoned_packages`].
     abandoned: FxHashSet<&'a str>,
     workspace_packages: &'a HashMap<String, String>,
@@ -491,9 +495,15 @@ impl<'a> ResolveDriver<'a> {
             .collect();
         let importer_blocks = resolver.project_blocks(workspace.manifests);
 
+        let registries_in_keys = existing.map_or(resolver.registries_in_keys, |graph| {
+            graph.registries_in_keys || resolver.registries_in_keys
+        });
+
         Self {
             resolver,
             existing,
+            registries_in_keys,
+            keys_go_by_address: aube_lockfile::keys_go_by_address(registries_in_keys),
             workspace_packages: workspace.packages,
             workspace_member_importers,
             linked_dirs,
@@ -593,7 +603,7 @@ impl<'a> ResolveDriver<'a> {
             self.skipped_optional_dependencies,
             self.catalog_picks,
             &self.importer_member_links,
-            self.existing.is_some_and(|graph| graph.registries_in_keys),
+            self.registries_in_keys,
         )?;
         if let Some((state, sem)) = self.packument_persist_handle {
             sem.persist(&state, "packument:default");
@@ -616,19 +626,18 @@ impl<'a> ResolveDriver<'a> {
                 let name = &rule.target.name;
                 let spec = rule.replacement.as_deref();
                 let spec = spec.and_then(|spec| self.expand_catalog(name, spec));
-                wanted
-                    .extend(spec.and_then(|spec| self.resolver.client.named_request(name, &spec)));
+                wanted.extend(spec.and_then(|spec| self.named_request(name, &spec)));
             }
         }
         for task in self.queue.iter() {
             if names_registries
                 && let Some(spec) = self.asked_range(task)
-                && let Some(asked) = self.resolver.client.named_request(&task.name, &spec)
+                && let Some(asked) = self.named_request(&task.name, &spec)
             {
                 wanted.push(asked);
                 continue;
             }
-            let package = RegistryPackage::configured(&task.name);
+            let package = self.plain_package(&task.name);
             // Time-aware resolution needs publish times and trust evidence
             // from package history. Exact optionals use the compact-history
             // path so every platform variant can stay in the lockfile without
@@ -665,6 +674,15 @@ impl<'a> ResolveDriver<'a> {
                 self.first_ranges.entry(package).or_insert(range);
             }
         }
+    }
+
+    fn plain_package(&self, name: &str) -> RegistryPackage {
+        self.resolver.plain_package(name, self.keys_go_by_address)
+    }
+
+    fn named_request(&self, name: &str, spec: &str) -> Option<(RegistryPackage, String)> {
+        self.resolver
+            .named_request(name, spec, self.keys_go_by_address)
     }
 
     /// What `task`, a direct dependency, asks for once its catalog entry and an
@@ -2338,7 +2356,7 @@ impl<'a> ResolveDriver<'a> {
                     self.workspace_packages,
                 )
             {
-                self.ensure_fetch(&RegistryPackage::configured(dep_name), dep_range);
+                self.ensure_fetch(&self.plain_package(dep_name), dep_range);
             }
             self.queue.push_back(ResolveTask::transitive(
                 dep_name.clone(),
@@ -2372,7 +2390,7 @@ impl<'a> ResolveDriver<'a> {
                 continue;
             }
             if self.needs_time && node_semver::Version::parse(dep_range).is_ok() {
-                self.ensure_exact_optional_fetch(&RegistryPackage::configured(dep_name), dep_range);
+                self.ensure_exact_optional_fetch(&self.plain_package(dep_name), dep_range);
             } else if !self.existing_names.contains(dep_name.as_str())
                 && self.resolver.is_prefetchable(
                     dep_name.as_str(),
@@ -2380,7 +2398,7 @@ impl<'a> ResolveDriver<'a> {
                     self.workspace_packages,
                 )
             {
-                self.ensure_fetch(&RegistryPackage::configured(dep_name), dep_range);
+                self.ensure_fetch(&self.plain_package(dep_name), dep_range);
             }
             self.queue.push_back(ResolveTask::transitive(
                 dep_name.clone(),
@@ -3122,7 +3140,7 @@ impl<'a> ResolveDriver<'a> {
                     self.workspace_packages,
                 )
             {
-                self.ensure_fetch(&RegistryPackage::configured(dep_name), dep_range);
+                self.ensure_fetch(&self.plain_package(dep_name), dep_range);
             }
             // Park, don't enqueue: bound only after the main tree drains
             // (see `deferred_auto_peers` / the drain in `bfs_loop`), so the
@@ -3302,14 +3320,19 @@ impl<'a> ResolveDriver<'a> {
         // built-in scheme always wins a collision. `original_specifier`,
         // captured at task construction, keeps the importer's lockfile entry
         // verbatim.
-        let registries = self.resolver.client.named_registries();
-        if let Some(request) = registries.request(&task.range, task.registry_name()) {
-            task.range = request.range;
-            task.registry = Some(request.registry);
-            if request.package != task.registry_name() {
-                task.real_name = Some(request.package);
+        let package = match self.named_request(task.registry_name(), &task.range) {
+            Some((package, range)) => {
+                // An edge of a lockfile has the registry for a plain range too.
+                task.names_registry = task.is_root || package != self.plain_package(package.name());
+                task.range = range;
+                package
             }
+            None => self.plain_package(task.registry_name()),
+        };
+        if package.name() != task.registry_name() {
+            task.real_name = Some(package.name().to_string());
         }
+        task.registry = package.registry().cloned();
 
         Ok(true)
     }
@@ -3532,7 +3555,7 @@ impl<'a> ResolveDriver<'a> {
     /// the member against a tag.
     fn sibling_to_weigh(&self, task: &ResolveTask) -> Option<Sibling> {
         if self.resolver.member_pick == MemberPick::Member
-            || task.registry.is_some()
+            || task.names_registry
             || !self.resolver.links_plain_range(task.registry_name())
         {
             return None;
@@ -4632,12 +4655,13 @@ impl<'a> ResolveDriver<'a> {
                 .locked_index
                 .find_satisfying(name, version, name, false, is_wanted, vulnerable)
                 .is_none();
-        let gives_it = |value: &str| match self.resolver.client.named_request(name, value) {
-            Some((package, range)) => {
-                let registry = package.registry().map(|it| it.alias.as_str());
-                registry == alias && version_satisfies(version, &range)
-            }
-            None => alias.is_none() && version_satisfies(version, strip_alias_prefix(value)),
+        let gives_it = |value: &str| {
+            let (package, range) = self.named_request(name, value).unwrap_or_else(|| {
+                let range = strip_alias_prefix(value).to_string();
+                (self.plain_package(name), range)
+            });
+            let registry = package.registry().map(|it| it.alias.as_str());
+            registry == alias && version_satisfies(version, &range)
         };
         if unlocked && claiming.any(gives_it) {
             return None;
