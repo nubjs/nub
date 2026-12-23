@@ -76,7 +76,7 @@ impl LockfileGraph {
     pub fn reach_linked_importers(
         &self,
         projects: BTreeSet<String>,
-        linked: &BTreeSet<&str>,
+        linked: &BTreeSet<String>,
     ) -> BTreeSet<String> {
         let mut reached = projects;
         let mut queue: Vec<String> = reached.iter().cloned().collect();
