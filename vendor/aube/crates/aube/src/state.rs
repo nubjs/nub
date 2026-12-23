@@ -2278,9 +2278,10 @@ fn no_integrity_binding_file(dir: &Path, url: &str) -> PathBuf {
     ))
 }
 
-/// The URL a no-integrity package's binding is kept under: its tarball on the
-/// configured registry. `None` for a package the lockfile pins to another host,
-/// since the registry can hold other bytes for the same version.
+/// The URL a no-integrity package's binding is kept under, which is the one it is
+/// fetched from. `None` for a package the lockfile pins to another host than its
+/// registry's: such a URL says nothing about the registry's own copy, and the
+/// registry config, never a lockfile, decides which hosts to trust.
 pub fn no_integrity_url(
     client: &aube_registry::client::RegistryClient,
     registry_name: &str,
@@ -2288,7 +2289,19 @@ pub fn no_integrity_url(
     tarball_url: Option<&str>,
 ) -> Option<String> {
     (!client.is_pinned_elsewhere(registry_name, tarball_url))
-        .then(|| client.tarball_url(registry_name, version))
+        .then(|| source_url(client, registry_name, version, tarball_url))
+}
+
+fn source_url(
+    client: &aube_registry::client::RegistryClient,
+    registry_name: &str,
+    version: &str,
+    tarball_url: Option<&str>,
+) -> String {
+    tarball_url.map_or_else(
+        || client.tarball_url(registry_name, version),
+        str::to_string,
+    )
 }
 
 /// The URL each registry package without a checksum is fetched from, by dep path.
@@ -2309,11 +2322,10 @@ pub fn no_integrity_sources(
     }
     let client = crate::commands::make_client(project_dir);
     packages
-        .filter_map(|(dep_path, pkg)| {
+        .map(|(dep_path, pkg)| {
             let pinned = pkg.tarball_url.as_deref();
-            let url = no_integrity_url(&client, pkg.registry_name(), &pkg.version, pinned)
-                .or_else(|| pinned.map(str::to_string))?;
-            Some((dep_path.clone(), url))
+            let url = source_url(&client, pkg.registry_name(), &pkg.version, pinned);
+            (dep_path.clone(), url)
         })
         .collect()
 }
@@ -2336,13 +2348,13 @@ pub fn read_no_integrity_binding(dir: &Path, url: &str) -> Option<String> {
 /// `load_index` fallback, and `ignored-builds` consume — so those readers
 /// keep their existing coordinate lookup and never need a registry client.
 ///
-/// A no-integrity package's binding is keyed by the registry tarball URL it
-/// resolves to, derived from THIS project's configured registry (`.npmrc`)
-/// via `client.tarball_url` — NOT the lockfile's baked `resolved` field. The
-/// user's registry config, never a copied or hostile lockfile, defines the
-/// trust domain. The same coordinate resolved from a different registry
-/// hashes to a different key, so a project scoped to a locked-down registry
-/// can never link bytes another project bound from a different registry
+/// A no-integrity package's binding is keyed by the tarball URL it is fetched
+/// from ([`no_integrity_url`]): the lockfile's own when that is on the host of
+/// THIS project's configured registry (`.npmrc`), else the one derived from the
+/// registry. The user's registry config, never a copied or hostile lockfile,
+/// defines the trust domain. The same coordinate resolved from a different
+/// registry hashes to a different key, so a project scoped to a locked-down
+/// registry can never link bytes another project bound from a different registry
 /// (the #212/#220 closure). A globally-shared binding for the SAME URL is
 /// intentional: it matches npm's and pnpm's per-URL global caches and is
 /// what lets a second project — and a `node_modules`-wiped relink — reuse
@@ -4204,6 +4216,36 @@ mod tests {
         bind(&b, "sha512-from-b");
         assert_eq!(resolved_sha512(&a).as_deref(), Some("sha512-from-a"));
         assert_eq!(resolved_sha512(&b).as_deref(), Some("sha512-from-b"));
+    }
+
+    /// One host can serve several registries, each under a path of its own.
+    #[test]
+    fn a_lockfiles_own_address_is_kept_apart_from_the_registrys() {
+        let store = temp_project_dir("ni-path-store");
+        let proj = no_integrity_project("ni-path-proj", "https://reg.test/one/", &store);
+        bind(&proj, "sha512-one");
+
+        let mut pkg = no_integrity_pkg();
+        for (locked, checksum, source) in [
+            (
+                None,
+                Some("sha512-one"),
+                "https://reg.test/one/foo/-/foo-1.0.0.tgz",
+            ),
+            (
+                Some("https://reg.test/two/foo/-/foo-1.0.0.tgz"),
+                None,
+                "https://reg.test/two/foo/-/foo-1.0.0.tgz",
+            ),
+        ] {
+            pkg.tarball_url = locked.map(str::to_string);
+            let bound = super::read_no_integrity_index_for(&proj, [&pkg]);
+            assert_eq!(bound.get("foo@1.0.0").map(String::as_str), checksum);
+            let mut graph = aube_lockfile::LockfileGraph::default();
+            graph.packages.insert(pkg.dep_path.clone(), pkg.clone());
+            let sources = super::no_integrity_sources(&proj, &graph);
+            assert_eq!(sources["foo@1.0.0"], source);
+        }
     }
 
     #[test]

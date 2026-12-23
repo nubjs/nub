@@ -573,18 +573,17 @@ pub(super) fn phase_no_work_marker(no_work: bool) -> &'static str {
 
 /// Persist the global no-integrity content-address bindings from a run's
 /// freshly `computed` sha512s. Each no-integrity package is bound by the
-/// registry tarball URL it resolves to (derived from THIS project's
-/// `.npmrc` registry config via `client.tarball_url`), so the next frozen
-/// warm install — including one whose `node_modules` was wiped, and any
-/// other project resolving the same coordinate from the same registry —
-/// content-addresses the store lookup instead of relying on a content-free
-/// shared selector. Keying by the configured-registry URL (not the
-/// lockfile's baked `resolved`) is the #212/#220 closure: a different
-/// registry yields a different key, so cross-registry substitution can't
-/// happen. `computed` holds only no-integrity packages (the fetch derives a
-/// sha512 solely when the lockfile carried none); the canonical
-/// (peer-suffix-stripped) dep_path matches `computed`'s keys, and peer
-/// variants of one package collapse to a single URL binding.
+/// tarball URL it came from on THIS project's `.npmrc` registry
+/// ([`crate::state::no_integrity_url`]), so the next frozen warm install —
+/// including one whose `node_modules` was wiped, and any other project
+/// resolving the same coordinate from the same registry — content-addresses
+/// the store lookup instead of relying on a content-free shared selector.
+/// Keying by a URL on the configured registry's host is the #212/#220
+/// closure: a different registry yields a different key, so cross-registry
+/// substitution can't happen. `computed` holds only no-integrity packages
+/// (the fetch derives a sha512 solely when the lockfile carried none); the
+/// canonical (peer-suffix-stripped) dep_path matches `computed`'s keys, and
+/// peer variants of one package collapse to a single URL binding.
 ///
 /// The lockfile/frozen fetch path persists this inside
 /// `fetch::fetch_packages_with_root`; this covers the streaming-resolve
@@ -2462,9 +2461,9 @@ async fn run_inner(
                     // Content-address the lookup; a no-integrity package
                     // with no binding yet has no read key and falls through
                     // to fetch rather than reading the content-free root
-                    // selector. The binding is keyed by the configured
-                    // registry's tarball URL (the #212/#220 closure), read
-                    // on demand for this one coordinate.
+                    // selector. The binding is keyed by the tarball's URL on
+                    // the configured registry's host (the #212/#220 closure),
+                    // read on demand for this one coordinate.
                     let no_integrity_key = (pkg.integrity.is_none() && fetch_no_integrity_present)
                         .then(|| {
                             let url = crate::state::no_integrity_url(
