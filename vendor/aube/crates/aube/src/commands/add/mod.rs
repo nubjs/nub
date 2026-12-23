@@ -105,11 +105,13 @@ pub(super) fn apply_add_lifecycle(
 /// `project_dir`.
 fn install_picks(
     opts: &mut install::InstallOptions,
-    lock: &super::project_lock::ProjectLock,
     project_dir: &std::path::Path,
     picks: Picks,
 ) -> miette::Result<()> {
-    let importer = super::workspace_importer_path(lock.project_dir(), project_dir)?;
+    // Not the lock's directory: Windows spells a canonical path in another way.
+    let root = crate::dirs::find_workspace_root(project_dir);
+    let root = root.as_deref().unwrap_or(project_dir);
+    let importer = super::workspace_importer_path(root, project_dir)?;
     opts.picked_versions.insert(importer, picks);
     Ok(())
 }
@@ -144,6 +146,11 @@ pub(crate) async fn add_to_project_with_overrides(
     if packages.is_empty() {
         return Ok(());
     }
+    // The lock and the install below name the project by its real path.
+    let project_dir = crate::dirs::canonicalize(project_dir)
+        .into_diagnostic()
+        .wrap_err_with(|| format!("failed to find {}", project_dir.display()))?;
+    let project_dir = project_dir.as_path();
     // Adding to a workspace member mutates that member's manifest, but the
     // subsequent install owns the workspace-root lockfile and virtual store.
     // Serialize on the same root lock as the CLI add path.
@@ -196,16 +203,19 @@ pub(crate) async fn add_to_project_with_overrides(
         }
     })
     .await;
-    let operation_result = match mutation_result {
+    let install_options = mutation_result.and_then(|picks| {
+        let mut install_options = install::InstallOptions::with_mode(install::FrozenMode::Fix);
+        install_picks(&mut install_options, project_dir, picks)?;
+        apply_add_lifecycle(&mut install_options, &[project_dir.to_path_buf()])?;
+        Ok(install_options)
+    });
+    let operation_result = match install_options {
         Err(error) => Err(error),
-        Ok(picks) => {
-            let mut install_options = install::InstallOptions::with_mode(install::FrozenMode::Fix);
-            install_picks(&mut install_options, &lock, project_dir, picks)?;
+        Ok(mut install_options) => {
             install_options.project_dir = Some(project_dir.to_path_buf());
             install_options.set_ignore_scripts(options.ignore_scripts.then_some(true));
             install_options.run_dev_preinstall = true;
             install_options.script_command = "add";
-            apply_add_lifecycle(&mut install_options, &[project_dir.to_path_buf()])?;
             install_options.force = options.force;
             install_options.dep_selection = options.dep_selection;
             install_options.osv_transitive_check = options.osv_transitive_check && !options.offline;
@@ -764,7 +774,7 @@ pub async fn run(
         let mut install_opts = install::InstallOptions::with_mode(super::chained_frozen_mode(
             install::FrozenMode::Fix,
         ));
-        install_picks(&mut install_opts, &lock, &cwd, picks)?;
+        install_picks(&mut install_opts, &cwd, picks)?;
         apply_dangerously_allow_all_builds(&mut install_opts, dangerously_allow_all_builds);
         install_opts.set_ignore_scripts(ignore_scripts);
         install_opts.run_dev_preinstall = true;

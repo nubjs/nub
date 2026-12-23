@@ -456,7 +456,6 @@ dependencies = [
  "miette",
  "node-semver",
  "pathdiff",
- "rkyv",
  "serde",
  "serde_json",
  "sha2 0.11.0",
@@ -520,7 +519,7 @@ name = "aube-semver"
 version = "2.2.9"
 dependencies = [
  "node-semver",
- "regex",
+ "serde_json",
 ]
 
 [[package]]
@@ -594,9 +593,11 @@ version = "2.2.9"
 dependencies = [
  "aube-codes",
  "aube-manifest",
- "glob",
+ "aube-semver",
+ "aube-util",
  "miette",
  "pathdiff",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.20",
  "tracing",
@@ -786,29 +787,6 @@ name = "by_address"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "64fa3c856b712db6612c019f14756e64e4bcea13337a6b33b696333a9eaa2d06"
-
-[[package]]
-name = "bytecheck"
-version = "0.8.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "26333eeac754f0ad8a6bcd0eb0ac012156302e4e16b852b72ee399aea4f12c29"
-dependencies = [
- "bytecheck_derive",
- "ptr_meta",
- "rancor",
- "simdutf8",
-]
-
-[[package]]
-name = "bytecheck_derive"
-version = "0.8.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "46d07918caa9eeaaf06b7873925c53a61daac173539b4f7715090745e44e4e69"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.4",
-]
 
 [[package]]
 name = "bytecount"
@@ -3532,9 +3510,6 @@ name = "rend"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "663ba70707f96e871406fe10d68128412e619b06d1d47cb91c3a4c6501176240"
-dependencies = [
- "bytecheck",
-]
 
 [[package]]
 name = "reqwest"
@@ -3600,7 +3575,6 @@ version = "0.8.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d9776093b7ca170454ab1406954f7b7d97a57c51dc6c0642957fb2ef25c2d399"
 dependencies = [
- "bytecheck",
  "bytes",
  "hashbrown 0.17.1",
  "indexmap 2.14.0",

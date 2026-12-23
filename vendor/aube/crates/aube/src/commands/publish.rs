@@ -316,11 +316,13 @@ async fn run_recursive(
         ));
     }
 
-    let projects = super::select_projects(source_root, &workspace_pkgs, filter, "publish")?;
-    if projects.is_empty() && !filter.is_empty() {
+    let selection = super::select_workspace(source_root, &workspace_pkgs, filter, "publish")?;
+    if selection.selected().is_empty() && !filter.is_empty() {
         return super::no_projects_matched(source_root, filter, super::NoMatchReport::Quiet);
     }
-    let selected = publishable(projects, filter);
+    // Dependencies first, so the registry never offers a package whose own
+    // sibling is not there yet.
+    let selected = publishable(selection.into_ordered(), filter);
     if selected.is_empty() {
         if !filter.is_empty() {
             return Err(miette!(

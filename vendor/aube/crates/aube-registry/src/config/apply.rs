@@ -398,7 +398,7 @@ impl NpmConfig {
                 if !source.is_trusted_for_subprocess_settings() {
                     tracing::warn!(
                         code = aube_codes::warnings::WARN_AUBE_UNTRUSTED_PROXY,
-                        "ignoring {key} from untrusted source {source:?}: committed `.npmrc` cannot set registry proxies"
+                        "ignoring {key} from untrusted source {source:?}: a committed file cannot set registry proxies"
                     );
                 } else {
                     match key.as_str() {
@@ -431,7 +431,7 @@ impl NpmConfig {
                     if !b && !source.is_trusted_for_subprocess_settings() {
                         tracing::warn!(
                             code = aube_codes::warnings::WARN_AUBE_UNTRUSTED_STRICT_SSL_DISABLE,
-                            "ignoring strict-ssl=false: {source:?} source is not trusted (committed `.npmrc` cannot disable TLS validation)"
+                            "ignoring strict-ssl=false: {source:?} source is not trusted (a committed file cannot disable TLS validation)"
                         );
                     } else {
                         self.strict_ssl = b;
@@ -744,6 +744,7 @@ struct SourceRegistries {
     pnpm_auth: String,
     project: String,
     project_synthetic: String,
+    workspace_yaml: String,
     npmrc_auth_file: String,
     env: String,
 }
@@ -759,6 +760,7 @@ impl Default for SourceRegistries {
             pnpm_auth: default(),
             project: default(),
             project_synthetic: default(),
+            workspace_yaml: default(),
             npmrc_auth_file: default(),
             env: default(),
         }
@@ -775,6 +777,7 @@ impl SourceRegistries {
             NpmrcSource::PnpmAuth => &self.pnpm_auth,
             NpmrcSource::Project => &self.project,
             NpmrcSource::ProjectSynthetic => &self.project_synthetic,
+            NpmrcSource::WorkspaceYaml => &self.workspace_yaml,
             NpmrcSource::UserNpmrcAuthFile | NpmrcSource::ProjectNpmrcAuthFile => {
                 &self.npmrc_auth_file
             }
@@ -791,6 +794,7 @@ impl SourceRegistries {
             NpmrcSource::PnpmAuth => &mut self.pnpm_auth,
             NpmrcSource::Project => &mut self.project,
             NpmrcSource::ProjectSynthetic => &mut self.project_synthetic,
+            NpmrcSource::WorkspaceYaml => &mut self.workspace_yaml,
             NpmrcSource::UserNpmrcAuthFile | NpmrcSource::ProjectNpmrcAuthFile => {
                 &mut self.npmrc_auth_file
             }

@@ -304,46 +304,6 @@ mod tests {
         }
     }
 
-    /// Every setting that advertises a `workspaceYaml` source must
-    /// actually be readable from `pnpm-workspace.yaml` — i.e. the key
-    /// has to deserialize onto `WorkspaceConfig` without falling into
-    /// the `#[serde(flatten)] extra` catch-all. Guards against metadata
-    /// rotting away from real workspace-config support.
-    ///
-    /// Lives here (in `aube-settings` — a crate that `aube-manifest`
-    /// itself does not depend on) so it's a dev-only parity check; the
-    /// dependency edge only exists for tests.
-    #[test]
-    fn workspace_yaml_keys_deserialize_onto_workspace_config() {
-        // Field types on WorkspaceConfig vary, so there's no single
-        // YAML value that parses for every field. Try a handful of
-        // shapes in turn — if at least one parses AND the key doesn't
-        // fall into `extra`, the field is wired up.
-        let shapes = ["null", "true", "\"x\"", "0", "{}", "[]"];
-        for s in SETTINGS {
-            for key in s.workspace_yaml_keys {
-                let mut recognized = false;
-                let top_level_key = key.split('.').next().unwrap_or(key);
-                for shape in shapes {
-                    let yaml = format!("{top_level_key}: {shape}\n");
-                    if let Ok(cfg) = yaml_serde::from_str::<aube_manifest::WorkspaceConfig>(&yaml)
-                        && !cfg.extra.contains_key(top_level_key)
-                    {
-                        recognized = true;
-                        break;
-                    }
-                }
-                assert!(
-                    recognized,
-                    "{}: workspaceYaml key `{key}` is not a real field on WorkspaceConfig \
-                     — it fell through to `extra` (or failed to deserialize entirely). \
-                     Either add the field or remove the metadata.",
-                    s.name
-                );
-            }
-        }
-    }
-
     /// Standalone aube must render EXACTLY what the literal used to say — the
     /// token exists for embedders, and buys nothing if it changes aube's own
     /// output. No embedder is registered in a unit-test process, so

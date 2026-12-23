@@ -358,7 +358,7 @@ fn run_audit(typed: &str, args: &[String]) -> Result<i32> {
             "nub audit: refusing to modify yarn.lock — `--fix=update` rewrites the lockfile\n\
              \x20\x20yarn.lock write fidelity is unproven in the embedded engine, so commands\n\
              \x20\x20that would rewrite it are blocked. Use bare `--fix` (writes package.json\n\
-             \x20\x20overrides only), or apply the update with yarn directly."
+             \x20\x20resolutions only), or apply the update with yarn directly."
         ));
     }
     finish_code(

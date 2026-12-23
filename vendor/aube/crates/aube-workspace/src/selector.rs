@@ -1,8 +1,8 @@
 //! pnpm's `--filter` / `--filter-prod` selection of workspace projects.
 //!
 //! The grammar ([`parse_project_selector`]) and the directory glob
-//! ([`dir_glob`]) are ports of pnpm 12's `workspace-projects-filter`, and
-//! the selection below follows its `filter_workspace_projects`:
+//! ([`crate::path_glob`]) are ports of pnpm 12's `workspace-projects-filter`,
+//! and the selection below follows its `filter_workspace_projects`:
 //!
 //! - every workspace project is a candidate, the root included;
 //! - selectors apply in order, in runs of the same polarity: an inclusion
@@ -18,15 +18,16 @@
 //!   `exec`, `test`) append pnpm's `!{<root>}` unless an inclusion selector,
 //!   `includeWorkspaceRoot`, or a root-only workspace keeps it.
 
-mod dir_glob;
 mod project_selector;
 
 pub use project_selector::{DependencyTraversal, ProjectSelector, parse_project_selector};
 
-use aube_manifest::{PackageJson, WorkspaceConfig};
-use dir_glob::DirGlob;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::path::{Component, Path, PathBuf};
+use crate::graph::{Linking, ProjectGraph, Sections, lexical_normalize, waves};
+use crate::path_glob::DirGlob;
+use aube_manifest::PackageJson;
+use std::cell::OnceCell;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// The effective `--filter` / `--filter-prod` input for a single command
@@ -96,6 +97,7 @@ pub struct SelectOptions<'a> {
     /// one the command runs in.
     pub prefix: &'a Path,
     pub root: RootSelection,
+    pub linking: &'a Linking,
 }
 
 #[derive(Debug, thiserror::Error, miette::Diagnostic)]
@@ -114,14 +116,90 @@ pub struct SelectedPackage {
     pub manifest: PackageJson,
 }
 
-struct IndexedPackage {
-    selected: SelectedPackage,
-    /// Every declared workspace-sibling-capable dep name (prod + dev +
-    /// optional + peer). Used by default graph walks.
-    all_deps: BTreeSet<String>,
-    /// Production subset: `dependencies` + `optionalDependencies` +
-    /// `peerDependencies`. `--filter-prod` graph walks use this.
-    prod_deps: BTreeSet<String>,
+/// What a filter selected from a workspace, and the graph that orders it.
+pub struct Selection {
+    projects: Projects,
+    /// Positions in [`Self::projects`].
+    selected: BTreeSet<usize>,
+    /// The ones only a `--filter-prod` selector picked.
+    production_only: BTreeSet<usize>,
+}
+
+impl Selection {
+    /// Every project of the workspace, in discovery order with the root last.
+    pub fn projects(&self) -> &[SelectedPackage] {
+        &self.projects.list
+    }
+
+    pub fn selected(&self) -> &BTreeSet<usize> {
+        &self.selected
+    }
+
+    /// The selected projects in the order they run: see [`waves`]. As in pnpm,
+    /// one that only `--filter-prod` picked waits for no `devDependencies`.
+    pub fn waves(&self) -> Vec<Vec<usize>> {
+        waves(
+            &self
+                .selected
+                .iter()
+                .map(|&idx| {
+                    let sections = if self.production_only.contains(&idx) {
+                        Sections::Production
+                    } else {
+                        Sections::All
+                    };
+                    let graph = self.projects.graph(sections);
+                    (idx, graph.selected_dependencies(idx, &self.selected))
+                })
+                .collect(),
+        )
+    }
+
+    /// The selected projects, every one after those it depends on.
+    pub fn into_ordered(self) -> Vec<SelectedPackage> {
+        let order = self.waves();
+        let mut projects: Vec<_> = self.projects.list.into_iter().map(Some).collect();
+        order
+            .into_iter()
+            .flatten()
+            .filter_map(|idx| projects[idx].take())
+            .collect()
+    }
+
+    /// The selected projects in discovery order.
+    pub fn into_projects(self) -> Vec<SelectedPackage> {
+        self.projects
+            .list
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, project)| self.selected.contains(&idx).then_some(project))
+            .collect()
+    }
+}
+
+/// A workspace's projects with their graphs, each built when first asked for.
+struct Projects {
+    list: Vec<SelectedPackage>,
+    linking: Linking,
+    all: OnceCell<ProjectGraph>,
+    production: OnceCell<ProjectGraph>,
+}
+
+impl Projects {
+    fn graph(&self, sections: Sections) -> &ProjectGraph {
+        let graph = match sections {
+            Sections::All => &self.all,
+            Sections::Production => &self.production,
+        };
+        graph.get_or_init(|| ProjectGraph::new(&manifests(&self.list), &self.linking, sections))
+    }
+}
+
+pub(crate) fn manifests(packages: &[SelectedPackage]) -> Vec<(&Path, &PackageJson)> {
+    packages
+        .iter()
+        .map(|package| (package.dir.as_path(), &package.manifest))
+        .collect()
 }
 
 /// The workspace projects `filter` selects, in discovery order with the
@@ -132,17 +210,25 @@ pub fn select_workspace_projects(
     workspace_pkgs: &[PathBuf],
     filter: &EffectiveFilter,
     opts: SelectOptions<'_>,
-) -> Result<Vec<SelectedPackage>, SelectError> {
-    let mut packages = index_packages(workspace_pkgs);
-    let root_idx = index_root(workspace_root, &mut packages)?;
+) -> Result<Selection, SelectError> {
+    let mut list = index_packages(workspace_pkgs);
+    let root_idx = index_root(workspace_root, &mut list)?;
+    let projects = Projects {
+        list,
+        linking: opts.linking.clone(),
+        all: OnceCell::new(),
+        production: OnceCell::new(),
+    };
+    let every = 0..projects.list.len();
     if filter.is_empty() {
         let keep_root = include_root_setting(workspace_root, filter)?;
-        return Ok(packages
-            .into_iter()
-            .enumerate()
-            .filter(|(idx, _)| keep_root || Some(*idx) != root_idx)
-            .map(|(_, pkg)| pkg.selected)
-            .collect());
+        return Ok(Selection {
+            projects,
+            selected: every
+                .filter(|idx| keep_root || Some(*idx) != root_idx)
+                .collect(),
+            production_only: BTreeSet::new(),
+        });
     }
 
     let mut regular: Vec<ProjectSelector> = if filter.unnarrowed() {
@@ -159,7 +245,7 @@ pub fn select_workspace_projects(
     {
         let mut root_selector = ProjectSelector {
             exclude: true,
-            parent_dir: Some(normalize(workspace_root)),
+            parent_dir: Some(lexical_normalize(workspace_root)),
             ..ProjectSelector::default()
         };
         if prod.is_empty() {
@@ -171,19 +257,22 @@ pub fn select_workspace_projects(
     }
 
     let mut selected = BTreeSet::new();
+    let mut production_only = BTreeSet::new();
     if regular.is_empty() && prod.is_empty() {
-        selected.extend(0..packages.len());
+        selected.extend(every);
     }
-    for selectors in [&regular, &prod] {
-        if !selectors.is_empty() {
-            selected.extend(filter_projects(workspace_root, &packages, selectors)?);
-        }
+    if !regular.is_empty() {
+        selected = filter_projects(workspace_root, &projects, &regular)?;
     }
-    Ok(packages
-        .into_iter()
-        .enumerate()
-        .filter_map(|(idx, pkg)| selected.contains(&idx).then_some(pkg.selected))
-        .collect())
+    if !prod.is_empty() {
+        production_only = filter_projects(workspace_root, &projects, &prod)?;
+        production_only.retain(|idx| selected.insert(*idx));
+    }
+    Ok(Selection {
+        projects,
+        selected,
+        production_only,
+    })
 }
 
 fn parse_all(raw: &[String], prefix: &Path, prod: bool) -> Vec<ProjectSelector> {
@@ -200,19 +289,19 @@ fn parse_all(raw: &[String], prefix: &Path, prod: bool) -> Vec<ProjectSelector> 
 /// a leading exclusion run starting from every project.
 fn filter_projects(
     workspace_root: &Path,
-    packages: &[IndexedPackage],
+    projects: &Projects,
     selectors: &[ProjectSelector],
 ) -> Result<BTreeSet<usize>, SelectError> {
     let mut selected: BTreeSet<usize> = if selectors[0].exclude {
-        (0..packages.len()).collect()
+        (0..projects.list.len()).collect()
     } else {
         BTreeSet::new()
     };
     for run in selectors.chunk_by(|a, b| a.exclude == b.exclude) {
         let mut walk = BTreeSet::new();
         for selector in run {
-            let entries = selector_entries(workspace_root, packages, selector)?;
-            select_entries(packages, selector, &entries, &mut walk);
+            let entries = selector_entries(workspace_root, &projects.list, selector)?;
+            select_entries(projects, selector, &entries, &mut walk);
         }
         if run[0].exclude {
             selected.retain(|idx| !walk.contains(idx));
@@ -226,7 +315,7 @@ fn filter_projects(
 /// The projects a selector names before its `...` / `^` traversal.
 fn selector_entries(
     workspace_root: &Path,
-    packages: &[IndexedPackage],
+    packages: &[SelectedPackage],
     selector: &ProjectSelector,
 ) -> Result<BTreeSet<usize>, SelectError> {
     let mut entries: Option<BTreeSet<usize>> = if let Some(diff) = &selector.diff {
@@ -241,7 +330,7 @@ fn selector_entries(
             let glob = DirGlob::new(&dir.to_string_lossy());
             (0..packages.len())
                 .filter(|&idx| {
-                    glob.is_match(&normalize(&packages[idx].selected.dir).to_string_lossy())
+                    glob.is_match(&lexical_normalize(&packages[idx].dir).to_string_lossy())
                 })
                 .collect()
         })
@@ -260,7 +349,7 @@ fn selector_entries(
 /// when an unscoped pattern matches nothing and that names exactly one
 /// project.
 fn match_names(
-    packages: &[IndexedPackage],
+    packages: &[SelectedPackage],
     candidates: &[usize],
     pattern: &str,
 ) -> BTreeSet<usize> {
@@ -269,7 +358,6 @@ fn match_names(
         .copied()
         .filter(|&idx| {
             packages[idx]
-                .selected
                 .name
                 .as_deref()
                 .is_some_and(|name| glob_match(pattern, name))
@@ -290,94 +378,62 @@ fn match_names(
 /// and/or dependents, and with both, the dependents' dependencies too. `^`
 /// drops an entry unless the walk reaches it again from another.
 fn select_entries(
-    packages: &[IndexedPackage],
+    projects: &Projects,
     selector: &ProjectSelector,
     entries: &BTreeSet<usize>,
     walk: &mut BTreeSet<usize>,
 ) {
     let traversal = selector.traversal;
-    let prod_only = selector.follow_prod_deps_only;
     if !traversal.include_dependencies && !traversal.include_dependents {
         walk.extend(entries);
         return;
     }
+    let graph = projects.graph(if selector.follow_prod_deps_only {
+        Sections::Production
+    } else {
+        Sections::All
+    });
     let keep_entries = !traversal.exclude_self;
     if traversal.include_dependencies {
-        walk.extend(walk_dependencies(packages, entries, prod_only));
+        walk.extend(graph.walk_dependencies(entries));
         if keep_entries {
             walk.extend(entries);
         }
     }
     if traversal.include_dependents {
-        let mut dependents = walk_dependents(packages, entries, prod_only);
+        let mut dependents = graph.walk_dependents(entries);
         if keep_entries {
             dependents.extend(entries);
         }
         if traversal.include_dependencies {
-            walk.extend(walk_dependencies(packages, &dependents, prod_only));
+            walk.extend(graph.walk_dependencies(&dependents));
         }
         walk.extend(dependents);
     }
 }
 
-/// Lexically normalized absolute form, the shape a directory selector is
-/// resolved to, so a glob compares like with like.
-fn normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
-                    out.pop();
-                } else {
-                    out.push("..");
-                }
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
-fn index_packages(workspace_pkgs: &[PathBuf]) -> Vec<IndexedPackage> {
+fn index_packages(workspace_pkgs: &[PathBuf]) -> Vec<SelectedPackage> {
     workspace_pkgs
         .iter()
         .filter_map(|dir| {
             let manifest = PackageJson::from_path(&dir.join("package.json")).ok()?;
-            Some(indexed(dir.clone(), manifest))
+            Some(package(dir.clone(), manifest))
         })
         .collect()
 }
 
-fn indexed(dir: PathBuf, manifest: PackageJson) -> IndexedPackage {
-    let prod_deps: BTreeSet<String> = manifest
-        .dependencies
-        .keys()
-        .chain(manifest.optional_dependencies.keys())
-        .chain(manifest.peer_dependencies.keys())
-        .cloned()
-        .collect();
-    let all_deps: BTreeSet<String> = prod_deps
-        .iter()
-        .cloned()
-        .chain(manifest.dev_dependencies.keys().cloned())
-        .collect();
+fn package(dir: PathBuf, manifest: PackageJson) -> SelectedPackage {
     let private = manifest
         .extra
         .get("private")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    IndexedPackage {
-        selected: SelectedPackage {
-            name: manifest.name.clone(),
-            version: manifest.version.clone(),
-            private,
-            dir,
-            manifest,
-        },
-        all_deps,
-        prod_deps,
+    SelectedPackage {
+        name: manifest.name.clone(),
+        version: manifest.version.clone(),
+        private,
+        dir,
+        manifest,
     }
 }
 
@@ -385,11 +441,11 @@ fn indexed(dir: PathBuf, manifest: PackageJson) -> IndexedPackage {
 /// discovery did not already list it), returning its index.
 fn index_root(
     workspace_root: &Path,
-    packages: &mut Vec<IndexedPackage>,
+    packages: &mut Vec<SelectedPackage>,
 ) -> Result<Option<usize>, SelectError> {
     if let Some(idx) = packages
         .iter()
-        .position(|pkg| normalize(&pkg.selected.dir) == normalize(workspace_root))
+        .position(|pkg| lexical_normalize(&pkg.dir) == lexical_normalize(workspace_root))
     {
         return Ok(Some(idx));
     }
@@ -398,7 +454,7 @@ fn index_root(
         return Ok(None);
     }
     let manifest = PackageJson::from_path(&manifest_path).map_err(SelectError::Manifest)?;
-    packages.push(indexed(workspace_root.to_path_buf(), manifest));
+    packages.push(package(workspace_root.to_path_buf(), manifest));
     Ok(Some(packages.len() - 1))
 }
 
@@ -408,9 +464,8 @@ fn include_root_setting(
     filter: &EffectiveFilter,
 ) -> Result<bool, SelectError> {
     Ok(filter.include_workspace_root
-        || WorkspaceConfig::load(workspace_root)
+        || aube_manifest::workspace::load_key(workspace_root, "includeWorkspaceRoot")
             .map_err(SelectError::WorkspaceConfig)?
-            .include_workspace_root
             .unwrap_or(false))
 }
 
@@ -427,73 +482,6 @@ fn keeps_workspace_root(
     Ok(patterns.is_empty() || patterns == ["."])
 }
 
-fn name_index(packages: &[IndexedPackage]) -> BTreeMap<&str, usize> {
-    packages
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, pkg)| pkg.selected.name.as_deref().map(|n| (n, idx)))
-        .collect()
-}
-
-/// Return the edge set to traverse from a package. `prod_only=true` drops
-/// `devDependencies` edges — matching pnpm's `--filter-prod` semantics.
-fn outgoing_deps(pkg: &IndexedPackage, prod_only: bool) -> &BTreeSet<String> {
-    if prod_only {
-        &pkg.prod_deps
-    } else {
-        &pkg.all_deps
-    }
-}
-
-fn walk_dependencies(
-    packages: &[IndexedPackage],
-    seeds: &BTreeSet<usize>,
-    prod_only: bool,
-) -> BTreeSet<usize> {
-    let names = name_index(packages);
-    let mut out = BTreeSet::new();
-    let mut q: VecDeque<usize> = seeds.iter().copied().collect();
-    while let Some(idx) = q.pop_front() {
-        for dep_name in outgoing_deps(&packages[idx], prod_only) {
-            let Some(dep_idx) = names.get(dep_name.as_str()).copied() else {
-                continue;
-            };
-            if out.insert(dep_idx) {
-                q.push_back(dep_idx);
-            }
-        }
-    }
-    out
-}
-
-fn walk_dependents(
-    packages: &[IndexedPackage],
-    seeds: &BTreeSet<usize>,
-    prod_only: bool,
-) -> BTreeSet<usize> {
-    let mut rev_index: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-    for (idx, pkg) in packages.iter().enumerate() {
-        for dep_name in outgoing_deps(pkg, prod_only) {
-            rev_index.entry(dep_name.as_str()).or_default().push(idx);
-        }
-    }
-    let mut out = BTreeSet::new();
-    let mut q: VecDeque<usize> = seeds.iter().copied().collect();
-    while let Some(idx) = q.pop_front() {
-        let Some(name) = packages[idx].selected.name.as_deref() else {
-            continue;
-        };
-        if let Some(dependents) = rev_index.get(name) {
-            for &dep_idx in dependents {
-                if out.insert(dep_idx) {
-                    q.push_back(dep_idx);
-                }
-            }
-        }
-    }
-    out
-}
-
 /// pnpm's `[<since>]` selection (`get_changed_projects`): the files `git
 /// diff` reports between the merge base of `rev` and `HEAD` and the
 /// working tree, so uncommitted and staged edits count, each credited to
@@ -501,7 +489,7 @@ fn walk_dependents(
 /// diff to that pathspec, glob included.
 fn changed_since(
     workspace_root: &Path,
-    packages: &[IndexedPackage],
+    packages: &[SelectedPackage],
     rev: &str,
     pathspec_dir: Option<&Path>,
 ) -> Result<BTreeSet<usize>, SelectError> {
@@ -523,7 +511,7 @@ fn changed_since(
     // Relative to the workspace root, where git runs, so the pathspec and
     // git's own view of the worktree agree however the path was spelled.
     let pathspec = match pathspec_dir {
-        Some(dir) => pathdiff::diff_paths(dir, normalize(workspace_root))
+        Some(dir) => pathdiff::diff_paths(dir, lexical_normalize(workspace_root))
             .filter(|rel| !rel.as_os_str().is_empty())
             .unwrap_or_else(|| PathBuf::from(".")),
         None => PathBuf::from("."),
@@ -542,7 +530,7 @@ fn changed_since(
     }
     let dirs: Vec<PathBuf> = packages
         .iter()
-        .map(|pkg| normalize(&pkg.selected.dir))
+        .map(|pkg| lexical_normalize(&pkg.dir))
         .collect();
     let mut out = BTreeSet::new();
     for file in String::from_utf8_lossy(&output.stdout).split('\0') {
@@ -590,7 +578,7 @@ fn merge_base(workspace_root: &Path, rev: &str) -> Result<String, SelectError> {
 /// The nearest ancestor holding `.git`, found lexically so it compares
 /// with the project directories however a symlinked temp dir resolves.
 fn repo_root(workspace_root: &Path) -> PathBuf {
-    let start = normalize(workspace_root);
+    let start = lexical_normalize(workspace_root);
     start
         .ancestors()
         .find(|dir| dir.join(".git").exists())
@@ -700,9 +688,11 @@ mod tests {
             SelectOptions {
                 prefix: root,
                 root: mode,
+                linking: &Linking::default(),
             },
         )
         .unwrap()
+        .into_projects()
         .into_iter()
         .filter_map(|pkg| pkg.name)
         .collect()
@@ -797,42 +787,6 @@ mod tests {
             names(root, &members, named, RootSelection::AutoExclude),
             ["a", "b", "c", "root"]
         );
-    }
-
-    #[test]
-    fn prod_graph_walk_skips_dev_deps() {
-        let mk_pkg = |name: &str, prod: &[&str], dev: &[&str]| -> IndexedPackage {
-            let mut pkg = indexed(
-                PathBuf::from(format!("/ws/{name}")),
-                PackageJson {
-                    name: Some(name.to_string()),
-                    ..PackageJson::default()
-                },
-            );
-            pkg.prod_deps = prod.iter().map(|s| (*s).to_string()).collect();
-            pkg.all_deps = prod.iter().chain(dev).map(|s| (*s).to_string()).collect();
-            pkg
-        };
-        let packages = vec![
-            mk_pkg("api", &["lib"], &["tooling"]),
-            mk_pkg("lib", &[], &[]),
-            mk_pkg("tooling", &[], &[]),
-        ];
-        let api = BTreeSet::from([0]);
-        assert_eq!(
-            walk_dependencies(&packages, &api, false),
-            BTreeSet::from([1, 2])
-        );
-        assert_eq!(
-            walk_dependencies(&packages, &api, true),
-            BTreeSet::from([1])
-        );
-        let tooling = BTreeSet::from([2]);
-        assert_eq!(
-            walk_dependents(&packages, &tooling, false),
-            BTreeSet::from([0])
-        );
-        assert!(walk_dependents(&packages, &tooling, true).is_empty());
     }
 
     #[test]

@@ -76,7 +76,7 @@ pub(super) async fn run(
                 !args.no_save,
             )
             .await?;
-            super::install_picks(&mut install_opts, &lock, &pkg.dir, picks)?;
+            super::install_picks(&mut install_opts, &pkg.dir, picks)?;
         }
         super::apply_dangerously_allow_all_builds(
             &mut install_opts,
