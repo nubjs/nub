@@ -101,6 +101,7 @@ pub(super) async fn import_local_source(
     deploy_all_files: bool,
     pkg_name: &str,
     pkg_version: &str,
+    bun_archive_integrity: Option<&str>,
 ) -> miette::Result<Option<aube_store::PackageIndex>> {
     // `chain` is appended to per-error messages below so users see
     // *why* a `file:` / `link:` / git / remote-tarball dep was pulled
@@ -232,6 +233,14 @@ pub(super) async fn import_local_source(
             let mut clone_dir =
                 aube_store::cached_checkout(&url, &resolved, g.integrity.as_deref())
                     .map(|cached| cached.dir);
+            if clone_dir.is_none()
+                && let Some(integrity) = bun_archive_integrity
+            {
+                clone_dir = aube_resolver::fetch_bun_archive(client, g, integrity)
+                    .await
+                    .map_err(|e| miette!("{spec}: {e}{chain}"))?
+                    .map(|archive| archive.dir);
+            }
             if clone_dir.is_none()
                 && let Some(url_to_fetch) = codeload_url.as_deref()
             {
@@ -1062,6 +1071,7 @@ where
             deploy_all_files,
             &pkg.name,
             &pkg.version,
+            pkg.bun_archive_integrity(),
         )
         .await?
         {
@@ -1772,6 +1782,7 @@ mod tests {
                 false,
                 "dep",
                 version,
+                None,
             )
         };
 
@@ -1831,6 +1842,7 @@ mod tests {
                 deploy_all_files,
                 rel,
                 "1.0.0",
+                None,
             )
             .await
             .unwrap()

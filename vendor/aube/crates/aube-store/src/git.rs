@@ -66,8 +66,11 @@ pub struct CachedCheckout {
     pub dir: PathBuf,
     /// The commit's full id.
     pub commit: String,
-    /// The hash of the archive the files come from. A clone has none.
+    /// The hash of the archive the files come from, where that is the one its host has
+    /// for the full commit. A clone has none, and neither has Bun's archive.
     pub integrity: Option<String>,
+    /// Whether the files come from an archive.
+    pub archived: bool,
 }
 
 /// What an earlier install left of `commit`, in full or abbreviated, from the
@@ -136,8 +139,10 @@ fn unnoted_checkout(git_root: &Path, url: &str, commit: &str) -> Option<(PathBuf
 }
 
 fn checkout_at(dir: PathBuf, commit: String) -> CachedCheckout {
+    let entry = dir.file_name().unwrap_or_default().to_string_lossy();
     CachedCheckout {
         integrity: read_codeload_integrity(&dir),
+        archived: entry.starts_with(&codeload_entry_prefix()),
         dir,
         commit,
     }
@@ -969,8 +974,62 @@ pub fn extract_codeload_tarball_at(
     integrity: Option<&str>,
 ) -> Result<(PathBuf, String), Error> {
     let (dir, head_sha) = extract_into_cache(git_root, bytes, url, commit, integrity)?;
+    if read_codeload_integrity(&dir).is_none() {
+        let _ = std::fs::write(codeload_integrity_path(&dir), codeload_integrity(bytes));
+    }
     note_checkout(git_root, url, commit, &head_sha, &dir);
     Ok((dir, head_sha))
+}
+
+/// Unpack the archive that Bun installs a GitHub package from, whose hash is `integrity`
+/// and which `bun.lock` knows by `id`. It says itself which commit it holds.
+///
+/// Its hash stays out of the entry, or a resolve would record it for the archive that
+/// GitHub has for the full commit.
+pub fn extract_bun_archive(
+    bytes: &[u8],
+    url: &str,
+    id: &str,
+    integrity: &str,
+) -> Result<CachedCheckout, Error> {
+    extract_bun_archive_at(&git_cache_dir(), bytes, url, id, integrity)
+}
+
+pub fn extract_bun_archive_at(
+    git_root: &Path,
+    bytes: &[u8],
+    url: &str,
+    id: &str,
+    integrity: &str,
+) -> Result<CachedCheckout, Error> {
+    let commit = archive_commit(bytes)?
+        .ok_or_else(|| Error::Tar(format!("the archive of {id} names no commit")))?;
+    let (dir, commit) = extract_into_cache(git_root, bytes, url, &commit, Some(integrity))?;
+    note_checkout(git_root, url, id, &commit, &dir);
+    Ok(checkout_at(dir, commit))
+}
+
+/// The commit an archive was made from: `git archive` opens it with a pax header for the
+/// whole archive, whose `comment` is the full id.
+fn archive_commit(bytes: &[u8]) -> Result<Option<String>, Error> {
+    use std::io::Read;
+    let header = flate2::read::GzDecoder::new(bytes).take(64 * 1024);
+    let mut archive = tar::Archive::new(header);
+    let tar = |e: std::io::Error| Error::Tar(e.to_string());
+    let Some(first) = archive.entries().map_err(tar)?.next() else {
+        return Ok(None);
+    };
+    let mut first = first.map_err(tar)?;
+    let Some(records) = first.pax_extensions().map_err(tar)? else {
+        return Ok(None);
+    };
+    for record in records {
+        let record = record.map_err(tar)?;
+        if let (Ok("comment"), Ok(commit)) = (record.key(), record.value()) {
+            return Ok(Some(commit.to_string()));
+        }
+    }
+    Ok(None)
 }
 
 fn extract_into_cache(
@@ -1009,14 +1068,8 @@ fn extract_into_cache(
     // The atomic-rename pattern below makes a populated `target` always
     // a complete tree — no half-extracted state to worry about.
     if target.is_dir() {
-        if read_codeload_integrity(&target).is_none() {
-            let integrity = codeload_integrity(bytes);
-            let _ = std::fs::write(codeload_integrity_path(&target), &integrity);
-        }
         return Ok((target, head_sha));
     }
-
-    let integrity = codeload_integrity(bytes);
 
     // Extract into a scratch dir and atomic-rename into place. Same
     // failure-recovery and concurrent-install reasoning as
@@ -1134,19 +1187,13 @@ fn extract_into_cache(
     }
 
     match aube_util::fs_atomic::rename_with_retry(&scratch, &target) {
-        Ok(()) => {
-            let _ = std::fs::write(codeload_integrity_path(&target), &integrity);
-            Ok((target, head_sha))
-        }
+        Ok(()) => Ok((target, head_sha)),
         Err(_) => {
             // Two concurrent extracts of the same (url, commit) — the
             // loser sees `target` already populated. Drop the loser's
             // scratch and reuse the winner's directory.
             if target.is_dir() {
                 let _ = std::fs::remove_dir_all(&scratch);
-                if read_codeload_integrity(&target).is_none() {
-                    let _ = std::fs::write(codeload_integrity_path(&target), &integrity);
-                }
                 return Ok((target, head_sha));
             }
             let _ = std::fs::remove_dir_all(&target);
@@ -1154,7 +1201,6 @@ fn extract_into_cache(
                 let _ = std::fs::remove_dir_all(&scratch);
                 Error::Git(format!("rename codeload extract into place: {e}"))
             })?;
-            let _ = std::fs::write(codeload_integrity_path(&target), &integrity);
             Ok((target, head_sha))
         }
     }

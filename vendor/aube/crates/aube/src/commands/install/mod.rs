@@ -2490,6 +2490,8 @@ async fn run_inner(
                             fetch_deploy_all_files,
                             &pkg.name,
                             &pkg.version,
+                            // The resolve that sent this package has its files in the cache.
+                            None,
                         )
                         .await
                         {

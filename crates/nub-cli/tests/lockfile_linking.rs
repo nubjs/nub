@@ -4137,12 +4137,9 @@ fn a_switch_adds_an_entry_the_lockfile_lacks() {
         let projects = [
             (
                 "npm",
-                Some(from_npm()).filter(|_| lockfile != "package-lock.json"),
+                (lockfile != "package-lock.json").then_some(from_npm()),
             ),
-            (
-                "yarn",
-                Some(from_yarn()).filter(|_| lockfile != "yarn.lock"),
-            ),
+            ("yarn", (lockfile != "yarn.lock").then_some(from_yarn())),
         ];
         for (from, project) in projects {
             let Some((root, app)) = project else {

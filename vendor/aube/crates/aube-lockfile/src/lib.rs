@@ -1022,6 +1022,13 @@ impl LockedPackage {
         }
     }
 
+    /// The hash `bun.lock` has for a GitHub package: that of the archive Bun installs it
+    /// from ([`HostedGit::bun_archive_url`]). Other lockfiles hash something else.
+    pub fn bun_archive_integrity(&self) -> Option<&str> {
+        let from_bun = self.version.starts_with("github:");
+        self.integrity.as_deref().filter(|_| from_bun)
+    }
+
     /// Canonical `"name@version"` key used as a handle in patches,
     /// approve-builds prompts, lockfile canonical maps, and display
     /// paths. Not the dep-path — that includes peer-context suffixes.
