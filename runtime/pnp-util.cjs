@@ -12,7 +12,9 @@ const {
   RegExpPrototypeTest,
   Set,
   SetPrototypeAdd,
+  StringPrototypeCharCodeAt,
   StringPrototypeEndsWith,
+  StringPrototypeSlice,
 } = require("./primordials.cjs");
 
 const { readFileSync } = require("node:fs");
@@ -40,7 +42,9 @@ function formatOf(resolvedPath) {
   let dir = dirname(resolvedPath);
   for (let i = 0; i < 16; i++) {
     try {
-      const pj = JSONParse(readFileSync(join(dir, "package.json"), "utf8"));
+      const text = readFileSync(join(dir, "package.json"), "utf8");
+      // Node reads past a byte order mark, and `JSON.parse` doesn't.
+      const pj = JSONParse(StringPrototypeCharCodeAt(text, 0) === 0xFEFF ? StringPrototypeSlice(text, 1) : text);
       return pj.type === "module" ? "module" : pj.type === "commonjs" ? "commonjs" : untyped;
     } catch {}
     const up = dirname(dir);

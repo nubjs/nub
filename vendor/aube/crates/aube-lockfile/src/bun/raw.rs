@@ -111,29 +111,28 @@ impl RawBunWorkspace {
                     .map(|(name, spec)| (name.as_str(), spec.as_str(), dep_type)),
             );
         }
-        let optional_peers: Vec<&str> = self
-            .extra
-            .get("optionalPeers")
-            .and_then(serde_json::Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(serde_json::Value::as_str)
-            .collect();
         let declared = linked.len();
-        for (name, spec) in self
-            .extra
-            .get("peerDependencies")
-            .and_then(serde_json::Value::as_object)
-            .into_iter()
-            .flatten()
-        {
-            let is_declared = linked[..declared].iter().any(|(other, ..)| other == name);
-            if !is_declared && !optional_peers.contains(&name.as_str()) {
-                let spec = spec.as_str().unwrap_or_default();
+        for (name, spec, is_optional) in self.peers() {
+            let is_declared = linked[..declared].iter().any(|(other, ..)| *other == name);
+            if !is_declared && !is_optional {
                 linked.push((name, spec, DepType::Production));
             }
         }
         linked
+    }
+
+    /// The workspace's own peers with their ranges, and whether each is optional.
+    pub(super) fn peers(&self) -> impl Iterator<Item = (&str, &str, bool)> {
+        let list = |key| self.extra.get(key).and_then(serde_json::Value::as_array);
+        let optional: Vec<&str> = (list("optionalPeers").into_iter().flatten())
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        let peers = self.extra.get("peerDependencies");
+        let peers = peers.and_then(serde_json::Value::as_object);
+        peers.into_iter().flatten().map(move |(name, spec)| {
+            let spec = spec.as_str().unwrap_or_default();
+            (name.as_str(), spec, optional.contains(&name.as_str()))
+        })
     }
 
     /// Whether bun installs `name` under the range `section` has for it, when
