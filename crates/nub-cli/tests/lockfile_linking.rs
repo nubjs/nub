@@ -7030,6 +7030,53 @@ fn a_folder_setting_that_holds_the_project_deletes_nothing() {
     }
 }
 
+/// An `add` that skips a build nobody approved fails last, as pnpm's does: what it
+/// added stays, and `approve-builds` goes on from there.
+#[test]
+fn an_added_package_waits_for_the_approval_of_its_build() {
+    let registry = Registry::start(&["native@1.0.0"].map(|spec| Package {
+        spec,
+        builds: true,
+        ..Default::default()
+    }));
+    for (dir, args) in [
+        ("packages/a", &["add", "native"][..]),
+        ("", &["--filter", "a", "add", "native"]),
+    ] {
+        let project = registry.project();
+        let root = r#"{ "name": "root", "private": true, "workspaces": ["packages/*"] }"#;
+        project.write("package.json", root);
+        project.write("packages/a/package.json", r#"{ "name": "a" }"#);
+        let from = Project {
+            dir: project.dir.join(dir),
+            home: project.home.clone(),
+        };
+        let has = || {
+            ["packages/a/package.json", "nub.lock"].map(|file| {
+                let text = std::fs::read_to_string(project.dir.join(file));
+                text.is_ok_and(|text| text.contains("native"))
+            })
+        };
+
+        let error = from.nub_fails(&[args, &["--no-save"]].concat());
+        assert!(
+            error.contains("ERR_NUB_IGNORED_BUILDS"),
+            "{args:?}: {error}"
+        );
+        assert_eq!(has(), [false, false], "{args:?} --no-save");
+
+        let error = from.nub_fails(args);
+        assert!(
+            error.contains("ERR_NUB_IGNORED_BUILDS"),
+            "{args:?}: {error}"
+        );
+        assert_eq!(has(), [true, true], "{args:?}: {error}");
+        from.nub(&["approve-builds", "--all"]);
+        let built = "packages/a/node_modules/native/built";
+        assert!(project.dir.join(built).exists(), "{args:?}");
+    }
+}
+
 #[test]
 fn a_project_reviews_and_reruns_the_builds_of_its_lockfile() {
     let registry = Registry::start(&["native-a@1.0.0", "native-b@1.0.0"].map(|spec| Package {
