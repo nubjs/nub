@@ -229,15 +229,10 @@ impl Siblings<'_> {
 
     /// `spec`, or the catalog entry it refers to.
     fn through_catalog<'s>(&'s self, name: &str, spec: &'s str) -> Option<&'s str> {
-        let Some(catalog) = spec.strip_prefix("catalog:") else {
-            return Some(spec);
-        };
-        let catalog = if catalog.is_empty() {
-            "default"
-        } else {
-            catalog
-        };
-        Some(self.linking.catalogs.get(catalog)?.get(name)?)
+        match aube_util::pkg::is_catalog_spec(spec) {
+            true => aube_manifest::catalogs::catalog_range(spec, name, &self.linking.catalogs),
+            false => Some(spec),
+        }
     }
 
     /// The project a spec for `name` stands for, a relative path starting at `dir`.

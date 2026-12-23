@@ -35,6 +35,7 @@ use self::glob::Glob;
 use self::ignore_rules::IgnoreRules;
 use super::LifecycleScripts;
 use aube_manifest::PackageJson;
+use aube_manifest::catalogs::catalog_range;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use miette::{Context, IntoDiagnostic, miette};
@@ -374,21 +375,18 @@ pub(crate) fn rewrite_catalog_dependencies(
             let Some(spec) = spec_value.as_str() else {
                 continue;
             };
-            let Some(catalog_name) = spec
-                .strip_prefix("catalog:")
-                .map(|name| if name.is_empty() { "default" } else { name })
-            else {
+            let Some(catalog_name) = aube_util::pkg::catalog_name(spec) else {
                 continue;
             };
-            let Some(catalog) = catalogs.get(catalog_name) else {
+            if !catalogs.contains_key(catalog_name) {
                 return Err(miette!(
                     code = aube_codes::errors::ERR_AUBE_UNKNOWN_CATALOG,
                     help = "define the catalog in `pnpm-workspace.yaml` or under `pnpm.catalog` / `workspaces.catalog` in `package.json`",
                     "{} declares `{package}: {spec}` but catalog `{catalog_name}` is not defined",
                     manifest_path.display(),
                 ));
-            };
-            let Some(resolved) = catalog.get(package) else {
+            }
+            let Some(resolved) = catalog_range(spec, package, &catalogs) else {
                 return Err(miette!(
                     code = aube_codes::errors::ERR_AUBE_UNKNOWN_CATALOG_ENTRY,
                     "{} declares `{package}: {spec}` but catalog `{catalog_name}` has no entry for {package:?}",
@@ -401,7 +399,7 @@ pub(crate) fn rewrite_catalog_dependencies(
                     "catalog `{catalog_name}` entry for {package:?} is itself a catalog reference ({resolved:?}); catalogs cannot chain",
                 ));
             }
-            *spec_value = serde_json::Value::String(resolved.clone());
+            *spec_value = serde_json::Value::String(resolved.to_string());
         }
     }
     Ok(true)

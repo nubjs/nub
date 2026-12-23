@@ -7,8 +7,18 @@ use std::path::{Path, PathBuf};
 
 /// Type alias for the catalog map the resolver consumes — outer key is
 /// the catalog name (`default` for the unnamed catalog), inner map goes
-/// from package name to version range.
+/// from package name to version range. Read an entry with [`catalog_range`]: in
+/// a Yarn project `catalog:` and `catalog:default` can name different ranges.
 pub type CatalogMap = BTreeMap<String, BTreeMap<String, String>>;
+
+/// The range a `catalog:` / `catalog:<name>` spec names for `package`; `None`
+/// for any other spec or a missing entry.
+pub fn catalog_range<'a>(spec: &str, package: &str, catalogs: &'a CatalogMap) -> Option<&'a str> {
+    let entry = |name: &str| catalogs.get(name)?.get(package);
+    entry(spec.strip_prefix("catalog:")?)
+        .or_else(|| entry(aube_util::pkg::catalog_name(spec)?))
+        .map(String::as_str)
+}
 
 /// Merge `default_cat` / `named_cats` into `out`. Later calls overwrite
 /// earlier entries — callers invoke this in ascending precedence order
@@ -138,6 +148,12 @@ pub fn discover(project_root: &Path) -> Result<(CatalogMap, Option<PathBuf>), cr
         for dir in yarnrc_dirs.into_iter().flatten() {
             let yarn = YarnCatalogs::load(dir);
             merge_catalog_source(&mut out, &yarn.catalog, &yarn.catalogs);
+            // `default` has the ranges of `catalogs.default`. The others are
+            // under the empty name, where only `catalog:` finds them.
+            for (package, unnamed, _) in yarn.split_defaults() {
+                let entries = out.entry(String::new()).or_default();
+                entries.insert(package.clone(), unnamed.clone());
+            }
         }
     }
 
