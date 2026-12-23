@@ -114,10 +114,11 @@ pub(super) fn build(
     graph: &LockfileGraph,
     manifest: &PackageJson,
 ) -> Result<Built, Error> {
+    // `pnpm-lock.<branch>.yaml` under `gitBranchLockfile`.
     let native_pnpm_aliases = path
         .file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| name == "pnpm-lock.yaml");
+        .is_some_and(|name| name.starts_with("pnpm-lock.") && name.ends_with(".yaml"));
     // pnpm never records workspace members in `packages:`/`snapshots:`;
     // the consuming importer carries `version: link:<dir relative to
     // that importer>` with the manifest's `workspace:` specifier

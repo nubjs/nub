@@ -12758,6 +12758,19 @@ fn a_project_is_linked_and_packed_from_the_directory_it_is_published_from() {
     project.nub(&["install"]);
     assert_eq!(app.load("ui"), "dist");
 
+    // pnpm takes no absolute path, and Nub's `pack` followed one.
+    let elsewhere = registry.project();
+    elsewhere.write("package.json", r#"{ "name": "other", "version": "1.0.0" }"#);
+    let absolute = json!({ "directory": elsewhere.dir });
+    let project = published_from_dist(&registry, "pnpm@11.29.1", absolute);
+    for args in [&["pack"][..], &["publish", "--dry-run", "--no-git-checks"]] {
+        let stderr = project.member("ui").nub_fails(args);
+        assert!(
+            stderr.contains("ERR_NUB_INVALID_PUBLISH_DIRECTORY"),
+            "{args:?}:\n{stderr}"
+        );
+    }
+
     let project = published_from_dist(&registry, "npm@11.0.0", dist);
     project.nub(&["install"]);
     assert_eq!(project.member("app").load("ui"), "source");
@@ -12862,11 +12875,30 @@ fn a_projects_dependencies_meta_is_part_of_its_lockfile() {
     project.nub(&["remove", "direct"]);
     assert!(!project.read("package.json").contains("dependenciesMeta"));
     assert!(!project.read("pnpm-lock.yaml").contains("dependenciesMeta"));
+
+    // A lockfile for one branch is no different.
+    let project = registry.project();
+    let manifest = json!({ "name": "root", "packageManager": "pnpm@11.29.1",
+        "dependencies": { "direct": "1.0.0" }, "dependenciesMeta": { "direct": { "built": true } },
+        "publishConfig": { "directory": "dist" } });
+    project.write("package.json", &manifest.to_string());
+    project.write("pnpm-workspace.yaml", "gitBranchLockfile: true\n");
+    git(
+        &project.dir,
+        &project.home.join("no.gitconfig"),
+        "init -q -b side",
+    );
+    project.nub(&["install"]);
+    let lockfile = project.read("pnpm-lock.side.yaml");
+    for field in ["dependenciesMeta:", "publishDirectory: dist"] {
+        assert!(lockfile.contains(field), "{field}:\n{lockfile}");
+    }
 }
 
 /// pnpm locks a copy of an injected project apart from the project, with the peers of
 /// whoever asked for it. Nub locks a link. With the field on record pnpm would keep
-/// that link, so it is left out where the two can differ.
+/// that link, so it is left out where the two can differ. They always do for a project
+/// published from another directory, which pnpm never links there.
 #[test]
 fn an_injected_project_with_peers_leaves_the_copy_to_pnpm() {
     let registry = Registry::start(&["peer@1.0.0", "leaf@1.0.0"].map(|spec| Package {
@@ -12880,6 +12912,11 @@ fn an_injected_project_with_peers_leaves_the_copy_to_pnpm() {
         (
             json!({ "peerDependencies": { "peer": "*" }, "publishConfig": { "directory": "dist" } }),
             false,
+        ),
+        (json!({ "publishConfig": { "directory": "dist" } }), false),
+        (
+            json!({ "publishConfig": { "directory": "dist", "linkDirectory": false } }),
+            true,
         ),
     ] {
         let app = json!({ "dependencies": { "ui": "workspace:*", "peer": "1.0.0" },

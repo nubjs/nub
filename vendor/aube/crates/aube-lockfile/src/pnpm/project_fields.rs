@@ -82,8 +82,9 @@ impl LockfileGraph {
         deps.filter(move |dep| injected.contains(&dep.name))
     }
 
-    /// Whether `importer` asks for a copy of a project and has a link, though the
-    /// project's peers may differ between the two.
+    /// Whether `importer` asks for a copy of a project and has a link where pnpm has
+    /// the copy: the project's peers may differ between the two, or it is published
+    /// from another directory than its own.
     fn lacks_a_copy(&self, importer: &str, manifest: &PackageJson, projects: Projects<'_>) -> bool {
         self.injected(importer, manifest).any(|dep| {
             let has_peers = |it: &PackageJson| !it.peer_dependencies.is_empty();
@@ -93,7 +94,7 @@ impl LockfileGraph {
                 // directory it is published from.
                 Some(Some(LocalSource::Link(dir))) => {
                     match all.find(|(importer, it)| linked_dir(importer, it) == *dir) {
-                        Some((_, project)) => has_peers(project),
+                        Some((importer, project)) => importer != dir || has_peers(project),
                         None => {
                             let path = projects.root.join(dir).join("package.json");
                             (projects.read)(&path).is_some_and(|it| has_peers(&it))

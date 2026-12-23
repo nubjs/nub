@@ -571,6 +571,12 @@
       "exit_code": null
     },
     {
+      "name": "ERR_AUBE_INVALID_PUBLISH_DIRECTORY",
+      "category": "Engine / CLI",
+      "description": "`publishConfig.directory` is an absolute path. It is read from the project's own directory.",
+      "exit_code": null
+    },
+    {
       "name": "ERR_AUBE_SHIM_CREATE_FAILED",
       "category": "Engine / CLI",
       "description": "`aube activate <shell>` couldn't create or refresh an executable shim in aube's shim directory.",
