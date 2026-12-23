@@ -98,6 +98,34 @@ impl YarnCatalogs {
         }
         catalogs
     }
+
+    /// The range a `catalog:` spec names for `package`, as Yarn reads it: `catalog`
+    /// and `catalogs.default` are two catalogs.
+    pub fn range(&self, spec: &str, package: &str) -> Option<&String> {
+        match spec.strip_prefix("catalog:")? {
+            "" => self.catalog.get(package),
+            name => self.catalogs.get(name)?.get(package),
+        }
+    }
+
+    /// Each package that `catalog` and `catalogs.default` give different ranges,
+    /// with both. Nub, pnpm and Bun have one catalog of the two, so only a Yarn
+    /// project can hold it.
+    pub fn split_defaults(&self) -> impl Iterator<Item = (&String, &String, &String)> {
+        let named = self.catalogs.get("default").into_iter().flatten();
+        named.filter_map(|(package, named)| {
+            let default = self.catalog.get(package).filter(|range| *range != named)?;
+            Some((package, default, named))
+        })
+    }
+
+    /// Why no other package manager can take these catalogs, when none can.
+    pub fn split_default_error(&self) -> Option<String> {
+        let (package, default, named) = self.split_defaults().next()?;
+        Some(format!(
+            ".yarnrc.yml gives {package} two ranges, {default} in `catalog` and {named} in `catalogs.default`, which only Yarn keeps apart. Rename `default` under `catalogs`, and `catalog:default` where package.json files use it."
+        ))
+    }
 }
 
 /// Shape-only check for a `package.json`'s `workspaces` field, skipping the

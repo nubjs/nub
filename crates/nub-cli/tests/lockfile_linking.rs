@@ -7769,6 +7769,66 @@ fn a_yarn_lockfile_keeps_the_versions_of_its_catalogs() {
     }
 }
 
+/// Yarn keeps `catalog:` and `catalog:default` apart, and an install takes each
+/// range from its own. Everywhere else the two are one catalog, so with two ranges
+/// for a package nothing is packed or moved to another package manager.
+#[test]
+fn a_yarn_project_keeps_its_two_default_catalogs_apart() {
+    let specs = ["lib@1.0.0", "lib@2.0.0"];
+    let registry = Registry::start(&specs.map(|spec| Package {
+        spec,
+        source: "module.exports = require('./package.json').version;",
+        ..Default::default()
+    }));
+    let lockfile = registry
+        .lockfile(LockfileKind::YarnBerry, &[], &specs)
+        .replace("\"lib@npm:1.0.0\":", "\"lib@npm:^1.0.0\":")
+        .replace("\"lib@npm:2.0.0\":", "\"lib@npm:^2.0.0\":");
+    let manifest = |name: &str, spec: &str| {
+        json!({
+            "name": name, "version": "1.0.0", "scripts": { "show": "echo ran" },
+            "dependencies": { "lib": spec },
+        })
+    };
+    let mut root = manifest("app", "catalog:");
+    root["packageManager"] = "yarn@4.10.0".into();
+    root["workspaces"] = json!(["packages/*"]);
+    let yarnrc = "nodeLinker: node-modules\ncatalog:\n  lib: ^2.0.0\ncatalogs:\n  default:\n    lib: ^1.0.0\n";
+    let files = [
+        ("package.json", root.to_string()),
+        (
+            "packages/a/package.json",
+            manifest("a", "catalog:default").to_string(),
+        ),
+        ("yarn.lock", lockfile),
+        (".yarnrc.yml", yarnrc.to_string()),
+    ];
+    let project = registry.project();
+    for (name, text) in &files {
+        project.write(name, text);
+    }
+    for args in [&["install"][..], &["install", "--frozen-lockfile"], &["ci"]] {
+        project.nub(args);
+        assert_eq!(project.load("lib"), "2.0.0", "{args:?}");
+        assert_eq!(project.member("a").load("lib"), "1.0.0", "{args:?}");
+    }
+    let shown = project.nub(&["run", "-r", "show"]);
+    assert!(shown.contains("ran"), "{shown}");
+
+    let refused = |project: &Project, args: &[&str]| {
+        let told = project.nub_fails(args);
+        assert!(told.contains("gives lib two ranges"), "{args:?}: {told}");
+    };
+    refused(&project.member("a"), &["pack"]);
+    for manager in ["nub", "bun", "pnpm"] {
+        refused(&project, &["pm", "use", manager]);
+    }
+    for (name, text) in &files {
+        let now = std::fs::read_to_string(project.dir.join(name)).unwrap();
+        assert_eq!(now, *text, "{name}");
+    }
+}
+
 /// Yarn reads catalogs from `.yarnrc.yml` and Bun from `workspaces`, so
 /// `nub pm use bun` moves them. `nub pm use nub` has its test in
 /// `pm_two_mode.rs`; this switch asks the registry for Bun.

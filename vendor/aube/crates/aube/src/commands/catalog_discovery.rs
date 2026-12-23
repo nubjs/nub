@@ -1,4 +1,5 @@
-use miette::{Context, IntoDiagnostic};
+use aube_manifest::workspace::YarnCatalogs;
+use miette::{Context, IntoDiagnostic, miette};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum CatalogSource {
@@ -16,9 +17,26 @@ pub(crate) use aube_manifest::catalogs::{CatalogMap, top_level_catalogs};
 /// threads this map through `Resolver::with_catalogs`; otherwise the resolver hard-fails
 /// any `catalog:` dep with `UnknownCatalog(Entry)`.
 pub(crate) fn discover_catalogs(project_root: &std::path::Path) -> miette::Result<CatalogMap> {
+    refuse_two_defaults(project_root)?;
     aube_manifest::catalogs::discover_catalogs(project_root)
         .into_diagnostic()
         .wrap_err("failed to load workspace config")
+}
+
+/// Refuse a Yarn project whose two default catalogs give a package different
+/// ranges: the map has one of the two, which would be wrong for a dependent. An
+/// install doesn't need this. It takes the ranges from the reader of `yarn.lock`.
+fn refuse_two_defaults(project_root: &std::path::Path) -> miette::Result<()> {
+    if !aube_util::engine_context().read_yarn_config {
+        return Ok(());
+    }
+    let workspace_root = crate::dirs::find_workspace_root(project_root);
+    let dirs = [Some(project_root), workspace_root.as_deref()];
+    let why = |dir| YarnCatalogs::load(dir).split_default_error();
+    match dirs.into_iter().flatten().find_map(why) {
+        Some(why) => Err(miette!("{why}")),
+        None => Ok(()),
+    }
 }
 
 /// [`discover_catalogs`] for an install, which says when it takes an entry from
