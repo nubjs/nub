@@ -3766,11 +3766,9 @@ fn parse_accepts_v9_lockfile_with_no_packages() {
     assert!(parse(&path).is_ok());
 }
 
-/// Versions at or above the v9 baseline stay readable, including a
-/// hypothetical future major so a newer pnpm isn't locked out.
 #[test]
-fn parse_accepts_v9_and_newer_lockfile_versions() {
-    for version in ["'9.0'", "9", "'10.0'"] {
+fn parse_accepts_v9_as_text_and_as_a_number() {
+    for version in ["'9.0'", "9"] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pnpm-lock.yaml");
         std::fs::write(
@@ -7105,16 +7103,16 @@ mod lockfile_version_properties {
         }
 
         /// Whatever the encoding, a version resolves iff the reader
-        /// would accept it, and the accept threshold is exactly 9.
+        /// would accept it, and 9 is the only one it accepts.
         #[test]
         fn acceptance_tracks_the_v9_baseline(major in 0u64..64) {
             let quoted = yaml_serde::Value::String(format!("{major}.0"));
             let bare = yaml_serde::Value::Number(major.into());
             let accepted = |v: &yaml_serde::Value| {
-                lockfile_version_major(v).is_some_and(|m| m >= super::super::read::MIN_LOCKFILE_VERSION)
+                lockfile_version_major(v) == Some(super::super::read::LOCKFILE_MAJOR)
             };
-            prop_assert_eq!(accepted(&quoted), major >= 9);
-            prop_assert_eq!(accepted(&bare), major >= 9);
+            prop_assert_eq!(accepted(&quoted), major == 9);
+            prop_assert_eq!(accepted(&bare), major == 9);
         }
     }
 }

@@ -1063,7 +1063,7 @@ fn preferred_root_placements(
     let Ok(content) = crate::read_lockfile(path) else {
         return BTreeMap::new();
     };
-    let Ok(raw) = crate::parse_json::<RawNpmLockfile>(path, content) else {
+    let Ok(raw) = crate::parse_json::<RawNpmLockfile>(path, &content) else {
         return BTreeMap::new();
     };
     let mut preferred = BTreeMap::new();

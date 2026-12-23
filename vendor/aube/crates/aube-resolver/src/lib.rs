@@ -218,6 +218,8 @@ pub struct Resolver {
     dependency_policy: DependencyPolicy,
     /// See [`Resolver::with_highest_locked_version`].
     highest_locked_version: bool,
+    /// See [`Resolver::with_missing_integrity_read`].
+    missing_integrity_read: bool,
     /// See [`Resolver::with_preferred_versions`].
     preferred_versions: BTreeMap<String, Vec<String>>,
     /// See [`Resolver::with_manifest_preferences`].
@@ -400,6 +402,16 @@ impl ResolveTask {
     /// aliased to its own name (`"foo": "npm:foo@^1"`) resolves to plain `foo`.
     fn alias_of(&self) -> Option<String> {
         self.real_name.clone().filter(|real| *real != self.name)
+    }
+
+    /// Sends the task to the registry for the version `locked` has. An edge
+    /// reused from a lockfile carries only the alias, and the real name stands
+    /// in the package entry.
+    fn look_up_locked(&mut self, locked: &aube_lockfile::LockedPackage) {
+        self.range = locked.version.clone();
+        if locked.alias_of.is_some() {
+            self.real_name = locked.alias_of.clone();
+        }
     }
 
     fn lockfile_specifier(&self) -> Option<String> {

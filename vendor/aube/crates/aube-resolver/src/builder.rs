@@ -51,6 +51,7 @@ impl Resolver {
             read_package_hook: None,
             dependency_policy: DependencyPolicy::default(),
             highest_locked_version: false,
+            missing_integrity_read: false,
             preferred_versions: BTreeMap::new(),
             manifest_specifiers: BTreeMap::new(),
             highest_preferred_version: false,
@@ -117,6 +118,7 @@ impl Resolver {
                 read_package_hook: None,
                 dependency_policy: DependencyPolicy::default(),
                 highest_locked_version: false,
+                missing_integrity_read: false,
                 preferred_versions: BTreeMap::new(),
                 manifest_specifiers: BTreeMap::new(),
                 highest_preferred_version: false,
@@ -433,6 +435,14 @@ impl Resolver {
     /// first one settled earlier in the same resolve.
     pub fn with_highest_locked_version(mut self, value: bool) -> Self {
         self.highest_locked_version = value;
+        self
+    }
+
+    /// Read the metadata of a locked registry package that records no
+    /// integrity, instead of reusing its entry, so the lockfile gets one. The
+    /// package keeps its version.
+    pub fn with_missing_integrity_read(mut self, value: bool) -> Self {
+        self.missing_integrity_read = value;
         self
     }
 

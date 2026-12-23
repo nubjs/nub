@@ -1468,7 +1468,7 @@ pub enum Command {
         #[usage(long)]
         frozen_lockfile: bool,
 
-        /// Re-resolve and rewrite the lockfile even when it's stale.
+        /// Resolve again and update the lockfile, keeping the versions it has.
         #[usage(long, conflicts("--frozen-lockfile"))]
         no_frozen_lockfile: bool,
 

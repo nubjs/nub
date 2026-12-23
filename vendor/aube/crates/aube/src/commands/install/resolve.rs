@@ -6,7 +6,8 @@ use std::path::Path;
 
 use super::frozen::FrozenMode;
 use super::lockfile_dir::{
-    parse_lockfile_dir_remapped_with_kind_and_options, write_lockfile_dir_remapped,
+    merge_conflicted_lockfile_dir_remapped, parse_lockfile_dir_remapped_with_kind_and_options,
+    write_lockfile_dir_remapped,
 };
 use super::settings::{
     ResolverConfigInputs, configure_resolver, maybe_cleanup_unused_catalogs,
@@ -14,33 +15,66 @@ use super::settings::{
 };
 use super::workspace::write_per_project_lockfiles_with;
 
-pub(super) type ParsedLockfile = Option<(LockfileGraph, LockfileKind)>;
+/// The lockfile an install starts from.
+#[derive(Default)]
+pub(super) struct PreParsedLockfile {
+    pub parsed: Option<(LockfileGraph, LockfileKind)>,
+    /// The file has Git conflict markers. `parsed` is then its two sides
+    /// merged, or nothing when one of them doesn't parse, and the install
+    /// writes a whole file even when the merge meets the manifest.
+    pub conflicted: bool,
+}
 
 pub(super) fn pre_parse_lockfile(
-    lockfile_enabled: bool,
     mode: FrozenMode,
     lockfile_dir: &Path,
     lockfile_importer_key: &str,
     manifest: &aube_manifest::PackageJson,
     parse_options: aube_lockfile::ParseOptions,
-) -> miette::Result<ParsedLockfile> {
-    if !lockfile_enabled || !matches!(mode, FrozenMode::Fix | FrozenMode::Prefer) {
-        return Ok(None);
-    }
-    match parse_lockfile_dir_remapped_with_kind_and_options(
+) -> miette::Result<PreParsedLockfile> {
+    let error = match parse_lockfile_dir_remapped_with_kind_and_options(
         lockfile_dir,
         lockfile_importer_key,
         manifest,
         parse_options,
     ) {
-        Ok(parsed) => Ok(Some(parsed)),
-        Err(aube_lockfile::Error::NotFound(_)) => Ok(None),
-        Err(e) if active_lockfile_has_conflict_markers(lockfile_dir) => {
-            warn_lockfile_conflict_markers(lockfile_dir, &e);
-            Ok(None)
+        Ok(parsed) => {
+            return Ok(PreParsedLockfile {
+                parsed: Some(parsed),
+                conflicted: false,
+            });
         }
-        Err(e) => Err(miette::Report::new(e)).wrap_err("failed to parse lockfile"),
+        Err(aube_lockfile::Error::NotFound(_)) => return Ok(PreParsedLockfile::default()),
+        Err(e) => e,
+    };
+    if let Some(merged) = merge_conflicted_lockfile_dir_remapped(
+        lockfile_dir,
+        lockfile_importer_key,
+        manifest,
+        parse_options,
+    ) {
+        let outcome = match &merged {
+            Ok(_) => "keeping the versions its two sides lock".to_string(),
+            Err(e) => format!("regenerating from package.json ({e})"),
+        };
+        tracing::warn!(
+            code = aube_codes::warnings::WARN_AUBE_LOCKFILE_CONFLICT_MARKERS,
+            "lockfile in {} contains Git conflict markers; {outcome}",
+            lockfile_dir.display()
+        );
+        return Ok(PreParsedLockfile {
+            parsed: merged.ok(),
+            conflicted: true,
+        });
     }
+    if mode == FrozenMode::No {
+        tracing::warn!(
+            code = aube_codes::warnings::WARN_AUBE_LOCKFILE_IGNORED,
+            "resolving without the lockfile: {error}"
+        );
+        return Ok(PreParsedLockfile::default());
+    }
+    Err(miette::Report::new(error)).wrap_err("failed to parse lockfile")
 }
 
 pub(super) struct LockfileOnlyInput<'a> {
@@ -49,7 +83,6 @@ pub(super) struct LockfileOnlyInput<'a> {
     pub lockfile_dir: &'a Path,
     pub lockfile_importer_key: &'a str,
     pub manifest: &'a aube_manifest::PackageJson,
-    pub parse_options: aube_lockfile::ParseOptions,
     pub manifests: &'a [(String, aube_manifest::PackageJson)],
     pub per_project_write_selection: Option<&'a std::collections::BTreeSet<String>>,
     pub ws_config: &'a aube_manifest::workspace::WorkspaceConfig,
@@ -58,8 +91,9 @@ pub(super) struct LockfileOnlyInput<'a> {
     pub settings_ctx: &'a aube_settings::ResolveCtx<'a>,
     pub dependency_policy: &'a aube_resolver::DependencyPolicy,
     pub lockfile_pre_parse: Option<&'a (LockfileGraph, LockfileKind)>,
+    /// See [`PreParsedLockfile::conflicted`].
+    pub lockfile_conflicted: bool,
     pub revalidate_release_policy: bool,
-    pub lockfile_conflict_marker_warning_emitted: bool,
     pub existing_for_resolver: Option<&'a LockfileGraph>,
     pub write_kind: LockfileKind,
     pub lockfile_enabled: bool,
@@ -87,7 +121,6 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
         lockfile_dir,
         lockfile_importer_key,
         manifest,
-        parse_options,
         manifests,
         per_project_write_selection,
         ws_config,
@@ -96,8 +129,8 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
         settings_ctx,
         dependency_policy,
         lockfile_pre_parse,
+        lockfile_conflicted,
         revalidate_release_policy,
-        lockfile_conflict_marker_warning_emitted,
         existing_for_resolver,
         write_kind,
         lockfile_enabled,
@@ -117,66 +150,11 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
         prog_ref,
     } = input;
 
-    // `--no-frozen-lockfile` means "always re-resolve", and Fix re-resolves
-    // seeded with the existing pins, as it does without `--lockfile-only`: the
-    // drift check sees manifests and specifiers, so a lockfile it calls fresh
-    // can still carry entries worth fixing. Otherwise (Prefer or CI's
-    // auto-Frozen) a fresh lockfile is a no-op.
-    let force_resolve = matches!(mode, FrozenMode::No | FrozenMode::Fix);
-    // Reuse the up-front pre-parse when we already have it so we
-    // don't read and parse the same lockfile twice on
-    // `--lockfile-only`. The borrowed form is all the freshness
-    // check needs — `existing_for_resolver` still points at the
-    // same graph for the resolver call below.
-    let parsed_owned;
-    let parsed: Result<(&LockfileGraph, LockfileKind), &aube_lockfile::Error> =
-        if let Some((g, k)) = lockfile_pre_parse {
-            Ok((g, *k))
-        } else {
-            parsed_owned = parse_lockfile_dir_remapped_with_kind_and_options(
-                lockfile_dir,
-                lockfile_importer_key,
-                manifest,
-                parse_options,
-            );
-            match &parsed_owned {
-                Ok((g, k)) => Ok((g, *k)),
-                Err(e) => Err(e),
-            }
-        };
-    if let Err(e) = parsed
-        && !matches!(e, aube_lockfile::Error::NotFound(_))
-    {
-        if active_lockfile_has_conflict_markers(lockfile_dir) {
-            if !lockfile_conflict_marker_warning_emitted {
-                warn_lockfile_conflict_markers(lockfile_dir, e);
-            }
-        } else {
-            // Can't hand &Error to miette::Report since Diagnostic
-            // is only implemented on owned Error. Re-parse once to
-            // get an owned Error value for the Diagnostic path.
-            // Slightly wasteful on the error branch, install is
-            // about to abort anyway so speed does not matter here.
-            // What matters: keeping the source span and miette help
-            // text instead of flattening to one line via `{e}`.
-            match parse_lockfile_dir_remapped_with_kind_and_options(
-                lockfile_dir,
-                lockfile_importer_key,
-                manifest,
-                parse_options,
-            ) {
-                Ok(_) => {
-                    // Race: second parse succeeded while first failed.
-                    // Surface the observed error text as a best
-                    // effort flat message. Extremely unlikely.
-                    return Err(miette!("failed to parse lockfile: {e}"));
-                }
-                Err(owned) => {
-                    return Err(miette::Report::new(owned)).wrap_err("failed to parse lockfile");
-                }
-            }
-        }
-    }
+    // No and Fix re-resolve seeded with the existing pins, as they do without
+    // `--lockfile-only`: the drift check sees manifests and specifiers, so a
+    // lockfile it calls fresh can still carry entries worth fixing. Otherwise
+    // (Prefer or CI's auto-Frozen) a fresh lockfile is a no-op.
+    let force_resolve = matches!(mode, FrozenMode::No | FrozenMode::Fix) || lockfile_conflicted;
     // packageExtensions drift (nub-only): a packageExtensions edit re-generates
     // the lockfile like patch/override drift. Computed only under the enforcing
     // embedder (nub) so standalone aube's `--lockfile-only` path does no extra
@@ -191,18 +169,18 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
         };
     // Recorded config (patches, packageExtensions, pnpmfile) that changed
     // re-resolves like any other drift: pnpm's lockfile-config mismatch.
-    let config_drift = match parsed {
-        Ok((g, k)) => lockfile_config_drift(
+    let config_drift = match lockfile_pre_parse {
+        Some((g, k)) => lockfile_config_drift(
             cwd,
             g,
-            k,
+            *k,
             &LockfileConfig {
                 package_extensions_checksum: effective_package_extensions_checksum.as_deref(),
                 pnpmfile_checksum,
                 peers: Some((&super::settings::recorded_settings(settings_ctx), manifests)),
             },
         )?,
-        Err(_) => None,
+        None => None,
     };
     let read_manifest = |path: &Path| aube_manifest::PackageJson::from_path(path).ok();
     let local_project = LocalDriftProject {
@@ -215,8 +193,8 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
     };
     let fresh = !(force_resolve || revalidate_release_policy && matches!(mode, FrozenMode::Prefer))
         && matches!(
-            parsed,
-            Ok((g, k))
+            lockfile_pre_parse,
+            Some((g, k))
                 if matches!(
                     g.check_drift_workspace_for_kind(
                         local_project.projects(),
@@ -224,16 +202,16 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
                         &ws_config.ignored_optional_dependencies,
                         workspace_catalogs,
                         is_workspace_project,
-                        k,
+                        *k,
                     ),
                     DriftStatus::Fresh,
                 )
                     && matches!(g.check_catalogs_drift(workspace_catalogs), DriftStatus::Fresh)
-                    && matches!(g.check_required_entries(k), DriftStatus::Fresh)
+                    && matches!(g.check_required_entries(*k), DriftStatus::Fresh)
                     && matches!(
                         local_package_drift(
                             g,
-                            k,
+                            *k,
                             &local_project,
                             &aube_resolver::LocalArchives::read(g, cwd),
                             None
@@ -256,7 +234,7 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
             );
             return Ok(());
         }
-        if let Ok((graph, _)) = parsed
+        if let Some((graph, _)) = lockfile_pre_parse
             && lockfile_enabled
             && !matches!(mode, FrozenMode::Frozen)
             && (shared_workspace_lockfile || !has_workspace)
@@ -322,7 +300,8 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
             cache_full_packuments: true,
         },
         read_package_hook,
-    );
+    )
+    .with_missing_integrity_read(mode == FrozenMode::No);
     let mut graph = if has_workspace {
         resolver
             .resolve_workspace(manifests, existing_for_resolver, ws_package_versions)
@@ -475,7 +454,11 @@ pub(super) struct SelectLockfileInput<'a> {
     pub ws_config: &'a aube_manifest::workspace::WorkspaceConfig,
     pub workspace_catalogs: &'a crate::commands::CatalogMap,
     pub is_workspace_project: bool,
+    /// The format a project without a lockfile gets.
+    pub write_kind: LockfileKind,
     pub lockfile_pre_parse: Option<&'a (LockfileGraph, LockfileKind)>,
+    /// See [`PreParsedLockfile::conflicted`].
+    pub lockfile_conflicted: bool,
     pub revalidate_release_policy: bool,
     /// The project's freshly-computed effective `packageExtensions` checksum
     /// (`None` when there are none, or when the embedder doesn't enforce it).
@@ -923,7 +906,9 @@ fn select_lockfile(
         ws_config,
         workspace_catalogs,
         is_workspace_project,
+        write_kind,
         lockfile_pre_parse,
+        lockfile_conflicted,
         revalidate_release_policy,
         effective_package_extensions_checksum,
         pnpmfile_checksum,
@@ -951,37 +936,38 @@ fn select_lockfile(
         return Ok(Err(aube_lockfile::Error::NotFound(cwd.to_path_buf())));
     }
     match mode {
-        // Always re-resolve.
-        FrozenMode::No => Ok(Err(aube_lockfile::Error::NotFound(cwd.to_path_buf()))),
         // Always fall through to re-resolve; `existing_for_resolver`
         // carries the current lockfile (if any) so the resolver
         // reuses locked versions for unchanged specs and only
         // re-resolves entries whose spec drifted.
-        FrozenMode::Fix => Ok(Err(aube_lockfile::Error::NotFound(cwd.to_path_buf()))),
+        FrozenMode::No | FrozenMode::Fix => {
+            Ok(Err(aube_lockfile::Error::NotFound(cwd.to_path_buf())))
+        }
         FrozenMode::Frozen => {
             // Use the lockfile, but error out on any drift across all workspace importers.
-            let parsed = match parse_lockfile_dir_remapped_with_kind_and_options(
+            let mut parsed = parse_lockfile_dir_remapped_with_kind_and_options(
                 lockfile_dir,
                 lockfile_importer_key,
                 manifest,
                 parse_options,
-            ) {
-                Ok((mut graph, kind)) => {
-                    if member_lockfiles
-                        && let Some(reason) = super::workspace::merge_member_lockfile_graphs(
-                            cwd, &mut graph, manifests,
-                        )
-                    {
-                        return Err(miette!(
-                            code = aube_codes::errors::ERR_AUBE_OUTDATED_LOCKFILE,
-                            "lockfile is out of date: {reason}\n\
-                             help: run without --frozen-lockfile to update the lockfile"
-                        ));
-                    }
-                    Ok((graph, kind))
+            );
+            if member_lockfiles && matches!(parsed, Ok(_) | Err(aube_lockfile::Error::NotFound(_)))
+            {
+                let (folded, mismatch) = super::workspace::fold_member_lockfiles(
+                    parsed.ok(),
+                    write_kind,
+                    cwd,
+                    manifests,
+                );
+                if let Some(reason) = mismatch {
+                    return Err(miette!(
+                        code = aube_codes::errors::ERR_AUBE_OUTDATED_LOCKFILE,
+                        "lockfile is out of date: {reason}\n\
+                         help: run without --frozen-lockfile to update the lockfile"
+                    ));
                 }
-                Err(e) => Err(e),
-            };
+                parsed = folded.ok_or_else(|| aube_lockfile::Error::NotFound(cwd.to_path_buf()));
+            }
             if let Ok((ref graph, kind)) = parsed {
                 if let DriftStatus::Stale { reason } =
                     graph.check_catalogs_drift(workspace_catalogs)
@@ -1058,6 +1044,10 @@ fn select_lockfile(
             // borrow held by `existing_for_resolver` keeps pointing at
             // the original (unused on the fresh path, but safe to leave).
             match lockfile_pre_parse {
+                Some(_) if lockfile_conflicted => {
+                    tracing::debug!("Lockfile had Git conflict markers, re-resolving...");
+                    Ok(Err(aube_lockfile::Error::NotFound(cwd.to_path_buf())))
+                }
                 Some((graph, kind)) => {
                     if let DriftStatus::Stale { reason } =
                         graph.check_catalogs_drift(workspace_catalogs)
@@ -1131,18 +1121,6 @@ pub(crate) fn check_patch_drift(
         &effective_patch_paths,
         &effective_patch_hashes,
     ))
-}
-
-fn active_lockfile_has_conflict_markers(lockfile_dir: &Path) -> bool {
-    aube_lockfile::active_lockfile_has_conflict_markers(lockfile_dir)
-}
-
-fn warn_lockfile_conflict_markers(lockfile_dir: &Path, err: &aube_lockfile::Error) {
-    tracing::warn!(
-        code = aube_codes::warnings::WARN_AUBE_LOCKFILE_CONFLICT_MARKERS,
-        "lockfile in {} contains Git conflict markers; regenerating from package.json ({err})",
-        lockfile_dir.display()
-    );
 }
 
 /// Set the manifest fields a yarn v1 lockfile doesn't record: `os`/`cpu`/`libc`

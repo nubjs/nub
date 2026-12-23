@@ -112,6 +112,7 @@ pub const WARN_AUBE_EXOTIC_SUBDEP_SKIPPED: &str = "WARN_AUBE_EXOTIC_SUBDEP_SKIPP
 pub const WARN_AUBE_LOCKFILE_MERGE_CONFLICT: &str = "WARN_AUBE_LOCKFILE_MERGE_CONFLICT";
 pub const WARN_AUBE_LOCKFILE_MERGE_CLEANUP_FAILED: &str = "WARN_AUBE_LOCKFILE_MERGE_CLEANUP_FAILED";
 pub const WARN_AUBE_LOCKFILE_CONFLICT_MARKERS: &str = "WARN_AUBE_LOCKFILE_CONFLICT_MARKERS";
+pub const WARN_AUBE_LOCKFILE_IGNORED: &str = "WARN_AUBE_LOCKFILE_IGNORED";
 pub const WARN_AUBE_YARN_BERRY_UNSUPPORTED: &str = "WARN_AUBE_YARN_BERRY_UNSUPPORTED";
 #[rustfmt::skip] pub const WARN_AUBE_LOCKFILE_CONVERSION_INCOMPLETE: &str = "WARN_AUBE_LOCKFILE_CONVERSION_INCOMPLETE";
 #[rustfmt::skip] pub const WARN_AUBE_YARN_ONE_VERSION_PER_RANGE: &str = "WARN_AUBE_YARN_ONE_VERSION_PER_RANGE";
@@ -653,7 +654,13 @@ pub const ALL: &[CodeMeta] = &[
     CodeMeta {
         name: WARN_AUBE_LOCKFILE_CONFLICT_MARKERS,
         category: category::LOCKFILE,
-        description: "The active lockfile contains Git conflict markers; aube is regenerating it from package.json.",
+        description: "The active lockfile contains Git conflict markers. aube merges its two sides and keeps the versions they lock, or regenerates it from package.json when a side doesn't parse.",
+        exit_code: None,
+    },
+    CodeMeta {
+        name: WARN_AUBE_LOCKFILE_IGNORED,
+        category: category::LOCKFILE,
+        description: "The active lockfile can't be read, and `--no-frozen-lockfile`, `--force` or `preferFrozenLockfile: false` asked for a new one, so aube resolved without it.",
         exit_code: None,
     },
     CodeMeta {

@@ -654,6 +654,26 @@ pub(super) fn merge_member_lockfile_graphs(
     mismatch
 }
 
+/// `root`, the lockfile of the workspace root, with each member's folded in, and
+/// the disagreement [`merge_member_lockfile_graphs`] found. A root without a
+/// `package.json` has no lockfile, so there the members' are all there is, as
+/// `kind`.
+pub(super) fn fold_member_lockfiles(
+    root: Option<(aube_lockfile::LockfileGraph, aube_lockfile::LockfileKind)>,
+    kind: aube_lockfile::LockfileKind,
+    workspace_root: &std::path::Path,
+    manifests: &[(String, aube_manifest::PackageJson)],
+) -> (
+    Option<(aube_lockfile::LockfileGraph, aube_lockfile::LockfileKind)>,
+    Option<String>,
+) {
+    let locked = root.is_some();
+    let (mut graph, kind) = root.unwrap_or_else(|| (Default::default(), kind));
+    let mismatch = merge_member_lockfile_graphs(workspace_root, &mut graph, manifests);
+    let locked = locked || !graph.importers.is_empty();
+    (locked.then_some((graph, kind)), mismatch)
+}
+
 fn fold_member_graph(
     graph: &mut aube_lockfile::LockfileGraph,
     importer_path: &str,

@@ -3494,6 +3494,15 @@ impl<'a> ResolveDriver<'a> {
             return Ok(true);
         }
         let version = locked_pkg.version.clone();
+        if self.resolver.missing_integrity_read
+            && locked_pkg.integrity.is_none()
+            && locked_pkg.yarn_checksum.is_none()
+            && locked_pkg.local_source.is_none()
+            && !locked_pkg.in_bundle
+        {
+            task.look_up_locked(locked_pkg);
+            return Ok(false);
+        }
         let dep_path = dep_path_for(&task.name, &version);
         self.reach(task, &dep_path);
         let mut child_ancestors = task.ancestors.to_vec();
@@ -3506,7 +3515,7 @@ impl<'a> ResolveDriver<'a> {
         let Some(edges) = self.reused_edges(locked_pkg, above) else {
             // Only the packument has the ranges behind these edges. Go back to
             // it, keeping this version.
-            task.range = version;
+            task.look_up_locked(locked_pkg);
             return Ok(false);
         };
 

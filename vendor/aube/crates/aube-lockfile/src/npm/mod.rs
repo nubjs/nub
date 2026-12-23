@@ -24,6 +24,7 @@ pub(crate) use layout::{
     build_hoist_tree, build_hoist_tree_reserving, canonical_key_from_dep_path, child_canonical_key,
     dep_path_tail, dep_value_as_version, segments_to_install_path,
 };
+pub(crate) use read::parse_str;
 pub use read::{parse, unlinked_members};
 pub(crate) use source::local_git_source_from_resolved;
 pub use write::write;

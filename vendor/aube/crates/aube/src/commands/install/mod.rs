@@ -169,7 +169,7 @@ use startup::{
 };
 use summary::print_already_up_to_date;
 use workspace::{
-    discover_workspace_plan, filter_graph_to_importers, merge_member_lockfile_graphs,
+    discover_workspace_plan, filter_graph_to_importers, fold_member_lockfiles,
     per_project_write_selection, project_hook_importers, workspace_selection_importers,
     write_per_project_lockfiles,
 };
@@ -744,6 +744,13 @@ async fn run_inner(
     if super::empty_selection_noop(&cwd, &opts.workspace_filter, "install")? {
         return Ok(());
     }
+    let release_policy_moved = || {
+        opts.revalidate_release_policy
+            && crate::state::install_settings_changed_since_last_run(&cwd, &opts.cli_flags)
+            && crate::state::release_policy_changed_since_last_run(&cwd, &opts.cli_flags)
+    };
+    // `--force` removes the state this compares with, so it is asked first.
+    let release_policy_moved_before_force = opts.force && release_policy_moved();
     if !opts.dry_run {
         apply_force_state_reset(&cwd, &opts)?;
     }
@@ -843,8 +850,14 @@ async fn run_inner(
     // prefer-frozen lockfile reuse; the active-policy check happens after the
     // settings context is loaded below. Standalone aube leaves the opt-in off,
     // so it never pays this extra post-miss fingerprint.
-    let release_policy_settings_drift = opts.revalidate_release_policy
-        && crate::state::install_settings_changed_since_last_run(&cwd, &opts.cli_flags);
+    //
+    // `settings_hash` also covers the raw workspace yaml, so it moves on any
+    // catalog, overrides, or packageExtensions edit. Those cannot change the
+    // age gate, and revalidation discards the lockfile (below), which
+    // re-resolves the whole graph to newest-in-range. So the age policy itself
+    // must have moved: a pick that was already admitted under an unchanged gate
+    // only ever gets older, so it stays admissible and needs no revalidation.
+    let release_policy_drift = release_policy_moved_before_force || release_policy_moved();
 
     // Full installs require typed workspace fields. Load the raw and typed
     // views together once the warm path has been ruled out, then use the same
@@ -1141,70 +1154,57 @@ async fn run_inner(
     // `electron-to-chromium@1.5.344` → `1.5.343`), which is the
     // opposite of what pnpm/bun's default `install` does.
     //
-    // Scope:
-    //   - Fix: existing behavior (`--fix-lockfile`).
-    //   - Prefer: default mode; the bug above lives here.
-    //   - Frozen: short-circuits to the lockfile-as-truth branch and
-    //     never calls the resolver, so parsing is wasted work.
-    //   - No (`--no-frozen-lockfile`): kept as fresh-resolve so users
-    //     who reach for that flag to bump transitives still get a
-    //     fresh pass. Matching pnpm's "lockfile may drift but locked
-    //     versions are still preferred" semantics is a separate
-    //     decision and would change observable behavior on this path.
+    // Every mode but Frozen: `--no-frozen-lockfile`, `--force` and
+    // `preferFrozenLockfile: false` always resolve, and keep the locked
+    // versions as pnpm 10, 11 and 12 do. `update` is what upgrades. Frozen
+    // takes the lockfile as it is and never calls the resolver, except where
+    // only the lockfile is wanted.
     //
     // We parse once and keep both the graph and its kind so the
     // `--lockfile-only` block below can reuse the same result for its
     // freshness check instead of re-reading + re-parsing the same file.
     //
-    // Hard-fail on a real parse error: the prior in-arm parse in
-    // `FrozenMode::Prefer` propagated parse errors out of
-    // `lockfile_result`, and silently swallowing them here would leave
-    // a corrupt lockfile masquerading as "no lockfile" and trigger a
-    // full re-resolve without surfacing the actionable diagnostic.
-    // `NotFound` is the one error we treat as expected — it just means
-    // the lockfile is absent, which the downstream arms already handle.
-    let lockfile_pre_parse = resolve::pre_parse_lockfile(
-        lockfile_enabled,
-        mode,
-        &lockfile_dir,
-        &lockfile_importer_key,
-        &manifest,
-        lockfile_parse_options,
-    )?;
+    // A real parse error stops the install, so a corrupt lockfile is never
+    // taken for none and re-resolved in silence. `No` is the way out of one: it
+    // warns and starts over, as pnpm does for each of its spellings. `NotFound`
+    // just means the lockfile is absent, which the downstream arms handle.
+    let reads_lockfile =
+        lockfile_enabled && (mode != FrozenMode::Frozen || lockfile_only_effective || opts.dry_run);
+    let resolve::PreParsedLockfile {
+        parsed: lockfile_pre_parse,
+        conflicted: lockfile_conflicted,
+    } = if reads_lockfile {
+        resolve::pre_parse_lockfile(
+            mode,
+            &lockfile_dir,
+            &lockfile_importer_key,
+            &manifest,
+            lockfile_parse_options,
+        )?
+    } else {
+        Default::default()
+    };
     // Under `sharedWorkspaceLockfile=false` the root lockfile holds only the
     // `.` importer. Fold every member's own lockfile in before the drift
     // check and the resolver hint read it: a root-only graph is stale against
     // every member manifest, so each install re-resolved the members from
     // scratch and dropped their locked versions.
     let member_lockfiles = !shared_workspace_lockfile && has_workspace;
-    let lockfile_pre_parse = lockfile_pre_parse.map(|(mut graph, kind)| {
-        if member_lockfiles {
-            // A member left out for a config mismatch keeps the graph stale.
-            let _ = merge_member_lockfile_graphs(&cwd, &mut graph, &manifests);
-        }
-        (graph, kind)
-    });
-    let lockfile_conflict_marker_warning_emitted = lockfile_pre_parse.is_none()
-        && lockfile_enabled
-        && matches!(mode, FrozenMode::Fix | FrozenMode::Prefer)
-        && aube_lockfile::active_lockfile_has_conflict_markers(&lockfile_dir);
+    let lockfile_pre_parse = if member_lockfiles && reads_lockfile {
+        // A member left out for a config mismatch keeps the graph stale.
+        fold_member_lockfiles(lockfile_pre_parse, write_kind, &cwd, &manifests).0
+    } else {
+        lockfile_pre_parse
+    };
     // An embedder may require active release-age policy to be re-applied when
     // this install has already missed the unchanged-tree fast path. Prefer mode
     // then takes a fresh-metadata resolver path; explicit Frozen remains
     // lockfile-as-truth.
-    // `release_policy_settings_drift` is derived from `settings_hash`, which
-    // also covers the raw workspace yaml — so it fires on any catalog,
-    // overrides, or packageExtensions edit. Those cannot change the age gate,
-    // and revalidation discards the lockfile (below), which re-resolves the
-    // whole graph to newest-in-range. Narrow it to real age-policy drift: a
-    // pick that was already admitted under an unchanged gate only ever gets
-    // older, so it stays admissible and needs no revalidation.
-    let revalidate_release_policy = release_policy_settings_drift
+    let revalidate_release_policy = release_policy_drift
         && opts
             .minimum_release_age_override
             .unwrap_or_else(|| aube_settings::resolved::minimum_release_age(&settings_ctx))
-            > 0
-        && crate::state::release_policy_changed_since_last_run(&cwd, &opts.cli_flags);
+            > 0;
     // The project's effective packageExtensions checksum, for the lockfile
     // drift check. Computed only under an enforcing embedder (nub); standalone
     // aube leaves it `None` and the drift check (gated on the same posture) is
@@ -1251,12 +1251,11 @@ async fn run_inner(
     // lockfile-reuse arm, and the cold resolve.
     //
     // The hook is handed the lockfile as it is ON DISK. `lockfile_pre_parse`
-    // is deliberately `None` under `--frozen-lockfile` and
-    // `--no-frozen-lockfile` — neither mode reuses locked picks — but
-    // `wantedLockfile` is the file, not the subset the resolver is willing
-    // to reuse, so parse for the hook when one is declared and nothing has
-    // been parsed yet. Under `lockfile=false` there is deliberately no
-    // lockfile to show, and pnpm passes an empty one there too.
+    // is deliberately `None` under `--frozen-lockfile`, which resolves
+    // nothing, but `wantedLockfile` is the file, not the subset the resolver
+    // is willing to reuse, so parse for the hook when one is declared and
+    // nothing has been parsed yet. Under `lockfile=false` there is
+    // deliberately no lockfile to show, and pnpm passes an empty one there too.
     {
         let hook_lockfile =
             if pre_resolution_hook_declared && lockfile_enabled && lockfile_pre_parse.is_none() {
@@ -1321,7 +1320,9 @@ async fn run_inner(
                 ws_config: &ws_config_shared,
                 workspace_catalogs: &workspace_catalogs,
                 is_workspace_project,
+                write_kind,
                 lockfile_pre_parse: lockfile_pre_parse.as_ref(),
+                lockfile_conflicted,
                 revalidate_release_policy,
                 effective_package_extensions_checksum: effective_package_extensions_checksum
                     .clone(),
@@ -1376,7 +1377,6 @@ async fn run_inner(
             lockfile_dir: &lockfile_dir,
             lockfile_importer_key: &lockfile_importer_key,
             manifest: &manifest,
-            parse_options: lockfile_parse_options,
             manifests: &manifests,
             per_project_write_selection: per_project_write_selection.as_ref(),
             ws_config: &ws_config_shared,
@@ -1385,8 +1385,8 @@ async fn run_inner(
             settings_ctx: &settings_ctx,
             dependency_policy: &dependency_policy,
             lockfile_pre_parse: lockfile_pre_parse.as_ref(),
+            lockfile_conflicted,
             revalidate_release_policy,
-            lockfile_conflict_marker_warning_emitted,
             existing_for_resolver,
             write_kind,
             lockfile_enabled,
@@ -1596,7 +1596,9 @@ async fn run_inner(
         ws_config: &ws_config_shared,
         workspace_catalogs: &workspace_catalogs,
         is_workspace_project,
+        write_kind,
         lockfile_pre_parse: lockfile_pre_parse.as_ref(),
+        lockfile_conflicted,
         revalidate_release_policy,
         effective_package_extensions_checksum,
         pnpmfile_checksum: &pnpmfile_checksum,
@@ -2089,29 +2091,11 @@ async fn run_inner(
             tracing::debug!("No lockfile found, resolving dependencies for {project_name}...");
             control::check_cancelled()?;
             if let Some(p) = prog_ref {
-                // Seed the resolving-phase denominator floor from any
-                // existing lockfile on disk. In FrozenMode::Fix /
-                // Prefer we already parsed it into
-                // `existing_for_resolver`; in FrozenMode::No the
-                // pre-parse is skipped (we always re-resolve), so peek
-                // the disk lockfile inline. The cost is one extra
-                // parse on the fresh-resolve path, dwarfed by the
-                // resolve itself — and the resulting estimate lets
-                // the resolving bar show real progress instead of an
-                // empty placeholder.
-                let lockfile_estimate =
-                    existing_for_resolver.map(|g| g.packages.len()).or_else(|| {
-                        parse_lockfile_dir_remapped_with_kind_and_options(
-                            &lockfile_dir,
-                            &lockfile_importer_key,
-                            &manifest,
-                            lockfile_parse_options,
-                        )
-                        .ok()
-                        .map(|(g, _)| g.packages.len())
-                    });
-                if let Some(n) = lockfile_estimate {
-                    p.set_total_floor(n);
+                // The locked package count is a floor for the total, so the
+                // resolving bar shows real progress instead of an empty
+                // placeholder.
+                if let Some((graph, _)) = lockfile_pre_parse.as_ref() {
+                    p.set_total_floor(graph.packages.len());
                 }
                 p.set_phase("resolving");
             }
@@ -2198,6 +2182,7 @@ async fn run_inner(
                 },
                 read_package_hook,
             )
+            .with_missing_integrity_read(mode == FrozenMode::No)
             .with_linked_manifest_reader({
                 let reads = resolver_reads.clone();
                 std::sync::Arc::new(move |path: &std::path::Path| reads.read(path))
@@ -2220,8 +2205,10 @@ async fn run_inner(
             let fetch_verify_integrity = verify_store_integrity_setting;
             let fetch_strict_integrity = strict_store_integrity_setting;
             let fetch_strict_pkg_content_check = strict_store_pkg_content_check_setting;
+            // Under `No` the resolver reads those from the registry instead.
             let fetch_locked_without_integrity: std::collections::HashSet<String> =
                 existing_for_resolver
+                    .filter(|_| mode != FrozenMode::No)
                     .into_iter()
                     .flat_map(|graph| graph.packages.values())
                     .filter(|pkg| pkg.integrity.is_none())
@@ -2731,12 +2718,9 @@ async fn run_inner(
             let fetch_handle = tokio::spawn(fetch);
 
             // Run resolution (this streams packages to the fetch coordinator).
-            // `existing_for_resolver` is `Some` when Fix / Prefer parsed a
-            // lockfile cleanly; the resolver reuses already-pinned versions
-            // for unchanged specs and only re-resolves entries whose spec
-            // drifted. `No` mode (`--no-frozen-lockfile`) intentionally
-            // stays at `None` so the user gets the fresh resolve they
-            // asked for.
+            // With an `existing_for_resolver`, it reuses already-pinned
+            // versions for unchanged specs and only re-resolves entries whose
+            // spec drifted.
             aube_util::diag::instant(aube_util::diag::Category::Install, "resolve_begin", None);
             let _diag_resolve =
                 aube_util::diag::Span::new(aube_util::diag::Category::Install, "phase_resolve");
@@ -2792,18 +2776,8 @@ async fn run_inner(
             // on every re-resolve even though the resolved versions
             // didn't change, which churns the lockfile diff against
             // formats (npm, bun) that preserve them.
-            // Reuse the pre-parsed lockfile when the resolver already
-            // loaded it for seeding (Fix/Prefer modes). Skips a second
-            // YAML parse pass over the same 5-50 KB file.
             if let Some((prior, _)) = lockfile_pre_parse.as_ref() {
                 graph.overlay_metadata_from(prior);
-            } else if let Ok((prior, _)) = parse_lockfile_dir_remapped_with_kind_and_options(
-                &lockfile_dir,
-                &lockfile_importer_key,
-                &manifest,
-                lockfile_parse_options,
-            ) {
-                graph.overlay_metadata_from(&prior);
             }
             // A pnpm lockfile's patchedDependencies block describes the
             // resolution that produced that lockfile; it is not authoritative

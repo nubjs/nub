@@ -19,15 +19,14 @@ pub use detect::{
 };
 pub use drift::DriftStatus;
 pub use io::{
-    Error, LockfileKind, ParseOptions, active_lockfile_has_conflict_markers,
-    aube_lock_filename, build_canonical_map, detect_existing_lockfile_kind, lockfile_to_read,
-    parse_for_import, parse_json, parse_lockfile, parse_lockfile_with_kind,
-    parse_lockfile_with_kind_and_options, pnpm_lock_filename, read_lockfile,
-    records_trusted_dependencies, rewrite_lockfile_as, sync_trusted_dependencies, write_lockfile,
-    write_lockfile_as, write_lockfile_preserving_existing,
+    Error, LockfileKind, ParseOptions, aube_lock_filename, build_canonical_map,
+    detect_existing_lockfile_kind, lockfile_to_read, parse_for_import, parse_json, parse_lockfile,
+    parse_lockfile_with_kind, parse_lockfile_with_kind_and_options, pnpm_lock_filename,
+    read_lockfile, records_trusted_dependencies, rewrite_lockfile_as, sync_trusted_dependencies,
+    write_lockfile, write_lockfile_as, write_lockfile_preserving_existing,
 };
 pub(crate) use io::{atomic_write_lockfile, current_git_branch};
-pub use merge::{MergeReport, merge_branch_lockfiles};
+pub use merge::{MergeReport, merge_branch_lockfiles, merge_conflicted_lockfile};
 pub use override_blocks::{Projects, project_blocks, project_ident, without_peers};
 pub use source::{
     GitSource, HostedGit, HostedGitHost, LocalSource, RemoteTarballSource, git_commits_match,

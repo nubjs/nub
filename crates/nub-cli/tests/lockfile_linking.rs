@@ -44,7 +44,8 @@ struct Package {
 }
 
 fn split(spec: &str) -> (&str, &str) {
-    spec.rsplit_once('@').unwrap()
+    let at = spec.find("@npm:").or_else(|| spec.rfind('@')).unwrap();
+    (&spec[..at], &spec[at + 1..])
 }
 
 fn ranges(specs: &[&str]) -> Map<String, Value> {
@@ -2768,6 +2769,292 @@ fn an_unrelated_edit_keeps_each_importer_on_its_locked_version() {
             "the root stays on {root}:\n{lockfile}"
         );
     }
+}
+
+/// Each lockfile format `nub` writes in place, and the `packageManager` that
+/// asks for it.
+const FORMATS: [(&str, &str); 4] = [
+    ("nub.lock", ""),
+    ("pnpm-lock.yaml", "pnpm@10.34.9"),
+    ("package-lock.json", "npm@11.0.0"),
+    ("bun.lock", "bun@1.3.0"),
+];
+
+/// `direct`, which depends on `deep`, and three packages nothing depends on.
+/// Each has a 1.0.0 and a 1.1.0, and loads as its version.
+fn two_releases_of_each() -> Registry {
+    let package = |spec, source| Package {
+        spec,
+        source,
+        ..Default::default()
+    };
+    let direct = |spec, source| Package {
+        dependencies: &["deep@^1.0.0"],
+        ..package(spec, source)
+    };
+    Registry::start(&[
+        direct(
+            "direct@1.0.0",
+            "module.exports = '1.0.0,' + require('deep')",
+        ),
+        direct(
+            "direct@1.1.0",
+            "module.exports = '1.1.0,' + require('deep')",
+        ),
+        package("deep@1.0.0", "module.exports = '1.0.0'"),
+        package("deep@1.1.0", "module.exports = '1.1.0'"),
+        package("left@1.0.0", "module.exports = '1.0.0'"),
+        package("left@1.1.0", "module.exports = '1.1.0'"),
+        package("right@1.0.0", "module.exports = '1.0.0'"),
+        package("right@1.1.0", "module.exports = '1.1.0'"),
+    ])
+}
+
+impl Registry {
+    /// A project with `^1.0.0` of each of `names`, and the lockfile it had
+    /// when 1.0.0 was the only release of everything.
+    fn locked_behind(&self, file: &str, manager: &str, names: &[&str]) -> (Project, String) {
+        let project = self.project();
+        project.depend(manager, names);
+        project.nub(&["install"]);
+        let mut lockfile = project.read(file);
+        for (spec, integrity) in &self.integrity {
+            if let (name, "1.1.0") = split(spec) {
+                let older = &self.integrity[format!("{name}@1.0.0").as_str()];
+                lockfile = lockfile.replace(integrity, older);
+            }
+        }
+        let lockfile = lockfile.replace("1.1.0", "1.0.0");
+        std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+        project.write(file, &lockfile);
+        (project, lockfile)
+    }
+}
+
+impl Project {
+    fn depend(&self, manager: &str, names: &[&str]) {
+        let ranges: Map<String, Value> = names
+            .iter()
+            .map(|name| (name.to_string(), "^1.0.0".into()))
+            .collect();
+        let mut manifest = json!({ "name": "app", "version": "1.0.0", "dependencies": ranges });
+        if !manager.is_empty() {
+            manifest["packageManager"] = manager.into();
+        }
+        self.write("package.json", &manifest.to_string());
+    }
+
+    fn read(&self, file: &str) -> String {
+        std::fs::read_to_string(self.dir.join(file)).unwrap()
+    }
+}
+
+/// `--no-frozen-lockfile`, `--force` and `preferFrozenLockfile: false` resolve
+/// again and keep the versions the lockfile has, as pnpm 10, 11 and 12 do for
+/// each of them, and npm, Yarn 1 and Bun for `--force`. `update` upgrades.
+#[test]
+fn an_install_that_always_resolves_keeps_the_locked_versions() {
+    let registry = two_releases_of_each();
+    for (file, manager) in FORMATS {
+        let (project, lockfile) = registry.locked_behind(file, manager, &["direct"]);
+        for flag in [
+            "--no-frozen-lockfile",
+            "--force",
+            "--no-prefer-frozen-lockfile",
+        ] {
+            project.nub(&["install", flag]);
+            assert_eq!(project.load("direct"), "1.0.0,1.0.0", "{file} {flag}");
+            assert_eq!(project.read(file), lockfile, "{file} {flag}");
+        }
+        let npmrc = project.read(".npmrc");
+        project.write(".npmrc", &format!("{npmrc}prefer-frozen-lockfile=false\n"));
+        project.nub(&["install"]);
+        assert_eq!(project.read(file), lockfile, "{file}, by the setting");
+
+        project.depend(manager, &["direct", "left"]);
+        project.nub(&["install", "--no-frozen-lockfile"]);
+        assert_eq!(project.load("left"), "1.1.0", "{file}: a new dependency");
+        assert_eq!(project.load("direct"), "1.0.0,1.0.0", "{file}: beside it");
+
+        project.nub(&["update"]);
+        let direct = project.load("direct");
+        assert!(direct.starts_with("1.1.0,"), "{file}: update: {direct}");
+    }
+}
+
+/// An override added beside an existing lockfile moves what it names, and
+/// nothing else. In an npm project only such an install applies one: a plain
+/// install leaves it aside, as npm does.
+#[test]
+fn an_install_that_always_resolves_applies_a_new_override() {
+    let registry = two_releases_of_each();
+    for (file, manager) in FORMATS {
+        // npm and Bun have no `>` selector.
+        let selectors = match file {
+            "package-lock.json" | "bun.lock" => ["deep"].as_slice(),
+            _ => &["deep", "direct>deep"],
+        };
+        for selector in selectors {
+            let overrides = json!({ *selector: "1.1.0" });
+            let (project, _) = registry.locked_behind(file, manager, &["direct", "left"]);
+            let mut manifest: Value = serde_json::from_str(&project.read("package.json")).unwrap();
+            match file {
+                "pnpm-lock.yaml" => manifest["pnpm"] = json!({ "overrides": overrides }),
+                _ => manifest["overrides"] = overrides,
+            }
+            project.write("package.json", &manifest.to_string());
+            project.nub(&["install", "--no-frozen-lockfile"]);
+            assert_eq!(project.load("direct"), "1.0.0,1.1.0", "{file} {selector}");
+            assert_eq!(project.load("left"), "1.0.0", "{file} {selector}");
+        }
+    }
+}
+
+/// A lockfile that can't be read stops an install, and is replaced by one that
+/// was asked to resolve again. pnpm starts over from it either way.
+#[test]
+fn an_unreadable_lockfile_is_replaced_only_on_request() {
+    let registry = two_releases_of_each();
+    for (file, manager) in FORMATS {
+        let (project, lockfile) = registry.locked_behind(file, manager, &["direct"]);
+        let truncated = lockfile[..lockfile.len() * 2 / 3].to_string();
+        // pnpm 12's optional format, which leaves out fields v9 always has.
+        let newer = lockfile.replace("lockfileVersion: '9.0'", "lockfileVersion: '13.0'");
+        for damaged in [truncated, newer] {
+            if damaged == lockfile {
+                continue;
+            }
+            project.write(file, &damaged);
+            project.nub_fails(&["install", "--prefer-frozen-lockfile"]);
+            assert_eq!(project.read(file), damaged, "{file} is left as it was");
+
+            let out = project.run(&["install", "--no-frozen-lockfile"]);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{file}:\n{stderr}");
+            assert!(
+                stderr.contains("resolving without the lockfile"),
+                "{file}:\n{stderr}"
+            );
+            assert_eq!(project.load("direct"), "1.1.0,1.1.0", "{file}");
+            project.nub(&["install", "--frozen-lockfile"]);
+        }
+    }
+}
+
+/// Git's conflict markers cost no locked version: an install merges the two
+/// sides, as pnpm does, and writes the lockfile whole.
+#[test]
+fn a_conflicted_lockfile_keeps_what_both_sides_lock() {
+    let registry = two_releases_of_each();
+    for (file, manager) in FORMATS {
+        let (_, ours) = registry.locked_behind(file, manager, &["direct", "left"]);
+        let (project, theirs) = registry.locked_behind(file, manager, &["direct", "right"]);
+        project.depend(manager, &["direct", "left", "right"]);
+        let conflict = format!("<<<<<<< HEAD\n{ours}=======\n{theirs}>>>>>>> theirs\n");
+        // pnpm 11 and later lead with a document of their own, which stays whole.
+        let led = (file == "pnpm-lock.yaml").then(|| {
+            let env = "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    packageManagerDependencies: {}\n";
+            format!("---\n{env}\n---\n{conflict}")
+        });
+        for conflicted in [conflict].into_iter().chain(led) {
+            project.write(file, &conflicted);
+            project.nub(&["install", "--prefer-frozen-lockfile"]);
+            for (name, loaded) in [
+                ("direct", "1.0.0,1.0.0"),
+                ("left", "1.0.0"),
+                ("right", "1.0.0"),
+            ] {
+                assert_eq!(project.load(name), loaded, "{file}: {name}");
+            }
+            assert!(!project.read(file).contains("<<<<<<<"), "{file}");
+            project.nub(&["install", "--frozen-lockfile"]);
+        }
+    }
+}
+
+/// A lockfile entry without an integrity gets one, at the version it locks,
+/// which is what the message about such an entry says these flags do.
+#[test]
+fn a_missing_integrity_is_filled_in_at_the_locked_version() {
+    let user = |spec, dependencies, source| Package {
+        spec,
+        dependencies,
+        source,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        user(
+            "direct@1.0.0",
+            &["deep@^1.0.0"],
+            "module.exports = require('deep')",
+        ),
+        // The registry has no `renamed`.
+        user(
+            "alias@1.0.0",
+            &["renamed@npm:deep@^1.0.0"],
+            "module.exports = require('renamed')",
+        ),
+        user("deep@1.0.0", &[], "module.exports = '1.0.0'"),
+        user("deep@1.1.0", &[], "module.exports = '1.1.0'"),
+    ]);
+    let integrity = &registry.integrity["deep@1.0.0"];
+    for (file, entry) in [
+        ("nub.lock", format!("integrity: {integrity}")),
+        ("pnpm-lock.yaml", format!("integrity: {integrity}")),
+        (
+            "package-lock.json",
+            format!("\"integrity\": \"{integrity}\""),
+        ),
+    ] {
+        let manager = FORMATS.iter().find(|(name, _)| *name == file).unwrap().1;
+        for user in ["direct", "alias"] {
+            let (project, lockfile) = registry.locked_behind(file, manager, &[user]);
+            assert!(lockfile.contains(&entry), "{file}:\n{lockfile}");
+            let without = match file {
+                "package-lock.json" => "\"license\": \"MIT\"".to_string(),
+                _ => format!("tarball: {}deep/-/deep-1.0.0.tgz", registry.url),
+            };
+            project.write(file, &lockfile.replace(&entry, &without));
+            project.nub(&["install", "--no-frozen-lockfile"]);
+            assert_eq!(project.load(user), "1.0.0", "{file} {user}");
+            assert!(project.read(file).contains(&entry), "{file} {user}");
+        }
+    }
+}
+
+/// With a lockfile per project, a root that is no project has none, and its
+/// members keep theirs.
+#[test]
+fn members_of_a_root_without_a_manifest_keep_their_locked_versions() {
+    let registry = two_releases_of_each();
+    let file = "pnpm-lock.yaml";
+    let (locked, lockfile) = registry.locked_behind(file, "pnpm@10.34.9", &["direct"]);
+    let project = registry.project();
+    let settings = "packages: [\"packages/*\"]\nsharedWorkspaceLockfile: false\n";
+    project.write("pnpm-workspace.yaml", settings);
+    std::fs::create_dir_all(project.dir.join("packages/app")).unwrap();
+    project.write("packages/app/package.json", &locked.read("package.json"));
+    project.write("packages/app/pnpm-lock.yaml", &lockfile);
+    project.write(
+        "packages/app/index.js",
+        "module.exports = require('direct');",
+    );
+    for flag in [
+        "--no-frozen-lockfile",
+        "--prefer-frozen-lockfile",
+        "--frozen-lockfile",
+    ] {
+        project.nub(&["install", flag]);
+        assert_eq!(project.load("./packages/app"), "1.0.0,1.0.0", "{flag}");
+        assert_eq!(
+            project.read("packages/app/pnpm-lock.yaml"),
+            lockfile,
+            "{flag}"
+        );
+        std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+    }
+    std::fs::remove_file(project.dir.join("packages/app/pnpm-lock.yaml")).unwrap();
+    project.nub_fails(&["install", "--frozen-lockfile"]);
 }
 
 /// `dedupe --check` passes on a lockfile the package manager just wrote, as its

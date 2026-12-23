@@ -48,12 +48,13 @@ fn is_root_relative_link(specifier: &str, version_path: &Path, importer_path: &s
         && normalize_lexical(&Path::new(importer_path).join(spec_path)) == version_path
 }
 
-/// Lowest `lockfileVersion` this reader understands. pnpm v9 replaced
+/// The `lockfileVersion` major this reader understands. pnpm v9 replaced
 /// the top-level `dependencies:` map and `/name@version` package keys
 /// with `importers:` + `snapshots:`; every pass below assumes that
-/// shape, so older files must be rejected rather than parsed into an
-/// empty graph.
-pub(super) const MIN_LOCKFILE_VERSION: u64 = 9;
+/// shape, so an older file must be rejected rather than parsed into an
+/// empty graph. So must a newer one: pnpm 12's optional v13 format leaves
+/// out fields that v9 always has.
+pub(super) const LOCKFILE_MAJOR: u64 = 9;
 
 /// Major component of a `lockfileVersion`. pnpm has written the value
 /// both as a quoted string (`'9.0'`, `'6.0'`) and as a bare YAML float
@@ -159,7 +160,15 @@ fn strip_patch_hash_markers(raw: &mut RawPnpmLockfile) {
 }
 
 pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<LockfileGraph, Error> {
-    let content = crate::read_lockfile(path)?;
+    parse_str(path, crate::read_lockfile(path)?, options)
+}
+
+/// Parse `content`, which `path` names in errors.
+pub(crate) fn parse_str(
+    path: &Path,
+    content: String,
+    options: ParseOptions,
+) -> Result<LockfileGraph, Error> {
     // Parse the project document alone when pnpm 11+'s env document leads
     // the file, so the subset fast path still applies. A failure falls
     // back to the whole file so a diagnostic's span points into it.
@@ -178,7 +187,7 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
     // valid YAML that yields zero importers, which would otherwise
     // link nothing and exit 0.
     match lockfile_version_major(&raw.lockfile_version) {
-        Some(major) if major >= MIN_LOCKFILE_VERSION => {}
+        Some(LOCKFILE_MAJOR) => {}
         _ => {
             return Err(Error::UnsupportedPnpmLockfileVersion {
                 path: path.to_path_buf(),
