@@ -668,9 +668,11 @@ fn rebase(setting: &str, value: &mut Value, from: &Path, to: &Path) {
             Some(glob) => Some(format!("!{}", path(glob)?)),
             None => path(glob),
         }),
-        // A bare name is looked up on `PATH`.
+        // A bare name is looked up on `PATH`, so a path must not become one.
         "scriptShell" => each(value, &|shell| {
-            path(shell).filter(|_| shell.contains(['/', '\\']))
+            let moved = path(shell).filter(|_| shell.contains(['/', '\\']))?;
+            let dot = if moved.contains('/') { "" } else { "./" };
+            Some(format!("{dot}{moved}"))
         }),
         _ if PATHS.contains(&setting) => each(value, &path),
         _ => {}

@@ -81,7 +81,7 @@ fn included_files_read_as_one_with_the_workspace_yaml() {
         ),
         (
             "conf/b.yaml",
-            "packages: ['../packages/*', '!./skip']\nstoreDir: ~/store\npatchedDependencies: { a: ../patches/a.patch, b: b.patch }\n",
+            "packages: ['../packages/*', '!./skip']\nstoreDir: ~/store\nscriptShell: ../shell.sh\npatchedDependencies: { a: ../patches/a.patch, b: b.patch }\n",
         ),
     ]);
     let mut settings = settings(&dir);
@@ -95,6 +95,7 @@ fn included_files_read_as_one_with_the_workspace_yaml() {
 overrides: { d: 'workspace:./d' }
 packages: ['packages/*', '!./conf/skip']
 storeDir: ~/store
+scriptShell: ./shell.sh
 patchedDependencies: { a: patches/a.patch, b: conf/b.patch }"
         )
     );
