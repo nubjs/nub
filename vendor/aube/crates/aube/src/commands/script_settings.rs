@@ -281,6 +281,13 @@ pub(crate) fn configure_script_settings_for_cwd(
     Ok(())
 }
 
+/// Give the scripts of `cwd`'s project its Node and its settings, for those that an
+/// install does not run itself: ones ahead of it, or after it has returned.
+pub(crate) async fn ready_project_scripts(cwd: &Path, command: &str) -> miette::Result<()> {
+    crate::runtime::ensure_for_cwd(cwd).await?;
+    configure_script_settings_for_cwd(cwd, Some(command))
+}
+
 fn non_empty_string(value: String) -> Option<String> {
     let trimmed = value.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
