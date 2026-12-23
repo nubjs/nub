@@ -101,6 +101,21 @@ impl LifecycleScripts {
     }
 }
 
+/// Whether an install run in `cwd` with `flag` runs no lifecycle scripts, for an
+/// embedder that hands the command to a release which reads only the flag. A
+/// global install takes no project's settings.
+pub fn lifecycle_scripts_off(cwd: &Path, global: bool, flag: Option<bool>) -> bool {
+    if global {
+        let files = FileSources::load_user(cwd);
+        let no_workspace = std::collections::BTreeMap::new();
+        let cli: Vec<_> = ignore_scripts_flag(flag).into_iter().collect();
+        let env = aube_settings::values::process_env();
+        return LifecycleScripts::resolve(&files.ctx(&no_workspace, env, &cli)).ignored();
+    }
+    let root = crate::dirs::find_install_root(cwd);
+    LifecycleScripts::for_cwd(root.as_deref().unwrap_or(cwd), flag).ignored()
+}
+
 /// `--ignore-scripts[=bool]` as an entry of the CLI bag settings resolve from.
 /// `None` when the flag was not given, so the other sources decide.
 pub fn ignore_scripts_flag(flag: Option<bool>) -> Option<(String, String)> {
