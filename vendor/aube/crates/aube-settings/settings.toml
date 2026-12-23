@@ -403,14 +403,14 @@ managedPolicy = "trueWins"
 examples = []
 
 [trustLockfile]
-description = "Install the versions in the lockfile without checking their age."
+description = "Install the versions in the lockfile without checking their age or trust evidence."
 type = "bool"
 default = "false"
 docs = """
-In a project on pnpm 11 or later that sets `minimumReleaseAge`, an install
-looks up when each version in the lockfile was published, and refuses the ones
-that are too young. Set to `true` where the lockfile has already been checked,
-or comes from someone you trust.
+In a project on pnpm 11 or later that sets `minimumReleaseAge` or `trustPolicy`,
+an install looks up how each version in the lockfile was published, and refuses
+the ones that don't meet the setting. Set to `true` where the lockfile has
+already been checked, or comes from someone you trust.
 """
 sources.cli = ["trust-lockfile"]
 sources.env = ["npm_config_trust_lockfile", "NPM_CONFIG_TRUST_LOCKFILE", "AUBE_TRUST_LOCKFILE"]
@@ -720,6 +720,12 @@ metadata (`dist.attestations.provenance.predicateType`). Set to `off` to
 disable, or use `trustPolicyExclude` to whitelist specific packages or
 versions. This policy validates registry metadata shape; it does not
 cryptographically verify the attached attestation bundle.
+
+A pnpm project that sets the policy itself gets the check of its own pnpm.
+pnpm 10 counts any trusted publisher and any provenance attestation. pnpm 11
+and later count a trusted publisher only with a provenance attestation, and a
+staged publish (`_npmUser.approver`) for more than both. They check the versions
+in the lockfile as well, unless `trustLockfile` is on.
 """
 sources.cli = []
 sources.env = ["npm_config_trust_policy", "NPM_CONFIG_TRUST_POLICY", "AUBE_TRUST_POLICY"]
@@ -736,7 +742,8 @@ docs = """
 Patterns: `name`, `name@1.0.0`, `name@^1.0.0 || >=2 <3`, `is-*`
 (name glob, no version), `@scope/name@1.0.0`.
 Empty list disables user-provided exclusions; aube still applies its built-in
-exclusions for known registry provenance metadata churn.
+exclusions for known registry provenance metadata churn, except in a pnpm
+project that sets `trustPolicy` itself.
 """
 sources.cli = []
 sources.env = ["npm_config_trust_policy_exclude", "NPM_CONFIG_TRUST_POLICY_EXCLUDE", "AUBE_TRUST_POLICY_EXCLUDE"]
@@ -3066,7 +3073,7 @@ its own name to; this setting takes a complete path instead, so
 The global virtual store (`<cacheDir>/virtual-store/`) and cached
 packument metadata (`<cacheDir>/packuments-v1/`,
 `<cacheDir>/packuments-full-v1/`, and the `trustPolicy` trust histories
-in `<cacheDir>/trust-history-v1/`) live under this directory. The
+in `<cacheDir>/trust-history-v2/`) live under this directory. The
 content-addressable store is *not* here — it is `storeDir`, which
 defaults under `$XDG_DATA_HOME` instead. A few smaller caches (the OSV
 advisory mirror, the bootstrapped `node-gyp`, git clones, and the

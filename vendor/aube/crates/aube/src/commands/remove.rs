@@ -338,7 +338,7 @@ async fn remove_from_project(args: RemoveArgs, filtered: Option<bool>) -> miette
     ignored_builds.map_or(Ok(()), Err)
 }
 
-/// Check the age of the versions that stay in the lockfile once each project
+/// Check the versions that stay in the lockfile once each project
 /// (directory and names) in `removed` has lost its packages, while nothing has
 /// changed yet. `false` if a lockfile wasn't found, which leaves the check to
 /// the install that follows.
@@ -348,7 +348,7 @@ async fn check_remaining_versions(
     save_dev: bool,
 ) -> miette::Result<bool> {
     let policy = super::with_settings_ctx(root, LockedPolicy::resolve);
-    if !matches!(policy, LockedPolicy::Checked(_)) {
+    if !matches!(policy, LockedPolicy::Checked { .. }) {
         return Ok(false);
     }
     let mut remaining: BTreeMap<&Path, aube_lockfile::LockfileGraph> = BTreeMap::new();

@@ -114,14 +114,11 @@ pub(super) async fn run(args: CheckArgs) -> miette::Result<()> {
         print_report(&report);
     }
 
-    let defaults = aube_resolver::TrustExcludeRules::default();
-    let empty = aube_resolver::TrustExcludeRules::empty();
-    let effective_excludes = if args.ignore_default_excludes {
-        &empty
-    } else {
-        &defaults
-    };
-    aube_resolver::check_no_downgrade(&packument, version, version_meta, effective_excludes, None)
+    let mut check = aube_resolver::TrustCheck::default();
+    if args.ignore_default_excludes {
+        check.exclude = aube_resolver::TrustExcludeRules::empty();
+    }
+    aube_resolver::check_no_downgrade(&packument, version, version_meta, &check)
         .map_err(|err| match err {
             aube_resolver::TrustCheckError::Downgrade(details) => {
                 aube_resolver::Error::TrustDowngrade(Box::new(details))
@@ -145,8 +142,10 @@ fn build_report(
         packument,
         version,
         version_meta,
-        &aube_resolver::TrustExcludeRules::empty(),
-        None,
+        &aube_resolver::TrustCheck {
+            exclude: aube_resolver::TrustExcludeRules::empty(),
+            ..Default::default()
+        },
     );
     let underlying_status = status_for(packument, &underlying);
     let status = if default_excluded && !ignore_default_excludes {

@@ -1210,7 +1210,7 @@ async fn run_inner(
         LockedPolicy::resolve(&settings_ctx)
     };
     let revalidate_release_policy = release_policy_drift
-        && matches!(locked_policy, LockedPolicy::Unchecked)
+        && !locked_policy.keeps_versions()
         && opts
             .minimum_release_age_override
             .unwrap_or_else(|| aube_settings::resolved::minimum_release_age(&settings_ctx))
@@ -1856,10 +1856,10 @@ async fn run_inner(
                     super::security_scanner::run_scanner(&scanner, &cwd, &scanner_packages).await?;
                 }
             }
-            // trustPolicy is enforced when a version is selected, then the
-            // recorded version is trusted on frozen and reused-lockfile
-            // installs. Re-fetching publishing evidence here would turn a cold
-            // install into a metadata resolve.
+            // Nub's own trust check is for the versions it picks, and the
+            // recorded ones are taken as they are: fetching the evidence for
+            // them would turn a cold install into a metadata resolve. The gate
+            // above does that where a pnpm 11 project sets `trustPolicy`.
             control::check_cancelled()?;
             let source_label = resolve::lockfile_source_label(kind);
             tracing::debug!(

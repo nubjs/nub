@@ -1,9 +1,10 @@
-//! Checks the versions a lockfile holds against `minimumReleaseAge`. Another
-//! run picked them, perhaps under another limit or under none.
+//! Checks the versions a lockfile holds against `minimumReleaseAge` and
+//! `trustPolicy`. Another run picked them, perhaps under other settings.
 
-use crate::MinimumReleaseAge;
-use aube_registry::Error;
+use crate::trust::{TrustCheckError, TrustDowngradeDetails, check_no_downgrade_history};
+use crate::{MinimumReleaseAge, TrustCheck};
 use aube_registry::client::{PublishTime, PublishedVersions, RegistryClient};
+use aube_registry::{Error, PackumentTrustHistory};
 use aube_store::Store;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -13,6 +14,9 @@ use tokio::task::JoinSet;
 
 /// Packages asked about at a time, as in pnpm.
 const CONCURRENCY: usize = 64;
+
+/// The packuments in short that the trust check compares.
+const TRUST_HISTORY_SUBDIR: &str = "trust-history-v2";
 
 /// A registry version that a lockfile holds.
 #[derive(Clone, Debug)]
@@ -34,11 +38,12 @@ impl LockedVersion {
 
 pub struct LockedCheck {
     pub client: Arc<RegistryClient>,
-    /// Where the publish times are kept, and the packuments below it.
+    /// Where what is learned about a version is kept, beside the packuments.
     pub cache_dir: PathBuf,
     /// The store this install downloads into, `None` when it links nothing.
     pub store: Option<Arc<Store>>,
-    pub limit: MinimumReleaseAge,
+    pub limit: Option<MinimumReleaseAge>,
+    pub trust: Option<TrustCheck>,
 }
 
 /// The locked versions that don't pass, each as `name@version`.
@@ -48,6 +53,10 @@ pub struct LockedFindings {
     pub too_young: BTreeMap<String, String>,
     /// Without a known publish time.
     pub unknown: BTreeSet<String>,
+    /// With weaker evidence than a release before it.
+    pub downgraded: BTreeMap<String, TrustDowngradeDetails>,
+    /// Without the evidence to compare.
+    pub unjudged: BTreeSet<String>,
     /// Why, if the registry couldn't be asked for one of them.
     pub failure: Option<Error>,
     /// Passed because their registry keeps no publish times.
@@ -59,59 +68,76 @@ pub struct LockedFindings {
 
 impl LockedFindings {
     pub fn all_pass(&self) -> bool {
-        self.too_young.is_empty() && self.unknown.is_empty()
+        self.too_young.is_empty()
+            && self.unknown.is_empty()
+            && self.downgraded.is_empty()
+            && self.unjudged.is_empty()
     }
 }
 
 impl LockedCheck {
     pub async fn run(self: Arc<Self>, locked: Vec<LockedVersion>) -> LockedFindings {
         let mut findings = LockedFindings::default();
-        let Some(cutoff) = self.limit.cutoff() else {
-            return findings;
-        };
-
-        let mut open: BTreeMap<String, LockedVersion> = locked
-            .into_iter()
-            .filter(|one| {
-                node_semver::Version::parse(&one.version)
-                    .is_ok_and(|version| !self.limit.exclude.matches(&one.name, &version))
-            })
-            .map(|one| (one.spec(), one))
-            .collect();
-        let mut times = self
-            .client
-            .known_publish_times(&self.cache_dir, &open.keys().cloned().collect());
+        let cutoff = self.limit.as_ref().and_then(MinimumReleaseAge::cutoff);
+        let mut open = BTreeMap::new();
+        let mut unjudged = BTreeMap::new();
+        for one in locked {
+            let Ok(version) = node_semver::Version::parse(&one.version) else {
+                continue;
+            };
+            let trust = self.trust.as_ref();
+            if trust.is_some_and(|trust| !trust.exclude.excludes(&one.name, &one.version)) {
+                unjudged.insert(one.spec(), one.clone());
+            }
+            let limit = self.limit.as_ref().filter(|_| cutoff.is_some());
+            if limit.is_some_and(|limit| !limit.exclude.matches(&one.name, &version)) {
+                open.insert(one.spec(), one);
+            }
+        }
+        // Without a limit nothing is open.
+        let cutoff = cutoff.unwrap_or_default();
+        let (client, cache_dir) = (&self.client, &self.cache_dir);
+        let mut times = client.known_publish_times(cache_dir, &open.keys().cloned().collect());
         times.retain(|_, time| settles(time, &cutoff));
         open.retain(|spec, _| !times.contains_key(spec));
+        let trusted = client.known_trusted(cache_dir, &unjudged.keys().cloned().collect());
+        unjudged.retain(|spec, _| !trusted.contains(spec));
 
         // The downloads run beside this, so what they are is settled first.
-        let mut by_name: BTreeMap<String, Vec<LockedVersion>> = BTreeMap::new();
+        let mut by_name: BTreeMap<String, Lookup> = BTreeMap::new();
+        let lookup = |name: &str| Lookup {
+            check: self.clone(),
+            cutoff: cutoff.clone(),
+            name: name.to_string(),
+            open: Vec::new(),
+            found: Vec::new(),
+            undownloaded: Vec::new(),
+            undated: false,
+            unjudged: Vec::new(),
+            passed: Vec::new(),
+            downgraded: Vec::new(),
+        };
         for one in open.values_mut() {
             one.linked = one.linked && self.downloads(one);
-            by_name
-                .entry(one.name.clone())
-                .or_default()
-                .push(one.clone());
+            let of_name = by_name.entry(one.name.clone());
+            let of_name = of_name.or_insert_with(|| lookup(&one.name));
+            of_name.open.push(one.clone());
+        }
+        for one in unjudged.values() {
+            let of_name = by_name.entry(one.name.clone());
+            let of_name = of_name.or_insert_with(|| lookup(&one.name));
+            of_name.unjudged.push(one.version.clone());
         }
         let permits = Arc::new(Semaphore::new(CONCURRENCY));
         let mut lookups = JoinSet::new();
-        for (name, open) in by_name {
+        for lookup in by_name.into_values() {
             let permits = permits.clone();
-            let lookup = Lookup {
-                check: self.clone(),
-                cutoff: cutoff.clone(),
-                name,
-                open,
-                found: Vec::new(),
-                undownloaded: Vec::new(),
-                undated: false,
-            };
             lookups.spawn(async move {
                 let _permit = permits.acquire().await;
                 lookup.run().await
             });
         }
-        let mut learned = Vec::new();
+        let (mut learned, mut trusted) = (Vec::new(), Vec::new());
         while let Some(done) = lookups.join_next().await {
             let Ok((lookup, failure)) = done else {
                 continue;
@@ -124,9 +150,21 @@ impl LockedCheck {
                 open.remove(&one.spec());
                 findings.undownloaded.push((one, time));
             }
+            for (spec, details) in lookup.downgraded {
+                unjudged.remove(&spec);
+                findings.downgraded.insert(spec, details);
+            }
+            for (spec, for_good) in lookup.passed {
+                unjudged.remove(&spec);
+                trusted.extend(for_good.then_some(spec));
+            }
             if lookup.undated {
-                for spec in lookup.open.iter().map(LockedVersion::spec) {
+                let unjudged_specs = lookup.unjudged.iter();
+                let unjudged_specs = unjudged_specs.map(|one| format!("{}@{one}", lookup.name));
+                let specs = lookup.open.iter().map(LockedVersion::spec);
+                for spec in specs.chain(unjudged_specs) {
                     open.remove(&spec);
+                    unjudged.remove(&spec);
                     findings.undated.insert(spec);
                 }
             }
@@ -138,9 +176,11 @@ impl LockedCheck {
                 }
             }
         }
-        self.client.record_publish_times(&self.cache_dir, &learned);
+        client.record_publish_times(cache_dir, &learned);
+        client.record_trusted(cache_dir, &trusted);
         times.extend(learned);
         findings.unknown = open.into_keys().collect();
+        findings.unjudged = unjudged.into_keys().collect();
         for (spec, time) in times {
             if let PublishTime::At(time) = time
                 && time > cutoff
@@ -183,19 +223,25 @@ fn settles(time: &PublishTime, cutoff: &str) -> bool {
     matches!(time, PublishTime::At(_)) || time.clears(cutoff)
 }
 
-/// The search for the publish times of one package's locked versions, through
-/// what is on this machine first, and then in pnpm 12's order.
+/// The search for what the check needs about one package's locked versions.
 struct Lookup {
     check: Arc<LockedCheck>,
     cutoff: String,
     name: String,
-    /// The versions still looked for.
+    /// The versions whose publish time is still looked for.
     open: Vec<LockedVersion>,
     found: Vec<(LockedVersion, PublishTime)>,
     /// See [`LockedFindings::undownloaded`].
     undownloaded: Vec<(LockedVersion, PublishTime)>,
-    /// The registry keeps no publish times, so `open` has none to find.
+    /// The registry keeps no publish times, so `open` has none to find and
+    /// `unjudged` nothing to compare by.
     undated: bool,
+    /// The versions still to compare with the releases before them.
+    unjudged: Vec<String>,
+    /// The ones with evidence as strong as before, as `name@version`, and
+    /// whether that holds for good.
+    passed: Vec<(String, bool)>,
+    downgraded: Vec<(String, TrustDowngradeDetails)>,
 }
 
 impl Lookup {
@@ -204,8 +250,16 @@ impl Lookup {
         (self, failure)
     }
 
+    /// Looks for the publish times through what is on this machine first, and
+    /// then in pnpm 12's order. The trust check, where there is one, reads the
+    /// packuments that come last in it, so it goes first.
     async fn search(&mut self) -> Result<(), Error> {
+        let judged = self.judge().await;
+        if self.open.is_empty() || self.undated {
+            return judged;
+        }
         self.read_local().await;
+        judged?;
         if self.open.is_empty() {
             return Ok(());
         }
@@ -251,6 +305,49 @@ impl Lookup {
         self.settle_from(&full);
         self.undated = !full.dates_versions();
         Ok(())
+    }
+
+    async fn judge(&mut self) -> Result<(), Error> {
+        let check = self.check.clone();
+        let (Some(trust), false) = (&check.trust, self.unjudged.is_empty()) else {
+            return Ok(());
+        };
+        let (client, dir) = (&check.client, check.cache_dir.join(TRUST_HISTORY_SUBDIR));
+        // One that was cached earlier can clear a version, but the registry may
+        // have added to it before it refuses one.
+        if let Some(cached) = client.cached_trust_history(&self.name, &dir) {
+            self.judge_by(trust, &cached, false);
+        }
+        if self.unjudged.is_empty() {
+            return Ok(());
+        }
+        let history = client.fetch_trust_history_cached(&self.name, &dir, &self.unjudged);
+        self.judge_by(trust, &history.await?, true);
+        Ok(())
+    }
+
+    fn judge_by(&mut self, trust: &TrustCheck, history: &PackumentTrustHistory, current: bool) {
+        self.settle(|one| Some(PublishTime::At(history.time.get(&one.version)?.clone())));
+        if !aube_registry::dates_versions(&history.time) {
+            self.undated = current;
+            return;
+        }
+        let at_any_age = TrustCheck {
+            ignore_after: None,
+            ..trust.clone()
+        };
+        let name = self.name.clone();
+        for version in std::mem::take(&mut self.unjudged) {
+            let judge = |check| check_no_downgrade_history(&name, history, &version, check);
+            let spec = format!("{name}@{version}");
+            match judge(trust) {
+                Ok(()) => self.passed.push((spec, judge(&at_any_age).is_ok())),
+                Err(TrustCheckError::Downgrade(details)) if current => {
+                    self.downgraded.push((spec, details));
+                }
+                Err(_) => self.unjudged.push(version),
+            }
+        }
     }
 
     /// The bundled primer, then the cached packuments, which date a version for
@@ -346,6 +443,8 @@ mod tests {
         attested: Option<&'static str>,
         /// The `time` of the full packument.
         full: Option<&'static [(&'static str, &'static str)]>,
+        /// Whether a trusted publisher has attested to `0.9.0`.
+        signed_before: bool,
     }
 
     /// The URL of a registry with these answers, and what it has been asked for.
@@ -358,6 +457,13 @@ mod tests {
             let version = json!({ "name": "pkg", "version": "1.0.0",
                 "dist": { "tarball": "https://example.com/pkg.tgz" } });
             let mut packument = json!({ "name": "pkg", "versions": { "1.0.0": version } });
+            if answers.signed_before {
+                let provenance = json!({ "predicateType": "https://slsa.dev/provenance/v1" });
+                packument["versions"]["0.9.0"] = json!({ "name": "pkg", "version": "0.9.0",
+                    "_npmUser": { "trustedPublisher": { "id": "github" } },
+                    "dist": { "tarball": "https://example.com/pkg.tgz",
+                        "attestations": { "provenance": provenance } } });
+            }
             let fields = fields.as_object().unwrap().clone();
             packument.as_object_mut().unwrap().extend(fields);
             packument
@@ -413,10 +519,11 @@ mod tests {
             client: Arc::new(RegistryClient::new(url)),
             cache_dir: dir.join("cache"),
             store: Some(Arc::new(Store::at(dir.join("store/files")))),
-            limit: MinimumReleaseAge {
+            limit: Some(MinimumReleaseAge {
                 minutes: 1440,
                 ..Default::default()
-            },
+            }),
+            trust: None,
         })
     }
 
@@ -435,8 +542,12 @@ mod tests {
         let spec = "pkg@1.0.0";
         if findings.too_young.contains_key(spec) {
             "too young"
+        } else if findings.downgraded.contains_key(spec) {
+            "downgraded"
         } else if findings.undated.contains(spec) {
             "undated"
+        } else if findings.unjudged.contains(spec) {
+            "unjudged"
         } else if !findings.unknown.contains(spec) {
             "passes"
         } else if findings.failure.is_some() {
@@ -561,6 +672,69 @@ mod tests {
             assert_eq!(verdict(&again), expected, "{case}, again");
             let quiet = log.lock().unwrap().is_empty();
             assert_eq!(quiet, kept, "{case}: whether its time was kept");
+        }
+    }
+
+    /// What was published before a version doesn't change, so one that passes is
+    /// compared once. A refusal, or an exemption that ends, is worked out again.
+    #[tokio::test]
+    async fn a_version_with_evidence_as_strong_as_before_is_compared_once() {
+        const BOTH: Option<&[(&str, &str)]> = Some(&[("0.9.0", OLD), ("1.0.0", YOUNG)]);
+        for (case, full, signed_before, ignore_after, expected, kept) in [
+            ("nothing before it", BOTH, false, None, "passes", true),
+            ("evidence before it", BOTH, true, None, "downgraded", false),
+            (
+                "evidence before one that is old enough",
+                Some(&[("0.9.0", OLD), ("1.0.0", "2021-01-01T00:00:00.000Z")][..]),
+                true,
+                Some(1440),
+                "passes",
+                false,
+            ),
+            (
+                "a version that the registry alone doesn't date",
+                Some(&[("0.9.0", OLD)][..]),
+                true,
+                None,
+                "unjudged",
+                false,
+            ),
+            (
+                "a registry that dates nothing",
+                Some(&[][..]),
+                true,
+                None,
+                "undated",
+                false,
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (url, log) = registry(Answers {
+                full,
+                signed_before,
+                ..Default::default()
+            })
+            .await;
+            let check = Arc::new(LockedCheck {
+                client: Arc::new(RegistryClient::new(&url)),
+                cache_dir: dir.path().join("cache"),
+                store: None,
+                limit: None,
+                trust: Some(TrustCheck {
+                    rules: crate::TrustRules::Pnpm11,
+                    exclude: crate::PackageVersionPolicy::empty(),
+                    ignore_after,
+                }),
+            });
+            for (run, asked) in [("first", true), ("second", !kept)] {
+                let findings = check.clone().run(locked(false)).await;
+                assert_eq!(verdict(&findings), expected, "{case}, {run} run");
+                let log = std::mem::take(&mut *log.lock().unwrap());
+                let expected = if asked { &["full"][..] } else { &[] };
+                assert_eq!(log, expected, "{case}, {run} run");
+                // Leaves only the verdict to answer.
+                let _ = std::fs::remove_dir_all(check.cache_dir.join(TRUST_HISTORY_SUBDIR));
+            }
         }
     }
 

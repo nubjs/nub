@@ -1,8 +1,9 @@
-//! When the versions in a lockfile were published, for a check of their age.
+//! When the versions in a lockfile were published, for a check of their age,
+//! and what a machine has learned about them for good.
 //!
-//! A publish time never changes, so a machine asks for each one once: the
-//! times it has learned are kept in [`PUBLISH_TIMES_SUBDIR`], a file per
-//! registry with a line per version.
+//! A publish time never changes, and neither does what came before it. So a
+//! machine asks once for each: [`PUBLISH_TIMES_SUBDIR`] and
+//! [`TRUSTED_VERSIONS_SUBDIR`] hold a file per registry with a line per version.
 
 use super::RegistryClient;
 use super::body::check_body_cap;
@@ -17,6 +18,11 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 const PUBLISH_TIMES_SUBDIR: &str = "publish-times-v1";
+const TRUSTED_VERSIONS_SUBDIR: &str = "trusted-versions-v1";
+
+/// What [`TRUSTED_VERSIONS_SUBDIR`] says of a version. A check that counts
+/// evidence in another way needs another word for it.
+const NO_DOWNGRADE: &str = "no-downgrade";
 
 /// An instant in the registry's spelling, `2020-01-31T12:00:00.000Z`, so that
 /// two of them compare as strings.
@@ -86,36 +92,82 @@ impl RegistryClient {
         cache_dir: &Path,
         specs: &BTreeSet<String>,
     ) -> HashMap<String, PublishTime> {
-        let mut wanted: BTreeMap<PathBuf, BTreeSet<&str>> = BTreeMap::new();
-        for spec in specs {
-            let file = self.publish_times_file(cache_dir, spec);
-            wanted.entry(file).or_default().insert(spec);
-        }
         let mut known = HashMap::new();
-        for (file, specs) in wanted {
-            let Ok(text) = std::fs::read_to_string(file) else {
-                continue;
+        self.read_kept(cache_dir, PUBLISH_TIMES_SUBDIR, specs, |spec, time| {
+            let time = match time.strip_prefix('<') {
+                Some(time) => PublishTime::By(time.to_string()),
+                None => PublishTime::At(time.to_string()),
             };
-            let times = text.split_inclusive('\n').filter_map(publish_time_line);
-            for (spec, time) in times.filter(|(spec, _)| specs.contains(spec)) {
-                known.insert(spec.to_string(), time);
-            }
-        }
+            known.insert(spec.to_string(), time);
+        });
         known
     }
 
-    /// Keep `times` for [`Self::known_publish_times`]. Installs append to the
-    /// same file, each with one write.
+    /// Keep `times` for [`Self::known_publish_times`].
     pub fn record_publish_times(&self, cache_dir: &Path, times: &[(String, PublishTime)]) {
-        let mut lines: BTreeMap<PathBuf, String> = BTreeMap::new();
-        for (spec, time) in times {
+        let facts = times.iter().map(|(spec, time)| {
             let (bound, time) = match time {
                 PublishTime::At(time) => ("", time),
                 PublishTime::By(time) => ("<", time),
             };
-            let file = self.publish_times_file(cache_dir, spec);
-            let text = lines.entry(file).or_default();
-            text.push_str(&format!("{spec}\t{bound}{time}\n"));
+            (spec.as_str(), format!("{bound}{time}"))
+        });
+        self.keep(cache_dir, PUBLISH_TIMES_SUBDIR, facts);
+    }
+
+    /// Which of `specs` this machine has found to carry evidence at least as
+    /// strong as every release before them.
+    pub fn known_trusted(&self, cache_dir: &Path, specs: &BTreeSet<String>) -> BTreeSet<String> {
+        let mut known = BTreeSet::new();
+        self.read_kept(cache_dir, TRUSTED_VERSIONS_SUBDIR, specs, |spec, fact| {
+            if fact == NO_DOWNGRADE {
+                known.insert(spec.to_string());
+            }
+        });
+        known
+    }
+
+    /// Keep `specs` for [`Self::known_trusted`].
+    pub fn record_trusted(&self, cache_dir: &Path, specs: &[String]) {
+        let facts = specs.iter();
+        let facts = facts.map(|spec| (spec.as_str(), NO_DOWNGRADE.to_string()));
+        self.keep(cache_dir, TRUSTED_VERSIONS_SUBDIR, facts);
+    }
+
+    fn read_kept(
+        &self,
+        cache_dir: &Path,
+        subdir: &str,
+        specs: &BTreeSet<String>,
+        mut each: impl FnMut(&str, &str),
+    ) {
+        let mut wanted: BTreeMap<PathBuf, BTreeSet<&str>> = BTreeMap::new();
+        for spec in specs {
+            let file = self.kept_file(cache_dir, subdir, spec);
+            wanted.entry(file).or_default().insert(spec);
+        }
+        for (file, specs) in wanted {
+            let Ok(text) = std::fs::read_to_string(file) else {
+                continue;
+            };
+            let facts = text.split_inclusive('\n').filter_map(kept_line);
+            for (spec, fact) in facts.filter(|(spec, _)| specs.contains(spec)) {
+                each(spec, fact);
+            }
+        }
+    }
+
+    /// Installs append to the same file, each with one write.
+    fn keep<'a>(
+        &self,
+        cache_dir: &Path,
+        subdir: &str,
+        facts: impl Iterator<Item = (&'a str, String)>,
+    ) {
+        let mut lines: BTreeMap<PathBuf, String> = BTreeMap::new();
+        for (spec, fact) in facts {
+            let text = lines.entry(self.kept_file(cache_dir, subdir, spec));
+            text.or_default().push_str(&format!("{spec}\t{fact}\n"));
         }
         for (file, text) in lines {
             let append = || {
@@ -125,15 +177,15 @@ impl RegistryClient {
                 file.write_all(text.as_bytes())
             };
             if let Err(e) = append() {
-                tracing::debug!("failed to keep publish times in {}: {e}", file.display());
+                tracing::debug!("failed to write {}: {e}", file.display());
             }
         }
     }
 
-    fn publish_times_file(&self, cache_dir: &Path, spec: &str) -> PathBuf {
+    fn kept_file(&self, cache_dir: &Path, subdir: &str, spec: &str) -> PathBuf {
         let name = spec.rsplit_once('@').map_or(spec, |(name, _)| name);
         cache_dir
-            .join(PUBLISH_TIMES_SUBDIR)
+            .join(subdir)
             .join(registry_origin_segment(&self.registry_url_for(name)))
     }
 
@@ -193,18 +245,11 @@ impl RegistryClient {
     }
 }
 
-/// A line of the kept times. One that another process hasn't finished has no
-/// line end, or runs into the next.
-fn publish_time_line(line: &str) -> Option<(&str, PublishTime)> {
-    let (spec, time) = line.strip_suffix('\n')?.split_once('\t')?;
-    if time.contains('\t') {
-        return None;
-    }
-    let time = match time.strip_prefix('<') {
-        Some(time) => PublishTime::By(time.to_string()),
-        None => PublishTime::At(time.to_string()),
-    };
-    Some((spec, time))
+/// The version and the fact in a line of a kept file. One that another process
+/// hasn't finished has no line end, or runs into the next.
+fn kept_line(line: &str) -> Option<(&str, &str)> {
+    let (spec, fact) = line.strip_suffix('\n')?.split_once('\t')?;
+    (!fact.contains('\t')).then_some((spec, fact))
 }
 
 /// `Fri, 31 Jan 2020 12:00:00 GMT` as `2020-01-31T12:00:00.999Z`: the header
@@ -251,7 +296,7 @@ mod tests {
         ];
         client.record_publish_times(dir.path(), &times);
         // Another process stopped in the middle of its lines.
-        let file = client.publish_times_file(dir.path(), "c@2.0.0");
+        let file = client.kept_file(dir.path(), PUBLISH_TIMES_SUBDIR, "c@2.0.0");
         let kept = std::fs::read_to_string(&file).unwrap();
         std::fs::write(&file, format!("{kept}d@1.0.0\t2020-01")).unwrap();
         let late = [("e@1.0.0".to_string(), at.clone())];

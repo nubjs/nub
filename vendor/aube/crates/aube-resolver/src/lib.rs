@@ -54,14 +54,14 @@ pub use semver_util::{
     AgeGateCause, PickResult, is_newer, pick_direct_version, pick_version_for_add,
 };
 pub use trust::{
-    MissingTimeDetails as MissingTrustTimeDetails, PriorTrustEvidence, TrustCheckError,
-    TrustDowngradeDetails, check_no_downgrade, check_no_downgrade_history, evidence_for,
-    strongest_prior_evidence,
+    MissingTimeDetails as MissingTrustTimeDetails, PriorTrustEvidence, TrustCheck, TrustCheckError,
+    TrustDowngradeDetails, TrustRules, check_no_downgrade, check_no_downgrade_history,
+    evidence_for, strongest_prior_evidence,
 };
 pub use trust::{PackageVersionPolicy, TrustEvidence, TrustExcludeParseError, TrustExcludeRules};
 pub use types::{
     DependencyPolicy, MinimumReleaseAge, PackageExtension, ReadPackageHook, ResolutionMode,
-    ResolvedPackage, TrustPolicy,
+    ResolvedPackage,
 };
 
 pub const YARN_EXEC_WRAPPER: &str = r#"

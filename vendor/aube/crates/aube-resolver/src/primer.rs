@@ -114,6 +114,7 @@ impl PrimerVersionMetadata {
             approver: None,
             npm_user: self.trusted_publisher.then(|| NpmUser {
                 trusted_publisher: Some(serde_json::json!({"id": "npm-primer"})),
+                approver: None,
             }),
         }
     }
