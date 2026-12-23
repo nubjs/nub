@@ -17,6 +17,7 @@ use aube_lockfile::{
 use aube_manifest::PackageJson;
 use aube_registry::VersionMetadata;
 use aube_util::overrides::{Above, Blocks, OverrideMap};
+use aube_util::pkg::MemberPick;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
@@ -170,7 +171,8 @@ impl Resolver {
         range: &str,
         workspace_packages: &HashMap<String, String>,
     ) -> bool {
-        let workspace_hit = self.links_plain_range(name)
+        let workspace_hit = (self.member_pick == MemberPick::Member || self.prefer_members)
+            && self.links_plain_range(name)
             && workspace_packages
                 .get(name)
                 .is_some_and(|ws_v| version_satisfies(ws_v, range));

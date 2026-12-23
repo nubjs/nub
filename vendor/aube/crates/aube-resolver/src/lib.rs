@@ -48,7 +48,9 @@ pub use primer::{
     prune_cache as prune_primer_cache,
 };
 pub use resolve::{is_registry_alias, parse_named_registry_spec};
-pub use semver_util::{AgeGateCause, PickResult, pick_direct_version, pick_version_for_add};
+pub use semver_util::{
+    AgeGateCause, PickResult, is_newer, pick_direct_version, pick_version_for_add,
+};
 pub use trust::{
     MissingTimeDetails as MissingTrustTimeDetails, PriorTrustEvidence, TrustCheckError,
     TrustDowngradeDetails, check_no_downgrade, check_no_downgrade_history, evidence_for,
@@ -177,6 +179,10 @@ pub struct Resolver {
     ignored_optional_dependencies: BTreeSet<String>,
     /// See [`Resolver::with_plain_ranges`].
     plain_ranges: aube_util::pkg::PlainRanges,
+    /// See [`Resolver::with_member_pick`].
+    member_pick: aube_util::pkg::MemberPick,
+    /// See [`Resolver::with_preferred_members`].
+    prefer_members: bool,
     /// pnpm's `resolution-mode`.
     resolution_mode: ResolutionMode,
     /// Project root used to resolve `file:` / `link:` paths to the
@@ -402,6 +408,10 @@ pub(crate) struct ResolveTask {
     /// parked and comes back, or a lockfile edge that already holds that value,
     /// is not matched again.
     pub(crate) override_decided: bool,
+    /// A peer that nothing provides, which `autoInstallPeers` installs.
+    auto_peer: bool,
+    /// Asked of one of the project's `namedRegistries`, so no member stands in.
+    named_registry: bool,
 }
 
 impl ResolveTask {
@@ -456,6 +466,8 @@ impl ResolveTask {
             blocks: Blocks::default(),
             range_from_override: false,
             override_decided: false,
+            auto_peer: false,
+            named_registry: false,
         }
     }
 
@@ -485,6 +497,8 @@ impl ResolveTask {
             blocks,
             range_from_override: false,
             override_decided: false,
+            auto_peer: false,
+            named_registry: false,
         }
     }
 }

@@ -2866,8 +2866,10 @@ this is on. With `false` it takes the registry's copy, so that only
 pnpm 9 and later do, and every other project links the sibling, as npm,
 Yarn 1, Bun and pnpm 8 do.
 With `"deep"`, the dependencies of installed packages link siblings too.
-A sibling that meets the range links even when the registry has a newer
-version, as with pnpm's `preferWorkspacePackages`.
+
+In a pnpm project the registry is asked as well, and a newer version there
+wins over the sibling, unless `preferWorkspacePackages` is on. Every other
+project links the sibling that meets the range.
 """
 sources.cli = []
 sources.env = [
@@ -2877,6 +2879,25 @@ sources.env = [
 ]
 sources.npmrc = ["link-workspace-packages", "linkWorkspacePackages"]
 sources.workspaceYaml = ["linkWorkspacePackages"]
+examples = []
+
+[preferWorkspacePackages]
+description = "Link a workspace sibling even when the registry has a newer version."
+type = "bool"
+default = "false"
+docs = """
+In a pnpm project where `linkWorkspacePackages` is on, a plain range gets the
+newer of the sibling and the registry's version. With this on, it gets the
+sibling whenever that meets the range. Every other project does so already.
+"""
+sources.cli = []
+sources.env = [
+    "npm_config_prefer_workspace_packages",
+    "NPM_CONFIG_PREFER_WORKSPACE_PACKAGES",
+    "AUBE_PREFER_WORKSPACE_PACKAGES",
+]
+sources.npmrc = ["prefer-workspace-packages", "preferWorkspacePackages"]
+sources.workspaceYaml = ["preferWorkspacePackages"]
 examples = []
 
 [saveTypes]

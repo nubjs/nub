@@ -114,7 +114,6 @@ const NOT_READ: &[(&str, &[&str])] = &[
             "pipelines",
             "pmOnFail",
             "pnprServer",
-            "preferWorkspacePackages",
             "progress",
             "projectScopedOptionalPeers",
             "publishBranch",

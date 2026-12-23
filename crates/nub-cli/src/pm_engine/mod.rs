@@ -87,7 +87,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use aube_lockfile::LockfileKind;
 use aube_util::overrides::OverrideSelection;
-use aube_util::pkg::PlainRanges;
+use aube_util::pkg::{MemberPick, PlainRanges};
 use aube_util::{AddConvention, PeerHoisting, PnpmSettings};
 
 /// Serializes tests that touch the process-global engine state — the
@@ -2796,6 +2796,12 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         true => PlainRanges::Projects,
         false => PlainRanges::Members,
     };
+    let member_pick = match declared_pnpm_major() {
+        _ if !read_branded_pnpm_config => MemberPick::Member,
+        Some(12..) => MemberPick::Pnpm12,
+        Some(11) => MemberPick::Pnpm11,
+        Some(_) | None => MemberPick::Pnpm10,
+    };
     // Only a pnpm project's lockfile can hold an older pnpm's selection.
     let override_selections: &'static [OverrideSelection] = match &surface {
         ConfigSurface::PnpmOrFresh => pnpm_version
@@ -2856,6 +2862,7 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         c.read_branded_pnpm_config = read_branded_pnpm_config;
         c.pnpm_settings = pnpm_settings;
         c.plain_ranges = plain_ranges;
+        c.member_pick = member_pick;
         c.npmrc_settings_allowlist = npmrc_settings_allowlist;
         c.npmrc_lossy_env = npmrc_lossy_env;
         c.peer_hoisting = peer_hoisting;

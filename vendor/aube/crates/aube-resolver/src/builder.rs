@@ -41,6 +41,8 @@ impl Resolver {
             override_selection: override_rule::OverrideSelection::CURRENT,
             ignored_optional_dependencies: BTreeSet::new(),
             plain_ranges: Default::default(),
+            member_pick: Default::default(),
+            prefer_members: false,
             resolution_mode: ResolutionMode::Highest,
             project_root: PathBuf::from("."),
             workspace_member_importers: BTreeMap::new(),
@@ -112,6 +114,8 @@ impl Resolver {
                 override_selection: override_rule::OverrideSelection::CURRENT,
                 ignored_optional_dependencies: BTreeSet::new(),
                 plain_ranges: Default::default(),
+                member_pick: Default::default(),
+                prefer_members: false,
                 resolution_mode: ResolutionMode::Highest,
                 project_root: PathBuf::from("."),
                 workspace_member_importers: BTreeMap::new(),
@@ -425,6 +429,19 @@ impl Resolver {
     /// `linkWorkspacePackages`.
     pub fn with_plain_ranges(mut self, value: aube_util::pkg::PlainRanges) -> Self {
         self.plain_ranges = value;
+        self
+    }
+
+    /// Whose rule decides between a workspace member that a plain range links
+    /// and a newer version in the registry. By default the member wins.
+    pub fn with_member_pick(mut self, value: aube_util::pkg::MemberPick) -> Self {
+        self.member_pick = value;
+        self
+    }
+
+    /// Link the member whatever the registry has: `preferWorkspacePackages`.
+    pub fn with_preferred_members(mut self, value: bool) -> Self {
+        self.prefer_members = value;
         self
     }
 

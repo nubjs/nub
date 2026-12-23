@@ -79,6 +79,8 @@ fn build_age_gate_resolves_dist_tag_range() {
         ancestors: Arc::from([]),
         blocks: Blocks::default(),
         range_from_override: false,
+        auto_peer: false,
+        named_registry: false,
         override_decided: false,
     };
     let d = build_age_gate(&task, &packument, 60);
@@ -111,6 +113,8 @@ fn builders_store_the_registry_name_for_an_aliased_task() {
         ancestors: Arc::from([]),
         blocks: Blocks::default(),
         range_from_override: false,
+        auto_peer: false,
+        named_registry: false,
         override_decided: false,
     };
 
@@ -155,6 +159,8 @@ fn build_no_match_falls_back_to_prereleases() {
         ancestors: Arc::from([]),
         blocks: Blocks::default(),
         range_from_override: false,
+        auto_peer: false,
+        named_registry: false,
         override_decided: false,
     };
     let d = build_no_match(&task, &packument);
@@ -451,6 +457,8 @@ fn age_gate_lists_only_versions_the_registry_dated() {
         ancestors: Arc::from([]),
         blocks: Blocks::default(),
         range_from_override: false,
+        auto_peer: false,
+        named_registry: false,
         override_decided: false,
     };
     assert_eq!(build_age_gate(&task, &packument, 1440).gated, ["4.17.20"]);
@@ -595,6 +603,8 @@ fn exotic_subdeps_from_local_parents_are_allowed() {
         ancestors: Arc::from([]),
         blocks: Blocks::default(),
         range_from_override: false,
+        auto_peer: false,
+        named_registry: false,
         override_decided: false,
     };
     let mut resolved = BTreeMap::new();
@@ -627,6 +637,8 @@ fn exotic_subdeps_from_unknown_parents_stay_blocked() {
         ancestors: Arc::from([]),
         blocks: Blocks::default(),
         range_from_override: false,
+        auto_peer: false,
+        named_registry: false,
         override_decided: false,
     };
 
@@ -648,6 +660,8 @@ fn exotic_subdeps_from_registry_parents_stay_blocked() {
         ancestors: Arc::from([]),
         blocks: Blocks::default(),
         range_from_override: false,
+        auto_peer: false,
+        named_registry: false,
         override_decided: false,
     };
     let mut resolved = BTreeMap::new();

@@ -265,7 +265,7 @@ pub(super) fn parse_classic_str(
     }
 
     // A dep on a workspace SIBLING links to the local member rather than
-    // a registry tarball. Mirror the resolver's `try_workspace_link`
+    // a registry tarball. Mirror the resolver's `names_a_member`
     // (aube-resolver `driver.rs`): a `workspace:`/`link:`/`portal:` spec
     // binds unconditionally for the `*`/`^`/`~`/empty sigils, and a bare
     // semver range binds when the member's version satisfies it. We emit

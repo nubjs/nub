@@ -133,6 +133,7 @@ aube generates this page from [`settings.toml`](https://github.com/aubepkg/aube/
 | [`runtimeOnFail`](#setting-runtimeonfail) | `"download" \| "error" \| "warn" \| "ignore"` | Override the `onFail` policy applied when the active Node.js doesn't satisfy the project's runtime requirement. |
 | [`savePrefix`](#setting-saveprefix) | `"^" \| "~" \| ""` | Version prefix used when installing a package. |
 | [`linkWorkspacePackages`](#setting-linkworkspacepackages) | `"false" \| "true" \| "deep"` | Link workspace siblings to plain version ranges, and to `aube add &lt;name&gt;`. |
+| [`preferWorkspacePackages`](#setting-preferworkspacepackages) | `bool` | Link a workspace sibling even when the registry has a newer version. |
 | [`saveTypes`](#setting-savetypes) | `bool` | Also save the matching `@types/*` package when adding a dependency. |
 | [`saveWorkspaceProtocol`](#setting-saveworkspaceprotocol) | `"true" \| "false" \| "rolling"` | Spec form written to `package.json` when `aube add` resolves against a workspace sibling. |
 | [`tag`](#setting-tag) | `string` | Default dist-tag used by `aube add` without a version. |
@@ -2735,8 +2736,24 @@ this is on. With `false` it takes the registry's copy, so that only
 pnpm 9 and later do, and every other project links the sibling, as npm,
 Yarn 1, Bun and pnpm 8 do.
 With `"deep"`, the dependencies of installed packages link siblings too.
-A sibling that meets the range links even when the registry has a newer
-version, as with pnpm's `preferWorkspacePackages`.
+
+In a pnpm project the registry is asked as well, and a newer version there
+wins over the sibling, unless `preferWorkspacePackages` is on. Every other
+project links the sibling that meets the range.
+
+### `preferWorkspacePackages` {#setting-preferworkspacepackages}
+
+Link a workspace sibling even when the registry has a newer version.
+
+- Type: `bool`
+- Default: `false`
+- Environment: `npm_config_prefer_workspace_packages`, `NPM_CONFIG_PREFER_WORKSPACE_PACKAGES`, `AUBE_PREFER_WORKSPACE_PACKAGES`
+- .npmrc keys: `prefer-workspace-packages`, `preferWorkspacePackages`
+- Workspace YAML keys: `preferWorkspacePackages`
+
+In a pnpm project where `linkWorkspacePackages` is on, a plain range gets the
+newer of the sibling and the registry's version. With this on, it gets the
+sibling whenever that meets the range. Every other project does so already.
 
 ### `saveTypes` {#setting-savetypes}
 
