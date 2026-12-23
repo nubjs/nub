@@ -13248,6 +13248,39 @@ fn a_frozen_lockfile_keeps_its_packages() {
     assert_eq!(before, after);
 }
 
+/// An install counts as one in CI if `CI` is set, but not if it is empty or `false`, as
+/// in pnpm and Yarn 4. In CI the project gets a store of its own, and the lockfile stays
+/// as it is.
+#[test]
+fn an_empty_or_false_ci_is_not_ci() {
+    let registry = two_releases_of_each();
+    for (value, in_ci) in [
+        (None, false),
+        (Some(""), false),
+        (Some("false"), false),
+        (Some("0"), true),
+        (Some("true"), true),
+    ] {
+        let project = registry.project();
+        let install = || {
+            let mut command = project.command(&["install"]);
+            match value {
+                Some(value) => command.env("CI", value),
+                None => command.env_remove("CI"),
+            };
+            command.output().unwrap().status.success()
+        };
+        project.depend("", &["left"]);
+        assert!(install(), "{value:?}");
+        let left = std::fs::canonicalize(project.dir.join("node_modules/left")).unwrap();
+        let root = project.dir.canonicalize().unwrap();
+        assert_eq!(left.starts_with(root), in_ci, "{value:?}: {left:?}");
+
+        project.depend("", &["left", "deep"]);
+        assert_eq!(install(), !in_ci, "{value:?}");
+    }
+}
+
 /// `--color` reaches the output of the package manager, errors included.
 #[test]
 fn the_package_managers_output_takes_the_color_option() {

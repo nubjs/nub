@@ -3480,8 +3480,8 @@ Explicitly mark the environment as CI.
 - .npmrc keys: `ci`
 
 aube treats the environment as CI when the `CI` environment variable
-is set. CI mode disables the global virtual store and flips the default
-install mode to `--frozen-lockfile`.
+is set, unless it is empty or `false`. CI mode disables the global virtual
+store and flips the default install mode to `--frozen-lockfile`.
 
 Examples:
 
