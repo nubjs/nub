@@ -3882,6 +3882,7 @@ impl<'a> ResolveDriver<'a> {
                     cpu: locked_pkg.cpu.clone(),
                     libc: locked_pkg.libc.clone(),
                     bundled_dependencies: locked_pkg.bundled_dependencies.clone(),
+                    bundled_dependencies_declared: locked_pkg.bundled_dependencies_declared,
                     optional: locked_pkg.optional,
                     transitive_peer_dependencies: locked_pkg.transitive_peer_dependencies.clone(),
                     tarball_url: locked_pkg.tarball_url.clone(),
@@ -5354,6 +5355,9 @@ fn manifest_fields(meta: &aube_registry::VersionMetadata, bin_name: &str) -> Loc
         cpu: meta.cpu.clone(),
         libc: meta.libc.clone(),
         bundled_dependencies: meta.bundled_names(),
+        bundled_dependencies_declared: aube_lockfile::BundledDeclaration::of(
+            meta.bundled_dependencies.as_ref(),
+        ),
         engines: meta.engines.clone(),
         bin: meta.bin.commands(bin_name).into_iter().collect(),
         license: meta.license.clone(),

@@ -132,6 +132,27 @@ pub enum WorkspaceNpmrc {
     RootOnly,
 }
 
+/// The YAML writer a pnpm release writes `pnpm-lock.yaml` with. They lay a
+/// lockfile out alike and part only on which strings read back as numbers,
+/// and so get quoted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PnpmYamlWriter {
+    /// The `@zkochan/js-yaml` fork of pnpm 9, 10 before 10.34.10 and 11
+    /// before 11.29.0, which pnpm 12 ported before 12.23.0: a number may
+    /// carry `_` separators (`1_000`).
+    JsYamlFork,
+    /// js-yaml 4.3.2, from pnpm 10.34.10: no separators, and a number too
+    /// large for a double (`1e400`) is a string.
+    JsYaml4,
+    /// pnpm 11's own writer, from 11.29.0: no separators, and a sign before a
+    /// leading-dot float (`+.5`).
+    Pnpm11,
+    /// pnpm 12's, from 12.23.0: the fork's separators and pnpm 11's signed
+    /// leading-dot float.
+    #[default]
+    Pnpm12,
+}
+
 /// Whose rules supply a peer that nothing on its package's path provides: which
 /// version a workspace member's missing peer takes, of those the graph holds.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -444,6 +465,28 @@ pub struct EngineContext {
     /// matches a `file:` package's manifest, as pnpm does before 11.28.7.
     /// Refusing it is the default.
     pub frozen_accepts_local_drift: bool,
+
+    /// Whether `pnpm-lock.yaml` records a package's `engines` as pnpm 9 to
+    /// 11 do: every entry of the declared value but a `*` one, so a legacy
+    /// array is recorded by index (`{'0': node >= 0.8}`), a string by
+    /// character, and a number or a nested map as declared. pnpm 12 records
+    /// only the string ranges of the object form, which is the default.
+    pub pnpm_engines_verbatim: bool,
+
+    /// Whether `pnpm-lock.yaml` records a declared empty
+    /// `bundledDependencies: []`, as pnpm before 11.19.0 does. Later pnpm
+    /// records only names or `true`, which is the default.
+    pub pnpm_records_empty_bundled_dependencies: bool,
+
+    /// Whether a project in `pnpm-lock.yaml` has `dependencies`,
+    /// `optionalDependencies`, `devDependencies`, and `dependenciesMeta` first and in
+    /// this order, as pnpm 9 writes them. Later pnpm sorts all keys of a project by
+    /// name, which is the default.
+    pub pnpm_puts_dependencies_first: bool,
+
+    /// The writer the declared pnpm writes `pnpm-lock.yaml` with. The newest,
+    /// pnpm 12's, is the default.
+    pub pnpm_yaml_writer: PnpmYamlWriter,
 
     /// The ways the project's package manager may select among the overrides
     /// that match one dependency, which decide the specifier its lockfile
@@ -809,6 +852,10 @@ impl Default for EngineContext {
             global_pnpmfile_duplicate_hashed: true,
             list_covers_workspace: true,
             frozen_accepts_local_drift: false,
+            pnpm_engines_verbatim: false,
+            pnpm_records_empty_bundled_dependencies: false,
+            pnpm_puts_dependencies_first: false,
+            pnpm_yaml_writer: PnpmYamlWriter::Pnpm12,
             override_selections: &crate::overrides::OverrideSelection::ALL,
             npmrc_lists_verbatim: false,
             workspace_npmrc: WorkspaceNpmrc::RootBeneathMember,

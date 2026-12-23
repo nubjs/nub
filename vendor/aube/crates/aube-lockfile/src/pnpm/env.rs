@@ -264,7 +264,8 @@ pub fn render_package_manager_env(
         packages,
         snapshots,
     };
-    to_pnpm_yaml(&doc).map_err(|e| Error::parse(path, e.to_string()))
+    to_pnpm_yaml(&doc, aube_util::engine_context().pnpm_yaml_writer)
+        .map_err(|e| Error::parse(path, e.to_string()))
 }
 
 fn without_peers(key: &str) -> &str {

@@ -1208,6 +1208,189 @@ fn bracketed_public_hoist_pattern_lines_hoist_under_every_pnpm_major() {
     }
 }
 
+/// pnpm 9 to 11 record a legacy array `engines` by index and pnpm 12 leaves
+/// it out; pnpm before 11.19.0 records a declared empty `bundledDependencies`
+/// and later ones leave it out. Nub writes what the declared pnpm writes,
+/// and an unpinned project gets pnpm 12's lockfile.
+#[test]
+fn legacy_manifest_fields_are_recorded_as_the_declared_pnpm_records_them() {
+    let registry = Registry::start(&[Package {
+        spec: "legacy@1.0.0",
+        manifest: r#"{"engines": ["node >= 0.8.0"], "bundleDependencies": []}"#,
+        ..Default::default()
+    }]);
+    let mut written = Vec::new();
+    for pnpm in ["9.15.9", "10.34.10", "11.18.0", "11.19.0", "12.30.1", ""] {
+        let project = registry.project();
+        let mut manifest = json!({
+            "name": "app", "version": "1.0.0", "private": true,
+            "dependencies": ranges(&["legacy@1.0.0"]),
+        });
+        if !pnpm.is_empty() {
+            manifest["packageManager"] = format!("pnpm@{pnpm}").into();
+        }
+        project.write("package.json", &manifest.to_string());
+        project.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
+        project.nub(&["install", "--lockfile-only"]);
+        let lockfile = std::fs::read_to_string(project.dir.join("pnpm-lock.yaml")).unwrap();
+        let field = |key: &str| {
+            lockfile
+                .lines()
+                .find_map(|line| line.trim_start().strip_prefix(key))
+                .map(str::to_string)
+        };
+        written.push((pnpm, field("engines: "), field("bundledDependencies: ")));
+    }
+    let indexed = || Some("{'0': node >= 0.8.0}".to_string());
+    let empty = || Some("[]".to_string());
+    assert_eq!(
+        written,
+        [
+            ("9.15.9", indexed(), empty()),
+            ("10.34.10", indexed(), empty()),
+            ("11.18.0", indexed(), empty()),
+            ("11.19.0", indexed(), None),
+            ("12.30.1", None, None),
+            ("", None, None),
+        ],
+        "(declared pnpm, the `engines` and `bundledDependencies` pnpm-lock.yaml records)"
+    );
+}
+
+/// pnpm quotes a string that would read back as a number, and its YAML
+/// writers read different numbers: the js-yaml fork (before 10.34.10, 11.29.0
+/// and 12.23.0) and pnpm 12 read `_` separators, js-yaml 4 in 10.34.10 no
+/// number past a double's range, and pnpm 11 and 12 a signed leading-dot
+/// float, which every writer quotes here. An unpinned project gets pnpm 12's
+/// lockfile.
+#[test]
+fn a_string_is_quoted_as_the_declared_pnpm_reads_numbers() {
+    let registry = Registry::start(&[Package {
+        spec: "numbers@1.0.0",
+        manifest: r#"{"engines": {"a": "1_000", "b": "+.5", "c": "1e400"}}"#,
+        ..Default::default()
+    }]);
+    let mut written = Vec::new();
+    for pnpm in [
+        "9.15.9", "10.34.9", "10.34.10", "11.28.13", "11.29.1", "12.22.0", "12.30.1", "",
+    ] {
+        let project = registry.project();
+        let mut manifest = json!({
+            "name": "app", "version": "1.0.0", "private": true,
+            "dependencies": ranges(&["numbers@1.0.0"]),
+        });
+        if !pnpm.is_empty() {
+            manifest["packageManager"] = format!("pnpm@{pnpm}").into();
+        }
+        project.write("package.json", &manifest.to_string());
+        project.write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
+        project.nub(&["install", "--lockfile-only"]);
+        let lockfile = std::fs::read_to_string(project.dir.join("pnpm-lock.yaml")).unwrap();
+        let engines = lockfile
+            .lines()
+            .find_map(|line| line.trim_start().strip_prefix("engines: "))
+            .map(str::to_string);
+        written.push((pnpm, engines));
+    }
+    // `+.5` is quoted by every writer, since Nub's reader takes it for a number.
+    let fork = Some("{a: '1_000', b: '+.5', c: '1e400'}".to_string());
+    let js_yaml_4 = Some("{a: 1_000, b: '+.5', c: 1e400}".to_string());
+    let pnpm_11 = Some("{a: 1_000, b: '+.5', c: '1e400'}".to_string());
+    let pnpm_12 = Some("{a: '1_000', b: '+.5', c: '1e400'}".to_string());
+    assert_eq!(
+        written,
+        [
+            ("9.15.9", fork.clone()),
+            ("10.34.9", fork.clone()),
+            ("10.34.10", js_yaml_4),
+            ("11.28.13", fork.clone()),
+            ("11.29.1", pnpm_11),
+            ("12.22.0", fork),
+            ("12.30.1", pnpm_12.clone()),
+            ("", pnpm_12),
+        ],
+        "(declared pnpm, the `engines` pnpm-lock.yaml records)"
+    );
+}
+
+/// pnpm and npm link a bundled dependency's bin only into its bundler's own
+/// `node_modules/.bin`, the first `.bin` on the bundler's script `PATH`, and
+/// never into the project's. Under every lockfile and linker, fresh and read
+/// back, including a bundle declared `true`, which `pnpm-lock.yaml` records
+/// without names.
+#[test]
+fn a_bundled_dependency_bin_is_linked_for_its_bundler_and_not_the_project() {
+    const CLI: &str = "#!/usr/bin/env node\nrequire('fs').writeFileSync('bundled-bin-ran', '')\n";
+    let registry = Registry::start(&[
+        Package {
+            spec: "bundles-list@1.0.0",
+            manifest: r#"{"bin": {"bundles-list": "index.js"}, "dependencies": {"inner-list": "1.0.0"}, "bundleDependencies": ["inner-list"], "scripts": {"postinstall": "inner-list"}}"#,
+            files: &[
+                (
+                    "node_modules/inner-list/package.json",
+                    r#"{"name": "inner-list", "version": "1.0.0", "bin": {"inner-list": "cli.js"}}"#,
+                ),
+                ("node_modules/inner-list/cli.js", CLI),
+            ],
+            ..Default::default()
+        },
+        Package {
+            spec: "bundles-all@1.0.0",
+            manifest: r#"{"bin": {"bundles-all": "index.js"}, "dependencies": {"inner-all": "1.0.0"}, "bundleDependencies": true, "scripts": {"postinstall": "inner-all"}}"#,
+            files: &[
+                (
+                    "node_modules/inner-all/package.json",
+                    r#"{"name": "inner-all", "version": "1.0.0", "bin": {"inner-all": "cli.js"}}"#,
+                ),
+                ("node_modules/inner-all/cli.js", CLI),
+            ],
+            ..Default::default()
+        },
+    ]);
+    let mut seen = Vec::new();
+    for package_manager in ["", "pnpm@10.34.10", "npm@11.6.2"] {
+        for linker in ["isolated", "hoisted"] {
+            let project = registry.project();
+            let mut manifest = json!({
+                "name": "app", "version": "1.0.0", "private": true,
+                "dependencies": ranges(&["bundles-list@1.0.0", "bundles-all@1.0.0"]),
+                "allowScripts": { "bundles-list": true, "bundles-all": true },
+            });
+            if !package_manager.is_empty() {
+                manifest["packageManager"] = package_manager.into();
+            }
+            project.write("package.json", &manifest.to_string());
+            for install in [&["install"][..], &["install", "--frozen-lockfile"]] {
+                std::fs::remove_dir_all(project.dir.join("node_modules")).ok();
+                project.nub(&[install, &["--node-linker", linker]].concat());
+                let bin = |name: &str| project.dir.join("node_modules/.bin").join(name).exists();
+                let ran = |name: &str| {
+                    project
+                        .dir
+                        .join("node_modules")
+                        .join(name)
+                        .join("bundled-bin-ran")
+                        .exists()
+                };
+                seen.push((
+                    format!("{package_manager} {linker} {}", install.join(" ")),
+                    [bin("bundles-list"), bin("bundles-all")],
+                    [bin("inner-list"), bin("inner-all")],
+                    [ran("bundles-list"), ran("bundles-all")],
+                ));
+            }
+        }
+    }
+    for (run, own, bundled, ran) in &seen {
+        assert_eq!(
+            (own, bundled, ran),
+            (&[true; 2], &[false; 2], &[true; 2]),
+            "{run}: (the bundlers' own bins in .bin, the bundled bins in .bin, \
+             the bundlers' scripts ran the bundled bins)"
+        );
+    }
+}
+
 /// Nub recorded age-gate exclusions in `.npmrc` as one comma list, pnpm
 /// projects included, so that list still splits under a pnpm pin. The test
 /// registry dates every version 2020, well inside a 100-year window.
@@ -2671,6 +2854,64 @@ fn git_repo_of(registry: &Registry, spec: &str) -> String {
             .replace('\\', "/")
             .trim_start_matches('/')
     )
+}
+
+/// pnpm keys an aliased local package by the package's own name and spells the
+/// dependency `<name>@<source>`, as it does an `npm:` alias. Keyed by the alias,
+/// pnpm refuses the install (the store holds `full`, not `my-full`). Whichever
+/// spelling is read, the alias is linked.
+#[test]
+fn an_aliased_local_package_keeps_its_own_name_in_pnpm_lock() {
+    let registry = Registry::start(&[Package {
+        spec: "full@1.0.0",
+        source: "module.exports = 'full';",
+        ..Default::default()
+    }]);
+    let package = registry.root.join("src").join("full@1.0.0");
+    let git = git_repo_of(&registry, "full@1.0.0");
+    let url = format!("{}full/-/full-1.0.0.tgz", registry.url);
+    for (source, spec) in [
+        ("a URL", url.as_str()),
+        ("a file: tarball", "file:full.tgz"),
+        ("a git repository", git.as_str()),
+        ("a directory", "file:./full"),
+    ] {
+        let project = registry.project();
+        std::fs::copy(package.join("package.tgz"), project.dir.join("full.tgz")).unwrap();
+        std::fs::create_dir_all(project.dir.join("full")).unwrap();
+        for file in std::fs::read_dir(package.join("package")).unwrap() {
+            let file = file.unwrap();
+            std::fs::copy(file.path(), project.dir.join("full").join(file.file_name())).unwrap();
+        }
+        project.write(
+            "package.json",
+            &json!({
+                "name": "app", "version": "1.0.0",
+                "dependencies": { "my-full": spec },
+                "packageManager": "pnpm@10.34.10",
+            })
+            .to_string(),
+        );
+        project.nub(&["install", "--lockfile-only"]);
+        let locked = std::fs::read_to_string(project.dir.join("pnpm-lock.yaml")).unwrap();
+        assert!(
+            locked.contains("        version: full@"),
+            "{source}: the importer spells the alias with the package's name:\n{locked}"
+        );
+        assert!(
+            !locked.contains("my-full@"),
+            "{source}: an entry is keyed by the alias:\n{locked}"
+        );
+        project.nub(&["install", "--frozen-lockfile"]);
+        let installed =
+            std::fs::read_to_string(project.dir.join("node_modules/my-full/package.json"))
+                .unwrap_or_else(|e| panic!("{source}: my-full is not installed ({e}):\n{locked}"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&installed).unwrap()["name"],
+            "full",
+            "{source}"
+        );
+    }
 }
 
 /// Bun also reads a workspace's catalogs at the top level of its `package.json`.

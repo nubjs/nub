@@ -1,5 +1,6 @@
 use crate::{
-    GitSource, LocalSource, LockedPackage, PeerDepMeta, RemoteTarballSource, ResolutionSettings,
+    BundledDeclaration, GitSource, LocalSource, LockedPackage, PeerDepMeta, RemoteTarballSource,
+    ResolutionSettings,
 };
 use aube_manifest::BundledDependencies;
 use aube_util::overrides::OverrideMap;
@@ -387,6 +388,10 @@ pub(super) struct RawPackageInfo {
     /// `LockedPackage::extra_meta["deprecated"]`.
     #[serde(default)]
     pub(super) deprecated: Option<String>,
+    /// pnpm records the declared `bundledDependencies` here: the names, or
+    /// `true`. Nub recorded the names on the snapshot before.
+    #[serde(default)]
+    pub(super) bundled_dependencies: Option<BundledDependencies>,
     /// Paired writer field. See `WritablePackageInfo::alias_of`. `None`
     /// for ordinary (non-aliased) packages.
     #[serde(default)]
@@ -398,8 +403,6 @@ pub(super) struct RawPackageInfo {
     /// entries, where the version lives in the dep-path key itself.
     #[serde(default)]
     pub(super) version: Option<String>,
-    #[serde(default)]
-    pub(super) bundled_dependencies: Option<BundledDependencies>,
 }
 
 impl RawPackageInfo {
@@ -408,9 +411,10 @@ impl RawPackageInfo {
     /// git / tarball / `file:` packages and snapshot-keyed ones are built in
     /// two places, and both start from this.
     pub(super) fn recorded(info: Option<&Self>, snapshot: Option<&RawSnapshot>) -> LockedPackage {
+        let declared = info.and_then(|info| info.bundled_dependencies.as_ref());
         // Lockfiles written before Nub put the list where pnpm does have it
         // on the snapshot.
-        let bundled_dependencies = match info.and_then(|i| i.bundled_dependencies.as_ref()) {
+        let bundled_dependencies = match declared {
             Some(BundledDependencies::List(names)) => names.clone(),
             _ => snapshot
                 .and_then(|snapshot| snapshot.bundled_dependencies.clone())
@@ -418,6 +422,7 @@ impl RawPackageInfo {
         };
         let mut recorded = LockedPackage {
             bundled_dependencies,
+            bundled_dependencies_declared: BundledDeclaration::of(declared),
             optional: snapshot.and_then(|s| s.optional).unwrap_or(false),
             transitive_peer_dependencies: snapshot
                 .and_then(|s| s.transitive_peer_dependencies.clone())
