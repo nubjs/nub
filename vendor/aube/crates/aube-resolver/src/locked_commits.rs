@@ -50,10 +50,19 @@ impl Dependent {
 
 struct LockedCommit {
     held: LocalSource,
-    commit: String,
+    commit: HeldCommit,
     /// The range that led to it, where the lockfile keeps one. pnpm's keeps none for
     /// a dependency of a package, whose own version or commit stands for it.
     asked: Option<String>,
+}
+
+/// What a lockfile pins a git dependency to.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct HeldCommit {
+    /// The commit. Bun's lockfile has the first digits of it, or of an annotated tag's id.
+    pub id: String,
+    /// The hash Bun's lockfile has of its archive.
+    pub bun_integrity: Option<String>,
 }
 
 /// A git dependency as a resolve comes to it.
@@ -77,10 +86,14 @@ impl LockedCommits {
             (!commit.is_empty()).then_some(commit)
         };
         let locked = |key: &str, asked: Option<&String>| {
-            let held = graph.packages.get(key)?.local_source.as_ref()?;
+            let pkg = graph.packages.get(key)?;
+            let held = pkg.local_source.as_ref()?;
             Some(LockedCommit {
                 held: held.clone(),
-                commit: commit(held)?,
+                commit: HeldCommit {
+                    id: commit(held)?,
+                    bun_integrity: pkg.bun_archive_integrity().map(str::to_string),
+                },
                 asked: asked.cloned(),
             })
         };
@@ -135,7 +148,7 @@ impl LockedCommits {
     /// The commit the lockfile holds for `now`, if that asks for what it asked then:
     /// the same branch, tag or range of the same repository, however that is spelled,
     /// under the same overrides.
-    pub(crate) fn find(&self, now: &GitDependency<'_>) -> Option<&str> {
+    pub(crate) fn find(&self, now: &GitDependency<'_>) -> Option<&HeldCommit> {
         let locked = match now.parent {
             None => {
                 let key = (now.importer.to_string(), now.name.to_string());
@@ -174,8 +187,7 @@ impl LockedCommits {
                 .is_none_or(same_request),
             _ => locked.asked.as_ref().is_none_or(same_request),
         };
-        (same && source_matches_declaration(&locked.held, now.range))
-            .then_some(locked.commit.as_str())
+        (same && source_matches_declaration(&locked.held, now.range)).then_some(&locked.commit)
     }
 }
 
@@ -259,7 +271,7 @@ mod tests {
                 overrides: &[],
                 above: PROJECT,
             };
-            commits.find(&now) == Some(COMMIT)
+            commits.find(&now).is_some_and(|held| held.id == COMMIT)
         };
         for same in [
             "acme/tool#main",
@@ -348,7 +360,9 @@ mod tests {
                     ..PROJECT
                 },
             };
-            LockedCommits::new(&graph, records).find(&now) == Some(COMMIT)
+            LockedCommits::new(&graph, records)
+                .find(&now)
+                .is_some_and(|held| held.id == COMMIT)
         };
         let (main, dev) = (("child", "acme/child#main"), ("child", "acme/child#dev"));
         let git = Some("acme/child#main");

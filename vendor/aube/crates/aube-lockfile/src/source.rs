@@ -979,6 +979,17 @@ impl HostedGit {
             ),
         })
     }
+
+    /// The archive that Bun installs a GitHub repository from, by the id `bun.lock` has:
+    /// some digits of a commit, or of an annotated tag. Other bytes than
+    /// [`Self::tarball_url`]'s for the same commit, whose root folder has another name.
+    pub fn bun_archive_url(&self, id: &str) -> Option<String> {
+        let is_id = id.len() >= 7 && id.chars().all(|c| c.is_ascii_hexdigit());
+        (self.host == HostedGitHost::GitHub && is_id).then(|| {
+            let (owner, repo) = (&self.owner, &self.repo);
+            format!("https://codeload.github.com/{owner}/{repo}/legacy.tar.gz/{id}")
+        })
+    }
 }
 
 impl HostedGitHost {

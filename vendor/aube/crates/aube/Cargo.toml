@@ -141,7 +141,9 @@ workspace-yaml-preserve = ["aube-manifest/workspace-yaml-preserve"]
 [dev-dependencies]
 assert_cmd = "2"
 predicates = "3"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "aws_lc_rs"] }
 tempfile = "3"
+tokio-rustls = "0.26"
 
 [build-dependencies]
 serde_json = { workspace = true }

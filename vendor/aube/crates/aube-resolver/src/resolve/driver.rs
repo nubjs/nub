@@ -28,7 +28,7 @@ use crate::local_source::{
     resolve_exec_manifest, resolve_git_source, resolve_remote_tarball, should_block_exotic_subdep,
     source_matches_declaration,
 };
-use crate::locked_commits::{GitDependency, LockedCommits};
+use crate::locked_commits::{GitDependency, HeldCommit, LockedCommits};
 use crate::locked_index::LockedIndex;
 use crate::named_registry::{MisplacedPackage, is_misplaced, misplaced_packages};
 use crate::package_ext::apply_package_extensions;
@@ -2754,9 +2754,9 @@ impl<'a> ResolveDriver<'a> {
         }
         let (mut local, manifest, integrity) = if let LocalSource::Git(ref g) = raw_local {
             let locked = self.locked_commit(&task);
-            let mut resolved = self.resolve_git(&task, g, locked.as_deref()).await;
+            let mut resolved = self.resolve_git(&task, g, locked.as_ref()).await;
             if let (Some(commit), Err(Error::GitCommitMissing(..))) = (&locked, &resolved) {
-                resolved = self.replace_lost_commit(&task, g, commit).await;
+                resolved = self.replace_lost_commit(&task, g, &commit.id).await;
             }
             let (resolved_local, manifest, integrity) = resolved.map_err(|e| {
                 Error::Registry(
@@ -4095,7 +4095,7 @@ impl<'a> ResolveDriver<'a> {
     /// The commit the lockfile holds for a git dependency that stays there. One a git
     /// package brings leaves with it, except from npm's lockfile, as in pnpm, Bun and
     /// npm.
-    fn locked_commit(&self, task: &ResolveTask) -> Option<String> {
+    fn locked_commit(&self, task: &ResolveTask) -> Option<HeldCommit> {
         let parent = match &task.parent {
             Some(parent) => Some(self.resolved.get(parent)?),
             None => None,
@@ -4128,7 +4128,7 @@ impl<'a> ResolveDriver<'a> {
                 blocks: &task.blocks,
             },
         });
-        commit.map(str::to_string)
+        commit.cloned()
     }
 
     /// Fetches a git dependency at `locked_commit`, or at what it asks for by now.
@@ -4136,7 +4136,7 @@ impl<'a> ResolveDriver<'a> {
         &mut self,
         task: &ResolveTask,
         git: &GitSource,
-        locked_commit: Option<&str>,
+        locked_commit: Option<&HeldCommit>,
     ) -> Result<(LocalSource, LocalManifest, Option<String>), Error> {
         let shallow = aube_store::git_host_in_list(&git.url, &self.resolver.git_shallow_hosts);
         let locked_tarball = |codeload: &str| {

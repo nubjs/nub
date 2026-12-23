@@ -1,3 +1,4 @@
+use crate::locked_commits::HeldCommit;
 use crate::{Error, ResolveTask};
 use aube_lockfile::{
     GitSource, HostedGitHost, LocalSource, LockedPackage, git_commits_match, git_remote_urls,
@@ -584,6 +585,46 @@ fn hosted_git_local_source(
     }
 }
 
+/// The files of a GitHub package at the commit `bun.lock` has for it, from the archive
+/// Bun installs it from: one download, where the lockfile's digits of a commit otherwise
+/// take a clone of the whole repository. `None` where GitHub doesn't serve it, as for a
+/// private repository.
+///
+/// `integrity` is what makes the digits enough: GitHub also serves the commits of a
+/// repository's forks.
+pub async fn fetch_bun_archive(
+    client: &RegistryClient,
+    git: &aube_lockfile::GitSource,
+    integrity: &str,
+) -> Result<Option<aube_store::CachedCheckout>, aube_store::Error> {
+    let hosted = aube_lockfile::parse_hosted_git(&git.url);
+    let archive = hosted.and_then(|hosted| {
+        let url = hosted.bun_archive_url(&git.resolved)?;
+        Some((url, hosted.https_url()))
+    });
+    let Some((archive, url)) = archive else {
+        return Ok(None);
+    };
+    let bytes = match client.fetch_commit_archive(&archive).await {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            tracing::debug!("{archive} is not served, falling back to git clone: {e}");
+            return Ok(None);
+        }
+    };
+    aube_store::verify_integrity(&bytes, integrity)?;
+    let (id, integrity) = (git.resolved.clone(), integrity.to_string());
+    let unpack = move || aube_store::extract_bun_archive(&bytes, &url, &id, &integrity);
+    match tokio::task::spawn_blocking(unpack).await {
+        Ok(Ok(checkout)) => Ok(Some(checkout)),
+        Ok(Err(e)) => {
+            tracing::debug!("{archive} can't be unpacked, falling back to git clone: {e}");
+            Ok(None)
+        }
+        Err(e) => Err(aube_store::Error::Git(format!("unpacking {archive}: {e}"))),
+    }
+}
+
 fn read_git_package_manifest(
     name: &str,
     pkg_root: &Path,
@@ -743,7 +784,7 @@ fn is_version_tag(tag: &str) -> bool {
 pub(crate) async fn resolve_git_source(
     name: &str,
     git: &aube_lockfile::GitSource,
-    locked_commit: Option<&str>,
+    locked_commit: Option<&HeldCommit>,
     shallow: bool,
     client: &RegistryClient,
     locked_tarball: impl FnOnce(&str) -> Option<(LocalSource, LocalManifest)>,
@@ -799,13 +840,25 @@ pub(crate) async fn resolve_git_source(
         // expand them.
         Ok(seed)
     };
-    // An annotated tag is locked by its own id, which a clone's commit isn't.
-    let expanded = locked_commit.filter(|commit| commit.len() < 40);
-    let expanded = expanded.and_then(|short| {
-        let cached = aube_store::cached_checkout(&url, short, None)?;
-        cached.commit.starts_with(short).then_some(cached.commit)
+    let short = locked_commit.filter(|commit| commit.id.len() < 40);
+    let mut expanded = short.and_then(|commit| {
+        let cached = aube_store::cached_checkout(&url, &commit.id, None)?;
+        Some(cached.commit)
     });
-    let resolved_sha = match expanded.as_deref().or(locked_commit) {
+    let bun_integrity = locked_commit.and_then(|commit| commit.bun_integrity.as_deref());
+    if let (None, Some(commit), Some(integrity)) = (&expanded, short, bun_integrity) {
+        let locked = aube_lockfile::GitSource {
+            resolved: commit.id.clone(),
+            ..git.clone()
+        };
+        let archive = fetch_bun_archive(client, &locked, integrity).await;
+        let archive = archive.map_err(|e| Error::Registry(name.to_string(), e.to_string()))?;
+        expanded = archive.map(|archive| archive.commit);
+    }
+    // An annotated tag is locked by its own id, which the commit it leads to isn't.
+    let expanded = expanded.filter(|full| short.is_some_and(|commit| full.starts_with(&commit.id)));
+    let locked_id = locked_commit.map(|commit| commit.id.as_str());
+    let resolved_sha = match expanded.as_deref().or(locked_id) {
         Some(commit) if commit.len() == 40 => commit.to_string(),
         locked => {
             let short = locked.map(str::to_string);
@@ -841,12 +894,14 @@ pub(crate) async fn resolve_git_source(
 
     // Cache hit fast path: skip the HTTPS round-trip when a prior call
     // (the resolver's earlier visit to this dep, or a previous install)
-    // already fetched the archive.
+    // already fetched the archive. Without the hash of the one at `codeload_url`, only a
+    // `bun.lock` can take it, which records none for it.
     if codeload_url.is_some()
         && let Some(cached) =
             aube_store::cached_checkout(&url, &resolved_sha, git.integrity.as_deref())
-        && let Some(integrity) = cached.integrity
+        && (cached.integrity.is_some() || cached.archived && bun_integrity.is_some())
     {
+        let integrity = cached.integrity;
         let pkg_root = match &subpath {
             Some(sub) => cached.dir.join(sub),
             None => cached.dir,
@@ -863,11 +918,11 @@ pub(crate) async fn resolve_git_source(
                 committish,
                 resolved_sha,
                 subpath,
-                Some(integrity.clone()),
+                integrity.clone(),
                 codeload_url.as_deref(),
             ),
             manifest,
-            Some(integrity),
+            integrity,
         ));
     }
 

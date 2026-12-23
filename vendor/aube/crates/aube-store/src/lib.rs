@@ -11,9 +11,10 @@ mod phantom_hook;
 mod tarball;
 
 pub use git::{
-    CachedCheckout, TagId, cached_checkout, extract_codeload_tarball, extract_codeload_tarball_at,
-    git_clone_remote, git_expand_commit, git_host_in_list, git_is_installed, git_ls_first_remote,
-    git_ls_remote, git_resolve_ref, git_shallow_clone, git_url_host,
+    CachedCheckout, TagId, cached_checkout, extract_bun_archive, extract_bun_archive_at,
+    extract_codeload_tarball, extract_codeload_tarball_at, git_clone_remote, git_expand_commit,
+    git_host_in_list, git_is_installed, git_ls_first_remote, git_ls_remote, git_resolve_ref,
+    git_shallow_clone, git_url_host,
 };
 
 #[cfg(test)]
@@ -2593,6 +2594,24 @@ mod tests {
         gz.finish().unwrap()
     }
 
+    /// `git archive` opens an archive with the commit, in a pax header for all of it.
+    fn build_github_archive(commit: &str, files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut comment = format!("52 comment={commit}\n").into_bytes();
+        let mut header = tar::Header::new_ustar();
+        header.set_path("pax_global_header").unwrap();
+        header.set_entry_type(tar::EntryType::XGlobalHeader);
+        header.set_size(comment.len() as u64);
+        header.set_cksum();
+        comment.resize(512, 0);
+        let mut archive = [header.as_bytes(), &comment[..]].concat();
+        let entries = build_codeload_tarball("wrapper", files);
+        let mut entries = flate2::read::GzDecoder::new(&entries[..]);
+        std::io::Read::read_to_end(&mut entries, &mut archive).unwrap();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut gz, &archive).unwrap();
+        gz.finish().unwrap()
+    }
+
     #[test]
     fn extract_codeload_tarball_strips_wrapper_and_caches() {
         // Each test gets its own private cache root via `tempfile`,
@@ -2661,6 +2680,18 @@ mod tests {
             find("https://github.com/owner/other.git", archived, None),
             None
         );
+
+        // Bun's archive names its commit, whatever id it was asked for by, and its hash
+        // is that of no archive GitHub has for the full commit.
+        let from_bun = "89abcdef0123456789abcdef0123456789abcdef";
+        let bytes = build_github_archive(from_bun, &[("package.json", b"{}")]);
+        let hash = sha512_integrity(&bytes);
+        let unpacked = extract_bun_archive_at(&cache, &bytes, hosted, "7654321", &hash).unwrap();
+        assert!(unpacked.dir.join("package.json").exists());
+        let unpacked = Some((unpacked.dir, from_bun.to_string(), None));
+        for id in ["7654321", from_bun, &from_bun[..7]] {
+            assert_eq!(find(hosted, id, None), unpacked, "{id}");
+        }
 
         let clone = |commit: &str, network| {
             crate::git::git_shallow_clone_at(

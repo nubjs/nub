@@ -36,8 +36,8 @@ pub use error::{
 pub use git_workspace::{GitWorkspaceDetails, refuse_locked_git_workspace_names};
 pub use local_drift::{LocalArchives, LocalDependencyContext, local_dependency_drift};
 pub use local_source::{
-    LocalManifest, fetch_tarball_package_json, is_non_registry_specifier, read_local_manifest,
-    read_tarball_package_json, resolve_exec_script_path,
+    LocalManifest, fetch_bun_archive, fetch_tarball_package_json, is_non_registry_specifier,
+    read_local_manifest, read_tarball_package_json, resolve_exec_script_path,
 };
 pub use locked_versions::{LockedCheck, LockedFindings, LockedVersion};
 pub use named_registry::{MisplacedPackage, misplaced_packages};

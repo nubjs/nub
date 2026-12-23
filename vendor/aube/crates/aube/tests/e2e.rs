@@ -2234,6 +2234,192 @@ fn codeload_tarball(wrapper: &str, files: &[(&str, &str)], links: &[(&str, &str)
     builder.into_inner().unwrap().finish().unwrap()
 }
 
+/// An archive as GitHub makes it with `git archive`: the commit is in a pax header for
+/// the whole archive.
+fn github_archive(commit: &str, wrapper: &str, files: &[(&str, &str)]) -> Vec<u8> {
+    let mut comment = format!("52 comment={commit}\n").into_bytes();
+    assert_eq!(comment.len(), 52);
+    let mut header = tar::Header::new_ustar();
+    header.set_path("pax_global_header").unwrap();
+    header.set_entry_type(tar::EntryType::XGlobalHeader);
+    header.set_size(comment.len() as u64);
+    header.set_cksum();
+    comment.resize(512, 0);
+    let mut archive = [header.as_bytes(), &comment[..]].concat();
+    let entries = codeload_tarball(wrapper, files, &[]);
+    let mut entries = flate2::read::GzDecoder::new(&entries[..]);
+    std::io::Read::read_to_end(&mut entries, &mut archive).unwrap();
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut gz, &archive).unwrap();
+    gz.finish().unwrap()
+}
+
+/// Serve `https://codeload.github.com/<path>` through a proxy on loopback, and 404 for any
+/// other path or host. Records each request to GitHub as `<host><path>`: an install also
+/// opens a connection to each registry ahead of time. The certificate is signed by nobody.
+fn serve_codeload(
+    path: String,
+    body: Vec<u8>,
+) -> (std::net::SocketAddr, std::sync::Arc<Mutex<Vec<String>>>) {
+    use std::io::{BufRead, BufReader, Write};
+    use tokio_rustls::rustls;
+    let host = "codeload.github.com";
+    let rcgen::CertifiedKey { cert, signing_key } =
+        rcgen::generate_simple_self_signed([host.to_string()]).unwrap();
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(signing_key.serialize_der().into());
+    let mut config = rustls::ServerConfig::builder_with_provider(provider.into())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.der().clone()], key)
+        .unwrap();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let config = std::sync::Arc::new(config);
+
+    fn request_line(reader: &mut impl BufRead) -> Option<String> {
+        let mut line = String::new();
+        reader.read_line(&mut line).ok()?;
+        let mut header = String::new();
+        while reader.read_line(&mut header).ok()? > 0 && header != "\r\n" {
+            header.clear();
+        }
+        Some(line.split(' ').nth(1)?.to_string())
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let requests = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut stream = BufReader::new(stream);
+            let Some(target) = request_line(&mut stream) else {
+                continue;
+            };
+            let target = target.trim_end_matches(":443").to_string();
+            if target != host {
+                if target.contains("github") {
+                    seen.lock().unwrap().push(target);
+                }
+                let _ = stream
+                    .get_mut()
+                    .write_all(b"HTTP/1.1 404 Not Found\r\n\r\n");
+                continue;
+            }
+            let _ = stream.get_mut().write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+            let tls = rustls::ServerConnection::new(config.clone()).unwrap();
+            let mut tls = BufReader::new(rustls::StreamOwned::new(tls, stream.into_inner()));
+            let Some(asked) = request_line(&mut tls) else {
+                continue;
+            };
+            let (status, body) = match asked == path {
+                true => ("200 OK", &body[..]),
+                false => ("404 Not Found", &[][..]),
+            };
+            seen.lock().unwrap().push(format!("{target}{asked}"));
+            let length = body.len();
+            let head = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
+            );
+            let tls = tls.get_mut();
+            let _ = tls.write_all(&[head.as_bytes(), body].concat());
+            tls.conn.send_close_notify();
+            let _ = tls.flush();
+        }
+    });
+    (addr, requests)
+}
+
+/// `bun.lock` has seven digits of a commit, or of an annotated tag's own id, and the hash
+/// of the archive that Bun installs. The same archive is enough here, where nothing can be
+/// cloned: for a frozen install, for one after an edit, and offline from then on. Other
+/// bytes stop the install. Without a hash the digits alone don't identify a commit, and
+/// the archive isn't asked for.
+#[test]
+fn a_github_package_from_a_bun_lockfile_takes_one_archive() {
+    let _guard = e2e_lock();
+    let commit = "0123456789abcdef0123456789abcdef01234567";
+    let files = [("package.json", r#"{"name":"tool","version":"1.0.0"}"#)];
+    let tool = r#""tool": "github:acme/tool""#;
+    let edited = format!(r#"{tool}, "local": "file:./local""#);
+    let manifest = |dependencies: &str| {
+        format!(
+            r#"{{ "name": "consumer", "version": "0.0.0", "dependencies": {{ {dependencies} }} }}"#
+        )
+    };
+    for id in [&commit[..7], "fedcba9"] {
+        let bytes = github_archive(commit, &format!("acme-tool-{id}"), &files);
+        let hash = aube_store::sha512_integrity(&bytes);
+        let path = format!("/acme/tool/legacy.tar.gz/{id}");
+        let archive = format!("codeload.github.com{path}");
+        let entry =
+            |hash: &str| format!(r#"["tool@github:acme/tool#{id}", {{}}, "acme-tool-{id}"{hash}]"#);
+        let good = entry(&format!(r#", "{hash}""#));
+        let other = aube_store::sha512_integrity(b"other");
+        let other = entry(&format!(r#", "{other}""#));
+        let (proxy, requests) = serve_codeload(path, bytes);
+        let sandbox = |entry: &str| {
+            let sbx = Sandbox::new();
+            let npmrc = format!("https-proxy=http://{proxy}/\nstrict-ssl=false\n");
+            fs::write(sbx.home.join(".npmrc"), npmrc).unwrap();
+            // No clone leaves this machine.
+            fs::write(
+                sbx.home.join(".gitconfig"),
+                "[url \"file:///nowhere/\"]\n insteadOf = https://github.com/\n \
+                 insteadOf = ssh://git@github.com/\n",
+            )
+            .unwrap();
+            sbx.write_file(
+                "local/package.json",
+                r#"{"name":"local","version":"1.0.0"}"#,
+            );
+            sbx.write_manifest(&manifest(tool));
+            sbx.write_file(
+                "bun.lock",
+                &format!(
+                    r#"{{ "lockfileVersion": 1, "workspaces": {{ "": {{ "name": "consumer",
+                         "dependencies": {{ {tool} }} }} }}, "packages": {{ "tool": {entry} }} }}"#
+                ),
+            );
+            sbx
+        };
+        let install = |sbx: &Sandbox, args: &[&str]| {
+            let _ = fs::remove_dir_all(sbx.project.join("node_modules"));
+            let out = sbx.cmd().arg("install").args(args).assert();
+            let asked = std::mem::take(&mut *requests.lock().unwrap());
+            (out, asked)
+        };
+
+        let sbx = sandbox(&good);
+        let (out, asked) = install(&sbx, &["--frozen-lockfile"]);
+        out.success();
+        assert_eq!(asked, std::slice::from_ref(&archive), "{id}");
+        assert!(sbx.project.join("node_modules/tool/package.json").exists());
+        if commit.starts_with(id) {
+            let edit = |sbx: &Sandbox, args: &[&str]| {
+                sbx.write_manifest(&manifest(&edited));
+                let (out, asked) = install(sbx, args);
+                let out = reported(&out.success());
+                assert!(!out.contains("WARN"), "{out}");
+                let written = fs::read_to_string(sbx.project.join("bun.lock")).unwrap();
+                let one_line = written.split_whitespace().collect::<Vec<_>>().join(" ");
+                assert!(one_line.contains(&good), "{good} in\n{written}");
+                assert!(sbx.project.join("node_modules/tool/package.json").exists());
+                asked
+            };
+            assert_eq!(edit(&sbx, &["--offline"]), [""; 0]);
+            assert_eq!(edit(&sandbox(&good), &[]), std::slice::from_ref(&archive));
+        }
+
+        let (out, _) = install(&sandbox(&other), &["--frozen-lockfile"]);
+        let said = reported(&out.failure());
+        assert!(said.contains("integrity"), "{id}: {said}");
+        let (out, asked) = install(&sandbox(&entry("")), &["--frozen-lockfile"]);
+        out.failure();
+        assert_eq!(asked, [""; 0], "{id}");
+    }
+}
+
 /// Serve `body` to every request through a plain-HTTP forward proxy on
 /// loopback, recording each request line. Lets a test reach a URL on a
 /// real host name (the codeload host is what marks a tarball as a git
