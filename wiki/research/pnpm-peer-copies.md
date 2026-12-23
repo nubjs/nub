@@ -37,6 +37,23 @@ The lockfile tells the two apart. A dependency that stays is among the `dependen
 
 Yarn 2 and later goes by the parent alone. What the parent has replaces the dependency, in range or not. A version that only the project has does not reach a package one level further down.
 
+## An override of a peer
+
+pnpm applies an override to a package's `peerDependencies` as it does to its `dependencies`, and its lockfile lists the range that comes out. The package then accepts what the override installs.
+
+| The override's value | What the lockfile lists for the peer |
+| --- | --- |
+| A version, a range or `workspace:` | That value |
+| `catalog:` | The range the catalog has |
+| A tag, an alias or another source | The range the package declares |
+| `-` | Nothing |
+
+A value of the third kind gives the peer no range (`isValidPeerRange`). It still decides what is installed for a required peer that nothing provides, though before 11.18 pnpm installed such a peer by its declared range.
+
+Two cases depend on the release. A removed peer that is optional stayed as one of any version before 11.28 and 12.7. A peer that a package names only in `peerDependenciesMeta` is always listed as `*`, and an override can remove it since 11.28.6 and 12.11.
+
+`listed_peers` on [[vendor/aube/crates/aube-resolver/src/resolve/driver.rs#ResolveDriver]] does this for packages from the registry and from elsewhere. A lockfile keeps the result and not the manifest's range, so a package with a peer whose override has changed is read from its manifest again. The lockfiles of npm and Bun list what the manifest does.
+
 ## Hoisting a missing peer
 
 A peer no parent provides is hoisted to the importer from the versions the graph already holds, and required peers and peers some package bound from a parent go before optional ones.
@@ -199,3 +216,4 @@ Revision history.
 - 2026-12-23 — Added what stands for a key that two different copies share.
 - 2026-12-23 — Added a project's own optional peer that only a `bun.lock` leads to.
 - 2026-12-23 — Added when a peer takes the place of a package's own dependency, by package manager and release. The page had said that the project's version always wins, and that pnpm 11 and 10 differ only on a relock.
+- 2026-12-23 — Added what a pnpm lockfile lists for a peer that an override reaches.

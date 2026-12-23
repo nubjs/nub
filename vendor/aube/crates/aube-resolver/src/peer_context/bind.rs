@@ -15,7 +15,7 @@
 //! those, so a finer key costs time and never an extra copy.
 
 use super::{AutoInstalledPeers, canonical_tail, highest_version};
-use crate::{FxHashMap, FxHashSet, version_satisfies};
+use crate::{FxHashMap, FxHashSet, satisfies_peer};
 use aube_lockfile::{LockedPackage, LockfileGraph};
 use aube_util::PeerHoisting;
 use std::collections::BTreeSet;
@@ -274,7 +274,7 @@ impl<'g> Binding<'g> {
                         .filter(|_| !optional)
                         .and_then(|found| {
                             highest_version(found.iter().copied(), |pkg| {
-                                version_satisfies(&pkg.version, range)
+                                satisfies_peer(&pkg.version, range)
                             })
                         });
                 let fallback = candidate.map(|pkg| {
@@ -591,7 +591,7 @@ impl<'g> Binding<'g> {
     /// provides nothing, so the peer is missing.
     fn provider(&self, copy: CopyId, declared: &DeclaredPeer<'g>) -> Option<PlaceId> {
         let in_range =
-            |place: &PlaceId| version_satisfies(self.provided_version(*place), declared.range);
+            |place: &PlaceId| satisfies_peer(self.provided_version(*place), declared.range);
         let above = find(&self.copies[copy].scope, declared.peer);
         let own = self.own_dependency(copy, declared.peer);
         if declared.from_parent {

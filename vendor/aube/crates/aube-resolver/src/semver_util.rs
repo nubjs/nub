@@ -2,6 +2,7 @@ use aube_registry::Packument;
 use aube_util::TagStandIn;
 pub(crate) use aube_util::pkg::strip_alias_prefix;
 use aube_util::pkg::{NpmSpec, parse_npm_spec};
+use std::borrow::Cow;
 
 /// Outcome of [`pick_version`]. Distinguishes "nothing in the range
 /// at all" from "the cutoff filtered every otherwise-satisfying
@@ -813,6 +814,33 @@ pub fn is_newer(version: &str, member: &str) -> bool {
 #[inline]
 pub(crate) fn is_semver_range(range_str: &str) -> bool {
     with_cached_range(normalize_range(range_str), |r| r.is_some())
+}
+
+/// The range that a version is compared with for a peer declared as `declared`. Behind a
+/// scheme, as in `workspace:^5`, `npm:bar@^5` or `work:^5`, it is the one given there. A
+/// peer that gives none, such as `workspace:*` or a path, takes any version
+/// (`getPeerVersionRange` in pnpm).
+pub fn peer_version_range(declared: &str) -> Cow<'_, str> {
+    if is_semver_range(declared) || declared.contains("catalog:") {
+        return Cow::Borrowed(declared);
+    }
+    if declared.contains("||") {
+        let ranges: Vec<_> = declared
+            .split("||")
+            .map(|range| peer_version_range(range.trim()))
+            .collect();
+        return Cow::Owned(ranges.join(" || "));
+    }
+    let behind = declared.split_once(':').map_or("", |(_, behind)| behind);
+    let versioned = behind.rsplit_once('@').map_or("", |(_, range)| range);
+    let mut ranges = [behind, versioned].into_iter();
+    let range = ranges.find(|range| !range.is_empty() && is_semver_range(range));
+    Cow::Borrowed(range.unwrap_or("*"))
+}
+
+/// Whether `version` is in range for a peer declared as `declared`.
+pub(crate) fn satisfies_peer(version: &str, declared: &str) -> bool {
+    version_satisfies(version, &peer_version_range(declared))
 }
 
 /// npm / pnpm / yarn all treat an empty or whitespace-only version

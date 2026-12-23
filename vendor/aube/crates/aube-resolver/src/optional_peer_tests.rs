@@ -1538,6 +1538,87 @@ async fn a_dependency_that_is_also_a_peer_goes_by_the_package_managers_rule() {
     }
 }
 
+/// What the lockfile lists for the peer `backend` of `host`, and the version of it that
+/// `host` has.
+fn listed_backend(graph: &LockfileGraph) -> String {
+    let host = graph.packages.values().find(|pkg| pkg.name == "host");
+    let host = host.expect("host is installed");
+    let listed = host.peer_dependencies.get("backend");
+    let installed = host.dependencies.get("backend");
+    let parts = [listed.map_or("none", String::as_str)].into_iter();
+    let parts: Vec<&str> = parts.chain(installed.map(String::as_str)).collect();
+    parts.join(", ")
+}
+
+/// pnpm overrides the peers of a package as it does its dependencies, and lists the range
+/// it gave them. An alias or a tag is none: that decides what is installed. Measured with
+/// pnpm 10.34, 11.27, 11.29 and 12.30.
+#[tokio::test]
+async fn an_override_of_a_peer_is_the_range_that_the_lockfile_lists() {
+    let deps: &[(&str, &[(&str, &str)])] = &[("packages/a", &[("host", "1.0.0")])];
+    for (kind, key, value, expected) in [
+        ("required", "backend", "2.0.0", "2.0.0, 2.0.0"),
+        ("required", "host>backend", "2.0.0", "2.0.0, 2.0.0"),
+        ("required", "backend@^1", "~1.1.0", "~1.1.0, 1.1.0"),
+        ("required", "backend@^3", "2.0.0", "^1.0.0, 1.1.0"),
+        ("required", "backend", "latest", "^1.0.0, 2.0.0"),
+        ("required", "backend", "npm:other@3.0.0", "^1.0.0, 3.0.0"),
+        ("required", "backend", "-", "none"),
+        ("optional", "backend", "2.0.0", "2.0.0"),
+        ("optional", "host>backend", "2.0.0", "2.0.0"),
+        ("optional", "backend", "npm:other@3.0.0", "^1.0.0"),
+        ("optional", "backend", "-", "none"),
+        ("named in the meta alone", "backend", "2.0.0", "*"),
+        ("named in the meta alone", "backend", "-", "none"),
+    ] {
+        let mut host = pkg("host", "1.0.0", &[("backend", "^1.0.0")], &[]);
+        let manifest = host.1.versions.get_mut("1.0.0").unwrap();
+        match kind {
+            "required" => manifest.peer_dependencies_meta.clear(),
+            "optional" => {}
+            _ => manifest.peer_dependencies.clear(),
+        }
+        let packuments = [
+            host,
+            (
+                "backend".to_string(),
+                make_packument("backend", &["1.0.0", "1.1.0", "2.0.0"], "2.0.0"),
+            ),
+            (
+                "other".to_string(),
+                make_packument("other", &["3.0.0"], "3.0.0"),
+            ),
+        ];
+        let case = format!("{key}: {value}, {kind}");
+        let overrides = OverrideMap::from([(key.to_string(), value.to_string())]);
+        let mut plain = resolver(packuments.clone());
+        let mut overriding = resolver(packuments.clone()).with_overrides(overrides.clone());
+
+        let declared = members(&mut plain, deps).await;
+        let fresh = members(&mut overriding, deps).await;
+        assert_eq!(listed_backend(&fresh), expected, "{case}");
+        let added = relock(&mut overriding, deps, Some(declared.clone())).await;
+        assert_eq!(listed_backend(&added), expected, "{case}, added later");
+        let again = relock(&mut overriding, deps, Some(fresh)).await;
+        assert_eq!(listed_backend(&again), expected, "{case}, again");
+        let taken_away = relock(&mut plain, deps, Some(again)).await;
+        let declared = listed_backend(&declared);
+        assert_eq!(listed_backend(&taken_away), declared, "{case}, taken away");
+
+        // npm's lockfile lists what the package declares.
+        let mut npm = resolver(packuments)
+            .with_overrides(overrides)
+            .with_peer_hoisting(PeerHoisting::Npm);
+        let graph = members(&mut npm, deps).await;
+        let listed = |backend: String| backend.split(',').next().unwrap().to_string();
+        assert_eq!(
+            listed(listed_backend(&graph)),
+            listed(declared),
+            "{case}, npm"
+        );
+    }
+}
+
 fn required_peer(name: &str, peer: &str, range: &str) -> Packument {
     let mut packument = make_packument(name, &["1.0.0"], "1.0.0");
     packument

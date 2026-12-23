@@ -36,7 +36,7 @@ mod name;
 mod own;
 
 use crate::package_ext::database_peers_by_package;
-use crate::version_satisfies;
+use crate::satisfies_peer;
 use crate::{FxHashMap, FxHashSet, PackageExtension};
 use aube_lockfile::{
     DepType, DirectDep, LocalSource, LockedPackage, LockfileGraph, LockfileKind, PeerDepMeta,
@@ -98,7 +98,7 @@ pub fn detect_unmet_peers(graph: &LockfileGraph) -> Vec<UnmetPeer> {
             });
 
             let satisfied = match &found_version {
-                Some(v) => version_satisfies(v, declared_range),
+                Some(v) => satisfies_peer(v, declared_range),
                 None => false,
             };
             if satisfied {
@@ -262,7 +262,7 @@ pub fn hoist_auto_installed_peers(
                     .filter(|dep| dep.name == *peer_name && hoisting != PeerHoisting::Placed)
                     .find_map(|dep| graph.packages.get(&dep.dep_path))
                     .filter(|p| {
-                        let in_range = ranges.iter().all(|r| version_satisfies(&p.version, r));
+                        let in_range = ranges.iter().all(|r| satisfies_peer(&p.version, r));
                         hoisting.takes_root_first(false, in_range)
                     });
                 let resolved_version = from_root
@@ -289,7 +289,7 @@ pub fn hoist_auto_installed_peers(
                                     .iter()
                                     .filter(|range| {
                                         hoisting == PeerHoisting::Pnpm11
-                                            && version_satisfies(&p.version, range)
+                                            && satisfies_peer(&p.version, range)
                                     })
                                     .count();
                                 node_semver::Version::parse(&p.version)
@@ -586,14 +586,14 @@ fn hoistable_peers(
             if direct_deps.is_some_and(|deps| deps.iter().any(|d| d.name == peer)) {
                 continue;
             }
-            let in_range = |version: &str| ranges.iter().all(|r| version_satisfies(version, r));
+            let in_range = |version: &str| ranges.iter().all(|r| satisfies_peer(version, r));
             let accepted = |candidate: &LockedPackage| {
                 in_range(&candidate.version)
                     && (!optional
                         || candidate.peer_dependencies.iter().all(|(name, range)| {
                             provided
                                 .get(name)
-                                .is_none_or(|version| version_satisfies(version, range))
+                                .is_none_or(|version| satisfies_peer(version, range))
                         }))
             };
             // The root's version is hoisted into the member like any other, so that it

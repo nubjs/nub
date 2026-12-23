@@ -55,7 +55,8 @@ pub use primer::{
 };
 pub use resolve::{is_registry_alias, parse_named_registry_spec};
 pub use semver_util::{
-    AgeGateCause, PickResult, is_newer, pick_direct_version, pick_version_for_add,
+    AgeGateCause, PickResult, is_newer, peer_version_range, pick_direct_version,
+    pick_version_for_add,
 };
 pub use trust::{
     MissingTimeDetails as MissingTrustTimeDetails, PriorTrustEvidence, TrustCheck, TrustCheckError,
@@ -82,7 +83,7 @@ for (const name of ['fs', 'path', 'child_process', 'os', 'crypto', 'url', 'util'
 });
 "#;
 
-use semver_util::version_satisfies;
+use semver_util::satisfies_peer;
 
 #[cfg(test)]
 use aube_lockfile::{DirectDep, LocalSource, LockedPackage, LockfileGraph};
@@ -102,7 +103,7 @@ use package_ext::{
 #[cfg(test)]
 use peer_context::{apply_hoisted_peer_contexts, effective_peer_suffix};
 #[cfg(test)]
-use semver_util::{pick_version, strip_alias_prefix};
+use semver_util::{pick_version, strip_alias_prefix, version_satisfies};
 #[cfg(test)]
 use types::format_iso8601_utc;
 

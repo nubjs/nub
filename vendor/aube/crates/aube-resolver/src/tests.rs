@@ -11085,3 +11085,19 @@ async fn an_npm_root_links_a_member_whatever_declares_it() {
         );
     }
 }
+
+#[test]
+fn a_peers_range_is_what_follows_its_scheme() {
+    for (declared, range) in [
+        ("^5 || ^6", "^5 || ^6"),
+        ("workspace:^5", "^5"),
+        ("workspace:*", "*"),
+        ("workspace:^", "*"),
+        ("npm:bar@^5", "^5"),
+        ("work:^5 || work:^6", "^5 || ^6"),
+        ("file:../bar", "*"),
+        ("next", "*"),
+    ] {
+        assert_eq!(crate::peer_version_range(declared), range, "{declared}");
+    }
+}
