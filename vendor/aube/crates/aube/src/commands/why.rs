@@ -23,6 +23,9 @@ Examples:
   body-parser 1.20.2
   └── debug 2.6.9
 
+  # Several packages, by name, glob or version
+  $ aube why '@babel/*' debug@2
+
   # Only follow chains starting at a devDependency
   $ aube why --dev typescript
 
@@ -38,8 +41,9 @@ Examples:
 
 #[derive(Debug, usage_rs::Args)]
 pub struct WhyArgs {
-    /// Package name to search for (exact match against package names)
-    pub package: String,
+    /// Packages to look up (`react`, `@babel/*`, `react@18`)
+    #[usage(arg, required)]
+    pub packages: Vec<String>,
 
     /// Only follow chains that start at a devDependency
     #[usage(short = 'D', long, conflicts = "--prod")]
@@ -66,6 +70,7 @@ pub async fn run(
     args: WhyArgs,
     filter: aube_workspace::selector::EffectiveFilter,
 ) -> miette::Result<()> {
+    let queries = PackageQuery::parse_all(&args.packages)?;
     // Workspace root wins over the nearest project root so `aube why`
     // run from inside `packages/foo/` reads the lockfile + manifest at
     // the workspace root instead of the subpackage (which has no
@@ -73,7 +78,7 @@ pub async fn run(
     let cwd = crate::dirs::workspace_or_project_root()?;
 
     if !filter.is_empty() {
-        return run_filtered(&cwd, &args, &filter);
+        return run_filtered(&cwd, &args, queries, &filter);
     }
 
     // Yaml-only workspace roots have no `package.json`; fall back to
@@ -95,7 +100,7 @@ pub async fn run(
     };
 
     let filter = DepFilter::from_flags(args.prod, args.dev);
-    let chains = collect_chains(&graph, &args.package, filter, None);
+    let chains = collect_chains(&graph, queries, filter, None);
     let vstore_max_len = super::resolve_virtual_store_dir_max_length_for_cwd(&cwd);
     // Honor `virtualStoreDir` so `--long` prints the actual on-disk
     // location when the user has relocated the virtual store.
@@ -117,6 +122,7 @@ pub async fn run(
 fn run_filtered(
     cwd: &std::path::Path,
     args: &WhyArgs,
+    queries: Vec<PackageQuery>,
     workspace_filter: &aube_workspace::selector::EffectiveFilter,
 ) -> miette::Result<()> {
     let workspace_root = crate::dirs::find_workspace_root(cwd).ok_or_else(|| {
@@ -171,7 +177,7 @@ fn run_filtered(
     }
 
     let dep_filter = DepFilter::from_flags(args.prod, args.dev);
-    let chains = collect_chains(&graph, &args.package, dep_filter, Some(&importers));
+    let chains = collect_chains(&graph, queries, dep_filter, Some(&importers));
     let vstore_max_len = super::resolve_virtual_store_dir_max_length_for_cwd(&workspace_root);
     let vstore_prefix = super::format_virtual_store_display_prefix(
         &super::resolve_virtual_store_dir_for_cwd(&workspace_root),
@@ -203,10 +209,13 @@ fn print_result(
         if args.json {
             println!("[]");
         } else if !args.parseable {
-            println!(
-                "Package \"{}\" is not in the dependency graph.",
-                args.package
-            );
+            match args.packages.as_slice() {
+                [package] => println!("Package \"{package}\" is not in the dependency graph."),
+                packages => println!(
+                    "None of \"{}\" are in the dependency graph.",
+                    packages.join("\", \"")
+                ),
+            }
         }
         return;
     }
@@ -228,6 +237,7 @@ fn print_result(
 }
 
 use super::DepFilter;
+use super::package_query::{PackageQuery, Search};
 
 /// One reverse-dependency chain from a root direct dep down to a matching package.
 #[derive(Debug, Clone)]
@@ -246,13 +256,14 @@ struct Frame {
 }
 
 /// Walk every importer's direct deps, DFS into the lockfile graph, collect
-/// every path whose tail package matches `target`.
+/// every path whose tail package one of `queries` names.
 fn collect_chains(
     graph: &LockfileGraph,
-    target: &str,
+    queries: Vec<PackageQuery>,
     filter: DepFilter,
     importer_filter: Option<&BTreeSet<String>>,
 ) -> Vec<Chain> {
+    let search = Search::new(graph, queries, usize::MAX);
     let mut chains: Vec<Chain> = Vec::new();
     for (importer, roots) in &graph.importers {
         if let Some(importers) = importer_filter
@@ -268,8 +279,9 @@ fn collect_chains(
             let mut seen: HashSet<String> = HashSet::new();
             walk(
                 graph,
+                &search,
+                &root.name,
                 &root.dep_path,
-                target,
                 importer,
                 root.dep_type,
                 &mut stack,
@@ -284,8 +296,9 @@ fn collect_chains(
 #[allow(clippy::too_many_arguments)]
 fn walk(
     graph: &LockfileGraph,
+    search: &Search,
+    name: &str,
     dep_path: &str,
-    target: &str,
     importer: &str,
     dep_type: DepType,
     stack: &mut Vec<Frame>,
@@ -304,21 +317,23 @@ fn walk(
         dep_path: dep_path.to_string(),
     });
 
-    if pkg.name == target {
+    if search.matches(name, Some(pkg)) {
         out.push(Chain {
             importer: importer.to_string(),
             dep_type,
             frames: stack.clone(),
         });
-    } else {
-        for (child_name, child_version) in &pkg.dependencies {
-            let Some(child_dep_path) = graph.edge_target(child_name, child_version) else {
-                continue;
-            };
+    }
+    for (child_name, child_version) in &pkg.dependencies {
+        let Some(child_dep_path) = graph.edge_target(child_name, child_version) else {
+            continue;
+        };
+        if search.reaches(&child_dep_path) {
             walk(
                 graph,
+                search,
+                child_name,
                 &child_dep_path,
-                target,
                 importer,
                 dep_type,
                 stack,
@@ -462,6 +477,11 @@ mod tests {
     use aube_lockfile::{DirectDep, LockedPackage, LockfileGraph};
     use std::collections::BTreeMap;
 
+    fn queries(args: &[&str]) -> Vec<PackageQuery> {
+        let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+        PackageQuery::parse_all(&args).unwrap()
+    }
+
     fn make_graph() -> LockfileGraph {
         // root → foo@1.0.0 → bar@2.0.0 → target@3.0.0
         //      → baz@1.0.0 → target@3.0.0 (diamond)
@@ -527,7 +547,7 @@ mod tests {
     #[test]
     fn finds_both_diamond_paths() {
         let graph = make_graph();
-        let chains = collect_chains(&graph, "target", DepFilter::All, None);
+        let chains = collect_chains(&graph, queries(&["target"]), DepFilter::All, None);
         assert_eq!(chains.len(), 2);
         // One chain via foo → bar → target, one via baz → target
         let names: Vec<Vec<&str>> = chains
@@ -541,7 +561,7 @@ mod tests {
     #[test]
     fn prod_filter_excludes_dev_roots() {
         let graph = make_graph();
-        let chains = collect_chains(&graph, "target", DepFilter::ProdOnly, None);
+        let chains = collect_chains(&graph, queries(&["target"]), DepFilter::ProdOnly, None);
         // Should only get foo → bar → target (baz is Dev)
         assert_eq!(chains.len(), 1);
         assert_eq!(chains[0].frames[0].name, "foo");
@@ -550,7 +570,7 @@ mod tests {
     #[test]
     fn dev_filter_keeps_only_dev_roots() {
         let graph = make_graph();
-        let chains = collect_chains(&graph, "target", DepFilter::DevOnly, None);
+        let chains = collect_chains(&graph, queries(&["target"]), DepFilter::DevOnly, None);
         assert_eq!(chains.len(), 1);
         assert_eq!(chains[0].frames[0].name, "baz");
         assert_eq!(chains[0].dep_type, DepType::Dev);
@@ -559,14 +579,28 @@ mod tests {
     #[test]
     fn nonexistent_package_returns_empty() {
         let graph = make_graph();
-        let chains = collect_chains(&graph, "nope", DepFilter::All, None);
+        let chains = collect_chains(&graph, queries(&["nope"]), DepFilter::All, None);
         assert!(chains.is_empty());
+    }
+
+    /// A chain can go on through a package that is named too.
+    #[test]
+    fn every_named_package_has_its_chains() {
+        let graph = make_graph();
+        let chains = collect_chains(&graph, queries(&["ba*", "target@3"]), DepFilter::All, None);
+        let mut names: Vec<String> = chains
+            .iter()
+            .map(|c| c.frames.iter().map(|f| f.name.as_str()).collect::<Vec<_>>())
+            .map(|names| names.join(" "))
+            .collect();
+        names.sort();
+        assert_eq!(names, ["baz", "baz target", "foo bar", "foo bar target"]);
     }
 
     #[test]
     fn direct_dep_match_produces_single_frame() {
         let graph = make_graph();
-        let chains = collect_chains(&graph, "foo", DepFilter::All, None);
+        let chains = collect_chains(&graph, queries(&["foo"]), DepFilter::All, None);
         assert_eq!(chains.len(), 1);
         assert_eq!(chains[0].frames.len(), 1);
         assert_eq!(chains[0].frames[0].name, "foo");

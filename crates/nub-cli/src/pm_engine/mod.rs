@@ -95,9 +95,9 @@ use aube_util::overrides::OverrideSelection;
 /// Any test that drives `engine_brand_preflight` / a family `run_verb`
 /// (which registers `NUB` and writes `read_branded_pnpm_config` from the test
 /// process's cwd) races a test that READS that posture
-/// (e.g. `info_family`'s `find_workspace_root`, gated on
-/// `read_branded_pnpm_config`). Both sides take this lock so the global state
-/// is stable for the reader's duration. Cheap (`std::sync::Mutex`), test-only.
+/// (e.g. the workspace-root walk, gated on `read_branded_pnpm_config`). Both
+/// sides take this lock so the global state is stable for the reader's
+/// duration. Cheap (`std::sync::Mutex`), test-only.
 #[cfg(test)]
 pub(crate) static ENGINE_GLOBAL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -1063,6 +1063,23 @@ fn engine_session_inner(
     let scoped = scoped_install_settings(&native_install, native_mode, store_locality);
     aube_settings::set_embedder_defaults(setting_defaults);
     aube_util::update_engine_context(move |c| c.project_config_settings = scoped);
+    // `runtimeOnFail`, new in pnpm 11, is read here and not as a setting: Nub doesn't
+    // act on it, but it decides which runtimes pnpm's lockfile holds. Nub itself
+    // downloads any Node a project declares, so a `nub.lock` keeps every one.
+    let runtime_downloads = match &detected {
+        Some(DetectedLockfile {
+            kind: LockfileKind::Pnpm,
+            dir,
+            ..
+        }) => {
+            let has_setting = declared_pnpm_major_in(dir).is_none_or(|major| major >= 11);
+            let yaml = aube_manifest::workspace::load_raw(dir).unwrap_or_default();
+            let on_fail = yaml.get("runtimeOnFail").filter(|_| has_setting);
+            on_fail.map(|on_fail| on_fail.as_str() == Some("download"))
+        }
+        _ => Some(true),
+    };
+    aube_util::update_engine_context(|c| c.runtime_downloads = runtime_downloads);
     phantom_closure::set_native_config_seed(native_install.eject);
     // Route the engine's lifecycle scripts through nub's runtime augmentation
     // (project-pinned + augmented Node, shim on PATH, preload) — the SAME
@@ -1534,7 +1551,11 @@ fn apply_config_scope(
 ) -> Result<()> {
     use config_scope::Role;
 
-    let root = detected.map(|d| d.dir.as_path()).unwrap_or(cwd);
+    // The nearest lockfile is the project's own in a workspace that keeps one per
+    // project, whose graph-shaping config is still the root's.
+    let dir = detected.map(|d| d.dir.as_path()).unwrap_or(cwd);
+    let workspace = aube::commands::install::unshared_lockfile_workspace_root(dir);
+    let root = workspace.as_deref().unwrap_or(dir);
     let manifest_path = root.join("package.json");
     let Some(manifest) = cached_aube_manifest(&manifest_path) else {
         return Ok(());
@@ -1815,6 +1836,11 @@ fn predates_pnpm_11_28_7(version: &str) -> bool {
         (next(), next(), next()),
         (Some(major), Some(minor), Some(patch)) if (major, minor, patch) < (11, 28, 7)
     )
+}
+
+/// Whether an exact Bun pin is older than 1.4.
+fn predates_bun_1_4(version: &str) -> bool {
+    node_semver::Version::parse(version).is_ok_and(|bun| (bun.major, bun.minor) < (1, 4))
 }
 
 /// How the exact pnpm pin `version` selects among overlapping overrides, or
@@ -2716,6 +2742,13 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         }
         _ => bun_config::BunfigNpmrcEntries::default(),
     };
+    // Bun 1.4 turned the order around: every `bunfig.toml` outranks every
+    // `.npmrc`, the project's included. Only an exact older pin has it the old way.
+    let bunfig_wins = read_bun_config_for_surface(&surface)
+        && !cwd
+            .as_deref()
+            .and_then(|cwd| nub_core::pm::resolve::declared_pm_version(cwd, "bun"))
+            .is_some_and(|version| predates_bun_1_4(&version));
     let read_manifest_root_config = matches!(surface, ConfigSurface::NubIdentity(_));
     let pnpmfile_default_enabled = matches!(surface, ConfigSurface::PnpmOrFresh);
     // Honor Bun's `BUN_CONFIG_REGISTRY` / `BUN_CONFIG_TOKEN` only under a Bun
@@ -2735,6 +2768,7 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         c.records_ssh_git_remote = !pnpm_12_or_newer;
         c.ignored_pnpmfile_keeps_checksum = !pnpm_10_or_older;
         c.global_pnpmfile_duplicate_hashed = !pnpm_10_or_older;
+        c.list_covers_workspace = !pnpm_10_or_older;
         // pnpm 11.28.7 began failing `--frozen-lockfile` when a `file:`
         // package's manifest moved on from the lockfile.
         c.frozen_accepts_local_drift = frozen_accepts_local_drift;
@@ -2768,6 +2802,7 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         c.pnpmfile_default_enabled = pnpmfile_default_enabled;
         c.synthetic_user_npmrc_entries = bunfig.user;
         c.synthetic_project_npmrc_entries = bunfig.project;
+        c.synthetic_npmrc_wins = bunfig_wins;
         c.npm_save_prefix_on_bare_exact = npm_save_prefix_on_bare_exact;
         // pnpm's `namedRegistries` alias routing is a pnpm-compat surface, so it
         // engages under the same posture as the pnpm-branded config reads

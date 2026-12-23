@@ -117,9 +117,10 @@ impl Resolver {
         range: &str,
         workspace_packages: &HashMap<String, String>,
     ) -> bool {
-        let workspace_hit = workspace_packages
-            .get(name)
-            .is_some_and(|ws_v| version_satisfies(ws_v, range));
+        let workspace_hit = self.unlinked_workspace_root.as_deref() != Some(name)
+            && workspace_packages
+                .get(name)
+                .is_some_and(|ws_v| version_satisfies(ws_v, range));
         !aube_util::pkg::is_workspace_spec(range)
             && !aube_util::pkg::is_catalog_spec(range)
             && !aube_util::pkg::is_npm_spec(range)
@@ -265,12 +266,13 @@ impl Resolver {
             // defaults `configVersion` to 1 when emitting a fresh
             // lockfile.
             bun_config_version: None,
+            bun_lockfile_version: None,
             // Fresh resolves don't carry over unknown blocks; the
             // install-side merge (`overlay_metadata_from`) copies
             // them back from the prior lockfile when round-tripping.
             patched_dependencies: BTreeMap::new(),
             patched_dependency_hashes: BTreeMap::new(),
-            trusted_dependencies: Vec::new(),
+            trusted_dependencies: None,
             runtimes: BTreeMap::new(),
             extra_fields: BTreeMap::new(),
             workspace_extra_fields: BTreeMap::new(),
@@ -287,6 +289,7 @@ impl Resolver {
             resolve_from_workspace_root: self.resolve_peers_from_workspace_root,
             peers_suffix_max_length: self.peers_suffix_max_length,
             hoisting: self.peer_hoisting,
+            lockfile_per_project: self.lockfile_per_project,
         };
 
         // Second pass: temporarily hoist every auto-installed peer to its
@@ -354,14 +357,11 @@ impl Resolver {
         if !self.named_registries.is_empty() {
             for pkg in contextualized.packages.values_mut() {
                 if pkg.local_source.is_none()
-                    && let Some(url) = pkg.tarball_url.as_deref()
+                    && self
+                        .client
+                        .is_pinned_elsewhere(pkg.registry_name(), pkg.tarball_url.as_deref())
                 {
-                    let config_registry = self.client.config_registry_for(pkg.registry_name());
-                    if aube_registry::registry_host_key(url)
-                        != aube_registry::registry_host_key(&config_registry)
-                    {
-                        pkg.force_tarball_url = true;
-                    }
+                    pkg.force_tarball_url = true;
                 }
             }
         }

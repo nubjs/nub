@@ -46,6 +46,7 @@ pub mod npmrc;
 pub mod outdated;
 pub mod owner;
 pub mod pack;
+mod package_query;
 pub mod patch;
 pub mod patch_commit;
 pub mod patch_remove;
@@ -180,8 +181,8 @@ pub use settings_context::{
 pub use workspace_helpers::empty_selection_noop;
 pub(crate) use workspace_helpers::{
     NoMatchReport, collect_dep_closure, dep_closure_from, find_workspace_root,
-    finish_filtered_workspace, load_graph, lockfile_project_dir, member_manifests,
-    no_projects_matched, prepare_resolved_graph_for_lockfile_write, record_tarball_urls,
-    retarget_cwd, select_projects, select_workspace_packages, workspace_importer_path,
-    write_and_log_lockfile,
+    finish_filtered_workspace, hoisted_workspace_members, load_graph, lockfile_project_dir,
+    member_manifests, no_projects_matched, prepare_resolved_graph_for_lockfile_write,
+    record_tarball_urls, retarget_cwd, root_hoist_rules, select_projects,
+    select_workspace_packages, workspace_importer_path, write_and_log_lockfile,
 };

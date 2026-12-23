@@ -1621,7 +1621,7 @@ fn ignored_optional_drift_reason(
 /// `devEngines.runtime` and `engines.runtime` declarations.
 ///
 /// Only an *existing* pin can drift here: the requested range changed,
-/// or the manifest dropped the entry the pin came from. The
+/// or the manifest has no entry left that pnpm would record. The
 /// inverse case — an entry present but no pin recorded yet — is
 /// deliberately not drift, because formats that can't record runtime
 /// pins (npm/yarn/bun) would read as permanently stale. The install
@@ -1632,28 +1632,20 @@ fn runtime_drift_reason(
 ) -> Option<String> {
     for (name, pin) in runtimes {
         let field = if pin.dev { "devEngines" } else { "engines" };
-        match manifest.runtime(name, pin.dev) {
+        match manifest.recorded_runtime(name, pin.dev) {
             None => {
                 return Some(format!(
-                    "{field}.runtime: manifest no longer pins {name} (lockfile records {})",
+                    "{field}.runtime: manifest no longer has {name} downloaded (lockfile records {})",
                     pin.version
                 ));
             }
-            // An entry that names the runtime but declares no
-            // `version` carries no concrete range — resolution treats
-            // it as "no requirement", so it can't contradict the pin.
-            // Flagging it would hard-fail frozen installs over a
-            // field that changes nothing.
-            Some(entry) => match entry.version.as_deref() {
-                None => {}
-                Some(range) if range != pin.specifier => {
-                    return Some(format!(
-                        "{field}.runtime: {name} changed ({} → {range})",
-                        pin.specifier
-                    ));
-                }
-                Some(_) => {}
-            },
+            Some(range) if range != pin.specifier => {
+                return Some(format!(
+                    "{field}.runtime: {name} changed ({} → {range})",
+                    pin.specifier
+                ));
+            }
+            Some(_) => {}
         }
     }
     None

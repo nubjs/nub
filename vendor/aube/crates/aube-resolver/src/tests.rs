@@ -4765,6 +4765,43 @@ fn apply_dedupe_peers_to_key_strips_names_in_suffix() {
     );
 }
 
+// Projects that each have a lockfile are resolved alone, and two of them can bind
+// different peers of one version. The collision check must see both variants.
+#[test]
+fn dedupe_peers_tells_the_variants_of_separate_projects_apart() {
+    let peers = [("foo", "^1"), ("bar", "^1")];
+    let packages = [
+        mk_locked("consumer", "1.0.0", &[], &peers),
+        mk_locked("foo", "1.0.0", &[], &[]),
+        mk_locked("bar", "1.0.0", &[], &[]),
+    ];
+    let project = |peer: &str| {
+        let deps = ["consumer", peer].map(|name| DirectDep {
+            name: name.to_string(),
+            dep_path: format!("{name}@1.0.0"),
+            dep_type: DepType::Production,
+            specifier: Some("^1".to_string()),
+        });
+        (peer.to_string(), deps.to_vec())
+    };
+    let graph = LockfileGraph {
+        importers: [project("foo"), project("bar")].into(),
+        packages: packages.map(|it| (it.dep_path.clone(), it)).into(),
+        ..Default::default()
+    };
+    let options = PeerContextOptions {
+        dedupe_peers: true,
+        lockfile_per_project: true,
+        ..PeerContextOptions::default()
+    };
+    let out = apply_peer_contexts(graph, &options).expect("test graph should converge");
+    for peer in ["foo", "bar"] {
+        let consumer = &out.packages[&out.importers[peer][0].dep_path];
+        let bound: Vec<_> = consumer.dependencies.keys().collect();
+        assert_eq!(bound, [peer], "project {peer}: {}", consumer.dep_path);
+    }
+}
+
 // Regression: two peer-variant keys that differ only in which peer
 // NAME they declared (but whose peer versions coincide) must not
 // silently collapse into each other when `dedupe_peers=true`.
@@ -6283,9 +6320,10 @@ async fn resolve_handles_lockfile_reused_name_with_incompatible_transitive_range
         skipped_optional_dependencies: BTreeMap::new(),
         catalogs: BTreeMap::new(),
         bun_config_version: None,
+        bun_lockfile_version: None,
         patched_dependencies: BTreeMap::new(),
         patched_dependency_hashes: BTreeMap::new(),
-        trusted_dependencies: Vec::new(),
+        trusted_dependencies: None,
         runtimes: BTreeMap::new(),
         extra_fields: BTreeMap::new(),
         workspace_extra_fields: BTreeMap::new(),
@@ -6360,9 +6398,10 @@ async fn lockfile_reuse_preserves_transitive_optional_edges() {
         skipped_optional_dependencies: BTreeMap::new(),
         catalogs: BTreeMap::new(),
         bun_config_version: None,
+        bun_lockfile_version: None,
         patched_dependencies: BTreeMap::new(),
         patched_dependency_hashes: BTreeMap::new(),
-        trusted_dependencies: Vec::new(),
+        trusted_dependencies: None,
         runtimes: BTreeMap::new(),
         extra_fields: BTreeMap::new(),
         workspace_extra_fields: BTreeMap::new(),
@@ -7103,6 +7142,57 @@ async fn a_registry_packages_dependency_named_like_a_member_comes_from_the_regis
         "1.0.0"
     );
     assert!(graph.packages["child@1.0.0"].local_source.is_none());
+}
+
+// npm, Yarn and Bun link the members to one another and the root to nobody. A
+// published copy at the root's own version stays apart from the root.
+#[tokio::test]
+async fn a_plain_range_never_links_the_unlinked_root() {
+    let resolve = async |unlinked: Option<&str>| {
+        let client = Arc::new(aube_registry::client::RegistryClient::new(
+            "http://127.0.0.1:0",
+        ));
+        let mut resolver =
+            Resolver::new(client).with_unlinked_workspace_root(unlinked.map(str::to_string));
+        for name in ["top", "member"] {
+            let packument = make_packument(name, &["2.0.0", "2.1.0"], "2.1.0");
+            resolver.cache.insert(name.to_string(), packument);
+        }
+        let manifest = |name: &str, dep: &str, range: &str| PackageJson {
+            name: Some(name.to_string()),
+            version: Some("2.1.0".to_string()),
+            dependencies: [(dep.to_string(), range.to_string())].into(),
+            ..Default::default()
+        };
+        let importers = [
+            (".", manifest("top", "top", "^2.0.0")),
+            ("packages/any", manifest("any", "top", "*")),
+            ("packages/local", manifest("local", "top", "workspace:*")),
+            ("packages/member", manifest("member", "member", "^2.0.0")),
+        ];
+        let versions = importers
+            .iter()
+            .map(|(_, it)| (it.name.clone().unwrap(), "2.1.0".to_string()))
+            .collect();
+        let manifests = importers.map(|(dir, it)| (dir.to_string(), it));
+        let graph = resolver
+            .resolve_workspace(&manifests, None, &versions)
+            .await
+            .unwrap();
+        manifests.map(|(dir, _)| {
+            let dep_path = &graph.importers[&dir][0].dep_path;
+            match graph.packages.get(dep_path).map(|pkg| &pkg.local_source) {
+                Some(None) => "registry",
+                _ => "link",
+            }
+        })
+    };
+
+    assert_eq!(
+        resolve(Some("top")).await,
+        ["registry", "registry", "link", "link"]
+    );
+    assert_eq!(resolve(None).await, ["link"; 4]);
 }
 
 // A local package is first-party code: its dependency on a member links, and

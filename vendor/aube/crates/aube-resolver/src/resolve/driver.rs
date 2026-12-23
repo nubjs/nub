@@ -1946,6 +1946,7 @@ impl<'a> ResolveDriver<'a> {
                 // reader populates this field.
                 alias_of: task.alias_of(),
                 yarn_checksum: None,
+                bun_git_tag: None,
                 engines: version_meta.engines.clone(),
                 // Rehydrate a string-form bin (`"bin": "cli.js"`)
                 // into `{<package_name>: "cli.js"}` — registry
@@ -3105,8 +3106,9 @@ impl<'a> ResolveDriver<'a> {
     /// as `vue@link:packages/vue` when the importer declares `vue` as a
     /// workspace dep); and a bare semver range whose name matches a
     /// workspace package whose version satisfies the range (yarn-v1 /
-    /// npm / bun default). Returns true when the task was wired to the
-    /// local workspace copy.
+    /// npm / bun default), except the root's (see
+    /// [`Resolver::with_unlinked_workspace_root`](crate::Resolver::with_unlinked_workspace_root)).
+    /// Returns true when the task was wired to the local workspace copy.
     fn try_workspace_link(&mut self, task: &ResolveTask) -> bool {
         let Some(ws_version) = self.workspace_packages.get(&task.name) else {
             return false;
@@ -3132,6 +3134,7 @@ impl<'a> ResolveDriver<'a> {
             // NON-member out of this branch — those still flow to
             // `handle_local_source_task` and the exotic-subdep guard.
             None if task.range.starts_with("link:") || task.range.starts_with("portal:") => true,
+            None if self.resolver.unlinked_workspace_root.as_ref() == Some(&task.name) => false,
             // Bare semver paths. Special-case `*`/`""` so a workspace
             // with a placeholder version like `0.0.0-0` (common in
             // changesets-managed repos) still links instead of falling
@@ -3414,6 +3417,7 @@ impl<'a> ResolveDriver<'a> {
                     force_tarball_url: locked_pkg.force_tarball_url,
                     alias_of: locked_pkg.alias_of.clone(),
                     yarn_checksum: locked_pkg.yarn_checksum.clone(),
+                    bun_git_tag: locked_pkg.bun_git_tag.clone(),
                     engines: locked_pkg.engines.clone(),
                     bin: locked_pkg.bin.clone(),
                     declared_dependencies: locked_pkg.declared_dependencies.clone(),

@@ -83,26 +83,16 @@ pub(super) fn classify_bun_ident(
             alias_of,
         ));
     }
-    if let Some(rest) = raw_version.strip_prefix("github:") {
-        let (url, committish) = split_committish(rest);
-        return Ok((
-            name,
-            raw_version.to_string(),
-            Some(LocalSource::Git(GitSource {
-                url: format!("https://github.com/{url}.git"),
-                committish: committish.clone(),
-                resolved: committish.unwrap_or_default(),
-                integrity: None,
-                subpath: None,
-            })),
-            alias_of,
-        ));
-    }
-    if (raw_version.starts_with("git+")
-        || raw_version.starts_with("git://")
-        || raw_version.starts_with("git@"))
-        && let Some((url, committish, subpath)) = crate::parse_git_spec(raw_version)
-    {
+    // bun writes no `gitlab:` or `bitbucket:` ident. Nub used to.
+    let is_git = ["github:", "git+", "git://", "git@", "gitlab:", "bitbucket:"]
+        .iter()
+        .any(|prefix| raw_version.starts_with(prefix));
+    // bun up to 1.3 only puts `git+ssh://` before such a shorthand.
+    let spec = raw_version
+        .strip_prefix("git+ssh://")
+        .filter(|rest| rest.starts_with("gitlab:") || rest.starts_with("bitbucket:"))
+        .unwrap_or(raw_version);
+    if is_git && let Some((url, committish, subpath)) = crate::parse_git_spec(spec) {
         return Ok((
             name,
             raw_version.to_string(),
@@ -245,13 +235,6 @@ fn peers_tarball(ws: &RawBunWorkspace, name: &str, path: &Path) -> bool {
 
 fn names_tarball(spec: &str, path: &Path) -> bool {
     Path::new(spec.strip_prefix("file:").unwrap_or(spec)) == path
-}
-
-pub(super) fn split_committish(spec: &str) -> (String, Option<String>) {
-    match spec.rfind('#') {
-        Some(i) => (spec[..i].to_string(), Some(spec[i + 1..].to_string())),
-        None => (spec.to_string(), None),
-    }
 }
 
 /// Normalize bun's `bin` meta (either a single-string form or a

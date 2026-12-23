@@ -5,6 +5,8 @@
 //!   `node_modules/.aube/` that isn't reachable from the lockfile).
 //! - `aube prune --prod` additionally drops `devDependencies`.
 //! - `aube prune --no-optional` additionally drops `optionalDependencies`.
+//! - `--filter` trims the selected workspace projects alone. A package leaves
+//!   the store only when no other project depends on it.
 //!
 //! **Does not modify the lockfile.** Only removes files from `node_modules/`.
 //!
@@ -13,11 +15,11 @@
 //! `LockfileGraph` given a predicate. We then walk `node_modules/` and delete
 //! anything outside that set.
 
-use aube_lockfile::DepType;
 use aube_lockfile::dep_path_filename::dep_path_to_filename;
+use aube_lockfile::{DepType, LockedPackage};
 use miette::{Context, IntoDiagnostic, miette};
-use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::{Path, PathBuf};
 
 pub const AFTER_LONG_HELP: &str = "\
 Global store cleanup: use `aube store prune` to clean unreferenced files from the global
@@ -34,13 +36,45 @@ pub struct PruneArgs {
     pub no_optional: bool,
 }
 
-pub async fn run(args: PruneArgs) -> miette::Result<()> {
-    let cwd = crate::dirs::project_root()?;
-    let _lock = super::take_project_lock(&cwd)?;
+pub async fn run(
+    args: PruneArgs,
+    filter: aube_workspace::selector::EffectiveFilter,
+) -> miette::Result<()> {
+    if filter.is_empty() {
+        // In a project of a shared lockfile, every project, as pnpm does.
+        let project_dir = crate::dirs::project_or_workspace_root()?;
+        return prune(&super::lockfile_project_dir(&project_dir), &args, None);
+    }
+    let cwd = crate::dirs::cwd()?;
+    // `-r` alone names every project, which the root's lockfile holds.
+    if filter.recursive {
+        let root = crate::dirs::find_workspace_root(&cwd);
+        return prune(
+            &root.map_or_else(crate::dirs::project_root, Ok)?,
+            &args,
+            None,
+        );
+    }
+    let (root, matched) = super::select_workspace_packages(&cwd, &filter, "prune")?;
+    if matched.is_empty() {
+        return super::no_projects_matched(&root, &filter, super::NoMatchReport::Scope);
+    }
+    let selected = matched
+        .iter()
+        .map(|pkg| super::workspace_importer_path(&root, &pkg.dir))
+        .collect::<miette::Result<BTreeSet<_>>>()?;
+    prune(&root, &args, Some(&selected))
+}
 
-    let manifest = super::load_manifest(&cwd.join("package.json"))?;
+/// Prune the install at `cwd`: every project in it, or the ones whose importer
+/// paths are `selected`.
+fn prune(cwd: &Path, args: &PruneArgs, selected: Option<&BTreeSet<String>>) -> miette::Result<()> {
+    let is_selected = |importer: &str| selected.is_none_or(|names| names.contains(importer));
+    let _lock = super::take_project_lock(cwd)?;
 
-    if crate::state::installed_links_outdated(&cwd) {
+    let manifest = super::load_manifest_or_default(cwd)?;
+
+    if crate::state::installed_links_outdated(cwd) {
         return Err(miette!(
             "node_modules was linked by an older version\nhelp: run `{}` before `{}`",
             aube_util::cmd("install"),
@@ -48,132 +82,116 @@ pub async fn run(args: PruneArgs) -> miette::Result<()> {
         ));
     }
 
-    let graph = super::install::parse_installed_graph(&cwd, &manifest, true)
+    let mut graph = super::install::parse_installed_graph(cwd, &manifest, true)
         .map_err(miette::Report::new)
         .wrap_err(format!(
             "failed to read lockfile — run `{}` first",
             aube_util::cmd("install")
         ))?;
+    // A root that has no `package.json` may have no lockfile, but its
+    // `node_modules` still holds what the projects hoist there.
+    if !cwd.join("package.json").exists() {
+        graph.importers.entry(".".to_string()).or_default();
+    }
 
-    // Build the filtered graph via the existing BFS helper.
-    let filtered = graph.filter_deps(|dep| {
-        if args.prod && dep.dep_type == DepType::Dev {
-            return false;
+    // Build the filtered graph via the existing BFS helper. A project left out
+    // of the selection keeps every dependency, so what it shares stays.
+    for (importer, deps) in &mut graph.importers {
+        if is_selected(importer) {
+            deps.retain(|dep| match dep.dep_type {
+                DepType::Dev => !args.prod,
+                DepType::Optional => !args.no_optional,
+                _ => true,
+            });
         }
-        if args.no_optional && dep.dep_type == DepType::Optional {
-            return false;
-        }
-        true
-    });
+    }
+    let filtered = graph.filter_deps(|_| true);
 
     // Set of on-disk `.aube/` entry names that should stay. Built by
     // routing each reachable dep_path through the same filename
     // encoder the linker uses, so the directory names on disk match
     // what we're comparing against here.
-    let max_length = super::resolve_virtual_store_dir_max_length_for_cwd(&cwd);
+    let max_length = super::resolve_virtual_store_dir_max_length_for_cwd(cwd);
     let allowed_dep_paths: HashSet<String> = filtered
         .packages
         .keys()
         .map(|dp| dep_path_to_filename(dp, max_length))
         .collect();
 
-    // Whether the layout on disk flattens transitive deps into the
-    // importer's top-level `node_modules/`. The hoisted linker
-    // materializes the whole reachable closure at top level;
-    // `shamefully-hoist` promotes every package there under the isolated
-    // linker. In both, a direct-deps-only keep-set deletes reachable prod
-    // transitives that legitimately live at top level (issue #241). Plain
-    // isolated keeps only direct-dep symlinks at top level, so its keep-set
-    // stays direct-deps-only — matching pnpm exactly (a package that is
-    // both a direct devDep and a prod transitive loses its top-level
-    // symlink on `prune --prod` there, rather than being over-retained).
+    // The hoisted linker puts the whole reachable closure in the top-level
+    // `node_modules/`, so a direct-deps-only keep-set there deletes prod
+    // transitives that live at top level (issue #241). The isolated linker
+    // links direct deps alone, plus what it hoists into the root, so a package
+    // that is both a direct devDep and a prod transitive loses its link on
+    // `prune --prod`, as in pnpm.
     //
     // The install records the node-linker it actually used in the layout
     // state; prefer it, because it reflects a `--node-linker=hoisted` CLI
     // override that was never written to `.npmrc` (re-resolving settings
-    // here would miss it). The state does not record `shamefully-hoist`,
-    // so resolve that from settings. Fall back to full settings resolution
-    // when there is no state (a tree installed by another tool).
+    // here would miss it). Fall back to the settings when there is no state
+    // (a tree installed by another tool).
     //
     // A filtered install (`--prod`) writes no state, but it does record where a
     // hoisted link put each package, which an isolated one doesn't.
-    let modules_dir_name = super::resolve_modules_dir_name_for_cwd(&cwd);
-    let placements = crate::state::read_hoisted_placements(&cwd, &modules_dir_name);
-    let linker = match crate::state::read_state_layout_linker(&cwd) {
-        None if placements.is_some() => Some(crate::state::InstallLayoutMode::Hoisted),
-        linker => linker,
-    };
-    let flattens_transitives = match linker {
-        Some(crate::state::InstallLayoutMode::Hoisted) => true,
-        Some(crate::state::InstallLayoutMode::Isolated) => {
-            super::with_settings_ctx(&cwd, aube_settings::resolved::shamefully_hoist)
+    let modules_dir_name = super::resolve_modules_dir_name_for_cwd(cwd);
+    let placements = crate::state::read_hoisted_placements(cwd, &modules_dir_name);
+    let hoisted = match crate::state::read_state_layout_linker(cwd) {
+        Some(linker) => matches!(linker, crate::state::InstallLayoutMode::Hoisted),
+        None => {
+            placements.is_some()
+                || super::with_settings_ctx(cwd, |ctx| {
+                    matches!(
+                        aube_settings::resolved::node_linker(ctx),
+                        aube_settings::resolved::NodeLinker::Hoisted
+                    )
+                })
         }
-        None => super::with_settings_ctx(&cwd, |ctx| {
-            matches!(
-                aube_settings::resolved::node_linker(ctx),
-                aube_settings::resolved::NodeLinker::Hoisted
-            ) || aube_settings::resolved::shamefully_hoist(ctx)
-        }),
     };
 
     // Per-importer set of top-level package names that should stay in
-    // `<importer>/node_modules/`. Under a flattening layout, union the full
+    // `<importer>/node_modules/`. Under the hoisted layout, union the full
     // reachable-closure NAME set (the same set the store sweep keeps) so
     // hoisted transitives survive. A name-keyed keep-set can still retain a
     // top-level symlink that points at a virtual-store *version* the store
     // sweep removed (a direct devDep and a prod transitive sharing a name
     // at different versions); the dangling-symlink sweep in
     // `prune_top_level` cleans that, so the keep-set never leaves a dangler.
-    let closure_names: HashSet<String> = if flattens_transitives {
-        filtered.packages.values().map(|p| p.name.clone()).collect()
-    } else {
-        HashSet::new()
-    };
+    //
+    // A project has its own copy of a package only where another version took the
+    // place at the root, so what the other projects use doesn't count there.
+    let mut used_by: BTreeMap<&str, BTreeMap<String, &LockedPackage>> = BTreeMap::new();
+    if hoisted {
+        let selected = filtered.importers.iter().filter(|(it, _)| is_selected(it));
+        for (importer, deps) in selected {
+            let roots = match importer.as_str() {
+                "." => filtered.packages.keys().cloned().collect(),
+                _ => deps.iter().map(|dep| dep.dep_path.clone()).collect(),
+            };
+            let used = super::dep_closure_from(&filtered, roots, false);
+            used_by.insert(importer, used);
+        }
+    }
     // The isolated linker also links into the root what `shamefully-hoist` and
     // `public-hoist-pattern` hoist there, workspace members included, by the
     // same rules.
-    let hoisted_to_root: Vec<String> =
-        if matches!(linker, Some(crate::state::InstallLayoutMode::Hoisted)) {
-            Vec::new()
-        } else {
-            super::with_settings_ctx(&cwd, |ctx| {
-                let shamefully_hoist = aube_settings::resolved::shamefully_hoist(ctx);
-                let public_hoist = aube_linker::NamePatterns::new(
-                    &aube_settings::resolved::public_hoist_pattern(ctx),
-                );
-                let mut names: Vec<String> =
-                    aube_linker::hoisted_to_root(&filtered, shamefully_hoist, &public_hoist)
-                        .into_iter()
-                        .map(str::to_string)
-                        .collect();
-                if aube_settings::resolved::hoist_workspace_packages(ctx) {
-                    let members = aube_workspace::find_workspace_packages(&cwd).unwrap_or_default();
-                    names.extend(
-                        members
-                            .iter()
-                            .filter_map(|dir| {
-                                aube_manifest::PackageJson::from_path(&dir.join("package.json"))
-                                    .ok()?
-                                    .name
-                            })
-                            .filter(|name| {
-                                aube_linker::hoists_workspace_member(
-                                    name,
-                                    shamefully_hoist,
-                                    &public_hoist,
-                                )
-                            }),
-                    );
-                }
-                names
-            })
-        };
+    let hoisted_to_root: Vec<String> = if hoisted {
+        Vec::new()
+    } else {
+        let (shamefully_hoist, public_hoist) = super::root_hoist_rules(cwd);
+        aube_linker::hoisted_to_root(&filtered, shamefully_hoist, &public_hoist)
+            .into_iter()
+            .map(str::to_string)
+            .chain(super::hoisted_workspace_members(cwd))
+            .collect()
+    };
     let allowed_top_level: BTreeMap<String, HashSet<String>> = filtered
         .importers
         .iter()
         .map(|(path, deps)| {
             let mut names: HashSet<String> = deps.iter().map(|d| d.name.clone()).collect();
-            names.extend(closure_names.iter().cloned());
+            if let Some(used) = used_by.get(path.as_str()) {
+                names.extend(used.values().map(|package| package.name.clone()));
+            }
             if path == "." {
                 names.extend(hoisted_to_root.iter().cloned());
             }
@@ -188,19 +206,35 @@ pub async fn run(args: PruneArgs) -> miette::Result<()> {
     // `resolve_virtual_store_dir_for_cwd` honors the setting (or falls
     // back to `<modulesDir>/.aube` when unset) so prune lands on the
     // same directory the linker wrote to.
-    let aube_dir = super::resolve_virtual_store_dir_for_cwd(&cwd);
+    let aube_dir = super::resolve_virtual_store_dir_for_cwd(cwd);
     if aube_dir.is_dir() {
         prune_aube_store(&aube_dir, &allowed_dep_paths, &mut stats)?;
     }
 
+    let modules_dir_of = |importer: &str| match importer {
+        "." => cwd.join(&modules_dir_name),
+        member => cwd.join(member).join(&modules_dir_name),
+    };
+
     // A hoisted tree nests a package wherever its version conflicts with the
     // one above, so a keep-set of names can't find it. The install recorded
     // every place it put each package.
-    if matches!(linker, Some(crate::state::InstallLayoutMode::Hoisted))
-        && let Some(placements) = &placements
-    {
+    if hoisted && let Some(placements) = &placements {
+        let projects: Vec<(&str, PathBuf)> = filtered
+            .importers
+            .keys()
+            .filter(|importer| *importer != ".")
+            .map(|importer| (importer.as_str(), modules_dir_of(importer)))
+            .collect();
         for (dep_path, dir) in placements.iter() {
-            if !filtered.packages.contains_key(dep_path) && dir.symlink_metadata().is_ok() {
+            let project = projects.iter().find(|(_, nm)| dir.starts_with(nm));
+            let is_stale = match project {
+                Some((project, _)) => {
+                    is_selected(project) && !used_by[project].contains_key(dep_path)
+                }
+                None => !filtered.packages.contains_key(dep_path),
+            };
+            if is_stale && dir.symlink_metadata().is_ok() {
                 super::remove_existing(dir)?;
                 stats.top_level += 1;
             }
@@ -210,14 +244,15 @@ pub async fn run(args: PruneArgs) -> miette::Result<()> {
     // Walk each importer's top-level node_modules/ and remove stale direct
     // entries. `filtered.importers` has `"."` for the root; workspace entries
     // are relative paths like `"packages/app"`.
-    let managed = crate::state::managed_modules_dirs(&cwd, &modules_dir_name);
+    let managed = crate::state::managed_modules_dirs(cwd, &modules_dir_name);
     for (importer_path, allowed) in &allowed_top_level {
-        let importer_dir = if importer_path == "." {
-            cwd.clone()
-        } else {
-            cwd.join(importer_path)
-        };
-        let nm = importer_dir.join(&modules_dir_name);
+        // The root holds what other projects hoist there, so even outside the
+        // selection it loses the links the store sweep broke, and nothing else.
+        let allowed = is_selected(importer_path).then_some(allowed);
+        if allowed.is_none() && importer_path != "." {
+            continue;
+        }
+        let nm = modules_dir_of(importer_path);
         if !nm.is_dir() || !nm.canonicalize().is_ok_and(|nm| managed.contains(&nm)) {
             continue;
         }
@@ -312,18 +347,23 @@ fn prune_aube_store(
 }
 
 /// Walk a `node_modules/` directory and remove top-level entries that
-/// aren't in `allowed`. Skips all dotfile/dotdir internals. When
+/// aren't in `allowed`, or only the broken links into the store when that is
+/// `None`. Skips all dotfile/dotdir internals. When
 /// `preserve_leaf` is `Some`, any entry whose name matches is also
 /// preserved — this is how prune avoids deleting a non-dotfile
 /// `virtualStoreDir` (e.g. `node_modules/vstore`) that sits directly
 /// under the walked `nm`.
 fn prune_top_level(
     nm: &Path,
-    allowed: &HashSet<String>,
+    allowed: Option<&HashSet<String>>,
     preserve_leaf: Option<&std::ffi::OsStr>,
     store_leaf: Option<&std::ffi::OsStr>,
     stats: &mut PruneStats,
 ) -> miette::Result<()> {
+    let is_stale = |name: &str, path: &Path| {
+        allowed.is_some_and(|allowed| !allowed.contains(name))
+            || is_dangling_store_symlink(path, store_leaf)
+    };
     for entry in std::fs::read_dir(nm).into_diagnostic()? {
         let entry = entry.into_diagnostic()?;
         let name = entry.file_name();
@@ -345,8 +385,7 @@ fn prune_top_level(
                 let inner = inner.into_diagnostic()?;
                 let inner_name = inner.file_name();
                 let full = format!("{name}/{}", inner_name.to_string_lossy());
-                if !allowed.contains(&full) || is_dangling_store_symlink(&inner.path(), store_leaf)
-                {
+                if is_stale(&full, &inner.path()) {
                     super::remove_existing(&inner.path())?;
                     stats.top_level += 1;
                 }
@@ -354,7 +393,7 @@ fn prune_top_level(
             if std::fs::read_dir(&path).into_diagnostic()?.next().is_none() {
                 let _ = std::fs::remove_dir(&path);
             }
-        } else if !allowed.contains(name.as_ref()) || is_dangling_store_symlink(&path, store_leaf) {
+        } else if is_stale(&name, &path) {
             super::remove_existing(&path)?;
             stats.top_level += 1;
         }

@@ -25,7 +25,7 @@ pub(super) struct RawBunLockfile {
     /// bun 1.1+ top-level `trustedDependencies:` — a package-name
     /// allowlist for lifecycle script execution.
     #[serde(default, rename = "trustedDependencies")]
-    pub(super) trusted_dependencies: Vec<String>,
+    pub(super) trusted_dependencies: Option<Vec<String>>,
     /// bun 1.2+ unnamed catalog (`catalog: { foo: "^1.0.0" }`).
     /// Pairs with pnpm's `catalog:` in `pnpm-workspace.yaml`.
     #[serde(default)]
@@ -87,6 +87,8 @@ pub(super) struct BunEntry {
     /// silently re-routing to the default npm registry on the next
     /// resolve.
     pub(super) registry_url: Option<String>,
+    /// See [`crate::LockedPackage::bun_git_tag`].
+    pub(super) git_tag: Option<String>,
 }
 
 impl BunEntry {
@@ -100,6 +102,7 @@ impl BunEntry {
         let mut meta = RawBunMeta::default();
         let mut integrity: Option<String> = None;
         let mut registry_url: Option<String> = None;
+        let mut git_tag: Option<String> = None;
         let mut seen_meta = false;
         for el in arr.iter().skip(1) {
             match el {
@@ -119,6 +122,7 @@ impl BunEntry {
                 serde_json::Value::String(s) if !seen_meta && !s.is_empty() => {
                     registry_url = Some(s.clone());
                 }
+                serde_json::Value::String(s) if seen_meta => git_tag = Some(s.clone()),
                 _ => {}
             }
         }
@@ -128,6 +132,7 @@ impl BunEntry {
             meta,
             integrity,
             registry_url,
+            git_tag,
         })
     }
 }

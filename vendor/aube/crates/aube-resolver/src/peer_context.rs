@@ -509,6 +509,17 @@ pub fn hoist_missing_peers(
     options: &PeerContextOptions,
     auto_install_peers: bool,
 ) -> LockfileGraph {
+    if options.lockfile_per_project {
+        let options = &PeerContextOptions {
+            lockfile_per_project: false,
+            ..*options
+        };
+        for project in split_by_importer(&graph) {
+            let project = hoist_missing_peers(project, hoisted, options, auto_install_peers);
+            graph.importers.extend(project.importers);
+        }
+        return graph;
+    }
     // Where the root's version doesn't always win, it is left out of the probes and
     // weighed in `hoistable_peers`: one out of range is what an optional peer falls
     // back to when nothing can be hoisted.
@@ -764,6 +775,21 @@ fn reachable<'g>(graph: &'g LockfileGraph, roots: &[DirectDep]) -> Vec<&'g Locke
     packages
 }
 
+/// `graph` as one graph per importer, each with the packages that importer reaches.
+/// A package's key names the peers it bound, so what the peer passes make of these
+/// goes back into one graph.
+fn split_by_importer(graph: &LockfileGraph) -> Vec<LockfileGraph> {
+    let alone = |(importer, deps): (&String, &Vec<DirectDep>)| LockfileGraph {
+        importers: BTreeMap::from([(importer.clone(), deps.clone())]),
+        packages: reachable(graph, deps)
+            .into_iter()
+            .map(|pkg| (pkg.dep_path.clone(), pkg.clone()))
+            .collect(),
+        ..Default::default()
+    };
+    graph.importers.iter().map(alone).collect()
+}
+
 /// Strip the importer entries [`hoist_auto_installed_peers`] synthesized,
 /// once the peer-context and graph-filter passes that needed them have
 /// run.
@@ -867,6 +893,10 @@ pub struct PeerContextOptions {
     pub peers_suffix_max_length: usize,
     /// Whose rules supply a peer with no provider on its package's path.
     pub hoisting: PeerHoisting,
+    /// Every project has a lockfile of its own (`sharedWorkspaceLockfile: false`), so
+    /// [`hoist_missing_peers`] and [`apply_peer_contexts`] take each importer alone.
+    /// A package finds a peer among those of its project, never in another one.
+    pub lockfile_per_project: bool,
 }
 
 impl Default for PeerContextOptions {
@@ -877,6 +907,7 @@ impl Default for PeerContextOptions {
             resolve_from_workspace_root: true,
             peers_suffix_max_length: 1000,
             hoisting: PeerHoisting::Pnpm11,
+            lockfile_per_project: false,
         }
     }
 }
@@ -901,6 +932,29 @@ pub fn apply_peer_contexts(
     canonical: LockfileGraph,
     options: &PeerContextOptions,
 ) -> Result<LockfileGraph, crate::Error> {
+    if options.lockfile_per_project {
+        // Two projects can bind different peers of one version, which shortened
+        // suffixes don't tell apart. So they are shortened once all are together.
+        let shorten = options.dedupe_peers;
+        let options = &PeerContextOptions {
+            lockfile_per_project: false,
+            dedupe_peers: false,
+            ..*options
+        };
+        let mut graph = canonical;
+        let projects = split_by_importer(&graph);
+        graph.packages.clear();
+        for project in projects {
+            let project = apply_peer_contexts(project, options)?;
+            graph.importers.extend(project.importers);
+            graph.packages.extend(project.packages);
+        }
+        return Ok(if shorten {
+            dedupe_peer_suffixes(graph)
+        } else {
+            graph
+        });
+    }
     // This pass joins `name@tail` by hand. That is the key, for a git or tarball
     // package too: the resolver and the npm, yarn and bun readers store what
     // follows the name in it. Only the pnpm reader stores a URL, and its graph
@@ -1033,8 +1087,8 @@ pub fn apply_peer_contexts(
 ///   imported lockfile stays cross-platform, so no host pruning.
 /// * A yarn v1 graph has to have its `peerDependencies` filled in first (the
 ///   format records none), or the pass has nothing to resolve.
-/// * [`PeerContextOptions::default()`] is used because import threads no
-///   settings context. Those defaults match aube's own settings defaults, so a
+/// * The options are [`PeerContextOptions::default()`]'s but for
+///   `lockfile_per_project`, because import threads no settings context. Those defaults match aube's own settings defaults, so a
 ///   project with no peer-knob overrides gets install-identical suffixes; one
 ///   that DOES override a knob (e.g. `dedupe-peers`) won't see it reflected —
 ///   a fidelity gap, never a runtime break, since a later install reads the
@@ -1044,11 +1098,15 @@ pub fn peer_pass_for_import(
     graph: LockfileGraph,
     kind: LockfileKind,
     project_dir: &std::path::Path,
+    lockfile_per_project: bool,
 ) -> Result<LockfileGraph, crate::Error> {
     if kind.records_peer_contexts() {
         return Ok(graph);
     }
-    let options = PeerContextOptions::default();
+    let options = PeerContextOptions {
+        lockfile_per_project,
+        ..Default::default()
+    };
     resolve_lockfile_peers(graph, project_dir, &options, true, |_| {})
 }
 
@@ -1219,6 +1277,7 @@ pub(crate) fn dedupe_peer_variants(graph: LockfileGraph) -> LockfileGraph {
         skipped_optional_dependencies,
         catalogs,
         bun_config_version,
+        bun_lockfile_version,
         patched_dependencies,
         patched_dependency_hashes,
         trusted_dependencies,
@@ -1269,6 +1328,7 @@ pub(crate) fn dedupe_peer_variants(graph: LockfileGraph) -> LockfileGraph {
         skipped_optional_dependencies,
         catalogs,
         bun_config_version,
+        bun_lockfile_version,
         patched_dependencies,
         patched_dependency_hashes,
         trusted_dependencies,
@@ -1466,6 +1526,7 @@ fn apply_peer_contexts_once(
         skipped_optional_dependencies: canonical.skipped_optional_dependencies,
         catalogs: canonical.catalogs,
         bun_config_version: canonical.bun_config_version,
+        bun_lockfile_version: canonical.bun_lockfile_version,
         patched_dependencies: canonical.patched_dependencies,
         patched_dependency_hashes: canonical.patched_dependency_hashes,
         trusted_dependencies: canonical.trusted_dependencies,
@@ -2302,6 +2363,7 @@ fn propagate_peer_suffixes_to_ancestors(
         skipped_optional_dependencies,
         catalogs,
         bun_config_version,
+        bun_lockfile_version,
         patched_dependencies,
         patched_dependency_hashes,
         trusted_dependencies,
@@ -2374,6 +2436,7 @@ fn propagate_peer_suffixes_to_ancestors(
         skipped_optional_dependencies,
         catalogs,
         bun_config_version,
+        bun_lockfile_version,
         patched_dependencies,
         patched_dependency_hashes,
         trusted_dependencies,
@@ -2501,6 +2564,7 @@ pub(crate) fn dedupe_peer_suffixes(graph: LockfileGraph) -> LockfileGraph {
                 force_tarball_url: pkg.force_tarball_url,
                 alias_of: pkg.alias_of,
                 yarn_checksum: pkg.yarn_checksum,
+                bun_git_tag: pkg.bun_git_tag,
                 engines: pkg.engines,
                 bin: pkg.bin,
                 declared_dependencies: pkg.declared_dependencies,
@@ -2552,6 +2616,7 @@ pub(crate) fn dedupe_peer_suffixes(graph: LockfileGraph) -> LockfileGraph {
         skipped_optional_dependencies: graph.skipped_optional_dependencies,
         catalogs: graph.catalogs,
         bun_config_version: graph.bun_config_version,
+        bun_lockfile_version: graph.bun_lockfile_version,
         patched_dependencies: graph.patched_dependencies,
         patched_dependency_hashes: graph.patched_dependency_hashes,
         trusted_dependencies: graph.trusted_dependencies,
@@ -2980,6 +3045,7 @@ fn visit_peer_context<'g>(
             force_tarball_url: pkg.force_tarball_url,
             alias_of: pkg.alias_of.clone(),
             yarn_checksum: pkg.yarn_checksum.clone(),
+            bun_git_tag: pkg.bun_git_tag.clone(),
             engines: pkg.engines.clone(),
             bin: pkg.bin.clone(),
             declared_dependencies: pkg.declared_dependencies.clone(),

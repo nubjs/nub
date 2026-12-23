@@ -630,6 +630,18 @@ fn is_gitlab_file_route(path: &str) -> bool {
     })
 }
 
+/// The group, with its subgroups, and the repository that a path on gitlab.com names.
+fn gitlab_repository(path: &str) -> Option<(&str, &str)> {
+    if path.contains("/-/")
+        || path.contains("/archive.tar.gz")
+        || path.starts_with("api/")
+        || is_gitlab_file_route(path)
+    {
+        return None;
+    }
+    path.rsplit_once('/')
+}
+
 fn strip_dot_git(path: &str) -> &str {
     path.strip_suffix(".git").unwrap_or(path)
 }
@@ -685,14 +697,7 @@ fn hosted_web_git_url(body: &str) -> Option<(String, Option<String>)> {
             (owner, repo, tree_ref)
         }
         HostedGitHost::GitLab => {
-            if path.contains("/-/")
-                || path.contains("/archive.tar.gz")
-                || path.starts_with("api/")
-                || is_gitlab_file_route(path)
-            {
-                return None;
-            }
-            let (owner, repo) = path.rsplit_once('/')?;
+            let (owner, repo) = gitlab_repository(path)?;
             (owner, repo, None)
         }
         HostedGitHost::Bitbucket => {
@@ -801,6 +806,8 @@ pub struct HostedGit {
     pub host: HostedGitHost,
     /// What an HTTPS URL logs in with, up to its `@`, or empty.
     pub login: String,
+    /// A user or an organization. On GitLab also a group with its subgroups,
+    /// as in `group/subgroup`.
     pub owner: String,
     pub repo: String,
 }
@@ -853,9 +860,13 @@ impl HostedGit {
     /// commit. Returns `None` unless `committish` is a 40-char hex
     /// SHA, since the codeload path can't be verified after extraction
     /// without `.git/` metadata. Branch / tag names round-trip through
-    /// `git ls-remote` to get pinned to a SHA first.
+    /// `git ls-remote` to get pinned to a SHA first. A repository in a GitLab
+    /// subgroup is cloned, and lockfiles record it as a clone.
     pub fn tarball_url(&self, committish: &str) -> Option<String> {
-        if committish.len() != 40 || !committish.chars().all(|c| c.is_ascii_hexdigit()) {
+        if committish.len() != 40
+            || !committish.chars().all(|c| c.is_ascii_hexdigit())
+            || self.owner.contains('/')
+        {
             return None;
         }
         let sha = committish.to_ascii_lowercase();
@@ -936,21 +947,15 @@ pub fn parse_hosted_git(url: &str) -> Option<HostedGit> {
     // SSH logs in as `git`, with a key.
     let login = if body.starts_with("http") { login } else { "" };
     let host = HostedGitHost::from_domain(host)?;
-    // Take exactly two path segments: owner and repo. Anything beyond
-    // (subgroup-style GitLab paths) doesn't have a stable HTTPS tarball
-    // form on the three providers we care about, so refuse and let the
-    // caller fall back to clone.
-    let mut segs = path.splitn(3, '/');
-    let owner = segs.next()?;
-    let repo = segs.next()?;
-    if owner.is_empty() || repo.is_empty() || segs.next().is_some() {
-        return None;
-    }
-    let repo = repo
-        .strip_suffix(".git")
-        .unwrap_or(repo)
-        .trim_end_matches('/');
-    if repo.is_empty() {
+    // Only GitLab nests groups. A deeper path elsewhere names no repository.
+    let (owner, repo) = match host {
+        HostedGitHost::GitLab => gitlab_repository(path)?,
+        HostedGitHost::GitHub | HostedGitHost::Bitbucket => path
+            .split_once('/')
+            .filter(|(_, repo)| !repo.contains('/'))?,
+    };
+    let repo = strip_dot_git(repo);
+    if owner.is_empty() || repo.is_empty() {
         return None;
     }
     Some(HostedGit {
@@ -1523,6 +1528,26 @@ mod tests {
     }
 
     #[test]
+    fn a_repository_in_a_gitlab_subgroup_is_tried_over_https_and_ssh() {
+        for stored in [
+            "https://gitlab.com/group/sub/repo.git",
+            "git+ssh://git@gitlab.com/group/sub/repo.git",
+            "git@gitlab.com:group/sub/repo.git",
+        ] {
+            assert_eq!(
+                git_remote_urls(stored),
+                [
+                    "https://gitlab.com/group/sub/repo.git",
+                    "ssh://git@gitlab.com/group/sub/repo.git"
+                ],
+                "{stored}"
+            );
+            let hosted = parse_hosted_git(stored).unwrap();
+            assert_eq!(hosted.tarball_url(&"a".repeat(40)), None, "{stored}");
+        }
+    }
+
+    #[test]
     fn hosted_web_urls_are_git_specs() {
         let git = |spec: &str| {
             let (url, committish, _) = parse_git_spec(spec).unwrap();
@@ -1863,6 +1888,7 @@ mod tests {
             "git+ssh://git@gitlab.example.com/group/sub/repo.git",
             "https://github.com/owner/repo/sub",
             "https://github.com/owner",
+            "https://gitlab.com/group/sub/repo/-/archive/v1/repo-v1.tar.gz",
         ] {
             assert!(
                 parse_hosted_git(spec).is_none(),

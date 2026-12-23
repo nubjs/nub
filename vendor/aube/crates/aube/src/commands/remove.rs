@@ -266,24 +266,28 @@ async fn remove_from_project(args: RemoveArgs, uninstall_hooks: bool) -> miette:
         // normal remove path offline only when the entire retained registry
         // graph is ready locally; otherwise let one online install repair it.
         // Starting in the right mode avoids rerunning lifecycle side effects.
+        // This graph is not all that install links when every project has a
+        // lockfile of its own.
         let store = super::open_store(&cwd)?;
-        let fully_cached = graph.packages.values().all(|pkg| {
-            pkg.local_source.as_ref().map_or_else(
-                || {
-                    store
-                        .load_index_verified(
-                            pkg.registry_name(),
-                            &pkg.version,
-                            pkg.integrity.as_deref(),
-                        )
-                        .is_some()
-                },
-                // file/link/portal/exec sources can be rematerialized from
-                // disk. Git and URL sources use their own remote caches and
-                // may need the network when those caches are cold.
-                |local| local.path().is_some(),
-            )
-        });
+        let whole = install::per_project_lockfile_root(&cwd).is_none();
+        let fully_cached = whole
+            && graph.packages.values().all(|pkg| {
+                pkg.local_source.as_ref().map_or_else(
+                    || {
+                        store
+                            .load_index_verified(
+                                pkg.registry_name(),
+                                &pkg.version,
+                                pkg.integrity.as_deref(),
+                            )
+                            .is_some()
+                    },
+                    // file/link/portal/exec sources can be rematerialized from
+                    // disk. Git and URL sources use their own remote caches and
+                    // may need the network when those caches are cold.
+                    |local| local.path().is_some(),
+                )
+            });
         opts.network_mode = if fully_cached {
             aube_registry::NetworkMode::Offline
         } else {

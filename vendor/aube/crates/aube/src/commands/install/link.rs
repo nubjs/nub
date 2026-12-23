@@ -373,9 +373,6 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
                 aube_store::index_content_fingerprint(index),
             );
         }
-        let content_hash_fn =
-            |dep_path: &str| -> Option<String> { content_hashes.get(dep_path).cloned() };
-
         // Reuse the prewarm task's `compute_graph_hashes` output when
         // the link-phase graph matches what the prewarm hashed. The
         // prewarm host-filters its graph clone with the SAME
@@ -407,6 +404,11 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
             let engine = aube_lockfile::graph_hash::engine_name(node_version);
             let allow = |pkg: &aube_lockfile::LockedPackage| {
                 super::build_may_key_engine(build_policy, pkg, default_trust_enabled)
+            };
+            let sources = crate::state::no_integrity_sources(cwd, graph_for_link);
+            let content_hash_fn = |dep_path: &str| -> Option<String> {
+                let known = content_hashes.get(dep_path);
+                known.or_else(|| sources.get(dep_path)).cloned()
             };
             aube_lockfile::graph_hash::compute_graph_hashes_full(
                 graph_for_link,

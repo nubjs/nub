@@ -496,7 +496,7 @@ fn a_runtime_pnpm_recorded_stays_until_its_project_changes_it() {
     for (file, manifest, left) in [
         (
             "app/package.json",
-            next,
+            next.clone(),
             vec![range.clone(), with_node("^NODE")],
         ),
         ("app/packages/a/package.json", without, vec![range]),
@@ -505,6 +505,45 @@ fn a_runtime_pnpm_recorded_stays_until_its_project_changes_it() {
         fixture.frozen_refuses();
         fixture.succeeds("app", &["install"]);
         assert_eq!(recorded(), left, "{file}");
+    }
+    fixture.succeeds("app", &["install", "--frozen-lockfile"]);
+
+    // pnpm records what it downloads. From pnpm 11 on, `runtimeOnFail` decides that
+    // for every entry.
+    let silent = next.replace(r#","onFail":"download""#, "");
+    let older = next.replace("pnpm@11.29.1", "pnpm@10.34.10");
+    let yaml = "packages:\n  - packages/*\n";
+    for (manifest, setting, recorded_by_pnpm) in [
+        (&next, "runtimeOnFail: ignore\n", false),
+        (&older, "runtimeOnFail: ignore\n", true),
+        (&silent, "runtimeOnFail: download\n", true),
+        (&silent, "", false),
+    ] {
+        fixture.write("app/package.json", manifest);
+        fixture.write("app/pnpm-workspace.yaml", &format!("{yaml}{setting}"));
+        if recorded_by_pnpm {
+            fixture.succeeds("app", &["install", "--frozen-lockfile"]);
+        } else {
+            fixture.frozen_refuses();
+        }
+    }
+    fixture.succeeds("app", &["install"]);
+    assert!(recorded().is_empty());
+
+    // Nub downloads any Node a project declares, so a `nub.lock` keeps every pin.
+    let fixture = Fixture::new();
+    let root = root.replace(
+        r#""packageManager":"pnpm@11.29.1""#,
+        r#""workspaces":["packages/*"]"#,
+    );
+    for (file, text) in [
+        ("package.json", root),
+        ("packages/a/package.json", with_node(project)),
+        ("dep/package.json", local_package("dep", "")),
+        ("nub.lock", lock),
+    ] {
+        let text = text.replace(r#","onFail":"download""#, "");
+        fixture.write(&format!("app/{file}"), &text);
     }
     fixture.succeeds("app", &["install", "--frozen-lockfile"]);
 }

@@ -254,12 +254,20 @@ pub(super) async fn run_lockfile_only(input: LockfileOnlyInput<'_>) -> miette::R
             );
             return Ok(());
         }
-        if lockfile_enabled
+        if let Ok((graph, _)) = parsed
+            && lockfile_enabled
             && !matches!(mode, FrozenMode::Frozen)
-            && matches!(write_kind, LockfileKind::Pnpm)
             && (shared_workspace_lockfile || !has_workspace)
         {
-            super::sync_package_manager_pin(lockfile_dir, network_mode).await;
+            super::sync_with_manifests(
+                lockfile_dir,
+                write_kind,
+                graph,
+                manifests,
+                manifest,
+                network_mode,
+            )
+            .await?;
         }
         super::control::output(
             super::InstallOutputLevel::Info,
@@ -886,7 +894,13 @@ fn select_lockfile(
                     ));
                 }
                 *local_drift_accepted =
-                    frozen_local_drift(graph, kind, &local_project, install_selection)?;
+                    frozen_local_drift(graph, kind, &local_project, install_selection)?
+                        || super::bun_project_trusts(kind, graph, manifests)
+                            && !aube_lockfile::records_trusted_dependencies(
+                                graph,
+                                lockfile_dir,
+                                manifest,
+                            );
                 // Same hard-fail for recorded config (patches,
                 // packageExtensions, the pnpmfile) — pnpm rejects this as
                 // ERR_PNPM_LOCKFILE_CONFIG_MISMATCH.
@@ -1656,6 +1670,7 @@ pub(super) fn resolve_lockfile_graph(
         ),
         peers_suffix_max_length: super::settings::resolve_peers_suffix_max_length(settings_ctx),
         hoisting: aube_util::engine_context().peer_hoisting,
+        lockfile_per_project: super::settings::resolve_lockfile_per_project(settings_ctx),
     };
     let start = std::time::Instant::now();
     let graph = aube_resolver::resolve_lockfile_peers(

@@ -19,8 +19,8 @@ inputs:
     description: "Put nub's package-manager shims first on PATH, so npm, pnpm and yarn in later steps run the version the project pins in packageManager or devEngines, provisioned on demand. Replaces pnpm/action-setup or corepack enable for a pinned project. Default: false."
     default: "false"
   nub-version:
-    description: "Version of nub to install: any semver range npm understands (0.9.0, ^0.9, latest)."
-    default: "latest"
+    description: "Nub version for the whole job: any version, range, or tag npm understands, such as 0.11.6, ^0.11, or latest. Overrides the project's pin. Default: the project's pin, an exact version in package.json's packageManager field such as nub@0.11.6, else latest. Ranges there don't count, and devEngines.packageManager isn't read."
+    default: ""
   cache:
     description: "Cache nub's store across runs, keyed on the lockfile. Set false to disable."
     default: "true"
@@ -31,8 +31,7 @@ inputs:
     description: "Prefix for the cache key, to scope or bust caches independently of the lockfile."
     default: ""
   token:
-    description: "GitHub token for rate-limit relief when resolving nub's version. Defaults to github.token on github.com."
-    default: ${{ github.server_url == 'https://github.com' && github.token || '' }}
+    description: "Accepted so that existing workflows keep working; ignored. Nub isn't looked up through GitHub's API."
 
 outputs:
   nub-version:
@@ -47,7 +46,7 @@ runs:
   steps:
     # nub on PATH and its store cached; Node is left alone (provision-node:
     # false), so whatever setup-node put on PATH stays there.
-    - uses: nubjs/setup-nub@a8eb94e57ceb2dd7ea6e17fdcdcd3452f82289d2 # v0.6.4
+    - uses: nubjs/setup-nub@87aa020050aa77053a070a6b66aad61234298d2a # v0.7.0
       id: nub
       with:
         nub-version: ${{ inputs.nub-version }}
@@ -57,7 +56,6 @@ runs:
         cache-key-prefix: ${{ inputs.cache-key-prefix }}
         working-directory: ${{ inputs.working-directory }}
         shim: ${{ inputs.shim }}
-        token: ${{ inputs.token }}
 
     - name: nub install
       shell: bash

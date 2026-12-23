@@ -2019,15 +2019,6 @@ fn resolve_update_settings(
     })
 }
 
-pub(super) fn ignored_update_dependencies(
-    cwd: &std::path::Path,
-    manifest: &aube_manifest::PackageJson,
-) -> miette::Result<BTreeSet<String>> {
-    with_update_settings_ctx(cwd, |ctx| {
-        ignored_update_dependencies_from_ctx(ctx, manifest)
-    })
-}
-
 pub(super) fn ignored_update_dependencies_from_ctx(
     ctx: &aube_settings::ResolveCtx<'_>,
     manifest: &aube_manifest::PackageJson,
@@ -2048,7 +2039,7 @@ pub(super) fn ignored_update_dependencies_from_ctx(
     ignored
 }
 
-fn with_update_settings_ctx<T>(
+pub(super) fn with_update_settings_ctx<T>(
     cwd: &std::path::Path,
     f: impl FnOnce(&aube_settings::ResolveCtx<'_>) -> T,
 ) -> miette::Result<T> {
@@ -2425,19 +2416,23 @@ async fn write_update_lockfile(
         // install then re-resolved them from scratch, bumping packages nobody
         // named (nubjs/nub#1001). Carry the other importers over as locked.
         let previous = read_workspace_lockfile(&workspace_root, manifest)?;
-        let merged = carry_over_other_importers(graph.clone(), previous, source_importer);
+        let mut graph = graph.clone();
+        install::link_projects_of_update(cwd, &mut graph)?;
+        let merged = carry_over_other_importers(graph, previous, source_importer);
         super::write_and_log_lockfile(cwd, &merged, manifest)?;
         return Ok(());
     }
 
     let root_manifest = super::load_manifest_or_default(&workspace_root)?;
     let root_graph = read_workspace_lockfile(&workspace_root, &root_manifest)?;
+    let mut graph = graph.clone();
+    install::link_projects_of_update(&workspace_root, &mut graph)?;
     merge_update_graph_into_workspace_lockfile(
         &workspace_root,
         cwd,
         &root_manifest,
         root_graph,
-        graph.clone(),
+        graph,
         source_importer,
         pnpmfile_flags,
     )
@@ -2499,11 +2494,6 @@ async fn merge_update_graph_into_workspace_lockfile(
     root_graph
         .patched_dependencies
         .extend(pkg_graph.patched_dependencies);
-    for trusted in pkg_graph.trusted_dependencies {
-        if !root_graph.trusted_dependencies.contains(&trusted) {
-            root_graph.trusted_dependencies.push(trusted);
-        }
-    }
     root_graph.extra_fields.extend(pkg_graph.extra_fields);
 
     let mut root_graph = root_graph.filter_deps(|_| true);
@@ -2906,6 +2896,15 @@ fn picker_range_basis(spec: &str, widen: bool) -> (String, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ignored_update_dependencies(
+        cwd: &std::path::Path,
+        manifest: &aube_manifest::PackageJson,
+    ) -> miette::Result<BTreeSet<String>> {
+        with_update_settings_ctx(cwd, |ctx| {
+            ignored_update_dependencies_from_ctx(ctx, manifest)
+        })
+    }
 
     #[test]
     fn picker_range_basis_widens_pins_and_strips_aliases() {
