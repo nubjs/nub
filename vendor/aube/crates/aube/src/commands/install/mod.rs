@@ -1757,7 +1757,8 @@ async fn run_inner(
             // install would use; the graph as locked comes back when anything
             // was, so the new picks are vetted as a fresh resolve's are.
             let as_locked = if kind == aube_lockfile::LockfileKind::Yarn {
-                resolve::fill_yarn_classic_holes(&mut graph, &manifest, || {
+                let holes = graph.edges_without_entry();
+                resolve::fill_missing_entries(&mut graph, kind, holes, &manifest, || {
                     Ok(configure_resolver(
                         aube_resolver::Resolver::new(std::sync::Arc::new(
                             make_client(&cwd).with_network_mode(opts.network_mode),

@@ -20,9 +20,10 @@ mod read;
 mod source;
 mod write;
 
+use layout::{LinkedFolders, build_linked_hoist_tree, is_folder};
 pub(crate) use layout::{
-    build_hoist_tree, build_hoist_tree_reserving, canonical_key_from_dep_path, child_canonical_key,
-    dep_path_tail, dep_value_as_version, segments_to_install_path,
+    build_hoist_tree, canonical_child, canonical_key_from_dep_path, check_edges, dep_path_tail,
+    dep_value_as_version, segments_to_install_path,
 };
 pub(crate) use read::parse_str;
 pub use read::{parse, unlinked_members};

@@ -53,6 +53,7 @@ mod classic;
 
 use crate::{Error, LockfileGraph};
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 pub(crate) use berry::render_berry;
@@ -146,6 +147,25 @@ pub(super) fn discover_workspace_members(
         .iter()
         .map(|dir| aube_workspace::relative_key(dir, project_dir));
     keys.filter(|key| !key.is_empty()).collect()
+}
+
+/// The packages a `yarn.lock` has entries for: one for a registry version, whatever
+/// its peers, and one for each source.
+fn canonical_packages<'g>(
+    path: &Path,
+    graph: &'g LockfileGraph,
+    kind: crate::LockfileKind,
+) -> Result<BTreeMap<String, &'g crate::LockedPackage>, Error> {
+    let mut canonical = BTreeMap::new();
+    for (dep_path, pkg) in &graph.packages {
+        let key = match pkg.local_source {
+            Some(_) => crate::npm::canonical_key_from_dep_path(dep_path),
+            None => pkg.spec_key(),
+        };
+        canonical.entry(key).or_insert(pkg);
+    }
+    crate::npm::check_edges(path, graph, kind, &canonical)?;
+    Ok(canonical)
 }
 
 /// The range `yarn.lock` lists for one that the manifest in `dir` declares, by the

@@ -61,6 +61,12 @@
       "exit_code": 15
     },
     {
+      "name": "ERR_AUBE_LOCKFILE_MISSING_DEPENDENCY",
+      "category": "Lockfile",
+      "description": "A lockfile was not written: a package in it depends on one that the resolved graph does not hold.",
+      "exit_code": 94
+    },
+    {
       "name": "ERR_AUBE_UNSUPPORTED_PNPM_LOCKFILE_VERSION",
       "category": "Lockfile",
       "description": "A pnpm lockfile aube cannot read: a `lockfileVersion` older than 9 (the pnpm 8.x and earlier formats), a malformed version, or a v9 header over a pre-v9 body.",

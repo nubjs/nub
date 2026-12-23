@@ -60,15 +60,24 @@ pub(crate) fn render(
             .entry(crate::npm::canonical_key_from_dep_path(&pkg.dep_path))
             .or_insert(pkg);
     }
+    // What an edge can lead to: a link has an entry too, written apart.
+    let mut entries = canonical.clone();
+    for pkg in graph.packages.values() {
+        if matches!(pkg.local_source, Some(LocalSource::Link(_))) {
+            entries.entry(pkg.dep_path.clone()).or_insert(pkg);
+        }
+    }
+    crate::npm::check_edges(path, graph, crate::LockfileKind::Bun, &entries)?;
 
     let project_dir = path.parent().unwrap_or_else(|| Path::new("."));
     let workspace_manifests = projects::read_manifests(graph, project_dir);
     let (projects, all_roots) = Projects::new(graph, manifest, &workspace_manifests);
     for (key, project) in projects.nodes() {
         canonical.insert(key.clone(), project);
+        entries.insert(key.clone(), project);
     }
     let tree = crate::npm::build_hoist_tree(&canonical, &all_roots, None);
-    let cloned_over_ssh = cloned_over_ssh(graph);
+    let cloned_over_ssh = cloned_over_ssh(graph, &canonical);
 
     // Build the `workspaces[path]` object for each importer.
     //
@@ -182,17 +191,14 @@ pub(crate) fn render(
         let mut deps_obj = serde_json::Map::new();
         let mut opt_deps_obj = serde_json::Map::new();
         for (dep_name, dep_value) in &pkg.dependencies {
-            let key = crate::npm::child_canonical_key(dep_name, dep_value);
-            if !canonical.contains_key(&key) || pkg.is_peer_edge(dep_name) {
+            if pkg.is_peer_edge(dep_name) {
                 continue;
             }
-            let rendered = pkg
-                .declared_dependencies
-                .get(dep_name)
-                .cloned()
-                .unwrap_or_else(|| {
-                    crate::npm::dep_value_as_version(dep_name, dep_value).to_string()
-                });
+            let Some(key) = crate::npm::canonical_child(&entries, dep_name, dep_value) else {
+                continue;
+            };
+            let declared = pkg.declared_dependencies.get(dep_name).cloned();
+            let rendered = declared.unwrap_or_else(|| entries[&key].exact_range());
             if pkg.optional_dependencies.contains_key(dep_name) {
                 opt_deps_obj.insert(dep_name.clone(), Value::String(rendered));
             } else {
@@ -450,16 +456,7 @@ pub(crate) fn render(
     // integrity — bun's parser keys off element type, not position.
     //
     // Workspace deps may reference *other* workspace packages
-    // (`app` → `lib` via `workspace:*`). Those targets aren't in
-    // `canonical` (which excludes `LocalSource::Link`), so build a
-    // separate set of workspace dep_paths and accept either when
-    // checking whether a dep target is reachable.
-    let workspace_dep_paths: BTreeSet<String> = graph
-        .packages
-        .values()
-        .filter(|p| matches!(p.local_source, Some(LocalSource::Link(_))))
-        .map(|p| p.dep_path.clone())
-        .collect();
+    // (`app` → `lib` via `workspace:*`).
     let mut emitted_workspace_keys: BTreeSet<String> = BTreeSet::new();
     for pkg in graph.packages.values() {
         let Some(link @ LocalSource::Link(rel_path)) = pkg.local_source.as_ref() else {
@@ -499,10 +496,7 @@ pub(crate) fn render(
         let mut deps_obj = serde_json::Map::new();
         let mut opt_deps_obj = serde_json::Map::new();
         for (dep_name, dep_value) in &pkg.dependencies {
-            let canonical_key = crate::npm::child_canonical_key(dep_name, dep_value);
-            if !canonical.contains_key(&canonical_key)
-                && !workspace_dep_paths.contains(&canonical_key)
-            {
+            if crate::npm::canonical_child(&entries, dep_name, dep_value).is_none() {
                 continue;
             }
             let rendered = pkg
@@ -678,14 +672,17 @@ pub(crate) fn keep_github_entries(graph: &mut LockfileGraph, prior: &LockfileGra
 /// asks for them by one, or by GitLab's or Bitbucket's shorthand. bun tries HTTPS
 /// first for such an address, but never SSH for an HTTPS one, so a private
 /// repository would be out of reach.
-fn cloned_over_ssh(graph: &LockfileGraph) -> BTreeSet<String> {
+fn cloned_over_ssh(
+    graph: &LockfileGraph,
+    canonical: &BTreeMap<String, &LockedPackage>,
+) -> BTreeSet<String> {
     let direct = graph.importers.values().flatten().filter_map(|dep| {
         let key = crate::npm::canonical_key_from_dep_path(&dep.dep_path);
         Some((key, dep.specifier.as_ref()?))
     });
     let transitive = graph.packages.values().flat_map(|pkg| {
         pkg.dependencies.iter().filter_map(|(name, value)| {
-            let key = crate::npm::child_canonical_key(name, value);
+            let key = crate::npm::canonical_child(canonical, name, value)?;
             Some((key, pkg.declared_dependencies.get(name)?))
         })
     });

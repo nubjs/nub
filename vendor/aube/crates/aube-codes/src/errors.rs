@@ -22,6 +22,7 @@ pub const ERR_AUBE_OUTDATED_LOCKFILE: &str = "ERR_AUBE_OUTDATED_LOCKFILE";
 pub const ERR_AUBE_LOCKFILE_AMBIGUOUS: &str = "ERR_AUBE_LOCKFILE_AMBIGUOUS";
 pub const ERR_AUBE_LOCKFILE_CONFIG_MISMATCH: &str = "ERR_AUBE_LOCKFILE_CONFIG_MISMATCH";
 pub const ERR_AUBE_UNSUPPORTED_NAMED_REGISTRY: &str = "ERR_AUBE_UNSUPPORTED_NAMED_REGISTRY";
+#[rustfmt::skip] pub const ERR_AUBE_LOCKFILE_MISSING_DEPENDENCY: &str = "ERR_AUBE_LOCKFILE_MISSING_DEPENDENCY";
 #[rustfmt::skip] pub const ERR_AUBE_UNSUPPORTED_PNPM_LOCKFILE_VERSION: &str = "ERR_AUBE_UNSUPPORTED_PNPM_LOCKFILE_VERSION";
 
 // ── resolver ─────────────────────────────────────────────────────────
@@ -238,6 +239,12 @@ pub const ALL: &[CodeMeta] = &[
         category: category::LOCKFILE,
         description: "A pnpm lockfile contains registry-qualified package identities that aube cannot safely resolve yet.",
         exit_code: Some(15),
+    },
+    CodeMeta {
+        name: ERR_AUBE_LOCKFILE_MISSING_DEPENDENCY,
+        category: category::LOCKFILE,
+        description: "A lockfile was not written: a package in it depends on one that the resolved graph does not hold.",
+        exit_code: Some(94),
     },
     CodeMeta {
         name: ERR_AUBE_UNSUPPORTED_PNPM_LOCKFILE_VERSION,

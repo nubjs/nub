@@ -1331,20 +1331,17 @@ pub fn write_berry(
     graph: &LockfileGraph,
     manifest: &aube_manifest::PackageJson,
 ) -> Result<(), Error> {
-    let text = render_berry(graph, manifest)?;
+    let text = render_berry(path, graph, manifest)?;
     crate::atomic_write_lockfile(path, text.as_bytes(), crate::LockfileKind::YarnBerry)
 }
 
 /// The text [`write_berry`] puts in the file.
 pub(crate) fn render_berry(
+    path: &Path,
     graph: &LockfileGraph,
     manifest: &aube_manifest::PackageJson,
 ) -> Result<String, Error> {
-    // Collapse peer-context variants to one entry per canonical
-    // `(name, version)` — same as the classic writer. The canonical
-    // key is `name@version`; we need it to look up a package's extra
-    // specifiers in the same map.
-    let canonical = crate::build_canonical_map(graph);
+    let canonical = super::canonical_packages(path, graph, crate::LockfileKind::YarnBerry)?;
 
     // Berry's `patch:` protocol keys resolutions by the concrete
     // `name@version`, but the declared patch keys may be ranges / `*` /
@@ -1419,10 +1416,11 @@ pub(crate) fn render_berry(
             let Some(resolved_value) = pkg.dependencies.get(dep_name) else {
                 continue;
             };
-            let target = block_key(crate::npm::child_canonical_key(dep_name, resolved_value));
-            let Some(target_pkg) = canonical.get(&target) else {
+            let target = crate::npm::canonical_child(&canonical, dep_name, resolved_value);
+            let Some(target) = target.map(block_key) else {
                 continue;
             };
+            let target_pkg = canonical[&target];
             let manifest_spec = format_berry_spec(dep_name, range);
             if patch_spec_matches(&manifest_spec, target_pkg, &resolved_patched) {
                 patch_specs.insert(target.clone(), manifest_spec.clone());
@@ -1625,8 +1623,7 @@ fn write_berry_dep_map(
     let resolved: Vec<(&str, String)> = deps
         .iter()
         .filter_map(|(n, v)| {
-            let key = crate::npm::child_canonical_key(n, v);
-            let target = canonical.get(&key)?;
+            let target = canonical[&crate::npm::canonical_child(canonical, n, v)?];
             let spec_body = match &target.local_source {
                 None => {
                     let body = declared.get(n).cloned().unwrap_or_else(|| {
@@ -1700,7 +1697,7 @@ fn write_berry_optional_meta(
 ) {
     let names: Vec<&str> = optional
         .iter()
-        .filter(|(n, v)| canonical.contains_key(&crate::npm::child_canonical_key(n, v)))
+        .filter(|(n, v)| crate::npm::canonical_child(canonical, n, v).is_some())
         .map(|(n, _)| n.as_str())
         .collect();
     if names.is_empty() {

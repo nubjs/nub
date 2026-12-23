@@ -52,6 +52,46 @@ const LOCKFILES: &[(&str, &str)] = &[
     ("package-lock.json", "npm"),
 ];
 
+/// What a switch can write at a project's root, as it was before. The declaration comes
+/// first there, because the lockfile is converted by the rules of the new package manager,
+/// so a conversion that fails has to take it back.
+pub(crate) struct FilesBefore(Vec<(PathBuf, Option<Vec<u8>>)>);
+
+impl FilesBefore {
+    pub(crate) fn read(root: &Path) -> Self {
+        let config = [
+            "package.json",
+            "pnpm-workspace.yaml",
+            ".yarnrc.yml",
+            ".npmrc",
+        ];
+        let lockfiles = LOCKFILES.iter().map(|&(name, _)| name);
+        let paths = config.into_iter().chain(lockfiles).map(|it| root.join(it));
+        Self(
+            paths
+                .map(|path| (path.clone(), std::fs::read(&path).ok()))
+                .collect(),
+        )
+    }
+
+    /// Whether anything had changed.
+    pub(crate) fn put_back(self) -> Result<bool> {
+        let mut changed = false;
+        for (path, before) in self.0 {
+            if std::fs::read(&path).ok() == before {
+                continue;
+            }
+            changed = true;
+            match before {
+                Some(content) => std::fs::write(&path, content),
+                None => std::fs::remove_file(&path),
+            }
+            .with_context(|| format!("restoring {}", path.display()))?;
+        }
+        Ok(changed)
+    }
+}
+
 /// The primary on-disk filename for a target PM — what a conversion writes
 /// and what the summary names for the fresh case.
 fn lockfile_name(target: &str) -> &'static str {

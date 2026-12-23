@@ -978,10 +978,11 @@ impl LockedPackage {
 
     /// The range that asks for this very package under [`Self::name`]. An alias names its
     /// package, since a tool would look the version up under the alias. A repository says
-    /// it is one, since yarn v1 takes an address without `.git` for an archive.
+    /// it is one: yarn v1 takes an address without `.git` for an archive, and npm a
+    /// `file:` one for a folder and an `ssh:` one for nothing it knows.
     pub fn exact_range(&self) -> String {
         match (&self.local_source, &self.alias_of) {
-            (Some(source @ LocalSource::Git(git)), _) if git.url.starts_with("http") => {
+            (Some(source @ LocalSource::Git(git)), _) if !git.url.starts_with("git") => {
                 format!("git+{}", source.specifier())
             }
             (Some(source), _) => source.specifier(),
