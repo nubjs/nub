@@ -98,7 +98,7 @@ Every dispatch prompt must carry the **doctrine below verbatim** (agents inherit
 
 ### 4. Resolve list 2 (the compiler), iterating to clean
 
-**The compiler and the test suite both run on the builder**, never on the dev Mac: this is freshly merged, not-yet-reviewed upstream code, and its registry tests install packages. Copy the venue into your worktree's `vendor/aube` with step 5's `rsync`, then send the worktree with `nub scripts/remote-build.ts --job adhoc --script <file> --detach`. Fix in the venue, copy again, and repeat until it exits 0. The script keeps a sandboxed HOME, because registry/config tests read `~/.npmrc`:
+**The compiler and the test suite both run on the builder**, never on the dev Mac: this is freshly merged, not-yet-reviewed upstream code, and its registry tests install packages. Copy the venue into your worktree's `vendor/aube` with step 5's `rsync`, then send the worktree with `nub scripts/remote-build.ts --job adhoc --no-build --script <file> --detach`. `--no-build` matters: nub itself usually stops compiling until step 6, and a job that builds it first would never reach the script. Fix in the venue, copy again, and repeat until it exits 0. The script keeps a sandboxed HOME, because registry/config tests read `~/.npmrc`:
 
 ```sh
 # body of the adhoc script (runs at the synced repo root)

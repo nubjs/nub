@@ -22,7 +22,7 @@ git config core.hooksPath .githooks
 nub install --frozen-lockfile --node-linker hoisted
 ```
 
-The hooks in `.githooks/` remove agent co-author trailers from commit messages and run checks before each push, including the full site build when `site/` changed.
+The hooks in `.githooks/` remove agent co-author trailers from commit messages and run quick checks before each push. They don't build or test anything.
 
 ## Building
 
