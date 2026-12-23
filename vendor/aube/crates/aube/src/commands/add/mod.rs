@@ -236,7 +236,8 @@ pub(crate) async fn add_to_project_with_overrides(
             install::run_with_project_lock(install_options, &lock).await
         }
     };
-    if let Err(error) = operation_result {
+    let mut ignored_builds = None;
+    if let Err(error) = install::defer_ignored_builds(operation_result, &mut ignored_builds) {
         let cancelled = error
             .code()
             .is_some_and(|code| code.to_string() == aube_codes::errors::ERR_AUBE_INSTALL_CANCELLED);
@@ -250,7 +251,7 @@ pub(crate) async fn add_to_project_with_overrides(
         rollback::warn_restore_failures(&restored.errors);
         return Err(error);
     }
-    Ok(())
+    ignored_builds.map_or(Ok(()), Err)
 }
 
 #[derive(Debug, Clone, usage_rs::Args)]
@@ -789,6 +790,11 @@ pub async fn run(
     }
     .await;
 
+    // An unapproved build is reported last and what was added stays, as in pnpm:
+    // `approve-builds` goes on from there.
+    let mut ignored_builds = None;
+    let pipeline_result = install::defer_ignored_builds(pipeline_result, &mut ignored_builds);
+
     // Order matters: surface the pipeline error first when present —
     // it's the root cause and the restore errors are downstream
     // fallout. With no pipeline error, surface the first restore
@@ -808,9 +814,8 @@ pub async fn run(
         if let Some(first) = restored.errors.into_iter().next() {
             return Err(first);
         }
-        return Ok(());
     }
-    pipeline_result
+    ignored_builds.map_or(Ok(()), Err)
 }
 
 /// `None` leaves `dangerouslyAllowAllBuilds` to its setting.

@@ -104,6 +104,8 @@ pub(super) async fn run(
         Ok(())
     }
     .await;
+    let mut ignored_builds = None;
+    let result = super::install::defer_ignored_builds(result, &mut ignored_builds);
 
     let restore_errors = if args.no_save || result.is_err() {
         let restored = snapshot.restore();
@@ -127,5 +129,5 @@ pub(super) async fn run(
     if let Some(first) = restore_errors.into_iter().next() {
         return Err(first);
     }
-    Ok(())
+    ignored_builds.map_or(Ok(()), Err)
 }
