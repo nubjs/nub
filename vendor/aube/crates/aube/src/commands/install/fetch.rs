@@ -26,14 +26,21 @@ use std::collections::{BTreeMap, HashMap};
 /// registry client classified the failure as a network deny — the one case
 /// where the remedy is environmental and "check auth" would mislead an agent.
 pub(crate) fn fetch_failure(e: &aube_registry::Error, message: String) -> miette::Report {
+    let report = coded(e, message);
     match e {
-        aube_registry::Error::NetworkDenied(_) => {
-            miette!(
-                help = aube_util::agent_sandbox::network_denied_help(),
-                "{message}"
-            )
-        }
-        _ => miette!("{message}"),
+        aube_registry::Error::NetworkDenied(_) => report
+            .with_help(aube_util::agent_sandbox::network_denied_help())
+            .into(),
+        _ => report.into(),
+    }
+}
+
+/// `message` with the code of `error`, which decides the exit status.
+fn coded(error: &dyn miette::Diagnostic, message: String) -> miette::MietteDiagnostic {
+    let report = miette::MietteDiagnostic::new(message);
+    match error.code() {
+        Some(code) => report.with_code(code.to_string()),
+        None => report,
     }
 }
 
@@ -291,12 +298,12 @@ pub(super) async fn import_local_source(
                 .await
                 .map_err(|e| miette!("git clone task panicked: {e}{chain}"))?
                 .map_err(|e| {
-                    let message = format!("failed to clone {spec}: {e}{chain}");
+                    let report = coded(&e, format!("failed to clone {spec}: {e}{chain}"));
                     match e {
                         aube_store::Error::GitCommitMissing { .. } => {
-                            miette!(help = lost_commit_help(pkg_name), "{message}")
+                            report.with_help(lost_commit_help(pkg_name))
                         }
-                        _ => miette!("{message}"),
+                        _ => report,
                     }
                 })?;
                 dir
@@ -502,7 +509,11 @@ async fn fetch_remote_tarball(
                 if t.as_hosted_git_source().is_some()
                     && http.status().is_some_and(|status| status == 404) =>
             {
-                miette!(help = lost_commit_help(pkg_name), "{message}")
+                miette!(
+                    code = aube_codes::errors::ERR_AUBE_GIT_ERROR,
+                    help = lost_commit_help(pkg_name),
+                    "{message}"
+                )
             }
             _ => fetch_failure(&e, message),
         }

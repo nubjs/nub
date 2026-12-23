@@ -212,6 +212,9 @@ pub enum Env {
     /// pnpm 11: an unset `${VAR}` reads as empty, and `${VAR-default}` and
     /// `${VAR:-default}` (also when `VAR` is empty) supply a value.
     Pnpm11,
+    /// The user's `config.yaml` of pnpm 11: as [`Env::Pnpm11`], but an unset `${VAR}`
+    /// without a default is an error there, and stays as written here.
+    Pnpm11Yaml,
 }
 
 /// Replace each `${VAR}` in `text` with `lookup(VAR)`. A placeholder after an
@@ -256,7 +259,7 @@ fn resolve(
     }
     match env {
         Env::Npm => lookup(name),
-        Env::Pnpm11 => {
+        Env::Pnpm11 | Env::Pnpm11Yaml => {
             if let Some((var, fallback)) = name.split_once('-') {
                 let (var, on_empty) = match var.strip_suffix(':') {
                     Some(var) => (var, true),
@@ -269,7 +272,7 @@ fn resolve(
                     });
                 }
             }
-            Some(lookup(name).unwrap_or_default())
+            lookup(name).or_else(|| (env == Env::Pnpm11).then(String::new))
         }
     }
 }
@@ -397,5 +400,8 @@ mod tests {
         assert_eq!(pnpm11("${NOPE-d} ${NOPE:-d}"), "d d");
         assert_eq!(pnpm11("${EMPTY-d}|${EMPTY:-d}"), "|d");
         assert_eq!(pnpm11("${SET:-d}"), "v");
+        let yaml = |text: &str| expand(text, Env::Pnpm11Yaml, lookup);
+        assert_eq!(yaml("${SET} ${NOPE-d} ${EMPTY:-d} ${NOPE?}"), "v d d ");
+        assert_eq!(yaml("${NOPE}${EMPTY}"), "${NOPE}");
     }
 }

@@ -10664,24 +10664,10 @@ async fn optional_dep_with_both_fetches_in_flight() {
     server.abort();
 }
 
-/// A client for a registry nothing listens on. An optional edge whose exact
-/// version the cache lacks is fetched before it is skipped, and with the
-/// default retries each refused request sits through about 70 seconds of
-/// backoff, so the client makes one attempt.
-fn unreachable_registry() -> Arc<aube_registry::client::RegistryClient> {
-    use aube_registry::config::{FetchPolicy, NpmConfig, normalize_registry_url_pub};
-    Arc::new(
-        aube_registry::client::RegistryClient::from_config_with_policy(
-            NpmConfig {
-                registry: normalize_registry_url_pub("http://127.0.0.1:1/"),
-                ..Default::default()
-            },
-            FetchPolicy {
-                retries: 0,
-                ..Default::default()
-            },
-        ),
-    )
+/// With a client that asks no registry, what the cache lacks doesn't exist.
+fn no_registry() -> Arc<aube_registry::client::RegistryClient> {
+    let client = aube_registry::client::RegistryClient::new("http://127.0.0.1:1/");
+    Arc::new(client.with_network_mode(aube_registry::NetworkMode::Offline))
 }
 
 /// A registry that carries the package but not the requested version —
@@ -10693,7 +10679,7 @@ fn unreachable_registry() -> Arc<aube_registry::client::RegistryClient> {
 /// the platform filter was about to drop it.
 #[tokio::test]
 async fn optional_dep_with_no_matching_version_is_skipped() {
-    let client = unreachable_registry();
+    let client = no_registry();
     let mut resolver = Resolver::new(client);
     resolver.cache.insert(
         "p-map".to_string(),
@@ -10728,7 +10714,7 @@ async fn optional_dep_with_no_matching_version_is_skipped() {
 /// parsed, so this pins the resolver's own rule, not just the parser's.
 #[tokio::test]
 async fn transitive_dep_listed_in_both_maps_is_optional() {
-    let client = unreachable_registry();
+    let client = no_registry();
     let mut resolver = Resolver::new(client);
     let mut parent = make_packument("tsc-like", &["1.0.0"], "1.0.0");
     let meta = parent.versions.get_mut("1.0.0").unwrap();
@@ -10774,7 +10760,7 @@ async fn transitive_dep_listed_in_both_maps_is_optional() {
 /// `getWantedDependencies` makes it.
 #[tokio::test]
 async fn root_dep_listed_in_both_maps_is_optional() {
-    let client = unreachable_registry();
+    let client = no_registry();
     let mut resolver = Resolver::new(client);
     resolver.cache.insert(
         "native-binding".to_string(),
@@ -10827,7 +10813,7 @@ fn no_match_for_a_prerelease_range_lists_prereleases() {
 /// matches nothing is still a hard failure.
 #[tokio::test]
 async fn required_dep_with_no_matching_version_still_fails() {
-    let client = unreachable_registry();
+    let client = no_registry();
     let mut resolver = Resolver::new(client);
     resolver.cache.insert(
         "native-binding".to_string(),
@@ -11111,43 +11097,99 @@ async fn primer_sparse_pick_refetches_when_a_dropped_version_outranks_it() {
     server.abort();
 }
 
-/// `--prefer-offline` takes the cache at any age, but what it lacks can be newer than it.
-#[tokio::test]
-async fn prefer_offline_asks_the_registry_for_a_version_the_cache_lacks() {
-    let newer = ["foo", "maybe"].map(|name| make_packument(name, &["1.0.0", "2.0.0"], "2.0.0"));
-    let (registry, requests, server) = serve(&newer).await;
+/// Resolves `foo` and the optional `maybe` at `^2.0.0`, and `bar` at `^1.0.0`, over a cache
+/// that has 1.0.0 of each. Returns the paths that the registry was asked for too.
+async fn resolve_over_old_metadata(
+    mode: aube_registry::NetworkMode,
+    fetched_at: Option<u64>,
+    on_registry: &[aube_registry::Packument],
+    names: &[&str],
+) -> (Result<LockfileGraph, Error>, Vec<String>) {
+    let (registry, requests, server) = serve(on_registry).await;
     let cache = tempfile::tempdir().unwrap();
-    let client = aube_registry::client::RegistryClient::new(&registry)
-        .with_network_mode(aube_registry::NetworkMode::PreferOffline);
+    let client = aube_registry::client::RegistryClient::new(&registry).with_network_mode(mode);
     let mut manifest = PackageJson::default();
-    for (name, range) in [("foo", "^2.0.0"), ("maybe", "^2.0.0"), ("bar", "^1.0.0")] {
+    for name in names {
         let packument = make_packument(name, &["1.0.0"], "1.0.0");
         client.seed_full_packument_cache(name, cache.path(), &packument, None, None, true);
-        let origin = std::fs::read_dir(cache.path()).unwrap().next().unwrap();
-        let file = origin.unwrap().path().join(format!("{name}.json"));
-        let mut entry: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-        entry["fetched_at"] = 1.into();
-        std::fs::write(&file, entry.to_string()).unwrap();
-        let section = match name {
-            "maybe" => &mut manifest.optional_dependencies,
-            _ => &mut manifest.dependencies,
+        if let Some(fetched_at) = fetched_at {
+            let origin = std::fs::read_dir(cache.path()).unwrap().next().unwrap();
+            let file = origin.unwrap().path().join(format!("{name}.json"));
+            let mut entry: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            entry["fetched_at"] = fetched_at.into();
+            std::fs::write(&file, entry.to_string()).unwrap();
+        }
+        let (section, range) = match *name {
+            "maybe" => (&mut manifest.optional_dependencies, "^2.0.0"),
+            "bar" => (&mut manifest.dependencies, "^1.0.0"),
+            _ => (&mut manifest.dependencies, "^2.0.0"),
         };
         section.insert(name.to_string(), range.to_string());
     }
-
     let graph = Resolver::new(Arc::new(client))
         .with_packument_full_cache(cache.path().to_path_buf())
         .resolve(&manifest, None)
-        .await
-        .unwrap();
-    assert_eq!(
-        graph.packages.keys().collect::<Vec<_>>(),
-        ["bar@1.0.0", "foo@2.0.0", "maybe@2.0.0"]
-    );
-    requests.lock().unwrap().sort();
-    assert_eq!(*requests.lock().unwrap(), ["/foo", "/maybe"]);
+        .await;
     server.abort();
+    let mut requests = requests.lock().unwrap().clone();
+    requests.sort();
+    (graph, requests)
+}
+
+/// A version that the cache lacks can be newer than it, however fresh it is.
+#[tokio::test]
+async fn the_registry_is_asked_once_for_a_version_the_cache_lacks() {
+    use aube_registry::NetworkMode::{Offline, Online, PreferOffline};
+    let names = ["foo", "maybe", "bar"];
+    let newer = ["foo", "maybe"].map(|name| make_packument(name, &["1.0.0", "2.0.0"], "2.0.0"));
+    for (mode, fetched_at) in [
+        (PreferOffline, Some(1)),
+        (PreferOffline, None),
+        (Online, None),
+    ] {
+        let (graph, requests) = resolve_over_old_metadata(mode, fetched_at, &newer, &names).await;
+        assert_eq!(
+            graph.unwrap().packages.keys().collect::<Vec<_>>(),
+            ["bar@1.0.0", "foo@2.0.0", "maybe@2.0.0"],
+            "{mode:?}, fetched at {fetched_at:?}"
+        );
+        assert_eq!(
+            requests,
+            ["/foo", "/maybe"],
+            "{mode:?}, fetched at {fetched_at:?}"
+        );
+    }
+
+    let same = [make_packument("foo", &["1.0.0"], "1.0.0")];
+    let (graph, requests) = resolve_over_old_metadata(Online, None, &same, &["foo"]).await;
+    assert!(matches!(graph, Err(Error::NoMatch(_))), "{graph:?}");
+    assert_eq!(requests, ["/foo"]);
+    let (graph, requests) = resolve_over_old_metadata(Online, Some(1), &same, &["foo"]).await;
+    assert!(matches!(graph, Err(Error::NoMatch(_))), "{graph:?}");
+    assert_eq!(
+        requests,
+        ["/foo"],
+        "the first answer came from the registry"
+    );
+    let (graph, requests) = resolve_over_old_metadata(Offline, None, &newer, &["foo"]).await;
+    assert!(matches!(graph, Err(Error::NoMatch(_))), "{graph:?}");
+    assert!(requests.is_empty(), "{requests:?}");
+}
+
+/// The registry gave no answer, so nobody knows that the version doesn't exist.
+#[tokio::test]
+async fn a_failed_request_for_a_version_is_not_reported_as_a_missing_version() {
+    use aube_registry::NetworkMode::Online;
+    let (graph, _) = resolve_over_old_metadata(Online, None, &[], &["maybe"]).await;
+    let graph = graph.unwrap();
+    assert!(graph.packages.is_empty(), "{:?}", graph.packages);
+    assert!(
+        graph.skipped_optional_dependencies.is_empty(),
+        "a skip is for a known miss"
+    );
+    let (graph, _) = resolve_over_old_metadata(Online, None, &[], &["foo"]).await;
+    assert!(matches!(graph, Err(Error::Registry(..))), "{graph:?}");
 }
 
 // npm gives the root a link to each workspace member, which no declaration of

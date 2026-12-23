@@ -8,6 +8,7 @@
 
 use assert_cmd::Command;
 use predicates::boolean::PredicateBooleanExt;
+use serde_json::json;
 use std::fs;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use tempfile::TempDir;
@@ -1900,7 +1901,7 @@ fn a_rebuild_of_a_package_that_builds_by_default_follows_the_last_install() {
         )],
         &[],
     );
-    let (registry, _) = serve_flaky_registry("esbuild", tarball, Default::default());
+    let (registry, _) = serve_flaky_registry("esbuild", json!({}), tarball, Default::default());
     // Without the age gate nothing builds by default.
     let settings = format!("registry={registry}\ndefaultTrust=true\nminimumReleaseAge=0\n");
     let project = |name: &str, manifest: &str| {
@@ -2357,12 +2358,13 @@ fn member_licenses_read_a_linked_sibling_under_per_project_lockfiles() {
 }
 
 /// Serve a registry of one package, `name`, on loopback: its packument on any
-/// path but its tarball's. While `cut` is set, the next tarball response
-/// promises the whole body and closes the connection halfway through it, as a
-/// dropped download does. Returns the registry URL and the path of every
-/// tarball request.
+/// path but its tarball's, with one version that has `dependencies`. While
+/// `cut` is set, the next tarball response promises the whole body and closes
+/// the connection halfway through it, as a dropped download does. Returns the
+/// registry URL and the path of every tarball request.
 fn serve_flaky_registry(
     name: &str,
+    dependencies: serde_json::Value,
     tarball: Vec<u8>,
     cut: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> (String, std::sync::Arc<Mutex<Vec<String>>>) {
@@ -2386,6 +2388,7 @@ fn serve_flaky_registry(
             "1.0.0": {
                 "name": name,
                 "version": "1.0.0",
+                "dependencies": dependencies,
                 "dist": {
                     "tarball": format!("{url}{name}/-/{name}-1.0.0.tgz"),
                     "integrity": integrity,
@@ -2454,7 +2457,7 @@ fn a_tarball_download_cut_off_mid_body_is_retried() {
         &[],
     );
     let cut = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let (registry, requests) = serve_flaky_registry("flaky", tarball, cut.clone());
+    let (registry, requests) = serve_flaky_registry("flaky", json!({}), tarball, cut.clone());
     sbx.write_manifest(
         r#"{ "name": "consumer", "version": "0.0.0", "dependencies": { "flaky": "1.0.0" } }"#,
     );
@@ -3068,8 +3071,11 @@ fn a_git_dependency_keeps_its_commit_until_an_update() {
         let locked = locked.unwrap();
         let npm = lockfile == "package-lock.json";
         let extra = r#", "extra": "file:./extra""#;
+        let elsewhere =
+            r#", "extra": "file:./extra" }, "overrides": { "other>tool": "1.0.0", "a": "1.0.0""#;
         for (branch, more, args, expected) in [
             (&*main, extra, &["install"][..], ["1", "1"]),
+            (&main, elsewhere, &["install"], ["1", "1"]),
             (&main, "", &["add", "./extra"], ["1", "1"]),
             (&main, "", &["update", "tool"], ["2", "1"]),
             // npm keeps what an updated git package brings.
@@ -3106,9 +3112,9 @@ fn a_git_dependency_keeps_its_commit_until_an_update() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// A force-push can take the commit a lockfile holds out of the repository. A frozen
-/// install says so and how to go on, and one that may write the lockfile goes on by
-/// itself, with a warning.
+/// A force-push can take the commit a lockfile holds out of the repository. An install
+/// from the lockfile says so and how to go on, and one that resolves goes on by itself,
+/// with a warning. The dependency is the project's own and one of a registry package.
 #[test]
 fn a_locked_commit_that_is_gone_is_replaced_with_a_word() {
     let _guard = e2e_lock();
@@ -3119,9 +3125,16 @@ fn a_locked_commit_that_is_gone_is_replaced_with_a_word() {
     };
     let tool = repo("1.0.0");
     let gone = git_in(&sbx, "tool", &["rev-parse", "HEAD"]);
+    let dependencies = json!({ "tool": tool });
+    let packed = json!({ "name": "parent", "version": "1.0.0", "dependencies": dependencies });
+    let packed = codeload_tarball("package", &[("package.json", &packed.to_string())], &[]);
+    let (registry, _) = serve_flaky_registry("parent", dependencies, packed, Default::default());
+    let settings = format!("registry={registry}\nblockExoticSubdeps=false\n");
+    sbx.write_file(".npmrc", &settings);
     let manifest = |more: &str| {
         format!(
-            r#"{{ "name": "consumer", "version": "0.0.0", "dependencies": {{ "tool": "{tool}"{more} }} }}"#
+            r#"{{ "name": "consumer", "version": "0.0.0", "dependencies": {{
+                 "parent": "1.0.0", "tool": "{tool}"{more} }} }}"#
         )
     };
     sbx.write_manifest(&manifest(""));
@@ -3136,20 +3149,39 @@ fn a_locked_commit_that_is_gone_is_replaced_with_a_word() {
     git_in(&sbx, "tool", &["reset", "-q", "--hard", &rewritten]);
     git_in(&sbx, "tool", &["reflog", "expire", "--expire=now", "--all"]);
     git_in(&sbx, "tool", &["gc", "-q", "--prune=now"]);
+    let lockfile = sbx.project.join("aube-lock.yaml");
+    let locked = fs::read_to_string(&lockfile).unwrap();
     // Another machine, which has nothing of the old commit.
-    for dir in [&sbx.store, &sbx.cache, &sbx.project.join("node_modules")] {
-        fs::remove_dir_all(dir).unwrap();
+    let clone = || {
+        for dir in [&sbx.store, &sbx.cache, &sbx.project.join("node_modules")] {
+            let _ = fs::remove_dir_all(dir);
+        }
+        fs::write(&lockfile, &locked).unwrap();
+    };
+
+    clone();
+    for args in [&["install"][..], &["install", "--frozen-lockfile"]] {
+        let said = reported(&sbx.cmd().args(args).assert().code(33));
+        let commit = format!("no commit {gone}");
+        for part in ["ERR_AUBE_GIT_ERROR", &commit, "update tool"] {
+            assert!(said.contains(part), "{args:?}: {part} in {said}");
+        }
     }
 
-    let frozen = sbx.cmd().args(["install", "--frozen-lockfile"]).assert();
-    let said = reported(&frozen.failure());
-    let expected = [format!("no commit {gone}"), "update tool".to_string()];
-    assert!(expected.iter().all(|part| said.contains(part)), "{said}");
-
-    sbx.write_manifest(&manifest(r#", "extra": "file:./extra""#));
-    let said = reported(&sbx.cmd().arg("install").assert().success());
     let moved = format!("tool moved from commit {gone} to {rewritten}");
-    assert!(said.contains(&moved), "{said}");
-    let installed = fs::read_to_string(sbx.project.join("node_modules/tool/package.json"));
-    assert!(installed.unwrap().contains("2.0.0"));
+    let edited = manifest(r#", "extra": "file:./extra""#);
+    for (manifest, args, warning) in [
+        (manifest(""), &["update", "tool"][..], ""),
+        (edited, &["install"], &*moved),
+    ] {
+        clone();
+        sbx.write_manifest(&manifest);
+        let said = reported(&sbx.cmd().args(args).assert().success());
+        assert!(said.contains(warning), "{said}");
+        let written = fs::read_to_string(&lockfile).unwrap();
+        assert!(
+            written.contains(&rewritten) && !written.contains(&gone),
+            "{args:?}: {written}"
+        );
+    }
 }
