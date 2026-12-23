@@ -4414,6 +4414,35 @@ fn a_yarn_1_lockfile_missing_an_entry_gets_it_from_the_registry() {
     );
 }
 
+/// That resolve holds to the release age `nub import` is given.
+#[test]
+fn import_fills_a_yarn_1_lockfile_within_the_release_age() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "parent@1.0.0",
+            dependencies: &["child@1.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "child@1.0.0",
+            ..Default::default()
+        },
+    ]);
+    let manifest = json!({
+        "name": "app", "version": "1.0.0", "private": true,
+        "dependencies": ranges(&["parent@1.0.0"]),
+    });
+    let project = registry.yarn_project(manifest, &["parent@1.0.0"]);
+    let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+    project.write(".npmrc", &format!("{npmrc}minimumReleaseAgeStrict=true\n"));
+    // A century: the registry dates every package 2020.
+    let import = ["import", "--minimum-release-age", "5200w"];
+    let stderr = project.nub_fails(&import);
+    assert!(stderr.contains("child@1.0.0"), "{stderr}");
+    let exempt = ["--minimum-release-age-exclude", "child"];
+    project.nub(&[&import[..], &exempt].concat());
+}
+
 /// npm installs a workspace member's package without a dependency that has no entry,
 /// and `npm install` leaves the gap. No other package manager takes such a lockfile, so a
 /// switch adds the entry, for a yarn.lock with one as well.
@@ -14268,6 +14297,7 @@ fn a_command_that_keeps_a_younger_version_changes_nothing() {
         assert!(stderr.contains("fresh@1.1.0, published"), "{stderr}");
         assert_eq!(files.map(|file| project.read(file)), before, "{args:?}");
         assert!(!project.dir.join("node_modules/old").exists(), "{args:?}");
+        project.nub(&[args, &["--trust-lockfile"]].concat());
     }
     for args in [&["update", "fresh"][..], &["update"], &["remove", "fresh"]] {
         let project = registry.locked_unchecked("pnpm@11.29.1", ONE_DAY, &["fresh", "old"]);

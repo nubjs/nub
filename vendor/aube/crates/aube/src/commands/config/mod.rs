@@ -58,17 +58,17 @@ pub enum ConfigCommand {
 
 #[derive(Debug, usage_rs::Args)]
 pub struct KeyArgs {
-    /// The setting key.
+    /// Setting to remove.
     ///
     /// Accepts either a pnpm canonical name (e.g. `autoInstallPeers`)
     /// or an `.npmrc` alias (e.g. `auto-install-peers`).
     pub key: String,
 
-    /// Use the user configuration instead of the project configuration.
+    /// Change your user settings instead of the project's.
     #[usage(short = 'g', long, conflicts = "--local")]
     pub global: bool,
 
-    /// Use the project configuration (the default).
+    /// Change the project's settings (the default, except for credentials).
     #[usage(long, conflicts = "--global")]
     pub local: bool,
 }

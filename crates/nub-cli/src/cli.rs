@@ -90,10 +90,17 @@ pub struct NubxDlxFlags {
 /// with the status the standalone process would have used: help and version to
 /// stdout at 0, a usage error to stderr at 2.
 fn print_parser_response(exit: &usage_rs::embedded::Exit) {
+    // `nubx` parses as a subcommand, but it is typed as a program of its own.
+    // Only the usage line names it; the rest can quote what the user typed.
+    let lines = exit.text.trim_end().lines().map(|line| match line {
+        _ if line.contains("Usage:") => line.replacen("nub nubx", "nubx", 1),
+        _ => line.to_string(),
+    });
+    let text = lines.collect::<Vec<_>>().join("\n");
     if exit.stderr {
-        eprintln!("{}", exit.text.trim_end());
+        eprintln!("{text}");
     } else {
-        println!("{}", exit.text.trim_end());
+        println!("{text}");
     }
 }
 
@@ -789,14 +796,14 @@ pub fn normalize_invocation_environment() -> Result<()> {
 #[derive(usage_rs::Cli, Debug)]
 #[usage(
     name = "nub",
-    about = "The all-in-one Node.js toolkit",
+    about = "The all-in-one Node.js toolkit.",
     disable_help_subcommand,
     disable_version_flag,
     unknown_flags = "error",
     args_override_self = false
 )]
 pub struct Cli {
-    /// Print version.
+    /// Print Nub's version.
     // `-v` and `-V`: the derive takes one `short` per spelling, which clippy's
     // `duplicated_attributes` reads as a repeat.
     #[allow(clippy::duplicated_attributes)]
@@ -806,23 +813,24 @@ pub struct Cli {
     #[usage(subcommand)]
     pub command: Option<Command>,
 
-    /// Run as if started in <DIR>.
+    /// Run as if started in this directory.
     #[usage(long, global, value_name = "DIR")]
     pub cwd: Option<PathBuf>,
 
-    /// Suppress Nub's non-error output.
+    /// Print nothing from Nub except errors.
     #[usage(short = 's', long, global)]
     pub silent: bool,
 
-    /// Increase Nub's log verbosity (repeatable).
+    /// Show Node's experimental warnings and the full cause of a failed download.
     #[usage(long, global, count)]
     pub verbose: u8,
 
-    /// Color mode for Nub's output.
+    /// When to color output. A bare `--color` means `always`.
     #[usage(
         long,
         global,
         value_enum,
+        value_name = "WHEN",
         default = "auto",
         default_missing = "always",
         require_equals
@@ -839,17 +847,40 @@ pub struct Cli {
     // `cli_grammar_parity` greps for the parser's rejection wording to decide
     // whether a form was refused. Quoting that wording here made every probe in
     // that suite read as a rejection.
-    /// Disable color. The pnpm-compatible spelling of `--color=never`.
+    /// Same as `--color=never`.
     #[usage(long = "no-color", global, conflicts("--color"))]
     pub no_color: bool,
 
-    /// Enable watch mode (alias for `nub watch`).
+    /// Restart the file when a dependency changes, as `nub watch` does.
     #[usage(long)]
     pub watch: bool,
 
-    /// File to execute, or `-` for stdin. When no subcommand matches,
-    /// the first positional is treated as a file path and everything
-    /// after it passes through to Node.
+    // The five below reach only a file run, and the pre-verb scan consumes them
+    // before this parser sees argv. Declared so the root's surface is complete:
+    // the CLI reference in the docs is generated from it.
+    /// Run on plain Node, without Nub's augmentation.
+    #[usage(long)]
+    pub node: bool,
+
+    /// Load this file instead of the project's `.env` files.
+    #[usage(long, value_name = "PATH")]
+    pub env_file: Vec<PathBuf>,
+
+    /// Like `--env-file`, but skip a file that doesn't exist.
+    #[usage(long, value_name = "PATH")]
+    pub env_file_if_exists: Vec<PathBuf>,
+
+    /// Load no environment files.
+    #[usage(long)]
+    pub no_env_file: bool,
+
+    /// Skip the check that installed dependencies are up to date.
+    #[usage(long, visible_alias = "no-install")]
+    pub no_check: bool,
+
+    /// Run a JavaScript or TypeScript file, or `-` for standard input.
+    ///
+    /// Everything after the file is its own arguments.
     #[usage(arg, double_dash = "automatic")]
     pub args: Vec<String>,
 }
@@ -862,295 +893,265 @@ pub struct Cli {
 #[allow(clippy::large_enum_variant)]
 #[derive(usage_rs::Subcommands, Debug)]
 pub enum Command {
-    /// Run a package.json script (workspace-aware).
+    /// Run a `package.json` script.
     Run {
-        /// Script name from package.json#scripts. Omitted → list available scripts.
+        /// Script name, or a `/regex/` matching several. Omit it to list the scripts.
         script: Option<String>,
 
-        /// Disable Nub's runtime augmentation for this invocation.
+        /// Run on plain Node, without Nub's augmentation.
         #[usage(long)]
         node: bool,
 
-        /// Run in all workspace packages. `--workspaces` is the npm-style alias.
+        /// Run in every workspace package.
         #[usage(short = 'r', long = "recursive", visible_alias = "workspaces")]
         recursive: bool,
 
-        /// Filter workspace packages by name or glob. Repeatable: multiple
-        /// `--filter`s union; `!`-prefixed filters subtract. `-F` is the alias.
-        #[usage(short = 'F', long)]
+        /// Select workspace packages by name, path, dependency graph, or git changes.
+        #[usage(short = 'F', long, value_name = "PATTERN")]
         filter: Vec<String>,
 
-        /// `--filter`, but a `...` walk follows production dependencies only.
+        /// Like `--filter`, but a dependency walk skips `devDependencies`.
         #[usage(long, value_name = "PATTERN")]
         filter_prod: Vec<String>,
 
-        /// npm-style member selection: alias for `--filter <name>`. Long-only
-        /// (the short `-w` is pnpm's `--workspace-root`). Repeatable.
+        /// Select one workspace package by name, as npm does.
         #[usage(long = "workspace", value_name = "NAME")]
         workspace: Vec<String>,
 
-        /// Run from the workspace root regardless of cwd.
+        /// Run in the workspace root package.
         #[usage(short = 'w', long)]
         workspace_root: bool,
 
-        /// Add the workspace root package to the recursive set (npm-style;
-        /// distinct from `--workspace-root`, which targets *only* the root).
+        /// With `-r`, include the workspace root package.
         #[usage(long)]
         include_workspace_root: bool,
 
-        /// Exit 1 when the filter selects no package, instead of the default
-        /// exit-0 no-op.
+        /// Fail when the selection matches no package.
         #[usage(long)]
         fail_if_no_match: bool,
 
-        /// Skip `pre<x>` / `post<x>` lifecycle hooks for every script run.
+        /// Skip the script's `pre` and `post` hooks.
         #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
         ignore_scripts: Option<bool>,
 
-        /// Override the shell used to invoke the script command.
+        /// Shell to run the script with.
         #[usage(long, value_name = "PATH")]
         script_shell: Option<String>,
 
-        /// Buffer each package's output and flush it on completion (no
-        /// interleaving). Default on CI / non-TTY.
+        /// Print each package's output in one block when it finishes (the default in CI).
         #[usage(long)]
         aggregate_output: bool,
 
-        /// Skip topological predecessors of <pkg> (CI restart-after-failure).
+        /// Start from this package, skipping the ones ordered before it.
         #[usage(long, value_name = "PKG")]
         resume_from: Option<String>,
 
-        /// Max concurrent packages per topological chunk.
+        /// Number of packages to run at once. Defaults to `4`, or the CPU count if lower.
         #[usage(long, value_name = "N")]
         workspace_concurrency: Option<i32>,
 
-        /// Run all packages concurrently with no topological ordering.
+        /// Run in every package at once, ignoring dependency order.
         #[usage(long)]
         parallel: bool,
 
-        /// Stop the run on first failure. This is the default; the flag is
-        /// accepted for explicitness/muscle-memory and is a no-op on its own.
+        /// Stop at the first package that fails (the default).
         #[usage(long)]
         bail: bool,
 
-        /// Don't stop on first failure; collect all results.
+        /// Run every package and report the failures at the end.
         #[usage(long = "no-bail")]
         no_bail: bool,
 
-        /// Reverse topological order (dependents before dependencies).
+        /// Run dependents before their dependencies.
         #[usage(long)]
         reverse: bool,
 
-        /// Skip topological sort; treat all packages as one flat set.
+        /// Ignore dependency order.
         #[usage(long = "no-sort")]
         no_sort: bool,
 
-        /// Run packages strictly one at a time, ignoring topological order
-        /// (equivalent to `--no-sort --workspace-concurrency 1`).
+        /// Run one package at a time, ignoring dependency order.
         #[usage(long, conflicts("--parallel"))]
         sequential: bool,
 
-        /// Stream output with package-name prefix.
+        /// Print output as it arrives, each line labeled with its package (the default on a terminal).
         #[usage(long)]
         stream: bool,
 
-        /// Output reporter: `default` or `append-only` (prefixed/aggregated),
-        /// `silent` (= `-s`), or `ndjson` (one JSON object per line for CI parsing).
+        /// Output format; `ndjson` prints one JSON event per line.
         #[usage(long, value_enum, value_name = "MODE")]
         reporter: Option<Reporter>,
 
-        /// Drop the `<dir> <script>:` prefix from each streamed output line so CI
-        /// annotation matchers see the child's raw output. Pairs with `--stream`.
+        /// Leave the package label off each line of streamed output.
         #[usage(long = "reporter-hide-prefix")]
         reporter_hide_prefix: bool,
 
-        /// Skip packages that don't have the named script.
+        /// Succeed when the script doesn't exist.
         #[usage(long)]
         if_present: bool,
 
-        /// Skip the pre-run dependency-freshness check for this invocation
-        /// (`--no-install` is the alias).
+        /// Skip the check that installed dependencies are up to date.
         #[usage(long = "no-check", visible_alias = "no-install")]
         no_check: bool,
 
-        /// Remaining arguments forwarded to the script.
+        /// Arguments for the script.
         #[usage(arg, double_dash = "automatic")]
         args: Vec<String>,
     },
 
-    /// Run a file in watch mode (restarts on change).
+    /// Run a file and restart it when a dependency changes.
     Watch {
-        /// File to watch and execute.
+        /// File to run.
         file: String,
 
-        /// Remaining arguments forwarded to the script.
+        /// Arguments for the file.
         #[usage(arg, double_dash = "automatic")]
         args: Vec<String>,
     },
 
-    /// Run a node_modules/.bin binary (same as nubx).
+    /// Run an installed binary from `node_modules/.bin`.
     Exec {
-        /// Binary name to execute.
+        /// Binary to run.
         bin: String,
 
-        /// Disable Nub's runtime augmentation for this invocation.
+        /// Run on plain Node, without Nub's augmentation.
         #[usage(long)]
         node: bool,
 
-        /// Run the bin in every workspace package. `--workspaces` is the npm-style alias.
+        /// Run in every workspace package.
         #[usage(short = 'r', long = "recursive", visible_alias = "workspaces")]
         recursive: bool,
 
-        /// Filter workspace packages by name or glob. Repeatable: multiple
-        /// `--filter`s union; `!`-prefixed filters subtract. `-F` is the alias.
-        #[usage(short = 'F', long)]
+        /// Select workspace packages by name, path, dependency graph, or git changes.
+        #[usage(short = 'F', long, value_name = "PATTERN")]
         filter: Vec<String>,
 
-        /// `--filter`, but a `...` walk follows production dependencies only.
+        /// Like `--filter`, but a dependency walk skips `devDependencies`.
         #[usage(long, value_name = "PATTERN")]
         filter_prod: Vec<String>,
 
-        /// npm-style member selection: alias for `--filter <name>`. Long-only
-        /// (the short `-w` is pnpm's `--workspace-root`). Repeatable.
+        /// Select one workspace package by name, as npm does.
         #[usage(long = "workspace", value_name = "NAME")]
         workspace: Vec<String>,
 
-        /// Run from the workspace root regardless of cwd.
+        /// Run in the workspace root package.
         #[usage(short = 'w', long)]
         workspace_root: bool,
 
-        /// Add the workspace root package to the recursive set (npm-style;
-        /// distinct from `--workspace-root`, which targets *only* the root).
+        /// With `-r`, include the workspace root package.
         #[usage(long)]
         include_workspace_root: bool,
 
-        /// Exit 1 when the filter selects no package, instead of the default
-        /// exit-0 no-op.
+        /// Fail when the selection matches no package.
         #[usage(long)]
         fail_if_no_match: bool,
 
-        /// Max concurrent packages per topological chunk.
+        /// Number of packages to run at once. Defaults to `4`, or the CPU count if lower.
         #[usage(long, value_name = "N")]
         workspace_concurrency: Option<i32>,
 
-        /// Run the bin in all packages concurrently with no topological ordering.
+        /// Run in every package at once, ignoring dependency order.
         #[usage(long)]
         parallel: bool,
 
-        /// Skip the pre-run dependency-freshness check for this invocation.
-        /// (Spelled `--no-check` — `--no-install` is reserved for the npx
-        /// fetch semantics on `nubx`, so `nub exec` does not accept it.)
+        // No `--no-install` alias: on `nubx` that spelling means "don't fetch".
+        /// Skip the check that installed dependencies are up to date.
         #[usage(long = "no-check")]
         no_check: bool,
 
-        /// Remaining arguments forwarded to the binary.
+        /// Arguments for the binary.
         #[usage(arg, double_dash = "automatic")]
         args: Vec<String>,
     },
 
-    /// Run a tool from `node_modules/.bin`, fetching it on a local miss
-    /// (`npx`/`pnpm dlx`). This is the grammar behind the `nubx` entry point;
-    /// it carries the workspace fan-out flags `nub exec` has PLUS the npx
-    /// fetch-path flags (`-p`, `--no-install`, `-q`, …) that only make sense
-    /// when a tool may be fetched. Hidden from `nub`'s own subcommand list —
-    /// it is reachable only as the `nubx` argv0.
+    // The grammar behind the `nubx` entry point, hidden from `nub`'s own
+    // subcommand list because argv0 is the only way to reach it. It is `exec`
+    // plus the npx flags that only make sense when a tool may be fetched.
+    /// Run a package's binary, fetching the package if it isn't installed.
     #[usage(hide)]
     Nubx {
-        /// Binary (or package, with `-p`) name to execute.
+        /// Binary or package to run.
         bin: String,
 
-        /// Disable Nub's runtime augmentation for this invocation.
+        /// Run on plain Node, without Nub's augmentation.
         #[usage(long)]
         node: bool,
 
         // ── workspace fan-out flags (preserved from `nub exec`) ──
-        /// Run the bin in every workspace package. `--workspaces` is the npm-style alias.
+        /// Run in every workspace package.
         #[usage(short = 'r', long = "recursive", visible_alias = "workspaces")]
         recursive: bool,
 
-        /// Filter workspace packages by name or glob. Repeatable: multiple
-        /// `--filter`s union; `!`-prefixed filters subtract. `-F` is the alias.
-        #[usage(short = 'F', long)]
+        /// Select workspace packages by name, path, dependency graph, or git changes.
+        #[usage(short = 'F', long, value_name = "PATTERN")]
         filter: Vec<String>,
 
-        /// `--filter`, but a `...` walk follows production dependencies only.
+        /// Like `--filter`, but a dependency walk skips `devDependencies`.
         #[usage(long, value_name = "PATTERN")]
         filter_prod: Vec<String>,
 
-        /// npm-style member selection: alias for `--filter <name>`. Long-only
-        /// (the short `-w` is pnpm's `--workspace-root`). Repeatable.
+        /// Select one workspace package by name, as npm does.
         #[usage(long = "workspace", value_name = "NAME")]
         workspace: Vec<String>,
 
-        /// Run from the workspace root regardless of cwd.
+        /// Run in the workspace root package.
         #[usage(short = 'w', long)]
         workspace_root: bool,
 
-        /// Add the workspace root package to the recursive set (npm-style;
-        /// distinct from `--workspace-root`, which targets *only* the root).
+        /// With `-r`, include the workspace root package.
         #[usage(long)]
         include_workspace_root: bool,
 
-        /// Error if the filter selects zero packages.
+        /// Fail when the selection matches no package.
         #[usage(long)]
         fail_if_no_match: bool,
 
-        /// Max concurrent packages per topological chunk.
+        /// Number of packages to run at once. Defaults to `4`, or the CPU count if lower.
         #[usage(long, value_name = "N")]
         workspace_concurrency: Option<i32>,
 
-        /// Run the bin in all packages concurrently with no topological ordering.
+        /// Run in every package at once, ignoring dependency order.
         #[usage(long)]
         parallel: bool,
 
         // ── npx fetch-path flags ──
-        /// Fetch package SPEC and run a bin from it (the bin name may differ
-        /// from the package). Repeatable. Forces the fetch path; `npx -p`.
+        /// Fetch this package and run a binary from it.
         #[usage(short = 'p', long = "package", value_name = "SPEC")]
         package: Vec<String>,
 
-        /// Never fetch: if the tool isn't installed locally, error instead of
-        /// fetching it (`npx --no-install` / `--yes=false`).
+        /// Fail instead of fetching a package that isn't installed.
         #[usage(long = "no-install")]
         no_install: bool,
 
-        /// Alias of `--no-install`: refuse to fetch a missing tool (`npx --no`).
+        /// Same as `--no-install`.
         #[usage(long = "no")]
         no_fetch: bool,
 
-        /// Suppress the fetch progress output (`npx -q`/`--quiet`).
+        /// Hide fetch progress.
         #[usage(short = 'q', long)]
         quiet: bool,
 
-        /// Consent up-front to the implicit registry fetch (`npx -y`): skips the
-        /// first-fetch prompt and is the escape hatch out of the CI / non-TTY
-        /// fail-closed default.
+        /// Fetch without asking first. Required to fetch in CI.
         #[usage(short = 'y', long)]
         yes: bool,
 
-        /// Accepted for `npx` parity. Removed from npm v9+; nubx warns and ignores it.
-        #[usage(long = "ignore-existing")]
+        /// Accepted for `npx` parity and ignored with a warning.
+        #[usage(long = "ignore-existing", hide)]
         ignore_existing: bool,
 
-        /// Skip the pre-run dependency-freshness check for this invocation.
-        /// (Spelled `--no-check` here — `--no-install` already means "don't
-        /// fetch a missing tool" on this surface.)
+        /// Skip the check that installed dependencies are up to date.
         #[usage(long = "no-check")]
         no_check: bool,
 
-        /// Per-invocation `minimumReleaseAge` overrides for the fetch path.
-        /// `nubx <just-published-tool>` is the common way to hit the age gate,
-        /// so the escape hatch belongs on this surface.
+        // `nubx <just-published-tool>` is the common way to hit the age gate,
+        // so the escape hatch belongs on this surface.
         #[usage(flatten)]
-        age_gate: crate::pm_engine::AgeGateFlags,
+        age_gate: crate::pm_engine::ResolveAgeFlags,
 
-        /// Which platforms' optional dependencies to install
-        /// (`--os`/`--cpu`/`--libc`), overriding host detection for this
-        /// run only. Mirrors pnpm's flags of the same names.
         #[usage(flatten)]
         platform: crate::pm_engine::PlatformFlags,
 
-        /// Remaining arguments forwarded to the binary.
+        /// Arguments for the binary.
         #[usage(arg, double_dash = "automatic")]
         args: Vec<String>,
     },
@@ -1384,29 +1385,29 @@ pub enum Command {
     // deliberately excluded from ENGINE_VERBS; design record in
     // internal/commands/init.md. (The doc comment below is user-facing `--help`
     // text: no internal references.)
-    /// Scaffold a new TypeScript-first project.
+    /// Create a new TypeScript project.
     Init {
-        /// Non-interactive: skip all prompts and take the defaults.
+        /// Accept every default without asking.
         #[usage(short = 'y', long)]
         yes: bool,
 
-        /// JavaScript variant: `index.js`, no tsconfig.json, no type devDeps.
+        /// Use JavaScript, with no `tsconfig.json` or type packages.
         #[usage(long)]
         js: bool,
 
-        /// Project name (default: the directory name, sanitized).
+        /// Project name. Defaults to the directory name.
         #[usage(long, value_name = "NAME")]
         name: Option<String>,
 
-        /// Skip `git init`.
+        /// Don't create a git repository.
         #[usage(long = "no-git")]
         no_git: bool,
 
-        /// Skip the `nub install` step.
+        /// Don't install dependencies.
         #[usage(long = "no-install")]
         no_install: bool,
 
-        /// Overwrite existing files (default: refuse and list conflicts).
+        /// Overwrite existing files.
         #[usage(long)]
         force: bool,
 
@@ -1416,48 +1417,34 @@ pub enum Command {
         args: Vec<String>,
     },
 
-    /// Upgrade Nub to the latest version.
+    /// Upgrade Nub itself.
     Upgrade {
-        /// Target version (default: latest).
+        /// Version to install. Defaults to the latest.
         #[usage(long)]
         version: Option<String>,
 
-        /// Show what would happen without performing the upgrade.
+        /// Print what would happen without upgrading.
         #[usage(long)]
         dry_run: bool,
 
         /// Accepted for scripted use; `nub upgrade` never prompts.
-        #[usage(long, short)]
+        #[usage(long, short, hide)]
         yes: bool,
     },
 
-    /// Show help for a subcommand.
+    /// Show help for a command.
     Help {
-        /// Subcommand to show help for.
+        /// Command to show help for.
         command: Option<String>,
     },
 
-    /// Manage Node versions (install / ls / uninstall / pin).
+    /// Install the project's dependencies.
     ///
-    /// `nub node <file>` is NOT a passthrough — to run a file use `nub <file>`.
-    /// The `--node` compat flag lives only on `run` / `nubx`, never here.
-    // The verb is routed by the hand-written matcher in `run_node` before
-    // the parser sees it; this variant exists for `nub node --help` and the
-    // grammar only, so nothing reads its fields.
-    Node {
-        #[usage(subcommand)]
-        #[allow(dead_code)]
-        command: NodeCommand,
-    },
-
-    /// Install dependencies from package.json via the embedded engine.
-    ///
-    /// Respects the project's existing lockfile (pnpm-lock.yaml,
-    /// package-lock.json, …) for both resolution and layout; see
-    /// src/pm_engine/ for the layout policy and the yarn write gate.
+    /// Reads and updates the lockfile the project already has. With a package
+    /// name, `nub install <pkg>` is `nub add <pkg>`.
     #[usage(visible_alias = "i")]
     Install {
-        /// Hard-fail if the lockfile is out of date (default in CI).
+        /// Fail if the lockfile is out of date (the default in CI).
         #[usage(long)]
         frozen_lockfile: bool,
 
@@ -1465,7 +1452,7 @@ pub enum Command {
         #[usage(long, conflicts("--frozen-lockfile"))]
         no_frozen_lockfile: bool,
 
-        /// Use the lockfile when fresh, re-resolve when stale (default outside CI).
+        /// Update the lockfile only when it is out of date (the default outside CI).
         #[usage(
             long,
             conflicts("--frozen-lockfile", "--no-frozen-lockfile"),
@@ -1482,16 +1469,15 @@ pub enum Command {
         )]
         no_prefer_frozen_lockfile: bool,
 
-        /// Rewrite the lockfile, keeping its pinned versions and re-resolving
-        /// only what drifted.
+        /// Repair the lockfile, keeping every version that still fits.
         #[usage(long)]
         fix_lockfile: bool,
 
-        /// Skip devDependencies; install only production deps.
+        /// Skip `devDependencies`.
         #[usage(short = 'P', long, visible_alias = "production")]
         prod: bool,
 
-        /// Install only devDependencies. `--prod` wins over it, as in pnpm.
+        /// Install only `devDependencies`.
         #[usage(short = 'D', long)]
         dev: bool,
 
@@ -1500,77 +1486,59 @@ pub enum Command {
         #[usage(short = 'g', long, hide)]
         global: bool,
 
-        /// Skip all lifecycle scripts (root and dependency).
+        /// Skip lifecycle scripts, the project's own included.
         #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
         ignore_scripts: Option<bool>,
 
-        /// Run this pnpmfile instead of the project's own one. Relative
-        /// paths resolve against the project root. Naming a path this way
-        /// is what loads hooks in a project whose incumbent is not pnpm.
+        /// Use this pnpmfile instead of the project's.
+        ///
+        /// A relative path resolves against the project root. Naming a path this
+        /// way also loads hooks in a project that doesn't use pnpm.
         #[usage(long, value_name = "PATH")]
         pnpmfile: Option<PathBuf>,
 
-        /// Run this pnpmfile before the project's own one.
+        /// Use this pnpmfile before the project's.
         #[usage(long, value_name = "PATH")]
         global_pnpmfile: Option<PathBuf>,
 
-        /// Run no pnpmfile for this install, overriding `ignorePnpmfile`.
+        /// Use no pnpmfile.
         #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
         ignore_pnpmfile: Option<bool>,
 
-        /// Skip optionalDependencies.
+        /// Skip `optionalDependencies`.
         #[usage(long)]
         no_optional: bool,
 
-        /// Never hit the network; fail if a package isn't cached.
+        /// Use only cached packages, and fail if one is missing.
         #[usage(long)]
         offline: bool,
 
-        /// Use cached packages when available, network otherwise.
+        /// Use cached packages when possible, and the network for the rest.
         #[usage(long, conflicts("--offline"))]
         prefer_offline: bool,
 
-        /// Resolve and write the lockfile, but skip linking node_modules.
+        /// Update the lockfile and leave `node_modules` alone.
         #[usage(long)]
         lockfile_only: bool,
 
-        /// Re-resolve and relink even when the install state says up-to-date.
+        /// Install again even when everything is up to date.
         #[usage(long)]
         force: bool,
 
-        /// node_modules layout: `isolated` (pnpm-style) or `hoisted` (npm-style).
-        /// Overrides the lockfile-derived default.
+        /// Layout of `node_modules`: `isolated` or `hoisted`.
         #[usage(long, value_name = "MODE")]
         node_linker: Option<String>,
 
-        /// Registry URL for this invocation (metadata, tarballs, audit).
-        /// Overrides `registry` from `.npmrc`.
+        /// Registry to use for this command.
         #[usage(long, value_name = "URL")]
         registry: Option<String>,
 
-        /// Run as if started in <DIR> (the pnpm spelling of `--cwd`).
+        /// Run as if started in this directory.
         #[usage(short = 'C', long = "dir", value_name = "DIR")]
         dir: Option<PathBuf>,
 
-        /// Scope to workspace packages matching PATTERN (repeatable). `-F` alias.
-        #[usage(short = 'F', long, value_name = "PATTERN")]
-        filter: Vec<String>,
-
-        /// Production-only variant of `--filter`.
-        #[usage(long, value_name = "PATTERN")]
-        filter_prod: Vec<String>,
-
-        /// Run across every workspace package (same as `--filter=*`).
-        #[usage(short = 'r', long)]
-        recursive: bool,
-
-        /// Error when a workspace selector matches no packages.
-        #[usage(long)]
-        fail_if_no_match: bool,
-
-        /// Include the workspace root in recursive operations.
-        #[usage(long)]
-        include_workspace_root: bool,
+        #[usage(flatten)]
+        filter: crate::pm_engine::WorkspaceFilterFlags,
 
         #[usage(flatten)]
         output: crate::pm_engine::OutputFlags,
@@ -1578,60 +1546,40 @@ pub enum Command {
         #[usage(flatten)]
         age_gate: crate::pm_engine::AgeGateFlags,
 
-        /// Which platforms' optional dependencies to install
-        /// (`--os`/`--cpu`/`--libc`), overriding host detection for this
-        /// run only. Mirrors pnpm's flags of the same names.
         #[usage(flatten)]
         platform: crate::pm_engine::PlatformFlags,
     },
 
-    /// Clean install for CI: delete node_modules, install strictly from the
-    /// lockfile (drift or a missing lockfile is a hard error).
+    /// Delete `node_modules` and install exactly what the lockfile lists.
+    ///
+    /// Fails if the lockfile is missing or out of date.
     Ci {
-        /// Skip devDependencies; install only production deps.
+        /// Skip `devDependencies`.
         #[usage(short = 'P', long, visible_alias = "production")]
         prod: bool,
 
-        /// Install only devDependencies. `--prod` wins over it, as in pnpm.
+        /// Install only `devDependencies`.
         #[usage(short = 'D', long)]
         dev: bool,
 
-        /// Skip all lifecycle scripts (root and dependency).
+        /// Skip lifecycle scripts, the project's own included.
         #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
         ignore_scripts: Option<bool>,
 
-        /// Skip optionalDependencies.
+        /// Skip `optionalDependencies`.
         #[usage(long)]
         no_optional: bool,
 
-        /// Registry URL for this invocation (metadata, tarballs, audit).
-        /// Overrides `registry` from `.npmrc`.
+        /// Registry to use for this command.
         #[usage(long, value_name = "URL")]
         registry: Option<String>,
 
-        /// Run as if started in <DIR> (the pnpm spelling of `--cwd`).
+        /// Run as if started in this directory.
         #[usage(short = 'C', long = "dir", value_name = "DIR")]
         dir: Option<PathBuf>,
 
-        /// Scope to workspace packages matching PATTERN (repeatable). `-F` alias.
-        #[usage(short = 'F', long, value_name = "PATTERN")]
-        filter: Vec<String>,
-
-        /// Production-only variant of `--filter`.
-        #[usage(long, value_name = "PATTERN")]
-        filter_prod: Vec<String>,
-
-        /// Run across every workspace package (same as `--filter=*`).
-        #[usage(short = 'r', long)]
-        recursive: bool,
-
-        /// Error when a workspace selector matches no packages.
-        #[usage(long)]
-        fail_if_no_match: bool,
-
-        /// Include the workspace root in recursive operations.
-        #[usage(long)]
-        include_workspace_root: bool,
+        #[usage(flatten)]
+        filter: crate::pm_engine::WorkspaceFilterFlags,
 
         #[usage(flatten)]
         output: crate::pm_engine::OutputFlags,
@@ -1639,38 +1587,8 @@ pub enum Command {
         #[usage(flatten)]
         age_gate: crate::pm_engine::AgeGateFlags,
 
-        /// Which platforms' optional dependencies to install
-        /// (`--os`/`--cpu`/`--libc`), overriding host detection for this
-        /// run only. Mirrors pnpm's flags of the same names.
         #[usage(flatten)]
         platform: crate::pm_engine::PlatformFlags,
-    },
-}
-
-/// The `nub node` version-management verbs. Spec: `internal/commands/node-versions.md`.
-/// Every verb wraps existing `nub-core` machinery (resolver / cache / downloader)
-/// — no new runtime engine.
-#[derive(usage_rs::Subcommands, Debug)]
-#[allow(dead_code)]
-pub enum NodeCommand {
-    /// Provision one or more versions into nub's cache. Bare form reads the
-    /// project pin. A version already on PATH (system/nvm) is reported + skipped.
-    Install {
-        /// Version(s) / alias(es) (`22`, `lts`, `22.13.0`, `latest`). Omitted →
-        /// read the project's `.node-version` / `.nvmrc`.
-        specs: Vec<String>,
-    },
-    /// List versions in nub's cache, newest first, marking the active one.
-    Ls,
-    /// Remove a version from nub's cache. Errors if the cwd resolves to it.
-    Uninstall {
-        /// The concrete version to remove (e.g. `22.13.0`).
-        version: String,
-    },
-    /// Write the project's Node pin (`.node-version`, or `.nvmrc` in place).
-    Pin {
-        /// Version / alias to record (`22`, `lts`, `22.13.0`).
-        version: String,
     },
 }
 
@@ -2594,32 +2512,23 @@ fn split_subcommand_argv(rest: Vec<String>) -> (Vec<String>, Vec<String>) {
 }
 
 fn run_global(rest: &[String]) -> Result<i32> {
-    const USAGE: &str = "Usage: nub global config <COMMAND> [OPTIONS]\n\n\
-Commands:\n\
-  get      Print a user setting\n\
-  set      Write a user setting\n\
-  delete   Remove a user setting\n\
-  list     List user settings\n\
-  init     Create the user nub.jsonc\n\
-  path     Print the user nub.jsonc path\n";
-
-    let Some(command) = rest.first() else {
-        eprint!("nub global: expected `config`\n\n{USAGE}");
-        return Ok(2);
-    };
-    if matches!(command.as_str(), "-h" | "--help" | "help") {
-        print!("{USAGE}");
-        return Ok(0);
-    }
-    if !matches!(command.as_str(), "config" | "c") {
-        eprint!("nub global: unknown command `{command}`\n\n{USAGE}");
-        return Ok(2);
-    }
-
     let Some(spec) = crate::pm_engine::lookup_verb("config") else {
         unreachable!("config is a registered engine verb")
     };
-    let mut args = rest[1..].to_vec();
+    // `nub global --help` is `nub global config --help`: the group holds one
+    // command, so its help is that command's.
+    let mut args = match rest.first().map(String::as_str) {
+        Some("config" | "c") => rest[1..].to_vec(),
+        Some("-h" | "--help" | "help") => vec!["--help".to_string()],
+        other => {
+            match other {
+                Some(word) => eprintln!("nub global: unknown command `{word}`\n"),
+                None => eprintln!("nub global: expected `config`\n"),
+            }
+            eprintln!("Usage: nub global config <SUBCOMMAND>");
+            return Ok(2);
+        }
+    };
     // Put the selector immediately after the config subcommand. Besides
     // matching the documented spelling, this leaves Nub-owned `init`/`path`
     // in argv[0], where the config dispatcher claims them before the engine
@@ -3234,10 +3143,6 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
             registry,
             dir,
             filter,
-            filter_prod,
-            recursive,
-            fail_if_no_match,
-            include_workspace_root,
             output,
             age_gate,
             platform,
@@ -3266,13 +3171,7 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
                 dir,
                 allow_all_builds: false,
                 npm_lifecycle: false,
-                filter: crate::pm_engine::WorkspaceFilterFlags {
-                    filter,
-                    filter_prod,
-                    recursive,
-                    fail_if_no_match,
-                    include_workspace_root,
-                },
+                filter,
                 output,
             })
         }
@@ -3284,10 +3183,6 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
             registry,
             dir,
             filter,
-            filter_prod,
-            recursive,
-            fail_if_no_match,
-            include_workspace_root,
             output,
             age_gate,
             platform,
@@ -3303,19 +3198,10 @@ fn dispatch_subcommand(rest: Vec<String>) -> Result<i32> {
                 dir,
                 allow_all_builds: false,
                 npm_lifecycle: false,
-                filter: crate::pm_engine::WorkspaceFilterFlags {
-                    filter,
-                    filter_prod,
-                    recursive,
-                    fail_if_no_match,
-                    include_workspace_root,
-                },
+                filter,
                 output,
             })
         }
-        // `node` is intercepted at the top of `dispatch_subcommand` (manual
-        // sub-verb match in `run_node`) and never reaches the parser here.
-        Some(Command::Node { .. }) => unreachable!("`node` is handled before parser dispatch"),
         None => unreachable!(),
     }
 }
@@ -9891,7 +9777,7 @@ fn help_bold(s: &str) -> String {
 /// runtime/run surfaces, then mirrors pnpm's grouped package-manager help with
 /// the full recognized PM surface. The footer points at `nub --help` for the
 /// expanded Node flag and environment-variable reference.
-fn render_curated_help() -> String {
+pub(crate) fn render_curated_help() -> String {
     let v = env!("CARGO_PKG_VERSION");
     format!(
         "\
@@ -9926,7 +9812,7 @@ nub {v} — the all-in-one Node.js toolkit
     add, a                    add dependencies (-D dev, -O optional, -g global)
     install, i                install from package.json + lockfile
     ci                        clean, strict install from the lockfile
-    import                    generate a lockfile from another PM's lockfile
+    import                    convert another PM's lockfile to pnpm-lock.yaml
     link, ln / unlink         link or unlink local packages
     remove, rm                remove dependencies
     update, up                update dependencies within range
@@ -9945,8 +9831,8 @@ nub {v} — the all-in-one Node.js toolkit
     licenses                  list dependency licenses
     deprecations / peers      inspect registry deprecations or peer issues
     view, info, show, v       show registry metadata for a package
-    search                    search the registry through npm fallback
-    query / check / bin / root / sbom
+    search                    search the registry for packages
+    query / check / bin / root
 
   Run scripts and bins:
     run <script>              run a package.json script
@@ -9956,18 +9842,19 @@ nub {v} — the all-in-one Node.js toolkit
   Publish and registry:
     publish / pack / version  publish, pack, or bump the package version
     dist-tag / deprecate / undeprecate / unpublish
-    login / logout / whoami / owner / token / stage
+    login / logout / whoami / owner / token
 
   Store and config:
     store / cache             inspect and maintain the content-addressable store
     cat-file / cat-index / find-hash
     config, c / get / set / pkg / set-script
-    global config             manage user configuration
+    global config             read and write your user-level settings
 
 {toolchain}
   node                        manage Node versions (install / ls / uninstall / pin)
   pm                          manage the project's package manager (which / use / shim)
   upgrade                     upgrade nub itself
+  agent                       print nub's docs and agent skill
 
 {footer}
 ",
@@ -10005,7 +9892,7 @@ const COMPILE_HELP_SECTION: &str = "";
 /// Node runtime flag and environment-variable reference. The power-user / agent
 /// form. For the exact, version-correct list of the project's resolved Node, the
 /// footer points at `nub --node --help` (which passes through to that Node).
-fn render_verbose_help() -> String {
+pub(crate) fn render_verbose_help() -> String {
     let v = env!("CARGO_PKG_VERSION");
     format!(
         "\
@@ -10027,6 +9914,7 @@ nub {v} — the all-in-one Node.js toolkit
 
   Start a project:
     init                     scaffold a new project (TypeScript-first)
+    create <template>        create a project from a create-* package
 
   Manage dependencies:
     install, i               install from package.json + lockfile
@@ -10034,35 +9922,41 @@ nub {v} — the all-in-one Node.js toolkit
     add, a                   add dependencies
     remove, rm               remove dependencies
     update, up               update within range
-    import                   generate a lockfile from another PM's lockfile
+    import                   convert another PM's lockfile to pnpm-lock.yaml
     dedupe                   remove duplicated packages
     prune                    remove extraneous packages
     rebuild, rb              rebuild native modules
+    fetch                    download the lockfile's packages into the store
     link, ln / unlink        link / unlink a local package
     patch / patch-commit / patch-remove   author a package patch
     approve-builds / ignored-builds       manage build-script approval
 
   Inspect dependencies:
-    list, ls / why / outdated / audit / licenses
-    view / search / bin / root / query / check / sbom
+    list, ls / la / ll / why / outdated / audit / licenses
+    deprecations / peers / view / search / bin / root / query / check
 
   Publish and registry:
     publish / pack / version / dist-tag
+    deprecate / undeprecate / unpublish
     login / logout / whoami / owner / token
 
 {compileverb}  Manage the toolchain:
     node                     manage Node versions (install / ls / uninstall / pin)
     pm                       manage the project's package manager
     upgrade                  upgrade nub itself
+    agent                    print nub's docs and agent skill
 
   Store and config:
     store / cache            manage the content-addressable store
+    cat-file / cat-index / find-hash
     config / get / set       manage configuration
+    global config            read and write your user-level settings
+    pkg / set-script         edit package.json
 
 {nubopts}
   --cwd <dir>          run as if started in <dir>
   -s, --silent         suppress nub's non-error output
-  --verbose            increase nub's log verbosity (repeatable)
+  --verbose            show Node's experimental warnings and why a download failed
   --color[=<when>]     color mode: auto (default), always, never
   --no-color           disable color (same as --color=never)
   --env-file <file>    load environment variables from <file>
@@ -10182,25 +10076,12 @@ fn run_node(args: &[String]) -> Result<i32> {
         anyhow::anyhow!("could not locate nub's cache directory (no $HOME / $XDG_CACHE_HOME)")
     })?;
 
-    // The verb listing — shared by `--help`/`-h`/`help` and the bare form, so the
-    // two never drift. Bare `nub node` prepends the resolved-Node status block.
-    const NODE_HELP: &str = "nub node — manage Node versions\n\n\
-         Usage: nub node <command>\n\n\
-         Commands:\n\
-         \x20 which                    print the resolved Node binary path (why → stderr)\n\
-         \x20 install [<version>...]   provision version(s) into nub's cache (bare: the project pin)\n\
-         \x20 ls                       list versions in nub's cache\n\
-         \x20 uninstall <version>      remove a version from nub's cache\n\
-         \x20 pin <version>            write the project's Node pin\n\
-         \x20 shim                     make `node` on PATH resolve through nub (re-run after `nub upgrade`);\n\
-         \x20                          --no-modify-path leaves shell config files alone (--modify-path undoes it)\n\
-         \x20 unshim                   remove the `node` shim and its PATH block";
-
     // A help request — `help` at argv[0], or `--help`/`-h` at any position,
-    // including after the verb: the short usage listing the verbs.
+    // including after the verb.
+    use crate::command_groups::NODE;
     let verb = args.first().map(String::as_str);
     if group_help_requested(args) {
-        println!("{NODE_HELP}");
+        println!("{}", NODE.help(args));
         return Ok(0);
     }
 
@@ -10223,12 +10104,23 @@ fn run_node(args: &[String]) -> Result<i32> {
             }
         }
         println!();
-        println!("{NODE_HELP}");
+        println!("{}", NODE.help(args));
         return Ok(0);
     }
 
-    // Past the guard above, a verb is present.
-    match verb.expect("verb present after the help/bare guard") {
+    // `nub node <file>` (or any non-verb positional) is an error, NOT a
+    // passthrough — the exact wording is locked by the spec
+    // (node-versions.md line 25). The literal `<file>` placeholder is part of
+    // the locked string; do NOT interpolate the typed token (it would both
+    // drop trailing args and diverge from the spec).
+    let Some(verb) = verb.and_then(|typed| NODE.verb(typed)) else {
+        bail!(
+            "nub node takes a subcommand ({}). \
+             To run a file, use 'nub <file>'.",
+            NODE.verbs()
+        );
+    };
+    match verb {
         "which" => {
             // Path → stdout, so `NODE=$(nub node which)` captures just the path.
             // Resolution explainer → stderr (diagnostics), suppressible with
@@ -10307,17 +10199,7 @@ fn run_node(args: &[String]) -> Result<i32> {
         }
         "shim" => run_node_shim_install(&args[1..]),
         "unshim" => run_node_unshim(),
-        // `nub node <file>` (or any non-verb positional) is an error, NOT a
-        // passthrough — the exact wording is locked by the spec
-        // (node-versions.md line 25). The literal `<file>` placeholder is part of
-        // the locked string; do NOT interpolate the typed token (it would both
-        // drop trailing args and diverge from the spec).
-        _ => {
-            bail!(
-                "nub node takes a subcommand (which, install, ls, uninstall, pin, shim, unshim). \
-                 To run a file, use 'nub <file>'."
-            );
-        }
+        declared => unreachable!("`nub node {declared}` is declared without a handler"),
     }
 }
 
@@ -10453,6 +10335,7 @@ fn provision_pm_humanized(
 /// auto-pinning is deliberately NOT wired anywhere: explicit `use`/`update` IS
 /// the v0 policy (`identity-policy` (no such document), Axiom 3).
 fn run_pm(args: &[String]) -> Result<i32> {
+    use crate::command_groups::PM;
     use nub_core::pm::Pm;
     use nub_core::pm::resolve::{self, PmTarget};
     use std::io::Write as _;
@@ -10461,27 +10344,25 @@ fn run_pm(args: &[String]) -> Result<i32> {
 
     let verb = args.first().map(String::as_str);
     if verb.is_none() || group_help_requested(args) {
-        println!(
-            "nub pm — manage the project's package manager\n\n\
-             Usage: nub pm <command>\n\n\
-             Commands:\n\
-             \x20 which              print the resolved package-manager path (why → stderr)\n\
-             \x20 use <pm>[@<spec>]  declare the project's package manager (npm|pnpm|yarn|bun|nub;\n\
-             \x20                    default: latest) — writes packageManager and aligns the lockfile;\n\
-             \x20                    `use nub` migrates the full config surface, `use pnpm` reverses it\n\
-             \x20 pin [<version>]    lock this project to an exact nub version (default: the running nub)\n\
-             \x20 update             re-resolve within the pinned range and bump the pin (alias: up)\n\
-             \x20 cache [clear]      list cached package managers (or clear the cache)\n\
-             \x20 shim               link npm/pnpm/yarn shims onto PATH (re-run after `nub upgrade`);\n\
-             \x20                    --route-installs runs `npm ci` / `npm install` on nub's engine\n\
-             \x20                    (--no-route-installs turns that back off);\n\
-             \x20                    --no-modify-path leaves shell config files alone (--modify-path undoes it)\n\
-             \x20 unshim             remove the shims and their PATH block"
-        );
+        println!("{}", PM.help(args));
         return Ok(0);
     }
 
-    match verb.expect("verb present after the help/bare guard") {
+    let typed = verb.expect("verb present after the help/bare guard");
+    // `switch` (the old cross-PM, declaration-only verb) was replaced by
+    // `use` (2026-06-10, identity-policy ratification) — name the successor
+    // instead of the generic unknown. (`pin` is a live verb again below, with
+    // its new nub-lock meaning — not the retired incumbent-version pin.)
+    if typed == "switch" {
+        bail!(
+            "`nub pm switch` was replaced by `nub pm use <pm>[@<spec>]` — one verb declares \
+             the package manager and aligns the lockfile."
+        );
+    }
+    let Some(verb) = PM.verb(typed) else {
+        bail!("nub pm takes a subcommand ({}).", PM.verbs());
+    };
+    match verb {
         // Path → stdout (so `PM=$(nub pm which)` captures just the path); the
         // provenance explainer → stderr. Byte-for-byte the `nub node which` shape.
         "which" => {
@@ -10589,7 +10470,7 @@ fn run_pm(args: &[String]) -> Result<i32> {
         // to the exact+hash shape even when the version is already newest. The
         // devEngines half is rewritten only when it carries nub's own ^<exact>
         // shape; a hand-written range is the user's intent and stays verbatim.
-        "update" | "up" => {
+        "update" => {
             check_manifest_json(&cwd)?;
             if let Some(err) = unusable_pin_error(&cwd) {
                 return Err(err);
@@ -10745,17 +10626,7 @@ fn run_pm(args: &[String]) -> Result<i32> {
         // Install / remove the PM shims (spec: `package-manager-shims` (no such document)).
         "shim" => run_pm_shim_install(&args[1..]),
         "unshim" => run_pm_unshim(),
-        // `switch` (the old cross-PM, declaration-only verb) was replaced by
-        // `use` (2026-06-10, identity-policy ratification) — name the successor
-        // instead of the generic unknown. (`pin` is a live verb again above, with
-        // its new nub-lock meaning — not the retired incumbent-version pin.)
-        "switch" => bail!(
-            "`nub pm switch` was replaced by `nub pm use <pm>[@<spec>]` — one verb declares \
-             the package manager and aligns the lockfile."
-        ),
-        _ => {
-            bail!("nub pm takes a subcommand (which, use, pin, update (up), cache, shim, unshim).")
-        }
+        declared => unreachable!("`nub pm {declared}` is declared without a handler"),
     }
 }
 
@@ -13454,7 +13325,7 @@ mod tests {
     }
 
     #[test]
-    fn install_help_does_not_advertise_unapproved_gvs_flags() {
+    fn help_does_not_advertise_unapproved_gvs_flags() {
         let help = rendered(&["nub", "install", "--help"]);
         assert!(
             help.contains("--node-linker") && help.contains("--registry"),
@@ -13474,6 +13345,15 @@ mod tests {
                 parse(&["nub", "install", flag]).is_err(),
                 "nub install must reject unapproved GVS flag {flag}"
             );
+            // The engine's own verbs still parse them.
+            for (verb, root) in crate::cli_reference::engine_roots() {
+                let mut flags = root.into_iter().flat_map(|spec| spec.root.flags);
+                assert!(
+                    !flags.any(|f| !f.hide && f.flag.longs.contains(&&flag[2..])),
+                    "nub {} help must not advertise {flag}",
+                    verb.canonical
+                );
+            }
         }
     }
 

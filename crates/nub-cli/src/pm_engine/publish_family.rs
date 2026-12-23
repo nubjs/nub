@@ -62,7 +62,6 @@ use std::future::Future;
 use std::sync::{Mutex, OnceLock};
 
 use anyhow::Result;
-use aube_workspace::selector::EffectiveFilter;
 
 use super::{VerbSpec, present, stub_error};
 
@@ -130,14 +129,14 @@ pub(super) fn print_page(page: Option<String>) {
 
 #[cfg(test)]
 thread_local! {
-    /// Set by a test that wants each engine verb's command table: the next
+    /// Set by a test that wants each engine verb's declared surface: the next
     /// root to parse records itself here and exits instead of parsing.
-    pub(crate) static ROOT_PROBE: std::cell::RefCell<Option<Vec<&'static usage_rs::argv::Command<'static>>>> =
+    pub(crate) static ROOT_PROBE: std::cell::RefCell<Option<Vec<&'static usage_rs::spec::Spec<'static>>>> =
         const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
-pub(crate) fn probe_root(root: &'static usage_rs::argv::Command<'static>) -> bool {
+pub(crate) fn probe_root(root: &'static usage_rs::spec::Spec<'static>) -> bool {
     ROOT_PROBE.with_borrow_mut(|probe| probe.as_mut().map(|roots| roots.push(root)).is_some())
 }
 
@@ -163,11 +162,14 @@ pub(super) fn eprint_page(page: Option<String>) {
 /// positional value. The usage-error exit code is the engine's own
 /// `EXIT_CLI_USAGE` (2), which is also clap's, so every family agrees.
 ///
-/// A `///` doc comment on the stamped struct would become the command's
-/// about-line and clobber the engine verb's own, so the roots below carry
-/// none.
+/// A `///` doc comment on the root is the command's description, printed above
+/// its usage and in the docs' CLI reference. The engine keeps its own on an
+/// enum nub never mounts, so a root without one renders help that never says
+/// what the command does; `cli_reference`'s test refuses that. (Matched as `tt`
+/// for the same reason as `$spec`.)
 macro_rules! verb_cli {
-    ($name:ident, $spec:tt, { $($body:tt)* }) => {
+    ($(#[$($doc:tt)*])* $name:ident, $spec:tt, { $($body:tt)* }) => {
+        $(#[$($doc)*])*
         #[derive(usage_rs::Cli)]
         // The parser WRITES every field; `dead_code` only counts reads, so a
         // root whose surface is help-only (`DlxHelpCli`) would be flagged for
@@ -192,7 +194,7 @@ macro_rules! verb_cli {
                     Parsed, eprint_page, print_page, set_display_name,
                 };
                 #[cfg(test)]
-                if crate::pm_engine::publish_family::probe_root(Self::command()) {
+                if crate::pm_engine::publish_family::probe_root(Self::spec()) {
                     return Parsed::Exit(0);
                 }
                 set_display_name(bin);
@@ -247,8 +249,9 @@ pub(super) use verb_cli;
 
 /// [`verb_cli`] for the plain shape: aube's own args type and nothing else.
 macro_rules! plain_verb_cli {
-    ($name:ident, $spec:tt, $engine:ty) => {
+    ($(#[$($doc:tt)*])* $name:ident, $spec:tt, $engine:ty) => {
         crate::pm_engine::publish_family::verb_cli! {
+            $(#[$($doc)*])*
             $name, $spec, { #[usage(flatten)] args: $engine }
         }
         impl $name {
@@ -349,39 +352,48 @@ pub(crate) fn run_verb(
     }
 }
 
-plain_verb_cli!(PackCli, "nub pack", aube::commands::pack::PackArgs);
-plain_verb_cli!(
-    VersionCli,
-    "nub version",
-    aube::commands::version::VersionArgs
-);
-plain_verb_cli!(
-    DeprecateCli,
-    "nub deprecate",
-    aube::commands::deprecate::DeprecateArgs
-);
-plain_verb_cli!(
-    UndeprecateCli,
-    "nub undeprecate",
-    aube::commands::undeprecate::UndeprecateArgs
-);
-plain_verb_cli!(
-    UnpublishCli,
-    "nub unpublish",
-    aube::commands::unpublish::UnpublishArgs
-);
-plain_verb_cli!(LoginCli, "nub login", aube::commands::login::LoginArgs);
-plain_verb_cli!(LogoutCli, "nub logout", aube::commands::logout::LogoutArgs);
-plain_verb_cli!(WhoamiCli, "nub whoami", aube::commands::whoami::WhoamiArgs);
+plain_verb_cli! {
+    /// Create the tarball `nub publish` would upload.
+    PackCli, "nub pack", aube::commands::pack::PackArgs
+}
+plain_verb_cli! {
+    /// Change the package's version, then commit and tag it.
+    VersionCli, "nub version", aube::commands::version::VersionArgs
+}
+plain_verb_cli! {
+    /// Mark published versions as deprecated.
+    DeprecateCli, "nub deprecate", aube::commands::deprecate::DeprecateArgs
+}
+plain_verb_cli! {
+    /// Remove the deprecation from published versions.
+    UndeprecateCli, "nub undeprecate", aube::commands::undeprecate::UndeprecateArgs
+}
+plain_verb_cli! {
+    /// Remove a package, or one version of it, from the registry.
+    UnpublishCli, "nub unpublish", aube::commands::unpublish::UnpublishArgs
+}
+plain_verb_cli! {
+    /// Save a registry access token to your `~/.npmrc`.
+    LoginCli, "nub login", aube::commands::login::LoginArgs
+}
+plain_verb_cli! {
+    /// Remove a registry access token from your `~/.npmrc`.
+    LogoutCli, "nub logout", aube::commands::logout::LogoutArgs
+}
+plain_verb_cli! {
+    /// Print the registry user you are logged in as.
+    WhoamiCli, "nub whoami", aube::commands::whoami::WhoamiArgs
+}
 
 // The three subcommand-bearing roots. usage refuses to flatten a group that
 // declares subcommands, so each re-declares the engine's own enum beside its
 // sibling flags and reassembles the engine args in `into_engine`.
 verb_cli! {
+    /// Manage a package's dist-tags.
     DistTagCli, "nub dist-tag", {
         #[usage(subcommand)]
         command: aube::commands::dist_tag::DistTagCommand,
-        /// One-time password from a 2FA authenticator (for add/rm).
+        /// One-time password for two-factor authentication.
         #[usage(long, value_name = "CODE", global)]
         otp: Option<String>,
         #[usage(flatten)]
@@ -400,10 +412,11 @@ impl DistTagCli {
 }
 
 verb_cli! {
+    /// Manage a package's maintainers.
     OwnerCli, "nub owner", {
         #[usage(subcommand)]
         command: aube::commands::owner::OwnerCommand,
-        /// One-time password from a 2FA authenticator (for add/rm).
+        /// One-time password for two-factor authentication.
         #[usage(long, value_name = "CODE", global)]
         otp: Option<String>,
         #[usage(flatten)]
@@ -422,6 +435,7 @@ impl OwnerCli {
 }
 
 verb_cli! {
+    /// Manage your registry access tokens.
     TokenCli, "nub token", {
         #[usage(subcommand)]
         command: aube::commands::token::TokenCommand,
@@ -439,66 +453,13 @@ impl TokenCli {
     }
 }
 
-// `nub publish`: aube's `PublishArgs` plus the workspace selector flags
-// (global flags upstream; verb-level here because engine verbs bypass
-// nub's own top-level parser).
 verb_cli! {
+    /// Publish a package to the registry.
     PublishCli, "nub publish", {
         #[usage(flatten)]
         args: aube::commands::publish::PublishArgs,
         #[usage(flatten)]
-        filter: FilterFlags,
-    }
-}
-
-// The workspace selector surface, mirroring the spellings of aube's
-// global flags (`vendor/aube/crates/aube/src/lib.rs::Cli`). `//` comment —
-// a doc comment here would surface as the `nub publish --help` about-line.
-#[derive(Debug, Default, usage_rs::Args)]
-struct FilterFlags {
-    /// Restrict the command to workspace packages matching the pattern.
-    ///
-    /// Supports exact names, globs (`@scope/*`), paths (`./packages/api`),
-    /// graph selectors (`pkg...`, `...pkg`), git-ref selectors
-    /// (`[origin/main]`), and exclusions (`!pkg`). Repeatable.
-    #[usage(short = 'F', long, value_name = "PATTERN")]
-    filter: Vec<String>,
-
-    /// Run across every workspace package (equivalent to `--filter=*`;
-    /// an explicit `--filter` wins).
-    #[usage(short = 'r', long)]
-    recursive: bool,
-
-    /// Production-only variant of `--filter`: graph walks skip
-    /// `devDependencies`. Repeatable; combines with `--filter`.
-    #[usage(long, value_name = "PATTERN")]
-    filter_prod: Vec<String>,
-
-    /// Error when a workspace selector matches no packages.
-    #[usage(long)]
-    fail_if_no_match: bool,
-
-    /// Include the workspace root in recursive workspace operations.
-    #[usage(long, hide)]
-    include_workspace_root: bool,
-}
-
-impl FilterFlags {
-    /// Mirror of aube's `compute_effective_filter`: `-r` is sugar for
-    /// `--filter=*` and a no-op when an explicit selector is present.
-    fn effective(self) -> EffectiveFilter {
-        let mut filters = self.filter;
-        let recursive = self.recursive && filters.is_empty() && self.filter_prod.is_empty();
-        if recursive {
-            filters.push("*".to_string());
-        }
-        EffectiveFilter {
-            filters,
-            filter_prods: self.filter_prod,
-            fail_if_no_match: self.fail_if_no_match,
-            include_workspace_root: self.include_workspace_root,
-            recursive,
-        }
+        filter: super::WorkspaceFilterFlags,
     }
 }
 
@@ -507,7 +468,7 @@ fn run_publish(typed: &str, args: &[String]) -> Result<i32> {
         Parsed::Ok(wrap) => wrap,
         Parsed::Exit(code) => return Ok(code),
     };
-    let filter = wrap.filter.effective();
+    let filter = wrap.filter.effective_filter();
     // `publish` reads package.json + workspace catalogs and uploads to the
     // registry; it never reads or writes the project lockfile, so identity
     // resolution is lenient (see `engine_session_global`).
@@ -527,40 +488,14 @@ pub(super) fn run_search(typed: &str, args: &[String]) -> Result<i32> {
     run_wired!(SearchCli, typed, args, aube::commands::search::run)
 }
 
-plain_verb_cli!(SearchCli, "nub search", aube::commands::search::SearchArgs);
+plain_verb_cli! {
+    /// Search the registry for packages.
+    SearchCli, "nub search", aube::commands::search::SearchArgs
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn recursive_is_filter_star_unless_an_explicit_selector_wins() {
-        // Mirrors aube's compute_effective_filter contract.
-        let bare_r = FilterFlags {
-            recursive: true,
-            ..Default::default()
-        };
-        assert_eq!(bare_r.effective().filters, vec!["*".to_string()]);
-
-        let explicit = FilterFlags {
-            recursive: true,
-            filter: vec!["@scope/*".to_string()],
-            ..Default::default()
-        };
-        assert_eq!(explicit.effective().filters, vec!["@scope/*".to_string()]);
-
-        let prod_only = FilterFlags {
-            recursive: true,
-            filter_prod: vec!["api".to_string()],
-            ..Default::default()
-        };
-        let eff = prod_only.effective();
-        assert!(
-            eff.filters.is_empty(),
-            "-r must not add * beside --filter-prod"
-        );
-        assert_eq!(eff.filter_prods, vec!["api".to_string()]);
-    }
 
     #[test]
     fn parse_argv_resolves_help_to_exit_0_and_usage_errors_to_exit_2() {

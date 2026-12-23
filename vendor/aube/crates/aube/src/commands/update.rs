@@ -34,13 +34,13 @@ struct InteractiveSelection {
 
 #[derive(Debug, Clone, usage_rs::Args)]
 pub struct UpdateArgs {
-    /// Package(s) to update (all if empty)
+    /// Packages to update. Defaults to all of them.
+    #[usage(arg, name = "PACKAGE")]
     pub packages: Vec<String>,
-    /// Update only devDependencies.
+    /// Update only `devDependencies`.
     #[usage(short = 'D', long, conflicts = "--prod")]
     pub dev: bool,
-    /// Pin manifest specifiers to the resolved version with no range
-    /// prefix.
+    /// Save exact versions, with no `^`.
     ///
     /// Pair with `--latest`: when the rewritten specifier replaces the
     /// caret/tilde original, drop the prefix so the manifest carries an
@@ -49,16 +49,12 @@ pub struct UpdateArgs {
     #[usage(short = 'E', long, long = "save-exact")]
     pub exact: bool,
     /// Update globally installed packages.
-    ///
-    /// Parsed for pnpm compatibility.
     #[usage(short = 'g', long)]
     pub global: bool,
-    /// Interactive update picker.
-    ///
-    /// Parsed for pnpm compatibility.
+    /// Choose which packages to update from a list.
     #[usage(short = 'i', long)]
     pub interactive: bool,
-    /// Update past the manifest range unless paired with `--no-save`.
+    /// Update to the newest release, past the `package.json` range.
     ///
     /// Rewrites `package.json` specifiers to match the newly resolved
     /// versions (the registry's `latest` dist-tag, clamped by
@@ -67,25 +63,25 @@ pub struct UpdateArgs {
     /// only to the newest version that range allows.
     #[usage(short = 'L', long)]
     pub latest: bool,
-    /// Update only production dependencies.
+    /// Skip `devDependencies`.
     #[usage(short = 'P', long, long = "production", conflicts = "--dev")]
     pub prod: bool,
-    /// Update dependencies in the current workspace package.
+    /// Update the workspace root package.
     #[usage(short = 'w', long)]
     pub workspace: bool,
-    /// How far below the project to update.
+    /// Levels of the dependency tree to update. Defaults to all of them.
     ///
     /// `0` updates direct dependencies alone, `1` theirs as well, and so
-    /// on. The default, `Infinity`, updates the whole tree.
+    /// on. `Infinity` is the whole tree.
     #[usage(long)]
     pub depth: Option<String>,
-    /// Add a global pnpmfile that runs before the local one.
+    /// Use this pnpmfile before the project's.
     ///
     /// Mirrors pnpm's `--global-pnpmfile <path>`. The global hook runs
     /// first and the local hook (if any) runs second.
     #[usage(long, value_name = "PATH")]
     pub global_pnpmfile: Option<std::path::PathBuf>,
-    /// Run no pnpmfile for this update, overriding `ignorePnpmfile`.
+    /// Use no pnpmfile.
     #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
     pub ignore_pnpmfile: Option<bool>,
     /// Skip lifecycle scripts.
@@ -103,17 +99,17 @@ pub struct UpdateArgs {
     /// Internal recursive-update marker: the workspace root hook already ran.
     #[usage(skip)]
     dev_preinstall_already_run: bool,
-    /// Refresh the lockfile without populating `node_modules`.
+    /// Update the lockfile and leave `node_modules` alone.
     ///
     /// Re-resolves the full graph (direct + transitive) and writes
     /// `aube-lock.yaml`, then skips the linker so `node_modules` is
     /// left untouched. Mirrors `npm update --package-lock-only`.
     #[usage(long)]
     pub lockfile_only: bool,
-    /// Skip optionalDependencies.
+    /// Skip `optionalDependencies`.
     #[usage(long)]
     pub no_optional: bool,
-    /// Refresh the lockfile without rewriting `package.json` ranges.
+    /// Update the lockfile and leave `package.json` alone.
     ///
     /// Pair with `--latest` to refresh the lockfile to the newest
     /// version allowed by the unchanged manifest range. Without
@@ -121,7 +117,7 @@ pub struct UpdateArgs {
     /// by `updateRewritesSpecifier`. Mirrors `pnpm update --no-save`.
     #[usage(long)]
     pub no_save: bool,
-    /// Override the local pnpmfile location.
+    /// Use this pnpmfile instead of the project's.
     ///
     /// Mirrors pnpm's `--pnpmfile <path>`. Relative paths resolve
     /// against the project root; absolute paths are used as-is. Wins
@@ -131,7 +127,7 @@ pub struct UpdateArgs {
     #[usage(flatten)]
     pub cache: crate::cli_args::OfflineArgs,
     #[usage(flatten)]
-    pub lockfile: crate::cli_args::LockfileArgs,
+    pub lockfile: crate::cli_args::HiddenLockfileArgs,
     #[usage(flatten)]
     pub network: crate::cli_args::NetworkArgs,
     #[usage(flatten)]

@@ -13,11 +13,11 @@ use miette::miette;
 
 #[derive(Debug, usage_rs::Args)]
 pub struct LogoutArgs {
-    /// Scope whose registry mapping should also be removed (e.g. `@myorg`).
+    /// Also remove this scope's registry.
     #[usage(long, value_name = "SCOPE")]
     pub scope: Option<String>,
     #[usage(flatten)]
-    pub network: crate::cli_args::NetworkArgs,
+    pub network: crate::cli_args::RegistryArgs,
 }
 
 pub async fn run(args: LogoutArgs) -> miette::Result<()> {

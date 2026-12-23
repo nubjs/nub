@@ -79,7 +79,7 @@ pub mod vite_compat;
 pub use install_family::{
     CiFlags, InstallFlags, WorkspaceFilterFlags, run_ci, run_dlx_for_nubx, run_install,
 };
-pub use min_release_age::AgeGateFlags;
+pub use min_release_age::{AgeGateFlags, ResolveAgeFlags};
 pub use output::OutputFlags;
 pub use platform_flags::PlatformFlags;
 

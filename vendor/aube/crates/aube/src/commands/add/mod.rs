@@ -256,31 +256,32 @@ pub(crate) async fn add_to_project_with_overrides(
 
 #[derive(Debug, Clone, usage_rs::Args)]
 pub struct AddArgs {
-    /// Package(s) to add
+    /// Packages to add, such as `react`, `react@19`, or a tarball's URL.
+    #[usage(arg, name = "PACKAGE")]
     pub packages: Vec<String>,
-    /// Add as dev dependency.
+    /// Save to `devDependencies`.
     #[usage(short = 'D', long)]
     pub save_dev: bool,
-    /// Pin the exact resolved version (no `^` prefix).
+    /// Save the exact version, with no `^`.
     #[usage(short = 'E', long, overrides = "--no-save-exact")]
     pub save_exact: bool,
-    /// Install the package globally.
+    /// Install globally instead of in the project.
     ///
-    /// Installs into the aube/pnpm global directory and links its
-    /// binaries into the global bin directory. Mirrors `pnpm add -g`.
+    /// Installs into the global package directory and links its
+    /// binaries into the global bin directory.
     #[usage(short = 'g', long)]
     pub global: bool,
-    /// Add as optional dependency.
+    /// Save to `optionalDependencies`.
     #[usage(short = 'O', long)]
     pub save_optional: bool,
-    /// Add to `dependencies`.
+    /// Save to `dependencies`.
     ///
     /// That is where a new package goes anyway. A dependency the project
     /// already has stays in its section unless a flag names another one, so
     /// this moves one there from `devDependencies` or `optionalDependencies`.
     #[usage(short = 'P', long)]
     pub save_prod: bool,
-    /// Pre-approve a dependency's lifecycle scripts as part of the add.
+    /// Approve this package's build scripts.
     ///
     /// Writes `allowBuilds: { <pkg>: true }` into the workspace yaml
     /// (or `package.json#aube.allowBuilds`) before the install runs,
@@ -301,8 +302,7 @@ pub struct AddArgs {
         validate_error = "The --allow-build flag is missing a package name. Please specify the package name(s) that are allowed to run installation scripts."
     )]
     pub allow_build: Vec<String>,
-    /// Bypass the `lowDownloadThreshold`, similar-name, and new-name confirm
-    /// prompts / refusals for this invocation.
+    /// Skip the low-downloads, new-name, and similar-name checks for this run.
     ///
     /// `aube add` looks up each candidate's weekly download count and
     /// prompts (interactive) or fails (CI) when the count is below
@@ -313,7 +313,7 @@ pub struct AddArgs {
     /// malicious-package check, which remains a hard block.
     #[usage(long)]
     pub allow_low_downloads: bool,
-    /// Bypass the new-name confirm prompt / refusal for this invocation.
+    /// Allow a package whose name was first published recently.
     ///
     /// `aube add` prompts (interactive) or fails (CI) when a name was first
     /// published within `minimumPackageAge`. The similar-name and
@@ -321,7 +321,7 @@ pub struct AddArgs {
     /// `allowedUnpopularPackages` to keep it allowed.
     #[usage(long)]
     pub allow_new_name: bool,
-    /// Bypass the similar-name confirm prompt / refusal for this invocation.
+    /// Allow a package whose name resembles a popular one's.
     ///
     /// `aube add` prompts (interactive) or fails (CI) when a name closely
     /// resembles a top-100,000 npm package. The new-name and
@@ -329,13 +329,13 @@ pub struct AddArgs {
     /// `allowedUnpopularPackages` to keep it allowed.
     #[usage(long)]
     pub allow_similar_name: bool,
-    /// Allow every dependency's lifecycle scripts to run.
+    /// Run the build scripts of every dependency.
     ///
     /// Bypasses the `allowBuilds` allowlist for this invocation. Do not
     /// use in CI. Mirrors pnpm's `--dangerously-allow-all-builds`.
     #[usage(long, overrides = "--no-dangerously-allow-all-builds")]
     pub dangerously_allow_all_builds: bool,
-    /// Mark a dependency's lifecycle scripts as reviewed and denied.
+    /// Refuse this package's build scripts.
     ///
     /// Writes `allowBuilds: { <pkg>: false }` into the workspace yaml
     /// (or `package.json#aube.allowBuilds`) before the install runs,
@@ -356,7 +356,7 @@ pub struct AddArgs {
         validate_error = "The --deny-build flag is missing a package name. Please specify the package name(s) that are denied from running installation scripts."
     )]
     pub deny_build: Vec<String>,
-    /// Add a global pnpmfile that runs before the local one.
+    /// Use this pnpmfile before the project's.
     ///
     /// Mirrors pnpm's `--global-pnpmfile <path>`, which `pnpm add`
     /// documents alongside `install`. `add` chains an install, and it is
@@ -364,7 +364,7 @@ pub struct AddArgs {
     /// it rather than to do anything here.
     #[usage(long, value_name = "PATH")]
     pub global_pnpmfile: Option<std::path::PathBuf>,
-    /// Run no pnpmfile for this add, overriding `ignorePnpmfile`.
+    /// Use no pnpmfile.
     #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
     pub ignore_pnpmfile: Option<bool>,
     /// Skip root and approved dependency lifecycle scripts.
@@ -376,8 +376,7 @@ pub struct AddArgs {
         default_missing = "true"
     )]
     pub ignore_scripts: Option<bool>,
-    /// Resolve and write the lockfile (and `package.json`), but skip
-    /// linking `node_modules`.
+    /// Update `package.json` and the lockfile, and leave `node_modules` alone.
     ///
     /// The manifest still gains the new dependency and the lockfile is
     /// updated to match; only the on-disk `node_modules` link pass is
@@ -392,7 +391,7 @@ pub struct AddArgs {
     /// whatever `dangerouslyAllowAllBuilds` is set to.
     #[usage(long, hide, overrides = "--dangerously-allow-all-builds")]
     pub no_dangerously_allow_all_builds: bool,
-    /// Install without persisting the dependency to `package.json`.
+    /// Install without changing `package.json` or the lockfile.
     ///
     /// Snapshots `package.json` and the lockfile, links the named
     /// packages into `node_modules`, and then restores both files —
@@ -409,10 +408,10 @@ pub struct AddArgs {
     /// `save-exact` is set to.
     #[usage(long, hide, overrides = "--save-exact")]
     pub no_save_exact: bool,
-    /// Inverse of `--save-types`, for a project with `saveTypes` turned on.
+    /// Don't save the matching `@types/*` package.
     #[usage(long, overrides = "--save-types")]
     pub no_save_types: bool,
-    /// Inverse of `--save-workspace-protocol`.
+    /// Save a version range instead of `workspace:`.
     ///
     /// Forces the manifest specifier into a registry-style spec
     /// (`^<version>`) for this invocation, even when
@@ -422,14 +421,14 @@ pub struct AddArgs {
     /// `package.json`. Mirrors `pnpm add --no-save-workspace-protocol`.
     #[usage(long, overrides = "--save-workspace-protocol")]
     pub no_save_workspace_protocol: bool,
-    /// Run this pnpmfile instead of the project's own one.
+    /// Use this pnpmfile instead of the project's.
     ///
     /// Mirrors pnpm's `--pnpmfile <path>`; relative paths resolve
     /// against the project root. Like the two flags above it, this
     /// steers the install `add` chains rather than acting here.
     #[usage(long, value_name = "PATH")]
     pub pnpmfile: Option<std::path::PathBuf>,
-    /// Save the new dependency into the workspace's default catalog.
+    /// Save the version to the workspace's default catalog.
     ///
     /// `package.json` gets `catalog:`, and a package the catalog doesn't
     /// list yet gets an entry with the range. An entry that has the package
@@ -441,15 +440,14 @@ pub struct AddArgs {
     /// Conflicts with `--no-save`.
     #[usage(long, conflicts("--save-catalog-name", "--no-save"))]
     pub save_catalog: bool,
-    /// Save the new dependency into a *named* catalog.
+    /// Save the version to this named catalog.
     ///
     /// Like `--save-catalog`, for the catalog `catalogs.<name>`:
     /// `package.json` gets `catalog:<name>`. Mirrors
     /// `pnpm add --save-catalog-name=<name>`.
     #[usage(long, value_name = "NAME", conflicts = "--no-save")]
     pub save_catalog_name: Option<String>,
-    /// Add as a peer dependency (written to `peerDependencies` in
-    /// package.json).
+    /// Save to `peerDependencies`, and to `devDependencies` too unless the project uses npm.
     ///
     /// By convention you usually pair this with `--save-dev` so the
     /// peer is also installed for local development; that's what pnpm
@@ -467,9 +465,7 @@ pub struct AddArgs {
     /// package, or when the registry has no matching release.
     #[usage(long, conflicts = "--global", overrides = "--no-save-types")]
     pub save_types: bool,
-    /// Force the manifest specifier into `workspace:` form for this
-    /// invocation, overriding `saveWorkspaceProtocol` from the
-    /// workspace yaml / `.npmrc` / env.
+    /// Save a workspace package as `workspace:`.
     ///
     /// Only meaningful when `linkWorkspacePackages` (or a workspace
     /// sibling already exists for the named package). With this flag
@@ -478,7 +474,7 @@ pub struct AddArgs {
     /// `saveWorkspaceProtocol` value.
     #[usage(long, overrides = "--no-save-workspace-protocol")]
     pub save_workspace_protocol: bool,
-    /// Add the dependency to the workspace root's `package.json`.
+    /// Add to the workspace root package.
     ///
     /// Applies regardless of the current working directory: walks up
     /// from cwd looking for `aube-workspace.yaml`, `pnpm-workspace.yaml`,
@@ -486,7 +482,7 @@ pub struct AddArgs {
     /// against that directory.
     #[usage(short = 'w', long, conflicts = "--global")]
     pub workspace: bool,
-    /// Allow `add` to run in a workspace root.
+    /// Allow adding dependencies directly to the workspace root.
     ///
     /// By default aube refuses to add dependencies to the root
     /// `package.json` of a workspace (a directory containing
@@ -499,7 +495,7 @@ pub struct AddArgs {
     #[usage(flatten)]
     pub cache: crate::cli_args::OfflineArgs,
     #[usage(flatten)]
-    pub lockfile: crate::cli_args::LockfileArgs,
+    pub lockfile: crate::cli_args::HiddenLockfileArgs,
     #[usage(flatten)]
     pub network: crate::cli_args::NetworkArgs,
     #[usage(flatten)]

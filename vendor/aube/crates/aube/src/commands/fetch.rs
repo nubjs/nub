@@ -15,15 +15,15 @@ use std::collections::BTreeMap;
 
 #[derive(Debug, usage_rs::Args)]
 pub struct FetchArgs {
-    /// Only fetch devDependencies
+    /// Download only `devDependencies`.
     #[usage(long, short = 'D', conflicts = "--prod")]
     pub dev: bool,
 
-    /// Only fetch production + optional dependencies (skip devDependencies)
+    /// Skip `devDependencies`.
     #[usage(long, short = 'P', conflicts = "--dev")]
     pub prod: bool,
     #[usage(flatten)]
-    pub lockfile: crate::cli_args::LockfileArgs,
+    pub lockfile: crate::cli_args::HiddenLockfileArgs,
     #[usage(flatten)]
     pub network: crate::cli_args::NetworkArgs,
     #[usage(flatten)]

@@ -18,8 +18,7 @@ use std::sync::Arc;
 // `params` is optional and the handler intercepts a leading `--help` /
 // `-h` before treating anything as a command.
 pub struct DlxArgs {
-    /// Command (binary) to run, followed by arguments to pass through to
-    /// it.
+    /// Binary to run, then its arguments.
     ///
     /// The first positional is the command; the rest are forwarded
     /// verbatim to the binary. Without `--package`, a local
@@ -27,22 +26,21 @@ pub struct DlxArgs {
     /// installs into a throwaway project. Under `--shell-mode`/`-c` the
     /// positionals are joined and evaluated by `sh -c` instead of
     /// looked up directly.
-    #[usage(arg, double_dash = "automatic")]
+    #[usage(arg, name = "COMMAND", double_dash = "automatic")]
     pub params: Vec<String>,
-    /// Run the assembled command line through `sh -c`.
+    /// Run the command through `sh -c`.
     ///
     /// `<scratch>/node_modules/.bin` is prepended to `PATH`. Use this
     /// for pipelines, redirects, or env expansion (`aube dlx -p cowsay
     /// -c 'cowsay hello | tr a-z A-Z'`). Mirrors `pnpm dlx --shell-mode`.
     #[usage(short = 'c', long)]
     pub shell_mode: bool,
-    /// Install a specific package (repeatable).
+    /// Fetch this package and run a binary from it.
     ///
     /// Overrides inferring from the command.
     #[usage(short = 'p', long = "package")]
     pub package: Vec<String>,
-    /// Allow named packages to run lifecycle scripts during the
-    /// transient install. Use `--allow-build=<pkg>`.
+    /// Run this package's build scripts.
     ///
     /// Repeatable — pass once per package. The named package's
     /// `preinstall` / `install` / `postinstall` scripts execute during
@@ -60,7 +58,7 @@ pub struct DlxArgs {
     )]
     pub allow_build: Vec<String>,
     #[usage(flatten)]
-    pub lockfile: crate::cli_args::LockfileArgs,
+    pub lockfile: crate::cli_args::HiddenLockfileArgs,
     #[usage(flatten)]
     pub network: crate::cli_args::NetworkArgs,
     #[usage(flatten)]

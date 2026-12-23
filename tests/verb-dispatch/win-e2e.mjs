@@ -127,7 +127,7 @@ const listing = fs.existsSync(binHome) ? fs.readdirSync(binHome) : [];
 console.log(`  (generated shims: ${listing.filter((f) => /^nub[xr]?(\.|$)/.test(f)).join(", ") || "none"})`);
 
 // ── dispatch through npm's OWN shims, on PATH ─────────────────────────────────────
-const NUBX_MARK = "Run a tool from";
+const NUBX_MARK = "Usage: nubx ";
 const NUBR_MARK = "run TypeScript on Node";
 const NUB_MARK = "all-in-one";
 const env = { ...process.env, PATH: `${binHome}${path.delimiter}${process.env.PATH}` };
@@ -135,11 +135,11 @@ const env = { ...process.env, PATH: `${binHome}${path.delimiter}${process.env.PA
 // .cmd is refused by Node. This is the real production hop we could not reach before.
 const viaShim = (verb) => {
   const r = spawnSync(`${verb} --help`, { shell: true, encoding: "utf8", env, cwd: root });
-  return `${r.stdout ?? ""}${r.stderr ?? ""}`;
+  return { help: r.status === 0 ? r.stdout : "", out: `${r.stdout ?? ""}${r.stderr ?? ""}` };
 };
 for (const [verb, mark, label] of [["nub", NUB_MARK, "nub"], ["nubx", NUBX_MARK, "nubx"], ["nubr", NUBR_MARK, "nubr"]]) {
-  const out = viaShim(verb);
-  if (out.includes(mark)) { ok(`${verb} via npm's generated shim on PATH -> ${label} mode`); continue; }
+  const { help, out } = viaShim(verb);
+  if (help.includes(mark)) { ok(`${verb} via npm's generated shim on PATH -> ${label} mode`); continue; }
   no(`${verb} via shim -> wrong: ${out.replace(/\s+/g, " ").trim().slice(0, 120)}`);
   // Report the tree rather than leaving the reader to guess which layer broke — this
   // harness has three candidate failure points (shim generation, platform placement,

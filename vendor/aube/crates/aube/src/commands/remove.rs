@@ -6,18 +6,19 @@ use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, usage_rs::Args)]
 pub struct RemoveArgs {
-    /// Package(s) to remove
+    /// Packages to remove.
+    #[usage(arg, name = "PACKAGE")]
     pub packages: Vec<String>,
-    /// Remove only from devDependencies
+    /// Remove only from `devDependencies`.
     #[usage(short = 'D', long)]
     pub save_dev: bool,
-    /// Remove from the global install directory instead of the project
+    /// Remove globally installed packages.
     #[usage(short = 'g', long)]
     pub global: bool,
-    /// Skip root lifecycle scripts during the chained reinstall
+    /// Skip the project's lifecycle scripts.
     #[usage(long, value_name = "BOOL", require_equals, default_missing = "true")]
     pub ignore_scripts: Option<bool>,
-    /// Remove the dependency from the workspace root's `package.json`.
+    /// Remove from the workspace root package.
     ///
     /// Applies regardless of the current working directory: walks up
     /// from cwd looking for `aube-workspace.yaml`, `pnpm-workspace.yaml`,
@@ -29,7 +30,7 @@ pub struct RemoveArgs {
     #[usage(flatten)]
     pub cache: crate::cli_args::OfflineArgs,
     #[usage(flatten)]
-    pub lockfile: crate::cli_args::LockfileArgs,
+    pub lockfile: crate::cli_args::HiddenLockfileArgs,
     #[usage(flatten)]
     pub network: crate::cli_args::NetworkArgs,
     #[usage(flatten)]

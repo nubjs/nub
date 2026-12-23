@@ -26,7 +26,7 @@ use miette::{Context, miette};
 pub struct DistTagArgs {
     #[usage(subcommand)]
     pub command: DistTagCommand,
-    /// One-time password from a 2FA authenticator (for add/rm).
+    /// One-time password for two-factor authentication.
     #[usage(long, value_name = "CODE", global)]
     pub otp: Option<String>,
     #[usage(flatten)]
@@ -35,34 +35,30 @@ pub struct DistTagArgs {
 
 #[derive(Debug, usage_rs::Subcommands)]
 pub enum DistTagCommand {
-    /// Add or update a dist-tag on a package.
+    /// Point a dist-tag at a version.
     ///
     /// Spec must include a concrete version: `aube dist-tag add
     /// react@18.2.0 stable`. The tag argument defaults to `latest`.
     Add {
-        /// Package spec in `name@version` form (exact version required,
-        /// ranges and tags aren't resolved here).
+        /// Package and exact version, such as `pkg@1.2.3`.
         spec: String,
-        /// Tag to create or update. Defaults to `latest`.
+        /// Tag to set. Defaults to `latest`.
         tag: Option<String>,
     },
-    /// List every dist-tag for a package.
+    /// List a package's dist-tags.
     ///
     /// Reads the package name from `./package.json` when no argument
     /// is given.
     Ls {
-        /// Package name (no version).
-        ///
-        /// Defaults to the current project's `package.json` `name`
-        /// field.
+        /// Package to list. Defaults to the current one.
         package: Option<String>,
     },
-    /// Remove a dist-tag from a package.
+    /// Delete a dist-tag.
     #[usage(alias = "remove")]
     Rm {
-        /// Package name (no version).
+        /// Package the tag belongs to.
         package: String,
-        /// Tag to remove.
+        /// Tag to delete.
         tag: String,
     },
 }

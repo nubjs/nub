@@ -5,6 +5,9 @@
 
 mod agent;
 mod cli;
+#[cfg(test)]
+mod cli_reference;
+mod command_groups;
 // `nub compile` (spike): heavy compile-time deps (rolldown, libsui, zstd) live
 // behind the `compile` feature so the default CLI build and CI cheap-gate matrix
 // don't pay for them. The subcommand parses either way; without the feature its

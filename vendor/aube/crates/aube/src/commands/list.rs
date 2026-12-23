@@ -63,22 +63,22 @@ Examples:
 
 #[derive(Debug, usage_rs::Args)]
 pub struct ListArgs {
-    /// Show only these packages (`react`, `@babel/*`, `react@18`)
+    /// Show only these packages, such as `react`, `@babel/*`, or `react@18`.
     pub packages: Vec<String>,
 
-    /// Show only devDependencies
+    /// Show only `devDependencies`.
     #[usage(short = 'D', long, conflicts = "--prod")]
     pub dev: bool,
 
-    /// List globally-installed packages instead of the project's dependency tree
+    /// List globally installed packages.
     #[usage(short = 'g', long)]
     pub global: bool,
 
-    /// Show only production dependencies (skip devDependencies)
+    /// Skip `devDependencies`.
     #[usage(short = 'P', long, long = "production", conflicts = "--dev")]
     pub prod: bool,
 
-    /// How deep to render the transitive tree.
+    /// Levels of the dependency tree to show.
     ///
     /// `0` (default) shows only the top-level direct deps. Pass
     /// `9999` (or any large number) for the full graph;
@@ -88,29 +88,29 @@ pub struct ListArgs {
     #[usage(long, default = "0", allow_negative_numbers)]
     pub depth: Depth,
 
-    /// Output format: one of `default`, `json`, or `parseable`
+    /// Output format.
     #[usage(long, value_enum, default_value_t = ListFormat::Default, default = "default")]
     pub format: ListFormat,
 
-    /// Shortcut for `--format json`.
+    /// Same as `--format json`.
     ///
     /// Emit a JSON array of package entries.
     #[usage(long, conflicts = "--format")]
     pub json: bool,
 
     // Compatibility flag: aube already reads exclusively from the canonical lockfile.
-    /// List packages from the lockfile only, without checking node_modules.
-    #[usage(long)]
+    /// Read the lockfile alone, without checking `node_modules`.
+    #[usage(long, hide)]
     pub lockfile_only: bool,
 
-    /// Show version and path for each entry.
+    /// Also show each package's path.
     ///
     /// Default output is already name + version; `--long` adds the
     /// store path for debugging.
     #[usage(long)]
     pub long: bool,
 
-    /// Shortcut for `--format parseable`.
+    /// Same as `--format parseable`.
     ///
     /// Emit one tab-separated line per package.
     #[usage(long, conflicts("--format", "--json"))]

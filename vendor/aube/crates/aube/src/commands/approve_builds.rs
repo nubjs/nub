@@ -38,19 +38,19 @@ const INTERACTIVE_TTY_ERROR: &str = "approve-builds needs stdin and stderr to be
 
 #[derive(Debug, usage_rs::Args)]
 pub struct ApproveBuildsArgs {
-    /// Approve every pending ignored build without prompting.
+    /// Approve every skipped build without asking.
     #[usage(long)]
     pub all: bool,
 
-    /// Operate on globally-installed packages instead of the current project.
+    /// Approve builds of globally installed packages.
     #[usage(short = 'g', long)]
     pub global: bool,
 
-    /// Packages to approve directly, skipping the picker.
+    /// Packages to approve. Omit them to choose from a list.
     ///
     /// Each name must match a currently-ignored build. Unknown names
     /// are rejected so a typo cannot silently no-op.
-    #[usage(arg, name = "PKG")]
+    #[usage(arg, name = "PACKAGE")]
     pub packages: Vec<String>,
 }
 

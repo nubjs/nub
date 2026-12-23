@@ -26,25 +26,25 @@ pub struct OwnerArgs {
 
 #[derive(Debug, usage_rs::Subcommands)]
 pub enum OwnerCommand {
-    /// List the maintainers of a package.
+    /// List a package's maintainers.
     #[usage(alias = "list")]
     Ls {
-        /// The package name.
+        /// Package to list maintainers for.
         package: String,
     },
-    /// Add a maintainer to a package.
+    /// Add a maintainer.
     Add {
-        /// The package name.
+        /// Package to change.
         package: String,
-        /// The npm user to add.
+        /// npm user to add.
         user: String,
     },
-    /// Remove a maintainer from a package.
+    /// Remove a maintainer.
     #[usage(alias = "remove")]
     Rm {
-        /// The package name.
+        /// Package to change.
         package: String,
-        /// The npm user to remove.
+        /// npm user to remove.
         user: String,
     },
 }

@@ -30,26 +30,26 @@ pub struct CacheArgs {
 
 #[derive(Debug, usage_rs::Subcommands)]
 pub enum CacheCommand {
-    /// Delete metadata cache for the specified package(s).
+    /// Delete packages' cached metadata.
     ///
     /// Supports glob patterns; matches against the package name (e.g.
     /// `lodash`, `@babel/*`).
     Delete(DeleteArgs),
-    /// List the available packages in the metadata cache.
+    /// List the packages with cached metadata.
     ///
     /// Optional glob filters narrow the result; with no filter every
     /// cached package is listed.
     List(ListArgs),
-    /// List configured registries from the project + user `.npmrc`.
+    /// List the registries this project uses.
     ///
     /// These are the registries that are configured now, not the ones whose
     /// metadata is in the cache.
     ListRegistries,
-    /// Print the directory used for metadata and policy caches.
+    /// Print the cache's directory.
     Path,
-    /// Remove stale extracted primer files from the metadata cache.
+    /// Delete old bundled metadata files.
     Prune(PruneArgs),
-    /// View the cached metadata for a single package.
+    /// Show a package's cached metadata.
     ///
     /// Prints a summary (versions, dist-tags, ETag, fetched-at) by
     /// default; `--json` prints everything the cache holds.
@@ -58,24 +58,25 @@ pub enum CacheCommand {
 
 #[derive(Debug, usage_rs::Args)]
 pub struct DeleteArgs {
-    /// One or more package name patterns.
+    /// Package names or globs, such as `react` or `@babel/*`.
     ///
     /// Glob metacharacters (`*`, `?`, `[...]`) are supported.
-    #[usage(arg, required)]
+    #[usage(arg, required, name = "PATTERN")]
     pub patterns: Vec<String>,
 }
 
 #[derive(Debug, usage_rs::Args)]
 pub struct ListArgs {
-    /// Optional glob patterns to filter the listing.
+    /// Show only packages matching these names or globs.
     ///
     /// With no patterns, every cached package is printed.
+    #[usage(arg, name = "PATTERN")]
     pub patterns: Vec<String>,
 }
 
 #[derive(Debug, usage_rs::Args)]
 pub struct ViewArgs {
-    /// Package name (scoped names like `@babel/core` are accepted).
+    /// Package to show.
     pub name: String,
     /// Print the package's cache files as one JSON object, by path.
     #[usage(long)]
@@ -84,10 +85,10 @@ pub struct ViewArgs {
 
 #[derive(Debug, usage_rs::Args)]
 pub struct PruneArgs {
-    /// Minimum age in days before an old primer file is removed.
+    /// Delete files older than this many days.
     #[usage(long, default_value_t = 30, default = "30")]
     pub age_days: u64,
-    /// Do not actually delete anything.
+    /// Print what would be deleted without deleting it.
     #[usage(long)]
     pub dry_run: bool,
 }
