@@ -739,7 +739,10 @@ mod tests {
                 "{rules:?} neither allows nor denies: {err:?}"
             );
             let help = err.help().map(|h| h.to_string()).unwrap_or_default();
-            assert!(help.contains(&exact), "the remedy names the key: {help}");
+            assert!(
+                help.contains(&pnpm_exact),
+                "the remedy names the key: {help}"
+            );
         }
     }
 

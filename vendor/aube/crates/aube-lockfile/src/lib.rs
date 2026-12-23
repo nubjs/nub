@@ -773,6 +773,10 @@ pub struct LockedPackage {
     /// the repository. For a GitHub archive it is the root folder, which has the
     /// owner's and the repository's present names, however the specifier spells them.
     pub bun_git_tag: Option<String>,
+    /// Set on a package keyed by its source whose lockfile entry records no
+    /// version. [`Self::version`] is then a stand-in: read it through
+    /// [`Self::recorded_version`] where the package's own is meant.
+    pub version_unrecorded: bool,
     /// `engines:` from the package's manifest, round-tripped through
     /// the lockfile so pnpm-style writers can emit the same flow-form
     /// `engines: {node: '>=8'}` line pnpm writes. Empty map means
@@ -898,6 +902,12 @@ impl LockedPackage {
         }
     }
 
+    /// The package's own version, or `None` when `version` stands in for one
+    /// the lockfile doesn't record.
+    pub fn recorded_version(&self) -> Option<&str> {
+        (!self.version_unrecorded).then_some(self.version.as_str())
+    }
+
     /// Canonical `"name@version"` key used as a handle in patches,
     /// approve-builds prompts, lockfile canonical maps, and display
     /// paths. Not the dep-path — that includes peer-context suffixes.
@@ -941,7 +951,7 @@ impl LockedPackage {
     }
 
     /// Every exact-source approval key: [`Self::source_approval_key`] first,
-    /// then for a Git clone pnpm's `name@git+…#sha` spelling. Empty for a
+    /// then for a Git clone the same key without pnpm's `git+`. Empty for a
     /// registry package.
     pub fn source_approval_keys(&self) -> Vec<String> {
         self.local_source
@@ -1007,6 +1017,7 @@ mod locked_package_tests {
             alias_of: None,
             yarn_checksum: None,
             bun_git_tag: None,
+            version_unrecorded: false,
             engines: BTreeMap::new(),
             bin: BTreeMap::new(),
             declared_dependencies: BTreeMap::new(),
@@ -1126,6 +1137,49 @@ mod locked_package_tests {
     }
 
     #[test]
+    fn a_git_source_is_written_as_pnpm_writes_it() {
+        let commit = "0123456789012345678901234567890123456789";
+        for (url, subpath, written) in [
+            (
+                "https://h.example/o/r.git",
+                None,
+                "git+https://h.example/o/r.git#",
+            ),
+            (
+                "ssh://git@h.example/o/r.git",
+                None,
+                "git+ssh://git@h.example/o/r.git#",
+            ),
+            (
+                "git+ssh://git@h.example/o/r.git",
+                None,
+                "git+ssh://git@h.example/o/r.git#",
+            ),
+            (
+                "git@h.example:o/r.git",
+                None,
+                "git+ssh://git@h.example/o/r.git#",
+            ),
+            ("file:///srv/r.git", None, "git+file:///srv/r.git#"),
+            (
+                "https://h.example/o/r.git",
+                Some("packages/sub"),
+                "git+https://h.example/o/r.git#",
+            ),
+        ] {
+            let source = LocalSource::Git(GitSource {
+                url: url.to_string(),
+                committish: None,
+                resolved: commit.to_string(),
+                integrity: None,
+                subpath: subpath.map(str::to_string),
+            });
+            let path = subpath.map_or(String::new(), |path| format!("&path:/{path}"));
+            assert_eq!(source.pnpm_specifier(), format!("{written}{commit}{path}"));
+        }
+    }
+
+    #[test]
     fn git_repository_approval_key_omits_resolved_commit() {
         let mut pkg = pkg();
         pkg.local_source = Some(LocalSource::Git(GitSource {
@@ -1165,7 +1219,7 @@ mod locked_package_tests {
     }
 
     #[test]
-    fn git_clone_is_approvable_under_pnpms_spelling_too() {
+    fn git_clone_is_approvable_with_and_without_pnpms_prefix() {
         let source = LocalSource::Git(GitSource {
             url: "https://github.com/acme/pkg.git".to_string(),
             committish: None,
@@ -1176,8 +1230,8 @@ mod locked_package_tests {
         assert_eq!(
             source.source_approval_keys("pkg"),
             [
-                "pkg@https://github.com/acme/pkg.git#0123456789012345678901234567890123456789",
                 "pkg@git+https://github.com/acme/pkg.git#0123456789012345678901234567890123456789",
+                "pkg@https://github.com/acme/pkg.git#0123456789012345678901234567890123456789",
             ]
         );
     }

@@ -1394,6 +1394,50 @@ fn git_dep_prepare_is_refused_unless_the_allowlist_names_its_source() {
     );
 }
 
+/// A git dependency's own manifest is all pnpm has to describe it, so the
+/// lockfile entry carries what a registry package's would, plus the version
+/// its key leaves out.
+#[test]
+fn git_dep_is_locked_with_what_its_manifest_declares() {
+    let _guard = e2e_lock();
+    let sbx = Sandbox::new();
+    let url = git_repo(
+        &sbx,
+        &[
+            (
+                "package.json",
+                r#"{ "name": "locked", "version": "1.2.0", "bin": "cli.js", "engines": { "node": ">=18" } }"#,
+            ),
+            ("cli.js", "#!/usr/bin/env node\n"),
+        ],
+    );
+    sbx.write_manifest(&format!(
+        r#"{{ "name": "consumer", "version": "0.0.0", "dependencies": {{ "locked": "{url}" }} }}"#
+    ));
+
+    sbx.cmd().arg("install").assert().success();
+    let head = std::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(sbx.home.join("prep-repo"))
+        .output()
+        .unwrap();
+    let sha = String::from_utf8(head.stdout).unwrap();
+    let sha = sha.trim();
+    let repo = url.strip_prefix("git+").unwrap();
+    let entry = format!(
+        "  locked@{url}#{sha}:\n    resolution: {{commit: {sha}, repo: {repo}, type: git}}\n    version: 1.2.0\n    engines: {{node: '>=18'}}\n    hasBin: true\n"
+    );
+    let lock = fs::read_to_string(sbx.project.join("aube-lock.yaml")).unwrap();
+    assert!(lock.contains(&entry), "{lock}");
+
+    fs::remove_dir_all(sbx.project.join("node_modules")).unwrap();
+    sbx.cmd()
+        .args(["install", "--frozen-lockfile"])
+        .assert()
+        .success();
+    assert!(sbx.project.join("node_modules/locked/cli.js").is_file());
+}
+
 /// Yarn Berry pins a git dependency on an annotated tag by the tag object's
 /// id, not the commit it tags. Checking that id out lands on the commit,
 /// and the clone accepts it as the commit it was asked for. The tag sits on

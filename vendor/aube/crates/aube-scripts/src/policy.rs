@@ -615,6 +615,8 @@ fn is_source_version(version: &str) -> bool {
         "portal:",
         "exec:",
         "git:",
+        "git@",
+        "ssh://",
         "http://",
         "https://",
         "github:",

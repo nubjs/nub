@@ -9,7 +9,7 @@ use super::raw::{
 };
 use crate::{
     CatalogEntry, DepType, DirectDep, Error, LocalSource, LockedPackage, LockfileGraph,
-    ParseOptions, PeerDepMeta, RuntimePin, RuntimeTarget, RuntimeVariant, git_commits_match,
+    ParseOptions, RuntimePin, RuntimeTarget, RuntimeVariant, git_commits_match,
 };
 use aube_util::path::normalize_lexical;
 use std::collections::{BTreeMap, BTreeSet};
@@ -604,48 +604,34 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
                 }
                 _ => None,
             });
-            // pnpm records the real semver of a URL-keyed package (remote
-            // tarball, hosted-git codeload archive) on the `packages:`
-            // entry's `version:` field, since the dep-path key is a URL
-            // rather than a `name@semver` pin. The importer loop seeds these
+            // The main package loop below skips these entries, so what the
+            // writer persisted for them is restored here or nowhere. Platform
+            // arrays decide whether a direct URL optional survives
+            // `filter_graph` on this host; peers decide what the linker places
+            // beside it.
+            let mut recorded = RawPackageInfo::recorded(pkg_info, snap);
+            // pnpm records the real semver of a package keyed by its source
+            // (git clone, remote tarball, hosted-git codeload archive) on the
+            // `packages:` entry's `version:` field, since the dep-path key is a
+            // URL rather than a `name@semver` pin. The importer loop seeds these
             // with a `0.0.0` placeholder; lift the recorded semver here so a
             // conversion writer (yarn's `version "x.y.z"`, bun's `name@x.y.z`
             // for non-git tarballs) emits the real version instead of
             // `0.0.0` — which yarn frozen-rejects on a git dep.
-            if let Some(pkg_info) = pkg_info
-                && let Some(ver) = pkg_info.version.as_ref()
-                && local_pkg.version == "0.0.0"
-            {
-                local_pkg.version = ver.clone();
+            match pkg_info.map(|info| info.version.as_ref()) {
+                Some(Some(version)) => local_pkg.version = version.clone(),
+                Some(None) => recorded.version_unrecorded = true,
+                None => {}
             }
-            // The main package loop below skips these entries, so the
-            // metadata the writer persisted for them is restored here or
-            // nowhere. Platform arrays decide whether a direct URL optional
-            // survives `filter_graph` on this host; peers decide what the
-            // linker places beside it.
-            if let Some(pkg_info) = pkg_info {
-                local_pkg.os = pkg_info.os.iter().cloned().collect();
-                local_pkg.cpu = pkg_info.cpu.iter().cloned().collect();
-                local_pkg.libc = pkg_info.libc.iter().cloned().collect();
-                local_pkg.engines = pkg_info.engines.clone();
-                local_pkg.peer_dependencies =
-                    pkg_info.peer_dependencies.clone().unwrap_or_default();
-                local_pkg.peer_dependencies_meta = pkg_info
-                    .peer_dependencies_meta
-                    .clone()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|(k, v)| {
-                        (
-                            k,
-                            PeerDepMeta {
-                                optional: v.optional,
-                            },
-                        )
-                    })
-                    .collect();
-            }
-            local_pkg.bundled_dependencies = RawPackageInfo::bundled(pkg_info, snap);
+            *local_pkg = LockedPackage {
+                name: std::mem::take(&mut local_pkg.name),
+                version: std::mem::take(&mut local_pkg.version),
+                dep_path: std::mem::take(&mut local_pkg.dep_path),
+                dependencies: std::mem::take(&mut local_pkg.dependencies),
+                optional_dependencies: std::mem::take(&mut local_pkg.optional_dependencies),
+                local_source: local_pkg.local_source.take(),
+                ..recorded
+            };
             if let Some(pkg_info) = pkg_info
                 && let Some(ref res) = pkg_info.resolution
                 && let Some(mut ls) = local_source_from_resolution(res)
@@ -784,18 +770,21 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
         // and comparing a URL to the tarball's declared `2.4.1` would
         // fail every github override'd package.
         //
-        // Gated on `tarball_url.is_some()` so the swap only applies to
-        // the remote-tarball case (where the URL is recoverable from
-        // `resolution.tarball` at write time). `git+`/`git://` /
-        // `.git#sha` transitive entries resolve through
-        // `resolution: {type: git, commit, repo}` and keep the URL as
-        // their version so install can fetch the git source.
+        // A remote tarball also needs `tarball_url`, which is where its URL
+        // is recovered from at write time. A git clone's comes from
+        // `resolution: {type: git, commit, repo}`. A git entry that records no
+        // version keeps the URL.
         let version_is_http_url = version.starts_with("http://") || version.starts_with("https://");
         let dep_path_git_commit = git_commit_from_dep_path_version(&version).map(str::to_string);
-        let version = if version_is_http_url && tarball_url.is_some() {
-            pkg_info.and_then(|p| p.version.clone()).unwrap_or(version)
-        } else {
-            version
+        let is_git_clone = pkg_info
+            .and_then(|p| p.resolution.as_ref())
+            .is_some_and(|r| r.repo.is_some() && r.commit.is_some());
+        let keyed_by_source = is_git_clone || (version_is_http_url && tarball_url.is_some());
+        let recorded_version = pkg_info.and_then(|p| p.version.clone());
+        let version_unrecorded = keyed_by_source && recorded_version.is_none();
+        let version = match recorded_version {
+            Some(recorded) if keyed_by_source => recorded,
+            _ => version,
         };
 
         let snapshot = raw.snapshots.get(&dep_path);
@@ -808,69 +797,19 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
         rewrite_snapshot_alias_deps(&mut dependencies, &mut alias_remaps);
         rewrite_snapshot_alias_deps(&mut optional_dependencies, &mut alias_remaps);
         dependencies.extend(optional_dependencies.clone());
-        let bundled_dependencies = RawPackageInfo::bundled(pkg_info, snapshot);
-        let optional = snapshot.and_then(|s| s.optional).unwrap_or(false);
-        let transitive_peer_dependencies = snapshot
-            .and_then(|s| s.transitive_peer_dependencies.clone())
-            .unwrap_or_default();
-
-        let peer_dependencies = pkg_info
-            .and_then(|p| p.peer_dependencies.clone())
-            .unwrap_or_default();
-        let peer_dependencies_meta = pkg_info
-            .and_then(|p| p.peer_dependencies_meta.clone())
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(k, v)| {
-                (
-                    k,
-                    PeerDepMeta {
-                        optional: v.optional,
-                    },
-                )
-            })
-            .collect();
-        let os = pkg_info.map(|p| p.os.clone()).unwrap_or_default();
-        let cpu = pkg_info.map(|p| p.cpu.clone()).unwrap_or_default();
-        let libc = pkg_info.map(|p| p.libc.clone()).unwrap_or_default();
-        let engines = pkg_info.map(|p| p.engines.clone()).unwrap_or_default();
-        // pnpm records a registry `deprecated:` reason on package
-        // entries; stash it on the generic meta map so the writer can
-        // re-emit it (matching how bun round-trips the same field).
-        let mut extra_meta = pkg_info
-            .and_then(|p| p.deprecated.clone())
-            .map(|msg| BTreeMap::from([("deprecated".to_string(), serde_json::Value::String(msg))]))
-            .unwrap_or_default();
+        let mut recorded = RawPackageInfo::recorded(pkg_info, snapshot);
+        recorded.version_unrecorded = version_unrecorded;
         if tarball_url
             .as_deref()
             .is_some_and(tarball_url_needs_preserve)
         {
-            extra_meta.insert(
+            recorded.extra_meta.insert(
                 crate::EXTRA_PRESERVE_TARBALL_URL.to_string(),
                 serde_json::Value::Bool(true),
             );
         }
-        // pnpm's lockfile only stores `hasBin: true/false` (no paths);
-        // reconstruct an opaque single-entry map on parse so
-        // `!bin.is_empty()` stays equivalent to `hasBin`, then let
-        // downstream writers fill in real paths when they have them.
-        // The map key + value are placeholders — writers that care
-        // about bin names (bun) read from richer sources.
-        let bin = if pkg_info.map(|p| p.has_bin).unwrap_or(false) {
-            let mut m = BTreeMap::new();
-            m.insert(String::new(), String::new());
-            m
-        } else {
-            BTreeMap::new()
-        };
-        // Aube-specific extension (see `WritablePackageInfo::alias_of`)
-        // — ordinary pnpm lockfiles never carry it, so this stays
-        // `None` on pnpm-authored input and round-trips the resolver-
-        // emitted value for aliased packages.
-        let alias_of = pkg_info
-            .and_then(|p| p.alias_of.clone())
-            .filter(|real| *real != name);
-
+        // Not an alias when it names the package itself.
+        recorded.alias_of = recorded.alias_of.filter(|real| *real != name);
         // Reclassify transitive URL-keyed entries — github forks,
         // pkg.pr.new, `file:` targets — so they round-trip with the
         // right `local_source`. Without this, the install path sees
@@ -918,52 +857,17 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
                 integrity,
                 dependencies,
                 optional_dependencies,
-                peer_dependencies,
-                peer_dependencies_meta,
-                meta_only_peers: BTreeSet::new(),
                 dep_path,
                 local_source,
-                os: os.into(),
-                cpu: cpu.into(),
-                libc: libc.into(),
-                bundled_dependencies,
-                optional,
-                transitive_peer_dependencies,
                 tarball_url,
                 registry_git_hosted,
-                // Write-time-only signal, re-derived by the resolver's finalize
-                // pass; a parsed package keeps `false` and the persisted
-                // `tarball_url` above already carries the URL a frozen install
-                // fetches from.
-                force_tarball_url: false,
-                alias_of,
-                yarn_checksum: None,
-                bun_git_tag: None,
-                engines,
-                bin,
-                // pnpm's `snapshots:` only records resolved pins, so
-                // the parser has no declared ranges to restore. Left
-                // empty; npm / yarn / bun writers fall back to pins
-                // when re-emitting a pnpm-sourced graph into one of
-                // their formats.
-                declared_dependencies: BTreeMap::new(),
-                declared_dependencies_known: false,
-                // pnpm's format doesn't carry per-package license or
-                // funding metadata, so a pnpm → npm conversion
-                // degrades to empty rather than re-fetching each
-                // packument. npm writers skip these fields when
-                // `None`.
-                license: None,
-                funding_url: None,
-                extra_meta,
-                // npm-specific verbatim flags — a pnpm lockfile doesn't
-                // record them on the package entry (pnpm keeps
-                // `deprecated` in `extra_meta` and derives the rest), so
-                // they stay at their defaults on a pnpm parse.
-                has_install_script: false,
-                has_shrinkwrap: false,
-                in_bundle: false,
-                deprecated: None,
+                // The rest stays at its default: pnpm's format records
+                // neither declared ranges (npm / yarn / bun writers fall
+                // back to the resolved pins), nor license or funding (npm
+                // writers skip them), nor npm's verbatim flags. The resolver
+                // re-derives `force_tarball_url`, and `tarball_url` above
+                // already carries the URL a frozen install fetches from.
+                ..recorded
             },
         );
     }

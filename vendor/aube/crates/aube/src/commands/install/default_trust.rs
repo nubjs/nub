@@ -503,6 +503,61 @@ mod tests {
     use super::*;
     use aube_manifest::AllowBuildRaw;
 
+    /// Every key a source-backed package can be approved under, the ones Nub
+    /// prints and writes included, is one the policy reads: `true` allows its
+    /// build and `false` denies it.
+    #[test]
+    fn every_source_approval_key_decides_the_build() {
+        use aube_lockfile::{GitSource, LocalSource, RemoteTarballSource};
+        let git = |url: &str| {
+            LocalSource::Git(GitSource {
+                url: url.into(),
+                committish: None,
+                resolved: "0123456789012345678901234567890123456789".into(),
+                integrity: None,
+                subpath: None,
+            })
+        };
+        for source in [
+            git("https://h.example/o/r.git"),
+            git("https://me:token@h.example/o/r.git"),
+            git("ssh://git@h.example/o/r.git"),
+            git("git@h.example:o/r.git"),
+            git("git://h.example/o/r.git"),
+            git("file:///srv/r.git"),
+            LocalSource::Directory("dep".into()),
+            LocalSource::Tarball("dep.tgz".into()),
+            LocalSource::Portal("dep".into()),
+            LocalSource::Exec("gen.js".into()),
+            LocalSource::RemoteTarball(RemoteTarballSource {
+                url: "https://h.example/dep.tgz".into(),
+                integrity: String::new(),
+                git_hosted: false,
+            }),
+        ] {
+            let pkg = aube_lockfile::LockedPackage {
+                name: "dep".into(),
+                version: "1.0.0".into(),
+                local_source: Some(source),
+                ..Default::default()
+            };
+            for key in pkg.source_approval_keys() {
+                for (value, decision) in
+                    [(true, AllowDecision::Allow), (false, AllowDecision::Deny)]
+                {
+                    let (policy, warnings) = aube_scripts::BuildPolicy::from_config(
+                        &[(key.clone(), AllowBuildRaw::Bool(value))].into(),
+                        &[],
+                        &[],
+                        false,
+                    );
+                    assert!(warnings.is_empty(), "{key}: {warnings:?}");
+                    assert_eq!(decide_package_build(&policy, &pkg), decision, "{key}");
+                }
+            }
+        }
+    }
+
     /// A pick resolved into a graph read from the lockfile is a new pick:
     /// the live advisory gate runs, the floor inherits nothing for it, and
     /// the lockfile's own picks keep their inheritance.

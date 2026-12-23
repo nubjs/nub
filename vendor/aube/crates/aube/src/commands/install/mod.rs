@@ -3483,8 +3483,7 @@ async fn run_inner(
     //     silent default path.
     if resolve_strict_peer_dependencies(&settings_ctx) {
         let peer_rules = PeerDependencyRules::resolve(&manifest, &settings_ctx);
-        let from_lockfile = matches!(inherited_picks, default_trust::InheritedPicks::All);
-        check_unmet_peers(&graph, from_lockfile, &peer_rules)?;
+        check_unmet_peers(&graph, &peer_rules)?;
     }
 
     // 5b. Apply --prod / --dev / --no-optional filters. Drops the corresponding

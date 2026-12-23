@@ -1947,6 +1947,7 @@ impl<'a> ResolveDriver<'a> {
                 alias_of: task.alias_of(),
                 yarn_checksum: None,
                 bun_git_tag: None,
+                version_unrecorded: false,
                 engines: version_meta.engines.clone(),
                 // Rehydrate a string-form bin (`"bin": "cli.js"`)
                 // into `{<package_name>: "cli.js"}` — registry
@@ -2433,6 +2434,7 @@ impl<'a> ResolveDriver<'a> {
             os,
             cpu,
             libc,
+            engines,
             bin,
         } = manifest;
         // Same platform rule as a registry package: an optional that
@@ -2573,6 +2575,7 @@ impl<'a> ResolveDriver<'a> {
                     os: os.clone(),
                     cpu: cpu.clone(),
                     libc: libc.clone(),
+                    engines,
                     bin,
                     bundled_dependencies,
                     declared_dependencies: declared,
@@ -3418,6 +3421,7 @@ impl<'a> ResolveDriver<'a> {
                     alias_of: locked_pkg.alias_of.clone(),
                     yarn_checksum: locked_pkg.yarn_checksum.clone(),
                     bun_git_tag: locked_pkg.bun_git_tag.clone(),
+                    version_unrecorded: locked_pkg.version_unrecorded,
                     engines: locked_pkg.engines.clone(),
                     bin: locked_pkg.bin.clone(),
                     declared_dependencies: locked_pkg.declared_dependencies.clone(),
