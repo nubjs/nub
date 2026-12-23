@@ -2,10 +2,12 @@
 //! Reads tests/node-compat-config.jsonc, runs each test through nub,
 //! and asserts exit code 0.
 
+mod scratch;
+
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 /// Per-test wall-clock budget. Some upstream Node tests block forever when run
@@ -58,7 +60,7 @@ fn run_with_timeout(
     serial_id: usize,
     timeout: Duration,
 ) -> RunOutcome {
-    let mut cmd = Command::new(nub);
+    let mut cmd = scratch::command(nub);
     cmd.args(flags)
         .arg(test_path)
         .current_dir(cwd)
@@ -261,10 +263,6 @@ fn all_pids() -> Vec<libc::pid_t> {
         .collect()
 }
 
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
-
 fn suite_dir() -> PathBuf {
     let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap();
     Path::new(&manifest).join("../../tests/node-suite/test")
@@ -355,7 +353,7 @@ fn node_compat_suite() {
     );
 
     let entries = load_config();
-    let nub = nub_binary();
+    let nub = scratch::nub_binary();
     let suite_root = suite
         .parent()
         .expect("suite dir has a parent")
@@ -413,8 +411,7 @@ fn node_compat_suite() {
                 let suite = &suite;
                 let suite_root = &suite_root;
                 scope.spawn(move || {
-                    let tmp = std::env::temp_dir()
-                        .join(format!("nub-compat-{}-{wid}", std::process::id()));
+                    let tmp = scratch::dir().join(format!("nub-compat-{wid}"));
                     let _ = fs::create_dir_all(&tmp);
                     let mut p = 0usize;
                     let mut suspect: Vec<String> = Vec::new();
@@ -457,8 +454,7 @@ fn node_compat_suite() {
     // and is credited as passed. This is the same parallel-scan-then-confirm
     // protocol the parallel.md investigation used by hand — kept honest in code so
     // the gate is fast AND can't fail green on a load artifact.
-    let reverify_tmp =
-        std::env::temp_dir().join(format!("nub-compat-reverify-{}", std::process::id()));
+    let reverify_tmp = scratch::dir().join("nub-compat-reverify");
     let _ = fs::create_dir_all(&reverify_tmp);
     let mut passed = scan_passed;
     let mut failed = 0usize;
@@ -523,7 +519,7 @@ fn node_compat_suite() {
 #[cfg(unix)]
 #[test]
 fn leftover_processes_are_killed_when_a_test_exits_or_times_out() {
-    let dir = std::env::temp_dir().join(format!("nub-compat-reap-{}", std::process::id()));
+    let dir = scratch::dir().join("nub-compat-reap");
     fs::create_dir_all(&dir).unwrap();
     for (name, ending, expected) in [
         ("exits.js", "c.unref();", "passed"),
@@ -541,7 +537,7 @@ fn leftover_processes_are_killed_when_a_test_exits_or_times_out() {
         .unwrap();
 
         let outcome = run_with_timeout(
-            &nub_binary(),
+            &scratch::nub_binary(),
             &script,
             &[],
             &dir,

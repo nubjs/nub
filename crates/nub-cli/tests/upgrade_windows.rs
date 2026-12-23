@@ -12,12 +12,9 @@
 
 #![cfg(windows)]
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+mod scratch;
 
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
+use std::path::{Path, PathBuf};
 
 fn target_token() -> &'static str {
     if cfg!(target_arch = "aarch64") {
@@ -35,7 +32,7 @@ fn file_url(p: &Path) -> String {
 fn tmp(tag: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = scratch::dir().join(format!(
         "nub-upgrade-win-{tag}-{}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
@@ -88,7 +85,7 @@ fn make_fake_release(root: &Path) -> String {
         std::fs::write(build.join("bin").join(name), NEW_SIDECAR_BYTES).unwrap();
     }
     let zip_path = version_dir.join(&archive_name);
-    let status = Command::new("tar")
+    let status = scratch::command("tar")
         .args(["-a", "-c", "-f"])
         .arg(&zip_path)
         .arg("bin")
@@ -113,8 +110,8 @@ fn make_selfowned_install(root: &Path) -> PathBuf {
     let install = root.join(".nub");
     let bin = install.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::fs::copy(nub_binary(), bin.join("nub.exe")).unwrap();
-    std::fs::copy(nub_binary(), bin.join("nubx.exe")).unwrap();
+    std::fs::copy(scratch::nub_binary(), bin.join("nub.exe")).unwrap();
+    std::fs::copy(scratch::nub_binary(), bin.join("nubx.exe")).unwrap();
     for name in sidecar_names() {
         std::fs::write(bin.join(name), STALE_SIDECAR_BYTES).unwrap();
     }
@@ -129,13 +126,13 @@ fn selfowned_upgrade_swaps_the_running_exe_via_the_rename_dance() {
     make_fake_release(&release_root);
     let install = make_selfowned_install(&root);
     let bin = install.join("bin");
-    let old_bytes = std::fs::read(nub_binary()).unwrap();
+    let old_bytes = std::fs::read(scratch::nub_binary()).unwrap();
 
     // A stale .old from a "previous" upgrade must not block the dance — the
     // pre-swap GC removes (or the rename replaces) it.
     std::fs::write(bin.join("nub.exe.old"), b"stale-old-leftover").unwrap();
 
-    let out = Command::new(bin.join("nub.exe"))
+    let out = scratch::command(bin.join("nub.exe"))
         .args(["upgrade", "--version", FAKE_VERSION])
         .env("NUB_RELEASE_BASE_URL", file_url(&release_root))
         .current_dir(&root)
@@ -188,7 +185,7 @@ fn selfowned_upgrade_waits_out_a_transient_lock_on_the_running_exe() {
         .share_mode(FILE_SHARE_READ)
         .open(bin.join("nub.exe"))
         .unwrap();
-    let mut child = Command::new(bin.join("nub.exe"))
+    let mut child = scratch::command(bin.join("nub.exe"))
         .args(["upgrade", "--version", FAKE_VERSION])
         .env("NUB_RELEASE_BASE_URL", file_url(&release_root))
         .current_dir(&root)
@@ -248,9 +245,9 @@ fn selfowned_upgrade_rejects_a_tampered_archive_and_leaves_the_install_untouched
 
     let install = make_selfowned_install(&root);
     let bin = install.join("bin");
-    let old_bytes = std::fs::read(nub_binary()).unwrap();
+    let old_bytes = std::fs::read(scratch::nub_binary()).unwrap();
 
-    let out = Command::new(bin.join("nub.exe"))
+    let out = scratch::command(bin.join("nub.exe"))
         .args(["upgrade", "--version", FAKE_VERSION])
         .env("NUB_RELEASE_BASE_URL", file_url(&release_root))
         .current_dir(&root)
@@ -281,7 +278,7 @@ fn selfowned_dry_run_prints_the_zip_artifact() {
     let install = make_selfowned_install(&root);
     let bin = install.join("bin");
 
-    let out = Command::new(bin.join("nub.exe"))
+    let out = scratch::command(bin.join("nub.exe"))
         .args(["upgrade", "--dry-run", "--version", FAKE_VERSION])
         .current_dir(&root)
         .output()

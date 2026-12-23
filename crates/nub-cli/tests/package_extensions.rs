@@ -11,19 +11,15 @@
 //! `cargo test -p nub-cli --test package_extensions`.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 mod registry;
+mod scratch;
 use registry::{apply_test_registry, registry_or_skip};
-
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
 
 fn pm_tmpdir(tag: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = scratch::dir().join(format!(
         "nub-pkgext-{tag}-{}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
@@ -46,17 +42,15 @@ fn registry_reachable() -> bool {
         })
 }
 
-/// Run `nub <args>` in `dir` against a CALLER-OWNED store/cache so the second
-/// install warm-hits the first's node_modules + freshness state. A fresh store
+/// Run `nub <args>` in `dir`. A test's installs share one store and cache, so the
+/// second warm-hits the first's node_modules + freshness state; a fresh store
 /// per call would re-resolve unconditionally and mask the freshness contract.
 /// When `NUB_TEST_REGISTRY` is set, the install points at the offline Verdaccio
 /// registry (no network to npmjs.org).
-fn run_install_in_store(dir: &Path, store: &Path, cache: &Path, args: &[&str]) -> (String, i32) {
-    let mut cmd = Command::new(nub_binary());
+fn run_install(dir: &Path, args: &[&str]) -> (String, i32) {
+    let mut cmd = scratch::nub();
     cmd.args(args)
         .current_dir(dir)
-        .env("XDG_DATA_HOME", store)
-        .env("XDG_CACHE_HOME", cache)
         // CI=true (set by GitHub Actions) auto-defaults nub to Frozen mode,
         // where a packageExtensions drift hard-fails with ERR_NUB_OUTDATED_LOCKFILE
         // instead of re-resolving. This test asserts the re-resolve path, so
@@ -91,8 +85,6 @@ fn top_level_install_shapes_graph_under_nub_identity() {
         return;
     }
     let dir = pm_tmpdir("shape");
-    let store = pm_tmpdir("store");
-    let cache = pm_tmpdir("cache");
 
     std::fs::write(
         dir.join("package.json"),
@@ -100,7 +92,7 @@ fn top_level_install_shapes_graph_under_nub_identity() {
     )
     .unwrap();
 
-    let (err1, code1) = run_install_in_store(&dir, &store, &cache, &["install"]);
+    let (err1, code1) = run_install(&dir, &["install"]);
     assert_eq!(code1, 0, "baseline install failed: {err1}");
     assert!(
         dir.join("nub.lock").is_file(),
@@ -121,15 +113,13 @@ fn package_extensions_edit_invalidates_freshness() {
         return;
     }
     let dir = pm_tmpdir("ext");
-    let store = pm_tmpdir("store");
-    let cache = pm_tmpdir("cache");
 
     std::fs::write(
         dir.join("package.json"),
         r#"{"name":"pkgext","version":"1.0.0","dependencies":{"is-positive":"3.1.0"}}"#,
     )
     .unwrap();
-    let (err1, code1) = run_install_in_store(&dir, &store, &cache, &["install"]);
+    let (err1, code1) = run_install(&dir, &["install"]);
     assert_eq!(code1, 0, "baseline install failed: {err1}");
 
     // Add a top-level packageExtensions entry injecting is-number into
@@ -144,7 +134,7 @@ fn package_extensions_edit_invalidates_freshness() {
     // install shape digest, so the fast path re-resolves and pulls the injected
     // is-number. Without packageExtensions in the shape digest the install
     // short-circuits ("Already up to date") and is-number never lands.
-    let (err2, code2) = run_install_in_store(&dir, &store, &cache, &["install"]);
+    let (err2, code2) = run_install(&dir, &["install"]);
     assert_eq!(code2, 0, "extended install failed: {err2}");
     assert!(
         store_has(&dir, "is-number"),
@@ -176,12 +166,10 @@ fn the_bundled_compatibility_database_repairs_a_published_phantom() {
         return;
     }
     let manifest = r#"{"name":"compatdb","version":"1.0.0","dependencies":{"reactcss":"1.2.3"}}"#;
-    let store = pm_tmpdir("compatdb-store");
-    let cache = pm_tmpdir("compatdb-cache");
 
     let on = pm_tmpdir("compatdb-on");
     std::fs::write(on.join("package.json"), manifest).unwrap();
-    let (err_on, code_on) = run_install_in_store(&on, &store, &cache, &["install"]);
+    let (err_on, code_on) = run_install(&on, &["install"]);
     assert_eq!(code_on, 0, "install with the database failed: {err_on}");
     assert!(
         store_has(&on, "react"),
@@ -192,7 +180,7 @@ fn the_bundled_compatibility_database_repairs_a_published_phantom() {
     let off = pm_tmpdir("compatdb-off");
     std::fs::write(off.join("package.json"), manifest).unwrap();
     std::fs::write(off.join(".npmrc"), "ignore-compatibility-db=true\n").unwrap();
-    let (err_off, code_off) = run_install_in_store(&off, &store, &cache, &["install"]);
+    let (err_off, code_off) = run_install(&off, &["install"]);
     assert_eq!(
         code_off, 0,
         "install with the database off failed: {err_off}"
@@ -218,8 +206,6 @@ fn a_database_peer_does_not_split_a_package_across_workspace_members() {
         eprintln!("skipping: registry.npmjs.org unreachable");
         return;
     }
-    let store = pm_tmpdir("split-store");
-    let cache = pm_tmpdir("split-cache");
     let root = pm_tmpdir("split");
     std::fs::write(
         root.join("package.json"),
@@ -247,7 +233,7 @@ fn a_database_peer_does_not_split_a_package_across_workspace_members() {
         .unwrap();
     }
 
-    let (err, code) = run_install_in_store(&root, &store, &cache, &["install", "--ignore-scripts"]);
+    let (err, code) = run_install(&root, &["install", "--ignore-scripts"]);
     assert_eq!(code, 0, "install failed: {err}");
 
     let real = |member: &str, package: &str| {
@@ -294,12 +280,10 @@ fn the_bundled_database_repairs_a_phantom_yarns_catalog_misses() {
     }
     let manifest =
         r#"{"name":"bundled","version":"1.0.0","dependencies":{"@datadog/sketches-js":"2.1.1"}}"#;
-    let store = pm_tmpdir("bundled-store");
-    let cache = pm_tmpdir("bundled-cache");
 
     let on = pm_tmpdir("bundled-on");
     std::fs::write(on.join("package.json"), manifest).unwrap();
-    let (err_on, code_on) = run_install_in_store(&on, &store, &cache, &["install"]);
+    let (err_on, code_on) = run_install(&on, &["install"]);
     assert_eq!(code_on, 0, "install with the database failed: {err_on}");
     assert!(
         store_has(&on, "protobufjs"),
@@ -313,7 +297,7 @@ fn the_bundled_database_repairs_a_phantom_yarns_catalog_misses() {
     let off = pm_tmpdir("bundled-off");
     std::fs::write(off.join("package.json"), manifest).unwrap();
     std::fs::write(off.join(".npmrc"), "ignore-compatibility-db=true\n").unwrap();
-    let (err_off, code_off) = run_install_in_store(&off, &store, &cache, &["install"]);
+    let (err_off, code_off) = run_install(&off, &["install"]);
     assert_eq!(
         code_off, 0,
         "install with the database off failed: {err_off}"

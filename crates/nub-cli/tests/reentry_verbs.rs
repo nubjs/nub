@@ -10,11 +10,7 @@
 //! (#517). This file covers the general invariant on every platform: a hidden re-entry
 //! verb resolves to its handler under EVERY argv0 identity.
 
-use std::path::PathBuf;
-
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
+mod scratch;
 
 /// Every name nub dispatches on in `Argv0::detect`.
 const ARGV0_IDENTITIES: &[&str] = &["nub", "node", "nubx", "npm", "pnpm", "yarn"];
@@ -35,7 +31,7 @@ const VERBS: &[(&str, &str)] = &[
 
 #[test]
 fn a_reentry_verb_is_honored_under_every_argv0() {
-    let nub = nub_binary();
+    let nub = scratch::nub_binary();
     let dir = nub
         .parent()
         .unwrap()
@@ -49,7 +45,7 @@ fn a_reentry_verb_is_honored_under_every_argv0() {
         // name, and the same shape as nub's real PATH shims.
         std::fs::hard_link(&nub, &aliased).unwrap();
         for (verb, answer) in VERBS {
-            let out = std::process::Command::new(&aliased)
+            let out = scratch::command(&aliased)
                 .arg(verb)
                 .current_dir(&dir)
                 .stdin(std::process::Stdio::null())

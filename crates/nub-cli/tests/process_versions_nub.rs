@@ -13,12 +13,9 @@
 //! entries call the same installer), so this host-node test covers whichever
 //! tier the runner's Node falls on.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+mod scratch;
 
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
+use std::path::{Path, PathBuf};
 
 fn fixture() -> PathBuf {
     let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap();
@@ -28,7 +25,7 @@ fn fixture() -> PathBuf {
 /// Run the fixture under `nub [extra_args] [env]` and parse its JSON.
 fn run(extra_args: &[&str], env: &[(&str, &str)]) -> serde_json::Value {
     let f = fixture();
-    let mut cmd = Command::new(nub_binary());
+    let mut cmd = scratch::nub();
     cmd.args(extra_args)
         .arg(&f)
         .current_dir(f.parent().unwrap());

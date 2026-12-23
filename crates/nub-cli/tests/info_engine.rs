@@ -11,21 +11,17 @@
 //! `cargo test -p nub-cli --test info_engine -- --ignored`.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 mod registry;
+mod scratch;
 use registry::{apply_test_registry, registry_or_skip};
-
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
 
 /// A unique temp project dir under the system temp root (never under $HOME,
 /// so manifest/lockfile walk-ups can't escape into stray ancestors).
 fn pm_tmpdir(tag: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = scratch::dir().join(format!(
         "nub-info-{tag}-{}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
@@ -35,14 +31,10 @@ fn pm_tmpdir(tag: &str) -> PathBuf {
     dir
 }
 
-/// Spawn `nub <args>` in `dir` with the engine store/cache isolated to fresh
-/// temp roots so tests never touch the dev box's real store.
+/// Spawn `nub <args>` in `dir`.
 fn run_nub(dir: &Path, args: &[&str]) -> (String, String, i32) {
-    let mut cmd = Command::new(nub_binary());
-    cmd.args(args)
-        .current_dir(dir)
-        .env("XDG_DATA_HOME", pm_tmpdir("xdg-data"))
-        .env("XDG_CACHE_HOME", pm_tmpdir("xdg-cache"));
+    let mut cmd = scratch::nub();
+    cmd.args(args).current_dir(dir);
     apply_test_registry(&mut cmd, dir);
     let out = cmd.output().expect("failed to spawn nub");
     (
@@ -643,8 +635,7 @@ fn check_bin_root_and_licenses_list_work_offline_and_stay_brand_clean() {
     ]);
 }
 
-/// Last path segment of a fixture dir (macOS canonicalizes `/var` →
-/// `/private/var`, so suffix comparison is the stable form).
+/// Last path segment of a fixture dir, which has the same spelling everywhere.
 fn tag_leaf(dir: &Path) -> String {
     dir.file_name().unwrap().to_string_lossy().into_owned()
 }

@@ -7,11 +7,9 @@
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
-use std::path::{Path, PathBuf};
+mod scratch;
 
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
+use std::path::Path;
 
 fn write_fixture(dir: &Path, script: &str) {
     let _ = std::fs::remove_dir_all(dir);
@@ -27,7 +25,7 @@ fn write_fixture(dir: &Path, script: &str) {
 /// supervised topology from #480) and return the handle.
 fn spawn_nub_run(dir: &Path) -> std::process::Child {
     use std::os::unix::process::CommandExt;
-    let mut cmd = std::process::Command::new(nub_binary());
+    let mut cmd = scratch::nub();
     cmd.args(["run", "serve"])
         .current_dir(dir)
         .stdout(std::process::Stdio::null())
@@ -63,7 +61,7 @@ fn alive(pid: i32) -> bool {
 /// within a grace window instead of leaving it running under PID 1.
 #[test]
 fn sigkill_on_nub_group_terminates_the_script_child() {
-    let dir = std::env::temp_dir().join(format!("nub-pdw-kill-{}", std::process::id()));
+    let dir = scratch::dir().join("nub-pdw-kill");
     // `$$` is the sh pid; `exec sleep` replaces sh in-place, so child.pid names
     // the surviving sleeper (the workload group's leader).
     write_fixture(&dir, "echo $$ > child.pid && exec sleep 30");
@@ -99,7 +97,7 @@ fn sigkill_on_nub_group_terminates_the_script_child() {
 /// before nub exits.
 #[test]
 fn normal_exit_leaves_no_watcher_process() {
-    let dir = std::env::temp_dir().join(format!("nub-pdw-clean-{}", std::process::id()));
+    let dir = scratch::dir().join("nub-pdw-clean");
     write_fixture(&dir, "echo $$ > child.pid");
     let mut nub = spawn_nub_run(&dir);
     let status = nub.wait().expect("wait nub");
@@ -118,7 +116,7 @@ fn normal_exit_leaves_no_watcher_process() {
 /// under plain sh/node — the watcher must stand down, not sweep the group.
 #[test]
 fn deliberate_background_survivor_outlives_normal_exit() {
-    let dir = std::env::temp_dir().join(format!("nub-pdw-bg-{}", std::process::id()));
+    let dir = scratch::dir().join("nub-pdw-bg");
     // The backgrounded sleeper stays in the script's process group; sh writes
     // its pid and exits, then nub exits normally.
     write_fixture(&dir, "sleep 30 & echo $! > survivor.pid");
@@ -143,7 +141,7 @@ fn deliberate_background_survivor_outlives_normal_exit() {
 /// [`spawn_nub_run`]'s topology.
 fn spawn_nub_watch(dir: &Path, file: &str) -> std::process::Child {
     use std::os::unix::process::CommandExt;
-    let mut cmd = std::process::Command::new(nub_binary());
+    let mut cmd = scratch::nub();
     cmd.args(["watch", file])
         .current_dir(dir)
         .stdout(std::process::Stdio::null())
@@ -170,7 +168,7 @@ fn spawn_nub_watch(dir: &Path, file: &str) -> std::process::Child {
 /// 99 such orphans were found on one dev host, the oldest 17 hours old.
 #[test]
 fn sigkill_on_nub_group_terminates_the_watched_node() {
-    let dir = std::env::temp_dir().join(format!("nub-pdw-watch-{}", std::process::id()));
+    let dir = scratch::dir().join("nub-pdw-watch");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     // The watched script records its own pid, then idles. `node --watch` keeps

@@ -18,21 +18,17 @@
 //! non-path lines it owns.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 mod registry;
+mod scratch;
 use registry::{apply_test_registry, registry_or_skip};
-
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
 
 /// A unique temp project dir under the system temp root (never under $HOME,
 /// so manifest/lockfile walk-ups can't escape into stray ancestors).
 fn pm_tmpdir(tag: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = scratch::dir().join(format!(
         "nub-pmverb-{tag}-{}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
@@ -64,16 +60,13 @@ impl Output {
     }
 }
 
-/// Spawn `nub <args>` in `dir` with the engine store *and* cache pinned to
-/// the given roots — pass the same pair across spawns that must share engine
-/// state (the CAS store rides `XDG_DATA_HOME`; the packument cache and the
-/// global-links registry ride `XDG_CACHE_HOME`).
-fn run_nub_with(dir: &Path, args: &[&str], xdg_data: &Path, xdg_cache: &Path) -> Output {
-    let mut cmd = Command::new(nub_binary());
+/// Spawn `nub <args>` in `dir` as the user of `home`, whose store, cache and
+/// global-links registry every spawn with the same one shares.
+fn run_nub_as(home: &Path, dir: &Path, args: &[&str]) -> Output {
+    let mut cmd = scratch::nub();
     cmd.args(args)
         .current_dir(dir)
-        .env("XDG_DATA_HOME", xdg_data)
-        .env("XDG_CACHE_HOME", xdg_cache);
+        .envs(scratch::home_env(home));
     apply_test_registry(&mut cmd, dir);
     let out = cmd.output().expect("failed to spawn nub");
     Output {
@@ -83,10 +76,9 @@ fn run_nub_with(dir: &Path, args: &[&str], xdg_data: &Path, xdg_cache: &Path) ->
     }
 }
 
-/// One-shot spawn against fresh engine roots (never warm-hits, never
-/// pollutes the dev box's real store).
+/// Spawn `nub <args>` in `dir` as the user of the test's own home.
 fn run_nub(dir: &Path, args: &[&str]) -> Output {
-    run_nub_with(dir, args, &pm_tmpdir("xdg-data"), &pm_tmpdir("xdg-cache"))
+    run_nub_as(&scratch::home(), dir, args)
 }
 
 /// Offline guard for the `#[ignore]` network tests: true when the registry
@@ -203,9 +195,8 @@ fn add_then_remove_round_trips_manifest_lockfile_and_node_modules() {
         r#"{"name":"addrm","version":"1.0.0"}"#,
     )
     .unwrap();
-    let (data, cache) = (pm_tmpdir("addrm-data"), pm_tmpdir("addrm-cache"));
 
-    let add = run_nub_with(&dir, &["add", "is-positive@3.1.0"], &data, &cache);
+    let add = run_nub(&dir, &["add", "is-positive@3.1.0"]);
     assert_eq!(
         add.code, 0,
         "stdout: {}\nstderr: {}",
@@ -229,7 +220,7 @@ fn add_then_remove_round_trips_manifest_lockfile_and_node_modules() {
         add.stderr
     );
 
-    let rm = run_nub_with(&dir, &["rm", "is-positive"], &data, &cache);
+    let rm = run_nub(&dir, &["rm", "is-positive"]);
     assert_eq!(rm.code, 0, "stdout: {}\nstderr: {}", rm.stdout, rm.stderr);
     rm.assert_brand_clean();
     let manifest = std::fs::read_to_string(dir.join("package.json")).unwrap();
@@ -270,12 +261,12 @@ fn patch_workflow_round_trips_through_commit_and_remove() {
         if let Some(config) = nub_jsonc {
             std::fs::write(dir.join("nub.jsonc"), config).unwrap();
         }
-        let (data, cache) = (pm_tmpdir("patchwf-data"), pm_tmpdir("patchwf-cache"));
-        let install = run_nub_with(&dir, &["install"], &data, &cache);
+        let home = pm_tmpdir("patchwf-home");
+        let install = run_nub_as(&home, &dir, &["install"]);
         assert_eq!(install.code, 0, "{layout} install: {}", install.stderr);
         let run_verb = |verb: &str, operand: &str| {
             let args: Vec<&str> = [verb].into_iter().chain(silent).chain([operand]).collect();
-            let run = run_nub_with(&dir, &args, &data, &cache);
+            let run = run_nub_as(&home, &dir, &args);
             assert_eq!(run.code, 0, "{layout} {verb}: {}", run.stderr);
             run.assert_brand_clean();
             if silent.is_some() {
@@ -289,7 +280,7 @@ fn patch_workflow_round_trips_through_commit_and_remove() {
         if nub_jsonc.is_some() {
             // The layout under test: a shared-store copy exists, yet the
             // project's entry is its own real directory.
-            let shared = std::fs::read_dir(cache.join("nub/pm/store/v1"))
+            let shared = std::fs::read_dir(home.join(".cache/nub/pm/store/v1"))
                 .unwrap()
                 .any(|e| {
                     e.unwrap()
@@ -687,8 +678,7 @@ fn dedupe_ignores_workspace_links_and_check_passes() {
         std::fs::write(pkg.join("package.json"), manifest).unwrap();
     }
 
-    let (xdg_data, xdg_cache) = (pm_tmpdir("dedupe-ws-data"), pm_tmpdir("dedupe-ws-cache"));
-    let install = run_nub_with(&dir, &["install"], &xdg_data, &xdg_cache);
+    let install = run_nub(&dir, &["install"]);
     assert_eq!(
         install.code, 0,
         "stdout: {}\nstderr: {}",
@@ -696,7 +686,7 @@ fn dedupe_ignores_workspace_links_and_check_passes() {
     );
     let lock_before = std::fs::read_to_string(dir.join("pnpm-lock.yaml")).unwrap();
 
-    let dedupe = run_nub_with(&dir, &["dedupe"], &xdg_data, &xdg_cache);
+    let dedupe = run_nub(&dir, &["dedupe"]);
     assert_eq!(
         dedupe.code, 0,
         "stdout: {}\nstderr: {}",
@@ -714,7 +704,7 @@ fn dedupe_ignores_workspace_links_and_check_passes() {
         "dedupe must not change the lockfile"
     );
 
-    let check = run_nub_with(&dir, &["dedupe", "--check"], &xdg_data, &xdg_cache);
+    let check = run_nub(&dir, &["dedupe", "--check"]);
     assert_eq!(
         check.code,
         0,
@@ -742,12 +732,7 @@ fn dedupe_ignores_npm_alias_targets_and_check_passes() {
         r#"{"name":"fixture","private":true,"packageManager":"pnpm@11.17.0","dependencies":{"number-alias":"npm:is-number@7.0.0"}}"#,
     )
     .unwrap();
-    let (data, cache) = (
-        pm_tmpdir("dedupe-alias-data"),
-        pm_tmpdir("dedupe-alias-cache"),
-    );
-
-    let install = run_nub_with(&dir, &["install"], &data, &cache);
+    let install = run_nub(&dir, &["install"]);
     assert_eq!(
         install.code, 0,
         "stdout: {}\nstderr: {}",
@@ -755,7 +740,7 @@ fn dedupe_ignores_npm_alias_targets_and_check_passes() {
     );
     let lock_before = std::fs::read_to_string(dir.join("pnpm-lock.yaml")).unwrap();
 
-    let dedupe = run_nub_with(&dir, &["dedupe"], &data, &cache);
+    let dedupe = run_nub(&dir, &["dedupe"]);
     assert_eq!(
         dedupe.code, 0,
         "stdout: {}\nstderr: {}",
@@ -773,7 +758,7 @@ fn dedupe_ignores_npm_alias_targets_and_check_passes() {
         "dedupe must not change the lockfile"
     );
 
-    let check = run_nub_with(&dir, &["dedupe", "--check"], &data, &cache);
+    let check = run_nub(&dir, &["dedupe", "--check"]);
     assert_eq!(
         check.code,
         0,
@@ -912,16 +897,13 @@ fn import_writes_peer_suffixes_for_bun_lock_source() {
 #[test]
 #[cfg(unix)] // symlink plumbing; the engine's Windows shims are CI-leg territory
 fn link_unlink_round_trip_through_the_global_registry() {
-    // The global-links registry lives under the engine cache root, so the
-    // three spawns must share XDG_CACHE_HOME (and the data root, for the CAS).
-    let (data, cache) = (pm_tmpdir("link-data"), pm_tmpdir("link-cache"));
     let lib = pm_tmpdir("linklib");
     std::fs::write(
         lib.join("package.json"),
         r#"{"name":"my-linked-lib","version":"1.0.0"}"#,
     )
     .unwrap();
-    let register = run_nub_with(&lib, &["link"], &data, &cache);
+    let register = run_nub(&lib, &["link"]);
     assert_eq!(register.code, 0, "stderr: {}", register.stderr);
     assert!(
         register.stderr.contains("Linked"),
@@ -935,7 +917,7 @@ fn link_unlink_round_trip_through_the_global_registry() {
         r#"{"name":"linkapp","version":"1.0.0"}"#,
     )
     .unwrap();
-    let consume = run_nub_with(&app, &["link", "my-linked-lib"], &data, &cache);
+    let consume = run_nub(&app, &["link", "my-linked-lib"]);
     assert_eq!(consume.code, 0, "stderr: {}", consume.stderr);
     let entry = app.join("node_modules/my-linked-lib");
     assert!(
@@ -945,7 +927,7 @@ fn link_unlink_round_trip_through_the_global_registry() {
 
     // Bare `nub unlink` (unlink-all) exercises the captured-stderr hint
     // line, which must come out rebranded.
-    let unlink = run_nub_with(&app, &["unlink"], &data, &cache);
+    let unlink = run_nub(&app, &["unlink"]);
     assert_eq!(unlink.code, 0, "stderr: {}", unlink.stderr);
     assert!(!entry.exists(), "unlink must remove the symlink");
     assert!(
@@ -1139,12 +1121,13 @@ fn create_runs_a_real_scaffolder_via_the_dlx_path() {
     );
 }
 
-/// Fabricate a warm pnpm store entry at `<XDG_CACHE_HOME>/nub/pm/pnpm/<v>/` —
+/// Fabricate a warm pnpm store entry at `~/.cache/nub/pm/pnpm/<v>/` —
 /// the layout `cached_bin` reads (`package/package.json` with a `bin` map plus
 /// the named bin file present). Enough to satisfy `provision::pm_version_cached`
 /// without a real download, so the offline short-circuit can be exercised.
-fn seed_pnpm_store(cache: &Path, version: &str) {
-    let pkg = cache.join("nub/pm/pnpm").join(version).join("package");
+fn seed_pnpm_store(version: &str) {
+    let store = scratch::home().join(".cache/nub/pm/pnpm");
+    let pkg = store.join(version).join("package");
     std::fs::create_dir_all(pkg.join("bin")).unwrap();
     std::fs::write(
         pkg.join("package.json"),
@@ -1164,7 +1147,6 @@ fn seed_pnpm_store(cache: &Path, version: &str) {
 #[test]
 fn warm_exact_re_pin_skips_the_network_while_a_range_still_resolves() {
     let dir = pm_tmpdir("warmpin");
-    let (data, cache) = (pm_tmpdir("warmpin-data"), pm_tmpdir("warmpin-cache"));
     let version = "9.1.0";
     // The committed hex is reused verbatim, never re-verified — its value is
     // irrelevant to the short-circuit, only its `+sha512.` shape matters.
@@ -1173,15 +1155,12 @@ fn warm_exact_re_pin_skips_the_network_while_a_range_still_resolves() {
     std::fs::write(dir.join("package.json"), declared).unwrap();
     // Dead registry: any fetch/resolve that reaches the network fails fast.
     std::fs::write(dir.join(".npmrc"), "registry=http://127.0.0.1:1/\n").unwrap();
-    seed_pnpm_store(&cache, version);
+    seed_pnpm_store(version);
 
     let spawn = |args: &[&str]| -> Output {
-        let out = Command::new(nub_binary())
+        let out = scratch::nub()
             .args(args)
             .current_dir(&dir)
-            .env("XDG_DATA_HOME", &data)
-            .env("XDG_CACHE_HOME", &cache)
-            .env_remove("npm_config_registry") // a dev-box override can't reroute the dead port
             .output()
             .expect("failed to spawn nub");
         Output {
@@ -1312,16 +1291,12 @@ fn serve_berry_release() -> String {
 fn berry_use_and_update_pin_cli_dist_with_the_corepack_hash() {
     use sha2::{Digest as _, Sha512};
     let registry = serve_berry_release();
-    let (data, cache) = (pm_tmpdir("berry-data"), pm_tmpdir("berry-cache"));
     let spawn = |dir: &Path, args: &[&str]| -> Output {
-        let out = Command::new(nub_binary())
+        let out = scratch::nub()
             .args(args)
             .current_dir(dir)
-            .env("XDG_DATA_HOME", &data)
-            .env("XDG_CACHE_HOME", &cache)
             .env("NO_PROXY", "127.0.0.1")
             .env("no_proxy", "127.0.0.1")
-            .env_remove("npm_config_registry")
             .output()
             .expect("failed to spawn nub");
         Output {
@@ -1369,8 +1344,8 @@ fn berry_use_and_update_pin_cli_dist_with_the_corepack_hash() {
     );
     assert_eq!(pinned(&dir), corepack_pin, "the pin hash covers yarn.js");
     assert!(
-        cache
-            .join("nub/pm/yarn-berry/4.18.1/package/bin/yarn.js")
+        scratch::home()
+            .join(".cache/nub/pm/yarn-berry/4.18.1/package/bin/yarn.js")
             .is_file(),
         "Berry is installed into its own store dir:\n{}",
         out.combined()

@@ -33,12 +33,9 @@
 //! actually has. They spawn the real `nub` binary against whatever `node` is
 //! first on PATH, and skip when none is usable.
 
-use std::path::PathBuf;
-use std::process::Command;
+mod scratch;
 
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
+use std::path::PathBuf;
 
 fn fixture_dir() -> PathBuf {
     let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap();
@@ -48,7 +45,7 @@ fn fixture_dir() -> PathBuf {
 /// `<version>` of the `node` first on PATH, for failure messages, or `None` when
 /// no usable Node is present.
 fn path_node_version() -> Option<String> {
-    let out = Command::new("node").arg("--version").output().ok()?;
+    let out = scratch::command("node").arg("--version").output().ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
@@ -56,7 +53,7 @@ fn path_node_version() -> Option<String> {
 
 /// Run `nub` with `args` in `dir`, returning `(stdout, stderr, exit_code)`.
 fn run_nub(dir: &PathBuf, args: &[&str]) -> (String, String, i32) {
-    let output = Command::new(nub_binary())
+    let output = scratch::nub()
         .args(args)
         .current_dir(dir)
         .output()

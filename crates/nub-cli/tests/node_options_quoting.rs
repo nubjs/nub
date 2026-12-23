@@ -12,6 +12,8 @@
 
 #![cfg(unix)]
 
+mod scratch;
+
 use std::io::BufRead;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -24,12 +26,8 @@ const TITLE: &str = r#"a"b"#;
 const REFUSED_NODE_OPTIONS: &str = r#"--title "abc --trace-warnings"#;
 const NODE_REFUSAL: &str = "invalid value for NODE_OPTIONS (unterminated string)";
 
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
-
 fn host_node_usable() -> bool {
-    Command::new("node")
+    scratch::command("node")
         .arg("--version")
         .output()
         .is_ok_and(|out| out.status.success())
@@ -38,18 +36,16 @@ fn host_node_usable() -> bool {
 struct Fixture {
     _temp: tempfile::TempDir,
     project: PathBuf,
-    xdg_config: PathBuf,
-    cache: PathBuf,
     nubx: PathBuf,
 }
 
 impl Fixture {
     fn new() -> Self {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = tempfile::tempdir_in(scratch::dir()).unwrap();
         let project = temp.path().join("project");
         let nubx = temp.path().join("nubx");
         std::fs::create_dir_all(project.join("node_modules/.bin")).unwrap();
-        std::os::unix::fs::symlink(nub_binary(), &nubx).unwrap();
+        std::os::unix::fs::symlink(scratch::nub_binary(), &nubx).unwrap();
 
         std::fs::write(
             project.join("nub.jsonc"),
@@ -75,8 +71,6 @@ impl Fixture {
         );
 
         Self {
-            xdg_config: temp.path().join("config"),
-            cache: temp.path().join("cache"),
             _temp: temp,
             project,
             nubx,
@@ -84,16 +78,13 @@ impl Fixture {
     }
 
     fn command_for(&self, binary: impl AsRef<std::ffi::OsStr>) -> Command {
-        let mut command = Command::new(binary);
-        command
-            .current_dir(&self.project)
-            .env("XDG_CONFIG_HOME", &self.xdg_config)
-            .env("XDG_CACHE_HOME", &self.cache);
+        let mut command = scratch::command(binary);
+        command.current_dir(&self.project);
         command
     }
 
     fn command(&self) -> Command {
-        self.command_for(nub_binary())
+        self.command_for(scratch::nub_binary())
     }
 }
 

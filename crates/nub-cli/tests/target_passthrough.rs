@@ -16,12 +16,9 @@
 //!   - node 26.2.0  — oracle for the file runner and `nub watch` (file-runs)
 //!   - pnpm 10.15.1 — oracle for `nub run` / `nub exec` (also keeps `--`)
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+mod scratch;
 
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
+use std::path::{Path, PathBuf};
 
 fn fixture_dir() -> PathBuf {
     let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap();
@@ -48,7 +45,7 @@ fn parse_argv(stdout: &str, stderr: &str) -> Vec<String> {
 /// Used for the file runner, `nub run`, and `nub exec` — all of which exit
 /// cleanly after echoing.
 fn forwarded_argv(args: &[&str]) -> Vec<String> {
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(args)
         .current_dir(fixture_dir())
         .output()
@@ -65,14 +62,14 @@ fn forwarded_argv(args: &[&str]) -> Vec<String> {
 fn watch_argv(args: &[&str]) -> Vec<String> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
-    let sentinel = std::env::temp_dir().join(format!(
+    let sentinel = scratch::dir().join(format!(
         "nub-ttph-watch-{}-{}.json",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
     ));
     let _ = std::fs::remove_file(&sentinel);
 
-    let mut child = Command::new(nub_binary())
+    let mut child = scratch::nub()
         .args(args)
         .current_dir(fixture_dir())
         .env("ARGV_OUT", &sentinel)
@@ -221,7 +218,7 @@ fn target_named_like_a_flag() {
     // file: a path whose basename looks like a flag (`./-x.js`). The `./` marks
     // it a path; node-identical, `--` kept. Built in a temp dir to avoid
     // committing a `-`-prefixed filename.
-    let dir = std::env::temp_dir().join(format!("nub-ttph-dashfile-{}", std::process::id()));
+    let dir = scratch::dir().join("nub-ttph-dashfile");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
@@ -229,7 +226,7 @@ fn target_named_like_a_flag() {
         "console.log(\"ARGV:\" + JSON.stringify(process.argv.slice(2)));\n",
     )
     .unwrap();
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .args(["./-x.js", "--", "p"])
         .current_dir(&dir)
         .output()
@@ -247,7 +244,7 @@ fn target_named_like_a_flag() {
 /// not treat a later token as a phantom target or error.
 #[test]
 fn no_target_lists_and_succeeds() {
-    let out = Command::new(nub_binary())
+    let out = scratch::nub()
         .arg("run")
         .current_dir(fixture_dir())
         .output()

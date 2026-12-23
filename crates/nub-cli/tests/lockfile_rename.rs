@@ -8,17 +8,14 @@
 //! writes, so it never migrates. All rows run OFFLINE, pointing the registry at
 //! a dead port so any accidental network fails loudly.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+mod scratch;
 
-fn nub_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_nub"))
-}
+use std::path::{Path, PathBuf};
 
 fn project(tag: &str, files: &[(&str, &str)]) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
+    let dir = scratch::dir().join(format!(
         "nub-lockfile-rename-{tag}-{}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
@@ -47,12 +44,8 @@ fn run(dir: &Path, args: &[&str]) -> (String, String, i32) {
 /// suite runs on a CI runner. Rows exercising the frozen-read-only path opt
 /// back in explicitly (`CI=1`) or pass `--frozen-lockfile`.
 fn run_env(dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> (String, String, i32) {
-    let mut cmd = Command::new(nub_binary());
-    cmd.args(args)
-        .current_dir(dir)
-        .env("CI", "false")
-        .env("XDG_DATA_HOME", dir.join("xdg-data"))
-        .env("XDG_CACHE_HOME", dir.join("xdg-cache"));
+    let mut cmd = scratch::nub();
+    cmd.args(args).current_dir(dir).env("CI", "false");
     for (k, v) in envs {
         cmd.env(k, v);
     }
