@@ -731,8 +731,12 @@ pub(crate) fn apply_hoisted_peer_contexts(
     auto_installed: &AutoInstalledPeers,
     options: &PeerContextOptions,
 ) -> LockfileGraph {
-    let bound = Binding::new(&canonical, auto_installed, &options.rules()).distinct();
-    let named = name::contextualize(bound, &canonical, options);
+    // npm's tree can install a version no edge of the graph reaches: the graph keeps one
+    // copy's edges per version, and another copy resolves a dependency from where it sits.
+    let only_in_tree = canonical.only_reached_through_npm_tree();
+    let mut binding = Binding::new(&canonical, auto_installed, &options.rules());
+    binding.place_alone(only_in_tree.iter().map(String::as_str));
+    let named = name::contextualize(binding.distinct(), &canonical, options);
     (canonical.importers, canonical.packages) = named;
     canonical
 }
@@ -765,7 +769,7 @@ pub(crate) fn apply_hoisted_peer_contexts(
 /// * For the same reason no `packageExtensions` repair is made, so the
 ///   written lockfile holds only the repairs its source recorded.
 pub fn peer_pass_for_import(
-    graph: LockfileGraph,
+    mut graph: LockfileGraph,
     kind: LockfileKind,
     project_dir: &std::path::Path,
     lockfile_per_project: bool,
@@ -773,6 +777,8 @@ pub fn peer_pass_for_import(
     if kind.records_peer_contexts() {
         return graph;
     }
+    // No other format has npm's tree, so nothing is kept for it alone.
+    graph.npm_tree.clear();
     let options = PeerContextOptions {
         parent_replaces_dependency: kind == LockfileKind::YarnBerry,
         ..PeerContextOptions::default()

@@ -1997,6 +1997,443 @@ fn a_hoisted_prod_prune_removes_every_development_version() {
     assert_eq!(project.load("prod"), "1.0.0");
 }
 
+/// A member imports a sibling member by its version, and a dependency of the
+/// member needs a registry package of that name. npm's tree serves the member
+/// from the root's link to the sibling and nests the registry copy under the
+/// dependency, since a copy nearer the member would shadow the link. The
+/// hoisted linker installs that tree from npm's lockfile, from a fresh
+/// resolve, and from the lockfile that resolve writes.
+#[test]
+fn a_hoisted_npm_workspace_serves_each_import_the_copy_npm_s_tree_gives_it() {
+    const ODD: &str = "module.exports = require('number') + ' at ' + \
+        require.resolve('number').split(require('path').sep).join('/');";
+    let number = |spec: &'static str| Package {
+        spec,
+        source: "module.exports = require('./package.json').version;",
+        ..Default::default()
+    };
+    let odd = |spec: &'static str, dependencies: &'static [&'static str]| Package {
+        spec,
+        dependencies,
+        source: ODD,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        number("number@4.0.0"),
+        number("number@6.0.0"),
+        odd("odd@2.0.0", &["number@4.0.0"]),
+        odd("odd@3.0.1", &["number@6.0.0"]),
+    ]);
+    let workspace = || {
+        let project = registry.project();
+        let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+        project.write(".npmrc", &format!("{npmrc}node-linker=hoisted\n"));
+        project.write(
+            "package.json",
+            &json!({
+                "name": "root", "version": "1.0.0", "workspaces": ["packages/*"],
+                "dependencies": { "odd": "3.0.1" }, "packageManager": "npm@11.6.2",
+            })
+            .to_string(),
+        );
+        for (member, manifest) in [
+            ("number", json!({ "name": "number", "version": "99.0.0" })),
+            (
+                "a",
+                json!({
+                    "name": "a", "version": "1.0.0",
+                    "dependencies": { "number": "99.0.0", "odd": "2.0.0" },
+                }),
+            ),
+        ] {
+            std::fs::create_dir_all(project.dir.join("packages").join(member)).unwrap();
+            project.write(
+                &format!("packages/{member}/package.json"),
+                &manifest.to_string(),
+            );
+        }
+        project.write("packages/number/index.js", "module.exports = 'member';");
+        project
+    };
+    let registry_entry = |spec: &str, dependencies: &[&str]| {
+        let (name, version) = split(spec);
+        json!({
+            "version": version,
+            "resolved": format!("{}{name}/-/{name}-{version}.tgz", registry.url),
+            "integrity": registry.integrity[spec],
+            "dependencies": ranges(dependencies),
+        })
+    };
+    // As npm 11 writes it for this workspace.
+    let npm_lock = json!({
+        "name": "root", "version": "1.0.0", "lockfileVersion": 3, "requires": true,
+        "packages": {
+            "": {
+                "name": "root", "version": "1.0.0", "workspaces": ["packages/*"],
+                "dependencies": { "odd": "3.0.1" },
+            },
+            "node_modules/a": { "resolved": "packages/a", "link": true },
+            "node_modules/number": { "resolved": "packages/number", "link": true },
+            "node_modules/odd": registry_entry("odd@3.0.1", &["number@6.0.0"]),
+            "node_modules/odd/node_modules/number": registry_entry("number@6.0.0", &[]),
+            "packages/a": {
+                "version": "1.0.0",
+                "dependencies": { "number": "99.0.0", "odd": "2.0.0" },
+            },
+            "packages/a/node_modules/odd": registry_entry("odd@2.0.0", &["number@4.0.0"]),
+            "packages/a/node_modules/odd/node_modules/number": registry_entry("number@4.0.0", &[]),
+            "packages/number": { "version": "99.0.0" },
+        },
+    });
+    // Every entry npm's lockfile records, with its version.
+    let paths = |lock: &Value| -> BTreeMap<String, String> {
+        lock["packages"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(at, entry)| {
+                let held = entry["version"].as_str().or(entry["resolved"].as_str());
+                (at.clone(), held.unwrap_or_default().to_string())
+            })
+            .collect()
+    };
+    let imports = |project: &Project, case: &str| {
+        let root = project.load("odd");
+        assert!(
+            root.starts_with("6.0.0 at ")
+                && root.ends_with("/node_modules/odd/node_modules/number/index.js")
+                && !root.contains("/packages/"),
+            "{case}: odd@3.0.1's import from the root: {root}"
+        );
+        let a = Project {
+            dir: project.dir.join("packages/a"),
+            home: project.home.clone(),
+        };
+        let nested = a.load("odd");
+        assert!(
+            nested.starts_with("4.0.0 at ")
+                && nested.ends_with("/packages/a/node_modules/odd/node_modules/number/index.js"),
+            "{case}: odd@2.0.0's import from a: {nested}"
+        );
+        assert_eq!(
+            a.load("number"),
+            "member",
+            "{case}: a's import of the member"
+        );
+        assert_eq!(project.load("number"), "member", "{case}: the root's link");
+        assert!(
+            project.dir.join("node_modules/a/package.json").exists(),
+            "{case}: the root links every member"
+        );
+    };
+
+    let from_npm = workspace();
+    from_npm.write("package-lock.json", &npm_lock.to_string());
+    from_npm.nub(&["install", "--frozen-lockfile"]);
+    imports(&from_npm, "npm's lockfile");
+
+    let fresh = workspace();
+    fresh.nub(&["install"]);
+    imports(&fresh, "a fresh resolve");
+    let written: Value = serde_json::from_str(
+        &std::fs::read_to_string(fresh.dir.join("package-lock.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(paths(&written), paths(&npm_lock), "the lockfile written");
+    for modules in ["node_modules", "packages/a/node_modules"] {
+        std::fs::remove_dir_all(fresh.dir.join(modules)).unwrap();
+    }
+    fresh.nub(&["install", "--frozen-lockfile"]);
+    imports(&fresh, "the lockfile written");
+}
+
+/// npm's tree holds one version in several directories when a shallower slot
+/// holds another, and serves two peer variants of one version from one
+/// directory. The hoisted linker builds every directory it places once, on
+/// install and on rebuild, as npm does.
+#[test]
+fn a_hoisted_npm_tree_builds_each_directory_it_places_once() {
+    const COUNT: &str = "require('fs').appendFileSync('runs', 'run\\n');";
+    let leaf = |spec: &'static str| Package {
+        spec,
+        ..Default::default()
+    };
+    let builds = |spec: &'static str| Package {
+        spec,
+        postinstall: COUNT,
+        ..Default::default()
+    };
+    let needs = |spec: &'static str, dependencies: &'static [&'static str]| Package {
+        spec,
+        dependencies,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        Package {
+            manifest: r#"{ "peerDependencies": { "peer": "^1.0.0" } }"#,
+            ..builds("pv@1.0.0")
+        },
+        leaf("peer@1.0.0"),
+        leaf("peer@1.1.0"),
+        // A peer variant of `pv` of its own, served from the top `pv`.
+        needs("q@1.0.0", &["pv@1.0.0", "peer@1.1.0"]),
+        builds("bd@1.0.0"),
+        builds("bd@2.0.0"),
+        needs("r@1.0.0", &["bd@1.0.0"]),
+        needs("s@1.0.0", &["bd@1.0.0"]),
+    ]);
+    let project = registry.project();
+    let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+    project.write(".npmrc", &format!("{npmrc}node-linker=hoisted\n"));
+    project.write(
+        "package.json",
+        &json!({
+            "name": "root", "version": "1.0.0", "packageManager": "npm@11.6.2",
+            "dependencies": {
+                "pv": "1.0.0", "peer": "1.0.0", "q": "1.0.0",
+                "bd": "2.0.0", "r": "1.0.0", "s": "1.0.0",
+            },
+            "allowScripts": { "pv": true, "bd": true },
+        })
+        .to_string(),
+    );
+    let sites = ["pv", "bd", "r/node_modules/bd", "s/node_modules/bd"];
+    let runs = || {
+        sites.map(|at| {
+            let runs = project.dir.join("node_modules").join(at).join("runs");
+            std::fs::read_to_string(runs).map_or(0, |runs| runs.lines().count())
+        })
+    };
+
+    project.nub(&["install"]);
+    let tree = project.tree();
+    assert!(!tree.contains_key("/q/pv"), "one pv serves both: {tree:?}");
+    assert_eq!(runs(), [1; 4], "builds after install, at {sites:?}");
+    project.nub(&["rebuild"]);
+    assert_eq!(runs(), [2; 4], "builds after rebuild, at {sites:?}");
+}
+
+/// npm installs one version at two places when a shallower slot holds another,
+/// and each copy resolves a dependency from where it sits; npm's lockfile
+/// records a dependency's range, not which copy it resolves to. Here the
+/// production copy of `x@1.0.0` resolves `y` to the top `y@1.0.0`, which only
+/// a dev dependency declares, and the dev copy to its neighbour `y@1.1.0`.
+/// `npm ci --omit=dev` keeps the top `y`, and so does `--prod`.
+#[test]
+fn a_hoisted_prod_install_keeps_what_a_production_copy_resolves_to() {
+    const X: &str = "try { module.exports = require('y/package.json').version; } \
+        catch { module.exports = 'missing'; }";
+    let leaf = |spec: &'static str| Package {
+        spec,
+        ..Default::default()
+    };
+    let needs = |spec: &'static str, dependencies: &'static [&'static str]| Package {
+        spec,
+        dependencies,
+        source: "module.exports = require('x');",
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        Package {
+            spec: "x@1.0.0",
+            manifest: r#"{ "dependencies": { "y": "^1.0.0" } }"#,
+            source: X,
+            ..Default::default()
+        },
+        leaf("x@2.0.0"),
+        leaf("y@1.0.0"),
+        leaf("y@1.1.0"),
+        needs("p@1.0.0", &["x@1.0.0"]),
+        needs("c@1.0.0", &["y@1.0.0"]),
+        needs("d@1.0.0", &["x@1.0.0", "y@1.1.0"]),
+    ]);
+    let entry = |spec: &str, dependencies: Value, dev: bool| {
+        let (name, version) = split(spec);
+        let mut entry = json!({
+            "version": version,
+            "resolved": format!("{}{name}/-/{name}-{version}.tgz", registry.url),
+            "integrity": registry.integrity[spec],
+            "dependencies": dependencies,
+        });
+        if dev {
+            entry["dev"] = true.into();
+        }
+        entry
+    };
+    let x = || json!({ "y": "^1.0.0" });
+    // As npm 11 writes it.
+    let npm_lock = json!({
+        "name": "app", "version": "1.0.0", "lockfileVersion": 3, "requires": true,
+        "packages": {
+            "": {
+                "name": "app", "version": "1.0.0",
+                "dependencies": { "p": "1.0.0", "x": "2.0.0" },
+                "devDependencies": { "c": "1.0.0", "d": "1.0.0" },
+            },
+            "node_modules/c": entry("c@1.0.0", json!({ "y": "1.0.0" }), true),
+            "node_modules/d": entry("d@1.0.0", json!({ "x": "1.0.0", "y": "1.1.0" }), true),
+            "node_modules/d/node_modules/x": entry("x@1.0.0", x(), true),
+            "node_modules/d/node_modules/y": entry("y@1.1.0", json!({}), true),
+            "node_modules/p": entry("p@1.0.0", json!({ "x": "1.0.0" }), false),
+            "node_modules/p/node_modules/x": entry("x@1.0.0", x(), false),
+            "node_modules/x": entry("x@2.0.0", json!({}), false),
+            "node_modules/y": entry("y@1.0.0", json!({}), false),
+        },
+    });
+    let install = |args: &[&str]| {
+        let project = registry.project();
+        let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+        project.write(".npmrc", &format!("{npmrc}node-linker=hoisted\n"));
+        project.write("package.json", &npm_lock["packages"][""].to_string());
+        project.write("package-lock.json", &npm_lock.to_string());
+        project.nub(&[&["install", "--frozen-lockfile"][..], args].concat());
+        project
+    };
+
+    let prod = install(&["--prod"]);
+    assert_eq!(prod.load("p"), "1.0.0", "--prod: p's x resolves y");
+    assert!(!prod.dir.join("node_modules/d").exists(), "--prod: no d");
+    let all = install(&[]);
+    assert_eq!(all.load("p"), "1.0.0", "p's x resolves y");
+    assert_eq!(all.load("d"), "1.1.0", "d's x resolves y");
+}
+
+/// The hoisted linker lays out npm's tree, which can hold a package that the graph
+/// lacks. Here `s@3.0.0` is locked beside `r`, for `r`'s peer and for an optional
+/// dependency. Without that dependency the graph has the project's own `s@1.0.0`
+/// alone. The tree keeps `s@3.0.0`, as npm does.
+#[test]
+fn a_fresh_hoisted_install_keeps_what_only_npm_s_tree_reaches() {
+    let leaf = |spec: &'static str| Package {
+        spec,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        Package {
+            spec: "p@1.0.0",
+            dependencies: &["q@3.0.0"],
+            source: "module.exports = require('q');",
+            ..Default::default()
+        },
+        Package {
+            spec: "q@1.0.0",
+            dependencies: &["s@3.0.0"],
+            ..Default::default()
+        },
+        Package {
+            spec: "q@3.0.0",
+            dependencies: &["r@2.0.0"],
+            source: "module.exports = require('r');",
+            ..Default::default()
+        },
+        leaf("r@1.0.0"),
+        Package {
+            spec: "r@2.0.0",
+            optional: &["q@1.0.0"],
+            peers: &["s@^3.0.0"],
+            source: "module.exports = require('s/package.json').version;",
+            ..Default::default()
+        },
+        leaf("s@1.0.0"),
+        leaf("s@3.0.0"),
+    ]);
+    let project = registry.project();
+    project.write(
+        "package.json",
+        r#"{ "name": "root", "version": "1.0.0", "packageManager": "npm@11.6.2", "workspaces": ["packages/app"] }"#,
+    );
+    project.write(
+        "packages/app/package.json",
+        r#"{ "name": "app", "version": "1.0.0", "dependencies": { "p": "1.0.0" }, "optionalDependencies": { "r": "1.0.0" }, "devDependencies": { "s": "1.0.0" } }"#,
+    );
+    project.nub(&[
+        "install",
+        "--no-optional",
+        "--node-linker=hoisted",
+        "--no-frozen-lockfile",
+    ]);
+    assert_eq!(project.load("p"), "3.0.0", "the `s` that `r` resolves");
+    let tree = project.tree();
+    assert!(!tree.contains_key("/q/q"), "an optional package: {tree:?}");
+}
+
+/// npm installs `s@7.0.0` under `a` and under `b`, and each copy resolves its
+/// `r` from where it sits: `a`'s copy to `a`'s own `r@6.3.0`, `b`'s to the
+/// `r@6.2.2` npm nests beside it. The graph keeps the edges of the copy it
+/// reads first, so no edge reaches `r@6.2.2`; the install still keeps it, or
+/// `b`'s copy falls through to the root's `r@5.0.1`.
+#[test]
+fn a_hoisted_install_keeps_a_version_only_a_later_copy_resolves_to() {
+    const S: &str = "module.exports = require('r/package.json').version;";
+    let leaf = |spec: &'static str| Package {
+        spec,
+        ..Default::default()
+    };
+    let needs = |spec: &'static str, dependencies: &'static [&'static str]| Package {
+        spec,
+        dependencies,
+        source: "module.exports = require('s');",
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        leaf("r@5.0.1"),
+        leaf("r@6.2.2"),
+        leaf("r@6.3.0"),
+        Package {
+            spec: "s@6.0.0",
+            dependencies: &["r@5.0.1"],
+            source: S,
+            ..Default::default()
+        },
+        Package {
+            spec: "s@7.0.0",
+            manifest: r#"{ "dependencies": { "r": "^6.2.2" } }"#,
+            source: S,
+            ..Default::default()
+        },
+        needs("a@1.0.0", &["s@7.0.0", "r@6.3.0"]),
+        needs("b@1.0.0", &["s@7.0.0"]),
+    ]);
+    let entry = |spec: &str, dependencies: Value| {
+        let (name, version) = split(spec);
+        json!({
+            "version": version,
+            "resolved": format!("{}{name}/-/{name}-{version}.tgz", registry.url),
+            "integrity": registry.integrity[spec],
+            "dependencies": dependencies,
+        })
+    };
+    let s7 = || json!({ "r": "^6.2.2" });
+    // As npm 11 writes it.
+    let npm_lock = json!({
+        "name": "app", "version": "1.0.0", "lockfileVersion": 3, "requires": true,
+        "packages": {
+            "": {
+                "name": "app", "version": "1.0.0",
+                "dependencies": { "a": "1.0.0", "b": "1.0.0", "s": "6.0.0" },
+            },
+            "node_modules/a": entry("a@1.0.0", json!({ "r": "6.3.0", "s": "7.0.0" })),
+            "node_modules/a/node_modules/r": entry("r@6.3.0", json!({})),
+            "node_modules/a/node_modules/s": entry("s@7.0.0", s7()),
+            "node_modules/b": entry("b@1.0.0", json!({ "s": "7.0.0" })),
+            "node_modules/b/node_modules/r": entry("r@6.2.2", json!({})),
+            "node_modules/b/node_modules/s": entry("s@7.0.0", s7()),
+            "node_modules/r": entry("r@5.0.1", json!({})),
+            "node_modules/s": entry("s@6.0.0", json!({ "r": "5.0.1" })),
+        },
+    });
+    let project = registry.project();
+    let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+    project.write(".npmrc", &format!("{npmrc}node-linker=hoisted\n"));
+    project.write("package.json", &npm_lock["packages"][""].to_string());
+    project.write("package-lock.json", &npm_lock.to_string());
+    project.nub(&["install", "--frozen-lockfile"]);
+
+    assert_eq!(project.load("b"), "6.2.2", "b's copy of s resolves r");
+    assert_eq!(project.load("a"), "6.3.0", "a's copy of s resolves r");
+    assert_eq!(project.load("s"), "5.0.1", "the root's s resolves r");
+}
+
 /// Under per-project lockfiles a member's lockfile names only itself, and
 /// `hoistingLimits: workspaces` keeps the member's packages in its own
 /// `node_modules`.

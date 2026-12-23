@@ -3292,6 +3292,21 @@ async fn run_inner(
                 // snapshot metadata (`optional: true`, `transitivePeerDependencies`)
                 // before the write and before the host-only `filter_graph` below.
                 crate::commands::prepare_resolved_graph_for_lockfile_write(&mut graph);
+                // The hoisted linker installs npm's tree, which a graph read
+                // from the lockfile records and a fresh resolve takes from the
+                // writer's placement. Read before the write below replaces the
+                // file whose tree a rewrite keeps.
+                if write_kind == aube_lockfile::LockfileKind::Npm
+                    && matches!(resolved_node_linker, aube_linker::NodeLinker::Hoisted)
+                    && lockfile_importer_key == "."
+                    && (shared_workspace_lockfile || !has_workspace)
+                {
+                    graph.npm_tree = aube_lockfile::npm::tree(
+                        &lockfile_dir.join(write_kind.filename()),
+                        &graph,
+                        &manifest,
+                    );
+                }
                 // Strip `time:` on the writer's view (a clone) WITHOUT
                 // mutating the shared `graph` — the `defaultTrust` floor
                 // clones `graph` further down and still needs
@@ -3598,8 +3613,11 @@ async fn run_inner(
     //     The lockfile on disk is untouched.
     let graph_for_link =
         filter_graph_for_install(&cwd, &workspace_packages, &graph, &opts, &link_scope, true);
+    // The hoisted linker takes nothing from the prewarm, and its graph has npm's tree
+    // only since the lockfile was written.
     debug_assert!(
-        prewarmed_graph.is_none_or(|it| links_alike(&it, &graph_for_link)),
+        matches!(resolved_node_linker, aube_linker::NodeLinker::Hoisted)
+            || prewarmed_graph.is_none_or(|it| links_alike(&it, &graph_for_link)),
         "the prewarm put another graph into the store than this install links"
     );
 

@@ -1452,3 +1452,39 @@ fn a_bun_project_installs_with_a_patch_that_matches_no_package() {
     std::fs::remove_dir_all(fixture.root.join("app/node_modules")).unwrap();
     fixture.succeeds("app", &["install", "--frozen-lockfile"]);
 }
+
+/// npm's tree serves member `a`'s dependency on member `b`, named by range,
+/// from the root's link to `b` (npm 11.19.0), so the hoisted linker links
+/// nothing under `a`, on a first resolve as from the lockfile it writes.
+#[test]
+fn a_member_s_dependency_on_a_sibling_is_served_from_the_root_under_hoisted() {
+    let fx = Fixture::new();
+    fx.write(
+        "app/.npmrc",
+        "default-lockfile-format=npm\nnode-linker=hoisted\n",
+    );
+    fx.write(
+        "app/package.json",
+        r#"{"name":"root","version":"1.0.0","workspaces":["packages/*"]}"#,
+    );
+    fx.write(
+        "app/packages/a/package.json",
+        &local_package("a", r#""b":"^1.0.0""#),
+    );
+    fx.write("app/packages/b/package.json", &local_package("b", ""));
+    let app = fx.root.join("app");
+    for install in [&["install"][..], &["install", "--frozen-lockfile"]] {
+        for dir in ["node_modules", "packages/a/node_modules"] {
+            let _ = std::fs::remove_dir_all(app.join(dir));
+        }
+        fx.succeeds("app", install);
+        assert!(
+            app.join("node_modules/b/package.json").exists(),
+            "{install:?}: the root links b"
+        );
+        assert!(
+            std::fs::symlink_metadata(app.join("packages/a/node_modules/b")).is_err(),
+            "{install:?}: nothing links b under a"
+        );
+    }
+}

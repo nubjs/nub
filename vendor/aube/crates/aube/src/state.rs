@@ -604,8 +604,9 @@ fn links_outdated(
     // 1, 3, and 9: every format that leaves out peer contexts. One peer pass
     // links peers named only in `peerDependenciesMeta`, and yarn's transitive
     // optional dependencies and aliases. A workspace's bun.lock was written with
-    // one version of each package for all its projects. And a package gets the
-    // dependencies and peers a compatibility repair adds.
+    // one version of each package for all its projects. A package gets the
+    // dependencies and peers a compatibility repair adds. And the hoisted linker
+    // installs the tree an npm lockfile records.
     if revision < 9 && kind.is_some_and(|kind| !kind.records_peer_contexts()) {
         return true;
     }

@@ -141,8 +141,11 @@ pub struct LockfileGraph {
     /// each `node_modules` entry holds. `packages` keeps one entry per
     /// package and `importers` one row per edge, so neither says where a copy
     /// sits, and Node resolves every import by where things sit. The npm
-    /// reader fills it from the lockfile; [`npm::tree`] is what the writer
-    /// places. Empty for every other format.
+    /// reader fills it from the lockfile, and an install that writes one
+    /// from a fresh resolve fills it from the writer's placement
+    /// ([`npm::tree`]); the hoisted linker installs exactly this tree
+    /// ([`npm::install_tree`]), and a filter keeps what it reaches as well
+    /// as what the graph's edges reach. Empty for every other format.
     pub npm_tree: BTreeMap<String, NpmNode>,
     /// Resolved catalog entries, mirroring pnpm v9's top-level
     /// `catalogs:` block. Outer key is the catalog name (`default` for
@@ -2247,14 +2250,52 @@ impl LockfileGraph {
 
     /// Drop every package no importer reaches, in place.
     pub fn retain_reached(&mut self) {
-        let reached = self.transitive_closure(
-            self.importers
+        let reached = self.reached_by_rows(&self.importers);
+        self.packages
+            .retain(|dep_path, _| reached.contains(dep_path));
+    }
+
+    /// The packages the importers reach through npm's tree alone, as Node
+    /// follows each edge from where its consumer sits. The graph keeps one
+    /// copy's edges per version, so another copy can reach a version no edge
+    /// of the graph reaches.
+    pub fn only_reached_through_npm_tree(&self) -> BTreeSet<String> {
+        if self.npm_tree.is_empty() {
+            return BTreeSet::new();
+        }
+        let direct = self.importers.values().flatten();
+        let by_edges = self.transitive_closure(direct.map(|dep| dep.dep_path.as_str()));
+        // The walk through the tree is worth making only when a package is left.
+        if self.packages.keys().all(|key| by_edges.contains(key)) {
+            return BTreeSet::new();
+        }
+        npm::reached(&self.importers, &self.packages, &self.npm_tree)
+            .into_iter()
+            .flatten()
+            .filter(|key| !by_edges.contains(key))
+            .collect()
+    }
+
+    /// Every package the `importers` rows reach: by the graph's edges, and
+    /// for a graph that records npm's tree, through that tree as Node
+    /// follows each edge from where its consumer sits. npm can install one
+    /// version at several places, each copy resolving its dependencies from
+    /// where it sits, and the graph keeps one copy's edges; the hoisted
+    /// linker installs npm's tree, the isolated one the graph's edges.
+    fn reached_by_rows(
+        &self,
+        importers: &BTreeMap<String, Vec<DirectDep>>,
+    ) -> std::collections::HashSet<String> {
+        let mut reached = self.transitive_closure(
+            importers
                 .values()
                 .flatten()
                 .map(|dep| dep.dep_path.as_str()),
         );
-        self.packages
-            .retain(|dep_path, _| reached.contains(dep_path));
+        if let Some(through_tree) = npm::reached(importers, &self.packages, &self.npm_tree) {
+            reached.extend(through_tree);
+        }
+        reached
     }
 
     /// Produce a new `LockfileGraph` containing only the direct deps that match
@@ -2312,12 +2353,7 @@ impl LockfileGraph {
             })
             .collect();
 
-        // BFS from every retained root across every importer.
-        let reachable = self.transitive_closure(
-            importers
-                .values()
-                .flat_map(|deps| deps.iter().map(|d| d.dep_path.as_str())),
-        );
+        let reachable = self.reached_by_rows(&importers);
         let packages = self.packages_restricted_to(&reachable);
 
         LockfileGraph {

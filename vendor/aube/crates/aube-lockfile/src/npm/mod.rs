@@ -15,6 +15,7 @@
 //! v1 lockfiles (npm 5-6, uses nested `dependencies` tree) are rejected.
 
 mod bundle;
+mod install_tree;
 mod layout;
 mod place;
 mod raw;
@@ -23,6 +24,8 @@ mod source;
 mod write;
 
 pub use bundle::read_bundle;
+pub(crate) use install_tree::reached;
+pub use install_tree::{InstallSlot, install_tree};
 use layout::is_folder;
 pub(crate) use layout::{
     build_hoist_tree, canonical_child, canonical_key_from_dep_path, check_edges, dep_path_tail,
