@@ -226,7 +226,7 @@ jobs:
     timeout-minutes: 20
     # Must match what vendor/aube/crates/aube-resolver/build.rs computes for a
     # `--release` build, because TOP/CAP form the on-disk primer filename
-    # (`primer-top{TOP}-v{CAP}-s{SCHEMA}.rkyv.{zst,json}`) the build jobs' build.rs
+    # (`primer-top{TOP}-v{CAP}-s{SCHEMA}.json`) the build jobs' build.rs
     # looks for. TOP=2000 == build.rs RELEASE_TOP; CAP=100 == build.rs DEFAULT_VERSION_CAP.
     env:
       AUBE_PRIMER_TOP: "2000"
@@ -368,7 +368,7 @@ jobs:
             echo "::error::failed to parse PRIMER_DATA_SCHEMA from vendor/aube/crates/aube-resolver/build.rs"
             exit 1
           fi
-          out="crates/aube-resolver/data/primer-top${AUBE_PRIMER_TOP}-v${AUBE_PRIMER_VERSION_CAP}-s${schema}.rkyv.json"
+          out="crates/aube-resolver/data/primer-top${AUBE_PRIMER_TOP}-v${AUBE_PRIMER_VERSION_CAP}-s${schema}.json"
           popular_out="crates/aube-resolver/data/popular-top100000-v1.json"
           attempt=0
           until node scripts/generate-primer.mjs \
@@ -444,7 +444,7 @@ jobs:
           set -euo pipefail
           cd vendor/aube
           shopt -s nullglob
-          primers=(crates/aube-resolver/data/primer-*-s*.rkyv.zst crates/aube-resolver/data/primer-*-s*.rkyv.json)
+          primers=(crates/aube-resolver/data/primer-*-s*.json)
           if [ "${#primers[@]}" -ne 1 ]; then
             echo "::error::expected exactly one metadata primer file, found ${#primers[@]}"
             printf '%s\n' "${primers[@]}"
@@ -471,7 +471,7 @@ jobs:
         with:
           name: metadata-primer
           path: |
-            vendor/aube/crates/aube-resolver/data/primer-*-s*.rkyv.*
+            vendor/aube/crates/aube-resolver/data/primer-*-s*.json
             vendor/aube/crates/aube-resolver/data/popular-top100000-v1.json
           if-no-files-found: error
 
@@ -624,8 +624,7 @@ jobs:
 
       # Pull the metadata primer generated ONCE by the `primer` job into the dir
       # vendor/aube/crates/aube-resolver/build.rs reads. It lands as the
-      # `primer-top{TOP}-v{CAP}-s<schema>.rkyv.json` file build.rs's
-      # `source.with_extension("json")` branch compresses+embeds — so EVERY
+      # `primer-top{TOP}-v{CAP}-s<schema>.json` file build.rs embeds — so EVERY
       # platform (including the node-LESS cross containers for musl/arm) embeds
       # the real primer instead of the empty fallback. With AUBE_REQUIRE_PRIMER=1
       # (workflow env), a missing artifact here fails the build loud rather than
@@ -850,17 +849,12 @@ jobs:
         run: (cd crates/nub-alias && cargo build --locked --release --target "$MATRIX_TARGET")
         shell: bash
 
-      # CI GATE: the built binary must embed a NON-EMPTY metadata primer.
-      # vendor/aube's build.rs generates a PRIMER_INDEX of package-NAME string
-      # literals (crates/aube-resolver/src/primer.rs `include!`s it and references
-      # it at runtime, so the names survive release stripping in the binary's
-      # rodata). An EMPTY primer => empty index => none of these names are present.
-      # This is exactly the 0.0.37 failure (cross containers shipped write_package_blob(&[]));
-      # this gate would have caught it. It mirrors the addon-presence gate in the
-      # assemble step and runs per-target, so a degraded cross build fails HERE
-      # rather than silently shipping. (Enabling this BEFORE the artifact-share fix
-      # would correctly fail the cross builds — it lands together with the fix.)
-      - name: Gate — binary embeds a non-empty primer
+      # CI GATE: the built binary must embed the metadata primer. An empty one works,
+      # only slower, so nothing else would notice: 0.0.37 shipped it from every cross
+      # container. build.rs refuses to build without a primer when AUBE_REQUIRE_PRIMER
+      # is set, and this catches the variable not reaching it. The checksums are the one
+      # part that is stored as it is, so a sample of them has to be in the binary.
+      - name: Gate — binary embeds the metadata primer
         shell: bash
         env:
           MATRIX_TARGET: ${{ matrix.target }}
@@ -870,23 +864,22 @@ jobs:
             win32-*) BIN="target/$MATRIX_TARGET/release/nub.exe" ;;
             *)       BIN="target/$MATRIX_TARGET/release/nub" ;;
           esac
-          # A handful of packages near-certain to be in any "top npm packages"
-          # primer; require at least one to be embedded as a string literal in the
-          # binary's rodata (the PRIMER_INDEX names survive release stripping). An
-          # EMPTY primer => empty index => none present. `grep -a` scans the binary
-          # as text, so this needs no `strings` binary (not guaranteed on the
-          # Windows runner). The patterns are distinctive enough not to collide
-          # with unrelated rodata.
-          # `typescript` and `@types/node` are NOT usable markers: crates/nub-cli/src/init.rs
-          # writes both literals into the `nub init` scaffold, so they sit in every
-          # binary's rodata whether the primer has 100 000 entries or zero — which
-          # is precisely the bug this gate exists to catch.
-          if grep -aqE 'react-dom|@babel/core' "$BIN"; then
-            echo "✓ $MATRIX_PLATFORM: binary embeds a non-empty primer"
-          else
-            echo "::error::$MATRIX_PLATFORM: binary does NOT embed a populated primer — the primer index is empty (the 0.0.37 cross-build bug). The 'Download metadata primer' step or the AUBE_* cross passthrough is broken."
-            exit 1
-          fi
+          node - "$BIN" vendor/aube/crates/aube-resolver/data/primer-*-s*.json <<'NODE'
+          const fs = require('node:fs');
+          const [binary, primer] = process.argv.slice(2).map((path) => fs.readFileSync(path));
+          const digests = Object.values(JSON.parse(primer))
+            .map((seed) => seed.p.v.at(-1)?.m.dt?.i)
+            .filter((sri) => sri?.startsWith('sha512-'))
+            .map((sri) => Buffer.from(sri.slice('sha512-'.length), 'base64'));
+          const sample = digests.filter((_, i) => i % Math.ceil(digests.length / 20) === 0);
+          const embedded = sample.filter((digest) => binary.includes(digest));
+          console.log(`${embedded.length} of ${sample.length} sampled packages are in the binary`);
+          // build.rs may leave out a package it cannot store.
+          if (sample.length < 10 || embedded.length < sample.length * 0.9) {
+            console.log('::error::the binary does not embed the metadata primer: the "Download metadata primer" step or the AUBE_* passthrough in Cross.toml is broken');
+            process.exit(1);
+          }
+          NODE
 
       - name: Assemble platform package (single binary — bin/ only)
         shell: bash

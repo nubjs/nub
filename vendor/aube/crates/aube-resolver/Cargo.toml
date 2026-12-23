@@ -23,7 +23,6 @@ smallvec = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sonic-rs = { workspace = true }
-rkyv = { workspace = true }
 base64 = { workspace = true }
 flate2 = { workspace = true }
 tar = { workspace = true }
@@ -57,8 +56,8 @@ harness = false
 required-features = ["bench"]
 
 [build-dependencies]
-rkyv = { workspace = true }
 base64 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-zstd = { workspace = true }
+# To train the dictionary the primer is compressed with.
+zstd = { workspace = true, features = ["zdict_builder"] }
