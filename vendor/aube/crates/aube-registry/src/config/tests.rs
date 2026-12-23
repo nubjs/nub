@@ -87,7 +87,7 @@ fn scoped_registry_lookup_is_case_insensitive() {
 }
 
 #[test]
-fn an_empty_registry_is_none() {
+fn an_empty_registry_is_kept_and_one_of_a_scope_is_none() {
     let mut cfg = NpmConfig::default();
     let entry = |key: &str, value: &str| (key.to_string(), value.to_string());
     cfg.apply(vec![
@@ -96,8 +96,8 @@ fn an_empty_registry_is_none() {
         entry("registry", ""),
         entry("@acme:registry", " "),
     ]);
-    assert_eq!(cfg.registry_for("ui"), "https://r.example.com/");
-    assert_eq!(cfg.registry_for("@acme/ui"), "https://r.example.com/");
+    assert_eq!(cfg.registry_for("ui"), "/");
+    assert_eq!(cfg.registry_for("@acme/ui"), "/");
 }
 
 #[test]

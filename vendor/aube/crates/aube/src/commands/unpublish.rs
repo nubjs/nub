@@ -25,7 +25,9 @@
 //! Auth and per-registry TLS follow the same `RegistryClient` path as
 //! `aube publish` / `aube dist-tag`.
 
-use crate::commands::exportable_manifest::{publish_registry, published_name};
+use crate::commands::exportable_manifest::{
+    ensure_registry_address, publish_registry, published_name,
+};
 use crate::commands::{encode_package_name, ensure_registry_auth_for_package, split_name_spec};
 use aube_manifest::PackageJson;
 use aube_registry::client::RegistryClient;
@@ -96,6 +98,8 @@ pub async fn run(args: UnpublishArgs) -> miette::Result<()> {
             publish_registry(own.as_ref(), &target.name, None, &config).url
         }
     };
+
+    ensure_registry_address(&registry_url)?;
 
     if args.dry_run {
         let registry_url = redact_url(&registry_url);

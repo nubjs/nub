@@ -354,6 +354,94 @@ fn registry_with(packument: Option<serde_json::Value>) -> (String, Arc<Mutex<Vec
     (url, seen)
 }
 
+/// `registry=${VAR}` with a variable that is empty sends a package nowhere, neither to
+/// npm's registry nor to the one of another file. `--registry` still names one.
+#[test]
+fn a_registry_that_is_no_address_gets_no_package() {
+    let (url, seen) = registry();
+    let ctx = Ctx::new("publish-blank", MANIFEST);
+    std::fs::write(ctx.project.join("index.js"), "").unwrap();
+    let blank = "the `registry` setting is empty";
+    let own = format!("registry={url}");
+    for (user, project, error) in [
+        ("registry=${NPM_REGISTRY}", "", blank),
+        (own.as_str(), "registry=", blank),
+        (
+            own.as_str(),
+            "registry=nowhere",
+            "`nowhere/` is not the address",
+        ),
+    ] {
+        let login = format!("{user}\n{}:_authToken=t\n", &url["http:".len()..]);
+        std::fs::write(ctx.home.join(".npmrc"), login).unwrap();
+        std::fs::write(ctx.project.join(".npmrc"), project).unwrap();
+        let empty = [("NPM_REGISTRY", "")];
+        let publish = ["publish", "--no-git-checks"];
+        for args in [
+            &publish[..],
+            &[&publish[..], &["--dry-run"]].concat()[..],
+            &["unpublish", "pmfam-fixture@1.2.3"],
+        ] {
+            let (stdout, stderr, code) = ctx.run_env(args, &empty);
+            assert_eq!(code, 1, "{user} {project} {args:?}\n{stdout}\n{stderr}");
+            assert!(
+                stderr.contains(error),
+                "{user} {project} {args:?}\n{stderr}"
+            );
+        }
+        assert_eq!(std::mem::take(&mut *seen.lock().unwrap()), [""; 0]);
+        let typed = [&publish[..], &["--registry", &url]].concat();
+        let (stdout, stderr, code) = ctx.run_env(&typed, &empty);
+        assert_eq!(code, 0, "{user} {project}\n{stdout}\n{stderr}");
+        let sent = std::mem::take(&mut *seen.lock().unwrap());
+        let sent = sent.last().map(String::as_str);
+        assert_eq!(sent, Some("PUT /pmfam-fixture with t as latest"));
+    }
+}
+
+/// What reads from a blank `registry` does what the project's package manager does: Bun
+/// and Yarn 1 ask npm's registry, the others none.
+#[test]
+fn a_blank_registry_is_not_read_from_or_stands_for_npms() {
+    let install = &["install", "--no-frozen-lockfile"][..];
+    let view = &["view", "dep"][..];
+    for (manager, commands, asks) in [
+        (
+            concat!("nub@", env!("CARGO_PKG_VERSION")),
+            &[install, view][..],
+            false,
+        ),
+        ("npm@11.6.0", &[install, view], false),
+        ("pnpm@11.29.1", &[install, view], false),
+        ("bun@1.3.14", &[install, view], true),
+        // It has no `yarn.lock`, and Nub writes none.
+        ("yarn@1.22.22", &[view], true),
+    ] {
+        let manifest = serde_json::json!({
+            "name": "app", "packageManager": manager, "dependencies": { "dep": "1.0.0" },
+        });
+        let ctx = Ctx::new("registry-blank", &manifest.to_string());
+        let user = "registry=https://registry.example.com/\n";
+        std::fs::write(ctx.home.join(".npmrc"), user).unwrap();
+        std::fs::write(ctx.project.join(".npmrc"), "registry=\n").unwrap();
+        for command in commands {
+            // It hears which hosts are asked, and gives no answer of theirs.
+            let (proxy, seen) = registry();
+            let env = [("HTTPS_PROXY", &*proxy), ("npm_config_fetch_retries", "0")];
+            let (_, stderr, code) = ctx.run_env(command, &env);
+            assert_ne!(code, 0, "{manager} {command:?}\n{stderr}");
+            let no_address = stderr.contains("HTTP error: builder error");
+            assert_eq!(no_address, !asks, "{manager} {command:?}\n{stderr}");
+            let mut seen = seen.lock().unwrap();
+            // Every install connects to this one early, whatever it needs.
+            seen.retain(|request| request != "CONNECT npm.jsr.io:443");
+            let npm = |request: &String| request == "CONNECT registry.npmjs.org:443";
+            let as_expected = seen.is_empty() != asks && seen.iter().all(npm);
+            assert!(as_expected, "{manager} {command:?}: {seen:?}\n{stderr}");
+        }
+    }
+}
+
 /// A registry set for a scope, by the package or by the configuration, says where
 /// the scope's packages go. No other registry hears of one, whatever the options say.
 #[test]

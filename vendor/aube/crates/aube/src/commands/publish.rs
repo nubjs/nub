@@ -28,7 +28,9 @@
 //! "already published" error, leaving the registry itself to decide
 //! whether a republish is allowed.
 
-use crate::commands::exportable_manifest::{publish_registry, published_name};
+use crate::commands::exportable_manifest::{
+    ensure_registry_address, publish_registry, published_name,
+};
 use crate::commands::pack::{
     BuiltArchive, Purpose, build_archive_with_package_json, tarball_filename,
 };
@@ -553,6 +555,7 @@ async fn publish_archive(
     args: &PublishArgs,
     lifecycle: Option<(LifecycleScripts, &Path, &PackageJson)>,
 ) -> miette::Result<PublishOutcome> {
+    ensure_registry_address(&target.registry_url)?;
     if let Some(typed) = args.network.registry.as_deref()
         && let Some(place) = target.scope_set_in
         && let Some((scope, _)) = target.name.split_once('/')
