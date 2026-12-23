@@ -508,13 +508,11 @@ fn adapt_renamed(root: &Path, dir: &Path, target: &str) -> Result<Vec<&'static s
         return Ok(Vec::new());
     };
     let mut changed = Vec::new();
-    if dir == root {
-        let recorded = graph.overrides.clone();
-        aube::commands::install::record_overrides(&mut graph, kind, root)
-            .map_err(|e| anyhow::anyhow!("{}", super::present::rewrite(&format!("{e:#}"))))?;
-        if graph.overrides != recorded {
-            changed.push("overrides");
-        }
+    let recorded = graph.overrides.clone();
+    aube::commands::install::record_overrides(&mut graph, kind, root, dir)
+        .map_err(|e| anyhow::anyhow!("{}", super::present::rewrite(&format!("{e:#}"))))?;
+    if graph.overrides != recorded {
+        changed.push("overrides");
     }
     let text = std::fs::read_to_string(&path)?;
     let mut fields = text.lines().map(str::trim_start);

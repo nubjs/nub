@@ -727,21 +727,52 @@ fn installed_specs<'a>(mut specs: Vec<&'a String>, targets: &BTreeSet<String>) -
     specs
 }
 
-/// The root's `resolutions` as package names and targets. Yarn 1 keys a resolution
-/// by a dependency path (`parent/**/name`), whose last segment, with its scope, is
-/// the name.
-fn resolutions(manifest: &aube_manifest::PackageJson) -> Vec<(String, &str)> {
+/// One of the root's `resolutions`. Yarn 1 keys it by a glob for a dependency path
+/// (`parent/**/name`), whose last segment, with its scope, is the name. A bare name
+/// stands for `**/name`.
+struct Resolution<'a> {
+    name: String,
+    path: Vec<&'a str>,
+    target: &'a str,
+}
+
+impl Resolution<'_> {
+    /// Where in the path the package `name` leads from any place in `at`, and past its
+    /// end where the path names that package.
+    fn enter(&self, at: &BTreeSet<usize>, name: &str) -> BTreeSet<usize> {
+        name.split('/').fold(at.clone(), |at, segment| {
+            let mut next = BTreeSet::new();
+            for mut place in at {
+                while self.path.get(place) == Some(&"**") {
+                    next.insert(place);
+                    place += 1;
+                }
+                let glob = self.path.get(place).map(|it| glob::Pattern::new(it));
+                if glob.is_some_and(|it| it.is_ok_and(|it| it.matches(segment))) {
+                    next.insert(place + 1);
+                }
+            }
+            next
+        })
+    }
+}
+
+fn resolutions(manifest: &aube_manifest::PackageJson) -> Vec<Resolution<'_>> {
     let Some(serde_json::Value::Object(rules)) = manifest.extra.get("resolutions") else {
         return Vec::new();
     };
-    let rules = rules.iter().filter_map(|(path, target)| {
-        let mut segments = path.rsplit('/');
-        let last = segments.next().unwrap_or_default();
-        let name = match segments.next() {
-            Some(scope) if scope.starts_with('@') => format!("{scope}/{last}"),
-            _ => last.to_string(),
+    let rules = rules.iter().filter_map(|(key, target)| {
+        let mut path: Vec<&str> = key.split('/').collect();
+        let name = match path.as_slice() {
+            [.., scope, last] if scope.starts_with('@') => format!("{scope}/{last}"),
+            [.., last] => last.to_string(),
+            [] => return None,
         };
-        Some((name, target.as_str()?))
+        if name == *key {
+            path.insert(0, "**");
+        }
+        let target = target.as_str()?;
+        Some(Resolution { name, path, target })
     });
     rules.collect()
 }
@@ -749,7 +780,7 @@ fn resolutions(manifest: &aube_manifest::PackageJson) -> Vec<(String, &str)> {
 fn resolution_targets(manifest: &aube_manifest::PackageJson) -> BTreeSet<String> {
     let rules = resolutions(manifest).into_iter();
     rules
-        .map(|(name, target)| format!("{name}@{target}"))
+        .map(|rule| format!("{}@{}", rule.name, rule.target))
         .collect()
 }
 
@@ -757,7 +788,7 @@ fn resolution_targets(manifest: &aube_manifest::PackageJson) -> BTreeSet<String>
 /// sent to two different places is left out.
 fn local_resolutions(manifest: &aube_manifest::PackageJson) -> BTreeMap<String, String> {
     let mut targets: BTreeMap<String, Option<&str>> = BTreeMap::new();
-    for (name, target) in resolutions(manifest) {
+    for Resolution { name, target, .. } in resolutions(manifest) {
         if !["link:", "file:", "portal:"]
             .iter()
             .any(|p| target.starts_with(p))
@@ -1014,10 +1045,12 @@ struct Request {
 /// specifier stands in, which can be an override's.
 fn project_requests(
     graph: &LockfileGraph,
+    canonical: &BTreeMap<String, &LockedPackage>,
     manifest: &aube_manifest::PackageJson,
     root: &Path,
 ) -> VecDeque<Request> {
     let mut requests = VecDeque::new();
+    let mut direct = Vec::new();
     for (importer, deps) in &graph.importers {
         let member = (importer != ".")
             .then(|| root.join(importer).join("package.json"))
@@ -1032,7 +1065,13 @@ fn project_requests(
                 .map(|(name, range, _)| (name.as_str(), range.as_str()))
                 .collect()
         });
+        let project = (importer != ".").then(|| {
+            let name = member.as_ref().and_then(|member| member.name.clone());
+            name.unwrap_or_default()
+        });
         for dep in deps {
+            let key = crate::npm::canonical_key_from_dep_path(&dep.dep_path);
+            direct.push((project.clone(), dep.name.as_str(), key));
             let range = match &declared {
                 Some(declared) => declared.get(dep.name.as_str()).copied(),
                 None => dep.specifier.as_deref(),
@@ -1047,19 +1086,94 @@ fn project_requests(
             }
         }
     }
-    for (name, range) in resolutions(manifest) {
-        let answers = |pkg: &&LockedPackage| pkg.name == name && graph.may_be_pick(pkg, range);
-        let newest = |pkg: &&LockedPackage| node_semver::Version::parse(&pkg.version).ok();
-        if let Some(pkg) = graph.packages.values().filter(answers).max_by_key(newest) {
+    let rules = resolutions(manifest);
+    let locked = resolved_to(&rules, &direct, canonical, root);
+    for (rule, locked) in rules.into_iter().zip(locked) {
+        let answers = |(_, pkg): &(&String, &&LockedPackage)| {
+            pkg.name == rule.name && graph.may_be_pick(pkg, rule.target)
+        };
+        // yarn looks up one that names no dependency too.
+        let named = canonical.iter().filter(|(key, _)| locked.contains(*key));
+        let newest =
+            |found: &(&String, &&LockedPackage)| node_semver::Version::parse(&found.1.version).ok();
+        let pick = named.filter(answers).max_by_key(newest);
+        let pick = pick.or_else(|| canonical.iter().filter(answers).max_by_key(newest));
+        if let Some((key, _)) = pick {
             requests.push_back(Request {
                 asker: None,
-                key: crate::npm::canonical_key_from_dep_path(&pkg.dep_path),
-                range: range.to_string(),
-                name,
+                key: key.clone(),
+                range: rule.target.to_string(),
+                name: rule.name,
             });
         }
     }
     requests
+}
+
+/// The keys of the packages that the dependencies each of `rules` decides are locked to.
+/// The first rule that names a dependency decides it.
+///
+/// `direct` has the dependencies of the projects, with the project's name for a member.
+/// yarn puts a package of its own above the members, so only a path that opens with `**`
+/// names what is below one. What the root itself depends on is not up for resolution.
+fn resolved_to(
+    rules: &[Resolution],
+    direct: &[(Option<String>, &str, String)],
+    canonical: &BTreeMap<String, &LockedPackage>,
+    root: &Path,
+) -> Vec<BTreeSet<String>> {
+    let mut locked = vec![BTreeSet::new(); rules.len()];
+    let mut by_name: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (index, rule) in rules.iter().enumerate() {
+        by_name.entry(&rule.name).or_default().push(index);
+    }
+    let mut below: BTreeMap<String, Vec<(&str, String)>> = BTreeMap::new();
+    for (name, indexes) in by_name {
+        let enter = |at: &[BTreeSet<usize>], package: &str| -> Vec<BTreeSet<usize>> {
+            let rules = indexes.iter().map(|index| &rules[*index]);
+            rules
+                .zip(at)
+                .map(|(rule, at)| rule.enter(at, package))
+                .collect()
+        };
+        let top = vec![BTreeSet::from([0]); indexes.len()];
+        let mut seen = BTreeSet::new();
+        let mut queue: Vec<_> = direct
+            .iter()
+            .map(|(project, dep, key)| {
+                let above = match project {
+                    Some(project) => enter(&enter(&top, "workspace-aggregator"), project),
+                    None => top.clone(),
+                };
+                (above, project.is_some(), *dep, key.clone())
+            })
+            .collect();
+        while let Some((above, resolvable, dep, key)) = queue.pop() {
+            let at = enter(&above, dep);
+            if resolvable && dep == name {
+                let mut ends = indexes.iter().zip(&at);
+                if let Some((index, _)) = ends.find(|(i, at)| at.contains(&rules[**i].path.len())) {
+                    locked[*index].insert(key.clone());
+                }
+            }
+            if at.iter().all(BTreeSet::is_empty) || !seen.insert((key.clone(), at.clone())) {
+                continue;
+            }
+            let Some(pkg) = canonical.get(&key) else {
+                continue;
+            };
+            let edges = below.entry(key).or_insert_with(|| {
+                let edges = classic_edges(pkg, canonical, root).into_iter();
+                edges.map(|(name, (_, to))| (name, to)).collect()
+            });
+            queue.extend(
+                edges
+                    .iter()
+                    .map(|(dep, to)| (at.clone(), true, *dep, to.clone())),
+            );
+        }
+    }
+    locked
 }
 
 /// What `pkg`'s entry lists under its dependencies: by name, the range asked for and the
@@ -1176,7 +1290,7 @@ pub(crate) fn render_classic(
     // stands. Another package's entry then asks for the version it got, which yarn
     // follows. A project's manifest can't, so it gets the first one's, as in
     // `yarn import`, and what only its own needs is not looked up.
-    let mut requests = project_requests(graph, manifest, root);
+    let mut requests = project_requests(graph, &canonical, manifest, root);
     let mut answered: BTreeMap<String, String> = BTreeMap::new();
     let mut overruled: BTreeSet<(String, String, String)> = BTreeSet::new();
     let mut entries: BTreeMap<(String, Option<String>), BTreeSet<String>> = BTreeMap::new();

@@ -6070,6 +6070,59 @@ fn a_switch_records_the_overrides_the_new_package_manager_reads() {
     }
 }
 
+/// With a lockfile per project each has the root's overrides, spelled as the new package
+/// manager does.
+#[test]
+fn a_switch_records_the_overrides_in_the_lockfile_of_every_project() {
+    let leaf = |spec| Package {
+        spec,
+        source: "module.exports = require('./package.json').version",
+        ..Package::default()
+    };
+    let registry = Registry::start(&[
+        Package {
+            spec: "parent@1.0.0",
+            dependencies: &["leaf@1.0.0"],
+            source: "module.exports = require('leaf')",
+            ..Package::default()
+        },
+        leaf("leaf@1.0.0"),
+        leaf("leaf@2.0.0"),
+        Package {
+            spec: "pnpm@10.34.4",
+            runs: true,
+            ..Package::default()
+        },
+    ]);
+    let root = registry.project();
+    let npmrc = root.read(".npmrc");
+    root.write(
+        ".npmrc",
+        &format!("{npmrc}shared-workspace-lockfile=false\n"),
+    );
+    root.write(
+        "package.json",
+        r#"{
+          "private": true,
+          "workspaces": ["packages/*"],
+          "overrides": { "parent": { "leaf": "2.0.0" } }
+        }"#,
+    );
+    let member = root.member("a");
+    member.write(
+        "package.json",
+        r#"{"name": "a", "version": "1.0.0", "dependencies": {"parent": "1.0.0", "leaf": "1.0.0"}}"#,
+    );
+    root.nub(&["install", "--lockfile-only"]);
+    root.nub(&["pm", "use", "pnpm@10.34.4"]);
+    let written = member.read("pnpm-lock.yaml");
+    let recorded = "\noverrides:\n  parent>leaf: 2.0.0\n";
+    assert!(written.contains(recorded), "{written}");
+    root.nub(&["install", "--frozen-lockfile"]);
+    assert_eq!(member.load("parent"), "2.0.0");
+    assert_eq!(member.load("leaf"), "1.0.0");
+}
+
 /// Yarn 4's lockfile names no resolution, and has `npm:` before every range. A switch
 /// that fails leaves the project on Yarn, with the catalogs that reading it takes.
 #[test]

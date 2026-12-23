@@ -496,6 +496,33 @@ pub(crate) fn parse_member_lockfile_with_kind(
     Ok((graph, kind))
 }
 
+/// Move the graph of the lockfile that the project at `dir` has of its own into the
+/// frame of the workspace at `root`, and return the project's key there.
+pub(super) fn into_workspace_frame(
+    graph: &mut aube_lockfile::LockfileGraph,
+    root: &Path,
+    dir: &Path,
+) -> miette::Result<String> {
+    let importer = crate::commands::workspace_importer_path(root, dir)?;
+    if importer != "." {
+        graph.rebase_local_paths(|path| member_to_root(root, &importer, path));
+        graph.rename_importer(".", &importer);
+    }
+    Ok(importer)
+}
+
+/// The inverse of [`into_workspace_frame`].
+pub(super) fn into_project_frame(
+    graph: &mut aube_lockfile::LockfileGraph,
+    root: &Path,
+    importer: &str,
+) {
+    if importer != "." {
+        graph.rename_importer(importer, ".");
+        graph.rebase_local_paths(|path| root_to_member(root, importer, path));
+    }
+}
+
 /// The workspace root when `project_dir` is a member of a workspace that
 /// keeps one lockfile per project; `None` for the root itself, a shared
 /// lockfile, or no workspace. Install runs at that root, so it holds the
