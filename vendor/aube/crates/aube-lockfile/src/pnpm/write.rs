@@ -422,7 +422,16 @@ pub(super) fn build(
                 version,
             };
 
+            // pnpm has a project's optional peer among its `dependencies`.
+            let is_peer =
+                importer_manifest.is_some_and(|m| m.own_optional_peer(&dep.name).is_some());
             match dep.dep_type {
+                DepType::Optional if is_peer => {
+                    importer
+                        .dependencies
+                        .get_or_insert_with(BTreeMap::new)
+                        .insert(dep.name.clone(), spec);
+                }
                 DepType::Production => {
                     importer
                         .dependencies

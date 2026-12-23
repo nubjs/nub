@@ -260,7 +260,7 @@ fn is_served(
 
 /// Whether `name` is in `manifest`'s peers and in no other section.
 fn is_only_a_peer(manifest: &PackageJson, name: &str) -> bool {
-    manifest.peer_dependencies.contains_key(name)
+    (manifest.peer_dependencies.contains_key(name) || manifest.peer_dependency_is_optional(name))
         && !manifest.dependencies.contains_key(name)
         && !manifest.dev_dependencies.contains_key(name)
         && !manifest.optional_dependencies.contains_key(name)

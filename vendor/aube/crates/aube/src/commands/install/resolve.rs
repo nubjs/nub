@@ -1663,6 +1663,9 @@ pub async fn backfill_imported_graph(
     {
         return Err(miette!("{} is broken: {reason}", kind.filename()));
     }
+    if kind == LockfileKind::Bun && target != kind {
+        drop_kept_peers(graph, target, project_dir);
+    }
     super::folders::resolve_folders(graph, target, project_dir, &manifest).await?;
     let holes = if kind == LockfileKind::Yarn {
         graph.edges_without_entry()
@@ -1697,6 +1700,29 @@ pub async fn backfill_imported_graph(
         crate::commands::record_tarball_urls(&client, graph);
     }
     Ok(())
+}
+
+/// Drop the optional peers of a project that only Bun goes on installing, unless `target`
+/// has them too: pnpm installs one that has a range. A frozen install refuses a lockfile
+/// with one that the project doesn't ask for.
+fn drop_kept_peers(graph: &mut LockfileGraph, target: LockfileKind, project_dir: &Path) {
+    let mut dropped = false;
+    for (importer, rows) in &mut graph.importers {
+        let manifest = project_dir.join(importer).join("package.json");
+        let Ok(manifest) = aube_manifest::PackageJson::from_path(&manifest) else {
+            continue;
+        };
+        rows.retain(|row| {
+            let keep = manifest.own_optional_peer(&row.name).is_none()
+                || target.records_optional_importer_peers()
+                    && manifest.peer_dependencies.contains_key(&row.name);
+            dropped |= !keep;
+            keep
+        });
+    }
+    if dropped {
+        graph.retain_reached();
+    }
 }
 
 /// Record in `graph` the overrides that the config of the project at `project_dir` has

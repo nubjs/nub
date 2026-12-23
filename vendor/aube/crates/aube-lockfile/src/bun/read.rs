@@ -704,7 +704,7 @@ fn link_lost_optional_peers(
                 let peer = DirectDep {
                     name: name.clone(),
                     dep_path: dep_path.clone(),
-                    dep_type: DepType::Production,
+                    dep_type: DepType::Optional,
                     specifier: Some(range.to_string()),
                 };
                 own.push((importer.to_string(), peer));

@@ -185,7 +185,7 @@ A lockfile that npm, Bun or Yarn wrote says where its packages go, so none of pn
 | Bun | The copy the package sees | The same, for a copy nothing else in the lockfile leads to |
 | Yarn 1, Yarn 2 and later | Nothing | Nothing |
 
-Bun before 1.4 kept an optional peer when the dependency that brought it went away, for as long as a package could use it. Bun 1.4 and 1.5 drop it at that moment, but keep such an entry where a lockfile already has one. Of 944 `bun.lock` files in public repositories, 75 do, `jiti` and `rollup` most often. Without an edge an install leaves such a package out, and the next write drops its entry. The same goes for a project's own optional peer: Bun 1.3 and 1.5 install one the lockfile holds, and keep it through an `add`. So its entry counts as a dependency of the project that declares the peer.
+Bun before 1.4 kept an optional peer when the dependency that brought it went away, for as long as a package could use it. Bun 1.4 and 1.5 drop it at that moment, but keep such an entry where a lockfile already has one. Of 944 `bun.lock` files in public repositories, 75 do, `jiti` and `rollup` most often. Without an edge an install leaves such a package out, and the next write drops its entry. The same goes for a project's own optional peer: Bun 1.3 and 1.5 install one the lockfile holds, and keep it through an `add`, at the locked version whatever range the project has for it. One that only `peerDependenciesMeta` names counts too, and one that doesn't run on the machine is left out. So its entry counts as an optional dependency of the project that declares the peer. Of the others only pnpm installs a project's optional peer, and only one with a range, so a conversion to any other lockfile leaves it out.
 
 The tools disagree most when the root has a version out of range. With `react` 17 in the root and a member whose package peers on `react` 18, where the graph also holds 18, that package loads:
 
@@ -232,3 +232,4 @@ Revision history.
 - 2026-12-23 — Added what a pnpm lockfile lists for a peer that an override reaches.
 - 2026-12-23 — Added when a package behind an alias is a candidate for a missing peer.
 - 2026-12-23 — Added what happens to a peer in the lockfile when what provided it goes.
+- 2026-12-23 — Added which version and which optional peers Bun keeps, and what a conversion does with them.
