@@ -453,13 +453,18 @@ pub(crate) fn npmrc_scalar_value(root: &Path, key: &str, include_global: bool) -
     npmrc_value_in(&npmrc_paths_inner(root, include_global), key)
 }
 
-/// A setting from the `pnpm-workspace.yaml` an install of the project at `dir`
-/// reads, for the commands that start without the engine. The file is pnpm's,
-/// and the config policy keeps it closed in any other project.
-pub(crate) fn pnpm_workspace_setting(dir: &Path, key: &str) -> Option<serde_json::Value> {
+/// A setting from the YAML files an install of the pnpm project at `dir` reads,
+/// for the commands that start without the engine: its `pnpm-workspace.yaml`,
+/// then, from pnpm 11 on, the user's `config.yaml`. Both are pnpm's, and the
+/// config policy keeps them closed in any other project.
+pub(crate) fn pnpm_yaml_setting(dir: &Path, key: &str) -> Option<serde_json::Value> {
     super::ensure_engine_config_policy();
-    let root = aube_manifest::workspace::find_workspace_yaml_root(dir)?;
-    aube_manifest::workspace::load_key(&root, key).ok()?
+    aube_manifest::workspace::find_workspace_yaml_root(dir)
+        .and_then(|root| aube_manifest::workspace::load_key(&root, key).ok()?)
+        .or_else(|| {
+            let user = aube::commands::load_global_config_yaml().remove(key)?;
+            serde_json::to_value(user).ok()
+        })
 }
 
 fn npmrc_bool_set_in(paths: &[PathBuf], key: &str) -> bool {
