@@ -1,4 +1,5 @@
 use crate::{LockedPackage, LockfileGraph, bun, npm, pnpm, yarn};
+use aube_util::pkg::PlainRanges;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -31,27 +32,18 @@ pub enum LockfileKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParseOptions {
     pub strict_store_integrity: bool,
-    /// Any project by default: only an install goes by its own settings, since only it
+    /// `excludeLinksFromLockfile` leaves the link of a plain range out of the lockfile,
+    /// and so says nothing of one that has no row: a link, or a package added since.
+    /// A link by default: only an install goes by its own settings, since only it
     /// refuses a lockfile that lacks a package.
-    pub plain_range_links: PlainRangeLinks,
-}
-
-/// Which projects of the workspace an install links to a plain range (`^1.0.0`).
-/// `excludeLinksFromLockfile` leaves such a link out of the lockfile, and so says
-/// nothing of a range that has no row: a link, or a package added since.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PlainRangeLinks {
-    Never,
-    /// Every project but the one at the root.
-    Members,
-    Every,
+    pub plain_ranges: PlainRanges,
 }
 
 impl Default for ParseOptions {
     fn default() -> Self {
         Self {
             strict_store_integrity: true,
-            plain_range_links: PlainRangeLinks::Every,
+            plain_ranges: PlainRanges::Projects,
         }
     }
 }
@@ -683,6 +675,7 @@ fn records_same_config(kind: LockfileKind, a: &LockfileGraph, b: &LockfileGraph)
                 dedupe_peers,
                 peers_suffix_max_length,
                 inject_workspace_packages,
+                resolution,
                 lockfile_include_tarball_url,
             } = settings;
             // pnpm records the URLs without the setting, so they are what counts.
@@ -693,6 +686,7 @@ fn records_same_config(kind: LockfileKind, a: &LockfileGraph, b: &LockfileGraph)
                 && *dedupe_peers == b.settings.dedupe_peers
                 && *peers_suffix_max_length == b.settings.peers_suffix_max_length
                 && *inject_workspace_packages == b.settings.inject_workspace_packages
+                && *resolution == b.settings.resolution
                 && !(*lockfile_include_tarball_url && b.packages.values().any(lacks_url))
                 && *overrides == b.overrides
                 // Standalone aube never stamps this one.
@@ -1413,6 +1407,14 @@ mod tests {
             own.insert("node".into(), pin);
         };
         let peers: Change = |graph| graph.settings.auto_install_peers = false;
+        let resolution: Change = |graph| {
+            graph.settings.resolution = Some(crate::ResolutionSettings {
+                auto_dedupe: false,
+                dedupe_injected_deps: true,
+                dedupe_peer_dependents: true,
+                plain_ranges: aube_util::pkg::PlainRanges::Registry,
+            });
+        };
         let hook: Change = |graph| graph.pnpmfile_checksum = Some("sha256-a".into());
         let patch: Change = |graph| {
             let hashes = &mut graph.patched_dependency_hashes;
@@ -1422,7 +1424,16 @@ mod tests {
             let paths = &mut graph.patched_dependencies;
             paths.insert("foo@1.0.0".into(), "patches/foo.patch".into());
         };
-        let pnpm = [override_one, catalog, ignore, pin, peers, hook, patch];
+        let pnpm = [
+            override_one,
+            catalog,
+            ignore,
+            pin,
+            peers,
+            resolution,
+            hook,
+            patch,
+        ];
         let mut without = LockfileGraph::default();
         without.importers.insert(".".into(), Vec::new());
         let manifest = asks_for_node(Some("^24"));

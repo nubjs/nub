@@ -1633,6 +1633,23 @@ examples = [
   "echo 'defaultLockfileFormat=pnpm' >> .npmrc && aube install",
 ]
 
+["lockfile.includeResolutionSettings"]
+description = "Record the settings that decide a resolution in the lockfile's header."
+type = "bool"
+default = "false"
+docs = """
+pnpm 12 then writes `autoDedupe`, `dedupeInjectedDeps`,
+`dedupePeerDependents` and `linkWorkspacePackages` into the `settings` of
+`pnpm-lock.yaml`, and refuses a frozen install when one of them has
+changed. aube writes the same four lines, and resolves again when the
+project's settings differ from them.
+"""
+sources.cli = []
+sources.env = ["npm_config_lockfile_include_resolution_settings", "NPM_CONFIG_LOCKFILE_INCLUDE_RESOLUTION_SETTINGS", "AUBE_LOCKFILE_INCLUDE_RESOLUTION_SETTINGS"]
+sources.npmrc = []
+sources.workspaceYaml = ["lockfile.includeResolutionSettings"]
+examples = []
+
 [lockfileDir]
 description = "Directory the lockfile is written to and read from."
 type = "path"
@@ -2130,6 +2147,36 @@ sources.cli = []
 sources.env = ["npm_config_dedupe_peers", "NPM_CONFIG_DEDUPE_PEERS", "AUBE_DEDUPE_PEERS"]
 sources.npmrc = ["dedupePeers"]
 sources.workspaceYaml = ["dedupePeers"]
+examples = []
+
+[autoDedupe]
+description = "Keep pnpm's record of this setting in the lockfile's header."
+type = "bool"
+default = "false"
+docs = """
+pnpm 12 can dedupe on every install. aube doesn't: `aube dedupe` does it
+on request. The value only goes into the lockfile, under
+`lockfile.includeResolutionSettings`.
+"""
+sources.cli = []
+sources.env = ["npm_config_auto_dedupe", "NPM_CONFIG_AUTO_DEDUPE", "AUBE_AUTO_DEDUPE"]
+sources.npmrc = []
+sources.workspaceYaml = ["autoDedupe"]
+examples = []
+
+[dedupeInjectedDeps]
+description = "Keep pnpm's record of this setting in the lockfile's header."
+type = "bool"
+default = "true"
+docs = """
+It decides which copies of workspace projects pnpm replaces with links.
+aube makes no copies. The value only goes into the lockfile, under
+`lockfile.includeResolutionSettings`.
+"""
+sources.cli = []
+sources.env = ["npm_config_dedupe_injected_deps", "NPM_CONFIG_DEDUPE_INJECTED_DEPS", "AUBE_DEDUPE_INJECTED_DEPS"]
+sources.npmrc = []
+sources.workspaceYaml = ["dedupeInjectedDeps"]
 examples = []
 
 [injectWorkspacePackages]
@@ -2794,11 +2841,11 @@ sources.workspaceYaml = ["saveExact"]
 examples = []
 
 [linkWorkspacePackages]
-description = "Resolve `aube add <name>` against local workspace siblings before falling back to the registry."
+description = "Link workspace siblings to plain version ranges, and to `aube add <name>`."
 type = '"false" | "true" | "deep"'
 default = "\"false\""
-# Unset, an install links a project to a plain range that its version meets. An
-# explicit `false` has to be told from that.
+# Unset, an install follows the project's package manager, so it has to tell
+# that from an explicit `false`.
 explicitAccessor = true
 docs = """
 When `true` or `"deep"`, `aube add <name>` checks the workspace for
@@ -2811,11 +2858,17 @@ sibling's version must satisfy it — otherwise the spec falls through
 to the registry path so an incompatible local copy isn't silently
 linked.
 
-Off by default to match pnpm 8+ — opt in via `pnpm-workspace.yaml`
-when you want every `aube add` to prefer the local copy of a sibling.
-aube's resolver already prefers workspace siblings on bare semver
-ranges at install time, including transitives, so pnpm's `"deep"`
-mode is accepted as an alias for the add-time manifest behavior.
+`aube add` prefers the registry's copy unless this is on. Set it in
+`pnpm-workspace.yaml` when you want every `aube add` to take the sibling.
+
+An install links the sibling a project's plain range (`^1.2.0`) meets when
+this is on. With `false` it takes the registry's copy, so that only
+`workspace:` links. Unset, a pnpm project installs the registry's copy, as
+pnpm 9 and later do, and every other project links the sibling, as npm,
+Yarn 1, Bun and pnpm 8 do.
+With `"deep"`, the dependencies of installed packages link siblings too.
+A sibling that meets the range links even when the registry has a newer
+version, as with pnpm's `preferWorkspacePackages`.
 """
 sources.cli = []
 sources.env = [

@@ -41,10 +41,8 @@ impl Resolver {
     ///
     /// `manifests` is a list of (importer_path, PackageJson) — e.g. (".", root), ("packages/app", app).
     /// `workspace_packages` maps package name → version. Used both for
-    /// explicit `workspace:` protocol resolution and for yarn/npm/bun
-    /// style linkage where a bare semver range on a workspace-package
-    /// name resolves to the local copy when its version satisfies the
-    /// range.
+    /// explicit `workspace:` protocol resolution and for a bare semver range
+    /// that a member meets, where [`Self::with_plain_ranges`] links those.
     pub async fn resolve_workspace(
         &mut self,
         manifests: &[(String, PackageJson)],
@@ -127,7 +125,7 @@ impl Resolver {
         range: &str,
         workspace_packages: &HashMap<String, String>,
     ) -> bool {
-        let workspace_hit = self.unlinked_workspace_root.as_deref() != Some(name)
+        let workspace_hit = self.links_plain_range(name)
             && workspace_packages
                 .get(name)
                 .is_some_and(|ws_v| version_satisfies(ws_v, range));
@@ -139,6 +137,12 @@ impl Resolver {
             && parse_named_registry_spec(range, name, &self.named_registries).is_none()
             && !self.overrides.contains_key(name)
             && !workspace_hit
+    }
+
+    /// Whether a plain range that the project `name` meets links it.
+    pub(crate) fn links_plain_range(&self, name: &str) -> bool {
+        let root = self.workspace_root_name.as_deref() == Some(name);
+        self.plain_ranges.link(root)
     }
 
     /// Whether an override decides `name`, for which the project at `path` asks

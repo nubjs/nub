@@ -3,6 +3,7 @@
 //! The answers are recorded by tests/reference-answers/record.mjs.
 
 use aube_manifest::WorkspaceConfig;
+use aube_util::pkg::PlainRanges;
 use aube_workspace::graph::{Linking, Overrides};
 use aube_workspace::{EffectiveFilter, RootSelection, SelectOptions, find_workspace_packages};
 use serde_json::Value;
@@ -137,12 +138,6 @@ const FOLLOWED_GRAPH: &[Followed] = &[
         ],
     ),
 ];
-
-const OWN_GRAPH: &[Own] = &[(
-    r#""ui": "^1.0.0" by default"#,
-    &["ui", "app"],
-    "the install links a sibling that meets a plain range, as npm does, whatever the settings",
-)];
 
 fn recorded(json: &str) -> Value {
     serde_json::from_str(json).unwrap()
@@ -296,7 +291,7 @@ fn projects_link_and_run_as_pnpms_do() {
             .collect();
         let ran = run_order(root, &args);
         let name = row["name"].as_str().unwrap();
-        report.compare(name, ran, row, FOLLOWED_GRAPH, OWN_GRAPH);
+        report.compare(name, ran, row, FOLLOWED_GRAPH, &[]);
     }
     report.finish();
 }
@@ -326,14 +321,20 @@ fn run_order(root: &Path, args: &[&str]) -> Vec<String> {
         .entry("default".into())
         .or_default()
         .extend(config.catalog);
+    // What `aube`'s own reading of the setting gives a pnpm project, which this
+    // crate is below.
     let linking = Linking {
         catalogs,
+        plain_ranges: match serde_json::to_value(&config.link_workspace_packages).unwrap() {
+            Value::Bool(true) => PlainRanges::Projects,
+            Value::String(_) => PlainRanges::ProjectsDeep,
+            _ => PlainRanges::Registry,
+        },
         overrides: Overrides {
             rules: aube_util::overrides::compile(&config.overrides),
             root: root.to_path_buf(),
             ..Overrides::default()
         },
-        ..Linking::default()
     };
     let options = SelectOptions {
         prefix: root,

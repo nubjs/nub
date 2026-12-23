@@ -462,7 +462,9 @@ struct Project {
 
 impl Project {
     fn write(&self, file: &str, text: &str) {
-        std::fs::write(self.dir.join(file), text).unwrap();
+        let path = self.dir.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
     }
 
     fn nub(&self, args: &[&str]) -> String {
@@ -6357,6 +6359,54 @@ fn a_pnpm_lockfile_keeps_the_line_for_injected_projects_until_a_copy_is_lost() {
     assert_eq!(lockfile(), fresh);
 }
 
+/// pnpm 12's `lockfile.includeResolutionSettings`: its frozen install refuses a
+/// lockfile without the four values, or with others than the project sets.
+#[test]
+fn a_pnpm_lockfile_records_the_resolution_settings_the_project_asks_for() {
+    let registry = Registry::start(&[Package {
+        spec: "lib@1.0.0",
+        ..Default::default()
+    }]);
+    let project = registry.project();
+    let root = json!({
+        "name": "root", "version": "1.0.0", "private": true, "packageManager": "pnpm@12.30.1",
+        "dependencies": ranges(&["lib@1.0.0"]),
+    });
+    project.write("package.json", &root.to_string());
+    let lockfile = || std::fs::read_to_string(project.dir.join("pnpm-lock.yaml")).unwrap();
+    let install = |settings: &str| {
+        let settings = format!("packages: [\".\"]\n{settings}");
+        project.write("pnpm-workspace.yaml", &settings);
+        project.nub_shared_store(&["install"]);
+        lockfile()
+    };
+    let header = |lines: &str| format!("settings:\n{lines}\nimporters:\n");
+    let asked = "lockfile:\n  includeResolutionSettings: true\n";
+    let unasked = "  autoInstallPeers: true\n  excludeLinksFromLockfile: false\n";
+
+    let plain = install("autoDedupe: true\n");
+    assert!(plain.contains(&header(unasked)), "{plain}");
+
+    let recorded = install(asked);
+    let defaults = "  autoDedupe: false\n  autoInstallPeers: true\n  dedupeInjectedDeps: true\n  \
+                    dedupePeerDependents: true\n  excludeLinksFromLockfile: false\n  \
+                    linkWorkspacePackages: false\n";
+    assert!(recorded.contains(&header(defaults)), "{recorded}");
+    assert_eq!(recorded.replace(defaults, unasked), plain);
+
+    let changed = install(&format!(
+        "{asked}autoDedupe: true\ndedupeInjectedDeps: false\nlinkWorkspacePackages: deep\n"
+    ));
+    let changed_lines = defaults
+        .replace("autoDedupe: false", "autoDedupe: true")
+        .replace("InjectedDeps: true", "InjectedDeps: false")
+        .replace("Packages: false", "Packages: deep");
+    assert!(changed.contains(&header(&changed_lines)), "{changed}");
+
+    // As pnpm, which compares nothing without the setting.
+    assert_eq!(install(""), changed);
+}
+
 /// pnpm keys a local package by the name in its own `package.json`, and lists the
 /// peers below each package whether or not something above provides them. A
 /// lockfile that did neither came back rewritten from the next `pnpm install`.
@@ -6775,4 +6825,152 @@ fn an_audit_fix_stays_in_the_line_it_replaces() {
             assert_eq!(project.load(name), *version, "{manager} {loads:?}");
         }
     }
+}
+
+/// `false` leaves a plain range to the registry, as pnpm does when nothing is
+/// set, and `deep` links the member for an installed package too.
+#[test]
+fn link_workspace_packages_decides_what_a_plain_range_gets() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "ui@1.2.3",
+            source: "module.exports = 'registry';",
+            ..Default::default()
+        },
+        Package {
+            spec: "tool@1.0.0",
+            dependencies: &["ui@^1.0.0"],
+            source: "module.exports = require('ui');",
+            ..Default::default()
+        },
+    ]);
+    for (setting, app, tool, pinned) in [
+        ("", "registry", "registry", "member"),
+        (
+            "linkWorkspacePackages: true",
+            "member",
+            "registry",
+            "member",
+        ),
+        ("linkWorkspacePackages: deep", "member", "member", "member"),
+        (
+            "linkWorkspacePackages: false",
+            "registry",
+            "registry",
+            "member",
+        ),
+    ] {
+        let project = registry.project();
+        project.write(
+            "package.json",
+            r#"{ "name": "root", "private": true, "packageManager": "pnpm@10.34.10" }"#,
+        );
+        let yaml = format!("packages: [\"packages/*\"]\n{setting}\n");
+        project.write("pnpm-workspace.yaml", &yaml);
+        project.write(
+            "packages/ui/package.json",
+            r#"{ "name": "ui", "version": "1.2.3" }"#,
+        );
+        project.write("packages/ui/index.js", "module.exports = 'member';");
+        for (dir, name, spec) in [
+            ("app", "ui", "^1.0.0"),
+            ("cli", "tool", "1.0.0"),
+            ("pinned", "ui", "workspace:^1.0.0"),
+        ] {
+            let manifest =
+                json!({ "name": dir, "version": "1.0.0", "dependencies": { name: spec } });
+            project.write(
+                &format!("packages/{dir}/package.json"),
+                &manifest.to_string(),
+            );
+            let source = format!("module.exports = require({name:?});");
+            project.write(&format!("packages/{dir}/index.js"), &source);
+        }
+        for args in [&["install"][..], &["install", "--frozen-lockfile"]] {
+            project.nub(args);
+            for (dir, gets) in [("app", app), ("cli", tool), ("pinned", pinned)] {
+                let got = project.load(&format!("./packages/{dir}"));
+                assert_eq!(got, gets, "{setting:?}, {dir}, {args:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn without_the_setting_a_plain_range_gets_what_the_package_manager_gives_it() {
+    let registry = Registry::start(&[Package {
+        spec: "ui@1.2.3",
+        source: "module.exports = 'registry';",
+        ..Default::default()
+    }]);
+    for (manager, gets) in [
+        ("pnpm", "registry"),
+        ("pnpm@10.34.10", "registry"),
+        ("pnpm@>=8", "registry"),
+        ("pnpm@8.15.9", "member"),
+        ("npm@11.19.0", "member"),
+        ("bun@1.3.14", "member"),
+        ("nub", "member"),
+    ] {
+        let project = registry.project();
+        let mut root = json!({ "name": "root", "private": true });
+        if manager.starts_with("pnpm") {
+            project.write("pnpm-workspace.yaml", "packages: [\"packages/*\"]\n");
+        } else {
+            root["workspaces"] = json!(["packages/*"]);
+        }
+        if let Some((name, version)) = manager.split_once('@') {
+            root["devEngines"] = json!({ "packageManager": { "name": name, "version": version } });
+        }
+        project.write("package.json", &root.to_string());
+        project.write(
+            "packages/ui/package.json",
+            r#"{ "name": "ui", "version": "1.2.3" }"#,
+        );
+        project.write("packages/ui/index.js", "module.exports = 'member';");
+        project.write(
+            "packages/app/package.json",
+            r#"{ "name": "app", "version": "1.0.0", "dependencies": { "ui": "^1.0.0" } }"#,
+        );
+        project.write("packages/app/index.js", "module.exports = require('ui');");
+        project.nub(&["install"]);
+        assert_eq!(project.load("./packages/app"), gets, "{manager}");
+    }
+}
+
+/// pnpm says only that the registry has no such package.
+#[test]
+fn a_sibling_the_registry_lacks_is_named_with_the_setting_that_links_it() {
+    let registry = Registry::start(&[]);
+    let project = registry.project();
+    project.write(
+        "package.json",
+        r#"{ "name": "root", "private": true, "packageManager": "pnpm@10.34.10" }"#,
+    );
+    let workspace = "packages: [\"packages/*\"]\n";
+    project.write("pnpm-workspace.yaml", workspace);
+    let ui = r#"{ "name": "ui", "version": "1.2.3" }"#;
+    project.write("packages/ui/package.json", ui);
+    let app = |range: &str| json!({ "name": "app", "dependencies": { "ui": range } }).to_string();
+
+    project.write("packages/app/package.json", &app("^1.0.0"));
+    let told = project.nub_fails(&["install"]);
+    for part in [
+        "`ui` is a package",
+        "workspace:^1.0.0",
+        "linkWorkspacePackages:",
+    ] {
+        assert!(told.contains(part), "{part:?} is missing from:\n{told}");
+    }
+    // Linking would not help here.
+    project.write("packages/app/package.json", &app("^2.0.0"));
+    let told = project.nub_fails(&["install"]);
+    assert!(!told.contains("is a package"), "{told}");
+
+    project.write("packages/app/package.json", &app("^1.0.0"));
+    project.write(
+        "pnpm-workspace.yaml",
+        &format!("{workspace}linkWorkspacePackages: true\n"),
+    );
+    project.nub(&["install"]);
 }

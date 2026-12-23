@@ -1381,6 +1381,7 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
             dedupe_peers: s.dedupe_peers.unwrap_or(false),
             peers_suffix_max_length: s.peers_suffix_max_length.unwrap_or(1000),
             inject_workspace_packages: s.inject_workspace_packages.unwrap_or(false),
+            resolution: s.resolution(),
             lockfile_include_tarball_url: s.lockfile_include_tarball_url.unwrap_or(false),
         })
         .unwrap_or_default();
@@ -1481,7 +1482,7 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
         workspace_extra_fields: BTreeMap::new(),
     };
     let lockfile_dir = path.parent().unwrap_or_else(|| Path::new("."));
-    super::excluded_links::restore(&mut graph, lockfile_dir, options.plain_range_links);
+    super::excluded_links::restore(&mut graph, lockfile_dir, options.plain_ranges);
     Ok(graph)
 }
 

@@ -7,15 +7,16 @@
 //! because the names agree. So `"ui": "npm:other@1"`, a git URL or a range the
 //! sibling does not meet point at nothing in the workspace.
 //!
-//! One difference is deliberate. Under pnpm's default `linkWorkspacePackages:
-//! false` a plain range (`"ui": "^1.0.0"`) is no edge, because pnpm installs
-//! the registry's copy. Nub links the sibling there, as npm, Yarn 1 and Bun do,
-//! so the edge follows the link: [`range_binds_member`] is the resolver's own
-//! rule.
+//! Whether a plain range (`"ui": "^1.0.0"`) links the sibling that meets it is
+//! up to `linkWorkspacePackages`, and without it to the package manager the
+//! project uses. The edge follows the link: [`PlainRanges`] and
+//! [`range_binds_member`] are the resolver's own rule.
 
 use aube_manifest::PackageJson;
 use aube_util::overrides::{Above, Blocks, OverrideRule, OverrideSelection};
-use aube_util::pkg::{WorkspaceSpec, parse_workspace_spec, range_binds_member, split_name_spec};
+use aube_util::pkg::{
+    PlainRanges, WorkspaceSpec, parse_workspace_spec, range_binds_member, split_name_spec,
+};
 use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
@@ -28,8 +29,7 @@ pub type Catalogs = BTreeMap<String, BTreeMap<String, String>>;
 pub struct Linking {
     /// What a `catalog:` dependency on a sibling resolves through.
     pub catalogs: Catalogs,
-    /// A plain range on the root project's name asks for the published package.
-    pub unlinked_root: bool,
+    pub plain_ranges: PlainRanges,
     pub overrides: Overrides,
 }
 
@@ -272,14 +272,17 @@ impl Siblings<'_> {
     /// The sibling called `name` that `range` is met by, the highest version
     /// when several share the name.
     fn named(&self, name: &str, range: &str, workspace: bool) -> Option<usize> {
+        if !workspace && self.linking.plain_ranges == PlainRanges::Registry {
+            return None;
+        }
         // The installer reads a member without a version as `0.0.0`.
         let version = |idx: usize| {
             let version = self.projects[idx].1.version.as_deref().unwrap_or("0.0.0");
             aube_semver::Version::parse_loose(version)
         };
         let parsed = LazyCell::new(|| aube_semver::Range::parse_loose(range));
-        let root =
-            (!workspace && self.linking.unlinked_root).then_some(&self.linking.overrides.root);
+        let root = (!workspace && !self.linking.plain_ranges.link(true))
+            .then_some(&self.linking.overrides.root);
         let mut met = self.by_name.get(name)?.iter().copied().filter(|&idx| {
             if root.is_some_and(|root| self.projects[idx].0 == root) {
                 return false;

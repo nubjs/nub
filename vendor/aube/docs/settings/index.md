@@ -74,6 +74,7 @@ aube generates this page from [`settings.toml`](https://github.com/aubepkg/aube/
 | [`strictSsl`](#setting-strictssl) | `bool` | Validate SSL certificates for HTTPS requests. |
 | [`lockfile`](#setting-lockfile) | `bool` | Read and generate `aube-lock.yaml`. |
 | [`defaultLockfileFormat`](#setting-defaultlockfileformat) | `"aube" \| "pnpm"` | Lockfile format to create when a project has no supported lockfile. |
+| [`lockfile.includeResolutionSettings`](#setting-lockfile-includeresolutionsettings) | `bool` | Record the settings that decide a resolution in the lockfile's header. |
 | [`lockfileDir`](#setting-lockfiledir) | `path` | Directory the lockfile is written to and read from. |
 | [`preferFrozenLockfile`](#setting-preferfrozenlockfile) | `bool` | Perform a headless install if the lockfile already satisfies `package.json`. |
 | [`lockfileIncludeTarballUrl`](#setting-lockfileincludetarballurl) | `bool` | Add the full tarball URL to each lockfile entry. |
@@ -96,6 +97,8 @@ aube generates this page from [`settings.toml`](https://github.com/aubepkg/aube/
 | [`autoInstallPeers`](#setting-autoinstallpeers) | `bool` | Automatically install missing peer dependencies. |
 | [`dedupePeerDependents`](#setting-dedupepeerdependents) | `bool` | Deduplicate packages that have peer dependencies. |
 | [`dedupePeers`](#setting-dedupepeers) | `bool` | Leave the peers of peers out of the peer suffixes in the lockfile. |
+| [`autoDedupe`](#setting-autodedupe) | `bool` | Keep pnpm's record of this setting in the lockfile's header. |
+| [`dedupeInjectedDeps`](#setting-dedupeinjecteddeps) | `bool` | Keep pnpm's record of this setting in the lockfile's header. |
 | [`injectWorkspacePackages`](#setting-injectworkspacepackages) | `bool` | Keep pnpm's record of this setting in the lockfile's header. |
 | [`strictPeerDependencies`](#setting-strictpeerdependencies) | `bool` | Fail if peer dependencies are missing or invalid. |
 | [`resolvePeersFromWorkspaceRoot`](#setting-resolvepeersfromworkspaceroot) | `bool` | Use root workspace dependencies for peer resolution. |
@@ -129,7 +132,7 @@ aube generates this page from [`settings.toml`](https://github.com/aubepkg/aube/
 | [`runtimeInstaller`](#setting-runtimeinstaller) | `"auto" \| "mise" \| "aube"` | Who installs a missing runtime: Node.js versions and, with `managePackageManagerVersions`, pinned aube versions. |
 | [`runtimeOnFail`](#setting-runtimeonfail) | `"download" \| "error" \| "warn" \| "ignore"` | Override the `onFail` policy applied when the active Node.js doesn't satisfy the project's runtime requirement. |
 | [`savePrefix`](#setting-saveprefix) | `"^" \| "~" \| ""` | Version prefix used when installing a package. |
-| [`linkWorkspacePackages`](#setting-linkworkspacepackages) | `"false" \| "true" \| "deep"` | Resolve `aube add &lt;name&gt;` against local workspace siblings before falling back to the registry. |
+| [`linkWorkspacePackages`](#setting-linkworkspacepackages) | `"false" \| "true" \| "deep"` | Link workspace siblings to plain version ranges, and to `aube add &lt;name&gt;`. |
 | [`saveTypes`](#setting-savetypes) | `bool` | Also save the matching `@types/*` package when adding a dependency. |
 | [`saveWorkspaceProtocol`](#setting-saveworkspaceprotocol) | `"true" \| "false" \| "rolling"` | Spec form written to `package.json` when `aube add` resolves against a workspace sibling. |
 | [`tag`](#setting-tag) | `string` | Default dist-tag used by `aube add` without a version. |
@@ -1578,6 +1581,21 @@ Examples:
 
 - `echo 'default-lockfile-format=pnpm' >> .npmrc && aube install`
 
+### `lockfile.includeResolutionSettings` {#setting-lockfile-includeresolutionsettings}
+
+Record the settings that decide a resolution in the lockfile's header.
+
+- Type: `bool`
+- Default: `false`
+- Environment: `npm_config_lockfile_include_resolution_settings`, `NPM_CONFIG_LOCKFILE_INCLUDE_RESOLUTION_SETTINGS`, `AUBE_LOCKFILE_INCLUDE_RESOLUTION_SETTINGS`
+- Workspace YAML keys: `lockfile.includeResolutionSettings`
+
+pnpm 12 then writes `autoDedupe`, `dedupeInjectedDeps`,
+`dedupePeerDependents` and `linkWorkspacePackages` into the `settings` of
+`pnpm-lock.yaml`, and refuses a frozen install when one of them has
+changed. aube writes the same four lines, and resolves again when the
+project's settings differ from them.
+
 ### `lockfileDir` {#setting-lockfiledir}
 
 Directory the lockfile is written to and read from.
@@ -2062,6 +2080,32 @@ When true, a peer suffix names each peer without the peers that peer
 resolved itself: `(react-dom@18.2.0)(react@18.2.0)` instead of
 `(react-dom@18.2.0(react@18.2.0))(react@18.2.0)`. Copies of a package
 that differ in nothing else become one.
+
+### `autoDedupe` {#setting-autodedupe}
+
+Keep pnpm's record of this setting in the lockfile's header.
+
+- Type: `bool`
+- Default: `false`
+- Environment: `npm_config_auto_dedupe`, `NPM_CONFIG_AUTO_DEDUPE`, `AUBE_AUTO_DEDUPE`
+- Workspace YAML keys: `autoDedupe`
+
+pnpm 12 can dedupe on every install. aube doesn't: `aube dedupe` does it
+on request. The value only goes into the lockfile, under
+`lockfile.includeResolutionSettings`.
+
+### `dedupeInjectedDeps` {#setting-dedupeinjecteddeps}
+
+Keep pnpm's record of this setting in the lockfile's header.
+
+- Type: `bool`
+- Default: `true`
+- Environment: `npm_config_dedupe_injected_deps`, `NPM_CONFIG_DEDUPE_INJECTED_DEPS`, `AUBE_DEDUPE_INJECTED_DEPS`
+- Workspace YAML keys: `dedupeInjectedDeps`
+
+It decides which copies of workspace projects pnpm replaces with links.
+aube makes no copies. The value only goes into the lockfile, under
+`lockfile.includeResolutionSettings`.
 
 ### `injectWorkspacePackages` {#setting-injectworkspacepackages}
 
@@ -2665,7 +2709,7 @@ Resolved from `.npmrc`. `--save-exact` overrides it to an empty prefix.
 
 ### `linkWorkspacePackages` {#setting-linkworkspacepackages}
 
-Resolve `aube add <name>` against local workspace siblings before falling back to the registry.
+Link workspace siblings to plain version ranges, and to `aube add <name>`.
 
 - Type: `"false" | "true" | "deep"`
 - Default: `"false"`
@@ -2683,11 +2727,17 @@ sibling's version must satisfy it — otherwise the spec falls through
 to the registry path so an incompatible local copy isn't silently
 linked.
 
-Off by default to match pnpm 8+ — opt in via `pnpm-workspace.yaml`
-when you want every `aube add` to prefer the local copy of a sibling.
-aube's resolver already prefers workspace siblings on bare semver
-ranges at install time, including transitives, so pnpm's `"deep"`
-mode is accepted as an alias for the add-time manifest behavior.
+`aube add` prefers the registry's copy unless this is on. Set it in
+`pnpm-workspace.yaml` when you want every `aube add` to take the sibling.
+
+An install links the sibling a project's plain range (`^1.2.0`) meets when
+this is on. With `false` it takes the registry's copy, so that only
+`workspace:` links. Unset, a pnpm project installs the registry's copy, as
+pnpm 9 and later do, and every other project links the sibling, as npm,
+Yarn 1, Bun and pnpm 8 do.
+With `"deep"`, the dependencies of installed packages link siblings too.
+A sibling that meets the range links even when the registry has a newer
+version, as with pnpm's `preferWorkspacePackages`.
 
 ### `saveTypes` {#setting-savetypes}
 

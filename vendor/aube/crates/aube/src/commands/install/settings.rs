@@ -553,8 +553,21 @@ pub(crate) fn recorded_settings(
         dedupe_peers: resolve_dedupe_peers(ctx),
         peers_suffix_max_length: aube_settings::resolved::peers_suffix_max_length(ctx),
         inject_workspace_packages: aube_settings::resolved::inject_workspace_packages(ctx),
+        resolution: recorded_resolution(ctx),
         ..Default::default()
     }
+}
+
+fn recorded_resolution(
+    ctx: &aube_settings::ResolveCtx<'_>,
+) -> Option<aube_lockfile::ResolutionSettings> {
+    use aube_settings::resolved;
+    resolved::lockfile_include_resolution_settings(ctx).then(|| aube_lockfile::ResolutionSettings {
+        auto_dedupe: resolved::auto_dedupe(ctx),
+        dedupe_injected_deps: resolved::dedupe_injected_deps(ctx),
+        dedupe_peer_dependents: resolve_dedupe_peer_dependents(ctx),
+        plain_ranges: crate::commands::plain_ranges(ctx),
+    })
 }
 
 /// Resolve `resolvePeersFromWorkspaceRoot` from `.npmrc` / workspace
@@ -1317,38 +1330,11 @@ pub(crate) struct ResolverConfigInputs<'a> {
     pub(crate) cache_full_packuments: bool,
 }
 
-/// The projects this install links to a plain range, for the lockfile's reader.
-/// `linkWorkspacePackages: false` is what makes a range without a row a package that
-/// the lockfile lacks, as in pnpm.
-pub(super) fn plain_range_links(
-    settings_ctx: &aube_settings::ResolveCtx<'_>,
-) -> aube_lockfile::PlainRangeLinks {
-    use aube_lockfile::PlainRangeLinks as Links;
-    use aube_settings::resolved::{LinkWorkspacePackages, link_workspace_packages_explicit};
-    match link_workspace_packages_explicit(settings_ctx) {
-        Some(LinkWorkspacePackages::False) => Links::Never,
-        Some(_) => Links::Every,
-        None => Links::Members,
-    }
-}
-
-/// Whether a plain range on the root project's name asks for the published package.
-/// pnpm's `linkWorkspacePackages` links the root like any other project.
-pub(crate) fn root_is_unlinked(settings_ctx: &aube_settings::ResolveCtx<'_>) -> bool {
-    use aube_settings::resolved::{LinkWorkspacePackages, link_workspace_packages};
-    link_workspace_packages(settings_ctx) == LinkWorkspacePackages::False
-}
-
-/// The workspace root for `Resolver::with_unlinked_workspace_root`, from the project
-/// at `cwd` and its `manifest`.
-fn unlinked_workspace_root(
+/// The name of the workspace root, from the project at `cwd` and its `manifest`.
+fn workspace_root_name(
     cwd: &std::path::Path,
     manifest: &aube_manifest::PackageJson,
-    settings_ctx: &aube_settings::ResolveCtx<'_>,
 ) -> Option<String> {
-    if !root_is_unlinked(settings_ctx) {
-        return None;
-    }
     match crate::dirs::find_workspace_root(cwd) {
         Some(root) if root != cwd => {
             let manifest = crate::commands::load_manifest_or_default(&root).ok()?;
@@ -1503,12 +1489,13 @@ pub(crate) fn configure_resolver(
         .with_overrides(effective_overrides)
         .with_override_selection(aube_util::engine_context().override_selections[0])
         .with_ignored_optional_dependencies(ignored_optional)
+        .with_plain_ranges(crate::commands::plain_ranges(settings_ctx))
         .with_resolution_mode(resolution_mode)
         .with_minimum_release_age(minimum_release_age)
         .with_catalogs(workspace_catalogs.clone())
         .with_named_registries(named_registries.clone())
         .with_project_root(cwd.to_path_buf())
-        .with_unlinked_workspace_root(unlinked_workspace_root(cwd, manifest, settings_ctx))
+        .with_workspace_root_name(workspace_root_name(cwd, manifest))
         .with_ignore_scripts(crate::commands::LifecycleScripts::resolve(settings_ctx).ignored())
         .with_dependency_policy(dependency_policy)
         .with_git_shallow_hosts(git_shallow_hosts)

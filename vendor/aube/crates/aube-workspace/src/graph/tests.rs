@@ -26,13 +26,21 @@ fn edges(projects: &[(&str, &str)], linking: &Linking, sections: Sections) -> Ve
 }
 
 fn one(spec: &str) -> bool {
+    one_under(spec, PlainRanges::Members)
+}
+
+fn one_under(spec: &str, plain_ranges: PlainRanges) -> bool {
     let app = format!(r#"{{"name":"app","dependencies":{{"ui":"{spec}"}}}}"#);
     let projects = [
         ("app", app.as_str()),
         ("ui", r#"{"name":"ui","version":"1.2.3"}"#),
         ("other", r#"{"name":"other","version":"2.0.0"}"#),
     ];
-    !edges(&projects, &Linking::default(), Sections::All).is_empty()
+    let linking = Linking {
+        plain_ranges,
+        ..Linking::default()
+    };
+    !edges(&projects, &linking, Sections::All).is_empty()
 }
 
 #[test]
@@ -48,8 +56,7 @@ fn a_spec_is_an_edge_when_it_resolves_to_the_sibling() {
         "file:../ui",
         "../ui",
         "npm:ui@^1.0.0",
-        // Nub links these four; pnpm takes the registry's copy unless
-        // `linkWorkspacePackages` is on, and has no edge.
+        // Plain ranges, under `PlainRanges::Members`.
         "*",
         "",
         "^1.0.0",
@@ -71,6 +78,16 @@ fn a_spec_is_an_edge_when_it_resolves_to_the_sibling() {
         "catalog:",
     ] {
         assert!(!one(spec), "{spec:?} does not name the sibling");
+    }
+}
+
+#[test]
+fn a_plain_range_is_no_edge_where_linking_is_off() {
+    for spec in ["*", "", "^1.0.0", "npm:ui@^1.0.0"] {
+        assert!(!one_under(spec, PlainRanges::Registry), "{spec:?}");
+    }
+    for spec in ["workspace:^1.0.0", "link:../ui", "file:../ui"] {
+        assert!(one_under(spec, PlainRanges::Registry), "{spec:?}");
     }
 }
 
@@ -223,9 +240,9 @@ fn a_plain_range_names_the_root_only_where_an_install_links_it() {
             r#"{"name":"docs","dependencies":{"root":"workspace:*"}}"#,
         ),
     ];
-    let under = |unlinked_root| {
+    let under = |plain_ranges| {
         let linking = Linking {
-            unlinked_root,
+            plain_ranges,
             overrides: Overrides {
                 root: "/ws".into(),
                 ..Overrides::default()
@@ -234,8 +251,8 @@ fn a_plain_range_names_the_root_only_where_an_install_links_it() {
         };
         edges(&projects, &linking, Sections::All)
     };
-    assert_eq!(under(true), ["docs -> "]);
-    assert_eq!(under(false), [" -> ", "app -> ", "docs -> "]);
+    assert_eq!(under(PlainRanges::Members), ["docs -> "]);
+    assert_eq!(under(PlainRanges::Projects), [" -> ", "app -> ", "docs -> "]);
 }
 
 #[test]

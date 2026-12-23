@@ -19,7 +19,7 @@ pub use detect::{
 };
 pub use drift::DriftStatus;
 pub use io::{
-    Error, LockfileKind, ParseOptions, PlainRangeLinks, active_lockfile_has_conflict_markers,
+    Error, LockfileKind, ParseOptions, active_lockfile_has_conflict_markers,
     aube_lock_filename, build_canonical_map, detect_existing_lockfile_kind, lockfile_to_read,
     parse_for_import, parse_json, parse_lockfile, parse_lockfile_with_kind,
     parse_lockfile_with_kind_and_options, pnpm_lock_filename, read_lockfile,
@@ -38,6 +38,7 @@ pub use source::{
 pub(crate) const EXTRA_PRESERVE_TARBALL_URL: &str = "__aube_preserve_tarball_url";
 
 use aube_util::overrides::OverrideMap;
+use aube_util::pkg::PlainRanges;
 use smallvec::SmallVec;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -304,6 +305,9 @@ pub struct LockfileSettings {
     /// `dedupe_peers` is. This engine always links the projects, so
     /// `write_lockfile_with` says when the header keeps the line.
     pub inject_workspace_packages: bool,
+    /// What pnpm 12 adds under `lockfile.includeResolutionSettings`, all of it or
+    /// nothing. With that on, pnpm refuses a frozen install when one differs.
+    pub resolution: Option<ResolutionSettings>,
     /// pnpm's `lockfile-include-tarball-url` — when true the writer
     /// emits the full registry tarball URL in each package's
     /// `resolution.tarball:` field alongside `integrity:`. Makes the
@@ -322,9 +326,22 @@ impl Default for LockfileSettings {
             dedupe_peers: false,
             peers_suffix_max_length: 1000,
             inject_workspace_packages: false,
+            resolution: None,
             lockfile_include_tarball_url: false,
         }
     }
+}
+
+/// See [`LockfileSettings::resolution`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolutionSettings {
+    /// Recorded for pnpm alone, which then dedupes on every resolve.
+    pub auto_dedupe: bool,
+    /// Recorded for pnpm alone, as nothing here makes copies of a project.
+    pub dedupe_injected_deps: bool,
+    pub dedupe_peer_dependents: bool,
+    /// `linkWorkspacePackages`.
+    pub plain_ranges: PlainRanges,
 }
 
 /// A direct dependency of a workspace importer.

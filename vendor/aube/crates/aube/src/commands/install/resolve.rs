@@ -605,7 +605,10 @@ fn peers_drift(
     };
     // A setting switched on asks for copies, which this engine can't add.
     let dropped = graph.settings.inject_workspace_packages && !settings.inject_workspace_packages;
-    if dropped || recorded(&graph.settings) != recorded(settings) {
+    // Lines the project no longer asks for say nothing false.
+    let resolution =
+        settings.resolution.is_some() && graph.settings.resolution != settings.resolution;
+    if dropped || resolution || recorded(&graph.settings) != recorded(settings) {
         return Some("the settings in the lockfile's header changed".to_string());
     }
     // A removal, a hook or a link that isn't written can each account for a

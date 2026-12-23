@@ -87,6 +87,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use aube_lockfile::LockfileKind;
 use aube_util::overrides::OverrideSelection;
+use aube_util::pkg::PlainRanges;
 use aube_util::{PeerHoisting, PnpmSettings};
 
 /// Serializes tests that touch the process-global engine state — the
@@ -2767,6 +2768,14 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
         PnpmSettings::ManifestFirst
     };
     let declared_pnpm = pnpm_version.as_deref().and_then(aube_semver::Range::parse);
+    // pnpm 9 turned `linkWorkspacePackages` off by default.
+    let from_9 = aube_semver::Range::parse(">=9.0.0-0").expect("a valid range");
+    let reaches_9 = (declared_pnpm.as_ref()).is_none_or(|pin| pin.intersects(&from_9));
+    let plain_ranges = match read_branded_pnpm_config {
+        true if reaches_9 => PlainRanges::Registry,
+        true => PlainRanges::Projects,
+        false => PlainRanges::Members,
+    };
     // Only a pnpm project's lockfile can hold an older pnpm's selection.
     let override_selections: &'static [OverrideSelection] = match &surface {
         ConfigSurface::PnpmOrFresh => pnpm_version
@@ -2820,6 +2829,7 @@ fn apply_engine_config_policy_for(target: SessionTarget) -> ConfigSurface {
     aube_util::update_engine_context(|c| {
         c.read_branded_pnpm_config = read_branded_pnpm_config;
         c.pnpm_settings = pnpm_settings;
+        c.plain_ranges = plain_ranges;
         c.npmrc_settings_allowlist = npmrc_settings_allowlist;
         c.npmrc_lossy_env = npmrc_lossy_env;
         c.peer_hoisting = peer_hoisting;

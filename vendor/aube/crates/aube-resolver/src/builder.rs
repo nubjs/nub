@@ -39,10 +39,11 @@ impl Resolver {
             override_rules: Vec::new(),
             override_selection: override_rule::OverrideSelection::CURRENT,
             ignored_optional_dependencies: BTreeSet::new(),
+            plain_ranges: Default::default(),
             resolution_mode: ResolutionMode::Highest,
             project_root: PathBuf::from("."),
             workspace_member_importers: BTreeMap::new(),
-            unlinked_workspace_root: None,
+            workspace_root_name: None,
             ignore_scripts: false,
             minimum_release_age: None,
             catalogs: BTreeMap::new(),
@@ -104,10 +105,11 @@ impl Resolver {
                 override_rules: Vec::new(),
                 override_selection: override_rule::OverrideSelection::CURRENT,
                 ignored_optional_dependencies: BTreeSet::new(),
+                plain_ranges: Default::default(),
                 resolution_mode: ResolutionMode::Highest,
                 project_root: PathBuf::from("."),
                 workspace_member_importers: BTreeMap::new(),
-                unlinked_workspace_root: None,
+                workspace_root_name: None,
                 ignore_scripts: false,
                 minimum_release_age: None,
                 catalogs: BTreeMap::new(),
@@ -382,11 +384,10 @@ impl Resolver {
         self
     }
 
-    /// The name of the workspace root when a plain range on it asks for the
-    /// published package. npm, Yarn and Bun link the members to one another and the
-    /// root to nobody, so only `workspace:` reaches it.
-    pub fn with_unlinked_workspace_root(mut self, name: Option<String>) -> Self {
-        self.unlinked_workspace_root = name;
+    /// The name of the workspace root, which [`PlainRanges`](aube_util::pkg::PlainRanges)
+    /// can tell from the other projects.
+    pub fn with_workspace_root_name(mut self, name: Option<String>) -> Self {
+        self.workspace_root_name = name;
         self
     }
 
@@ -400,6 +401,13 @@ impl Resolver {
     /// to both root and transitive optional deps. Empty by default.
     pub fn with_ignored_optional_dependencies(mut self, ignored: BTreeSet<String>) -> Self {
         self.ignored_optional_dependencies = ignored;
+        self
+    }
+
+    /// What a plain range gets when a workspace member meets it: the project's
+    /// `linkWorkspacePackages`.
+    pub fn with_plain_ranges(mut self, value: aube_util::pkg::PlainRanges) -> Self {
+        self.plain_ranges = value;
         self
     }
 
