@@ -324,6 +324,10 @@ pub(crate) struct ResolveDriver<'a> {
     /// Checked after the fetch-wait loop to decide skip (optional) vs
     /// propagate (required).
     failed_fetches: FxHashMap<FetchKey, Error>,
+    /// Packages whose packument the registry answered on this run, so it has no newer one.
+    live_packuments: FxHashSet<String>,
+    /// Second fetches that failed, for a package whose cached packument has no match.
+    failed_refetches: FxHashMap<String, Error>,
     /// Manifests fetched one version at a time, by registry name and version. They stay
     /// out of the packument cache, where a pick would take them for the whole history.
     manifests: FxHashMap<(String, String), aube_registry::VersionMetadata>,
@@ -592,6 +596,8 @@ impl<'a> ResolveDriver<'a> {
             resolved_times: BTreeMap::new(),
             skipped_optional_dependencies: BTreeMap::new(),
             failed_fetches: FxHashMap::default(),
+            live_packuments: FxHashSet::default(),
+            failed_refetches: FxHashMap::default(),
             manifests: FxHashMap::default(),
             trust_histories: FxHashMap::default(),
             trust_repicks: FxHashSet::default(),
@@ -902,6 +908,17 @@ impl<'a> ResolveDriver<'a> {
         );
     }
 
+    fn skip_unfetched_optional(&mut self, task: &ResolveTask) {
+        tracing::debug!(
+            "skipping optional dep {}@{}: registry fetch failed",
+            task.name,
+            task.range,
+        );
+        if task.is_root {
+            self.note_root_done();
+        }
+    }
+
     /// Outer BFS loop. Pops tasks until the queue drains, with a
     /// TimeBased-cutoff trigger at the top that fires once wave 0
     /// completes.
@@ -1051,6 +1068,9 @@ impl<'a> ResolveDriver<'a> {
                     }
                     self.fetcher
                         .note_primer_seeded(name.clone(), super::fetch::PrimerSeed { sparse });
+                }
+                if source == FetchSource::Network {
+                    self.live_packuments.insert(name.clone());
                 }
                 self.record_fetch_result(name, packument, trust_history);
                 self.packument_fetch_count += 1;
@@ -1439,14 +1459,7 @@ impl<'a> ResolveDriver<'a> {
         // sibling tasks that share the same transitive optional dep
         // don't re-fetch and re-fail for each importer.
         if task.dep_type == DepType::Optional && self.failed_fetches.contains_key(&fetch_key) {
-            tracing::debug!(
-                "skipping optional dep {}@{}: registry fetch failed",
-                task.name,
-                task.range,
-            );
-            if task.is_root {
-                self.note_root_done();
-            }
+            self.skip_unfetched_optional(&task);
             return Ok(());
         }
         if let Some(e) = self.failed_fetches.remove(&fetch_key) {
@@ -1775,6 +1788,33 @@ impl<'a> ResolveDriver<'a> {
                             ))));
                         }
                     }
+                }
+                // What the cache holds can be older than the version.
+                PickResult::NoMatch
+                    if !self.live_packuments.contains(&registry_name)
+                        && self.resolver.client.distrust_cached(&registry_name) =>
+                {
+                    let start = std::time::Instant::now();
+                    let fetched = self.fetcher.fetch_again(&registry_name).await;
+                    self.packument_fetch_time += start.elapsed();
+                    self.packument_fetch_count += 1;
+                    match fetched {
+                        Ok((name, packument, ..)) => {
+                            self.resolver.cache.insert(name, packument);
+                        }
+                        Err(e) => {
+                            self.failed_refetches.insert(registry_name.clone(), e);
+                        }
+                    }
+                }
+                // Whether the version exists is unknown, as when the first fetch fails.
+                PickResult::NoMatch if self.failed_refetches.contains_key(&registry_name) => {
+                    if task.dep_type == DepType::Optional {
+                        self.skip_unfetched_optional(&task);
+                        return Ok(());
+                    }
+                    let error = self.failed_refetches.remove(&registry_name);
+                    return Err(error.expect("checked by the guard"));
                 }
                 // An optional dep whose range matches nothing is skipped
                 // rather than fatal, matching the fetch-failure and

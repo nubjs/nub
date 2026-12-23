@@ -97,6 +97,8 @@ pub struct RegistryClient {
         Mutex<aube_util::collections::FxMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
     config: NpmConfig,
     network_mode: NetworkMode,
+    /// See [`RegistryClient::distrust_cached`].
+    distrusted: Mutex<BTreeMap<String, u64>>,
     fetch_policy: FetchPolicy,
     /// pnpm `namedRegistries` routing: package name → the aliased registry
     /// URL its `<alias>:<spec>` resolved to. Consulted FIRST by

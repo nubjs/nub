@@ -44,7 +44,10 @@ impl RegistryClient {
         let Some(cached) = read_cached_packument(&cache_path) else {
             return CachedPackumentLookup::default();
         };
-        if self.trust_cached_packument(cached.fetched_at, cached.max_age_secs) {
+        if self
+            .cache_trust(name)
+            .admits(cached.fetched_at, cached.max_age_secs)
+        {
             return CachedPackumentLookup {
                 packument: Some(cached.packument),
                 stale: false,
@@ -67,7 +70,7 @@ impl RegistryClient {
         let Some(cache_path) = packument_full_cache_path(cache_dir, name, &registry_url) else {
             return CachedPackumentLookup::default();
         };
-        read_cached_full_packument_typed_lookup(&cache_path, self.force_cache())
+        read_cached_full_packument_typed_lookup(&cache_path, self.cache_trust(name))
     }
 
     pub fn seed_packument_cache(
@@ -169,9 +172,9 @@ impl RegistryClient {
 
         // --prefer-offline / --offline: trust any cached copy regardless of age.
         // --offline additionally forbids falling back to the network on a miss.
-        let force_cache = self.force_cache();
+        let trust = self.cache_trust(name);
         if let Some(c) = cached.as_ref()
-            && (force_cache || cached_is_fresh(c.fetched_at, c.max_age_secs))
+            && trust.admits(c.fetched_at, c.max_age_secs)
         {
             return Ok(cached.unwrap().packument);
         }
@@ -189,7 +192,7 @@ impl RegistryClient {
         let sf_mutex = self.packument_singleflight_mutex(sf_key);
         let mut sf_guard = Some(sf_mutex.lock().await);
         let cached = match read_cached_full_packument(&cache_path) {
-            Some(c) if force_cache || cached_is_fresh(c.fetched_at, c.max_age_secs) => {
+            Some(c) if trust.admits(c.fetched_at, c.max_age_secs) => {
                 return Ok(c.packument);
             }
             recheck => recheck.or(cached),
@@ -358,8 +361,8 @@ impl RegistryClient {
         let registry_url = self.registry_url_for(name);
         let cache_path = packument_full_cache_path(cache_dir, name, &registry_url)
             .ok_or_else(|| Error::InvalidName(name.to_string()))?;
-        let force_cache = self.force_cache();
-        if let Some(packument) = read_cached_full_packument_typed(&cache_path, force_cache) {
+        let trust = self.cache_trust(name);
+        if let Some(packument) = read_cached_full_packument_typed(&cache_path, trust) {
             return Ok(packument);
         }
 
@@ -439,14 +442,15 @@ impl RegistryClient {
         // only the cache root differs (`trust-history-v2/`).
         let cache_path = packument_full_cache_path(cache_dir, name, &cache_registry_url)
             .ok_or_else(|| Error::InvalidName(name.to_string()))?;
-        let force_cache = self.force_cache();
+        let trust = self.cache_trust(name);
         let cached = read_cached_trust_history(&cache_path);
         let lists_all = |c: &CachedTrustHistory| {
             let mut all = versions.iter();
             all.all(|version| c.history.versions.contains_key(version))
         };
         if let Some(c) = &cached
-            && (force_cache || cached_is_fresh(c.fetched_at, c.max_age_secs) && lists_all(c))
+            && (trust == CacheTrust::AnyAge
+                || trust.admits(c.fetched_at, c.max_age_secs) && lists_all(c))
         {
             return Ok(c.history.clone());
         }
@@ -592,8 +596,8 @@ impl RegistryClient {
         cache_dir: &Path,
         cached: CachedFullPackumentTyped,
     ) -> Result<Packument, Error> {
-        let force_cache = self.force_cache();
-        if force_cache || cached_is_fresh(cached.fetched_at, cached.max_age_secs) {
+        let trust = self.cache_trust(name);
+        if trust.admits(cached.fetched_at, cached.max_age_secs) {
             return Ok(cached.packument);
         }
         if self.network_mode == NetworkMode::Offline {
@@ -613,7 +617,7 @@ impl RegistryClient {
         let sf_key = format!("full:{registry_url}:{name}");
         let sf_mutex = self.packument_singleflight_mutex(sf_key);
         let mut sf_guard = Some(sf_mutex.lock().await);
-        if let Some(refreshed) = read_cached_full_packument_typed(&cache_path, force_cache) {
+        if let Some(refreshed) = read_cached_full_packument_typed(&cache_path, trust) {
             return Ok(refreshed);
         }
 
@@ -923,9 +927,9 @@ impl RegistryClient {
         // Move out of the wrapper to avoid cloning the Packument.
         // --prefer-offline / --offline extend "fresh" to "any cached entry"
         // so we skip revalidation and, for --offline, the network entirely.
-        let force_cache = self.force_cache();
+        let trust = self.cache_trust(name);
         if let Some(c) = cached.as_ref()
-            && (force_cache || cached_is_fresh(c.fetched_at, c.max_age_secs))
+            && trust.admits(c.fetched_at, c.max_age_secs)
         {
             return Ok(cached.unwrap().packument);
         }
@@ -954,7 +958,7 @@ impl RegistryClient {
         // populated it while we waited. Costs one disk read per
         // coalesced caller but saves a full HTTP round-trip.
         let cached = match read_cached_packument(&cache_path) {
-            Some(c) if force_cache || cached_is_fresh(c.fetched_at, c.max_age_secs) => {
+            Some(c) if trust.admits(c.fetched_at, c.max_age_secs) => {
                 return Ok(c.packument);
             }
             recheck => recheck.or(cached),

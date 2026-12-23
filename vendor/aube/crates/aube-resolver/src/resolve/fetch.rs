@@ -161,6 +161,16 @@ impl FetchScheduler {
         self.task_keys.insert(handle.id(), key);
     }
 
+    /// Fetch `name` for a caller that waits for it, past what the resolver's cache and the
+    /// primer hold.
+    pub(super) async fn fetch_again(&self, name: &str) -> Result<FetchResult, Error> {
+        fetch_one_packument(FetchInputs {
+            primer_answers: false,
+            ..self.inputs(name, false)
+        })
+        .await
+    }
+
     /// Fetch an exact optional dependency without retaining every historical
     /// version's dependency metadata. The full document is decoded into its
     /// publish-time/trust subset so policy checks keep their semantics.
