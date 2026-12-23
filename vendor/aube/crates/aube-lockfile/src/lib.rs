@@ -184,6 +184,10 @@ pub struct LockfileGraph {
     /// workspace entry the typed model doesn't capture so a parse/
     /// write cycle doesn't drop fields the user (or bun) wrote there.
     pub workspace_extra_fields: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
+    /// The peers each importer of a Bun project requires in its `package.json`, with
+    /// their ranges. Bun installs them in production too, whichever section gives them
+    /// a version.
+    pub required_peers: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 /// One entry in a lockfile catalog: the workspace-declared range and the
@@ -429,6 +433,22 @@ fn declarations_in(
         DepType::Dev => &manifest.dev_dependencies,
         DepType::Optional => &manifest.optional_dependencies,
     }
+}
+
+/// What `manifests`, the projects of a Bun workspace, give
+/// [`LockfileGraph::required_peers`].
+pub fn required_peers(
+    manifests: &[(String, aube_manifest::PackageJson)],
+) -> BTreeMap<String, BTreeMap<String, String>> {
+    let mut required = BTreeMap::new();
+    for (importer, manifest) in manifests {
+        let peers = manifest.non_optional_peer_dependencies();
+        let peers: BTreeMap<_, _> = peers.map(|(n, r)| (n.clone(), r.clone())).collect();
+        if !peers.is_empty() {
+            required.insert(importer.clone(), peers);
+        }
+    }
+    required
 }
 
 /// The dependencies `manifest` declares, each name once, from the section
@@ -1604,12 +1624,41 @@ impl LockfileGraph {
     where
         F: Fn(&DirectDep) -> bool,
     {
+        self.filter_importers(|_, dep| keep(dep))
+    }
+
+    /// [`Self::filter_deps`] by section: what is installed when only the
+    /// sections `wanted` accepts are.
+    pub fn filter_sections(&self, wanted: impl Fn(DepType) -> bool) -> LockfileGraph {
+        self.filter_importers(|importer, dep| self.is_in_sections(importer, dep, &wanted))
+    }
+
+    /// Whether `dep`, a dependency of `importer`, is installed when only the
+    /// sections `wanted` accepts are: its own section, or `dependencies` for a
+    /// peer that a Bun project requires.
+    pub fn is_in_sections(
+        &self,
+        importer: &str,
+        dep: &DirectDep,
+        wanted: impl Fn(DepType) -> bool,
+    ) -> bool {
+        wanted(dep.dep_type)
+            || wanted(DepType::Production)
+                && self
+                    .required_peers
+                    .get(importer)
+                    .is_some_and(|peers| peers.contains_key(&dep.name))
+    }
+
+    /// [`Self::filter_deps`] where `keep` also gets the importer's path.
+    pub fn filter_importers(&self, keep: impl Fn(&str, &DirectDep) -> bool) -> LockfileGraph {
         // Filter each importer's DirectDep list.
         let importers: BTreeMap<String, Vec<DirectDep>> = self
             .importers
             .iter()
             .map(|(path, deps)| {
-                let filtered: Vec<DirectDep> = deps.iter().filter(|d| keep(d)).cloned().collect();
+                let filtered: Vec<DirectDep> =
+                    deps.iter().filter(|dep| keep(path, dep)).cloned().collect();
                 (path.clone(), filtered)
             })
             .collect();
@@ -1655,6 +1704,7 @@ impl LockfileGraph {
             runtimes: self.runtimes.clone(),
             extra_fields: self.extra_fields.clone(),
             workspace_extra_fields: self.workspace_extra_fields.clone(),
+            required_peers: self.required_peers.clone(),
         }
     }
 
@@ -1726,6 +1776,12 @@ impl LockfileGraph {
             runtimes: runtimes.into_iter().collect(),
             extra_fields: self.extra_fields.clone(),
             workspace_extra_fields: self.workspace_extra_fields.clone(),
+            required_peers: self
+                .required_peers
+                .get(importer_path)
+                .map(|peers| (".".to_string(), peers.clone()))
+                .into_iter()
+                .collect(),
         })
     }
 
@@ -1739,6 +1795,7 @@ impl LockfileGraph {
         rename(&mut self.runtimes, from, to);
         rename(&mut self.skipped_optional_dependencies, from, to);
         rename(&mut self.workspace_extra_fields, from, to);
+        rename(&mut self.required_peers, from, to);
         rename(&mut self.importers, from, to)
     }
 

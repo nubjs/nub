@@ -696,7 +696,7 @@ fn group_roots<'g>(
         .map(|v| v.as_slice())
         .unwrap_or(&[])
     {
-        if !filter.keeps(dep.dep_type) {
+        if !filter.keeps(graph, importer, dep) {
             continue;
         }
         if !search.shows(&dep.name, &dep.dep_path, 0, &mut BTreeSet::new()) {

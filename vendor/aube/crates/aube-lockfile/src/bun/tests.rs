@@ -1,4 +1,6 @@
-use super::{jsonc::strip_jsonc, parse, raw::is_integrity_hash, source::split_ident, write};
+use super::{
+    jsonc::strip_jsonc, parse, raw::is_integrity_hash, records_peers, source::split_ident, write,
+};
 use crate::{DepType, DirectDep, LocalSource, LockedPackage, LockfileGraph};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -1105,7 +1107,13 @@ fn test_write_workspace_entry_carries_version_bin_and_optional_peers() {
     let project_dir = project.path();
     std::fs::write(
         project_dir.join("package.json"),
-        r#"{"name":"root","version":"1.0.0"}"#,
+        r#"{
+  "name": "root",
+  "version": "1.0.0",
+  "bin": "./bin.mjs",
+  "peerDependencies": { "kysely": "*" },
+  "peerDependenciesMeta": { "kysely": { "optional": true } }
+}"#,
     )
     .unwrap();
     std::fs::create_dir_all(project_dir.join("packages/drifti")).unwrap();
@@ -1166,17 +1174,14 @@ fn test_write_workspace_entry_carries_version_bin_and_optional_peers() {
         "bin rendered multi-line or unexpected shape:\n{raw}"
     );
 
-    // Root entry stays minimal: no version/bin/optionalPeers.
+    // The root's entry has everything but its version and commands.
     let root = &v["workspaces"][""];
     assert!(
         root.get("version").is_none(),
         "root carried version: {root}"
     );
     assert!(root.get("bin").is_none(), "root carried bin: {root}");
-    assert!(
-        root.get("optionalPeers").is_none(),
-        "root carried optionalPeers: {root}"
-    );
+    assert_eq!(root["optionalPeers"], serde_json::json!(["kysely"]));
 }
 
 /// Workspace-link packages must appear in `packages:` as
@@ -2634,34 +2639,30 @@ fn test_parse_scalar_platform_metadata() {
     assert_eq!(pkg.libc.as_slice(), &["glibc".to_string()]);
 }
 
-/// Workspace-level `peerDependencies` must survive round-trip
-/// through the serde-flatten `extra` map even though aube's
-/// typed workspace model doesn't claim the field directly. The
-/// prior revision had a typed slot that silently drained bun's
-/// peer block without plumbing it anywhere — regression guard.
+/// What `bun.lock` says of a project comes from its `package.json`, as in bun: a peer it
+/// no longer has is dropped, and one that only `peerDependenciesMeta` names has any
+/// version. A field Nub doesn't know is kept.
 #[test]
-fn test_roundtrip_workspace_peer_dependencies() {
-    use tempfile::TempDir;
-
-    let project = TempDir::new().unwrap();
-    let project_dir = project.path();
-    std::fs::write(
-        project_dir.join("package.json"),
-        r#"{"name":"root","version":"1.0.0"}"#,
-    )
-    .unwrap();
-    std::fs::create_dir_all(project_dir.join("packages/app")).unwrap();
-    // Non-root workspace's package.json deliberately omits
-    // peerDependencies; the lockfile is the only place they live.
-    std::fs::write(
-        project_dir.join("packages/app/package.json"),
-        r#"{"name":"app","version":"2.0.0"}"#,
-    )
-    .unwrap();
-
-    let lock_path = project_dir.join("bun.lock");
-    std::fs::write(
-        &lock_path,
+fn a_projects_peers_are_written_from_its_package_json() {
+    let project = tempfile::TempDir::new().unwrap();
+    let write_file = |name: &str, text: &str| {
+        let path = project.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        path
+    };
+    let manifest = write_file("package.json", r#"{"name":"root","version":"1.0.0"}"#);
+    write_file(
+        "packages/app/package.json",
+        r#"{
+  "name": "app",
+  "version": "2.0.0",
+  "peerDependencies": { "react": "^19.0.0" },
+  "peerDependenciesMeta": { "vite": { "optional": true } }
+}"#,
+    );
+    let lock_path = write_file(
+        "bun.lock",
         r#"{
   "lockfileVersion": 1,
   "workspaces": {
@@ -2669,37 +2670,36 @@ fn test_roundtrip_workspace_peer_dependencies() {
     "packages/app": {
       "name": "app",
       "version": "2.0.0",
-      "peerDependencies": { "react": "^18.0.0" }
+      "peerDependencies": { "react": "^18.0.0", "vue": "^3.0.0" },
+      "optionalPeers": ["react", "vue"],
+      "unknown": "kept"
     }
   },
   "packages": {}
 }"#,
-    )
-    .unwrap();
+    );
 
     let graph = parse(&lock_path).unwrap();
-    let app_extras = graph
-        .workspace_extra_fields
-        .get("packages/app")
-        .expect("packages/app workspace_extra_fields entry");
-    let peers = app_extras
-        .get("peerDependencies")
-        .and_then(serde_json::Value::as_object)
-        .expect("peerDependencies captured in extras");
-    assert_eq!(peers.get("react").and_then(|v| v.as_str()), Some("^18.0.0"));
-
-    let manifest =
-        aube_manifest::PackageJson::from_path(&project_dir.join("package.json")).unwrap();
-    write(&lock_path, &graph, &manifest).unwrap();
-    let written = std::fs::read_to_string(&lock_path).unwrap();
-    assert!(
-        written.contains("\"peerDependencies\""),
-        "workspace peerDependencies dropped on re-emit:\n{written}"
-    );
-    assert!(
-        written.contains("\"react\""),
-        "workspace peerDependencies.react dropped on re-emit:\n{written}"
-    );
+    let manifest = aube_manifest::PackageJson::from_path(&manifest).unwrap();
+    let app = project.path().join("packages/app/package.json");
+    let app = aube_manifest::PackageJson::from_path(&app).unwrap();
+    let manifests = [
+        (".".to_string(), manifest),
+        ("packages/app".to_string(), app),
+    ];
+    assert!(!records_peers(&graph, &manifests));
+    write(&lock_path, &graph, &manifests[0].1).unwrap();
+    let graph = parse(&lock_path).unwrap();
+    assert!(records_peers(&graph, &manifests));
+    let written = &graph.workspace_extra_fields["packages/app"];
+    let expected = serde_json::json!({
+        "name": "app",
+        "version": "2.0.0",
+        "peerDependencies": { "react": "^19.0.0", "vite": "*" },
+        "optionalPeers": ["vite"],
+        "unknown": "kept",
+    });
+    assert_eq!(serde_json::to_value(written).unwrap(), expected);
 }
 
 // bun records a git dep as `[ident, {meta}, "<owner>-<repo>-<commit>",

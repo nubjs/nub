@@ -3681,6 +3681,154 @@ fn an_override_added_or_removed_later_reaches_a_parent_under_an_alias() {
     }
 }
 
+/// Bun installs the peers a project requires in production too, `devDependencies`
+/// giving them a version or not. Other package managers go by the section alone.
+#[test]
+fn a_production_install_has_the_peers_a_bun_project_requires() {
+    let package = |spec| Package {
+        spec,
+        source: "module.exports = require('./package.json').version",
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        Package {
+            dependencies: &["child@1.0.0"],
+            source: "module.exports = require('child')",
+            ..package("host@1.0.0")
+        },
+        package("host@2.0.0"),
+        package("child@1.0.0"),
+        package("maybe@1.0.0"),
+        package("tool@1.0.0"),
+    ]);
+    for (manager, installed) in [("bun@1.5.0", true), ("pnpm@11.29.1", false)] {
+        let project = registry.project();
+        let member = Project {
+            dir: project.dir.join("a"),
+            home: project.home.clone(),
+        };
+        std::fs::create_dir_all(&member.dir).unwrap();
+        let mut manifest = json!({
+            "name": "a", "version": "1.0.0", "private": true,
+            "devDependencies": ranges(&["host@1.0.0", "maybe@1.0.0", "tool@1.0.0"]),
+            "peerDependencies": { "host": ">=1.0.0", "maybe": ">=1.0.0" },
+            "peerDependenciesMeta": { "maybe": { "optional": true } },
+        });
+        member.write("package.json", &manifest.to_string());
+        manifest["name"] = "root".into();
+        manifest["workspaces"] = json!(["a"]);
+        manifest["packageManager"] = manager.into();
+        project.write("package.json", &manifest.to_string());
+        if manager.starts_with("pnpm") {
+            project.write("pnpm-workspace.yaml", "packages: [a]\n");
+        }
+
+        for args in [
+            &["install", "--prod"][..],
+            &["install", "--prod", "--frozen-lockfile"],
+            &["prune", "--prod"],
+        ] {
+            for at in [&project, &member] {
+                let _ = std::fs::remove_dir_all(at.dir.join("node_modules"));
+            }
+            if args[0] == "prune" {
+                project.nub(&["install"]);
+                assert_eq!(member.load("tool"), "1.0.0");
+            }
+            project.nub(args);
+            for at in [&project, &member] {
+                let has = |name| at.dir.join("node_modules").join(name).exists();
+                let expected = [installed, false, false];
+                assert_eq!(
+                    ["host", "maybe", "tool"].map(has),
+                    expected,
+                    "{manager}, {args:?}"
+                );
+                assert_eq!(at.load("host") == "1.0.0", installed, "{manager}, {args:?}");
+            }
+        }
+        for args in [
+            &["list", "--prod"][..],
+            &["licenses", "--prod"],
+            &["outdated", "--prod", "host"],
+        ] {
+            for at in [&project, &member] {
+                let out = at.run(args);
+                let listed = String::from_utf8_lossy(&out.stdout);
+                assert_eq!(
+                    listed.contains("host"),
+                    installed,
+                    "{manager}, {args:?}:\n{listed}"
+                );
+            }
+        }
+    }
+}
+
+/// A peer that is a dev dependency as well has a version in `bun.lock` whatever the
+/// project says of it, so a frozen install accepts a change, as Bun does. It installs what
+/// `package.json` asks for, `nub prune` keeps the same, and the next plain install records
+/// the change.
+#[test]
+fn a_frozen_install_goes_by_the_peers_in_the_package_json_of_a_bun_project() {
+    let registry = Registry::start(&["host@1.0.0", "tool@1.0.0"].map(|spec| Package {
+        spec,
+        ..Default::default()
+    }));
+    let project = registry.project();
+    let mut manifest = json!({
+        "name": "root", "private": true, "workspaces": ["a"], "packageManager": "bun@1.5.0",
+    });
+    project.write("package.json", &manifest.to_string());
+    std::fs::create_dir_all(project.dir.join("a")).unwrap();
+    manifest = json!({
+        "name": "a", "devDependencies": ranges(&["host@1.0.0", "tool@1.0.0"]),
+        "peerDependencies": { "host": "1" },
+    });
+    project.write("a/package.json", &manifest.to_string());
+    project.nub(&["install"]);
+
+    let optional = json!({ "tool": { "optional": true } });
+    for (peers, meta, required) in [
+        (json!({ "host": ">=1" }), json!({}), [true, false]),
+        (
+            json!({ "host": ">=1", "tool": "1" }),
+            optional,
+            [true, false],
+        ),
+        (
+            json!({ "host": ">=1", "tool": "1" }),
+            json!({}),
+            [true, true],
+        ),
+        (json!({ "tool": "1" }), json!({}), [false, true]),
+        (json!({}), json!({}), [false, false]),
+    ] {
+        manifest["peerDependencies"] = peers.clone();
+        manifest["peerDependenciesMeta"] = meta.clone();
+        project.write("a/package.json", &manifest.to_string());
+        let before = std::fs::read_to_string(project.dir.join("bun.lock")).unwrap();
+        let installed =
+            || ["host", "tool"].map(|name| project.dir.join("a/node_modules").join(name).exists());
+        project.nub(&["install", "--prod", "--frozen-lockfile"]);
+        assert_eq!(installed(), required, "{peers}");
+        project.nub(&["install", "--frozen-lockfile"]);
+        assert_eq!(installed(), [true, true], "{peers}");
+        project.nub(&["prune", "--prod"]);
+        assert_eq!(installed(), required, "{peers}, pruned");
+        let lock = || std::fs::read_to_string(project.dir.join("bun.lock")).unwrap();
+        assert_eq!(lock(), before, "{peers}");
+
+        project.nub(&["install", "--prefer-frozen-lockfile"]);
+        let lock = lock();
+        for (name, range) in [("host", "\"host\": \">=1\""), ("tool", "\"tool\": \"1\"")] {
+            let recorded = lock.contains(range);
+            assert_eq!(recorded, peers.get(name).is_some(), "{peers}:\n{lock}");
+        }
+        assert_eq!(lock.contains("optionalPeers"), meta != json!({}), "{lock}");
+    }
+}
+
 /// Yarn 1 records a dependency that `resolutions` sends to a local folder
 /// under the dependency's own pattern, with no tarball. The install links the
 /// folder instead of fetching version 0.0.0 from the registry.

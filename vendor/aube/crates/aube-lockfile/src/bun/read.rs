@@ -471,11 +471,11 @@ pub(crate) fn parse_text(path: &Path, raw_content: &str) -> Result<LockfileGraph
         // resolves like a regular direct dep. Walking only
         // dependencies/devDependencies/optionalDependencies above drops
         // it, leaving `packages:` populated but `node_modules/<peer>`
-        // missing and downstream imports broken. Skip names already
-        // pushed as a regular dep (a dep that's also peer-declared is
-        // linked once) and optional peers (bun only links them when
-        // some other resolution supplies them, which the regular-dep
-        // walk already covers).
+        // missing and downstream imports broken. A name already pushed as
+        // a regular dep keeps its one row, and `required_peers` says that
+        // a production install has it too. Skip optional peers (bun only
+        // links them when some other resolution supplies them, which the
+        // regular-dep walk already covers).
         let optional_peers: std::collections::HashSet<&str> = ws_raw
             .extra
             .get("optionalPeers")
@@ -493,10 +493,9 @@ pub(crate) fn parse_text(path: &Path, raw_content: &str) -> Result<LockfileGraph
                 if optional_peers.contains(n.as_str()) || direct.iter().any(|d| &d.name == n) {
                     continue;
                 }
-                let spec = spec.as_str().unwrap_or_default();
                 push_dep(
                     n,
-                    spec,
+                    spec.as_str().unwrap_or_default(),
                     DepType::Production,
                     &mut direct,
                     &mut skipped_optional,

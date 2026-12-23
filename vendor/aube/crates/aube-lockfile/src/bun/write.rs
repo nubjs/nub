@@ -2,6 +2,7 @@ use super::projects::{self, Projects};
 use crate::{DepType, Error, GitSource, LocalSource, LockedPackage, LockfileGraph};
 use aube_util::overrides::{OverrideMap, RangeMatching, Segment, bun_selector, target_name};
 use aube_util::path::{normalize_dep_path, normalize_lexical};
+use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -40,8 +41,6 @@ pub(crate) fn render(
     graph: &LockfileGraph,
     manifest: &aube_manifest::PackageJson,
 ) -> Result<String, Error> {
-    use serde_json::{Value, json};
-
     // Canonicalize to one entry per (name, version). Skip links: a
     // project's place in the tree is a node of its own, below.
     let mut canonical: BTreeMap<String, &LockedPackage> = BTreeMap::new();
@@ -73,15 +72,10 @@ pub(crate) fn render(
 
     // Build the `workspaces[path]` object for each importer.
     //
-    // bun's root entry carries only `name` + dep sections (the root's
-    // `version`/`bin`/`peerDependenciesMeta` live in the adjacent
-    // `package.json`, so duplicating them into the lockfile would
-    // produce a gratuitous diff against bun's own output). Non-root
-    // entries carry the full picture — `version`, `bin`, dep sections,
-    // and `optionalPeers` (bun's compact list form of
-    // `peerDependenciesMeta[name].optional`) — because bun treats the
-    // lockfile as authoritative for workspace resolution and doesn't
-    // re-read every workspace package.json on install.
+    // bun's root entry lacks the `version` and `bin` that every other one
+    // has. All of them carry `optionalPeers`, bun's compact list form of
+    // `peerDependenciesMeta[name].optional`: a peer that isn't on it reads
+    // back as required.
     //
     // Returns ordered `(key, value)` pairs rather than a `Map` so the
     // hand-written JSONC emitter can render them in bun's field order.
@@ -120,48 +114,25 @@ pub(crate) fn render(
                 json!(pj.optional_dependencies),
             ));
         }
-        if !pj.peer_dependencies.is_empty() {
-            pairs.push(("peerDependencies".to_string(), json!(pj.peer_dependencies)));
-        }
-        if !is_root
-            && let Some(meta) = pj
-                .extra
-                .get("peerDependenciesMeta")
-                .and_then(Value::as_object)
-        {
-            // `serde_json::Map` is workspace-configured with
-            // `preserve_order`, so `iter()` yields insertion order.
-            // bun emits `optionalPeers` alphabetized — sort here to
-            // match, otherwise a package.json that declares
-            // `peerDependenciesMeta` keys out of order would round-
-            // trip to a different byte sequence than bun produces.
-            let mut optional_peer_names: Vec<&String> = meta
-                .iter()
-                .filter(|(_, v)| v.get("optional").and_then(Value::as_bool).unwrap_or(false))
-                .map(|(k, _)| k)
-                .collect();
-            optional_peer_names.sort();
-            if !optional_peer_names.is_empty() {
-                let optional_peers: Vec<Value> = optional_peer_names
-                    .into_iter()
-                    .map(|k| Value::String(k.clone()))
-                    .collect();
-                pairs.push(("optionalPeers".to_string(), Value::Array(optional_peers)));
-            }
-        }
+        let peers = peer_fields(pj).into_iter();
+        pairs.extend(peers.filter_map(|(field, value)| Some((field.to_string(), value?))));
         // Re-emit unknown workspace fields (anything bun writes that
         // we don't model above) so a bun-side roundtrip preserves
-        // them verbatim. Skip keys we've already rendered to avoid
-        // duplicating the serde-flatten collision with typed fields.
-        if let Some(extras) = ws_extras {
-            let already: BTreeSet<String> = pairs.iter().map(|(k, _)| k.clone()).collect();
-            for (k, v) in extras {
-                if already.contains(k) {
-                    continue;
-                }
-                pairs.push((k.clone(), v.clone()));
-            }
-        }
+        // them verbatim. The ones modelled come from package.json, and
+        // are gone when it no longer has them.
+        let modelled = [
+            "name",
+            "version",
+            "bin",
+            "peerDependencies",
+            "optionalPeers",
+        ];
+        let unknown = ws_extras.into_iter().flatten();
+        pairs.extend(
+            unknown
+                .filter(|(k, _)| !modelled.contains(&k.as_str()))
+                .map(|(k, v)| (k.clone(), v.clone())),
+        );
         pairs
     }
 
@@ -1013,7 +984,6 @@ fn format_bun_lockfile(
 /// object gets too wide; bun in 1.2 keeps even the larger metadata
 /// objects on one line, so we currently ignore it.
 fn inline_json(value: &serde_json::Value, _base_indent: usize) -> String {
-    use serde_json::Value;
     match value {
         Value::Null => "null".to_string(),
         Value::Bool(b) => b.to_string(),
@@ -1087,4 +1057,49 @@ fn bun_local_ident_tail<'a>(
                 local.pnpm_path()
             }
         })
+}
+
+/// The two fields `bun.lock` has for the peers of the project `manifest` belongs to.
+/// bun takes any version for a peer that only `peerDependenciesMeta` names.
+fn peer_fields(manifest: &aube_manifest::PackageJson) -> [(&'static str, Option<Value>); 2] {
+    let meta = manifest.extra.get("peerDependenciesMeta");
+    let names = meta.and_then(Value::as_object).into_iter().flatten();
+    let optional: BTreeSet<&String> = names
+        .map(|(name, _)| name)
+        .filter(|name| manifest.peer_dependency_is_optional(name))
+        .collect();
+    let mut ranges = manifest.peer_dependencies.clone();
+    for name in &optional {
+        ranges
+            .entry(name.to_string())
+            .or_insert_with(|| "*".to_string());
+    }
+    [
+        (
+            "peerDependencies",
+            (!ranges.is_empty()).then(|| json!(ranges)),
+        ),
+        (
+            "optionalPeers",
+            (!optional.is_empty()).then(|| json!(optional)),
+        ),
+    ]
+}
+
+/// Whether the `bun.lock` that `graph` was read from has the peers that each project of
+/// its workspace declares in `manifests`.
+pub fn records_peers(
+    graph: &LockfileGraph,
+    manifests: &[(String, aube_manifest::PackageJson)],
+) -> bool {
+    let mut projects = manifests
+        .iter()
+        .filter(|(importer, _)| graph.importers.contains_key(importer));
+    projects.all(|(importer, manifest)| {
+        let recorded = graph.workspace_extra_fields.get(importer);
+        let fields = peer_fields(manifest);
+        fields
+            .iter()
+            .all(|(field, value)| recorded.and_then(|r| r.get(*field)) == value.as_ref())
+    })
 }

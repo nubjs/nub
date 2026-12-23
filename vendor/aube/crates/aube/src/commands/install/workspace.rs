@@ -668,6 +668,11 @@ fn fold_member_graph(
             .importers
             .insert(importer_path.to_string(), deps.clone());
     }
+    if let Some(peers) = member_graph.required_peers.get(".") {
+        graph
+            .required_peers
+            .insert(importer_path.to_string(), peers.clone());
+    }
     for (dep_path, pkg) in member_graph.packages {
         graph.packages.entry(dep_path).or_insert(pkg);
     }

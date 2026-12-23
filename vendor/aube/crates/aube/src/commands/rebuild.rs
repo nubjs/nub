@@ -127,7 +127,7 @@ pub(super) async fn rebuild_project(
         // installed only for an unselected project stays out.
         let closure = importers.map(|importers| {
             let selection = crate::state::read_dep_selection(&cwd);
-            let installed = graph.filter_deps(|dep| selection.keeps(dep));
+            let installed = selection.select(&graph);
             importers_dep_closure(&installed, importers)
         });
         // What to build, by dep path. A name is the in-tree one (the alias when
