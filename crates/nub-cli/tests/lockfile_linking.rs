@@ -4301,6 +4301,181 @@ fn a_switch_adds_an_entry_the_lockfile_lacks() {
     }
 }
 
+/// npm links a `file:` folder and installs its dependencies in it; the others copy it.
+/// A `link:` folder is a link to all of them but npm, which can't read one. A switched
+/// lockfile has each folder as a first install by the new package manager writes it.
+#[test]
+fn a_switch_writes_a_folder_as_the_new_package_manager_does() {
+    let manager = |spec| Package {
+        spec,
+        runs: true,
+        ..Default::default()
+    };
+    let registry = Registry::start(&[
+        Package {
+            spec: "leaf@1.0.0",
+            source: "module.exports = 'leaf 1'",
+            ..Default::default()
+        },
+        Package {
+            spec: "leaf@2.0.0",
+            source: "module.exports = 'leaf 2'",
+            ..Default::default()
+        },
+        manager("npm@11.21.3"),
+        manager("pnpm@11.29.1"),
+        manager("yarn@1.22.22"),
+        manager("bun@1.5.0"),
+    ]);
+    let project = |links: bool| {
+        let around = registry.project();
+        let app = Project {
+            dir: around.dir.join("app"),
+            home: around.home.clone(),
+        };
+        app.write(".npmrc", &around.read(".npmrc"));
+        let folder = |path: &str, dependencies: Value| {
+            let dir = app.dir.join(path);
+            std::fs::create_dir_all(&dir).unwrap();
+            let name = path.rsplit('/').next().unwrap();
+            let nested = dependencies.get("nested").is_some();
+            let manifest =
+                json!({ "name": name, "version": "1.0.0", "dependencies": dependencies });
+            std::fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
+            let source = if nested {
+                "module.exports = [require('leaf'), require('nested')].join()"
+            } else {
+                "module.exports = require('leaf')"
+            };
+            std::fs::write(dir.join("index.js"), source).unwrap();
+        };
+        let leaf = json!({ "leaf": "^1.0.0" });
+        folder(
+            "inside",
+            json!({ "leaf": "^1.0.0", "nested": "file:./nested" }),
+        );
+        folder("inside/nested", leaf.clone());
+        folder("../outside", leaf.clone());
+        folder("linked", leaf.clone());
+        folder("packages/member/own", leaf);
+        folder("peered", json!({}));
+        let peered = json!({
+            "name": "peered", "version": "1.0.0", "peerDependencies": { "leaf": "1" },
+        });
+        app.write("peered/package.json", &peered.to_string());
+        let mut asks = json!({
+            "leaf": "2.0.0", "inside": "file:./inside", "outside": "file:../outside",
+        });
+        if links {
+            asks["linked"] = json!("link:./linked");
+            // The project's `leaf` is its peer, whatever it asks for. npm stops there.
+            asks["peered"] = json!("file:./peered");
+        }
+        let manifest = json!({
+            "name": "app", "version": "1.0.0", "private": true,
+            "workspaces": ["packages/member"], "dependencies": asks,
+        });
+        app.write("package.json", &manifest.to_string());
+        let member = json!({
+            "name": "member", "version": "3.0.0",
+            "dependencies": { "own": "file:./own" }, "peerDependencies": { "leaf": "2" },
+        });
+        app.write("packages/member/package.json", &member.to_string());
+        app
+    };
+    let managers = [
+        ("npm@11.21.3", "package-lock.json"),
+        ("bun@1.5.0", "bun.lock"),
+        ("pnpm@11.29.1", "pnpm-lock.yaml"),
+        ("nub", "nub.lock"),
+        ("yarn@1.22.22", "yarn.lock"),
+    ];
+    let first_install = |by: &str, links: bool| {
+        let app = project(links);
+        app.nub(&["pm", "use", by]);
+        app.nub(&["install"]);
+        app
+    };
+    // pnpm-lock.yaml has no tarball URLs for the next one to take over.
+    let without_urls = |lockfile: String| -> Vec<String> {
+        let parts = lockfile.split_inclusive([',', '\n']).map(str::trim);
+        let is_url = |part: &str| part.contains("\"http") || part == "\"\",";
+        let kept = parts.filter(|part| !part.is_empty() && !is_url(part));
+        kept.map(String::from).collect()
+    };
+    for (from, written) in &managers[..3] {
+        for (to, lockfile) in managers.iter().filter(|(to, _)| to != from) {
+            let links = !from.starts_with("npm") && !to.starts_with("npm");
+            let app = first_install(from, links);
+            app.nub(&["pm", "use", to]);
+            assert!(!app.dir.join(written).exists());
+            let switched = app.read(lockfile);
+            // A switch writes a yarn.lock for Yarn 1, which an install doesn't.
+            if *lockfile != "yarn.lock" {
+                let first = first_install(to, links).read(lockfile);
+                assert_eq!(
+                    without_urls(switched),
+                    without_urls(first),
+                    "{from} to {to}"
+                );
+            }
+            for folder in ["", "inside", "packages/member", "packages/member/own"] {
+                let _ = std::fs::remove_dir_all(app.dir.join(folder).join("node_modules"));
+            }
+            app.nub(&["install", "--frozen-lockfile"]);
+            assert_eq!(app.load("inside"), "leaf 1,leaf 1", "{from} to {to}");
+            if links {
+                assert_eq!(app.load("peered"), "leaf 2", "{from} to {to}");
+            }
+            let member = Project {
+                dir: app.dir.join("packages/member"),
+                home: app.home.clone(),
+            };
+            assert_eq!(member.load("own"), "leaf 1", "{from} to {to}");
+        }
+    }
+
+    let app = first_install("bun@1.5.0", true);
+    let before = app.read("package.json");
+    let refused = app.nub_fails(&["pm", "use", "npm@11.21.3"]);
+    let named = "package.json: dependencies.linked (link:./linked)";
+    assert!(refused.contains(named), "{refused}");
+    assert_eq!(app.read("package.json"), before);
+}
+
+/// bun.lock has a path where package-lock.json has the version of a workspace's project,
+/// and no peers of it.
+#[test]
+fn a_switch_from_bun_to_npm_records_what_each_project_is() {
+    let registry = Registry::start(&[
+        Package {
+            spec: "leaf@2.0.0",
+            ..Default::default()
+        },
+        Package {
+            spec: "npm@11.21.3",
+            runs: true,
+            ..Default::default()
+        },
+    ]);
+    let peers = json!({
+        "peerDependencies": { "leaf": "2", "other": "1" },
+        "peerDependenciesMeta": { "other": { "optional": true } },
+    });
+    let mut member = peers.clone();
+    member["version"] = "3.0.0".into();
+    let root = registry.workspace("bun@1.5.0", &peers, &[("member", member.clone())]);
+    root.nub(&["install"]);
+    root.nub(&["pm", "use", "npm@11.21.3"]);
+    let lockfile: Value = serde_json::from_str(&root.read("package-lock.json")).unwrap();
+    for (path, own) in [("", &peers), ("packages/member", &member)] {
+        let recorded = &lockfile["packages"][path];
+        for (field, value) in own.as_object().unwrap() {
+            assert_eq!(&recorded[field], value, "{recorded}");
+        }
+    }
+}
+
 /// What the Yarn 1 fill resolves was never locked, so it is vetted as a fresh
 /// resolve's picks are, before anything is fetched: here, by the security
 /// scanner.
@@ -5868,6 +6043,22 @@ fn a_switch_takes_the_lockfile_of_every_project_along() {
             "pnpm-workspace.yaml",
             "packages: [a, b]\nsharedWorkspaceLockfile: false\n",
         );
+        // One that fails at `b`, when the root and `a` have their new lockfile, puts
+        // those of both back.
+        let files = || {
+            projects.each_ref().map(|(_, _, project)| {
+                let new = project.dir.join("nub.lock").is_file();
+                let old = ["package.json", "pnpm-lock.yaml"].map(|file| project.read(file));
+                (new, old)
+            })
+        };
+        let before = files();
+        project("b").write("nub.lock/in-the-way", "");
+        let failed = root.nub_fails(&["pm", "use", "nub"]);
+        assert!(failed.contains("renaming "), "{failed}");
+        assert_eq!(files(), before);
+        std::fs::remove_dir_all(root.dir.join("b/nub.lock")).unwrap();
+
         root.nub(&["pm", "use", target]);
         if target.starts_with("npm") {
             let lockfile = std::fs::read(root.dir.join("package-lock.json")).unwrap();

@@ -1327,6 +1327,78 @@ fn test_write_preserves_workspace_to_workspace_dep_edge() {
     );
 }
 
+/// What bun 1.5.0 wrote for the folders it links: one in the project, one outside, one that
+/// `bun link` registered under a name, and the workspace's root, on which a member depends.
+#[test]
+fn linked_folders_are_written_as_bun_writes_them() {
+    let original = r#"{
+  "lockfileVersion": 1,
+  "configVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "app",
+      "dependencies": {
+        "local": "link:./local",
+        "registered": "link:registered",
+      },
+    },
+    "packages/m": {
+      "name": "m",
+      "version": "1.0.0",
+      "dependencies": {
+        "app": "workspace:*",
+        "shared": "link:../../../shared",
+      },
+    },
+  },
+  "packages": {
+    "app": ["app@root:", { "bin": { "app": "a.js" } }],
+
+    "local": ["local@link:./local", {}],
+
+    "m": ["m@workspace:packages/m"],
+
+    "registered": ["registered@link:registered", {}],
+
+    "shared": ["shared@link:../shared", {}],
+  }
+}
+"#;
+    let project = tempfile::tempdir().unwrap();
+    let recorded: serde_json::Value = serde_json::from_str(&strip_jsonc(original)).unwrap();
+    for (path, manifest) in recorded["workspaces"].as_object().unwrap() {
+        let dir = project.path().join(path);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut manifest = manifest.clone();
+        if path.is_empty() {
+            manifest["bin"] = serde_json::json!({ "app": "a.js" });
+        }
+        std::fs::write(dir.join("package.json"), manifest.to_string()).unwrap();
+    }
+    let lock_path = project.path().join("bun.lock");
+    std::fs::write(&lock_path, original).unwrap();
+    let mut graph = parse(&lock_path).unwrap();
+    assert_writes_back(project.path(), &graph, original);
+
+    // A fresh resolve keys a link by its path, and leaves the root without a package.
+    for deps in graph.importers.values_mut() {
+        for dep in deps {
+            let mut package = graph.packages.remove(&dep.dep_path).unwrap();
+            let link = package.local_source.clone().unwrap();
+            dep.dep_path = match dep.name.as_str() {
+                "app" => "app@1.0.0".to_string(),
+                name => link.dep_path(name),
+            };
+            if dep.name != "app" {
+                package.version = "1.0.0".to_string();
+                package.dep_path = dep.dep_path.clone();
+                graph.packages.insert(dep.dep_path.clone(), package);
+            }
+        }
+    }
+    assert_writes_back(project.path(), &graph, original);
+}
+
 /// Parse → write → parse round-trip preserves a workspace entry
 /// in `packages:`. Bun emits `[ident]` (and optionally `[ident,
 /// { meta }]` when the workspace declares deps); both shapes must

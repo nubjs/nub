@@ -1,4 +1,4 @@
-use super::projects::{self, Projects};
+use super::projects::{self, Projects, ROOT};
 use crate::{DepType, Error, GitSource, LocalSource, LockedPackage, LockfileGraph};
 use aube_util::overrides::{OverrideMap, RangeMatching, Segment, bun_selector, target_name};
 use aube_util::path::normalize_dep_path;
@@ -41,11 +41,16 @@ pub(crate) fn render(
     graph: &LockfileGraph,
     manifest: &aube_manifest::PackageJson,
 ) -> Result<String, Error> {
-    // Canonicalize to one entry per (name, version). Skip links: a
+    let project_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let workspace_manifests = projects::read_manifests(graph, project_dir);
+    // Canonicalize to one entry per (name, version). Skip links to projects: a
     // project's place in the tree is a node of its own, below.
     let mut canonical: BTreeMap<String, &LockedPackage> = BTreeMap::new();
     for pkg in graph.packages.values() {
-        if matches!(pkg.local_source, Some(LocalSource::Link(_))) {
+        if let Some(link @ LocalSource::Link(_)) = &pkg.local_source {
+            if !workspace_manifests.contains_key(&normalize_dep_path(&link.path_posix())) {
+                canonical.insert(crate::npm::canonical_key_from_dep_path(&pkg.dep_path), pkg);
+            }
             continue;
         }
         canonical.entry(pkg.spec_key()).or_insert(pkg);
@@ -60,7 +65,7 @@ pub(crate) fn render(
             .entry(crate::npm::canonical_key_from_dep_path(&pkg.dep_path))
             .or_insert(pkg);
     }
-    // What an edge can lead to: a link has an entry too, written apart.
+    // What an edge can lead to, a project included.
     let mut entries = canonical.clone();
     for pkg in graph.packages.values() {
         if matches!(pkg.local_source, Some(LocalSource::Link(_))) {
@@ -69,8 +74,14 @@ pub(crate) fn render(
     }
     crate::npm::check_edges(path, graph, crate::LockfileKind::Bun, &entries)?;
 
-    let project_dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let workspace_manifests = projects::read_manifests(graph, project_dir);
+    let name = manifest.name.clone().unwrap_or_default();
+    let root = LockedPackage {
+        dep_path: format!("{name}@{ROOT}"),
+        local_source: Some(LocalSource::Link(".".into())),
+        name,
+        ..Default::default()
+    };
+    canonical.entry(root.dep_path.clone()).or_insert(&root);
     let (projects, all_roots) = Projects::new(graph, manifest, &workspace_manifests);
     for (key, project) in projects.nodes() {
         canonical.insert(key.clone(), project);
@@ -164,15 +175,24 @@ pub(crate) fn render(
         let Some(pkg) = canonical.get(canonical_key).copied() else {
             continue;
         };
-        if let Some(LocalSource::Link(_)) = pkg.local_source {
+        if let Some(link @ LocalSource::Link(_)) = &pkg.local_source {
             // A project's dependencies are under `workspaces`, and it has no
             // entry of its own where another package has its name.
-            if let Some(project) = projects.by_key(canonical_key)
-                && let Some(name) = project.name
-                && (segs.len() > 1 || !segs[0].starts_with("./"))
-            {
-                let ident = format!("{name}@workspace:{}", project.path);
-                package_entries.push((segs.clone(), json!([ident])));
+            if let Some(project) = projects.by_key(canonical_key) {
+                if let Some(name) = project.name
+                    && (segs.len() > 1 || !segs[0].starts_with("./"))
+                {
+                    let ident = format!("{name}@workspace:{}", project.path);
+                    package_entries.push((segs.clone(), json!([ident])));
+                }
+            } else {
+                // bun installs nothing for a folder it links, so the entry names none
+                // of its dependencies. The root's has its commands.
+                let tail = link_tail(graph, pkg, link);
+                let bin = manifest.extra.get("bin").filter(|_| tail == ROOT);
+                let meta = bin.map_or_else(|| json!({}), |bin| json!({ "bin": bin }));
+                let ident = format!("{}@{tail}", pkg.registry_name());
+                package_entries.push((segs.clone(), json!([ident, meta])));
             }
             continue;
         }
@@ -449,87 +469,6 @@ pub(crate) fn render(
         package_entries.push((segs.clone(), entry));
     }
 
-    // A link to a directory that is no project of the workspace, or to the
-    // root, lives as a `[name@workspace:path]` entry alongside the rest.
-    //
-    // Tuple shape: `[ident]` when the workspace declares no deps,
-    // `[ident, { meta }]` when it does. No empty-string slot, no
-    // integrity — bun's parser keys off element type, not position.
-    //
-    // Workspace deps may reference *other* workspace packages
-    // (`app` → `lib` via `workspace:*`).
-    let mut emitted_workspace_keys: BTreeSet<String> = BTreeSet::new();
-    for pkg in graph.packages.values() {
-        let Some(link @ LocalSource::Link(rel_path)) = pkg.local_source.as_ref() else {
-            continue;
-        };
-        if workspace_manifests.contains_key(&normalize_dep_path(&link.path_posix())) {
-            continue;
-        }
-        let key = pkg.alias_of.as_deref().unwrap_or(&pkg.name).to_string();
-        if !emitted_workspace_keys.insert(key.clone()) {
-            continue;
-        }
-        // Build the ident as `name@workspace:<spec>`. Prefer the
-        // original specifier captured on `version` (bun-roundtripped
-        // graphs carry `version = "workspace:packages/app"`), and
-        // fall back to the `LocalSource::Link` path for graphs
-        // synthesized by aube's resolver where `version` is the
-        // workspace's real semver. The ident must always reflect
-        // the workspace specifier so bun's parser routes the entry
-        // into its workspace logic.
-        let ident_name = pkg.alias_of.as_deref().unwrap_or(&pkg.name);
-        let workspace_spec = if pkg.version.starts_with("workspace:") {
-            pkg.version
-                .strip_prefix("workspace:")
-                .unwrap_or("*")
-                .to_string()
-        } else {
-            let path_str = rel_path.to_string_lossy();
-            if path_str.is_empty() || path_str == "." {
-                "*".to_string()
-            } else {
-                path_str.into_owned()
-            }
-        };
-        let ident = format!("{ident_name}@workspace:{workspace_spec}");
-
-        let mut deps_obj = serde_json::Map::new();
-        let mut opt_deps_obj = serde_json::Map::new();
-        for (dep_name, dep_value) in &pkg.dependencies {
-            if crate::npm::canonical_child(&entries, dep_name, dep_value).is_none() {
-                continue;
-            }
-            let rendered = pkg
-                .declared_dependencies
-                .get(dep_name)
-                .cloned()
-                .unwrap_or_else(|| {
-                    crate::npm::dep_value_as_version(dep_name, dep_value).to_string()
-                });
-            if pkg.optional_dependencies.contains_key(dep_name) && !pkg.is_peer_edge(dep_name) {
-                opt_deps_obj.insert(dep_name.clone(), Value::String(rendered));
-            } else {
-                deps_obj.insert(dep_name.clone(), Value::String(rendered));
-            }
-        }
-        let entry = if deps_obj.is_empty() && opt_deps_obj.is_empty() {
-            Value::Array(vec![Value::String(ident)])
-        } else {
-            let mut meta = serde_json::Map::new();
-            if !deps_obj.is_empty() {
-                meta.insert("dependencies".to_string(), Value::Object(deps_obj));
-            }
-            if !opt_deps_obj.is_empty() {
-                meta.insert(
-                    "optionalDependencies".to_string(),
-                    Value::Object(opt_deps_obj),
-                );
-            }
-            Value::Array(vec![Value::String(ident), Value::Object(meta)])
-        };
-        package_entries.push((vec![key], entry));
-    }
     // bun writes a `node_modules` at a time: the root's, then those a level
     // down in the order of their paths, and so on.
     package_entries.sort_by_cached_key(|(segs, _)| {
@@ -1020,6 +959,25 @@ fn inline_json(value: &serde_json::Value, _base_indent: usize) -> String {
             format!("{{ {} }}", parts.join(", "))
         }
     }
+}
+
+/// The text after `name@` in the ident of a folder that is linked and no project of the
+/// workspace but, at most, its root. bun writes the path from the root, with a `./` that
+/// tells it from the name of a package that `bun link` registered.
+fn link_tail(graph: &LockfileGraph, pkg: &LockedPackage, link: &LocalSource) -> String {
+    let path = normalize_dep_path(&link.path_posix());
+    if path == "." {
+        return ROOT.to_string();
+    }
+    let registered = format!("link:{path}");
+    let mut linking = graph.importers.values().flatten();
+    let is_name = (!path.contains('/') || path.starts_with('@'))
+        && linking
+            .any(|dep| dep.dep_path == pkg.dep_path && dep.specifier.as_ref() == Some(&registered));
+    if is_name || path.starts_with("../") || path == ".." || Path::new(&path).is_absolute() {
+        return registered;
+    }
+    format!("link:./{path}")
 }
 
 /// The text after `name@` in a local package's ident: bun writes a directory from

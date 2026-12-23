@@ -85,7 +85,7 @@ pub fn npm_linked_directories(
 /// The path npm records for the `file:` directory `local` that the project at
 /// `importer_root` declares: relative to the project, even when the specifier
 /// is absolute. Discovery and the resolver both key a linked directory by it.
-pub(crate) fn linked_directory_path(
+pub fn linked_directory_path(
     local: &LocalSource,
     importer_root: &Path,
     project_root: &Path,

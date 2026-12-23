@@ -11052,9 +11052,10 @@ fn sha512_file_hex(path: &Path) -> Result<String> {
 /// lockfile that isn't the target's leaves a project neither can install, and a
 /// conversion that is refused fails again however often it is rerun.
 fn run_pm_use(name: &str, spec: &str, cwd: &Path) -> Result<i32> {
+    use crate::pm_engine::use_align::FilesBefore;
     let root = nub_core::pm::resolve::pin_target_dir(cwd);
-    let before = crate::pm_engine::use_align::FilesBefore::read(&root);
-    switch_pm(name, spec, cwd).or_else(|error| {
+    let mut before = FilesBefore::read(&root);
+    switch_pm(name, spec, cwd, &mut before).or_else(|error| {
         if before.put_back()? {
             eprintln!("nub: the switch to {name} failed, so the project is back as it was");
         }
@@ -11062,7 +11063,12 @@ fn run_pm_use(name: &str, spec: &str, cwd: &Path) -> Result<i32> {
     })
 }
 
-fn switch_pm(name: &str, spec: &str, cwd: &Path) -> Result<i32> {
+fn switch_pm(
+    name: &str,
+    spec: &str,
+    cwd: &Path,
+    before: &mut crate::pm_engine::use_align::FilesBefore,
+) -> Result<i32> {
     use crate::pm_engine::use_align::Alignment;
     use nub_core::pm::resolve;
 
@@ -11096,7 +11102,7 @@ fn switch_pm(name: &str, spec: &str, cwd: &Path) -> Result<i32> {
         // Only an explicit `nub@<version>` (a concrete pin) opts into the hard
         // `packageManager` field.
         let exact_pin = (spec != "latest").then_some(spec);
-        return crate::pm_engine::use_nub::run_use_nub(&root, exact_pin);
+        return crate::pm_engine::use_nub::run_use_nub(&root, exact_pin, before);
     }
 
     // Yarn 2+ (Berry) is a separate package from classic yarn: a spec naming a
@@ -11112,7 +11118,7 @@ fn switch_pm(name: &str, spec: &str, cwd: &Path) -> Result<i32> {
     // avoid. The brand preflight must be registered first: the plan reads the
     // workspace's config, whose names freeze on first read.
     crate::pm_engine::engine_brand_preflight();
-    let mut alignment = Alignment::plan(&root, name, berry)?;
+    let mut alignment = Alignment::plan(&root, name, berry, before)?;
     let from_bun = aube_util::engine_context().read_bun_config;
     let from_pnpm = aube_util::engine_context().read_branded_pnpm_config && name != "pnpm";
     let workspace = match from_pnpm {
@@ -11125,7 +11131,7 @@ fn switch_pm(name: &str, spec: &str, cwd: &Path) -> Result<i32> {
         // for Berry so its refusals still fire before anything is written.
         let is_berry = pm == Some(nub_core::pm::Pm::YarnBerry);
         if !berry && is_berry {
-            alignment = Alignment::plan(&root, name, true)?;
+            alignment = Alignment::plan(&root, name, true, before)?;
         }
         // One that keeps its own lockfile here installs as it did.
         if !is_berry && (workspace.is_some() || !alignment.keeps()) {

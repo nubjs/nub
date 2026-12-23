@@ -17,6 +17,7 @@ mod delta;
 mod dep_selection;
 mod fetch;
 mod finalize;
+mod folders;
 mod frozen;
 mod git_prepare;
 mod gvs;

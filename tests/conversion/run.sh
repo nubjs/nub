@@ -55,7 +55,7 @@ NUB="$(cd "$(dirname "$NUB")" && pwd)/$(basename "$NUB")"
 
 NUB_VERSION="$("$NUB" --version 2>/dev/null || echo '?')"
 
-ALL_FIXTURES=(simple peers aliases empty-root-importer workspace-versions project-lockfiles overrides)
+ALL_FIXTURES=(simple peers aliases empty-root-importer workspace-versions project-lockfiles overrides folders)
 FIXTURES=("$@")
 [ ${#FIXTURES[@]} -gt 0 ] || FIXTURES=("${ALL_FIXTURES[@]}")
 

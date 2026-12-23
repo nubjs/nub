@@ -53,26 +53,35 @@ const LOCKFILES: &[(&str, &str)] = &[
     ("package-lock.json", "npm"),
 ];
 
-/// What a switch can write at a project's root, as it was before. The declaration comes
-/// first there, because the lockfile is converted by the rules of the new package manager,
-/// so a conversion that fails has to take it back.
+/// What a switch can write, as it was before. The declaration comes first there, because
+/// the lockfile is converted by the rules of the new package manager, so a conversion that
+/// fails has to take it back.
 pub(crate) struct FilesBefore(Vec<(PathBuf, Option<Vec<u8>>)>);
 
 impl FilesBefore {
     pub(crate) fn read(root: &Path) -> Self {
-        let config = [
+        let mut before = Self(Vec::new());
+        for name in [
             "package.json",
             "pnpm-workspace.yaml",
             ".yarnrc.yml",
             ".npmrc",
-        ];
-        let lockfiles = LOCKFILES.iter().map(|&(name, _)| name);
-        let paths = config.into_iter().chain(lockfiles).map(|it| root.join(it));
-        Self(
-            paths
-                .map(|path| (path.clone(), std::fs::read(&path).ok()))
-                .collect(),
-        )
+        ] {
+            before.add(root.join(name));
+        }
+        before.add_lockfiles(root);
+        before
+    }
+
+    fn add_lockfiles(&mut self, dir: &Path) {
+        for (name, _) in LOCKFILES {
+            self.add(dir.join(name));
+        }
+    }
+
+    fn add(&mut self, path: PathBuf) {
+        let content = std::fs::read(&path).ok();
+        self.0.push((path, content));
     }
 
     /// Whether anything had changed.
@@ -260,9 +269,10 @@ fn plan_alignment(root: &Path, target: &str, berry: bool) -> Result<AlignPlan> {
 }
 
 /// The ranges in the project at `root` and in those it `listed` that `target`, npm or
-/// yarn v1, can't read: `workspace:*`, `catalog:` and `npm:^1.0.0`, each with its file
-/// and field. Neither fails on one it never looks at. For yarn v1 that is any peer; for
-/// npm, a root dependency that names a project, which it links whatever the range says.
+/// yarn v1, can't read: `workspace:*`, `catalog:` and `npm:^1.0.0`, and for npm `link:`,
+/// each with its file and field. Neither fails on one it never looks at. For yarn v1 that
+/// is any peer; for npm, a root dependency that names a project, which it links whatever
+/// the range says.
 fn unreadable_ranges(root: &Path, target: &str, listed: &[PathBuf]) -> Vec<String> {
     let members = listed.iter().filter(|dir| *dir != root);
     let projects: Vec<_> = std::iter::once(root)
@@ -294,7 +304,8 @@ fn unreadable_ranges(root: &Path, target: &str, listed: &[PathBuf]) -> Vec<Strin
                 };
                 let is_newer = range.starts_with("workspace:")
                     || aube_util::pkg::is_catalog_spec(range)
-                    || matches!(parse_npm_spec(range), Some(NpmSpec::Range(_)));
+                    || matches!(parse_npm_spec(range), Some(NpmSpec::Range(_)))
+                    || target == "npm" && range.starts_with("link:");
                 if is_newer && !unread {
                     found.push(format!("{file}: {field}.{name} ({range})"));
                 }
@@ -319,8 +330,14 @@ pub(crate) struct Alignment {
 
 impl Alignment {
     /// The engine's brand preflight must already have run: the lockfiles and the
-    /// workspace are read under the package manager the project has now.
-    pub(crate) fn plan(root: &Path, target: &str, berry: bool) -> Result<Self> {
+    /// workspace are read under the package manager the project has now. `before` gets
+    /// the lockfiles the projects have.
+    pub(crate) fn plan(
+        root: &Path,
+        target: &str,
+        berry: bool,
+        before: &mut FilesBefore,
+    ) -> Result<Self> {
         let plan = plan_alignment(root, target, berry)?;
         let mut alignment = Self {
             plan,
@@ -369,6 +386,7 @@ impl Alignment {
                     aube::commands::install::fold_project_lockfile(root, &dir, &mut graph)
                         .map_err(engine)?;
                 }
+                before.add_lockfiles(&dir);
                 alignment.projects.push((dir, plan));
             }
         }
@@ -597,13 +615,18 @@ pub(crate) fn refuse_unreadable_project(root: &Path, target: &str) -> Result<()>
             _ => Ok(()),
         };
     }
+    let links = if ranges.iter().any(|range| range.contains("(link:")) {
+        ", and `link:` with `file:`, which npm links too,"
+    } else {
+        ""
+    };
     let mut list = ranges[..ranges.len().min(SHOWN)].join("\n  ");
     if ranges.len() > SHOWN {
         list.push_str(&format!("\n  and {} more", ranges.len() - SHOWN));
     }
     bail!(
         "{manager} can't read these ranges:\n  {list}\n\
-         Replace them with version ranges before `nub pm use {target}`, or pick another \
+         Replace them with version ranges{links} before `nub pm use {target}`, or pick another \
          manager: nub pm use pnpm | bun | nub."
     )
 }
@@ -763,6 +786,10 @@ mod tests {
             std::fs::write(dir.join(name), content).unwrap();
         }
         dir
+    }
+
+    fn plan(dir: &Path, target: &str, berry: bool) -> Result<Alignment> {
+        Alignment::plan(dir, target, berry, &mut FilesBefore::read(dir))
     }
 
     #[test]
@@ -990,7 +1017,7 @@ mod tests {
         let files = [("package.json", manifest), ("pnpm-lock.yaml", lockfile)];
         let dir = root("same-overrides", &files);
         for target in ["nub", "pnpm"] {
-            let alignment = Alignment::plan(&dir, target, false).unwrap();
+            let alignment = plan(&dir, target, false).unwrap();
             alignment.apply(&dir, target).unwrap();
             let renamed = std::fs::read_to_string(dir.join(lockfile_name(target))).unwrap();
             assert_eq!(renamed, lockfile, "{target}");
@@ -1013,7 +1040,7 @@ mod tests {
             std::fs::write(dir.join(NUB_LOCKFILE), lockfile).unwrap();
         }
         let switch = |target: &str| {
-            let alignment = Alignment::plan(&dir, target, false).unwrap();
+            let alignment = plan(&dir, target, false).unwrap();
             alignment.apply(&dir, target).unwrap();
             [&dir, &project].map(|it| std::fs::read_to_string(it.join(lockfile_name(target))))
         };
@@ -1056,7 +1083,7 @@ mod tests {
         std::fs::write(dir.join("a/pnpm-lock.yaml"), links).unwrap();
         std::fs::write(dir.join("c/pnpm-lock.yaml"), own).unwrap();
         for (target, from) in [("nub", "pnpm-lock.yaml"), ("pnpm", NUB_LOCKFILE)] {
-            let alignment = Alignment::plan(&dir, target, false).unwrap();
+            let alignment = plan(&dir, target, false).unwrap();
             alignment.apply(&dir, target).unwrap();
             for project in [&dir, &dir.join("a")] {
                 assert!(project.join(lockfile_name(target)).is_file(), "{target}");
@@ -1076,7 +1103,7 @@ mod tests {
             r#"{{"name":"app","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{{"":{{"name":"app","version":"1.0.0",{deps}}},"node_modules/one":{{"version":"1.0.0","integrity":"{integrity}"}}}}}}"#
         );
         let switch = |dir: &Path, target: &str, berry: bool| {
-            let alignment = Alignment::plan(dir, target, berry).unwrap();
+            let alignment = plan(dir, target, berry).unwrap();
             alignment.apply(dir, target).unwrap();
             let read = |file: &str| std::fs::read_to_string(dir.join(file)).ok();
             ["pnpm-lock.yaml", "package-lock.json", "yarn.lock"].map(read)
@@ -1114,7 +1141,7 @@ mod tests {
         std::fs::create_dir(dir.join("a")).unwrap();
         std::fs::write(dir.join("a/package.json"), &manifest).unwrap();
         std::fs::write(dir.join("a/pnpm-lock.yaml"), own).unwrap();
-        let refused = Alignment::plan(&dir, "yarn", true).err().unwrap();
+        let refused = plan(&dir, "yarn", true).err().unwrap();
         let refused = format!("{refused:#}");
         assert!(refused.contains("in a: nub can't convert"), "{refused}");
         let [pnpm, npm, _] = switch(&dir, "npm", false);
@@ -1162,7 +1189,7 @@ mod tests {
                 ),
             ],
         );
-        let alignment = Alignment::plan(&dir, "pnpm", false).unwrap();
+        let alignment = plan(&dir, "pnpm", false).unwrap();
         alignment.apply(&dir, "pnpm").unwrap();
         assert!(!dir.join("package-lock.json").exists());
         let body = std::fs::read_to_string(dir.join("pnpm-lock.yaml")).unwrap();
@@ -1207,7 +1234,7 @@ mod tests {
                 ),
             ],
         );
-        let alignment = Alignment::plan(&dir, "pnpm", false).unwrap();
+        let alignment = plan(&dir, "pnpm", false).unwrap();
         alignment.apply(&dir, "pnpm").unwrap();
         let graph = aube_lockfile::pnpm::parse(&dir.join("pnpm-lock.yaml")).unwrap();
         let consumer = &graph.packages["consumer@1.0.0(provider@1.0.0)"];
@@ -1304,7 +1331,7 @@ mod tests {
         );
         let named = format!("https://git.example.com/mono.git#{commit}&path:/packages/ui`");
         for target in ["npm", "yarn", "bun"] {
-            let err = Alignment::plan(&dir, target, false)
+            let err = plan(&dir, target, false)
                 .err()
                 .expect("refused")
                 .to_string();
@@ -1314,7 +1341,7 @@ mod tests {
             );
         }
         for target in ["pnpm", "nub"] {
-            assert!(Alignment::plan(&dir, target, false).is_ok());
+            assert!(plan(&dir, target, false).is_ok());
         }
     }
 

@@ -41,7 +41,7 @@ pub use local_source::{
 };
 pub use locked_versions::{LockedCheck, LockedFindings, LockedVersion};
 pub use named_registry::{MisplacedPackage, misplaced_packages};
-pub use npm_links::{LinkedDirectories, npm_linked_directories};
+pub use npm_links::{LinkedDirectories, linked_directory_path, npm_linked_directories};
 pub use package_ext::is_deprecation_allowed;
 pub use peer_context::{
     AutoInstalledPeers, PeerContextOptions, UnmetPeer, apply_peer_contexts, detect_unmet_peers,
