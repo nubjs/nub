@@ -38,7 +38,7 @@ impl Fixture {
         command
             .args(args)
             .current_dir(self.root.join(dir))
-            .env_remove("CI")
+            .env("CI", "false")
             .env_remove("NODE_COMPAT")
             .env("HOME", home)
             .env("USERPROFILE", home)

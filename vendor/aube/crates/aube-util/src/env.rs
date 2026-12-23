@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use crate::engine_context::EngineContext;
 use crate::identity::embedder;
 
 /// Whether a *branded* settings env-var alias (the tool-prefixed form like
@@ -218,11 +219,101 @@ pub fn parse_primer_ttl(value: Option<&str>) -> Option<Option<std::time::Duratio
     Some(Some(Duration::from_secs(secs)))
 }
 
-/// Whether this runs in CI: `CI` is set, and to neither nothing nor `false`. The
-/// `ci-info` package has that rule, which npm, pnpm, and Yarn 4 ask.
+/// Whether this runs in CI. Where `CI` is set to anything, it decides that alone, and
+/// `false` says no. Otherwise a pnpm project goes by the variables its pnpm looks at. The
+/// `ci-info` package has these rules, which npm, pnpm, and Yarn 4 ask.
 pub fn is_ci() -> bool {
-    std::env::var_os("CI").is_some_and(|value| !value.is_empty() && value != "false")
+    let is_set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    match std::env::var_os("CI").filter(|value| !value.is_empty()) {
+        Some(value) => value != "false",
+        None => {
+            let engine = crate::engine_context();
+            engine.vendor_variables_mean_ci && ci_variables(&engine).any(is_set)
+        }
+    }
 }
+
+/// The variables besides `CI` that mean CI to the project's pnpm. Each release ships a
+/// `ci-info` with a list of its own. The lists only grew, but for two services that are
+/// gone. pnpm 12.0 to 12.6 had a shorter one, and 12.7 went back to these.
+fn ci_variables(engine: &EngineContext) -> impl Iterator<Item = &'static str> {
+    let has_4_4 = engine.pnpm_reaches((11, 0, 0));
+    let has_4_5 = engine.pnpm_has_change((28, 12), (20, 0));
+    let lists = [
+        Some(CI_VARIABLES),
+        has_4_4.then_some(CI_VARIABLES_SINCE_4_4),
+        has_4_5.then_some(CI_VARIABLES_SINCE_4_5),
+    ];
+    lists.into_iter().flatten().flatten().copied()
+}
+
+/// `ci-info` 3.9, in pnpm 9 and 10: what several services set, then a name for each
+/// service.
+const CI_VARIABLES: &[&str] = &[
+    "BUILD_ID",
+    "BUILD_NUMBER",
+    "CI_APP_ID",
+    "CI_BUILD_ID",
+    "CI_BUILD_NUMBER",
+    "CI_NAME",
+    "CONTINUOUS_INTEGRATION",
+    "RUN_ID",
+    "AC_APPCIRCLE",
+    "APPCENTER_BUILD_ID",
+    "APPVEYOR",
+    "bamboo_planKey",
+    "BITBUCKET_COMMIT",
+    "BITRISE_IO",
+    "BUDDY_WORKSPACE_ID",
+    "BUILDER_OUTPUT",
+    "BUILDKITE",
+    "CF_BUILD_ID",
+    "CI_XCODE_PROJECT",
+    "CIRCLECI",
+    "CIRRUS_CI",
+    "CM_BUILD_ID",
+    "CODEBUILD_BUILD_ARN",
+    "DRONE",
+    "DSARI",
+    "EAS_BUILD",
+    "GERRIT_PROJECT",
+    "GITHUB_ACTIONS",
+    "GITLAB_CI",
+    "GO_PIPELINE_LABEL",
+    "HARNESS_BUILD_ID",
+    "HUDSON_URL",
+    "LAYERCI",
+    "MAGNUM",
+    "NETLIFY",
+    "NEVERCODE",
+    "NOW_BUILDER",
+    "RELEASE_BUILD_ID",
+    "RENDER",
+    "SAILCI",
+    "SCREWDRIVER",
+    "SEMAPHORE",
+    "STRIDER",
+    "TEAMCITY_VERSION",
+    "TF_BUILD",
+    "TRAVIS",
+    "VERCEL",
+    "XCS",
+];
+
+/// Added up to `ci-info` 4.4, in pnpm 11.
+const CI_VARIABLES_SINCE_4_4: &[&str] = &[
+    "AGOLA_GIT_REF",
+    "ALPIC_HOST",
+    "CF_PAGES",
+    "EARTHLY_CI",
+    "GITEA_ACTIONS",
+    "PROW_JOB_ID",
+    "VELA",
+    "WORKERS_CI",
+];
+
+/// Added in `ci-info` 4.5, in pnpm 11.28.12 and 12.20.
+const CI_VARIABLES_SINCE_4_5: &[&str] = &["CAPAWESOME_CLOUD", "RWX"];
 
 /// The process environment as text pairs, leaving out any name or value that
 /// is not UTF-8. `std::env::vars` panics on such a pair, and a shell can hold
@@ -387,6 +478,30 @@ mod pnpm_config_dir_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pnpm_knows_the_ci_services_that_its_release_lists() {
+        for (declared, gitea, rwx) in [
+            (None, true, true),
+            (Some("9.15.9"), false, false),
+            (Some("10.34.10"), false, false),
+            (Some("^10.2.0"), false, false),
+            (Some("11.0.0"), true, false),
+            (Some("11.28.11"), true, false),
+            (Some("11.28.12"), true, true),
+            (Some("12.19.0"), true, false),
+            (Some("12.20.0"), true, true),
+        ] {
+            let engine = EngineContext {
+                declared_pnpm: declared.and_then(aube_semver::Range::parse),
+                ..EngineContext::default()
+            };
+            let known = |name| ci_variables(&engine).any(|listed| listed == name);
+            assert!(known("TF_BUILD") && known("BUILD_ID"), "{declared:?}");
+            assert_eq!(known("GITEA_ACTIONS"), gitea, "{declared:?}");
+            assert_eq!(known("RWX"), rwx, "{declared:?}");
+        }
+    }
 
     /// nub-core's `cache_dir()` and `runtime/cache-root.cjs` read the same list.
     #[test]

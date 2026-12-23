@@ -67,7 +67,7 @@ fn nub(dir: &Path, args: &[&str]) -> String {
         .env("XDG_DATA_HOME", home.join("xdg-data"))
         .env("XDG_CACHE_HOME", home.join("xdg-cache"))
         .env_remove("NODE_COMPAT")
-        .env_remove("CI")
+        .env("CI", "false")
         .output()
         .expect("failed to spawn nub");
     let output = format!(

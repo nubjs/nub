@@ -88,7 +88,7 @@ rm -f "$WORK/bun/nub.lock" "$WORK/bun/pnpm-lock.yaml" "$WORK/bun/pnpm-workspace.
 rm -f "$WORK/npm/nub.lock" "$WORK/npm/bun.lock" "$WORK/npm/bun.lockb" "$WORK/npm/pnpm-lock.yaml" "$WORK/npm/pnpm-workspace.yaml"
 
 echo "== warming each tool's store (untimed) =="
-( cd "$WORK/nub"  && env -u CI "$NUB" install --frozen-lockfile )
+( cd "$WORK/nub"  && env CI=false "$NUB" install --frozen-lockfile )
 ( cd "$WORK/bun"  && bun install --frozen-lockfile )
 ( cd "$WORK/pnpm" && pnpm install --frozen-lockfile --silent )
 ( cd "$WORK/npm"  && npm ci )
@@ -100,7 +100,7 @@ echo "== warm install: $FIXTURE =="
 # single `sh -c`, which -N execs directly (only the slowest tool pays that, so the
 # ratio is unaffected).
 hyperfine -N --warmup "$WARMUP" --runs "$RUNS" \
-  --command-name "nub install"  --prepare "rm -rf '$WORK/nub/node_modules'"  "env -u CI '$NUB' --cwd '$WORK/nub' install --frozen-lockfile -s" \
+  --command-name "nub install"  --prepare "rm -rf '$WORK/nub/node_modules'"  "env CI=false '$NUB' --cwd '$WORK/nub' install --frozen-lockfile -s" \
   --command-name "bun install"  --prepare "rm -rf '$WORK/bun/node_modules'"  "bun install --frozen-lockfile --cwd '$WORK/bun'" \
   --command-name "pnpm install" --prepare "rm -rf '$WORK/pnpm/node_modules'" "pnpm install --frozen-lockfile --dir '$WORK/pnpm' --silent" \
   --command-name "npm ci"       --prepare "rm -rf '$WORK/npm/node_modules'"  "sh -c \"cd '$WORK/npm' && npm ci --offline --ignore-scripts\""

@@ -367,11 +367,11 @@ pub(crate) const NUB: aube_util::Embedder = aube_util::Embedder {
         // install with no way to turn it off.
         ("useBetaCli", "nub has no beta-gated commands."),
         // `install::FrozenMode::default_for_env` asks `aube_util::env::is_ci()`,
-        // which reads the `CI` ENVIRONMENT VARIABLE. No reader consults the
+        // which reads the ENVIRONMENT. No reader consults the
         // config key, so an `.npmrc` `ci=` line has never decided anything.
         (
             "ci",
-            "nub detects CI from the `CI` environment variable, not from config. Set `CI=1`, \
+            "nub detects CI from the environment, not from config. Set `CI=1` or `CI=false`, \
              or pass `--frozen-lockfile` / `--no-frozen-lockfile` to pin the install mode.",
         ),
     ],

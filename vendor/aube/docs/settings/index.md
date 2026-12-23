@@ -3480,8 +3480,10 @@ Explicitly mark the environment as CI.
 - .npmrc keys: `ci`
 
 aube treats the environment as CI when the `CI` environment variable
-is set, unless it is empty or `false`. CI mode disables the global virtual
-store and flips the default install mode to `--frozen-lockfile`.
+is set, unless it is empty or `false`. A project that names pnpm also
+counts the variables that its pnpm takes for CI, such as `TF_BUILD` and
+`TEAMCITY_VERSION`, unless `CI` is `false`. CI mode disables the global
+virtual store and flips the default install mode to `--frozen-lockfile`.
 
 Examples:
 
