@@ -7,6 +7,8 @@ mod scratch;
 use std::path::PathBuf;
 
 const OFF: &str = "ignore-scripts=true\n";
+#[cfg(unix)]
+const PNPM_11: &str = r#"{"name":"other","packageManager":"pnpm@11.28.10"}"#;
 const ALL: [&str; 3] = ["preinstall", "build", "postinstall"];
 const NONE: [&str; 0] = [];
 
@@ -133,6 +135,65 @@ fn each_configured_source_turns_scripts_off_and_the_flag_outranks_them() {
     );
     let aube = [("AUBE_IGNORE_SCRIPTS", "true")];
     assert_eq!(ran(None, &[], &aube, &[]), ALL, "AUBE_IGNORE_SCRIPTS");
+}
+
+/// A stand-in for the pinned release sits where a provisioned one is kept and
+/// logs its arguments as [`Project`]'s scripts log their names, so what a run
+/// returns is the command line it was handed.
+#[cfg(unix)]
+#[test]
+fn a_pinned_release_that_reads_only_the_flag_is_handed_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let handed = |pin: &str, files: &[(&str, &str)], env: &[(&str, &str)], args: &[&str]| {
+        let manifest = format!(r#"{{"name":"other","packageManager":"nub@{pin}"}}"#);
+        let files = [&[("other/package.json", manifest.as_str())], files].concat();
+        let project = Project::new("pinned", Some(&format!("nub@{pin}")), &files);
+        let bin = format!("home/.cache/nub/self/{pin}/bin/nub");
+        project.write(&bin, "#!/bin/sh\nprintf '%s ' \"$@\" >> \"$RAN_LOG\"\n");
+        let executable = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(project.0.join(bin), executable).unwrap();
+        project.run(args, env).0.join(" ")
+    };
+    let user = [("home/.npmrc", OFF)];
+    let env = [("npm_config_ignore_scripts", "true")];
+
+    assert_eq!(handed("0.8.3", &[], &[], &["install"]), "install");
+    let install = "install --ignore-scripts";
+    assert_eq!(handed("0.8.3", &user, &[], &["install"]), install);
+    assert_eq!(handed("0.8.3", &[], &env, &["install"]), install);
+    // The settings are those of the project installed, wherever the line names
+    // it from, and the release applies the directory itself.
+    let other = [("other/.npmrc", OFF)];
+    let below = [("app/.npmrc", OFF), ("app/src/index.js", "")];
+    for (files, line) in [
+        (&other[..], ["--cwd", "../other", "install"]),
+        (&other[..], ["install", "--dir", "../other"]),
+        (&below[..], ["--cwd", "src", "install"]),
+    ] {
+        let expected = format!("{} --ignore-scripts", line.join(" "));
+        assert_eq!(handed("0.8.3", files, &[], &line), expected);
+    }
+    // A global command takes the user's settings, not the project's.
+    let global = ["update", "-g"];
+    let project = [("app/.npmrc", OFF)];
+    assert_eq!(handed("0.11.5", &project, &[], &global), "update -g");
+    let lifted = [user[0], ("app/.npmrc", "ignore-scripts=false\n")];
+    assert_eq!(
+        handed("0.11.5", &lifted, &[], &global),
+        "update -g --ignore-scripts"
+    );
+    // pnpm 11 reads no such key from `.npmrc`, which is its own project's rule.
+    let pnpm = [user[0], ("pnpm/package.json", PNPM_11)];
+    let line = ["update", "-g", "--dir", "../pnpm"];
+    assert_eq!(
+        handed("0.11.5", &pnpm, &[], &line),
+        "update -g --dir ../pnpm --ignore-scripts"
+    );
+    // The command line outranks the setting.
+    let lifted = ["install", "--ignore-scripts=false"];
+    assert_eq!(handed("0.8.3", &user, &[], &lifted), lifted.join(" "));
+    // This one reads the setting.
+    assert_eq!(handed("0.11.6", &user, &[], &["install"]), "install");
 }
 
 /// `LifecycleScripts` makes a new verb answer the question; this is the check

@@ -272,8 +272,15 @@ engine_globals!(
     HiddenAgeGateFlags,
     HiddenPlatformFlags
 );
-// Verbs that act on what is installed, always for the whole project, and `import`,
-// which locks the versions of another lockfile for every platform.
+// `import`: takes over the versions of another lockfile, for every platform, and
+// looks up those that lockfile lacks.
+engine_globals!(
+    ImportGlobals,
+    HiddenFilterFlags,
+    ResolveAgeFlags,
+    HiddenPlatformFlags
+);
+// Verbs that act on what is installed, always for the whole project.
 engine_globals!(
     LocalGlobals,
     HiddenFilterFlags,
@@ -342,7 +349,7 @@ install_cli! {
 }
 install_cli! {
     /// Convert another package manager's lockfile to `pnpm-lock.yaml`.
-    ImportCli, "nub import", aube::commands::import::ImportArgs, LocalGlobals
+    ImportCli, "nub import", aube::commands::import::ImportArgs, ImportGlobals
 }
 install_cli! {
     /// Remove duplicate package versions from the lockfile.
