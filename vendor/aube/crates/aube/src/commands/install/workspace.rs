@@ -312,6 +312,7 @@ pub(crate) fn project_lockfile_graph(
     workspace_manifests: &[(String, aube_manifest::PackageJson)],
 ) -> Option<aube_lockfile::LockfileGraph> {
     let mut subset = graph.subset_to_importer(importer_path, |_| true)?;
+    keep_own_catalog_entries(&mut subset);
     let projects = workspace_manifests
         .iter()
         .filter_map(|(path, manifest)| {
@@ -325,6 +326,35 @@ pub(crate) fn project_lockfile_graph(
         subset.rebase_local_paths(|path| root_to_member(workspace_root, importer_path, path));
     }
     Some(subset)
+}
+
+/// Leave the one project in `graph` the catalog entries it uses, as pnpm records them,
+/// each with the version it locked. The projects can have locked different ones, and a
+/// graph of several has one per entry.
+fn keep_own_catalog_entries(graph: &mut aube_lockfile::LockfileGraph) {
+    let entries = std::mem::take(&mut graph.catalogs);
+    for dep in graph.importers.values().flatten() {
+        let specifier = dep.specifier.as_deref().unwrap_or_default();
+        let Some(catalog) = specifier.strip_prefix("catalog:") else {
+            continue;
+        };
+        let catalog = if catalog.is_empty() {
+            "default"
+        } else {
+            catalog
+        };
+        let Some(entry) = entries.get(catalog).and_then(|it| it.get(&dep.name)) else {
+            continue;
+        };
+        let mut entry = entry.clone();
+        if let Some(pkg) = graph.packages.get(&dep.dep_path)
+            && pkg.local_source.is_none()
+        {
+            entry.version.clone_from(&pkg.version);
+        }
+        let own = graph.catalogs.entry(catalog.to_string()).or_default();
+        own.insert(dep.name.clone(), entry);
+    }
 }
 
 /// Record each dependency on another workspace project as `link:` to its folder.

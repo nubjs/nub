@@ -4481,6 +4481,107 @@ fn a_project_with_its_own_lockfile_finds_peers_in_it_alone() {
     }
 }
 
+/// Each project's lockfile records the catalog entries that the project uses, at the
+/// version it locks, and no command for one project changes those of another.
+#[test]
+fn a_projects_lockfile_records_its_own_catalog_entries() {
+    let packages = ["dep@1.0.0", "dep@1.1.0", "only-b@1.0.0", "other@1.0.0"];
+    let registry = Registry::start(&packages.map(|spec| Package {
+        spec,
+        ..Default::default()
+    }));
+    for (manager, file) in [(Some("pnpm@11.0.0"), "pnpm-lock.yaml"), (None, "nub.lock")] {
+        let project = registry.project();
+        let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+        let settings = "sharedWorkspaceLockfile=false\n";
+        project.write(".npmrc", &format!("{npmrc}{settings}"));
+        let catalog = |range: &str| {
+            let mut root = json!({ "name": "root", "version": "1.0.0" });
+            if let Some(manager) = manager {
+                root["packageManager"] = json!(manager);
+                let catalog = format!("catalog:\n  dep: {range}\n  only-b: 1.0.0\n");
+                let settings = "packages: [packages/*]\nsharedWorkspaceLockfile: false\n";
+                project.write("pnpm-workspace.yaml", &format!("{settings}{catalog}"));
+            } else {
+                root["workspaces"] = json!({ "packages": ["packages/*"],
+                    "catalog": { "dep": range, "only-b": "1.0.0" } });
+            }
+            project.write("package.json", &root.to_string());
+        };
+        let member = |name: &str| Project {
+            dir: project.dir.join("packages").join(name),
+            home: project.home.clone(),
+        };
+        for (name, deps) in [
+            ("a", json!({ "dep": "catalog:" })),
+            ("b", json!({ "dep": "catalog:", "only-b": "catalog:" })),
+        ] {
+            std::fs::create_dir_all(member(name).dir).unwrap();
+            let manifest = json!({ "name": name, "version": "1.0.0", "dependencies": deps });
+            member(name).write("package.json", &manifest.to_string());
+        }
+        let path = |name: &str| member(name).dir.join(file);
+        let locked = |name: &str| std::fs::read_to_string(path(name)).unwrap();
+        // Each as its project would have it from a time when that was the newest version.
+        let written = [("a", "1.0.0"), ("b", "1.1.0")].map(|(name, version)| {
+            catalog(version);
+            for name in ["a", "b"] {
+                let _ = std::fs::remove_file(path(name));
+            }
+            project.nub(&["install", "--lockfile-only"]);
+            locked(name).replace(&format!("specifier: {version}"), "specifier: ^1.0.0")
+        });
+        catalog("^1.0.0");
+        for (name, text) in ["a", "b"].iter().zip(&written) {
+            std::fs::write(path(name), text).unwrap();
+        }
+
+        let entry = |name: &str, range: &str, version: &str| {
+            format!("    {name}:\n      specifier: {range}\n      version: {version}\n")
+        };
+        let dep = ["1.0.0", "1.1.0"].map(|version| entry("dep", "^1.0.0", version));
+        let only_b = entry("only-b", "1.0.0", "1.0.0");
+        let own = [dep[0].clone(), format!("{}{only_b}", dep[1])];
+        let assert_own = |after: &str| {
+            for (name, own) in ["a", "b"].iter().zip(&own) {
+                let block = format!("\ncatalogs:\n  default:\n{own}\nimporters:\n");
+                let lockfile = locked(name);
+                assert!(
+                    lockfile.contains(&block),
+                    "{name} after {after}:\n{lockfile}"
+                );
+            }
+            let root = std::fs::read_to_string(project.dir.join(file)).unwrap();
+            assert!(!root.contains("catalogs:"), "root after {after}:\n{root}");
+        };
+        assert_own("the installs");
+
+        // An earlier version wrote the entries of every project. That alone is no reason
+        // to write the lockfile again.
+        let older = written[0].replace(&dep[0], &format!("{}{only_b}", dep[0]));
+        assert_ne!(older, written[0]);
+        std::fs::write(path("a"), &older).unwrap();
+        project.nub(&["install", "--frozen-lockfile"]);
+        project.nub_shared_store(&["install"]);
+        for dir in [".", "packages/a", "packages/b"] {
+            let _ = std::fs::remove_dir_all(project.dir.join(dir).join("node_modules"));
+        }
+        project.nub_shared_store(&["install"]);
+        assert_eq!(
+            locked("a"),
+            older,
+            "{file}: an install with nothing to change"
+        );
+
+        for (name, other) in [("a", "b"), ("b", "a")] {
+            let before = locked(other);
+            member(name).nub(&["add", "other"]);
+            assert_eq!(locked(other), before, "{other} after an add in {name}");
+            assert_own("an add");
+        }
+    }
+}
+
 /// `nub audit --fix=update` changes the lockfile that every project shares for the
 /// project it runs in, and keeps the others.
 #[test]
