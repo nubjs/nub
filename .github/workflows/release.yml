@@ -899,6 +899,10 @@ jobs:
           PKG="npm/nub-$MATRIX_PLATFORM"
           EXE=""; [[ "$MATRIX_PLATFORM" == win32-* ]] && EXE=".exe"
           mkdir -p "$PKG/bin"
+          # For the release archives. Not at their top: the installers unpack into
+          # NUB_INSTALL_DIR, and a shared one can have a LICENSE of its own there.
+          mkdir -p "$PKG/share/licenses/nub"
+          cp LICENSE npm/nub/THIRD_PARTY_NOTICES.md "$PKG/share/licenses/nub/"
           if [[ "$MATRIX_PLATFORM" == win32-* ]]; then
             cp "target/$MATRIX_TARGET/release/nub.exe" "$PKG/bin/nub.exe"
             # Bundle the arch-appropriate busybox-w32 POSIX-sh sidecar next to
@@ -1900,7 +1904,8 @@ jobs:
 
       - name: Package release archives (single binary)
         run: |
-          # Per-platform archives containing bin/ plus a VESTIGIAL EMPTY runtime/.
+          # Per-platform archives containing bin/, the license files in
+          # share/licenses/nub/, and a VESTIGIAL EMPTY runtime/.
           # nub is a single self-contained binary that embeds its runtime and
           # JIT-extracts it on first run, so the new binary needs no runtime/ sidecar.
           # The empty runtime/ exists SOLELY for transitional back-compat with the
@@ -1951,11 +1956,12 @@ jobs:
             find "$PKG/bin" -type d -exec chmod 755 {} +
             find "$PKG/bin" -type f -exec chmod 755 {} +
             chmod 755 "$PKG/runtime"
-            find "$PKG/runtime" -type f -exec chmod 644 {} +
-            find "$PKG/bin" "$PKG/runtime" -exec touch -h -d "@$ARCHIVE_MTIME" {} +
+            find "$PKG/share" -type d -exec chmod 755 {} +
+            find "$PKG/runtime" "$PKG/share" -type f -exec chmod 644 {} +
+            find "$PKG/bin" "$PKG/runtime" "$PKG/share" -exec touch -h -d "@$ARCHIVE_MTIME" {} +
             if [[ "$platform" == win32-* ]]; then
               archive="nub-$platform.zip"
-              (cd "$PKG" && LC_ALL=C find bin runtime -print | LC_ALL=C sort | TZ=UTC zip -X -q "$GITHUB_WORKSPACE/release-archives/$archive" -@)
+              (cd "$PKG" && LC_ALL=C find bin runtime share -print | LC_ALL=C sort | TZ=UTC zip -X -q "$GITHUB_WORKSPACE/release-archives/$archive" -@)
             else
               # Re-apply +x BEFORE tarring: the build job's chmod (assemble step)
               # does NOT survive the upload-artifact → download-artifact round-trip
@@ -1966,18 +1972,20 @@ jobs:
               # ("command not found" after upgrade). Ship 0755 in the archive so both
               # the curl|sh installer and `nub upgrade` get an executable binary.
               archive="nub-$platform.tar.gz"
-              (cd "$PKG" && tar --sort=name --mtime="@$ARCHIVE_MTIME" --owner=0 --group=0 --numeric-owner --mode='u+rwX,go+rX,go-w' -cf - bin runtime | gzip -n > "$GITHUB_WORKSPACE/release-archives/$archive")
+              (cd "$PKG" && tar --sort=name --mtime="@$ARCHIVE_MTIME" --owner=0 --group=0 --numeric-owner --mode='u+rwX,go+rX,go-w' -cf - bin runtime share | gzip -n > "$GITHUB_WORKSPACE/release-archives/$archive")
             fi
             (cd release-archives && sha256sum "$archive" > "$archive.sha256")
             # Prove the aliases are in the archive as shipped — a symlink entry on
             # Unix, a file on Windows. A channel that takes them from the archive
-            # would otherwise lose both names on the next release, silently.
+            # would otherwise lose both names on the next release, silently. No
+            # `grep -q`: it closes the pipe at the match, and pipefail then reports
+            # the lister's broken pipe as a missing alias.
             for alias in nubx nubr; do
               if [[ "$platform" == win32-* ]]; then
-                unzip -l "release-archives/$archive" | grep -qE " bin/$alias\.exe$" \
+                unzip -l "release-archives/$archive" | grep -E " bin/$alias\.exe$" > /dev/null \
                   || { echo "::error::$archive lacks bin/$alias.exe"; exit 1; }
               else
-                tar -tzvf "release-archives/$archive" | grep -qE " bin/$alias -> nub$" \
+                tar -tzvf "release-archives/$archive" | grep -E " bin/$alias -> nub$" > /dev/null \
                   || { echo "::error::$archive lacks the bin/$alias -> nub symlink"; exit 1; }
               fi
             done

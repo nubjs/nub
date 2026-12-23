@@ -9104,6 +9104,7 @@ fn perform_selfowned_upgrade(install_dir: &Path, version_spec: &str) -> Result<(
     #[cfg(not(windows))]
     swap_bin_files(install_dir, &new_bin)?;
     remove_stale_runtime(install_dir);
+    refresh_licenses(install_dir, &staged_root);
 
     // The release tarball ships one binary, `bin/nub`, plus `bin/nubx` and
     // `bin/nubr` as symlinks to it. The binary arrives at mode 0644 — the
@@ -9306,6 +9307,20 @@ fn swap_bin_files_windows(install_dir: &Path, staged_bin: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Install the archive's license files, which describe the binary they came with.
+/// Best-effort, and an older archive has none.
+fn refresh_licenses(install_dir: &Path, staged_root: &Path) {
+    let licenses = Path::new("share/licenses/nub");
+    let Ok(entries) = std::fs::read_dir(staged_root.join(licenses)) else {
+        return;
+    };
+    let dest = install_dir.join(licenses);
+    let _ = std::fs::create_dir_all(&dest);
+    for entry in entries.flatten() {
+        let _ = std::fs::rename(entry.path(), dest.join(entry.file_name()));
+    }
 }
 
 /// Remove the runtime/ of a pre-single-binary install. Those exist only in the
@@ -13980,6 +13995,9 @@ mod tests {
         let build = fixture.path().join("build");
         std::fs::create_dir_all(build.join("bin")).unwrap();
         std::fs::write(build.join("bin").join("nub"), NEW_NUB_BYTES).unwrap();
+        let licenses = Path::new("share/licenses/nub");
+        std::fs::create_dir_all(build.join(licenses)).unwrap();
+        std::fs::write(build.join(licenses).join("LICENSE"), "new").unwrap();
 
         // Lay the asset down at GitHub's release-asset path shape so the seam's
         // `<base>/v<version>/nub-<target>.tar.gz` resolves: download_base/v9.9.9/.
@@ -13995,7 +14013,7 @@ mod tests {
             .arg(&archive)
             .arg("-C")
             .arg(&build)
-            .args(["bin"])
+            .args(["bin", "share"])
             .status()
             .expect("tar the fixture archive");
         assert!(tar_ok.success(), "fixture archive must tar cleanly");
@@ -14040,6 +14058,8 @@ mod tests {
         std::fs::write(old_bin.join("nub"), b"#!/bin/sh\necho OLD\n").unwrap();
         // `NUB_INSTALL_DIR=~/.local` shares its bin/ with other programs.
         std::fs::write(old_bin.join("other-program"), "not nub's").unwrap();
+        std::fs::create_dir_all(install.join(licenses)).unwrap();
+        std::fs::write(install.join(licenses).join("LICENSE"), "old").unwrap();
         std::fs::create_dir_all(install.join("runtime")).unwrap();
         std::fs::write(install.join("runtime").join("VERSION"), "0.0.1").unwrap();
 
@@ -14094,6 +14114,11 @@ mod tests {
             std::fs::metadata(&live_nub).unwrap().permissions().mode() & 0o111,
             0,
             "upgraded bin/nub must be executable (the 0644-from-CI bug fix)"
+        );
+        assert_eq!(
+            std::fs::read_to_string(install.join(licenses).join("LICENSE")).unwrap(),
+            "new",
+            "the license files of the new release replace the old ones"
         );
         assert!(
             install.join("bin").join("other-program").is_file(),
