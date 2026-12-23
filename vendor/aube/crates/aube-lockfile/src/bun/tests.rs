@@ -3512,27 +3512,41 @@ fn optional_dependency_that_is_also_a_peer_survives_a_pnpm_round_trip() {
 
 /// bun writes no edge for a peer; the reader rebuilds a required one by
 /// the nesting walk node resolution would take from the package's
-/// position, so a provider nothing depends on survives pruning. Optional
-/// peers are left to peer resolution.
+/// position, so a provider nothing depends on survives pruning. So does an
+/// optional peer nothing else leads to, which bun installed for the package;
+/// others are left to peer resolution.
 #[test]
-fn parse_rebuilds_required_peer_edges_from_placement() {
+fn parse_rebuilds_peer_edges_from_placement() {
     let dir = tempfile::tempdir().unwrap();
     let lock = dir.path().join("bun.lock");
     let content = r#"{
   "lockfileVersion": 1,
+  "configVersion": 1,
   "workspaces": {
     "": {
-      "dependencies": { "parent": "1.0.0" }
-    }
+      "name": "root",
+      "dependencies": { "maybe": "1.0.0", "parent": "1.0.0" },
+    },
   },
   "packages": {
+    "kept": ["kept@1.0.0", "", { "dependencies": { "below": "1.0.0" } }, "SRI_K"],
+
+    "below": ["below@1.0.0", "", {}, "SRI_L"],
+
     "maybe": ["maybe@1.0.0", "", {}, "SRI_M"],
+
     "parent": ["parent@1.0.0", "", { "dependencies": { "consumer": "1.0.0" } }, "SRI_P"],
+
     "provider": ["provider@1.0.0", "", {}, "SRI_A"],
-    "parent/consumer": ["consumer@1.0.0", "", { "peerDependencies": { "maybe": "^1.0.0", "provider": "^2.0.0" }, "optionalPeers": ["maybe"] }, "SRI_C"],
-    "parent/provider": ["provider@2.0.0", "", {}, "SRI_B"]
+
+    "parent/consumer": ["consumer@1.0.0", "", { "peerDependencies": { "kept": "*", "maybe": "^1.0.0", "provider": "^2.0.0" }, "optionalPeers": ["kept", "maybe"] }, "SRI_C"],
+
+    "parent/provider": ["provider@2.0.0", "", {}, "SRI_B"],
   }
-}"#
+}
+"#
+    .replace("SRI_K", &fake_sri('k'))
+    .replace("SRI_L", &fake_sri('l'))
     .replace("SRI_M", &fake_sri('m'))
     .replace("SRI_P", &fake_sri('p'))
     .replace("SRI_A", &fake_sri('a'))
@@ -3540,10 +3554,26 @@ fn parse_rebuilds_required_peer_edges_from_placement() {
     .replace("SRI_B", &fake_sri('b'));
     std::fs::write(&lock, content).unwrap();
 
-    let consumer = &parse(&lock).unwrap().packages["consumer@1.0.0"];
+    let graph = parse(&lock).unwrap();
     assert_eq!(
-        consumer.dependencies,
-        BTreeMap::from([("provider".to_string(), "2.0.0".to_string())]),
-        "a required peer binds to the nearest placed provider; an optional one is not rebuilt"
+        graph.packages["consumer@1.0.0"].dependencies,
+        BTreeMap::from([
+            ("kept".to_string(), "1.0.0".to_string()),
+            ("provider".to_string(), "2.0.0".to_string()),
+        ]),
+        "a required peer binds to the nearest provider, an optional one if it is lost otherwise"
     );
+    let manifest: aube_manifest::PackageJson = serde_json::from_str(
+        r#"{ "name": "root", "dependencies": { "maybe": "1.0.0", "parent": "1.0.0" } }"#,
+    )
+    .unwrap();
+    write(&lock, &graph, &manifest).unwrap();
+    let written = std::fs::read_to_string(&lock).unwrap();
+    for entry in [
+        r#""kept": ["kept@1.0.0", "", { "dependencies": { "below": "1.0.0" } }"#,
+        r#""below": ["below@1.0.0""#,
+        r#""peerDependencies": { "kept": "*", "maybe": "^1.0.0", "provider": "^2.0.0" }, "optionalPeers": ["kept", "maybe"] }"#,
+    ] {
+        assert!(written.contains(entry), "{entry} in\n{written}");
+    }
 }

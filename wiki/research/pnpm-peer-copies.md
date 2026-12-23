@@ -109,8 +109,10 @@ A lockfile that npm, Bun or Yarn wrote says where its packages go, so none of pn
 | Lockfile | A required peer | An optional peer |
 | --- | --- | --- |
 | npm | The copy the package sees from where it is placed | The same |
-| Bun | The copy the package sees | Nothing |
+| Bun | The copy the package sees | The same, for a copy nothing else in the lockfile leads to |
 | Yarn 1, Yarn 2 and later | Nothing | Nothing |
+
+Bun before 1.4 kept an optional peer when the dependency that brought it went away, for as long as a package could use it. Bun 1.4 and 1.5 drop it at that moment, but keep such an entry where a lockfile already has one. Of 944 `bun.lock` files in public repositories, 75 do, `jiti` and `rollup` most often. Without an edge an install leaves such a package out, and the next write drops its entry.
 
 The tools disagree most when the root has a version out of range. With `react` 17 in the root and a member whose package peers on `react` 18, where the graph also holds 18, that package loads:
 
@@ -145,3 +147,4 @@ Revision history.
 - 2026-12-22 — Added what a resolve from an existing lockfile does with the peers it records, the rules by package manager, and what npm, Bun and Yarn load.
 - 2026-12-22 — Added what happens to a name that is a package's own dependency and its peer.
 - 2026-12-22 — Added injected projects, and links to the directory a project is published from.
+- 2026-12-22 — Added the optional peers that only a `bun.lock` leads to.
