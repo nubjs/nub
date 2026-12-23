@@ -1497,10 +1497,14 @@ pub async fn backfill_imported_graph(
 ) -> miette::Result<()> {
     let manifest = aube_manifest::PackageJson::from_path(&project_dir.join("package.json"))
         .into_diagnostic()?;
+    if kind != LockfileKind::Yarn
+        && let DriftStatus::Stale { reason } = graph.check_required_entries(kind)
+    {
+        return Err(miette!("{} is broken: {reason}", kind.filename()));
+    }
+    super::folders::resolve_folders(graph, target, project_dir, &manifest).await?;
     let holes = if kind == LockfileKind::Yarn {
         graph.edges_without_entry()
-    } else if let DriftStatus::Stale { reason } = graph.check_required_entries(kind) {
-        return Err(miette!("{} is broken: {reason}", kind.filename()));
     } else {
         graph.required_edges_without_entry(target, |_, _| true)
     };

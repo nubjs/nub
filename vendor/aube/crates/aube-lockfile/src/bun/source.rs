@@ -55,6 +55,10 @@ pub(super) fn classify_bun_ident(
     let name = alias_name.to_string();
 
     // Non-registry tails.
+    if raw_version == super::projects::ROOT {
+        let root = Some(LocalSource::Link(".".into()));
+        return Ok((name, raw_version.to_string(), root, alias_of));
+    }
     if raw_version.starts_with("workspace:") {
         let rel = raw_version.strip_prefix("workspace:").unwrap_or("");
         // `workspace:*` / `workspace:^` / `workspace:~` are version-

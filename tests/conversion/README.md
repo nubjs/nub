@@ -167,6 +167,7 @@ Requirements: network access to the npm registry (real installs — that is the 
 | `workspace-versions` | three projects that each want another major of `semver`, two of them another `ms` the root lacks; every project must load its own (`tests/lib/declared-versions.mjs`), at the older release its lockfile holds |
 | `project-lockfiles` | a pnpm workspace with `sharedWorkspaceLockfile: false`, where the root's lockfile lists the root alone; pnpm is the only source (`sources`) |
 | `overrides` | one override in every field a package manager reads it from, deciding a transitive dependency and a project's own; the converted lockfile must record it where the target does |
+| `folders` | a folder of the project as a `file:` dependency, with a major of `is-number` the root doesn't have; npm links it, the others copy it |
 
 The first two are adapted from `tests/conformance/fixtures/` and kept small for fast iteration.
 

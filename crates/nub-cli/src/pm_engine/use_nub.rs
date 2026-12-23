@@ -37,7 +37,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 
-use super::use_align::{Alignment, NUB_LOCKFILE};
+use super::use_align::{Alignment, FilesBefore, NUB_LOCKFILE};
 
 /// Yaml/settings keys whose post-migration home is `.npmrc`, per the audit
 /// table. Spellings are the camelCase yaml forms; emission converts to the
@@ -1043,13 +1043,17 @@ fn pnpm_vocab_precedence(root: &Path) -> VocabPrecedence {
 /// `packageManager: nub@<v>` pin (and bases the devEngines range on `v`); `None`
 /// (bare `nub pm use nub`) writes only the non-locking devEngines caret range on
 /// the running version. Prints the file-by-file summary; never silent.
-pub(crate) fn run_use_nub(root: &Path, exact_pin: Option<&str>) -> Result<i32> {
+pub(crate) fn run_use_nub(
+    root: &Path,
+    exact_pin: Option<&str>,
+    before: &mut FilesBefore,
+) -> Result<i32> {
     // The brand preflight registers the yaml names + nub.lock filename the
     // discovery below and the engine writers read.
     super::engine_brand_preflight();
 
     // ── plan everything before writing anything (refuse-early) ──────────
-    let alignment = Alignment::plan(root, "nub", false)?;
+    let alignment = Alignment::plan(root, "nub", false, before)?;
     let from_bun = aube_util::engine_context().read_bun_config;
 
     let manifest: Value = nub_core::package_json::load(root.join("package.json"))

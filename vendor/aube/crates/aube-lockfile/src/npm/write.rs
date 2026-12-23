@@ -775,20 +775,16 @@ pub(crate) fn render(
             // manifest on disk) — can't emit a coherent member entry.
             continue;
         };
-        let member_version = linked
-            .map(|p| p.version.as_str())
-            .or(disk_manifest.and_then(|m| m.version.as_deref()));
-        let peer_dependencies: BTreeMap<&str, &str> = match (linked, disk_manifest) {
-            (Some(p), _) => p
-                .peer_dependencies
-                .iter()
-                .map(|(n, v)| (n.as_str(), v.as_str()))
-                .collect(),
-            (None, Some(m)) => m
-                .peer_dependencies
-                .iter()
-                .map(|(n, v)| (n.as_str(), v.as_str()))
-                .collect(),
+        // Its own file says what the project is. The link in the graph stands in for one
+        // that can't be read: bun.lock has a path for a version there, and no peers.
+        let own = disk_manifest.filter(|own| own.name.is_some() || own.version.is_some());
+        let member_version = match own {
+            Some(own) => own.version.as_deref(),
+            None => linked.map(|link| link.version.as_str()),
+        };
+        let peer_dependencies = match (own, linked) {
+            (Some(own), _) => borrow_map(&own.peer_dependencies),
+            (None, Some(link)) => borrow_map(&link.peer_dependencies),
             (None, None) => BTreeMap::new(),
         };
 
