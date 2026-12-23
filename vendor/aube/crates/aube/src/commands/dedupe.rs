@@ -75,7 +75,7 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
         // Read the existing lockfile for the diff and the versions it holds. We do
         // NOT pass it to the resolver as existing — that is what makes this
         // "dedupe" instead of "install": the resolver won't reuse stale pins.
-        let existing = if per_project {
+        let mut existing = if per_project {
             install::parse_member_lockfile_with_kind(&cwd, importer, project, Default::default())
                 .map(|(mut graph, kind)| {
                     let deps = graph.importers.remove(".").unwrap_or_default();
@@ -86,6 +86,9 @@ pub async fn run(args: DedupeArgs) -> miette::Result<()> {
             aube_lockfile::parse_lockfile_with_kind(&cwd, &manifest)
         }
         .ok();
+        if let Some((locked, _)) = &mut existing {
+            super::ignored_builds::complete_approved_commits(&cwd, locked)?;
+        }
 
         let dir = match per_project {
             true => install::importer_project_dir(&cwd, importer),

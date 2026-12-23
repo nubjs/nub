@@ -1,4 +1,5 @@
 use super::critical_path::is_likely_native_build;
+use super::default_trust::decide_package_build;
 use super::git_prepare::{
     OuterInstall, ScratchDir, archive_has_path, checkout_build_allowed, checkout_needs_build,
     run_git_dep_prepare, scratch_copy_off_worker, scratch_from_index_off_worker,
@@ -52,6 +53,183 @@ fn lost_commit_help(name: &str) -> String {
          commit that is there now",
         aube_util::cmd("update")
     )
+}
+
+/// The checkout that git dependency `name` is installed from. The first of these that there
+/// is, as in npm and pnpm:
+///
+/// 1. What an earlier call left in the cache, the resolver's or another install's.
+/// 2. For a GitHub package of a `bun.lock`, the archive that has its hash `bun_integrity`.
+/// 3. The archive that GitHub, GitLab or Bitbucket serves of a public repository. It takes
+///    no `git` binary and no SSH key, and only the whole commit.
+/// 4. A clone, over HTTPS and then SSH where the repository is on one of those hosts, so
+///    that a `git+ssh://git@github.com/…` lockfile works without a key, and a private
+///    repository with only a key. Any other is cloned from the URL that the lockfile has.
+async fn git_checkout(
+    client: &aube_registry::client::RegistryClient,
+    git: &aube_lockfile::GitSource,
+    bun_integrity: Option<&str>,
+    git_shallow_hosts: &[String],
+    name: &str,
+    chain: &str,
+) -> miette::Result<aube_store::CachedCheckout> {
+    let resolved = git.resolved.clone();
+    let source = aube_lockfile::LocalSource::Git(git.clone()).specifier();
+    let spec = aube_util::url::redact_url(&source);
+    let hosted = aube_lockfile::parse_hosted_git(&git.url);
+    let remotes = aube_lockfile::git_remote_urls(&git.url);
+    let url = remotes[0].clone();
+
+    if let Some(cached) = aube_store::cached_checkout(&url, &resolved, git.integrity.as_deref()) {
+        return Ok(cached);
+    }
+    if let Some(integrity) = bun_integrity
+        && let Some(archive) = aube_resolver::fetch_bun_archive(client, git, integrity)
+            .await
+            .map_err(|e| miette!("{spec}: {e}{chain}"))?
+    {
+        return Ok(archive);
+    }
+    if let Some(url_to_fetch) = hosted.and_then(|h| h.tarball_url(&resolved)) {
+        match client.fetch_commit_archive(&url_to_fetch).await {
+            Ok(bytes) => {
+                let bytes_vec = bytes.to_vec();
+                if let Some(pinned) = &git.integrity {
+                    aube_store::verify_integrity(&bytes_vec, pinned)
+                        .map_err(|e| miette!("{spec}: {e}{chain}"))?;
+                }
+                let integrity = git
+                    .integrity
+                    .clone()
+                    .unwrap_or_else(|| aube_store::sha512_integrity(&bytes_vec));
+                let integrity_for_extract = integrity.clone();
+                let resolved_for_extract = resolved.clone();
+                match tokio::task::spawn_blocking(move || {
+                    aube_store::extract_codeload_tarball(
+                        &bytes_vec,
+                        &url,
+                        &resolved_for_extract,
+                        Some(&integrity_for_extract),
+                    )
+                })
+                .await
+                .map_err(|e| miette!("codeload extract task panicked: {e}"))?
+                {
+                    Ok((dir, commit)) => {
+                        return Ok(aube_store::CachedCheckout {
+                            dir,
+                            commit,
+                            integrity: Some(integrity),
+                            archived: true,
+                            tag: None,
+                        });
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            %spec,
+                            "codeload extract failed, falling back to git clone: {e}",
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::debug!(
+                    %spec,
+                    url = %aube_util::url::redact_url(&url_to_fetch),
+                    "codeload fetch failed, falling back to git clone: {e}",
+                );
+            }
+        }
+    }
+
+    let shallow = aube_store::git_host_in_list(&remotes[0], git_shallow_hosts);
+    let network = client.network_mode();
+    let (dir, commit) = tokio::task::spawn_blocking(move || {
+        aube_store::git_shallow_clone(&remotes, &resolved, shallow, network)
+    })
+    .await
+    .map_err(|e| miette!("git clone task panicked: {e}{chain}"))?
+    .map_err(|e| {
+        let report = coded(&e, format!("failed to clone {spec}: {e}{chain}"));
+        match e {
+            aube_store::Error::Offline(_) => {
+                coded(&e, format!("failed to fetch {name}: {e}{chain}"))
+            }
+            aube_store::Error::GitCommitMissing { .. } => report.with_help(lost_commit_help(name)),
+            _ => report,
+        }
+    })?;
+    Ok(aube_store::CachedCheckout {
+        dir,
+        commit,
+        integrity: None,
+        archived: false,
+        tag: None,
+    })
+}
+
+/// The whole commit of each of `packages` that has only the first digits of one, by its
+/// key: `bun.lock` keeps seven of a GitHub commit, and an approval names the whole one.
+/// It is that of the checkout which the package is then installed from. A package that
+/// may build already is left as the lockfile has it.
+///
+/// An annotated tag has an id of its own there, which an archive doesn't tell. The
+/// repository is asked for it if the package has something to approve.
+pub(super) async fn whole_commits(
+    packages: &BTreeMap<String, aube_lockfile::LockedPackage>,
+    policy: &aube_scripts::BuildPolicy,
+    make_client: impl Fn() -> aube_registry::client::RegistryClient,
+    git_shallow_hosts: &[String],
+) -> miette::Result<BTreeMap<String, String>> {
+    let mut commits = BTreeMap::new();
+    let mut client = None;
+    for (key, pkg) in packages {
+        let Some(aube_lockfile::LocalSource::Git(git)) = &pkg.local_source else {
+            continue;
+        };
+        if git.resolved.len() >= 40
+            || decide_package_build(policy, pkg) == aube_scripts::AllowDecision::Allow
+        {
+            continue;
+        }
+        let client = client.get_or_insert_with(&make_client);
+        let chain = crate::dep_chain::format_chain_for(&pkg.name, &pkg.version);
+        let bun_integrity = pkg.bun_archive_integrity();
+        let checkout = git_checkout(
+            client,
+            git,
+            bun_integrity,
+            git_shallow_hosts,
+            &pkg.name,
+            &chain,
+        )
+        .await?;
+        let of_a_tag = checkout.archived && !checkout.commit.starts_with(&git.resolved);
+        if of_a_tag && !has_builds(&checkout.dir, git.subpath.as_deref()) {
+            continue;
+        }
+        let (remotes, id) = (
+            aube_lockfile::git_remote_urls(&git.url),
+            git.resolved.clone(),
+        );
+        let network = client.network_mode();
+        let whole = tokio::task::spawn_blocking(move || {
+            aube_store::git_full_id(&remotes, &id, &checkout, network)
+        })
+        .await
+        .into_diagnostic()?;
+        commits.extend(whole.map(|commit| (key.clone(), commit)));
+    }
+    Ok(commits)
+}
+
+/// Whether the package in `checkout` has scripts that an install asks an approval for.
+fn has_builds(checkout: &std::path::Path, subpath: Option<&str>) -> bool {
+    let dir = subpath.map_or(checkout.to_path_buf(), |sub| checkout.join(sub));
+    aube_manifest::PackageJson::from_path(&dir.join("package.json")).is_ok_and(|manifest| {
+        checkout_needs_build(&manifest, |path| dir.join(path).exists())
+            || aube_scripts::has_dep_lifecycle_work(&dir, &manifest)
+    })
 }
 
 /// Import a `file:` directory or an unbuilt git checkout as pnpm installs both: the files npm
@@ -200,119 +378,17 @@ pub(super) async fn import_local_source(
             Ok(Some(index))
         }
         LocalSource::Git(g) => {
-            // Materialize the git dep into a commit-keyed cache
-            // directory and hardlink-import into the store exactly
-            // like a `file:` directory. The resolver already pinned
-            // `g.resolved` to a full commit SHA, so we route through
-            // the same hosted-tarball-then-clone fallback npm and
-            // pnpm use:
-            //
-            //   1. github / gitlab / bitbucket public reads → a flat
-            //      HTTPS tarball over codeload (no `git` binary, no
-            //      SSH key required).
-            //   2. Anything else, plus codeload errors → shallow
-            //      `git clone` over HTTPS (rewritten from the stored
-            //      lockfile URL when the host is hosted, so an
-            //      `git+ssh://git@github.com/…` lockfile still works
-            //      on a host with no SSH key), then over SSH (so a
-            //      private repo works on a host with only a key).
-            //   3. Non-hosted hosts → unchanged: clone whatever URL
-            //      the lockfile recorded, preserving SSH-only setups.
-            //
-            // Both leave their files in one cache, which the resolver's
-            // earlier call for the same dep and later installs read
-            // first.
             let client = source_client(client, local, &chain)?;
-            let resolved = g.resolved.clone();
             let spec = aube_util::url::redact_url(&local.specifier());
-            let hosted = aube_lockfile::parse_hosted_git(&g.url);
-            let remotes = aube_lockfile::git_remote_urls(&g.url);
-            let url = remotes[0].clone();
-            let codeload_url = hosted.as_ref().and_then(|h| h.tarball_url(&resolved));
-
-            let mut clone_dir =
-                aube_store::cached_checkout(&url, &resolved, g.integrity.as_deref())
-                    .map(|cached| cached.dir);
-            if clone_dir.is_none()
-                && let Some(integrity) = bun_archive_integrity
-            {
-                clone_dir = aube_resolver::fetch_bun_archive(client, g, integrity)
-                    .await
-                    .map_err(|e| miette!("{spec}: {e}{chain}"))?
-                    .map(|archive| archive.dir);
-            }
-            if clone_dir.is_none()
-                && let Some(url_to_fetch) = codeload_url.as_deref()
-            {
-                match client.fetch_commit_archive(url_to_fetch).await {
-                    Ok(bytes) => {
-                        let bytes_vec = bytes.to_vec();
-                        if let Some(pinned) = &g.integrity {
-                            aube_store::verify_integrity(&bytes_vec, pinned)
-                                .map_err(|e| miette!("{spec}: {e}{chain}"))?;
-                        }
-                        let integrity = g
-                            .integrity
-                            .clone()
-                            .unwrap_or_else(|| aube_store::sha512_integrity(&bytes_vec));
-                        let url_for_extract = url.clone();
-                        let resolved_for_extract = resolved.clone();
-                        let integrity_for_extract = integrity.clone();
-                        match tokio::task::spawn_blocking(move || {
-                            aube_store::extract_codeload_tarball(
-                                &bytes_vec,
-                                &url_for_extract,
-                                &resolved_for_extract,
-                                Some(&integrity_for_extract),
-                            )
-                        })
-                        .await
-                        .map_err(|e| miette!("codeload extract task panicked: {e}"))?
-                        {
-                            Ok((dir, _sha)) => clone_dir = Some(dir),
-                            Err(e) => {
-                                tracing::debug!(
-                                    %spec,
-                                    "codeload extract failed, falling back to git clone: {e}",
-                                );
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        tracing::debug!(
-                            %spec,
-                            url = %aube_util::url::redact_url(url_to_fetch),
-                            "codeload fetch failed, falling back to git clone: {e}",
-                        );
-                    }
-                }
-            }
-
-            let clone_dir = if let Some(dir) = clone_dir {
-                dir
-            } else {
-                let shallow = aube_store::git_host_in_list(&remotes[0], git_shallow_hosts);
-                let resolved_for_clone = resolved.clone();
-                let network = client.network_mode();
-                let (dir, _head_sha) = tokio::task::spawn_blocking(move || {
-                    aube_store::git_shallow_clone(&remotes, &resolved_for_clone, shallow, network)
-                })
-                .await
-                .map_err(|e| miette!("git clone task panicked: {e}{chain}"))?
-                .map_err(|e| {
-                    let report = coded(&e, format!("failed to clone {spec}: {e}{chain}"));
-                    match e {
-                        aube_store::Error::Offline(_) => {
-                            coded(&e, format!("failed to fetch {pkg_name}: {e}{chain}"))
-                        }
-                        aube_store::Error::GitCommitMissing { .. } => {
-                            report.with_help(lost_commit_help(pkg_name))
-                        }
-                        _ => report,
-                    }
-                })?;
-                dir
-            };
+            let checkout = git_checkout(
+                client,
+                g,
+                bun_archive_integrity,
+                git_shallow_hosts,
+                pkg_name,
+                &chain,
+            );
+            let clone_dir = checkout.await?.dir;
 
             // `&path:/<sub>` narrows the package root to a
             // subdirectory of the cloned repo (pnpm-compatible).

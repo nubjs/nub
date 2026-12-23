@@ -34,8 +34,8 @@ pub use projects::{ProjectFold, locked_key};
 pub use source::{
     GitSource, HostedGit, HostedGitHost, LocalSource, RemoteTarballSource, git_commits_match,
     git_remote_urls, git_source_identity, git_workspace_name, names_absolute_path,
-    names_git_subpath, parse_git_spec, parse_hosted_git, parse_hosted_git_tarball,
-    resolve_dep_edge, shared_local_dep_path, with_declared_subpath,
+    names_git_commit, names_git_subpath, parse_git_spec, parse_hosted_git,
+    parse_hosted_git_tarball, resolve_dep_edge, shared_local_dep_path, with_declared_subpath,
 };
 
 pub(crate) const EXTRA_PRESERVE_TARBALL_URL: &str = "__aube_preserve_tarball_url";

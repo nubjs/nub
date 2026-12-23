@@ -13,8 +13,8 @@ mod tarball;
 pub use git::{
     CachedCheckout, TagId, cached_checkout, extract_bun_archive, extract_bun_archive_at,
     extract_codeload_tarball, extract_codeload_tarball_at, git_clone_remote, git_expand_commit,
-    git_host_in_list, git_is_installed, git_ls_first_remote, git_ls_remote, git_resolve_ref,
-    git_shallow_clone, git_url_host,
+    git_full_id, git_host_in_list, git_is_installed, git_ls_first_remote, git_ls_remote,
+    git_resolve_ref, git_shallow_clone, git_url_host,
 };
 
 #[cfg(test)]
@@ -2484,15 +2484,17 @@ mod tests {
 
     /// An annotated tag's id, abbreviated or not, peels to the commit it tags.
     /// A ref that carries a hex name is no object id, though `rev-parse` would
-    /// resolve it first.
+    /// resolve it first. The checkout is found by the whole id from then on.
     #[test]
-    fn test_names_commit_peels_a_tag_id_but_no_ref() {
-        let tmp = tempfile::tempdir().unwrap();
+    fn test_named_id_peels_a_tag_id_but_no_ref() {
+        let cache = tempfile::tempdir().unwrap();
+        let repo = cache.path().join("checkout");
+        std::fs::create_dir(&repo).unwrap();
         let git = |args: &[&str]| {
             let out = git_command()
                 .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
                 .args(args)
-                .current_dir(tmp.path())
+                .current_dir(&repo)
                 .output()
                 .unwrap();
             assert!(out.status.success(), "git {args:?}");
@@ -2513,11 +2515,51 @@ mod tests {
         git(&["branch", branch]);
         git(&["branch", &long]);
 
-        assert!(crate::git::names_commit(tmp.path(), &tag, &head));
-        assert!(crate::git::names_commit(tmp.path(), &tag[..7], &head));
-        assert!(crate::git::names_commit(tmp.path(), &head[..7], &head));
-        assert!(!crate::git::names_commit(tmp.path(), branch, &head));
-        assert!(!crate::git::names_commit(tmp.path(), &long, &head));
+        let named = |requested: &str| crate::git::named_id(&repo, requested, &head);
+        assert_eq!(named(&tag).as_ref(), Some(&tag));
+        assert_eq!(named(&tag[..7]).as_ref(), Some(&tag));
+        assert_eq!(named(&head[..7]).as_ref(), Some(&head));
+        assert_eq!(named(branch), None);
+        assert_eq!(named(&long), None);
+
+        // An archive has no tag, and its repository is asked for the id.
+        let nowhere = "https://git.example.com/acme/leaf.git";
+        for (archived, url) in [(false, nowhere), (true, repo.to_str().unwrap())] {
+            let find = |id: &str| crate::git::cached_checkout_at(cache.path(), url, id, None);
+            assert!(find(&tag).is_none());
+            let checkout = CachedCheckout {
+                dir: repo.clone(),
+                commit: head.clone(),
+                integrity: None,
+                archived,
+                tag: None,
+            };
+            let network = aube_util::NetworkMode::Offline;
+            let remotes = [url.to_string()];
+            let id =
+                crate::git::git_full_id_at(cache.path(), &remotes, &tag[..7], &checkout, network);
+            assert_eq!(id.as_ref(), Some(&tag));
+            for id in [&tag, &tag[..7]] {
+                let found = find(id).unwrap();
+                assert_eq!((found.commit, found.tag), (head.clone(), Some(tag.clone())));
+            }
+        }
+    }
+
+    /// Of the ids that start with the same digits, a tag's is the one that leads to the
+    /// commit at hand.
+    #[test]
+    fn tag_at_goes_by_the_commit_of_a_tag() {
+        let [branch, before, tag] = ["0", "1", "2"].map(|end| format!("abcdef1{end:0>33}"));
+        let [old, new] = ["a", "b"].map(|digit| digit.repeat(40));
+        let refs = format!(
+            "{branch}\trefs/heads/main\n\
+             {before}\trefs/tags/v1\n{old}\trefs/tags/v1^{{}}\n\
+             {tag}\trefs/tags/v2\n{new}\trefs/tags/v2^{{}}\n"
+        );
+        assert_eq!(crate::git::tag_at(&refs, "abcdef1", &new), Some(&*tag));
+        assert_eq!(crate::git::tag_at(&refs, "abcdef2", &new), None);
+        assert_eq!(crate::git::tag_at(&refs, "abcdef1", &branch), None);
     }
 
     #[test]
@@ -2680,6 +2722,18 @@ mod tests {
         for id in ["7654321", from_bun, &from_bun[..7]] {
             assert_eq!(find(hosted, id, None), unpacked, "{id}");
         }
+
+        // So does the one that a host has for the id of an annotated tag.
+        let tag = "7654321098765432109876543210987654321098";
+        extract_codeload_tarball_at(&cache, &bytes, hosted, tag, Some(&hash)).unwrap();
+        for id in [tag, &tag[..7]] {
+            let found = crate::git::cached_checkout_at(&cache, hosted, id, None).unwrap();
+            assert_eq!(
+                (&*found.commit, found.tag.as_deref()),
+                (from_bun, Some(tag))
+            );
+        }
+        assert_eq!(find(hosted, from_bun, None), unpacked);
 
         let clone = |commit: &str, network| {
             crate::git::git_shallow_clone_at(

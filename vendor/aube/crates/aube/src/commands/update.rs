@@ -349,7 +349,10 @@ impl<'a> Update<'a> {
         let manifest = super::load_manifest_or_default(&root)?;
         let (workspace, _) = aube_manifest::workspace::load_both(&root).unwrap_or_default();
         let lockfile = match aube_lockfile::parse_lockfile(&root, &manifest) {
-            Ok(graph) => Some(graph),
+            Ok(mut graph) => {
+                super::ignored_builds::complete_approved_commits(&root, &mut graph)?;
+                Some(graph)
+            }
             // Written again without them, it would drop the other projects.
             Err(e)
                 if is_workspace_root(&root) && !matches!(e, aube_lockfile::Error::NotFound(_)) =>

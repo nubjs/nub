@@ -2254,9 +2254,10 @@ fn github_archive(commit: &str, wrapper: &str, files: &[(&str, &str)]) -> Vec<u8
     gz.finish().unwrap()
 }
 
-/// Serve `https://codeload.github.com/<path>` through a proxy on loopback, and 404 for any
-/// other path or host. Records each request to GitHub as `<host><path>`: an install also
-/// opens a connection to each registry ahead of time. The certificate is signed by nobody.
+/// Serve `https://codeload.github.com/<path>` through a proxy on loopback, also with more
+/// digits of the id it ends in, and 404 for any other path or host. Records each request
+/// to GitHub as `<host><path>`: an install also opens a connection to each registry ahead
+/// of time. The certificate is signed by nobody.
 fn serve_codeload(
     path: String,
     body: Vec<u8>,
@@ -2312,7 +2313,7 @@ fn serve_codeload(
             let Some(asked) = request_line(&mut tls) else {
                 continue;
             };
-            let (status, body) = match asked == path {
+            let (status, body) = match asked.starts_with(&path) {
                 true => ("200 OK", &body[..]),
                 false => ("404 Not Found", &[][..]),
             };
@@ -2328,6 +2329,27 @@ fn serve_codeload(
         }
     });
     (addr, requests)
+}
+
+/// A project with `github:acme/tool` and `entry` for it in its `bun.lock`. GitHub is
+/// behind `proxy`, and its repositories are at `github`.
+fn locked_by_bun(sbx: &Sandbox, proxy: std::net::SocketAddr, github: &str, entry: &str) {
+    let npmrc = format!("https-proxy=http://{proxy}/\nstrict-ssl=false\n");
+    fs::write(sbx.home.join(".npmrc"), npmrc).unwrap();
+    let gitconfig = format!(
+        "[url \"{github}\"]\n insteadOf = https://github.com/\n \
+         insteadOf = ssh://git@github.com/\n"
+    );
+    fs::write(sbx.home.join(".gitconfig"), gitconfig).unwrap();
+    let project = r#""name": "consumer", "dependencies": { "tool": "github:acme/tool" }"#;
+    sbx.write_manifest(&format!(r#"{{ {project}, "version": "0.0.0" }}"#));
+    sbx.write_file(
+        "bun.lock",
+        &format!(
+            r#"{{ "lockfileVersion": 1, "workspaces": {{ "": {{ {project} }} }},
+                 "packages": {{ "tool": {entry} }} }}"#
+        ),
+    );
 }
 
 /// `bun.lock` has seven digits of a commit, or of an annotated tag's own id, and the hash
@@ -2360,26 +2382,11 @@ fn a_github_package_from_a_bun_lockfile_takes_one_archive() {
         let (proxy, requests) = serve_codeload(path, bytes);
         let sandbox = |entry: &str| {
             let sbx = Sandbox::new();
-            let npmrc = format!("https-proxy=http://{proxy}/\nstrict-ssl=false\n");
-            fs::write(sbx.home.join(".npmrc"), npmrc).unwrap();
             // No clone leaves this machine.
-            fs::write(
-                sbx.home.join(".gitconfig"),
-                "[url \"file:///nowhere/\"]\n insteadOf = https://github.com/\n \
-                 insteadOf = ssh://git@github.com/\n",
-            )
-            .unwrap();
+            locked_by_bun(&sbx, proxy, "file:///nowhere/", entry);
             sbx.write_file(
                 "local/package.json",
                 r#"{"name":"local","version":"1.0.0"}"#,
-            );
-            sbx.write_manifest(&manifest(tool));
-            sbx.write_file(
-                "bun.lock",
-                &format!(
-                    r#"{{ "lockfileVersion": 1, "workspaces": {{ "": {{ "name": "consumer",
-                         "dependencies": {{ {tool} }} }} }}, "packages": {{ "tool": {entry} }} }}"#
-                ),
             );
             sbx
         };
@@ -2417,6 +2424,69 @@ fn a_github_package_from_a_bun_lockfile_takes_one_archive() {
         let (out, asked) = install(&sandbox(&entry("")), &["--frozen-lockfile"]);
         out.failure();
         assert_eq!(asked, [""; 0], "{id}");
+    }
+}
+
+/// The rule for a GitHub package names all of the id that a `bun.lock` has seven digits
+/// of. The archive has a commit's, and its repository an annotated tag's. A machine that
+/// has nothing yet installs and builds the package by that rule, from the archive too. The
+/// commit that a tag leads to does in the rule as well.
+#[test]
+fn a_github_package_from_a_bun_lockfile_is_approved_by_its_whole_id() {
+    let _guard = e2e_lock();
+    for tagged in [false, true] {
+        let sbx = Sandbox::new();
+        let files = [("package.json", r#"{"name":"tool","version":"0.0.0"}"#)];
+        let repo = git_commit(&sbx, "acme/tool.git", &files);
+        let tag = ["-c", "tag.gpgsign=false", "tag", "-a", "v1", "-m", "v1"];
+        git_in(&sbx, "acme/tool.git", &tag);
+        let commit = git_in(&sbx, "acme/tool.git", &["rev-parse", "HEAD"]);
+        let of = if tagged { "v1" } else { "HEAD" };
+        let whole = git_in(&sbx, "acme/tool.git", &["rev-parse", of]);
+        let id = &whole[..7];
+
+        let manifest = r#"{ "name": "tool", "version": "1.0.0", "scripts": {
+            "postinstall": "node -e \"require('fs').writeFileSync('ran.txt', '')\"" } }"#;
+        let wrapper = format!("acme-tool-{id}");
+        let bytes = github_archive(&commit, &wrapper, &[("package.json", manifest)]);
+        let hash = aube_store::sha512_integrity(&bytes);
+        let path = format!("/acme/tool/legacy.tar.gz/{id}");
+        let archive = format!("codeload.github.com{path}");
+        let (proxy, requests) = serve_codeload(path, bytes);
+        let asked = || std::mem::take(&mut *requests.lock().unwrap());
+        let entry = format!(r#"["tool@github:acme/tool#{id}", {{}}, "{wrapper}", "{hash}"]"#);
+        let github = repo.trim_start_matches("git+");
+        let github = github.trim_end_matches("acme/tool.git");
+        locked_by_bun(&sbx, proxy, github, &entry);
+        let ran = sbx.project.join("node_modules/tool/ran.txt");
+
+        let install = ["install", "--frozen-lockfile"];
+        sbx.cmd().args(install).assert().code(1);
+        assert_eq!(asked(), std::slice::from_ref(&archive), "tagged: {tagged}");
+        let listed = sbx.cmd().arg("ignored-builds").assert().success();
+        listed.stdout(predicates::str::contains(format!("tool.git#{whole}")));
+        let approved = sbx.cmd().args(["approve-builds", "--all"]).assert();
+        approved.success();
+        assert!(ran.exists(), "tagged: {tagged}");
+
+        for dir in [&sbx.cache, &sbx.store, &sbx.project.join("node_modules")] {
+            fs::remove_dir_all(dir).unwrap();
+        }
+        sbx.cmd().args(install).assert().success();
+        assert!(ran.exists(), "tagged: {tagged}");
+        assert_eq!(asked(), [archive.replace(id, &whole)], "tagged: {tagged}");
+
+        let ruled = fs::read_to_string(sbx.project.join("package.json")).unwrap();
+        assert!(ruled.contains(&whole), "{ruled}");
+        sbx.write_manifest(&ruled.replace(&whole, &commit));
+        // Resolved again, the package goes by the address of an archive.
+        for from in ["--frozen-lockfile", "--no-frozen-lockfile"] {
+            fs::remove_dir_all(sbx.project.join("node_modules")).unwrap();
+            let again = sbx.cmd().args(["install", from, "--offline"]).assert();
+            again.success();
+            assert!(ran.exists(), "tagged: {tagged}, {from}");
+        }
+        assert_eq!(asked(), [""; 0], "tagged: {tagged}");
     }
 }
 

@@ -1,5 +1,6 @@
 use miette::{Context, IntoDiagnostic, miette};
 
+use super::default_trust::decide_source_build;
 use super::{FrozenMode, InstallOptions, run};
 use crate::commands::LifecycleScripts;
 
@@ -276,14 +277,7 @@ pub(super) fn checkout_build_allowed(
     let policy = policy.unwrap_or(&deny_all);
     let name = manifest.name.as_deref().unwrap_or("");
     let source = local.specifier();
-    let decided = |name: &str| {
-        policy.decide_package_with_git_repository(
-            name,
-            &source,
-            Some(&local.source_approval_key(name)),
-            local.git_repository_approval_key(name).as_deref(),
-        )
-    };
+    let decided = |name| decide_source_build(policy, local, [name], &source);
     let decision = decided(name);
     if [decision, decided(installed_as)].contains(&aube_scripts::AllowDecision::Deny) {
         return Ok(false);

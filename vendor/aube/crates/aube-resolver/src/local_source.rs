@@ -795,13 +795,12 @@ pub(crate) async fn resolve_git_source(
         // expand them.
         Ok(seed)
     };
-    let short = locked_commit.filter(|commit| commit.id.len() < 40);
-    let mut expanded = short.and_then(|commit| {
+    let mut expanded = locked_commit.and_then(|commit| {
         let cached = aube_store::cached_checkout(&url, &commit.id, None)?;
-        Some(cached.commit)
+        Some(cached.tag.unwrap_or(cached.commit))
     });
     let bun_integrity = locked_commit.and_then(|commit| commit.bun_integrity.as_deref());
-    if let (None, Some(commit), Some(integrity)) = (&expanded, short, bun_integrity) {
+    if let (None, Some(commit), Some(integrity)) = (&expanded, locked_commit, bun_integrity) {
         let locked = aube_lockfile::GitSource {
             resolved: commit.id.clone(),
             ..git.clone()
@@ -810,9 +809,9 @@ pub(crate) async fn resolve_git_source(
         let archive = archive.map_err(|e| Error::Registry(name.to_string(), e.to_string()))?;
         expanded = archive.map(|archive| archive.commit);
     }
-    // An annotated tag is locked by its own id, which the commit it leads to isn't.
-    let expanded = expanded.filter(|full| short.is_some_and(|commit| full.starts_with(&commit.id)));
+    // An annotated tag is locked by its own id, which an archive doesn't tell.
     let locked_id = locked_commit.map(|commit| commit.id.as_str());
+    let expanded = expanded.filter(|full| locked_id.is_some_and(|id| full.starts_with(id)));
     let resolved_sha = match expanded.as_deref().or(locked_id) {
         Some(commit) if commit.len() == 40 => commit.to_string(),
         locked => {
