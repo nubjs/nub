@@ -205,7 +205,9 @@ pub(super) async fn rebuild_project(
                 == aube_scripts::AllowDecision::Allow
         };
         // The packages this project builds, by whether they are built.
-        let builds = |built: bool| -> miette::Result<BTreeSet<String>> {
+        let builds = |graph: &aube_lockfile::LockfileGraph,
+                      built: bool|
+         -> miette::Result<BTreeSet<String>> {
             let mut found = BTreeSet::new();
             for (dep_path, pkg) in &graph.packages {
                 let dir = dir_of(dep_path, pkg);
@@ -218,7 +220,7 @@ pub(super) async fn rebuild_project(
             }
             Ok(found)
         };
-        let built_before = builds(true)?;
+        let built_before = builds(&graph, true)?;
 
         if policy.has_any_allow_rule() || default_trust_floor.may_allow_any() {
             let child_concurrency =
@@ -269,6 +271,30 @@ pub(super) async fn rebuild_project(
                 if misplaced(&targets).is_some() {
                     let scripts = super::LifecycleScripts::resolve(&settings_ctx);
                     relink_to_build(&cwd, &manifest, &modules_dir_name, scripts).await?;
+                    // The install before this one can have linked a git package under
+                    // another key than its lockfile gives it, and the build runs where
+                    // the package is now.
+                    let relinked =
+                        super::install::parse_installed_graph(project_dir, &project_manifest, true)
+                            .map_err(miette::Report::new)
+                            .wrap_err("failed to parse lockfile")?;
+                    if !relinked.packages.keys().eq(graph.packages.keys()) {
+                        let mut names = packages.to_vec();
+                        // As below, one that was built and moved along with a target.
+                        if selected.is_some() {
+                            let was_built: HashSet<&str> = built_before
+                                .iter()
+                                .map(|dep_path| graph.packages[dep_path].name.as_str())
+                                .collect();
+                            for dep_path in builds(&relinked, false)? {
+                                let name = &relinked.packages[&dep_path].name;
+                                if was_built.contains(name.as_str()) {
+                                    names.push(name.clone());
+                                }
+                            }
+                        }
+                        return Box::pin(rebuild_project(project_dir, &names, importers)).await;
+                    }
                     if let Some(pkg) = misplaced(&targets) {
                         return Err(miette!(
                             code = aube_codes::errors::ERR_AUBE_REBUILD_NEEDS_INSTALL,
@@ -281,7 +307,7 @@ pub(super) async fn rebuild_project(
                     // The path of a package names what it depends on, so one
                     // that was built can have moved along with a target, and
                     // left its build behind.
-                    targets.extend(&builds(false)? & &built_before);
+                    targets.extend(&builds(&graph, false)? & &built_before);
                 }
             }
             let prefer_symlinked_executables =
