@@ -1,7 +1,7 @@
 use super::*;
 use crate::config::types::NpmrcSource;
 use base64::Engine as _;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// The registry-client env mapping with the pnpm-v11 bare-key track OFF — the
@@ -84,6 +84,33 @@ fn scoped_registry_lookup_is_case_insensitive() {
     .unwrap();
     let cfg = NpmConfig::load_isolated(dir.path());
     assert_eq!(cfg.registry_for("@myorg/pkg"), "https://myorg.example.com/");
+}
+
+/// The one of JSR is always configured, but only a package of its scope needs it.
+#[test]
+fn packages_come_from_the_default_registry_and_those_of_their_scopes() {
+    let mut cfg = NpmConfig {
+        registry: "https://r.example.com/".into(),
+        ..NpmConfig::default()
+    };
+    for scope in ["acme", "octocat"] {
+        let url = format!("https://{scope}.example.com/");
+        cfg.scoped_registries.insert(format!("@{scope}"), url);
+    }
+    cfg.apply_builtin_scoped_defaults();
+    for (packages, scoped) in [
+        (&["ui"][..], &[][..]),
+        (
+            &["@types/ui", "@acme/ui", "@acme/kit"],
+            &["https://acme.example.com/"],
+        ),
+        (&["@jsr/std__path"], &["https://npm.jsr.io/"]),
+    ] {
+        let mut expected = BTreeSet::from(["https://r.example.com/"]);
+        expected.extend(scoped);
+        let registries = cfg.registries_of(packages.iter().copied());
+        assert_eq!(registries, expected, "{packages:?}");
+    }
 }
 
 #[test]

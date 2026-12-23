@@ -1,6 +1,6 @@
 use super::add_supply_chain::AdvisoryVerdict;
 use super::locked_versions::{LockedGate, LockedPolicy, runs_scripts_when_fetched};
-use super::make_client;
+use super::{make_client, specifier};
 use crate::progress::InstallProgress;
 use miette::{Context, IntoDiagnostic, miette};
 use std::collections::{BTreeMap, BTreeSet};
@@ -2249,7 +2249,23 @@ async fn run_inner(
             // pool is already warm, hiding ~50-150 ms of handshake on
             // cold installs. `AUBE_DISABLE_SPECULATIVE_TLS=1` opts
             // out.
-            client.prewarm_connection();
+            let declared = manifests.iter().flat_map(|(_, manifest)| {
+                [
+                    &manifest.dependencies,
+                    &manifest.dev_dependencies,
+                    &manifest.optional_dependencies,
+                    &manifest.peer_dependencies,
+                ]
+                .into_iter()
+                .flatten()
+                .filter_map(|(key, spec)| specifier::configured_package(key, spec))
+            });
+            let locked = lockfile_pre_parse
+                .iter()
+                .flat_map(|(graph, _)| graph.packages.values())
+                .filter(|package| package.local_source.is_none())
+                .map(aube_lockfile::LockedPackage::registry_name);
+            client.prewarm_connection(declared.chain(locked));
             let tarball_client = client.clone();
 
             // Set up streaming resolver with disk-backed packument cache.

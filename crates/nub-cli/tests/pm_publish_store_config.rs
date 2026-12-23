@@ -426,7 +426,9 @@ fn a_blank_registry_is_not_read_from_or_stands_for_npms() {
             "name": "app", "packageManager": manager, "dependencies": { "dep": "1.0.0" },
         });
         let ctx = Ctx::new("registry-blank", &manifest.to_string());
-        let user = "registry=https://registry.example.com/\n";
+        // No package is in this scope, so its registry isn't asked either.
+        let user = "registry=https://registry.example.com/\n\
+                    @acme:registry=https://acme.example.com/\n";
         std::fs::write(ctx.home.join(".npmrc"), user).unwrap();
         std::fs::write(ctx.project.join(".npmrc"), "registry=\n").unwrap();
         for command in commands {
@@ -437,9 +439,7 @@ fn a_blank_registry_is_not_read_from_or_stands_for_npms() {
             assert_ne!(code, 0, "{manager} {command:?}\n{stderr}");
             let no_address = stderr.contains("HTTP error: builder error");
             assert_eq!(no_address, !asks, "{manager} {command:?}\n{stderr}");
-            let mut seen = seen.lock().unwrap();
-            // Every install connects to this one early, whatever it needs.
-            seen.retain(|request| request != "CONNECT npm.jsr.io:443");
+            let seen = seen.lock().unwrap();
             let npm = |request: &String| request == "CONNECT registry.npmjs.org:443";
             let as_expected = seen.is_empty() != asks && seen.iter().all(npm);
             assert!(as_expected, "{manager} {command:?}: {seen:?}\n{stderr}");

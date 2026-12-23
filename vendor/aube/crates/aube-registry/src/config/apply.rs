@@ -125,6 +125,13 @@ impl NpmConfig {
             .unwrap_or(&self.registry)
     }
 
+    /// The registries that `packages` come from. The default one always counts, since
+    /// it has most of what a scoped package depends on.
+    pub fn registries_of<'a>(&self, packages: impl IntoIterator<Item = &'a str>) -> BTreeSet<&str> {
+        let own = packages.into_iter().map(|name| self.registry_for(name));
+        own.chain([self.registry.as_str()]).collect()
+    }
+
     /// The registry that is configured for `scope`, which starts with its `@`.
     pub fn scoped_registry(&self, scope: &str) -> Option<&str> {
         let url = self.scoped_registries.get(&scope.to_lowercase())?;

@@ -40,6 +40,16 @@ pub(crate) fn real_name<'a>(key: &'a str, spec: &'a str) -> &'a str {
     }
 }
 
+/// The package that `key: spec` asks the configured registries for, by a name in the
+/// right scope. `None` when the package comes from elsewhere.
+pub(crate) fn configured_package<'a>(key: &'a str, spec: &'a str) -> Option<&'a str> {
+    match spec.split_once(':') {
+        Some(("jsr", _)) => Some("@jsr/"),
+        Some(("npm" | "catalog", _)) | None => Some(real_name(key, spec)),
+        Some(_) => None,
+    }
+}
+
 /// The range `spec` declares, past any `npm:<name>@` or registry.
 pub(crate) fn range_of(spec: &str) -> &str {
     parts(spec).2
@@ -195,6 +205,23 @@ mod tests {
                 (name, range),
                 "{spec}"
             );
+        }
+    }
+
+    #[test]
+    fn only_some_specs_ask_the_configured_registries() {
+        for (spec, package) in [
+            ("^1.0.0", Some("@acme/ui")),
+            ("next", Some("@acme/ui")),
+            ("catalog:", Some("@acme/ui")),
+            ("npm:@octocat/ui@1", Some("@octocat/ui")),
+            ("jsr:^1.0.0", Some("@jsr/")),
+            ("workspace:*", None),
+            ("file:../ui", None),
+            ("git+ssh://git@github.com/acme/ui.git", None),
+            ("work:^1.0.0", None),
+        ] {
+            assert_eq!(configured_package("@acme/ui", spec), package, "{spec}");
         }
     }
 
