@@ -598,8 +598,6 @@ fn written_by_bun(fixture: &str) -> String {
     std::fs::read_to_string(fixtures.join(fixture))
         .unwrap()
         .replace("\r\n", "\n")
-        // Nub writes the first version that has the format.
-        .replace("\"lockfileVersion\": 2", "\"lockfileVersion\": 1")
 }
 
 fn assert_writes_back(project: &Path, graph: &LockfileGraph, original: &str) {

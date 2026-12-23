@@ -127,6 +127,10 @@ pub struct LockfileGraph {
     /// (e.g. from `2` back to `1`) when bun bumps it in a future
     /// release.
     pub bun_config_version: Option<u32>,
+    /// The `lockfileVersion` of the `bun.lock` this was read from. Bun keeps it, 1 or
+    /// 2. Version 2 has the same content and stricter checks: Bun then refuses a
+    /// package that comes from outside the registry without an integrity.
+    pub bun_lockfile_version: Option<u32>,
     /// Top-level `patchedDependencies:` block mirrored by bun 1.1+ and
     /// pnpm 9+. Key: selector (`lodash@4.17.21`); value is the relative
     /// patch path for bun/fresh resolution or pnpm's patch-content hash
@@ -1636,6 +1640,7 @@ impl LockfileGraph {
             skipped_optional_dependencies: self.skipped_optional_dependencies.clone(),
             catalogs: self.catalogs.clone(),
             bun_config_version: self.bun_config_version,
+            bun_lockfile_version: self.bun_lockfile_version,
             patched_dependencies: self.patched_dependencies.clone(),
             patched_dependency_hashes: self.patched_dependency_hashes.clone(),
             trusted_dependencies: self.trusted_dependencies.clone(),
@@ -1708,6 +1713,7 @@ impl LockfileGraph {
             skipped_optional_dependencies,
             catalogs: self.catalogs.clone(),
             bun_config_version: self.bun_config_version,
+            bun_lockfile_version: self.bun_lockfile_version,
             patched_dependencies: self.patched_dependencies.clone(),
             patched_dependency_hashes: self.patched_dependency_hashes.clone(),
             trusted_dependencies: self.trusted_dependencies.clone(),
@@ -1855,9 +1861,8 @@ impl LockfileGraph {
                 pkg.bundled_dependencies = prior_pkg.bundled_dependencies.clone();
             }
         }
-        if self.bun_config_version.is_none() {
-            self.bun_config_version = prior.bun_config_version;
-        }
+        self.bun_config_version = self.bun_config_version.or(prior.bun_config_version);
+        self.bun_lockfile_version = self.bun_lockfile_version.or(prior.bun_lockfile_version);
         // `patched_dependencies` (+ its hash sidecar) is deliberately
         // NOT carried forward: the patch config in the manifest /
         // workspace yaml is authoritative, and the CLI's

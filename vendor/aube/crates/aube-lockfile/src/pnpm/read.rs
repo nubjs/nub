@@ -1468,6 +1468,7 @@ pub fn parse_with_options(path: &Path, options: ParseOptions) -> Result<Lockfile
         skipped_optional_dependencies,
         catalogs,
         bun_config_version: None,
+        bun_lockfile_version: None,
         patched_dependencies,
         patched_dependency_hashes,
         trusted_dependencies: None,

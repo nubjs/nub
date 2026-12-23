@@ -617,6 +617,7 @@ fn records_same_config(kind: LockfileKind, a: &LockfileGraph, b: &LockfileGraph)
         times: _,
         skipped_optional_dependencies: _,
         bun_config_version: _,
+        bun_lockfile_version: _,
         extra_fields: _,
         workspace_extra_fields: _,
     } = a;
@@ -1467,6 +1468,7 @@ mod tests {
             runtimes: BTreeMap::new(),
             trusted_dependencies: None,
             bun_config_version: None,
+            bun_lockfile_version: None,
             extra_fields: BTreeMap::new(),
             workspace_extra_fields: BTreeMap::new(),
             ..graph.clone()
@@ -1479,6 +1481,7 @@ mod tests {
         let mut bun = pinned(&[]);
         bun.importers.insert(".".into(), Vec::new());
         bun.bun_config_version = Some(1);
+        bun.bun_lockfile_version = Some(2);
         let extra = BTreeMap::from([("nubTest".to_string(), serde_json::json!({"x": 1}))]);
         bun.workspace_extra_fields.insert(".".into(), extra);
         let manifest = asks_for_node(Some("^24"));
@@ -1501,6 +1504,7 @@ mod tests {
             assert_eq!(written.overrides, graph.overrides, "{kind:?}");
             assert_eq!(written.runtimes, recorded.runtimes, "{kind:?}");
             assert_eq!(written.bun_config_version, recorded.bun_config_version);
+            assert_eq!(written.bun_lockfile_version, recorded.bun_lockfile_version);
             let extra = |graph: &LockfileGraph| {
                 let own = graph.workspace_extra_fields.get(".")?;
                 own.get("nubTest").cloned()

@@ -601,10 +601,10 @@ pub fn write(
         .map(|(segs, entry)| (segs.join("/"), entry))
         .collect();
 
-    // Echo back the parsed `configVersion` so a bun-bumped value round-
-    // trips instead of silently downgrading on re-emit. A lockfile written
-    // for the first time gets Bun's current one.
-    let config_version = graph.bun_config_version.unwrap_or(1);
+    // Echo back the parsed versions so a bun-bumped value round-trips instead
+    // of silently downgrading on re-emit. A lockfile written for the first time
+    // gets Bun's current `configVersion`.
+    let versions = [graph.bun_lockfile_version, graph.bun_config_version].map(|it| it.unwrap_or(1));
 
     // Collect top-level blocks bun understands natively. Overrides /
     // catalog / catalogs / patchedDependencies / trustedDependencies
@@ -684,7 +684,7 @@ pub fn write(
     let body = format_bun_lockfile(
         &workspace_pairs,
         &package_entries,
-        config_version,
+        versions,
         &top_level_extras,
     );
     crate::atomic_write_lockfile(path, body.as_bytes(), crate::LockfileKind::Bun)?;
@@ -729,17 +729,17 @@ fn asked_over_ssh(graph: &LockfileGraph) -> BTreeSet<String> {
 /// map in BTreeMap order — each is rendered as a single-line
 /// `[ident, "", {meta}, integrity]` array.
 ///
-/// `config_version` is echoed back into the output as bun itself does —
-/// hardcoding would silently downgrade the field when bun bumps it.
+/// `lockfileVersion` and `configVersion` are echoed back into the output as bun
+/// itself does — hardcoding would silently downgrade a field when bun bumps it.
 fn format_bun_lockfile(
     workspaces: &[(String, Vec<(String, serde_json::Value)>)],
     package_entries: &[(String, serde_json::Value)],
-    config_version: u32,
+    [lockfile_version, config_version]: [u32; 2],
     top_level_extras: &[(String, serde_json::Value)],
 ) -> String {
     let mut out = String::with_capacity(8192);
     out.push_str("{\n");
-    out.push_str("  \"lockfileVersion\": 1,\n");
+    out.push_str(&format!("  \"lockfileVersion\": {lockfile_version},\n"));
     out.push_str(&format!("  \"configVersion\": {config_version},\n"));
 
     // Workspaces block. Emits root (`""`) first, then each non-root

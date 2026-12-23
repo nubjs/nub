@@ -531,6 +531,7 @@ pub fn parse(path: &Path) -> Result<LockfileGraph, Error> {
         importers,
         packages,
         bun_config_version: Some(raw.config_version),
+        bun_lockfile_version: Some(raw.lockfile_version),
         overrides: raw.overrides,
         patched_dependencies: raw.patched_dependencies,
         // Preserve bun's insertion order verbatim — dedupe to guard
