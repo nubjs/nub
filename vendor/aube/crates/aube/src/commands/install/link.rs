@@ -606,6 +606,7 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
             graph_for_link,
             manifests,
             ws_dirs,
+            None,
         )?;
         if injected_count > 0 {
             tracing::debug!(

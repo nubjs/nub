@@ -114,6 +114,8 @@ pnpm resolves such a copy like a package with peers. The lockfile has it as `fil
 
 A frozen install in pnpm compares the `dependenciesMeta` of each project with the lockfile, and a plain one resolves again only for a difference. With the field on record next to Nub's link, pnpm would therefore keep that link for good. [[vendor/aube/crates/aube-lockfile/src/pnpm/project_fields.rs]] leaves the field out where the linked project has peers of its own, and pnpm's next plain install adds the copy. It stays where pnpm chose the link itself.
 
+A copy made before a project's own scripts ran lacks what `prepare` builds. pnpm 10, 11 and 12 fill it again right after the scripts of the project it was copied from, before the scripts of the projects that depend on it. [[vendor/aube/crates/aube/src/commands/inject.rs#apply_injected]] does the same, and then also makes the copy of a published directory that `prepare` has just created. The files of a copy are hard links to the project's own, in pnpm and in Nub, so a later build that writes to the same files reaches it at once. Files that a script adds or replaces reach it with the next install, or under pnpm's `syncInjectedDepsAfterScripts`, which Nub doesn't read.
+
 The same file handles `publishConfig.directory`. A link to such a project leads to that directory, and pnpm 10, 11 and 12 record it as `publishDirectory`. pnpm 11 and 12 also record `linkDirectory: false`, which turns it off.
 
 ## Projects npm, Bun and Yarn manage
@@ -166,5 +168,6 @@ Revision history.
 - 2026-12-22 — Added the optional peers that only a `bun.lock` leads to.
 - 2026-12-22 — Added the split of a package that only passes a peer on, and the order of naming and merging.
 - 2026-12-22 — Added when a package's own dependency provides its peer, when a required peer counts as missing, and copies on a peer cycle.
+- 2026-12-23 — Added when an injected copy is filled again.
 - 2026-12-23 — Added what stands for a key that two different copies share.
 - 2026-12-23 — Added a project's own optional peer that only a `bun.lock` leads to.

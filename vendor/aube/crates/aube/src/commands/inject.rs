@@ -3,9 +3,10 @@
 //! Runs after the linker has built the normal isolated tree. For each
 //! importer that declares `dependenciesMeta.<dep>.injected = true` on a
 //! workspace sibling, this step replaces the top-level symlink with a
-//! fresh hard copy of the dep's packed form and gives that copy its
-//! own `node_modules/` populated with sibling symlinks for the dep's
-//! declared deps.
+//! directory of the dep's packed files and gives that copy its own
+//! `node_modules/` populated with sibling symlinks for the dep's
+//! declared deps. The files are hard links, as in pnpm, so a build that
+//! writes to a file in place reaches every copy.
 //!
 //! The injected copy lives at
 //!   `<root>/node_modules/.aube/<name>@<version>+inject_<hash>/node_modules/<name>/`
@@ -24,10 +25,10 @@
 //!
 //! Limitations vs pnpm, intentional for the first cut:
 //!
-//! - We don't re-run the source package's `prepare` / `build` script
-//!   before snapshotting. Users must run their build before `aube
-//!   install` (same caveat pnpm has when `package-manager-strict` is
-//!   off). Lifecycle automation is tracked separately.
+//! - A copy is taken before the projects' own scripts run, and again right
+//!   after those of its source, so it has what `prepare` builds. A file that a
+//!   later `aube run build` adds or replaces waits for the next install: pnpm's
+//!   `syncInjectedDepsAfterScripts` isn't read.
 //! - In a pnpm project a copy is made of the directory that the source is
 //!   published from. While that isn't built, the link to it stays.
 //! - The injected copy is rebuilt from scratch on every install — no
@@ -56,6 +57,8 @@ use std::path::{Path, PathBuf};
 /// `<name>@<ver>+inject_<hash>` filename and the sibling lookups
 /// agree with what the linker wrote.
 ///
+/// `source` limits it to the copies of one project, by importer path.
+///
 /// Returns the number of injections performed, for the install summary.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_injected(
@@ -66,6 +69,7 @@ pub(crate) fn apply_injected(
     graph: &LockfileGraph,
     manifests: &[(String, PackageJson)],
     ws_dirs: &BTreeMap<String, PathBuf>,
+    source: Option<&str>,
 ) -> miette::Result<usize> {
     // Invert ws_dirs so we can look up a workspace dep's own importer
     // path (and therefore its resolved declared deps in the graph) by
@@ -114,6 +118,9 @@ pub(crate) fn apply_injected(
             let Some(project_dir) = ws_dirs.get(dep_name) else {
                 continue;
             };
+            if source.is_some() && source != name_to_importer.get(dep_name).map(String::as_str) {
+                continue;
+            }
             // The project may have the registry's version instead, or go without
             // under `--prod`.
             if !graph.importers.get(importer_path).is_some_and(|deps| {
@@ -172,7 +179,7 @@ pub(crate) fn apply_injected(
                     std::fs::create_dir_all(parent)
                         .map_err(|e| miette!("inject: mkdir {}: {e}", parent.display()))?;
                 }
-                std::fs::copy(abs, &dst).map_err(|e| {
+                link_or_copy(abs, &dst).map_err(|e| {
                     miette!("inject: copy {} -> {}: {e}", abs.display(), dst.display())
                 })?;
             }
@@ -242,6 +249,15 @@ pub(crate) fn apply_injected(
     }
 
     Ok(count)
+}
+
+/// Hard-link `src` to `dst`, or copy it where the filesystem can't. A symlink is
+/// copied too: a second name for one would lead somewhere else from there.
+fn link_or_copy(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if src.symlink_metadata()?.is_file() && std::fs::hard_link(src, dst).is_ok() {
+        return Ok(());
+    }
+    std::fs::copy(src, dst).map(drop)
 }
 
 /// Short, stable hash of `s` for use as a per-consumer `.aube/` suffix.
