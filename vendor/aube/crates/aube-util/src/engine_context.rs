@@ -272,6 +272,11 @@ pub struct EngineContext {
     /// incumbent sets it `false`.
     pub global_pnpmfile_duplicate_hashed: bool,
 
+    /// Whether `list` at the root of a workspace covers every project, as in pnpm 11
+    /// and later. pnpm 10 lists the root alone; an embedder mirroring a pnpm 9 or 10
+    /// incumbent sets it `false`.
+    pub list_covers_workspace: bool,
+
     /// Whether `--frozen-lockfile` installs a `pnpm-lock.yaml` that no longer
     /// matches a `file:` package's manifest, as pnpm does before 11.28.7.
     /// Refusing it is the default.
@@ -597,6 +602,7 @@ impl Default for EngineContext {
             records_ssh_git_remote: true,
             ignored_pnpmfile_keeps_checksum: true,
             global_pnpmfile_duplicate_hashed: true,
+            list_covers_workspace: true,
             frozen_accepts_local_drift: false,
             override_selections: &crate::overrides::OverrideSelection::ALL,
             npmrc_lists_verbatim: false,
