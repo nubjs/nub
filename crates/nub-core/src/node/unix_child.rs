@@ -84,6 +84,11 @@ static JOB: Mutex<Job> = Mutex::new(Job {
     interrupted: false,
 });
 
+/// Held for a launch on macOS, where a pipe cannot be opened closed-on-exec in one step. A
+/// program that another thread forks in between keeps a copy, and `Command::spawn` would
+/// wait on it, with [`Job::launching`] counted, until that program ends.
+static LAUNCHES: Mutex<()> = Mutex::new(());
+
 /// A SIGCONT has arrived that nub has not acted on.
 static CONTINUED: AtomicBool = AtomicBool::new(false);
 
@@ -137,9 +142,11 @@ fn job() -> MutexGuard<'static, Job> {
 pub(super) fn spawn(cmd: &mut Command) -> io::Result<std::process::Child> {
     listen();
     let from = job().launch();
+    let alone = cfg!(target_os = "macos").then(|| LAUNCHES.lock());
     let watcher = Watcher::start();
     arrange(cmd, watcher.as_ref());
     let started = super::spawn::spawn_with_eagain_retry(cmd);
+    drop(alone);
     job().launched(from, started.as_ref().ok().map(|child| child.id()), watcher);
     started
 }

@@ -196,6 +196,8 @@ impl Server {
         self.len("ticks") == before
     }
 
+    /// Not [`Server::is_still`] at once: a stop lets a write that is under way finish, and
+    /// that can take a busy disk a while.
     fn stops(&self) -> bool {
         within(PATIENCE, || self.is_still())
     }
@@ -340,7 +342,7 @@ fn ctrl_z_pauses_the_program_and_gives_the_shell_back() {
                 "{how}: Ctrl+Z left the terminal frozen: {}",
                 terminal.screen()
             );
-            assert!(server.is_still(), "{how}: Ctrl+Z did not pause the program");
+            assert!(server.stops(), "{how}: Ctrl+Z did not pause the program");
 
             terminal.press("bg\n");
             assert!(server.runs(), "{how}: bg did not resume the program");
@@ -458,7 +460,7 @@ fn keys_reach_everything_running_together() {
             );
             for server in &servers {
                 let name = server.0.display();
-                assert!(server.is_still(), "{how}: Ctrl+Z did not pause {name}");
+                assert!(server.stops(), "{how}: Ctrl+Z did not pause {name}");
             }
             terminal.press("fg\n");
             let resumed = all_run();
@@ -510,7 +512,7 @@ fn keys_work_after_one_program_has_left_another_running() {
             "{how}: Ctrl+Z left the terminal frozen: {}",
             terminal.screen()
         );
-        assert!(server.is_still(), "{how}: Ctrl+Z did not pause the other");
+        assert!(server.stops(), "{how}: Ctrl+Z did not pause the other");
         terminal.press("fg\n");
         assert!(server.runs(), "{how}: fg did not resume the other");
 

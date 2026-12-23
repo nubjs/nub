@@ -4912,6 +4912,35 @@ mod tests {
         );
     }
 
+    /// They would now and then leave one waiting for the other's program to end, too rarely
+    /// for a test to see ([`unix_child`]'s `LAUNCHES`).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn launches_do_not_overlap() {
+        use std::os::unix::process::CommandExt;
+        let _serial = CTRL_C_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        unix_child::reset();
+        let hold = std::time::Duration::from_millis(500);
+        let start = std::time::Instant::now();
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    let mut cmd = Command::new("true");
+                    // SAFETY: an async-signal-safe call.
+                    unsafe {
+                        cmd.pre_exec(move || {
+                            libc::usleep(hold.as_micros() as u32);
+                            Ok(())
+                        });
+                    }
+                    status_forwarding_signals(&mut cmd, Reach::Tree).expect("run true");
+                });
+            }
+        });
+        let took = start.elapsed();
+        assert!(took >= hold * 2, "two launches overlapped: {took:?}");
+    }
+
     #[cfg(unix)]
     #[test]
     fn one_signal_reaches_every_concurrently_tracked_child() {
