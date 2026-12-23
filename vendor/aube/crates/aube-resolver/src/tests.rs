@@ -6310,6 +6310,7 @@ async fn resolve_handles_lockfile_reused_name_with_incompatible_transitive_range
     );
     let existing = LockfileGraph {
         packages: existing_pkgs,
+        unlinked_members: BTreeSet::new(),
         importers: BTreeMap::new(),
         settings: Default::default(),
         overrides: OverrideMap::new(),
@@ -6388,6 +6389,7 @@ async fn lockfile_reuse_preserves_transitive_optional_edges() {
     );
     let existing = LockfileGraph {
         packages: existing_pkgs,
+        unlinked_members: BTreeSet::new(),
         importers: BTreeMap::new(),
         settings: Default::default(),
         overrides: OverrideMap::new(),
@@ -10868,6 +10870,62 @@ fn sparse_pick_refetches_only_when_a_dropped_version_could_outrank_it() {
         crate::semver_util::sparse_pick_needs_refetch(&seed, picked, range, false, None)
     };
     assert!(refetch("1.0.0 || 1.1.1-beta.2", "1.0.0"));
+}
+
+/// Picks are made one at a time. A package whose primer seed won't do has to be
+/// asked for before its pick, or every such request waits for the one before it.
+#[tokio::test]
+async fn packages_the_primer_cannot_answer_are_fetched_together() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let names: Vec<&str> = crate::primer::names().take(2).collect();
+    if names.len() < 2 {
+        return;
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let registry = format!("http://{}/", listener.local_addr().unwrap());
+    // Answers only once both packages have been asked for.
+    let server = tokio::spawn(async move {
+        let mut waiting = Vec::new();
+        while waiting.len() < 2 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0_u8; 8192];
+            let read = socket.read(&mut buf).await.unwrap();
+            let request = String::from_utf8_lossy(&buf[..read]).into_owned();
+            let path = request.split(' ').nth(1).unwrap();
+            waiting.push((socket, path[1..].replace("%2F", "/").replace("%2f", "/")));
+        }
+        for (mut socket, name) in waiting {
+            let packument = make_packument(&name, &["99999.0.0"], "99999.0.0");
+            let body = serde_json::to_string(&packument).unwrap();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+
+    let client = Arc::new(aube_registry::client::RegistryClient::new(&registry));
+    let mut resolver = Resolver::new(client)
+        .with_force_metadata_primer(true)
+        .with_dependency_policy(crate::DependencyPolicy {
+            trust_policy: crate::TrustPolicy::Off,
+            ..Default::default()
+        });
+    let mut manifest = PackageJson::default();
+    for name in &names {
+        // A dist-tag is always read from the registry.
+        let range = "latest".to_string();
+        manifest.dependencies.insert((*name).to_string(), range);
+    }
+    let resolve = resolver.resolve(&manifest, None);
+    let graph = tokio::time::timeout(std::time::Duration::from_secs(20), resolve)
+        .await
+        .expect("the second request waited for the first")
+        .unwrap();
+    assert!(graph.packages.values().all(|p| p.version == "99999.0.0"));
+    server.abort();
 }
 
 /// A range whose best match the age prune dropped must not settle on the

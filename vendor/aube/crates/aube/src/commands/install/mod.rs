@@ -1382,7 +1382,9 @@ async fn run_inner(
             })?
             .lockfile
             {
-                Ok(_) => {}
+                Ok((graph, _)) => {
+                    super::refuse_misplaced_packages(&cwd, &graph, opts.network_mode).await?;
+                }
                 Err(aube_lockfile::Error::NotFound(_)) => {
                     return Err(miette!(
                         "no lockfile found and --frozen-lockfile is set\n\
@@ -1395,6 +1397,10 @@ async fn run_inner(
                     return Err(miette::Report::new(e)).wrap_err("failed to parse lockfile");
                 }
             }
+        }
+        if !opts.dry_run {
+            let installed = Default::default();
+            resolve::warn_unlinked_members(&installed, lockfile_pre_parse.as_ref(), false);
         }
         resolve::run_lockfile_only(resolve::LockfileOnlyInput {
             rewrite_lockfile: opts.rewrite_lockfile,
@@ -1642,6 +1648,19 @@ async fn run_inner(
         },
         read_manifest: &read_for_drift,
     })?;
+    if mode == FrozenMode::Frozen
+        && let Ok((graph, _)) = &lockfile_result
+    {
+        super::refuse_misplaced_packages(&cwd, graph, opts.network_mode).await?;
+    }
+    resolve::warn_unlinked_members(
+        &crate::state::members_installed_as_packages(&cwd),
+        lockfile_result
+            .as_ref()
+            .ok()
+            .or(lockfile_pre_parse.as_ref()),
+        mode == FrozenMode::Frozen,
+    );
 
     // Deprecation messages from freshly-resolved packages. Only the
     // no-lockfile branch below populates this; the lockfile-reuse branch

@@ -482,6 +482,15 @@ impl Project {
             .expect("spawn nub")
     }
 
+    /// The stderr of a command that may change the lockfile, as outside CI.
+    fn nub_outside_ci(&self, args: &[&str]) -> String {
+        let out = self.command(args).env_remove("CI").output();
+        let out = out.expect("spawn nub");
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "nub {args:?} failed:\n{stderr}");
+        stderr
+    }
+
     /// [`Self::nub`] with the global virtual store on.
     fn nub_shared_store(&self, args: &[&str]) {
         let out = self
@@ -3253,6 +3262,199 @@ fn an_entry_no_importer_reaches_is_neither_installed_nor_built() {
     }
 }
 
+/// An npm workspace whose member `app`, with these dependency sections, has the
+/// member `lib` in `packages/library` as a peer or gets it for one of `plugin`.
+fn npm_workspace_with_a_member_as_peer(registry: &Registry, sections: &Value) -> Project {
+    let project = registry.project();
+    let mut app = json!({ "name": "app", "version": "1.0.0" });
+    let sections = sections.as_object().unwrap().clone();
+    app.as_object_mut().unwrap().extend(sections);
+    project.write(
+        "package.json",
+        &json!({
+            "name": "root", "private": true, "packageManager": "npm@11.20.0",
+            "workspaces": ["packages/*"],
+        })
+        .to_string(),
+    );
+    for (dir, manifest) in [
+        ("app", app),
+        ("library", json!({ "name": "lib", "version": "1.0.5" })),
+    ] {
+        std::fs::create_dir_all(project.dir.join("packages").join(dir)).unwrap();
+        project.write(
+            &format!("packages/{dir}/package.json"),
+            &manifest.to_string(),
+        );
+    }
+    project.write("packages/library/index.js", "module.exports = 'member'");
+    project
+}
+
+/// A registry that has `lib` too, and `plugin` with it as a peer.
+fn registry_with_the_name_of_a_member() -> Registry {
+    Registry::start(&[
+        Package {
+            spec: "lib@1.0.5",
+            source: "module.exports = 'registry'",
+            ..Default::default()
+        },
+        Package {
+            spec: "plugin@1.0.0",
+            peers: &["lib@^1.0.0"],
+            source: "module.exports = require('lib')",
+            ..Default::default()
+        },
+    ])
+}
+
+/// npm links every workspace member, and so its lockfile has each as a link, one
+/// that is a peer of another member or of a package included.
+#[test]
+fn an_npm_lockfile_links_a_member_that_is_a_peer() {
+    let registry = registry_with_the_name_of_a_member();
+    let lib = json!({ "lib": "^1.0.0" });
+    for (sections, loads) in [
+        (json!({ "peerDependencies": lib }), "lib"),
+        (
+            json!({ "peerDependencies": lib, "devDependencies": lib }),
+            "lib",
+        ),
+        (json!({ "dependencies": { "plugin": "1.0.0" } }), "plugin"),
+    ] {
+        let project = npm_workspace_with_a_member_as_peer(&registry, &sections);
+        let app = Project {
+            dir: project.dir.join("packages/app"),
+            home: project.home.clone(),
+        };
+        project.nub(&["install"]);
+        let text = std::fs::read_to_string(project.dir.join("package-lock.json")).unwrap();
+        let lockfile: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            lockfile["packages"]["node_modules/lib"],
+            json!({ "resolved": "packages/library", "link": true }),
+            "{sections}"
+        );
+        std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+        project.nub(&["install", "--frozen-lockfile"]);
+        assert_eq!(app.load(loads), "member", "{sections}");
+    }
+}
+
+/// Nub 0.11.5 to 0.11.7 wrote such a member as a package without an address, and
+/// installed the registry's from that. The member is linked instead: by a frozen
+/// install, which leaves the lockfile, by a plain one, which corrects it, and by the
+/// first over a tree with the registry's package. Each names it, once.
+#[test]
+fn a_member_that_an_npm_lockfile_has_as_a_package_is_linked() {
+    let registry = registry_with_the_name_of_a_member();
+    let sections = json!({
+        "dependencies": { "plugin": "1.0.0" },
+        "peerDependencies": { "lib": "^1.0.0" },
+    });
+    for linker in ["isolated", "hoisted"] {
+        let project = npm_workspace_with_a_member_as_peer(&registry, &sections);
+        let npmrc = std::fs::read_to_string(project.dir.join(".npmrc")).unwrap();
+        project.write(".npmrc", &format!("{npmrc}node-linker={linker}\n"));
+        let app = Project {
+            dir: project.dir.join("packages/app"),
+            home: project.home.clone(),
+        };
+        let loads = || [app.load("lib"), app.load("plugin")];
+        let modules = project.dir.join("node_modules");
+        let lockfile = project.dir.join("package-lock.json");
+        let locked = || std::fs::read_to_string(&lockfile).unwrap();
+        let frozen = || {
+            let out = project.run(&["install", "--frozen-lockfile"]);
+            let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+            assert!(out.status.success(), "{linker}: {stderr}");
+            stderr
+        };
+        let warns = |stderr: &str, place: &str| {
+            let named = format!(
+                "lib@1.0.5 is the workspace member packages/library, but {place} had a registry's package for it"
+            );
+            let codes = stderr
+                .matches("WARN_NUB_PACKAGE_FROM_WRONG_REGISTRY")
+                .count();
+            assert_eq!(codes, 1, "{linker}: {stderr}");
+            assert!(stderr.contains(&named), "{linker}: {stderr}");
+        };
+        let quiet = |stderr: &str| {
+            assert!(!stderr.contains("WARN_NUB"), "{linker}: {stderr}");
+        };
+
+        project.nub(&["install"]);
+        let right = locked();
+        let with_entry = |entry: Value| {
+            let mut json: Value = serde_json::from_str(&right).unwrap();
+            json["packages"]["node_modules/lib"] = entry;
+            json.to_string()
+        };
+
+        let older = with_entry(json!({ "version": "1.0.5" }));
+        std::fs::write(&lockfile, &older).unwrap();
+        std::fs::remove_dir_all(&modules).unwrap();
+        let stderr = frozen();
+        warns(&stderr, "package-lock.json");
+        assert!(stderr.contains("Run `nub install` to correct"), "{stderr}");
+        assert_eq!(loads(), ["member"; 2], "{linker}");
+        assert_eq!(locked(), older, "{linker}");
+
+        warns(&project.nub_outside_ci(&["install"]), "package-lock.json");
+        assert_eq!(locked(), right, "{linker}");
+        assert_eq!(loads(), ["member"; 2], "{linker}");
+        quiet(&project.nub_outside_ci(&["install"]));
+
+        // The state of an install by the older version, with the lockfile it wrote.
+        let linked_by_the_older_version = || {
+            let written = std::fs::metadata(&lockfile).unwrap();
+            let since = written.modified().unwrap();
+            let since = since.duration_since(std::time::UNIX_EPOCH).unwrap();
+            let state = modules.join(".store/.nub-state");
+            for file in ["fresh.json", "state.json"] {
+                let Ok(text) = std::fs::read_to_string(state.join(file)) else {
+                    continue;
+                };
+                let mut json: Value = serde_json::from_str(&text).unwrap();
+                json["layout"]["links_revision"] = 4.into();
+                json["lockfile_meta"] = json!({
+                    "size": written.len(),
+                    "mtime_secs": since.as_secs(),
+                    "mtime_nanos": since.subsec_nanos(),
+                });
+                std::fs::write(state.join(file), json.to_string()).unwrap();
+            }
+        };
+
+        // Its first install linked the member and wrote the entry.
+        std::fs::write(&lockfile, &older).unwrap();
+        linked_by_the_older_version();
+        warns(&project.nub_outside_ci(&["install"]), "package-lock.json");
+        assert_eq!(locked(), right, "{linker}");
+        quiet(&project.nub_outside_ci(&["install"]));
+
+        // Its next one installed the registry's package, and the lockfile has been
+        // corrected since.
+        let address = format!("{}lib/-/lib-1.0.5.tgz", registry.url);
+        let integrity = &registry.integrity["lib@1.0.5"];
+        std::fs::write(
+            &lockfile,
+            with_entry(json!({ "version": "1.0.5", "resolved": address, "integrity": integrity })),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&modules).unwrap();
+        quiet(&frozen());
+        assert_eq!(loads(), ["registry"; 2], "{linker}");
+        std::fs::write(&lockfile, &right).unwrap();
+        linked_by_the_older_version();
+        warns(&project.nub_outside_ci(&["install"]), "node_modules");
+        assert_eq!(loads(), ["member"; 2], "{linker}");
+        assert_eq!(locked(), right, "{linker}");
+        quiet(&project.nub_outside_ci(&["install"]));
+    }
+}
+
 /// Yarn installs none of a workspace member's own peers, but it links every
 /// workspace and hoists packages to the root, so the member reaches a peer that
 /// a workspace or the lockfile provides. The install links those into the
@@ -5003,5 +5205,321 @@ fn a_private_repository_is_recorded_as_the_projects_pnpm_does() {
             lockfile.contains(&format!("repo: {address}")) && !lockfile.contains("gitHosted"),
             "pnpm {pnpm}, {declared}:\n{lockfile}"
         );
+    }
+}
+
+/// A package that the project asks a named registry for never comes from the
+/// default one, whoever has the name there.
+#[test]
+fn a_named_registry_is_the_only_one_asked_for_its_package() {
+    let package = |spec, source| Package {
+        spec,
+        source,
+        ..Default::default()
+    };
+    let public = Registry::start(&[
+        package("before@1.0.0", ""),
+        package("tool@1.0.0", "module.exports = 'public';"),
+    ]);
+    let own = Registry::start(&[package("tool@1.0.0", "module.exports = 'own';")]);
+    let catalog = "catalog:\n  tool: work:^1.0.0";
+    let override_ = "overrides:\n  tool: ^1.0.0";
+    let below = "overrides:\n  'app>tool': work:^1.0.0";
+    for (key, spec, settings, gets) in [
+        ("tool", "work:^1.0.0", "", "own"),
+        ("tool", "work:tool", "", "own"),
+        ("renamed", "work:tool@^1.0.0", "", "own"),
+        ("tool", "catalog:", catalog, "own"),
+        ("tool", "work:^1.0.0", override_, "public"),
+        ("tool", "^1.0.0", below, "own"),
+    ] {
+        let project = public.project();
+        let manifest = json!({ "name": "app", "packageManager": "pnpm@11.29.1",
+            "dependencies": { "before": "1.0.0", key: spec } });
+        project.write("package.json", &manifest.to_string());
+        let yaml = format!("namedRegistries:\n  work: {}\n{settings}\n", own.url);
+        project.write("pnpm-workspace.yaml", &yaml);
+        for args in [&["install"][..], &["install", "--frozen-lockfile"]] {
+            project.nub(args);
+            let got = project.load(&format!("./node_modules/{key}"));
+            assert_eq!(got, gets, "{key}: {spec}, {settings:?}, {args:?}");
+        }
+    }
+}
+
+/// A newer version is looked for in the registry that a dependency names, and
+/// saved with that registry.
+#[test]
+fn an_update_stays_with_the_registry_a_dependency_names() {
+    let package = |spec, source| Package {
+        spec,
+        source,
+        ..Default::default()
+    };
+    let public = Registry::start(&[package("tool@1.0.0", ""), package("tool@3.0.0", "")]);
+    let own = Registry::start(&[
+        package("tool@1.0.0", ""),
+        package("tool@2.0.0", "module.exports = 'own 2.0.0';"),
+    ]);
+    for (key, spec, entry, saved) in [
+        ("tool", "work:^1.0.0", "", "work:^2.0.0"),
+        ("tool", "work:1.0.0", "", "work:2.0.0"),
+        ("renamed", "work:tool@~1.0.0", "", "work:tool@~2.0.0"),
+        ("tool", "catalog:", "work:^1.0.0", "work:^2.0.0"),
+    ] {
+        let project = public.project();
+        let manifest = json!({ "name": "app", "packageManager": "pnpm@11.29.1",
+            "dependencies": { key: spec } });
+        project.write("package.json", &manifest.to_string());
+        let mut yaml = format!("namedRegistries:\n  work: {}\n", own.url);
+        if !entry.is_empty() {
+            yaml += &format!("catalog:\n  {key}: {entry}\n");
+        }
+        project.write("pnpm-workspace.yaml", &yaml);
+        project.nub(&["install"]);
+        let outdated = project.run(&["outdated", "--json"]).stdout;
+        let outdated: Value = serde_json::from_slice(&outdated).unwrap();
+        assert_eq!(outdated[key]["latest"], "2.0.0", "{key}: {spec}");
+        project.nub(&["update", "--latest"]);
+        let got = project.load(&format!("./node_modules/{key}"));
+        assert_eq!(got, "own 2.0.0", "{key}: {spec}");
+        let file = if entry.is_empty() {
+            "package.json"
+        } else {
+            "pnpm-workspace.yaml"
+        };
+        let file = std::fs::read_to_string(project.dir.join(file)).unwrap();
+        assert!(file.contains(saved), "{key}: {spec}, {entry:?}:\n{file}");
+    }
+}
+
+/// Up to 0.11.6 the default registry could answer for a package that a project
+/// asks a named one for. Its package, version and checksum then stand in the
+/// lockfile, and every install would keep it.
+#[test]
+fn a_lockfile_with_another_registrys_package_is_corrected() {
+    let package = |spec, source| Package {
+        spec,
+        source,
+        ..Default::default()
+    };
+    let public = Registry::start(&[
+        package("before@1.0.0", ""),
+        package("tool@1.0.0", "module.exports = 'public 1.0.0';"),
+        package("tool@1.5.0", "module.exports = 'public 1.5.0';"),
+        Package {
+            dependencies: &["tool@^1.0.0"],
+            ..package("wants@1.0.0", "module.exports = require('tool');")
+        },
+    ]);
+    let own = Registry::start(&[
+        package("tool@1.0.0", "module.exports = 'own 1.0.0';"),
+        package("tool@1.1.0", "module.exports = 'own 1.1.0';"),
+    ]);
+    // `^1.0.0` stands for what asks the named registry.
+    for (dependencies, settings, loads, was, becomes) in [
+        (r#""tool": "^1.0.0""#, "", "tool", "1.5.0", "1.1.0"),
+        (
+            r#""tool": "catalog:""#,
+            "catalog:\n  tool: ^1.0.0",
+            "tool",
+            "1.5.0",
+            "1.1.0",
+        ),
+        (
+            r#""tool": "1.x""#,
+            "overrides:\n  app>tool: ^1.0.0",
+            "tool",
+            "1.5.0",
+            "1.1.0",
+        ),
+        (
+            r#""wants": "1.0.0""#,
+            "overrides:\n  wants>tool: ^1.0.0",
+            "wants",
+            "1.5.0",
+            "1.1.0",
+        ),
+        (
+            r#""tool": "^1.0.0", "wants": "1.0.0""#,
+            "",
+            "wants",
+            "1.5.0",
+            "1.1.0",
+        ),
+        (
+            r#""tool": "^1.0.0""#,
+            "lockfileIncludeTarballUrl: true",
+            "tool",
+            "1.5.0",
+            "1.1.0",
+        ),
+        // The same version in both, so that only the checksum differs.
+        (r#""tool": "^1.0.0 <1.1.0""#, "", "tool", "1.0.0", "1.0.0"),
+    ] {
+        let project = public.project();
+        let write = |range: &str| {
+            let manifest = format!(
+                r#"{{ "name": "app", "version": "1.0.0", "packageManager": "pnpm@11.29.1", "dependencies": {{ "before": "1.0.0", {dependencies} }} }}"#
+            );
+            project.write("package.json", &manifest.replace("^1.0.0", range));
+            let yaml = format!("namedRegistries:\n  work: {}\n{settings}\n", own.url);
+            project.write("pnpm-workspace.yaml", &yaml.replace("^1.0.0", range));
+        };
+        write("^1.0.0");
+        project.nub(&["install"]);
+        assert_eq!(project.load(loads), format!("public {was}"), "{settings:?}");
+        let lockfile = project.dir.join("pnpm-lock.yaml");
+        let wrong = std::fs::read_to_string(&lockfile).unwrap();
+        let wrong = wrong.replace("^1.0.0", "work:^1.0.0");
+        write("work:^1.0.0");
+        project.write("pnpm-lock.yaml", &wrong);
+        let refused = project.nub_fails(&["install", "--frozen-lockfile"]);
+        for part in [&format!("tool@{was}"), own.url.trim_end_matches('/')] {
+            assert!(refused.contains(part), "{settings:?}:\n{refused}");
+        }
+
+        let own = format!("own {becomes}");
+        for args in [&["remove", "before"][..], &["install"]] {
+            write("work:^1.0.0");
+            project.write("pnpm-lock.yaml", &wrong);
+            let warned = project.nub_outside_ci(args).contains("WRONG_REGISTRY");
+            assert!(warned, "{settings:?}, {args:?}");
+            assert_eq!(project.load(loads), own, "{settings:?}, {args:?}");
+        }
+        let right = std::fs::read_to_string(&lockfile).unwrap();
+        for args in [&["install", "--frozen-lockfile"][..], &["install"]] {
+            std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+            let warned = project.nub_outside_ci(args).contains("WRONG_REGISTRY");
+            assert!(!warned, "{settings:?}, {args:?}");
+            assert_eq!(project.load(loads), own, "{settings:?}, {args:?}");
+        }
+        let after = std::fs::read_to_string(&lockfile).unwrap();
+        assert_eq!(after, right, "{settings:?}");
+    }
+}
+
+#[test]
+fn a_dependency_moved_to_a_named_registry_leaves_its_locked_package() {
+    let package = |spec, source| Package {
+        spec,
+        source,
+        ..Default::default()
+    };
+    let public = Registry::start(&[package("tool@1.0.0", "module.exports = 'public';")]);
+    let own = Registry::start(&[package("tool@1.0.0", "module.exports = 'own';")]);
+    let project = public.project();
+    let yaml = format!("namedRegistries:\n  work: {}\n", own.url);
+    project.write("pnpm-workspace.yaml", &yaml);
+    for (spec, gets) in [("^1.0.0", "public"), ("work:^1.0.0", "own")] {
+        let manifest = json!({ "name": "app", "packageManager": "pnpm@11.29.1",
+            "dependencies": { "tool": spec } });
+        project.write("package.json", &manifest.to_string());
+        project.nub_outside_ci(&["install"]);
+        assert_eq!(project.load("tool"), gets, "{spec}");
+    }
+}
+
+/// A registry that serves the packages of another one can leave that one's
+/// addresses in them. Its package is right, with or without the address that
+/// 0.11.6 left out.
+#[test]
+fn a_named_registry_may_hand_out_the_default_registrys_addresses() {
+    let public = Registry::start(&[Package {
+        spec: "tool@1.0.0",
+        ..Default::default()
+    }]);
+    let project = public.project();
+    let manifest = json!({ "name": "app", "packageManager": "pnpm@11.29.1",
+        "dependencies": { "tool": "mirror:^1.0.0" } });
+    project.write("package.json", &manifest.to_string());
+    let mirror = public.url.replace("127.0.0.1", "localhost");
+    let yaml = format!("namedRegistries:\n  mirror: {mirror}\n");
+    project.write("pnpm-workspace.yaml", &yaml);
+    project.nub(&["install"]);
+    let lockfile = std::fs::read_to_string(project.dir.join("pnpm-lock.yaml")).unwrap();
+    let (before, address) = lockfile.split_once(", tarball: ").expect(&lockfile);
+    let (_, after) = address.split_once('}').unwrap();
+    for lockfile in [&lockfile, &format!("{before}}}{after}")] {
+        project.write("pnpm-lock.yaml", lockfile);
+        std::fs::remove_dir_all(project.dir.join("node_modules")).unwrap();
+        project.nub(&["install", "--frozen-lockfile"]);
+        assert!(project.dir.join("node_modules/tool/index.js").exists());
+    }
+}
+
+/// An override that doesn't apply to a dependency says nothing about its registry,
+/// and one name goes to one registry, whichever project asks for it first.
+#[test]
+fn a_named_registry_answers_for_a_whole_workspace() {
+    let package = |spec, source| Package {
+        spec,
+        source,
+        ..Default::default()
+    };
+    let public = Registry::start(&[
+        package("before@1.0.0", ""),
+        package("tool@1.0.0", "module.exports = 'public';"),
+    ]);
+    let own = Registry::start(&[package("tool@1.0.0", "module.exports = 'own';")]);
+    for rule in ["other>tool", "tool@2"] {
+        let project = public.project();
+        let manifest = |name: &str, spec: &str| {
+            json!({ "name": name, "version": "1.0.0", "packageManager": "pnpm@11.29.1",
+                "dependencies": { "before": "1.0.0", "tool": spec } })
+            .to_string()
+        };
+        project.write("package.json", &manifest("app", "work:^1.0.0"));
+        std::fs::create_dir(project.dir.join("a")).unwrap();
+        project.write("a/package.json", &manifest("a", "^1.0.0"));
+        let yaml = format!(
+            "packages: [a]\nnamedRegistries:\n  work: {}\noverrides:\n  {rule}: 1.0.0\n",
+            own.url
+        );
+        project.write("pnpm-workspace.yaml", &yaml);
+        project.nub(&["install"]);
+        assert_eq!(project.load("tool"), "own", "{rule}");
+    }
+}
+
+/// `add` gives a bare name the registry that the project or its catalog names.
+#[test]
+fn an_added_package_comes_from_the_registry_the_project_names() {
+    let package = |spec, source| Package {
+        spec,
+        source,
+        ..Default::default()
+    };
+    let public = Registry::start(&[
+        package("tool@1.0.0", "module.exports = 'public 1.0.0';"),
+        package("tool@3.0.0", "module.exports = 'public 3.0.0';"),
+    ]);
+    let own = Registry::start(&[
+        package("tool@1.0.0", "module.exports = 'own 1.0.0';"),
+        package("tool@2.0.0", "module.exports = 'own 2.0.0';"),
+    ]);
+    let catalog = "catalog:\n  tool: work:^1.0.0";
+    for (has, settings, add, saved, gets) in [
+        ("", "", "tool@work:^1.0.0", "work:^1.0.0", "own 1.0.0"),
+        ("", "", "tool@work:tool", "work:tool@^2.0.0", "own 2.0.0"),
+        ("", "", "tool@^3.0.0", "^3.0.0", "public 3.0.0"),
+        ("work:^1.0.0", "", "tool", "work:^1.0.0", "own 1.0.0"),
+        ("catalog:", catalog, "tool", "catalog:", "own 1.0.0"),
+        ("", catalog, "tool", "catalog:", "own 1.0.0"),
+    ] {
+        let project = public.project();
+        let mut manifest = json!({ "name": "app", "packageManager": "pnpm@11.29.1",
+            "dependencies": {} });
+        if !has.is_empty() {
+            manifest["dependencies"]["tool"] = has.into();
+        }
+        project.write("package.json", &manifest.to_string());
+        let yaml = format!("namedRegistries:\n  work: {}\n{settings}\n", own.url);
+        project.write("pnpm-workspace.yaml", &yaml);
+        project.nub(&["add", add]);
+        let manifest = std::fs::read_to_string(project.dir.join("package.json")).unwrap();
+        let manifest: Value = serde_json::from_str(&manifest).unwrap();
+        assert_eq!(manifest["dependencies"]["tool"], saved, "{add} on {has:?}");
+        assert_eq!(project.load("tool"), gets, "{add} on {has:?}");
     }
 }

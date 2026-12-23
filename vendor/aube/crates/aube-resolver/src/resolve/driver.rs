@@ -28,6 +28,7 @@ use crate::local_source::{
     source_matches_declaration,
 };
 use crate::locked_index::LockedIndex;
+use crate::named_registry::{MisplacedPackage, is_misplaced, misplaced_packages};
 use crate::package_ext::apply_package_extensions;
 use crate::semver_util::{
     AgeGateCause, PickResult, Regime, classify_regime, pick_version, range_resolves_via_dist_tag,
@@ -68,10 +69,25 @@ const RESERVED_SPECIFIER_SCHEMES: &[&str] = &[
     "exec",
     "git",
     "github",
+    "gitlab",
+    "bitbucket",
+    "gist",
+    "ssh",
     "http",
     "https",
     "node",
+    "runtime",
 ];
+
+/// Whether a specifier that starts with `<name>:` can only mean a registry of
+/// that name.
+pub fn is_registry_alias(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphabetic())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
+        && !RESERVED_SPECIFIER_SCHEMES.contains(&name)
+}
 
 /// Parse a pnpm named-registry specifier `<alias>:<body>` into
 /// `(registry_url, real_pkg_name, resolved_range_or_tag)`, mirroring pnpm's
@@ -82,7 +98,7 @@ const RESERVED_SPECIFIER_SCHEMES: &[&str] = &[
 /// scoped package name is malformed. Supported bodies: `<range>` (dep alias is
 /// the package name), `@owner/name[@range]`, `<name>[@range]`, and — when
 /// `dep_alias` is scoped — a bare `<tag>`.
-fn parse_named_registry_spec(
+pub fn parse_named_registry_spec(
     range: &str,
     dep_alias: &str,
     known: &BTreeMap<String, String>,
@@ -151,9 +167,46 @@ struct ReusedEdge {
     peer: Option<RecordedBinding>,
 }
 
+/// Name the packages of `before` that a named registry was asked for and another
+/// one gave, once `after` holds others: they may have been installed.
+fn warn_replaced_packages(resolver: &Resolver, before: &LockfileGraph, after: &LockfileGraph) {
+    let client = &resolver.client;
+    let pinned = |name: &str, url: Option<&str>| client.is_pinned_elsewhere(name, url);
+    for package in misplaced_packages(before, &resolver.named_registries, pinned) {
+        let MisplacedPackage {
+            dependency,
+            specifier,
+            registry,
+            locked,
+        } = package;
+        let now = after.packages.get(&locked.dep_path);
+        if now.is_some_and(|now| now.integrity == locked.integrity) {
+            continue;
+        }
+        let name = locked.registry_name();
+        tracing::warn!(
+            code = aube_codes::warnings::WARN_AUBE_PACKAGE_FROM_WRONG_REGISTRY,
+            "{dependency} was locked to {name}@{} from {}, but {specifier} asks {} for it: replaced",
+            locked.version,
+            aube_util::url::redact_url(&client.config_registry_for(name)),
+            aube_util::url::redact_url(&registry),
+        );
+    }
+}
+
+/// A package that the project asks one of its `namedRegistries` for.
+struct NamedRegistryRequest {
+    package: String,
+    range: String,
+    /// The registry's URL.
+    registry: String,
+}
+
 pub(crate) struct ResolveDriver<'a> {
     resolver: &'a mut Resolver,
     existing: Option<&'a LockfileGraph>,
+    /// See [`ResolveDriver::forget_misplaced_packages`].
+    misplaced: FxHashSet<&'a str>,
     workspace_packages: &'a HashMap<String, String>,
     /// Workspace member name → its importer path (`packages/card`).
     /// `workspace_packages` carries versions only, and the `workspace:`
@@ -173,6 +226,9 @@ pub(crate) struct ResolveDriver<'a> {
     /// path never burn a tokio spawn. Strictly an optimization — the
     /// wait-for-fetch loop calls `ensure_fetch` unconditionally.
     existing_names: FxHashSet<&'a str>,
+    /// The range each package was first wanted for, which a primer seed is
+    /// judged by when it lands.
+    first_ranges: FxHashMap<String, String>,
     /// By-name index over `existing`'s packages. Collapses the three
     /// per-task `existing.packages.values().find(..)` scans (lockfile
     /// reuse, the `locked_version` hint, local-source integrity) from
@@ -469,7 +525,9 @@ impl<'a> ResolveDriver<'a> {
             workspace_packages,
             workspace_member_importers,
             importer_member_links: BTreeMap::new(),
+            misplaced: FxHashSet::default(),
             existing_names,
+            first_ranges: FxHashMap::default(),
             locked_index,
             importer_declared_dep_names,
             resolved: BTreeMap::new(),
@@ -512,7 +570,12 @@ impl<'a> ResolveDriver<'a> {
 
     pub(crate) async fn run(mut self) -> Result<LockfileGraph, Error> {
         let resolve_start = Instant::now();
-        self.seed_initial_prefetches();
+        // The client has to know which packages come from a named registry
+        // before the first request: it asks the default registry for the rest,
+        // and whoever has the name there would answer for a private package.
+        let named = self.named_registry_requests();
+        self.forget_misplaced_packages(&named);
+        self.seed_initial_prefetches(&named);
         self.bfs_loop().await?;
         self.fetcher.drain().await;
 
@@ -558,13 +621,23 @@ impl<'a> ResolveDriver<'a> {
         if let Some((state, sem)) = self.packument_persist_handle {
             sem.persist(&state, "packument:default");
         }
+        if let Some(existing) = self.existing.filter(|_| !named.is_empty()) {
+            warn_replaced_packages(self.resolver, existing, &contextualized);
+        }
         Ok(contextualized)
     }
 
     /// Fire prefetches for every seeded root dep up front, so their
     /// packuments are already in flight by the time the first task is
     /// popped.
-    fn seed_initial_prefetches(&mut self) {
+    fn seed_initial_prefetches(&mut self, named: &[NamedRegistryRequest]) {
+        for NamedRegistryRequest { package, .. } in named {
+            if !self.resolver.cache.contains_key(package)
+                && !self.existing_names.contains(package.as_str())
+            {
+                self.fetcher.ensure_fetch(package, false);
+            }
+        }
         for task in self.queue.iter() {
             // Time-aware resolution needs publish times and trust evidence
             // from package history. Exact optionals use the compact-history
@@ -596,9 +669,106 @@ impl<'a> ResolveDriver<'a> {
                 continue;
             }
             if !self.resolver.cache.contains_key(task.name.as_str()) {
+                self.first_ranges
+                    .entry(task.name.clone())
+                    .or_insert_with(|| task.range.clone());
                 self.fetcher.ensure_fetch(task.name.as_str(), false);
             }
         }
+    }
+
+    /// What the project asks its named registries for, each package routed to
+    /// its own: by a direct dependency, or by an override, which can apply below
+    /// a package that is yet to be read.
+    fn named_registry_requests(&self) -> Vec<NamedRegistryRequest> {
+        if self.resolver.named_registries.is_empty() {
+            return Vec::new();
+        }
+        let direct = self
+            .queue
+            .iter()
+            .filter_map(|task| Some((&task.name, self.asked_range(task)?)));
+        let overrides = self.resolver.override_rules.iter().filter_map(|rule| {
+            let name = &rule.target.name;
+            Some((
+                name,
+                self.expand_catalog(name, rule.replacement.as_deref()?)?,
+            ))
+        });
+        direct
+            .chain(overrides)
+            .filter_map(|(name, range)| self.route_to_named_registry(name, &range))
+            .collect()
+    }
+
+    /// Take nothing from the lockfile that would answer one of `named` with a
+    /// package of the configured registry, whether an earlier install put it
+    /// there or the project has only now turned to the named one.
+    fn forget_misplaced_packages(&mut self, named: &[NamedRegistryRequest]) {
+        let Some(existing) = self.existing.filter(|_| !named.is_empty()) else {
+            return;
+        };
+        let client = &self.resolver.client;
+        let pinned = |name: &str, url: Option<&str>| client.is_pinned_elsewhere(name, url);
+        let misplaced = existing.packages.values().filter(|locked| {
+            named.iter().any(|request| {
+                request.package == locked.registry_name()
+                    && version_satisfies(&locked.version, &request.range)
+                    && is_misplaced(pinned, locked, &request.registry)
+            })
+        });
+        self.misplaced = misplaced.map(|locked| locked.dep_path.as_str()).collect();
+        if !self.misplaced.is_empty() {
+            self.locked_index
+                .retain(|locked| !self.misplaced.contains(locked.dep_path.as_str()));
+            self.existing_names
+                .retain(|name| self.locked_index.has(name));
+        }
+    }
+
+    /// What `task`, a direct dependency, asks for once its catalog entry and an
+    /// override are in.
+    fn asked_range(&self, task: &ResolveTask) -> Option<String> {
+        let declared = self.expand_catalog(&task.name, &task.range)?;
+        let importer = self.importer_idents.get(&task.importer);
+        let blocks = self.importer_blocks.get(&task.importer);
+        let picked = self.resolver.override_selection.pick(
+            &self.resolver.override_rules,
+            &task.name,
+            &task.range,
+            &declared,
+            Above {
+                parents: importer.map_or(&[][..], std::slice::from_ref),
+                blocks: blocks.unwrap_or(&Blocks::default()),
+            },
+        );
+        match picked {
+            Some(spec) => self.expand_catalog(&task.name, spec),
+            None => Some(declared),
+        }
+    }
+
+    /// `spec`, or the range of the catalog entry it names. `None` for a missing
+    /// entry, which `preprocess_task` reports.
+    fn expand_catalog(&self, name: &str, spec: &str) -> Option<String> {
+        let entry = self.resolver.resolve_catalog_spec(name, spec).ok()?;
+        Some(entry.map_or_else(|| spec.to_string(), |(_, range)| range))
+    }
+
+    /// What a dependency on `name` asks one of the `namedRegistries` for with
+    /// `range`. The client asks that registry for the package from here on.
+    fn route_to_named_registry(&self, name: &str, range: &str) -> Option<NamedRegistryRequest> {
+        let known = &self.resolver.named_registries;
+        let (registry, package, wanted) = parse_named_registry_spec(range, name, known)?;
+        let package = package.unwrap_or_else(|| name.to_string());
+        tracing::trace!("named-registry: {name} {range} -> {package}@{wanted} via {registry}");
+        let client = &self.resolver.client;
+        client.record_named_route(package.clone(), registry.clone());
+        Some(NamedRegistryRequest {
+            package,
+            range: wanted,
+            registry,
+        })
     }
 
     /// Decrement the pending-directs counter when a root task reaches
@@ -616,11 +786,14 @@ impl<'a> ResolveDriver<'a> {
     /// Gated *only* on in-flight + cache — callers that want to skip
     /// prefetching names already covered by the lockfile check
     /// `existing_names` explicitly before invoking this.
-    fn ensure_fetch(&mut self, name: &str) {
+    fn ensure_fetch(&mut self, name: &str, range: &str) {
         let force_refresh = self.trust_histories.contains_key(name);
         let needs_full = !self.resolver.cache.contains_key(name) || force_refresh;
         let key = FetchKey::Full(name.to_string());
         if needs_full && !self.failed_fetches.contains_key(&key) {
+            self.first_ranges
+                .entry(name.to_string())
+                .or_insert_with(|| range.to_string());
             self.fetcher.ensure_fetch(name, force_refresh);
         }
     }
@@ -808,6 +981,13 @@ impl<'a> ResolveDriver<'a> {
                         .remove(&FetchKey::Full(exact_name.clone()));
                 }
                 if let FetchSource::Primer { sparse } = source {
+                    if self.primer_seed_will_be_refetched(&name, &packument, sparse) {
+                        // Picks are made one at a time, so a request that waits
+                        // for its pick overlaps with no other.
+                        self.fetcher.ensure_fetch(&name, true);
+                        self.packument_fetch_count += 1;
+                        return Ok(());
+                    }
                     self.fetcher
                         .note_primer_seeded(name.clone(), super::fetch::PrimerSeed { sparse });
                 }
@@ -953,6 +1133,54 @@ impl<'a> ResolveDriver<'a> {
         }
     }
 
+    /// Whether the pick from a primer seed that just landed will be refetched, going
+    /// by the range the package was first wanted for. When another range is picked
+    /// first, a wrong guess costs time or a request: the pick reads the registry's
+    /// answer, as it does without a primer.
+    fn primer_seed_will_be_refetched(
+        &self,
+        name: &str,
+        packument: &aube_registry::Packument,
+        sparse: bool,
+    ) -> bool {
+        // The other modes' cutoffs and directions, and a locked version, are
+        // known at the pick only.
+        if self.resolver.resolution_mode != ResolutionMode::Highest
+            || self.resolver.client.network_mode() != NetworkMode::Online
+            || self.existing_names.contains(name)
+        {
+            return false;
+        }
+        let Some(range) = self.first_ranges.get(name) else {
+            return false;
+        };
+        let age = self.resolver.minimum_release_age.as_ref();
+        let cutoff = self.published_by.as_deref();
+        let pick = pick_version(
+            packument,
+            range,
+            None,
+            false,
+            cutoff,
+            None,
+            age.is_none_or(|age| age.strict),
+            |version, _| age.is_some_and(|age| age.exclude.excludes(name, version)),
+        );
+        let PickResult::Found(picked) = pick else {
+            return true;
+        };
+        (self.needs_time && !packument.time.contains_key(&picked.version))
+            || self.primer_pick_needs_refetch(
+                packument,
+                &picked.version,
+                range,
+                cutoff,
+                false,
+                None,
+                sparse,
+            )
+    }
+
     /// Drive a single task through preprocess → local-source → workspace-link → sibling-dedupe → lockfile-reuse → fetch-and-pick.
     ///
     /// Returns `Ok(())` whether the task settled on a version, was
@@ -1070,7 +1298,7 @@ impl<'a> ResolveDriver<'a> {
             if let Some(version) = exact_optional_version {
                 self.ensure_exact_optional_fetch(&fetch_name, version);
             } else {
-                self.ensure_fetch(&fetch_name);
+                self.ensure_fetch(&fetch_name, &task.range);
             }
             self.record_next_fetch(&fetch_name).await?;
         }
@@ -2065,7 +2293,7 @@ impl<'a> ResolveDriver<'a> {
                     self.workspace_packages,
                 )
             {
-                self.ensure_fetch(dep_name);
+                self.ensure_fetch(dep_name, dep_range);
             }
             self.queue.push_back(ResolveTask::transitive(
                 dep_name.clone(),
@@ -2109,7 +2337,7 @@ impl<'a> ResolveDriver<'a> {
                     self.workspace_packages,
                 )
             {
-                self.ensure_fetch(dep_name);
+                self.ensure_fetch(dep_name, dep_range);
             }
             self.queue.push_back(ResolveTask::transitive(
                 dep_name.clone(),
@@ -2769,7 +2997,7 @@ impl<'a> ResolveDriver<'a> {
                     self.workspace_packages,
                 )
             {
-                self.ensure_fetch(dep_name);
+                self.ensure_fetch(dep_name, dep_range);
             }
             // Park, don't enqueue: bound only after the main tree drains
             // (see `deferred_auto_peers` / the drain in `bfs_loop`), so the
@@ -2934,33 +3162,16 @@ impl<'a> ResolveDriver<'a> {
         }
 
         // Named-registry protocol (pnpm `namedRegistries`), run LAST so a
-        // built-in scheme always wins a collision. Empty map (any non-pnpm
-        // posture) skips this entirely, keeping the default path byte-identical.
-        // A matched `<alias>:<spec>` is rewritten to its real range/tag (+ real
-        // package name when the body names a different package) and the client
-        // is told to route this package's fetch to the aliased registry. The
-        // route is recorded BEFORE the task's fetch (preprocess precedes the
-        // async fetch), and `original_specifier` — captured at task
-        // construction — keeps the importer lockfile entry verbatim.
-        if !self.resolver.named_registries.is_empty()
-            && let Some((registry_url, real_pkg, resolved_range)) =
-                parse_named_registry_spec(&task.range, &task.name, &self.resolver.named_registries)
+        // built-in scheme always wins a collision. The route is recorded before
+        // the task's fetch, and `original_specifier`, captured at task
+        // construction, keeps the importer's lockfile entry verbatim.
+        if let Some(NamedRegistryRequest { package, range, .. }) =
+            self.route_to_named_registry(task.registry_name(), &task.range)
         {
-            tracing::trace!(
-                "named-registry: {} {} -> {}@{} via {}",
-                task.name,
-                task.range,
-                real_pkg.as_deref().unwrap_or(&task.name),
-                resolved_range,
-                registry_url,
-            );
-            task.range = resolved_range;
-            if let Some(pkg) = real_pkg {
-                task.real_name = Some(pkg);
+            task.range = range;
+            if package != task.name {
+                task.real_name = Some(package);
             }
-            self.resolver
-                .client
-                .record_named_route(task.registry_name().to_string(), registry_url);
         }
 
         Ok(true)
@@ -3561,7 +3772,7 @@ impl<'a> ResolveDriver<'a> {
                 && declared.is_none_or(|declared| declared.contains_key(name))
                 && changed(name)
         });
-        if restores_a_dependency {
+        if restores_a_dependency || self.leads_to_misplaced(locked_pkg) {
             return None;
         }
         locked_pkg
@@ -3599,6 +3810,19 @@ impl<'a> ResolveDriver<'a> {
                 Some((name, ReusedEdge { peer, ..edge? }))
             })
             .collect()
+    }
+
+    /// Whether `locked_pkg` is bound to a package that this resolve takes from
+    /// another registry, which need not have that version.
+    fn leads_to_misplaced(&self, locked_pkg: &LockedPackage) -> bool {
+        let Some(existing) = self.existing.filter(|_| !self.misplaced.is_empty()) else {
+            return false;
+        };
+        let mut edges = locked_pkg.dependencies.iter();
+        edges.any(|(name, edge)| {
+            let target = existing.edge_target(name, edge);
+            target.is_some_and(|target| self.misplaced.contains(target.as_str()))
+        })
     }
 
     /// How a reused package's edge is a peer for this resolve to bind again, or
@@ -3950,7 +4174,7 @@ impl<'a> ResolveDriver<'a> {
             while !self.resolver.cache.contains_key(name)
                 && !self.failed_fetches.contains_key(&full)
             {
-                self.ensure_fetch(name);
+                self.ensure_fetch(name, version);
                 self.record_next_fetch(name).await?;
             }
             let key = FetchKey::Exact(name.to_string(), version.to_string());
@@ -4000,6 +4224,7 @@ impl<'a> ResolveDriver<'a> {
         // (`x` from `npm:old@1` to `npm:new@1`) can keep a satisfying version.
         (!pkg.in_bundle
             && pkg.local_source.is_none()
+            && !self.misplaced.contains(pkg.dep_path.as_str())
             && pkg.registry_name() == task.registry_name()
             && version_satisfies(&pkg.version, &task.range)
             && !is_vulnerable(
