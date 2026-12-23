@@ -1,5 +1,5 @@
-use crate::NetworkMode;
 use crate::config::{FetchPolicy, NpmConfig};
+use crate::{NetworkMode, RegistryPackage};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
@@ -98,7 +98,7 @@ pub struct RegistryClient {
     config: NpmConfig,
     network_mode: NetworkMode,
     /// See [`RegistryClient::distrust_cached`].
-    distrusted: Mutex<BTreeMap<String, u64>>,
+    distrusted: Mutex<BTreeMap<RegistryPackage, u64>>,
     fetch_policy: FetchPolicy,
     /// pnpm `namedRegistries` routing: package name → the aliased registry
     /// URL its `<alias>:<spec>` resolved to. Consulted FIRST by

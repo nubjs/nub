@@ -9,7 +9,7 @@ use super::RegistryClient;
 use super::body::check_body_cap;
 use super::cache::{packument_cache_path, registry_origin_segment};
 use super::parse_full_response;
-use crate::{NetworkMode, Packument};
+use crate::{NetworkMode, Packument, RegistryPackage};
 use reqwest::{Method, header::LAST_MODIFIED};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
@@ -85,76 +85,96 @@ impl From<Packument> for PublishedVersions {
     }
 }
 
+/// One version of a package.
+type VersionOf<'a> = (&'a RegistryPackage, &'a str);
+
 impl RegistryClient {
-    /// The times this machine has learned for `specs` (`name@version`).
-    pub fn known_publish_times(
+    /// The times this machine has learned for `versions`, by
+    /// [`RegistryPackage::at`].
+    pub fn known_publish_times<'a>(
         &self,
         cache_dir: &Path,
-        specs: &BTreeSet<String>,
+        versions: impl IntoIterator<Item = VersionOf<'a>>,
     ) -> HashMap<String, PublishTime> {
-        let mut known = HashMap::new();
-        self.read_kept(cache_dir, PUBLISH_TIMES_SUBDIR, specs, |spec, time| {
+        let kept = self.read_kept(cache_dir, PUBLISH_TIMES_SUBDIR, versions);
+        let times = kept.into_iter().map(|((package, version), time)| {
             let time = match time.strip_prefix('<') {
                 Some(time) => PublishTime::By(time.to_string()),
-                None => PublishTime::At(time.to_string()),
+                None => PublishTime::At(time),
             };
-            known.insert(spec.to_string(), time);
+            (package.at(version), time)
         });
-        known
+        times.collect()
     }
 
     /// Keep `times` for [`Self::known_publish_times`].
-    pub fn record_publish_times(&self, cache_dir: &Path, times: &[(String, PublishTime)]) {
-        let facts = times.iter().map(|(spec, time)| {
+    pub fn record_publish_times<'a>(
+        &self,
+        cache_dir: &Path,
+        times: impl IntoIterator<Item = (VersionOf<'a>, &'a PublishTime)>,
+    ) {
+        let facts = times.into_iter().map(|(version, time)| {
             let (bound, time) = match time {
                 PublishTime::At(time) => ("", time),
                 PublishTime::By(time) => ("<", time),
             };
-            (spec.as_str(), format!("{bound}{time}"))
+            (version, format!("{bound}{time}"))
         });
         self.keep(cache_dir, PUBLISH_TIMES_SUBDIR, facts);
     }
 
-    /// Which of `specs` this machine has found to carry evidence at least as
-    /// strong as every release before them.
-    pub fn known_trusted(&self, cache_dir: &Path, specs: &BTreeSet<String>) -> BTreeSet<String> {
-        let mut known = BTreeSet::new();
-        self.read_kept(cache_dir, TRUSTED_VERSIONS_SUBDIR, specs, |spec, fact| {
-            if fact == NO_DOWNGRADE {
-                known.insert(spec.to_string());
-            }
-        });
-        known
+    /// Which of `versions` this machine has found to carry evidence at least as
+    /// strong as every release before them, by [`RegistryPackage::at`].
+    pub fn known_trusted<'a>(
+        &self,
+        cache_dir: &Path,
+        versions: impl IntoIterator<Item = VersionOf<'a>>,
+    ) -> BTreeSet<String> {
+        let kept = self.read_kept(cache_dir, TRUSTED_VERSIONS_SUBDIR, versions);
+        kept.into_iter()
+            .filter(|(_, fact)| fact == NO_DOWNGRADE)
+            .map(|((package, version), _)| package.at(version))
+            .collect()
     }
 
-    /// Keep `specs` for [`Self::known_trusted`].
-    pub fn record_trusted(&self, cache_dir: &Path, specs: &[String]) {
-        let facts = specs.iter();
-        let facts = facts.map(|spec| (spec.as_str(), NO_DOWNGRADE.to_string()));
+    /// Keep `versions` for [`Self::known_trusted`].
+    pub fn record_trusted<'a>(
+        &self,
+        cache_dir: &Path,
+        versions: impl IntoIterator<Item = VersionOf<'a>>,
+    ) {
+        let facts = versions.into_iter();
+        let facts = facts.map(|version| (version, NO_DOWNGRADE.to_string()));
         self.keep(cache_dir, TRUSTED_VERSIONS_SUBDIR, facts);
     }
 
-    fn read_kept(
+    /// What is kept on `versions`, the newest of several lines last.
+    fn read_kept<'a>(
         &self,
         cache_dir: &Path,
         subdir: &str,
-        specs: &BTreeSet<String>,
-        mut each: impl FnMut(&str, &str),
-    ) {
-        let mut wanted: BTreeMap<PathBuf, BTreeSet<&str>> = BTreeMap::new();
-        for spec in specs {
-            let file = self.kept_file(cache_dir, subdir, spec);
-            wanted.entry(file).or_default().insert(spec);
+        versions: impl IntoIterator<Item = VersionOf<'a>>,
+    ) -> Vec<(VersionOf<'a>, String)> {
+        let mut wanted: BTreeMap<PathBuf, BTreeMap<String, VersionOf<'a>>> = BTreeMap::new();
+        for (package, version) in versions {
+            let file = self.kept_file(cache_dir, subdir, package);
+            let line = kept_as((package, version));
+            wanted
+                .entry(file)
+                .or_default()
+                .insert(line, (package, version));
         }
-        for (file, specs) in wanted {
+        let mut kept = Vec::new();
+        for (file, versions) in wanted {
             let Ok(text) = std::fs::read_to_string(file) else {
                 continue;
             };
             let facts = text.split_inclusive('\n').filter_map(kept_line);
-            for (spec, fact) in facts.filter(|(spec, _)| specs.contains(spec)) {
-                each(spec, fact);
-            }
+            kept.extend(
+                facts.filter_map(|(line, fact)| Some((*versions.get(line)?, fact.to_string()))),
+            );
         }
+        kept
     }
 
     /// Installs append to the same file, each with one write.
@@ -162,12 +182,13 @@ impl RegistryClient {
         &self,
         cache_dir: &Path,
         subdir: &str,
-        facts: impl Iterator<Item = (&'a str, String)>,
+        facts: impl Iterator<Item = (VersionOf<'a>, String)>,
     ) {
         let mut lines: BTreeMap<PathBuf, String> = BTreeMap::new();
-        for (spec, fact) in facts {
-            let text = lines.entry(self.kept_file(cache_dir, subdir, spec));
-            text.or_default().push_str(&format!("{spec}\t{fact}\n"));
+        for (version, fact) in facts {
+            let text = lines.entry(self.kept_file(cache_dir, subdir, version.0));
+            let line = format!("{}\t{fact}\n", kept_as(version));
+            text.or_default().push_str(&line);
         }
         for (file, text) in lines {
             let append = || {
@@ -182,36 +203,37 @@ impl RegistryClient {
         }
     }
 
-    fn kept_file(&self, cache_dir: &Path, subdir: &str, spec: &str) -> PathBuf {
-        let name = spec.rsplit_once('@').map_or(spec, |(name, _)| name);
+    fn kept_file(&self, cache_dir: &Path, subdir: &str, package: &RegistryPackage) -> PathBuf {
         cache_dir
             .join(subdir)
-            .join(registry_origin_segment(&self.registry_url_for(name)))
+            .join(registry_origin_segment(&self.registry_url_for(package)))
     }
 
     /// What the packument of `name` cached in `packument_dir` says, however old
     /// that is.
     pub fn cached_published_versions(
         &self,
-        name: &str,
+        package: &RegistryPackage,
         packument_dir: &Path,
     ) -> Option<PublishedVersions> {
+        let name = package.name();
         #[derive(Deserialize)]
         struct Cached {
             packument: PublishedVersions,
         }
-        let path = packument_cache_path(packument_dir, name, &self.registry_url_for(name))?;
+        let path = packument_cache_path(packument_dir, name, &self.registry_url_for(package))?;
         let cached: Cached = sonic_rs::from_slice(&std::fs::read(path).ok()?).ok()?;
         Some(cached.packument)
     }
 
     /// When the package `name` last changed, from the headers of its packument.
     /// `None` when the registry doesn't say.
-    pub async fn last_change(&self, name: &str) -> Option<PublishTime> {
+    pub async fn last_change(&self, package: &RegistryPackage) -> Option<PublishTime> {
+        let name = package.name();
         if self.network_mode == NetworkMode::Offline {
             return None;
         }
-        let (url, registry_url) = self.packument_url(name);
+        let (url, registry_url) = self.packument_url(package);
         let request = self.authed_request_for_package(Method::HEAD, &url, &registry_url, name);
         let response = request.send().await.ok()?.error_for_status().ok()?;
         let date = response.headers().get(LAST_MODIFIED)?.to_str().ok()?;
@@ -221,11 +243,12 @@ impl RegistryClient {
     /// The Unix time at which the registry's attestations of a version entered
     /// the transparency log, which is seconds after it was published. The time
     /// is taken on the registry's word, like the ones in a packument.
-    pub async fn attested_at(&self, name: &str, version: &str) -> Option<u64> {
+    pub async fn attested_at(&self, package: &RegistryPackage, version: &str) -> Option<u64> {
+        let name = package.name();
         if self.network_mode == NetworkMode::Offline {
             return None;
         }
-        let registry_url = self.registry_url_for(name);
+        let registry_url = self.registry_url_for(package);
         let registry = registry_url.trim_end_matches('/');
         let url = format!("{registry}/-/npm/v1/attestations/{name}@{version}");
         let request = self.authed_get_for_package(&url, &registry_url, name);
@@ -243,6 +266,11 @@ impl RegistryClient {
             .filter(|seconds| *seconds > 0)
             .min()
     }
+}
+
+/// The file is the registry's, so its lines leave out what a project calls it.
+fn kept_as((package, version): VersionOf<'_>) -> String {
+    format!("{}@{version}", package.name())
 }
 
 /// The version and the fact in a line of a kept file. One that another process
@@ -290,23 +318,26 @@ mod tests {
         let client = RegistryClient::new("https://one.example/");
         let at = PublishTime::At("2020-01-31T12:00:00.000Z".into());
         let by = PublishTime::By("2021-01-31T12:00:00.999Z".into());
-        let times = [
-            ("@a/b@1.0.0".to_string(), at.clone()),
-            ("c@2.0.0".to_string(), by.clone()),
-        ];
-        client.record_publish_times(dir.path(), &times);
+        let packages = ["@a/b", "c", "d", "e"].map(RegistryPackage::configured);
+        let [ab, c, d, e] = &packages;
+        client.record_publish_times(dir.path(), [((ab, "1.0.0"), &at), ((c, "2.0.0"), &by)]);
         // Another process stopped in the middle of its lines.
-        let file = client.kept_file(dir.path(), PUBLISH_TIMES_SUBDIR, "c@2.0.0");
+        let file = client.kept_file(dir.path(), PUBLISH_TIMES_SUBDIR, c);
         let kept = std::fs::read_to_string(&file).unwrap();
         std::fs::write(&file, format!("{kept}d@1.0.0\t2020-01")).unwrap();
-        let late = [("e@1.0.0".to_string(), at.clone())];
-        client.record_publish_times(dir.path(), &late);
+        client.record_publish_times(dir.path(), [((e, "1.0.0"), &at)]);
 
-        let specs = ["@a/b@1.0.0", "c@2.0.0", "c@2.0.1", "d@1.0.0", "e@1.0.0"];
-        let specs = specs.map(String::from).into_iter().collect();
-        let known = client.known_publish_times(dir.path(), &specs);
-        assert_eq!(known, HashMap::from(times));
+        let versions = [
+            (ab, "1.0.0"),
+            (c, "2.0.0"),
+            (c, "2.0.1"),
+            (d, "1.0.0"),
+            (e, "1.0.0"),
+        ];
+        let known = client.known_publish_times(dir.path(), versions);
+        let expected = [("@a/b@1.0.0".to_string(), at), ("c@2.0.0".to_string(), by)];
+        assert_eq!(known, HashMap::from(expected));
         let other = RegistryClient::new("https://two.example/");
-        assert!(other.known_publish_times(dir.path(), &specs).is_empty());
+        assert!(other.known_publish_times(dir.path(), versions).is_empty());
     }
 }

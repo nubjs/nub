@@ -2,6 +2,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, RwLock};
 
+use aube_registry::RegistryPackage;
 use aube_registry::client::RegistryClient;
 use aube_registry::config::NpmConfig;
 use miette::{Context, IntoDiagnostic, miette};
@@ -700,7 +701,10 @@ pub(crate) async fn refuse_misplaced_packages(
         let (name, version) = (locked.registry_name(), &locked.version);
         client.record_named_route(name.to_string(), registry.clone());
         let registry = aube_util::url::redact_url(&registry);
-        let problem = match client.fetch_packument_cached(name, &cache_dir).await {
+        let problem = match client
+            .fetch_packument_cached(&RegistryPackage::configured(name), &cache_dir)
+            .await
+        {
             Ok(packument) => {
                 let version = packument.versions.get(version);
                 match version.and_then(|it| it.dist.as_ref()?.integrity.as_ref()) {

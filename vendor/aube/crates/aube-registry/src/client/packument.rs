@@ -5,7 +5,7 @@ use super::{
     PACKUMENT_ACCEPT, PACKUMENT_FULL_ACCEPT, RegistryClient, force_full_packument,
     parse_full_response,
 };
-use crate::{Error, NetworkMode, Packument};
+use crate::{Error, NetworkMode, Packument, RegistryPackage};
 use std::path::{Path, PathBuf};
 
 /// `serde_json::from_value` sibling of `parse_full_response`'s error
@@ -36,8 +36,13 @@ fn decode_value(value: serde_json::Value, name: &str) -> Result<Packument, Error
 }
 
 impl RegistryClient {
-    pub fn cached_packument_lookup(&self, name: &str, cache_dir: &Path) -> CachedPackumentLookup {
-        let registry_url = self.registry_url_for(name);
+    pub fn cached_packument_lookup(
+        &self,
+        package: &RegistryPackage,
+        cache_dir: &Path,
+    ) -> CachedPackumentLookup {
+        let name = package.name();
+        let registry_url = self.registry_url_for(package);
         let Some(cache_path) = packument_cache_path(cache_dir, name, &registry_url) else {
             return CachedPackumentLookup::default();
         };
@@ -45,7 +50,7 @@ impl RegistryClient {
             return CachedPackumentLookup::default();
         };
         if self
-            .cache_trust(name)
+            .cache_trust(package)
             .admits(cached.fetched_at, cached.max_age_secs)
         {
             return CachedPackumentLookup {
@@ -63,26 +68,28 @@ impl RegistryClient {
 
     pub fn cached_full_packument_lookup(
         &self,
-        name: &str,
+        package: &RegistryPackage,
         cache_dir: &Path,
     ) -> CachedPackumentLookup {
-        let registry_url = self.registry_url_for(name);
+        let name = package.name();
+        let registry_url = self.registry_url_for(package);
         let Some(cache_path) = packument_full_cache_path(cache_dir, name, &registry_url) else {
             return CachedPackumentLookup::default();
         };
-        read_cached_full_packument_typed_lookup(&cache_path, self.cache_trust(name))
+        read_cached_full_packument_typed_lookup(&cache_path, self.cache_trust(package))
     }
 
     pub fn seed_packument_cache(
         &self,
-        name: &str,
+        package: &RegistryPackage,
         cache_dir: &Path,
         packument: &Packument,
         etag: Option<&str>,
         last_modified: Option<&str>,
         fresh: bool,
     ) {
-        let registry_url = self.registry_url_for(name);
+        let name = package.name();
+        let registry_url = self.registry_url_for(package);
         let Some(cache_path) = packument_cache_path(cache_dir, name, &registry_url) else {
             return;
         };
@@ -104,8 +111,14 @@ impl RegistryClient {
         }
     }
 
-    pub fn replace_packument_cache(&self, name: &str, cache_dir: &Path, packument: &Packument) {
-        let registry_url = self.registry_url_for(name);
+    pub fn replace_packument_cache(
+        &self,
+        package: &RegistryPackage,
+        cache_dir: &Path,
+        packument: &Packument,
+    ) {
+        let name = package.name();
+        let registry_url = self.registry_url_for(package);
         let Some(cache_path) = packument_cache_path(cache_dir, name, &registry_url) else {
             return;
         };
@@ -127,14 +140,15 @@ impl RegistryClient {
 
     pub fn seed_full_packument_cache(
         &self,
-        name: &str,
+        package: &RegistryPackage,
         cache_dir: &Path,
         packument: &Packument,
         etag: Option<&str>,
         last_modified: Option<&str>,
         fresh: bool,
     ) {
-        let registry_url = self.registry_url_for(name);
+        let name = package.name();
+        let registry_url = self.registry_url_for(package);
         let Some(cache_path) = packument_full_cache_path(cache_dir, name, &registry_url) else {
             return;
         };
@@ -162,17 +176,18 @@ impl RegistryClient {
     }
     pub async fn fetch_packument_full_cached(
         &self,
-        name: &str,
+        package: &RegistryPackage,
         cache_dir: &Path,
     ) -> Result<serde_json::Value, Error> {
-        let registry_url = self.registry_url_for(name);
+        let name = package.name();
+        let registry_url = self.registry_url_for(package);
         let cache_path = packument_full_cache_path(cache_dir, name, &registry_url)
             .ok_or_else(|| Error::InvalidName(name.to_string()))?;
         let cached = read_cached_full_packument(&cache_path);
 
         // --prefer-offline / --offline: trust any cached copy regardless of age.
         // --offline additionally forbids falling back to the network on a miss.
-        let trust = self.cache_trust(name);
+        let trust = self.cache_trust(package);
         if let Some(c) = cached.as_ref()
             && trust.admits(c.fetched_at, c.max_age_secs)
         {
@@ -187,7 +202,7 @@ impl RegistryClient {
         // so the full and corgi paths don't serialize through each other.
         // Released before any retry backoff sleep so waiters don't pay
         // a serialized recovery cost when the winner hits transient errors.
-        let (url, registry_url) = self.packument_url(name);
+        let (url, registry_url) = self.packument_url(package);
         let sf_key = format!("full:{registry_url}:{name}");
         let sf_mutex = self.packument_singleflight_mutex(sf_key);
         let mut sf_guard = Some(sf_mutex.lock().await);
@@ -352,16 +367,17 @@ impl RegistryClient {
     /// walked the cached JSON twice on every resolver read.
     pub async fn fetch_packument_with_time_cached(
         &self,
-        name: &str,
+        package: &RegistryPackage,
         cache_dir: &Path,
     ) -> Result<Packument, Error> {
+        let name = package.name();
         // Fast path: try the warm-cache read first. Matches the
         // freshness window logic in `fetch_packument_full_cached`
         // exactly so the two APIs share revalidation behavior.
-        let registry_url = self.registry_url_for(name);
+        let registry_url = self.registry_url_for(package);
         let cache_path = packument_full_cache_path(cache_dir, name, &registry_url)
             .ok_or_else(|| Error::InvalidName(name.to_string()))?;
-        let trust = self.cache_trust(name);
+        let trust = self.cache_trust(package);
         if let Some(packument) = read_cached_full_packument_typed(&cache_path, trust) {
             return Ok(packument);
         }
@@ -373,7 +389,7 @@ impl RegistryClient {
         // `Packument` here. The one `from_value` walk this still pays
         // is amortized across the network round-trip so it doesn't
         // show up in steady-state resolves.
-        let value = self.fetch_packument_full_cached(name, cache_dir).await?;
+        let value = self.fetch_packument_full_cached(package, cache_dir).await?;
         let packument: Packument = decode_value(value, name)?;
         Ok(packument)
     }
@@ -387,34 +403,42 @@ impl RegistryClient {
     /// rule). Falling back to [`Self::fetch_packument`] there instead
     /// returns the abbreviated corgi document, whose missing `time` map
     /// silently disables the age gate at the pick site.
-    pub async fn fetch_packument_with_time(&self, name: &str) -> Result<Packument, Error> {
-        let value = self.fetch_packument_json_fresh(name).await?;
+    pub async fn fetch_packument_with_time(
+        &self,
+        package: &RegistryPackage,
+    ) -> Result<Packument, Error> {
+        let name = package.name();
+        let value = self.fetch_packument_json_fresh(package).await?;
         let packument: Packument = decode_value(value, name)?;
         Ok(packument)
     }
 
     pub async fn fetch_packument_with_time_cached_after_lookup(
         &self,
-        name: &str,
+        package: &RegistryPackage,
         cache_dir: &Path,
         lookup: CachedPackumentLookup,
     ) -> Result<Packument, Error> {
         match lookup.cached {
             Some(CachedPackumentLookupEntry::Full(cached)) => {
-                self.revalidate_full_packument_typed(name, cache_dir, cached)
+                self.revalidate_full_packument_typed(package, cache_dir, cached)
                     .await
             }
-            _ => self.fetch_packument_with_time_cached(name, cache_dir).await,
+            _ => {
+                self.fetch_packument_with_time_cached(package, cache_dir)
+                    .await
+            }
         }
     }
 
     /// The trust history of `name` cached in `cache_dir`, however old it is.
     pub fn cached_trust_history(
         &self,
-        name: &str,
+        package: &RegistryPackage,
         cache_dir: &Path,
     ) -> Option<crate::PackumentTrustHistory> {
-        let registry_url = self.registry_url_for(name);
+        let name = package.name();
+        let registry_url = self.registry_url_for(package);
         let path = packument_full_cache_path(cache_dir, name, &registry_url)?;
         Some(read_cached_trust_history(&path)?.history)
     }
@@ -433,16 +457,17 @@ impl RegistryClient {
     /// instead of megabytes per name.
     pub async fn fetch_trust_history_cached(
         &self,
-        name: &str,
+        package: &RegistryPackage,
         cache_dir: &Path,
         versions: &[String],
     ) -> Result<crate::PackumentTrustHistory, Error> {
-        let cache_registry_url = self.registry_url_for(name);
+        let name = package.name();
+        let cache_registry_url = self.registry_url_for(package);
         // Same per-origin/name file layout as the packument caches;
         // only the cache root differs (`trust-history-v2/`).
         let cache_path = packument_full_cache_path(cache_dir, name, &cache_registry_url)
             .ok_or_else(|| Error::InvalidName(name.to_string()))?;
-        let trust = self.cache_trust(name);
+        let trust = self.cache_trust(package);
         let cached = read_cached_trust_history(&cache_path);
         let lists_all = |c: &CachedTrustHistory| {
             let mut all = versions.iter();
@@ -464,7 +489,7 @@ impl RegistryClient {
             return Err(Error::Offline(format!("trust history for {name}")));
         }
 
-        let (url, registry_url) = self.packument_url(name);
+        let (url, registry_url) = self.packument_url(package);
         let etag = cached.as_ref().and_then(|c| c.etag.clone());
         let last_modified = cached.as_ref().and_then(|c| c.last_modified.clone());
         let label = format!("trust history {name}");
@@ -592,11 +617,12 @@ impl RegistryClient {
 
     pub(super) async fn revalidate_full_packument_typed(
         &self,
-        name: &str,
+        package: &RegistryPackage,
         cache_dir: &Path,
         cached: CachedFullPackumentTyped,
     ) -> Result<Packument, Error> {
-        let trust = self.cache_trust(name);
+        let name = package.name();
+        let trust = self.cache_trust(package);
         if trust.admits(cached.fetched_at, cached.max_age_secs) {
             return Ok(cached.packument);
         }
@@ -604,10 +630,10 @@ impl RegistryClient {
             return Err(Error::Offline(format!("packument for {name}")));
         }
 
-        let registry_url = self.registry_url_for(name);
+        let registry_url = self.registry_url_for(package);
         let cache_path = packument_full_cache_path(cache_dir, name, &registry_url)
             .ok_or_else(|| Error::InvalidName(name.to_string()))?;
-        let (url, registry_url) = self.packument_url(name);
+        let (url, registry_url) = self.packument_url(package);
 
         // Single-flight: see `fetch_packument_cached_with_entry`.
         // Coalesce concurrent revalidations for the same name into one
@@ -756,11 +782,12 @@ impl RegistryClient {
     }
 
     /// Fetch the abbreviated packument for a package (corgi format).
-    pub async fn fetch_packument(&self, name: &str) -> Result<Packument, Error> {
+    pub async fn fetch_packument(&self, package: &RegistryPackage) -> Result<Packument, Error> {
+        let name = package.name();
         if self.network_mode == NetworkMode::Offline {
             return Err(Error::Offline(format!("packument for {name}")));
         }
-        let (url, registry_url) = self.packument_url(name);
+        let (url, registry_url) = self.packument_url(package);
         let label = format!("packument {name}");
         let _diag_full =
             aube_util::diag::Span::new(aube_util::diag::Category::Registry, "fetch_packument")
@@ -889,45 +916,48 @@ impl RegistryClient {
     ///   - On 200, write the new packument to disk.
     pub async fn fetch_packument_cached(
         &self,
-        name: &str,
+        package: &RegistryPackage,
         cache_dir: &Path,
     ) -> Result<Packument, Error> {
-        let registry_url = self.registry_url_for(name);
+        let name = package.name();
+        let registry_url = self.registry_url_for(package);
         let cache_path = packument_cache_path(cache_dir, name, &registry_url)
             .ok_or_else(|| Error::InvalidName(name.to_string()))?;
         let cached = read_cached_packument(&cache_path);
-        self.fetch_packument_cached_with_entry(name, cache_path, cached)
+        self.fetch_packument_cached_with_entry(package, cache_path, cached)
             .await
     }
 
     pub async fn fetch_packument_cached_after_lookup(
         &self,
-        name: &str,
+        package: &RegistryPackage,
         cache_dir: &Path,
         lookup: CachedPackumentLookup,
     ) -> Result<Packument, Error> {
-        let registry_url = self.registry_url_for(name);
+        let name = package.name();
+        let registry_url = self.registry_url_for(package);
         let cache_path = packument_cache_path(cache_dir, name, &registry_url)
             .ok_or_else(|| Error::InvalidName(name.to_string()))?;
         let cached = match lookup.cached {
             Some(CachedPackumentLookupEntry::Abbreviated(cached)) => Some(cached),
             _ => read_cached_packument(&cache_path),
         };
-        self.fetch_packument_cached_with_entry(name, cache_path, cached)
+        self.fetch_packument_cached_with_entry(package, cache_path, cached)
             .await
     }
 
     pub(super) async fn fetch_packument_cached_with_entry(
         &self,
-        name: &str,
+        package: &RegistryPackage,
         cache_path: PathBuf,
         cached: Option<CachedPackument>,
     ) -> Result<Packument, Error> {
+        let name = package.name();
         // Fast path: trust the cache if it's still fresh.
         // Move out of the wrapper to avoid cloning the Packument.
         // --prefer-offline / --offline extend "fresh" to "any cached entry"
         // so we skip revalidation and, for --offline, the network entirely.
-        let trust = self.cache_trust(name);
+        let trust = self.cache_trust(package);
         if let Some(c) = cached.as_ref()
             && trust.admits(c.fetched_at, c.max_age_secs)
         {
@@ -950,7 +980,7 @@ impl RegistryClient {
         // Released before any retry backoff sleep so a winner stuck
         // in exponential backoff against a flaky registry doesn't
         // serialize the recovery of N concurrent waiters behind it.
-        let (url, registry_url) = self.packument_url(name);
+        let (url, registry_url) = self.packument_url(package);
         let sf_key = format!("corgi:{registry_url}:{name}");
         let sf_mutex = self.packument_singleflight_mutex(sf_key);
         let mut sf_guard = Some(sf_mutex.lock().await);

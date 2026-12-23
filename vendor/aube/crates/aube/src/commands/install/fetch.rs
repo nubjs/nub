@@ -19,6 +19,7 @@ use crate::commands::{
 };
 use crate::progress::InstallProgress;
 use aube_lockfile::dep_path_filename::dep_path_to_filename;
+use aube_registry::RegistryPackage;
 use miette::{Context, IntoDiagnostic, miette};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap};
@@ -1184,7 +1185,7 @@ where
                 // registry — equal to `name` for the common case, and
                 // the aliased-real-name for npm-alias entries. The
                 // tarball URL override is only present for aliased
-                // entries where `client.tarball_url(&name, ...)` would
+                // entries where `client.tarball_url(&package, ...)` would
                 // 404 the alias-qualified name; the lockfile reader
                 // populated it from `resolved:` at parse time.
                 to_fetch.push((
@@ -1298,7 +1299,9 @@ where
                 // against whatever registry was active then.
                 let url = match &tarball_url_override {
                     Some(url) => client.locked_tarball_url(url).into_owned(),
-                    None => client.tarball_url(&registry_name, &version),
+                    None => {
+                        client.tarball_url(&RegistryPackage::configured(&registry_name), &version)
+                    }
                 };
                 if let Some(lockfile_url) = tarball_url_override.as_deref() {
                     // The recheck re-fetches the packument via `registry_name`,
@@ -1617,7 +1620,10 @@ async fn verify_lockfile_tarball_url(
     packument_cache_dir: &std::path::Path,
 ) -> miette::Result<()> {
     let packument = client
-        .fetch_packument_cached(registry_name, packument_cache_dir)
+        .fetch_packument_cached(
+            &RegistryPackage::configured(registry_name),
+            packument_cache_dir,
+        )
         .await
         .map_err(|e| {
             miette!(

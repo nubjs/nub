@@ -3,6 +3,7 @@ use super::request::{NamedRegistry, Project, Request, place};
 use super::spec::{ParsedPkgSpec, local_path};
 use crate::commands::catalog_saving::{CatalogSaving, ToSave, reference};
 use crate::commands::specifier::{self, Asked};
+use aube_registry::RegistryPackage;
 use aube_resolver::{Pick, PickResult, TrustRules, pick_past_downgrade};
 use aube_util::AddConvention;
 use aube_util::pkg::MemberPick;
@@ -109,7 +110,7 @@ fn package_not_found_error_for_registry_with_corpus(
     public_npm_corpus: Option<&str>,
 ) -> miette::Report {
     let corpus = client
-        .uses_default_npm_registry_for(&name)
+        .uses_default_npm_registry_for(&RegistryPackage::configured(&name))
         .then_some(public_npm_corpus)
         .flatten();
     crate::commands::add_supply_chain::package_not_found_error_with_corpus(name, corpus)
@@ -519,7 +520,9 @@ pub(super) async fn update_manifest_for_add(
         let full_dir = full_cache_dir.clone();
         let name = spec.name.clone();
         handles.spawn(async move {
-            let packument = fetch_to_pick(&client, &name, needs_time, &corgi_dir, &full_dir).await;
+            let package = RegistryPackage::configured(&name);
+            let packument =
+                fetch_to_pick(&client, &package, needs_time, &corgi_dir, &full_dir).await;
             if sibling && packument.is_err() {
                 return Ok(None);
             }
@@ -543,6 +546,7 @@ pub(super) async fn update_manifest_for_add(
     // What the cache holds can be older than the version asked for.
     for request in &parsed {
         let spec = &request.spec;
+        let package = RegistryPackage::configured(&spec.name);
         let misses = |packument: &aube_registry::Packument| {
             let (name, range) = (&spec.name, &spec.range);
             let age = minimum_release_age.as_ref();
@@ -551,12 +555,12 @@ pub(super) async fn update_manifest_for_add(
                 aube_resolver::PickResult::NoMatch
             )
         };
-        if !packuments.get(&spec.name).is_some_and(misses) || !client.distrust_cached(&spec.name) {
+        if !packuments.get(&spec.name).is_some_and(misses) || !client.distrust_cached(&package) {
             continue;
         }
         match fetch_to_pick(
             &client,
-            &spec.name,
+            &package,
             needs_time,
             &corgi_cache_dir,
             &full_cache_dir,
@@ -855,7 +859,7 @@ pub(super) async fn update_manifest_for_add(
         // Abbreviated packuments drop `types`/`typings`/`exports`, so read
         // the installed version from the full document.
         let full = client
-            .fetch_packument_full_cached(&name, &full_cache_dir)
+            .fetch_packument_full_cached(&RegistryPackage::configured(&name), &full_cache_dir)
             .await
             .map_err(|e| miette!("failed to fetch {name}: {e}"))?;
         if full["versions"].get(&version).is_none_or(has_bundled_types) {
@@ -894,11 +898,14 @@ pub(super) async fn update_manifest_for_add(
         }
         let fetched = if needs_time {
             client
-                .fetch_packument_with_time_cached(&types_name, &full_cache_dir)
+                .fetch_packument_with_time_cached(
+                    &RegistryPackage::configured(&types_name),
+                    &full_cache_dir,
+                )
                 .await
         } else {
             client
-                .fetch_packument_cached(&types_name, &corgi_cache_dir)
+                .fetch_packument_cached(&RegistryPackage::configured(&types_name), &corgi_cache_dir)
                 .await
         };
         // Only a 404 means "no such package"; auth and network failures
@@ -1121,17 +1128,17 @@ fn highest_admitted<'a>(versions: Option<&'a Vec<String>>, range: &str) -> Optio
 /// The packument of `name` that `add` picks a version from.
 async fn fetch_to_pick(
     client: &aube_registry::client::RegistryClient,
-    name: &str,
+    package: &RegistryPackage,
     needs_time: bool,
     corgi_dir: &Path,
     full_dir: &Path,
 ) -> Result<aube_registry::Packument, aube_registry::Error> {
     let primary = if needs_time {
         client
-            .fetch_packument_with_time_cached(name, full_dir)
+            .fetch_packument_with_time_cached(package, full_dir)
             .await
     } else {
-        client.fetch_packument_cached(name, corgi_dir).await
+        client.fetch_packument_cached(package, corgi_dir).await
     };
     // Offline adds serve whichever cache format holds the
     // packument: the needs_time split writes online fetches to
@@ -1155,10 +1162,10 @@ async fn fetch_to_pick(
         Ok(packument) => Ok(packument),
         Err(primary_err) if client.network_mode() == aube_registry::NetworkMode::Offline => {
             let fallback = if needs_time {
-                client.fetch_packument_cached(name, corgi_dir).await
+                client.fetch_packument_cached(package, corgi_dir).await
             } else {
                 client
-                    .fetch_packument_with_time_cached(name, full_dir)
+                    .fetch_packument_with_time_cached(package, full_dir)
                     .await
             };
             fallback.map_err(|_| primary_err)
@@ -1315,7 +1322,7 @@ mod tests {
         .unwrap();
         let cache_dir = crate::commands::packument_cache_dir_for_cwd(project.path());
         crate::commands::make_client(project.path()).seed_packument_cache(
-            "cached-only",
+            &RegistryPackage::configured("cached-only"),
             &cache_dir,
             &packument,
             None,
@@ -1362,8 +1369,14 @@ mod tests {
         }))
         .unwrap();
         let cache_dir = crate::commands::packument_cache_dir_for_cwd(project.path());
-        crate::commands::make_client(project.path())
-            .seed_packument_cache("tagged", &cache_dir, &packument, None, None, true);
+        crate::commands::make_client(project.path()).seed_packument_cache(
+            &RegistryPackage::configured("tagged"),
+            &cache_dir,
+            &packument,
+            None,
+            None,
+            true,
+        );
 
         let add = |spec: &'static str| {
             let dir = project.path().to_path_buf();
@@ -1919,7 +1932,7 @@ mod tests {
         .unwrap();
         let full_cache_dir = crate::commands::packument_full_cache_dir_for_cwd(project.path());
         crate::commands::make_client(project.path()).seed_full_packument_cache(
-            "full-cached-only",
+            &RegistryPackage::configured("full-cached-only"),
             &full_cache_dir,
             &packument,
             None,
@@ -1965,7 +1978,7 @@ mod tests {
         .unwrap();
         let cached: aube_registry::Packument = serde_json::from_str(&old).unwrap();
         crate::commands::make_client(project.path()).seed_packument_cache(
-            "lib",
+            &RegistryPackage::configured("lib"),
             &crate::commands::packument_cache_dir_for_cwd(project.path()),
             &cached,
             None,

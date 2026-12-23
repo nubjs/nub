@@ -1,6 +1,6 @@
 use crate::{Error, FxHashMap, FxHashSet, Resolver};
 use aube_registry::client::RegistryClient;
-use aube_registry::{Packument, VersionTrustMetadata};
+use aube_registry::{Packument, RegistryPackage, VersionTrustMetadata};
 use aube_util::adaptive::AdaptiveLimit;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
@@ -283,7 +283,10 @@ impl FetchInputs {
     /// Whether the bundled primer may answer for this package.
     fn uses_primer(&self) -> bool {
         !self.force_refresh
-            && (self.force_metadata_primer || self.client.uses_default_npm_registry_for(&self.name))
+            && (self.force_metadata_primer
+                || self
+                    .client
+                    .uses_default_npm_registry_for(&RegistryPackage::configured(&self.name)))
             && self.primer_answers
     }
 }
@@ -330,9 +333,15 @@ async fn fetch_one_packument(inputs: FetchInputs) -> Result<FetchResult, Error> 
                 lookup_client.invalidate_full_packument_cache(&lookup_name, &cache_lookup_dir);
             }
             if needs_time {
-                lookup_client.cached_full_packument_lookup(&lookup_name, &cache_lookup_dir)
+                lookup_client.cached_full_packument_lookup(
+                    &RegistryPackage::configured(&lookup_name),
+                    &cache_lookup_dir,
+                )
             } else {
-                lookup_client.cached_packument_lookup(&lookup_name, &cache_lookup_dir)
+                lookup_client.cached_packument_lookup(
+                    &RegistryPackage::configured(&lookup_name),
+                    &cache_lookup_dir,
+                )
             }
         })
         .await
@@ -361,7 +370,10 @@ async fn fetch_one_packument(inputs: FetchInputs) -> Result<FetchResult, Error> 
         let mut packument = seed.packument();
         if force_metadata_primer {
             for version in packument.versions.values_mut() {
-                let tarball = client.tarball_url(&version.name, &version.version);
+                let tarball = client.tarball_url(
+                    &RegistryPackage::configured(&version.name),
+                    &version.version,
+                );
                 version.dist = version.dist.take().map(|mut dist| {
                     dist.tarball = tarball;
                     dist
@@ -389,10 +401,24 @@ async fn fetch_one_packument(inputs: FetchInputs) -> Result<FetchResult, Error> 
         // validators until this was fixed.
         if needs_time {
             if let Some(dir) = full_cache_dir.as_ref() {
-                client.seed_full_packument_cache(&name, dir, &packument, None, None, false);
+                client.seed_full_packument_cache(
+                    &RegistryPackage::configured(&name),
+                    dir,
+                    &packument,
+                    None,
+                    None,
+                    false,
+                );
             }
         } else if let Some(dir) = cache_dir.as_ref() {
-            client.seed_packument_cache(&name, dir, &packument, None, None, false);
+            client.seed_packument_cache(
+                &RegistryPackage::configured(&name),
+                dir,
+                &packument,
+                None,
+                None,
+                false,
+            );
         }
         aube_util::diag::instant_lazy(
             aube_util::diag::Category::Resolver,
@@ -433,7 +459,11 @@ async fn fetch_one_packument(inputs: FetchInputs) -> Result<FetchResult, Error> 
         match full_cache_dir.as_ref() {
             Some(dir) => {
                 client
-                    .fetch_packument_with_time_cached_after_lookup(&name, dir, cached)
+                    .fetch_packument_with_time_cached_after_lookup(
+                        &RegistryPackage::configured(&name),
+                        dir,
+                        cached,
+                    )
                     .await
             }
             // No full-packument disk cache (update's dist-tag freshness
@@ -441,14 +471,20 @@ async fn fetch_one_packument(inputs: FetchInputs) -> Result<FetchResult, Error> 
             // silently disabled the `minimumReleaseAge` gate, because a
             // version with no publish time bypasses the cutoff at the
             // pick site.
-            None => client.fetch_packument_with_time(&name).await,
+            None => {
+                client
+                    .fetch_packument_with_time(&RegistryPackage::configured(&name))
+                    .await
+            }
         }
     } else if let Some(ref dir) = cache_dir {
         client
-            .fetch_packument_cached_after_lookup(&name, dir, cached)
+            .fetch_packument_cached_after_lookup(&RegistryPackage::configured(&name), dir, cached)
             .await
     } else {
-        client.fetch_packument(&name).await
+        client
+            .fetch_packument(&RegistryPackage::configured(&name))
+            .await
     };
     let packument = match fetch_outcome {
         Ok(p) => {
@@ -491,7 +527,7 @@ async fn fetch_manifest(inputs: FetchInputs, version: String) -> Result<FetchRes
     let permit = inputs.sem.acquire().await;
     let fetched = inputs
         .client
-        .fetch_single_version_metadata(&name, &version)
+        .fetch_single_version_metadata(&RegistryPackage::configured(&name), &version)
         .await;
     match fetched {
         Ok(manifest) => {
@@ -537,7 +573,7 @@ async fn fetch_exact_optional_packument(
     let name = inputs.name.clone();
     let fetched = inputs
         .client
-        .fetch_exact_version_packument(&name, &version)
+        .fetch_exact_version_packument(&RegistryPackage::configured(&name), &version)
         .await;
     match fetched {
         Ok(exact) => {
@@ -678,7 +714,14 @@ mod tests {
 
         let cache = tempfile::tempdir().unwrap();
         let client = Arc::new(RegistryClient::new(&registry));
-        client.seed_full_packument_cache(name, cache.path(), &stale, None, None, true);
+        client.seed_full_packument_cache(
+            &RegistryPackage::configured(name),
+            cache.path(),
+            &stale,
+            None,
+            None,
+            true,
+        );
         let resolver = Resolver::new(Arc::clone(&client))
             .with_packument_full_cache(cache.path().to_path_buf())
             .with_force_metadata_primer(true);
@@ -713,7 +756,7 @@ mod tests {
         let cache = tempfile::tempdir().unwrap();
         let client = Arc::new(RegistryClient::new("https://registry.npmjs.org"));
         client.seed_packument_cache(
-            name,
+            &RegistryPackage::configured(name),
             cache.path(),
             &crate::primer::get(name).unwrap().packument(),
             None,
@@ -819,7 +862,14 @@ mod tests {
             serve_registry_responses(vec![compact_miss, refreshed]).await;
         let cache = tempfile::tempdir().unwrap();
         let client = Arc::new(RegistryClient::new(&registry));
-        client.seed_full_packument_cache("shared", cache.path(), &incomplete, None, None, true);
+        client.seed_full_packument_cache(
+            &RegistryPackage::configured("shared"),
+            cache.path(),
+            &incomplete,
+            None,
+            None,
+            true,
+        );
         let resolver = Resolver::new(client).with_packument_full_cache(cache.path().to_path_buf());
         let mut scheduler = FetchScheduler::new(&resolver, AdaptiveLimit::new(1, 1, 1), true);
 

@@ -4,7 +4,7 @@
 use crate::trust::{TrustCheckError, TrustDowngradeDetails, check_no_downgrade_history};
 use crate::{MinimumReleaseAge, TrustCheck};
 use aube_registry::client::{PublishTime, PublishedVersions, RegistryClient};
-use aube_registry::{Error, PackumentTrustHistory};
+use aube_registry::{Error, PackumentTrustHistory, RegistryPackage};
 use aube_store::Store;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -21,7 +21,7 @@ const TRUST_HISTORY_SUBDIR: &str = "trust-history-v2";
 /// A registry version that a lockfile holds.
 #[derive(Clone, Debug)]
 pub struct LockedVersion {
-    pub name: String,
+    pub package: RegistryPackage,
     pub version: String,
     pub integrity: Option<String>,
     /// Where the lockfile downloads it from, if it says.
@@ -32,7 +32,11 @@ pub struct LockedVersion {
 
 impl LockedVersion {
     pub fn spec(&self) -> String {
-        format!("{}@{}", self.name, self.version)
+        self.package.at(&self.version)
+    }
+
+    fn of(&self) -> (&RegistryPackage, &str) {
+        (&self.package, &self.version)
     }
 }
 
@@ -88,31 +92,32 @@ impl LockedCheck {
                 continue;
             };
             let trust = self.trust.as_ref();
-            if trust.is_some_and(|trust| !trust.exclude.excludes(&one.name, &one.version)) {
+            if trust.is_some_and(|trust| !trust.exclude.excludes(one.package.name(), &one.version))
+            {
                 unjudged.insert(one.spec(), one.clone());
             }
             let limit = self.limit.as_ref().filter(|_| cutoff.is_some());
-            if limit.is_some_and(|limit| !limit.exclude.matches(&one.name, &version)) {
+            if limit.is_some_and(|limit| !limit.exclude.matches(one.package.name(), &version)) {
                 open.insert(one.spec(), one);
             }
         }
         // Without a limit nothing is open.
         let cutoff = cutoff.unwrap_or_default();
         let (client, cache_dir) = (&self.client, &self.cache_dir);
-        let mut times = client.known_publish_times(cache_dir, &open.keys().cloned().collect());
+        let mut times = client.known_publish_times(cache_dir, open.values().map(LockedVersion::of));
         times.retain(|_, time| settles(time, &cutoff));
         open.retain(|spec, _| !times.contains_key(spec));
-        let trusted = client.known_trusted(cache_dir, &unjudged.keys().cloned().collect());
+        let trusted = client.known_trusted(cache_dir, unjudged.values().map(LockedVersion::of));
         unjudged.retain(|spec, _| !trusted.contains(spec));
 
         // The downloads run beside this, so what they are is settled first.
-        let mut by_name: BTreeMap<String, Lookup> = BTreeMap::new();
+        let mut by_package: BTreeMap<RegistryPackage, Lookup> = BTreeMap::new();
         let out_of_reach: Arc<Mutex<BTreeSet<String>>> = Arc::default();
-        let lookup = |name: &str| Lookup {
+        let lookup = |package: &RegistryPackage| Lookup {
             check: self.clone(),
             out_of_reach: out_of_reach.clone(),
             cutoff: cutoff.clone(),
-            name: name.to_string(),
+            package: package.clone(),
             open: Vec::new(),
             found: Vec::new(),
             undownloaded: Vec::new(),
@@ -123,18 +128,18 @@ impl LockedCheck {
         };
         for one in open.values_mut() {
             one.linked = one.linked && self.downloads(one);
-            let of_name = by_name.entry(one.name.clone());
-            let of_name = of_name.or_insert_with(|| lookup(&one.name));
-            of_name.open.push(one.clone());
+            let of_package = by_package.entry(one.package.clone());
+            let of_package = of_package.or_insert_with(|| lookup(&one.package));
+            of_package.open.push(one.clone());
         }
         for one in unjudged.values() {
-            let of_name = by_name.entry(one.name.clone());
-            let of_name = of_name.or_insert_with(|| lookup(&one.name));
-            of_name.unjudged.push(one.version.clone());
+            let of_package = by_package.entry(one.package.clone());
+            let of_package = of_package.or_insert_with(|| lookup(&one.package));
+            of_package.unjudged.push(one.version.clone());
         }
         let permits = Arc::new(Semaphore::new(CONCURRENCY));
         let mut lookups = JoinSet::new();
-        for lookup in by_name.into_values() {
+        for lookup in by_package.into_values() {
             let permits = permits.clone();
             lookups.spawn(async move {
                 let _permit = permits.acquire().await;
@@ -148,7 +153,7 @@ impl LockedCheck {
             };
             for (one, time) in lookup.found {
                 open.remove(&one.spec());
-                learned.push((one.spec(), time));
+                learned.push((one, time));
             }
             for (one, time) in lookup.undownloaded {
                 open.remove(&one.spec());
@@ -159,12 +164,12 @@ impl LockedCheck {
                 findings.downgraded.insert(spec, details);
             }
             for (spec, for_good) in lookup.passed {
-                unjudged.remove(&spec);
-                trusted.extend(for_good.then_some(spec));
+                let one = unjudged.remove(&spec);
+                trusted.extend(one.filter(|_| for_good));
             }
             if lookup.undated && !self.needs_times {
                 let unjudged_specs = lookup.unjudged.iter();
-                let unjudged_specs = unjudged_specs.map(|one| format!("{}@{one}", lookup.name));
+                let unjudged_specs = unjudged_specs.map(|one| lookup.package.at(one));
                 let specs = lookup.open.iter().map(LockedVersion::spec);
                 for spec in specs.chain(unjudged_specs) {
                     open.remove(&spec);
@@ -176,9 +181,12 @@ impl LockedCheck {
                 findings.failure.get_or_insert(failure);
             }
         }
-        client.record_publish_times(cache_dir, &learned);
-        client.record_trusted(cache_dir, &trusted);
-        times.extend(learned);
+        client.record_publish_times(
+            cache_dir,
+            learned.iter().map(|(one, time)| (one.of(), time)),
+        );
+        client.record_trusted(cache_dir, trusted.iter().map(LockedVersion::of));
+        times.extend(learned.into_iter().map(|(one, time)| (one.spec(), time)));
         findings.unknown = open.into_keys().collect();
         findings.unjudged = unjudged.into_keys().collect();
         for (spec, time) in times {
@@ -199,11 +207,8 @@ impl LockedCheck {
             .into_iter()
             .partition(|(one, _)| self.in_store(one));
         findings.undownloaded = open;
-        let kept: Vec<_> = kept
-            .into_iter()
-            .map(|(one, time)| (one.spec(), time))
-            .collect();
-        self.client.record_publish_times(&self.cache_dir, &kept);
+        let kept = kept.iter().map(|(one, time)| (one.of(), time));
+        self.client.record_publish_times(&self.cache_dir, kept);
     }
 }
 
@@ -229,7 +234,7 @@ struct Lookup {
     /// The registries that another lookup found [out of reach](is_out_of_reach).
     out_of_reach: Arc<Mutex<BTreeSet<String>>>,
     cutoff: String,
-    name: String,
+    package: RegistryPackage,
     /// The versions whose publish time is still looked for.
     open: Vec<LockedVersion>,
     found: Vec<(LockedVersion, PublishTime)>,
@@ -257,7 +262,7 @@ impl Lookup {
     }
 
     fn registry(&self) -> String {
-        self.check.client.registry_url_for(&self.name)
+        self.check.client.registry_url_for(&self.package)
     }
 
     /// Whether the registry may still answer. What this machine has is read all the
@@ -286,7 +291,7 @@ impl Lookup {
         // The package's last change dates every version at once, but doesn't
         // say which versions there are: that is left to the download.
         if self.open.iter().any(|one| one.linked)
-            && let Some(time) = client.last_change(&self.name).await
+            && let Some(time) = client.last_change(&self.package).await
             && settles(&time, &self.cutoff)
         {
             let (linked, open): (Vec<_>, Vec<_>) = std::mem::take(&mut self.open)
@@ -299,12 +304,12 @@ impl Lookup {
             return Ok(());
         }
         let abbreviated = client
-            .fetch_packument_cached(&self.name, &check.abbreviated_dir())
+            .fetch_packument_cached(&self.package, &check.abbreviated_dir())
             .await?;
         self.settle_from(&abbreviated.into());
 
         for one in std::mem::take(&mut self.open) {
-            match client.attested_at(&one.name, &one.version).await {
+            match client.attested_at(&one.package, &one.version).await {
                 Some(seconds) => {
                     let time = crate::types::format_iso8601_utc(seconds);
                     self.found.push((one, PublishTime::At(time)));
@@ -316,7 +321,7 @@ impl Lookup {
             return Ok(());
         }
         let full = client
-            .fetch_packument_with_time_cached(&self.name, &check.full_dir())
+            .fetch_packument_with_time_cached(&self.package, &check.full_dir())
             .await?;
         let full = PublishedVersions::from(full);
         self.settle_from(&full);
@@ -332,13 +337,13 @@ impl Lookup {
         let (client, dir) = (&check.client, check.cache_dir.join(TRUST_HISTORY_SUBDIR));
         // One that was cached earlier can clear a version, but the registry may
         // have added to it before it refuses one.
-        if let Some(cached) = client.cached_trust_history(&self.name, &dir) {
+        if let Some(cached) = client.cached_trust_history(&self.package, &dir) {
             self.judge_by(trust, &cached, false);
         }
         if self.unjudged.is_empty() || !self.can_ask() {
             return Ok(());
         }
-        let history = client.fetch_trust_history_cached(&self.name, &dir, &self.unjudged);
+        let history = client.fetch_trust_history_cached(&self.package, &dir, &self.unjudged);
         self.judge_by(trust, &history.await?, true);
         Ok(())
     }
@@ -353,10 +358,11 @@ impl Lookup {
             ignore_after: None,
             ..trust.clone()
         };
-        let name = self.name.clone();
+        let package = self.package.clone();
         for version in std::mem::take(&mut self.unjudged) {
-            let judge = |check| check_no_downgrade_history(&name, history, &version, check);
-            let spec = format!("{name}@{version}");
+            let judge =
+                |check| check_no_downgrade_history(package.name(), history, &version, check);
+            let spec = package.at(&version);
             match judge(trust) {
                 Ok(()) => self.passed.push((spec, judge(&at_any_age).is_ok())),
                 Err(TrustCheckError::Downgrade(details)) if current => {
@@ -370,12 +376,12 @@ impl Lookup {
     /// The bundled primer, then the cached packuments, which date a version for
     /// good however old they are.
     async fn read_local(&mut self) {
-        let (check, name) = (self.check.clone(), self.name.clone());
+        let (check, package) = (self.check.clone(), self.package.clone());
         let versions: Vec<String> = self.open.iter().map(|one| one.version.clone()).collect();
         let read = move || {
-            let seed = (check.client.uses_default_npm_registry_for(&name)
+            let seed = (check.client.uses_default_npm_registry_for(&package)
                 && crate::primer::primer_within_ttl())
-            .then(|| crate::primer::get(&name))
+            .then(|| crate::primer::get(package.name()))
             .flatten();
             let seeded: Vec<Option<PublishTime>> = versions
                 .iter()
@@ -386,7 +392,7 @@ impl Lookup {
             } else {
                 [check.full_dir(), check.abbreviated_dir()]
                     .iter()
-                    .filter_map(|dir| check.client.cached_published_versions(&name, dir))
+                    .filter_map(|dir| check.client.cached_published_versions(&package, dir))
                     .collect()
             };
             (seeded, cached)
@@ -419,7 +425,7 @@ impl LockedCheck {
     /// Whether linking the version downloads it from the registry's own
     /// address, and so fails when the registry doesn't have it.
     fn downloads(&self, locked: &LockedVersion) -> bool {
-        let own = self.client.tarball_url(&locked.name, &locked.version);
+        let own = self.client.tarball_url(&locked.package, &locked.version);
         let recorded = locked.tarball_url.as_deref();
         recorded.is_none_or(|url| self.client.locked_tarball_url(url) == own)
             && !self.in_store(locked)
@@ -429,7 +435,7 @@ impl LockedCheck {
         let integrity = locked.integrity.as_deref();
         self.store
             .as_ref()
-            .is_some_and(|store| store.has_index(&locked.name, &locked.version, integrity))
+            .is_some_and(|store| store.has_index(locked.package.name(), &locked.version, integrity))
     }
 
     fn abbreviated_dir(&self) -> PathBuf {
@@ -560,7 +566,7 @@ mod tests {
 
     fn locked(linked: bool) -> Vec<LockedVersion> {
         vec![LockedVersion {
-            name: "pkg".into(),
+            package: RegistryPackage::configured("pkg"),
             version: "1.0.0".into(),
             integrity: None,
             tarball_url: None,
@@ -827,13 +833,14 @@ mod tests {
         };
         check.client = Arc::new(RegistryClient::from_config_with_policy(config, once));
         let cache = check.abbreviated_dir();
-        let known = check.client.fetch_packument_cached("pkg", &cache).await;
+        let pkg = RegistryPackage::configured("pkg");
+        let known = check.client.fetch_packument_cached(&pkg, &cache).await;
         known.unwrap();
 
         let mut all = locked(false);
         let known = all[0].clone();
         all.extend((0..200).map(|number| LockedVersion {
-            name: format!("a{number}"),
+            package: RegistryPackage::configured(format!("a{number}")),
             ..known.clone()
         }));
         let findings = Arc::new(check).run(all).await;

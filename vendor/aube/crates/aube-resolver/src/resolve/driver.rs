@@ -46,7 +46,7 @@ use crate::{
 use aube_lockfile::pnpm::linked_dir;
 use aube_lockfile::{DepType, DirectDep, GitSource, LocalSource, LockedPackage, LockfileGraph};
 use aube_manifest::PackageJson;
-use aube_registry::NetworkMode;
+use aube_registry::{NetworkMode, RegistryPackage};
 use aube_util::PeerHoisting;
 use aube_util::adaptive::{AdaptiveLimit, PersistentState};
 use aube_util::overrides::{Above, Blocks};
@@ -1617,13 +1617,18 @@ impl<'a> ResolveDriver<'a> {
                         Some(dir) => {
                             self.resolver
                                 .client
-                                .fetch_packument_with_time_cached(&registry_name, dir)
+                                .fetch_packument_with_time_cached(
+                                    &RegistryPackage::configured(&registry_name),
+                                    dir,
+                                )
                                 .await
                         }
                         None => {
                             self.resolver
                                 .client
-                                .fetch_packument_with_time(&registry_name)
+                                .fetch_packument_with_time(&RegistryPackage::configured(
+                                    &registry_name,
+                                ))
                                 .await
                         }
                     }
@@ -1701,22 +1706,32 @@ impl<'a> ResolveDriver<'a> {
                             Some(dir) => {
                                 self.resolver
                                     .client
-                                    .fetch_packument_with_time_cached(&registry_name, dir)
+                                    .fetch_packument_with_time_cached(
+                                        &RegistryPackage::configured(&registry_name),
+                                        dir,
+                                    )
                                     .await
                             }
                             None => {
                                 self.resolver
                                     .client
-                                    .fetch_packument_with_time(&registry_name)
+                                    .fetch_packument_with_time(&RegistryPackage::configured(
+                                        &registry_name,
+                                    ))
                                     .await
                             }
                         }
                     } else {
-                        match self.resolver.client.fetch_packument(&registry_name).await {
+                        match self
+                            .resolver
+                            .client
+                            .fetch_packument(&RegistryPackage::configured(&registry_name))
+                            .await
+                        {
                             Ok(live) => {
                                 if let Some(dir) = self.resolver.packument_cache_dir.as_ref() {
                                     self.resolver.client.replace_packument_cache(
-                                        &registry_name,
+                                        &RegistryPackage::configured(&registry_name),
                                         dir,
                                         &live,
                                     );
@@ -1741,22 +1756,32 @@ impl<'a> ResolveDriver<'a> {
                             Some(dir) => {
                                 self.resolver
                                     .client
-                                    .fetch_packument_with_time_cached(&registry_name, dir)
+                                    .fetch_packument_with_time_cached(
+                                        &RegistryPackage::configured(&registry_name),
+                                        dir,
+                                    )
                                     .await
                             }
                             None => {
                                 self.resolver
                                     .client
-                                    .fetch_packument_with_time(&registry_name)
+                                    .fetch_packument_with_time(&RegistryPackage::configured(
+                                        &registry_name,
+                                    ))
                                     .await
                             }
                         }
                     } else {
-                        match self.resolver.client.fetch_packument(&registry_name).await {
+                        match self
+                            .resolver
+                            .client
+                            .fetch_packument(&RegistryPackage::configured(&registry_name))
+                            .await
+                        {
                             Ok(live) => {
                                 if let Some(dir) = self.resolver.packument_cache_dir.as_ref() {
                                     self.resolver.client.replace_packument_cache(
-                                        &registry_name,
+                                        &RegistryPackage::configured(&registry_name),
                                         dir,
                                         &live,
                                     );
@@ -1809,7 +1834,10 @@ impl<'a> ResolveDriver<'a> {
                 // What the cache holds can be older than the version.
                 PickResult::NoMatch
                     if !self.live_packuments.contains(&registry_name)
-                        && self.resolver.client.distrust_cached(&registry_name) =>
+                        && self
+                            .resolver
+                            .client
+                            .distrust_cached(&RegistryPackage::configured(&registry_name)) =>
                 {
                     let start = std::time::Instant::now();
                     let fetched = self.fetcher.fetch_again(&registry_name).await;

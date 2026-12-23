@@ -51,6 +51,7 @@ use aube_codes::warnings::{
     WARN_AUBE_OSV_BLOOM_REFRESH_FAILED, WARN_AUBE_OSV_MIRROR_REFRESH_FAILED,
     WARN_AUBE_SIMILAR_PACKAGE_NAME,
 };
+use aube_registry::RegistryPackage;
 use aube_registry::osv_bloom_client::OsvBloomClient;
 use aube_registry::osv_mirror::OsvMirror;
 use aube_registry::supply_chain::{
@@ -262,7 +263,7 @@ async fn package_metadata_gate(
         // per name, then inspect errors in input order for deterministic output.
         let results = join_all(names.iter().map(|name| async move {
             client
-                .fetch_packument_cached(name, packument_cache)
+                .fetch_packument_cached(&RegistryPackage::configured(name), packument_cache)
                 .await
                 .map(drop)
         }))
@@ -281,7 +282,10 @@ async fn package_metadata_gate(
         // Packuments can be large. Fetch sequentially so a multi-package add
         // never retains several response bodies at once.
         let result = client
-            .fetch_packument_with_time_cached(name, full_packument_cache)
+            .fetch_packument_with_time_cached(
+                &RegistryPackage::configured(name),
+                full_packument_cache,
+            )
             .await;
         if !matches!(result, Err(aube_registry::Error::Offline(_))) {
             package_created.push((name.clone(), verified_package_created(name, result)?));

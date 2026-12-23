@@ -1,5 +1,6 @@
 use crate::commands::install::DepSelection;
 use crate::commands::pack;
+use aube_registry::RegistryPackage;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -2606,7 +2607,7 @@ fn no_integrity_source(
     version: &str,
     tarball_url: Option<&str>,
 ) -> String {
-    let registry = client.tarball_url(registry_name, version);
+    let registry = client.tarball_url(&RegistryPackage::configured(registry_name), version);
     match tarball_url.map(|url| client.locked_tarball_url(url)) {
         Some(url) if url != registry => format!("{registry} {url}"),
         _ => registry,
@@ -3511,6 +3512,7 @@ mod tests {
         release_policy_changed_since_last_run, remove_state, state_dir, verify_install_layout,
         write_hoisted_placements, write_linked_graph, write_state,
     };
+    use aube_registry::RegistryPackage;
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::{Path, PathBuf};
 
@@ -4640,8 +4642,10 @@ mod tests {
 
     fn bind(project: &Path, sha512: &str) {
         let pkg = no_integrity_pkg();
-        let url =
-            crate::commands::make_client(project).tarball_url(pkg.registry_name(), &pkg.version);
+        let url = crate::commands::make_client(project).tarball_url(
+            &RegistryPackage::configured(pkg.registry_name()),
+            &pkg.version,
+        );
         super::write_no_integrity_bindings(
             &super::no_integrity_dir(project),
             &BTreeMap::from([(url, sha512.to_string())]),

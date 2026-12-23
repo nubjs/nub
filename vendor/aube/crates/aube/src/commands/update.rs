@@ -6,7 +6,7 @@ use super::update_picker;
 use aube_linker::PackageNameMatcher;
 use aube_lockfile::{DepType, LocalSource, LockedPackage, LockfileGraph};
 use aube_manifest::PackageJson;
-use aube_registry::NetworkMode;
+use aube_registry::{NetworkMode, RegistryPackage};
 use aube_settings::resolved::CatalogMode;
 use aube_util::pkg::catalog_name;
 use aube_workspace::selector::glob_match;
@@ -726,12 +726,16 @@ impl<'a> Update<'a> {
                     let want_time = age_gate.is_some();
                     let fetched = if want_time {
                         client
-                            .fetch_packument_with_time_cached(&real_name, &full_cache_dir)
+                            .fetch_packument_with_time_cached(
+                                &RegistryPackage::configured(&real_name),
+                                &full_cache_dir,
+                            )
                             .await
                     } else {
+                        let package = RegistryPackage::configured(&real_name);
                         match client.network_mode() {
-                            NetworkMode::Online => client.fetch_packument(&real_name).await,
-                            _ => client.fetch_packument_cached(&real_name, &cache_dir).await,
+                            NetworkMode::Online => client.fetch_packument(&package).await,
+                            _ => client.fetch_packument_cached(&package, &cache_dir).await,
                         }
                     };
                     let packument = match fetched {
@@ -1796,10 +1800,15 @@ async fn pick_update_interactively(
         set.spawn(async move {
             let result = if needs_time {
                 client
-                    .fetch_packument_with_time_cached(&real_name, &cache_dir)
+                    .fetch_packument_with_time_cached(
+                        &RegistryPackage::configured(&real_name),
+                        &cache_dir,
+                    )
                     .await
             } else {
-                client.fetch_packument_cached(&real_name, &cache_dir).await
+                client
+                    .fetch_packument_cached(&RegistryPackage::configured(&real_name), &cache_dir)
+                    .await
             };
             (key_owned, result)
         });
@@ -1954,10 +1963,15 @@ async fn fetch_packuments(
         set.spawn(async move {
             let result = if needs_time {
                 client
-                    .fetch_packument_with_time_cached(&real_name, &full_cache_dir)
+                    .fetch_packument_with_time_cached(
+                        &RegistryPackage::configured(&real_name),
+                        &full_cache_dir,
+                    )
                     .await
             } else {
-                client.fetch_packument_cached(&real_name, &cache_dir).await
+                client
+                    .fetch_packument_cached(&RegistryPackage::configured(&real_name), &cache_dir)
+                    .await
             };
             (key_owned, result)
         });

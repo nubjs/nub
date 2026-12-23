@@ -2,6 +2,7 @@ use super::add_supply_chain::AdvisoryVerdict;
 use super::locked_versions::{LockedGate, LockedPolicy, runs_scripts_when_fetched};
 use super::make_client;
 use crate::progress::InstallProgress;
+use aube_registry::RegistryPackage;
 use miette::{Context, IntoDiagnostic, miette};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
@@ -2687,7 +2688,10 @@ async fn run_inner(
                         );
                         let url = match &pkg.tarball_url {
                             Some(url) => client.locked_tarball_url(url).into_owned(),
-                            None => client.tarball_url(&pkg_registry_name, &pkg.version),
+                            None => client.tarball_url(
+                                &RegistryPackage::configured(&pkg_registry_name),
+                                &pkg.version,
+                            ),
                         };
 
                         tracing::trace!("Fetching {}@{}", pkg.name, pkg.version);

@@ -18,7 +18,7 @@ use super::package_query::NamePatterns;
 use super::{DepFilter, make_client_for, packument_cache_dir, packument_full_cache_dir};
 use aube_linker::PackageNameMatcher;
 use aube_lockfile::{DepType, DirectDep, LockfileKind, dep_type_label};
-use aube_registry::Packument;
+use aube_registry::{Packument, RegistryPackage};
 use miette::{Context, IntoDiagnostic};
 use serde::Serialize;
 use std::collections::hash_map::Entry;
@@ -725,10 +725,15 @@ async fn collect_rows(
         set.spawn(async move {
             let result = if needs_time {
                 client
-                    .fetch_packument_with_time_cached(&name, &full_cache_dir)
+                    .fetch_packument_with_time_cached(
+                        &RegistryPackage::configured(&name),
+                        &full_cache_dir,
+                    )
                     .await
             } else {
-                client.fetch_packument_cached(&name, &cache_dir).await
+                client
+                    .fetch_packument_cached(&RegistryPackage::configured(&name), &cache_dir)
+                    .await
             };
             (name, result)
         });

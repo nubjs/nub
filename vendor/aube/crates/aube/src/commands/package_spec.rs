@@ -1,3 +1,4 @@
+use aube_registry::RegistryPackage;
 use miette::miette;
 
 #[derive(Debug, Clone)]
@@ -166,9 +167,10 @@ pub(crate) async fn fetch_version(
     name: &str,
     spec: Option<&str>,
 ) -> miette::Result<(serde_json::Value, String)> {
+    let package = RegistryPackage::configured(name);
     loop {
         let packument = client
-            .fetch_packument_full_cached(name, &super::packument_full_cache_dir())
+            .fetch_packument_full_cached(&package, &super::packument_full_cache_dir())
             .await
             .map_err(|e| match e {
                 aube_registry::Error::NotFound(n) => miette!("package not found: {n}"),
@@ -178,7 +180,7 @@ pub(crate) async fn fetch_version(
             return Ok((packument, version));
         }
         // What the cache holds can be older than the version.
-        if !client.distrust_cached(name) {
+        if !client.distrust_cached(&package) {
             let spec = spec.unwrap_or("latest");
             return Err(miette!("no matching version for {name}@{spec}"));
         }
