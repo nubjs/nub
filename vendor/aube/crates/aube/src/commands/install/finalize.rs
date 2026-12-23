@@ -85,6 +85,8 @@ pub(super) struct FinalizePhaseInput<'a> {
     pub(super) lockfile_behind: bool,
     /// See [`crate::state::InstallState::locked_versions_checked`].
     pub(super) locked_versions_checked: bool,
+    /// See [`crate::state::InstallState::injected_copies`].
+    pub(super) injected_copies: inject::Copies,
     /// See [`crate::state::InstallState::optional_engines`].
     pub(super) optional_engines: Option<BTreeMap<String, bool>>,
     /// See [`crate::state::InstallState::advisory_vetting_owed`].
@@ -299,6 +301,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
         workspace_selection,
         lockfile_behind,
         locked_versions_checked,
+        mut injected_copies,
         optional_engines,
         advisory_vetting_owed,
         dep_selection,
@@ -625,7 +628,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
                 && matches!(node_linker, aube_linker::NodeLinker::Isolated)
                 && hooks.iter().any(ran)
             {
-                inject::apply_injected(
+                injected_copies.extend(inject::apply_injected(
                     cwd,
                     modules_dir_name,
                     aube_dir,
@@ -634,7 +637,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
                     manifests,
                     ws_dirs,
                     Some(importer_path),
-                )?;
+                )?);
             }
         }
         relink_built()?;
@@ -893,6 +896,7 @@ pub(super) async fn run_finalize_phase(input: FinalizePhaseInput<'_>) -> miette:
                 workspace_selection,
                 lockfile_behind,
                 locked_versions_checked,
+                injected_copies,
                 optional_engines,
             },
         )
@@ -1171,6 +1175,7 @@ mod tests {
                 workspace_selection: None,
                 lockfile_behind: false,
                 locked_versions_checked: false,
+                injected_copies: BTreeMap::new(),
                 optional_engines: Some(BTreeMap::new()),
             },
         )

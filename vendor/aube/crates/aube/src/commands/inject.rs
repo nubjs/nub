@@ -27,7 +27,8 @@
 //!
 //! - A copy is taken before the projects' own scripts run, and again right
 //!   after those of its source, so it has what `prepare` builds. A file that a
-//!   later `aube run build` adds or replaces waits for the next install: pnpm's
+//!   later `aube run build` adds or replaces waits for the next install, which
+//!   compares the copies before it says that nothing is to do: pnpm's
 //!   `syncInjectedDepsAfterScripts` isn't read.
 //! - In a pnpm project a copy is made of the directory that the source is
 //!   published from. While that isn't built, the link to it stays.
@@ -35,6 +36,7 @@
 //!   content-hash fast path yet. This keeps the implementation simple
 //!   and mirrors pnpm's own "always re-inject" default.
 
+use crate::state::FileMeta;
 use aube_lockfile::dep_path_filename::dep_path_to_filename;
 use aube_lockfile::{DirectDep, LockfileGraph};
 use aube_manifest::PackageJson;
@@ -42,6 +44,10 @@ use miette::{Context, miette};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+/// The copies of an install and the directory that each is of, both relative to the
+/// workspace root.
+pub(crate) type Copies = BTreeMap<PathBuf, PathBuf>;
 
 /// Apply `dependenciesMeta.injected` to the already-linked workspace.
 ///
@@ -59,7 +65,7 @@ use std::path::{Path, PathBuf};
 ///
 /// `source` limits it to the copies of one project, by importer path.
 ///
-/// Returns the number of injections performed, for the install summary.
+/// Returns the copies it made.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_injected(
     root_dir: &Path,
@@ -70,7 +76,7 @@ pub(crate) fn apply_injected(
     manifests: &[(String, PackageJson)],
     ws_dirs: &BTreeMap<String, PathBuf>,
     source: Option<&str>,
-) -> miette::Result<usize> {
+) -> miette::Result<Copies> {
     // Invert ws_dirs so we can look up a workspace dep's own importer
     // path (and therefore its resolved declared deps in the graph) by
     // name. Two workspace packages can't share a name so the inversion
@@ -102,7 +108,7 @@ pub(crate) fn apply_injected(
         Ok(root_dir.join(aube_lockfile::pnpm::linked_dir(importer, &manifest)))
     };
 
-    let mut count = 0usize;
+    let mut copies = Copies::new();
 
     for (importer_path, manifest) in manifests {
         let injected = manifest.dependencies_meta_injected();
@@ -243,12 +249,43 @@ pub(crate) fn apply_injected(
             }
             create_symlink_exact(&top_link, &entry_pkg)?;
 
-            count += 1;
+            let from_root = |dir| pathdiff::diff_paths(dir, root_dir);
+            if let (Some(copy), Some(source)) = (from_root(&entry_pkg), from_root(src_dir)) {
+                copies.insert(copy, source);
+            }
             tracing::debug!("injected {dep_name}@{version} into {importer_path} as {entry_name}");
         }
     }
 
-    Ok(count)
+    Ok(copies)
+}
+
+/// The first of `copies` that lacks what its source has built since. A file that was
+/// written in place has reached the copy.
+pub(crate) fn stale_copy<'a>(root_dir: &Path, copies: &'a Copies) -> Option<&'a Path> {
+    let files = |dir: &Path| {
+        let dir = root_dir.join(dir);
+        let manifest = PackageJson::from_path(&dir.join("package.json")).ok()?;
+        super::pack::collect_package_files(&dir, &manifest).ok()
+    };
+    let same = |(copy, source): &(&PathBuf, &PathBuf)| {
+        let (Some(copied), Some(built)) = (files(copy), files(source)) else {
+            return false;
+        };
+        let same_file = |((copy, at), (source, to)): (&(PathBuf, String), &(PathBuf, String))| {
+            at == to && has_same_content(copy, source)
+        };
+        copied.len() == built.len() && copied.iter().zip(&built).all(same_file)
+    };
+    let stale = copies.iter().find(|pair| !same(pair));
+    stale.map(|(copy, _)| copy.as_path())
+}
+
+/// Two names of one file have the same [`FileMeta`], and only others are read.
+fn has_same_content(a: &Path, b: &Path) -> bool {
+    let meta = FileMeta::capture(a);
+    meta.is_some() && meta == FileMeta::capture(b)
+        || std::fs::read(a).is_ok_and(|a| std::fs::read(b).is_ok_and(|b| a == b))
 }
 
 /// Hard-link `src` to `dst`, or copy it where the filesystem can't. A symlink is

@@ -95,6 +95,7 @@ pub(super) struct LinkPhaseOutput {
     pub(super) current_subtree_hashes: Option<BTreeMap<String, String>>,
     pub(super) patch_hashes: BTreeMap<String, String>,
     pub(super) managed_bin_links: ManagedBinLinks,
+    pub(super) injected_copies: inject::Copies,
 }
 
 /// Hoisted placements that can be left as they are rather than wiped and
@@ -593,12 +594,13 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
     // separately so the `phase:link` metric isn't polluted with copy
     // work. Skipped under `virtualStoreOnly` — the workspace member
     // trees that `apply_injected` writes into don't exist.
+    let mut injected_copies = inject::Copies::new();
     if has_workspace
         && matches!(node_linker, aube_linker::NodeLinker::Isolated)
         && !virtual_store_only
     {
         let inject_start = std::time::Instant::now();
-        let injected_count = inject::apply_injected(
+        injected_copies = inject::apply_injected(
             cwd,
             modules_dir_name,
             aube_dir,
@@ -608,10 +610,11 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
             ws_dirs,
             None,
         )?;
-        if injected_count > 0 {
+        if !injected_copies.is_empty() {
             tracing::debug!(
-                "phase:inject {:.1?} ({injected_count} workspace deps injected)",
-                inject_start.elapsed()
+                "phase:inject {:.1?} ({} workspace deps injected)",
+                inject_start.elapsed(),
+                injected_copies.len()
             );
         }
         phase_timings.record("inject", inject_start.elapsed());
@@ -654,5 +657,6 @@ pub(super) fn run_link_phase(input: LinkPhaseInput<'_>) -> miette::Result<LinkPh
         current_subtree_hashes,
         patch_hashes,
         managed_bin_links,
+        injected_copies,
     })
 }
