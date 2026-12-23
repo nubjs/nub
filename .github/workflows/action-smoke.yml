@@ -1341,11 +1341,16 @@ jobs:
           # `nub install` hands scripts its own version.
           echo 'require("fs").appendFileSync("agent.txt", process.env.npm_config_user_agent + "\n");' > agent.cjs
       - uses: ./install
+        id: pinned
         with: { working-directory: tests/action-smoke/install/fixture, cache: false }
       - uses: ./install
         with: { working-directory: tests/action-smoke/install/fixture, cache: false, nub-version: 0.11.4 }
-      - run: |
+      - env:
+          PINNED: ${{ steps.pinned.outputs.nub-version }}
+        run: |
           set -euo pipefail
+          # A wrong Nub would hand over to the pinned one, so agent.txt alone can't tell.
+          [ "$PINNED" = v0.11.3 ] || { echo "::error::the action put $PINNED on PATH, not the pinned v0.11.3"; exit 1; }
           cd tests/action-smoke/install/fixture
           got="$(cut -d' ' -f1 agent.txt | tr '\n' ' ')"
           want="nub/0.11.3 nub/0.11.4 "
