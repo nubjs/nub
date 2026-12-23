@@ -55,6 +55,17 @@ use std::collections::{BTreeMap, BTreeSet};
 /// reads, and the declared value npm's lockfile copies.
 pub type PlatformList = aube_manifest::Platform;
 
+/// What sits at one install path of npm's tree (`npm::tree`): a package, by
+/// its canonical `name@version` key, or a link, by what it points at as
+/// `package-lock.json` records it. That is a directory (`""` for the root)
+/// or, for a link npm makes instead of nesting a package below a copy of
+/// itself, the install path of that copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NpmNode {
+    Package(String),
+    Link(String),
+}
+
 /// Represents a resolved dependency graph from any lockfile format.
 #[derive(Debug, Clone, Default)]
 pub struct LockfileGraph {
@@ -125,6 +136,14 @@ pub struct LockfileGraph {
     /// (which is *not* drift). Without it, every `--frozen-lockfile`
     /// install on a platform that skipped a fixture would hard-fail.
     pub skipped_optional_dependencies: BTreeMap<String, BTreeMap<String, String>>,
+    /// npm's tree, by install path (`node_modules/a`,
+    /// `packages/a/node_modules/b/node_modules/c`): which package or link
+    /// each `node_modules` entry holds. `packages` keeps one entry per
+    /// package and `importers` one row per edge, so neither says where a copy
+    /// sits, and Node resolves every import by where things sit. The npm
+    /// reader fills it from the lockfile; [`npm::tree`] is what the writer
+    /// places. Empty for every other format.
+    pub npm_tree: BTreeMap<String, NpmNode>,
     /// Resolved catalog entries, mirroring pnpm v9's top-level
     /// `catalogs:` block. Outer key is the catalog name (`default` for
     /// the unnamed `catalog:` field in `pnpm-workspace.yaml`); inner key
@@ -587,6 +606,15 @@ pub fn declared_dependencies<'m>(
             (name, range(name, own, DepType::Optional), section)
         });
     production.chain(dev).chain(optional)
+}
+
+/// Whether npm reads `manifest`'s `dependencies` entry for `name`. npm's
+/// manifest normalization (`optionalDedupe` in `@npmcli/package-json`)
+/// deletes one that `optionalDependencies` also names before anything reads
+/// the manifest, so nothing installs from it and npm's lockfile never
+/// records it.
+pub(crate) fn npm_reads_dependency(manifest: &aube_manifest::PackageJson, name: &str) -> bool {
+    manifest.dependencies.contains_key(name) && !manifest.optional_dependencies.contains_key(name)
 }
 
 /// Render a `DepType` as the matching `package.json` field name
@@ -2316,6 +2344,7 @@ impl LockfileGraph {
             // per-package publish timestamps carry through unchanged.
             times: self.times.clone(),
             skipped_optional_dependencies: self.skipped_optional_dependencies.clone(),
+            npm_tree: self.npm_tree.clone(),
             catalogs: self.catalogs.clone(),
             bun_config_version: self.bun_config_version,
             bun_lockfile_version: self.bun_lockfile_version,
@@ -2411,6 +2440,9 @@ impl LockfileGraph {
             ignored_optional_dependencies: self.ignored_optional_dependencies.clone(),
             times: self.times.clone(),
             skipped_optional_dependencies,
+            // The deployed project is linked on its own, so the workspace's
+            // tree does not describe it.
+            npm_tree: BTreeMap::new(),
             catalogs: self.catalogs.clone(),
             bun_config_version: self.bun_config_version,
             bun_lockfile_version: self.bun_lockfile_version,

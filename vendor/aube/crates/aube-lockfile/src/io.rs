@@ -771,6 +771,7 @@ fn records_same_config(kind: LockfileKind, a: &LockfileGraph, b: &LockfileGraph)
         importers: _,
         packages: _,
         // What a resolve finds out, or carries over from the file.
+        npm_tree: _,
         times: _,
         skipped_optional_dependencies: _,
         bun_config_version: _,

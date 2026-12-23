@@ -167,12 +167,17 @@ impl ProjectFold {
             registries_in_keys,
             // Of a workspace, which `project` isn't.
             unlinked_members: _,
+            // Of one lockfile alone, see below.
+            npm_tree: _,
             // Stay in the project's lockfile, and the next write takes them from it.
             runtimes: _,
             extra_fields: _,
             bun_config_version: _,
             bun_lockfile_version: _,
         } = project;
+        // The tree of one lockfile has no place for another one's packages, so the
+        // linker plans one for all of them.
+        self.graph.npm_tree.clear();
         self.graph.registries_in_keys |= registries_in_keys;
         self.graph.importers.extend(importers);
         self.graph.required_peers.extend(required_peers);

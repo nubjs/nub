@@ -183,6 +183,11 @@ pub(super) struct RawNpmPackage {
     /// fidelity only.
     #[serde(default)]
     pub(super) in_bundle: bool,
+    /// npm writes `extraneous: true` on a copy nothing requires, in a
+    /// lockfile it built from nothing. No install creates it, and the next
+    /// rewrite drops it.
+    #[serde(default)]
+    pub(super) extraneous: bool,
     /// npm copies the registry's deprecation message onto the locked
     /// entry (`deprecated: "<message>"`) so a later install can warn
     /// without re-hitting the registry. Verbatim round-trip.

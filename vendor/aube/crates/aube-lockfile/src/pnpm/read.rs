@@ -1455,6 +1455,7 @@ pub(crate) fn parse_str(
             .collect(),
         times,
         skipped_optional_dependencies,
+        npm_tree: BTreeMap::new(),
         catalogs,
         bun_config_version: None,
         bun_lockfile_version: None,

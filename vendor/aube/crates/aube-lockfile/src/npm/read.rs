@@ -486,6 +486,27 @@ fn build_graph(
         }
     }
 
+    // The tree itself, as [`super::tree`] places it: without the copies a
+    // package's tarball ships, which installing that package puts in place,
+    // and without a copy nothing requires, which npm flags `extraneous` and no
+    // install creates.
+    graph.npm_tree = entries
+        .iter()
+        .filter(|(at, _, shipped)| !shipped && inside_project(at))
+        .filter(|(at, ..)| at.starts_with("node_modules/") || at.contains("/node_modules/"))
+        .filter_map(|&(at, entry, _)| {
+            let node = if entry.link {
+                crate::NpmNode::Link(entry.resolved.clone()?)
+            } else if entry.extraneous {
+                return None;
+            } else {
+                let dep_path = &install_path_info.get(at)?.dep_path;
+                crate::NpmNode::Package(super::canonical_key_from_dep_path(dep_path))
+            };
+            Some((at.clone(), node))
+        })
+        .collect();
+
     let mut resolved_by_dep_path: BTreeMap<String, (ResolvedDepMap, ResolvedDepMap)> =
         BTreeMap::new();
     for &(install_path, entry, _) in &entries {
@@ -963,7 +984,7 @@ fn file_dependency_targets(
 }
 
 /// Whether a project-relative path from the lockfile lies inside the project.
-fn inside_project(path: &str) -> bool {
+pub(super) fn inside_project(path: &str) -> bool {
     !path.starts_with("../") && path != ".." && !Path::new(path).is_absolute()
 }
 
