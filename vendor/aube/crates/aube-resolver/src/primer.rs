@@ -5,7 +5,13 @@ use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
+use zstd::bulk::Decompressor;
+use zstd::dict::DecoderDictionary;
 
+// `build.rs` calls the other half.
+#[allow(dead_code)]
+#[path = "primer_pack.rs"]
+mod primer_pack;
 #[path = "primer_schema.rs"]
 mod primer_schema;
 
@@ -15,11 +21,18 @@ use primer_schema::{
     PrimerVersionMetadata,
 };
 
+/// Of the files that earlier versions unpacked the whole primer to. Nothing
+/// writes them now, they are only pruned.
 const PRIMER_FORMAT: &str = "rkyv-v1";
 const PRUNE_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const AUTO_PRUNE_COOLDOWN: Duration = Duration::from_secs(24 * 60 * 60);
 const AUTO_PRUNE_DENOMINATOR: u8 = 100;
 
+static PRIMER_BLOB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/primer-packages.bin"));
+static PRIMER_NAMES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/primer-names.bin"));
+static PRIMER_DICTIONARY: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/primer-dictionary.bin"));
+static POPULAR_NAMES_BLOB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/popular-names.bin"));
 include!(concat!(env!("OUT_DIR"), "/primer_index.rs"));
 
 #[derive(Default)]
@@ -31,6 +44,14 @@ pub struct PruneStats {
 impl Seed {
     pub(crate) fn packument(&self) -> Packument {
         self.packument.to_packument()
+    }
+
+    pub(crate) fn published_at(&self, version: &str) -> Option<String> {
+        let mut versions = self.packument.versions.iter();
+        versions
+            .find(|one| one.version == version)?
+            .published_at
+            .clone()
     }
 }
 
@@ -93,6 +114,7 @@ impl PrimerVersionMetadata {
             approver: None,
             npm_user: self.trusted_publisher.then(|| NpmUser {
                 trusted_publisher: Some(serde_json::json!({"id": "npm-primer"})),
+                approver: None,
             }),
         }
     }
@@ -154,15 +176,22 @@ static AUTO_PRUNED: OnceLock<()> = OnceLock::new();
 static POPULAR_NAMES: OnceLock<Option<String>> = OnceLock::new();
 
 pub(crate) fn get(name: &str) -> Option<Seed> {
-    let (_, offset, len) = PRIMER_INDEX
-        .binary_search_by(|(candidate, _, _)| candidate.cmp(&name))
-        .ok()
-        .and_then(|idx| PRIMER_INDEX.get(idx))?;
+    let entry = PRIMER_BLOB.get(primer_pack::find(PRIMER_NAMES, PRIMER_BLOCKS, name)?)?;
     auto_prune_once();
-    let end = offset.checked_add(*len)?;
-    let compressed = PRIMER_BLOB.get(*offset..end)?;
-    let archived = zstd::stream::decode_all(Cursor::new(compressed)).ok()?;
-    rkyv::from_bytes::<Seed, rkyv::rancor::Error>(&archived).ok()
+    let mut decompressor = Decompressor::with_prepared_dictionary(dictionary()?).ok()?;
+    primer_pack::unpack_entry(name, entry, &mut decompressor)
+}
+
+/// The dictionary every package is compressed with, unpacked and prepared by
+/// the first lookup that finds one.
+fn dictionary() -> Option<&'static DecoderDictionary<'static>> {
+    static DICTIONARY: OnceLock<Option<DecoderDictionary<'static>>> = OnceLock::new();
+    DICTIONARY
+        .get_or_init(|| {
+            let dictionary = zstd::stream::decode_all(PRIMER_DICTIONARY).ok()?;
+            Some(DecoderDictionary::copy(&dictionary))
+        })
+        .as_ref()
 }
 
 pub(crate) fn covers_cutoff(cutoff: &str) -> bool {
@@ -224,11 +253,13 @@ fn now_secs() -> u64 {
         .unwrap_or_default()
 }
 
-/// The names carried by the bundled primer, in index order. Used by the
+/// The names carried by the bundled primer, sorted. Used by the
 /// resolver's tests to drive the primer code paths against real seeds.
 #[cfg(test)]
 pub(crate) fn names() -> impl Iterator<Item = &'static str> {
-    PRIMER_INDEX.iter().map(|(name, _, _)| *name)
+    primer_pack::all_names(PRIMER_NAMES, PRIMER_BLOCKS)
+        .into_iter()
+        .map(|name| &*name.leak())
 }
 
 /// Whether [`popular_package_names`] is ordered by download popularity.
@@ -423,17 +454,23 @@ mod tests {
     }
 
     #[test]
-    fn bundled_primer_loads() {
-        let Some((name, _, _)) = PRIMER_INDEX.first() else {
-            return;
-        };
-        assert!(super::get(name).is_some());
+    fn every_bundled_package_is_found_and_no_other() {
+        let mut found = 0;
+        for name in names() {
+            let seed = super::get(name).unwrap_or_else(|| panic!("no seed for {name}"));
+            assert_eq!(seed.packument.name, name);
+            assert!(super::get(&format!("{name}!")).is_none());
+            assert!(super::get(&name[..name.len() - 1]).is_none_or(|s| s.packument.name != name));
+            found += 1;
+        }
+        assert_eq!(found == 0, PRIMER_BLOB.is_empty());
+        assert!(super::get("").is_none());
     }
 
     #[test]
     fn bundled_popular_names_load() {
         let names = popular_package_names();
-        if !PRIMER_INDEX.is_empty() {
+        if !PRIMER_BLOB.is_empty() {
             assert!(!names.is_empty());
         }
         assert!(names.lines().all(|name| !name.is_empty()));
@@ -462,7 +499,7 @@ mod tests {
         // dist must surface a tarball URL whose path segments match
         // the package name + version we asked for, so a synthesis bug
         // that drops or swaps either field can't pass silently.
-        let Some((name, _, _)) = PRIMER_INDEX.first() else {
+        let Some(name) = names().next() else {
             return;
         };
         let packument = super::get(name).expect("primer hit").packument();
@@ -479,7 +516,7 @@ mod tests {
         );
         assert!(dist.tarball.ends_with(".tgz"), "tarball: {}", dist.tarball);
         assert!(
-            dist.tarball.contains(*name),
+            dist.tarball.contains(name),
             "tarball {} missing package name {name}",
             dist.tarball,
         );

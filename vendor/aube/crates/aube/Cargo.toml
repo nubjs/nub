@@ -53,6 +53,7 @@ aube-store = { workspace = true }
 aube-linker = { workspace = true }
 aube-scripts = { workspace = true }
 aube-workspace = { workspace = true }
+nub-given-files = { workspace = true }
 bytes = "1"
 xx = { workspace = true }
 usage-rs = { workspace = true }

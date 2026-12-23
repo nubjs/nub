@@ -759,22 +759,15 @@ pub fn normalize_invocation_environment() -> Result<()> {
     // initialization, or any thread-capable subsystem. No other thread exists yet.
     unsafe { capture_argv0_override() };
 
-    let internal_reentry = env::args_os().nth(1).is_some_and(|arg| {
-        (cfg!(unix) && arg == "__pdeath-watch") || arg == "__node-gyp-bootstrap"
-    });
-    if internal_reentry {
+    if env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "__node-gyp-bootstrap")
+    {
         return Ok(());
     }
-    // The env-selected watcher form (see `run`) is a re-entry too, and must not
-    // refuse at the bound: the nub that started it already passed.
-    let env_watcher = cfg!(unix)
-        && env::var_os("__NUB_COMPILED_LAUNCHER_MODE").is_some_and(|mode| mode == "pdeath-watch")
-        && env::args_os().len() == 3;
-    if !env_watcher {
-        // SAFETY: `main` calls this before logging, config initialization, or any
-        // thread-capable Nub subsystem. No other thread exists yet.
-        unsafe { nub_core::node::nesting::enter() }?;
-    }
+    // SAFETY: `main` calls this before logging, config initialization, or any
+    // thread-capable Nub subsystem. No other thread exists yet.
+    unsafe { nub_core::node::nesting::enter() }?;
     if matches!(Argv0::detect(), Argv0::Node) {
         return Ok(());
     }
@@ -1468,7 +1461,7 @@ pub enum Command {
         #[usage(long)]
         frozen_lockfile: bool,
 
-        /// Re-resolve and rewrite the lockfile even when it's stale.
+        /// Resolve again and update the lockfile, keeping the versions it has.
         #[usage(long, conflicts("--frozen-lockfile"))]
         no_frozen_lockfile: bool,
 
@@ -1786,36 +1779,6 @@ pub enum DropArg {
 
 /// Top-level entry point. Returns the process exit code.
 pub fn run() -> Result<i32> {
-    // The macOS parent-death watcher (#480) re-invokes `current_exe()` under
-    // the private launcher mode, with its `<child-pgid> <read-fd>` payload as
-    // ordinary arguments. `current_exe()` is whatever NAME nub is running
-    // under — `node` for workloads spawned through nub's PATH shim — so this
-    // must dispatch before `Argv0::detect()`. Otherwise `Argv0::Node` would
-    // treat the payload as an application script, spawning another watcher per
-    // level (regression from #504).
-    //
-    // The legacy `__pdeath-watch` hidden token remains accepted for already
-    // built callers, but new watchers select the mode through the internal env
-    // channel so no application argument is reserved. Both forms require the
-    // exact two-item watcher payload before they bypass normal CLI dispatch.
-    // Landing above the guards below is also deliberate: the watcher must not
-    // reclaim or reap PATH shim dirs, which belong to the nub that spawned it.
-    #[cfg(unix)]
-    {
-        let args: Vec<String> = env::args().skip(1).collect();
-        let env_mode = env::var("__NUB_COMPILED_LAUNCHER_MODE").ok();
-        let pdeath_args = if env_mode.as_deref() == Some("pdeath-watch") && args.len() == 2 {
-            Some(args.as_slice())
-        } else if args.first().map(String::as_str) == Some("__pdeath-watch") && args.len() == 3 {
-            Some(&args[1..])
-        } else {
-            None
-        };
-        if let Some(pdeath_args) = pdeath_args {
-            return Ok(nub_core::node::spawn::run_pdeath_watch(pdeath_args));
-        }
-    }
-
     // Reclaim the active PATH shim temp dir exactly once, on return. The shim
     // is created lazily/idempotently by the spawn paths and is process-wide; it
     // must outlive every — possibly parallel — child, so
@@ -1847,9 +1810,7 @@ pub fn run() -> Result<i32> {
     // left to the argv0 match below, a shim-named re-invocation instead hands the
     // verb to the PM engine (`ERR_PNPM_RECURSIVE_EXEC_FIRST_FAIL`), runs it as a
     // SCRIPT under `node`, or — under `nubx` — tries to FETCH it from the registry
-    // as a package name. Same argv0-coupling class as the parent-death watcher
-    // above; that one wants the minimal short-circuit, this one wants the full
-    // `run_nub` path (its bootstrap relies on the guards above).
+    // as a package name. Its bootstrap relies on the guards above.
     if !matches!(argv0, Argv0::Nub) && env::args().nth(1).as_deref() == Some("__node-gyp-bootstrap")
     {
         return run_nub();
@@ -1977,8 +1938,8 @@ pub(crate) const GROUPS: &[&str] = &["node", "pm", "agent", "global"];
 /// accepts (aube's `AddArgs`, whose save shorts are uppercase `-D`/`-E`/`-O`):
 /// - pnpm lowercase save shorts → aube long forms: `-d` → `--save-dev`,
 ///   `-o` → `--save-optional`, `-e` → `--save-exact`.
-/// - `-p`/`-P`/`--save-prod` → dropped (save-to-`dependencies` is the `add`
-///   default; this matches `pnpm add`'s default behavior).
+/// - `-p` → `--save-prod`; `-P` and `--save-prod` are `add`'s own, although a
+///   plain `install` takes `-P` for `--prod`.
 /// - Everything else (`-D`/`--save-dev`, `-E`/`--save-exact`, `-O`/
 ///   `--save-optional`, `--save-peer`, `-g`/`--global`, `-w` (pnpm's boolean
 ///   `--workspace-root`), `-r`/`-F`/`--filter`/`-C`, positionals, …) is already
@@ -2027,8 +1988,7 @@ fn install_to_add_args(rest: &[String]) -> Option<Vec<String>> {
     let mut out: Vec<String> = vec!["add".to_string()];
     for arg in &body[..scan_end] {
         match arg.as_str() {
-            // Dropped: save-to-dependencies is the default for `add`.
-            "-p" | "-P" | "--save-prod" => {}
+            "-p" => out.push("--save-prod".to_string()),
             // pnpm lowercase save shorts → aube's long forms (aube's shorts are
             // uppercase `-D`/`-O`/`-E`).
             "-d" => out.push("--save-dev".to_string()),
@@ -2277,9 +2237,7 @@ fn run_nub() -> Result<i32> {
         // Check if this is the first positional and matches a subcommand
         // (nub-native, a verb registered to the embedded PM engine, or
         // the engine's hidden node-gyp re-entry verb — its lazy shims
-        // re-invoke current_exe() with it mid-lifecycle-script). The
-        // parent-death watcher's verb is handled in `run()`, above
-        // argv0 dispatch, so it never reaches here.
+        // re-invoke current_exe() with it mid-lifecycle-script).
         if rest.is_empty()
             && !arg.starts_with('-')
             && (SUBCOMMANDS.contains(&arg.as_str())
@@ -4317,23 +4275,38 @@ fn resolve_bare_preload(resolver: &oxc_resolver::Resolver, spec: &str) -> String
 ///   rule. The generic `.npmrc` surface should not override nub's own config.
 ///
 /// The env form is npm's own `npm_config_node_options` and takes precedence over
-/// the file, matching npm's config precedence. Skipped in compat mode by the caller,
+/// the files, matching npm's config precedence. Skipped in compat mode by the caller,
 /// consistent with nub.jsonc `nodeOptions` being skipped there.
-fn npmrc_script_node_options(project_root: &Path) -> Vec<String> {
-    env::var("NPM_CONFIG_NODE_OPTIONS")
-        .or_else(|_| env::var("npm_config_node_options"))
-        .ok()
-        .filter(|value| !value.trim().is_empty())
+fn npmrc_script_node_options(project: &nub_core::workspace::detect::Project) -> Vec<String> {
+    npm_config_env("node_options")
+        .or_else(|| pnpm_yaml_text(project, "nodeOptions"))
         .or_else(|| {
             crate::pm_engine::unsupported_config::npmrc_scalar_value(
-                project_root,
+                &project.root,
                 "node-options",
                 true,
             )
             .filter(|value| !value.trim().is_empty())
+            .filter(|_| crate::pm_engine::reads_npmrc_settings(&project.root))
         })
         .map(|value| nub_core::node::spawn::split_node_options(&value))
         .unwrap_or_default()
+}
+
+/// npm's environment form of a setting, which outranks every file.
+fn npm_config_env(key: &str) -> Option<String> {
+    env::var(format!("NPM_CONFIG_{}", key.to_ascii_uppercase()))
+        .or_else(|_| env::var(format!("npm_config_{key}")))
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+}
+
+/// What a pnpm project's YAML files say for a script run. They outrank `.npmrc`,
+/// which pnpm 11 no longer reads for these.
+fn pnpm_yaml_text(project: &nub_core::workspace::detect::Project, key: &str) -> Option<String> {
+    let value = crate::pm_engine::unsupported_config::pnpm_yaml_setting(&project.root, key)?;
+    let text = value.as_str()?;
+    (!text.trim().is_empty()).then(|| text.to_string())
 }
 
 /// The tsconfig warnings this process already wrote, ready to hand to the child.
@@ -4464,8 +4437,8 @@ impl TsconfigGate {
         let mut joined = cwd.join(&args[at]);
         let mut real = real_path(&joined);
         // `nub .` runs the directory's `main`, which may sit under a config of its own.
-        let package = std::fs::read(real.join("package.json")).unwrap_or_default();
-        if let Ok(package) = serde_json::from_slice::<serde_json::Value>(&package)
+        if let Ok(package) =
+            nub_core::package_json::load::<serde_json::Value>(real.join("package.json"))
             && let Some(main) = package["main"].as_str()
         {
             real = real_path(&real.join(main));
@@ -5153,6 +5126,7 @@ fn run_file_in_dir(args: &[String], compat_mode: bool, cwd: &Path, exec_ua: bool
         env_vars: &env_vars,
         pnp: pnp_ctx.as_ref().map(|c| c.pnp_cjs.as_path()),
         cwd,
+        hands_over: NODE_HIJACK.load(Ordering::Relaxed),
         runtime_node_options: &runtime_node_options,
         runtime_v8_flags: &runtime_v8_flags,
     };
@@ -5428,6 +5402,43 @@ impl WorkspaceTarget<'_> {
     }
 }
 
+/// A workspace project a recursive run executes in.
+struct WorkspaceMember {
+    /// What the run's own lines call it: empty for a member without a `name`.
+    name: String,
+    dir: PathBuf,
+    manifest: serde_json::Value,
+}
+
+/// The projects `chunks` runs, by their position in `projects`.
+fn read_members(
+    projects: &[aube_workspace::selector::SelectedPackage],
+    chunks: &[Vec<usize>],
+    ws_root: &Path,
+) -> Result<std::collections::HashMap<usize, WorkspaceMember>> {
+    chunks
+        .iter()
+        .flatten()
+        .map(|&idx| {
+            let project = &projects[idx];
+            let path = project.dir.join("package.json");
+            let manifest = nub_core::package_json::load(&path)
+                .with_context(|| format!("failed to read {}", path.display()))?;
+            let unnamed = if project.dir == ws_root {
+                "workspace-root"
+            } else {
+                ""
+            };
+            let member = WorkspaceMember {
+                name: project.name.as_deref().unwrap_or(unnamed).to_string(),
+                dir: project.dir.clone(),
+                manifest,
+            };
+            Ok((idx, member))
+        })
+        .collect()
+}
+
 fn run_workspace_target(
     target: WorkspaceTarget,
     compat_mode: bool,
@@ -5456,46 +5467,23 @@ fn run_workspace_target(
             )
         })?;
 
-    let mut members = nub_core::workspace::filter::discover_members(ws_root);
+    // Discovery, `--filter` and the run order are the engine's, the ones every
+    // PM verb uses, so `run` reads a workspace as `install` does. They read
+    // workspace config, so the project's config surface is set first:
+    // `pnpm-workspace.yaml` counts only when pnpm is the incumbent.
+    crate::pm_engine::engine_brand_preflight();
+    let member_dirs =
+        aube_workspace::find_workspace_packages(ws_root).map_err(|e| anyhow::anyhow!("{e}"))?;
     // A workspace whose globs match no member yet still selects among its
     // root, as pnpm's does; only a `-w` run outside any workspace has none.
     if project.workspace_root.is_none()
-        && members.iter().all(|m| m.dir == ws_root)
+        && member_dirs.iter().all(|dir| dir == ws_root)
         && !ws.include_workspace_root
     {
         bail!("no workspace packages found under {}", ws_root.display());
     }
 
-    // The root is a candidate like any member, as in pnpm's project graph;
-    // the selector drops it from a run no inclusion selector pins.
-    let root_idx = match members.iter().position(|m| m.dir == ws_root) {
-        Some(idx) => Some(idx),
-        None => std::fs::read_to_string(ws_root.join("package.json"))
-            .ok()
-            .and_then(|content| {
-                serde_json::from_str::<serde_json::Value>(nub_core::strip_utf8_bom(&content)).ok()
-            })
-            .map(|manifest| {
-                let name = manifest
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("workspace-root")
-                    .to_string();
-                members.push(nub_core::workspace::filter::WorkspacePackage {
-                    name,
-                    dir: ws_root.to_path_buf(),
-                    manifest,
-                });
-                members.len() - 1
-            }),
-    };
-
-    // `--filter` goes through the engine's selector, the one every PM verb
-    // uses, so `run` and `install` read a selector the same way. `-r` alone
-    // is its unnarrowed `*`. The selector reads workspace config, so the
-    // project's config surface is set first: `pnpm-workspace.yaml` counts
-    // only when pnpm is the incumbent.
-    crate::pm_engine::engine_brand_preflight();
+    // `-r` alone is `--filter`'s unnarrowed `*`.
     let filter = aube_workspace::EffectiveFilter {
         filters: if ws.filter.is_empty() && ws.filter_prod.is_empty() {
             vec!["*".to_string()]
@@ -5507,44 +5495,20 @@ fn run_workspace_target(
         include_workspace_root: ws.include_workspace_root,
         ..Default::default()
     };
-    let member_dirs: Vec<PathBuf> = members.iter().map(|m| m.dir.clone()).collect();
-    // A directory selector resolves from the project the run started in,
-    // as pnpm's does, not from a subdirectory of it.
-    let prefix = if project.root.starts_with(ws_root) {
-        project.root.as_path()
-    } else {
-        cwd.as_path()
-    };
-    let selected = aube_workspace::selector::select_workspace_projects(
-        ws_root,
-        &member_dirs,
-        &filter,
-        aube_workspace::SelectOptions {
-            prefix,
-            root: aube_workspace::RootSelection::AutoExclude,
-        },
-    )
-    .map_err(|e| anyhow::anyhow!("invalid --filter selector: {e}"))?;
-    let selected_dirs: std::collections::HashSet<&Path> =
-        selected.iter().map(|pkg| pkg.dir.as_path()).collect();
-    let matched_set: std::collections::HashSet<usize> = members
-        .iter()
-        .enumerate()
-        .filter(|(_, m)| selected_dirs.contains(m.dir.as_path()))
-        .map(|(idx, _)| idx)
-        .collect();
+    let selection = aube::commands::select_workspace(ws_root, &member_dirs, &filter, "run")
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
 
     // How many workspace projects there are, for pnpm's "Scope:" header. The
-    // workspace root counts too; it is in `members` exactly when `root_idx` is
-    // set, and otherwise (no readable root manifest) is added here.
-    let total_projects = members.len() + usize::from(root_idx.is_none());
+    // workspace root counts too, one without a `package.json` included.
+    let total_projects = selection.projects().len()
+        + usize::from(selection.projects().iter().all(|p| p.dir != ws_root));
 
     // Zero-match handling, as pnpm 12: a filter that selects nothing is an
     // exit-0 no-op reporting the scope and `No projects matched the filters
     // in "<dir>"`, since CI runs selectors like `...[origin/main]` that are
     // empty on many commits. `--fail-if-no-match` makes it an error carrying
     // the same notice.
-    if matched_set.is_empty() {
+    if selection.selected().is_empty() {
         let notice = format!(
             "No projects matched the filters in \"{}\"",
             ws_root.display()
@@ -5564,7 +5528,7 @@ fn run_workspace_target(
     // run touches out of the total. Suppressed for a single selected project
     // (pnpm prints nothing then), and reads "all N" when every project is
     // selected.
-    let selected = matched_set.len();
+    let selected = selection.selected().len();
     if selected > 1 {
         if selected == total_projects {
             eprintln!("Scope: all {total_projects} workspace projects");
@@ -5573,20 +5537,11 @@ fn run_workspace_target(
         }
     }
 
-    // Build dependency graph for topological chunking.
-    let name_to_idx: rustc_hash::FxHashMap<&str, usize> = members
-        .iter()
-        .enumerate()
-        .map(|(i, p)| (p.name.as_str(), i))
-        .collect();
-    let dep_graph = nub_core::workspace::filter::build_dep_graph(&members, &name_to_idx);
-
-    // Compute chunks.
     let mut chunks = if ws.sort && !ws.parallel {
-        nub_core::workspace::filter::topological_chunks(&matched_set, &dep_graph)
+        selection.waves()
     } else {
         // --no-sort or --parallel: one big chunk with everything.
-        vec![matched_set.into_iter().collect()]
+        vec![selection.selected().iter().copied().collect()]
     };
 
     if ws.reverse {
@@ -5599,9 +5554,10 @@ fn run_workspace_target(
     // the one containing <pkg>, then trim that chunk to <pkg> + the rest of its
     // wave. Restart-after-CI-failure: the predecessors already succeeded.
     if let Some(ref resume_pkg) = ws.resume_from {
-        let resume_idx = members
+        let resume_idx = selection
+            .projects()
             .iter()
-            .position(|m| m.name == *resume_pkg)
+            .position(|p| p.name.as_deref() == Some(resume_pkg))
             .ok_or_else(|| {
                 anyhow::anyhow!("--resume-from: no workspace package named \"{resume_pkg}\"")
             })?;
@@ -5622,6 +5578,31 @@ fn run_workspace_target(
         }
     }
 
+    let members = read_members(selection.projects(), &chunks, ws_root)?;
+
+    if let WorkspaceTarget::Script(script, _) = &target
+        && aube::commands::required_scripts(ws_root)
+            .iter()
+            .any(|required| required == script)
+    {
+        let missing: Vec<String> = chunks
+            .iter()
+            .flatten()
+            .map(|idx| &members[idx])
+            .filter(|m| m.manifest["scripts"][*script].is_null())
+            .map(|m| match m.name.as_str() {
+                "" => m.dir.display().to_string(),
+                name => name.to_string(),
+            })
+            .collect();
+        if !missing.is_empty() {
+            bail!(
+                "Missing script \"{script}\" in packages: {}",
+                missing.join(", ")
+            );
+        }
+    }
+
     // After the zero-match return and `--resume-from`: a run of nothing leaves a
     // stale tree alone, as pnpm's does, where the freshness gate could reinstall
     // it. The members walked are the ones that will execute — a member without
@@ -5631,7 +5612,7 @@ fn run_workspace_target(
     let targets: Vec<nub_core::workspace::detect::Project> = chunks
         .iter()
         .flatten()
-        .map(|&idx| &members[idx])
+        .map(|idx| &members[idx])
         .filter(|m| match &target {
             WorkspaceTarget::Script(script, _) => {
                 nub_core::workspace::scripts::resolve_script(&m.manifest, script).is_some()
@@ -5656,7 +5637,7 @@ fn run_workspace_target(
             .and_then(|n| if n > 0 { Some(n as usize) } else { None })
             .unwrap_or(usize::MAX)
     } else {
-        nub_core::workspace::filter::resolve_workspace_concurrency(ws.workspace_concurrency)
+        nub_core::workspace::resolve_workspace_concurrency(ws.workspace_concurrency)
     };
 
     // Output discipline. `--aggregate-output` is also the CI / non-TTY default
@@ -5685,17 +5666,9 @@ fn run_workspace_target(
     let mut ran_count = 0usize;
     let bail = ws.bail;
 
-    // Share the discovered members read-only across all chunks/workers via a
-    // single refcount bump, instead of structurally cloning every chunk member
-    // into every worker (`num_workers × chunk_len` clones of a
-    // `WorkspacePackage`, whose `manifest` is a 10–50 KB `serde_json::Value`).
-    // Built ONCE here, above the chunk loop: topological chunking produces
-    // MANY chunks, so constructing it inside the loop would deep-clone the
-    // whole member set per chunk (`O(num_chunks × members.len())`). Both run
-    // paths index it by the global member index — the sequential branch
-    // directly (`&members[idx]`), each concurrent worker via an `Arc::clone`.
-    let members: std::sync::Arc<[nub_core::workspace::filter::WorkspacePackage]> =
-        std::sync::Arc::from(members.as_slice());
+    // Shared read-only by every chunk and worker: a member's manifest runs to
+    // tens of kilobytes, so none of them takes a copy.
+    let members = std::sync::Arc::new(members);
 
     for chunk in &chunks {
         if bail && total_failed > 0 {
@@ -5719,7 +5692,7 @@ fn run_workspace_target(
                     exec: &exec,
                     aggregate,
                 };
-                match run_one_member(target, &members[idx], ws_root, &leaf) {
+                match run_one_member(target, &members[&idx], ws_root, &leaf) {
                     MemberOutcome::Ran(0) => ran_count += 1,
                     MemberOutcome::Ran(_) => {
                         ran_count += 1;
@@ -5773,7 +5746,7 @@ fn run_workspace_target(
                         if bail && failed.load(AtomicOrdering::Relaxed) > 0 {
                             continue;
                         }
-                        let Some(member) = members.get(work_idx) else {
+                        let Some(member) = members.get(&work_idx) else {
                             continue;
                         };
                         let leaf = MemberLeaf {
@@ -5945,7 +5918,7 @@ enum MemberOutcome {
 ///     with inherited stdio.
 fn run_one_member(
     target: WorkspaceTarget,
-    member: &nub_core::workspace::filter::WorkspacePackage,
+    member: &WorkspaceMember,
     ws_root: &Path,
     leaf: &MemberLeaf,
 ) -> MemberOutcome {
@@ -5975,7 +5948,7 @@ fn run_one_member(
 fn run_one_workspace_script(
     script: &str,
     args: &[String],
-    member: &nub_core::workspace::filter::WorkspacePackage,
+    member: &WorkspaceMember,
     ws_root: &Path,
     leaf: &MemberLeaf,
 ) -> MemberOutcome {
@@ -6065,7 +6038,7 @@ fn run_one_workspace_script(
 fn run_one_workspace_bin(
     bin: &str,
     args: &[String],
-    member: &nub_core::workspace::filter::WorkspacePackage,
+    member: &WorkspaceMember,
     leaf: &MemberLeaf,
 ) -> i32 {
     let Some(bin_path) = nub_core::workspace::scripts::find_bin(bin, &member.dir) else {
@@ -6296,7 +6269,7 @@ fn build_script_command(
     } else {
         // npmrc first so nub.jsonc `nodeOptions` wins a conflicting flag under
         // Node's last-wins rule. See npmrc_script_node_options.
-        let mut options = npmrc_script_node_options(&project.root);
+        let mut options = npmrc_script_node_options(project);
         runtime.content_mapper_anchor = Some(project.root.clone());
         // The shell line is not the program: each `node` in it re-enters through the
         // shim and answers for its own entry.
@@ -6329,8 +6302,10 @@ fn build_script_command(
         &ua_product,
     );
 
-    // Shell precedence: an explicit `--script-shell <path>` flag wins, then a
-    // `.npmrc` `script-shell=` setting, then the platform default. The default is
+    // Shell precedence: an explicit `--script-shell <path>` flag wins, then
+    // `npm_config_script_shell`, then `scriptShell` in a pnpm project's YAML
+    // files, then a `.npmrc` `script-shell=` setting where the package manager
+    // reads one, then the platform default. The default is
     // the system `/bin/sh` on Unix and, on Windows, a bundled busybox-w32 POSIX
     // `sh` resolved next to nub.exe — a real spawnable child process, so one POSIX
     // script body runs identically on macOS/Linux/Windows and a future OS sandbox
@@ -6342,7 +6317,12 @@ fn build_script_command(
     // behaves identically whether `nub run` or a `postinstall` runs it.
     let custom_shell = script_shell_override
         .map(str::to_string)
-        .or_else(|| nub_core::workspace::scripts::script_shell(&project.root));
+        .or_else(|| npm_config_env("script_shell"))
+        .or_else(|| pnpm_yaml_text(project, "scriptShell"))
+        .or_else(|| {
+            nub_core::workspace::scripts::script_shell(&project.root)
+                .filter(|_| crate::pm_engine::reads_npmrc_settings(&project.root))
+        });
     let (shell, shell_args): (String, Vec<&str>) = match custom_shell {
         Some(ref s) => (s.clone(), vec!["-c"]),
         None if cfg!(windows) => (resolve_bundled_busybox()?, BUSYBOX_SH_ARGS.to_vec()),
@@ -6576,8 +6556,11 @@ fn build_script_command(
     // script reading `$npm_config_registry` (publish wrappers, custom fetch
     // tooling) saw `undefined` under nub but a real URL under npm/pnpm. Read
     // the resolved registry from the project's `.npmrc`/config chain — the same
-    // `NpmConfig` the engine resolves installs against — and export it. Set
-    // before the `npm_env` loop so a user-set value still wins.
+    // `NpmConfig` the engine resolves installs against, under the same config
+    // policy: without one the loader reads as pnpm does, and an npm project
+    // would export the registry of a leftover `pnpm-workspace.yaml`. Set before
+    // the `npm_env` loop so a user-set value still wins.
+    crate::pm_engine::ensure_engine_config_policy();
     let registry = aube_registry::config::NpmConfig::load(&project.root)
         .registry_for("")
         .to_string();
@@ -7209,8 +7192,6 @@ fn spawn_script_prefixed(
         exec.script_shell,
     )?;
 
-    nub_core::node::spawn::group_on_spawn(&mut command);
-
     // `--reporter=ndjson`: every output site emits a JSON object on stdout instead
     // of the prefixed human line. The package `name` is the manifest name (falling
     // back to the display prefix for an unnamed root package). Emitted from
@@ -7235,14 +7216,10 @@ fn spawn_script_prefixed(
         eprintln!("{cmd_prefix}{display_cmd}");
     }
 
-    let mut child = nub_core::node::spawn::spawn_with_eagain_retry(&mut command)?;
-    // Relay docker stop / Ctrl-C to the streamed child's whole process group too
-    // (workspace `-r` runs) — the `sh -c` won't pass a forwarded signal to node.
     // This is the ONLY multi-child caller: `-r` runs members on concurrent worker
-    // threads, so several groups are tracked at once and each unregisters its own.
+    // threads, so several are tracked at once and each unregisters its own.
+    let (mut child, _guard) = nub_core::node::spawn::spawn_tracked(&mut command, Reach::Tree)?;
     let child_pid = child.id();
-    nub_core::node::spawn::track_child_group(child_pid);
-    let _guard = nub_core::node::spawn::guard_child(&child, Reach::Tree);
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -7282,7 +7259,7 @@ fn spawn_script_prefixed(
     .drain();
 
     let status = child.wait()?;
-    nub_core::node::spawn::untrack_child(child_pid);
+    nub_core::node::spawn::untrack_child(child_pid, Some(&status));
     let exit_code = nub_core::node::spawn::exit_code_from_status(&status);
     if ndjson {
         emit_ndjson(
@@ -8198,13 +8175,8 @@ fn launch_bin(bin_path: &Path, args: &[String], compat_mode: bool, cwd: &Path) -
     if crate::verify_deps::should_propagate_marker() {
         cmd.env(crate::verify_deps::CHECKED_MARKER, "1");
     }
-    #[cfg(unix)]
-    let status = cmd.status()?;
-    #[cfg(not(unix))]
-    let status = {
-        let reach = Reach::of(&cmd);
-        nub_core::node::spawn::status_forwarding_signals(&mut cmd, reach)?
-    };
+    let reach = Reach::of(&cmd);
+    let status = nub_core::node::spawn::status_forwarding_signals(&mut cmd, reach)?;
     Ok(nub_core::node::spawn::exit_code_from_status(&status))
 }
 
@@ -9130,8 +9102,9 @@ fn perform_selfowned_upgrade(install_dir: &Path, version_spec: &str) -> Result<(
     #[cfg(windows)]
     swap_bin_files_windows(install_dir, &new_bin)?;
     #[cfg(not(windows))]
-    swap_dir(install_dir, "bin", &new_bin)?;
-    let _ = std::fs::remove_dir_all(install_dir.join("runtime"));
+    swap_bin_files(install_dir, &new_bin)?;
+    remove_stale_runtime(install_dir);
+    refresh_licenses(install_dir, &staged_root);
 
     // The release tarball ships one binary, `bin/nub`, plus `bin/nubx` and
     // `bin/nubr` as symlinks to it. The binary arrives at mode 0644 — the
@@ -9172,18 +9145,15 @@ fn perform_selfowned_upgrade(install_dir: &Path, version_spec: &str) -> Result<(
     Ok(())
 }
 
-/// The Windows half of the swap: per-FILE renames instead of the POSIX
-/// directory rename. Two Windows filesystem facts shape it (upgrade.md#windows):
-/// a memory-mapped (running) executable cannot be deleted or overwritten, but
-/// its directory ENTRY can be renamed — and a directory containing a mapped
-/// executable cannot be renamed at all, which rules out [`swap_dir`] here
-/// entirely. So: rename the extracted binary to `nub.exe.ready` in this run's
-/// staging dir, move the live `nub.exe` aside to `nub.exe.old` (succeeds even
-/// mid-run; rustup and uv ride the same fact), rename the ready binary into
-/// place, then refresh the
-/// `nubx.exe` COPY from it (install.ps1 ships nubx as a copy — symlinks need
-/// admin/Developer Mode), then install the `busybox.exe` sidecar and overwrite
-/// the remaining bin/ sidecars so none can go stale against the new binary.
+/// The Windows half of the swap. One Windows filesystem fact shapes it
+/// (upgrade.md#windows): a memory-mapped (running) executable cannot be deleted or
+/// overwritten, but its directory ENTRY can be renamed. So: rename the extracted
+/// binary to `nub.exe.ready` in this run's staging dir, move the live `nub.exe`
+/// aside to `nub.exe.old` (succeeds even mid-run; rustup and uv ride the same
+/// fact), rename the ready binary into place, then refresh the `nubx.exe` COPY
+/// from it (install.ps1 ships nubx as a copy — symlinks need admin/Developer
+/// Mode), then install the `busybox.exe` sidecar and overwrite the remaining bin/
+/// sidecars so none can go stale against the new binary.
 ///
 /// All-or-nothing (the upgrade.md#atomicity contract, per-file form): if either
 /// of the first two renames fails the install is untouched; if the last fails
@@ -9302,8 +9272,7 @@ fn swap_bin_files_windows(install_dir: &Path, staged_bin: &Path) -> Result<()> {
 
     // Everything ELSE the archive ships in bin/ — the `nub compile` launcher
     // template above all — must travel with the binary, or an upgraded install
-    // silently keeps the PREVIOUS release's copies. The POSIX path gets that free
-    // by swapping the whole directory. Here `nub.exe` was renamed OUT of the
+    // silently keeps the PREVIOUS release's copies. Here `nub.exe` was renamed OUT of the
     // staging dir above, and the nubx / nubr aliases and busybox are installed by
     // the blocks just above, so those are skipped and everything remaining is
     // refreshed. Best-effort per the resilience contract: nub is already swapped
@@ -9340,25 +9309,60 @@ fn swap_bin_files_windows(install_dir: &Path, staged_bin: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Atomically replace `<install_dir>/<name>` with `new_src` via rename: move any
-/// existing dir to a `.old` sibling (which we then remove), rename the staged dir
-/// into place. Same-filesystem, so each rename is atomic on POSIX. (Unix-only:
-/// on Windows renaming a directory that contains the running executable fails —
-/// see [`swap_bin_files_windows`].)
-#[cfg(not(windows))]
-fn swap_dir(install_dir: &Path, name: &str, new_src: &Path) -> Result<()> {
-    let dest = install_dir.join(name);
-    if dest.exists() {
-        let backup = install_dir.join(format!(".{name}.old"));
-        let _ = std::fs::remove_dir_all(&backup);
-        std::fs::rename(&dest, &backup)
-            .with_context(|| format!("could not move aside existing {}", dest.display()))?;
-        std::fs::rename(new_src, &dest)
-            .with_context(|| format!("could not install new {}", dest.display()))?;
-        let _ = std::fs::remove_dir_all(&backup);
+/// Install the archive's license files, which describe the binary they came with.
+/// Best-effort, and an older archive has none.
+fn refresh_licenses(install_dir: &Path, staged_root: &Path) {
+    let licenses = Path::new("share/licenses/nub");
+    let Ok(entries) = std::fs::read_dir(staged_root.join(licenses)) else {
+        return;
+    };
+    let dest = install_dir.join(licenses);
+    let _ = std::fs::create_dir_all(&dest);
+    for entry in entries.flatten() {
+        let _ = std::fs::rename(entry.path(), dest.join(entry.file_name()));
+    }
+}
+
+/// Remove the runtime/ of a pre-single-binary install. Those exist only in the
+/// default `~/.nub`. In a `NUB_INSTALL_DIR` Nub owns no more than the empty one an
+/// archive leaves, so anything else there stays.
+fn remove_stale_runtime(install_dir: &Path) {
+    let runtime = install_dir.join("runtime");
+    let _ = if install_dir.file_name().is_some_and(|n| n == ".nub") {
+        std::fs::remove_dir_all(runtime)
     } else {
-        std::fs::rename(new_src, &dest)
-            .with_context(|| format!("could not install {}", dest.display()))?;
+        std::fs::remove_dir(runtime)
+    };
+}
+
+/// Move the files of the staged bin/ into `<install_dir>/bin`, each by a rename
+/// over the file it replaces, which is atomic on POSIX. The directory itself is
+/// never replaced: with a `NUB_INSTALL_DIR` such as `~/.local` it also holds
+/// programs that are not Nub's. (Unix-only: on Windows a running executable
+/// cannot be replaced by a rename — see [`swap_bin_files_windows`].)
+#[cfg(not(windows))]
+fn swap_bin_files(install_dir: &Path, staged_bin: &Path) -> Result<()> {
+    let bin_dir = install_dir.join("bin");
+    std::fs::create_dir_all(&bin_dir)
+        .with_context(|| format!("could not create {}", bin_dir.display()))?;
+    // `nub` first, so a failure here leaves the install as it was. The rest is
+    // best-effort, per the resilience contract.
+    let nub = bin_dir.join(NUB_EXE);
+    std::fs::rename(staged_bin.join(NUB_EXE), &nub)
+        .with_context(|| format!("could not install {}", nub.display()))?;
+    for entry in std::fs::read_dir(staged_bin)
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let dest = bin_dir.join(entry.file_name());
+        if let Err(e) = std::fs::rename(entry.path(), &dest) {
+            eprintln!(
+                "nub upgrade: warning: could not refresh {} ({e}); the previous \
+                 copy is left in place and `nub` is upgraded and usable.",
+                dest.display()
+            );
+        }
     }
     Ok(())
 }
@@ -10309,7 +10313,7 @@ fn check_manifest_json(cwd: &Path) -> Result<()> {
     while let Some(d) = dir {
         let pkg = d.join("package.json");
         if pkg.is_file() {
-            let content = match std::fs::read_to_string(&pkg) {
+            let content = match nub_core::package_json::read(&pkg) {
                 Ok(content) => content,
                 // A package.json that EXISTS but can't be read (most commonly
                 // EACCES — wrong owner/mode in CI or a root-owned tree) otherwise
@@ -10328,9 +10332,7 @@ fn check_manifest_json(cwd: &Path) -> Result<()> {
                     return Err(e).with_context(|| format!("reading {}", pkg.display()));
                 }
             };
-            if let Err(e) =
-                serde_json::from_str::<serde_json::Value>(nub_core::strip_utf8_bom(&content))
-            {
+            if let Err(e) = nub_core::package_json::parse::<serde_json::Value>(&content) {
                 bail!(
                     "{ERR_NUB_MANIFEST_PARSE}: package.json is not valid JSON ({}): {e}",
                     pkg.display()
@@ -10573,6 +10575,8 @@ fn run_pm(args: &[String]) -> Result<i32> {
             let res = resolve::resolve_pin_with_source(&cwd).context(
                 "no package manager is pinned to update — declare one with `nub pm use <pm>`",
             )?;
+            // The pin moves where it stands, perhaps in a workspace around the project.
+            let cwd = resolve::declaration_dir(&cwd);
             for w in &res.warnings {
                 eprintln!("{w}");
             }
@@ -11042,15 +11046,22 @@ fn run_pm_use(name: &str, spec: &str, cwd: &Path) -> Result<i32> {
     // A malformed package.json reads as "no project" downstream — surface the
     // parse failure (with its location) instead.
     check_manifest_json(cwd)?;
-    let Some(project) = nub_core::workspace::detect::detect_project(cwd) else {
+    if nub_core::workspace::detect::detect_project(cwd).is_none() {
         bail!(
             "no package.json found from {} — the declaration is written into the project manifest",
             cwd.display()
         );
-    };
-    // The declaration and the lockfiles live at the workspace root — the same
-    // dir write_declared_pm targets.
-    let root = project.workspace_root.unwrap_or(project.root);
+    }
+    // The declaration and the lockfiles live at the root of the project an install
+    // acts on — the same dir write_declared_pm targets.
+    let root = resolve::pin_target_dir(cwd);
+
+    // These three move the catalogs out of `.yarnrc.yml`.
+    if matches!(name, "nub" | "bun" | "pnpm")
+        && let Some(why) = aube_manifest::workspace::YarnCatalogs::load(&root).split_default_error()
+    {
+        bail!("{why}");
+    }
 
     // `use nub` — the full switch into nub identity (no registry resolve, no
     // provisioning: the target is the running binary). Whole flow lives in
@@ -11080,6 +11091,11 @@ fn run_pm_use(name: &str, spec: &str, cwd: &Path) -> Result<i32> {
     crate::pm_engine::engine_brand_preflight();
     let mut alignment = Alignment::plan(&root, name, berry)?;
     let from_bun = aube_util::engine_context().read_bun_config;
+    let from_pnpm = aube_util::engine_context().read_branded_pnpm_config && name != "pnpm";
+    let workspace = match from_pnpm {
+        true => crate::pm_engine::use_nub::WorkspaceMove::plan(&root, name)?,
+        false => None,
+    };
 
     let (version, write) = resolve_provision_declare(name, spec, cwd, true, berry, |pm| {
         // A tag with no major (`yarn@berry`) can land on Yarn 2+: plan again
@@ -11100,27 +11116,58 @@ fn run_pm_use(name: &str, spec: &str, cwd: &Path) -> Result<i32> {
             "  package.json: devEngines.packageManager = {{ name: \"{name}\", version: \"{range}\", onFail: \"warn\" }}"
         );
     }
-    if alignment.converts_from().is_some() {
-        // The engine's writers read project state, under the package manager the
-        // pin names now.
+    // The config goes where the pinned package manager reads it, by the rules of that
+    // one, before the lockfile is converted: the overrides and the projects a lockfile
+    // records come from there.
+    let records_config = alignment.records_config();
+    if records_config {
         crate::pm_engine::engine_brand_preflight();
     }
+    if let Some(workspace) = &workspace {
+        workspace.write_manifest(&root)?;
+    }
+    match name {
+        "bun" => crate::pm_engine::use_nub::add_yarnrc_catalogs_to_manifest(&root, true)?,
+        // `use pnpm` regenerates pnpm-workspace.yaml from the nub-mode package.json
+        // homes (workspaces + catalogs, top-level overrides/patchedDependencies/
+        // allowScripts) — the reverse of `use nub`'s migration, plus a legacy
+        // `auditConfig` a pre-drop conversion may have left behind. No-op on a
+        // project that never carried them.
+        "pnpm" => {
+            if from_bun {
+                resolve::edit_root_manifest(&root, |obj| {
+                    crate::pm_engine::use_nub::nest_bun_catalogs(obj);
+                })?;
+            }
+            for line in crate::pm_engine::use_nub::regenerate_workspace_yaml(&root)? {
+                println!("  {line}");
+            }
+        }
+        _ => {}
+    }
+    if records_config {
+        crate::pm_engine::scope_config_to_pin(&root)?;
+    }
     alignment.apply(&root, name)?;
+    if let Some(workspace) = workspace {
+        if name == "yarn" && resolve::yarn_range_major(&version).is_some_and(|major| major < 2) {
+            for warning in workspace.yarn_1_warnings(&root)? {
+                eprintln!("nub: {warning}");
+            }
+        }
+        workspace.clear_yaml(&root, name)?;
+    }
 
-    // `use pnpm` regenerates pnpm-workspace.yaml from the nub-mode package.json
-    // homes (workspaces + catalogs, top-level overrides/patchedDependencies/
-    // allowScripts) — the reverse of `use nub`'s migration, plus a legacy
-    // `auditConfig` a pre-drop conversion may have left behind. No-op on a
-    // project that never carried them.
+    let catalogs_home = match name {
+        "bun" => Some("package.json#workspaces"),
+        "pnpm" => Some("pnpm-workspace.yaml"),
+        _ => None,
+    };
+    if let Some(home) = catalogs_home {
+        crate::pm_engine::use_nub::remove_yarnrc_catalogs(&root, home)?;
+    }
+
     if name == "pnpm" {
-        if from_bun {
-            resolve::edit_root_manifest(&root, |obj| {
-                crate::pm_engine::use_nub::nest_bun_catalogs(obj);
-            })?;
-        }
-        for line in crate::pm_engine::use_nub::regenerate_workspace_yaml(&root)? {
-            println!("  {line}");
-        }
         // pnpm 11+ refuses a frozen install of a lockfile that does not record
         // the pinned pnpm, and every alignment above writes only the project
         // document. A failure (offline) leaves it to the next install.
@@ -11186,17 +11233,17 @@ fn run_pm_pin(arg: Option<&str>, cwd: &Path) -> Result<i32> {
         }
     };
 
-    // The pin is written into the workspace-root manifest (the same home `use`
-    // targets). Surface a malformed manifest first — resolution otherwise reads
-    // it as "no project" and this would misreport a typo as a missing manifest.
+    // The pin is written into the manifest `use` targets. Surface a malformed manifest
+    // first — resolution otherwise reads it as "no project" and this would misreport a
+    // typo as a missing manifest.
     check_manifest_json(cwd)?;
-    let Some(project) = nub_core::workspace::detect::detect_project(cwd) else {
+    if nub_core::workspace::detect::detect_project(cwd).is_none() {
         bail!(
             "no package.json found from {} — the pin is written into the project manifest",
             cwd.display()
         );
-    };
-    let root = project.workspace_root.unwrap_or(project.root);
+    }
+    let root = resolve::pin_target_dir(cwd);
 
     resolve::edit_root_manifest(&root, |obj| {
         use_nub::write_nub_identity_fields(obj, Some(&version), &version);
@@ -11299,18 +11346,10 @@ fn unusable_pin_error(cwd: &Path) -> Option<anyhow::Error> {
 /// `devEngines.packageManager.version` from the root manifest, when the field
 /// names the same PM as the pin — `nub pm update`'s re-resolve constraint (a
 /// user-stated range nub reads but never writes; Axiom 3). `None` (field
-/// absent, different PM named, or no version) → update resolves `latest`. The
-/// root manifest is the workspace root when one exists — the same file
-/// `resolve_pin` reads and `write_declared_pm` writes.
+/// absent, different PM named, or no version) → update resolves `latest`. Read from
+/// the file `resolve_pin` reads.
 fn dev_engines_range(cwd: &Path, pm_name: &str) -> Option<String> {
-    let project = nub_core::workspace::detect::detect_project(cwd)?;
-    let manifest: serde_json::Value = match &project.workspace_root {
-        Some(ws) if *ws != project.root => {
-            let raw = std::fs::read_to_string(ws.join("package.json")).ok()?;
-            serde_json::from_str(nub_core::strip_utf8_bom(&raw)).ok()?
-        }
-        _ => project.manifest,
-    };
+    let manifest = nub_core::pm::resolve::root_manifest(cwd)?;
     let dev = manifest.get("devEngines")?.get("packageManager")?;
     if dev.get("name").and_then(serde_json::Value::as_str) != Some(pm_name) {
         return None;
@@ -11997,7 +12036,7 @@ fn shim_plan_at(
         )
         && let Some(route) = shim::npm_install_route(args, node_env_is_production())
     {
-        let root = shim_lockfile_root(cwd);
+        let root = resolve::pin_target_dir(cwd);
         if root.join("package-lock.json").is_file() || root.join("npm-shrinkwrap.json").is_file() {
             return Ok(ShimPlan::EngineInstall { route });
         }
@@ -12140,18 +12179,8 @@ fn shim_pin_state(
 /// Only called when a field-borne pin resolved, so the binary split is total.
 fn field_pin_provenance(cwd: &Path) -> nub_core::pm::shim::PinProvenance {
     use nub_core::pm::shim::PinProvenance;
-    let has_package_manager_field = nub_core::workspace::detect::detect_project(cwd)
-        .and_then(|project| {
-            let manifest: serde_json::Value = match &project.workspace_root {
-                Some(ws) if *ws != project.root => {
-                    let raw = std::fs::read_to_string(ws.join("package.json")).ok()?;
-                    serde_json::from_str(nub_core::strip_utf8_bom(&raw)).ok()?
-                }
-                _ => project.manifest,
-            };
-            Some(manifest.get("packageManager").is_some())
-        })
-        .unwrap_or(false);
+    let has_package_manager_field = nub_core::pm::resolve::root_manifest(cwd)
+        .is_some_and(|manifest| manifest.get("packageManager").is_some());
     if has_package_manager_field {
         PinProvenance::PackageManagerField
     } else {
@@ -12216,13 +12245,15 @@ fn shim_nub_refusal_message(
     )
 }
 
-/// The dir whose lockfile governs inference: the workspace root when one
-/// exists, else the nearest project root, else `cwd` itself.
+/// The dir whose lockfile says which package manager this is: the project's own, or
+/// the one its package manager is declared in while it has no lockfile yet.
 fn shim_lockfile_root(cwd: &Path) -> PathBuf {
-    match nub_core::workspace::detect::detect_project(cwd) {
-        Some(p) => p.workspace_root.clone().unwrap_or(p.root),
-        None => cwd.to_path_buf(),
+    use nub_core::pm::{lockfile_version::infer, resolve};
+    let own = resolve::pin_target_dir(cwd);
+    if infer(&own).is_some() {
+        return own;
     }
+    resolve::declaration_dir(cwd)
 }
 
 /// The lockfile-implied pin for `pm`, when the committed lockfile belongs to that
@@ -13176,7 +13207,7 @@ mod tests {
             route(&["install", "--global", "true", "express"]),
             Some(args(&["add", "--global", "express"]))
         );
-        assert_eq!(route(&["install", "-Pg"]), Some(args(&["add", "-g"])));
+        assert_eq!(route(&["install", "-Pg"]), Some(args(&["add", "-P", "-g"])));
     }
 
     #[test]
@@ -13235,13 +13266,13 @@ mod tests {
         );
         assert_eq!(
             install_to_add_args(&args(&["install", "-P", "express"])),
-            Some(args(&["add", "express"])),
-            "-P (save-prod) is the add default, so it is dropped"
+            Some(args(&["add", "-P", "express"])),
+            "-P (save-prod) reaches add, which keeps a dependency's section without it"
         );
         assert_eq!(
             install_to_add_args(&args(&["install", "-p", "express"])),
-            Some(args(&["add", "express"])),
-            "pnpm -p (save-prod) is dropped — add saves to dependencies by default"
+            Some(args(&["add", "--save-prod", "express"])),
+            "pnpm -p → aube's --save-prod long form"
         );
 
         // pnpm `-w` is the boolean `--workspace-root` — forwarded verbatim, NOT
@@ -13553,7 +13584,7 @@ mod tests {
 
     // P0 regression guard: a self-owned upgrade must leave bin/nub EXECUTABLE.
     // The release tarball ships the binary at 0644 (CI's artifact round-trip
-    // strips +x), so after the staging-extract + swap_dir the freshly-installed
+    // strips +x), so after the staging-extract + swap_bin_files the freshly-installed
     // `nub` is non-executable until ensure_bin_executable re-applies the mode —
     // omit that step and every `nub upgrade` ends in "command not found". This
     // replays the swap sequence on a 0644 staged binary and asserts the mode bit.
@@ -13563,8 +13594,8 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let install = tempfile::tempdir().expect("install dir");
-        // A prior install already has a (executable) bin/ in place, so the swap
-        // exercises the move-aside branch of swap_dir, matching a real upgrade.
+        // A prior install already has an (executable) nub in place, which the swap
+        // replaces, matching a real upgrade.
         let old_bin = install.path().join("bin");
         std::fs::create_dir_all(&old_bin).unwrap();
         std::fs::write(old_bin.join("nub"), b"#!old\n").unwrap();
@@ -13576,7 +13607,7 @@ mod tests {
         std::fs::write(&staged_nub, b"#!new\n").unwrap();
         std::fs::set_permissions(&staged_nub, std::fs::Permissions::from_mode(0o644)).unwrap();
 
-        swap_dir(install.path(), "bin", &staged_bin).expect("swap bin");
+        swap_bin_files(install.path(), &staged_bin).expect("swap bin");
         let live_nub = install.path().join("bin").join("nub");
         // Precondition: the swapped-in binary really is non-executable (0644) —
         // proves the bug exists absent the fix, not a vacuous pass.
@@ -13830,7 +13861,7 @@ mod tests {
     // The critical repeat-upgrade invariant: a self-owned upgrade swaps only bin/,
     // so the `.nub-receipt` marker MUST survive it — otherwise the NEXT upgrade
     // would fail to re-detect a relocated install as self-owned. Exercises the real
-    // `swap_dir` the upgrade uses (Unix-only, like the fn — the Windows per-file
+    // `swap_bin_files` the upgrade uses (Unix-only, like the fn — the Windows per-file
     // dance never touches anything outside bin/, and its e2e twin in
     // tests/upgrade_windows.rs asserts against a receipt-marked install).
     #[cfg(not(windows))]
@@ -13848,7 +13879,7 @@ mod tests {
         let staged = install_dir.join("staged-bin");
         std::fs::create_dir_all(&staged).unwrap();
         std::fs::write(staged.join("nub"), b"new").unwrap();
-        swap_dir(install_dir, "bin", &staged).unwrap();
+        swap_bin_files(install_dir, &staged).unwrap();
 
         assert_eq!(
             std::fs::read(install_dir.join("bin").join("nub")).unwrap(),
@@ -13859,6 +13890,20 @@ mod tests {
             receipt.is_file(),
             ".nub-receipt must survive the bin swap so repeat upgrades keep detecting self-owned"
         );
+    }
+
+    #[test]
+    fn an_upgrade_keeps_a_runtime_dir_that_is_not_nubs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = tmp.path().join("runtime");
+        std::fs::create_dir(&runtime).unwrap();
+        std::fs::write(runtime.join("theirs"), "").unwrap();
+        remove_stale_runtime(tmp.path());
+        assert!(runtime.join("theirs").is_file());
+
+        std::fs::remove_file(runtime.join("theirs")).unwrap();
+        remove_stale_runtime(tmp.path());
+        assert!(!runtime.exists(), "the empty runtime/ of an archive goes");
     }
 
     // #375 regression guard: the Homebrew upgrade refreshes the tap FIRST.
@@ -13878,21 +13923,15 @@ mod tests {
         );
     }
 
-    /// Serializes the tests that read or mutate the release-URL env seams
-    /// (`NUB_RELEASE_BASE_URL` / `NUB_RELEASE_LATEST_URL`). Those vars are
-    /// process-global, so a test that sets them mustn't run concurrently with one
-    /// that asserts the unset-default URL shape.
-    static RELEASE_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     // Verification correctness: the checksum sidecar URL is the archive URL plus
     // `.sha256`, the win32 targets resolve to the `.zip` artifacts release.yml
     // actually publishes (everything else `.tar.gz`), and the digest helper
     // matches the well-known empty-input vector. Asserts the DEFAULT (env-seam
-    // unset) URLs, so it holds the release-env lock to never observe the seam
+    // unset) URLs, so it holds the env lock to never observe the seam
     // mid-override from the e2e test below.
     #[test]
     fn archive_and_checksum_urls_pair_up_per_platform() {
-        let _g = RELEASE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = crate::env_owner::env_lock();
         let url = archive_url("0.0.6", "darwin-arm64");
         assert_eq!(
             url,
@@ -13943,7 +13982,7 @@ mod tests {
             eprintln!("skipping: no published tarball target for this platform");
             return;
         };
-        let _g = RELEASE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = crate::env_owner::env_lock();
 
         const FAKE_VERSION: &str = "9.9.9"; // not a real release — proves the channel, not the net
         let fixture = tempfile::tempdir().expect("fixture root");
@@ -13956,6 +13995,9 @@ mod tests {
         let build = fixture.path().join("build");
         std::fs::create_dir_all(build.join("bin")).unwrap();
         std::fs::write(build.join("bin").join("nub"), NEW_NUB_BYTES).unwrap();
+        let licenses = Path::new("share/licenses/nub");
+        std::fs::create_dir_all(build.join(licenses)).unwrap();
+        std::fs::write(build.join(licenses).join("LICENSE"), "new").unwrap();
 
         // Lay the asset down at GitHub's release-asset path shape so the seam's
         // `<base>/v<version>/nub-<target>.tar.gz` resolves: download_base/v9.9.9/.
@@ -13971,7 +14013,7 @@ mod tests {
             .arg(&archive)
             .arg("-C")
             .arg(&build)
-            .args(["bin"])
+            .args(["bin", "share"])
             .status()
             .expect("tar the fixture archive");
         assert!(tar_ok.success(), "fixture archive must tar cleanly");
@@ -14014,12 +14056,16 @@ mod tests {
         let old_bin = install.join("bin");
         std::fs::create_dir_all(&old_bin).unwrap();
         std::fs::write(old_bin.join("nub"), b"#!/bin/sh\necho OLD\n").unwrap();
+        // `NUB_INSTALL_DIR=~/.local` shares its bin/ with other programs.
+        std::fs::write(old_bin.join("other-program"), "not nub's").unwrap();
+        std::fs::create_dir_all(install.join(licenses)).unwrap();
+        std::fs::write(install.join(licenses).join("LICENSE"), "old").unwrap();
         std::fs::create_dir_all(install.join("runtime")).unwrap();
         std::fs::write(install.join("runtime").join("VERSION"), "0.0.1").unwrap();
 
         // 4. Point the seams at the fixtures and run the REAL upgrade path. A `file://`
         //    URL (curl supports them) and a loopback one keep this off the network.
-        //    SAFETY: serialized by RELEASE_ENV_LOCK; restored in this same scope below.
+        //    SAFETY: serialized by `env_lock`; restored in this same scope below.
         let base_url = format!("file://{}/releases/download", fixture.path().display());
         unsafe {
             std::env::set_var(RELEASE_DOWNLOAD_BASE_ENV, &base_url);
@@ -14068,6 +14114,15 @@ mod tests {
             std::fs::metadata(&live_nub).unwrap().permissions().mode() & 0o111,
             0,
             "upgraded bin/nub must be executable (the 0644-from-CI bug fix)"
+        );
+        assert_eq!(
+            std::fs::read_to_string(install.join(licenses).join("LICENSE")).unwrap(),
+            "new",
+            "the license files of the new release replace the old ones"
+        );
+        assert!(
+            install.join("bin").join("other-program").is_file(),
+            "the upgrade must leave the other files in bin/ alone"
         );
         for alias in ["nubx", "nubr"] {
             let link = install.join("bin").join(alias);
@@ -14129,7 +14184,7 @@ mod tests {
             eprintln!("skipping: no published tarball target for this platform");
             return;
         };
-        let _g = RELEASE_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = crate::env_owner::env_lock();
 
         const FAKE_VERSION: &str = "9.9.9";
         const NEW_NUB_BYTES: &[u8] = b"#!/bin/sh\necho fake-upgraded-nub\n";

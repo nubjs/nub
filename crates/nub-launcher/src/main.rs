@@ -78,10 +78,6 @@ fn internal_mode(args: &[String], mode: Option<&str>) -> Option<InternalMode> {
         // its whole argv surface: no flag a publisher might already use is
         // intercepted, at any argument count.
         Some("licenses") if args.len() == 1 => Some(InternalMode::Licenses),
-        // `pdeath-watch` is deliberately absent. nub-core's macOS SIGKILL backstop
-        // re-invokes `current_exe` under that mode, but it is planted only by a
-        // process that spawns and waits on a child — and this launcher `exec`s Node
-        // on Unix, so no process ever re-invokes it as a watcher.
         _ => None,
     }
 }
@@ -709,10 +705,8 @@ fn configure_compiled_process_identity(cmd: &mut Command, launcher_path: &Path) 
     // value in child environments: Node workers, fork(), and re-exec inherit it
     // until the preamble establishes their public process identity.
     cmd.env(COMPILED_EXEC_PATH_ENV, launcher_path);
-    // The mode channel is consumed HERE and must not survive into the app. `nub`
-    // itself honors it — nub-cli's pdeath-watch dispatch reads this same variable
-    // — so an inherited value would let an ambient env var reinterpret an ordinary
-    // `nub run <script>` inside the compiled app as an internal mode. Same
+    // The mode channel is consumed HERE and must not survive into the app, where it
+    // would put another compiled app it starts into an internal mode. Same
     // reasoning as the identity var above: a private channel is set by its owner,
     // never inherited from whatever launched us.
     cmd.env_remove(INTERNAL_MODE_ENV);
@@ -3839,7 +3833,7 @@ mod tests {
     #[test]
     fn internal_modes_require_the_launcher_control_channel() {
         let probe = vec!["compiled-app".to_string()];
-        let pdeath = vec![
+        let two_args = vec![
             "compiled-app".to_string(),
             "123".to_string(),
             "3".to_string(),
@@ -3848,17 +3842,13 @@ mod tests {
         let no_args = vec!["compiled-app".to_string()];
 
         assert_eq!(internal_mode(&probe, None), None);
-        assert_eq!(internal_mode(&pdeath, None), None);
+        assert_eq!(internal_mode(&two_args, None), None);
         assert_eq!(internal_mode(&app_args, Some("probe")), None);
         assert_eq!(
             internal_mode(&probe, Some("probe")),
             Some(InternalMode::Probe)
         );
-        // Nothing re-invokes an exec'ing launcher as a watcher, so that mode's
-        // argument shape is ordinary application argv here.
-        assert_eq!(internal_mode(&pdeath, Some("pdeath-watch")), None);
-        assert_eq!(internal_mode(&probe, Some("pdeath-watch")), None);
-        assert_eq!(internal_mode(&pdeath, Some("probe")), None);
+        assert_eq!(internal_mode(&two_args, Some("probe")), None);
 
         assert_eq!(
             internal_mode(&no_args, Some("licenses")),

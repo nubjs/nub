@@ -82,8 +82,8 @@ class Nub < Formula
     # vendored polyfills + native addon) and JIT-extracts it to ~/.cache/nub on
     # first run, so there is no sidecar to keep beside the binary. The archive ships
     # bin/ (one real binary, bin/nub) PLUS a vestigial empty runtime/ that exists
-    # only to satisfy the sidecar-era \`nub upgrade\` (see release.yml). Two top-level
-    # entries means Homebrew does NOT flatten a lone directory, so reference the
+    # only to satisfy the sidecar-era \`nub upgrade\` (see release.yml). Several top-level
+    # entries mean Homebrew does NOT flatten a lone directory, so reference the
     # binary by its bin/ path explicitly — install it straight onto PATH, no libexec,
     # and ignore runtime/.
     bin.install "bin/nub"
@@ -104,6 +104,7 @@ class Nub < Formula
     # PATH. Globbed, so this still installs from a pre-template archive: this
     # branch stages it at bin/nub-launcher-<platform> (release.yml), main does not.
     bin.install Dir["bin/nub-launcher-*"]
+    prefix.install Dir["share/licenses/nub/*"]
   end
 
   test do

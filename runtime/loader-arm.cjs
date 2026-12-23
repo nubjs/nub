@@ -142,7 +142,7 @@ function entryPath() {
   };
   const entry = real(resolvePath(main));
   try {
-    const pkg = JSON.parse(fs.readFileSync(join(entry, "package.json"), "utf8"));
+    const pkg = JSON.parse(fs.readFileSync(join(entry, "package.json"), "utf8").replace(/^\uFEFF/, ""));
     return real(resolvePath(entry, pkg.main));
   } catch {
     return entry;

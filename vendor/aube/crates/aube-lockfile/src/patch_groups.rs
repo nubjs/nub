@@ -382,6 +382,47 @@ impl From<InvalidPatchRange> for PatchResolveError {
     }
 }
 
+/// The recorded hash of the patch that applies to each package of `graph`, by the
+/// package's key.
+///
+/// The declared keys may be exact, a range, `*`, or a bare name; each package gets
+/// the patch pnpm's `getPatchInfo` picks for it, the rule the linker, the graph
+/// hash and the drift check go by too. Registry packages only: pnpm's patch
+/// workflow targets registry versions, and git/file sources don't carry a
+/// comparable version selector. A selector without a recorded hash (bun.lock
+/// conversions, pnpm v8 lockfiles) gives nothing. One without a path is enough: the
+/// pnpm reader drops the paths, and leaving its hashes out of a re-emit would
+/// rewrite every patched package's identity.
+pub fn patch_hashes(
+    graph: &crate::LockfileGraph,
+) -> Result<BTreeMap<&str, &str>, PatchResolveError> {
+    let mut hashes = BTreeMap::new();
+    // Deduped: a key present in both maps would double-push into a range group and
+    // manufacture a false conflict.
+    let selectors: std::collections::BTreeSet<&str> = graph
+        .patched_dependency_hashes
+        .keys()
+        .chain(graph.patched_dependencies.keys())
+        .map(String::as_str)
+        .collect();
+    if selectors.is_empty() {
+        return Ok(hashes);
+    }
+    let groups = PatchGroups::build(selectors.into_iter())?;
+    for (dep_path, pkg) in &graph.packages {
+        if pkg.local_source.is_some() {
+            continue;
+        }
+        let selector = groups
+            .resolve_package(pkg)
+            .map_err(PatchResolveError::Conflict)?;
+        if let Some(hash) = selector.and_then(|it| graph.patched_dependency_hashes.get(it)) {
+            hashes.insert(dep_path.as_str(), hash.as_str());
+        }
+    }
+    Ok(hashes)
+}
+
 /// Resolve a source-key-keyed patch map into one keyed by the concrete
 /// `name@version` each package resolves to, applying pnpm's per-package
 /// `getPatchInfo`. The value is cloned from the winning source key.

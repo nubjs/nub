@@ -79,6 +79,8 @@ fn build_age_gate_resolves_dist_tag_range() {
         ancestors: Arc::from([]),
         blocks: Blocks::default(),
         range_from_override: false,
+        auto_peer: false,
+        named_registry: false,
         override_decided: false,
     };
     let d = build_age_gate(&task, &packument, 60);
@@ -111,6 +113,8 @@ fn builders_store_the_registry_name_for_an_aliased_task() {
         ancestors: Arc::from([]),
         blocks: Blocks::default(),
         range_from_override: false,
+        auto_peer: false,
+        named_registry: false,
         override_decided: false,
     };
 
@@ -155,6 +159,8 @@ fn build_no_match_falls_back_to_prereleases() {
         ancestors: Arc::from([]),
         blocks: Blocks::default(),
         range_from_override: false,
+        auto_peer: false,
+        named_registry: false,
         override_decided: false,
     };
     let d = build_no_match(&task, &packument);
@@ -451,6 +457,8 @@ fn age_gate_lists_only_versions_the_registry_dated() {
         ancestors: Arc::from([]),
         blocks: Blocks::default(),
         range_from_override: false,
+        auto_peer: false,
+        named_registry: false,
         override_decided: false,
     };
     assert_eq!(build_age_gate(&task, &packument, 1440).gated, ["4.17.20"]);
@@ -595,6 +603,8 @@ fn exotic_subdeps_from_local_parents_are_allowed() {
         ancestors: Arc::from([]),
         blocks: Blocks::default(),
         range_from_override: false,
+        auto_peer: false,
+        named_registry: false,
         override_decided: false,
     };
     let mut resolved = BTreeMap::new();
@@ -627,6 +637,8 @@ fn exotic_subdeps_from_unknown_parents_stay_blocked() {
         ancestors: Arc::from([]),
         blocks: Blocks::default(),
         range_from_override: false,
+        auto_peer: false,
+        named_registry: false,
         override_decided: false,
     };
 
@@ -648,6 +660,8 @@ fn exotic_subdeps_from_registry_parents_stay_blocked() {
         ancestors: Arc::from([]),
         blocks: Blocks::default(),
         range_from_override: false,
+        auto_peer: false,
+        named_registry: false,
         override_decided: false,
     };
     let mut resolved = BTreeMap::new();
@@ -1088,6 +1102,32 @@ fn test_pick_version_keeps_deprecated_when_nothing_else_matches() {
     )
     .unwrap();
     assert_eq!(result.version, "1.1.0");
+}
+
+#[test]
+fn test_pick_version_passes_a_deprecated_latest_while_the_range_admits_another() {
+    let mut packument = make_packument("foo", &["1.0.0", "1.1.0", "1.2.0"], "1.1.0");
+    deprecate(&mut packument, "1.1.0", "use bar");
+    deprecate(&mut packument, "1.2.0", "use bar");
+    let pick = |packument: &Packument, range: &str| {
+        let never_exempt = |_: &str, _: Option<&node_semver::Version>| false;
+        let picked = pick_version(
+            packument,
+            range,
+            None,
+            false,
+            None,
+            None,
+            false,
+            never_exempt,
+        );
+        picked.unwrap().version.clone()
+    };
+    assert_eq!(pick(&packument, "^1.0.0"), "1.0.0");
+    assert_eq!(pick(&packument, "latest"), "1.1.0");
+    // Where every version is deprecated, the tag decides again.
+    deprecate(&mut packument, "1.0.0", "use bar");
+    assert_eq!(pick(&packument, "^1.0.0"), "1.1.0");
 }
 
 #[test]
@@ -3183,10 +3223,7 @@ async fn trust_policy_disables_minimum_release_age_short_circuit() {
     std::fs::create_dir_all(base.join("packuments-full")).unwrap();
 
     let client = Arc::new(aube_registry::client::RegistryClient::new(&registry));
-    let policy = crate::DependencyPolicy {
-        trust_policy: crate::TrustPolicy::NoDowngrade,
-        ..crate::DependencyPolicy::default()
-    };
+    let policy = crate::DependencyPolicy::default();
     let mut resolver = Resolver::new(client)
         .with_packument_cache(base.join("packuments"))
         .with_packument_full_cache(base.join("packuments-full"))
@@ -3276,10 +3313,7 @@ async fn trust_policy_no_downgrade_blocks_downgraded_install() {
     std::fs::create_dir_all(base.join("packuments-full")).unwrap();
 
     let client = Arc::new(aube_registry::client::RegistryClient::new(&registry));
-    let policy = crate::DependencyPolicy {
-        trust_policy: crate::TrustPolicy::NoDowngrade,
-        ..crate::DependencyPolicy::default()
-    };
+    let policy = crate::DependencyPolicy::default();
     let mut resolver = Resolver::new(client)
         .with_packument_cache(base.join("packuments"))
         .with_packument_full_cache(base.join("packuments-full"))
@@ -3308,11 +3342,13 @@ async fn trust_policy_no_downgrade_blocks_downgraded_install() {
     }
 
     // Verify the suggested fix path actually unblocks the install.
-    let mut excluded_policy = crate::DependencyPolicy {
-        trust_policy: crate::TrustPolicy::NoDowngrade,
-        ..crate::DependencyPolicy::default()
+    let excluded_policy = crate::DependencyPolicy {
+        trust_check: Some(crate::TrustCheck {
+            exclude: crate::TrustExcludeRules::parse(["foo@3.0.0"]).unwrap(),
+            ..Default::default()
+        }),
+        ..Default::default()
     };
-    excluded_policy.trust_policy_exclude = crate::TrustExcludeRules::parse(["foo@3.0.0"]).unwrap();
     let mut resolver = Resolver::new(Arc::new(aube_registry::client::RegistryClient::new(
         &registry,
     )))
@@ -3405,10 +3441,7 @@ async fn trust_policy_no_downgrade_backtracks_to_a_still_trusted_version() {
         let base = base.clone();
         let range = range.to_string();
         async move {
-            let policy = crate::DependencyPolicy {
-                trust_policy: crate::TrustPolicy::NoDowngrade,
-                ..crate::DependencyPolicy::default()
-            };
+            let policy = crate::DependencyPolicy::default();
             let mut resolver = Resolver::new(Arc::new(aube_registry::client::RegistryClient::new(
                 &registry,
             )))
@@ -3506,10 +3539,7 @@ async fn a_trust_repick_is_not_reported_as_an_age_gate_fallback() {
     std::fs::create_dir_all(base.join("packuments")).unwrap();
     std::fs::create_dir_all(base.join("packuments-full")).unwrap();
 
-    let policy = crate::DependencyPolicy {
-        trust_policy: crate::TrustPolicy::NoDowngrade,
-        ..crate::DependencyPolicy::default()
-    };
+    let policy = crate::DependencyPolicy::default();
     let mut resolver = Resolver::new(Arc::new(aube_registry::client::RegistryClient::new(
         &registry,
     )))
@@ -3763,22 +3793,12 @@ fn graph_has_package_named(graph: &LockfileGraph, name: &str) -> bool {
     graph.packages.values().any(|pkg| pkg.name == name)
 }
 
-// Regression guard for the cycle-break branch in `visit_peer_context`
-// flagged by greptile on #40. Two packages peer-depend on each other:
+// Two packages peer-depend on each other:
 //
 //     a@1.0.0 -> dep=b@1.0.0, peer=b@^1
 //     b@1.0.0 -> dep=a@1.0.0, peer=a@^1
 //
-// Starting the DFS from importer root `a`, we should:
-//   1. Visit `a`, recurse into `b`
-//   2. Visit `b`, recurse into `a` (cycle hit — `visiting` guard fires)
-//   3. Cycle branch returns `a`'s contextualized dep_path WITHOUT
-//      waiting for the in-progress insertion to land
-//   4. `b` completes, gets inserted
-//   5. `a` completes, gets inserted
-//
-// By the time the function returns, every dep_path referenced from
-// any `dependencies` tail must exist as a key in `out_packages`.
+// Every dep_path a `dependencies` tail names must be a package of the graph.
 #[test]
 fn apply_peer_contexts_handles_mutual_peer_cycle() {
     let a = mk_locked("a", "1.0.0", &[("b", "1.0.0")], &[("b", "^1")]);
@@ -3804,8 +3824,7 @@ fn apply_peer_contexts_handles_mutual_peer_cycle() {
         packages,
         ..Default::default()
     };
-    let out = apply_peer_contexts(canonical, &PeerContextOptions::default())
-        .expect("test graph should converge");
+    let out = apply_peer_contexts(canonical, &PeerContextOptions::default());
 
     // Both packages got contextualized dep_paths with each other's
     // resolved version baked in.
@@ -3892,8 +3911,7 @@ fn apply_peer_contexts_produces_nested_peer_suffixes() {
         packages,
         ..Default::default()
     };
-    let out = apply_peer_contexts(graph, &PeerContextOptions::default())
-        .expect("test graph should converge");
+    let out = apply_peer_contexts(graph, &PeerContextOptions::default());
 
     // adapter's standalone key should have just its own peer (core).
     assert!(
@@ -3926,7 +3944,7 @@ fn apply_peer_contexts_produces_nested_peer_suffixes() {
 }
 
 #[test]
-fn apply_peer_contexts_converges_for_peer_chains_deeper_than_sixteen() {
+fn a_long_chain_of_peers_is_named_in_full() {
     const PACKAGE_COUNT: usize = 18;
     let mut packages = BTreeMap::new();
     for index in 0..PACKAGE_COUNT {
@@ -3956,8 +3974,7 @@ fn apply_peer_contexts_converges_for_peer_chains_deeper_than_sixteen() {
         packages,
         ..Default::default()
     };
-    let out = apply_peer_contexts(graph, &PeerContextOptions::default())
-        .expect("an acyclic peer chain must converge regardless of its depth");
+    let out = apply_peer_contexts(graph, &PeerContextOptions::default());
 
     let expected = (0..PACKAGE_COUNT - 1).rev().fold(
         format!("peer-{:02}@1.0.0", PACKAGE_COUNT - 1),
@@ -4024,8 +4041,7 @@ fn apply_peer_contexts_prefers_incompatible_ancestor_over_root() {
         packages,
         ..Default::default()
     };
-    let out = apply_peer_contexts(graph, &PeerContextOptions::default())
-        .expect("test graph should converge");
+    let out = apply_peer_contexts(graph, &PeerContextOptions::default());
 
     // consumer must follow `app`'s dep@8 (its actual node_modules
     // sibling), even though dep@8 doesn't satisfy `^5`.
@@ -4052,16 +4068,10 @@ fn apply_peer_contexts_prefers_incompatible_ancestor_over_root() {
 }
 
 // Per-peer-range cross-subtree satisfaction: two sibling packages
-// that declare peer react with INCOMPATIBLE ranges should each
-// end up pinned to the version satisfying their own range, even
-// if an ancestor scope carries the wrong version. This is pnpm's
-// "duplicate package per peer context" behavior.
-//
-// The fixture mirrors the real React/Testing-Library case: the
-// user pins `react@17` at the root (which is what the hoist
-// propagates into every child's ancestor scope), but a sibling
-// dep declares `peer react: ^18`. That sibling must resolve to
-// `react@18.x`, not `react@17`.
+// that declare peer react with INCOMPATIBLE ranges, in a project
+// that depends on no react, should each end up pinned to the
+// version satisfying their own range. The hoist can put only one
+// of the two into the importer's scope, and pnpm installs neither.
 #[test]
 fn apply_peer_contexts_per_range_satisfaction() {
     // consumer17 wants react@^17. consumer18 wants react@^18.
@@ -4094,8 +4104,7 @@ fn apply_peer_contexts_per_range_satisfaction() {
     packages.insert("react@18.2.0".to_string(), react18);
 
     // Importer has BOTH consumers plus react@17 hoisted (the hoist
-    // pass picks the first-encountered version, matching what
-    // happens live when a user pins the older version).
+    // pass picks the first-encountered version).
     let mut importers = BTreeMap::new();
     importers.insert(
         ".".to_string(),
@@ -4126,8 +4135,8 @@ fn apply_peer_contexts_per_range_satisfaction() {
         packages,
         ..Default::default()
     };
-    let out = apply_peer_contexts(graph, &PeerContextOptions::default())
-        .expect("test graph should converge");
+    let hoisted = [(".".to_string(), BTreeSet::from(["react".to_string()]))];
+    let out = apply_hoisted_peer_contexts(graph, &hoisted.into(), &PeerContextOptions::default());
 
     // consumer17 should be suffixed with react@17 (satisfies ^17).
     assert!(
@@ -4135,7 +4144,7 @@ fn apply_peer_contexts_per_range_satisfaction() {
         "consumer17 must pick react@17: {:?}",
         out.packages.keys().collect::<Vec<_>>()
     );
-    // consumer18 must NOT reuse the root's react@17.0.2 — its own
+    // consumer18 must NOT reuse the hoisted react@17.0.2 — its own
     // declared range `^18` rejects it, so the peer-context pass
     // should fall back to the BFS-resolved react@18.2.0.
     assert!(
@@ -4152,41 +4161,24 @@ fn apply_peer_contexts_per_range_satisfaction() {
     );
 }
 
-// Regression for greptile feedback on #67: the `from_graph_scan`
-// fallback in `visit_peer_context` must return the full dep_path
-// TAIL, not just `p.version`. On Pass 2+ of the fixed-point loop
-// the input graph's keys carry peer suffixes — e.g. `react-dom`
-// lives at `react-dom@18.2.0(react@18.2.0)` — and downstream
-// lookups that reconstruct `format!("{name}@{tail}")` need the
-// tail to match the actual key. Returning `p.version` would give
-// `react-dom@18.2.0`, which Pass 2 lookups would miss, silently
-// dropping the peer from `new_dependencies`.
-//
-// The scenario: consumer peers on a package (helper) whose own
-// peer context already exists in the graph's suffixed form.
-// Neither ancestor scope nor the consumer's own `pkg.dependencies`
-// has helper (so the scan path is actually reached), forcing
-// `from_graph_scan` to be the resolution source. The resulting
-// `consumer` entry must reference the suffixed `helper` tail.
+// A required peer that nothing on the package's path provides takes a version from
+// elsewhere in the graph, and is named with that version's own peers.
 #[test]
-fn from_graph_scan_returns_full_dep_path_tail() {
+fn a_peer_found_elsewhere_in_the_graph_is_named_with_its_own_peers() {
     // helper@1.0.0 has its own peer `core`. `consumer` peers on
     // helper but has no entry for it in its `pkg.dependencies`,
     // so the scan is the only resolution source.
     let mut consumer = mk_locked("consumer", "1.0.0", &[], &[("helper", "^1")]);
     consumer.dep_path = "consumer@1.0.0".to_string();
 
-    // `helper@1.0.0(core@1.0.0)` — already contextualized as it
-    // would be after one iteration of the fixed-point loop.
-    let mut helper = mk_locked("helper", "1.0.0", &[("core", "1.0.0")], &[("core", "^1")]);
-    helper.dep_path = "helper@1.0.0(core@1.0.0)".to_string();
+    let helper = mk_locked("helper", "1.0.0", &[("core", "1.0.0")], &[("core", "^1")]);
 
     let mut core = mk_locked("core", "1.0.0", &[], &[]);
     core.dep_path = "core@1.0.0".to_string();
 
     let mut packages = BTreeMap::new();
     packages.insert("consumer@1.0.0".to_string(), consumer);
-    packages.insert("helper@1.0.0(core@1.0.0)".to_string(), helper);
+    packages.insert("helper@1.0.0".to_string(), helper);
     packages.insert("core@1.0.0".to_string(), core);
 
     let mut importers = BTreeMap::new();
@@ -4205,13 +4197,8 @@ fn from_graph_scan_returns_full_dep_path_tail() {
         packages,
         ..Default::default()
     };
-    let out = apply_peer_contexts(graph, &PeerContextOptions::default())
-        .expect("test graph should converge");
+    let out = apply_peer_contexts(graph, &PeerContextOptions::default());
 
-    // consumer's key must reference helper with its CONTEXTUALIZED
-    // tail. Returning `p.version` would have produced
-    // `consumer@1.0.0(helper@1.0.0)` and then silently dropped
-    // `helper` from new_dependencies when the lookup missed.
     assert!(
         out.packages
             .contains_key("consumer@1.0.0(helper@1.0.0(core@1.0.0))"),
@@ -4219,8 +4206,6 @@ fn from_graph_scan_returns_full_dep_path_tail() {
         out.packages.keys().collect::<Vec<_>>()
     );
 
-    // And consumer.new_dependencies[helper] must be a non-dangling
-    // reference into out_packages.
     let consumer_out = out
         .packages
         .get("consumer@1.0.0(helper@1.0.0(core@1.0.0))")
@@ -4237,245 +4222,177 @@ fn from_graph_scan_returns_full_dep_path_tail() {
     );
 }
 
-// `dedupe-peer-dependents=true` (the pnpm default) should collapse
-// two importer dependents that peer on the same name and resolve
-// to the same peer version into a single variant. Here two
-// consumers (consumer-a, consumer-b) both peer on react and both
-// end up with react@18.0.0 — the peer-context pass should emit a
-// single canonical consumer-a key and a single canonical
-// consumer-b key, but crucially when two *different ancestor
-// subtrees* pin the same peer version we still collapse to one
-// variant rather than keeping one per subtree.
-#[test]
-fn dedupe_peer_dependents_merges_equivalent_subtrees() {
-    // Two sibling middle packages that each peer on react. The
-    // importer has react@18.0.0 available, and the middle
-    // packages' shared declared peer range (^18) would match.
-    // Without dedupe-peer-dependents, the outer fixed-point loop
-    // can emit duplicate variants for the same peer resolution
-    // when the middle packages are reached via different sibling
-    // paths. With the flag on, `dedupe_peer_variants` merges them.
-    let mut consumer_a = mk_locked(
-        "consumer",
-        "1.0.0",
-        &[("react", "18.0.0")],
-        &[("react", "^18")],
-    );
-    consumer_a.dep_path = "consumer@1.0.0".to_string();
-    let react = mk_locked("react", "18.0.0", &[], &[]);
-
-    let mut packages = BTreeMap::new();
-    // Seed two peer-suffixed keys manually to simulate mid-fixpoint
-    // state where distinct subtrees produced the same peer
-    // resolution. The dedupe pass should merge them.
-    packages.insert(
-        "consumer@1.0.0(react@18.0.0)".to_string(),
-        LockedPackage {
-            dep_path: "consumer@1.0.0(react@18.0.0)".to_string(),
-            dependencies: {
-                let mut m = BTreeMap::new();
-                m.insert("react".to_string(), "18.0.0".to_string());
-                m
-            },
-            ..consumer_a.clone()
-        },
-    );
-    // A second variant with identical peer resolution but a
-    // different suffix encoding — simulating a stale subtree from
-    // an earlier fixpoint iteration.
-    let mut variant = consumer_a.clone();
-    variant.dep_path = "consumer@1.0.0(react@18.0.0)(react@18.0.0)".to_string();
-    variant
-        .dependencies
-        .insert("react".to_string(), "18.0.0".to_string());
-    packages.insert(
-        "consumer@1.0.0(react@18.0.0)(react@18.0.0)".to_string(),
-        variant,
-    );
-    packages.insert("react@18.0.0".to_string(), react);
-
-    let mut importers = BTreeMap::new();
-    importers.insert(
-        ".".to_string(),
-        vec![DirectDep {
-            name: "consumer".to_string(),
-            dep_path: "consumer@1.0.0(react@18.0.0)(react@18.0.0)".to_string(),
-            dep_type: DepType::Production,
-            specifier: Some("^1".to_string()),
-        }],
-    );
-
-    let graph = LockfileGraph {
-        importers,
-        packages,
-        ..Default::default()
-    };
-    let out = dedupe_peer_variants(graph);
-
-    // Only one consumer variant should survive — the
-    // lexicographically smallest key.
-    let consumer_keys: Vec<_> = out
-        .packages
-        .keys()
-        .filter(|k| k.starts_with("consumer@"))
-        .collect();
-    assert_eq!(
-        consumer_keys.len(),
-        1,
-        "expected single canonical consumer variant after dedupe, got: {:?}",
-        consumer_keys
-    );
-    assert_eq!(
-        consumer_keys[0], "consumer@1.0.0(react@18.0.0)",
-        "canonical should be lex-smallest key"
-    );
-
-    // Importer reference was rewritten to the canonical dep_path.
-    let root = out.importers.get(".").unwrap();
-    assert_eq!(root[0].dep_path, "consumer@1.0.0(react@18.0.0)");
+/// `consumer` peers on `react-dom` and `react`, and `react-dom` on `react`.
+fn peer_of_a_peer() -> LockfileGraph {
+    let peers = [("react", "*"), ("react-dom", "*")];
+    root_graph(
+        vec![
+            mk_locked("consumer", "1.0.0", &[], &peers),
+            mk_locked("react-dom", "18.2.0", &[], &peers[..1]),
+            mk_locked("react", "18.2.0", &[], &[]),
+        ],
+        &[
+            ("consumer", "1.0.0"),
+            ("react", "18.2.0"),
+            ("react-dom", "18.2.0"),
+        ],
+    )
 }
 
-// `dedupe-peer-dependents=false` should preserve every distinct
-// peer-suffixed variant, even when they would merge under the
-// default `true` setting. `apply_peer_contexts` is the only call
-// gated by the flag, so the meaningful assertion is that calling
-// `dedupe_peer_variants` explicitly merges the two variants, and
-// skipping the call (the flag-off codepath) leaves both intact.
+// pnpm 10, 11 and 12 write these keys, and refuse a frozen install from a
+// lockfile written the other way.
 #[test]
-fn dedupe_peer_dependents_disabled_keeps_variants() {
-    let consumer_a = mk_locked(
-        "consumer",
-        "1.0.0",
-        &[("react", "18.0.0")],
-        &[("react", "^18")],
-    );
-    let react = mk_locked("react", "18.0.0", &[], &[]);
-
-    let mut packages = BTreeMap::new();
-    packages.insert(
-        "consumer@1.0.0(react@18.0.0)".to_string(),
-        LockedPackage {
-            dep_path: "consumer@1.0.0(react@18.0.0)".to_string(),
-            dependencies: {
-                let mut m = BTreeMap::new();
-                m.insert("react".to_string(), "18.0.0".to_string());
-                m
-            },
-            ..consumer_a.clone()
-        },
-    );
-    let mut variant = consumer_a.clone();
-    variant.dep_path = "consumer@1.0.0(react@18.0.0)(react@18.0.0)".to_string();
-    variant
-        .dependencies
-        .insert("react".to_string(), "18.0.0".to_string());
-    packages.insert(
-        "consumer@1.0.0(react@18.0.0)(react@18.0.0)".to_string(),
-        variant,
-    );
-    packages.insert("react@18.0.0".to_string(), react);
-
-    let mut importers = BTreeMap::new();
-    importers.insert(
-        ".".to_string(),
-        vec![DirectDep {
-            name: "consumer".to_string(),
-            dep_path: "consumer@1.0.0(react@18.0.0)".to_string(),
-            dep_type: DepType::Production,
-            specifier: Some("^1".to_string()),
-        }],
-    );
-
-    let graph = LockfileGraph {
-        importers,
-        packages,
-        ..Default::default()
-    };
-
-    // Flag-off codepath: dedupe_peer_variants is never called,
-    // so both variants survive untouched.
-    let consumer_keys_off: Vec<_> = graph
-        .packages
-        .keys()
-        .filter(|k| k.starts_with("consumer@"))
-        .cloned()
-        .collect();
-    assert_eq!(
-        consumer_keys_off.len(),
-        2,
-        "expected both variants to survive with dedupe_peer_dependents=false, got: {:?}",
-        consumer_keys_off
-    );
-
-    // Flag-on codepath (for comparison): dedupe_peer_variants
-    // collapses the two peer-equivalent variants into one.
-    let merged = dedupe_peer_variants(graph);
-    let consumer_keys_on: Vec<_> = merged
-        .packages
-        .keys()
-        .filter(|k| k.starts_with("consumer@"))
-        .cloned()
-        .collect();
-    assert_eq!(
-        consumer_keys_on.len(),
-        1,
-        "expected single canonical variant with dedupe_peer_dependents=true, got: {:?}",
-        consumer_keys_on
-    );
+fn dedupe_peers_leaves_out_the_peers_of_a_peer() {
+    for (dedupe_peers, key) in [
+        (
+            false,
+            "consumer@1.0.0(react-dom@18.2.0(react@18.2.0))(react@18.2.0)",
+        ),
+        (true, "consumer@1.0.0(react-dom@18.2.0)(react@18.2.0)"),
+    ] {
+        let options = PeerContextOptions {
+            dedupe_peers,
+            ..PeerContextOptions::default()
+        };
+        let out = apply_peer_contexts(peer_of_a_peer(), &options);
+        assert!(out.packages.contains_key(key), "{:?}", out.packages.keys());
+        assert_edges_resolve(&out);
+    }
 }
 
-// `dedupe-peers=true` should emit suffixes as `(version)` instead
-// of `(name@version)`. The `parse_dep_path` function in
-// aube-lockfile handles both forms (splits on the first `(`), so
-// round-tripping the key still gives back the package name and
-// canonical version.
+// The cap applies to the suffix as it is written, so one that was hashed in its
+// nested form comes back when the short form fits.
 #[test]
-fn dedupe_peers_suffix_is_version_only() {
-    let mut consumer = mk_locked(
-        "consumer",
-        "1.0.0",
-        &[("react", "18.2.0")],
-        &[("react", "^18")],
-    );
-    consumer.dep_path = "consumer@1.0.0".to_string();
-    let react = mk_locked("react", "18.2.0", &[], &[]);
+fn dedupe_peers_measures_the_short_suffix() {
+    let options = PeerContextOptions {
+        dedupe_peers: true,
+        peers_suffix_max_length: "(react-dom@18.2.0)(react@18.2.0)".len(),
+        ..PeerContextOptions::default()
+    };
+    let out = apply_peer_contexts(peer_of_a_peer(), &options);
+    let key = "consumer@1.0.0(react-dom@18.2.0)(react@18.2.0)";
+    assert!(out.packages.contains_key(key), "{:?}", out.packages.keys());
+    assert_edges_resolve(&out);
+}
 
-    let mut packages = BTreeMap::new();
-    packages.insert("consumer@1.0.0".to_string(), consumer);
-    packages.insert("react@18.2.0".to_string(), react);
-
-    let mut importers = BTreeMap::new();
-    importers.insert(
-        ".".to_string(),
-        vec![DirectDep {
-            name: "consumer".to_string(),
-            dep_path: "consumer@1.0.0".to_string(),
-            dep_type: DepType::Production,
-            specifier: Some("^1".to_string()),
-        }],
-    );
-
+// Two projects give `react-dom` another `react`. The keys of `consumer` differ
+// only in what `react-dom` resolved, so one copy is left: the one nearest to a
+// project, as pnpm picks it. Nothing keeps the packages only the other one had.
+#[test]
+fn dedupe_peers_keeps_the_copy_nearest_to_a_project() {
+    let dep = |name: &str, version: &str| DirectDep {
+        name: name.to_string(),
+        dep_path: format!("{name}@{version}"),
+        dep_type: DepType::Production,
+        specifier: Some(version.to_string()),
+    };
+    let react_dom = [("react-dom", "*")];
     let graph = LockfileGraph {
-        importers,
-        packages,
+        importers: BTreeMap::from([
+            (
+                "packages/a".to_string(),
+                vec![
+                    dep("wrapper", "1.0.0"),
+                    dep("react", "17.0.0"),
+                    dep("react-dom", "18.2.0"),
+                ],
+            ),
+            (
+                "packages/b".to_string(),
+                vec![
+                    dep("consumer", "1.0.0"),
+                    dep("react", "18.0.0"),
+                    dep("react-dom", "18.2.0"),
+                ],
+            ),
+        ]),
+        packages: [
+            mk_locked("wrapper", "1.0.0", &[("consumer", "1.0.0")], &[]),
+            mk_locked("consumer", "1.0.0", &[], &react_dom),
+            mk_locked("react-dom", "18.2.0", &[], &[("react", "*")]),
+            mk_locked("react", "17.0.0", &[], &[]),
+            mk_locked("react", "18.0.0", &[], &[]),
+        ]
+        .into_iter()
+        .map(|pkg| (pkg.dep_path.clone(), pkg))
+        .collect(),
         ..Default::default()
     };
     let options = PeerContextOptions {
         dedupe_peers: true,
         ..PeerContextOptions::default()
     };
-    let out = apply_peer_contexts(graph, &options).expect("test graph should converge");
+    let out = apply_peer_contexts(graph.clone(), &options);
+    let consumer = &out.packages["consumer@1.0.0(react-dom@18.2.0)"];
+    assert_eq!(consumer.dependencies["react-dom"], "18.2.0(react@18.0.0)");
+    assert_edges_resolve(&out);
 
-    // Suffix should be `(18.2.0)`, not `(react@18.2.0)`.
-    assert!(
-        out.packages.contains_key("consumer@1.0.0(18.2.0)"),
-        "expected version-only suffix: {:?}",
-        out.packages.keys().collect::<Vec<_>>()
-    );
-    assert!(
-        !out.packages.contains_key("consumer@1.0.0(react@18.2.0)"),
-        "name-based suffix should not appear under dedupe-peers=true"
-    );
+    // With a lockfile of its own each project keeps its copy.
+    let out = graph.map_projects(|project| apply_peer_contexts(project, &options));
+    assert_edges_resolve(&out);
+    let below = |key: &str, name: &str| {
+        let tail = &out.packages[key].dependencies[name];
+        format!("{name}@{tail}")
+    };
+    let direct = |project: &str| out.importers[project][0].dep_path.clone();
+    let in_a = below(&direct("packages/a"), "consumer");
+    for (consumer, react) in [
+        (in_a, "react@17.0.0"),
+        (direct("packages/b"), "react@18.0.0"),
+    ] {
+        let react_dom = below(&consumer, "react-dom");
+        assert_eq!(below(&react_dom, "react"), react, "{consumer}");
+    }
+}
+
+// Projects that each have a lockfile are resolved alone, and two of them can bind
+// different peers of one version. Each keeps its own.
+#[test]
+fn dedupe_peers_tells_the_variants_of_separate_projects_apart() {
+    let peers = [("foo", "^1"), ("bar", "^1")];
+    let packages = [
+        mk_locked("consumer", "1.0.0", &[], &peers),
+        mk_locked("foo", "1.0.0", &[], &[]),
+        mk_locked("bar", "1.0.0", &[], &[]),
+    ];
+    let project = |peer: &str| {
+        let deps = ["consumer", peer].map(|name| DirectDep {
+            name: name.to_string(),
+            dep_path: format!("{name}@1.0.0"),
+            dep_type: DepType::Production,
+            specifier: Some("^1".to_string()),
+        });
+        (peer.to_string(), deps.to_vec())
+    };
+    let graph = LockfileGraph {
+        importers: [project("foo"), project("bar")].into(),
+        packages: packages.map(|it| (it.dep_path.clone(), it)).into(),
+        ..Default::default()
+    };
+    let options = PeerContextOptions {
+        dedupe_peers: true,
+        ..PeerContextOptions::default()
+    };
+    let out = graph.map_projects(|project| apply_peer_contexts(project, &options));
+    for peer in ["foo", "bar"] {
+        let consumer = &out.packages[&out.importers[peer][0].dep_path];
+        let bound: Vec<_> = consumer.dependencies.keys().collect();
+        assert_eq!(bound, [peer], "project {peer}: {}", consumer.dep_path);
+    }
+}
+
+fn assert_edges_resolve(graph: &LockfileGraph) {
+    for (key, pkg) in &graph.packages {
+        assert_eq!(key, &pkg.dep_path);
+        for (name, tail) in &pkg.dependencies {
+            let target = format!("{name}@{tail}");
+            assert!(
+                graph.packages.contains_key(&target),
+                "{key} -> {target} is missing from {:?}",
+                graph.packages.keys()
+            );
+        }
+    }
 }
 
 // `resolve-peers-from-workspace-root=true` should satisfy an
@@ -4539,8 +4456,7 @@ fn resolve_peers_from_workspace_root_prefers_root() {
         resolve_from_workspace_root: true,
         ..PeerContextOptions::default()
     };
-    let out_on =
-        apply_peer_contexts(build_graph(), &options_on).expect("test graph should converge");
+    let out_on = apply_peer_contexts(build_graph(), &options_on);
     assert!(
         out_on.packages.contains_key("consumer@1.0.0(react@17.0.2)"),
         "with flag on, consumer should resolve peer from workspace root (17.0.2): {:?}",
@@ -4551,8 +4467,7 @@ fn resolve_peers_from_workspace_root_prefers_root() {
         resolve_from_workspace_root: false,
         ..PeerContextOptions::default()
     };
-    let out_off =
-        apply_peer_contexts(build_graph(), &options_off).expect("test graph should converge");
+    let out_off = apply_peer_contexts(build_graph(), &options_off);
     assert!(
         out_off
             .packages
@@ -4562,371 +4477,48 @@ fn resolve_peers_from_workspace_root_prefers_root() {
     );
 }
 
-// Mutual-peer cycle fixture with `dedupe-peers=true` should still
-// converge without hitting MAX_ITERATIONS. The cycle-break
-// handling in `contains_canonical_back_ref` uses the `name@version`
-// form of the canonical base, but when `dedupe_peers=true` the
-// suffix uses just `version` — the check still succeeds because
-// nested tails reach back to the same `canonical_base` computed
-// from the input key (which is still `name@version`).
 #[test]
-fn dedupe_peers_cycle_break_still_converges() {
+fn dedupe_peers_names_both_members_of_a_cycle() {
     let a = mk_locked("a", "1.0.0", &[("b", "1.0.0")], &[("b", "^1")]);
     let b = mk_locked("b", "1.0.0", &[("a", "1.0.0")], &[("a", "^1")]);
-
-    let mut packages = BTreeMap::new();
-    packages.insert("a@1.0.0".to_string(), a);
-    packages.insert("b@1.0.0".to_string(), b);
-
-    let mut importers = BTreeMap::new();
-    importers.insert(
-        ".".to_string(),
-        vec![DirectDep {
-            name: "a".to_string(),
-            dep_path: "a@1.0.0".to_string(),
-            dep_type: DepType::Production,
-            specifier: Some("^1".to_string()),
-        }],
-    );
-
-    let canonical = LockfileGraph {
-        importers,
-        packages,
-        ..Default::default()
-    };
     let options = PeerContextOptions {
         dedupe_peers: true,
         ..PeerContextOptions::default()
     };
-    let out = apply_peer_contexts(canonical, &options).expect("test graph should converge");
-
-    // Under dedupe_peers=true the keys collapse to version-only
-    // suffixes.
-    let a_key = "a@1.0.0(1.0.0)";
-    let b_key = "b@1.0.0(1.0.0)";
-    assert!(
-        out.packages.contains_key(a_key),
-        "expected {a_key} in {:?}",
-        out.packages.keys().collect::<Vec<_>>()
-    );
-    assert!(
-        out.packages.contains_key(b_key),
-        "expected {b_key} in {:?}",
-        out.packages.keys().collect::<Vec<_>>()
-    );
-
-    // Every referenced dependency tail resolves to a real entry
-    // — proves the cycle break didn't strand references.
-    for pkg in out.packages.values() {
-        for (child_name, child_tail) in &pkg.dependencies {
-            let child_key = format!("{child_name}@{child_tail}");
-            assert!(
-                out.packages.contains_key(&child_key),
-                "dangling dep_path {child_key} referenced from {}",
-                pkg.dep_path
-            );
-        }
-    }
+    let out = apply_peer_contexts(root_graph(vec![a, b], &[("a", "1.0.0")]), &options);
+    let keys: Vec<&str> = out.packages.keys().map(String::as_str).collect();
+    assert_eq!(keys, ["a@1.0.0(b@1.0.0)", "b@1.0.0(a@1.0.0)"]);
+    assert_edges_resolve(&out);
 }
 
+// `typescript` declared as `npm:@typescript/typescript6@6.0.2`: pnpm names the peer
+// by the package it is.
 #[test]
-fn peer_chain_deeper_than_legacy_limit_converges() {
-    const CHAIN_LEN: usize = 20;
-    let package_name = |index: usize| format!("package-{index:02}");
-    let mut packages = BTreeMap::new();
-
-    for index in 0..CHAIN_LEN {
-        let name = package_name(index);
-        let next = (index + 1 < CHAIN_LEN).then(|| package_name(index + 1));
-        let dependencies = next
-            .as_deref()
-            .map(|next| vec![(next, "1.0.0")])
-            .unwrap_or_default();
-        let peer_dependencies = next
-            .as_deref()
-            .map(|next| vec![(next, "^1")])
-            .unwrap_or_default();
-        packages.insert(
-            format!("{name}@1.0.0"),
-            mk_locked(&name, "1.0.0", &dependencies, &peer_dependencies),
-        );
-    }
-
-    let root_name = package_name(0);
-    let mut importers = BTreeMap::new();
-    importers.insert(
-        ".".to_string(),
-        vec![DirectDep {
-            name: root_name.clone(),
-            dep_path: format!("{root_name}@1.0.0"),
-            dep_type: DepType::Production,
-            specifier: Some("^1".to_string()),
-        }],
-    );
-
-    let graph = LockfileGraph {
-        importers,
-        packages,
-        ..Default::default()
-    };
-    let out = apply_peer_contexts(graph, &PeerContextOptions::default())
-        .expect("peer chains deeper than 16 packages should converge");
-
-    for package in out.packages.values() {
-        for (child_name, child_tail) in &package.dependencies {
-            let child_key = format!("{child_name}@{child_tail}");
-            assert!(
-                out.packages.contains_key(&child_key),
-                "dangling dep_path {child_key} referenced from {}",
-                package.dep_path
-            );
-        }
-    }
-}
-
-// Regression: under `dedupe-peers=true`, a package whose canonical
-// version coincidentally matches a nested peer's version in an
-// unrelated subtree must NOT collide. Cycle detection runs against
-// the full `name@version` form during the fixed-point loop, and
-// `dedupe_peer_suffixes` rewrites the suffix to version-only as a
-// purely cosmetic post-pass — so A@1.0.0's cycle check against
-// B's tail `2.0.0(c@1.0.0)` distinguishes "C at 1.0.0" from
-// "back-ref to A at 1.0.0".
-#[test]
-fn dedupe_peers_no_false_positive_on_version_collision() {
-    // A@1.0.0 peers on B. B@2.0.0 peers on C. C@1.0.0 has no peers.
-    // A and C share version 1.0.0 but are otherwise unrelated.
-    // Under `dedupe_peers=true` B's deduped tail is `(2.0.0(1.0.0))`
-    // — the inner `1.0.0` is C's peer, not a back-ref to A.
-    let a = mk_locked("a", "1.0.0", &[("b", "2.0.0")], &[("b", "^2")]);
-    let b = mk_locked("b", "2.0.0", &[("c", "1.0.0")], &[("c", "^1")]);
-    let c = mk_locked("c", "1.0.0", &[], &[]);
-
-    let mut packages = BTreeMap::new();
-    packages.insert("a@1.0.0".to_string(), a);
-    packages.insert("b@2.0.0".to_string(), b);
-    packages.insert("c@1.0.0".to_string(), c);
-
-    let mut importers = BTreeMap::new();
-    importers.insert(
-        ".".to_string(),
-        vec![DirectDep {
-            name: "a".to_string(),
-            dep_path: "a@1.0.0".to_string(),
-            dep_type: DepType::Production,
-            specifier: Some("^1".to_string()),
-        }],
-    );
-
-    let graph = LockfileGraph {
-        importers,
-        packages,
-        ..Default::default()
-    };
-    let options = PeerContextOptions {
-        dedupe_peers: true,
-        ..PeerContextOptions::default()
-    };
-    let out = apply_peer_contexts(graph, &options).expect("test graph should converge");
-
-    // A's key must carry B's full nested tail including C's peer.
-    // If cycle detection false-positived on the bare version, B's
-    // tail would collapse to `(2.0.0)` (dropping `(1.0.0)`) and
-    // we'd see `a@1.0.0(2.0.0)` instead.
-    assert!(
-        out.packages.contains_key("a@1.0.0(2.0.0(1.0.0))"),
-        "expected A's key to preserve B's nested peer chain: {:?}",
-        out.packages.keys().collect::<Vec<_>>()
-    );
-    assert!(
-        !out.packages.contains_key("a@1.0.0(2.0.0)"),
-        "false-positive cycle break would produce the truncated form"
-    );
-}
-
-// Unit test for the dedupe-peers post-pass: given a key with
-// `name@version` suffix segments, produce the version-only form.
-#[test]
-fn apply_dedupe_peers_to_key_strips_names_in_suffix() {
-    assert_eq!(
-        apply_dedupe_peers_to_key("react-dom@18.2.0(react@18.2.0)"),
-        "react-dom@18.2.0(18.2.0)"
-    );
-    assert_eq!(
-        apply_dedupe_peers_to_key("a@1.0.0(b@2.0.0(c@3.0.0))"),
-        "a@1.0.0(2.0.0(3.0.0))"
-    );
-    // No parens = no change.
-    assert_eq!(apply_dedupe_peers_to_key("react@18.2.0"), "react@18.2.0");
-    // Already deduped (no `name@` inside parens) = no change.
-    assert_eq!(
-        apply_dedupe_peers_to_key("a@1.0.0(18.2.0)"),
-        "a@1.0.0(18.2.0)"
-    );
-}
-
-// Projects that each have a lockfile are resolved alone, and two of them can bind
-// different peers of one version. The collision check must see both variants.
-#[test]
-fn dedupe_peers_tells_the_variants_of_separate_projects_apart() {
-    let peers = [("foo", "^1"), ("bar", "^1")];
-    let packages = [
-        mk_locked("consumer", "1.0.0", &[], &peers),
-        mk_locked("foo", "1.0.0", &[], &[]),
-        mk_locked("bar", "1.0.0", &[], &[]),
-    ];
-    let project = |peer: &str| {
-        let deps = ["consumer", peer].map(|name| DirectDep {
-            name: name.to_string(),
-            dep_path: format!("{name}@1.0.0"),
-            dep_type: DepType::Production,
-            specifier: Some("^1".to_string()),
-        });
-        (peer.to_string(), deps.to_vec())
-    };
-    let graph = LockfileGraph {
-        importers: [project("foo"), project("bar")].into(),
-        packages: packages.map(|it| (it.dep_path.clone(), it)).into(),
-        ..Default::default()
-    };
-    let options = PeerContextOptions {
-        dedupe_peers: true,
-        lockfile_per_project: true,
-        ..PeerContextOptions::default()
-    };
-    let out = apply_peer_contexts(graph, &options).expect("test graph should converge");
-    for peer in ["foo", "bar"] {
-        let consumer = &out.packages[&out.importers[peer][0].dep_path];
-        let bound: Vec<_> = consumer.dependencies.keys().collect();
-        assert_eq!(bound, [peer], "project {peer}: {}", consumer.dep_path);
-    }
-}
-
-// Regression: two peer-variant keys that differ only in which peer
-// NAME they declared (but whose peer versions coincide) must not
-// silently collapse into each other when `dedupe_peers=true`.
-// `apply_dedupe_peers_to_key` strips peer names, so naive insertion
-// into a `BTreeMap` would drop one variant. `dedupe_peer_suffixes`
-// detects the collision and keeps both sides in full form.
-#[test]
-fn dedupe_peer_suffixes_preserves_full_form_on_name_collision() {
-    // Construct two distinct variants that would collide after
-    // naive suffix rewriting:
-    //   consumer@1.0.0(foo@1.0.0)  and  consumer@1.0.0(bar@1.0.0)
-    let consumer_foo = {
-        let mut pkg = mk_locked("consumer", "1.0.0", &[("foo", "1.0.0")], &[("foo", "^1")]);
-        pkg.dep_path = "consumer@1.0.0(foo@1.0.0)".to_string();
-        pkg
-    };
-    let consumer_bar = {
-        let mut pkg = mk_locked("consumer", "1.0.0", &[("bar", "1.0.0")], &[("bar", "^1")]);
-        pkg.dep_path = "consumer@1.0.0(bar@1.0.0)".to_string();
-        pkg
-    };
-    let foo = mk_locked("foo", "1.0.0", &[], &[]);
-    let bar = mk_locked("bar", "1.0.0", &[], &[]);
-
-    let mut packages = BTreeMap::new();
-    packages.insert("consumer@1.0.0(foo@1.0.0)".to_string(), consumer_foo);
-    packages.insert("consumer@1.0.0(bar@1.0.0)".to_string(), consumer_bar);
-    packages.insert("foo@1.0.0".to_string(), foo);
-    packages.insert("bar@1.0.0".to_string(), bar);
-
-    let mut importers = BTreeMap::new();
-    importers.insert(
-        ".".to_string(),
+fn a_peer_installed_under_an_alias_is_named_by_its_own_name() {
+    let plugin = mk_locked("plugin", "1.0.0", &[], &[("lang", "*"), ("zed", "*")]);
+    let mut lang = mk_locked("lang", "6.0.2", &[], &[("host", "*")]);
+    lang.alias_of = Some("@scope/lang6".to_string());
+    let graph = root_graph(
         vec![
-            DirectDep {
-                name: "consumer".to_string(),
-                dep_path: "consumer@1.0.0(foo@1.0.0)".to_string(),
-                dep_type: DepType::Production,
-                specifier: Some("^1".to_string()),
-            },
-            DirectDep {
-                name: "consumer".to_string(),
-                dep_path: "consumer@1.0.0(bar@1.0.0)".to_string(),
-                dep_type: DepType::Production,
-                specifier: Some("^1".to_string()),
-            },
+            plugin,
+            lang,
+            mk_locked("host", "1.0.0", &[], &[]),
+            mk_locked("zed", "1.0.0", &[], &[]),
+        ],
+        &[
+            ("host", "1.0.0"),
+            ("lang", "6.0.2"),
+            ("plugin", "1.0.0"),
+            ("zed", "1.0.0"),
         ],
     );
-
-    let graph = LockfileGraph {
-        importers,
-        packages,
-        ..Default::default()
-    };
-
-    let out = dedupe_peer_suffixes(graph);
-
-    // Both variants must survive: colliding keys fall back to the
-    // original full-form keys instead of silently overwriting each
-    // other.
-    let consumer_keys: BTreeSet<_> = out
+    let out = apply_peer_contexts(graph, &PeerContextOptions::default());
+    let key = "plugin@1.0.0(@scope/lang6@6.0.2(host@1.0.0))(zed@1.0.0)";
+    let plugin = out
         .packages
-        .keys()
-        .filter(|k| k.starts_with("consumer@"))
-        .cloned()
-        .collect();
-    assert_eq!(
-        consumer_keys.len(),
-        2,
-        "both consumer variants must survive collision: {consumer_keys:?}"
-    );
-    assert!(consumer_keys.contains("consumer@1.0.0(foo@1.0.0)"));
-    assert!(consumer_keys.contains("consumer@1.0.0(bar@1.0.0)"));
-
-    // Importer references to the full-form keys must stay pointing
-    // at the preserved variants.
-    let importer_keys: BTreeSet<_> = out
-        .importers
-        .get(".")
-        .unwrap()
-        .iter()
-        .map(|d| d.dep_path.clone())
-        .collect();
-    assert!(importer_keys.contains("consumer@1.0.0(foo@1.0.0)"));
-    assert!(importer_keys.contains("consumer@1.0.0(bar@1.0.0)"));
-}
-
-// Scoped packages have two `@` chars (scope prefix + version
-// separator); the version separator is the rightmost one, so the
-// suffix-stripper must use `rfind('@')`. Regression for a bug
-// where `find('@')` returned the scope's leading `@` and produced
-// malformed keys like `(types/react@18.2.0)`.
-#[test]
-fn apply_dedupe_peers_to_key_handles_scoped_packages() {
-    assert_eq!(
-        apply_dedupe_peers_to_key("consumer@1.0.0(@types/react@18.2.0)"),
-        "consumer@1.0.0(18.2.0)"
-    );
-    // Scoped head and scoped peer.
-    assert_eq!(
-        apply_dedupe_peers_to_key("@foo/bar@1.0.0(@types/react@18.2.0)"),
-        "@foo/bar@1.0.0(18.2.0)"
-    );
-    // Nested scoped peers.
-    assert_eq!(
-        apply_dedupe_peers_to_key("a@1.0.0(@types/react@18.2.0(@babel/core@7.0.0))"),
-        "a@1.0.0(18.2.0(7.0.0))"
-    );
-}
-
-// Cycle helper sanity check: a value that contains the canonical
-// back-ref should be recognized only at proper boundaries, not
-// inside longer version strings.
-#[test]
-fn contains_canonical_back_ref_respects_boundaries() {
-    assert!(contains_canonical_back_ref("1.0.0(a@1.0.0)", "a@1.0.0"));
-    assert!(contains_canonical_back_ref(
-        "1.0.0(a@1.0.0(b@1.0.0))",
-        "a@1.0.0"
-    ));
-    // False positive guard: "a@1.0" should NOT match inside
-    // "a@1.0.5" because the following char ('.') is not a boundary.
-    assert!(!contains_canonical_back_ref("1.0.0(a@1.0.5)", "a@1.0"));
-    // No match when the canonical isn't inside a peer suffix at all.
-    assert!(!contains_canonical_back_ref("1.0.0", "a@1.0.0"));
+        .get(key)
+        .unwrap_or_else(|| panic!("{key} missing from {:#?}", out.packages.keys()));
+    assert_eq!(plugin.dependencies["lang"], "6.0.2(host@1.0.0)");
 }
 
 // A package whose only dep is another package that declares a peer
@@ -5752,6 +5344,52 @@ async fn a_peer_a_workspace_member_satisfies_links_to_the_member() {
     );
 }
 
+/// `"ui": "npm:other@^1.0.0"` asks the registry for `other`, though a member is
+/// called `ui` and its version meets the range.
+#[tokio::test]
+async fn an_alias_keyed_like_a_member_is_the_package_it_names() {
+    let client = Arc::new(aube_registry::client::RegistryClient::new(
+        "http://127.0.0.1:0",
+    ));
+    let mut resolver = Resolver::new(client);
+    resolver.cache.insert(
+        "other".to_string(),
+        make_packument("other", &["1.4.0"], "1.4.0"),
+    );
+    let member = |name: &str| PackageJson {
+        name: Some(name.to_string()),
+        version: Some("1.0.0".to_string()),
+        ..PackageJson::default()
+    };
+    let mut web = member("web");
+    web.dependencies
+        .insert("ui".to_string(), "npm:other@^1.0.0".to_string());
+
+    let graph = resolver
+        .resolve_workspace(
+            &[
+                (".".to_string(), PackageJson::default()),
+                ("packages/ui".to_string(), member("ui")),
+                ("packages/web".to_string(), web),
+            ],
+            None,
+            &std::collections::HashMap::from([
+                ("ui".to_string(), "1.0.0".to_string()),
+                ("web".to_string(), "1.0.0".to_string()),
+            ]),
+        )
+        .await
+        .expect("resolve failed");
+
+    let dep = &graph.importers["packages/web"][0];
+    let installed = graph
+        .packages
+        .get(&dep.dep_path)
+        .unwrap_or_else(|| panic!("{} is the member", dep.dep_path));
+    assert_eq!(installed.alias_of.as_deref(), Some("other"));
+    assert_eq!(installed.version, "1.4.0");
+}
+
 /// `packages/web` depends on `react` at `react_spec`, on `store` with a `react`
 /// peer, and on `uses-react` with an ordinary dependency on it. A member and the
 /// registry both have `react` at 18.2.0.
@@ -6328,6 +5966,7 @@ async fn resolve_handles_lockfile_reused_name_with_incompatible_transitive_range
         runtimes: BTreeMap::new(),
         extra_fields: BTreeMap::new(),
         workspace_extra_fields: BTreeMap::new(),
+        required_peers: BTreeMap::new(),
     };
 
     let mut manifest = PackageJson::default();
@@ -6407,6 +6046,7 @@ async fn lockfile_reuse_preserves_transitive_optional_edges() {
         runtimes: BTreeMap::new(),
         extra_fields: BTreeMap::new(),
         workspace_extra_fields: BTreeMap::new(),
+        required_peers: BTreeMap::new(),
     };
 
     let mut manifest = PackageJson::default();
@@ -7149,13 +6789,15 @@ async fn a_registry_packages_dependency_named_like_a_member_comes_from_the_regis
 // npm, Yarn and Bun link the members to one another and the root to nobody. A
 // published copy at the root's own version stays apart from the root.
 #[tokio::test]
-async fn a_plain_range_never_links_the_unlinked_root() {
-    let resolve = async |unlinked: Option<&str>| {
+async fn a_plain_range_links_the_projects_its_setting_names() {
+    use aube_util::pkg::PlainRanges;
+    let resolve = async |plain_ranges| {
         let client = Arc::new(aube_registry::client::RegistryClient::new(
             "http://127.0.0.1:0",
         ));
-        let mut resolver =
-            Resolver::new(client).with_unlinked_workspace_root(unlinked.map(str::to_string));
+        let mut resolver = Resolver::new(client)
+            .with_plain_ranges(plain_ranges)
+            .with_workspace_root_name(Some("top".to_string()));
         for name in ["top", "member"] {
             let packument = make_packument(name, &["2.0.0", "2.1.0"], "2.1.0");
             resolver.cache.insert(name.to_string(), packument);
@@ -7191,10 +6833,14 @@ async fn a_plain_range_never_links_the_unlinked_root() {
     };
 
     assert_eq!(
-        resolve(Some("top")).await,
+        resolve(PlainRanges::Registry).await,
+        ["registry", "registry", "link", "registry"]
+    );
+    assert_eq!(
+        resolve(PlainRanges::Members).await,
         ["registry", "registry", "link", "link"]
     );
-    assert_eq!(resolve(None).await, ["link"; 4]);
+    assert_eq!(resolve(PlainRanges::Projects).await, ["link"; 4]);
 }
 
 // A local package is first-party code: its dependency on a member links, and
@@ -7443,7 +7089,6 @@ fn effective_peer_suffix_hashes_to_pnpm_parenthesized_form() {
         effective_peer_suffix("(react@18.2.0)", 0),
         "stable output"
     );
-    assert!(is_hashed_peer_suffix(&out), "must be recognized as hashed");
 }
 
 #[test]
@@ -7451,7 +7096,6 @@ fn effective_peer_suffix_is_identity_within_cap() {
     // Within the cap the suffix is returned verbatim (the common case).
     let suffix = "(react@18.2.0)(redux@4.0.5)";
     assert_eq!(effective_peer_suffix(suffix, 1000), suffix);
-    assert!(!is_hashed_peer_suffix(suffix), "real peers aren't hashed");
 }
 
 // Small cap forces the suffix to collapse to `(<short-hash>)`. Uses the
@@ -7497,22 +7141,118 @@ fn peer_suffix_is_hashed_when_exceeding_cap() {
         peers_suffix_max_length: 10,
         ..PeerContextOptions::default()
     };
-    let out = apply_peer_contexts(graph, &options).expect("test graph should converge");
+    let out = apply_peer_contexts(graph, &options);
 
-    // At least one package should have a hashed suffix. The outer
-    // `consumer` package is the one most likely to overflow (nested
-    // suffix `(adapter@1.0.0(core@1.0.0))(core@1.0.0)` = 42 bytes).
-    let consumer_key = out
-        .packages
-        .keys()
-        .find(|k| k.starts_with("consumer@1.0.0"))
-        .cloned()
-        .expect("consumer@1.0.0 variant missing");
-    let suffix = consumer_key.strip_prefix("consumer@1.0.0").unwrap();
-    assert!(
-        is_hashed_peer_suffix(suffix),
-        "expected parenthesized hashed suffix (<32-hex>), got {suffix:?} from {consumer_key:?}"
+    let hashed = effective_peer_suffix("(adapter@1.0.0(core@1.0.0))(core@1.0.0)", 10);
+    assert_eq!(
+        out.importers["."][0].dep_path,
+        format!("consumer@1.0.0{hashed}")
     );
+}
+
+// The keys that pnpm 10.34.4, 11.29.1 and 12.30.1 write under a short
+// `peersSuffixMaxLength`. They measure and hash the whole suffix: with the peers
+// that come up from a dependency (`both` depends on `form`), a peer on a cycle
+// without its own peers, and the patch hash of a patched peer.
+#[test]
+fn a_long_suffix_is_hashed_as_pnpm_hashes_it() {
+    let any = |names: &[&'static str]| names.iter().map(|n| (*n, "*")).collect::<Vec<_>>();
+    let graph = root_graph(
+        vec![
+            mk_locked("react", "19.0.0", &[], &[]),
+            mk_locked("dom", "1.0.0", &[], &[]),
+            mk_locked("form", "1.0.0", &[], &any(&["dom"])),
+            mk_locked("both", "1.0.0", &[("form", "1.0.0")], &any(&["react"])),
+            mk_locked("loop-a", "1.0.0", &[], &any(&["loop-b"])),
+            mk_locked("loop-b", "1.0.0", &[], &any(&["loop-a"])),
+            mk_locked("usesloop", "1.0.0", &[], &any(&["loop-a"])),
+        ],
+        &[
+            ("react", "19.0.0"),
+            ("dom", "1.0.0"),
+            ("both", "1.0.0"),
+            ("loop-a", "1.0.0"),
+            ("loop-b", "1.0.0"),
+            ("usesloop", "1.0.0"),
+        ],
+    );
+    let patch = "3f606e201d91d1fafbe9196b57055918b97c66c3e7beab9cd1860aa26d17492e";
+    let short_loop = [
+        "loop-a@1.0.0(loop-b@1.0.0)",
+        "loop-b@1.0.0(loop-a@1.0.0)",
+        "usesloop@1.0.0(loop-a@1.0.0)",
+    ];
+    for (max_length, patched, expected) in [
+        (
+            20,
+            false,
+            [
+                "both@1.0.0(bad21fdda0939413b2beebee8062632c)",
+                "form@1.0.0(dom@1.0.0)",
+            ],
+        ),
+        (
+            5,
+            false,
+            [
+                "both@1.0.0(bad21fdda0939413b2beebee8062632c)",
+                "form@1.0.0(4752a8ab70d47ba937e9c52de6bd243b)",
+            ],
+        ),
+        (
+            20,
+            true,
+            [
+                "both@1.0.0(b6d6d3467c439063564dbea93b037bec)",
+                "form@1.0.0(9e3b9d5cee0ff9ed1557dc79e8c30f7d)",
+            ],
+        ),
+        // `dom@1.0.0(patch_hash=…)` has 86 characters. The graph's keys leave the
+        // hash out; the writer puts it in.
+        (
+            85,
+            true,
+            [
+                "both@1.0.0(b6d6d3467c439063564dbea93b037bec)",
+                "form@1.0.0(9e3b9d5cee0ff9ed1557dc79e8c30f7d)",
+            ],
+        ),
+        (
+            86,
+            true,
+            [
+                "both@1.0.0(b6d6d3467c439063564dbea93b037bec)",
+                "form@1.0.0(dom@1.0.0)",
+            ],
+        ),
+    ] {
+        let mut graph = graph.clone();
+        if patched {
+            let hashes = &mut graph.patched_dependency_hashes;
+            hashes.insert("dom@1.0.0".to_string(), patch.to_string());
+        }
+        let options = PeerContextOptions {
+            peers_suffix_max_length: max_length,
+            ..PeerContextOptions::default()
+        };
+        let out = apply_peer_contexts(graph, &options);
+        let on_a_cycle = match max_length {
+            5 => [
+                "loop-a@1.0.0(4773b226db72a89b85d0e52302078a1e)",
+                "loop-b@1.0.0(a8464c1eedb1da6f9dbdd57d574e0e98)",
+                "usesloop@1.0.0(a8464c1eedb1da6f9dbdd57d574e0e98)",
+            ],
+            _ => short_loop,
+        };
+        let keys: Vec<_> = out
+            .packages
+            .keys()
+            .filter(|key| key.contains('('))
+            .collect();
+        let expected: Vec<_> = expected.into_iter().chain(on_a_cycle).collect();
+        assert_eq!(keys, expected, "{max_length}, patched: {patched}");
+        assert_edges_resolve(&out);
+    }
 }
 
 // Default cap leaves the nested form byte-identical to pre-cap output.
@@ -7552,8 +7292,7 @@ fn peer_suffix_unchanged_when_within_cap() {
         packages,
         ..Default::default()
     };
-    let out = apply_peer_contexts(graph, &PeerContextOptions::default())
-        .expect("test graph should converge");
+    let out = apply_peer_contexts(graph, &PeerContextOptions::default());
 
     // The nested-peer test's expected key must still be produced.
     assert!(
@@ -8941,9 +8680,7 @@ fn colonless_dist_tag_still_resolves_after_scheme_guard() {
 // pnpm-parity: a non-peer-declaring package between an importer and a
 // peer-declaring descendant must carry the descendant's
 // `(peer@version)` suffix on its own dep_path, AND on the importer
-// row's `version:` field. Aube's `propagate_peer_suffixes_to_ancestors`
-// post-pass closes the gap that previously only tagged the
-// peer-declarer itself. Mirrors the assertion at
+// row's `version:` field. Mirrors the assertion at
 // `pnpm/test/monorepo/dedupePeers.test.ts:191`.
 #[test]
 fn peer_suffix_propagates_through_non_peer_intermediary() {
@@ -8973,8 +8710,7 @@ fn peer_suffix_propagates_through_non_peer_intermediary() {
         packages,
         ..Default::default()
     };
-    let out = apply_peer_contexts(graph, &PeerContextOptions::default())
-        .expect("test graph should converge");
+    let out = apply_peer_contexts(graph, &PeerContextOptions::default());
 
     let parent_key = "parent@1.0.0(peer-a@1.0.0)";
     assert!(
@@ -9048,8 +8784,7 @@ fn peer_suffix_propagation_unions_descendant_peer_onto_peer_declarer() {
         packages,
         ..Default::default()
     };
-    let out = apply_peer_contexts(graph, &PeerContextOptions::default())
-        .expect("test graph should converge");
+    let out = apply_peer_contexts(graph, &PeerContextOptions::default());
 
     // mid's key is the UNION of its own resolved peer and the
     // descendant peer bubbled up from leaf — sorted by peer name
@@ -9132,8 +8867,7 @@ fn peer_suffix_propagation_suppresses_direct_dep_peer_on_peer_declarer() {
         packages,
         ..Default::default()
     };
-    let out = apply_peer_contexts(graph, &PeerContextOptions::default())
-        .expect("test graph should converge");
+    let out = apply_peer_contexts(graph, &PeerContextOptions::default());
 
     // mid carries ONLY its own resolved peer — desc-peer is suppressed
     // because mid directly depends on it.
@@ -9197,8 +8931,7 @@ fn peer_suffix_propagation_suppresses_direct_dep_peer_on_peer_less_intermediary(
         packages,
         ..Default::default()
     };
-    let out = apply_peer_contexts(graph, &PeerContextOptions::default())
-        .expect("test graph should converge");
+    let out = apply_peer_contexts(graph, &PeerContextOptions::default());
 
     // mid stays bare — shared is its own direct dep, not a bubbled peer.
     assert!(
@@ -9251,8 +8984,7 @@ fn peer_suffix_propagation_skips_self_in_mutual_cycle() {
         packages,
         ..Default::default()
     };
-    let out = apply_peer_contexts(graph, &PeerContextOptions::default())
-        .expect("test graph should converge");
+    let out = apply_peer_contexts(graph, &PeerContextOptions::default());
 
     // No `(a@…)` self-reference on a, no `(b@…)` self-reference on b.
     assert!(
@@ -9311,8 +9043,7 @@ fn peer_suffix_propagation_dedupes_nested_self_segments() {
         packages,
         ..Default::default()
     };
-    let out = apply_peer_contexts(graph, &PeerContextOptions::default())
-        .expect("test graph should converge");
+    let out = apply_peer_contexts(graph, &PeerContextOptions::default());
 
     // Consumer's nested self-suffix is preserved exactly — no flat
     // `(core@1.0.0)` is appended.
@@ -9369,8 +9100,7 @@ fn a_descendant_peer_is_listed_beside_the_same_peer_nested_in_a_segment() {
         vec![d, twoslash, router_node, ts],
         &[("d", "1.0.0"), ("router-node", "1.0.0"), ("ts", "1.0.0")],
     );
-    let out = apply_peer_contexts(graph, &PeerContextOptions::default())
-        .expect("test graph should converge");
+    let out = apply_peer_contexts(graph, &PeerContextOptions::default());
     assert!(
         out.packages
             .contains_key("d@1.0.0(router-node@1.0.0(ts@1.0.0))(ts@1.0.0)"),
@@ -9392,8 +9122,7 @@ fn a_peer_segment_carries_the_peers_its_dependencies_resolve() {
         vec![plugin, host, child, dom],
         &[("dom", "1.0.0"), ("host", "1.0.0"), ("plugin", "1.0.0")],
     );
-    let out = apply_peer_contexts(graph, &PeerContextOptions::default())
-        .expect("test graph should converge");
+    let out = apply_peer_contexts(graph, &PeerContextOptions::default());
     assert!(
         out.packages.contains_key("host@1.0.0(dom@1.0.0)")
             && out
@@ -9419,8 +9148,7 @@ fn a_peer_cycle_keeps_its_providers_bare() {
     let x = mk_locked("x", "1.0.0", &[], &[("b", "^1")]);
     let y = mk_locked("y", "1.0.0", &[], &[("a", "^1")]);
     let graph = root_graph(vec![a, b, x, y], &[("a", "1.0.0"), ("b", "1.0.0")]);
-    let out = apply_peer_contexts(graph, &PeerContextOptions::default())
-        .expect("test graph should converge");
+    let out = apply_peer_contexts(graph, &PeerContextOptions::default());
     assert!(
         out.packages.contains_key("a@1.0.0(b@1.0.0)")
             && out.packages.contains_key("b@1.0.0(a@1.0.0)"),
@@ -9457,8 +9185,7 @@ fn a_package_on_a_peer_cycle_is_named_bare_from_outside_it_too() {
             ("resolver", "1.0.0"),
         ],
     );
-    let out = apply_peer_contexts(graph, &PeerContextOptions::default())
-        .expect("test graph should converge");
+    let out = apply_peer_contexts(graph, &PeerContextOptions::default());
     let keys: BTreeSet<&str> = out.packages.keys().map(String::as_str).collect();
     for key in [
         "plugin@1.0.0(eslint@1.0.0)(resolver@1.0.0)",
@@ -9514,12 +9241,21 @@ fn a_bare_cycle_member_keeps_each_workspace_member_on_its_own_peers() {
         .collect(),
         ..Default::default()
     };
-    for dedupe_peers in [false, true] {
+    // A project with a lockfile of its own can't see that the other one's peers differ.
+    for (dedupe_peers, lockfile_per_project) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
         let options = PeerContextOptions {
             dedupe_peers,
             ..PeerContextOptions::default()
         };
-        let out = apply_peer_contexts(graph.clone(), &options).expect("test graph should converge");
+        let out = if lockfile_per_project {
+            graph
+                .clone()
+                .map_projects(|project| apply_peer_contexts(project, &options))
+        } else {
+            apply_peer_contexts(graph.clone(), &options)
+        };
         let edge = |key: &str, name: &str| -> String {
             let pkg = out
                 .packages
@@ -9547,7 +9283,7 @@ fn a_bare_cycle_member_keeps_each_workspace_member_on_its_own_peers() {
                 eslint,
                 "{importer}: {utils} -> {resolver}"
             );
-            if !dedupe_peers {
+            if !dedupe_peers && !lockfile_per_project {
                 assert!(utils.contains(&format!("({eslint})")), "{utils}");
                 assert!(utils.contains("(resolver@1.0.0)"), "{utils}");
             }
@@ -9582,8 +9318,7 @@ fn a_direct_peer_cycle_is_named_bare_from_outside_it_too() {
             ("resolver", "1.0.0"),
         ],
     );
-    let out = apply_peer_contexts(graph, &PeerContextOptions::default())
-        .expect("test graph should converge");
+    let out = apply_peer_contexts(graph, &PeerContextOptions::default());
     let utils = out
         .packages
         .get("utils@1.0.0(resolver@1.0.0)")
@@ -9597,16 +9332,16 @@ fn a_direct_peer_cycle_is_named_bare_from_outside_it_too() {
     assert_ne!(resolver, "resolver@1.0.0", "the edge keeps the full key");
 }
 
-// A `file:` peer shows its manifest version in a suffix, which is also the key
+// A `portal:` peer shows its manifest version in a suffix, which is also the key
 // of a registry copy elsewhere in the workspace. Expanding that segment must not
 // look the registry copy up: the local member keeps its own `a` variant, linked
-// to the `file:` copy of `b`.
+// to the `portal:` copy of `b`.
 #[test]
-fn a_file_peer_segment_is_not_expanded_from_a_registry_namesake() {
+fn a_portal_peer_segment_is_not_expanded_from_a_registry_namesake() {
     let a = mk_locked("a", "1.0.0", &[], &[("b", "^1")]);
     let mut local_b = mk_locked("b", "1.0.0", &[], &[]);
-    local_b.dep_path = "b@file:vendor/b".to_string();
-    local_b.local_source = Some(LocalSource::Directory(std::path::PathBuf::from("vendor/b")));
+    local_b.dep_path = "b@portal:vendor/b".to_string();
+    local_b.local_source = Some(LocalSource::Portal(std::path::PathBuf::from("vendor/b")));
     let mut registry_b = mk_locked("b", "1.0.0", &[("x", "1.0.0")], &[("c", "^1")]);
     registry_b.peer_dependencies_meta.insert(
         "c".to_string(),
@@ -9624,7 +9359,7 @@ fn a_file_peer_segment_is_not_expanded_from_a_registry_namesake() {
         importers: BTreeMap::from([
             (
                 "local".to_string(),
-                vec![dep("a", "a@1.0.0"), dep("b", "b@file:vendor/b")],
+                vec![dep("a", "a@1.0.0"), dep("b", "b@portal:vendor/b")],
             ),
             (
                 "registry".to_string(),
@@ -9646,7 +9381,7 @@ fn a_file_peer_segment_is_not_expanded_from_a_registry_namesake() {
         dedupe_peer_dependents: false,
         ..PeerContextOptions::default()
     };
-    let out = apply_peer_contexts(graph, &options).expect("test graph should converge");
+    let out = apply_peer_contexts(graph, &options);
     let b_edge_of_a = |importer: &str| {
         let a_path = &out.importers[importer]
             .iter()
@@ -9657,12 +9392,12 @@ fn a_file_peer_segment_is_not_expanded_from_a_registry_namesake() {
     };
     assert_eq!(
         b_edge_of_a("local"),
-        "file:vendor/b",
+        "portal:vendor/b",
         "got {:?}",
         out.packages.keys().collect::<Vec<_>>()
     );
     assert!(
-        !b_edge_of_a("registry").starts_with("file:"),
+        !b_edge_of_a("registry").starts_with("portal:"),
         "got {:?}",
         out.packages.keys().collect::<Vec<_>>()
     );
@@ -9688,8 +9423,7 @@ fn peer_segments_are_ordered_as_pnpm_orders_them() {
             ("react-dom", "1.0.0"),
         ],
     );
-    let out = apply_peer_contexts(graph, &PeerContextOptions::default())
-        .expect("test graph should converge");
+    let out = apply_peer_contexts(graph, &PeerContextOptions::default());
     assert!(
         out.packages
             .contains_key("consumer@1.0.0(react-dom@1.0.0(react@1.0.0))(react@1.0.0)"),
@@ -9703,10 +9437,7 @@ fn peer_segments_are_ordered_as_pnpm_orders_them() {
 // fdir`, where `fdir` declares an OPTIONAL `picomatch` peer and
 // `tinyglobby` lists `picomatch` in its own `dependencies`. pnpm tags
 // only `fdir@6.5.0(picomatch@4.0.4)`; every ancestor — including the
-// supplier `tinyglobby` — stays bare. The
-// `propagate_peer_suffixes_to_ancestors` post-pass used to leak
-// `(picomatch@4.0.4)` all the way up to `xml2json@0.12.0`; suppressing a
-// peer that the absorbing package supplies itself restores pnpm parity.
+// supplier `tinyglobby` — stays bare.
 #[test]
 fn peer_suffix_stops_at_supplier_of_the_peer() {
     let xml2json = mk_locked("xml2json", "0.12.0", &[("node-expat", "2.4.3")], &[]);
@@ -9748,8 +9479,7 @@ fn peer_suffix_stops_at_supplier_of_the_peer() {
         packages,
         ..Default::default()
     };
-    let out = apply_peer_contexts(graph, &PeerContextOptions::default())
-        .expect("test graph should converge");
+    let out = apply_peer_contexts(graph, &PeerContextOptions::default());
 
     let keys: Vec<&String> = out.packages.keys().collect();
     // Only fdir — the peer *declarer* — carries the suffix.
@@ -9825,7 +9555,7 @@ fn meta_only_optional_peer_stays_bare_in_a_graph_without_the_peer() {
         packages,
         ..Default::default()
     };
-    let out = apply_peer_contexts(graph, &PeerContextOptions::default()).expect("should converge");
+    let out = apply_peer_contexts(graph, &PeerContextOptions::default());
     let mut keys: Vec<&String> = out.packages.keys().collect();
     keys.sort();
     for bare in [
@@ -9895,7 +9625,7 @@ fn only_pnpm_11_hoists_a_peer_named_only_in_peer_dependencies_meta() {
             &[("app", "1.0.0"), ("color", "1.0.0"), ("tools", "1.0.0")],
         );
         let graph = hoist_missing_peers(graph, &mut AutoInstalledPeers::new(), &options, true);
-        let out = apply_peer_contexts(graph, &options).expect("should converge");
+        let out = apply_peer_contexts(graph, &options);
         out.packages.into_keys().collect::<BTreeSet<_>>()
     };
     let pnpm11 = keys(PeerHoisting::Pnpm11);
@@ -9943,7 +9673,7 @@ fn pnpm_10_supplies_no_meta_only_peer_from_another_parent() {
         };
         let graph = root_graph(packages.clone(), &[("debug", "4.4.3"), ("mocha", "10.2.0")]);
         let graph = hoist_missing_peers(graph, &mut AutoInstalledPeers::new(), &options, true);
-        let out = apply_peer_contexts(graph, &options).expect("should converge");
+        let out = apply_peer_contexts(graph, &options);
         out.packages.into_keys().collect::<BTreeSet<_>>()
     };
     let pnpm10 = keys(PeerHoisting::Pnpm10);
@@ -10168,39 +9898,21 @@ async fn reuse_reads_meta_only_peers_from_the_manifest_a_fresh_resolve_sees() {
     server.abort();
 }
 
-// Reading debug's packument on reuse goes through the disk cache like any other
-// fetch, so `--prefer-offline` asks the registry for nothing it already has.
-#[tokio::test]
-async fn reuse_reads_a_cached_packument_without_the_registry_under_prefer_offline() {
+/// A registry that serves `packuments`: its URL, the paths it was asked for, and its task.
+async fn serve(
+    packuments: &[aube_registry::Packument],
+) -> (
+    String,
+    Arc<std::sync::Mutex<Vec<String>>>,
+    tokio::task::JoinHandle<()>,
+) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let mut debug = make_packument("debug", &["4.4.3"], "4.4.3");
-    debug
-        .versions
-        .get_mut("4.4.3")
-        .unwrap()
-        .peer_dependencies_meta
-        .insert(
-            "supports-color".to_string(),
-            aube_registry::PeerDepMeta { optional: true },
-        );
-    let mut chalk = make_packument("chalk", &["4.1.2"], "4.1.2");
-    chalk
-        .versions
-        .get_mut("4.1.2")
-        .unwrap()
-        .dependencies
-        .insert("supports-color".to_string(), "^7.1.0".to_string());
     let bodies: Arc<BTreeMap<String, Vec<u8>>> = Arc::new(
-        [
-            debug,
-            chalk,
-            make_packument("supports-color", &["7.2.0"], "7.2.0"),
-            make_packument("picocolors", &["1.1.1"], "1.1.1"),
-        ]
-        .iter()
-        .map(|p| (format!("/{}", p.name), serde_json::to_vec(p).unwrap()))
-        .collect(),
+        packuments
+            .iter()
+            .map(|p| (format!("/{}", p.name), serde_json::to_vec(p).unwrap()))
+            .collect(),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let registry = format!("http://{}/", listener.local_addr().unwrap());
@@ -10232,6 +9944,37 @@ async fn reuse_reads_a_cached_packument_without_the_registry_under_prefer_offlin
             }
         })
     };
+    (registry, requests, server)
+}
+
+// Reading debug's packument on reuse goes through the disk cache like any other
+// fetch, so `--prefer-offline` asks the registry for nothing it already has.
+#[tokio::test]
+async fn reuse_reads_a_cached_packument_without_the_registry_under_prefer_offline() {
+    let mut debug = make_packument("debug", &["4.4.3"], "4.4.3");
+    debug
+        .versions
+        .get_mut("4.4.3")
+        .unwrap()
+        .peer_dependencies_meta
+        .insert(
+            "supports-color".to_string(),
+            aube_registry::PeerDepMeta { optional: true },
+        );
+    let mut chalk = make_packument("chalk", &["4.1.2"], "4.1.2");
+    chalk
+        .versions
+        .get_mut("4.1.2")
+        .unwrap()
+        .dependencies
+        .insert("supports-color".to_string(), "^7.1.0".to_string());
+    let (registry, requests, server) = serve(&[
+        debug,
+        chalk,
+        make_packument("supports-color", &["7.2.0"], "7.2.0"),
+        make_packument("picocolors", &["1.1.1"], "1.1.1"),
+    ])
+    .await;
     let cache = tempfile::tempdir().unwrap();
     let resolve = |deps: &[&str], mode, existing: Option<LockfileGraph>| {
         let client =
@@ -10910,7 +10653,7 @@ async fn packages_the_primer_cannot_answer_are_fetched_together() {
     let mut resolver = Resolver::new(client)
         .with_force_metadata_primer(true)
         .with_dependency_policy(crate::DependencyPolicy {
-            trust_policy: crate::TrustPolicy::Off,
+            trust_check: None,
             ..Default::default()
         });
     let mut manifest = PackageJson::default();
@@ -11062,6 +10805,45 @@ async fn primer_sparse_pick_refetches_when_a_dropped_version_outranks_it() {
         "{name}: tilde pick must not refetch"
     );
 
+    server.abort();
+}
+
+/// `--prefer-offline` takes the cache at any age, but what it lacks can be newer than it.
+#[tokio::test]
+async fn prefer_offline_asks_the_registry_for_a_version_the_cache_lacks() {
+    let newer = ["foo", "maybe"].map(|name| make_packument(name, &["1.0.0", "2.0.0"], "2.0.0"));
+    let (registry, requests, server) = serve(&newer).await;
+    let cache = tempfile::tempdir().unwrap();
+    let client = aube_registry::client::RegistryClient::new(&registry)
+        .with_network_mode(aube_registry::NetworkMode::PreferOffline);
+    let mut manifest = PackageJson::default();
+    for (name, range) in [("foo", "^2.0.0"), ("maybe", "^2.0.0"), ("bar", "^1.0.0")] {
+        let packument = make_packument(name, &["1.0.0"], "1.0.0");
+        client.seed_full_packument_cache(name, cache.path(), &packument, None, None, true);
+        let origin = std::fs::read_dir(cache.path()).unwrap().next().unwrap();
+        let file = origin.unwrap().path().join(format!("{name}.json"));
+        let mut entry: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        entry["fetched_at"] = 1.into();
+        std::fs::write(&file, entry.to_string()).unwrap();
+        let section = match name {
+            "maybe" => &mut manifest.optional_dependencies,
+            _ => &mut manifest.dependencies,
+        };
+        section.insert(name.to_string(), range.to_string());
+    }
+
+    let graph = Resolver::new(Arc::new(client))
+        .with_packument_full_cache(cache.path().to_path_buf())
+        .resolve(&manifest, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        graph.packages.keys().collect::<Vec<_>>(),
+        ["bar@1.0.0", "foo@2.0.0", "maybe@2.0.0"]
+    );
+    requests.lock().unwrap().sort();
+    assert_eq!(*requests.lock().unwrap(), ["/foo", "/maybe"]);
     server.abort();
 }
 

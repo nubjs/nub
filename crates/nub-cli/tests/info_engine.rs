@@ -270,6 +270,146 @@ snapshots:
     }
 }
 
+/// pnpm records no version of a folder. A listing says where the package comes from
+/// then, seen from the project it lists, and never a number made up for it.
+#[test]
+fn a_folder_is_listed_by_where_it_is() {
+    let dir = pm_tmpdir("folders");
+    for (file, text) in [
+        ("pnpm-workspace.yaml", "packages: ['packages/*']\n"),
+        (
+            "package.json",
+            r#"{"name":"root","version":"1.0.0","dependencies":{"copied":"file:./copied","linked":"link:./linked","member":"workspace:*","repo":"github:acme/repo#v4"}}"#,
+        ),
+        (
+            "packages/member/package.json",
+            r#"{"name":"member","version":"1.4.0"}"#,
+        ),
+        (
+            "packages/user/package.json",
+            r#"{"name":"user","version":"1.0.0","dependencies":{"linked":"link:../../linked","member":"^1.0.0"}}"#,
+        ),
+        (
+            "pnpm-lock.yaml",
+            r#"lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    dependencies:
+      copied:
+        specifier: file:./copied
+        version: file:copied
+      linked:
+        specifier: link:./linked
+        version: link:linked
+      member:
+        specifier: workspace:*
+        version: link:packages/member
+      repo:
+        specifier: github:acme/repo#v4
+        version: https://codeload.github.com/acme/repo/tar.gz/0123456789012345678901234567890123456789
+
+  packages/member: {}
+
+  packages/user:
+    dependencies:
+      linked:
+        specifier: link:../../linked
+        version: link:../../linked
+      member:
+        specifier: ^1.0.0
+        version: link:../member
+
+packages:
+
+  copied@file:copied:
+    resolution: {directory: copied, type: directory}
+
+  repo@https://codeload.github.com/acme/repo/tar.gz/0123456789012345678901234567890123456789:
+    resolution: {tarball: https://codeload.github.com/acme/repo/tar.gz/0123456789012345678901234567890123456789}
+    version: 4.0.0
+
+snapshots:
+
+  copied@file:copied:
+    dependencies:
+      repo: https://codeload.github.com/acme/repo/tar.gz/0123456789012345678901234567890123456789
+
+  repo@https://codeload.github.com/acme/repo/tar.gz/0123456789012345678901234567890123456789: {}
+"#,
+        ),
+    ] {
+        let path = dir.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    let (stdout, stderr, _) = run_nub(&dir, &["list", "--depth", "1"]);
+    let tree: Vec<&str> = stdout.lines().filter(|l| l.contains("── ")).collect();
+    assert_eq!(
+        tree,
+        [
+            "├── copied file:copied",
+            "│   └── repo 4.0.0",
+            "├── linked link:linked",
+            "├── member link:packages/member",
+            "└── repo 4.0.0",
+            "├── linked link:../../linked",
+            "└── member link:../member",
+        ],
+        "{stdout}{stderr}"
+    );
+
+    let (stdout, _, _) = run_nub(&dir, &["list", "--json", "--depth", "1"]);
+    let json: serde_json::Value = serde_json::from_str(&stdout).expect(&stdout);
+    let root = &json[0]["dependencies"];
+    assert_eq!(root["copied"]["version"], "file:copied", "{stdout}");
+    assert_eq!(
+        root["copied"]["dependencies"]["repo"]["version"], "4.0.0",
+        "{stdout}"
+    );
+    let user = &json[2]["dependencies"];
+    assert_eq!(user["member"]["version"], "link:../member", "{stdout}");
+
+    let (stdout, _, _) = run_nub(&dir, &["list", "--parseable"]);
+    let mut versions: Vec<&str> = stdout
+        .lines()
+        .filter_map(|row| row.split('\t').nth(2))
+        .collect();
+    versions.sort();
+    assert_eq!(
+        versions,
+        [
+            "4.0.0",
+            "file:copied",
+            "link:../../linked",
+            "link:../member",
+            "link:linked",
+            "link:packages/member",
+        ],
+        "{stdout}"
+    );
+
+    let (stdout, _, _) = run_nub(&dir, &["why", "--parseable", "member", "repo"]);
+    let mut chains: Vec<&str> = stdout.lines().collect();
+    chains.sort();
+    assert_eq!(
+        chains,
+        [
+            ".\tdependencies\tcopied@file:copied\trepo@4.0.0",
+            ".\tdependencies\tmember@link:packages/member",
+            ".\tdependencies\trepo@4.0.0",
+            "packages/user\tdependencies\tmember@link:../member",
+        ]
+    );
+
+    // The registry is not asked about a folder, whatever range leads to it.
+    let (stdout, stderr, code) = run_nub(&dir, &["outdated", "-r"]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(!stderr.contains("member"), "{stderr}");
+}
+
 /// At the root of a workspace `list` covers every project, as in pnpm 11 and 12. A
 /// pin on pnpm 10 or older keeps that pnpm's listing of the root alone.
 #[test]

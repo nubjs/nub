@@ -59,28 +59,58 @@ impl RegistryClient {
     /// install would ask the wrong registry, and without the checksum it refuses
     /// the bytes.
     pub fn is_pinned_elsewhere(&self, name: &str, tarball_url: Option<&str>) -> bool {
-        let configured = self.config.registry_for(name);
         tarball_url.is_some_and(|url| {
-            let share = |registry: &str| crate::registry_share(url, registry);
-            let named = self.named_registries.iter().filter_map(|it| share(it));
+            let configured = self.config.registry_for(name);
             crate::registry_host_key(url) != crate::registry_host_key(configured)
-                || named.max() > share(configured)
+                || self.named_registry_of(name, url).is_some()
         })
     }
 
-    pub(super) fn force_cache(&self) -> bool {
-        matches!(
-            self.network_mode,
-            NetworkMode::PreferOffline | NetworkMode::Offline
-        )
+    /// The project's named registry that `tarball_url` is in, unless
+    /// [`Self::config_registry_for`] has more of the address.
+    pub fn named_registry_of(&self, name: &str, tarball_url: &str) -> Option<&str> {
+        let share = |registry: &str| crate::registry_share(tarball_url, registry);
+        let named = self
+            .named_registries
+            .iter()
+            .filter_map(|it| Some((share(it)?, it)));
+        let (most, registry) = named.max_by_key(|(share, _)| *share)?;
+        (Some(most) > share(self.config.registry_for(name))).then_some(registry)
+    }
+
+    /// `--prefer-offline` takes a cached document of any age, so it can be older than the
+    /// version somebody asks for. Call this when the document of `name` has no answer: from
+    /// then on its age counts, as it does without the flag. Returns whether another fetch
+    /// may tell more, which is once for each package.
+    pub fn distrust_cached(&self, name: &str) -> bool {
+        self.network_mode == NetworkMode::PreferOffline
+            && self
+                .distrusted
+                .lock()
+                .expect("distrusted mutex poisoned")
+                .insert(name.to_string())
+    }
+
+    /// Whether a cached document of `name` passes at any age.
+    pub(super) fn force_cache(&self, name: &str) -> bool {
+        match self.network_mode {
+            NetworkMode::Online => false,
+            NetworkMode::PreferOffline => !self
+                .distrusted
+                .lock()
+                .expect("distrusted mutex poisoned")
+                .contains(name),
+            NetworkMode::Offline => true,
+        }
     }
 
     pub(super) fn trust_cached_packument(
         &self,
+        name: &str,
         fetched_at: u64,
         max_age_secs: Option<u64>,
     ) -> bool {
-        self.force_cache() || cached_is_fresh(fetched_at, max_age_secs)
+        self.force_cache(name) || cached_is_fresh(fetched_at, max_age_secs)
     }
 
     /// Build `{registry}/{encoded_name}` — the packument route. Scoped
@@ -562,12 +592,13 @@ impl RegistryClient {
         &self,
         label: &str,
         cap: u64,
+        retries: u32,
         build: F,
     ) -> Result<(bytes::Bytes, std::time::Duration), Error>
     where
         F: Fn() -> reqwest::RequestBuilder,
     {
-        let max_attempts = self.fetch_policy.retries.saturating_add(1);
+        let max_attempts = retries.saturating_add(1);
         let mut timeout_retries: u32 = 0;
         for attempt in 0..max_attempts {
             let is_last = attempt + 1 >= max_attempts;

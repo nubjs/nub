@@ -178,7 +178,7 @@ pub(super) fn approvals_dir(project_dir: &std::path::Path) -> std::path::PathBuf
 pub(super) fn collect_ignored(project_dir: &std::path::Path) -> miette::Result<Vec<IgnoredEntry>> {
     let manifest = super::load_manifest_or_default(project_dir)?;
 
-    let graph = match super::install::parse_project_lockfile(project_dir, &manifest) {
+    let mut graph = match super::install::parse_project_lockfile(project_dir, &manifest) {
         Ok(g) => g,
         Err(aube_lockfile::Error::NotFound(_)) => return Ok(Vec::new()),
         Err(e) => return Err(miette::Report::new(e)).wrap_err("failed to parse lockfile"),
@@ -224,17 +224,25 @@ pub(super) fn collect_ignored(project_dir: &std::path::Path) -> miette::Result<V
     // state; this is the same set the `WARN_..._IGNORED_BUILD_SCRIPTS`
     // warning enumerates via `unreviewed_dep_builds`, so keying off it here
     // makes the warning and this command agree by construction.
-    let recorded_source_builds: BTreeSet<String> =
-        crate::state::read_state_unreviewed_builds(project_dir)
-            .into_iter()
-            .collect();
+    let unreviewed = crate::state::read_state_unreviewed_builds(project_dir);
+    let recorded_source_builds: BTreeSet<String> = unreviewed
+        .iter()
+        .map(|key| aube_scripts::normalize_source_key(key).into_owned())
+        .collect();
+    // They name the whole commit where `bun.lock` has seven digits of it, and that is
+    // what gets approved.
+    let (installed, _) =
+        aube_scripts::BuildPolicy::from_config(&BTreeMap::new(), &unreviewed, &[], false);
+    for named in [&installed, &policy] {
+        super::install::complete_commits(named, &mut graph);
+    }
 
-    // `(registry_name, version)` → the `out` index that reported it, or
-    // `None` when that pair was examined and deliberately skipped. Both
-    // states must be remembered: a later package sharing the pair has
-    // already been decided for, and a collapsed one still contributes its
-    // own graph node to `graph_names`.
-    let mut seen: BTreeMap<(String, String), Option<usize>> = BTreeMap::new();
+    // `registry_name@version`, or a source-backed package's approval key →
+    // the `out` index that reported it, or `None` when it was examined and
+    // deliberately skipped. Both states must be remembered: a later package
+    // sharing the key has already been decided for, and a collapsed one still
+    // contributes its own graph node to `graph_names`.
+    let mut seen: BTreeMap<String, Option<usize>> = BTreeMap::new();
     let mut out: Vec<IgnoredEntry> = Vec::new();
 
     for pkg in graph.packages.values() {
@@ -253,7 +261,10 @@ pub(super) fn collect_ignored(project_dir: &std::path::Path) -> miette::Result<V
         // would misclassify every aliased registry package. Deduping here also
         // collapses an alias and the real package into the one build they are.
         let report_name = pkg.registry_name();
-        let key = (report_name.to_string(), pkg.version.clone());
+        let source_key = pkg.source_approval_key();
+        let key = source_key
+            .clone()
+            .unwrap_or_else(|| format!("{report_name}@{}", pkg.version));
         if let Some(slot) = seen.get(&key) {
             // Already decided. If it produced an entry, this package is a
             // second graph node behind the same build (two aliases of one
@@ -274,10 +285,12 @@ pub(super) fn collect_ignored(project_dir: &std::path::Path) -> miette::Result<V
         // dep's materialized manifest, which this pure lockfile read avoids.
         // A stale recorded set is self-correcting — the policy check above
         // drops an already-approved dep before it reaches here.
-        let (approval_key, suspicions) = match pkg.source_approval_key() {
-            Some(source_key) if recorded_source_builds.contains(&source_key) => {
-                (source_key, Vec::new())
-            }
+        // Compared as the policy compares: state an earlier release saved names a
+        // git clone without pnpm's `git+`.
+        let recorded =
+            |key: &str| recorded_source_builds.contains(&*aube_scripts::normalize_source_key(key));
+        let (approval_key, suspicions) = match source_key {
+            Some(source_key) if recorded(&source_key) => (source_key, Vec::new()),
             Some(_) => {
                 seen.insert(key, None);
                 continue;
@@ -336,8 +349,7 @@ fn lifecycle_scripts_with_suspicions(
     // no binding yet simply isn't classified (conservative miss).
     let index = store.load_index(name, version, integrity)?;
     let stored = index.get("package.json")?;
-    let content = std::fs::read_to_string(&stored.store_path).ok()?;
-    let manifest = aube_manifest::PackageJson::from_slice(content.as_bytes()).ok()?;
+    let manifest = aube_manifest::PackageJson::from_path(&stored.store_path).ok()?;
     let has_declared = aube_scripts::DEP_LIFECYCLE_HOOKS
         .iter()
         .any(|h| manifest.scripts.contains_key(h.script_name()));

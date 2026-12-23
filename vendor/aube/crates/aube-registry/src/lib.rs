@@ -3,6 +3,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 
+pub use aube_util::NetworkMode;
+
 // The registry client is https-only; without a TLS backend every request
 // would fail at runtime with an opaque scheme error. Fail at compile time
 // instead so embedders disabling default features re-enable `rustls`
@@ -221,24 +223,6 @@ pub fn registry_share(url: &str, registry: &str) -> Option<usize> {
     (rest.is_empty() || rest.starts_with('/')).then_some(root.len())
 }
 
-/// Controls whether the registry client is allowed to hit the network.
-///
-/// Mirrors pnpm's `--offline` / `--prefer-offline`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum NetworkMode {
-    /// Normal behavior: honor the packument TTL, revalidate with the
-    /// registry when the cache is stale, fetch tarballs over the network.
-    #[default]
-    Online,
-    /// Use the packument cache regardless of age; only hit the network on a
-    /// cache miss. Tarballs fall back to the network when the store doesn't
-    /// already have them.
-    PreferOffline,
-    /// Never hit the network. Packument and tarball fetches fail with
-    /// `Error::Offline` if the requested data isn't already on disk.
-    Offline,
-}
-
 /// A packument (package document) from the npm registry.
 /// This is the metadata for all versions of a package.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -266,12 +250,19 @@ pub struct Packument {
     pub time: BTreeMap<String, String>,
 }
 
+/// Whether a packument's `time` map dates any version. A full packument always
+/// has the `created` and `modified` keys, also from a registry that keeps no
+/// publish times.
+pub fn dates_versions(time: &BTreeMap<String, String>) -> bool {
+    time.keys().any(|key| key != "created" && key != "modified")
+}
+
 /// The subset of a full packument needed to enforce publish-time and
 /// trust-downgrade policies for an exact version. Deserializing this shape
 /// skips dependency maps and distribution metadata for every historical
 /// release, avoiding the large retained heap of a full [`Packument`].
 /// Serializable so the lockfile trust-policy validator can persist it in
-/// its compact on-disk cache (`trust-history-v1/`).
+/// its compact on-disk cache (`trust-history-v2/`).
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PackumentTrustHistory {
     #[serde(default, deserialize_with = "non_string_tolerant_map")]
@@ -682,6 +673,9 @@ pub struct NpmUser {
     /// trust-policy check requires an object with a non-empty `id`.
     #[serde(default, rename = "trustedPublisher")]
     pub trusted_publisher: Option<serde_json::Value>,
+    /// Who approved a staged publish.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approver: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -987,10 +981,10 @@ fn extract_url_from_map<'de, A: MapAccess<'de>>(mut access: A) -> Result<Option<
 
 /// Accept the packument's `_npmUser:` field in its documented shapes
 /// and degrade to `None` for anything else. Modern packuments emit an
-/// object (`{name, email, trustedPublisher?}`); pre-2010 publishes
-/// emit `"name <email>"` strings. We only care about
-/// `trustedPublisher`, so unparseable shapes don't fail the packument
-/// — they just lose the trusted-publisher signal for that version.
+/// object (`{name, email, trustedPublisher?, approver?}`); pre-2010
+/// publishes emit `"name <email>"` strings. We only care about the two
+/// optional fields, so unparseable shapes don't fail the packument
+/// — they just lose the trust signal for that version.
 fn npm_user_tolerant<'de, D>(de: D) -> Result<Option<NpmUser>, D::Error>
 where
     D: Deserializer<'de>,
@@ -1004,23 +998,31 @@ where
         }
 
         // Object case: walk the map manually and pluck `trustedPublisher`
-        // — the only `NpmUser` field anyone reads (see `aube-resolver`'s
-        // trust-policy check). Deferring to `NpmUser::deserialize` on the
+        // and `approver` — the only `NpmUser` fields anyone reads (see
+        // `aube-resolver`'s trust-policy check). Deferring to `NpmUser::deserialize` on the
         // live `MapAccess` would propagate any deserialize error up and
         // fail the whole packument parse, which silently breaks the
         // tolerant contract the moment `NpmUser` gains a non-defaulted
         // field. New fields that need reading from the packument get
         // their extraction added here.
         fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
-            let mut trusted_publisher: Option<serde_json::Value> = None;
+            let mut user = NpmUser::default();
             while let Some(key) = access.next_key::<String>()? {
-                if key == "trustedPublisher" && trusted_publisher.is_none() {
-                    trusted_publisher = access.next_value::<Option<serde_json::Value>>()?;
+                let field = match key.as_str() {
+                    "trustedPublisher" => &mut user.trusted_publisher,
+                    "approver" => &mut user.approver,
+                    _ => {
+                        let _: IgnoredAny = access.next_value()?;
+                        continue;
+                    }
+                };
+                if field.is_none() {
+                    *field = access.next_value()?;
                 } else {
                     let _: IgnoredAny = access.next_value()?;
                 }
             }
-            Ok(Some(NpmUser { trusted_publisher }))
+            Ok(Some(user))
         }
 
         visit_primitives_to!('de, None);

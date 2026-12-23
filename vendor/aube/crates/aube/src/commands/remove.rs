@@ -1,6 +1,8 @@
 use super::install;
+use super::locked_versions::{LockedPolicy, check_locked_versions};
 use miette::{Context, IntoDiagnostic, miette};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, usage_rs::Args)]
 pub struct RemoveArgs {
@@ -70,14 +72,16 @@ pub async fn run(
     let cwd = crate::dirs::project_root()?;
     let scripts = super::LifecycleScripts::for_cwd(&cwd, args.ignore_scripts);
     install::run_dev_preinstall(scripts, &cwd, false, false, Some("remove")).await?;
-    remove_from_project(args, true).await
+    remove_from_project(args, None).await
 }
 
 /// Remove `args.packages` from the project at the current directory and
-/// reinstall. With `uninstall_hooks`, the project's `preuninstall` and
-/// `uninstall` run before anything changes and `postuninstall` after the
-/// reinstall; the filtered path runs them itself, across every project.
-async fn remove_from_project(args: RemoveArgs, uninstall_hooks: bool) -> miette::Result<()> {
+/// reinstall. The project's `preuninstall` and `uninstall` run before anything
+/// changes and `postuninstall` after the reinstall. A filtered remove does that
+/// itself, across every project, and says in `filtered` whether it has checked
+/// the versions that stay ([`check_remaining_versions`]).
+async fn remove_from_project(args: RemoveArgs, filtered: Option<bool>) -> miette::Result<()> {
+    let uninstall_hooks = filtered.is_none();
     let packages = &args.packages[..];
     let cwd = crate::dirs::project_root()?;
     let lock = super::take_install_project_lock(&cwd)?;
@@ -137,6 +141,14 @@ async fn remove_from_project(args: RemoveArgs, uninstall_hooks: bool) -> miette:
         super::lockfile_kind_for_write(&cwd)?,
     )?;
 
+    let locked_versions_checked = match filtered {
+        Some(checked) => checked,
+        None => {
+            let root = crate::dirs::find_workspace_root(&cwd).unwrap_or_else(|| cwd.clone());
+            let removed = [(cwd.clone(), args.packages.clone())];
+            check_remaining_versions(&root, &removed, args.save_dev).await?
+        }
+    };
     if uninstall_hooks {
         run_uninstall_hooks(
             scripts,
@@ -263,6 +275,7 @@ async fn remove_from_project(args: RemoveArgs, uninstall_hooks: bool) -> miette:
     };
     let mut opts = install::InstallOptions::with_mode(mode);
     opts.set_ignore_scripts(args.ignore_scripts);
+    opts.locked_versions_checked = locked_versions_checked;
     if let Some(graph) = graph.as_ref() {
         // A verified index means every referenced CAS shard exists. Keep the
         // normal remove path offline only when the entire retained registry
@@ -323,6 +336,49 @@ async fn remove_from_project(args: RemoveArgs, uninstall_hooks: bool) -> miette:
     }
 
     ignored_builds.map_or(Ok(()), Err)
+}
+
+/// Check the versions that stay in the lockfile once each project
+/// (directory and names) in `removed` has lost its packages, while nothing has
+/// changed yet. `false` if a lockfile wasn't found, which leaves the check to
+/// the install that follows.
+async fn check_remaining_versions(
+    root: &Path,
+    removed: &[(PathBuf, Vec<String>)],
+    save_dev: bool,
+) -> miette::Result<bool> {
+    let policy = super::with_settings_ctx(root, LockedPolicy::resolve);
+    if !matches!(policy, LockedPolicy::Checked { .. }) {
+        return Ok(false);
+    }
+    let mut remaining: BTreeMap<&Path, aube_lockfile::LockfileGraph> = BTreeMap::new();
+    for (dir, names) in removed {
+        let has_own = aube_lockfile::detect_existing_lockfile_kind(dir).is_some();
+        let home = if has_own { dir.as_path() } else { root };
+        let importer = super::workspace_importer_path(home, dir)?;
+        if !remaining.contains_key(home) {
+            let manifest = aube_manifest::PackageJson::from_path(&home.join("package.json"));
+            let manifest = manifest.unwrap_or_default();
+            let Ok(graph) = aube_lockfile::parse_lockfile(home, &manifest) else {
+                return Ok(false);
+            };
+            remaining.insert(home, graph);
+        }
+        let deps = remaining
+            .get_mut(home)
+            .and_then(|graph| graph.importers.get_mut(&importer));
+        if let Some(deps) = deps {
+            deps.retain(|dep| {
+                let kept = save_dev && dep.dep_type != aube_lockfile::DepType::Dev;
+                kept || !names.contains(&dep.name)
+            });
+        }
+    }
+    for (home, graph) in remaining {
+        let reachable = graph.filter_deps(|_| true);
+        check_locked_versions(home, aube_registry::NetworkMode::Online, &reachable).await?;
+    }
+    Ok(true)
 }
 
 /// Run `hooks` in each of `projects` (directory and manifest), in order.
@@ -479,15 +535,23 @@ async fn run_filtered(
     // unlinks anything and every `postuninstall` after, each batch in
     // dependency order.
     let hook_projects: Vec<(std::path::PathBuf, aube_manifest::PackageJson)> =
-        install::order_lifecycle_manifests(hook_order)
-            .into_iter()
-            .filter_map(|(importer, manifest)| {
-                plan.iter()
-                    .find(|(key, _, _)| *key == importer)
-                    .map(|(_, dir, _)| (dir.clone(), manifest))
-            })
-            .collect();
+        install::order_lifecycle_manifests(
+            hook_order,
+            &super::workspace_linking(&root, std::path::Path::new("."))?,
+        )
+        .into_iter()
+        .filter_map(|(importer, manifest)| {
+            plan.iter()
+                .find(|(key, _, _)| *key == importer)
+                .map(|(_, dir, _)| (dir.clone(), manifest))
+        })
+        .collect();
     let scripts = super::LifecycleScripts::for_cwd(&root, args.ignore_scripts);
+    let removed: Vec<_> = plan
+        .iter()
+        .map(|(_, dir, present)| (dir.clone(), present.clone()))
+        .collect();
+    let locked_versions_checked = check_remaining_versions(&root, &removed, args.save_dev).await?;
     let result = async {
         install::run_dev_preinstall(scripts, &root, false, false, Some("remove")).await?;
         run_uninstall_hooks(
@@ -503,7 +567,7 @@ async fn run_filtered(
             let mut narrowed = args.clone();
             narrowed.packages = present.clone();
             install::defer_ignored_builds(
-                Box::pin(remove_from_project(narrowed, false)).await,
+                Box::pin(remove_from_project(narrowed, Some(locked_versions_checked))).await,
                 &mut ignored_builds,
             )?;
         }
@@ -616,7 +680,7 @@ fn prune_sidecar_entries_json(obj: &mut serde_json::Map<String, serde_json::Valu
         }
     }
 
-    for top_key in ["overrides", "resolutions"] {
+    for top_key in ["overrides", "resolutions", "dependenciesMeta"] {
         let remove_top = if let Some(top) = obj.get_mut(top_key).and_then(|v| v.as_object_mut()) {
             top.shift_remove(name);
             top.is_empty()
@@ -666,8 +730,8 @@ fn allow_key_targets(key: &str, name: &str) -> bool {
 /// Prune aube/pnpm sidecar metadata entries that reference `name`.
 /// Covers pnpm.allowBuilds, pnpm.onlyBuiltDependencies,
 /// pnpm.neverBuiltDependencies, pnpm.overrides, aube.* mirrors,
-/// top-level overrides, yarn resolutions, and the manifest-root build
-/// allowlist. Also removes the whole
+/// top-level overrides, yarn resolutions, dependenciesMeta, and the
+/// manifest-root build allowlist. Also removes the whole
 /// namespace block if its last entry was the one we just dropped.
 /// Safe no-op if the manifest has none of these fields.
 fn prune_sidecar_entries(manifest: &mut aube_manifest::PackageJson, name: &str) {
@@ -725,26 +789,18 @@ fn prune_sidecar_entries(manifest: &mut aube_manifest::PackageJson, name: &str) 
             manifest.extra.remove(ns_key);
         }
     }
-    // Top-level `overrides` (npm + pnpm both accept it here).
-    if let Some(top) = manifest
-        .extra
-        .get_mut("overrides")
-        .and_then(|v| v.as_object_mut())
-    {
-        top.remove(name);
-        if top.is_empty() {
-            manifest.extra.remove("overrides");
-        }
-    }
-    // yarn `resolutions` at top level.
-    if let Some(top) = manifest
-        .extra
-        .get_mut("resolutions")
-        .and_then(|v| v.as_object_mut())
-    {
-        top.remove(name);
-        if top.is_empty() {
-            manifest.extra.remove("resolutions");
+    // Top-level `overrides` (npm and pnpm), yarn `resolutions`, and what a
+    // project says about how it depends on a package.
+    for top_key in ["overrides", "resolutions", "dependenciesMeta"] {
+        if let Some(top) = manifest
+            .extra
+            .get_mut(top_key)
+            .and_then(|v| v.as_object_mut())
+        {
+            top.remove(name);
+            if top.is_empty() {
+                manifest.extra.remove(top_key);
+            }
         }
     }
     // The manifest-root build allowlist, for the same reason as above: a grant

@@ -131,7 +131,7 @@ pub(super) fn packument_cache_path(
     Some(cache_dir.join(origin).join(format!("{safe_name}.json")))
 }
 
-fn registry_origin_segment(registry_url: &str) -> String {
+pub(super) fn registry_origin_segment(registry_url: &str) -> String {
     let digest = blake3::hash(registry_url.as_bytes()).to_hex();
     format!("origin-{}", &digest.as_str()[..16])
 }
@@ -214,7 +214,8 @@ pub(super) fn write_cached_trust_history(
     path: &Path,
     cached: &CachedTrustHistory,
 ) -> std::io::Result<()> {
-    let json = sonic_rs::to_vec(cached).map_err(std::io::Error::other)?;
+    // The same trust evidence as the packument cache's, so the same writer.
+    let json = to_cache_bytes(cached)?;
     aube_util::fs_atomic::atomic_write(path, &json)
 }
 

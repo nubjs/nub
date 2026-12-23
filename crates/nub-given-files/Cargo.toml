@@ -1,0 +1,22 @@
+# Which of nub's open files the programs it starts get, in one place for nub-core
+# (`nub run`, `nubx`, a file run) and the vendored engine (lifecycle scripts,
+# `nub exec -r`).
+#
+# SELF-CONTAINED MANIFEST (no `*.workspace = true`), for the reason given in
+# crates/nub-host-guard/Cargo.toml: nub-launcher and vendor/aube reach this crate
+# from workspaces of their own.
+[package]
+name = "nub-given-files"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+repository = "https://github.com/nubjs/nub"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"

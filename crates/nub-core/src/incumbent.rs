@@ -19,6 +19,9 @@ pub struct IncumbentProbe {
     /// The ONE package manager `dir/package.json` itself declares, or `None`
     /// (absent, or a `devEngines.packageManager` array naming several tools).
     pub declared_pm_name: fn(&Path) -> Option<String>,
+    /// The project a package-manager command at `dir` acts on: its workspace's root, or
+    /// the project itself where that workspace doesn't list it.
+    pub install_root: fn(&Path) -> Option<PathBuf>,
     /// Whether a member's own `.npmrc` layers over the workspace root's.
     pub member_npmrc: fn(&Path) -> MemberNpmrc,
     /// The user-level `.npmrc` the engine reads (`NPM_CONFIG_USERCONFIG` or
@@ -48,6 +51,12 @@ pub fn register(probe: IncumbentProbe) {
 /// so the pnpm-named gates fall back to lockfile presence alone.
 pub(crate) fn declared_pm_name(dir: &Path) -> Option<String> {
     PROBE.get().and_then(|p| (p.declared_pm_name)(dir))
+}
+
+/// See [`IncumbentProbe::install_root`]. Unregistered, `None`: every project below a
+/// workspace is taken for its member.
+pub(crate) fn install_root(dir: &Path) -> Option<PathBuf> {
+    PROBE.get().and_then(|p| (p.install_root)(dir))
 }
 
 /// See [`IncumbentProbe::member_npmrc`]. Unregistered, the dominant v10 model.

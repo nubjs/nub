@@ -66,6 +66,7 @@ Download-weighted sweeps of what real packages do, which bound how much the runt
 - [[clobber-technical-followup]] — follow-up measurements to the clobbering audits
 - [[store-marker-hardcoding]] — packages that find the project root by hardcoding a virtual-store directory name
 - [[workspace-discovery-walk-up]] — how each package manager finds the workspace root, including the fallback that walks the whole filesystem
+- [[unlisted-projects]] — which project an install acts on below a workspace that doesn't list it, and which of the workspace's settings reach it
 - [[npm-corpus-data-sources]] — which registry endpoints and public datasets can answer install-script presence and per-version popularity at scale
 - [[preload-ecosystem]] — who depends on the preload channels, and what breaks them
 - [[opentelemetry]] — what attaching OpenTelemetry costs, and what a launcher can decide before the process starts
@@ -79,6 +80,7 @@ Install-time behavior: store layout, filter grammar, and which of pnpm's branded
 - [[pnpm-peer-copies]] — what keeps pnpm's count of a package's copies low, and how the compatibility database stays out of it
 - [[npm-config-user-agent]] — what the user-agent string carries, and the scaffolder gap it opens
 - [[nub-field-write-vs-detection]] — whether a version range in the manifest survives five package-manager detectors
+- [[package-json-byte-order-mark]] — what each package manager does with a manifest that starts with a byte order mark
 
 ## Environment files
 

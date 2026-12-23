@@ -81,20 +81,20 @@ pub async fn run(args: PackArgs) -> miette::Result<()> {
 
     let scripts = LifecycleScripts::for_cwd(&project_root, args.ignore_scripts);
     run_pack_lifecycle_pre(scripts, &project_root).await?;
-    let archive = build_pack_archive(&project_root)?;
+    let packed_dir = packed_dir(&project_root)?;
+    let archive = build_pack_archive(&packed_dir)?;
     run_pack_lifecycle_post(scripts, &project_root).await?;
 
-    let dest_dir = args
-        .pack_destination
-        .as_deref()
-        .map(|p| {
-            if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                invocation_cwd.join(p)
-            }
-        })
-        .unwrap_or_else(|| invocation_cwd.clone());
+    // pnpm puts the tarball of a published directory into that directory.
+    let base = if packed_dir == project_root {
+        &invocation_cwd
+    } else {
+        &packed_dir
+    };
+    let dest_dir = match &args.pack_destination {
+        Some(destination) => base.join(destination),
+        None => base.clone(),
+    };
     let dest_path = dest_dir.join(&archive.filename);
 
     if !args.dry_run {
@@ -172,6 +172,19 @@ pub(crate) async fn run_pack_lifecycle_post(
     let manifest = read_root_manifest(project_root)?;
     run_root_lifecycle_script(scripts, project_root, &manifest, "postpack").await?;
     Ok(())
+}
+
+/// The directory that the project at `project_dir` is packed from, which has the
+/// `package.json` that is published. In a pnpm project it can be another than the
+/// project's own, whose scripts build it.
+pub(crate) fn packed_dir(project_dir: &Path) -> miette::Result<PathBuf> {
+    let manifest = read_root_manifest(project_dir)?;
+    Ok(match manifest.publish_directory() {
+        Some(directory) if aube_util::engine_context().read_branded_pnpm_config => {
+            aube_util::path::normalize_lexical(&project_dir.join(directory))
+        }
+        _ => project_dir.to_path_buf(),
+    })
 }
 
 /// Read and parse the root `package.json`. Shared helper so the
@@ -295,7 +308,7 @@ fn rewritten_package_json(
     rewrite: impl FnOnce(&Path, &mut serde_json::Value) -> miette::Result<bool>,
 ) -> miette::Result<Option<(Vec<u8>, serde_json::Value)>> {
     let manifest_path = project_dir.join("package.json");
-    let raw = std::fs::read_to_string(&manifest_path)
+    let raw = aube_util::package_json::read(&manifest_path)
         .into_diagnostic()
         .wrap_err_with(|| format!("failed to read {}", manifest_path.display()))?;
     let mut manifest_json: serde_json::Value =

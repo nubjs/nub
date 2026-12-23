@@ -19,18 +19,7 @@
 
 use std::path::{Path, PathBuf};
 
-use nub_core::workspace::detect::detect_project;
-
 const STAMP_FILE: &str = ".nub-engine";
-
-/// The directory a nub install keys its tree at: the workspace root when the
-/// project is a member, else the project root. The lifecycle Node discovery
-/// (`pm_engine::lifecycle_node_anchor`) anchors on this too — one workspace
-/// materializes ONE tree, so a member's own `.nvmrc` must not name a different
-/// engine than the root the install actually wrote.
-pub(crate) fn anchor(cwd: &Path) -> Option<PathBuf> {
-    detect_project(cwd).map(|p| p.workspace_root.unwrap_or(p.root))
-}
 
 fn stamp_path(anchor: &Path) -> PathBuf {
     anchor.join("node_modules").join(STAMP_FILE)
@@ -55,9 +44,14 @@ pub(crate) fn recorded(anchor: &Path) -> Option<String> {
 /// value the engine keyed its build artifacts with — re-discovering here could
 /// name a different Node and stamp a lie. Best-effort: an install that already
 /// succeeded must not fail on an unwritable stamp.
-pub(crate) fn record(cwd: &Path, code: i32) {
+///
+/// `anchor` is the project the install acted on. The lifecycle Node discovery
+/// (`pm_engine::lifecycle_node_anchor`) starts there too — one workspace
+/// materializes ONE tree, so a member's own `.nvmrc` must not name a different
+/// engine than the root the install actually wrote.
+pub(crate) fn record(anchor: &Path, code: i32) {
     record_for(
-        cwd,
+        anchor,
         code,
         aube_util::engine_context().runtime_node_version.as_deref(),
     );
@@ -67,17 +61,14 @@ pub(crate) fn record(cwd: &Path, code: i32) {
 /// success gate is unit-testable without touching that global. A non-zero exit
 /// records nothing — a failed install must not stamp the tree as built for this
 /// engine — and an unresolved version has nothing to record.
-fn record_for(cwd: &Path, code: i32, version: Option<&str>) {
+fn record_for(anchor: &Path, code: i32, version: Option<&str>) {
     if code != 0 {
         return;
     }
     let Some(version) = version else {
         return;
     };
-    let Some(anchor) = anchor(cwd) else {
-        return;
-    };
-    write_stamp(&anchor, &engine_name(version));
+    write_stamp(anchor, &engine_name(version));
 }
 
 /// Write the stamp INTO an existing tree only. A verb that installed nothing
