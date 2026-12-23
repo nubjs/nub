@@ -288,6 +288,8 @@ fn protect_default_auth_scope(parsed: &mut ConfigArgs) {
 // errored.
 verb_cli! {
     /// Read and write settings in `nub.jsonc` and `.npmrc`.
+    ///
+    /// Without a command, this is `nub config list`.
     ConfigCli, "nub config", {
         #[usage(flatten)]
         list: aube::commands::config::ListArgs,
